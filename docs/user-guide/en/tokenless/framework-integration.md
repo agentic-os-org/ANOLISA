@@ -21,6 +21,7 @@ product adapters. The Python SDK and its AgentScope-specific child document live
 | OpenCode | `opencode` | Hard-disabled | Replaces Bash input | Replaces tool output | Pipeline-selected for replaceable text | Passthrough in the V1 plugin |
 | Qwen Code | `qwencode` | Hard-disabled | Emits rewritten shell input | Passes through because the host has no replacement field | — | — |
 | QwenPaw | `qwenpaw` | — | Replaces the `execute_shell_command` input | Replaces text blocks of the tool result inside the AgentScope middleware chain | Core-selected for replaceable text | ✅ |
+| Trae | `trae` | Hard-disabled | Replaces RunCommand input | Emits `additionalContext` | Attempted after response compression | — |
 
 “—” means that the capability is not available: the current adapter does not register it, or current host releases do not run it. The corresponding Tokenless CLI command may still be available.
 
@@ -62,6 +63,9 @@ there because the original would remain visible and total context would grow. A 
 smaller, not by itself that the host removed the original from its model request.
 
 PostTool leaves the entire JSON response unchanged when its parser cannot preserve a numeric value. Otherwise, cleanup and record reduction can proceed; Core selects TOON only when decoding it recovers the same retained values and types.
+
+Trae currently uses the bundled lifecycle scripts documented below and is not registered with the
+`anolisa adapter enable` driver set in this release.
 
 ## Adapter processing rules
 
@@ -703,6 +707,21 @@ including when the QwenPaw CLI is unavailable. If the script cannot read the
 manifest, it exits with an error and the component uninstaller keeps the
 adapter files for a retry. Inspect the plugin path printed by the script and
 follow the reported steps before retrying.
+
+### Trae
+
+Trae (TraeCode) has no plugin system for hooks. The bundled lifecycle script merges the Tokenless hook groups into the global `hooks.json` of every installed Trae edition (`~/.trae-cn/hooks.json` for the CN edition, `~/.trae/hooks.json` for the international edition):
+
+```bash
+# After `make -C src/tokenless install` (or the RPM) staged the adapter resources:
+make -C src/tokenless trae-install
+# or run the script directly:
+bash ~/.local/share/anolisa/adapters/tokenless/trae/scripts/install.sh
+# remove again:
+bash ~/.local/share/anolisa/adapters/tokenless/trae/scripts/uninstall.sh
+```
+
+User-configured hooks are preserved; the uninstall script removes only the Tokenless-owned entries. Trae standardizes the terminal tool name to `RunCommand`, so the rewrite hook matches that name. Response compression is delivered through `additionalContext` because Trae's PostToolUse does not support tool-output replacement. Restart Trae after installing or removing.
 
 ## AgentScope framework integration
 
