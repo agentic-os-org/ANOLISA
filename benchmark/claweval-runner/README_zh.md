@@ -338,6 +338,11 @@ ID 按现有 trace 文件名规则匹配：`TASK_ID_TRIAL_ID.jsonl` 删除最后
 分类试验前停止。不传 `--task-id` 时仍处理全部 trace。只有选中的试验可能调用 judge，
 其他任务已有的报告文件会保留。
 
+如需在不发起第二次模型请求的情况下审阅已有试验，可运行
+`python scripts/generate_trial_reports.py --no-llm --trace-dir /path/to/traces --tasks-dir /path/to/tasks --output-dir /path/to/reports`。
+此模式导出 UTF-8 JSON，保留已记录的状态、评分、任务元数据、失败原因和执行耗时，
+省略 `failure_classification`，无需评分模型凭据或 OpenAI SDK。默认模式仍启用模型分类。
+
 ## 故障排查
 
 `list_tasks.py` 支持自定义 `--tasks-dir` 与 `--format json|names`；默认分组显示保持不变。

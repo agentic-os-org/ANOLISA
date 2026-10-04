@@ -369,6 +369,13 @@ with a usage error before output creation or trial classification. Without
 `--task-id`, every discovered trace is processed as before. Only selected trials
 can trigger judge calls; existing report files for other tasks are left intact.
 
+To inspect existing trials without a second model request, run
+`python scripts/generate_trial_reports.py --no-llm --trace-dir /path/to/traces --tasks-dir /path/to/tasks --output-dir /path/to/reports`.
+This mode exports UTF-8 JSON with the recorded status, scores, task metadata,
+failure reasons, and execution timing. It omits `failure_classification` and
+requires neither judge credentials nor the OpenAI SDK. Classification remains
+enabled by default.
+
 ## Troubleshooting
 
 `list_tasks.py` supports a custom `--tasks-dir` and `--format json|names`; its default
