@@ -435,6 +435,10 @@ def _merge_locked(new: dict, config_path: str, target: str) -> dict:
                 print(f"ERROR: Cannot back up {config_path}: {backup_error}", file=sys.stderr)
                 sys.exit(1)
         try:
+            # A writable directory alone permits replacement on POSIX.
+            # Honor the destination's write protection as a normal open would.
+            if os.path.exists(target) and not os.access(target, os.W_OK):
+                raise PermissionError(errno.EACCES, "Config file is not writable", target)
             os.replace(staging, target)
             staging = None
         except OSError:
@@ -449,7 +453,7 @@ def _merge_locked(new: dict, config_path: str, target: str) -> dict:
     except RecursionError as e:
         print(f"ERROR: Cannot serialize {config_path}: {e}", file=sys.stderr)
         sys.exit(1)
-    except OSError as e:
+    except (OSError, UnicodeError) as e:
         print(f"ERROR: Cannot write {config_path}: {e}", file=sys.stderr)
         sys.exit(1)
     finally:
@@ -460,6 +464,8 @@ def _merge_locked(new: dict, config_path: str, target: str) -> dict:
                 pass
         if staging and os.path.exists(staging):
             try:
+                if os.name == "nt":
+                    os.chmod(staging, stat.S_IWRITE)
                 os.remove(staging)
             except OSError:
                 pass
