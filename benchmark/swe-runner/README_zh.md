@@ -337,6 +337,9 @@ Host 二进制必须是可执行的普通文件（包括指向可执行文件的
 ID 会在 agent 准备前报告。此约束同样适用于自定义数据集和直接调用
 `run_batch` 的方式。
 
+重新运行未能生成 prediction 时，会从 `run/preds.json` 中移除该实例之前的
+条目，使评估反映最新保存的运行结果。其他实例的 prediction 会保留。
+
 ## Agent adapter
 
 ### `cosh`

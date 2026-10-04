@@ -348,6 +348,10 @@ Selected batches must have unique `instance_id` values. Duplicate IDs are
 reported before agent preparation because cases share workspace and output
 paths by ID. This also applies to custom datasets and direct `run_batch` calls.
 
+When a rerun fails to produce a prediction, its previous entry is removed from
+`run/preds.json` so evaluation reflects the latest saved attempt. Predictions
+for other instances are retained.
+
 ## Agent Adapters
 
 ### `cosh`
