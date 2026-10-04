@@ -21,6 +21,7 @@ import stat
 import tempfile
 from collections.abc import Iterable
 from contextlib import ExitStack
+from hashlib import sha256
 from pathlib import Path
 
 from swe_runner.trace_extraction.analysis import analyze_trace_files
@@ -93,19 +94,21 @@ def _detail_filenames(instance_ids: Iterable[str]) -> dict[str, str]:
     limit = 255 - len(".csv")
     names: dict[str, str] = {}
     used: set[str] = set()
-    next_suffix: dict[str, int] = {}
     for key in sorted(stems, key=lambda k: (k != stems[k], len(stems[k]) > limit, k)):
         stem = stems[key]
         # The sanitizer never emits "~", so a suffix cannot claim a plain ID.
         base = stem[:limit]
-        folded = base.casefold()
-        number = next_suffix.get(folded, 1)
         candidate = base
-        while candidate.casefold() in used:
-            number += 1
-            suffix = f"~{number}"
+        if candidate.casefold() in used:
+            # Inserting another alias must not renumber an existing collision.
+            digest = sha256(key.encode("utf-8")).hexdigest()[:12]
+            suffix = f"~{digest}"
             candidate = base[: limit - len(suffix)] + suffix
-        next_suffix[folded] = number
+            number = 1
+            while candidate.casefold() in used:
+                number += 1
+                suffix = f"~{digest}-{number}"
+                candidate = base[: limit - len(suffix)] + suffix
         used.add(candidate.casefold())
         names[key] = f"{candidate}.csv"
     return names

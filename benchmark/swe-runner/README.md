@@ -531,7 +531,7 @@ moved to a differently named directory keep the directory name as their ID.
 
 Each instance has a CSV under `trace_details/`. If instance IDs map to the
 same filename, the exporter gives the unchanged ID priority and adds a
-numbered suffix such as `~2` to resolve collisions. Use the instance ID in
+short hash of the original ID to disambiguate other names. Use the instance ID in
 the first column to match a file to its summary row.
 
 The exporter finishes writing all CSVs before replacing the previous report.
