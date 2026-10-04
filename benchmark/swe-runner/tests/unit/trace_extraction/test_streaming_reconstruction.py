@@ -220,15 +220,20 @@ def test_no_usage_records_still_produce_no_trace(tmp_path):
 
 def test_source_handle_closes_on_processing_error(tmp_path, monkeypatch):
     path = tmp_path / "fixture.jsonl"
-    write_events(path, [{"timestamp": "not-a-timestamp", "usage": {"input": 1}}])
+    write_events(path, [{"type": "message", "usage": {"input": 1}}])
     handle = path.open("r", encoding="utf-8")
     original = Path.open
 
     def tracked_open(candidate, *args, **kwargs):
         return handle if candidate == path else original(candidate, *args, **kwargs)
 
+    def fail_processing(entry):
+        assert not handle.closed
+        raise ExtractionError("injected entry processing error")
+
     monkeypatch.setattr(Path, "open", tracked_open)
-    with pytest.raises(ExtractionError):
+    monkeypatch.setattr("swe_runner.trace_extraction.openclaw_jsonl._entry_parts", fail_processing)
+    with pytest.raises(ExtractionError, match="injected entry processing error"):
         reconstruct_openclaw_jsonl_session(path)
     assert handle.closed
 
