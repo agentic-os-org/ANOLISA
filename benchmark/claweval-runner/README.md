@@ -298,6 +298,10 @@ readiness fails or is interrupted, before any handle reaches the caller.
 Shutdown also attempts removal after a failed stop. Cleanup warnings expose
 unreleased resources, and the original startup failure remains visible.
 
+`run_task_compare.py` reports only traces created or updated during each backend
+invocation. An invocation that exits successfully without producing a trace is
+reported as missing, even if earlier runs of the same task have trace files.
+
 ## Troubleshooting
 
 `list_tasks.py` supports a custom `--tasks-dir` and `--format json|names`; its default
