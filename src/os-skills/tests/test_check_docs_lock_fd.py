@@ -19,7 +19,13 @@ import unittest
 from pathlib import Path
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "others" / "anolisa-guide" / "scripts"
-PAGE_COUNT = 13
+sys.dont_write_bytecode = True
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from doc_manifest import REQUIRED_DOC_NAMES
+
+PAGE_COUNT = len(REQUIRED_DOC_NAMES)
 
 CRAWL_STUB = r'''#!/usr/bin/env python3
 import importlib.util
@@ -43,8 +49,10 @@ if not match:
     sys.exit(3)
 stamp = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
 out.mkdir(parents=True, exist_ok=True)
-for index in range(13):
-    (out / f"page{index}.md").write_text(
+sys.path.insert(0, str(here))
+from doc_manifest import REQUIRED_DOC_NAMES
+for index, name in enumerate(REQUIRED_DOC_NAMES):
+    (out / f"{name}.md").write_text(
         f"# Page {index}\n\n**爬取时间**: {stamp}\n", encoding="utf-8"
     )
 sys.exit(0)
@@ -74,7 +82,7 @@ class LockFdStdioTests(unittest.TestCase):
         root = Path(tmp.name)
         ws = root / "scripts"
         ws.mkdir()
-        for name in ("check_docs.py", "setup_env.py"):
+        for name in ("check_docs.py", "setup_env.py", "doc_manifest.py"):
             (ws / name).write_text(
                 (SCRIPTS_DIR / name).read_text(encoding="utf-8"), encoding="utf-8"
             )

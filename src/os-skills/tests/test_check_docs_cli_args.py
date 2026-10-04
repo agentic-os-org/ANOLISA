@@ -25,15 +25,13 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import check_docs
 
-REQUIRED_PAGE_COUNT = 13
 
-
-def _write_reference_pages(directory: Path, stamp: datetime, count: int = REQUIRED_PAGE_COUNT) -> None:
+def _write_reference_pages(directory: Path, stamp: datetime) -> None:
     """Populate a temporary reference directory with timestamped Markdown pages."""
     directory.mkdir(parents=True, exist_ok=True)
     formatted = stamp.astimezone(timezone.utc).isoformat(timespec="seconds")
-    for index in range(count):
-        (directory / f"page_{index:02d}.md").write_text(f"# Page {index}\n\n**爬取时间**: {formatted}\n", encoding="utf-8")
+    for name in check_docs.REQUIRED_DOC_NAMES:
+        (directory / f"{name}.md").write_text(f"# {name}\n\n**爬取时间**: {formatted}\n", encoding="utf-8")
 
 
 def _run_check_docs_subprocess(script_path: Path, args: Sequence[str], fake_home: Path) -> subprocess.CompletedProcess:

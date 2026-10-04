@@ -25,7 +25,8 @@ if str(SCRIPTS_DIR) not in sys.path:
 import check_docs
 import setup_env
 
-PAGE_COUNT = 13
+PAGE_NAMES = tuple(f"{name}.md" for name in check_docs.REQUIRED_DOC_NAMES)
+PAGE_COUNT = len(PAGE_NAMES)
 
 
 def _symlink_or_skip(
@@ -43,11 +44,11 @@ def _symlink_or_skip(
 
 
 def _write_pages(
-    directory: Path, stamp_line: str, *, count: int = PAGE_COUNT, prefix: str = "page"
+    directory: Path, stamp_line: str, *, count: int = PAGE_COUNT
 ) -> None:
     directory.mkdir(parents=True, exist_ok=True)
     for idx in range(count):
-        (directory / f"{prefix}{idx}.md").write_text(
+        (directory / PAGE_NAMES[idx]).write_text(
             f"# Page {idx}\n\n{stamp_line}\n", encoding="utf-8"
         )
 
@@ -408,24 +409,24 @@ class TestCheckDocsFreshnessAndSymlinkPages(unittest.TestCase):
         docs_dir = self.root / "partial-corrupt"
         docs_dir.mkdir()
         now_stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        (docs_dir / "page0.md").write_text(f"# Valid\n\n> **爬取时间**: {now_stamp}\n", encoding="utf-8")
+        (docs_dir / PAGE_NAMES[0]).write_text(f"# Valid\n\n> **爬取时间**: {now_stamp}\n", encoding="utf-8")
         for idx in range(1, 5):
-            (docs_dir / f"page{idx}.md").write_text("", encoding="utf-8")
+            (docs_dir / PAGE_NAMES[idx]).write_text("", encoding="utf-8")
         for idx in range(5, 9):
-            (docs_dir / f"page{idx}.md").write_text("# Missing header\n", encoding="utf-8")
+            (docs_dir / PAGE_NAMES[idx]).write_text("# Missing header\n", encoding="utf-8")
         for idx in range(9, PAGE_COUNT):
-            (docs_dir / f"page{idx}.md").write_bytes(b"\xff\xfe\x00invalid-utf8")
+            (docs_dir / PAGE_NAMES[idx]).write_bytes(b"\xff\xfe\x00invalid-utf8")
 
         fresh, msg = check_docs.check_freshness(docs_dir)
         self.assertIsNone(fresh, msg)
-        self.assertIn("1/13", msg)
+        self.assertIn(f"1/{PAGE_COUNT}", msg)
 
         twelve_dir = self.root / "twelve-valid"
         _write_pages(twelve_dir, f"> **爬取时间**: {now_stamp}", count=PAGE_COUNT - 1)
-        (twelve_dir / "page12.md").write_text("> **爬取时间**: not-a-date\n", encoding="utf-8")
+        (twelve_dir / PAGE_NAMES[-1]).write_text("> **爬取时间**: not-a-date\n", encoding="utf-8")
         fresh2, msg2 = check_docs.check_freshness(twelve_dir)
         self.assertIsNone(fresh2, msg2)
-        self.assertIn("12/13", msg2)
+        self.assertIn(f"{PAGE_COUNT - 1}/{PAGE_COUNT}", msg2)
 
     def test_check_freshness_ignores_md_subdirectories(self) -> None:
         docs_dir = self.root / "subdir-md"
@@ -434,7 +435,7 @@ class TestCheckDocsFreshnessAndSymlinkPages(unittest.TestCase):
         (docs_dir / "fake_page.md").mkdir()
         fresh, msg = check_docs.check_freshness(docs_dir)
         self.assertIsNone(fresh, msg)
-        self.assertIn("12/13", msg)
+        self.assertIn(f"{PAGE_COUNT - 1}/{PAGE_COUNT}", msg)
 
     def test_check_freshness_rejects_symlinked_md_page_or_directory(self) -> None:
         docs_dir = self.root / "symlink-page"
@@ -576,7 +577,7 @@ class TestCheckDocsFreshnessAndSymlinkPages(unittest.TestCase):
         _write_pages(static_dir, f"> **爬取时间**: {now_stamp}", count=PAGE_COUNT - 1)
         external = self.root / "outside.md"
         external.write_text(f"# Outside\n\n> **爬取时间**: {now_stamp}\n", encoding="utf-8")
-        _symlink_or_skip(self, static_dir / f"page{PAGE_COUNT - 1}.md", external)
+        _symlink_or_skip(self, static_dir / PAGE_NAMES[-1], external)
 
         cache_dir = self.root / "cache" / "reference"
         out = io.StringIO()

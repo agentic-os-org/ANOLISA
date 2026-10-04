@@ -59,7 +59,7 @@ class AnolisaGuideConcurrentCacheLockTests(unittest.TestCase):
             out_dir, other = Path(td) / "guide" / "reference", Path(td) / "other"
             out_dir.mkdir(parents=True); other.mkdir()
             now = datetime.now(timezone.utc).isoformat(timespec="seconds")
-            t = _release_later(_lock_dir(out_dir), lambda: [(out_dir / f"d{i}.md").write_text(f"# D\n> **爬取时间**: {now}\n", encoding="utf-8") for i in range(13)])
+            t = _release_later(_lock_dir(out_dir), lambda: [(out_dir / f"{name}.md").write_text(f"# D\n> **爬取时间**: {now}\n", encoding="utf-8") for name in check_docs.REQUIRED_DOC_NAMES])
             try:
                 with mock.patch.object(check_docs, "ensure_venv", return_value=Path("/usr/bin/python3")), mock.patch.object(check_docs, "TIMEOUT", 2), mock.patch.object(check_docs.subprocess, "run", side_effect=AssertionError("must reuse")), contextlib.redirect_stdout(io.StringIO()):
                     self.assertTrue(check_docs.run_crawl(out_dir))

@@ -16,6 +16,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import check_docs
+from doc_manifest import REQUIRED_DOC_NAMES
 
 
 NOW = datetime(2026, 10, 2, 12, tzinfo=timezone.utc)
@@ -25,8 +26,8 @@ class FreshnessTimestampTests(unittest.TestCase):
     def check_stamps(self, stamps):
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)
-            for index in range(13):
-                (folder / f"{index}.md").write_text(
+            for index, name in enumerate(REQUIRED_DOC_NAMES):
+                (folder / f"{name}.md").write_text(
                     "**爬取时间**: " + stamps[index % len(stamps)], encoding="utf-8")
             with patch.object(check_docs, "datetime", wraps=datetime) as clock:
                 clock.now.side_effect = lambda tz=None: (
@@ -55,7 +56,9 @@ class FreshnessTimestampTests(unittest.TestCase):
 
     def test_mixed_legacy_and_offset_timestamps(self):
         legacy = datetime(2026, 9, 1, 12).strftime("%Y-%m-%d %H:%M:%S")
-        self.assertIs(self.check_stamps([legacy, "2026-10-02T12:00:00+00:00"])[0], True)
+        self.assertIs(self.check_stamps([legacy, "2026-10-02T12:00:00+00:00"])[0], False)
+        recent = (NOW - timedelta(minutes=1)).astimezone().strftime("%Y-%m-%d %H:%M:%S")
+        self.assertIs(self.check_stamps([recent, "2026-10-02T12:00:00+00:00"])[0], True)
 
     def test_legacy_parser_uses_local_time_not_an_assumed_utc(self):
         naive = datetime(2026, 10, 2, 12)
@@ -115,10 +118,10 @@ class FreshnessTimestampTests(unittest.TestCase):
             )
             self.assertIsNone(check_docs.get_crawl_time(doc))
 
-    def _write_valid_pages(self, folder: Path, count: int) -> None:
+    def _write_valid_pages(self, folder: Path) -> None:
         stamp = NOW.isoformat()
-        for index in range(count):
-            (folder / f"page{index}.md").write_text(
+        for name in REQUIRED_DOC_NAMES:
+            (folder / f"{name}.md").write_text(
                 f"**爬取时间**: {stamp}\nbody\n", encoding="utf-8"
             )
 
@@ -142,7 +145,7 @@ class FreshnessTimestampTests(unittest.TestCase):
         ):
             with self.subTest(case=name), tempfile.TemporaryDirectory() as directory:
                 folder = Path(directory)
-                self._write_valid_pages(folder, 13)
+                self._write_valid_pages(folder)
                 (folder / "broken.md").write_bytes(payload)
                 fresh, message = self._run_with_fixed_clock(folder)
                 self.assertIsNone(fresh, message)
@@ -151,7 +154,7 @@ class FreshnessTimestampTests(unittest.TestCase):
     def test_unreadable_extra_page_rejects_cache_and_names_file(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)
-            self._write_valid_pages(folder, 13)
+            self._write_valid_pages(folder)
             target = folder / "locked.md"
             target.write_text(f"**爬取时间**: {NOW.isoformat()}\n", encoding="utf-8")
             real_open = Path.open

@@ -29,6 +29,13 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, Optional, Sequence, Tuple
 
+# File-based loaders do not automatically put sibling modules on sys.path.
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from doc_manifest import REQUIRED_DOC_NAMES
+
 
 # 配置
 MAX_DAYS = 7  # 最大允许天数
@@ -89,7 +96,6 @@ def _build_subprocess_env() -> Dict[str, str]:
     return env
 
 # Use the helpers and reference pages shipped with this copy of the skill.
-SCRIPT_DIR = Path(__file__).resolve().parent
 STATIC_DIR = SCRIPT_DIR.parent / "reference"
 
 
@@ -196,55 +202,58 @@ def check_freshness(directory: Path) -> tuple[bool | None, str]:
         if any(entry.is_symlink() for entry in entries):
             return None, "存在符号链接文档"
 
-        md_files = [entry for entry in entries if entry.is_file()]
+        md_files = [directory / f"{name}.md" for name in REQUIRED_DOC_NAMES]
+        missing = [path.name for path in md_files if not path.is_file()]
+        extra_files = [path for path in entries if path not in md_files and path.is_file()]
     except OSError as e:
         return None, f"无法访问目录（{e}）"
-    if len(md_files) < 13:
-        return None, f"文档不完整（{len(md_files)}/13）"
+
+    required = len(md_files)
+    if not required:
+        return None, "文档清单为空"
+    if missing:
+        found = required - len(missing)
+        return None, f"文档不完整（{found}/{required}，缺少 {', '.join(missing)}）"
 
     now = datetime.now(timezone.utc)
     threshold = now - timedelta(days=MAX_DAYS)
 
-    newest_time = None
-    valid_count = 0
+    crawl_times = []
     unreadable_files: list[str] = []
-    for md_file in md_files:
+    # Check the entire cache for unreadable data. Only manifest pages
+    # contribute timestamps or satisfy the completeness requirement.
+    for md_file in md_files + extra_files:
         try:
             with md_file.open("r", encoding="utf-8") as handle:
                 while handle.read(65536):
                     pass
+            if md_file not in md_files:
+                continue
+            crawl_time = get_crawl_time(md_file)
         except (OSError, UnicodeDecodeError):
             unreadable_files.append(md_file.name)
             continue
-        crawl_time = get_crawl_time(md_file)
         if crawl_time is None:
             continue
         # A future date cannot establish when a page was actually refreshed.
         if crawl_time > now:
             return False, f"文档时间戳晚于当前时间（{_format_crawl_time(crawl_time, '%Y-%m-%d %H:%M:%S')}）"
-        valid_count += 1
-        if newest_time is None or crawl_time > newest_time:
-            newest_time = crawl_time
-
-    if valid_count < 13:
-        if unreadable_files:
-            names = ", ".join(sorted(unreadable_files))
-            if newest_time is None:
-                return None, f"无法读取或解码文档：{names}（有效时间戳 {valid_count}/13）"
-            return None, f"文档不完整（有效时间戳 {valid_count}/13；无法读取：{names}）"
-        if newest_time is None:
-            return None, "无法解析时间戳"
-        return None, f"文档不完整（有效时间戳 {valid_count}/13）"
+        crawl_times.append(crawl_time)
 
     if unreadable_files:
         names = ", ".join(sorted(unreadable_files))
-        return None, f"文档无法读取或非 UTF-8（{names}）"
+        return None, f"文档无法读取或非 UTF-8（{names}；有效时间戳 {len(crawl_times)}/{required}）"
+    if not crawl_times:
+        return None, "无法解析时间戳"
+    if len(crawl_times) < required:
+        return None, f"文档不完整（有效时间戳 {len(crawl_times)}/{required}）"
 
-    if newest_time < threshold:
-        days_old = (now - newest_time).days
-        return False, f"文档过期（{_format_crawl_time(newest_time, '%Y-%m-%d')}，已 {days_old} 天）"
+    oldest_time = min(crawl_times)
+    if oldest_time < threshold:
+        days_old = (now - oldest_time).days
+        return False, f"文档过期（{_format_crawl_time(oldest_time, '%Y-%m-%d')}，已 {days_old} 天）"
 
-    return True, f"文档时效性良好（{_format_crawl_time(newest_time, '%Y-%m-%d')}）"
+    return True, f"文档时效性良好（{_format_crawl_time(oldest_time, '%Y-%m-%d')}）"
 
 
 def get_venv_python() -> Path:
@@ -499,8 +508,7 @@ def run_crawl(output_dir: Path) -> bool:
                 print(f"[失败] 退出码 {result.returncode}")
             return False
 
-        # crawl_docs.py 抓取全部失败也返回 0，缓存里可能零页或仍是爬取前的旧页。
-        # 因此以缓存实际是否新鲜为准，而不是子进程退出码。
+        # A successful process exit alone cannot prove the cache is complete.
         fresh, msg = check_freshness(output_dir)
         if fresh:
             print(f"[成功] 文档已更新（{msg}）")

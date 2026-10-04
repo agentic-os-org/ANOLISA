@@ -61,6 +61,7 @@ class CrawlDocsLockHelperErrorTests(unittest.TestCase):
         scripts_dir = root / "skill" / "scripts"
         scripts_dir.mkdir(parents=True)
         shutil.copy2(CRAWL_SCRIPT, scripts_dir / "crawl_docs.py")
+        shutil.copy2(SCRIPTS_DIR / "doc_manifest.py", scripts_dir / "doc_manifest.py")
         if setup_content is not None:
             (scripts_dir / "setup_env.py").write_text(setup_content, encoding="utf-8")
         elif include_setup:

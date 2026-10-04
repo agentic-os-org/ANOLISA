@@ -23,8 +23,8 @@ import check_docs
 
 def write_cache(directory, stamp):
     directory.mkdir(parents=True, exist_ok=True)
-    for index in range(13):
-        (directory / f"page{index}.md").write_text(
+    for index, name in enumerate(check_docs.REQUIRED_DOC_NAMES):
+        (directory / f"{name}.md").write_text(
             f"# Page {index}\n\n**爬取时间**: {stamp:%Y-%m-%d %H:%M:%S}\n",
             encoding="utf-8",
         )

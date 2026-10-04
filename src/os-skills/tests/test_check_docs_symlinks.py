@@ -26,9 +26,9 @@ import check_docs
 def _write_fresh_pages(directory: Path, count: int = 2) -> None:
     directory.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now()
-    for index in range(count):
-        (directory / f"page{index}.md").write_text(
-            f"# Page {index}\n\n**爬取时间**: {stamp:%Y-%m-%d %H:%M:%S}\n",
+    for name in check_docs.REQUIRED_DOC_NAMES[:count]:
+        (directory / f"{name}.md").write_text(
+            f"# {name}\n\n**爬取时间**: {stamp:%Y-%m-%d %H:%M:%S}\n",
             encoding="utf-8",
         )
 
@@ -140,7 +140,7 @@ class TestCheckDocsSymlinkSafety(unittest.TestCase):
         base_dir = self.root / "anolisa"
         base_dir.mkdir()
         external_skills = self.root / "external-skills"
-        _write_fresh_pages(external_skills / "anolisa-guide" / "reference", count=13)
+        _write_fresh_pages(external_skills / "anolisa-guide" / "reference", count=len(check_docs.REQUIRED_DOC_NAMES))
         (base_dir / "skills").symlink_to(external_skills)
         cache_dir = base_dir / "skills" / "anolisa-guide" / "reference"
 
