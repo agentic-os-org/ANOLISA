@@ -106,7 +106,10 @@ def _timestamp_ns(entry: dict[str, Any]) -> int | None:
         if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
             value = str(value)
         if isinstance(value, str) and value.strip():
-            return parse_time_value(value)
+            try:
+                return parse_time_value(value)
+            except ExtractionError as exc:
+                logger.warning("Skipping malformed OpenClaw timestamp field=%s value=%r error=%s", key, value, exc)
     return None
 
 

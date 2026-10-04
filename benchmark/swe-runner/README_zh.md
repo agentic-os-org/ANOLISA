@@ -509,6 +509,9 @@ JSONL 读取器支持 `message.content` 和顶层 `content` 数组中的内容�
 工具输出的近似 token 指标使用 `cl100k_base`，将 `<|endoftext|>` 等字面
 tokenizer 标记按普通文本计数。
 
+会话记录中的无效时间戳会触发警告，并在可用时采用其他支持的时间字段。
+即使记录没有有效时间戳，消息和 token 用量仍会保留；显式分析时间范围仍会校验。
+
 分析已有 trace：
 
 ```bash
