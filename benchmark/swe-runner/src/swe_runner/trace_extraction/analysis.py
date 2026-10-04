@@ -92,6 +92,8 @@ def _iter_trace_files(trace_root: str | Path) -> Iterator[tuple[str, Path]]:
         children = sorted(root.iterdir())
     except FileNotFoundError as exc:
         raise ExtractionError(f"Trace directory not found: {root}") from exc
+    except NotADirectoryError as exc:
+        raise ExtractionError(f"Trace path must be a directory: {root}") from exc
     except OSError as exc:
         raise ExtractionError(f"Cannot scan trace directory {root}: {exc}") from exc
 
@@ -144,6 +146,17 @@ def _trace_instance_id(directory: str, trace: dict[str, Any], directory_path: Pa
             except OSError:
                 pass
     return directory
+
+
+def _read_trace_object(trace_file: Path) -> dict[str, Any]:
+    """Read a trace JSON object with input failures attributed to its path."""
+    try:
+        trace_data = json.loads(trace_file.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ExtractionError(f"Failed to read trace file {trace_file}: {exc}") from exc
+    if not isinstance(trace_data, dict):
+        raise ExtractionError(f"Trace file {trace_file} must contain a JSON object")
+    return trace_data
 
 
 def _json_counter_value(value: Any) -> str:
@@ -199,10 +212,7 @@ def analyze_trace_files(
     file_iter = _iter_selected_trace_files(trace_files) if trace_files is not None else _iter_trace_files(trace_root)
 
     for directory, trace_file in file_iter:
-        try:
-            trace_data = json.loads(trace_file.read_text(encoding="utf-8"))
-        except json.JSONDecodeError as exc:
-            raise ExtractionError(f"Failed to parse trace file {trace_file}: {exc}") from exc
+        trace_data = _read_trace_object(trace_file)
 
         instance_id = _trace_instance_id(directory, trace_data, trace_file.parent)
         task_id = trace_data.get("session_id") or trace_file.stem

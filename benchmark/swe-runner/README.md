@@ -547,6 +547,9 @@ concurrent exports into the same directory.
 Approximate tool-output token metrics use `cl100k_base` and count literal
 tokenizer markers, such as `<|endoftext|>`, as ordinary text.
 
+Trace files must contain UTF-8 JSON objects. Unreadable files, invalid JSON,
+and non-object roots are reported as analysis errors with the affected path.
+
 Malformed timestamps in session entries emit a warning and use another supported
 timestamp field when available. Messages and token usage are retained even when
 an entry has no usable timestamp; explicit analysis time bounds remain validated.
