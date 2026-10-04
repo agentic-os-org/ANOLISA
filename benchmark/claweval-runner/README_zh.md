@@ -204,6 +204,10 @@ ce-runner 使用 openclaw 原生的 MCP 运行时(stdio)向 agent 暴露任务�
 | `claw-eval-mock-<task_id>` | 运行在宿主机上的 Mock 服务(邮件、日历等) | `gmail_list_messages`、`calendar_create_event` |
 | `claw-eval-sandbox-<task_id>` | 路由到 Docker 容器的 sandbox 桥接 | `Bash`、`Read`、`Write`、`Edit`、`Glob`、`Grep` |
 
+任务声明的服务即使省略或留空 `health_check` 也会启动。没有健康检查 URL
+时不探测就绪状态；评测需要等待服务就绪时应提供该 URL。有健康检查 URL
+的服务仍按健康状态复用。
+
 两者都通过 `openclaw mcp set` 注册(持久化,stdio 传输)。sandbox 桥接把所有文件/shell 操作路由到隔离的 Docker 容器 —— 即使 agent 调用 `Bash`,也是在容器内执行,而非宿主机。
 
 ### 批量模式的跨任务隔离

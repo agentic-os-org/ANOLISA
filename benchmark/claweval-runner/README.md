@@ -222,6 +222,10 @@ Each task agent is configured with three tool policies working together:
 | `claw-eval-mock-<task_id>` | Mock services (email, calendar, etc.) running on host | `gmail_list_messages`, `calendar_create_event` |
 | `claw-eval-sandbox-<task_id>` | Sandbox bridge routing to Docker container | `Bash`, `Read`, `Write`, `Edit`, `Glob`, `Grep` |
 
+Declared task services start even when `health_check` is omitted or empty.
+Without a health URL, readiness is not probed; include one when the evaluation
+must wait for service readiness. Services with a health URL retain health-based reuse.
+
 Both are registered via `openclaw mcp set` (persisted, stdio transport). The sandbox bridge routes all file/shell operations to an isolated Docker container — even when the agent calls `Bash`, it executes inside the container, not on the host.
 
 ### Batch Cross-Task Isolation
