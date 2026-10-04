@@ -495,6 +495,11 @@ JSONL 读取器支持 `message.content` 和顶层 `content` 数组中的内容�
 记录的 `issue_id` 能映射回当前目录，就按原始 ID 分组。缺少这项信息的旧轨迹，
 以及移入其他名称目录的轨迹，仍按目录名分组。
 
+`trace_model_summary.csv` 按记录的模型汇总执行，包含不同用例数、执行次数、输入与输出
+Token 总数，以及每次执行的平均 Token 数和步骤数。用例数显示各模型的覆盖范围，
+平均值对每次执行赋予相同权重。使用多个模型的 session 保留在记录的模型组合组中，
+只计数一次。未记录模型的 trace 归入模型字段为空的组。
+
 每个实例在 `trace_details/` 下各有一份 CSV。多个实例 ID 映射到同一文件名时，
 优先保留无需替换字符的 ID，其余重名文件加上原始 ID 的短哈希后缀。可用第一列的原始
 实例 ID 匹配对应的汇总行。
@@ -580,7 +585,8 @@ output/
     │   └── <instance_id>.csv
     ├── trace_metrics/
     │   └── trace_metrics.csv
-    └── trace_summary.csv
+    ├── trace_summary.csv
+    └── trace_model_summary.csv
 ```
 
 重要文件：
@@ -602,6 +608,7 @@ manifest 目录包含有界的可读前缀和原始实例 ID 的完整 SHA-256�
 | `evaluate/*.json` | SWE-bench evaluation 汇总报告 |
 | `analyze-traces/trace_details/*.csv` | 每条 trace 的基础指标 |
 | `analyze-traces/trace_summary.csv` | 每个实例的汇总指标 |
+| `analyze-traces/trace_model_summary.csv` | 按模型汇总的 Token 预算与用例覆盖范围 |
 | `analyze-traces/trace_metrics/trace_metrics.csv` | 更细的 trace、工具调用和 token 指标 |
 
 ## 项目结构

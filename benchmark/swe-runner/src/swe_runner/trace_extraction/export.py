@@ -25,7 +25,7 @@ from hashlib import sha256
 from pathlib import Path
 
 from swe_runner.trace_extraction.analysis import analyze_trace_files
-from swe_runner.trace_extraction.helpers import ExtractionError, sanitize_path_component
+from swe_runner.trace_extraction.helpers import ExtractionError, _format_metric, _mean, sanitize_path_component
 
 _DETAIL_COLUMNS: tuple[tuple[str, str], ...] = (
     ("用例ID", "instance_id"),
@@ -82,6 +82,19 @@ _METRIC_COLUMNS: tuple[tuple[str, str], ...] = (
     ("文件编辑工具次数", "file_edit_tool_count"),
 )
 
+_MODEL_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("模型", "model"),
+    ("用例数", "instance_count"),
+    ("执行次数", "execution_count"),
+    ("总输入Token数", "total_input_tokens"),
+    ("总输出Token数", "total_output_tokens"),
+    ("总Token数", "total_tokens"),
+    ("平均输入Token数", "avg_input_tokens"),
+    ("平均输出Token数", "avg_output_tokens"),
+    ("平均总Token数", "avg_total_tokens"),
+    ("平均执行步骤数", "avg_steps"),
+)
+
 
 def _localized_row(row: dict[str, str | int], columns: tuple[tuple[str, str], ...]) -> dict[str, str | int]:
     return {header: row.get(key, "") for header, key in columns}
@@ -112,6 +125,30 @@ def _detail_filenames(instance_ids: Iterable[str]) -> dict[str, str]:
         used.add(candidate.casefold())
         names[key] = f"{candidate}.csv"
     return names
+
+
+def _model_summary_rows(per_trace_rows: list[dict[str, str | int]]) -> list[dict[str, str | int]]:
+    grouped: dict[str, list[dict[str, str | int]]] = {}
+    for row in per_trace_rows:
+        grouped.setdefault(str(row["model"]), []).append(row)
+    summaries: list[dict[str, str | int]] = []
+    for model, rows in sorted(grouped.items()):
+        inputs = [int(row["total_input_tokens"]) for row in rows]
+        outputs = [int(row["total_output_tokens"]) for row in rows]
+        totals = [input_count + output_count for input_count, output_count in zip(inputs, outputs, strict=True)]
+        summaries.append({
+            "model": model,
+            "instance_count": len({row["instance_id"] for row in rows}),
+            "execution_count": len(rows),
+            "total_input_tokens": sum(inputs),
+            "total_output_tokens": sum(outputs),
+            "total_tokens": sum(totals),
+            "avg_input_tokens": _format_metric(_mean(inputs)),
+            "avg_output_tokens": _format_metric(_mean(outputs)),
+            "avg_total_tokens": _format_metric(_mean(totals)),
+            "avg_steps": _format_metric(_mean([int(row["total_steps"]) for row in rows])),
+        })
+    return summaries
 
 
 def write_trace_analysis_csvs(
@@ -147,6 +184,7 @@ def _publish_csvs(staged: Path, output: Path) -> None:
     details.mkdir(exist_ok=True)
     metrics.mkdir(exist_ok=True)
     summary = output / "trace_summary.csv"
+    model_summary = output / "trace_model_summary.csv"
     metrics_csv = metrics / "trace_metrics.csv"
     # Keep prior files outside the auto-cleaned staging area: if restoration
     # itself fails, never discard the remaining originals.
@@ -158,7 +196,7 @@ def _publish_csvs(staged: Path, output: Path) -> None:
             rollback.callback(folder.rmdir)
 
         prior_details = [path for path in details.iterdir() if path.match("*.csv")]
-        for old in [*prior_details, summary, metrics_csv]:
+        for old in [*prior_details, summary, model_summary, metrics_csv]:
             try:
                 mode = old.lstat().st_mode
             except FileNotFoundError:
@@ -176,6 +214,7 @@ def _publish_csvs(staged: Path, output: Path) -> None:
         for source in [
             *(staged / details.name).iterdir(),
             staged / metrics.name / metrics_csv.name,
+            staged / model_summary.name,
             staged / summary.name,
         ]:
             destination = output / source.relative_to(staged)
@@ -227,3 +266,9 @@ def _write_csvs(
         )
         writer.writeheader()
         writer.writerows(_localized_row(row, _METRIC_COLUMNS) for row in per_trace_rows)
+
+
+    with open(output_path / "trace_model_summary.csv", "w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=[header for header, _ in _MODEL_COLUMNS])
+        writer.writeheader()
+        writer.writerows(_localized_row(row, _MODEL_COLUMNS) for row in _model_summary_rows(per_trace_rows))

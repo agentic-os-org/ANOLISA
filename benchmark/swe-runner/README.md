@@ -529,6 +529,12 @@ map to the same directory name. Analysis uses the recorded `issue_id` when it
 maps back to that directory. Older traces without this information and traces
 moved to a differently named directory keep the directory name as their ID.
 
+`trace_model_summary.csv` groups executions by the reported model and includes distinct
+case counts, execution counts, total input/output tokens, and mean tokens/steps per execution.
+Counts show each model's case coverage; means weight executions equally. A session using
+multiple models stays in its reported model-combination group and is counted once. Traces
+without a recorded model use a blank model group.
+
 Each instance has a CSV under `trace_details/`. If instance IDs map to the
 same filename, the exporter gives the unchanged ID priority and adds a
 short hash of the original ID to disambiguate other names. Use the instance ID in
@@ -621,7 +627,8 @@ output/
     │   └── <instance_id>.csv
     ├── trace_metrics/
     │   └── trace_metrics.csv
-    └── trace_summary.csv
+    ├── trace_summary.csv
+    └── trace_model_summary.csv
 ```
 
 Important files:
@@ -647,6 +654,7 @@ directories are removed automatically.
 | `evaluate/predictions.normalized.json` | Latest published normalized predictions, for compatibility |
 | `analyze-traces/trace_details/*.csv` | Per-trace basic metrics |
 | `analyze-traces/trace_summary.csv` | Per-instance summary metrics |
+| `analyze-traces/trace_model_summary.csv` | Token budgets and case coverage grouped by model |
 | `analyze-traces/trace_metrics/trace_metrics.csv` | Detailed trace, tool-call, and token metrics |
 
 ## Project Structure
