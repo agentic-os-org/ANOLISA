@@ -138,6 +138,12 @@ ID 的会话时也遵循这一规则。后续轮次的会话记录缺失时，�
 | `--skip-preflight` | false | 跳过 openclaw 插件 + docker 预检 |
 | `--dry-run` | false | 预览批量任务选择及请求的试验次数 |
 
+执行限制参数（`--timeout`、`--parallel`、`--chunk-size` 和 `--trials`）必须
+是正整数。`--grade-parallel` 可设为零以自动选择 worker 数，或设为正整数。
+无效限制会在评测环境初始化前报错。
+`ce-runner run <task_dir>` 和旧版写法 `ce-runner <task_dir>` 的
+`--timeout` 取值范围和默认值相同。
+
 ## 输出
 
 批量输入只能选择同一任务 YAML 一次，各 YAML 必须声明唯一、非空的字符串 `task_id`。

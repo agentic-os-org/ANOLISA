@@ -147,6 +147,12 @@ ID. If the continuation transcript is missing, the runner reports that failure.
 | `--skip-preflight` | false | Skip openclaw plugins + docker pre-flight checks |
 | `--dry-run` | false | Preview selected batch tasks and requested trial count |
 
+Execution limits (`--timeout`, `--parallel`, `--chunk-size`, and `--trials`)
+must be positive integers. `--grade-parallel` accepts zero for automatic worker
+selection or a positive worker count. Invalid limits fail before evaluation setup.
+Both `ce-runner run <task_dir>` and the legacy `ce-runner <task_dir>` accept
+the same `--timeout` values and use the same default.
+
 ## Output
 
 Batch inputs must select each task YAML only once and declare unique, nonempty string
