@@ -145,6 +145,9 @@ claw-eval/traces/openclaw_<YY-MM-DD-HH-MM>-<unique-suffix>/
 └── batch_summary.json     # 聚合汇总
 ```
 
+`run_task_compare.py` 仅报告各后端本次执行期间创建或更新的 trace。
+即使同一任务存在历史 trace，本次执行成功退出却未生成 trace 时，仍会报告产物缺失。
+
 对于已转换的试次，`batch_results.json` 会保留 trace 中记录的输入、输出 token 数，
 包括实测的零值。重新评分失败时仍保留这些计数。较早的 trace 可能缺少这些字段。
 
