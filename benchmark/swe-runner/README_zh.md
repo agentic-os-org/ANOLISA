@@ -212,6 +212,9 @@ result 文件的实例。需要重新运行时使用：
 swe-runner run --agent cosh --subset lite --redo
 ```
 
+重新运行未能生成 prediction 时，会从 `run/preds.json` 中移除该实例之前的
+条目，使评估反映最新保存的运行结果。其他实例的 prediction 会保留。
+
 ### Docker registry
 
 如果需要从指定 registry 拉取 SWE-bench 镜像，可以使用
