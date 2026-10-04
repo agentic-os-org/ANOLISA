@@ -452,6 +452,13 @@ Analysis can run during recording and reads only numbered traces whose contents 
 been written and closed. On filesystems without hard links, run the same version of
 the recorder across concurrent writers so they share the same reservation protocol.
 
+Detail and metric CSVs include each trace's recorded total cost. Instance summaries
+include the number of traces with a finite recorded cost, their cost sum, and their
+mean cost. Missing or unusable costs stay blank and are excluded from that mean;
+a recorded zero counts as known. Costs retain the source trace's units. If finite
+costs overflow during aggregation, analysis reports the affected instance before
+writing reports; source traces remain unchanged.
+
 Analyze existing traces:
 
 ```bash
