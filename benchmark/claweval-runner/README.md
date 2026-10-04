@@ -90,6 +90,10 @@ The runner currently uses the MCP SDK 1.x FastMCP interfaces. Its dependency
 range excludes SDK 2.x until those server interfaces are migrated; fresh installs
 and lock updates therefore stay on the supported 1.x line.
 
+Declared task services start even when `health_check` is omitted or empty.
+Without a health URL, readiness is not probed; include one when the evaluation
+must wait for service readiness. Services with a health URL retain health-based reuse.
+
 > **`--config` is required unless the model/judge env vars are exported.** `run`/`batch` do **not** auto-load `claw-eval/config.yaml`; pass `--config claw-eval/config.yaml` (written by `scripts/configure_model.py`), or export `MODEL_API_KEY`/`MODEL_BASE_URL`/`MODEL_ID` and `JUDGE_API_KEY`/`JUDGE_BASE_URL`/`JUDGE_MODEL_ID`.
 
 ```bash
