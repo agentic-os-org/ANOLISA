@@ -540,6 +540,13 @@ the exporter tries to restore the previous CSVs. If a file cannot be restored,
 look in `.trace-csv-backup-*` under the analysis output directory. Do not run
 concurrent exports into the same directory.
 
+Detail and metric CSVs include each trace's recorded total cost. Instance summaries
+include the number of traces with a finite recorded cost, their cost sum, and their
+mean cost. Missing or unusable costs stay blank and are excluded from that mean;
+a recorded zero counts as known. Costs retain the source trace's units. If finite
+costs overflow during aggregation, analysis reports the affected instance before
+writing reports; source traces remain unchanged.
+
 Approximate tool-output token metrics use `cl100k_base` and count literal
 tokenizer markers, such as `<|endoftext|>`, as ordinary text.
 
