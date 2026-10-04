@@ -215,6 +215,8 @@ Each task agent is configured with three tool policies working together:
 | `tools.deny` | Blocks all built-in gateway tools (host exec/read/write/browser/etc.), the agent-memory plugin's persistent-memory tools, and other MCP servers' tools. Prevents host filesystem access and stops the *model* from invoking any host memory tool. It does not reach the plugin's own host-side hooks — see [Host Memory Isolation](#host-memory-isolation). |
 | `tools.exec` | Sets MCP tool execution security policy (required for tool calls to succeed). |
 
+On POSIX systems, both launchers parse quoted arguments and escaped spaces in a service `command` string. They pass the arguments directly, without shell expansion or pipelines. An unmatched quote fails before launch. Use a YAML list to pass literal arguments.
+
 ### Two MCP Servers Per Task
 
 | Server | Purpose | Tool Examples |
