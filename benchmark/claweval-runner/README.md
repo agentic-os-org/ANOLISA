@@ -265,6 +265,10 @@ On POSIX systems, both launchers parse quoted arguments and escaped spaces in a 
 
 Both are registered via `openclaw mcp set` (persisted, stdio transport). The sandbox bridge routes all file/shell operations to an isolated Docker container — even when the agent calls `Bash`, it executes inside the container, not on the host.
 
+Parallel worker port offsets apply to service health, reset, and tool URLs using
+`localhost`, `127.0.0.1`, or `[::1]`. Only an explicit URL authority port is shifted;
+remote hosts and URL paths, queries, and fragments are preserved.
+
 ### Batch Cross-Task Isolation
 
 In batch mode, each task's deny list also includes other tasks' MCP server names (`claw-eval-mock-<other_task>__*`), preventing one agent from calling another task's mock services.

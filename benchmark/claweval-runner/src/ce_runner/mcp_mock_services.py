@@ -29,7 +29,6 @@ import argparse
 import inspect
 import json
 import os
-import re
 import shlex
 import subprocess
 import sys
@@ -115,22 +114,22 @@ def build_tool_handler(
     return handler
 
 
-_LOOPBACK_PORT_RE = re.compile(
-    r"(?<![A-Za-z0-9_.-])(localhost|127\.0\.0\.1|\[::1\]):(\d+)",
-    re.IGNORECASE,
-)
-
-
 def _shift_url(url: str | None, offset: int) -> str:
-    """Replace loopback host:<port> (localhost, 127.0.0.1, [::1]) with host:<port+offset>."""
-    if not url:
-        return ""
-    if offset == 0:
+    """Offset the explicit port of a loopback authority, leaving the payload intact."""
+    if not url or not offset:
+        return url or ""
+    try:
+        parts = urlsplit(url)
+        if parts.hostname not in {"localhost", "127.0.0.1", "::1"}:
+            return url
+        port = parts.port
+    except ValueError:
         return url
-    return _LOOPBACK_PORT_RE.sub(
-        lambda m: f"{m.group(1)}:{int(m.group(2)) + offset}",
-        url,
-    )
+    if port is None:
+        return url
+    # Replace only the port, preserving user info, case and empty ?/# markers.
+    authority = f"{parts.netloc.rsplit(':', 1)[0]}:{port + offset}"
+    return url.replace("//" + parts.netloc, "//" + authority, 1)
 
 
 def _parse_command(command: str | list | tuple) -> list[str]:

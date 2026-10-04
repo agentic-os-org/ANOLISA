@@ -242,6 +242,10 @@ ce-runner 使用 openclaw 原生的 MCP 运行时(stdio)向 agent 暴露任务�
 
 两者都通过 `openclaw mcp set` 注册(持久化,stdio 传输)。sandbox 桥接把所有文件/shell 操作路由到隔离的 Docker 容器 —— 即使 agent 调用 `Bash`,也是在容器内执行,而非宿主机。
 
+并发 worker 的端口偏移适用于使用 `localhost`、`127.0.0.1` 或 `[::1]` 的
+服务健康检查、重置及工具 URL。只调整 URL 主机部分的显式端口；远程主机、
+路径、查询参数和片段保持不变。
+
 ### 批量模式的跨任务隔离
 
 在批量模式下,每个任务的 deny 列表还会包含其他任务的 MCP 服务器名(`claw-eval-mock-<other_task>__*`),防止一个 agent 调用另一个任务的 mock 服务。
