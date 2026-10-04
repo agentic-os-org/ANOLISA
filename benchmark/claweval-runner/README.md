@@ -156,6 +156,9 @@ must be positive integers. `--grade-parallel` accepts zero for automatic worker
 selection or a positive worker count. Invalid limits fail before evaluation setup.
 Both `ce-runner run <task_dir>` and the legacy `ce-runner <task_dir>` accept
 the same `--timeout` values and use the same default.
+Single-task options can precede the task path even when you omit `run`,
+for example `ce-runner --timeout 300 --config config.yaml T001`.
+The `batch` subcommand and root help and version flags keep their existing behavior.
 
 ## Output
 

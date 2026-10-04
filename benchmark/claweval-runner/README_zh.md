@@ -147,6 +147,9 @@ ID 的会话时也遵循这一规则。后续轮次的会话记录缺失时，�
 无效限制会在评测环境初始化前报错。
 `ce-runner run <task_dir>` 和旧版写法 `ce-runner <task_dir>` 的
 `--timeout` 取值范围和默认值相同。
+省略 `run` 时，单任务选项也可以放在任务路径之前，例如
+`ce-runner --timeout 300 --config config.yaml T001`。
+`batch` 子命令及根级帮助、版本选项保持原有行为。
 
 ## 输出
 
