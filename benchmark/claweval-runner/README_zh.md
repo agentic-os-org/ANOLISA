@@ -290,6 +290,11 @@ python scripts/list_tasks.py --tasks-dir ./custom-tasks --difficulty hard --form
 uv run ce-runner batch --tasks-dir ./custom-tasks --tasks-file selected-tasks.txt --config claw-eval/config.yaml
 ```
 
+`scripts/analyze.py` 与 `scripts/summarize_results.py` 选择最新的含有 `batch_results.json`
+的目录，因此较新的单任务运行或未完成的批次不会遮蔽已完成的批量结果。
+配置中的 `defaults.trace_dir` 可以指向批次目录或其父目录；相对路径以配置文件所在目录
+为基准解析。`summarize_results.py` 的 `--input` 仍然精确选择指定的文件。
+
 | 问题 | 修复 |
 |---|---|
 | setup 后 `uv` 命令找不到 | `python -m pip install --upgrade uv`(重跑 setup) |
