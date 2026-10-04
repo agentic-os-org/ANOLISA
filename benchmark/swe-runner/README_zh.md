@@ -203,6 +203,10 @@ swe-runner run --agent cosh --instances-file selected-instances.txt
 报错。文件只读取一次，解析出的 ID 保存到 run settings。匹配实例保持数据集
 顺序，再应用 `--filter` 和 `--slice`；所选数据集中不存在的 ID 不匹配任何实例。
 
+数据集筛选表达式会在环境检查或数据集加载前完成校验。`--slice` 接受
+`start:end`，两端均可省略，负数边界与 Python 一样从末尾计数；例如
+`0:-1` 会排除筛选结果的最后一个实例。无效切片或正则表达式会作为用法错误报告。
+
 ### 续跑与重跑
 
 默认情况下，runner 会检查 `<output>/run/results/*.json`，跳过已经有

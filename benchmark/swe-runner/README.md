@@ -209,6 +209,11 @@ run before execution. The file is read once into the run settings. Matching
 instances retain dataset order, then `--filter` and `--slice` apply as usual;
 IDs absent from the selected dataset do not match any instance.
 
+Dataset selectors are validated before environment checks or dataset loading.
+`--slice` accepts `start:end`, with either bound omitted and negative bounds
+counting from the end as in Python; for example, `0:-1` excludes the last
+selected instance. Malformed slices and regular expressions are usage errors.
+
 ### Resume and Rerun
 
 By default, runner checks `<output>/run/results/*.json` and skips instances that
