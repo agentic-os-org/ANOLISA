@@ -218,6 +218,10 @@ already have result files. Use `--redo` to force a rerun:
 swe-runner run --agent cosh --subset lite --redo
 ```
 
+When a rerun fails to produce a prediction, its previous entry is removed from
+`run/preds.json` so evaluation reflects the latest saved attempt. Predictions
+for other instances are retained.
+
 ### Docker Registry
 
 Use `--docker-pull-registry` to pull SWE-bench images from a custom registry.
