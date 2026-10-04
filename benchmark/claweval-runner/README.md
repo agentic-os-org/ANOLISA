@@ -109,6 +109,12 @@ uv run ce-runner batch --tasks-string T001zh_email_triage,T002zh_calendar --para
 uv run ce-runner batch --prefix M --range 1-10:2 --parallel 3 --config claw-eval/config.yaml   # every 2nd M task
 ```
 
+Preview batch selection before evaluation with `ce-runner batch --dry-run
+--prefix T --range 1-10 --trials 3`. It prints the selected task directory names
+and requested run count, using the same selectors as a normal batch. This mode
+needs no model/judge credentials or running gateway and creates no trace outputs.
+Selection errors still fail; runtime preflight and fixture checks run during evaluation.
+
 ### Task Types
 
 ce-runner supports three task prefixes with different execution modes:
@@ -139,6 +145,7 @@ ID. If the continuation transcript is missing, the runner reports that failure.
 | `--chunk-size` | 4 | Tasks per chunk (controls peak memory; auto-raised to --parallel) |
 | `--trace-prefix` | `openclaw` | Prefix for trace directory name |
 | `--skip-preflight` | false | Skip openclaw plugins + docker pre-flight checks |
+| `--dry-run` | false | Preview selected batch tasks and requested trial count |
 
 ## Output
 
