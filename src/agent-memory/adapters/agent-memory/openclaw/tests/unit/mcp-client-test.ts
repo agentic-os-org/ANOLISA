@@ -4,6 +4,7 @@
  * Covers:
  * - `resolveMcpToolName` (the real TOOL_NAME_MAP via its exported wrapper)
  * - `buildChildEnv` allowlist behaviour
+ * - Failed-handshake cleanup, retry framing and crash-loop accounting
  * - `McpStdioClient.stop()` safety on an unstarted client
  * - `callTool` rejection when the binary can't spawn
  * - Request-timer release on responses, write failures, exit and shutdown
@@ -320,6 +321,84 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       await client.stop();
       for (const pid of pids) assertGone(pid);
       await client.stop();
+    });
+  }
+
+  for (const firstResult of ["error", "empty", "fragment", "cleanup-error", "exit"] as const) {
+    it(`releases a failed initialize worker (${firstResult})`, { timeout: 30_000 }, async (context) => {
+      const directory = await mkdtemp(join(tmpdir(), "memory-mcp-init-"));
+      const binaryPath = join(directory, "worker.cjs");
+      const marker = join(directory, "workers");
+      const client = new McpStdioClient({ ...cfg, binaryPath });
+      const stop = client.stop.bind(client);
+      let retiring: ChildProcess | undefined;
+      context.after(async () => {
+        await stop().catch(() => {});
+        if (retiring && retiring.exitCode === null && retiring.signalCode === null) {
+          retiring.kill("SIGKILL");
+        }
+        await rm(directory, { recursive: true, force: true });
+      });
+      if (firstResult === "cleanup-error") {
+        context.mock.method(client, "stop", async () => {
+          retiring = Reflect.get(client, "proc") as ChildProcess;
+          await stop();
+          throw new Error("cleanup failed");
+        });
+      }
+      await writeFile(binaryPath, `#!${process.execPath}
+const fs = require("node:fs");
+const readline = require("node:readline");
+const marker = ${JSON.stringify(marker)};
+const first = !fs.existsSync(marker);
+const mode = ${JSON.stringify(firstResult)};
+fs.appendFileSync(marker, String(process.pid) + "\\n");
+readline.createInterface({ input: process.stdin }).on("line", (line) => {
+  const request = JSON.parse(line);
+  if (request.id === undefined) return;
+  if (mode === "exit") process.exit(1);
+  let response;
+  if (request.method === "initialize" && first) {
+    if (mode === "fragment") {
+      process.stdout.write('{"jsonrpc":"2.0","id":');
+      return;
+    }
+    response = mode === "empty" ? { result: null }
+      : { error: { code: -32001, message: "initialization failed" } };
+  } else {
+    response = { result: request.method === "initialize" ? {}
+      : { content: [{ type: "text", text: "reinitialized" }] } };
+  }
+  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: request.id, ...response }) + "\\n");
+});
+`, { mode: 0o700 });
+      if (firstResult === "exit") {
+        for (let attempt = 0; attempt < 3; attempt++) {
+          await assert.rejects(client.callTool("memory_get_context", {}), /code=1/);
+        }
+        await assert.rejects(client.callTool("memory_get_context", {}), /gave up after 3/);
+        assert.equal((await readFile(marker, "utf8")).trim().split("\n").length, 3);
+        return;
+      }
+      const expected = firstResult === "empty" ? /initialize handshake returned no result/
+        : firstResult === "fragment" ? /initialize.*timed out/
+        : /JSON-RPC error -32001: initialization failed/;
+      await assert.rejects(client.callTool("memory_get_context", {}), expected);
+      const firstPid = Number((await readFile(marker, "utf8")).trim());
+      assert.ok(Number.isSafeInteger(firstPid) && firstPid > 0);
+      assert.throws(() => process.kill(firstPid, 0), { code: "ESRCH" },
+        "failed worker must exit before startup rejects");
+      assert.equal(await client.callTool("memory_get_context", {}), "reinitialized");
+      if (firstResult === "cleanup-error") {
+        assert.ok(retiring);
+        const current = Reflect.get(client, "proc") as ChildProcess;
+        assert.notEqual(current, retiring);
+        // A delayed event from the retired worker must not detach the replacement.
+        retiring.emit("error", new Error("late worker error"));
+        assert.equal(Reflect.get(client, "proc"), current);
+        assert.equal(await client.callTool("memory_get_context", {}), "reinitialized");
+      }
+      assert.equal((await readFile(marker, "utf8")).trim().split("\n").length, 2);
     });
   }
 
