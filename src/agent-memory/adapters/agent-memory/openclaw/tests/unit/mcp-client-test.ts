@@ -6,11 +6,13 @@
  * - `buildChildEnv` allowlist behaviour
  * - `McpStdioClient.stop()` safety on an unstarted client
  * - `callTool` rejection when the binary can't spawn
+ * - Request-timer release on responses, write failures, exit and shutdown
  */
 
 import { describe, it, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import type { ChildProcess } from "node:child_process";
+import { once } from "node:events";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -616,6 +618,133 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     await assert.rejects(client.stop(), (error) => error === failure);
     assert.doesNotThrow(() => process.kill(pid, 0), "a failed kill is not reported as successful exit");
   });
+
+  for (const retry of ["succeeds", "fails"] as const) {
+    it(`preserves the initialize error when the termination retry ${retry}`, {
+      timeout: 15_000,
+    }, async (context) => {
+      const directory = await mkdtemp(join(tmpdir(), "memory-init-retry-"));
+      const binaryPath = join(directory, "worker.cjs");
+      const client = new McpStdioClient({ ...cfg, binaryPath });
+      let child: ChildProcess | undefined;
+      context.after(async () => {
+        context.mock.restoreAll();
+        if (child && child.exitCode === null && child.signalCode === null) {
+          const exited = once(child, "exit");
+          child.kill("SIGKILL");
+          await exited;
+        }
+        await rm(directory, { recursive: true, force: true });
+      });
+      await writeFile(binaryPath, `#!${process.execPath}
+const readline = require("node:readline");
+// Keep the failed worker alive across both SIGTERM and stdin EOF.
+setInterval(() => {}, 1000);
+process.on("SIGTERM", () => {});
+readline.createInterface({ input: process.stdin }).on("line", (line) => {
+  const { id, method } = JSON.parse(line);
+  if (method !== "initialize") return;
+  const error = { code: -32000, message: "fixture init failure" };
+  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, error }) + "\\n");
+});
+`, { mode: 0o700 });
+
+      const call = client.callTool("memory_get_context", {});
+      child = Reflect.get(client, "proc") as ChildProcess;
+      const pid = child.pid;
+      assert.ok(pid);
+      const kill = child.kill.bind(child);
+      let attempts = 0;
+      context.mock.method(child, "kill", (signal?: NodeJS.Signals | number) => {
+        if (signal === "SIGKILL") {
+          attempts++;
+          if (attempts === 1 || retry === "fails") {
+            throw new Error("fixture kill failure");
+          }
+        }
+        return kill(signal);
+      });
+      await assert.rejects(call, /JSON-RPC error -32000: fixture init failure/);
+      assert.equal(attempts, 2);
+      if (retry === "succeeds") {
+        assert.equal(child.signalCode, "SIGKILL");
+        assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+      } else {
+        assert.equal(Reflect.get(client, "proc"), child, "stop can still reach the live worker");
+      }
+    });
+  }
+
+  for (const resultMode of ["success", "error", "exit", "stop", "write-error"] as const) {
+    it(`releases request timers after worker ${resultMode}`, { timeout: 10_000 }, async (context) => {
+      const directory = await mkdtemp(join(tmpdir(), "memory-mcp-timers-"));
+      const binaryPath = join(directory, "worker.cjs");
+      const timers = new Set<ReturnType<typeof setTimeout>>();
+      const realTimeout = globalThis.setTimeout;
+      const realClear = globalThis.clearTimeout;
+      const client = new McpStdioClient({ ...cfg, binaryPath });
+      context.after(async () => {
+        try { await client.stop(); } finally {
+          for (const timer of timers) realClear(timer);
+          context.mock.restoreAll();
+          await rm(directory, { recursive: true, force: true });
+        }
+      });
+      await writeFile(binaryPath, `#!${process.execPath}
+const readline = require("node:readline");
+const mode = ${JSON.stringify(resultMode)};
+process.stderr.write("fixture diagnostic\\n");
+readline.createInterface({ input: process.stdin }).on("line", (line) => {
+  const request = JSON.parse(line);
+  if (request.id === undefined) return;
+  if (request.method !== "initialize" && mode === "exit") process.exit(9);
+  if (mode === "stop" && request.params?.arguments?.wait) return;
+  const reply = request.method === "initialize" ? { result: {} }
+    : mode === "error" ? { error: { code: -32000, message: "test failure" } }
+    : { result: { content: [{ type: "text", text: "memory result" }] } };
+  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: request.id, ...reply }) + "\\n");
+});
+`, { mode: 0o700 });
+      context.mock.method(globalThis, "setTimeout", (
+        callback: (...args: unknown[]) => void, delay?: number, ...args: unknown[]
+      ) => {
+        const timer = realTimeout(callback, delay, ...args);
+        // Only initialize and memory_get_context deadlines, not stderr or
+        // shutdown watchdog timers (the fixture intentionally emits stderr).
+        if (delay === 10_000 || delay === 120_000) timers.add(timer);
+        return timer;
+      });
+      context.mock.method(globalThis, "clearTimeout", (timer: ReturnType<typeof setTimeout>) => {
+        timers.delete(timer);
+        realClear(timer);
+      });
+      if (resultMode === "error" || resultMode === "exit") {
+        await assert.rejects(client.callTool("memory_get_context", {}),
+          resultMode === "error" ? /test failure/ : /code=9/);
+      } else {
+        for (let index = 0; index < 10; index++) {
+          assert.equal(await client.callTool("memory_get_context", {}), "memory result");
+          assert.equal(timers.size, 0, "completed calls release request timers");
+        }
+        if (resultMode === "stop") {
+          const rejected = assert.rejects(client.callTool("memory_get_context", { wait: true }), Error);
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          assert.equal(timers.size, 1, "one call is outstanding before stop");
+          await client.stop();
+          await rejected;
+        } else if (resultMode === "write-error") {
+          const child = Reflect.get(client, "proc") as ChildProcess;
+          assert.ok(child.stdin);
+          context.mock.method(child.stdin, "write", (_payload: string, callback: (error: Error) => void) => {
+            queueMicrotask(() => callback(new Error("fixture write failure")));
+            return false;
+          });
+          await assert.rejects(client.callTool("memory_get_context", {}), /Failed to write.*fixture write failure/);
+        }
+      }
+      assert.equal(timers.size, 0, "terminal paths release request timers");
+    });
+  }
 
   it("callTool rejects with a real error when the binary cannot spawn", async () => {
     const client = new McpStdioClient(cfg);
