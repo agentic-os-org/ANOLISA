@@ -355,6 +355,10 @@ can be reused without a tool name in the reply. If a late reply explicitly
 names a previous tool for that ID, it stays in the conversation but cannot
 answer a different tool that now uses the ID.
 
+`run_task_compare.py` reports only traces created or updated during each backend
+invocation. An invocation that exits successfully without producing a trace is
+reported as missing, even if earlier runs of the same task have trace files.
+
 For each converted trial, `batch_results.json` retains the input and output token
 counts recorded in the trace, including measured zeros. A failed regrade does
 not erase those measurements. Older traces may omit them.
