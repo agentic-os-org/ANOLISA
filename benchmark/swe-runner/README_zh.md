@@ -206,6 +206,10 @@ swe-runner run --agent cosh --instances-file selected-instances.txt
 报错。文件只读取一次，解析出的 ID 保存到 run settings。匹配实例保持数据集
 顺序，再应用 `--filter` 和 `--slice`；所选数据集中不存在的 ID 不匹配任何实例。
 
+数据集筛选表达式会在环境检查或数据集加载前完成校验。`--slice` 接受
+`start:end`，两端均可省略，负数边界与 Python 一样从末尾计数；例如
+`0:-1` 会排除筛选结果的最后一个实例。无效切片或正则表达式会作为用法错误报告。
+
 过滤后保留的 Git diff 必须是有效的 UTF-8 文本。如果含有无法解码的字节，
 该实例会报告后处理错误，不会提交字节被改写或仅包含部分修改的 prediction。
 
