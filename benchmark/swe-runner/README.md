@@ -471,6 +471,10 @@ the recorder across concurrent writers so they share the same reservation protoc
 Approximate tool-output token metrics use `cl100k_base` and count literal
 tokenizer markers, such as `<|endoftext|>`, as ordinary text.
 
+Per-step and session cost fields use recorded scalar costs or OpenClaw's
+structured `usage.cost.total`. Missing totals stay unknown; component costs
+are not recomputed because a recorded total may reflect provider billing.
+
 Analyze existing traces:
 
 ```bash

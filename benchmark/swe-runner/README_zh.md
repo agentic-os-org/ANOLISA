@@ -451,6 +451,10 @@ reader，避免其他 profile 的 JSONL 让不完整的导出看起来正常。
 工具输出的近似 token 指标使用 `cl100k_base`，将 `<|endoftext|>` 等字面
 tokenizer 标记按普通文本计数。
 
+每步及会话成本字段采用记录中的标量成本或 OpenClaw 的结构化
+`usage.cost.total`。缺失的总成本保持未知；不会从分项重算，因为记录的
+总成本可能包含提供商实际计费结果。
+
 分析已有 trace：
 
 ```bash
