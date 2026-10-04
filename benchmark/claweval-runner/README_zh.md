@@ -142,6 +142,12 @@ ID 的会话时也遵循这一规则。后续轮次的会话记录缺失时，�
 | `--resume-from DIR` | — | 在已有 trace 目录上续跑未完成的任务/试验（读取 `batch_checkpoint.json` 或回退读取 `batch_results.json`） |
 | `--retry-failed` | false | 需配合 `--resume-from DIR` 使用；保留无 `error` 的试验，重跑报错及未执行的试验 |
 
+执行限制参数（`--timeout`、`--parallel`、`--chunk-size` 和 `--trials`）必须
+是正整数。`--grade-parallel` 可设为零以自动选择 worker 数，或设为正整数。
+无效限制会在评测环境初始化前报错。
+`ce-runner run <task_dir>` 和旧版写法 `ce-runner <task_dir>` 的
+`--timeout` 取值范围和默认值相同。
+
 ## 输出
 
 批量输入只能选择同一任务 YAML 一次，各 YAML 必须声明唯一、非空的字符串 `task_id`。

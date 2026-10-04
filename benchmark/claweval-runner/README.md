@@ -151,6 +151,12 @@ ID. If the continuation transcript is missing, the runner reports that failure.
 | `--resume-from DIR` | — | Resume unfinished tasks/trials inside an existing trace directory (reads `batch_checkpoint.json` or legacy `batch_results.json`) |
 | `--retry-failed` | false | Requires `--resume-from DIR`; retains non-errored trials and re-runs errored and unattempted trials |
 
+Execution limits (`--timeout`, `--parallel`, `--chunk-size`, and `--trials`)
+must be positive integers. `--grade-parallel` accepts zero for automatic worker
+selection or a positive worker count. Invalid limits fail before evaluation setup.
+Both `ce-runner run <task_dir>` and the legacy `ce-runner <task_dir>` accept
+the same `--timeout` values and use the same default.
+
 ## Output
 
 Batch inputs must select each task YAML only once and declare unique, nonempty string
