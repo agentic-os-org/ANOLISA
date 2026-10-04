@@ -3,6 +3,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use super::readonly_compound::resolve_trusted_executable;
+use super::readonly_rules::is_readonly_ps;
 use super::temp_output::TempOutput;
 use super::{is_sensitive_target, strip_ansi};
 
@@ -225,7 +226,15 @@ fn validate_stage(argv: &[String], index: usize) -> Result<PathBuf, ReadonlyPipe
         return Err(error("sensitive-path", argv.join(" ")));
     }
     match program {
-        "df" | "ps" => Ok(()),
+        "df" => Ok(()),
+        // The ps stage admits exactly the argument shapes the compound/
+        // broker paths allow (`is_readonly_ps`): procps' BSD `e` modifier
+        // appends the target process's environment to the command column,
+        // so an unrestricted `ps auxe` stage would dump the shell's own
+        // environment — credentials included — into the auto-approved
+        // pipeline output via /proc/<pid>/environ.
+        "ps" if is_readonly_ps(argv) => Ok(()),
+        "ps" => Err(error("unsafe-ps-args", argv.join(" "))),
         "git" if argv.get(1).is_some_and(|subcommand| subcommand == "status") => Ok(()),
         "git" => Err(error("unsupported-git-subcommand", argv.join(" "))),
         "grep" | "rg" => validate_search_stage(argv, index),
