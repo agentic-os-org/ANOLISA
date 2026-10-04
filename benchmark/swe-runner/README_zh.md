@@ -331,11 +331,17 @@ Host 二进制必须是可执行的普通文件（包括指向可执行文件的
 | `--prompts-dir` | 无 | per-instance prompt 资源根目录 |
 | `--tokenless` | `false` | 启用 tokenless/rtk 注入，当前仅 `openclaw` 支持 |
 | `--redo` | `false` | 重新运行已经有 result 文件的实例 |
+| `--retry-failed` | `false` | 重试已有的失败运行并运行新实例，保留已有的成功运行 |
 | `--verbose, -v` | `false` | 写入 DEBUG 级别日志 |
 
 所选批次的 `instance_id` 必须唯一。由于工作区和输出路径按 ID 组织，重复
 ID 会在 agent 准备前报告。此约束同样适用于自定义数据集和直接调用
 `run_batch` 的方式。
+
+默认续跑会跳过所有具有可读 result 文件的实例。`--retry-failed` 仅跳过
+`success: true` 的结果，因此准备失败、agent 失败或缺少成功标记的实例都会
+重试。运行成功表示 agent 完成并生成补丁，并不表示评估器已通过该补丁。
+`--retry-failed` 与 `--redo` 互斥。
 
 ## Agent adapter
 

@@ -119,6 +119,9 @@ def run(
         help="Sampling seed override; vary it across repeats, which only takes effect above temperature 0",
     ),
     redo: bool = typer.Option(False, "--redo", help="Re-run already completed instances"),
+    retry_failed: bool = typer.Option(
+        False, "--retry-failed", help="Retry unsuccessful saved runs while keeping successful runs; conflicts with --redo"
+    ),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Verbose output"),
 ) -> None:
     """Run SWE-bench evaluation with the specified agent."""
@@ -146,6 +149,7 @@ def run(
             temperature=temperature,
             seed=seed,
             redo=redo,
+            retry_failed=retry_failed,
             verbose=verbose,
         )
     except (CommandUsageError, DuplicateInstanceError) as e:
