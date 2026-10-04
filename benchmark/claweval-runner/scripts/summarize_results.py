@@ -50,6 +50,8 @@ from report_formatting import (
     render_table as render_table,
 )
 
+from report_paths import find_latest_batch_dir
+
 try:
     import yaml
 except ImportError:
@@ -60,14 +62,9 @@ REPO_DIR = SCRIPT_DIR.parent
 DEFAULT_BASE_DIR = REPO_DIR
 
 
-def find_latest_run(traces: Path) -> Path | None:
-    """Find the most recently modified run under the selected trace directory."""
-    if not traces.is_dir():
-        return None
-    dirs = [d for d in traces.iterdir() if d.is_dir()]
-    if not dirs:
-        return None
-    return max(dirs, key=lambda d: d.stat().st_mtime)
+def find_latest_trace_dir(base: Path) -> Path | None:
+    """Find the most recently modified batch under base/claw-eval/traces/."""
+    return find_latest_batch_dir(base / "claw-eval" / "traces")
 
 
 def resolve_input(args) -> Path:
@@ -86,11 +83,11 @@ def resolve_input(args) -> Path:
         defaults = cfg.get("defaults", {})
         traces = config_path.parent / defaults.get("trace_dir", "traces")
 
-    latest = find_latest_run(traces)
+    latest = find_latest_batch_dir(traces)
     if latest:
         return latest / "batch_results.json"
 
-    print(f"Error: no trace run directories found in {traces}.", file=sys.stderr)
+    print(f"Error: no batch result directories found in {traces}.", file=sys.stderr)
     print("  Use --input to specify batch_results.json path.", file=sys.stderr)
     sys.exit(1)
 
