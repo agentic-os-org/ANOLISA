@@ -64,7 +64,8 @@ def resolve_openclaw_jsonl_trace_source(context: TraceSourceResolveContext) -> T
         raise ExtractionError("OpenClaw JSONL trace collection from run metadata requires session_ids")
 
     profiles_root = _resolve_profiles_root(context)
-    profile_dirs = _resolve_profile_dirs(metadata, profiles_root)
+    explicit_root = isinstance(context.source_options.get("openclaw_profiles_dir"), Path)
+    profile_dirs = None if explicit_root else _resolve_profile_dirs(metadata, profiles_root)
 
     return OpenClawJsonlTraceSourcePlan(
         start_ns=context.start_ns,
