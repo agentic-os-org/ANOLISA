@@ -288,6 +288,14 @@ mock services, and restarts the gateway before sending the prompt.
 uv run python scripts/prompt_task.py T001zh_email_triage --prompt "List the available emails."
 ```
 
+`prompt_task.py` returns only a newly created or changed regular session JSONL
+after a successful prompt, using before/after file identity, size and timestamp
+snapshots in the selected agent's directory. Unchanged historical files and
+trajectory files cannot become the response; absent/unreadable fresh evidence
+produces a clear diagnostic. The HTTP request still runs when observation is
+unavailable. This checks file freshness; concurrent writers sharing an agent
+directory cannot be uniquely correlated to a request by these snapshots.
+
 To inspect the task definition without starting services or calling a model,
 read `claw-eval/tasks/T001zh_email_triage/task.yaml` instead.
 
