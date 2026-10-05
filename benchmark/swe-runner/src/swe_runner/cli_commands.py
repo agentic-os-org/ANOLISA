@@ -34,6 +34,7 @@ from swe_runner.agents.registry import (
 from swe_runner.common.logging_config import setup_logging
 from swe_runner.common.models import AgentConfig, DatasetConfig, EvaluationConfig, OutputConfig, Settings
 from swe_runner.evaluation import run_evaluation as run_patch_evaluation
+from swe_runner.evaluation.service import EvaluationSelectionError
 from swe_runner.run.io.output_store import RunOutputStore
 from swe_runner.run.io.report import RunReport
 from swe_runner.run.session import RunSession
@@ -288,6 +289,7 @@ def evaluate_patches_command(
     cache_level: str,
     namespace: str,
     verbose: bool,
+    instance_id: str | None = None,
 ) -> None:
     """Evaluate generated patches with the SWE-bench evaluator."""
     config = build_evaluation_config(
@@ -317,17 +319,22 @@ def evaluate_patches_command(
         config.workers,
         config.run_id,
     )
-    run_patch_evaluation(
-        resolved_predictions,
-        evaluate_output,
-        subset=config.subset,
-        split=config.split,
-        workers=config.workers,
-        timeout=config.timeout,
-        run_id=config.run_id,
-        cache_level=config.cache_level,
-        namespace=None if namespace.lower() == "none" else namespace,
-    )
+    instance_ids = instance_id.split(",") if instance_id is not None else None
+    try:
+        run_patch_evaluation(
+            resolved_predictions,
+            evaluate_output,
+            subset=config.subset,
+            split=config.split,
+            workers=config.workers,
+            timeout=config.timeout,
+            run_id=config.run_id,
+            cache_level=config.cache_level,
+            namespace=None if namespace.lower() == "none" else namespace,
+            instance_ids=instance_ids,
+        )
+    except EvaluationSelectionError as error:
+        raise CommandUsageError(str(error)) from error
 
 
 def analyze_traces_command(

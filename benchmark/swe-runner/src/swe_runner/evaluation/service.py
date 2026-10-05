@@ -62,6 +62,20 @@ class PredictionInputError(ValueError):
     """The predictions file is unreadable or cannot be evaluated."""
 
 
+class EvaluationSelectionError(ValueError):
+    """Requested IDs cannot be evaluated from the recorded predictions."""
+
+
+def _select_instance_ids(available: dict[str, dict], requested: list[str]) -> list[str]:
+    if not requested or any(not isinstance(iid, str) or not iid.strip() for iid in requested):
+        raise EvaluationSelectionError("Instance selection requires non-empty instance IDs")
+    selected = list(dict.fromkeys(iid.strip() for iid in requested))
+    missing = [iid for iid in selected if iid not in available]
+    if missing:
+        raise EvaluationSelectionError(f"Instances lack non-empty predictions: {', '.join(missing)}")
+    return selected
+
+
 def _load_normalized_predictions(preds_path: Path) -> dict[str, dict]:
     """Load predictions and return the instance_id-keyed entries worth evaluating.
 
@@ -394,6 +408,7 @@ def run_evaluation(
     run_id: str = "eval",
     cache_level: str = "env",
     namespace: str | None = "swebench",
+    instance_ids: list[str] | None = None,
 ) -> None:
     # Validate options and predictions before importing the harness or probing
     # Docker. The same normalized predictions must be passed after validation.
@@ -422,8 +437,12 @@ def run_evaluation(
         raise PredictionInputError(f"Invalid predictions in {preds_path}: {exc}") from exc
     if not predictions:
         raise PredictionInputError(f"No usable model_patch in {preds_path}. Generate predictions before evaluating.")
+    if instance_ids is not None:
+        instance_ids = _select_instance_ids(predictions, instance_ids)
+        predictions = {iid: predictions[iid] for iid in instance_ids}
+    else:
+        instance_ids = list(predictions)
     _verify_report_model(predictions)
-    instance_ids = list(predictions)
     output_dir = output_dir.resolve()
 
     # Share dataset resolution with run/dataset.py and anchor local paths
