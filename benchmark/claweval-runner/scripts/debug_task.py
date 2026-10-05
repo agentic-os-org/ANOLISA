@@ -200,7 +200,7 @@ def run_debug(args):
             sandbox_image=sandbox_image,
         )
     finally:
-        if any(state[k] for k in ("handle", "ctx", "services_started")):
+        if state["handle"] is not None or state["ctx"] is not None or state["services_started"]:
             log("\n  Cleaning up...")
             _cleanup_debug_resources(state)
             log("  Done.")
