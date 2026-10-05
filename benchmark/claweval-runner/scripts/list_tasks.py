@@ -83,9 +83,32 @@ def _load_yaml_simple(path: Path) -> dict:
     return result
 
 
+def _tag_value(value: str) -> str:
+    tag = value.strip()
+    if not tag:
+        raise argparse.ArgumentTypeError("tag must not be empty")
+    return tag
+
+
+def _matches_tag(path: Path, tag: str) -> bool:
+    try:
+        import yaml
+    except ImportError:
+        raise RuntimeError("Tag filtering requires PyYAML; install the ce-runner dependencies") from None
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, yaml.YAMLError) as error:
+        print(f"WARNING: cannot read tags from {path}: {error}", file=sys.stderr)
+        return False
+    tags = data.get("tags", []) if isinstance(data, dict) else []
+    return isinstance(tags, list) and tag in [
+        value for value in tags if isinstance(value, str)
+    ]
+
+
 def scan_tasks(prefix_filter: str | None = None,
                difficulty_filter: str | None = None,
-               tasks_dir: Path | None = None) -> list[dict]:
+               tasks_dir: Path | None = None, *, tag_filter: str | None = None) -> list[dict]:
     """Scan task directories and return list of task info dicts."""
     root = tasks_dir if tasks_dir is not None else TASKS_DIR
     if not root.is_dir():
@@ -109,6 +132,8 @@ def scan_tasks(prefix_filter: str | None = None,
         if prefix_filter and prefix != prefix_filter.upper():
             continue
         if difficulty_filter and difficulty != difficulty_filter:
+            continue
+        if tag_filter is not None and not _matches_tag(task_yaml, tag_filter):
             continue
 
         tasks.append({
@@ -179,10 +204,16 @@ def main() -> None:
                         help="Task root directory (default: claw-eval/tasks)")
     parser.add_argument("--format", choices=["grouped", "json", "names"], default="grouped",
                         help="Grouped text, JSON metadata, or exact directory names")
+    parser.add_argument("--tag", type=_tag_value,
+                        help="Filter by exact case-sensitive YAML tag list membership")
 
     args = parser.parse_args()
 
-    tasks = scan_tasks(prefix_filter=args.prefix, difficulty_filter=args.difficulty, tasks_dir=args.tasks_dir)
+    try:
+        tasks = scan_tasks(prefix_filter=args.prefix, difficulty_filter=args.difficulty,
+                           tag_filter=args.tag, tasks_dir=args.tasks_dir)
+    except RuntimeError as error:
+        parser.error(str(error))
     if args.format in ("json", "names") and hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     if args.format == "json":
