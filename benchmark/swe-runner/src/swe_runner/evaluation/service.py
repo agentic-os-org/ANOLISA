@@ -51,6 +51,23 @@ def _pushd(path: Path) -> Iterator[None]:
 # Prediction loading
 # ---------------------------------------------------------------------------
 
+class EvaluationSelectionError(ValueError):
+    """Requested IDs cannot be evaluated from the recorded predictions."""
+
+
+def _select_instance_ids(available: list[str], requested: list[str] | None) -> list[str]:
+    if requested is None:
+        return available
+    if not requested or any(not isinstance(iid, str) or not iid.strip() for iid in requested):
+        raise EvaluationSelectionError("Instance selection requires non-empty instance IDs")
+    selected = list(dict.fromkeys(iid.strip() for iid in requested))
+    available_set = set(available)
+    missing = [iid for iid in selected if iid not in available_set]
+    if missing:
+        raise EvaluationSelectionError(f"Instances lack non-empty predictions: {', '.join(missing)}")
+    return selected
+
+
 def _load_normalized_predictions(preds_path: Path) -> dict[str, dict]:
     """Load predictions and return the instance_id-keyed entries worth evaluating.
 
@@ -192,12 +209,8 @@ def run_evaluation(
     run_id: str = "eval",
     cache_level: str = "env",
     namespace: str | None = "swebench",
+    instance_ids: list[str] | None = None,
 ) -> None:
-    from swebench import run_evaluation as swebench_run_evaluation
-
-    _install_swebench_rootless_copy_patch()
-    _ensure_docker_host_for_rootless_context()
-
     output_dir = output_dir.resolve()
     preds_path = preds_path.resolve()
 
@@ -208,7 +221,13 @@ def run_evaluation(
     # subset is materialized next to the reports as an audit artifact of
     # what was actually evaluated.
     predictions = _load_normalized_predictions(preds_path)
-    instance_ids = list(predictions)
+    instance_ids = _select_instance_ids(list(predictions), instance_ids)
+    predictions = {iid: predictions[iid] for iid in instance_ids}
+
+    from swebench import run_evaluation as swebench_run_evaluation
+
+    _install_swebench_rootless_copy_patch()
+    _ensure_docker_host_for_rootless_context()
     if not instance_ids:
         logger.warning("EVAL_NO_VALID_PREDICTIONS preds_path=%s", preds_path)
 
