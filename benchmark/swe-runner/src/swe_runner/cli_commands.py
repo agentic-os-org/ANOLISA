@@ -251,6 +251,7 @@ def analyze_traces_command(
     start: str | None,
     end: str,
     run_metadata: Path | None,
+    instance_id: str | None = None,
     dry_run: bool = False,
 ) -> TraceAnalysisCommandResult | dict[str, object]:
     """Collect available traces and export analysis CSV files."""
@@ -276,6 +277,7 @@ def analyze_traces_command(
         output_dir=analyze_output,
         trim_ratio=trim_ratio,
         trace_files=trace_files,
+        instance_ids=instance_id.split(",") if instance_id is not None else None,
     )
     return TraceAnalysisCommandResult(
         recorded_trace_count=len(trace_files) if trace_files is not None else None,
