@@ -245,6 +245,13 @@ dialogue. Reaching the limit leaves it false. Offline conversion counts
 recorded `[user_agent]` replies. The transcript alone cannot establish
 completion because the runner consumes the final `[DONE]` signal locally.
 
+Each UserAgent dialogue round derives its conversation and latest assistant tool
+state from one UTF-8 session read. For linked sessions, only the active branch
+contributes to either result. Invalid links discard the snapshot. Malformed
+records or content blocks trigger one warning per read and later valid messages
+remain available. Plain text completes a turn, while pending tool calls prevent
+a simulated user reply.
+
 ### Key Options
 
 | Option | Default | Description |

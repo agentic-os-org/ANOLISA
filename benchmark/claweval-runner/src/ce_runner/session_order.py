@@ -143,31 +143,39 @@ def active_entries(
     yield from reversed(branch)
 
 
-def _dialogue_records(path: str) -> Iterator[dict]:
+def _dialogue_records(
+    path: str, on_invalid: Callable[[], None] | None = None
+) -> Iterator[dict]:
     with open(path, encoding="utf-8-sig") as stream:
         for line in stream:
             try:
                 event = json.loads(line)
             except json.JSONDecodeError:
+                if on_invalid is not None:
+                    on_invalid()
                 continue
             if isinstance(event, dict):
                 yield event
+            elif on_invalid is not None:
+                on_invalid()
 
 
-def dialogue_messages(path: str) -> Iterator[tuple[tuple[datetime, Decimal] | None, dict]]:
+def dialogue_messages(
+    path: str, *, on_invalid: Callable[[], None] | None = None
+) -> Iterator[tuple[tuple[datetime, Decimal] | None, dict]]:
     """Keep links through tool and metadata entries without retaining their bodies."""
 
     def dialogue(event: dict) -> dict | None:
+        if event.get("type") != "message":
+            return None
         msg = event.get("message")
-        if (
-            event.get("type") == "message"
-            and isinstance(msg, dict)
-            and msg.get("role") in ("user", "assistant")
-        ):
-            return event
-        return None
+        if not isinstance(msg, dict):
+            if on_invalid is not None:
+                on_invalid()
+            return None
+        return event if msg.get("role") in ("user", "assistant") else None
 
-    for event in active_entries(_dialogue_records(path), dialogue):
+    for event in active_entries(_dialogue_records(path, on_invalid), dialogue):
         if event is not None:
             yield _event_time(_session_timestamp(event)), event["message"]
 
