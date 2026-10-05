@@ -718,6 +718,11 @@ python scripts/list_tasks.py --prefix T --difficulty hard --tag general
 | `scripts/check_judge_multimodal.py` | 检查裁判模型是否支持多模态（视觉）输入 |
 | `scripts/check_openclaw_env.py` | 检查 openclaw 环境(`--fix` 可清理) |
 
+交互脚本 `debug_task.py` 和 `prompt_task.py` 接受已有任务文件（`.yaml` 或 `.yml`）
+或包含 `task.yaml` 的目录。已有本地路径优先于 `claw-eval/tasks` 下的名称；
+任务文件缺失时，会在初始化基础设施前报错。解析按实际文件/目录类型进行，
+包括名称以 `.yaml` 结尾的目录。运行器仍使用显式文件/目录路径接口。
+
 在 `scripts/check_api_key.py` 中，只要显式传入 `--api-key`、`--base-url` 或
 `--model-id` 之一，即进入直连凭据模式并要求三者均非空（否则以状态码 2 退出，
 不再静默回退到 `claw-eval/config.yaml`）；显式 `--config` 会展开 `~` 并拒绝空白

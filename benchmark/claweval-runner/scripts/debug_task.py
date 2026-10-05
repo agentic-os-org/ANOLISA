@@ -54,6 +54,7 @@ from ce_runner.infra import (_resolve_config_path, check_gateway,
                              reset_services, restart_gateway,
                              start_mock_services)
 from ce_runner.run_task import get_model_config
+from ce_runner.task_paths import resolve_task_path
 
 _INITIAL_OPENCLAW_CONFIG = OPENCLAW_CONFIG
 
@@ -144,23 +145,16 @@ def run_debug(args):
     sandbox_image = getattr(args, "sandbox_image", None)
 
     # Resolve task
-    task_yaml = str(Path(task_path))
-    if not Path(task_yaml).exists():
-        task_yaml = str(_REPO_DIR / "claw-eval" / "tasks" / task_path / "task.yaml")
-    if not Path(task_yaml).exists():
-        task_yaml = str(_REPO_DIR / "claw-eval" / "tasks" / task_path)
-    if not Path(task_yaml).exists():
-        log(f"[ERROR] Task not found: {task_path}")
-        sys.exit(1)
-    if Path(task_yaml).is_dir():
-        task_yaml = os.path.join(task_yaml, "task.yaml")
-    if not Path(task_yaml).is_file():
-        log(f"[ERROR] task.yaml not found: {task_yaml}")
+    try:
+        task_yaml, task_dir = resolve_task_path(
+            task_path, tasks_dir=_REPO_DIR / "claw-eval" / "tasks"
+        )
+    except ValueError as error:
+        log(f"[ERROR] {error}")
         sys.exit(1)
 
     task = load_task_yaml(task_yaml)
     task_id = task["task_id"]
-    task_dir = str(Path(task_yaml).parent)
 
     cfg = load_config(config_path) if config_path else {}
     model_config = get_model_config(cfg)

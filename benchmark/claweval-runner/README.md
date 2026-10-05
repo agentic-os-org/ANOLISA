@@ -850,6 +850,13 @@ and preserves its metadata/grouping/order.
 | `scripts/check_judge_multimodal.py` | Check whether the configured judge model supports vision input |
 | `scripts/check_openclaw_env.py` | Inspect openclaw environment (`--fix` to cleanup) |
 
+The interactive `debug_task.py` and `prompt_task.py` scripts accept an existing
+task file (`.yaml` or `.yml`) or a directory containing `task.yaml`. Existing local
+paths take precedence over names beneath `claw-eval/tasks`; missing task files
+fail before infrastructure setup. Resolution follows actual files/directories,
+including directories whose names end in `.yaml`. The runner retains its
+explicit file/directory path interface.
+
 In `scripts/check_api_key.py`, passing any of `--api-key`, `--base-url`, or
 `--model-id` enters direct-credential mode and requires all three to be
 non-blank (exiting with status 2 instead of falling back to
