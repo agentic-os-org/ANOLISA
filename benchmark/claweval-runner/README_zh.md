@@ -280,6 +280,18 @@ uv run python scripts/prompt_task.py T001zh_email_triage --prompt "查看邮件�
 trial 仍会写入汇总和 CSV。提供的计数须为非负整数，支持整数字符串和显式零值。
 省略的 session 总数与缓存计数默认为零；trace-end 记录及其聚合计数仍为可选项。
 
+自动化流程可使用离线 token 对比的 `--check` 选项：
+
+```bash
+python scripts/compare_session_trace_tokens.py --root claw-eval/traces --check --csv token-audit.csv
+```
+
+检查模式会先报告全部选中 trial 并写入请求的 CSV；存在任一既有差异或没有记录时，
+退出码为 1，证据全部匹配时为 0。`--run` 可限定检查的运行。既有诊断包括 trace 缺失、
+输入/输出 token、assistant 数量、trace-end 差异，以及非零的会话缓存计数。
+计数语义保持不变，检查模式的文本使用 UTF-8。不使用 `--check` 时，差异报告和空记录
+报告仍为信息提示，退出码为 0。
+
 固定端口的逐 trial 沙箱会在启动就绪检查失败或中断时尝试停止并强制移除容器，
 无需等待调用方取得句柄。关闭时，即使停止操作失败，也会尝试移除。
 清理警告会指出未释放的资源，原始启动错误仍保持可见。
