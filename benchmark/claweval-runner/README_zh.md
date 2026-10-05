@@ -277,6 +277,18 @@ trial 仍会写入汇总和 CSV。提供的计数须为非负整数，支持整�
 无需等待调用方取得句柄。关闭时，即使停止操作失败，也会尝试移除。
 清理警告会指出未释放的资源，原始启动错误仍保持可见。
 
+自动化流程可使用离线 token 对比的 `--check` 选项：
+
+```bash
+python scripts/compare_session_trace_tokens.py --root claw-eval/traces --check --csv token-audit.csv
+```
+
+检查模式会先报告全部选中 trial 并写入请求的 CSV；存在任一既有差异或没有记录时，
+退出码为 1，证据全部匹配时为 0。`--run` 可限定检查的运行。既有诊断包括 trace 缺失、
+输入/输出 token、assistant 数量、trace-end 差异，以及非零的会话缓存计数。
+计数语义保持不变，检查模式的文本使用 UTF-8。不使用 `--check` 时，差异报告和空记录
+报告仍为信息提示，退出码为 0。
+
 ## 故障排查
 
 `list_tasks.py` 支持自定义 `--tasks-dir` 与 `--format json|names`；默认分组显示保持不变。
