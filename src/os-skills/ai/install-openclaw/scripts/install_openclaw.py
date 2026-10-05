@@ -3,7 +3,7 @@
 Non-interactive OpenClaw installer/configuration helper for Alibaba Cloud Model Studio.
 
 The script prepares Node.js/OpenClaw, writes ~/.openclaw/openclaw.json using
-the OpenClaw Anthropic provider shape documented by Alibaba Cloud Model Studio,
+the configured Anthropic or OpenAI-compatible provider shape,
 and starts the local gateway service.
 """
 
@@ -542,6 +542,32 @@ def anthropic_messages_url(base_url):
     return f"{base}/v1/messages"
 
 
+class _NoChatRedirect(urllib.request.HTTPRedirectHandler):
+    """Validate only the configured chat endpoint, including on POST redirects."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def openai_chat_completions_url(base_url):
+    try:
+        parsed = urllib.parse.urlsplit(base_url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise ValueError("missing scheme or host")
+        # Reading port also validates non-numeric and out-of-range values.
+        if parsed.port == 0:
+            raise ValueError("invalid port")
+    except ValueError as exc:
+        raise SystemExit(
+            "Invalid --base-url for openai-completions. "
+            "Provide an http:// or https:// URL with a host and a valid port."
+        ) from exc
+    path = parsed.path.rstrip("/")
+    if not path.endswith("/chat/completions"):
+        path += "/chat/completions"
+    return urllib.parse.urlunsplit(parsed._replace(path=path))
+
+
 def extract_error_message(body):
     if not body:
         return ""
@@ -590,7 +616,27 @@ def preflight_model_call(args, metadata):
     if args.skip_preflight:
         print("\n--- Skipping model pre-flight check (--skip-preflight) ---\n")
         return
-    if metadata["api"] != "anthropic-messages":
+    headers = {
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "User-Agent": "install-openclaw-preflight/1.0",
+    }
+    if metadata["api"] == "anthropic-messages":
+        url = anthropic_messages_url(metadata["base_url"])
+        headers.update({"anthropic-version": "2023-06-01", "x-api-key": metadata["api_key"]})
+        send = urllib.request.urlopen
+    elif metadata["api"] == "openai-completions":
+        if not args.base_url:
+            raise SystemExit(
+                "Set --base-url for openai-completions. The billing plan's "
+                "default endpoint uses the Anthropic protocol."
+            )
+        url = openai_chat_completions_url(metadata["base_url"])
+        if url.startswith("http://"):
+            print("Warning: the configured HTTP endpoint uses plaintext. Prefer an HTTPS --base-url.")
+        headers["Authorization"] = f"Bearer {metadata['api_key']}"
+        send = urllib.request.build_opener(_NoChatRedirect()).open
+    else:
         print(
             "\n--- Skipping model pre-flight check "
             f"(unsupported provider api: {metadata['api']}) ---\n"
@@ -598,7 +644,6 @@ def preflight_model_call(args, metadata):
         return
 
     print("\n--- Model endpoint pre-flight check ---\n")
-    url = anthropic_messages_url(metadata["base_url"])
     payload = {
         "model": metadata["model_id"],
         "max_tokens": 1,
@@ -617,15 +662,9 @@ def preflight_model_call(args, metadata):
             url,
             data=body,
             method="POST",
-            headers={
-                "Accept": "application/json",
-                "Content-Type": "application/json",
-                "User-Agent": "install-openclaw-preflight/1.0",
-                "anthropic-version": "2023-06-01",
-                "x-api-key": metadata["api_key"],
-            },
+            headers=headers,
         )
-        with urllib.request.urlopen(request, timeout=args.preflight_timeout) as response:
+        with send(request, timeout=args.preflight_timeout) as response:
             response.read(1024)
     except urllib.error.HTTPError as exc:
         try:
@@ -633,7 +672,10 @@ def preflight_model_call(args, metadata):
         except (OSError, http.client.HTTPException):
             error_body = ""
         message = extract_error_message(error_body)
-        hint = preflight_hint(exc.code, metadata)
+        if metadata["api"] == "openai-completions" and 300 <= exc.code < 400:
+            hint = "Set --base-url to the final chat endpoint. Preflight does not follow redirects."
+        else:
+            hint = preflight_hint(exc.code, metadata)
         detail = f"\n  provider message: {message}" if message else ""
         raise SystemExit(
             "Model pre-flight check failed before writing OpenClaw config.\n"
@@ -1770,7 +1812,10 @@ def parse_args():
     parser.add_argument("--region", default="china")
     parser.add_argument("--provider-id", default="")
     parser.add_argument("--base-url", default="")
-    parser.add_argument("--provider-api", default="anthropic-messages")
+    parser.add_argument(
+        "--provider-api", default="anthropic-messages",
+        help="provider protocol (preflight supports anthropic-messages and openai-completions)",
+    )
     parser.add_argument("--model-id", default="")
     parser.add_argument("--extra-model", action="append", default=[])
 
