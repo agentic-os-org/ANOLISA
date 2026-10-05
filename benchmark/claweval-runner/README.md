@@ -307,6 +307,10 @@ readiness fails or is interrupted, before any handle reaches the caller.
 Shutdown also attempts removal after a failed stop. Cleanup warnings expose
 unreleased resources, and the original startup failure remains visible.
 
+Interactive debug sessions release their acquired sandbox, MCP registration and
+mock services on exit, setup failure or interruption. Cleanup attempts continue
+if one operation fails; warnings identify resources that may need manual cleanup.
+
 ### Select tasks for trial reports
 
 Use repeatable `--task-id` to generate detailed reports for only the requested
