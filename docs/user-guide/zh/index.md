@@ -40,6 +40,8 @@
 
 <!-- navigation:end -->
 
+可[导出基准任务清单](getting-started/task-inventory.md)，以 CSV 格式查看所选任务。
+
 ## 术语速查
 
 | 术语 | 含义 |
