@@ -22,7 +22,7 @@ A curated collection of operational skills for AI Agents, covering system admini
 - **install-claude-code** — Install and configure Claude Code IDE
 - **install-hermes** — Install and configure Hermes Agent (providers, messaging platforms, web UI)
 - **install-qwenpaw** — Deploy QwenPaw AI assistant with DingTalk integration
-- **install-openclaw** — Install and configure OpenClaw
+- **install-openclaw** — Install and configure OpenClaw; gateway ports and runtime timeouts are validated before setup
 - **install-tokenless** — Install and configure Tokenless (LLM token optimization)
 - **qwenpaw-usage** — QwenPaw usage guide
 - **setup-mcp** — Configure MCP servers in Copilot Shell
