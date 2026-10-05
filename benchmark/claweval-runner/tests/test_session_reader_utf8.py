@@ -63,8 +63,8 @@ trace_file = sys.argv[4] if len(sys.argv) > 4 else ""
 
 wanted = {
     "parse_final_reply": ["_parse_assistant_response"],
-    "has_tool_calls": ["_get_last_assistant_has_tool_calls"],
-    "conversation": ["_build_conversation_for_user_agent"],
+    "has_tool_calls": ["_read_user_agent_session", "_get_last_assistant_has_tool_calls"],
+    "conversation": ["_read_user_agent_session", "_build_conversation_for_user_agent"],
     "grading_scores": ["_read_grading_scores"],
 }[scenario]
 source = ast.parse(source_path.read_text(encoding="utf-8"))
