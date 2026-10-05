@@ -310,6 +310,12 @@ ce-runner 使用 openclaw 原生的 MCP 运行时(stdio)向 agent 暴露任务�
 uv run python scripts/prompt_task.py T001zh_email_triage --prompt "查看邮件列表"
 ```
 
+`prompt_task.py` 在提示请求成功后，只返回新增或变化的常规会话 JSONL 文件，
+依据选中 agent 目录内请求前后的文件标识、大小和时间戳快照判断。未变化的历史
+文件及 trajectory 文件不会被当作响应；没有可读的新证据时会明确输出诊断。
+无法观察文件时仍会执行 HTTP 请求。这只验证文件新鲜度；共享同一 agent 目录的
+并发写入无法仅通过这些快照与某个请求唯一关联。
+
 如果只想查看任务定义，不希望启动服务或调用模型，请直接阅读
 `claw-eval/tasks/T001zh_email_triage/task.yaml`。
 
