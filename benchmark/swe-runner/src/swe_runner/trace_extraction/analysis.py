@@ -237,6 +237,7 @@ def analyze_trace_files(
     trim_ratio: float = 0.1,
     trace_files: list[Path] | None = None,
     include_metrics: bool = False,
+    instance_ids: list[str] | None = None,
 ) -> tuple[list[dict[str, str | int]], list[dict[str, str | int]]]:
     """Analyze trace JSON files and return per-trace and per-instance rows."""
     validate_trim_ratio(trim_ratio)
@@ -246,11 +247,22 @@ def analyze_trace_files(
     grouped_counters: dict[str, dict[str, Counter[str]]] = {}
 
     file_iter = _iter_selected_trace_files(trace_files) if trace_files is not None else _iter_trace_files(trace_root)
+    requested = None
+    if instance_ids is not None:
+        if not instance_ids or any(not isinstance(iid, str) or not iid.strip() for iid in instance_ids):
+            raise ExtractionError("Instance selection requires non-empty instance IDs")
+        requested = dict.fromkeys(iid.strip() for iid in instance_ids)
+        # Recorded IDs may share a sanitized directory. Filter the actual ID
+        # after decoding, and skip unrelated directories before opening files.
+        candidates = {name.casefold() for iid in requested for name in (iid, sanitize_path_component(iid))}
+        file_iter = (item for item in file_iter if item[0].casefold() in candidates)
 
     for directory, trace_file in file_iter:
         trace_data = _read_trace_object(trace_file)
 
         instance_id = _trace_instance_id(directory, trace_data, trace_file.parent)
+        if requested is not None and instance_id not in requested:
+            continue
         task_id = trace_data.get("session_id") or trace_file.stem
         model_value = _extract_model_value(trace_data)
         input_tokens = _safe_int(trace_data.get("total_input_tokens"))
@@ -284,6 +296,11 @@ def analyze_trace_files(
                 counters[field].update(_counter_from_mapping(value))
         per_trace_rows.append(row)
         grouped_rows.setdefault(instance_id, []).append(row)
+
+    if requested is not None:
+        missing = [iid for iid in requested if iid not in grouped_rows]
+        if missing:
+            raise ExtractionError(f"No trace files found for instance IDs: {', '.join(missing)}")
 
     per_instance_rows: list[dict[str, str | int]] = []
     for instance_id in sorted(grouped_rows):
