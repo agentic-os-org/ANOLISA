@@ -11,6 +11,9 @@
 
 ### 新增
 
+- 新增 `mysql-admin` Skill，支持 MySQL/MariaDB 实例管理：processlist 与
+  锁等待诊断、死锁分析、连接水位检查、遵循只读优先的慢查询与索引审计、
+  基于 binlog 位点的备份/恢复治理，以及复制与表空间健康检查。（#7980）
 - `redis-admin` 技能：面向运行中的 Redis/Valkey 实例的只读诊断、
   内存与淘汰治理、持久化与 fork 健康检查、复制观察
   （[#7984](https://github.com/agentic-os-org/ANOLISA/issues/7984)）。
