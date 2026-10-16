@@ -68,6 +68,10 @@ name = "redis-admin"
 source = "{datadir}/skills/redis-admin/"
 
 [[adapters.openclaw.skills]]
+name = "mysql-admin"
+source = "{datadir}/skills/mysql-admin/"
+
+[[adapters.openclaw.skills]]
 name = "sysom-agentsight"
 source = "{datadir}/skills/sysom-agentsight/"
 
@@ -169,6 +173,10 @@ source = "{datadir}/skills/kernel-dev/"
 [[adapters.hermes.skills]]
 name = "redis-admin"
 source = "{datadir}/skills/redis-admin/"
+
+[[adapters.hermes.skills]]
+name = "mysql-admin"
+source = "{datadir}/skills/mysql-admin/"
 
 [[adapters.hermes.skills]]
 name = "sysom-agentsight"
