@@ -752,6 +752,10 @@ Qoder IDE and qodercli may cache plugin configuration. Fully restart the IDE aft
 
 For lazy-loaded MCP calls (`tool_name: "mcp_call"`), the Qoder adapter resolves the target tool name from `mcp_context` (`server_name` and `tool_name`) and falls back to `tool_input.toolName` (plus optional `serverName`/`server_name`), keeping bare names under the `mcp__` namespace so they never collide with native file or shell tool categories and always stay on the `api_response` route, while skipping telemetry-only `mcp_list`, `mcp_get`, and `mcp_call` callbacks (`mcp_operation` + `mcp_invocation_path`). Multimodal MCP content-block results pass through unchanged. Text-only MCP content-block arrays wrap bare omission-notice strings as `{"type": "text", "text": "..."}` (with a leading newline when the preceding block lacks one) and return a raw JSON array when net savings hold, while generic structured objects remain serialized as JSON strings.
 
+The Qoder hook wrapper uses the user-local installation only when `HOME` is an
+absolute path. With `HOME` unset, empty, or relative, bundled and system hooks
+remain available; no working-directory-relative user fallback is added.
+
 ### Claude Code
 
 The marketplace plugin takes effect after restarting Claude Code. The install script may also offer a plugin refresh command.
