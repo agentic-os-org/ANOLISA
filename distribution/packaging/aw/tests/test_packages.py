@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
 import shutil
 import subprocess
@@ -18,6 +17,8 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import package
 from common import Cancellation, Cancelled, digest
+
+REPO_ROOT = Path(__file__).resolve().parents[4]
 
 
 class Fixture(unittest.TestCase):
@@ -49,15 +50,13 @@ class Fixture(unittest.TestCase):
             self.binary("src/aw", "aw")
             self.file(
                 "src/aw/packaging/install.mk",
-                (Path(__file__).resolve().parents[4] / "src/aw/packaging/install.mk").read_bytes(),
+                (REPO_ROOT / "src/aw/packaging/install.mk").read_bytes(),
             )
         for name in ("LICENSE", "NOTICE"):
             self.file(name)
         for language in ("en", "zh"):
-            self.file(
-                f"docs/user-guide/{language}/aw/installation.md",
-                b"[guide](configuration.md) [build](../../../../contribute/en/aw/building.md)",
-            )
+            page = f"docs/user-guide/{language}/aw/installation.md"
+            self.file(page, (REPO_ROOT / page).read_bytes())
         for role in ("sec-core", "tokenless"):
             if role in selected:
                 source = "providers/" + ("agent-sec-core" if role == "sec-core" else role)
@@ -76,6 +75,28 @@ class Fixture(unittest.TestCase):
             "x86_64",
             self.cancel,
         )
+
+    def check_readmes(
+        self, archive: tarfile.TarFile, files: dict[str, tarfile.TarInfo]
+    ) -> None:
+        for name, translation, locale, anchor in (
+            ("README.md", "README_zh.md", "", "2-create-configuration"),
+            ("README_zh.md", "README.md", "/zh", "2-生成配置"),
+        ):
+            with self.subTest(readme=name):
+                readme = archive.extractfile(files[name]).read().decode()
+                local = re.findall(r"\]\((?!https?://|#)([^)\s]+)\)", readme)
+                self.assertEqual(local, [translation])
+                for route in (
+                    f"user-guide/aw/#{anchor}",
+                    "user-guide/aw/configuration/",
+                    "user-guide/aw/cli-reference/",
+                    "contribute/aw/building/",
+                    "developer-guide/aw/reference/packages/",
+                ):
+                    self.assertIn(
+                        f"](https://agentic-os.sh{locale}/docs/{route})", readme
+                    )
 
     def check_provider(
         self,
@@ -121,6 +142,7 @@ class ArchiveTests(Fixture):
                     with tarfile.open(path) as archive:
                         root = path.name.removesuffix(".tar.gz")
                         files = {m.name.removeprefix(root + "/"): m for m in archive if m.isfile()}
+                        self.check_readmes(archive, files)
                         self.assertNotIn("aw", files)
                         self.assertFalse(any(name.endswith("manifest.json") for name in files))
                         forbidden = {

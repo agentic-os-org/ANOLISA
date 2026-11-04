@@ -183,14 +183,26 @@ def _readme(repo: Path, language: str) -> str:
     text = text.replace("../../zh/aw/installation.md", "README_zh.md")
     text = text.replace("../../en/aw/installation.md", "README.md")
     locale = "/zh" if language == "zh" else ""
-    for name in ("configuration", "tokenless", "security", "operations", "packages"):
-        text = text.replace(
-            f"]({name}.md)", f"](https://agentic-os.sh{locale}/docs/user-guide/aw/{name}/)"
-        )
-    return text.replace(
-        f"../../../../contribute/{language}/aw/building.md",
-        f"https://agentic-os.sh{locale}/docs/contribute/aw/building/",
-    )
+    docs = f"https://agentic-os.sh{locale}/docs"
+    text = text.replace("](index.md#", f"]({docs}/user-guide/aw/#")
+    for name in (
+        "configuration",
+        "tokenless",
+        "security",
+        "operations",
+        "packages",
+        "cli-reference",
+    ):
+        text = text.replace(f"]({name}.md)", f"]({docs}/user-guide/aw/{name}/)")
+    for source, route in (
+        (f"../../../../contribute/{language}/aw/building.md", "contribute/aw/building"),
+        (
+            f"../../../developer-guide/{language}/aw/reference/packages.md",
+            "developer-guide/aw/reference/packages",
+        ),
+    ):
+        text = text.replace(f"]({source})", f"]({docs}/{route}/)")
+    return text
 
 
 class _Writer:
