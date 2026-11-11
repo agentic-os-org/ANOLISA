@@ -21,6 +21,14 @@ static WATCH_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 /// still be queued when a quiescence check starts. The shortcut is only safe
 /// once those events have had time to drain.
 const REGISTRATION_SETTLE: Duration = Duration::from_millis(250);
+/// A delivery proof must be observed within this window. The proof creates
+/// and immediately unlinks a marker in a private directory watched by the
+/// same shared inotify instance, so a healthy loop forwards the event in
+/// microseconds; not seeing it means the loop is stalled or dead, and a
+/// quiescence gate must fail closed instead of trusting the watermark.
+/// Crucially this takes neither the shared watcher mutex nor a background
+/// worker, so a stalled loop cannot block unrelated registrations.
+const DELIVERY_PROOF_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// A path that is never registered. `unwatch` on it is a pure control
 /// message to notify's event loop: the reply proves the loop finished any
@@ -83,6 +91,8 @@ struct RegistrationState {
     /// One barrier round-trip at a time; a burst of directory events is
     /// covered by the same message.
     barrier_in_flight: AtomicBool,
+    /// Highest delivery-proof marker sequence forwarded by `forward_event`.
+    delivery_proofs: AtomicU64,
     /// After a registration ends, queued events may still be undelivered:
     /// the idle "already quiet => Safe" shortcut stays disabled until this
     /// instant.
@@ -100,6 +110,11 @@ struct RegistrationState {
     /// re-arms the barrier.
     #[cfg(test)]
     gate_sample_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Test-only: `(entered_tx, release_rx)` — when armed, `forward_event`
+    /// signals `entered_tx` and blocks on `release_rx` on the event-loop
+    /// thread, holding the real loop still rather than bypassing marker I/O.
+    #[cfg(test)]
+    loop_hold: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
 }
 
 impl RegistrationState {
@@ -225,6 +240,43 @@ pub(crate) enum ObservationAttempt {
 /// (#8448). `still_current` must re-read the same evidence and reject a
 /// replaced watcher; `settling` only disables the idle shortcut, since
 /// events queued behind a just-finished walk can still be undelivered.
+/// Prove the shared event loop is alive and has drained every event queued
+/// before this call. Returns false when the loop did not answer in time: the
+/// caller must fail closed (the watermark's silence proves nothing then).
+pub(crate) async fn prove_delivery(shared: &SharedWatcher) -> bool {
+    let Some(target) = shared.queue_delivery_proof() else {
+        return false;
+    };
+    let deadline = Instant::now() + DELIVERY_PROOF_TIMEOUT;
+    while shared.delivery_proofs() < target {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    true
+}
+
+/// Require two consecutive delivery proofs, each followed by a short settle
+/// and a watermark re-check: a marker delivered after the quiet window shows
+/// the loop is alive and drained, and re-checking catches events delivered
+/// during the settle.
+pub(crate) async fn prove_delivery_settled<F>(shared: &SharedWatcher, still_quiescent: F) -> bool
+where
+    F: Fn() -> bool,
+{
+    for _ in 0..2 {
+        if !prove_delivery(shared).await {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        if !still_quiescent() {
+            return false;
+        }
+    }
+    true
+}
+
 pub(crate) async fn observe_once<A, F>(
     activity: &AtomicU64,
     settling: A,
@@ -376,6 +428,18 @@ pub(crate) struct SharedWatcher {
     coverage: RwLock<HashMap<PathBuf, RouteCoverage>>,
     /// Live roots being replaced. Mutated under the watcher mutex.
     rollback_roots: Mutex<Vec<PathBuf>>,
+    /// Private directory watched (non-recursively) by the same shared
+    /// inotify instance solely to prove the loop is alive and drained. Held
+    /// for the instance lifetime; creating `proof-<seq>` here produces an
+    /// inotify event ordered after every workspace event queued before it,
+    /// without touching `watcher`.
+    proof_dir: tempfile::TempDir,
+    /// Serializes marker sequence allocation with marker creation so seq
+    /// order matches kernel inotify enqueue order. Never waits for the event
+    /// loop and never takes `self.watcher`.
+    proof_io: Mutex<()>,
+    /// Monotonic marker sequence assigned by `queue_delivery_proof`.
+    proof_seq: AtomicU64,
 }
 
 /// Per-route kernel-coverage state: whether coverage is currently known
@@ -444,15 +508,19 @@ impl SharedWatcher {
         let callback_overflows = Arc::clone(&queue_overflows);
         let callback_registration = Arc::clone(&registration);
         let callback_control = Arc::clone(&control);
+        let proof_dir = tempfile::tempdir()
+            .map_err(|e| anyhow::anyhow!("Failed to create watcher proof dir: {}", e))?;
+        let callback_proof_dir = proof_dir.path().to_path_buf();
         // A registered symlink root is still watched. Do not follow links
         // inside it: an alias to another workspace can steal its event path.
-        let watcher = RecommendedWatcher::new(
+        let mut watcher = RecommendedWatcher::new(
             move |res: notify::Result<Event>| {
                 forward_event(
                     &callback_routes,
                     &callback_overflows,
                     &callback_registration,
                     &callback_control,
+                    Some(&callback_proof_dir),
                     activity_now_ms(),
                     res,
                 )
@@ -460,6 +528,12 @@ impl SharedWatcher {
             notify::Config::default().with_follow_symlinks(false),
         )
         .map_err(|e| anyhow::anyhow!("Failed to init notify watcher: {}", e))?;
+        // Arm the proof directory once while `watcher` is still owned locally
+        // (a healthy loop at init), so no later proof ever needs the mutex.
+        // A non-recursive watch covers the markers created directly in it.
+        watcher
+            .watch(proof_dir.path(), RecursiveMode::NonRecursive)
+            .map_err(|e| anyhow::anyhow!("Failed to watch proof dir: {}", e))?;
         let watcher = Arc::new(Mutex::new(watcher));
         let _ = control.set(Arc::downgrade(&watcher));
         Ok(Self {
@@ -470,6 +544,9 @@ impl SharedWatcher {
             control,
             coverage: RwLock::new(HashMap::new()),
             rollback_roots: Mutex::new(Vec::new()),
+            proof_dir,
+            proof_io: Mutex::new(()),
+            proof_seq: AtomicU64::new(0),
         })
     }
 
@@ -509,6 +586,57 @@ impl SharedWatcher {
         arm_registration_barrier(&self.registration, &self.control, next);
     }
 
+    /// Queue an in-band delivery proof on the shared inotify instance.
+    ///
+    /// Creating `proof-<seq>` in our private proof directory produces an
+    /// inotify event on the same descriptor and event-loop thread that
+    /// forwards every workspace event. Once `forward_event` records that
+    /// sequence, every workspace event queued before it has been delivered
+    /// and its watermark stamped — so liveness and drain are proven together.
+    /// Unlike an `unwatch` control message, this never acquires `watcher` and
+    /// never spawns a worker: a stalled loop simply leaves the marker
+    /// undelivered until the caller's timeout, with no mutex held hostage.
+    ///
+    /// `proof_io` serializes sequence allocation with marker creation: the
+    /// kernel delivers inotify events in enqueue order, so a later caller
+    /// cannot overtake an earlier one between allocating its seq and writing
+    /// its marker (#17303 P2). The marker is unlinked immediately after the
+    /// write — notify 8.2.2 builds the event path from the inotify buffer, so
+    /// the queued event still carries the name — and leftover markers are
+    /// swept on each call, keeping disk usage bounded (#17303 P1).
+    fn queue_delivery_proof(&self) -> Option<u64> {
+        let _io = self.proof_io.lock().unwrap_or_else(|err| err.into_inner());
+        let seq = self.proof_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        // Best-effort sweep of any markers a cancelled/failed proof left.
+        if let Ok(entries) = std::fs::read_dir(self.proof_dir.path()) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if name.to_string_lossy().starts_with("proof-") {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+        let marker = self.proof_dir.path().join(format!("proof-{seq}"));
+        std::fs::write(&marker, b"").ok()?;
+        let _ = std::fs::remove_file(&marker);
+        Some(seq)
+    }
+
+    fn delivery_proofs(&self) -> u64 {
+        self.registration.delivery_proofs.load(Ordering::Acquire)
+    }
+
+    /// Re-arm the proof directory's non-recursive watch after a recursive
+    /// unwatch that may have prefix-stripped its descriptor. notify 8.2.2
+    /// removes descendant descriptors on an ancestor unwatch, so a workspace
+    /// overlapping (or containing) `TMPDIR` would otherwise kill the proof
+    /// watch and make unrelated idle workspaces time out (#17303 P1).
+    fn ensure_proof_watch(&self, watcher: &mut RecommendedWatcher, released_root: &Path) {
+        if overlaps(self.proof_dir.path(), released_root) {
+            let _ = watcher.watch(self.proof_dir.path(), RecursiveMode::NonRecursive);
+        }
+    }
+
     /// Simulate a barrier whose thread could not be spawned: a walk is on the
     /// books and nothing is in flight to cover it.
     #[cfg(test)]
@@ -519,6 +647,29 @@ impl SharedWatcher {
         self.registration
             .barrier_in_flight
             .store(false, Ordering::Release);
+    }
+
+    /// Test-only: arm a one-shot hold on the real event-loop thread. Returns
+    /// `entered_rx` (signals when `forward_event` is blocked) and
+    /// `release_tx` (unblocks it).
+    #[cfg(test)]
+    pub(crate) fn hold_delivery_loop_for_test(
+        &self,
+    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *self
+            .registration
+            .loop_hold
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = Some((entered_tx, release_rx));
+        (entered_rx, release_tx)
+    }
+
+    /// Test-only: whether the shared watcher mutex is currently uncontended.
+    #[cfg(test)]
+    pub(crate) fn try_lock_watcher_for_test(&self) -> bool {
+        self.watcher.try_lock().is_ok()
     }
 
     /// Current settle state of the shared instance.
@@ -639,6 +790,7 @@ impl SharedWatcher {
                 "cannot detach write watches for {root:?}: {error}"
             ));
         }
+        self.ensure_proof_watch(&mut watcher, root);
         Ok(RollbackWatchPause {
             shared: Arc::clone(self),
             root: root.to_path_buf(),
@@ -863,6 +1015,7 @@ impl SharedWatcher {
                 }
             }
         }
+        self.ensure_proof_watch(watcher, root);
     }
 
     fn add_route(
@@ -1029,6 +1182,7 @@ fn forward_event(
     queue_overflows: &AtomicU64,
     registration: &Arc<RegistrationState>,
     control: &Arc<OnceLock<Weak<Mutex<RecommendedWatcher>>>>,
+    proof_dir: Option<&Path>,
     now_ms: u64,
     res: notify::Result<Event>,
 ) {
@@ -1039,6 +1193,46 @@ fn forward_event(
             return;
         }
     };
+    // In-band delivery proof: `proof-<seq>` markers live in a private
+    // directory on this same shared instance, so recording the highest
+    // forwarded sequence proves the loop processed every event queued before
+    // it. Proof events are excluded from workspace routing entirely: a
+    // watched ancestor of TMPDIR must never see our own proof as activity.
+    let proof_dir = proof_dir.filter(|dir| !dir.as_os_str().is_empty());
+    if proof_dir.is_some_and(|dir| {
+        event
+            .paths
+            .iter()
+            .any(|path| path.strip_prefix(dir).is_ok())
+    }) {
+        // Test-only: hold the actual event-loop thread still.
+        #[cfg(test)]
+        if let Some((entered_tx, release_rx)) = registration
+            .loop_hold
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .take()
+        {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        }
+        let dir = proof_dir.expect("checked above");
+        for path in &event.paths {
+            if let Ok(rest) = path.strip_prefix(dir) {
+                if let Some(seq) = rest
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .and_then(|name| name.strip_prefix("proof-"))
+                    .and_then(|seq| seq.parse::<u64>().ok())
+                {
+                    registration
+                        .delivery_proofs
+                        .fetch_max(seq, Ordering::AcqRel);
+                }
+            }
+        }
+        return;
+    }
     if event.need_rescan() {
         // notify surfaces inotify IN_Q_OVERFLOW as
         // Ok(EventKind::Other) carrying Flag::Rescan — it never reaches the
@@ -1200,6 +1394,11 @@ static SHARED_WATCHER: WatcherCache = WatcherCache::new();
 #[cfg(test)]
 std::thread_local! {
     static SHARED_WATCHER: WatcherCache = const { WatcherCache::new() };
+}
+
+#[cfg(test)]
+pub(crate) fn ensure_shared_watcher_for_test() -> anyhow::Result<()> {
+    shared_watcher().map(|_| ())
 }
 
 fn shared_watcher() -> anyhow::Result<Arc<SharedWatcher>> {
@@ -1429,7 +1628,20 @@ impl WorkspaceWatcher {
         )
         .await
         {
-            ObservationAttempt::Quiet => true,
+            ObservationAttempt::Quiet => {
+                // The window was silent, but silence only counts once the
+                // loop proves it is alive and drained: under CPU starvation
+                // the forwarder can be starved for the whole window while
+                // writes queue up, and trusting that silence would approve a
+                // snapshot of a live workspace.
+                prove_delivery_settled(&self.shared, || {
+                    quiescent_after(
+                        self.last_activity_ms.load(Ordering::Acquire),
+                        activity_now_ms(),
+                    ) && self.quiescence_evidence_is_current(evidence)
+                })
+                .await
+            }
             ObservationAttempt::Active | ObservationAttempt::Unstable => false,
         }
     }
@@ -1521,6 +1733,7 @@ mod tests {
             &overflows,
             &registration,
             &control,
+            None,
             now_ms,
             Ok(event),
         );
@@ -1819,6 +2032,7 @@ mod tests {
             &overflows,
             &registration,
             &control,
+            None,
             5_000,
             overflow,
         );
@@ -1837,7 +2051,15 @@ mod tests {
 
         // Ordinary unrelated events must not count as overflows.
         let other = Ok(Event::new(EventKind::Other));
-        forward_event(&routes, &overflows, &registration, &control, 6_000, other);
+        forward_event(
+            &routes,
+            &overflows,
+            &registration,
+            &control,
+            None,
+            6_000,
+            other,
+        );
         assert_eq!(overflows.load(Ordering::Relaxed), 1);
         assert_eq!(ws_a.load(Ordering::Acquire), 5_000);
     }
@@ -1888,6 +2110,126 @@ mod tests {
             2,
             "init must run exactly twice (fail, then succeed)"
         );
+    }
+
+    /// Wait for the just-started watcher's registration settle to finish so a
+    /// quiescence check reaches the delivery proof instead of returning early.
+    async fn wait_for_registration_quiet(shared: &Arc<SharedWatcher>) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while delivery_paused(shared) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "registration never became quiet"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    async fn wait_for_loop_hold(entered: std::sync::mpsc::Receiver<()>) {
+        tokio::task::spawn_blocking(move || {
+            entered
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("the event loop must enter the hold on the proof marker")
+        })
+        .await
+        .expect("wait task");
+    }
+
+    #[tokio::test]
+    async fn quiescence_fails_closed_when_the_delivery_loop_cannot_be_proven() {
+        // A quiet watermark proves nothing while the shared event loop is not
+        // answering: under CPU starvation the forwarder can be starved for
+        // the whole window while writes queue up (observed as a `Safe` verdict
+        // with 150+ writes in flight, and a watermark that never advanced).
+        // Hold the real event-loop thread on the proof marker to simulate that
+        // stalled loop.
+        let root = tempfile::tempdir().unwrap();
+        let watcher = Arc::new(WorkspaceWatcher::start(root.path()).expect("arm watch"));
+        let shared = Arc::clone(watcher.shared());
+        wait_for_registration_quiet(&shared).await;
+        let (entered, release) = shared.hold_delivery_loop_for_test();
+        // Keep `watcher` alive outside the task: dropping the last handle
+        // while the loop is held would block on `unwatch`'s reply.
+        let check_watcher = Arc::clone(&watcher);
+        let check = tokio::spawn(async move { check_watcher.check_quiescent().await });
+        wait_for_loop_hold(entered).await;
+        let verdict = tokio::time::timeout(std::time::Duration::from_secs(10), check)
+            .await
+            .expect("the gate must not hang on a stalled loop")
+            .expect("check task");
+        let _ = release.send(());
+        assert!(
+            !verdict,
+            "a delivery loop that cannot be proven alive must fail closed"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_delivery_proof_does_not_hold_the_watcher_mutex() {
+        // #17303 review (P2): hold the real event loop and verify the gate
+        // fails closed while `watcher` is still acquirable; then release and
+        // verify unrelated registration/unregistration and quiescence recover.
+        let root = tempfile::tempdir().unwrap();
+        let watcher = Arc::new(WorkspaceWatcher::start(root.path()).expect("arm watch"));
+        let shared = Arc::clone(watcher.shared());
+        wait_for_registration_quiet(&shared).await;
+        let (entered, release) = shared.hold_delivery_loop_for_test();
+        let check_watcher = Arc::clone(&watcher);
+        let check = tokio::spawn(async move { check_watcher.check_quiescent().await });
+        wait_for_loop_hold(entered).await;
+        assert!(
+            shared.try_lock_watcher_for_test(),
+            "a stalled delivery proof must not hold the shared watcher mutex"
+        );
+        let verdict = tokio::time::timeout(std::time::Duration::from_secs(10), check)
+            .await
+            .expect("the gate must not hang on a stalled loop")
+            .expect("check task");
+        assert!(!verdict, "the stalled proof must fail closed");
+
+        release.send(()).unwrap();
+        // With the loop released, unrelated registrations and quiescence work.
+        let other = tempfile::tempdir().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let other_watcher = WorkspaceWatcher::start(other.path())
+                .expect("unrelated registration must recover after the loop resumes");
+            assert!(other_watcher.check_quiescent().await);
+            drop(other_watcher);
+        })
+        .await
+        .expect("unrelated watcher operation did not recover after release");
+    }
+
+    #[tokio::test]
+    async fn delivery_proofs_do_not_accumulate_markers() {
+        // #17303 review (P1): repeated proofs and a timed-out proof must not
+        // leave marker files in the private proof directory.
+        let root = tempfile::tempdir().unwrap();
+        let watcher = WorkspaceWatcher::start(root.path()).expect("arm watch");
+        for _ in 0..12 {
+            assert!(prove_delivery(watcher.shared()).await);
+        }
+        let count = || {
+            std::fs::read_dir(watcher.shared().proof_dir.path())
+                .unwrap()
+                .count()
+        };
+        assert_eq!(count(), 0, "successful proofs must not leave markers");
+
+        let (entered, release) = watcher.shared().hold_delivery_loop_for_test();
+        let check = tokio::spawn({
+            let shared = Arc::clone(watcher.shared());
+            async move { prove_delivery(&shared).await }
+        });
+        wait_for_loop_hold(entered).await;
+        assert!(
+            !tokio::time::timeout(std::time::Duration::from_secs(5), check)
+                .await
+                .expect("proof must time out, not hang")
+                .expect("proof task")
+        );
+        let _ = release.send(());
+        assert_eq!(count(), 0, "a timed-out proof must not leave markers");
     }
 
     /// A real SharedWatcher for cache tests: a valid notify watcher with no
