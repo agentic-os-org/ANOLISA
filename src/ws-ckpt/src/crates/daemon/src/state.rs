@@ -1795,7 +1795,29 @@ impl DaemonState {
             )
             .await
             {
-                crate::fs_watcher::ObservationAttempt::Quiet => return Quiescence::Safe,
+                crate::fs_watcher::ObservationAttempt::Quiet => {
+                    // A silent window is evidence only when the shared event
+                    // loop answers a control message: under CPU starvation
+                    // the forwarder can be starved for the whole window while
+                    // writes queue up, and trusting that silence would report
+                    // a live workspace as quiescent.
+                    // Liveness alone is not drain: the proof also re-checks
+                    // the watermark after its reply settles, so events that
+                    // were queued behind the control message fail the window.
+                    let proven = crate::fs_watcher::prove_delivery_settled(&shared, || {
+                        crate::fs_watcher::quiescent_after(
+                            activity.load(std::sync::atomic::Ordering::Acquire),
+                            crate::fs_watcher::activity_now_ms(),
+                        ) && still_current()
+                    })
+                    .await;
+                    if proven {
+                        return Quiescence::Safe;
+                    }
+                    if last_attempt {
+                        return Quiescence::Writing;
+                    }
+                }
                 crate::fs_watcher::ObservationAttempt::Active => return Quiescence::Writing,
                 // The window overlapped a write, a registration walk, or a
                 // coverage change: its silence proves nothing (#7592, #8448).
@@ -4849,6 +4871,10 @@ mod tests {
             fs::write(&file, "original").unwrap();
         };
         create_tree();
+        // The shared instance owns one permanent watch for its in-band
+        // delivery-proof directory; initialize it before the baseline so the
+        // assertions below count only the workspace's own descriptors.
+        crate::fs_watcher::ensure_shared_watcher_for_test().unwrap();
         let baseline = inotify_watch_count();
         let state = DaemonState::new(test_config(), test_backend(), test_state_dir());
         for (id, path) in workspaces {
@@ -5204,6 +5230,54 @@ mod tests {
         assert!(
             start.elapsed() >= Duration::from_millis(QUIET_WINDOW_MS),
             "a reply after sampling must force a full quiet window"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stalled_delivery_loop_is_not_reported_as_quiescent() {
+        // The load-only flake this gates: with the shared event loop starved,
+        // the watermark stays stale while writes queue up, and the gate used
+        // to report `Safe` for a live workspace. Holding the proof reply
+        // simulates that stall; the gate must fail closed instead.
+        let (_root, state, anchor) = watcher_fixture();
+        let watcher =
+            crate::fs_watcher::WorkspaceWatcher::start(&anchor).expect("arm initial watch");
+        let shared = std::sync::Arc::clone(watcher.shared());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while crate::fs_watcher::delivery_paused(&shared) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "registration never became quiet"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let (entered, release) = shared.hold_delivery_loop_for_test();
+        state.register_watcher("ws".to_string(), watcher);
+        // Keep `state` alive outside the task: dropping it while the loop is
+        // held would block on `unwatch`'s reply.
+        let state = std::sync::Arc::new(state);
+        let check_state = std::sync::Arc::clone(&state);
+        let check = tokio::spawn(async move {
+            check_state
+                .check_workspace_quiescent("ws", Some(&anchor))
+                .await
+        });
+        tokio::task::spawn_blocking(move || {
+            entered
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("the event loop must enter the hold on the proof marker")
+        })
+        .await
+        .expect("wait task");
+        let verdict = tokio::time::timeout(std::time::Duration::from_secs(10), check)
+            .await
+            .expect("the gate must not hang on a stalled loop")
+            .expect("check task");
+        let _ = release.send(());
+        assert_eq!(
+            verdict,
+            Quiescence::Writing,
+            "an unprovable delivery loop must not be reported as quiescent"
         );
     }
 
