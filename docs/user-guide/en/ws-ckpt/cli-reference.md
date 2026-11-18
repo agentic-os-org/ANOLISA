@@ -133,6 +133,48 @@ ws-ckpt config -w /home/user/projects/my-project --enable-auto-cleanup --auto-cl
 If the daemon returns an unexpected reply, the text rollback preview exits
 nonzero and reports the error on stderr.
 
+### Creating an independent workspace from a snapshot
+
+`fork` copies one snapshot into a new workspace that has its own writable
+subvolume. The source workspace and the fork never see each other's writes, and
+the fork starts with a pinned `fork-initial` checkpoint so it can be rolled back
+to its starting point.
+
+```bash
+# Fork a snapshot into a new workspace; the parent directory must exist and
+# the destination must not exist yet
+ws-ckpt fork -w /home/user/projects/my-project -s snap-001 \
+  --destination /home/user/projects/my-project-variant
+
+# Machine-readable output, including the source workspace and snapshot
+ws-ckpt fork -w /home/user/projects/my-project -s snap-001 \
+  --destination /home/user/projects/my-project-variant --format json
+
+# Show the fork provenance around a workspace
+ws-ckpt tree -w /home/user/projects/my-project-variant
+
+# Walk to the root and show every descendant
+ws-ckpt tree -w /home/user/projects/my-project-variant --all --format json
+```
+
+Each fork records its source in `fork-origin.json` beside the new workspace's
+snapshot index. `tree` reads those records and shows the target, its parent, its
+siblings and its direct children; `--all` shows the whole tree under the root.
+Unreadable provenance becomes a warning instead of an error, and a provenance
+cycle is reported as an error instead of looping. Removing a workspace that other
+forks name as their source re-points those forks at its own source, so the chain
+stays connected and `tree --all` still reaches them; the dropped hop stays in the
+record and `tree` keeps showing it. Forking the same snapshot
+concurrently is supported: exactly one fork owns a destination, and a losing fork
+fails without touching the winner's registration.
+
+The destination appears only after the workspace is complete, so a reader that
+resolves it never sees a half-prepared fork, and a fork that fails before
+publishing deletes only data nobody could have written to. `--format json`
+prints one object, including `elapsed_secs`; if the fork succeeded but its
+registration could not be persisted, the object's `warnings` array says so
+instead of reporting a clean success.
+
 ### Checkpoint JSON output
 
 `ws-ckpt checkpoint --json` writes one JSON object to stdout. Without
