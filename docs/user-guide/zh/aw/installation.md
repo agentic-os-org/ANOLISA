@@ -24,8 +24,9 @@
 | `aw-core` | AW 命令行工具（`aw`） |
 | `aw-provider-sec-core` | 安全检查 Provider 桥接程序（不含后端二进制） |
 | `aw-provider-tokenless` | 工具输出压缩与命令改写 Provider 桥接程序（不含后端二进制） |
+| `aw-provider-ws-ckpt` | 提交输入时创建工作区快照，随包提供 ws-ckpt Skill 和 Qoder 模板 |
 
-Tokenless CLI 与 `agent-sec-core` CLI/daemon 请从各自组件发布件或 OS 软件包单独安装。
+Tokenless CLI 与 `agent-sec-core` CLI/daemon 请从各自组件发布件或 OS 软件包单独安装。使用 ws-ckpt 时，选择 `SHA256SUMS` 中列有 `aw-provider-ws-ckpt` 的发布版本或候选产物，并单独安装后端。
 
 ## 安装
 
@@ -92,5 +93,5 @@ export AW_EXTENSION_PREFIX="$HOME/.local/lib/aw/extensions"
 ## 配置并开始使用
 
 1. 按[快速入门](index.md#2-生成配置)生成空策略初始配置、启动 Qoder、验证工具调用并停止服务。
-2. 需要启用 Provider 时，继续阅读 [Tokenless](tokenless.md) 或[安全检查](security.md)。
+2. 需要启用 Provider 时，继续阅读 [Tokenless](tokenless.md)、[安全检查](security.md)或 [ws-ckpt 工作区快照](../../../../providers/ws-ckpt/README_zh.md#安装-provider-归档)。
 3. 配置其他 Agent 见[配置与启动](configuration.md)，完整命令参数见 [CLI 命令参考](cli-reference.md)。

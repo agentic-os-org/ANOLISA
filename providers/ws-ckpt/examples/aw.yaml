@@ -2,7 +2,7 @@
 # Interactive Hermes uses the native ws-ckpt plugin.
 # Install it with: ws-ckpt plugin install --runtime hermes
 # Bind from the Skill after startup. For unattended setup, bind a workspace in advance.
-#   aw-provider-ws-ckpt bind --agent qoder --workspace /absolute/path/to/workspace
+#   /absolute/path/to/aw-provider-ws-ckpt bind --agent qoder --workspace /absolute/path/to/workspace
 # Run from outside that workspace.
 #   PATH="/opt/bin:$PATH" aw run --config aw.yaml --agent qoder
 # The first input.submit checks and installs the configured Skill. The Agent's
@@ -29,8 +29,8 @@ spec:
   # Under one account, ws-ckpt shares the workspace binding for the same target
   # name across AW configuration files. Use distinct names (qoder-project-a and
   # qoder-project-b) for independent bindings and automatic snapshot switches.
-  # Use the chosen name in aw run --agent, Provider bind --agent,
-  # WS_CKPT_AW_TARGET, and the Provider's skills mapping below.
+  # Rename the spec.agents target key and use the same name in aw run --agent,
+  # Provider bind --agent, WS_CKPT_AW_TARGET, and the Provider's skills mapping below.
   agents:
     qoder:
       adapter: qoder

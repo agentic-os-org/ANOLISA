@@ -13,12 +13,13 @@ ANOLISA/
 │   └── aw-provider/         # 通用协议与准入
 └── providers/               # 各实现独立 workspace
     ├── agent-sec-core/
-    └── tokenless/
+    ├── tokenless/
+    └── ws-ckpt/
 ```
 
 - 组件 owner 负责 Provider 的代码、测试、依赖与发布。
 - OS 发行方负责选择兼容版本、校验来源并交付安装包与升级路径。
-- 现有内置二进制保留名称 `aw-provider-sec-core` 与 `aw-provider-tokenless`。详见[架构边界](../../../../../src/aw/docs/design/zh/architecture-boundaries.md)。
+- 现有内置二进制保留名称 `aw-provider-sec-core`、`aw-provider-tokenless` 和 `aw-provider-ws-ckpt`。详见[架构边界](../../../../../src/aw/docs/design/zh/architecture-boundaries.md)。
 
 ## 构建并挂接独立 Provider
 
@@ -176,12 +177,14 @@ cargo build --locked --manifest-path providers/agent-sec-core/Cargo.toml
 cargo test --locked --manifest-path providers/agent-sec-core/Cargo.toml
 cargo build --locked --manifest-path providers/tokenless/Cargo.toml
 cargo test --locked --manifest-path providers/tokenless/Cargo.toml
+cargo build --locked --manifest-path providers/ws-ckpt/Cargo.toml
+cargo test --locked --manifest-path providers/ws-ckpt/Cargo.toml
 ```
 
-构建独立 `core`、`sec-core`、`tokenless` 归档：
+构建独立 `core`、`sec-core`、`tokenless`、`ws-ckpt` 归档：
 
 ```bash
-make -C distribution aw-packages VERSION=0.3.0 COMPONENTS='core sec-core tokenless' OUTPUT="$PWD/target/aw-packages"
+make -C distribution aw-packages VERSION=0.3.0 COMPONENTS='core sec-core tokenless ws-ckpt' OUTPUT="$PWD/target/aw-packages"
 ```
 
 说明：仓内 Rust workspace 当前引用本地 AW crate（Tokenless 组合测试另依赖 `sec-core` 桥接库），仓外独立 Rust 构建将在后续 SDK 发布后开放。

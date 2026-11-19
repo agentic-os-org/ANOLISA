@@ -2,11 +2,19 @@
 
 [English](../../en/ws-ckpt/framework-integration.md)
 
-先安装[服务和 CLI](installation.md)，再由实际 Agent 用户注册插件。
-选择 OpenClaw（>= 2026.4.24）或 Hermes。受保护工作区不能是 Agent 启动目录或其父目录，
+先安装[服务和 CLI](installation.md)。受保护工作区不能是 Agent 启动目录或其父目录，
 详见[工作区路径限制](troubleshooting.md#重要注意事项)。
 
+## 通过 AW 自动拍快照
+
+通过 AW 启动 Qoder 后，ws-ckpt Provider 可以在 `input.submit` 时拍快照，保存 Qoder
+处理输入前的工作区状态。按[Provider 归档指南](../../../../providers/ws-ckpt/README_zh.md#安装-provider-归档)
+安装 Provider，并用随包模板启动 Qoder。自动快照默认关闭。Qoder 发现随包提供的
+Skill 后，即可通过它绑定工作区并开启自动快照。
+
 ## 插件安装
+
+使用 OpenClaw（>= 2026.4.24）或 Hermes 时，由实际 Agent 用户注册插件。
 
 **使用 OpenClaw 2026.8.1 至 2026.9.3 时，请在安装插件前**升级到 2026.9.4 或更高版本，
 或在 `~/.openclaw/ws-ckpt.json` 中将 `workspace` 设为 OpenClaw 从未登记过的独立项目目录。

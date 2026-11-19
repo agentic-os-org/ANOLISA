@@ -3,7 +3,7 @@
 [中文版](README_zh.md)
 
 Build independent AW core archives, Provider extension archives, matched SDK candidate sets, and offline RPMs from a clean Linux Git checkout.
-Backend binaries (`agent-sec-core` and `tokenless`) are delivered separately by their component owners; AW packages deliver only the AW core CLI and Provider bridges.
+Backend binaries (`agent-sec-core`, `tokenless`, and `ws-ckpt`) are delivered separately by their component owners; AW packages deliver only the AW core CLI and Provider bridges.
 
 ## Directory layout
 
@@ -15,7 +15,7 @@ aw/
 ├── common.py                      # Bounded commands, cancellation and copying
 ├── core.Makefile                  # Archive install entry; reuses AW install.mk
 ├── build-integration.sh           # Explicit backend build entry for acceptance
-├── integration.py                 # Build sec-core and Tokenless
+├── integration.py                 # Build sec-core, Tokenless and ws-ckpt
 ├── templates/                     # Policy data with explicit program paths
 └── tests/                         # Build selection and archive/install fixtures
 ```
@@ -24,11 +24,11 @@ aw/
 
 Prerequisites: clean Linux Git checkout on one unchanged commit, Rust 1.97.1, Python 3.9+, and an empty absolute output directory.
 
-1. Run the archive assembly target with explicit `VERSION`, `COMPONENTS` (`core`, `sec-core`, `tokenless`), and `OUTPUT`.
+1. Run the archive assembly target with explicit `VERSION`, `COMPONENTS` (`core`, `sec-core`, `tokenless`, `ws-ckpt`), and `OUTPUT`.
 
    ```bash
    make -C distribution aw-packages VERSION=0.3.0 \
-     COMPONENTS='core sec-core tokenless' OUTPUT="$PWD/target/aw-packages"
+     COMPONENTS='core sec-core tokenless ws-ckpt' OUTPUT="$PWD/target/aw-packages"
    ```
 
    `VERSION` labels the generated archives; it does not check out a different Git revision.
@@ -47,14 +47,14 @@ Prerequisites: clean Linux Git checkout on one unchanged commit, Rust 1.97.1, Py
 | Archive | Contents | Install entry |
 | --- | --- | --- |
 | `core` | `bin/aw`, installation Makefile, license and source metadata | `make PREFIX=... AWPRJ=... DESTDIR=... install` |
-| `sec-core`, `tokenless` | `package.json`, bridge binary and resources in `payload/`, policy templates (no backend binaries) | Existing `aw` CLI (`aw install --bundle ...`) |
+| `sec-core`, `tokenless`, `ws-ckpt` | `package.json`, bridge binary and resources in `payload/`, policy templates (no backend binaries) | Existing `aw` CLI (`aw install --bundle ...`) |
 
-Policy templates accept `PROVIDERS_DIR` (the root directory containing the `sec-core` and `tokenless` Provider directories) plus `SEC_CORE_CLI`, `TOKENLESS_CLI`, and `SOCKET`. This supports `AWPRJ` namespaces and separate core/Provider prefixes.
+Policy templates accept `PROVIDERS_DIR` (the root directory containing the installed Provider directories) plus `SEC_CORE_CLI`, `TOKENLESS_CLI`, `WS_CKPT_CLI`, and `SOCKET` as applicable. This supports `AWPRJ` namespaces and separate core/Provider prefixes.
 
 If you need backend binaries for native integration acceptance, build them through the separate backend target (ordinary package assembly does not invoke it):
 
 ```bash
-make -C distribution aw-integration-backends BACKENDS='sec-core tokenless'
+make -C distribution aw-integration-backends BACKENDS='sec-core tokenless ws-ckpt'
 ```
 
 See the [source build guide](../../../contribute/en/aw/building.md) and [installation guide](../../../docs/user-guide/en/aw/installation.md).
