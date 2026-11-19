@@ -6,6 +6,7 @@ on:
     paths:
       - 'src/aw/**'
       - 'providers/**'
+      - 'src/ws-ckpt/src/skills/ws-ckpt/**'
       - 'src/tokenless/**'
       - 'distribution/packaging/aw/**'
       - 'distribution/Makefile'
@@ -17,6 +18,7 @@ on:
       - '.github/workflows/aw-ci.yml'
       - 'src/aw/**'
       - 'providers/**'
+      - 'src/ws-ckpt/src/skills/ws-ckpt/**'
       - 'src/tokenless/**'
       - 'distribution/packaging/aw/**'
       - 'distribution/Makefile'
@@ -66,6 +68,7 @@ jobs:
       selected: ${{ steps.scope.outputs.selected }}
       tokenless: ${{ steps.scope.outputs.tokenless }}
       adapters: ${{ steps.scope.outputs.adapters }}
+      ws_ckpt: ${{ steps.scope.outputs.ws_ckpt }}
       candidate_sha: ${{ steps.scope.outputs.candidate_sha }}
     steps:
       - uses: actions/checkout@v4
@@ -134,12 +137,14 @@ jobs:
             providers/agent-sec-core
             providers/ask
             providers/tokenless
+            providers/ws-ckpt
           # Main warms the dependency cache; PRs avoid uploading disposable caches.
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: Run AW checks
         id: checks
         env:
           AW_ADAPTER_TESTS: ${{ needs.scope.outputs.adapters }}
+          AW_CHECK_WS_CKPT: ${{ needs.scope.outputs.ws_ckpt }}
           CARGO_TARGET_DIR: ${{ github.workspace }}/src/aw/target/cargo-contracts
           CHECK_MODE: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && 'daily' || 'check' }}
         run: '"${pythonLocation}/bin/python3" src/aw/scripts/check.py "$CHECK_MODE"'
