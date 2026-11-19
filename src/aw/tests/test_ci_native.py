@@ -541,7 +541,7 @@ class NativeTests(GateFixture):
             verify_case(case, output, self.root)
 
     def test_summary_rechecks_results_instead_of_trusting_passed_status(self) -> None:
-        outcomes = {name: "success" for name in ("plan", "packages", "native")}
+        outcomes = {name: "success" for name in ("plan", "packages", "ws-ckpt-btrfs", "native")}
         for agent, case in self.custom_cases():
             self.reports()
             path = self.root / agent / case["results"][0]["file"]
@@ -558,7 +558,7 @@ class NativeTests(GateFixture):
         self.assertFalse(summarize(self.manifest, self.root, "a" * 40, outcomes)[1])
 
     def test_missing_stale_skipped_or_failed_evidence_rejects_nightly(self) -> None:
-        outcomes = {name: "success" for name in ("plan", "packages", "native")}
+        outcomes = {name: "success" for name in ("plan", "packages", "ws-ckpt-btrfs", "native")}
         self.reports()
         text, passed = summarize(self.manifest, self.root, "a" * 40, outcomes)
         self.assertTrue(passed)
