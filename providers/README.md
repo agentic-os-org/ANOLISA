@@ -12,6 +12,7 @@ AW framework and protocol crates stay in `../src/aw/crates/`.
 | [sec-core](agent-sec-core/README.md) | Code, PII, Skill, and Bash sandbox checks | First-party sec-core CLI/daemon |
 | [Tokenless](tokenless/README.md) | Tool output compression and command suggestions | Separately installed Tokenless CLI |
 | [compress2file](compress2file/README.md) | Pre-compaction snapshots and metadata | Standalone Python 3 example |
+| [ws-ckpt](ws-ckpt/README.md) | Workspace snapshots on input submission | Separately installed ws-ckpt CLI and daemon |
 
 ## Choose a hosting and delivery path
 
@@ -45,10 +46,10 @@ OS distributors select compatible framework, Provider, and backend versions, val
 
 Current build boundary: the bundled Rust Providers (`agent-sec-core` and `tokenless`) currently reference local AW crates in this repository, and Tokenless composition tests also use the `sec-core` bridge. Standalone out-of-tree Rust builds require future SDK publication.
 
-To assemble independent `core`, `sec-core`, and `tokenless` archives from a clean checkout, run:
+To assemble independent `core`, `sec-core`, `tokenless`, and `ws-ckpt` archives from a clean checkout, run:
 
 ```bash
-make -C distribution aw-packages VERSION=0.3.0 COMPONENTS='core sec-core tokenless' OUTPUT="$PWD/target/aw-packages"
+make -C distribution aw-packages VERSION=0.3.0 COMPONENTS='core sec-core tokenless ws-ckpt' OUTPUT="$PWD/target/aw-packages"
 ```
 
 Adding a new subdirectory under `providers/` does not bundle it automatically. To include a new Provider in distribution archives, also add its package manifest, build script hooks, installation logic, and lifecycle tests in `distribution/packaging/aw/`.

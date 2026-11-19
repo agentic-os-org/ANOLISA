@@ -12,6 +12,7 @@ AW 框架和协议库留在 `../src/aw/crates/`。
 | [sec-core](agent-sec-core/README_zh.md) | 代码、PII、Skill 与 Bash 沙箱检查 | 第一方 sec-core CLI 与守护进程 |
 | [Tokenless](tokenless/README_zh.md) | 工具输出压缩与命令建议 | 单独安装的 Tokenless CLI |
 | [compress2file](compress2file/README_zh.md) | 记录压缩前的快照和元数据 | 独立 Python 3 示例 |
+| [ws-ckpt](ws-ckpt/README_zh.md) | 提交输入时创建工作区快照 | 单独安装的 ws-ckpt CLI 和守护进程 |
 
 ## 选择托管与分发路径
 
@@ -45,10 +46,10 @@ OS 发行方选择兼容的框架、Provider 和后端版本，验证组合并�
 
 当前构建边界：仓内两个 Rust Provider（`agent-sec-core` 和 `tokenless`）仍引用仓库内的 AW 库，且 Tokenless 组合测试依赖 `sec-core` 桥接库，暂不支持仓外独立构建。
 
-从干净检出构建独立的 `core`、`sec-core` 和 `tokenless` 归档：
+从干净检出构建独立的 `core`、`sec-core`、`tokenless` 和 `ws-ckpt` 归档：
 
 ```bash
-make -C distribution aw-packages VERSION=0.3.0 COMPONENTS='core sec-core tokenless' OUTPUT="$PWD/target/aw-packages"
+make -C distribution aw-packages VERSION=0.3.0 COMPONENTS='core sec-core tokenless ws-ckpt' OUTPUT="$PWD/target/aw-packages"
 ```
 
 在 `providers/` 下新增子目录不会自动加入归档。若要纳入统一分发，还需在 `distribution/packaging/aw/` 中补充包清单、构建安装逻辑和生命周期测试。

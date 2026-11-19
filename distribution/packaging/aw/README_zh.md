@@ -3,7 +3,7 @@
 [English](README.md)
 
 从干净的 Linux Git 检出构建独立的 AW core 归档、Provider 扩展归档、匹配候选 SDK 集合与离线 RPM。
-后端可执行文件（`agent-sec-core` 和 `tokenless`）由各组件独立交付；AW 包只包含 AW core CLI 和 Provider 桥接程序。
+后端可执行文件（`agent-sec-core`、`tokenless` 和 `ws-ckpt`）由各组件独立交付；AW 包只包含 AW core CLI 和 Provider 桥接程序。
 
 ## 目录结构
 
@@ -15,7 +15,7 @@ aw/
 ├── common.py                      # 有界子进程、取消与复制
 ├── core.Makefile                  # 归档安装入口，复用 AW install.mk
 ├── build-integration.sh           # 验收时显式构建后端的入口
-├── integration.py                 # 构建 sec-core 和 Tokenless
+├── integration.py                 # 构建 sec-core、Tokenless 和 ws-ckpt
 ├── templates/                     # 使用显式程序路径的策略数据
 └── tests/                         # 构建选择、归档及安装夹具
 ```
@@ -24,11 +24,11 @@ aw/
 
 前提条件：位于单一未变更提交的干净 Linux Git 工作树、Rust 1.97.1、Python 3.9+，以及一个绝对路径的空输出目录。
 
-1. 显式指定 `VERSION`、`COMPONENTS`（空格分隔的 `core`、`sec-core`、`tokenless`）和 `OUTPUT` 执行组包。
+1. 显式指定 `VERSION`、`COMPONENTS`（空格分隔的 `core`、`sec-core`、`tokenless`、`ws-ckpt`）和 `OUTPUT` 执行组包。
 
    ```bash
    make -C distribution aw-packages VERSION=0.3.0 \
-     COMPONENTS='core sec-core tokenless' OUTPUT="$PWD/target/aw-packages"
+     COMPONENTS='core sec-core tokenless ws-ckpt' OUTPUT="$PWD/target/aw-packages"
    ```
 
    `VERSION` 只用于标记产物版本，不会切换源码提交。
@@ -47,14 +47,14 @@ aw/
 | 归档 | 包含内容 | 安装入口 |
 | --- | --- | --- |
 | `core` | `bin/aw`、安装 Makefile、许可证与源码元数据 | `make PREFIX=... AWPRJ=... DESTDIR=... install` |
-| `sec-core`、`tokenless` | `package.json`、`payload/` 下的桥接程序与私有资源、策略模板（不含后端二进制） | 已安装的 `aw` CLI（`aw install --bundle ...`） |
+| `sec-core`、`tokenless`、`ws-ckpt` | `package.json`、`payload/` 下的桥接程序与私有资源、策略模板（不含后端二进制） | 已安装的 `aw` CLI（`aw install --bundle ...`） |
 
-策略模板接受 `PROVIDERS_DIR`（包含 `sec-core` 和 `tokenless` Provider 目录的根路径）以及 `SEC_CORE_CLI`、`TOKENLESS_CLI` 和 `SOCKET`，支持 `AWPRJ` 命名空间和分离的 core/Provider 前缀。
+策略模板使用 `PROVIDERS_DIR`（已安装的各 Provider 目录的根路径），并按需使用 `SEC_CORE_CLI`、`TOKENLESS_CLI`、`WS_CKPT_CLI` 和 `SOCKET`。支持 `AWPRJ` 命名空间和分离的 core/Provider 前缀。
 
 原生集成验收需要准备后端二进制时，使用单独入口（普通组包不会触发该目标）：
 
 ```bash
-make -C distribution aw-integration-backends BACKENDS='sec-core tokenless'
+make -C distribution aw-integration-backends BACKENDS='sec-core tokenless ws-ckpt'
 ```
 
 更多说明见[源码构建指南](../../../contribute/zh/aw/building.md)和[安装指南](../../../docs/user-guide/zh/aw/installation.md)。

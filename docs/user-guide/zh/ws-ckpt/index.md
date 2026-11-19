@@ -11,7 +11,7 @@ AI Agent 修改代码、配置或数据文件时，误操作代价高昂。ws-ck
 - 在风险操作前创建 COW 快照
 - 按需回滚到历史检查点
 - 比较检查点之间的差异
-- 通过插件集成自动创建检查点
+- 通过原生插件或 AW 的 ws-ckpt Provider 自动创建检查点
 
 ## 前置条件
 
@@ -20,7 +20,7 @@ AI Agent 修改代码、配置或数据文件时，误操作代价高昂。ws-ck
 - 仅使用 Agent 插件时需要 OpenClaw >= 2026.4.24 或 Hermes；单独使用 CLI 不依赖这两种运行时。
 
 **初始化前先确认工作区路径。** 不要使用 `/`、daemon mount_path 内部的路径或活跃的挂载点。
-插件模式下，工作区不能是 Agent 启动目录或其父目录。初始化前还应先卸载嵌套挂载，
+使用插件或 AW 时，工作区不能是 Agent 启动目录或其父目录。初始化前还应先卸载嵌套挂载，
 详见[工作区路径限制](troubleshooting.md#重要注意事项)。
 
 ## 安装
@@ -86,7 +86,9 @@ ws-ckpt rollback -w /home/user/projects/my-project -s "$SNAPSHOT_ID"
 
 ## Agent 快速入门
 
-组件安装完成后，由实际 Agent 用户注册**一种**插件。下面两条命令是二选一，不是顺序步骤。
+使用 Qoder 时，参见[通过 AW 自动拍快照](framework-integration.md#通过-aw-自动拍快照)。
+
+使用 OpenClaw 或 Hermes 时，由实际 Agent 用户注册**一种**插件。下面两条命令是二选一，不是顺序步骤。
 请在 Agent 空闲时安装或更新：gateway 重启可能打断正在执行的回合。
 
 OpenClaw >= 2026.4.24，安装前先查看[版本限制](framework-integration.md#插件安装)：
@@ -131,7 +133,7 @@ ws-ckpt plugin install --runtime hermes
 <a id="hermes-快照列表分页"></a>
 <a id="自然语言用法agent-驱动"></a>
 
-- [Agent 接入](framework-integration.md)：OpenClaw/Hermes 安装、插件配置、自动检查点和自然语言用法。
+- [Agent 接入](framework-integration.md)：通过 AW 接入 Qoder、OpenClaw/Hermes 安装、插件配置、自动检查点和自然语言用法。
 
 <a id="配置"></a>
 <a id="daemon-配置"></a>

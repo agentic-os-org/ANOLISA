@@ -432,6 +432,8 @@ test('ws-ckpt guides preserve bilingual chapters, legacy fragments, and a short 
   for (const source of [
     'src/ws-ckpt/docs/design/guarded-checkpoint-v2.md',
     'src/ws-ckpt/docs/design/guarded-checkpoint-v2_zh.md',
+    'providers/ws-ckpt/README.md',
+    'providers/ws-ckpt/README_zh.md',
   ]) {
     const target = path.join(root, source);
     await mkdir(path.dirname(target), {recursive: true});

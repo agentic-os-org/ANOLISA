@@ -24,8 +24,9 @@ Always verify downloaded archives against `SHA256SUMS` before extracting. Checks
 | `aw-core` | AW CLI (`aw`) |
 | `aw-provider-sec-core` | Security scanning Provider bridge (no backend binary) |
 | `aw-provider-tokenless` | Output compression and command rewrite Provider bridge (no backend binary) |
+| `aw-provider-ws-ckpt` | Workspace snapshots on input, with the ws-ckpt Skill and Qoder template |
 
-Install the Tokenless CLI and the `agent-sec-core` CLI/daemon separately from their own component releases or OS packages.
+Install the Tokenless CLI and the `agent-sec-core` CLI/daemon separately from their own component releases or OS packages. Use a release or candidate with `aw-provider-ws-ckpt` listed in `SHA256SUMS`, and install its backend separately.
 
 ## Install
 
@@ -92,5 +93,5 @@ If an RPM or another deployment tool already installed a Provider binary, point 
 ## Configure and start using AW
 
 1. Follow [Quickstart](index.md#2-create-configuration) to create an initial empty-policy configuration, start Qoder, verify a tool call, and stop the service.
-2. Enable optional Providers using [Tokenless](tokenless.md) or [security checks](security.md).
+2. Enable optional Providers using [Tokenless](tokenless.md), [security checks](security.md), or [workspace snapshots](../../../../providers/ws-ckpt/README.md#install-the-provider-archive).
 3. Configure other Agents in [Configuration and launch](configuration.md), or look up all flags in the [CLI reference](cli-reference.md).

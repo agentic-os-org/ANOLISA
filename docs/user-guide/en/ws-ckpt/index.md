@@ -11,7 +11,7 @@ When AI Agents modify code, configurations, or data files, mistakes can be costl
 - Create COW snapshots before risky operations
 - Roll back to a previous checkpoint when needed
 - Compare differences between checkpoints
-- Auto-checkpoint via plugin integration
+- Auto-checkpoint via native plugins or the AW ws-ckpt Provider
 
 ## Prerequisites
 
@@ -20,7 +20,7 @@ When AI Agents modify code, configurations, or data files, mistakes can be costl
 - OpenClaw >= 2026.4.24 or Hermes only if you use the Agent plugin; CLI use does not require either runtime.
 
 **Choose the workspace before initializing it.** Do not use `/`, a path inside the
-daemon's mount_path, or an active mount point. For plugin use, do not protect the
+daemon's mount_path, or an active mount point. For plugins or AW, do not protect the
 Agent startup directory or any parent directory. Unmount nested mounts before
 initializing; see [workspace path constraints](troubleshooting.md#important-notes).
 
@@ -93,7 +93,9 @@ For pagination, JSON output, and other commands, see the [CLI reference](cli-ref
 
 ## Quick start with an Agent
 
-After installing the component, register **one** plugin as the Agent user.
+For Qoder, follow [Automatic snapshots with AW](framework-integration.md#automatic-snapshots-with-aw).
+
+For OpenClaw or Hermes, register **one** plugin as the Agent user.
 The commands below are alternatives, not consecutive steps. Install or update
 while the Agent is idle: gateway restart may interrupt active turns.
 
@@ -141,7 +143,7 @@ workspace, read [its safety-block guidance](troubleshooting.md#rolling-back-an-o
 <a id="hermes-snapshot-list-pagination"></a>
 <a id="natural-language-usage-agent-driven"></a>
 
-- [Agent integration](framework-integration.md): OpenClaw/Hermes setup, plugin settings, automatic checkpoints, and natural-language use.
+- [Agent integration](framework-integration.md): Qoder with AW, OpenClaw/Hermes setup, plugin settings, automatic checkpoints, and natural-language use.
 
 <a id="configuration"></a>
 <a id="daemon-configuration"></a>

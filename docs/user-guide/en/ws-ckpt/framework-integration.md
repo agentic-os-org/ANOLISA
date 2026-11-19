@@ -2,12 +2,22 @@
 
 [中文版](../../zh/ws-ckpt/framework-integration.md)
 
-Install the [service and CLI](installation.md) first, then register the plugin as
-the Agent user. Choose OpenClaw (>= 2026.4.24) or Hermes. Keep the protected
-workspace separate from the Agent startup directory and its parents; see
+Install the [service and CLI](installation.md) first. Keep the protected
+workspace separate from the Agent startup directory and its parents. See
 [workspace constraints](troubleshooting.md#important-notes).
 
+## Automatic snapshots with AW
+
+For Qoder launched through AW, the ws-ckpt Provider can take a snapshot on
+`input.submit`, before Qoder handles the input. Follow the
+[Provider archive guide](../../../../providers/ws-ckpt/README.md#install-the-provider-archive)
+to install the Provider and launch Qoder with its template. Automatic snapshots
+are off by default. Once Qoder discovers the bundled Skill, use it to bind
+a workspace and enable automatic snapshots.
+
 ## Plugin Installation
+
+For OpenClaw (>= 2026.4.24) or Hermes, register the plugin as the Agent user.
 
 **Before installing on OpenClaw 2026.8.1 through 2026.9.3**, upgrade to
 2026.9.4 or later, or set `workspace` in `~/.openclaw/ws-ckpt.json`
