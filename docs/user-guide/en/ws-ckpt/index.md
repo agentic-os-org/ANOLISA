@@ -11,7 +11,7 @@ When AI Agents modify code, configurations, or data files, mistakes can be costl
 - Create COW snapshots before risky operations
 - Roll back to a previous checkpoint when needed
 - Compare differences between checkpoints
-- Auto-checkpoint via plugin integration
+- Auto-checkpoint via native plugins or the AW ws-ckpt Provider
 
 ---
 
@@ -93,6 +93,16 @@ For a ws-ckpt package managed by ANOLISA, `anolisa adapter enable ws-ckpt opencl
 The standalone installer grants conversation hook access through `openclaw config set plugins.entries.ws-ckpt.hooks.allowConversationAccess true`. Before restarting a running gateway, the installer checks that the CLI and daemon config paths resolve to the installation config; service environment fields are optional supplementary checks. Restarting may interrupt active Agent turns; install or update while idle. If no gateway is running, installation succeeds without a restart: authorization is saved for the next start using that config, and offline `--local` auto-checkpoints are ready. An active or unverified gateway whose restart target cannot be confirmed requires a manual restart of the matching instance; the error identifies the missing or mismatched field and configuration path.
 
 If restart fails after authorization was saved, the installer checks the gateway state again. If the service has stopped or been removed and no gateway is listening, installation succeeds with the same next-start notice. Invalid configuration, health-check timeouts, or an unverified gateway state still cause a non-zero exit; the plugin remains enabled and the permission remains on disk. Restore the gateway service, then rerun `ws-ckpt plugin install --runtime openclaw` while idle with the same `OPENCLAW_STATE_DIR` and `OPENCLAW_CONFIG_PATH` settings. Reinstallation reads the saved permission and retries the restart.
+
+---
+
+## Automatic snapshots with AW
+
+For Qoder launched through AW, the ws-ckpt Provider can take a snapshot on
+`input.submit`, before Qoder handles the input. Install the ws-ckpt CLI and daemon,
+then follow the [Provider archive guide](../../../../providers/ws-ckpt/README.md#install-the-provider-archive)
+to install the Provider and launch Qoder with its template. Once Qoder discovers
+the bundled Skill, use it to bind a workspace and enable automatic snapshots.
 
 ---
 

@@ -72,7 +72,7 @@ class ReleaseReceiptsTests(unittest.TestCase):
         self.root = Path(temp.name)
         self.sha = "a" * 40
         self.version = "0.2.1"
-        for name in ("aw-core", "aw-provider-sec-core", "aw-provider-tokenless"):
+        for name in ("aw-core", "aw-provider-sec-core", "aw-provider-tokenless", "aw-provider-ws-ckpt"):
             archive = f"{name}-{self.version}-linux-x86_64"
             receipt = "share/doc/aw/source.json" if name == "aw-core" else "package.json"
             data = json.dumps({"package_id": name, "version": self.version, "source_commit": self.sha}).encode()

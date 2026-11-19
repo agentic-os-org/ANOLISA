@@ -11,7 +11,7 @@ AI Agent 修改代码、配置或数据文件时，误操作代价高昂。ws-ck
 - 在风险操作前创建 COW 快照
 - 按需回滚到历史检查点
 - 比较检查点之间的差异
-- 通过插件集成自动创建检查点
+- 通过原生插件或 AW 的 ws-ckpt Provider 自动创建检查点
 
 ---
 
@@ -92,6 +92,16 @@ OpenClaw 插件要求 OpenClaw >= 2026.4.24。在 2026.2.13 到 <2026.4.24 的�
 独立安装器会通过 `openclaw config set plugins.entries.ws-ckpt.hooks.allowConversationAccess true` 授予会话 hook 访问权限。重启运行中的 gateway 前，安装器会核对 CLI 和 daemon 配置路径均解析到安装目标配置；服务环境字段仅作可选的补充检查。重启可能打断正在执行的 Agent 回合，请在空闲时安装或更新。没有 gateway 运行时，安装会跳过重启并成功退出：授权已保存，下次使用此配置启动时生效，离线 `--local` 自动快照已就绪。若 gateway 正在运行或状态未核实，且无法确认重启目标，则需要手动重启对应实例；错误信息会指出缺失或不匹配的字段及配置路径。
 
 若授权保存后重启失败，安装器会再次检查 gateway 状态。服务已停止或被移除，且没有 gateway 监听时，安装仍会成功退出并提示下次启动生效。配置非法、健康检查超时或 gateway 状态无法核实仍会导致非零退出；插件保持启用，权限也保留在磁盘上。恢复 gateway 服务后，请在空闲时使用相同的 `OPENCLAW_STATE_DIR` 和 `OPENCLAW_CONFIG_PATH` 设置，重新运行 `ws-ckpt plugin install --runtime openclaw`。重装会读取已保存的权限并重试重启。
+
+---
+
+## 通过 AW 自动拍快照
+
+通过 AW 启动 Qoder 后，ws-ckpt Provider 可以在 `input.submit` 时拍快照，保存 Qoder
+处理输入前的工作区状态。先安装 ws-ckpt CLI 和守护进程，再按
+[Provider 归档指南](../../../../providers/ws-ckpt/README_zh.md#安装-provider-归档)
+安装 Provider，并用随包模板启动 Qoder。Qoder 发现随包提供的 Skill 后，即可通过它
+绑定工作区并开启自动快照。
 
 ---
 

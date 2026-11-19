@@ -27,6 +27,7 @@ sudo apt-get install -y git build-essential pkg-config libssl-dev python3
 make -C src/aw build
 make -C providers/agent-sec-core build
 make -C providers/tokenless build
+make -C providers/ws-ckpt build
 ```
 
 每个目标只从自己的锁定 Cargo workspace 构建对应 release 二进制。
@@ -37,6 +38,7 @@ make -C providers/tokenless build
 make -C src/aw install PREFIX=/usr/local DESTDIR="$PWD/target/aw-root"
 make -C providers/agent-sec-core install PREFIX=/usr/local DESTDIR="$PWD/target/aw-root"
 make -C providers/tokenless install PREFIX=/usr/local DESTDIR="$PWD/target/aw-root"
+make -C providers/ws-ckpt install PREFIX=/usr/local DESTDIR="$PWD/target/aw-root"
 ```
 
 `DESTDIR` 增加临时根目录；省略后按调用者权限直接安装到 `PREFIX`。目标不会自动
@@ -47,6 +49,7 @@ make -C providers/tokenless install PREFIX=/usr/local DESTDIR="$PWD/target/aw-ro
 | AW | `bin/aw`；`share/doc/aw/` |
 | sec-core Provider | `libexec/aw/providers/sec-core/aw-provider-sec-core`；`share/aw/providers/sec-core/{schemas,examples}/`；`share/doc/aw-provider-sec-core/` |
 | Tokenless Provider | `libexec/aw/providers/tokenless/aw-provider-tokenless`；`share/aw/providers/tokenless/examples/`；`share/doc/aw-provider-tokenless/` |
+| ws-ckpt Provider | `libexec/aw/providers/ws-ckpt/aw-provider-ws-ckpt`；`share/aw/providers/ws-ckpt/examples/`；`share/doc/aw-provider-ws-ckpt/` |
 
 `AWPRJ` 默认为空。例如 `AWPRJ=anolisa` 会在私有程序和资源路径的 `aw/` 前、
 文档路径的 `doc/` 前增加该命名空间，不改变 `bin/aw`。可按需覆盖 `BINDIR`、
@@ -58,7 +61,7 @@ make -C providers/tokenless install PREFIX=/usr/local DESTDIR="$PWD/target/aw-ro
 使用干净源码工作树和空的绝对输出目录：
 
 ```bash
-make -C distribution aw-packages VERSION=0.2.4 COMPONENTS='core sec-core tokenless' \
+make -C distribution aw-packages VERSION=0.2.4 COMPONENTS='core sec-core tokenless ws-ckpt' \
   OUTPUT="$PWD/target/aw-packages"
 cd target/aw-packages
 sha256sum -c SHA256SUMS
@@ -71,6 +74,7 @@ sha256sum -c SHA256SUMS
 | `core` | `aw-core-0.2.4-linux-<arch>.tar.gz` | `bin/aw`、普通安装 Makefile、来源和许可证文档 |
 | `sec-core` | `aw-provider-sec-core-0.2.4-linux-<arch>.tar.gz` | Provider `package.json`、桥接 payload、schema、示例和配置模板 |
 | `tokenless` | `aw-provider-tokenless-0.2.4-linux-<arch>.tar.gz` | Provider `package.json`、桥接 payload、示例和配置模板 |
+| `ws-ckpt` | `aw-provider-ws-ckpt-0.2.4-linux-<arch>.tar.gz` | Provider `package.json`、桥接 payload、随包 Skill、示例和 Qoder 模板 |
 
 选择一个或多个条目，不使用 `all` 或组合归档。`VERSION` 标记产物版本，不选择
 源码 tag。`distribution/packaging/aw/` 负责归档装配与具体模板。后端程序由自己的
@@ -81,8 +85,10 @@ core 包交付；原生验收使用独立 `aw-integration-backends` 目标构建
 
 在 Linux 上执行 `python3 src/aw/scripts/check.py`，完成普通离线契约检查。
 再按[安装](../../../docs/user-guide/zh/aw/installation.md)配置已安装的 Agent 并启动。
-安装后端 core 组件后，分别验证[安全检查](../../../docs/user-guide/zh/aw/security.md)
-与 [Tokenless](../../../docs/user-guide/zh/aw/tokenless.md) 的真实效果。
+安装后端 core 组件后，验证[安全检查](../../../docs/user-guide/zh/aw/security.md)、
+[Tokenless](../../../docs/user-guide/zh/aw/tokenless.md) 或 ws-ckpt 快照的真实效果。
+通过 Makefile 安装 ws-ckpt Provider 后，按[原生安装配置步骤](../../../providers/ws-ckpt/README_zh.md#配置原生安装)操作。
+验收归档时，先[安装 Provider 归档](../../../providers/ws-ckpt/README_zh.md#安装-provider-归档)。
 只安装 Provider 文件不会启用它。
 
 其他组件使用[仓库构建指南](../../../docs/user-guide/zh/getting-started/building.md)。
@@ -97,7 +103,7 @@ python3 -m pip wheel --no-build-isolation --no-deps src/aw/sdk/python --wheel-di
 ## GitHub Release
 
 在 `main` 的待发布提交上推送 `aw/vX.Y.Z`。标签工作流检查提交已进入 `main` 且标签与包版本一致，
-构建三个 Linux x86_64 归档并验证安装，再组装配套的六个 SDK 包并核验包收据与校验和。
+构建上表的四个 Linux x86_64 归档并验证安装，再组装配套的 SDK 包并核验包收据与校验和。
 工作流安装待发布的 wheel 和 npm 包，并使用已核验的 core 归档中的 AW 程序运行 SDK 协议测试。
 `release` 环境审批通过后，GitHub 发布已验证的产物，附带 `SHA256SUMS` 和 `sdk-candidate.json`。
 
