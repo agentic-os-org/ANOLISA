@@ -228,10 +228,9 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
         slot = name.split("-", 1)[0]
         if re.fullmatch(r"host[0-9]+", slot):
             machines[slot].add(name)
-        else:
-            slot = "unknown"
-        if cell["evaluation_status"] == "scored":
             cell["host"] = slot
+        elif cell["evaluation_status"] == "scored":
+            cell["host"] = "unknown"
     for slot, names in sorted(machines.items()):
         if len(names) > 1:
             raise SystemExit(
