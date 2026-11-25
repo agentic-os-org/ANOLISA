@@ -1468,17 +1468,17 @@ pub struct FileConfig {
     pub backend: BackendConfig,
 }
 
-/// Load config from a TOML file. Returns `FileConfig::default()` when the file
-/// does not exist.
+/// Load and validate config from a TOML file (`backend.type`, mount pins, and
+/// numeric ranges). Returns `FileConfig::default()` when the file does not exist.
 pub fn load_config_file(path: &Path) -> Result<FileConfig, WsCkptError> {
     let fc = load_config_file_unvalidated(path)?;
     validate_file_config(&fc, path)?;
     Ok(fc)
 }
 
-/// Parses the config without range validation so an update can overwrite an
-/// out-of-range value; [`save_config_file`] validates before writing. TOML
-/// syntax and field-type errors are still returned.
+/// Parses the config without value or `backend.type` validation so an update
+/// can overwrite an out-of-range field or unknown backend; [`save_config_file`]
+/// validates before writing. TOML syntax and field-type errors are still returned.
 pub fn load_config_file_unvalidated(path: &Path) -> Result<FileConfig, WsCkptError> {
     match std::fs::read_to_string(path) {
         Ok(content) => toml::from_str(&content)
@@ -1488,10 +1488,21 @@ pub fn load_config_file_unvalidated(path: &Path) -> Result<FileConfig, WsCkptErr
     }
 }
 
-/// Validate absolute mount pins and numeric ranges so downstream consumers
-/// (e.g. bootstrap's `f64 -> u64` cast on `avail * img_max_percent / 100.0`)
-/// never see NaN/Infinity/out-of-range values.
+/// Validate backend selection, absolute mount pins, and numeric ranges so
+/// downstream consumers (e.g. `parse_backend_type` or bootstrap's `f64 -> u64`
+/// cast on `avail * img_max_percent / 100.0`) never see unknown backend types
+/// or NaN/Infinity/out-of-range values.
 fn validate_file_config(fc: &FileConfig, path: &Path) -> Result<(), WsCkptError> {
+    match fc.backend.r#type.as_str() {
+        "auto" | "btrfs-base" | "btrfs-loop" => {}
+        other => {
+            return Err(WsCkptError::Config(format!(
+                "backend.type in {}: expected one of \"auto\", \"btrfs-base\", \"btrfs-loop\" (got {:?})",
+                path.display(),
+                other
+            )));
+        }
+    }
     if let Some(mount) = fc
         .backend
         .btrfs_base
