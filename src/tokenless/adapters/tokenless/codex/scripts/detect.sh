@@ -139,14 +139,12 @@ if command -v jq &>/dev/null; then
   jq -n --arg ver "$VERSION_CLEAN" --arg p "$TOKENLESS_BIN" --arg st "$STATUS" \
     '{installed: true, status: $st, version: $ver, path: $p}'
 else
-  VERSION_JSON="$(json_escape "$VERSION_CLEAN")"
-  PATH_JSON="$(json_escape "$TOKENLESS_BIN")"
-  cat <<EOF
-{
-  "installed": true,
-  "status": "$STATUS",
-  "version": "$VERSION_JSON",
-  "path": "$PATH_JSON"
-}
-EOF
+  # No jq: escape by hand and emit with the shell's own printf, so this branch
+  # depends on no external tool and stays parseable for any path. A path holding
+  # a quote used to be interpolated raw, and the exit 0 that followed let a
+  # caller read a registration nobody had verified.
+  printf '{\n  "installed": true,\n  "status": "%s",\n  "version": "%s",\n  "path": "%s"\n}\n' \
+    "$(json_escape "$STATUS")" \
+    "$(json_escape "$VERSION_CLEAN")" \
+    "$(json_escape "$TOKENLESS_BIN")"
 fi
