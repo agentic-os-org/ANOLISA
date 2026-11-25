@@ -759,23 +759,39 @@ fn rewrite_pip_install_invocations(line: &str) -> String {
 
 // Track backtick runs rather than line position: lists and prose can contain
 // several independent inline spans, including spans delimited by double ticks.
+//
+// Backticks inside shell quotes cannot start or end the surrounding span.
 fn inline_code_delimiter(prefix: &str) -> Option<usize> {
     let mut delimiter = None;
+    let mut quote: Option<char> = None;
     let mut chars = prefix.chars().peekable();
     while let Some(ch) = chars.next() {
-        if ch == '\\' && delimiter.is_none() {
-            chars.next();
-        } else if ch == '`' {
-            let mut length = 1;
-            while chars.peek() == Some(&'`') {
+        if let Some(q) = quote {
+            if q == '"' && ch == '\\' {
                 chars.next();
-                length += 1;
+            } else if ch == q {
+                quote = None;
             }
-            if delimiter == Some(length) {
-                delimiter = None;
-            } else if delimiter.is_none() {
-                delimiter = Some(length);
+            continue;
+        }
+        match ch {
+            '\\' if delimiter.is_none() => {
+                chars.next();
             }
+            '\'' | '"' => quote = Some(ch),
+            '`' => {
+                let mut length = 1;
+                while chars.peek() == Some(&'`') {
+                    chars.next();
+                    length += 1;
+                }
+                if delimiter == Some(length) {
+                    delimiter = None;
+                } else if delimiter.is_none() {
+                    delimiter = Some(length);
+                }
+            }
+            _ => {}
         }
     }
     delimiter
@@ -985,9 +1001,13 @@ fn bare_install_ends_here(prefix: &str, tail: &str) -> bool {
         None | Some(';' | '|' | ')' | '#') => true,
         // Bash's &> and &>> redirect output without ending the command.
         Some('&') => !tail.starts_with("&>"),
-        // Only recognize a standalone inline span. A backtick elsewhere
-        // can start a command substitution that supplies package arguments.
-        Some('`') => prefix.trim() == "`" && tail.trim_end() == "`",
+        // Only recognize a closing Markdown inline code delimiter matching the
+        // currently open backtick run; an unmatched backtick can start a
+        // command substitution that supplies package arguments.
+        Some('`') => {
+            let closing_len = tail.chars().take_while(|&ch| ch == '`').count();
+            inline_code_delimiter(prefix) == Some(closing_len)
+        }
         _ => false,
     }
 }
