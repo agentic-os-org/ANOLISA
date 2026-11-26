@@ -190,13 +190,25 @@ pub(crate) fn run_regex_rules_for_inputs(
     let input_len = inputs.iter().map(|code| code.len()).max().unwrap_or(0);
     let mut findings = Vec::new();
     for rule in rules {
-        let pattern = compile(&rule.regex, &rule.rule_id, input_len)?;
         let targets = rule
             .target_regexes
             .iter()
             .flatten()
             .map(|target| compile(target, &rule.rule_id, input_len))
             .collect::<Result<Vec<_>, _>>()?;
+        // Linear patterns without lookarounds or backreferences run directly on
+        // `regex::Regex`, which handles `\b` and literal prefilters in O(n)
+        // time instead of falling back to `fancy_regex`'s VM.
+        let fast_regex = if targets.is_empty() {
+            regex::Regex::new(&rule.regex).ok()
+        } else {
+            None
+        };
+        let pattern = if fast_regex.is_some() {
+            None
+        } else {
+            Some(compile(&rule.regex, &rule.rule_id, input_len)?)
+        };
         // At 250,000 bytes the scaled budget reaches its absolute ceiling.
         // input_len is the maximum input length, including for batched scans.
         // Above that, a plain rule's work keeps growing with the input while the
@@ -204,8 +216,9 @@ pub(crate) fn run_regex_rules_for_inputs(
         // did. The linear candidate search keeps any language's large plain
         // rules within budget; segment and target rules stay on the original
         // matcher because their work is already bounded per segment.
-        let large_plain_rule =
-            targets.is_empty() && input_len >= MAX_BACKTRACK_LIMIT / BACKTRACK_STEPS_PER_BYTE;
+        let large_plain_rule = fast_regex.is_none()
+            && targets.is_empty()
+            && input_len >= MAX_BACKTRACK_LIMIT / BACKTRACK_STEPS_PER_BYTE;
         let prefilter = if large_plain_rule {
             prefilter::Prefilter::new(&rule.regex)
         } else {
@@ -214,6 +227,13 @@ pub(crate) fn run_regex_rules_for_inputs(
         let mut evidence = Vec::new();
         // Match independently: joining calls could manufacture a shell pipeline.
         for code in inputs {
+            if let Some(re) = fast_regex.as_ref() {
+                evidence.extend(re.find_iter(code).map(|found| found.as_str().to_owned()));
+                continue;
+            }
+            let pattern = pattern
+                .as_ref()
+                .expect("fancy pattern compiled whenever fast_regex is None");
             if targets.is_empty() {
                 if let Some(matches) = prefilter
                     .as_ref()
@@ -227,7 +247,7 @@ pub(crate) fn run_regex_rules_for_inputs(
                     evidence.push(text.as_str().to_owned());
                 }
             } else {
-                evidence.extend(match_with_targets(code, &pattern, &targets, language)?);
+                evidence.extend(match_with_targets(code, pattern, &targets, language)?);
             }
         }
         if evidence.is_empty() {
@@ -363,5 +383,18 @@ mod tests {
             run_regex_rules("x", &rules, Language::Bash),
             Err(CodeScanError::RegexCompile("broken".to_owned()))
         );
+    }
+
+    #[test]
+    fn word_boundary_and_lookaround_plain_rules_preserve_matches() {
+        let rules = [
+            plain_rule("linear-wb", r"\bcurl\b", Severity::Warn),
+            plain_rule("fancy-la", r"\bfoo(?!bar)\b", Severity::Warn),
+        ];
+        let findings = run_regex_rules("curl x; xcurl; foo baz foobar", &rules, Language::Bash)
+            .expect("both linear and lookaround rules run");
+        assert_eq!(findings.len(), 2);
+        assert_eq!(findings[0].evidence, ["curl"]);
+        assert_eq!(findings[1].evidence, ["foo"]);
     }
 }

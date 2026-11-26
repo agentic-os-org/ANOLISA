@@ -6,9 +6,10 @@ desc_en: >-
 desc_zh: >-
   包管理器命令禁用 TLS/SSL 证书验证，存在中间人攻击风险。
 regex: |-
-  \b(pip3?|python3?\s+-m\s+pip)\b[^;|&\n]*install[^;|&\n]*--trusted-host
+  \b(pip3?|python3?[ \t]+-m[ \t]+pip)\b[^;|&\n]*install[^;|&\n]*--trusted-host
   |\buv\b[^;|&\n]*--trusted-host
-  |\bnpm_config_strict_ssl\s*=\s*false
+  |\b(?:npm_config_strict_ssl|NPM_CONFIG_STRICT_SSL)[ \t]*=[ \t]*['"]?(?:[fF][aA][lL][sS][eE]|0)['"]?(?:[ \t\r\n;&|<>"')]|$)
+  |(?:^|[ \t\r\n;|&(`])(?:npm|yarn|pnpm)(?:(?:(?:[ \t]|\\\r?\n)+--?[a-zA-Z0-9][^ \t\r\n;|&"']*)*(?:(?:[ \t]|\\\r?\n)+config(?:(?:[ \t]|\\\r?\n)+--?[a-zA-Z0-9][^ \t\r\n;|&"']*)*)?(?:[ \t]|\\\r?\n)+set(?:(?:[ \t]|\\\r?\n)+--?[a-zA-Z0-9][^ \t\r\n;|&"']*)*(?:[ \t]|\\\r?\n)+['"]?(?:strict-ssl|enableStrictSsl)(?:[ \t]*=[ \t]*|(?:[ \t]|\\\r?\n)+)['"]?(?:[fF][aA][lL][sS][eE]|0)['"]?|(?:(?:[ \t]|\\\r?\n)+(?:"[^"\n]*"|'[^'\n]*'|[^ \t\r\n;|&"']+))*(?:[ \t]|\\\r?\n)+--strict-ssl(?:[ \t]*=[ \t]*|(?:[ \t]|\\\r?\n)+)['"]?(?:[fF][aA][lL][sS][eE]|0)['"]?)(?:[ \t\r\n;&|<>"')]|$)
   |\bcomposer\b[^;|&\n]*(disable-tls|--no-verify)
-  |\bCARGO_HTTP_CHECK_REVOKE\s*=\s*false
+  |\bCARGO_HTTP_CHECK_REVOKE[ \t]*=[ \t]*false
 severity: warn
