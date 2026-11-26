@@ -25,6 +25,12 @@ pub(crate) struct Config {
     pub max_sessions: u64,
     pub max_session_bytes: u64,
     pub max_storage_bytes: u64,
+    /// TEMPORARY direct observability endpoint (e.g. an AgentSight serve API base
+    /// URL). The arbiter consumes runtime interruptions from this source instead
+    /// of observing them itself. AW should deliver these uniformly later, removing
+    /// this direct coupling. Optional: without it, diagnosis has no delivered facts.
+    #[serde(default)]
+    pub sight_endpoint: Option<String>,
 }
 
 /// Operator resource constraints; the task text itself comes from `input.submit`.

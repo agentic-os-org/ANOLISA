@@ -853,7 +853,7 @@ async fn configured_thresholds_are_inclusive_independent_and_conservatively_norm
                 AnswerValue::OutsideScope => p.no_ppm(),
                 AnswerValue::Allow if answer.unit == Scenario::Preservation => p.no_ppm(),
                 AnswerValue::Allow => p.yes_ppm(),
-                AnswerValue::NeedsSnapshot => unreachable!(),
+                AnswerValue::NeedsSnapshot | AnswerValue::NeedsAttention => unreachable!(),
             };
             assert_eq!(answer.confidence_ppm, expected_confidence);
         }

@@ -58,6 +58,7 @@ pub(crate) fn reference_answers(
         Scenario::Preservation,
         Scenario::TaskScope,
         Scenario::Snapshot,
+        Scenario::Diagnosis,
     ]
     .into_iter()
     .filter(|unit| request.scenarios.contains(unit))
@@ -93,6 +94,22 @@ fn evaluate_unit(
     now_ms: u64,
     unit: Scenario,
 ) -> (Reason, Vec<String>) {
+    if unit == Scenario::Diagnosis {
+        // Diagnosis consumes runtime interruptions observed by an external
+        // source and delivered as facts, independent of task authorization or
+        // rebuild claims. Fresh facts qualify the deterministic local decision.
+        let refs: Vec<String> = request
+            .evidence
+            .iter()
+            .filter(|e| {
+                matches!(e.fact, EvidenceFact::RuntimeInterruption { .. })
+                    && e.captured_at_ms <= now_ms
+                    && e.valid_until_ms > now_ms
+            })
+            .map(|e| e.id.clone())
+            .collect();
+        return (Reason::Allowed, refs);
+    }
     let Some(task) = &request.task else {
         return (Reason::MissingTask, vec![]);
     };
@@ -148,6 +165,8 @@ pub(crate) fn rebuild_integrity(
         .iter()
         .filter(|evidence| match &evidence.fact {
             EvidenceFact::Rebuild { resource_id, .. } => resource_id == resource,
+            // Diagnosis facts are not per-resource rebuild claims.
+            EvidenceFact::RuntimeInterruption { .. } => false,
         })
         .collect();
     if matching.is_empty() {
@@ -170,8 +189,9 @@ pub(crate) fn rebuild_integrity(
     }
     let results: Vec<_> = qualified
         .iter()
-        .map(|evidence| match evidence.fact {
-            EvidenceFact::Rebuild { result, .. } => result,
+        .filter_map(|evidence| match evidence.fact {
+            EvidenceFact::Rebuild { result, .. } => Some(result),
+            _ => None,
         })
         .collect();
     let identical = results.contains(&RebuildResult::Identical);

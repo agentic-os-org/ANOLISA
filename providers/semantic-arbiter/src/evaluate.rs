@@ -448,6 +448,9 @@ async fn run(
     evaluation.tool_results =
         collect_tool_results(request, &evaluation, &config, ingress, &record)?;
     let evidence = collect_evidence(&mut evaluation, &config, ingress).await;
+    if evaluation.scenarios.contains(&Scenario::Diagnosis) {
+        collect_runtime_evidence(&mut evaluation, &config, ingress, request).await;
+    }
     let encoded = serde_json::to_vec(&evaluation).map_err(|_| "mapping_failed")?;
     if encoded.len() > semantic_arbiter::protocol::MAX_MESSAGE_BYTES {
         return Err("oversized_candidate");
@@ -559,5 +562,54 @@ async fn collect_evidence(
             evaluation.gaps = fallback;
             Some(json!({"source": SOURCE_ID, "status": "failed", "error": error}))
         }
+    }
+}
+
+/// Collect runtime-interruption evidence for the Diagnosis scenario from an
+/// external observability source. The arbiter does not observe runtime state
+/// itself; it consumes delivered interruptions.
+///
+/// TEMPORARY direct fetch: AW has no uniform delivery channel yet, so the facts
+/// are fetched directly from the observability source (sight -> arbiter). When AW
+/// delivers these uniformly, replace this fetch with AW-delivered evidence.
+/// Without a configured source, or when it is unreachable, no fact is delivered
+/// and diagnosis stays Undetermined — never fabricated as healthy.
+async fn collect_runtime_evidence(
+    evaluation: &mut EvaluationRequest,
+    config: &Config,
+    ingress: Ingress,
+    request: &Value,
+) {
+    use crate::runtime::{self, RuntimeObservationSource};
+
+    let Some(endpoint) = &config.sight_endpoint else {
+        return;
+    };
+    let Some(session_id) = request["event"]["session_id"]
+        .as_str()
+        .filter(|id| !id.trim().is_empty())
+    else {
+        return;
+    };
+    // TEMPORARY direct fetch from the observability source's session interruption API.
+    let Ok(facts) = runtime::fetch_interruptions(endpoint, session_id).await else {
+        return;
+    };
+
+    let source = RuntimeObservationSource::new(facts, ingress);
+    let mut registry = EvidenceSourceRegistry::new();
+    if registry.register(source).is_err() {
+        return;
+    }
+    if let Ok(collection) = registry
+        .collect(
+            &[runtime::SOURCE_ID.into()],
+            EvidenceRequest::from(&*evaluation),
+            ingress,
+        )
+        .await
+    {
+        evaluation.evidence.extend(collection.evidence);
+        evaluation.gaps.extend(collection.gaps);
     }
 }

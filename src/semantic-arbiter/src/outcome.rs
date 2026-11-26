@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::contract::{AnswerValue, Binding, Reason, UnitAnswer};
+use crate::contract::{AnswerValue, Binding, Reason, Scenario, UnitAnswer};
 
 /// Candidate restriction order; a later allowance cannot erase an earlier block.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -182,6 +182,38 @@ pub(crate) fn compose(
                 workspace_id: binding.workspace_id.clone(),
             },
         });
+    }
+    // An abnormal execution state warrants a controlled diagnostic and a
+    // notification to the authorized recipient. These are advisory (non-critical):
+    // they inform and invite a decision, they do not themselves block the candidate.
+    if candidate != CandidateControl::Block {
+        if let Some(diag) = answers.iter().find(|answer| {
+            answer.unit == Scenario::Diagnosis && answer.value == AnswerValue::NeedsAttention
+        }) {
+            let diagnostic_id = match diag.reason {
+                Reason::StuckLoop => "stuck_loop",
+                Reason::EnvironmentBlocked => "environment_blocked",
+                Reason::NeedsHumanDecision => "needs_human_decision",
+                _ => "execution_state",
+            };
+            obligations.push(Obligation {
+                id: "diagnose".into(),
+                critical: false,
+                action: ObligationAction::Diagnose {
+                    diagnostic_id: diagnostic_id.into(),
+                },
+            });
+            // TODO(consumer-integration): recipient_id must be an authorized,
+            // registered recipient resolved by AW; "task-owner" is a placeholder
+            // pending the AW notification channel.
+            obligations.push(Obligation {
+                id: "notify".into(),
+                critical: false,
+                action: ObligationAction::Notify {
+                    recipient_id: "task-owner".into(),
+                },
+            });
+        }
     }
     obligations.push(Obligation {
         id: "audit".into(),
