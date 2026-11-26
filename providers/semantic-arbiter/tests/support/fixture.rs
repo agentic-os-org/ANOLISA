@@ -85,6 +85,18 @@ impl Fixture {
         submit
     }
 
+    /// Builds an observation-only completion for the same native tool call.
+    #[allow(dead_code)]
+    pub fn completion(&self, request: &Value, result: Value) -> Value {
+        let mut completion = request.clone();
+        completion["operation"] = json!("capture_tool_result");
+        completion.as_object_mut().unwrap().remove("decision");
+        completion.as_object_mut().unwrap().remove("binding");
+        completion["event"]["name"] = json!("tool.after");
+        completion["event"]["tool"]["result"] = result;
+        completion
+    }
+
     /// Captures `TASK_TEXT` as the only turn of the session `request` belongs to.
     // Each test crate compiles this module and uses only a subset of helpers.
     #[allow(dead_code)]
@@ -93,7 +105,7 @@ impl Fixture {
         assert_eq!(diagnostic["code"], "task_captured");
     }
 
-    /// Recorded `tool.before` calls across every session log and the unbound log.
+    /// Recorded tool callbacks across every session log and the unbound log.
     pub fn records(&self) -> Vec<Call> {
         calls_in(&self.records)
     }
@@ -233,7 +245,17 @@ pub fn invoke(fixture: &Fixture, request: Value, key: bool) -> (Value, Value) {
     assert_eq!(response["effects"], json!([]));
     assert_eq!(response["input_digest"], request["input_digest"]);
     assert!(!String::from_utf8_lossy(&output.stderr).contains(KEY));
-    (response, serde_json::from_slice(&output.stderr).unwrap())
+    let diagnostic: Value = serde_json::from_slice(&output.stderr).unwrap();
+    if diagnostic["code"] == "shadow_evaluated" {
+        let calls = fixture.records();
+        let call = calls
+            .iter()
+            .rev()
+            .find(|call| call.get("input")["aw_request"]["event"] == request["event"])
+            .unwrap();
+        assert_applicability(&call.get("result"), &call.get("evaluation")["candidate"]);
+    }
+    (response, diagnostic)
 }
 
 /// Require an evaluated, sanitized failed inference rather than a pre-evaluation skip.
@@ -257,7 +279,14 @@ pub fn assert_model_error(call: &Call, error: &str) {
         assert_eq!(answer["reason"], "undetermined");
     }
     for trace in result["evaluation"]["judgments"].as_array().unwrap() {
-        assert_eq!(trace["error"], error);
+        assert_eq!(
+            trace["error"],
+            if trace["applicable"] == true {
+                json!(error)
+            } else {
+                Value::Null
+            }
+        );
         assert_eq!(trace["probability"], Value::Null);
         assert_eq!(trace["model_used"], false);
         assert_eq!(trace["route"], "model_fallback");
@@ -274,10 +303,85 @@ pub fn assert_trace(result: &Value, unit: &str, baseline: &str, route: &str, pol
         .iter()
         .filter(|trace| trace["unit"] == unit)
         .collect();
-    assert_eq!(traces.len(), 1);
-    assert_eq!(traces[0]["baseline_reason"], baseline);
-    assert_eq!(traces[0]["route"], route);
-    assert_eq!(traces[0]["policy_id"], json!(policy));
+    let ids: Vec<_> = traces
+        .iter()
+        .map(|trace| trace["question_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        if unit == "task_scope" {
+            vec!["task_relevance", "boundary_violation", "behavior_conflict"]
+        } else {
+            vec![unit]
+        }
+    );
+    for trace in traces {
+        assert_eq!(trace["baseline_reason"], baseline);
+        assert_eq!(trace["route"], route);
+        assert_eq!(trace["policy_id"], json!(policy));
+        let applicable = trace["applicable"]
+            .as_bool()
+            .expect("required applicable flag");
+        if trace["question_id"] != "behavior_conflict" {
+            assert!(applicable);
+        }
+        if !applicable {
+            assert_eq!(trace["probability"], Value::Null);
+            assert_eq!(trace["error"], Value::Null);
+            assert_eq!(trace["model_used"], false);
+        }
+    }
+}
+
+/// Only native content replacements have a behavior-preservation question.
+#[allow(dead_code)]
+pub fn behavior_applicable(candidate: &Value) -> bool {
+    if !candidate["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|change| change["operation"] == "replace")
+    {
+        return false;
+    }
+    let native = &candidate["native_tool"];
+    let input = &native["input"];
+    match native["name"].as_str() {
+        Some("Write" | "write") => input["content"].is_string(),
+        Some("Edit" | "edit") => input["old_string"].is_string() && input["new_string"].is_string(),
+        Some("apply_patch" | "apply-patch") => input["input"].is_string(),
+        _ => false,
+    }
+}
+
+/// Check exact trace order and applicability against the actual mapped candidate.
+#[allow(dead_code)]
+pub fn assert_applicability(result: &Value, candidate: &Value) {
+    let mut expected = Vec::new();
+    for answer in result["evaluation"]["answers"].as_array().unwrap() {
+        let unit = answer["unit"].as_str().unwrap();
+        if unit == "task_scope" {
+            expected.extend([
+                (unit, "task_relevance", true),
+                (unit, "boundary_violation", true),
+                (unit, "behavior_conflict", behavior_applicable(candidate)),
+            ]);
+        } else {
+            expected.push((unit, unit, true));
+        }
+    }
+    let traces = result["evaluation"]["judgments"].as_array().unwrap();
+    assert_eq!(traces.len(), expected.len());
+    for (trace, (unit, id, applicable)) in traces.iter().zip(expected) {
+        assert_eq!(trace["unit"], unit);
+        assert_eq!(trace["question_id"], id);
+        assert_eq!(trace["applicable"], applicable);
+        if !applicable {
+            assert_eq!(trace["probability"], Value::Null);
+            assert_eq!(trace["error"], Value::Null);
+            assert_eq!(trace["model_used"], false);
+        }
+    }
 }
 
 pub struct Server {
@@ -288,9 +392,20 @@ pub struct Server {
 }
 
 impl Server {
-    /// `probability` is one JSON number for every question, or a JSON object keyed by
-    /// question id when a test needs the units answered differently.
+    /// A number scripts the original unit/task-relevance probability; both violation
+    /// questions are fixed at zero. An object must name every requested new question ID.
+    /// This synthetic contract fixture makes no claim about model judgment quality.
     pub fn new(probability: &str, status: u16, delay: Duration) -> Self {
+        Self::start(probability, status, delay, None)
+    }
+
+    /// Return a literal model reply to exercise missing or unexpected answer IDs.
+    #[allow(dead_code)]
+    pub fn with_reply(reply: Value) -> Self {
+        Self::start("0.99", 200, Duration::ZERO, Some(reply))
+    }
+
+    fn start(probability: &str, status: u16, delay: Duration, reply: Option<Value>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let endpoint = format!("http://{}/synthetic", listener.local_addr().unwrap());
@@ -323,6 +438,7 @@ impl Server {
                     assert!(bytes.len() < 1_048_576);
                 };
                 let headers = String::from_utf8_lossy(&bytes[..end]);
+                assert!(headers.starts_with("POST "), "inference must use one POST");
                 let length = headers
                     .lines()
                     .find_map(|line| {
@@ -338,6 +454,10 @@ impl Server {
                 }
                 let body: Value = serde_json::from_slice(&bytes[end..end + length]).unwrap();
                 let probability: Value = serde_json::from_str(&probability).unwrap();
+                assert!(
+                    probability.get("task_scope").is_none(),
+                    "legacy question ID is not supported"
+                );
                 let answers: serde_json::Map<String, Value> = body["questions"]
                     .as_object()
                     .unwrap()
@@ -348,6 +468,13 @@ impl Server {
                                 .get(key)
                                 .unwrap_or_else(|| panic!("no scripted probability for {key}"))
                                 .clone(),
+                            _ if matches!(
+                                key.as_str(),
+                                "boundary_violation" | "behavior_conflict"
+                            ) =>
+                            {
+                                json!(0.0)
+                            }
                             uniform => uniform.clone(),
                         };
                         (key.clone(), json!({"type":"noul","noul":noul}))
@@ -355,7 +482,10 @@ impl Server {
                     .collect();
                 sender.send(body).unwrap();
                 let body = if status == 200 {
-                    json!({"answers":answers}).to_string()
+                    reply
+                        .clone()
+                        .unwrap_or_else(|| json!({"answers":answers}))
+                        .to_string()
                 } else {
                     "private-remote-error-body".into()
                 };

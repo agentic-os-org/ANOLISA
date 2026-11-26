@@ -147,7 +147,8 @@ fn describe_and_offline_closed_config() {
         response["operations"],
         json!([
             {"name":"capture_task_scope","events":["input.submit"],"effects":["observe"]},
-            {"name":"evaluate_task_scope","events":["tool.before"],"effects":["observe"],"decision":true}
+            {"name":"evaluate_task_scope","events":["tool.before"],"effects":["observe"],"decision":true},
+            {"name":"capture_tool_result","events":["tool.after"],"effects":["observe"]}
         ])
     );
     let config = fixture.config("http://127.0.0.1:1/no-network");

@@ -1,17 +1,22 @@
 //! Persist model-bound input before network I/O; expose only advisory local results.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use semantic_arbiter::contract::{EvidenceGap, Scenario};
+use semantic_arbiter::contract::{Candidate, EvidenceGap, NativeTool, Scenario};
 use semantic_arbiter::deadline::Ingress;
-use semantic_arbiter::evaluation::{validate_response, EvaluationRequest, Evaluator};
+use semantic_arbiter::evaluation::{
+    validate_response, EvaluationRequest, Evaluator, ToolResultContext, ToolResultEvidence,
+    ToolResultGap, MAX_TOOL_RESULT_BYTES, MAX_TOOL_RESULT_ITEMS, MAX_TOOL_RESULT_ITEM_BYTES,
+};
 use semantic_arbiter::evidence::{EvidenceRequest, EvidenceSourceRegistry};
 use semantic_arbiter::model::{
     http::HttpBackend, BackendIdentity, ModelBackend, ModelError, ModelReply, ModelRequest,
 };
+use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::time::Instant;
 
@@ -135,8 +140,13 @@ pub(crate) async fn invoke(
         Err(code) => return (code, None),
     };
     let deadline = ingress.deadline_at(budget.deadline_ms, config.model.timeout_ms);
+    let event_name = if request["event"]["name"] == "tool.after" {
+        "tool.after"
+    } else {
+        "tool.before"
+    };
     // A call without a valid scoped session is still retained, in the unbound log.
-    let session = mapping::context(request, &config, "tool.before").ok();
+    let session = mapping::context(request, &config, event_name).ok();
     let record = match Record::create(&config, session.as_deref(), deadline) {
         Ok(record) => Arc::new(record),
         Err(code) => return (code, None),
@@ -145,6 +155,20 @@ pub(crate) async fn invoke(
         "mode":"private_local_shadow", "filesystem_attested":false,
         "aw_request":request, "ingress_unix_ms":ingress.now_ms().saturating_sub(ingress.elapsed_ms())
     })) { return (code, None); }
+    if event_name == "tool.after" {
+        let (status, code) = match capture_tool_result(request, &config, ingress, &record) {
+            Ok(()) => ("captured", "tool_result_captured"),
+            Err("record_write_failed") => ("skipped", "record_write_failed"),
+            Err(code) => ("uncovered", code),
+        };
+        return match record.save(
+            "result",
+            &json!({"status":status,"code":code,"evaluation":null}),
+        ) {
+            Ok(()) => (code, None),
+            Err(error) => (error, None),
+        };
+    }
     let result = run(request, config, ingress, record.clone()).await;
     let (status, code, response) = match result {
         Ok(response) => ("evaluated", "shadow_evaluated", Some(response)),
@@ -181,6 +205,220 @@ pub(crate) async fn invoke(
     }
 }
 
+fn capture_tool_result(
+    request: &Value,
+    config: &Config,
+    ingress: Ingress,
+    record: &Record,
+) -> Result<(), &'static str> {
+    let session_id = mapping::context(request, config, "tool.after")?;
+    let tool = &request["event"]["tool"];
+    let call_id = tool["call_id"]
+        .as_str()
+        .filter(|id| !id.trim().is_empty())
+        .ok_or("missing_identity")?;
+    let name = tool["native_name"].as_str().ok_or("unmapped_tool")?;
+    record.save(
+        "tool_result",
+        &json!({
+            "call_id":call_id,
+            "native_tool":{"name":name,"input":tool["input"]},
+            "result":tool["result"],
+            "input_digest":request["input_digest"],
+            "received_at_ms":ingress.now_ms(),
+            "session_id":session_id,
+            "workspace_id":config.workspace_id,
+            "workspace_path":config.workspace_path
+        }),
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CapturedToolResult {
+    call_id: String,
+    native_tool: NativeTool,
+    result: Value,
+    input_digest: String,
+    received_at_ms: u64,
+    session_id: String,
+    workspace_id: String,
+    workspace_path: String,
+}
+
+fn history_gap(context: &mut ToolResultContext, gap: ToolResultGap) {
+    if !context.gaps.contains(&gap) {
+        context.gaps.push(gap);
+    }
+}
+
+fn collect_tool_results(
+    request: &Value,
+    evaluation: &EvaluationRequest,
+    config: &Config,
+    ingress: Ingress,
+    record: &Record,
+) -> Result<Option<ToolResultContext>, &'static str> {
+    let mut context = ToolResultContext {
+        binding: evaluation.binding.clone(),
+        items: vec![],
+        gaps: vec![],
+    };
+    let (bytes, clipped) = match record.tool_result_log() {
+        Ok(log) => log,
+        Err("budget_exceeded") => return Err("budget_exceeded"),
+        Err(_) => {
+            history_gap(&mut context, ToolResultGap::Unavailable);
+            return Ok(Some(context));
+        }
+    };
+    if clipped {
+        history_gap(&mut context, ToolResultGap::ScanLimit);
+    }
+    let Some(candidate_tool) = evaluation.candidate.native_tool.as_ref() else {
+        history_gap(&mut context, ToolResultGap::UnattributedCandidate);
+        return Ok(Some(context));
+    };
+    let candidate_paths = mapping::tool_paths(candidate_tool, config);
+    let cutoff = ingress.now_ms().saturating_sub(ingress.elapsed_ms());
+    let mut completed = BTreeSet::new();
+    let mut seen: BTreeMap<String, ToolResultEvidence> = BTreeMap::new();
+    let mut conflicting = BTreeSet::new();
+    let mut lines = bytes.rsplit(|byte| *byte == b'\n');
+    if lines.next().is_some_and(|tail| !tail.is_empty()) {
+        history_gap(&mut context, ToolResultGap::InvalidRecord);
+    }
+    for line in lines.filter(|line| !line.is_empty()) {
+        if ingress.expired(&evaluation.budget, config.model.timeout_ms) {
+            return Err("budget_exceeded");
+        }
+        let row: Value = match serde_json::from_slice(line) {
+            Ok(row) => row,
+            Err(_) => {
+                history_gap(&mut context, ToolResultGap::InvalidRecord);
+                continue;
+            }
+        };
+        let Some(call) = row["call"].as_str() else {
+            history_gap(&mut context, ToolResultGap::InvalidRecord);
+            continue;
+        };
+        if row["stage"] == "result"
+            && row["data"]["status"] == "captured"
+            && row["data"]["code"] == "tool_result_captured"
+        {
+            completed.insert(call.to_owned());
+            continue;
+        }
+        if row["stage"] != "tool_result" {
+            continue;
+        }
+        if !completed.remove(call) {
+            history_gap(&mut context, ToolResultGap::InvalidRecord);
+            continue;
+        }
+        let source: CapturedToolResult = match serde_json::from_value(row["data"].clone()) {
+            Ok(source) => source,
+            Err(_) => {
+                history_gap(&mut context, ToolResultGap::InvalidRecord);
+                continue;
+            }
+        };
+        if source.session_id != evaluation.binding.session_id {
+            history_gap(&mut context, ToolResultGap::InvalidRecord);
+            continue;
+        }
+        if source.workspace_id != config.workspace_id
+            || source.workspace_path != config.workspace_path
+            || source.received_at_ms > cutoff
+            || request["event"]["tool"]["call_id"] == source.call_id
+        {
+            continue;
+        }
+        if source.call_id.trim().is_empty()
+            || source.call_id.len() > 512
+            || source.call_id.chars().any(char::is_control)
+            || source.input_digest.len() != 71
+            || !source.input_digest.starts_with("sha256:")
+            || !source.input_digest[7..]
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            history_gap(&mut context, ToolResultGap::InvalidRecord);
+            continue;
+        }
+        if semantic_arbiter::contract::candidate_revision(&Candidate {
+            changes: vec![],
+            native_tool: Some(source.native_tool.clone()),
+        })
+        .is_err()
+        {
+            history_gap(&mut context, ToolResultGap::InvalidRecord);
+            continue;
+        }
+        let resource_paths = mapping::tool_paths(&source.native_tool, config);
+        if resource_paths.iter().any(|path| path.len() > 4096) {
+            history_gap(&mut context, ToolResultGap::InvalidRecord);
+            continue;
+        }
+        let related = source.native_tool == *candidate_tool
+            || resource_paths
+                .iter()
+                .any(|path| candidate_paths.contains(path));
+        let item = ToolResultEvidence {
+            call_id: source.call_id,
+            native_tool: source.native_tool,
+            result: source.result,
+            input_digest: source.input_digest,
+            received_at_ms: source.received_at_ms,
+            resource_paths,
+        };
+        if conflicting.contains(&item.call_id) {
+            continue;
+        }
+        if let Some(previous) = seen.get(&item.call_id) {
+            if previous.native_tool != item.native_tool || previous.result != item.result {
+                context
+                    .items
+                    .retain(|selected| selected.call_id != item.call_id);
+                conflicting.insert(item.call_id.clone());
+                history_gap(&mut context, ToolResultGap::DuplicateCall);
+            }
+            continue;
+        }
+        seen.insert(item.call_id.clone(), item.clone());
+        if !related {
+            continue;
+        }
+        if candidate_paths.is_empty() {
+            history_gap(&mut context, ToolResultGap::UnattributedCandidate);
+        }
+        if serde_json::to_vec(&item)
+            .map_err(|_| "record_unavailable")?
+            .len()
+            > MAX_TOOL_RESULT_ITEM_BYTES
+        {
+            history_gap(&mut context, ToolResultGap::OversizedItem);
+            continue;
+        }
+        if context.items.len() >= MAX_TOOL_RESULT_ITEMS {
+            history_gap(&mut context, ToolResultGap::ItemLimit);
+            continue;
+        }
+        context.items.push(item);
+        // Reserve enough bytes for every remaining closed gap code.
+        if serde_json::to_vec(&context)
+            .map_err(|_| "record_unavailable")?
+            .len()
+            > MAX_TOOL_RESULT_BYTES - 256
+        {
+            context.items.pop();
+            history_gap(&mut context, ToolResultGap::ByteLimit);
+        }
+    }
+    Ok((!context.items.is_empty() || !context.gaps.is_empty()).then_some(context))
+}
+
 async fn run(
     request: &Value,
     mut config: Config,
@@ -207,6 +445,8 @@ async fn run(
     );
     local.signals = signals::observe(&evaluation.candidate, &config.workspace_path);
     evaluation.local_context = Some(local);
+    evaluation.tool_results =
+        collect_tool_results(request, &evaluation, &config, ingress, &record)?;
     let evidence = collect_evidence(&mut evaluation, &config, ingress).await;
     let encoded = serde_json::to_vec(&evaluation).map_err(|_| "mapping_failed")?;
     if encoded.len() > semantic_arbiter::protocol::MAX_MESSAGE_BYTES {

@@ -1,4 +1,4 @@
-//! Per-session prompt capture from `input.submit` and its use by `tool.before`.
+//! Per-session prompt capture, tool-result recording and task binding.
 
 #[path = "support/fixture.rs"]
 mod fixture;

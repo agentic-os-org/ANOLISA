@@ -155,13 +155,16 @@ fn record_lock_wait_obeys_original_budget_and_concurrent_sessions_cannot_overcom
     let root = File::open(&fixture.records).unwrap();
     // SAFETY: a live file descriptor is the only flock precondition.
     assert_eq!(unsafe { libc::flock(root.as_raw_fd(), libc::LOCK_EX) }, 0);
-    let mut request = fixture.request(fixture.config("http://127.0.0.1:1"));
-    request["budget_ms"] = json!(100);
-    let start = Instant::now();
-    let (_, diagnostic) = invoke(&fixture, request, false);
-    assert_eq!(diagnostic["code"], "budget_exceeded");
-    assert!(start.elapsed() < Duration::from_secs(1));
-    assert!(fixture.records().is_empty());
+    let before = fixture.request(fixture.config("http://127.0.0.1:1"));
+    let after = fixture.completion(&before, json!("synthetic completion"));
+    for mut request in [before, after] {
+        request["budget_ms"] = json!(100);
+        let start = Instant::now();
+        let (_, diagnostic) = invoke(&fixture, request, false);
+        assert_eq!(diagnostic["code"], "budget_exceeded");
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(fixture.records().is_empty());
+    }
     assert_eq!(unsafe { libc::flock(root.as_raw_fd(), libc::LOCK_UN) }, 0);
     let mut config = fixture.config("http://127.0.0.1:1");
     config["max_sessions"] = json!(1);

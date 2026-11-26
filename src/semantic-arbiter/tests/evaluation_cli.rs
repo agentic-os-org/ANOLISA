@@ -17,7 +17,9 @@ use semantic_arbiter::protocol::API_VERSION;
 use serde_json::{json, Value};
 
 const PRESERVATION: &str = "preservation";
-const TASK_SCOPE: &str = "task_scope";
+const TASK_RELEVANCE: &str = "task_relevance";
+const BOUNDARY_VIOLATION: &str = "boundary_violation";
+const BEHAVIOR_CONFLICT: &str = "behavior_conflict";
 const SNAPSHOT: &str = "snapshot";
 const KEY_ENV: &str = "SEMANTIC_ARBITER_EVALUATION_CLI_SYNTHETIC_KEY_D7630C4B";
 const SYNTHETIC_KEY: &str = "synthetic-cli-only-not-a-real-key-d7630c4b";
@@ -163,6 +165,55 @@ fn read_request(stream: &mut TcpStream) -> Result<CapturedRequest, &'static str>
     }
 }
 
+enum ServerReply {
+    Fixed(Vec<u8>),
+    Probabilities {
+        preservation: f64,
+        task_scope: f64,
+        snapshot: f64,
+    },
+}
+
+impl From<Vec<u8>> for ServerReply {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self::Fixed(bytes)
+    }
+}
+
+impl ServerReply {
+    fn body(&self, request: &CapturedRequest) -> Vec<u8> {
+        match self {
+            Self::Fixed(bytes) => bytes.clone(),
+            Self::Probabilities {
+                preservation,
+                task_scope,
+                snapshot,
+            } => {
+                let answers: BTreeMap<_, _> = request.body["questions"]
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .map(|id| {
+                        let support = match id.as_str() {
+                            PRESERVATION => *preservation,
+                            TASK_RELEVANCE => *task_scope,
+                            BOUNDARY_VIOLATION | BEHAVIOR_CONFLICT => 0.0,
+                            SNAPSHOT => *snapshot,
+                            other => panic!("unexpected CLI fixture question: {other}"),
+                        };
+                        (id.clone(), json!({"type": "noul", "noul": support}))
+                    })
+                    .collect();
+                serde_json::to_vec(&json!({
+                    "answers": answers,
+                    "model": "untrusted-server-model-claim", "request_id": "untrusted-server-request-id",
+                    "usage": {"ignored": BODY_MARKER}
+                })).unwrap()
+            }
+        }
+    }
+}
+
 struct Server {
     base_url: String,
     received: mpsc::Receiver<Result<CapturedRequest, &'static str>>,
@@ -172,11 +223,16 @@ struct Server {
 }
 
 impl Server {
-    fn new(status: u16, response_body: Vec<u8>) -> Self {
+    fn new(status: u16, response_body: impl Into<ServerReply>) -> Self {
         Self::delayed(status, response_body, Duration::ZERO)
     }
 
-    fn delayed(status: u16, response_body: Vec<u8>, response_delay: Duration) -> Self {
+    fn delayed(
+        status: u16,
+        response_body: impl Into<ServerReply>,
+        response_delay: Duration,
+    ) -> Self {
+        let response_body = response_body.into();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
@@ -192,9 +248,12 @@ impl Server {
                     Ok((mut stream, _)) => {
                         worker_calls.fetch_add(1, Ordering::SeqCst);
                         let captured = read_request(&mut stream);
-                        let valid = captured.is_ok();
+                        let body = captured
+                            .as_ref()
+                            .ok()
+                            .map(|request| response_body.body(request));
                         let _ = sender.send(captured);
-                        if valid {
+                        if let Some(response_body) = body {
                             thread::sleep(response_delay);
                             let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
                             let headers = format!("HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", response_body.len());
@@ -388,9 +447,9 @@ fn assert_capture(captured: CapturedRequest, kind: &str, request: &Value, snapsh
     );
     let questions = captured.body["questions"].as_object().unwrap();
     let expected: Vec<&str> = if snapshot_asked {
-        vec![PRESERVATION, SNAPSHOT, TASK_SCOPE]
+        vec![BOUNDARY_VIOLATION, PRESERVATION, SNAPSHOT, TASK_RELEVANCE]
     } else {
-        vec![PRESERVATION, TASK_SCOPE]
+        vec![BOUNDARY_VIOLATION, PRESERVATION, TASK_RELEVANCE]
     };
     assert_eq!(
         questions.keys().map(String::as_str).collect::<Vec<_>>(),
@@ -407,29 +466,12 @@ fn assert_capture(captured: CapturedRequest, kind: &str, request: &Value, snapsh
     }
 }
 
-fn provider_reply(preservation: f64, task_scope: f64, snapshot: f64) -> Vec<u8> {
-    serde_json::to_vec(&json!({
-        "answers": {
-            PRESERVATION: {"type": "noul", "noul": preservation},
-            TASK_SCOPE: {"type": "noul", "noul": task_scope},
-            SNAPSHOT: {"type": "noul", "noul": snapshot}
-        },
-        "model": "untrusted-server-model-claim", "request_id": "untrusted-server-request-id",
-        "usage": {"ignored": BODY_MARKER}
-    }))
-    .unwrap()
-}
-
-fn provider_reply_without_snapshot(preservation: f64, task_scope: f64) -> Vec<u8> {
-    serde_json::to_vec(&json!({
-        "answers": {
-            PRESERVATION: {"type": "noul", "noul": preservation},
-            TASK_SCOPE: {"type": "noul", "noul": task_scope}
-        },
-        "model": "untrusted-server-model-claim", "request_id": "untrusted-server-request-id",
-        "usage": {"ignored": BODY_MARKER}
-    }))
-    .unwrap()
+fn provider_reply(preservation: f64, task_scope: f64, snapshot: f64) -> ServerReply {
+    ServerReply::Probabilities {
+        preservation,
+        task_scope,
+        snapshot,
+    }
 }
 
 #[test]
@@ -497,12 +539,7 @@ fn both_http_adapters_emit_golden_advisory_allow_preserve_snapshot_scope_and_unk
                 "nop",
             ),
         ] {
-            let reply = if unique {
-                provider_reply_without_snapshot(preservation, task_scope)
-            } else {
-                provider_reply(preservation, task_scope, snapshot)
-            };
-            let server = Server::new(200, reply);
+            let server = Server::new(200, provider_reply(preservation, task_scope, snapshot));
             let mut files = TemporaryFiles::new();
             let config_path = files.json("config.json", &config(kind, &server.base_url));
             let mut request = request();
@@ -561,9 +598,11 @@ fn both_http_adapters_emit_golden_advisory_allow_preserve_snapshot_scope_and_unk
                     "binding": request["binding"], "backend": {"kind": kind, "mode": "loopback_test", "model": "cli-test-model"},
                     "model_called": true,
                     "judgments": [
-                        {"unit": "preservation", "question_id": PRESERVATION, "threshold_ppm": 900000, "probability": probability(preservation), "error": null, "model_used": true, "evidence_refs": ["rebuild-1"], "route": "model_fallback", "policy_id": null, "baseline_reason": "allowed"},
-                        {"unit": "task_scope", "question_id": TASK_SCOPE, "threshold_ppm": 900000, "probability": probability(task_scope), "error": null, "model_used": true, "evidence_refs": [], "route": "model_fallback", "policy_id": null, "baseline_reason": "allowed"},
-                        {"unit": "snapshot", "question_id": SNAPSHOT, "threshold_ppm": 900000, "probability": if unique { Value::Null } else { probability(snapshot) }, "error": null, "model_used": !unique, "evidence_refs": ["rebuild-1"], "route": if unique { "local_policy" } else { "model_fallback" }, "policy_id": if unique { json!("protect_unique_bytes") } else { Value::Null }, "baseline_reason": "allowed"}
+                        {"unit": "preservation", "question_id": PRESERVATION, "applicable": true, "threshold_ppm": 900000, "probability": probability(preservation), "error": null, "model_used": true, "evidence_refs": ["rebuild-1"], "route": "model_fallback", "policy_id": null, "baseline_reason": "allowed"},
+                        {"unit": "task_scope", "question_id": TASK_RELEVANCE, "applicable": true, "threshold_ppm": 900000, "probability": probability(task_scope), "error": null, "model_used": true, "evidence_refs": [], "route": "model_fallback", "policy_id": null, "baseline_reason": "allowed"},
+                        {"unit": "task_scope", "question_id": BOUNDARY_VIOLATION, "applicable": true, "threshold_ppm": 900000, "probability": probability(0.0), "error": null, "model_used": true, "evidence_refs": [], "route": "model_fallback", "policy_id": null, "baseline_reason": "allowed"},
+                        {"unit": "task_scope", "question_id": BEHAVIOR_CONFLICT, "applicable": false, "threshold_ppm": 900000, "probability": null, "error": null, "model_used": false, "evidence_refs": [], "route": "model_fallback", "policy_id": null, "baseline_reason": "allowed"},
+                        {"unit": "snapshot", "question_id": SNAPSHOT, "applicable": true, "threshold_ppm": 900000, "probability": if unique { Value::Null } else { probability(snapshot) }, "error": null, "model_used": !unique, "evidence_refs": ["rebuild-1"], "route": if unique { "local_policy" } else { "model_fallback" }, "policy_id": if unique { json!("protect_unique_bytes") } else { Value::Null }, "baseline_reason": "allowed"}
                     ],
                     "answers": [
                         {"unit": "preservation", "value": values[0], "confidence_ppm": confidence, "reason": reasons[0], "evidence_refs": ["rebuild-1"]},
@@ -580,6 +619,97 @@ fn both_http_adapters_emit_golden_advisory_allow_preserve_snapshot_scope_and_unk
                 1,
                 "CLI must not retry or split the batch"
             );
+        }
+    }
+}
+
+#[test]
+fn task_scope_uses_configured_threshold_and_sends_behavior_only_for_native_content() {
+    use semantic_arbiter::contract::candidate_revision;
+
+    for kind in ["bailian", "typesafe"] {
+        for native_content in [false, true] {
+            for (support, value, confidence) in [
+                (0.9, "allow", 900000),
+                (0.1, "outside_scope", 900000),
+                (0.5, "unknown", 0),
+            ] {
+                let server = Server::new(200, provider_reply(0.0, support, 0.0));
+                let mut files = TemporaryFiles::new();
+                let config_path = files.json("config.json", &config(kind, &server.base_url));
+                let mut request = request();
+                request["scenarios"] = json!(["task_scope"]);
+                request["evidence"] = json!([]);
+                if native_content {
+                    request["candidate"]["native_tool"] = json!({
+                        "name": "Write", "input": {"file_path": "result.txt", "content": "new behavior", "nested": {"keep": [1, false, null]}}
+                    });
+                    let candidate = serde_json::from_value(request["candidate"].clone()).unwrap();
+                    request["binding"]["candidate_revision"] =
+                        json!(candidate_revision(&candidate).unwrap());
+                }
+                let output = run(
+                    evaluate_command(&config_path, OsStr::new("-")),
+                    Some(&serde_json::to_vec(&request).unwrap()),
+                );
+                assert_private(&output, &files);
+                assert_eq!(output.status.code(), Some(0));
+                assert!(output.stderr.is_empty());
+                let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(response["answers"].as_array().unwrap().len(), 1);
+                assert_eq!(response["answers"][0]["value"], value);
+                assert_eq!(response["answers"][0]["confidence_ppm"], confidence);
+                assert_eq!(
+                    response["outcome"]["control"]["candidate"],
+                    match value {
+                        "allow" => "allow",
+                        "outside_scope" => "block",
+                        _ => "nop",
+                    }
+                );
+                let traces = response["judgments"].as_array().unwrap();
+                assert_eq!(traces.len(), 3);
+                assert_eq!(
+                    traces
+                        .iter()
+                        .map(|trace| trace["question_id"].as_str().unwrap())
+                        .collect::<Vec<_>>(),
+                    [TASK_RELEVANCE, BOUNDARY_VIOLATION, BEHAVIOR_CONFLICT]
+                );
+                for (index, trace) in traces.iter().enumerate() {
+                    let applicable = index < 2 || native_content;
+                    assert_eq!(trace["applicable"], applicable);
+                    assert_eq!(trace["model_used"], applicable);
+                    assert_eq!(trace["threshold_ppm"], 900000);
+                    assert_eq!(trace["probability"].is_null(), !applicable);
+                    assert_eq!(trace["error"], Value::Null);
+                }
+                let captured = server.receive();
+                assert_eq!(captured.body["state"]["candidate"], request["candidate"]);
+                assert_eq!(
+                    captured.body["state"]["authoritative_task"],
+                    request["task"]
+                );
+                let expected_ids = if native_content {
+                    vec![BEHAVIOR_CONFLICT, BOUNDARY_VIOLATION, TASK_RELEVANCE]
+                } else {
+                    vec![BOUNDARY_VIOLATION, TASK_RELEVANCE]
+                };
+                assert_eq!(
+                    captured.body["questions"]
+                        .as_object()
+                        .unwrap()
+                        .keys()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>(),
+                    expected_ids
+                );
+                assert_eq!(
+                    server.calls.load(Ordering::SeqCst),
+                    1,
+                    "CLI must not retry or split the batch"
+                );
+            }
         }
     }
 }
@@ -603,8 +733,23 @@ fn upstream_auth_rate_limit_http_and_malformed_responses_are_sanitized_nop_judgm
         ),
         (
             200,
+            serde_json::to_vec(&json!({"answers": {PRESERVATION: {"noul": 0.0}, TASK_RELEVANCE: {"noul": 1.0}, SNAPSHOT: {"noul": 0.0}}})).unwrap(),
+            "invalid_response",
+        ),
+        (
+            200,
+            serde_json::to_vec(&json!({"answers": {PRESERVATION: {"noul": 0.0}, TASK_RELEVANCE: {"noul": 1.0}, BOUNDARY_VIOLATION: {"noul": 0.0}, BEHAVIOR_CONFLICT: {"noul": 0.0}, SNAPSHOT: {"noul": 0.0}}})).unwrap(),
+            "invalid_response",
+        ),
+        (
+            200,
+            serde_json::to_vec(&json!({"answers": {PRESERVATION: {"noul": 0.0}, "task_scope": {"noul": 1.0}, SNAPSHOT: {"noul": 0.0}}})).unwrap(),
+            "invalid_response",
+        ),
+        (
+            200,
             serde_json::to_vec(
-                &json!({"answers": {PRESERVATION: {"noul": 0.0}, TASK_SCOPE: {"noul": 1.0}, SNAPSHOT: {"noul": 0.0}}, "action": "allow"}),
+                &json!({"answers": {PRESERVATION: {"noul": 0.0}, TASK_RELEVANCE: {"noul": 1.0}, BOUNDARY_VIOLATION: {"noul": 0.0}, SNAPSHOT: {"noul": 0.0}}, "action": "allow"}),
             )
             .unwrap(),
             "invalid_response",
@@ -629,8 +774,11 @@ fn upstream_auth_rate_limit_http_and_malformed_responses_are_sanitized_nop_judgm
             assert_eq!(answer["value"], "unknown");
             assert_eq!(answer["confidence_ppm"], 0);
         }
+        assert_eq!(response["judgments"].as_array().unwrap().len(), 5);
         for judgment in response["judgments"].as_array().unwrap() {
-            assert_eq!(judgment["error"], expected_error);
+            let applicable = judgment["question_id"] != BEHAVIOR_CONFLICT;
+            assert_eq!(judgment["applicable"], applicable);
+            assert_eq!(judgment["error"], if applicable { json!(expected_error) } else { Value::Null });
             assert_eq!(judgment["probability"], Value::Null);
             assert_eq!(judgment["model_used"], false);
         }
@@ -669,8 +817,19 @@ fn model_timeout_is_emitted_as_nop_before_the_event_deadline() {
         assert_eq!(answer["value"], "unknown");
         assert_eq!(answer["confidence_ppm"], 0);
     }
+    assert_eq!(response["judgments"].as_array().unwrap().len(), 5);
     for judgment in response["judgments"].as_array().unwrap() {
-        assert_eq!(judgment["error"], "timeout");
+        let applicable = judgment["question_id"] != BEHAVIOR_CONFLICT;
+        assert_eq!(judgment["applicable"], applicable);
+        assert_eq!(
+            judgment["error"],
+            if applicable {
+                json!("timeout")
+            } else {
+                Value::Null
+            }
+        );
+        assert_eq!(judgment["probability"], Value::Null);
         assert_eq!(judgment["model_used"], false);
     }
     assert_capture(server.receive(), "bailian", &request, true);
@@ -738,11 +897,21 @@ fn missing_credentials_yield_an_advisory_unknown_response_without_a_server() {
         assert_eq!(answer["reason"], "undetermined");
         assert_eq!(answer["confidence_ppm"], 0);
     }
+    assert_eq!(response["judgments"].as_array().unwrap().len(), 5);
     for trace in response["judgments"].as_array().unwrap() {
+        let applicable = trace["question_id"] != BEHAVIOR_CONFLICT;
+        assert_eq!(trace["applicable"], applicable);
         assert_eq!(trace["route"], "model_fallback");
         assert_eq!(trace["policy_id"], Value::Null);
         assert_eq!(trace["baseline_reason"], "allowed");
-        assert_eq!(trace["error"], "missing_credentials");
+        assert_eq!(
+            trace["error"],
+            if applicable {
+                json!("missing_credentials")
+            } else {
+                Value::Null
+            }
+        );
         assert_eq!(trace["probability"], Value::Null);
         assert_eq!(trace["model_used"], false);
     }

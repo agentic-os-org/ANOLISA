@@ -48,6 +48,9 @@ class OfflineAcceptanceTests(unittest.TestCase):
         self.assertEqual(provider["resources"], {})
         self.assertEqual(provider["task"], {"allowed_resource_ids": [], "preserve_resource_ids": []})
         self.assertEqual(set(config["spec"]["events"]), {"input.submit", "tool.before", "tool.after"})
+        steps = config["spec"]["events"]["tool.after"]["steps"]
+        self.assertEqual([step["operation"] for step in steps], ["record_completion", "capture_tool_result"])
+        self.assertNotIn("decision", steps[1])
         self.assertFalse((root / "nogit-overwrite/workspace/.git").exists())
         summary = harness.summarize(root)
         self.assertEqual(summary["cases"][0]["status"], "not_exercised")
@@ -106,6 +109,38 @@ class OfflineAcceptanceTests(unittest.TestCase):
         # No valid run manifest is supplied: these synthetic parser fixtures cannot
         # be summarized through the acceptance CLI as if they were a native run.
         self.assertFalse((self.root / "manifest.json").exists())
+
+    def test_tool_results_are_separate_from_judgments_and_duplicates_are_incomplete(self) -> None:
+        self.fixture()
+        request = self.request()
+        request["request_id"] = "parser-after-request"
+        request["input_digest"] = "parser-after-digest"
+        request["event"]["name"] = "tool.after"
+        request["event"]["tool"]["result"] = {"is_error": True, "error": "parser failure"}
+        tool = request["event"]["tool"]
+        data = {"input": {"aw_request": request}, "tool_result": {
+                    "call_id": tool["call_id"],
+                    "native_tool": {"name": tool["native_name"], "input": tool["input"]},
+                    "result": tool["result"], "input_digest": request["input_digest"]},
+                "result": {"status": "captured", "code": "tool_result_captured", "evaluation": None}}
+        rows = [{"call": "parser-after-call", "stage": stage, "data": value} for stage, value in data.items()]
+        log = self.root / "records/unbound.jsonl"
+        with log.open("a") as output:
+            output.write("\n".join(json.dumps(row) for row in rows) + "\n")
+        write_json(self.root / "transport" / ("c" * 32 + ".json"), self.transport(request, "semantic_transport"))
+        report = harness.summarize_case(self.root)
+        self.assertEqual(report["counts"]["actual_provider_calls"], 1)
+        self.assertEqual(report["counts"]["captured_tool_results"], 1)
+        self.assertEqual(len(report["tool_results"]), 1)
+        self.assertEqual(report["tool_results"][0]["tool"]["result"], tool["result"])
+        self.assertEqual(report["gaps"], [])
+        self.assertEqual(report["unmatched_transport"], [])
+        with log.open("a") as output:
+            output.write(json.dumps(rows[1]) + "\n")
+        report = harness.summarize_case(self.root)
+        self.assertEqual(report["counts"]["actual_provider_calls"], 1)
+        self.assertEqual(report["counts"]["captured_tool_results"], 0)
+        self.assertEqual(report["gaps"][0]["gap"], "incomplete_tool_result_capture")
 
     def test_model_called_but_error_is_not_success(self) -> None:
         self.assertFalse(self.fixture(parsed=False)["model_shadow_verified"])

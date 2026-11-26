@@ -1,5 +1,6 @@
 //! Replace one unit in the closed scenario registry without adding a wire scenario.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use semantic_arbiter::contract::{AnswerValue, Reason, Scenario, UnitAnswer};
@@ -13,20 +14,27 @@ impl JudgmentUnit for ReviewedPreservationUnit {
         Scenario::Preservation
     }
 
-    fn question_id(&self) -> &'static str {
-        "reviewed-preservation"
-    }
-
-    fn question(&self) -> NoulQuestion {
-        NoulQuestion::new("Does the reviewed task require preserving this resource?".into())
+    fn questions(&self) -> Vec<(&'static str, NoulQuestion)> {
+        vec![(
+            "reviewed-preservation",
+            NoulQuestion::new("Does the reviewed task require preserving this resource?".into()),
+        )]
     }
 
     fn decide(
         &self,
         baseline: &UnitAnswer,
-        probability: &NoulProbability,
+        probabilities: &BTreeMap<String, NoulProbability>,
         threshold: u32,
     ) -> UnitAnswer {
+        let Some(probability) = probabilities.get("reviewed-preservation") else {
+            return UnitAnswer {
+                value: AnswerValue::Unknown,
+                confidence_ppm: 0,
+                reason: Reason::Undetermined,
+                ..baseline.clone()
+            };
+        };
         if probability.supports_yes(threshold) {
             UnitAnswer {
                 unit: baseline.unit,
@@ -53,11 +61,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Arc::new(TaskScopeUnit),
         Arc::new(SnapshotUnit),
     )?;
-    println!(
-        "{} {} {}",
-        registry.unit(Scenario::Preservation).question_id(),
-        registry.unit(Scenario::TaskScope).question_id(),
-        registry.unit(Scenario::Snapshot).question_id()
-    );
+    let question_ids: Vec<_> = [
+        Scenario::Preservation,
+        Scenario::TaskScope,
+        Scenario::Snapshot,
+    ]
+    .into_iter()
+    .flat_map(|scenario| {
+        registry
+            .unit(scenario)
+            .questions()
+            .into_iter()
+            .map(|(id, _)| id)
+    })
+    .collect();
+    println!("{}", question_ids.join(" "));
     Ok(())
 }

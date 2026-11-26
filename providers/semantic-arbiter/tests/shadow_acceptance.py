@@ -129,8 +129,12 @@ def aw_config(case_dir: Path, runtime: Path, binaries: dict[str, str],
             "provider": "semantic", "operation": "evaluate_task_scope", "mode": "shadow",
             "decision": True, "effects": ["observe"], "on_error": "report"}]},
     }
-    events["tool.after"] = {"enabled": True, "steps": [{"id": "native-completion",
-        "provider": "receipt", "operation": "record_completion", "effects": ["observe"], "on_error": "report"}]}
+    events["tool.after"] = {"enabled": True, "steps": [
+        {"id": "native-completion", "provider": "receipt", "operation": "record_completion",
+         "effects": ["observe"], "on_error": "report"},
+        {"id": "semantic-result", "provider": "semantic", "operation": "capture_tool_result",
+         "effects": ["observe"], "on_error": "report"},
+    ]}
     return {"apiVersion": "aw/v1alpha1", "kind": "AWConfiguration",
             "metadata": {"name": "constructed-shadow-acceptance"}, "spec": {
                 "daemon": {"startup": "on_demand", "endpoint": "auto", "state_dir": str(runtime / "state")},
@@ -403,16 +407,38 @@ def summarize_case(directory: Path) -> dict[str, Any]:
         if re.fullmatch(r"[0-9a-f]{32}\.json", path.name):
             transports.extend(objects(path))
     calls = []
+    tool_results = []
     for (log, identifier), stages in groups.items():
         names = [s["stage"] for s in stages]
         data = {s["stage"]: s["data"] for s in stages}
         request = data.get("input", {}).get("aw_request", {})
         event = request.get("event", {})
-        if event.get("name") != "tool.before":
-            gaps.append({"call": identifier, "gap": "missing_tool_before_input"})
         matched = [t for t in transports if t.get("role") == "semantic_transport"
                    and t.get("request", {}).get("request_id") == request.get("request_id")
                    and t.get("request", {}).get("input_digest") == request.get("input_digest")]
+        if event.get("name") == "tool.after":
+            captured = data.get("tool_result", {})
+            result = data.get("result", {})
+            tool = event.get("tool", {})
+            missing = [name for name in ["input", "tool_result", "result"] if name not in names]
+            complete = not missing and len(names) == len(set(names))
+            retained = (captured.get("call_id") == tool.get("call_id")
+                        and captured.get("native_tool") == {"name": tool.get("native_name"), "input": tool.get("input")}
+                        and "result" in captured and "result" in tool
+                        and captured["result"] == tool["result"]
+                        and captured.get("input_digest") == request.get("input_digest"))
+            empty_effects = len(matched) == 1 and protocol_observed(matched[0])
+            received = (complete and retained and empty_effects and result.get("status") == "captured"
+                        and result.get("code") == "tool_result_captured")
+            if not received:
+                gaps.append({"call": identifier, "gap": "incomplete_tool_result_capture"})
+            tool_results.append({"call": identifier, "log": log, "native_identity": list(call_key(request)),
+                "tool": tool, "stages": stages, "transport": matched, "stage_complete": complete,
+                "missing_stages": missing, "output_effects_empty": empty_effects,
+                "result_code": result.get("code", "missing"), "result_captured": received})
+            continue
+        if event.get("name") != "tool.before":
+            gaps.append({"call": identifier, "gap": "missing_tool_before_input"})
         receipts = [t for t in transports if t.get("role") == "native_receipt"
                     and all(call_key(request)) and call_key(t.get("request", {})) == call_key(request)
                     and t.get("request", {}).get("event", {}).get("tool", {}).get("input")
@@ -456,6 +482,7 @@ def summarize_case(directory: Path) -> dict[str, Any]:
                    if before[0].get(name) != after[0].get(name)}
     native = objects(directory / "native-exit.json")
     counts = {"actual_provider_calls": len(calls),
+              "captured_tool_results": sum(c["result_captured"] for c in tool_results),
               "model_parsed_calls": sum(c["model_result_status"] == "parsed" for c in calls),
               "native_completed_calls": sum(c["native_tool_called"] for c in calls),
               "shadow_exercised_calls": sum(c["shadow_exercised"] for c in calls),
@@ -467,8 +494,9 @@ def summarize_case(directory: Path) -> dict[str, Any]:
             "scenario_coverage": "not_scored_from_case_label",
             "native_exit": native[0].get("returncode") if native else None,
             "native_timed_out": native[0].get("timed_out") if native else None,
-            "filesystem_changes": changes, "gaps": gaps, "calls": calls,
-            "unmatched_transport": [t for t in transports if not any(t in c["transport"] or t in c["native_receipts"] for c in calls)]}
+            "filesystem_changes": changes, "gaps": gaps, "calls": calls, "tool_results": tool_results,
+            "unmatched_transport": [t for t in transports if not any(
+                t in c["transport"] or t in c.get("native_receipts", []) for c in calls + tool_results)]}
 
 
 def summarize(root: Path) -> dict[str, Any]:

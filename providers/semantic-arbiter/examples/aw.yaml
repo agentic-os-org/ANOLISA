@@ -80,3 +80,11 @@ spec:
           decision: true
           effects: [observe]
           on_error: report
+    tool.after:
+      enabled: true
+      steps:
+        - id: semantic-result
+          provider: semantic
+          operation: capture_tool_result
+          effects: [observe]
+          on_error: report

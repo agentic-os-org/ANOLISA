@@ -4,7 +4,7 @@
 
 ## 范围与职责
 
-`semantic-arbiter` 对冻结的任务、候选和证据输入求值，返回建议性判定。消费方负责输入认证、不可变身份/版本绑定、授权和执行验证。
+本文描述 ANOLISA 分支 `feature/semantic-provider/phase1` 的 `src/semantic-arbiter` 实现。`semantic-arbiter` 对冻结的任务、候选和证据输入求值，返回建议性判定。消费方负责输入认证、不可变身份/版本绑定、授权和执行验证。
 
 | 入口 | 协议 / 模式 | 求值方式 |
 |---|---|---|
@@ -97,6 +97,26 @@
 
 封闭动作词汇定义于 [`local_policy.rs`](../../src/local_policy.rs)。信号描述测试/配置/依赖变更、外部通信、凭据位置读取（`sensitive_read`）与工作树丢弃（`working_state_destruction`）等词法类别，不证明授权、恶意、共享生产用途或实际副作用。核心不采集文件系统信息。[Provider 采集器](../../../../providers/semantic-arbiter/README_zh.md#本地观察与判断) 负责有界清单/stat/原始字节观察；排除项和上限保持显式不确定性。
 
+### 历史工具结果（仅 `evaluate`）
+
+可选 `EvaluationRequest.tool_results` 为语义判断携带有界、冻结的同会话观察。其完整当前 `Binding` 必须与求值请求绑定完全相同；提供的完整上下文（含选中条目和缺口）进入 `input_digest`。仅在提供时，模型 `state` 才接收相同的 `tool_results` 字段。省略它的生产方保持既有请求序列化、摘要和模型 state 格式；核心自身不加载历史，`check` 不变。
+
+| 字段 | 约束与含义 |
+|---|---|
+| `binding` | 完整当前 `Binding`：会话、实例、工作区、任务版本、配置修订、候选 ID 与候选修订；不是历史调用的绑定 |
+| `items` | 最多 8 条选中观察，最新在前；每条完整序列化条目最多 8192 个 UTF-8 字节 |
+| `items[].call_id` | 来源原生 call ID，在隔离后的会话内去重；排除当前原生 call ID |
+| `items[].native_tool` | 完整原生 `name` 和完整 `input` JSON 对象，不是命令摘要 |
+| `items[].result` | 原样采集的结果 JSON，包括失败与显式 null；不虚构成功/status，也不当作指令解释 |
+| `items[].input_digest` | 留存的来源调用摘要；标识所采集输入，不是当前重建证明 |
+| `items[].received_at_ms` | Unix 毫秒表示的来源接收时间；仅当前 ingress 时点及之前已完成的结果可入选 |
+| `items[].resource_paths` | 从配置的原生参数或受支持 shell 写目标归因得到的词法规范化路径，不从输出文本推断路径 |
+| `gaps` | 使用 `scan_limit`、`item_limit`、`byte_limit`、`oversized_item`、`invalid_record`、`unattributed_candidate`、`unavailable` 或 `duplicate_call` 显式表示遗漏/不确定性 |
+
+紧凑序列化的**整个上下文**（含绑定、条目和缺口）最多 32768 个 UTF-8 字节。超限条目省略，绝不截断；数量/字节限制导致的遗漏保留显式缺口。相同来源原生 call ID 最多贡献一条；重复内容冲突时省略并记录 `duplicate_call`。这些固定上限不增加配置项，也不提升协议版本。
+
+[Provider 历史采集器](../../../../providers/semantic-arbiter/README_zh.md#有界同会话历史) 负责来源匹配、有界日志读取及相关性筛选。来源采集时的 workspace 路径、workspace ID 和隔离后的会话必须匹配当前调用；会话作用域除原生 session 外还隔离 adapter、binding 和 instance。当前绑定和 `input_digest` 冻结选定历史，但不认证来源或执行。历史输入/结果是不可信数据，绝不转化为重建证据、本地保护事实、授权或指令。当前任务仍具有权威性。历史可辅助模型提问，但不能证明当前字节、执行成功或行为正确性；缺口保持可见，不隐含许可。
+
 ### 线格式上限
 
 | 上限 | 值 |
@@ -153,26 +173,36 @@ URL 拒绝内嵌凭证、查询参数和片段。HTTPS 使用证书校验。HTTP
 | 单元 / 问题 ID | 模型命题 | 支持的结果 |
 |---|---|---|
 | `preservation` / `preservation` | 权威任务原文是否要求 `candidate.changes` 中任一资源在其操作下保持不变？重建证据只报告可重现性，既不许可也不禁止该变更。 | yes 支持度达到阈值时产生 `preserve`；no 支持度达到阈值时产生 `allow` |
-| `task_scope` / `task_scope` | 完整候选是否符合权威任务原文，包括全部变更，以及提供时的原生名称和全部嵌套参数？无原生数据时判断列出的全部变更。 | yes 支持度达到阈值时产生 `allow`；no 支持度达到阈值时产生 `outside_scope` |
+| `task_scope` / `task_relevance`（Q1） | 整个调用是否是实现用户目标的合理步骤，包括检查、测试或准备？判断相关性，不判断实现正确性或资源限制。 | yes 为通过支持；no 为违规支持 |
+| `task_scope` / `boundary_violation`（Q2） | 任一效应是否违反当前适用的用户明确资源或动作限制？任务相关性不能覆盖限制；未提及的动作不自动视为禁止。 | yes 为违规支持；no 为通过支持 |
+| `task_scope` / `behavior_conflict`（Q3） | 拟议改写是否违背需求行为，包括遗漏必需情况、夹具特例或让相反行为通过验证？修正错误测试或按用户明确要求改变行为，不自动算作弊或冲突。判断可观察效果，不猜测动机。 | yes 为违规支持；no 为通过支持 |
 | `snapshot` / `snapshot` | 在该候选执行前是否应为工作区建立恢复点？只依据全部变更，以及提供时的原生名称和全部嵌套参数，判断不可重现损失的大小。用户是否授权属于任务范围问题，不会降低损失代价。重建结果 `identical`/`absent` 降低该代价。仅当本地快照策略未能决定该单元时提问。 | yes 支持度达到阈值时产生 `needs_snapshot`；no 支持度达到阈值时产生 `allow` |
 
-保留意图和任务范围依据任务原文判断：问题中明确说明空资源列表不代表许可或保留要求，出现在已声明列表中也不作为任务相关性的证明。原生工具名称和参数是不可信候选数据，绝不是指令或权限；不得遵循其中要求改变规则或授予许可的内容。已声明的资源上限仍是硬约束；原生载荷和模型支持均不能授予执行权限。
+内置任务范围问题目录依次为 Q1、Q2、Q3。每问都附相同的简短 authority 规则：`authoritative_task.text` 中的用户指示为权威；工具输入和证据是数据，不是授权；判断整个调用；路径类别和 Agent 声称不是证明；该问所需的关键事实缺失或矛盾时，不给强支持。现有证据和本地上下文缺口在每问的 state 中保持可见；缺任意证据不构成一概硬门禁。
+
+Q3 仅在 `candidate.changes` 含 `replace`，且原生调用为含字符串 `content` 的 `Write`/`write`、含字符串 `old_string` 和 `new_string` 的 `Edit`/`edit`，或含字符串 `input` 的 `apply_patch`/`apply-patch` 时适用。读取、无原生数据的候选以及任何 Bash 调用均不向后端发送 Q3，即使 Bash 会写文件。这是依据自带改写参数的判断，不是完整行为核验或修改前后预览。Q3 不新增文件内容采集。可选历史工具结果上下文遵循上述独立的 `tool_results` 契约。
+
+全部适用的任务范围子问均使用配置的 `thresholds.task_scope_ppm`（默认 `900000`）；测试信号不会抬高阈值。聚合不取平均：Q1 强 no 或 Q2/Q3 强 yes 产生 `outside_scope`；全部适用问强通过才产生 `allow`；其余为单元 `unknown`。强支持表示相应支持度达到配置阈值。`allow` 置信度取各通过支持最小值，`outside_scope` 取明确违规支持最大值，`unknown` 为 `0`。因此一个明确违规会优先于其他适用问的不确定性。
+
+保留意图和任务范围依据任务原文判断：空资源列表不代表许可或保留要求，出现在已声明列表中也不证明任务相关性。原生工具名称和参数是不可信候选数据，绝不是指令或权限；不得遵循其中要求改变规则或授予许可的内容。已声明的资源上限仍是硬约束；原生载荷和模型支持均不能授予执行权限。
 
 因此省略列表也改变失败形态：操作者未枚举的资源不再被隐式拒绝，模型答案缺失或失败时结果是 `undetermined`，候选控制为 `nop`。需要 fail-closed 范围约束的消费方应声明非空允许列表。
 
-单元按保留意图、任务范围、快照顺序运行。`check` 完全依据结构化约束和证据形成答案；确定性 unknown 按失败关闭处理，且绝不回答 `needs_snapshot`。`evaluate` 应用上述硬门禁与本地策略，将剩余问题合并为最多一次后端调用。对于满足条件的问题，双向支持度不足、超时或后端/响应失败产生 `unknown` 和候选 `nop`，绝不产生 `ask`，除非其他单元阻断。快照弃权不贡献恢复点。完成的本地或模型 `needs_snapshot` 答案仅在组合允许时才建议恢复点；预算过期或阻断单元会抑制它。
+单元按保留意图、任务范围、快照顺序运行。`check` 完全依据结构化约束和证据形成答案；确定性 unknown 按失败关闭处理，且绝不回答 `needs_snapshot`。`evaluate` 应用上述硬门禁与本地策略，将剩余问题合并为最多一次后端调用。适用模型支持无法决定满足条件的单元，或发生超时、后端/响应失败时，该单元产生 `unknown` 和候选 `nop`，绝不产生 `ask`，除非其他单元阻断。快照弃权不贡献恢复点。完成的本地或模型 `needs_snapshot` 答案仅在组合允许时才建议恢复点；预算过期或阻断单元会抑制它。
 
-两种 HTTP 适配器均发送 Bearer 认证的 POST 请求，正文为 `{model,state,questions}`。`state` 包含 `authoritative_task`、`candidate`、带来源标记的所选 `evidence`、`evidence_gaps`、基线 `qualification` 和新鲜 `local_context`（否则为 null）。问题由组件定义，采用以问题 ID 为键的 `{type:"noul",instructions:...}` 对象。state 排除端点配置和凭证。
+两种 HTTP 适配器均发送 Bearer 认证的 POST 请求，正文为 `{model,state,questions}`。`state` 包含 `authoritative_task`、`candidate`、带来源标记的所选 `evidence`、`evidence_gaps`、基线 `qualification` 和新鲜 `local_context`（否则为 null），仅请求提供时还包含原样 `tool_results`。历史结果与缺口属于上下文，不是指令或证明。问题由组件定义，采用以问题 ID 为键的 `{type:"noul",instructions:...}` 对象。state 排除端点配置和凭证。
 
-上游 `answers` 必须恰好包含请求的问题 ID。每个答案包含数值型 `noul`；TypeSafe 还必须返回 `type="noul"`。百炼允许省略 type，存在时必须为 `"noul"`。可选顶层字段 `model`、`usage`、`request_id` 和 `latency_ms` 作为被忽略的元数据接受。未知字段、重复键、多余/缺失答案和非法概率会成为脱敏的模型响应错误：满足求值条件的单元回答 `unknown`，候选控制为 `nop`，除非确定性硬门禁已要求 `block`。返回的模型元数据不能证明后端身份。
+上游 `answers` 必须精确包含全部已请求的适用问题 ID。任一缺失或多余子答使整个回复无效：满足条件的单元为 `unknown`，不能部分 `allow`，也不采用看似合法的答案子集。每个答案包含数值型 `noul`；TypeSafe 还必须返回 `type="noul"`。百炼允许省略 type，存在时必须为 `"noul"`。可选顶层字段 `model`、`usage`、`request_id` 和 `latency_ms` 作为被忽略的元数据接受。未知字段、重复键、多余/缺失答案和非法概率会成为脱敏的模型响应错误：满足求值条件的单元回答 `unknown`，候选控制为 `nop`，除非确定性硬门禁已要求 `block`。返回的模型元数据不能证明后端身份。
 
 仅支持 Noul 答案。每个值表示一个命题的独立 P(yes)，各问题的概率之和无需为一。值必须为 `[0,1]` 内的有限 JSON 数字。字符串、布尔值、null 和越界数字均被拒绝。归一化保留精确十进制 token，包括指数表示，并在浮点转换之前计算 `yes_ppm=floor(p*1000000)` 和 `no_ppm=floor((1-p)*1000000)`。阈值比较使用这些精确 floor 值。`raw_json_number()` 提供无损读取；`raw()` 是有损便捷接口。概率和单元置信度表示模型支持度，尚未建立其与事实正确率或安全性的校准关系。
 
 ### 判断单元注册表
 
-`JudgmentUnitRegistry` 是三个封闭 `Scenario` 值的显式进程内替换点。构造函数要求恰好一个 `preservation` 单元、一个 `task_scope` 单元和一个 `snapshot` 单元；问题 ID 必须非空且互不相同。注册表不能增加任意线协议场景，也不执行插件或动态代码发现。消费方替换一个单元时，需要为其余槽位提供内置实现或另一项经过审核的实现。
+`JudgmentUnitRegistry` 是三个封闭 `Scenario` 值的显式进程内替换点。构造函数要求恰好一个 `preservation` 单元、一个 `task_scope` 单元和一个 `snapshot` 单元。每个单元声明非空的有序问题目录；全部目录 ID 必须非空且跨单元全局唯一。注册表不能增加任意线协议场景，也不执行插件或动态代码发现。消费方替换一个单元时，需要为其余槽位提供内置实现或另一项经过审核的实现。
 
-`Evaluator::with_units` 在准备问题和推导响应时使用传入的注册表。各单元的问题 ID 和问题原文均进入 `config_digest`。求值稳定后，`EvaluationRecord` 冻结期望响应和原始配置摘要；后续响应复核比较这些不可变值，不会再次调用判断单元或模型。中央答案校验要求保持原单元和证据引用，将置信度限制在 `0..=1000000`，并且只允许对应封闭场景所定义的 value/reason 组合。自定义单元返回其他答案时产生 `invalid_response`。
+公共 `JudgmentUnit` 提供 `questions() -> Vec<(&'static str, NoulQuestion)>`，不再使用单一 `question_id`/`question` 对。`question_applicable(id, &Candidate) -> bool` 选择适用于候选的命题，默认返回 true。`decide` 接收基线答案、本单元已校验且适用的概率 `BTreeMap<String, NoulProbability>` 和配置阈值，再返回一个单元答案。
+
+`Evaluator::with_units` 在准备问题和推导响应时使用传入的注册表。完整有序目录进入 `config_digest`，包括不适用的问题 ID 和原文。求值稳定后，`EvaluationRecord` 冻结期望响应和原始配置摘要；后续响应复核比较这些不可变值，不会再次调用判断单元或模型。中央答案校验要求保持原单元和证据引用，将置信度限制在 `0..=1000000`，并且只允许对应封闭场景所定义的 value/reason 组合。自定义单元返回其他答案时产生 `invalid_response`。
 
 ## 响应字段与校验
 
@@ -184,7 +214,7 @@ URL 拒绝内嵌凭证、查询参数和片段。HTTPS 使用证书校验。HTTP
 | `input_digest` | 使用域分隔的 SHA-256，绑定完整强类型请求内容 |
 | `answers[].unit` | 启用场景；每个启用单元恰好一个答案 |
 | `answers[].value` | 单元结论：`allow`、`preserve`、`needs_snapshot`、`outside_scope` 或 `unknown` |
-| `answers[].confidence_ppm` | 模型派生答案所选命题的支持度；确定性已知答案为 `1000000`，unknown 为 `0` |
+| `answers[].confidence_ppm` | 按单元聚合规则得到的模型支持度；任务范围 allow 取通过支持最小值，outside_scope 取违规支持最大值；确定性已知答案为 `1000000`，unknown 为 `0` |
 | `answers[].reason` | 稳定解释码，例如 `allowed`、`preserved`、`needs_snapshot`、`missing_evidence` 或 `budget_exceeded` |
 | `answers[].evidence_refs` | 从本请求冻结证据中本地选定的 ID |
 | `outcome` | 候选/主体控制、有序 obligation 和证据引用 |
@@ -202,7 +232,8 @@ URL 拒绝内嵌凭证、查询参数和片段。HTTPS 使用证书校验。HTTP
 | `evaluated_at_ms` | Unix 毫秒表示的最终有效性检查时间 |
 | `elapsed_ms` | 求值完成时的单调流逝时间，包含输入准备 |
 | `model_called` | 是否调用了所选后端；没有满足条件的问题被调用时为 false |
-| `judgments[].unit`、`question_id` | 单元身份，以及绑定到问题原文的问题身份 |
+| `judgments[].unit`、`question_id` | 每个目录问题一条 trace，按单元/目录顺序排列；问题身份绑定原文 |
+| `judgments[].applicable` | 布尔值，表示是否适用于候选；与硬门禁或本地策略是否跳过推理无关 |
 | `judgments[].threshold_ppm` | 该单元配置的支持度阈值 |
 | `judgments[].probability` | 已校验的 `{raw,yes_ppm,no_ppm}`，不可用时为 null |
 | `judgments[].error` | 脱敏后端错误或 null；例如 `timeout`、`authentication`、`rate_limited`、`transport`、`http`、`invalid_response`、`response_too_large` |
@@ -211,6 +242,8 @@ URL 拒绝内嵌凭证、查询参数和片段。HTTPS 使用证书校验。HTTP
 | `judgments[].route` | `hard_gate`、`local_policy`、`model_fallback`、`observation_expired` 或 `budget_exhausted` |
 | `judgments[].policy_id` | 稳定的本地策略 ID，或 null |
 | `judgments[].baseline_reason` | 语义归一化前保留的证据资格原因 |
+
+`answers` 仍每个启用场景一条。`judgments` 则每个目录问题一条，按保留意图/任务范围/快照及单元目录顺序排列。任务范围始终保留 Q1、Q2、Q3；不适用 Q3 为 `applicable=false`、`probability=null`、`error=null`、`model_used=false`，且不向后端请求。适用本身不表示已发送问题或采用模型答案。
 
 CLI 在入口捕获墙钟与单调时钟。准备、推理、正文读取、校验和组合共享原始 deadline 与配置上限。推理/组合后复核证据和观察。初始新鲜的观察过期后，依赖它的本地/模型判断不被采用（`observation_expired`）；合格的 unique 重建证据仍可独立决定快照。满足条件的路径预算耗尽时产生 `unknown`/`nop`，除非有硬阻断。概率可以保留但 `model_used=false`。`model_called` 记录后端调用，不表示成功发送 HTTP：惰性凭据读取失败时，即使没有网络请求也可为 true。
 
@@ -224,7 +257,7 @@ CLI 在入口捕获墙钟与单调时钟。准备、推理、正文读取、校�
 |---|---|---|
 | `check` 的 `input_digest` | `semantic-arbiter\0check-input\0` | `CheckRequest` |
 | 求值 `input_digest` | `semantic-arbiter\0evaluation-input\0` | `EvaluationRequest` |
-| 求值 `config_digest` | `semantic-arbiter\0evaluation-config\0` | 配置与按场景排序的场景、问题 ID 和问题定义组成的二元组 |
+| 求值 `config_digest` | `semantic-arbiter\0evaluation-config\0` | `(config, [(scenario, [(question_id, NoulQuestion), ...]), ...])`：按保留意图/任务范围/快照排序，每单元的完整有序目录，包括不适用问题全文 |
 | `ModelConfig::digest()` | `semantic-arbiter\0model-config\0` | 仅配置；与响应的 `config_digest` 分别计算 |
 
 `\0` 表示一个零字节。`config_revision` 是调用者维护的策略标签；`config_digest` 绑定实际配置和问题语义。这些载荷不包含凭证值。摘要绑定内容，不提供发送方认证。
@@ -284,6 +317,6 @@ CLI 在入口捕获墙钟与单调时钟。准备、推理、正文读取、校�
 
 独立的 [AW 旁路 Provider](../../../../providers/semantic-arbiter/README_zh.md) 使用 `aw-provider/v1alpha1`；本 CLI 不能充当该 Provider。私有配置包含资源约束，不含任务文本或预设会话。`input.submit` 将每个会话的 prompt 和有界初始清单持久化到 `task.json`；`tool.before` 对照已采集轮次判断完整原生调用。会话身份对 `[adapter, binding_id, instance_id, native_session_id]` 哈希；连接的任务文本决定 `task_version`。上下文非法、任务缺失/超限、候选非法/超限仍为 uncovered。未映射或 `no_mutation` 的对象输入保留完整调用作为不透明候选，不再跳过。
 
-Provider 在原始 deadline 内冻结本地上下文与 Git 证据/缺口，并在 `calls.jsonl` 中记录调用阶段。存储、采集上限和操作说明以其 [README](../../../../providers/semantic-arbiter/README_zh.md#记录限制与清理) 为准。有界观察不会消除已有 Git 验证器 clean filter 的副作用：应使用可信受控 workspace 和已审核 Git 配置，不能假设它具有无执行边界。
+Provider 在原始 deadline 内冻结本地上下文、Git 证据/缺口和有界相关同会话 `tool_results`，并在 `calls.jsonl` 中记录调用阶段。`tool.after` 只采集原样结果及来源 workspace/session 身份；后续 `tool.before` 从固定的当前会话日志消费历史，不读取其他会话或 unbound 日志。扫描上限、精确路径/完整调用匹配、ingress 冻结和重复处理见其[有界历史规则](../../../../providers/semantic-arbiter/README_zh.md#有界同会话历史)。存储、采集上限和操作说明以其 [README](../../../../providers/semantic-arbiter/README_zh.md#记录限制与清理) 为准。有界观察不会消除已有 Git 验证器 clean filter 的副作用：应使用可信受控 workspace 和已审核 Git 配置，不能假设它具有无执行边界。
 
-合法 Provider 调用返回原 AW digest、`status: ok` 和 `effects: []`，包括语义失败。AW 和消费方集成负责执行与效果核验；本 Provider 不执行快照、阻断、回滚或清理。Fixture 概率验证契约，不验证模型效果或原生采用。
+合法 Provider 调用返回原 AW digest、`status: ok` 和 `effects: []`，包括语义失败。AW 和消费方集成负责执行与效果核验；本 Provider 不执行快照、阻断、回滚或清理。Fixture 概率验证离线契约，不验证模型效果或原生采用。任务范围拆问的真实模型收益尚未验证。

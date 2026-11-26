@@ -25,6 +25,7 @@ pub(crate) const CALL_LIMIT: u64 = 4 * 1024 * 1024;
 /// Upper bound of one session's `task.json`.
 pub(crate) const TASK_LIMIT: u64 = 128 * 1024;
 const LINE_LIMIT: usize = 1100 * 1024;
+const HISTORY_SCAN_BYTES: u64 = 4 * 1024 * 1024;
 const SESSION_PREFIX: &str = "session-";
 const TASK: &str = "task.json";
 const TASK_PENDING: &str = "task.json.pending";
@@ -37,6 +38,7 @@ const STAGES: &[&str] = &[
     "evaluation",
     "model_request",
     "model_result",
+    "tool_result",
     "result",
 ];
 
@@ -379,7 +381,7 @@ struct Written {
     stages: BTreeSet<&'static str>,
 }
 
-/// One `tool.before` call appending its stages to its session or unbound log.
+/// One tool callback appending its stages to its session or unbound log.
 pub(crate) struct Record {
     // Keep the root pinned so quota scans and the session task use the same tree.
     root: File,
@@ -465,6 +467,33 @@ impl Record {
             Ok(None) => Err("task_unavailable"),
             Err(_) => Err("record_unavailable"),
         }
+    }
+
+    /// Freeze a bounded tail of this session's log under the original deadline.
+    pub(crate) fn tool_result_log(&self) -> Result<(Vec<u8>, bool), &'static str> {
+        let read = || -> io::Result<(Vec<u8>, bool)> {
+            let dir = self.session.as_ref().ok_or_else(denied)?;
+            let _lock = Lock::acquire(&self.root, self.deadline)?;
+            let file = open_at(dir, CALLS, libc::O_RDONLY | libc::O_NONBLOCK, 0)?;
+            let len = check_file(&file)?.len();
+            let start = len.saturating_sub(HISTORY_SCAN_BYTES);
+            let mut bytes = vec![0; (len - start) as usize];
+            for (index, chunk) in bytes.chunks_mut(64 * 1024).enumerate() {
+                if Instant::now() >= self.deadline {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                file.read_exact_at(chunk, start + (index * 64 * 1024) as u64)?;
+            }
+            if start > 0 {
+                let offset = bytes
+                    .iter()
+                    .position(|byte| *byte == b'\n')
+                    .map_or(bytes.len(), |offset| offset + 1);
+                bytes.drain(..offset);
+            }
+            Ok((bytes, start > 0))
+        };
+        read().map_err(storage_code)
     }
 
     /// Appends one stage line; each stage is written at most once per call.
