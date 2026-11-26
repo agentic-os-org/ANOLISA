@@ -206,12 +206,43 @@ impl JudgmentUnit for SnapshotUnit {
     }
 }
 
+/// Execution-state diagnosis is a fact-mainline scenario: the answer is decided
+/// deterministically by local policy over verified runtime evidence, never by
+/// the model. The question identity exists only for trace binding; no model
+/// probability is ever requested or consumed for this unit.
+pub struct DiagnosisUnit;
+
+impl JudgmentUnit for DiagnosisUnit {
+    fn scenario(&self) -> Scenario {
+        Scenario::Diagnosis
+    }
+    fn questions(&self) -> Vec<(&'static str, NoulQuestion)> {
+        vec![(
+            "diagnosis",
+            NoulQuestion::new(
+                "Deterministic execution-state diagnosis resolved from verified runtime facts (retry repetition, resource watermarks, progress), not model inference.".into(),
+            ),
+        )]
+    }
+    fn decide(
+        &self,
+        baseline: &UnitAnswer,
+        _probabilities: &BTreeMap<String, NoulProbability>,
+        _threshold: u32,
+    ) -> UnitAnswer {
+        // Local policy owns this scenario; if reached without a local decision
+        // there is no model fallback, so the answer stays undetermined.
+        unknown(baseline, Reason::Undetermined)
+    }
+}
+
 /// Explicit process-local selection of one unit for each closed scenario.
 #[derive(Clone)]
 pub struct JudgmentUnitRegistry {
     preservation: Arc<dyn JudgmentUnit>,
     task_scope: Arc<dyn JudgmentUnit>,
     snapshot: Arc<dyn JudgmentUnit>,
+    diagnosis: Arc<dyn JudgmentUnit>,
 }
 
 impl JudgmentUnitRegistry {
@@ -246,6 +277,8 @@ impl JudgmentUnitRegistry {
             preservation,
             task_scope,
             snapshot,
+            // Diagnosis is a fixed deterministic unit, not a replaceable model slot.
+            diagnosis: Arc::new(DiagnosisUnit),
         })
     }
 
@@ -255,6 +288,7 @@ impl JudgmentUnitRegistry {
             Scenario::Preservation => self.preservation.as_ref(),
             Scenario::TaskScope => self.task_scope.as_ref(),
             Scenario::Snapshot => self.snapshot.as_ref(),
+            Scenario::Diagnosis => self.diagnosis.as_ref(),
         }
     }
 }
@@ -265,6 +299,7 @@ impl Default for JudgmentUnitRegistry {
             preservation: Arc::new(PreservationUnit),
             task_scope: Arc::new(TaskScopeUnit),
             snapshot: Arc::new(SnapshotUnit),
+            diagnosis: Arc::new(DiagnosisUnit),
         }
     }
 }
@@ -295,6 +330,15 @@ impl fmt::Debug for JudgmentUnitRegistry {
                 "snapshot",
                 &self
                     .snapshot
+                    .questions()
+                    .iter()
+                    .map(|(id, _)| id)
+                    .collect::<Vec<_>>(),
+            )
+            .field(
+                "diagnosis",
+                &self
+                    .diagnosis
                     .questions()
                     .iter()
                     .map(|(id, _)| id)
@@ -331,6 +375,14 @@ pub(crate) fn validate_decision(
             (answer.value, answer.reason),
             (AnswerValue::Allow, Reason::Allowed)
                 | (AnswerValue::NeedsSnapshot, Reason::NeedsSnapshot)
+                | (AnswerValue::Unknown, Reason::Undetermined)
+        ),
+        Scenario::Diagnosis => matches!(
+            (answer.value, answer.reason),
+            (AnswerValue::Allow, Reason::Healthy)
+                | (AnswerValue::NeedsAttention, Reason::StuckLoop)
+                | (AnswerValue::NeedsAttention, Reason::EnvironmentBlocked)
+                | (AnswerValue::NeedsAttention, Reason::NeedsHumanDecision)
                 | (AnswerValue::Unknown, Reason::Undetermined)
         ),
     };

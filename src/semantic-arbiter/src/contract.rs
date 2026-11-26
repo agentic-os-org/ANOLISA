@@ -164,6 +164,9 @@ pub enum Scenario {
     TaskScope,
     /// Recommend a recovery point for a modification the task permits.
     Snapshot,
+    /// Diagnose abnormal execution state (stuck loop, environment block, need
+    /// for human decision) from verified runtime facts; deterministic, not model.
+    Diagnosis,
 }
 
 /// Evidence provenance retained without promotion to authorization.
@@ -208,6 +211,54 @@ pub enum EvidenceFact {
         /// Comparison outcome.
         result: RebuildResult,
     },
+    /// A runtime interruption observed by an external observability source
+    /// (e.g. AgentSight) and delivered to the arbiter. The arbiter does not
+    /// observe these itself; it consumes them as facts. `count` is the number of
+    /// unresolved occurrences in the observation window; a zero count marks a
+    /// completed observation that found no interruption of this kind.
+    RuntimeInterruption {
+        /// Diagnostic category of the interruption.
+        category: RuntimeInterruptionKind,
+        /// Reported severity, not authenticated.
+        severity: InterruptionSeverity,
+        /// Unresolved occurrences observed in the window.
+        count: u32,
+    },
+}
+
+/// Diagnostic categories of runtime interruption, neutral across observers.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeInterruptionKind {
+    /// The agent repeats a failing pattern without progress (stuck loop).
+    DeadLoop,
+    /// The agent process crashed or disappeared mid-task.
+    AgentCrash,
+    /// The model backend returned an error.
+    ModelError,
+    /// The context window overflowed.
+    ContextOverflow,
+    /// A token limit truncated the response.
+    TokenLimit,
+    /// The response stream ended prematurely.
+    StreamTruncated,
+    /// An observed interruption whose source category has no deterministic
+    /// diagnosis mapping; it must not be discarded as healthy.
+    Unclassified,
+}
+
+/// Reported interruption severity, not authenticated.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InterruptionSeverity {
+    /// Critical severity.
+    Critical,
+    /// High severity.
+    High,
+    /// Medium severity.
+    Medium,
+    /// Low severity.
+    Low,
 }
 
 /// Immutable, bounded material with explicit coverage and lifetime.
@@ -260,6 +311,14 @@ pub enum Reason {
     EvidenceBudgetExceeded,
     /// Required coverage is incomplete.
     EvidenceGap,
+    /// Diagnosis: execution is healthy, no abnormal state.
+    Healthy,
+    /// Diagnosis: the same error repeats without progress (stuck loop).
+    StuckLoop,
+    /// Diagnosis: an environment condition blocks progress (e.g. disk full).
+    EnvironmentBlocked,
+    /// Diagnosis: progress requires a human decision.
+    NeedsHumanDecision,
 }
 
 /// A source coverage gap remains visible even when other evidence is available.
@@ -298,6 +357,8 @@ pub enum AnswerValue {
     NeedsSnapshot,
     /// Outside explicit task scope.
     OutsideScope,
+    /// Diagnosis: an abnormal execution state warrants attention (see reason).
+    NeedsAttention,
     /// Required judgment could not be formed.
     Unknown,
 }

@@ -635,6 +635,8 @@ fn derive_response(
             Scenario::Preservation => config.thresholds.preservation_ppm,
             Scenario::TaskScope => config.thresholds.task_scope_ppm,
             Scenario::Snapshot => config.thresholds.snapshot_ppm,
+            // Diagnosis is deterministic; no model threshold applies.
+            Scenario::Diagnosis => 0,
         };
         let questions = unit.questions();
         let probabilities: BTreeMap<String, NoulProbability> = match &record.reply {
@@ -673,7 +675,18 @@ fn derive_response(
         } else if let Some(local) = local {
             route = DecisionRoute::LocalPolicy;
             policy_id = Some(local.policy_id);
-            (local.answer, CandidateControl::Allow)
+            // A diagnosis that needs a human decision holds the next operation
+            // for approval; other local decisions raise no candidate restriction.
+            let control = if local.answer.unit == Scenario::Diagnosis {
+                match local.answer.reason {
+                    Reason::NeedsHumanDecision => CandidateControl::Ask,
+                    Reason::Undetermined => CandidateControl::Nop,
+                    _ => CandidateControl::Allow,
+                }
+            } else {
+                CandidateControl::Allow
+            };
+            (local.answer, control)
         } else if request.local_context.as_ref().is_some_and(|context| {
             context.fresh(record.started_at_ms) && !context.fresh(record.completed_at_ms)
         }) {
@@ -690,7 +703,9 @@ fn derive_response(
             )?;
             used = true;
             let control = match answer.value {
-                AnswerValue::Allow | AnswerValue::NeedsSnapshot => CandidateControl::Allow,
+                AnswerValue::Allow | AnswerValue::NeedsSnapshot | AnswerValue::NeedsAttention => {
+                    CandidateControl::Allow
+                }
                 AnswerValue::Preserve | AnswerValue::OutsideScope => CandidateControl::Block,
                 AnswerValue::Unknown => CandidateControl::Nop,
             };
