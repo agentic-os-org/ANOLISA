@@ -6,6 +6,6 @@ desc_en: >-
 desc_zh: >-
   Git 命令禁用 SSL 证书验证，使仓库操作面临中间人攻击风险。
 regex: |-
-  (?<![$\w])GIT_SSL_NO_VERIFY=
-  |\bgit\b[^;|&\n]*-c[^;|&\n]*http\.sslVerify\s*=\s*false
+  GIT_SSL_NO_VERIFY=(?<![$\w]GIT_SSL_NO_VERIFY=)
+  |git(?<![^ \t\r\n;|&(`]git)(?:(?:[ \t]|\\\r?\n)+(?:(?:-[Cp](?:[ \t]|\\\r?\n)+|-c(?:[ \t]|\\\r?\n)*|--(?:git-dir|work-tree)=)(?:"[^"\n]*"|'[^'\n]*'|[^ \t\r\n;|&"']+)|--(?:no-pager|bare)))*(?:[ \t]|\\\r?\n)+(?:-c(?:[ \t]|\\\r?\n)*['"]?[hH][tT][tT][pP](?:\.[^ \t\r\n;|&='"\\]+)?\.[sS][sS][lL][vV][eE][rR][iI][fF][yY]['"]?[ \t]*=[ \t]*['"]?(?:[fF][aA][lL][sS][eE]|0)['"]?|config(?:(?:[ \t]|\\\r?\n)+(?:--(?:global|local|system|worktree|bool|add|replace-all|fixed-value)|--|(?:(?:-f|--file|--type)(?:[ \t]|\\\r?\n)+|--(?:file|type)=)(?:"[^"\n]*"|'[^'\n]*'|[^ \t\r\n;|&"']+)))*(?:[ \t]|\\\r?\n)+['"]?[hH][tT][tT][pP](?:\.[^ \t\r\n;|&='"\\]+)?\.[sS][sS][lL][vV][eE][rR][iI][fF][yY]['"]?(?:[ \t]|\\\r?\n)+['"]?(?:[fF][aA][lL][sS][eE]|0)['"]?(?!(?:(?:[ \t]|\\\r?\n)+(?:"[^"\n]*"|'[^'\n]*'|[^ \t\r\n;|&"'#(`]+))*(?:[ \t]|\\\r?\n)+(?:--get(?:-(?:all|regexp|urlmatch))?|--list|-l)(?:\\\r?\n|[ \t\r\n;&|<>"')`]|$)))(?:\\\r?\n|[ \t\r\n;&|<>"')`]|$)
 severity: warn
