@@ -504,9 +504,12 @@ pub(crate) fn budget(
 
 /// Whether the configured scenarios include a unit that reads rebuild evidence.
 pub(crate) fn needs_evidence(scenarios: &[Scenario]) -> bool {
-    scenarios
-        .iter()
-        .any(|scenario| matches!(scenario, Scenario::Preservation | Scenario::Snapshot))
+    scenarios.iter().any(|scenario| {
+        matches!(
+            scenario,
+            Scenario::Preservation | Scenario::Snapshot | Scenario::Diagnosis
+        )
+    })
 }
 
 /// `(resource identity, workspace path)` for every candidate change, in candidate order.

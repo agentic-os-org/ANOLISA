@@ -528,6 +528,7 @@ fn prepare_output(
             EvidenceFact::Rebuild { resource_id, .. } => {
                 validation::id(resource_id).map_err(|_| EvidenceCollectionError::InvalidOutput)?
             }
+            EvidenceFact::RuntimeInterruption { .. } => {}
         }
     }
 
@@ -635,6 +636,7 @@ fn canonical_scenarios(scenarios: &[Scenario]) -> Vec<Scenario> {
         Scenario::Preservation,
         Scenario::TaskScope,
         Scenario::Snapshot,
+        Scenario::Diagnosis,
     ]
     .into_iter()
     .filter(|scenario| scenarios.contains(scenario))
@@ -646,5 +648,6 @@ fn scenario_order(scenario: Scenario) -> u8 {
         Scenario::Preservation => 0,
         Scenario::TaskScope => 1,
         Scenario::Snapshot => 2,
+        Scenario::Diagnosis => 3,
     }
 }

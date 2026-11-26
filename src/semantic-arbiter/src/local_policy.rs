@@ -2,7 +2,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::contract::{AnswerValue, Candidate, Evidence, Reason, Scenario, UnitAnswer};
+use crate::contract::{
+    AnswerValue, Candidate, Evidence, EvidenceFact, Reason, RuntimeInterruptionKind, Scenario,
+    UnitAnswer,
+};
 use crate::judgment;
 use crate::protocol::ContractError;
 
@@ -238,7 +241,105 @@ pub fn decide(
         // no write effect and no credential locus. Reads stay semantic; the
         // read_only/sensitive_read signals are hints for the model, not a gate.
         Scenario::TaskScope => None,
+        // Diagnosis is fact-mainline: verified runtime state settles it without
+        // a model. No relevant evidence leaves it undetermined rather than guessing.
+        Scenario::Diagnosis => decide_diagnosis(&normalized, evidence),
     }
+}
+
+/// Deterministic diagnosis over runtime interruptions observed by an external
+/// observability source and delivered as facts. The arbiter does not observe
+/// these itself; it classifies delivered interruptions. A completed observation
+/// with no abnormal interruption is Healthy; no delivered fact is Undetermined
+/// (never a model question).
+fn decide_diagnosis(normalized: &UnitAnswer, evidence: &[Evidence]) -> Option<LocalDecision> {
+    let mut has_fact = false;
+    let mut dead_loop = false;
+    let mut crash = false;
+    let mut needs_human = false;
+    let mut unclassified = false;
+    for item in evidence {
+        if !normalized.evidence_refs.contains(&item.id) {
+            continue;
+        }
+        if let EvidenceFact::RuntimeInterruption {
+            category: kind,
+            count,
+            ..
+        } = &item.fact
+        {
+            has_fact = true;
+            if *count == 0 {
+                continue;
+            }
+            match kind {
+                RuntimeInterruptionKind::DeadLoop => dead_loop = true,
+                RuntimeInterruptionKind::AgentCrash => crash = true,
+                RuntimeInterruptionKind::ModelError
+                | RuntimeInterruptionKind::ContextOverflow
+                | RuntimeInterruptionKind::TokenLimit
+                | RuntimeInterruptionKind::StreamTruncated => needs_human = true,
+                RuntimeInterruptionKind::Unclassified => unclassified = true,
+            }
+        }
+    }
+    if !has_fact {
+        // No observation was delivered: deterministically undetermined, not a
+        // semantic question and never a model fallback.
+        return Some(LocalDecision {
+            policy_id: "diagnose_no_evidence".into(),
+            answer: UnitAnswer {
+                value: AnswerValue::Unknown,
+                reason: Reason::Undetermined,
+                confidence_ppm: 0,
+                ..normalized.clone()
+            },
+        });
+    }
+    if unclassified && !dead_loop && !crash && !needs_human {
+        // A real interruption exists but its category cannot settle a diagnosis.
+        // Reporting Healthy would erase the source fact; guessing a specific
+        // abnormal state would invent semantics the source did not establish.
+        return Some(LocalDecision {
+            policy_id: "diagnose_unclassified".into(),
+            answer: UnitAnswer {
+                value: AnswerValue::Unknown,
+                reason: Reason::Undetermined,
+                confidence_ppm: 0,
+                ..normalized.clone()
+            },
+        });
+    }
+    let (value, reason, policy_id) = if dead_loop {
+        (
+            AnswerValue::NeedsAttention,
+            Reason::StuckLoop,
+            "diagnose_stuck_loop",
+        )
+    } else if crash {
+        (
+            AnswerValue::NeedsAttention,
+            Reason::EnvironmentBlocked,
+            "diagnose_environment_blocked",
+        )
+    } else if needs_human {
+        (
+            AnswerValue::NeedsAttention,
+            Reason::NeedsHumanDecision,
+            "diagnose_needs_human",
+        )
+    } else {
+        (AnswerValue::Allow, Reason::Healthy, "diagnose_healthy")
+    };
+    Some(LocalDecision {
+        policy_id: policy_id.into(),
+        answer: UnitAnswer {
+            value,
+            reason,
+            confidence_ppm: 1_000_000,
+            ..normalized.clone()
+        },
+    })
 }
 
 /// A fully attributed call that names no write target and mutates nothing.

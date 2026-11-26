@@ -198,6 +198,7 @@ pub(crate) fn context(value: &Input<'_>, now_ms: u64) -> Result<(), ContractErro
         )?;
         match &evidence.fact {
             EvidenceFact::Rebuild { resource_id, .. } => id(resource_id)?,
+            EvidenceFact::RuntimeInterruption { .. } => {}
         }
     }
     let mut gaps = HashSet::new();
