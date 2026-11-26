@@ -323,7 +323,7 @@ fn opaque_object_mirrors_reach_all_semantic_units_with_complete_native_input() {
     for (name, input) in cases {
         let fixture = Fixture::new();
         let server = Server::new(
-            r#"{"preservation":0.01,"task_scope":0.99,"snapshot":0.99}"#,
+            r#"{"preservation":0.01,"task_relevance":0.99,"boundary_violation":0.0,"behavior_conflict":0.0,"snapshot":0.99}"#,
             200,
             Duration::ZERO,
         );
@@ -350,7 +350,22 @@ fn opaque_object_mirrors_reach_all_semantic_units_with_complete_native_input() {
                 .keys()
                 .cloned()
                 .collect::<Vec<_>>(),
-            ["preservation", "snapshot", "task_scope"]
+            if matches!(name, "Write" | "write") && input["content"].is_string() {
+                vec![
+                    "behavior_conflict",
+                    "boundary_violation",
+                    "preservation",
+                    "snapshot",
+                    "task_relevance",
+                ]
+            } else {
+                vec![
+                    "boundary_violation",
+                    "preservation",
+                    "snapshot",
+                    "task_relevance",
+                ]
+            }
         );
         assert_eq!(
             body["state"]["candidate"],
@@ -380,12 +395,19 @@ fn opaque_object_mirrors_reach_all_semantic_units_with_complete_native_input() {
             assert_trace(&result, unit, baseline, "model_fallback", None);
         }
         for trace in result["evaluation"]["judgments"].as_array().unwrap() {
-            assert_eq!(trace["model_used"], true);
+            assert_eq!(trace["model_used"], trace["applicable"]);
             assert_eq!(trace["error"], serde_json::Value::Null);
             assert_eq!(
                 trace["probability"],
-                if trace["unit"] == "preservation" {
+                if trace["applicable"] == false {
+                    serde_json::Value::Null
+                } else if trace["unit"] == "preservation" {
                     json!({"raw":0.01,"yes_ppm":10000,"no_ppm":990000})
+                } else if matches!(
+                    trace["question_id"].as_str(),
+                    Some("boundary_violation" | "behavior_conflict")
+                ) {
+                    json!({"raw":0.0,"yes_ppm":0,"no_ppm":1000000})
                 } else {
                     json!({"raw":0.99,"yes_ppm":990000,"no_ppm":10000})
                 }
@@ -431,11 +453,24 @@ fn opaque_semantic_gaps_keep_all_failed_judgments_instead_of_skipping() {
             projection["state"]["candidate"]["native_tool"]["input"],
             input
         );
-        assert_eq!(projection["questions"].as_object().unwrap().len(), 3);
+        assert_eq!(
+            projection["questions"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            [
+                "boundary_violation",
+                "preservation",
+                "snapshot",
+                "task_relevance"
+            ]
+        );
         let result = call.get("result");
         assert_eq!(
             result["evaluation"]["judgments"].as_array().unwrap().len(),
-            3
+            5
         );
         for (unit, baseline) in [
             ("preservation", "evidence_gap"),

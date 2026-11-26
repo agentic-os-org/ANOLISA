@@ -31,20 +31,21 @@ impl JudgmentUnit for PreserveUnit {
         Scenario::Preservation
     }
 
-    fn question_id(&self) -> &'static str {
-        "custom-preservation"
-    }
-
-    fn question(&self) -> NoulQuestion {
-        NoulQuestion::new("Return preservation support for this fixture.".into())
+    fn questions(&self) -> Vec<(&'static str, NoulQuestion)> {
+        vec![(
+            "custom-preservation",
+            NoulQuestion::new("Return preservation support for this fixture.".into()),
+        )]
     }
 
     fn decide(
         &self,
         baseline: &UnitAnswer,
-        probability: &NoulProbability,
+        probabilities: &BTreeMap<String, NoulProbability>,
         _threshold: u32,
     ) -> UnitAnswer {
+        assert_eq!(probabilities.len(), 1);
+        let probability = &probabilities["custom-preservation"];
         UnitAnswer {
             unit: baseline.unit,
             value: AnswerValue::Preserve,
@@ -74,20 +75,21 @@ impl JudgmentUnit for MutableUnit {
         Scenario::Preservation
     }
 
-    fn question_id(&self) -> &'static str {
-        "mutable-preservation"
-    }
-
-    fn question(&self) -> NoulQuestion {
-        NoulQuestion::new(self.question.into())
+    fn questions(&self) -> Vec<(&'static str, NoulQuestion)> {
+        vec![(
+            "mutable-preservation",
+            NoulQuestion::new(self.question.into()),
+        )]
     }
 
     fn decide(
         &self,
         baseline: &UnitAnswer,
-        probability: &NoulProbability,
+        probabilities: &BTreeMap<String, NoulProbability>,
         _threshold: u32,
     ) -> UnitAnswer {
+        assert_eq!(probabilities.len(), 1);
+        let probability = &probabilities["mutable-preservation"];
         if self.preserve.load(Ordering::SeqCst) {
             UnitAnswer {
                 unit: baseline.unit,
@@ -109,20 +111,21 @@ impl JudgmentUnit for InvalidUnit {
         Scenario::Preservation
     }
 
-    fn question_id(&self) -> &'static str {
-        "invalid-preservation"
-    }
-
-    fn question(&self) -> NoulQuestion {
-        NoulQuestion::new("Return an invalid fixture answer.".into())
+    fn questions(&self) -> Vec<(&'static str, NoulQuestion)> {
+        vec![(
+            "invalid-preservation",
+            NoulQuestion::new("Return an invalid fixture answer.".into()),
+        )]
     }
 
     fn decide(
         &self,
         baseline: &UnitAnswer,
-        _probability: &NoulProbability,
+        probabilities: &BTreeMap<String, NoulProbability>,
         _threshold: u32,
     ) -> UnitAnswer {
+        assert_eq!(probabilities.len(), 1);
+        let _probability = &probabilities["invalid-preservation"];
         UnitAnswer {
             unit: baseline.unit,
             value: AnswerValue::OutsideScope,

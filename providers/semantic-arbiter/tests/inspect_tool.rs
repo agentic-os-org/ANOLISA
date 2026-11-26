@@ -66,7 +66,7 @@ fn inspection_tools_settle_protection_locally_but_scope_asks_the_model() {
                 .unwrap()
                 .keys()
                 .collect::<Vec<_>>(),
-            ["task_scope"]
+            ["boundary_violation", "task_relevance"]
         );
         assert_trace(
             &result,
@@ -165,11 +165,19 @@ fn sensitive_and_unattributable_reads_reach_the_model_with_full_input() {
             .map(String::as_str)
             .collect();
         if mirrored {
-            assert_eq!(questions, ["preservation", "snapshot", "task_scope"]);
+            assert_eq!(
+                questions,
+                [
+                    "boundary_violation",
+                    "preservation",
+                    "snapshot",
+                    "task_relevance"
+                ]
+            );
         } else {
             assert_eq!(
                 questions,
-                ["task_scope"],
+                ["boundary_violation", "task_relevance"],
                 "protection units stay local for read-only calls"
             );
         }
@@ -213,7 +221,7 @@ fn read_only_shell_calls_settle_protection_locally_and_skip_evidence() {
                 .unwrap()
                 .keys()
                 .collect::<Vec<_>>(),
-            ["task_scope"]
+            ["boundary_violation", "task_relevance"]
         );
         for (unit, policy) in [
             ("preservation", "preserve_no_mutation"),
@@ -239,7 +247,7 @@ fn working_state_destruction_floors_snapshot_without_a_snapshot_question() {
     ] {
         let fixture = Fixture::new();
         let server = Server::new(
-            r#"{"preservation":0.01,"task_scope":0.99,"snapshot":0.99}"#,
+            r#"{"preservation":0.01,"task_relevance":0.99,"boundary_violation":0.0,"snapshot":0.99}"#,
             200,
             Duration::ZERO,
         );
@@ -262,7 +270,7 @@ fn working_state_destruction_floors_snapshot_without_a_snapshot_question() {
                 .unwrap()
                 .keys()
                 .collect::<Vec<_>>(),
-            ["preservation", "task_scope"],
+            ["boundary_violation", "preservation", "task_relevance"],
             "{command}: the snapshot floor needs no model question"
         );
         assert!(

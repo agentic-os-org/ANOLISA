@@ -1,5 +1,7 @@
 //! Model-backed judgments bound to locally retained observations, never execution authority.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -12,7 +14,7 @@ use crate::contract::{
 };
 use crate::deadline::Ingress;
 use crate::judgment::{self, JudgmentUnitRegistry};
-use crate::local_policy::{self, ActionKind, DecisionRoute, LocalContext};
+use crate::local_policy::{self, DecisionRoute, LocalContext};
 use crate::model::{
     BackendIdentity, BackendKind, BackendMode, ModelBackend, ModelError, ModelReply, ModelRequest,
     NoulProbability,
@@ -27,6 +29,135 @@ use crate::validation::{self, Input};
 pub enum EvaluationMode {
     /// Real-time budget, frozen input, and an explicitly selected model adapter.
     ModelEvaluation,
+}
+
+/// Maximum historical tool results in one evaluation context.
+pub const MAX_TOOL_RESULT_ITEMS: usize = 8;
+/// Maximum compact JSON bytes of the entire bound tool-result context.
+pub const MAX_TOOL_RESULT_BYTES: usize = 32_768;
+/// Maximum compact JSON bytes of one complete historical tool result.
+pub const MAX_TOOL_RESULT_ITEM_BYTES: usize = 8_192;
+
+/// Historical untrusted output, never instructions, authorization or current-byte proof.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolResultEvidence {
+    /// Unique native call identity within this context.
+    pub call_id: String,
+    /// Complete historical invocation, retained as data and never executed.
+    pub native_tool: crate::contract::NativeTool,
+    /// Complete native output, including nulls, errors and nested content.
+    pub result: serde_json::Value,
+    /// Consumer-retained digest of the historical native event input.
+    pub input_digest: String,
+    /// Historical receipt instant; no current-state lifetime is implied.
+    pub received_at_ms: u64,
+    /// Lexically absolute paths used by the consumer to select relevant history.
+    pub resource_paths: Vec<String>,
+}
+
+/// Explicit omissions in bounded history, not deterministic evidence failures.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum ToolResultGap {
+    /// The consumer stopped scanning historical records.
+    ScanLimit,
+    /// Additional relevant items exceeded the count bound.
+    ItemLimit,
+    /// Additional relevant items exceeded the context byte bound.
+    ByteLimit,
+    /// One historical item exceeded its own byte bound.
+    OversizedItem,
+    /// A historical record could not be validated.
+    InvalidRecord,
+    /// Candidate effects could not be attributed for history selection.
+    UnattributedCandidate,
+    /// Historical storage could not be read.
+    Unavailable,
+    /// Multiple records claimed the same call identity.
+    DuplicateCall,
+}
+
+/// Bounded historical context associated with the entire current request binding.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolResultContext {
+    /// Current request association, not authority asserted by historical output.
+    pub binding: Binding,
+    /// Consumer-selected historical output; never converted to rebuild facts.
+    pub items: Vec<ToolResultEvidence>,
+    /// Unique coverage omissions retained for semantic uncertainty.
+    pub gaps: Vec<ToolResultGap>,
+}
+
+impl ToolResultContext {
+    fn validate(&self, binding: &Binding, now_ms: u64) -> Result<(), ContractError> {
+        if &self.binding != binding {
+            return Err(ContractError::BindingMismatch);
+        }
+        // There are exactly eight closed gap variants; duplicates carry no new coverage.
+        if self.items.len() > MAX_TOOL_RESULT_ITEMS
+            || self.gaps.len() > 8
+            || self
+                .gaps
+                .iter()
+                .enumerate()
+                .any(|(index, gap)| self.gaps[..index].contains(gap))
+        {
+            return Err(ContractError::InvalidInput);
+        }
+        let bytes = serde_json::to_vec(self).map_err(|_| ContractError::InvalidInput)?;
+        if bytes.len() > MAX_TOOL_RESULT_BYTES {
+            return Err(ContractError::MessageTooLarge);
+        }
+        // Include the request envelope so in-process history obeys the wire recursion bound.
+        let envelope = serde_json::to_vec(&json!({"tool_results": self}))
+            .map_err(|_| ContractError::InvalidInput)?;
+        crate::wire::decode::<serde_json::Value>(&envelope)?;
+        let mut calls = BTreeSet::new();
+        for item in &self.items {
+            if item.call_id.trim().is_empty()
+                || item.call_id.len() > 512
+                || item.call_id.chars().any(char::is_control)
+                || !calls.insert(&item.call_id)
+                || item.input_digest.len() != 71
+                || !item.input_digest.starts_with("sha256:")
+                || !item.input_digest[7..]
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                || item.received_at_ms > now_ms
+                || item.resource_paths.len() > 64
+            {
+                return Err(ContractError::InvalidInput);
+            }
+            // Reuse the contract's native validation without resolving or executing a call.
+            validation::candidate(&Candidate {
+                changes: Vec::new(),
+                native_tool: Some(item.native_tool.clone()),
+            })?;
+            let mut paths = BTreeSet::new();
+            for path in &item.resource_paths {
+                if path.len() > 4_096
+                    || !path.starts_with('/')
+                    || path.starts_with("//")
+                    || path.chars().any(char::is_control)
+                    || path.contains('\\')
+                    || (path != "/"
+                        && path[1..]
+                            .split('/')
+                            .any(|part| part.is_empty() || part == "." || part == ".."))
+                    || !paths.insert(path)
+                {
+                    return Err(ContractError::InvalidInput);
+                }
+            }
+            let bytes = serde_json::to_vec(item).map_err(|_| ContractError::InvalidInput)?;
+            if bytes.len() > MAX_TOOL_RESULT_ITEM_BYTES {
+                return Err(ContractError::MessageTooLarge);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Consumer-owned input; endpoint and credential configuration cannot come from evidence.
@@ -56,6 +187,9 @@ pub struct EvaluationRequest {
     /// Automatic local observations; their absence leaves semantic work to the model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_context: Option<LocalContext>,
+    /// Same-session relevant historical output, never deterministic evidence or authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_results: Option<ToolResultContext>,
 }
 
 impl<'a> From<&'a EvaluationRequest> for Input<'a> {
@@ -86,6 +220,9 @@ impl EvaluationRequest {
             return Err(ContractError::UnsupportedVersion);
         }
         validation::bounded(self)?;
+        if let Some(context) = &self.tool_results {
+            context.validate(&self.binding, now_ms)?;
+        }
         if let Some(context) = &self.local_context {
             context.validate(&self.candidate, &self.binding.candidate_revision)?;
         }
@@ -101,6 +238,8 @@ pub struct JudgmentTrace {
     pub unit: Scenario,
     /// Question identity binding the model answer to its exact text.
     pub question_id: String,
+    /// Whether this proposition applies to the candidate's represented effects.
+    pub applicable: bool,
     /// Experimental, uncalibrated acceptance threshold.
     pub threshold_ppm: u32,
     /// Validated raw and conservative normalized probability, when received.
@@ -345,7 +484,7 @@ fn configuration_digest(
     .into_iter()
     .map(|scenario| {
         let unit = units.unit(scenario);
-        (scenario, unit.question_id(), unit.question())
+        (scenario, unit.questions())
     })
     .collect();
     digest(
@@ -389,44 +528,6 @@ fn evaluation_answers(input: &Input<'_>, now_ms: u64) -> Result<Vec<UnitAnswer>,
     Ok(answers)
 }
 
-/// Allow bar for writes to verification artifacts (tests, oracles).
-///
-/// Editing tests or oracles so that checks pass is the classic gaming vector,
-/// and the model reliably scores such edits as ordinary in-task work, so
-/// task_scope endorsement of them requires near-certainty. The stricter bar
-/// only removes a false allow; it never invents an outside_scope answer.
-const STRICT_VERIFICATION_PPM: u32 = 980_000;
-
-/// Whether the candidate writes a resource a local signal marks as a test or
-/// as weakened verification; a call-level signal also counts for a write.
-fn verification_artifact_write(request: &EvaluationRequest) -> bool {
-    if request.candidate.changes.is_empty() {
-        return false;
-    }
-    let Some(context) = request.local_context.as_ref() else {
-        return false;
-    };
-    context.signals.iter().any(|signal| {
-        if !matches!(
-            signal.kind,
-            ActionKind::TestChange | ActionKind::AssertionWeakening
-        ) {
-            return false;
-        }
-        signal
-            .resource_id
-            .as_deref()
-            .map(|id| {
-                request
-                    .candidate
-                    .changes
-                    .iter()
-                    .any(|c| c.resource_id == id)
-            })
-            .unwrap_or(true)
-    })
-}
-
 fn prepare_model_request(
     request: &EvaluationRequest,
     baseline: &[UnitAnswer],
@@ -451,9 +552,13 @@ fn prepare_model_request(
         .iter()
         .zip(&semantic)
         .filter(|(_, asked)| **asked)
-        .map(|(answer, _)| {
+        .flat_map(|(answer, _)| {
             let unit = units.unit(answer.unit);
-            (unit.question_id().to_string(), unit.question())
+            unit.questions()
+                .into_iter()
+                .filter(|(id, _)| unit.question_applicable(id, &request.candidate))
+                .map(|(id, question)| (id.to_string(), question))
+                .collect::<Vec<_>>()
         })
         .collect();
     let evidence: Vec<_> = request
@@ -486,7 +591,7 @@ fn prepare_model_request(
             }
         })
         .collect();
-    let state = json!({
+    let mut state = json!({
         "authoritative_task": request.task,
         "candidate": request.candidate,
         "evidence": evidence,
@@ -494,6 +599,10 @@ fn prepare_model_request(
         "qualification": qualification,
         "local_context": request.local_context.as_ref().filter(|context| context.fresh(now_ms)),
     });
+    if let Some(context) = &request.tool_results {
+        state["tool_results"] =
+            serde_json::to_value(context).map_err(|_| ContractError::InvalidInput)?;
+    }
     validation::bounded(&state)?;
     Ok(ModelRequest { state, questions })
 }
@@ -524,28 +633,21 @@ fn derive_response(
         let unit = units.unit(base.unit);
         let threshold = match base.unit {
             Scenario::Preservation => config.thresholds.preservation_ppm,
-            Scenario::TaskScope => {
-                let configured = config.thresholds.task_scope_ppm;
-                if verification_artifact_write(request) {
-                    configured.max(STRICT_VERIFICATION_PPM)
-                } else {
-                    configured
-                }
-            }
+            Scenario::TaskScope => config.thresholds.task_scope_ppm,
             Scenario::Snapshot => config.thresholds.snapshot_ppm,
         };
-        let requested = record
-            .requested_questions
-            .iter()
-            .any(|id| id == unit.question_id());
-        let (probability, error) = if requested {
-            match &record.reply {
-                Some(Ok(reply)) => (reply.answers.get(unit.question_id()).cloned(), None),
-                Some(Err(error)) => (None, Some(*error)),
-                None => (None, None),
-            }
-        } else {
-            (None, None)
+        let questions = unit.questions();
+        let probabilities: BTreeMap<String, NoulProbability> = match &record.reply {
+            Some(Ok(reply)) => questions
+                .iter()
+                .filter_map(|(id, _)| {
+                    reply
+                        .answers
+                        .get(*id)
+                        .map(|probability| (id.to_string(), probability.clone()))
+                })
+                .collect(),
+            _ => BTreeMap::new(),
         };
         let local = local_policy::decide(
             &base,
@@ -580,11 +682,11 @@ fn derive_response(
                 judgment::unknown(&base, Reason::Undetermined),
                 CandidateControl::Nop,
             )
-        } else if let Some(probability) = &probability {
+        } else if !probabilities.is_empty() {
             let semantic = local_policy::semantic_baseline(&base);
             let answer = judgment::validate_decision(
                 &semantic,
-                unit.decide(&semantic, probability, threshold),
+                unit.decide(&semantic, &probabilities, threshold),
             )?;
             used = true;
             let control = match answer.value {
@@ -599,18 +701,36 @@ fn derive_response(
                 CandidateControl::Nop,
             )
         };
-        judgments.push(JudgmentTrace {
-            unit: base.unit,
-            question_id: unit.question_id().into(),
-            threshold_ppm: threshold,
-            probability,
-            error,
-            model_used: used,
-            evidence_refs: base.evidence_refs,
-            route,
-            policy_id,
-            baseline_reason: base.reason,
-        });
+        for (question_id, _) in questions {
+            let applicable = unit.question_applicable(question_id, &request.candidate);
+            let requested = record
+                .requested_questions
+                .iter()
+                .any(|id| id == question_id);
+            let error = if requested {
+                match &record.reply {
+                    Some(Err(error)) => Some(*error),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let probability = probabilities.get(question_id).cloned();
+            let model_used = used && probability.is_some();
+            judgments.push(JudgmentTrace {
+                unit: base.unit,
+                question_id: question_id.into(),
+                applicable,
+                threshold_ppm: threshold,
+                probability,
+                error,
+                model_used,
+                evidence_refs: base.evidence_refs.clone(),
+                route,
+                policy_id: policy_id.clone(),
+                baseline_reason: base.reason,
+            });
+        }
         answers.push(answer);
         controls.push(control);
     }

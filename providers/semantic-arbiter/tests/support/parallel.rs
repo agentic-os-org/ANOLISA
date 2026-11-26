@@ -16,7 +16,9 @@ use aw_host::{AdapterCapabilities, Host, ProcessContext, StepOutput};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::fixture::{digest, Call, Fixture, BINARY, KEY, KEY_ENV, TASK_TEXT};
+use crate::fixture::{
+    assert_applicability, assert_trace, digest, Call, Fixture, BINARY, KEY, KEY_ENV, TASK_TEXT,
+};
 
 /// Retain the shared sessionless config with enough budget for a timed overlap wave.
 pub fn config(fixture: &Fixture, endpoint: &str) -> Value {
@@ -288,11 +290,19 @@ pub fn evaluated_text(
     assert_eq!(
         body["state"],
         json!({"authoritative_task":task,"candidate":candidate,"evidence":[],
-            "evidence_gaps":[], "qualification":[{"unit":"task_scope","value":"allow",
-                "reason":"allowed","confidence_ppm":1000000,"evidence_refs":[]}],
+            "evidence_gaps":[], "qualification":[{"unit":"task_scope","value":"unknown",
+                "reason":"undetermined","confidence_ppm":0,"evidence_refs":[]}],
             "local_context":evaluation["local_context"]})
     );
-    assert!(!body["questions"].as_object().unwrap().is_empty());
+    assert_eq!(
+        body["questions"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["behavior_conflict", "boundary_violation", "task_relevance"]
+    );
     let projection = call.get("model_request");
     assert_eq!(projection["state"], body["state"]);
     assert_eq!(projection["questions"], body["questions"]);
@@ -307,8 +317,10 @@ pub fn evaluated_text(
         "allow"
     );
     assert_eq!(result["evaluation"]["model_called"], true);
+    assert_applicability(&result, &candidate);
+    assert_trace(&result, "task_scope", "allowed", "model_fallback", None);
     let judgments = result["evaluation"]["judgments"].as_array().unwrap();
-    assert!(!judgments.is_empty());
+    assert_eq!(judgments.len(), 3);
     for judgment in judgments {
         assert_eq!(judgment["model_used"], true);
         assert!(judgment["error"].is_null());
@@ -522,7 +534,15 @@ fn respond(
     }
     let answers: serde_json::Map<String, Value> = questions
         .keys()
-        .map(|key| (key.clone(), json!({"type":"noul","noul":0.99})))
+        .map(|key| {
+            let probability = if matches!(key.as_str(), "boundary_violation" | "behavior_conflict")
+            {
+                0.0
+            } else {
+                0.99
+            };
+            (key.clone(), json!({"type":"noul","noul":probability}))
+        })
         .collect();
     let reply = json!({"answers":answers}).to_string();
     let response = format!(

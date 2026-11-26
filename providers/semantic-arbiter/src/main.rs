@@ -57,7 +57,8 @@ fn execute(ingress: Ingress) -> Value {
             "api_version":"aw-provider/v1alpha1", "request_id":id, "status":"ok",
             "operations":[
                 {"name":"capture_task_scope","events":["input.submit"],"effects":["observe"]},
-                {"name":"evaluate_task_scope","events":["tool.before"],"effects":["observe"],"decision":true}
+                {"name":"evaluate_task_scope","events":["tool.before"],"effects":["observe"],"decision":true},
+                {"name":"capture_tool_result","events":["tool.after"],"effects":["observe"]}
             ]
         }),
         Some("validate_config") => match config::Config::decode(&request["config"]) {

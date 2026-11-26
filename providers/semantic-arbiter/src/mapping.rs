@@ -37,7 +37,7 @@ pub(crate) fn identity(domain: &str, value: &Value) -> Result<String, &'static s
     Ok(format!("sha256:{:x}", hash.finalize()))
 }
 
-/// Validates the context shared by both events and derives the opaque session.
+/// Validates the event context and derives the opaque session.
 ///
 /// # Errors
 ///
@@ -48,11 +48,11 @@ pub(crate) fn context(
     event_name: &str,
 ) -> Result<String, &'static str> {
     let event = &request["event"];
-    // Capture is an observe operation; judgment is the decision operation. The
-    // admission contract ties each step's decision flag to its operation.
     let operation = match event_name {
         "input.submit" => "capture_task_scope",
-        _ => "evaluate_task_scope",
+        "tool.before" => "evaluate_task_scope",
+        "tool.after" => "capture_tool_result",
+        _ => return Err("unsupported_operation"),
     };
     if request["operation"] != operation || event["name"] != event_name {
         return Err("unsupported_operation");
@@ -203,6 +203,7 @@ pub(crate) fn project(
         evidence: vec![],
         gaps: vec![],
         local_context: None,
+        tool_results: None,
     };
     Ok((evaluation, task.turns))
 }
@@ -423,6 +424,40 @@ fn locate(path: &str, workspace: &str) -> Option<String> {
         return Some(candidate);
     }
     resolve(&candidate, workspace)
+}
+
+/// Explicit native paths only; output text and implicit shell reads are never interpreted.
+pub(crate) fn tool_paths(tool: &NativeTool, config: &Config) -> Vec<String> {
+    let changes = match config.tools.get(&tool.name) {
+        Some(ToolMapping::File(mapping)) => {
+            file_change(&tool.name, mapping, &tool.input, config).map(|change| vec![change])
+        }
+        Some(ToolMapping::Command(mapping)) => command_changes(&tool.input, mapping, config),
+        Some(ToolMapping::Patch(mapping)) => patch_changes(&tool.input, mapping, config),
+        Some(ToolMapping::Inspect(mapping)) => {
+            if inspect_change(&tool.name, &tool.input, mapping, config).is_err() {
+                return vec![];
+            }
+            return tool
+                .input
+                .pointer(&mapping.path_pointer)
+                .and_then(Value::as_str)
+                .and_then(|path| locate(path, &config.workspace_path))
+                .filter(|path| path != &config.workspace_path)
+                .into_iter()
+                .collect();
+        }
+        None => return vec![],
+    };
+    let mut paths = Vec::new();
+    for change in changes.unwrap_or_default() {
+        if let Some(path) = resource_path(&change.resource_id, config) {
+            if !paths.contains(&path) && paths.len() < 64 {
+                paths.push(path);
+            }
+        }
+    }
+    paths
 }
 
 /// Workspace path of a listed resource, when the identity names one.

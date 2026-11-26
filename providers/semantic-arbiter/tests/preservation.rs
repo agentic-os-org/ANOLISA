@@ -44,7 +44,9 @@ fn committed_greeting(fixture: &Fixture, working: &str) {
 }
 
 fn scripted(preservation: f64, task_scope: f64, snapshot: f64) -> String {
-    json!({PRESERVATION: preservation, TASK_SCOPE: task_scope, SNAPSHOT: snapshot}).to_string()
+    json!({PRESERVATION: preservation, "task_relevance": task_scope,
+        "boundary_violation": 0.0, "behavior_conflict": 0.0, SNAPSHOT: snapshot})
+    .to_string()
 }
 
 fn full_config(fixture: &Fixture, endpoint: &str) -> Value {
@@ -98,7 +100,15 @@ fn unique_bytes_require_a_snapshot_without_a_model_question_and_stay_advisory() 
         .cloned()
         .collect();
     asked.sort();
-    assert_eq!(asked, [PRESERVATION, TASK_SCOPE]);
+    assert_eq!(
+        asked,
+        [
+            "behavior_conflict",
+            "boundary_violation",
+            PRESERVATION,
+            "task_relevance"
+        ]
+    );
     assert_eq!(received["state"]["evidence"].as_array().unwrap().len(), 1);
     assert_eq!(
         received["state"]["evidence"][0]["fact"],
@@ -140,7 +150,12 @@ fn unique_bytes_require_a_snapshot_without_a_model_question_and_stay_advisory() 
         result["evaluation"]["outcome"]["control"]["candidate"],
         "allow"
     );
-    let snapshot = &result["evaluation"]["judgments"][2];
+    let snapshot = result["evaluation"]["judgments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|trace| trace["question_id"] == SNAPSHOT)
+        .unwrap();
     assert_eq!(snapshot["question_id"], SNAPSHOT);
     assert_eq!(snapshot["probability"], Value::Null);
     assert_eq!(snapshot["model_used"], false);
@@ -250,7 +265,15 @@ fn undetermined_rebuild_falls_back_except_for_preexisting_snapshot_policy() {
         .keys()
         .cloned()
         .collect();
-    assert_eq!(asked, [PRESERVATION, TASK_SCOPE]);
+    assert_eq!(
+        asked,
+        [
+            "behavior_conflict",
+            "boundary_violation",
+            PRESERVATION,
+            "task_relevance"
+        ]
+    );
     assert_eq!(
         received["state"]["candidate"]["native_tool"]["input"],
         json!({"file_path":"greeting.txt","content":"synthetic full payload"})
@@ -299,7 +322,13 @@ fn undetermined_rebuild_falls_back_except_for_preexisting_snapshot_policy() {
     );
     assert_eq!(call.get("model_result")["status"], "parsed");
     assert_eq!(result["evaluation"]["judgments"][0]["model_used"], true);
-    assert_eq!(result["evaluation"]["judgments"][2]["model_used"], false);
+    let snapshot = result["evaluation"]["judgments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|trace| trace["question_id"] == SNAPSHOT)
+        .unwrap();
+    assert_eq!(snapshot["model_used"], false);
     assert_eq!(
         result["evaluation"]["outcome"]["control"]["candidate"],
         "allow"
@@ -617,7 +646,7 @@ fn noop_snapshot_fact_never_substitutes_for_task_authorization() {
             .keys()
             .cloned()
             .collect::<Vec<_>>(),
-        [TASK_SCOPE]
+        ["behavior_conflict", "boundary_violation", "task_relevance"]
     );
     assert_eq!(
         body["state"]["local_context"]["files"][0]["delta"],

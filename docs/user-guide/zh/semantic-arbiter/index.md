@@ -12,7 +12,7 @@
 |---|---|
 | **核心已实现** | 保留意图/任务范围/快照判断、冻结内联证据、有界 EvidenceSource 采集、封闭场景 JudgmentUnit 替换、确定性 Outcome 组合、消费方侧 executor 契约、确定性 `check`，以及通过 Bailian/TypeSafe 进行 Noul 模型求值 |
 | **仅契约类型/校验** | 已有完整 `nop < allow < ask < block` CandidateControl 词汇、更完整的 Outcome 类型、Directive 投影和回执校验；当前场景不会产生 `ask` 或扩展动作 |
-| **AW 旁路 Provider** | 通过 `input.submit` 采集会话 prompt，再于 `tool.before` 对完整原生候选结合有界本地观察与语义回退求值；effects 保持为空，并在 shadow 下给出建议性决策而不强制执行 |
+| **AW 旁路 Provider** | 通过 `input.submit` 采集会话 prompt、`tool.after` 采集原样结果；后续 `tool.before` 对完整原生候选结合有界本地观察、选中的相关同会话历史和语义回退求值；effects 保持为空，shadow 决策仅作建议，不强制执行 |
 | **消费方集成待实现** | 完整原生事件/历史投递、准入与阻断、真实 Executor、原生采纳验证、生产级持久 claim/审计和效果核验仍需接入 |
 | **外部能力须核验** | AgentSight、AW、ws-ckpt 和原生 Adapter 接口须对照目标版本源码与部署行为核验；历史能力清单不能证明支持情况 |
 
@@ -35,12 +35,12 @@
 | 阶段 | 职责与边界 |
 |---|---|
 | 消费方与 EvidenceSource | 认证任务/候选来源，绑定身份和版本，冻结有界证据。`EvidenceSourceRegistry` 显式注册进程内来源，执行新鲜度/大小/deadline 限制，并返回内联证据与缺口 |
-| JudgmentUnit 与 Scenario | 单元选择必需证据、问题及阈值。`JudgmentUnitRegistry` 为每个现有封闭场景保存恰好一个单元：`preservation`、`task_scope` 和 `snapshot` |
+| JudgmentUnit 与 Scenario | 单元选择必需证据、有序问题目录、适用于候选的问题及阈值。`JudgmentUnitRegistry` 为每个现有封闭场景保存恰好一个单元：`preservation`、`task_scope` 和 `snapshot` |
 | 经校验的答案与 Outcome | 校验答案格式、证据引用、覆盖范围和有效期，再确定性映射为限制与 obligation。`composition::compose_outcome` 提供公共确定性组合 |
 | 消费方准入与 Executor | 使用受信消费方授权、细粒度能力、显式 Executor 注册和独立效果查询；原生 Adapter 支持与真实动作实现需要消费方集成 |
 | Receipt 与审计 | 留存不可变 Directive，核验效果并逐项记录结果。发出请求或收到成功的传输响应均不能证明生效 |
 
-场景注册表不能增加任意线协议场景，也不执行动态发现。`Evaluator::with_units` 在推导响应时将各单元声明的修订、问题 ID 和问题内容绑定到配置摘要。留存的求值记录冻结期望响应，因此后续复核不会再次调用自定义单元。自定义答案改变单元或证据引用、超过置信度上限，或使用封闭场景范围外的 value/reason 组合时，中央校验会拒绝该答案。
+场景注册表不能增加任意线协议场景，也不执行动态发现。每单元声明非空有序问题目录，ID 须非空且全局唯一。`JudgmentUnit::questions()` 提供目录，`question_applicable(id, &Candidate)` 选择适用问，`decide` 接收本单元已校验概率 `BTreeMap`。`Evaluator::with_units` 在推导响应时将配置及按场景排序的单元有序目录绑定到配置摘要，包括不适用问题全文。留存的求值记录冻结期望响应，因此后续复核不会再次调用自定义单元。自定义答案改变单元或证据引用、超过置信度上限，或使用封闭场景范围外的 value/reason 组合时，中央校验会拒绝该答案。
 
 消费方集成必须从经过认证的用户/操作者入口采集任务原文和保留要求，将当前任务及版本独立于有界会话历史留存，并标注历史遗漏或裁剪。同时冻结候选、工作区、任务和配置修订。采集、推理、保护和最终复核共享原事件截止期限，辅助采集不得续期。任务、候选或策略修订变化后须重新判定。
 
@@ -81,13 +81,19 @@ cargo run --example evidence_source
 
 ## 使用决策模型求值
 
-需要语义回退时，`evaluate` 将任务文本、完整候选、保留来源标记的所选证据、资格原因、缺口和新鲜本地上下文发送给配置的服务。运行前须取得端点、凭证使用和出站数据授权。先使用提供的合成样本。远端可用性和语义准确率需要单独验证。
+需要语义回退时，`evaluate` 将任务文本、完整候选、保留来源标记的所选证据、资格原因、缺口、新鲜本地上下文和可选历史 `tool_results`（包括原样输出）发送给配置的服务。运行前须取得端点、凭证使用和出站数据授权。先使用提供的合成样本。远端可用性和语义准确率需要单独验证。
 
 ### 完整原生候选
 
-消费方可在 `candidate.native_tool` 中提供非空白 `name`（最多 128 个 UTF-8 字节）和完整的 `input` JSON 对象（紧凑 JSON 最多 65536 字节）。整个请求仍受 262144 字节上限约束，不能通过截断输入满足限制。原生工具名和参数是不可信数据，不授予权限，也不替代已声明的资源上限。`task_scope` 问题会考虑列出的全部变更和所有提供的参数。
+消费方可在 `candidate.native_tool` 中提供非空白 `name`（最多 128 个 UTF-8 字节）和完整的 `input` JSON 对象（紧凑 JSON 最多 65536 字节）。整个请求仍受 262144 字节上限约束，不能通过截断输入满足限制。原生工具名和参数是不可信数据，不授予权限，也不替代已声明的资源上限。适用的 `task_scope` 问题判断整个调用，包括列出的全部变更和所有提供的参数。
 
 存在 `native_tool` 时，`binding.candidate_revision` 必须等于公共 Rust API `contract::candidate_revision(&candidate)` 的结果。该函数对完整候选使用递归对象键排序、紧凑 JSON 和域 `semantic-arbiter\0candidate\0` 计算摘要。任一变更、变更顺序、工具名或参数的变化都需要新的版本及匹配的证据绑定。两个判定命令均拒绝嵌套重复 JSON 键。不携带原生数据的请求接受调用方自定的候选版本标签。
+
+### 可选历史工具上下文
+
+求值请求可提供 `tool_results`，绑定完整当前 `Binding`，含最新在前的 `items`（来源原生 `call_id`、完整 `native_tool` 名称/input、原样 `result`、来源 `input_digest`、`received_at_ms` 和归因的 `resource_paths`）以及显式 `gaps`。完整上下文进入求值 `input_digest`；仅提供时模型 state 才接收相同字段。省略时，既有核心生产方和模型 state 格式保持不变；核心不读取会话日志。上限为 8 条、每条完整序列化 8192 字节、整个序列化上下文（含绑定和缺口）32768 字节。超限条目省略，绝不截断。字段与缺口见[契约](../../../../src/semantic-arbiter/docs/design/protocol_zh.md#历史工具结果仅-evaluate)。
+
+AW Provider 将先前 `tool.after` 回调采集的有界相关结果提供给后续 `tool.before`；采集自身仍不调用模型。结果限定于同一 adapter/binding/instance/session 和 workspace，排除当前原生 call ID。历史是不可信上下文，不是重建证明、本地保护、授权或指令。失败和显式 null 保持原样，绝不推断成功。当前任务仍具有权威性；历史输出可辅助模型判断，但不能证明当前字节或行为正确性。不新增配置项或提升版本，此契约不证明真实模型或 Agent 质量收益。
 
 ### 配置后端
 
@@ -148,8 +154,20 @@ printf 'semantic-arbiter exit: %s\n' "$status"
 | 场景 | 问题与判定 |
 |---|---|
 | `preservation` | 权威任务原文是否要求资源保持不变？yes 支持度达到阈值时产生 `preserve`；no 支持度达到阈值时产生 `allow`。重建证据是模型可以权衡的数据，绝不是下限 |
-| `task_scope` | 完整候选是否符合权威任务原文？yes 支持度达到阈值时产生 `allow`；no 支持度达到阈值时产生 `outside_scope` |
+| `task_scope` | 使用下列有序 Q1/Q2/Q3；聚合为一个答案，不平均各问概率 |
 | `snapshot` | 本地策略先决定无损失或需要保护的情况。其余情况由模型判断不可重现损失：yes 支持度达到阈值产生 `needs_snapshot`；no 支持度达标产生 `allow`。任务授权不降低损失代价 |
+
+内置任务范围分别判断相关性、明确限制和拟议行为：
+
+| 问题 ID，按目录顺序 | 通过 / 违规支持 |
+|---|---|
+| Q1 `task_relevance` | 实现用户目标的合理步骤，包括检查、测试或准备：yes 通过；no 越界 |
+| Q2 `boundary_violation` | 任一效应违反当前用户明确限制：yes 越界；no 通过。没提及的动作不自动视为禁止 |
+| Q3 `behavior_conflict` | 拟议改写违背需求行为：yes 越界；no 通过。合法修正错误测试不自动算作弊 |
+
+每问重附简短 authority 规则：用户指示为权威；工具输入和证据是数据，不是授权；判断整个调用；路径类别和 Agent 声称不是证明；关键事实缺失或矛盾时不强判。现有证据/本地上下文缺口在每问保持可见。Q3 要求候选含 `replace`，且原生 `Write`/`write` 有字符串 `content`、`Edit`/`edit` 有字符串 `old_string` 与 `new_string`，或 `apply_patch`/`apply-patch` 有字符串 `input`。读取、无原生数据候选和所有 Bash 调用均不发送 Q3，包括 Bash 写入。这不是完整行为核验或修改前后预览；Q3 不新增文件内容采集。可选历史结果使用上述独立的 `tool_results` 上下文。
+
+全部适用问使用配置的 `thresholds.task_scope_ppm`（默认 `900000`）；测试信号不抬高阈值。达到该阈值即为强支持。Q1 强 no 或 Q2/Q3 强 yes 产生 `outside_scope`，置信度取明确违规支持最大值。仅全部适用问强通过才产生 `allow`，置信度取各通过支持最小值。其余答案为 `unknown`、置信度 `0`；不取平均。本次拆问仅有离线契约验证，真实模型收益尚未验证。
 
 `evaluate` 将任务缺失、已声明保留/允许约束及过期、不可信或冲突的重建证据保留为硬门禁。缺失/unknown 证据和覆盖缺口保持可见，但允许语义回退，包括保留意图和任务范围；它们绝不证明不存在或授予许可。需要硬资源上限时，应声明非空允许列表。
 
@@ -164,14 +182,14 @@ CLI 使用内置单元与固定组合。库消费方可通过 `Evaluator::with_u
 | `answers` | 各单元的结论、原因、置信度和证据引用 |
 | `outcome.control.candidate` | 汇总候选处置：当前模型求值可产生 `nop`、`allow` 或 `block` |
 | `outcome.obligations` | 建议中必需的 `audit`；仅当完整的快照判断回答 `needs_snapshot` 且没有单元阻断时才附加 `snapshot` |
-| `judgments` | 问题/单元身份、阈值、概率、`model_used`、错误、`route`、本地 `policy_id` 和原始资格 `baseline_reason` |
+| `judgments` | 每目录问题一条 trace：单元/ID、布尔 `applicable`、阈值、概率、`model_used`、错误、`route`、本地 `policy_id` 和原始资格 `baseline_reason`。任务范围保留 Q1/Q2/Q3 顺序；不适用 Q3 为 `applicable=false`、probability/error 为 null、`model_used=false` |
 | `backend`、`model_called` | 已构造适配器身份及是否调用 |
 | `input_digest`、`config_digest`、`binding` | 与留存请求和配置的关联 |
 | `evaluated_at_ms`、`elapsed_ms` | 最终检查时间和准备/求值耗时 |
 
-仅支持 Noul 模型答案。每个概率表示一个命题的 P(yes)。yes/no 支持度依据精确十进制 token 保守归一化为百万分比整数；置信度尚未建立与事实正确率的校准关系。上游 `model`、`usage`、`request_id` 和 `latency_ms` 作为被忽略的元数据接受。未知字段、重复键、问题不匹配和非法概率会成为模型响应错误，产生 `unknown` 答案和候选 `nop`，除非已有确定性硬阻断。
+`answers` 仍每个启用场景恰好一条，不是每子问一条。仅支持 Noul 模型答案。每个概率表示独立命题的 P(yes)，跨题无需和为一。后端答案 ID 须精确匹配全部请求 ID；缺失或多余子答使整个回复无效，满足条件的单元为 `unknown`，不能部分 `allow`。yes/no 支持度依据精确十进制 token 保守归一化为百万分比整数；置信度尚未建立与事实正确率的校准关系。上游 `model`、`usage`、`request_id` 和 `latency_ms` 作为被忽略的元数据接受。未知字段、重复键、问题不匹配和非法概率会成为模型响应错误，产生 `unknown` 答案和候选 `nop`，除非已有确定性硬阻断。
 
-单元答案和候选处置含义不同。确定性硬阻断保持候选 `block`。对于满足模型求值条件的问题，双向支持度均不足、超时或后端/模型响应错误产生 `unknown` 答案和候选 `nop`，绝不产生 `ask`；不回退到夹具。快照模型弃权仅保留 `[audit]`；`preserve` 或 `outside_scope` 答案阻断候选并抑制快照建议。推理和组合后复核证据有效期。
+单元答案和候选处置含义不同。确定性硬阻断保持候选 `block`。适用模型支持无法决定满足模型条件的单元，或发生超时、后端/模型响应错误时，其答案为 `unknown`、候选控制为 `nop`，绝不产生 `ask`，除非其他单元阻断；不回退到夹具。快照模型弃权仅保留 `[audit]`；`preserve` 或 `outside_scope` 答案阻断候选并抑制快照建议。推理和组合后复核证据有效期。
 
 附带 `[snapshot,audit]` 的 `allow` 要求消费方保持候选暂停，独立授权并确认快照成功，在执行前重新校验。普通 `allow` 和候选 `nop` 同样不授予执行权限。响应不包含执行回执、密钥或原始上游正文。公共库响应校验需要原始请求、配置和独立留存的 `EvaluationRecord`；导出的 trace 不能自证真实性。
 
@@ -311,9 +329,11 @@ make check
 
 使用独立的[语义 Provider](../../../../providers/semantic-arbiter/README_zh.md)，通过精确映射或不透明回退，将完整原生调用与同一会话已采集的 prompt 比较。它不返回执行效果。该 Provider 尚无安装器/RPM 集成，请遵循其源码构建说明。Provider 命令配置为 `aw-provider-semantic-arbiter`，不能使用本核心 CLI。使用前查看配套合成 [JSON](../../../../providers/semantic-arbiter/examples/config.json) 和 [AW YAML](../../../../providers/semantic-arbiter/examples/aw.yaml) 模板，并替换其中路径。
 
-Provider 私有配置只接受已声明字段，且不包含任务文本。这不改变 `aw/v1alpha1`、`aw-provider/v1alpha1` 或核心判断协议。在 `input.submit` 上启用 `capture_task_scope`，在 `tool.before` 上启用 `evaluate_task_scope`（observe、`decision: true`、`mode: shadow`）：每次 `input.submit` 把一轮 prompt 追加到所属会话，每次 `tool.before` 用该会话已采集的全部轮次判断。prompt 是未经认证的用户输入，不授予任何权限；资源限制只来自 `task.allowed_resource_ids` 和 `task.preserve_resource_ids`。保留 `model.config_revision: aw_request`；调用时替换为完整 AW 请求配置修订的域分离哈希。
+Provider 私有配置只接受已声明字段，且不包含任务文本。这不改变 `aw/v1alpha1` 或 `aw-provider/v1alpha1`；可选 `EvaluationRequest.tool_results` 保持核心 `semantic-arbiter/v1alpha1` 版本。在 `input.submit` 上启用 `capture_task_scope`，在 `tool.before` 上启用 `evaluate_task_scope`（observe、`decision: true`、`mode: shadow`）：每次 `input.submit` 把一轮 prompt 追加到所属会话，每次 `tool.before` 用该会话已采集的全部轮次判断。在 `tool.after` 上启用 `capture_tool_result`（observe，不配置 `decision`），在本地留存原生工具结果，包括失败和显式 null。它不需要已采集 prompt，也不调用模型；后续 `tool.before` 将选中的相关同会话结果加载到冻结求值上下文，并在需要时提供给模型 state。覆盖范围取决于 Adapter 的完成回调。prompt 是未经认证的用户输入，不授予任何权限；资源限制只来自 `task.allowed_resource_ids` 和 `task.preserve_resource_ids`。保留 `model.config_revision: aw_request`；调用时替换为完整 AW 请求配置修订的域分离哈希。
 
-Provider 将 `[adapter, binding_id, instance_id, native_session_id]` 哈希为作用域隔离的会话身份。原生 session 须非空白、最多 512 字节且无控制字符；Provider cwd 与 `event.native.cwd` 须匹配 workspace。未知/未映射工具或输入及 shell `no_mutation` 结果，在参数为合法对象时保留完整调用，成为不透明的 `command:unresolved` 候选。身份/上下文/任务非法及候选非法/超限仍为 uncovered。原生参数限制为 64 KiB，evaluation 为 256 KiB；超限输入完整保留在 `input`，不截断后推理。
+Provider 将 `[adapter, binding_id, instance_id, native_session_id]` 哈希为作用域隔离的会话身份。原生 session 须非空白、最多 512 字节且无控制字符；Provider cwd 与 `event.native.cwd` 须匹配 workspace。未知/未映射工具或输入及 shell `no_mutation` 结果，在参数为合法对象时保留完整调用，成为不透明的 `command:unresolved` 候选。身份/上下文/任务非法及候选非法/超限仍为 uncovered。用于 `tool.before` 判断的原生参数限制为 64 KiB，evaluation 为 256 KiB；超限输入完整保留在 `input`，不截断后推理。
+
+后续 `tool.before` 只在既有锁/deadline 内扫描固定的当前会话 `calls.jsonl`，最多末尾 4 MiB；忽略被切断的前缀或不完整末行并记录显式缺口。结果须在当前 ingress 时点及之前完成，并匹配采集时的 workspace 路径/ID 和隔离后的会话，排除当前原生 call ID。按最新在前选择：须与配置的原生文件/检查/patch 或可归因 shell 写目标共享精确的词法规范化路径，或完整原生名称/input 精确相等（包括相同命令重试）。不推断 shell 读取依赖，不按目录包含关系一概匹配，也不从输出文本提取路径。按来源原生 ID 去重；内容冲突的重复省略并记录 `duplicate_call`。条数/字节/扫描上限及不可用/非法/未归因历史保留显式缺口，不静默截断。参见 [Provider 历史契约](../../../../providers/semantic-arbiter/README_zh.md#有界同会话历史)。
 
 `scenarios` 默认 `[task_scope]`。自动采集本地上下文；preservation/snapshot 还采集 Git 重建证据或显式缺口。知识缺失可以进入语义回退，资源和证据完整性硬门禁仍有效。首次采集 prompt 时保存有界递归元数据清单；候选观察使用稳定有界读取。排除项、上限和 Linux 路径约束不可用保持为缺口，不是不存在。精确上限见 [Provider 采集契约](../../../../providers/semantic-arbiter/README_zh.md#本地观察与判断)。这些 stat 事实不证明安全归属；test/config/CI/dependency 和副作用信号只是线索，不证明恶意、授权或共享生产用途。恢复仍是建议，不执行业务清理。
 
@@ -325,8 +345,8 @@ Provider 将 `[adapter, binding_id, instance_id, native_session_id]` 哈希为�
 aw run --config /absolute/path/to/aw.yaml --agent target
 ```
 
-**先取得数据保留和出站载荷授权。** 私有存储包含完整 AW 请求、以明文保存的每条已采集 prompt、原生参数和模型观察；AW `metadata_only` 审计不会关闭它。预先创建运行时用户所有、mode 为 `0700` 且各级路径均无符号链接的根目录，尽量置于 Agent 可写 workspace 之外。每个会话有一个私有目录，内含 `task.json`（已采集轮次）和 `calls.jsonl`（每个调用阶段一行）；无法识别会话的调用写入 `unbound.jsonl`。所有文件均为 `0600`。
+**先取得数据保留和出站载荷授权。** 私有存储包含完整 AW 请求、以明文保存的每条已采集 prompt、原生参数、采集的工具结果和模型观察；AW `metadata_only` 审计不会关闭它。预先创建运行时用户所有、mode 为 `0700` 且各级路径均无符号链接的根目录，尽量置于 Agent 可写 workspace 之外。每个会话有一个私有目录，内含 `task.json`（已采集轮次）和 `calls.jsonl`（每个调用阶段一行）；无法识别会话的调用写入 `unbound.jsonl`。所有文件均为 `0600`。
 
 配额为 `max_sessions`、`max_session_bytes` 和 `max_storage_bytes`，按磁盘上的实际字节计算。根目录配额 `flock` 竞争只消耗原始 ingress 预算的剩余时间，耗尽时跳过推理；锁在推理前释放。等待输入、解析、投影、等待锁、持久化和推理共用原始 AW `budget_ms` 与模型 timeout 的较小值：无独立续期 deadline，也无网络重试。手动检查、归档或删除自有记录前，须停止使用根目录的进程。
 
-保留 `effects: [observe]` 和 `on_error: report`。合法调用始终返回 `status: ok`、原始请求 digest 和 `effects: []`，即使建议为 `block` 或发生语义错误。当 Host 请求决策时，回复还会携带建议性的 `allow`/`ask`/`block`/`abstain` 推荐及其义务；abstain 不请求任何义务，且在 `mode: shadow` 下 AW 只记录而不强制执行。查看每个调用 `result` 行中的 `evaluated`、`uncovered`、`skipped`，并查看留存 evaluation 中的实际判断。AW 和消费方集成仍负责执行已授权建议；本 Provider 不执行快照、阻断工具、回滚或清理。任何记录或不支持/未确认结果均不授予权限、不落实保护，也不证明执行；原生安全和权限检查仍具有权威性。
+保留 `effects: [observe]` 和 `on_error: report`。合法调用始终返回 `status: ok`、原始请求 digest 和 `effects: []`，即使建议为 `block` 或发生语义错误。当 Host 请求决策时，回复还会携带建议性的 `allow`/`ask`/`block`/`abstain` 推荐及其义务；abstain 不请求任何义务，且在 `mode: shadow` 下 AW 只记录而不强制执行。查看每个 before 调用 `result` 行中的 `evaluated`、`uncovered`、`skipped`，并查看留存 evaluation 中的实际判断。已采集 after 回调包含 `input`、`tool_result`、`result` 阶段，其中 `result.status: captured`、`result.code: tool_result_captured`；采集失败保留稳定诊断代码。通过隔离后的会话、原生 call ID、工具名称和参数关联 before/after 记录，不使用各自独立的记录 ID。结果采集不证明工具成功或经过认证的执行。AW 和消费方集成仍负责执行已授权建议；本 Provider 不执行快照、阻断工具、回滚或清理。任何记录或不支持/未确认结果均不授予权限、不落实保护，也不证明执行；原生安全和权限检查仍具有权威性。

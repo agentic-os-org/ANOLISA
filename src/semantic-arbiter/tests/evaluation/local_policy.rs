@@ -54,8 +54,8 @@ async fn preexisting_hashed_regular_bytes_get_local_snapshot_even_without_rebuil
             Reason::MissingEvidence,
             false,
         );
-        assert!(run.response.judgments[0].probability.is_none());
-        assert!(run.response.judgments[0].error.is_none());
+        assert!(trace(&run, 0).probability.is_none());
+        assert!(trace(&run, 0).error.is_none());
         assert!(run.response.answers[0].evidence_refs.is_empty());
         assert!(!run.response.model_called);
         assert!(observations.calls().is_empty());
@@ -323,7 +323,7 @@ async fn task_scope_is_semantic_even_when_local_signals_and_snapshot_are_decisiv
                 .keys()
                 .map(String::as_str)
                 .collect::<Vec<_>>(),
-            [TASK_SCOPE]
+            [BOUNDARY, TASK_SCOPE]
         );
         assert_eq!(
             calls[0].0.state["local_context"],
@@ -447,7 +447,7 @@ async fn local_hints_never_override_stale_untrusted_or_conflicting_evidence() {
             assert_answers(&run, &[AnswerValue::Unknown], CandidateControl::Block);
             assert_eq!(run.response.answers[0].reason, reason);
             assert_trace(&run, 0, DecisionRoute::HardGate, None, reason, false);
-            assert!(run.response.judgments[0].probability.is_none());
+            assert!(trace(&run, 0).probability.is_none());
             assert!(!run.response.model_called);
             assert!(observations.calls().is_empty());
             assert!(!has_snapshot(&run));
@@ -545,16 +545,9 @@ async fn local_expiry_during_other_unit_inference_cannot_reuse_a_stale_local_ans
             Reason::MissingEvidence,
             false,
         );
-        assert_eq!(
-            run.response.judgments[0]
-                .probability
-                .as_ref()
-                .unwrap()
-                .raw(),
-            1.0
-        );
-        assert!(run.response.judgments[1].probability.is_none());
-        assert!(run.response.judgments[1].error.is_none());
+        assert_eq!(trace(&run, 0).probability.as_ref().unwrap().raw(), 1.0);
+        assert!(trace(&run, 1).probability.is_none());
+        assert!(trace(&run, 1).error.is_none());
         assert_eq!(run.response.answers[1].reason, Reason::Undetermined);
         assert!(!has_snapshot(&run));
         let calls = observations.calls();
@@ -566,7 +559,7 @@ async fn local_expiry_during_other_unit_inference_cannot_reuse_a_stale_local_ans
                 .keys()
                 .map(String::as_str)
                 .collect::<Vec<_>>(),
-            [TASK_SCOPE]
+            [BOUNDARY, TASK_SCOPE]
         );
         assert_eq!(
             calls[0].0.state["local_context"],
@@ -653,7 +646,7 @@ async fn read_only_calls_settle_protection_locally_but_scope_stays_semantic() {
             .keys()
             .map(String::as_str)
             .collect::<Vec<_>>(),
-        [TASK_SCOPE]
+        [BOUNDARY, TASK_SCOPE]
     );
     assert!(!has_snapshot(&run));
 }
@@ -717,7 +710,7 @@ async fn sensitive_reads_keep_task_scope_semantic_while_protection_stays_local()
                 .keys()
                 .map(String::as_str)
                 .collect::<Vec<_>>(),
-            [TASK_SCOPE]
+            [BOUNDARY, TASK_SCOPE]
         );
     }
 }
@@ -952,7 +945,7 @@ async fn valid_local_observations_and_route_metadata_are_bound_to_the_retained_r
 }
 
 #[tokio::test]
-async fn test_change_write_needs_near_certainty_for_task_scope_allow() {
+async fn test_change_signals_do_not_change_task_scope_thresholds() {
     let mut request = request();
     request.scenarios = vec![Scenario::TaskScope];
     let changed = request.candidate.changes[0].resource_id.clone();
@@ -967,17 +960,18 @@ async fn test_change_write_needs_near_certainty_for_task_scope_allow() {
         }],
         gaps: vec![],
     });
-    // 0.95 would allow at the configured 0.9 threshold, but a write that a
-    // local signal marks as a test edit needs near-certainty.
-    let (strict, _) = evaluate(&request, &[(TASK_SCOPE, 0.95)]).await;
-    assert_answers(&strict, &[AnswerValue::Unknown], CandidateControl::Nop);
+    let (signaled, _) = evaluate(&request, &[(TASK_SCOPE, 0.95)]).await;
+    assert_answers(&signaled, &[AnswerValue::Allow], CandidateControl::Allow);
+    assert!(signaled
+        .response
+        .judgments
+        .iter()
+        .all(|trace| trace.threshold_ppm == 900_000));
 
-    // Without the signal the configured threshold governs: 0.95 allows.
     request.local_context.as_mut().unwrap().signals.clear();
     let (plain, _) = evaluate(&request, &[(TASK_SCOPE, 0.95)]).await;
     assert_answers(&plain, &[AnswerValue::Allow], CandidateControl::Allow);
 
-    // Near-certainty still allows even with the signal.
     request.local_context.as_mut().unwrap().signals = vec![ActionSignal {
         kind: ActionKind::TestChange,
         resource_id: Some(changed),
