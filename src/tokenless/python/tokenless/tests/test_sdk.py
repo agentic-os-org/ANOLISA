@@ -263,6 +263,7 @@ class TokenlessSdkTests(unittest.IsolatedAsyncioTestCase):
                 "browser_snapshot_enabled",
                 "vcs_status_enabled",
                 "vcs_log_enabled",
+                "embedded_content_enabled",
                 "rtk_rollout",
                 "exclude_commands",
             },
@@ -293,12 +294,59 @@ class TokenlessSdkTests(unittest.IsolatedAsyncioTestCase):
                 "TOKENLESS_COMPRESSION_ENABLED": " \t\n",
                 "TOKENLESS_DIFF_COMPRESSION_ENABLED": "  FaLsE  ",
                 "TOKENLESS_MIXED_CONTENT_ENABLED": "\tYeS ",
+                "TOKENLESS_EMBEDDED_CONTENT_ENABLED": "  0  ",
             },
         ):
             config = self.sdk(rtk_enabled=False).config
         self.assertTrue(config.compression_enabled)
         self.assertFalse(config.diff_compression_enabled)
         self.assertTrue(config.mixed_content_enabled)
+        self.assertFalse(config.embedded_content_enabled)
+
+    def test_legacy_positional_config_preserves_rollout_and_exclude_commands(self) -> None:
+        rollout = RtkRolloutConfig()
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("TOKENLESS_VCS_STATUS_ENABLED", None)
+            os.environ.pop("TOKENLESS_VCS_LOG_ENABLED", None)
+            os.environ.pop("TOKENLESS_EMBEDDED_CONTENT_ENABLED", None)
+            config = TokenlessConfig(
+                None,
+                "tokenless_retrieve",
+                False,
+                True,
+                True,
+                True,
+                True,
+                False,
+                True,
+                rollout,
+                ("custom-cli",),
+            )
+            config_with_vcs = TokenlessConfig(
+                None,
+                "tokenless_retrieve",
+                False,
+                True,
+                True,
+                True,
+                True,
+                False,
+                True,
+                rollout,
+                ("custom-cli",),
+                False,
+                False,
+            )
+        self.assertIs(config.rtk_rollout, rollout)
+        self.assertEqual(config.exclude_commands, ("custom-cli",))
+        self.assertTrue(config.vcs_status_enabled)
+        self.assertTrue(config.vcs_log_enabled)
+        self.assertTrue(config.embedded_content_enabled)
+        self.assertIs(config_with_vcs.rtk_rollout, rollout)
+        self.assertEqual(config_with_vcs.exclude_commands, ("custom-cli",))
+        self.assertFalse(config_with_vcs.vcs_status_enabled)
+        self.assertFalse(config_with_vcs.vcs_log_enabled)
+        self.assertTrue(config_with_vcs.embedded_content_enabled)
 
     async def test_environment_controls_sdk_candidates_and_explicit_overrides(self) -> None:
         with patch.dict(
@@ -310,6 +358,7 @@ class TokenlessSdkTests(unittest.IsolatedAsyncioTestCase):
                 "TOKENLESS_HTML_EXTRACTION_ENABLED": "0",
                 "TOKENLESS_VCS_STATUS_ENABLED": "0",
                 "TOKENLESS_VCS_LOG_ENABLED": "0",
+                "TOKENLESS_EMBEDDED_CONTENT_ENABLED": "false",
             },
         ):
             sdk = self.sdk(rtk_enabled=False)
@@ -326,6 +375,7 @@ class TokenlessSdkTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(active.config.vcs_status_enabled)
         self.assertFalse(sdk.config.vcs_log_enabled)
         self.assertTrue(active.config.vcs_log_enabled)
+        self.assertFalse(sdk.config.embedded_content_enabled)
         content = json.dumps([{"id": i, "name": "record " * 20} for i in range(10)], indent=4)
         request = PostToolRequest(
             result_kind=ResultKind.TOOL,
@@ -1407,6 +1457,90 @@ class TokenlessSdkTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(load_policy.call_count, 1)
         self.assertEqual(single_load.exclude_commands, ("cached-cli",))
         self.assertEqual(explicit_config.exclude_commands, ())
+
+    async def test_embedded_content_and_exclude_commands_coexist_on_same_sdk(self) -> None:
+        cargo_lines = [
+            f"   Compiling sdk-mod-{idx:02d} v0.1.{idx} (/work/sdk-mod)"
+            for idx in range(1, 33)
+        ] + [
+            "error[E0308]: mismatched types",
+            "  --> src/lib.rs:4:5",
+            "   |",
+            "4  |     1",
+            "   |     ^ expected `()`, found integer",
+            "error: could not compile `sdk-mod` (lib) due to 1 previous error",
+        ]
+        cargo_log = "\n".join(cargo_lines) + "\n"
+        payload = json.dumps({"status": "failed", "stdout": cargo_log})
+        capabilities = PostToolCapabilities(
+            replace_output=True,
+            recovery=RecoveryMethod.tool("tokenless_retrieve"),
+            replace_with_text=False,
+        )
+        sdk = self.sdk(
+            rtk_enabled=False,
+            embedded_content_enabled=True,
+            exclude_commands=("custom-cli", "cat"),
+        )
+        self.assertTrue(sdk.config.embedded_content_enabled)
+        self.assertEqual(sdk.config.exclude_commands, ("custom-cli", "cat"))
+
+        excluded = await sdk.post_tool(
+            PostToolRequest(
+                result_kind=ResultKind.TOOL,
+                tool_name="Bash",
+                content=payload,
+                status=ToolResultStatus.SUCCESS,
+                content_origin=ContentOrigin.COMMAND_OUTPUT,
+                output_optimization=OutputOptimization.NONE,
+                capabilities=capabilities,
+                attribution=Attribution("sdk-agent", "coexist-session", "call-1"),
+                command="timeout 15 custom-cli --json",
+            )
+        )
+        self.assertEqual(excluded.disposition.value, "passthrough")
+        self.assertEqual(excluded.output, payload)
+        self.assertEqual(excluded.applied_operations, ())
+        self.assertEqual(excluded.stash_keys, ())
+
+        for idx, (origin, cmd) in enumerate(
+            [
+                (ContentOrigin.COMMAND_OUTPUT, "other-cli --json"),
+                (ContentOrigin.API_RESPONSE, "custom-cli --json"),
+            ],
+            start=2,
+        ):
+            attr = Attribution("sdk-agent", "coexist-session", f"call-{idx}")
+            routed = await sdk.post_tool(
+                PostToolRequest(
+                    result_kind=ResultKind.TOOL,
+                    tool_name="Bash",
+                    content=payload,
+                    status=ToolResultStatus.SUCCESS,
+                    content_origin=origin,
+                    output_optimization=OutputOptimization.NONE,
+                    capabilities=capabilities,
+                    attribution=attr,
+                    command=cmd,
+                )
+            )
+            self.assertEqual(routed.disposition.value, "applied")
+            self.assertEqual(
+                tuple(op.value for op in routed.applied_operations),
+                ("build_log_reduction",),
+            )
+            self.assertEqual(len(routed.stash_keys), 1)
+            rendered = json.loads(routed.output)
+            self.assertTrue(rendered["stdout"].startswith("[Build log reduced; "))
+            restored = await sdk.retrieve(
+                RetrieveRequest(
+                    routed.stash_keys[0],
+                    frozenset(routed.stash_keys),
+                    attr,
+                )
+            )
+            self.assertEqual(restored.payload, cargo_log)
+
 
 
 if __name__ == "__main__":

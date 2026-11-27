@@ -284,6 +284,9 @@ class TokenlessConfig:
     vcs_log_enabled: bool = field(
         default_factory=lambda: _env_flag("TOKENLESS_VCS_LOG_ENABLED", True)
     )
+    embedded_content_enabled: bool = field(
+        default_factory=lambda: _env_flag("TOKENLESS_EMBEDDED_CONTENT_ENABLED", True)
+    )
 
     def __post_init__(self) -> None:
         try:
@@ -485,6 +488,7 @@ class TokenlessSdk:
             diff_compression_enabled=self.config.diff_compression_enabled,
             mixed_content_enabled=self.config.mixed_content_enabled,
             html_extraction_enabled=self.config.html_extraction_enabled,
+            embedded_content_enabled=self.config.embedded_content_enabled,
             browser_snapshot_enabled=self.config.browser_snapshot_enabled,
             vcs_status_enabled=self.config.vcs_status_enabled,
             vcs_log_enabled=self.config.vcs_log_enabled,
