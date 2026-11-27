@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use fuser::{FUSE_ROOT_ID, FileType};
 
 use super::SkillFs;
+use crate::SkillLayout;
 use crate::path::{PathType, is_hermes_management_path, is_skill_discover_path};
 use crate::security::{
     inbox::{is_inbox_dir_name, is_valid_inbox_skill_name},
@@ -69,8 +70,11 @@ impl SkillFs {
             .or_else(|| {
                 self.active_resolver
                     .as_ref()
-                    .map(|r| r.source_root())
-                    .filter(|root| path.starts_with(root))
+                    .and_then(|r| {
+                        [r.target_root(), r.source_root()]
+                            .into_iter()
+                            .find(|root| path.starts_with(root))
+                    })
                     .map(Path::to_owned)
             })
             .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EXDEV))
@@ -162,17 +166,31 @@ impl SkillFs {
 
     /// Resolve the physical directory containing a skill's files.
     ///
-    /// In in-place mode uses `source_base()` (the pre-opened fd path) so
-    /// reads bypass the FUSE mount layer.
+    /// Hermes top-level slots are independent of categorized skills with
+    /// the same leaf name. Only Flat uses the store to locate the owner.
     pub(super) fn skill_physical_dir(&self, skill_name: &str) -> PathBuf {
-        if self.in_place {
-            // Always go through the fd to bypass the FUSE mount.
-            self.source_base().join(skill_name)
-        } else {
-            self.skill_source_path(skill_name)
-                .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-                .unwrap_or_else(|| self.source.join(skill_name))
+        let flat_slot = self.source_base().join(skill_name);
+        if self.skill_layout == SkillLayout::Hermes {
+            return flat_slot;
         }
+        if let Some(path) = self.flat_skill_source_path(skill_name) {
+            if let Some(dir) = path.parent() {
+                let physical = self
+                    .activation_fd_path(dir)
+                    .unwrap_or_else(|| dir.to_path_buf());
+                // In-place authoring without activation has a direct path to an
+                // existing root slot even when a category owns the store key.
+                if self.in_place
+                    && self.active_resolver.is_none()
+                    && physical != flat_slot
+                    && flat_slot.is_dir()
+                {
+                    return flat_slot;
+                }
+                return physical;
+            }
+        }
+        flat_slot
     }
 
     /// The in-place mount's `/proc/self/fd/{n}` spelling of the source
@@ -182,6 +200,14 @@ impl SkillFs {
             use std::os::unix::io::AsRawFd;
             PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd()))
         })
+    }
+
+    /// Address a source path through the pre-opened fd in-place.
+    /// Separate backing-root paths need no rewrite.
+    pub(super) fn activation_fd_path(&self, path: &Path) -> Option<PathBuf> {
+        let root = self.source_alias_root()?;
+        let relative = path.strip_prefix(&self.source).ok()?;
+        Some(root.join(relative))
     }
 
     /// Rewrite a physical path's in-place fd alias back to the canonical
@@ -259,8 +285,8 @@ impl SkillFs {
         true
     }
 
-    /// Resolve the physical SKILL.md path for a skill via the store.
-    pub(super) fn skill_source_path(&self, skill_name: &str) -> Option<PathBuf> {
+    /// Resolve the Flat view's SKILL.md through the store's leaf owner.
+    pub(super) fn flat_skill_source_path(&self, skill_name: &str) -> Option<PathBuf> {
         let store = self.store.read();
         store.get(skill_name).map(|e| e.source_path.clone())
     }
@@ -276,13 +302,6 @@ impl SkillFs {
             let store = self.store.read();
             store.list().iter().map(|s| s.to_string()).collect()
         }
-    }
-
-    #[allow(dead_code)]
-    pub(super) fn skill_physical_path(&self, skill_name: &str) -> Option<PathBuf> {
-        let store = self.store.read();
-        let entry = store.get(skill_name)?;
-        Some(entry.source_path.parent()?.to_path_buf())
     }
 
     /// Build the canonical FUSE path from a parent inode and child name.
@@ -398,13 +417,9 @@ impl SkillFs {
     /// authoritative staging signal for the listing surfaces.
     ///
     /// The caller supplies the borrowed store — this predicate must
-    /// never acquire the store lock itself. Discover rendering holds
-    /// one read guard across the whole listing, and parking_lot's
-    /// RwLock is fair: a second acquisition from inside that guard
-    /// blocks behind any queued writer (the background sync worker's
-    /// reparse refresh queues exactly such a write) while the writer
-    /// waits for the outer guard to drop, so reading or statting the
-    /// discover manifest would stall FUSE request processing for good.
+    /// never acquire the store lock itself. A nested read on this
+    /// fair lock can block behind a queued writer while the writer
+    /// waits for the outer guard to drop.
     /// Callers that do not already hold a guard take one before
     /// filtering the names.
     pub(super) fn store_entry_is_staging_private(
@@ -445,13 +460,14 @@ impl SkillFs {
         relative_path: Option<&std::path::Path>,
     ) -> bool {
         use crate::fs::read_resolution::ReadResolution;
-        if !matches!(self.resolve_skill_read(skill_name), ReadResolution::Hidden) {
+        let (_, resolution, live_dir) = self.resolve_skill_open_pinned(skill_name);
+        if !matches!(resolution, ReadResolution::Hidden) {
             return false;
         }
         if self.is_staging_skill_root(skill_name) || self.is_pending_install(skill_name) {
             return false;
         }
-        !self.is_post_publish_grace_allowed(skill_name, relative_path)
+        !self.is_post_publish_grace_allowed_in(skill_name, live_dir.as_deref(), relative_path)
     }
 
     /// Whether a top-level Hermes root entry must be hidden from the ordinary
@@ -533,14 +549,51 @@ impl SkillFs {
         skill_name: &str,
         relative_path: Option<&std::path::Path>,
     ) -> bool {
-        let ctrl = match self.post_publish_controller.as_ref() {
-            Some(c) => c,
-            None => return false,
+        let live_dir = self.source_base().join(skill_name);
+        self.is_post_publish_grace_allowed_in(skill_name, Some(&live_dir), relative_path)
+    }
+
+    /// Match a grace session against the live directory pinned by the callback.
+    pub(super) fn is_post_publish_grace_allowed_in(
+        &self,
+        skill_name: &str,
+        live_dir: Option<&Path>,
+        relative_path: Option<&Path>,
+    ) -> bool {
+        let (Some(ctrl), Some(live_dir)) = (&self.post_publish_controller, live_dir) else {
+            return false;
         };
-        match relative_path {
-            Some(rel) => ctrl.is_grace_allowed(skill_name, rel),
-            None => ctrl.has_active_session(skill_name),
+        let matches = |dir: &Path| match relative_path {
+            Some(relative) => ctrl.is_grace_allowed_for_dir(skill_name, dir, relative),
+            None => ctrl.has_active_session_for_dir(skill_name, dir),
+        };
+        if matches(live_dir) {
+            return true;
         }
+
+        // An in-place mount can address the same owner through its source fd.
+        let canonical = self.canonical_source_spelling(live_dir);
+        if canonical != live_dir && matches(&canonical) {
+            return true;
+        }
+        if let Ok(relative) = canonical.strip_prefix(&self.source) {
+            let fd_alias = self.source_base().join(relative);
+            if fd_alias != live_dir && matches(&fd_alias) {
+                return true;
+            }
+        }
+
+        // Pending completion can also use the daemon's backing root.
+        self.active_resolver.as_ref().is_some_and(|resolver| {
+            let target = resolver.target_root();
+            if let Ok(relative) = canonical.strip_prefix(&self.source) {
+                matches(&target.join(relative))
+            } else if let Ok(relative) = canonical.strip_prefix(target) {
+                matches(&self.source_base().join(relative)) || matches(&self.source.join(relative))
+            } else {
+                false
+            }
+        })
     }
 
     /// Canonical Hermes skill id: `"category/skill"`.
@@ -763,5 +816,91 @@ mod tests {
         );
         // Reverse: management paths and ordinary entries stay visible.
         assert!(!fs.hermes_root_entry_is_hidden(".hub", &hidden));
+    }
+
+    #[test]
+    fn in_place_grace_matches_directory_aliases_and_rejects_the_new_owner() {
+        use crate::security::{
+            ActiveSkillResolver, ActiveTarget, PostPublishGraceController, PostPublishSessionKind,
+            PostPublishWritePattern,
+        };
+        use std::time::Duration;
+
+        let source = tempfile::tempdir().expect("source");
+        let target = tempfile::tempdir().expect("daemon backing root");
+        let old_dir = source.path().join("cat_b/demo");
+        let new_dir = source.path().join("cat_a/demo");
+        let store = Arc::new(RwLock::new(SkillStore::new()));
+        let load = |dir: &Path| {
+            std::fs::create_dir_all(dir).expect("categorized skill directory");
+            let manifest = dir.join("SKILL.md");
+            std::fs::write(&manifest, "---\nname: demo\ndescription: skill\n---\n")
+                .expect("write manifest");
+            let entry = skillfs_core::parser::parse_skill_file(&manifest).expect("load manifest");
+            store.write().upsert(entry);
+        };
+        load(&old_dir);
+        let resolver = Arc::new(
+            ActiveSkillResolver::new(source.path())
+                .with_store(store.clone())
+                .with_target_root(target.path()),
+        );
+        let daemon_dir = target.path().join("cat_b/demo");
+        resolver.set(
+            "demo",
+            ActiveTarget::Snapshot {
+                snapshot_dir: daemon_dir.join(".skill-meta/versions/v1.snapshot"),
+                version: "v1".to_string(),
+            },
+        );
+        let grace = PostPublishGraceController::new(
+            Duration::from_secs(30),
+            vec![PostPublishWritePattern::parse(".clawhub/**").expect("grace pattern")],
+        );
+        let fs = SkillFs::new(
+            source.path().to_path_buf(),
+            source.path().to_path_buf(),
+            store.clone(),
+            true,
+        )
+        .with_active_resolver(resolver.clone())
+        .with_post_publish_controller(grace.clone());
+
+        let relative = Path::new(".clawhub/info");
+        let (_, _, live_dir) = fs.resolve_skill_open_pinned("demo");
+        let fd_dir = fs.source_base().join("cat_b/demo");
+        assert!(fd_dir.starts_with("/proc/self/fd"));
+        assert_eq!(live_dir.as_deref(), Some(fd_dir.as_path()));
+        assert_eq!(
+            std::fs::canonicalize(&fd_dir).expect("open source fd"),
+            old_dir
+        );
+
+        for owner in [&old_dir, &fd_dir, &daemon_dir] {
+            grace.start_session_for_dir(
+                "demo",
+                owner.clone(),
+                PostPublishSessionKind::StagingRename,
+            );
+            let (read_dir, _) = fs
+                .flat_passthrough_read_dir("demo", Some(relative))
+                .expect("the pinned live directory has grace");
+            assert_eq!(read_dir, fd_dir);
+        }
+        grace.start_session_for_dir("demo", old_dir, PostPublishSessionKind::StagingRename);
+        assert!(fs.is_post_publish_grace_allowed_in("demo", Some(&daemon_dir), Some(relative)));
+
+        load(&new_dir);
+        assert!(
+            fs.flat_passthrough_read_dir("demo", Some(relative))
+                .is_none()
+        );
+        resolver.forget("demo");
+        let (_, _, live_dir) = fs.resolve_skill_open_pinned("demo");
+        assert_eq!(live_dir, Some(fs.source_base().join("cat_a/demo")));
+        assert!(
+            fs.flat_passthrough_read_dir("demo", Some(relative))
+                .is_none()
+        );
     }
 }

@@ -7,7 +7,6 @@ use fuser::{FUSE_ROOT_ID, FileType, ReplyDirectory, ReplyEmpty, ReplyOpen, Reque
 use tracing::{debug, warn};
 
 use super::super::SkillFs;
-use super::super::paths::FlatLiveDirKind;
 use super::super::read_resolution::ReadResolution;
 use crate::attr::{dir_entry_file_type, filetype_from_mode};
 use crate::path::{PathType, is_hermes_management_path, is_skill_discover_path};
@@ -212,10 +211,10 @@ impl SkillFs {
                     // hidden from directory listing. Grace only allows
                     // exact-path traversal (lookup/getattr) so the
                     // installer can reach whitelisted files.
-                    if matches!(self.resolve_skill_read(&skill_name), ReadResolution::Hidden) {
+                    let Some(phys_dir) = self.skill_read_dir(&skill_name) else {
                         reply.error(libc::ENOENT);
                         return;
-                    }
+                    };
                     let parent_ino = self.skills_dir_ino();
                     let mut entries: Vec<(u64, FileType, String)> = vec![
                         (ino, FileType::Directory, ".".to_string()),
@@ -225,7 +224,7 @@ impl SkillFs {
                     // Same gate as the opendir snapshot: list the virtual
                     // SKILL.md only when lookup/getattr/open can serve it
                     // (present, and within the mount's size ceiling).
-                    if self.skill_md_listable(&skill_name) {
+                    if self.skill_md_listable_in_dir(&skill_name, &phys_dir) {
                         let md_path = format!("{}/SKILL.md", path);
                         let md_ino = self.inodes.readdir_ino(&md_path);
                         entries.push((md_ino, FileType::RegularFile, "SKILL.md".to_string()));
@@ -233,12 +232,6 @@ impl SkillFs {
 
                     if skill_name != "skill-discover" {
                         let show_meta = self.should_show_skill_meta_in_listing(&skill_name, req);
-                        // D1.1: fallback skills enumerate from the
-                        // snapshot tree; current and no-resolver skills
-                        // enumerate from the live source.
-                        let phys_dir = self
-                            .skill_read_dir(&skill_name)
-                            .unwrap_or_else(|| self.skill_physical_dir(&skill_name));
                         if let Ok((_dir, dir_iter)) = self.read_backing_dir(&phys_dir) {
                             for (entry, name) in dir_iter.flatten().filter_map(named_entry) {
                                 if name == "SKILL.md" {
@@ -298,28 +291,10 @@ impl SkillFs {
                         // I2: staging roots use the physical source dir
                         // directly, bypassing the active resolver.
                         // Pending installs use the same bypass.
-                        let mut grace_listing = false;
-                        let skill_dir = if self.is_staging_skill_root(&skill_name)
-                            || self.is_pending_install(&skill_name)
-                        {
-                            self.source_base().join(&skill_name)
-                        } else if self.is_post_publish_grace_allowed(
-                            &skill_name,
-                            Some(relative_path.as_path()),
-                        ) {
-                            // I4: grace bypass — whitelisted paths enumerate
-                            // from the live source, matching lookup/getattr/
-                            // access/open and the nested layout's dir listings.
-                            grace_listing = true;
-                            self.flat_live_dir(&skill_name, FlatLiveDirKind::ExistingSkill)
-                        } else {
-                            match self.skill_read_dir(&skill_name) {
-                                Some(d) => d,
-                                None => {
-                                    reply.error(libc::ENOENT);
-                                    return;
-                                }
-                            }
+                        let Some((skill_dir, grace_view)) =
+                            self.flat_passthrough_read_dir(&skill_name, Some(&relative_path))
+                        else {
+                            return reply.error(libc::ENOENT);
                         };
                         let parent_ino = {
                             let parent_path = Path::new(&path)
@@ -341,7 +316,7 @@ impl SkillFs {
                         // source keep the full tree (those children stay
                         // stat-able).
                         let show_meta = self.should_show_skill_meta_in_listing(&skill_name, req);
-                        let gate = self.grace_listing_gate(&skill_name, grace_listing);
+                        let gate = GraceListingGate::new(&skill_dir, grace_view);
                         let mut entries: Vec<(u64, FileType, String)> = vec![
                             (ino, FileType::Directory, ".".to_string()),
                             (parent_ino, FileType::Directory, "..".to_string()),
@@ -389,8 +364,9 @@ impl SkillFs {
                                     if name == SKILL_META_DIR && !show_meta {
                                         continue;
                                     }
-                                    if self.is_post_publish_grace_allowed(
+                                    if self.is_post_publish_grace_allowed_in(
                                         &skill_name,
+                                        Some(&skill_dir),
                                         Some(&relative_path.join(&name)),
                                     ) {
                                         continue;
@@ -658,20 +634,17 @@ impl SkillFs {
                 let nested_id = Self::hermes_skill_id(category, skill_name);
                 let gated =
                     !self.is_staging_skill_root(&nested_id) && !self.is_pending_install(&nested_id);
-                if gated
-                    && matches!(
-                        self.resolve_hermes_nested_read(category, skill_name),
-                        ReadResolution::Hidden
-                    )
-                {
-                    reply.error(libc::ENOENT);
-                    return;
-                }
+                let phys_dir = if gated {
+                    let Some(dir) = self.hermes_nested_skill_read_dir(category, skill_name) else {
+                        reply.error(libc::ENOENT);
+                        return;
+                    };
+                    dir
+                } else {
+                    self.hermes_skill_physical_dir(category, skill_name)
+                };
                 let show_meta =
                     self.should_show_skill_meta_in_nested_listing(category, skill_name, req);
-                let phys_dir = self
-                    .hermes_nested_skill_read_dir(category, skill_name)
-                    .unwrap_or_else(|| self.source_base().join(category).join(skill_name));
                 let parent_ino = {
                     let parent_path = Path::new(&path)
                         .parent()
@@ -944,9 +917,9 @@ impl SkillFs {
                     // ENOENT, but a stale ino must not leak a listing.
                     // I4: grace does NOT bypass opendir — same rationale
                     // as readdir above.
-                    if matches!(self.resolve_skill_read(skill_name), ReadResolution::Hidden) {
+                    let Some(phys_dir) = self.skill_read_dir(skill_name) else {
                         return reply.error(libc::ENOENT);
-                    }
+                    };
                     let skills_dir_ino = self.skills_dir_ino();
                     let mut entries = vec![
                         (ino, FileType::Directory, ".".to_string()),
@@ -958,7 +931,7 @@ impl SkillFs {
                     // file present, or the always-virtual skill-discover).
                     // A freshly-created empty skill dir has none yet and
                     // must not surface a phantom, broken entry.
-                    if self.skill_md_listable(skill_name) {
+                    if self.skill_md_listable_in_dir(skill_name, &phys_dir) {
                         let md_path = format!("{}/SKILL.md", path);
                         let md_ino = self.inodes.readdir_ino(&md_path);
                         entries.push((md_ino, FileType::RegularFile, "SKILL.md".to_string()));
@@ -971,13 +944,6 @@ impl SkillFs {
                     // the trusted snapshot tree, files and all.
                     let dir_file = if !is_skill_discover_path(skill_name) {
                         let show_meta = self.should_show_skill_meta_in_listing(skill_name, _req);
-                        // `skill_read_dir` returns the snapshot dir for
-                        // fallback and the live dir otherwise. Hidden is
-                        // handled by the early-return above so the
-                        // `unwrap_or` is just defensive.
-                        let phys_dir = self
-                            .skill_read_dir(skill_name)
-                            .unwrap_or_else(|| self.skill_physical_dir(skill_name));
                         if let Ok((dir, iter)) = self.read_backing_dir(&phys_dir) {
                             let mut phys_entries: Vec<_> = iter.flatten().collect();
                             phys_entries.sort_by_key(|e| e.file_name());
@@ -1051,25 +1017,10 @@ impl SkillFs {
                         // ENOENT; snapshot drives the listing from the trusted
                         // snapshot tree so subdirectory enumerations stay
                         // consistent with what lookup/getattr/read reports.
-                        let mut grace_listing = false;
-                        let skill_dir = if self.is_staging_skill_root(skill_name)
-                            || self.is_pending_install(skill_name)
-                        {
-                            self.source_base().join(skill_name)
-                        } else if self.is_post_publish_grace_allowed(
-                            skill_name,
-                            Some(relative_path.as_path()),
-                        ) {
-                            // I4: grace bypass — whitelisted paths enumerate
-                            // from the live source, matching lookup/getattr/
-                            // access/open and the nested layout's dir listings.
-                            grace_listing = true;
-                            self.flat_live_dir(skill_name, FlatLiveDirKind::ExistingSkill)
-                        } else {
-                            match self.skill_read_dir(skill_name) {
-                                Some(d) => d,
-                                None => return reply.error(libc::ENOENT),
-                            }
+                        let Some((skill_dir, grace_view)) =
+                            self.flat_passthrough_read_dir(skill_name, Some(relative_path))
+                        else {
+                            return reply.error(libc::ENOENT);
                         };
                         let parent_ino = {
                             let parent_path = Path::new(&path)
@@ -1097,7 +1048,7 @@ impl SkillFs {
                         // source keep the full tree (those children stay
                         // stat-able).
                         let show_meta = self.should_show_skill_meta_in_listing(skill_name, _req);
-                        let gate = self.grace_listing_gate(skill_name, grace_listing);
+                        let gate = GraceListingGate::new(&skill_dir, grace_view);
                         let mut listed: std::collections::HashSet<String> =
                             std::collections::HashSet::new();
                         let dir_file = if let Ok((dir, iter)) = self.read_backing_dir(&phys_dir) {
@@ -1151,8 +1102,9 @@ impl SkillFs {
                                     if name == SKILL_META_DIR && !show_meta {
                                         continue;
                                     }
-                                    if self.is_post_publish_grace_allowed(
+                                    if self.is_post_publish_grace_allowed_in(
                                         skill_name,
+                                        Some(&skill_dir),
                                         Some(&relative_path.join(&name)),
                                     ) {
                                         continue;
@@ -1404,19 +1356,17 @@ impl SkillFs {
                 // SKILL.md size gate alike.
                 let gated =
                     !self.is_staging_skill_root(&nested_id) && !self.is_pending_install(&nested_id);
-                if gated
-                    && matches!(
-                        self.resolve_hermes_nested_read(category, skill_name),
-                        ReadResolution::Hidden
-                    )
-                {
-                    return reply.error(libc::ENOENT);
-                }
+                let phys_dir = if gated {
+                    let Some(dir) = self.hermes_nested_skill_read_dir(category, skill_name) else {
+                        reply.error(libc::ENOENT);
+                        return;
+                    };
+                    dir
+                } else {
+                    self.hermes_skill_physical_dir(category, skill_name)
+                };
                 let show_meta =
                     self.should_show_skill_meta_in_nested_listing(category, skill_name, _req);
-                let phys_dir = self
-                    .hermes_nested_skill_read_dir(category, skill_name)
-                    .unwrap_or_else(|| self.hermes_skill_physical_dir(category, skill_name));
                 let parent_ino = {
                     let parent_path = Path::new(&path)
                         .parent()
@@ -1664,39 +1614,6 @@ impl SkillFs {
         }
     }
 
-    /// I4: gating context for children of a grace-listed directory.
-    ///
-    /// A grace-whitelisted directory enumerates from the live source, but
-    /// the whitelist does not extend to its children: stat of a
-    /// non-matching child answers from the ordinary read view. For a
-    /// snapshot-resolved skill that view is the trusted snapshot, so
-    /// shared and snapshot-only names stay stat-able (and must stay
-    /// listable); for a hidden skill it is ENOENT, so only whitelisted
-    /// children remain. Source-resolved skills need no gating — every
-    /// live child stays stat-able through the ordinary view.
-    fn grace_listing_gate(&self, skill_name: &str, grace_listing: bool) -> GraceListingGate {
-        if !grace_listing {
-            return GraceListingGate {
-                gates_children: false,
-                snapshot_dir: None,
-            };
-        }
-        match self.resolve_skill_read(skill_name) {
-            ReadResolution::Source => GraceListingGate {
-                gates_children: false,
-                snapshot_dir: None,
-            },
-            ReadResolution::Snapshot { dir, .. } => GraceListingGate {
-                gates_children: true,
-                snapshot_dir: Some(dir),
-            },
-            ReadResolution::Hidden => GraceListingGate {
-                gates_children: true,
-                snapshot_dir: None,
-            },
-        }
-    }
-
     /// I4: the listed kind for one child of a grace-listed directory, or
     /// `None` when the read surface cannot serve the child at all.
     /// Whitelisted names answer from the live entry; non-whitelisted
@@ -1706,28 +1623,53 @@ impl SkillFs {
     fn grace_child_kind(
         &self,
         skill_name: &str,
-        gate: &GraceListingGate,
+        gate: &GraceListingGate<'_>,
         child_relative: &Path,
         live_kind: FileType,
     ) -> Option<FileType> {
         if !gate.gates_children
-            || self.is_post_publish_grace_allowed(skill_name, Some(child_relative))
+            || self.is_post_publish_grace_allowed_in(
+                skill_name,
+                Some(gate.live_dir),
+                Some(child_relative),
+            )
         {
             return Some(live_kind);
         }
         let snapshot_dir = gate.snapshot_dir.as_deref()?;
-        let meta = std::fs::symlink_metadata(snapshot_dir.join(child_relative)).ok()?;
+        let meta = self
+            .backing_metadata(&snapshot_dir.join(child_relative))
+            .ok()?;
         Some(filetype_from_mode(meta.mode()))
     }
 }
 
-/// I4: gating context for children of a grace-listed directory (see
-/// [`SkillFs::grace_listing_gate`]).
-struct GraceListingGate {
+/// The ordinary read view still governs a grace-listed directory's
+/// children outside the whitelist.
+struct GraceListingGate<'a> {
+    live_dir: &'a Path,
     /// Whether children need per-name gating at all.
     gates_children: bool,
     /// Ordinary (snapshot) read view consulted for non-whitelisted
     /// children and merged for snapshot-only names; `None` for hidden
     /// and source-resolved skills.
     snapshot_dir: Option<PathBuf>,
+}
+
+impl<'a> GraceListingGate<'a> {
+    fn new(live_dir: &'a Path, grace_view: Option<ReadResolution>) -> Self {
+        let gates_children = matches!(
+            grace_view,
+            Some(ReadResolution::Snapshot { .. } | ReadResolution::Hidden)
+        );
+        let snapshot_dir = match grace_view {
+            Some(ReadResolution::Snapshot { dir, .. }) => Some(dir),
+            _ => None,
+        };
+        Self {
+            live_dir,
+            gates_children,
+            snapshot_dir,
+        }
+    }
 }
