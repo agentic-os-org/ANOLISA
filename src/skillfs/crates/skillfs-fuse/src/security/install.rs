@@ -21,6 +21,7 @@
 //! worker.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -505,6 +506,7 @@ enum PendingCommand {
 
 #[derive(Debug, Clone)]
 struct PendingInstallEntry {
+    skill_dir: PathBuf,
     last_mutation: Instant,
     /// When the Worker may next examine this entry: one quiet window after
     /// its own last mutation, then one quiet window after each check that
@@ -668,6 +670,7 @@ impl PendingInstallController {
             guard.insert(
                 skill_name.to_string(),
                 PendingInstallEntry {
+                    skill_dir: self.source_root.join(skill_name),
                     last_mutation: now,
                     next_check_at: now + self.timeout,
                     kind,
@@ -707,7 +710,7 @@ impl PendingInstallController {
     /// Returns the number of entries that fired.
     pub fn flush_for_testing(&self) -> usize {
         let now = Instant::now();
-        let mut due: Vec<(String, MutationKind, Vec<String>)> = Vec::new();
+        let mut due: Vec<(String, MutationKind, Vec<String>, PathBuf)> = Vec::new();
         {
             let mut guard = self.pending.lock();
             let keys: Vec<String> = guard.keys().cloned().collect();
@@ -717,18 +720,22 @@ impl PendingInstallController {
                         continue;
                     }
                     if now >= entry.last_mutation + self.timeout
-                        && is_skill_complete(&self.source_root, &key, self.max_skill_size)
+                        && is_skill_complete(
+                            &self.source_root,
+                            &entry.skill_dir,
+                            self.max_skill_size,
+                        )
                     {
                         let kind = entry.kind;
                         let paths = std::mem::take(&mut entry.paths);
                         entry.notified = true;
-                        due.push((key, kind, paths));
+                        due.push((key, kind, paths, entry.skill_dir.clone()));
                     }
                 }
             }
         }
         let count = due.len();
-        for (name, kind, paths) in &due {
+        for (name, kind, paths, _) in &due {
             self.notify_controller
                 .enqueue_immediate(name, *kind, paths.clone());
             debug!(
@@ -738,8 +745,8 @@ impl PendingInstallController {
         }
         // I4: start post-publish grace sessions for completed installs.
         if let Some(ref pp) = self.post_publish_controller {
-            for (name, _, _) in &due {
-                pp.start_session(name, PostPublishSessionKind::DirectInstallComplete);
+            for (name, _, _, dir) in due {
+                pp.start_session_for_dir(&name, dir, PostPublishSessionKind::DirectInstallComplete);
             }
         }
         count
@@ -773,11 +780,10 @@ impl Drop for PendingInstallController {
 /// from triggering a pending install notification.
 fn is_skill_complete(
     source_root: &std::path::Path,
-    skill_name: &str,
+    skill_dir: &Path,
     max_skill_size: usize,
 ) -> bool {
-    let skill_dir = source_root.join(skill_name);
-    match std::fs::symlink_metadata(&skill_dir) {
+    match std::fs::symlink_metadata(skill_dir) {
         Ok(meta) if meta.file_type().is_dir() => {}
         _ => return false,
     }
@@ -833,7 +839,7 @@ async fn pending_install_worker_loop(
         }
 
         let now = Instant::now();
-        let mut due: Vec<(String, MutationKind, Vec<String>)> = Vec::new();
+        let mut due: Vec<(String, MutationKind, Vec<String>, PathBuf)> = Vec::new();
         {
             let mut guard = pending.lock();
             let keys: Vec<String> = guard.keys().cloned().collect();
@@ -845,18 +851,18 @@ async fn pending_install_worker_loop(
                     if now < entry.next_check_at {
                         continue;
                     }
-                    if is_skill_complete(&source_root, &key, max_skill_size) {
+                    if is_skill_complete(&source_root, &entry.skill_dir, max_skill_size) {
                         let kind = entry.kind;
                         let paths = std::mem::take(&mut entry.paths);
                         entry.notified = true;
-                        due.push((key, kind, paths));
+                        due.push((key, kind, paths, entry.skill_dir.clone()));
                     } else {
                         entry.next_check_at = now + timeout;
                     }
                 }
             }
         }
-        for (name, kind, paths) in &due {
+        for (name, kind, paths, _) in &due {
             notify_controller.enqueue_immediate(name, *kind, paths.clone());
             debug!(
                 skill = %name,
@@ -865,8 +871,8 @@ async fn pending_install_worker_loop(
         }
         // I4: start post-publish grace sessions for completed installs.
         if let Some(ref pp) = post_publish_controller {
-            for (name, _, _) in &due {
-                pp.start_session(name, PostPublishSessionKind::DirectInstallComplete);
+            for (name, _, _, dir) in due {
+                pp.start_session_for_dir(&name, dir, PostPublishSessionKind::DirectInstallComplete);
             }
         }
     }
@@ -1080,6 +1086,7 @@ pub enum PostPublishSessionKind {
 
 #[derive(Debug)]
 struct PostPublishSession {
+    skill_dir: Option<PathBuf>,
     expires_at: Instant,
     #[allow(dead_code)]
     kind: PostPublishSessionKind,
@@ -1114,10 +1121,30 @@ impl PostPublishGraceController {
 
     /// Start a grace session for a skill.
     pub fn start_session(&self, skill_name: &str, kind: PostPublishSessionKind) {
+        self.insert_session(skill_name, None, kind);
+    }
+
+    /// Start a grace session for the directory that completed publication.
+    pub fn start_session_for_dir(
+        &self,
+        skill_name: &str,
+        skill_dir: PathBuf,
+        kind: PostPublishSessionKind,
+    ) {
+        self.insert_session(skill_name, Some(skill_dir), kind);
+    }
+
+    fn insert_session(
+        &self,
+        skill_name: &str,
+        skill_dir: Option<PathBuf>,
+        kind: PostPublishSessionKind,
+    ) {
         let now = Instant::now();
         self.sessions.lock().insert(
             skill_name.to_string(),
             PostPublishSession {
+                skill_dir,
                 expires_at: now + self.grace_duration,
                 kind,
                 last_mutation_at: now,
@@ -1138,19 +1165,26 @@ impl PostPublishGraceController {
     /// 1. A non-expired session exists for the skill.
     /// 2. The path matches at least one configured pattern.
     /// 3. The path does NOT start with `.skill-meta/`.
-    pub fn is_grace_allowed(&self, skill_name: &str, relative_path: &std::path::Path) -> bool {
-        if super::path::is_skill_meta_path(relative_path) {
-            return false;
-        }
-        let guard = self.sessions.lock();
-        let session = match guard.get(skill_name) {
-            Some(s) => s,
-            None => return false,
-        };
-        if Instant::now() >= session.expires_at {
-            return false;
-        }
-        self.patterns.iter().any(|p| p.matches(relative_path))
+    pub fn is_grace_allowed(&self, skill_name: &str, relative_path: &Path) -> bool {
+        self.is_grace_path(relative_path) && self.has_active_session(skill_name)
+    }
+
+    /// Authorize a whitelisted path for the directory that began the session.
+    pub fn is_grace_allowed_for_dir(
+        &self,
+        skill_name: &str,
+        skill_dir: &Path,
+        relative_path: &Path,
+    ) -> bool {
+        self.is_grace_path(relative_path) && self.has_active_session_for_dir(skill_name, skill_dir)
+    }
+
+    fn is_grace_path(&self, relative_path: &Path) -> bool {
+        !super::path::is_skill_meta_path(relative_path)
+            && self
+                .patterns
+                .iter()
+                .any(|pattern| pattern.matches(relative_path))
     }
 
     /// Update the last-mutation timestamp for a skill's grace session.
@@ -1170,10 +1204,28 @@ impl PostPublishGraceController {
     /// regardless of path matching. Used to allow skill-dir traversal
     /// so the installer can reach whitelisted files.
     pub fn has_active_session(&self, skill_name: &str) -> bool {
-        let guard = self.sessions.lock();
-        guard
+        self.session_matches(skill_name, |_| true)
+    }
+
+    /// Check whether a session authorizes traversal of this directory.
+    pub fn has_active_session_for_dir(&self, skill_name: &str, skill_dir: &Path) -> bool {
+        self.session_matches(skill_name, |session| {
+            session
+                .skill_dir
+                .as_deref()
+                .is_none_or(|dir| dir == skill_dir)
+        })
+    }
+
+    fn session_matches(
+        &self,
+        skill_name: &str,
+        matches_dir: impl FnOnce(&PostPublishSession) -> bool,
+    ) -> bool {
+        self.sessions
+            .lock()
             .get(skill_name)
-            .is_some_and(|s| Instant::now() < s.expires_at)
+            .is_some_and(|session| Instant::now() < session.expires_at && matches_dir(session))
     }
 
     pub fn shutdown(&self) {
@@ -1462,7 +1514,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            super::is_skill_complete(dir.path(), "good-skill", 1 << 20),
+            super::is_skill_complete(dir.path(), &dir.path().join("good-skill"), 1 << 20),
             "real dir + real SKILL.md must be complete"
         );
     }
@@ -1479,7 +1531,7 @@ mod tests {
         .unwrap();
         std::os::unix::fs::symlink(&real, dir.path().join("link-skill")).unwrap();
         assert!(
-            !super::is_skill_complete(dir.path(), "link-skill", 1 << 20),
+            !super::is_skill_complete(dir.path(), &dir.path().join("link-skill"), 1 << 20),
             "symlink skill dir must not be considered complete"
         );
     }
@@ -1497,7 +1549,7 @@ mod tests {
         .unwrap();
         std::os::unix::fs::symlink(&real_md, skill.join("SKILL.md")).unwrap();
         assert!(
-            !super::is_skill_complete(dir.path(), "sym-md-skill", 1 << 20),
+            !super::is_skill_complete(dir.path(), &dir.path().join("sym-md-skill"), 1 << 20),
             "symlink SKILL.md must not be considered complete"
         );
     }
@@ -1506,7 +1558,7 @@ mod tests {
     fn is_skill_complete_missing_dir() {
         let dir = tempfile::tempdir().unwrap();
         assert!(
-            !super::is_skill_complete(dir.path(), "nonexistent", 1 << 20),
+            !super::is_skill_complete(dir.path(), &dir.path().join("nonexistent"), 1 << 20),
             "missing directory must not be complete"
         );
     }
@@ -1517,7 +1569,7 @@ mod tests {
         let skill = dir.path().join("no-md");
         std::fs::create_dir_all(&skill).unwrap();
         assert!(
-            !super::is_skill_complete(dir.path(), "no-md", 1 << 20),
+            !super::is_skill_complete(dir.path(), &dir.path().join("no-md"), 1 << 20),
             "missing SKILL.md must not be complete"
         );
     }
@@ -1535,12 +1587,12 @@ mod tests {
 
         assert!(!super::is_skill_complete(
             dir.path(),
-            "sized-skill",
+            &dir.path().join("sized-skill"),
             64 * 1024
         ));
         assert!(super::is_skill_complete(
             dir.path(),
-            "sized-skill",
+            &dir.path().join("sized-skill"),
             skillfs_core::DEFAULT_MAX_SKILL_SIZE
         ));
     }

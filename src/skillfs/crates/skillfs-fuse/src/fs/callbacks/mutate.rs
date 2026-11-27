@@ -10,7 +10,7 @@ use tracing::{debug, info, warn};
 
 use super::super::SkillFs;
 use crate::path::{
-    PathType, hermes_nested_marker_is_regular, hermes_nested_sync_eligible,
+    PathType, SkillLayout, hermes_nested_marker_is_regular, hermes_nested_sync_eligible,
     is_hermes_management_path, is_skill_discover_path,
 };
 use crate::security::{MutationKind, SkillEvent, SkillEventAction, SkillEventKind};
@@ -1239,7 +1239,7 @@ impl SkillFs {
                         skill_name: new_name,
                         ..
                     },
-                ) if self.skill_layout == crate::path::SkillLayout::Hermes
+                ) if self.skill_layout == SkillLayout::Hermes
                     && matcher.is_staging_root(old_name) =>
                 {
                     if !crate::security::install::is_valid_staging_rename_target(new_name, matcher)
@@ -1312,7 +1312,8 @@ impl SkillFs {
                 PathType::SkillDir {
                     skill_name: new_name,
                 },
-            ) if self.skill_source_path(new_name).is_none()
+            ) if self.skill_layout == SkillLayout::Flat
+                && self.flat_skill_source_path(new_name).is_none()
                 && matches!(
                     std::fs::symlink_metadata(&resolved_new_physical),
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound
@@ -1612,8 +1613,9 @@ impl SkillFs {
                         }
                         // I4: start post-publish grace session after staging rename.
                         if let Some(ref pp_ctrl) = self.post_publish_controller {
-                            pp_ctrl.start_session(
+                            pp_ctrl.start_session_for_dir(
                                 id,
+                                new_physical.clone(),
                                 crate::security::PostPublishSessionKind::StagingRename,
                             );
                         }

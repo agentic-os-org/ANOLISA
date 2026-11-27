@@ -38,7 +38,7 @@ use tokio::runtime::{Builder, Handle};
 use tokio::sync::{Notify, mpsc};
 use tracing::{debug, info, warn};
 
-use super::active::{ActiveResolverError, ActiveSkillResolver, ActiveTarget};
+use super::active::{ActiveMappingError, ActiveResolverError, ActiveSkillResolver, ActiveTarget};
 use super::event_stream::{NoopSecurityEventWriter, SecurityEvent, SecurityEventWriter};
 use super::ledger::{LedgerAdapter, LedgerError, LedgerResolveResult, LedgerStatus};
 use super::lifecycle::is_reserved_lifecycle_name;
@@ -386,23 +386,27 @@ impl Inner {
     fn run_one(&self, state: PendingState) {
         let observation = state.observation;
         let skill = observation.skill_name.clone();
-        let skill_dir = self.resolver.source_root().join(&skill);
+        let skill_dir = self.resolver.skill_dir(&skill);
         let fs_hook = observation.fs_hook_label();
         match self.adapter.scan(&skill_dir) {
             Ok(()) => match self.adapter.resolve(&skill_dir) {
-                Ok(parsed) => self.handle_resolve_ok(&skill, &fs_hook, parsed),
-                Err(err) => {
-                    self.handle_decision_err(&skill, &fs_hook, "scan -> resolve failed", &err)
-                }
+                Ok(parsed) => self.handle_resolve_ok(&skill, &fs_hook, skill_dir, parsed),
+                Err(err) => self.handle_decision_err(
+                    &skill,
+                    &skill_dir,
+                    &fs_hook,
+                    "scan -> resolve failed",
+                    &err,
+                ),
             },
             Err(err) => {
-                self.handle_decision_err(&skill, &fs_hook, "scan failed", &err);
+                self.handle_decision_err(&skill, &skill_dir, &fs_hook, "scan failed", &err);
             }
         }
     }
 
     /// Install a successful resolve through the checked
-    /// [`ActiveSkillResolver::set_from_resolve_for_expected`] API.
+    /// [`ActiveSkillResolver::set_from_resolve_for_skill_dir`] API.
     ///
     /// The checked API enforces the N1/D1.6 canonical identity contract
     /// at the resolver boundary, so a `skillName` mismatch here cannot
@@ -415,9 +419,18 @@ impl Inner {
     /// keeps the existing "ledger target could not be installed"
     /// hide-on-failure path so a structurally-bad active target never
     /// degrades into a current decision.
-    fn handle_resolve_ok(&self, skill: &str, fs_hook: &str, result: LedgerResolveResult) {
+    fn handle_resolve_ok(
+        &self,
+        skill: &str,
+        fs_hook: &str,
+        skill_dir: PathBuf,
+        result: LedgerResolveResult,
+    ) {
         let status_label = result.status.as_str().to_string();
-        match self.resolver.set_from_resolve_for_expected(skill, &result) {
+        match self
+            .resolver
+            .set_from_resolve_for_skill_dir(skill, skill_dir.clone(), &result)
+        {
             Ok(target) => {
                 info!(
                     skill,
@@ -435,8 +448,19 @@ impl Inner {
             }
             Err(ActiveResolverError::SkillNameMismatch { expected, actual }) => {
                 let err = LedgerError::SkillNameMismatch { expected, actual };
-                self.handle_decision_err(skill, fs_hook, "scan -> resolve failed", &err);
+                self.handle_decision_err(
+                    skill,
+                    &skill_dir,
+                    fs_hook,
+                    "scan -> resolve failed",
+                    &err,
+                );
             }
+            Err(ActiveResolverError::Mapping(ActiveMappingError::StaleSkillDir {
+                expected,
+                actual,
+                ..
+            })) => log_stale_refresh(skill, &actual, &expected),
             Err(ActiveResolverError::Mapping(e)) => {
                 warn!(
                     skill,
@@ -445,6 +469,7 @@ impl Inner {
                 );
                 self.apply_hidden(
                     skill,
+                    &skill_dir,
                     "ledger target could not be installed",
                     fs_hook,
                     "scan -> resolve",
@@ -463,10 +488,18 @@ impl Inner {
     fn handle_decision_err(
         &self,
         skill: &str,
+        skill_dir: &Path,
         fs_hook: &str,
         ledger_action: &str,
         err: &LedgerError,
     ) {
+        if self.resolver.has_store() {
+            let expected = self.resolver.skill_dir(skill);
+            if expected != skill_dir {
+                log_stale_refresh(skill, skill_dir, &expected);
+                return;
+            }
+        }
         warn!(
             skill,
             ledger_action,
@@ -476,7 +509,14 @@ impl Inner {
         let message = err.to_string();
         match self.failed_behavior {
             FailedResolveBehavior::HideOnFailure => {
-                self.apply_hidden(skill, &message, fs_hook, ledger_action, Some("error"));
+                self.apply_hidden(
+                    skill,
+                    skill_dir,
+                    &message,
+                    fs_hook,
+                    ledger_action,
+                    Some("error"),
+                );
             }
             FailedResolveBehavior::KeepPreviousMapping => {
                 let label = self
@@ -495,6 +535,7 @@ impl Inner {
     fn apply_hidden(
         &self,
         skill: &str,
+        skill_dir: &Path,
         reason: &str,
         fs_hook: &str,
         ledger_action: &str,
@@ -503,14 +544,30 @@ impl Inner {
         let target = ActiveTarget::Hidden {
             reason: reason.to_string(),
         };
-        self.resolver.set(skill.to_string(), target.clone());
-        let mut event = SecurityEvent::new(skill, fs_hook, ledger_action, target.as_label());
+        let label = target.as_label();
+        if let Err(ActiveMappingError::StaleSkillDir {
+            expected, actual, ..
+        }) = self.resolver.set_for_skill_dir(skill, skill_dir, target)
+        {
+            log_stale_refresh(skill, &actual, &expected);
+            return;
+        }
+        let mut event = SecurityEvent::new(skill, fs_hook, ledger_action, label);
         if let Some(s) = status_label {
             event = event.with_ledger_status(s.to_string());
         }
         event = event.with_message(reason.to_string());
         self.event_writer.emit(&event);
     }
+}
+
+fn log_stale_refresh(skill: &str, actual: &Path, expected: &Path) {
+    debug!(
+        skill,
+        actual = %actual.display(),
+        expected = %expected.display(),
+        "refresh: discarded decision for previous directory owner"
+    );
 }
 
 /// Skill-name filter shared by [`RefreshController::observe`] and
@@ -627,6 +684,101 @@ mod tests {
             trusted_version: None,
             reason: Some("no certified version yet".to_string()),
         }
+    }
+
+    struct PausedResolve {
+        entered: std::sync::mpsc::Sender<PathBuf>,
+        result:
+            parking_lot::Mutex<std::sync::mpsc::Receiver<Result<LedgerResolveResult, LedgerError>>>,
+    }
+
+    impl LedgerAdapter for PausedResolve {
+        fn scan(&self, _: &Path) -> Result<(), LedgerError> {
+            Ok(())
+        }
+
+        fn resolve(&self, skill_dir: &Path) -> Result<LedgerResolveResult, LedgerError> {
+            self.entered.send(skill_dir.to_owned()).unwrap();
+            self.result
+                .lock()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+        }
+    }
+
+    fn assert_stale_refresh_preserves_new_owner(
+        stale_result: Result<LedgerResolveResult, LedgerError>,
+    ) {
+        use skillfs_core::parser::parse_skill_file;
+        use skillfs_core::store::SkillStore;
+
+        let source = tempfile::tempdir().unwrap();
+        let old_dir = source.path().join("cat_a/demo");
+        let new_dir = source.path().join("cat_b/demo");
+        let store = Arc::new(parking_lot::RwLock::new(SkillStore::new()));
+        let load = |dir: &Path| {
+            std::fs::create_dir_all(dir).unwrap();
+            let manifest = dir.join("SKILL.md");
+            std::fs::write(&manifest, "---\nname: demo\ndescription: test\n---\n").unwrap();
+            let entry = parse_skill_file(&manifest).unwrap();
+            store.write().upsert(entry);
+        };
+        load(&old_dir);
+        let resolver = Arc::new(ActiveSkillResolver::new(source.path()).with_store(store.clone()));
+        let (entered, observed) = std::sync::mpsc::channel();
+        let (resume, result) = std::sync::mpsc::channel();
+        let events = Arc::new(InMemorySecurityEventWriterShim::default());
+        let ctrl = build_test_controller(
+            Arc::new(PausedResolve {
+                entered,
+                result: Mutex::new(result),
+            }),
+            resolver.clone(),
+            events.clone(),
+            FailedResolveBehavior::HideOnFailure,
+        );
+
+        std::thread::scope(|scope| {
+            // Run the same work item as the debounce worker and join it before
+            // inspecting the resolver, including on the no-event discard path.
+            let inner = &ctrl.inner;
+            let refresh = scope.spawn(move || {
+                inner.run_one(PendingState {
+                    observation: RefreshObservation::new("demo", None, MutationKind::Write),
+                    fire_at: Instant::now(),
+                });
+            });
+            assert_eq!(
+                observed.recv_timeout(Duration::from_secs(5)).unwrap(),
+                old_dir
+            );
+            load(&new_dir);
+            let approved = resolver
+                .set_from_resolve_for_skill_dir("demo", new_dir.clone(), &make_fallback("demo"))
+                .unwrap();
+            resume.send(stale_result).unwrap();
+            refresh.join().unwrap();
+            assert_eq!(resolver.get("demo"), Some(approved));
+            assert!(events.events().is_empty());
+        });
+        ctrl.shutdown();
+    }
+
+    #[test]
+    fn stale_successful_refresh_keeps_new_owner_snapshot() {
+        assert_stale_refresh_preserves_new_owner(Ok(make_current("demo")));
+    }
+
+    #[test]
+    fn stale_failed_refresh_keeps_new_owner_snapshot() {
+        assert_stale_refresh_preserves_new_owner(Err(LedgerError::InvalidJson {
+            reason: "test failure".to_string(),
+        }));
+    }
+
+    #[test]
+    fn stale_mismatched_refresh_keeps_new_owner_snapshot() {
+        assert_stale_refresh_preserves_new_owner(Ok(make_current("other")));
     }
 
     fn build_test_controller(

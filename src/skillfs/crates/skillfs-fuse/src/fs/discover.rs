@@ -5,10 +5,16 @@
 //! (when `skillfs-views.toml` is present) or falls back to a flat
 //! listing of every skill in the store.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+
+use skillfs_core::parser::parse_managed_manifest;
 
 use super::SkillFs;
+use super::read_resolution::active_target_matches_relative_dir;
+use crate::SkillLayout;
 use crate::path::find_common_path_prefix;
+use crate::security::ActiveTarget;
 
 /// One rendering-safe markdown table cell from tree-controlled text.
 ///
@@ -71,176 +77,205 @@ fn md_code_span(raw: &str) -> String {
     format!("{fence}{lead}{first}{trail}{fence}")
 }
 
+struct DiscoverEntry {
+    name: String,
+    source_path: PathBuf,
+    description: String,
+}
+
 impl SkillFs {
-    /// Generate SKILL.md content for the virtual `skill-discover` skill.
-    ///
-    /// When views are configured, the body lists every secondary view as a
-    /// section with a table of `name | description | source_path` rows.
-    /// By default, `source_path` points to each physical `SKILL.md`. A
-    /// configured reader-visible root instead maps every path into the FUSE
-    /// view so a reader in another mount namespace can open it directly.
-    ///
-    /// A view that names the same skill twice collapses to one entry —
-    /// the same set semantics `SkillStore::split_primary` applies to the
-    /// `/skills` listing — so neither the table nor the frontmatter
-    /// description repeats it.
-    ///
-    /// Skill names, descriptions and source paths are tree-controlled
-    /// text rendered into markdown table cells and a YAML frontmatter
-    /// scalar; every cell goes through [`md_cell`] and every
-    /// frontmatter name through [`frontmatter_name`] so a crafted
-    /// directory name cannot forge table rows or frontmatter structure.
-    ///
-    /// When no views config is present, falls back to a simple listing of all
-    /// skills in the store.
+    /// Generate the mounted skill-discover manifest from the readable skill view.
     pub(super) fn get_skill_discover_content(&self) -> String {
-        let store = self.store.read();
-
-        // ── Case 1: views config present ─────────────────────────────────
-        if let Some(cfg) = &self.views_config {
-            let secondary_views = cfg.secondary_views();
-            if secondary_views.is_empty() {
-                return self.simple_discover_md(&store);
-            }
-
-            // Collect all skill names in secondary views (for frontmatter
-            // description), collapsing duplicates within and across views.
-            let mut seen_hidden: HashSet<&str> = HashSet::new();
-            let hidden_names: Vec<&str> = secondary_views
-                .iter()
-                .flat_map(|v| v.skills.iter().map(|s| s.as_str()))
-                .filter(|name| seen_hidden.insert(name))
-                .filter(|name| store.get(name).is_some())
-                .collect();
-
-            // Physical paths use a common prefix to keep the table compact.
-            // Reader-visible paths stay absolute because the consumer may
-            // have no access to the physical source mount namespace.
-            let all_paths: Vec<std::path::PathBuf> = hidden_names
-                .iter()
-                .filter_map(|name| store.get(name).map(|e| e.source_path.clone()))
-                .collect();
-            let common_prefix = if self.skill_discover_root.is_none() {
-                find_common_path_prefix(&all_paths)
+        let secondary_views = self.views_config.as_ref().map(|cfg| cfg.secondary_views());
+        let secondary_views = secondary_views.as_deref().unwrap_or_default();
+        let candidates = {
+            let store = self.store.read();
+            let names: Vec<&str> = if secondary_views.is_empty() {
+                let mut names = store.list();
+                names.sort_unstable();
+                names
             } else {
-                None
+                let mut seen = HashSet::new();
+                secondary_views
+                    .iter()
+                    .flat_map(|view| view.skills.iter().map(String::as_str))
+                    .filter(|name| seen.insert(*name))
+                    .collect()
             };
+            names
+                .into_iter()
+                .filter(|name| !self.store_entry_is_staging_private(&store, name))
+                .filter_map(|name| {
+                    let entry = store.get(name)?;
+                    Some(DiscoverEntry {
+                        name: name.to_owned(),
+                        source_path: entry.source_path.clone(),
+                        description: entry.metadata.description.clone(),
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
 
-            let frontmatter = format!(
-                "---\nname: skill-discover\ndescription: 'Hidden skills: {}'\nversion: 0.1.0\ntags: [meta, discovery]\nenabled: true\n---\n",
-                hidden_names
-                    .iter()
-                    .map(|name| frontmatter_name(name))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
-
-            let mut body = String::from("\n# Secondary Skill Views\n\n");
-
-            if self.skill_discover_root.is_some() {
-                body.push_str(
-                    "The `source_path` values below are absolute paths in the readable SkillFS \
-view. Use `read_file` on any path to read the skill and learn how to use it.\n\n",
-                );
-            } else if let Some(ref prefix) = common_prefix {
-                body.push_str(&format!(
-                    "Base path: {}\n\nPaths below are relative to the base path. \
-Use `read_file` on any `source_path` to read the skill and learn how to use it.\n\n",
-                    md_code_span(&prefix.display().to_string())
-                ));
-            } else {
-                body.push_str("Use `read_file` on any `source_path` to read the skill and learn how to use it.\n\n");
-            }
-
-            for view in &secondary_views {
-                body.push_str(&format!("## {}\n", view.name));
-                if !view.description.is_empty() {
-                    body.push_str(&format!("{}\n\n", view.description));
-                } else {
-                    body.push('\n');
-                }
-                body.push_str("| name | description | source_path |\n");
-                body.push_str("|------|-------------|-------------|\n");
-
-                let mut seen_in_view: HashSet<&str> = HashSet::new();
-                for skill_name in view
-                    .skills
-                    .iter()
-                    .filter(|name| seen_in_view.insert(name.as_str()))
-                {
-                    if let Some(entry) = store.get(skill_name.as_str()) {
-                        let desc = md_cell(&entry.metadata.description);
-                        let display_path = if let Some(root) = &self.skill_discover_root {
-                            root.join(skill_name).join("SKILL.md").display().to_string()
-                        } else {
-                            match &common_prefix {
-                                Some(prefix) => entry
-                                    .source_path
-                                    .strip_prefix(prefix)
-                                    .map(|p| p.display().to_string())
-                                    .unwrap_or_else(|_| entry.source_path.display().to_string()),
-                                None => entry.source_path.display().to_string(),
-                            }
-                        };
-                        body.push_str(&format!(
-                            "| {} | {} | {} |\n",
-                            md_cell(skill_name),
-                            desc,
-                            md_cell(&display_path)
-                        ));
-                    }
-                }
-                body.push('\n');
-            }
-
-            return format!("{}{}", frontmatter, body);
+        // Resolving the confined snapshot path can read the store again.
+        let approved: Vec<_> = candidates
+            .into_iter()
+            .filter_map(|entry| self.approved_discover_entry(entry))
+            .collect();
+        if secondary_views.is_empty() {
+            return Self::simple_discover_md(&approved);
         }
 
-        // ── Case 2: no views config — simple listing ──────────────────────
-        self.simple_discover_md(&store)
-    }
-
-    /// Fallback skill-discover content when no views config is present.
-    fn simple_discover_md(&self, store: &skillfs_core::store::SkillStore) -> String {
-        let mut body = String::from(
-            "| name | description |
-|------|-------------|
-",
+        let listed: HashMap<_, _> = approved
+            .iter()
+            .map(|entry| (entry.name.as_str(), entry))
+            .collect();
+        let mounted_root = self.active_resolver.as_ref().map(|_| {
+            if self.in_place {
+                self.mountpoint.clone()
+            } else {
+                self.mountpoint.join("skills")
+            }
+        });
+        let absolute_paths = self.skill_discover_root.is_some() || mounted_root.is_some();
+        let common_prefix = if absolute_paths {
+            None
+        } else {
+            let paths: Vec<_> = approved
+                .iter()
+                .map(|entry| entry.source_path.clone())
+                .collect();
+            find_common_path_prefix(&paths)
+        };
+        let names = approved
+            .iter()
+            .map(|entry| frontmatter_name(&entry.name))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let frontmatter = format!(
+            "---\nname: skill-discover\ndescription: 'Hidden skills: {names}'\nversion: 0.1.0\ntags: [meta, discovery]\nenabled: true\n---\n",
         );
-        let mut names: Vec<&str> = store.list();
-        names.sort_unstable();
-        for name in names {
-            // I2: staging roots must not participate in skill-discover.
-            // A pre-seeded staging category is scanned into the store
-            // under its nested skills' leaf names, so filter on the
-            // entry's staging privacy (name or scanned category), not
-            // the bare leaf alone. The listing renders under the single
-            // read guard `get_skill_discover_content` already holds:
-            // the predicate borrows that store instead of re-acquiring
-            // the lock — a second acquisition from inside the guard
-            // would block behind any queued sync-worker writer.
-            if self.store_entry_is_staging_private(store, name) {
+        let mut body = String::from("\n# Secondary Skill Views\n\n");
+
+        if absolute_paths {
+            body.push_str(
+                "The `source_path` values below are absolute paths in the readable SkillFS \
+view. Use `read_file` on any path to read the skill and learn how to use it.\n\n",
+            );
+        } else if let Some(ref prefix) = common_prefix {
+            body.push_str(&format!(
+                "Base path: {}\n\nPaths below are relative to the base path. \
+Use `read_file` on any `source_path` to read the skill and learn how to use it.\n\n",
+                md_code_span(&prefix.display().to_string())
+            ));
+        } else {
+            body.push_str("Use `read_file` on any `source_path` to read the skill and learn how to use it.\n\n");
+        }
+
+        for view in secondary_views {
+            let mut seen = HashSet::new();
+            let rows = view
+                .skills
+                .iter()
+                .filter(|name| seen.insert(name.as_str()))
+                .filter_map(|name| listed.get(name.as_str()).copied());
+            let mut rows = rows.peekable();
+            if self.active_resolver.is_some() && rows.peek().is_none() {
                 continue;
             }
-            if let Some(entry) = store.get(name) {
-                let desc = md_cell(&entry.metadata.description);
-                body.push_str(&format!("| {} | {} |\n", md_cell(name), desc));
+            body.push_str(&format!("## {}\n", view.name));
+            if !view.description.is_empty() {
+                body.push_str(&format!("{}\n\n", view.description));
+            } else {
+                body.push('\n');
+            }
+            body.push_str("| name | description | source_path |\n");
+            body.push_str("|------|-------------|-------------|\n");
+
+            for entry in rows {
+                let path = if let Some(root) = &self.skill_discover_root {
+                    root.join(&entry.name).join("SKILL.md")
+                } else if let Some(root) = &mounted_root {
+                    if self.skill_layout == SkillLayout::Hermes {
+                        let Ok(relative) = entry.source_path.strip_prefix(&self.source) else {
+                            continue;
+                        };
+                        root.join(relative)
+                    } else {
+                        root.join(&entry.name).join("SKILL.md")
+                    }
+                } else {
+                    common_prefix
+                        .as_ref()
+                        .and_then(|prefix| entry.source_path.strip_prefix(prefix).ok())
+                        .unwrap_or(&entry.source_path)
+                        .to_owned()
+                };
+                body.push_str(&format!(
+                    "| {} | {} | {} |\n",
+                    md_cell(&entry.name),
+                    md_cell(&entry.description),
+                    md_cell(&path.display().to_string()),
+                ));
+            }
+            body.push('\n');
+        }
+        format!("{frontmatter}{body}")
+    }
+
+    fn approved_discover_entry(&self, mut entry: DiscoverEntry) -> Option<DiscoverEntry> {
+        let Some(resolver) = &self.active_resolver else {
+            return Some(entry);
+        };
+        let relative = entry
+            .source_path
+            .parent()?
+            .strip_prefix(&self.source)
+            .ok()?;
+        let id = if self.skill_layout == SkillLayout::Hermes {
+            relative.to_str()?
+        } else {
+            &entry.name
+        };
+        let target = resolver.get(id)?;
+        if !active_target_matches_relative_dir(
+            relative,
+            &self.source,
+            resolver.target_root(),
+            &target,
+        ) {
+            return None;
+        }
+        match target {
+            ActiveTarget::Hidden { .. } => return None,
+            ActiveTarget::Current { .. } => {}
+            ActiveTarget::Snapshot { snapshot_dir, .. } => {
+                let dir = self
+                    .activation_fd_path(&snapshot_dir)
+                    .unwrap_or(snapshot_dir);
+                let manifest = dir.join("SKILL.md");
+                let root = self.backing_root(&manifest).ok()?;
+                let snapshot =
+                    parse_managed_manifest(&root, &manifest, self.max_skill_size as usize).ok()?;
+                if snapshot.parse_status.is_error() {
+                    return None;
+                }
+                entry.description = snapshot.metadata.description;
             }
         }
+        Some(entry)
+    }
+
+    fn simple_discover_md(entries: &[DiscoverEntry]) -> String {
+        let mut body = String::from("| name | description |\n|------|-------------|\n");
+        for entry in entries {
+            body.push_str(&format!(
+                "| {} | {} |\n",
+                md_cell(&entry.name),
+                md_cell(&entry.description)
+            ));
+        }
         format!(
-            "---
-name: skill-discover
-description: Lists all available skills.
-version: 0.1.0
-tags: [meta, discovery]
-enabled: true
----
-
-# Available Skills
-
-{}
-",
-            body
+            "---\nname: skill-discover\ndescription: Lists all available skills.\nversion: 0.1.0\ntags: [meta, discovery]\nenabled: true\n---\n\n# Available Skills\n\n{body}\n",
         )
     }
 }
@@ -662,5 +697,118 @@ skills = ["zz``x"]
             !content.contains(&source.path().display().to_string()),
             "physical source path leaked into reader-visible output: {content}"
         );
+    }
+
+    #[test]
+    fn discovery_requires_activation_for_the_selected_source() {
+        use crate::security::{ActiveSkillResolver, ActiveTarget};
+
+        let (source, fs) = discover_fixture_with_extra_skills(
+            "[[view]]\nname = 'reserve'\nskills = ['reserve', 'stale', 'unmapped']",
+            &["stale", "unmapped"],
+        );
+        let backing = source.path().join("backing");
+        let resolver = Arc::new(ActiveSkillResolver::new(source.path()).with_target_root(&backing));
+        for (name, dir) in [("reserve", "reserve"), ("stale", "old-category/stale")] {
+            resolver.set(
+                name,
+                ActiveTarget::Current {
+                    source_dir: backing.join(dir),
+                },
+            );
+        }
+        let mut fs = fs.with_active_resolver(resolver);
+        for content in {
+            let secondary = fs.get_skill_discover_content();
+            fs.views_config = None;
+            [secondary, fs.get_skill_discover_content()]
+        } {
+            assert!(content.contains("| reserve |"), "{content}");
+            assert!(
+                !content.contains("unmapped") && !content.contains("stale"),
+                "{content}"
+            );
+        }
+    }
+
+    #[test]
+    fn discovery_uses_only_the_snapshot_description_and_mounted_path() {
+        use crate::security::{ActiveSkillResolver, ActiveTarget};
+
+        let (source, fs) = discover_fixture();
+        let snapshot = source
+            .path()
+            .join("reserve/.skill-meta/versions/v1.snapshot");
+        std::fs::create_dir_all(&snapshot).unwrap();
+        std::fs::write(
+            snapshot.join("SKILL.md"),
+            "---\nname: reserve\ndescription: approved snapshot\n---\n",
+        )
+        .unwrap();
+        let resolver = Arc::new(ActiveSkillResolver::new(source.path()));
+        resolver.set(
+            "reserve",
+            ActiveTarget::Snapshot {
+                snapshot_dir: snapshot,
+                version: "v1".to_string(),
+            },
+        );
+
+        let mut fs = fs.with_active_resolver(resolver);
+        let secondary = fs.get_skill_discover_content();
+        assert!(
+            secondary.contains(&format!(
+                "| reserve | approved snapshot | {} |",
+                fs.mountpoint.join("skills/reserve/SKILL.md").display(),
+            )),
+            "{secondary}"
+        );
+        assert!(!secondary.contains("Base path:") && !secondary.contains("Test skill."));
+        fs.views_config = None;
+        let flat = fs.get_skill_discover_content();
+        assert!(flat.contains("| reserve | approved snapshot |"), "{flat}");
+        assert!(!flat.contains("Test skill."));
+    }
+
+    #[test]
+    fn discovery_omits_invalid_oversize_and_symlinked_snapshots() {
+        use crate::security::{ActiveSkillResolver, ActiveTarget};
+
+        let (source, fs) = discover_fixture();
+        let snapshot = source
+            .path()
+            .join("reserve/.skill-meta/versions/v1.snapshot");
+        std::fs::create_dir_all(&snapshot).unwrap();
+        let manifest = snapshot.join("SKILL.md");
+        let resolver = Arc::new(ActiveSkillResolver::new(source.path()));
+        resolver.set(
+            "reserve",
+            ActiveTarget::Snapshot {
+                snapshot_dir: snapshot,
+                version: "v1".to_string(),
+            },
+        );
+        let fs = fs.with_active_resolver(resolver).with_max_skill_size(256);
+
+        let check = || {
+            let secondary = fs.get_skill_discover_content();
+            assert!(!secondary.contains("reserve"), "{secondary}");
+            assert!(!secondary.contains("Test skill."), "{secondary}");
+        };
+        check();
+        std::fs::write(&manifest, "---\nname: [bad\n---\n").unwrap();
+        check();
+        std::fs::write(
+            &manifest,
+            format!(
+                "---\nname: reserve\ndescription: invalid huge input\n---\n{}",
+                "a".repeat(256),
+            ),
+        )
+        .unwrap();
+        check();
+        std::fs::remove_file(&manifest).unwrap();
+        std::os::unix::fs::symlink(source.path().join("reserve/SKILL.md"), &manifest).unwrap();
+        check();
     }
 }

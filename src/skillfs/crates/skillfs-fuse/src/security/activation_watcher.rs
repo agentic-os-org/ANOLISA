@@ -73,7 +73,7 @@ struct WatcherInner {
     reload_controller: Arc<ActivationReloadController>,
     protocol_event_writer: Arc<dyn ProtocolEventWriter>,
     interval: Duration,
-    /// Per-skill freshness most recently sampled before reload.
+    /// Pre-reload freshness snapshots, including the physical owner path.
     baselines: Mutex<HashMap<String, ActivationFreshness>>,
     /// Explicitly registered skill names (from startup bootstrap or
     /// `register_skill`). Merged with resolver keys on each tick.
@@ -246,22 +246,25 @@ impl WatcherInner {
             return Vec::new();
         }
 
-        let source_root = self.reload_controller.source_root();
         let mut outcomes = Vec::new();
 
         for name in &skills {
-            let skill_dir = source_root.join(name);
+            let skill_dir = self.reload_controller.skill_dir(name);
             let current = ActivationFreshness::snapshot(&skill_dir);
             let needs_reload = {
                 let baselines = self.baselines.lock();
                 match baselines.get(name) {
                     None => true,
-                    Some(baseline) => baseline.has_advanced(&current),
+                    Some(baseline) => {
+                        baseline.skill_dir() != skill_dir || baseline.has_advanced(&current)
+                    }
                 }
             };
 
             if needs_reload {
-                let outcome = self.reload_controller.reload_skill_once(name);
+                let outcome = self
+                    .reload_controller
+                    .reload_skill_once_in_dir(name, &skill_dir);
                 debug!(
                     skill = %name,
                     outcome = outcome.as_protocol_label(),
@@ -276,8 +279,10 @@ impl WatcherInner {
                 );
                 self.protocol_event_writer.emit(&reload_event);
 
-                // A write during reload must stay visible to the next tick.
-                self.baselines.lock().insert(name.clone(), current);
+                // Keep the pre-reload sample so a concurrent write is visible on the next tick.
+                if self.reload_controller.skill_dir(name) == skill_dir {
+                    self.baselines.lock().insert(name.clone(), current);
+                }
                 outcomes.push((name.clone(), outcome));
             }
         }
