@@ -1,5 +1,6 @@
 //! Authoritative local Policy state with strict path selection and no automatic database repair.
 #![forbid(unsafe_code)]
+mod cedar_migration;
 mod migration;
 mod pap;
 mod path;
@@ -35,6 +36,13 @@ pub enum RepositoryError {
         .0.iter().map(|(id, revision)| format!("{id} revision {}", revision.get())).collect::<Vec<_>>().join(", ")
     )]
     LegacyAgentType(std::collections::BTreeSet<(ResourceId, Revision)>),
+    /// The converted Cedar heads exceed the automatic planner's capacity.
+    #[error(
+        "Policy database upgrade exceeds the Cedar quota: {count} policies (limit {records}), {bytes} bytes (limit {max_bytes}, 16 MiB). Use the previous version to delete or shrink policies, then retry the upgrade",
+        records = pap::AUTOMATIC_RECORD_LIMIT,
+        max_bytes = pap::AUTOMATIC_BYTE_LIMIT
+    )]
+    CedarUpgradeCapacity { count: usize, bytes: usize },
     #[error("Policy file operation failed: {0}")]
     Io(#[from] std::io::Error),
     #[error("{0}")]
