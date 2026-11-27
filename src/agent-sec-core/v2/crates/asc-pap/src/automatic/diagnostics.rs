@@ -24,7 +24,7 @@ pub(crate) struct PlanningDiagnostics {
     policy_indices: BTreeMap<(ResourceId, Revision), usize>,
     scopes: Vec<ScopeReport>,
     includes: Vec<Include>,
-    unassigned: Vec<AutomaticDiagnostic>,
+    diagnostics: Vec<AutomaticDiagnostic>,
 }
 
 impl Derived {
@@ -56,7 +56,7 @@ impl Derived {
             policy_indices,
             scopes,
             includes: self.includes,
-            unassigned: self.diagnostics,
+            diagnostics: self.diagnostics,
         }
     }
 }
@@ -71,17 +71,22 @@ impl PlanningDiagnostics {
             return Vec::new();
         };
         let mut rows: Vec<_> = self
-            .unassigned
+            .diagnostics
             .iter()
             .filter(|row| row.policy_id == *id && row.revision == revision)
             .cloned()
             .collect();
+        let failed_scopes: BTreeSet<_> =
+            rows.iter().filter_map(|row| row.scope_id.clone()).collect();
         let includes: Vec<_> = self
             .includes
             .iter()
             .filter(|rule| rule.policy == index)
             .collect();
         for scope in &self.scopes {
+            if failed_scopes.contains(&scope.id) {
+                continue;
+            }
             let mut statement_ids: BTreeSet<_> =
                 scope.bound.get(&index).cloned().unwrap_or_default();
             statement_ids.extend(

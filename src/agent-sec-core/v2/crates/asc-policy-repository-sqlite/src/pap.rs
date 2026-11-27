@@ -15,18 +15,16 @@ use asc_policy_repository::{BindingIntentReceipt, BindingStateSnapshot, StoreErr
 use asc_policy_types::{
     Validate,
     binding::{BindingScope, BindingStatus, BindingView, PreparedBinding},
-    policy::PreparedPolicy,
+    policy::{DeploymentBackend, PreparedPolicy},
     process_discovery::ProcessIdentity,
     scope::{PreparedScope, ScopeSelector, ScopeStatus},
 };
 use rusqlite::{OptionalExtension, params};
 use std::collections::BTreeSet;
 
-const AUTOMATIC_RECORD_LIMIT: usize = 4096;
-const AUTOMATIC_BYTE_LIMIT: usize = 16 * 1024 * 1024;
-const AUTOMATIC_SOURCE_FILTER: &str = "json_extract(current_json,'$.template.language')='cedar'
-    AND json_extract(current_json,'$.template.content.schema.schemaId')=?1
-    AND json_extract(current_json,'$.template.content.schema.revision')=?2";
+pub(super) const AUTOMATIC_RECORD_LIMIT: usize = 4096;
+pub(super) const AUTOMATIC_BYTE_LIMIT: usize = 16 * 1024 * 1024;
+const AUTOMATIC_SOURCE_FILTER: &str = "json_extract(current_json,'$.template.language')='cedar'";
 
 impl PapRepository for SqlitePolicyRepository {
     fn put_policy(&self, policy: &PreparedPolicy) -> Result<PreparedPolicy, PapError> {
@@ -189,12 +187,25 @@ impl PapRepository for SqlitePolicyRepository {
                 return Err(PapError::Conflict.into());
             }
             for policy in &scope.policy_snapshots {
-                if read_policy(tx, &policy.policy_id)?
+                let original = read_policy(tx, &policy.policy_id)?
                     .and_then(|s| s.current)
-                    .as_ref()
-                    != Some(policy)
-                {
+                    .filter(|p| p.revision == policy.revision)
+                    .ok_or(PapError::ReferencedPolicyRevisionNotFound)?;
+                if asc_pap::manual_snapshot(original.clone())? != *policy {
                     return Err(PapError::ReferencedPolicyRevisionNotFound.into());
+                }
+                if original.template != policy.template {
+                    // A mixed manual assignment pins a projection. Keep its full
+                    // authored source even if the head is subsequently replaced.
+                    tx.execute(
+                        "INSERT INTO cedar_source_history(policy_id,revision,source_json)
+                        VALUES(?1,?2,json_extract(?3,'$.template')) ON CONFLICT DO NOTHING",
+                        params![
+                            original.policy_id.as_str(),
+                            original.revision.get(),
+                            encode(&original)?
+                        ],
+                    )?;
                 }
             }
             let count: usize = tx.query_row(
@@ -683,7 +694,7 @@ fn apply_automatic_scopes(
                 .into(),
             );
         }
-        check_originals(tx, candidate)?;
+        check_originals(tx, candidate, current.as_ref().map(|row| &row.scope))?;
         if let Some(row) = current {
             if row.scope != *candidate {
                 let generation = row
@@ -722,6 +733,7 @@ fn apply_automatic_scopes(
 fn check_originals(
     tx: &rusqlite::Transaction<'_>,
     candidate: &PreparedScope,
+    serving: Option<&PreparedScope>,
 ) -> Result<(), RepositoryError> {
     for projected in &candidate.policy_snapshots {
         if !asc_pap::is_automatic_source(projected) {
@@ -729,11 +741,14 @@ fn check_originals(
         }
         let mut original = projected.clone();
         original.deployment = None;
-        if read_policy(tx, &original.policy_id)?
-            .and_then(|state| state.current)
-            .as_ref()
-            != Some(&original)
-        {
+        let head = read_policy(tx, &original.policy_id)?.and_then(|state| state.current);
+        // A failed file update can keep the exact serving projection while its siblings change.
+        let retained = candidate.automatic_backend() == Some(DeploymentBackend::ActPlane)
+            && head
+                .as_ref()
+                .is_some_and(|p| p.revision > original.revision)
+            && serving.is_some_and(|scope| scope.policy_snapshots.contains(projected));
+        if head.as_ref() != Some(&original) && !retained {
             return Err(PapError::ReferencedPolicyRevisionNotFound.into());
         }
     }
@@ -750,31 +765,37 @@ fn check_sources(
     Ok(())
 }
 
-// Measure the exact stored UTF-8 bytes. Replacing an existing v3 source with a
-// smaller one must remain possible even if an older database is already over quota.
 fn check_automatic_capacity(
     tx: &rusqlite::Transaction<'_>,
     replacement: Option<(&ResourceId, usize)>,
 ) -> Result<(), RepositoryError> {
-    let replacing = replacement.map(|(key, _)| key.as_str());
-    let (count, bytes, old): (usize, usize, usize) = tx.query_row(
-        &format!(
-            "SELECT count(*), coalesce(sum(size),0), coalesce(max(CASE WHEN policy_id=?3 THEN size END),0)
-             FROM (SELECT policy_id, length(CAST(current_json AS BLOB)) AS size FROM policies
-                   WHERE {AUTOMATIC_SOURCE_FILTER})"
-        ),
-        params![asc_pap::SCHEMA_ID, asc_pap::PRINCIPAL_SCHEMA_REVISION, replacing],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    )?;
-    let (count, bytes) = match replacement {
-        Some((_, size)) if size < old => return Ok(()),
-        Some((_, size)) => (count + usize::from(old == 0), bytes - old + size),
-        None => (count, bytes),
-    };
-    if count > AUTOMATIC_RECORD_LIMIT || bytes > AUTOMATIC_BYTE_LIMIT {
+    if excess_automatic_usage(tx, replacement)?.is_some() {
         return Err(PapError::AutomaticPolicyCapacity.into());
     }
     Ok(())
+}
+
+// Use the same stored UTF-8 byte count for write admission, planning and migration.
+pub(super) fn excess_automatic_usage(
+    tx: &rusqlite::Transaction<'_>,
+    replacement: Option<(&ResourceId, usize)>,
+) -> Result<Option<(usize, usize)>, RepositoryError> {
+    let replacing = replacement.map(|(key, _)| key.as_str());
+    let (count, bytes, old): (usize, usize, usize) = tx.query_row(
+        &format!(
+            "SELECT count(*), coalesce(sum(size),0), coalesce(max(CASE WHEN policy_id=?1 THEN size END),0)
+             FROM (SELECT policy_id, length(CAST(current_json AS BLOB)) AS size FROM policies
+                   WHERE {AUTOMATIC_SOURCE_FILTER})"
+        ),
+        params![replacing],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    let (count, bytes) = match replacement {
+        Some((_, size)) if size < old => return Ok(None),
+        Some((_, size)) => (count + usize::from(old == 0), bytes - old + size),
+        None => (count, bytes),
+    };
+    Ok((count > AUTOMATIC_RECORD_LIMIT || bytes > AUTOMATIC_BYTE_LIMIT).then_some((count, bytes)))
 }
 
 fn automatic_sources(
@@ -782,17 +803,12 @@ fn automatic_sources(
 ) -> Result<Vec<(ResourceId, Revision)>, RepositoryError> {
     let mut stmt = tx.prepare(&format!(
         "SELECT policy_id,last_allocated_revision FROM policies WHERE {AUTOMATIC_SOURCE_FILTER}
-         ORDER BY policy_id LIMIT ?3"
+         ORDER BY policy_id LIMIT ?1"
     ))?;
     let mut sources = Vec::new();
-    for row in stmt.query_map(
-        params![
-            asc_pap::SCHEMA_ID,
-            asc_pap::PRINCIPAL_SCHEMA_REVISION,
-            AUTOMATIC_RECORD_LIMIT + 1
-        ],
-        |row| Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?)),
-    )? {
+    for row in stmt.query_map(params![AUTOMATIC_RECORD_LIMIT + 1], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?))
+    })? {
         let (key, revision) = row?;
         sources.push((
             id(key)?,

@@ -15,9 +15,9 @@ use crate::{AutomaticDiagnostic, PapError};
 mod diagnostics;
 pub(super) use diagnostics::{PlanningDiagnostics, ScopeOutcome};
 
-/// The schema version is part of the source contract, independent of the current Policy revision.
+/// Every Cedar source can contribute a process target or a restriction on another source.
 pub fn is_automatic_source(policy: &PreparedPolicy) -> bool {
-    matches!(&policy.template, PolicySource::Cedar(source) if asc_policy_cedar::schema::uses_principal_targeting(&source.schema))
+    matches!(&policy.template, PolicySource::Cedar(_))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -137,12 +137,85 @@ impl Derived {
     }
 
     pub(super) fn prepare(&self, id: &ResourceId) -> Result<PreparedScope, PapError> {
+        let mut failures = Vec::new();
+        self.prepare_scope(id, None, &mut failures)?
+            .ok_or_else(|| Self::file_admission_error(&failures, id).unwrap_or(PapError::NotFound))
+    }
+
+    pub(super) fn file_admission_error(
+        failures: &[AutomaticDiagnostic],
+        id: &ResourceId,
+    ) -> Option<PapError> {
+        failures
+            .iter()
+            .find(|row| row.scope_id.as_ref() == Some(id))
+            .and_then(|row| row.reason.clone())
+            .map(PapError::InvalidCedar)
+    }
+
+    fn prepare_scope(
+        &self,
+        id: &ResourceId,
+        serving: Option<&PreparedScope>,
+        failures: &mut Vec<AutomaticDiagnostic>,
+    ) -> Result<Option<PreparedScope>, PapError> {
         let scope = self.scopes.get(id).ok_or(PapError::NotFound)?;
+        let backend = scope.group.backend;
+        let validate = self
+            .views
+            .iter()
+            .find(|(selector, _)| selector.backend == backend)
+            .and_then(|(selector, _)| selector.validate);
+        let previous: BTreeMap<_, _> = serving
+            .filter(|s| s.status == ScopeStatus::Active)
+            .into_iter()
+            .flat_map(|s| &s.policy_snapshots)
+            .map(|p| (&p.policy_id, p))
+            .collect();
         let mut snapshots = Vec::new();
         let mut bytes = 0;
         for (index, statement_ids) in self.members(scope) {
-            // The projections add fields to the source. Reject once the sources alone
-            // exceed the existing limit; storage verifies the final encoded assignment.
+            let policy = &self.policies[index];
+            let selection = DeploymentSelection {
+                backend,
+                fragments: self.fragments(backend, index, &statement_ids),
+                statement_ids,
+            };
+            let saved = previous.get(&policy.policy_id).copied();
+            if let (Some(validate), PolicySource::Cedar(source)) = (validate, &policy.template)
+                && !saved.is_some_and(|p| {
+                    p.revision == policy.revision && p.deployment.as_ref() == Some(&selection)
+                })
+            {
+                let compiled = deployment::selected_pst(source, &selection)
+                    .map_err(|error| error.diagnostic())
+                    .and_then(|view| validate(&view).map_err(|error| error.code));
+                if let Err(error) = compiled {
+                    let reason = format!(
+                        "{} revision {}: {error}",
+                        policy.policy_id,
+                        policy.revision.get()
+                    );
+                    if backend != DeploymentBackend::ActPlane {
+                        return Err(PapError::InvalidCedar(reason));
+                    }
+                    failures.push(AutomaticDiagnostic {
+                        policy_id: policy.policy_id.clone(),
+                        revision: policy.revision,
+                        statement_ids: selection.statement_ids,
+                        backend,
+                        scope_id: Some(id.clone()),
+                        state: "failed".into(),
+                        reason: Some(reason),
+                    });
+                    // Only this Policy can keep its own last admitted file revision.
+                    if let Some(saved) = saved {
+                        snapshots.push(saved.clone());
+                    }
+                    continue;
+                }
+            }
+            // Storage checks the final encoded size including any retained revisions.
             bytes += self.source_bytes[index];
             if bytes > crate::MAX_SCOPE_BYTES {
                 return Err(PapError::InvalidScope(
@@ -152,15 +225,11 @@ impl Derived {
                     ),
                 ));
             }
-            let mut policy = self.policies[index].clone();
-            policy.deployment = Some(DeploymentSelection {
-                backend: scope.group.backend,
-                fragments: self.fragments(scope.group.backend, index, &statement_ids),
-                statement_ids,
-            });
+            let mut policy = policy.clone();
+            policy.deployment = Some(selection);
             snapshots.push(policy);
         }
-        Ok(PreparedScope {
+        Ok((!snapshots.is_empty()).then(|| PreparedScope {
             scope_id: id.clone(),
             selector: ScopeSelector::Process {
                 matcher: scope.group.matcher.clone(),
@@ -168,12 +237,13 @@ impl Derived {
             policy_snapshots: snapshots,
             owner_uid: scope.group.uid,
             status: ScopeStatus::Active,
-        })
+        }))
     }
 
     pub(super) fn prepare_publication(
         &self,
         updates: &mut ScopePublication,
+        failures: &mut Vec<AutomaticDiagnostic>,
     ) -> Result<(), PapError> {
         // A transfer must admit all destinations together. Keep this failure local to its group.
         if updates
@@ -185,8 +255,16 @@ impl Derived {
             return Err(PapError::Unavailable);
         }
         for (id, update) in updates {
-            if self.scopes.contains_key(id) {
-                update.candidate = Some(self.prepare(id)?);
+            if let Some(planned) = self.scopes.get(id) {
+                update.candidate = match &update.expected {
+                    Some(saved)
+                        if saved.status == ScopeStatus::Active
+                            && self.unchanged(saved, planned) =>
+                    {
+                        Some(saved.clone())
+                    }
+                    serving => self.prepare_scope(id, serving.as_ref(), failures)?,
+                };
             }
         }
         Ok(())
@@ -231,7 +309,9 @@ pub(super) fn derive(
                         reason: Some(reason),
                     });
                 };
-                if let SelectedStatement::Unsupported(reason) = &row.selected {
+                if let SelectedStatement::Unsupported(reason) = &row.selected
+                    && !matches!((selector.place)(rule), Placement::Ignore)
+                {
                     diagnose(reason.clone());
                 }
                 if !row.selected.is_selected() {

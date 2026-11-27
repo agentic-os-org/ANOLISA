@@ -117,7 +117,7 @@ where
             Some(automatic)
                 if crate::is_automatic_source(&policy) && automatic.matchers.is_err() =>
             {
-                // The management read still works when the full v3 set exceeds the planning limit.
+                // The management read still works when the full Cedar set exceeds the planning limit.
                 let (policies, views) = crate::selection::SelectionCache::isolated_deployment(
                     vec![policy.clone()],
                     automatic.selectors,
@@ -185,7 +185,7 @@ where
                 .map_err(|error| PapError::InvalidCedar(error.diagnostic())),
             PolicySource::SecCore(source) if source.uses_credentials() => {
                 Err(PapError::InvalidCedar(
-                    "native credential policies are unsupported; use Cedar schema revision 2"
+                    "native credential policies are unsupported; use Cedar schema revision 3"
                         .into(),
                 ))
             }
@@ -506,7 +506,7 @@ where
         &self,
         policies: &[PolicyReference],
     ) -> Result<Vec<PreparedPolicy>, PapError> {
-        let snapshots = policies
+        policies
             .iter()
             .map(|p| {
                 self.repository
@@ -518,21 +518,9 @@ where
                             e
                         }
                     })
+                    .and_then(crate::manual_snapshot)
             })
-            .collect::<Result<Vec<_>, _>>()?;
-        for policy in &snapshots {
-            if crate::is_automatic_source(policy) {
-                return Err(PapError::InvalidScope(ValidationError::new(
-                    "policyTemplates",
-                    format!(
-                        "policy {} revision {} uses schema v3 and is assigned automatically",
-                        policy.policy_id,
-                        policy.revision.get()
-                    ),
-                )));
-            }
-        }
-        Ok(snapshots)
+            .collect()
     }
 
     /// Creates an immutable assignment with optional credential process owner attribution.
@@ -927,15 +915,20 @@ where
             };
         }
         let _pass = automatic.passes.lock().map_err(|_| PapError::Persistence)?;
-        self.reconcile_automatic_scopes(automatic, requested)?;
+        let file_error = self.reconcile_automatic_scopes(automatic, requested)?;
         let Some(expected) = requested else {
             return Ok(None);
         };
         // Keep the planning pass until the selected revision's failed Bindings are queued.
         let _guard = self.scope_mutation_lock(expected)?;
-        let scope = self.repository.get_scope(&expected.scope_id)?;
-        self.notify_all(self.repository.retry_scope(&scope.scope_id)?)?;
-        Ok(Some(scope))
+        match self.repository.get_scope(&expected.scope_id) {
+            Ok(scope) => {
+                self.notify_all(self.repository.retry_scope(&scope.scope_id)?)?;
+                file_error.map_or(Ok(Some(scope)), Err)
+            }
+            Err(PapError::NotFound) => Err(file_error.unwrap_or(PapError::NotFound)),
+            Err(error) => Err(error),
+        }
     }
 
     fn automatic_plan(
@@ -952,9 +945,9 @@ where
         &self,
         automatic: &AutomaticScopes,
         requested: Option<&PreparedScope>,
-    ) -> Result<(), PapError> {
+    ) -> Result<Option<PapError>, PapError> {
         let retry = requested.map(|scope| &scope.scope_id);
-        let desired = self.automatic_plan(automatic)?;
+        let mut desired = self.automatic_plan(automatic)?;
         let mut current = self.current_automatic_scopes()?;
         if let Some(expected) = requested {
             let id = &expected.scope_id;
@@ -971,9 +964,10 @@ where
         let publications = crate::automatic::publications(&current, &desired)?;
         let mut outcomes = Vec::new();
         let mut retry_error = None;
+        let mut file_failures = Vec::new();
         for ids in publications {
             let mut updates = crate::automatic::take_publication(ids, &mut current);
-            if let Err(error) = desired.prepare_publication(&mut updates) {
+            if let Err(error) = desired.prepare_publication(&mut updates, &mut file_failures) {
                 let error = if let Some(serving) =
                     updates.values().find_map(|update| update.expected.as_ref())
                 {
@@ -999,6 +993,12 @@ where
                 .values()
                 .find_map(|update| update.candidate.as_ref())
             else {
+                // No file member remains deployable. Retire the old Scope through normal cleanup.
+                current.extend(
+                    updates
+                        .into_iter()
+                        .filter_map(|(id, u)| Some((id, u.expected?))),
+                );
                 continue;
             };
             // All members of one publication belong to the same mutation domain.
@@ -1040,14 +1040,15 @@ where
                 }
             }
         }
+        // Report a rejected file revision after retrying Bindings for the admitted members.
+        let file_error = retry
+            .and_then(|id| crate::automatic::Derived::file_admission_error(&file_failures, id));
+        desired.diagnostics.extend(file_failures);
         *automatic
             .diagnostics
             .lock()
             .map_err(|_| PapError::Persistence)? = desired.into_diagnostics(outcomes);
-        if let Some(error) = retry_error {
-            return Err(error);
-        }
-        Ok(())
+        retry_error.map_or(Ok(file_error), Err)
     }
 
     fn current_automatic_scopes(

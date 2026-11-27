@@ -131,7 +131,7 @@ def test_raw_cedar_files_round_trip_through_the_daemon(cli, daemon, tmp_path):
     assert exported.returncode == 0, exported.stderr
     baseline = tmp_path / "baseline.cedar"
     baseline.write_text(exported.stdout)
-    schema = {"schemaId": "seccore.system", "revision": 1}
+    schema = {"schemaId": "seccore.system", "revision": 3}
     policy = daemon.request(
         "policy", "create", "--name", "baseline", "--file", str(baseline)
     )
@@ -158,7 +158,7 @@ def test_raw_cedar_files_round_trip_through_the_daemon(cli, daemon, tmp_path):
         "--schema-id",
         "seccore.system",
         "--schema-revision",
-        "1",
+        "3",
         "--file",
         str(protect),
     )
@@ -198,17 +198,45 @@ def test_raw_cedar_files_round_trip_through_the_daemon(cli, daemon, tmp_path):
             assert json.loads(rejected.stderr)["error"]["code"] == "invalid_argument"
             assert daemon.request("policy", "list")["items"] == [updated]
 
-    # An unknown revision is rejected by the daemon, never resolved to another one.
-    unknown = daemon.cli(
-        "policy",
-        "create",
-        "--name",
-        "future",
-        "--schema-revision",
-        "99",
-        "--file",
-        str(protect),
-    )
-    assert unknown.returncode == 1
-    assert json.loads(unknown.stderr)["error"]["code"] == "invalid_argument"
-    assert daemon.request("policy", "list")["items"] == [updated]
+    source = json.loads(envelope.read_text())
+    for revision in ("1", "2", "99"):
+        source["content"]["schema"]["revision"] = int(revision)
+        envelope.write_text(json.dumps(source))
+        for rejected in (
+            cli(
+                "--socket",
+                str(tmp_path / "absent.sock"),
+                "policy",
+                "create",
+                "--name",
+                "unsupported",
+                "--schema-revision",
+                revision,
+                "--file",
+                str(protect),
+            ),
+            daemon.cli(
+                "policy",
+                "update",
+                "--policy-id",
+                policy["policyId"],
+                "--name",
+                "unsupported",
+                "--language",
+                "json",
+                "--file",
+                str(envelope),
+            ),
+        ):
+            assert rejected.returncode == 1
+            assert rejected.stdout == ""
+            response = json.loads(rejected.stderr)
+            assert response["requestId"].startswith("cli-")
+            assert response["error"]["code"] == "invalid_argument"
+            message = response["error"]["message"]
+            assert (
+                f"unsupported Cedar schema seccore.system revision {revision}"
+                in message
+            )
+            assert "use seccore.system revision 3" in message
+        assert daemon.request("policy", "list")["items"] == [updated]
