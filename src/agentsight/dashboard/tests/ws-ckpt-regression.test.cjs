@@ -2,6 +2,7 @@ const assert = require('node:assert/strict');
 const { join } = require('node:path');
 const test = require('node:test');
 const babel = require('@babel/core');
+const { ApiRequestError: ApiClientError } = require(process.env.AGENTSIGHT_API_CLIENT_BUILD);
 
 function transpile(relativePath) {
   return babel.transformFileSync(join(process.cwd(), relativePath), {
@@ -18,7 +19,7 @@ function loadWsCkpt(apiFetch) {
   new Function('require', 'module', 'exports', transpile('src/utils/wsCkpt.ts'))(
     (name) => {
       assert.equal(name, './apiClient');
-      return { API_BASE: 'http://api.test', apiFetch };
+      return { API_BASE: 'http://api.test', apiFetch, ApiRequestError: ApiClientError };
     },
     module,
     module.exports,
@@ -71,6 +72,74 @@ test('snapshot page merge rejects a changed association revision or timestamp', 
     const api = loadWsCkpt(async () => pages.shift());
     await assert.rejects(api.fetchWorkspaceSnapshots('conversation', 'c1'), /Snapshot page changed/);
   }
+});
+
+test('a snapshot continuation conflict restarts once without keeping the old rows', async () => {
+  const url = 'http://api.test/api/ws-ckpt/session/one/snapshots';
+  const calls = [];
+  const signal = new AbortController().signal;
+  const pages = [
+    {
+      trajectory: atif, scope, association: { revision: 'old', as_of: 't1' },
+      step_snapshots: { '1': [snapshot('old', '2026-01-01')] },
+      completeness: { complete: false, next_cursor: 'old cursor' },
+    },
+    new ApiClientError(`${url}?cursor=old%20cursor`, 409, 'snapshot page changed', null),
+    {
+      trajectory: atif, scope, association: { revision: 'new', as_of: 't2' },
+      step_snapshots: { '1': [snapshot('fresh first', '2026-01-03')] },
+      completeness: { complete: false, next_cursor: 'new cursor' },
+    },
+    {
+      trajectory: atif, scope, association: { revision: 'new', as_of: 't2' },
+      step_snapshots: { '1': [snapshot('fresh last', '2026-01-02')] },
+      completeness: { complete: true, next_cursor: null },
+    },
+  ];
+  const api = loadWsCkpt(async (requestUrl, init) => {
+    calls.push(requestUrl);
+    assert.equal(init.signal, signal);
+    const page = pages.shift();
+    if (page instanceof Error) throw page;
+    return page;
+  });
+
+  const result = await api.fetchWorkspaceSnapshots('session', 'one', signal);
+
+  assert.deepEqual(calls, [url, `${url}?cursor=old%20cursor`, url, `${url}?cursor=new%20cursor`]);
+  assert.deepEqual(result.step_snapshots['1'].map((row) => row.id), ['fresh last', 'fresh first']);
+  assert.equal(result.completeness.complete, true);
+});
+
+test('snapshot pagination propagates non-conflict errors and bounds the restart', async () => {
+  for (const status of [400, 404, 409, 502]) {
+    const calls = [];
+    const body = { error: `snapshot service returned ${status}` };
+    const error = new ApiClientError('http://api.test/snapshots?cursor=c', status, JSON.stringify(body), body);
+    const api = loadWsCkpt(async (url) => {
+      const cursor = new URL(url).searchParams.get('cursor');
+      calls.push(cursor);
+      if (cursor) throw error;
+      return { trajectory: atif, scope, step_snapshots: {}, completeness: { next_cursor: 'c' } };
+    });
+    await assert.rejects(api.fetchWorkspaceSnapshots('conversation', 'one'), (actual) => actual === error);
+    assert.deepEqual(calls, status === 409 ? [null, 'c', null, 'c'] : [null, 'c']);
+  }
+});
+
+test('snapshot pagination does not restart after cancellation', async () => {
+  const controller = new AbortController();
+  let requests = 0;
+  const api = loadWsCkpt(async (url) => {
+    ++requests;
+    if (new URL(url).searchParams.has('cursor')) {
+      controller.abort();
+      throw new ApiClientError(url, 409, 'snapshot page changed', null);
+    }
+    return { trajectory: atif, scope, step_snapshots: {}, completeness: { next_cursor: 'c' } };
+  });
+  await assert.rejects(api.fetchWorkspaceSnapshots('session', 'cancelled', controller.signal), { status: 409 });
+  assert.equal(requests, 2);
 });
 
 test('snapshot association is accepted only for an exact Step document match', () => {

@@ -1,5 +1,5 @@
 import type { AtifDocument } from '../types';
-import { API_BASE, apiFetch } from './apiClient';
+import { API_BASE, ApiRequestError, apiFetch } from './apiClient';
 
 export interface WorkspaceSnapshot {
   id: string;
@@ -75,12 +75,26 @@ function post<T>(path: string, body: unknown, redirectOnUnauthorized = true, sig
 export async function fetchWorkspaceSnapshots(
   kind: 'session' | 'conversation', id: string, signal?: AbortSignal,
 ): Promise<SnapshotBatch> {
-  const url = snapshotUrl(kind, id);
+  return readSnapshotPages(snapshotUrl(kind, id), signal, true);
+}
+
+async function readSnapshotPages(
+  url: string, signal: AbortSignal | undefined, restartOnConflict: boolean,
+): Promise<SnapshotBatch> {
   // Let the viewer check workspace availability before redirecting a loopback 401.
   const batch = await apiFetch<SnapshotBatch>(url, { signal }, false);
   let cursor = batch.completeness?.next_cursor;
   while (cursor) {
-    const page = await apiFetch<SnapshotBatch>(`${url}?cursor=${encodeURIComponent(cursor)}`, { signal }, false);
+    let page: SnapshotBatch;
+    try {
+      page = await apiFetch<SnapshotBatch>(`${url}?cursor=${encodeURIComponent(cursor)}`, { signal }, false);
+    } catch (error) {
+      if (restartOnConflict && !signal?.aborted && error instanceof ApiRequestError && error.status === 409) {
+        // A stale cursor invalidates all rows collected for that batch.
+        return readSnapshotPages(url, signal, false);
+      }
+      throw error;
+    }
     if (page.association?.revision !== batch.association?.revision
       || page.association?.as_of !== batch.association?.as_of) {
       throw new Error('Snapshot page changed; reload the trajectory');

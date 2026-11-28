@@ -164,6 +164,9 @@ snapshot queries leave the existing trajectory view unchanged.
 If a registered workspace is available and the snapshot API requires a token, the viewer
 opens the Dashboard login form and returns to the same trajectory after sign-in.
 
+If the server rejects a continuation cursor with HTTP 409, the viewer restarts the snapshot
+list once from its first page.
+
 Select **View snapshot / Roll back** to open the file change list, comparing the target snapshot
 with the current workspace. Lists longer than 20 files show the total and page controls
 in the dialog footer, alongside the rollback confirmation. M/A/D/R mark modified,
