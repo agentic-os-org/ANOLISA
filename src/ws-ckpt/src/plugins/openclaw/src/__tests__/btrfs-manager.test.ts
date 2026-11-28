@@ -628,15 +628,38 @@ describe("BtrfsManager with mocked executor", () => {
     expect(r.message).toContain("boom");
   });
 
-  it("ensureWorkspace when already initialized (status ok)", async () => {
+  it.each([{}, { unavailable_workspaces: [] }])("ensureWorkspace accepts healthy status (%j)", async (fields) => {
     const mgr = new BtrfsManager(cfg);
     const exec = (mgr as any).executor;
-    exec.status = vi.fn().mockResolvedValue(ok("ok"));
+    exec.status = vi.fn().mockResolvedValue(ok(JSON.stringify({
+      workspaces: [{ path: "/ws" }],
+      ...fields,
+    })));
     exec.list = vi.fn().mockResolvedValue(ok("[]"));
 
     const r = await mgr.ensureWorkspace("/ws");
     expect(r).toBe(true);
     expect(mgr.getWorkspacePath()).toBe("/ws");
+    expect(exec.status).toHaveBeenCalledWith("/ws", "json");
+  });
+
+  it("ensureWorkspace rejects an unavailable index without initializing or listing", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const exec = (mgr as any).executor;
+    exec.status = vi.fn()
+      .mockResolvedValueOnce(ok(JSON.stringify({ workspaces: [{ path: "/healthy" }] })))
+      .mockResolvedValue(ok(JSON.stringify({
+        workspaces: [],
+        unavailable_workspaces: [{ reason: "cannot parse snapshot index" }],
+      })));
+    exec.init = vi.fn();
+    exec.list = vi.fn().mockResolvedValue(ok('[{"snapshot":"old"}]'));
+    await mgr.ensureWorkspace("/healthy");
+    await expect(mgr.ensureWorkspace("/ws")).rejects.toThrow("cannot parse snapshot index");
+    expect(mgr.getWorkspacePath()).toBeNull();
+    expect(mgr.getStore().count).toBe(0);
+    expect(exec.init).not.toHaveBeenCalled();
+    expect(exec.list).toHaveBeenCalledTimes(1);
   });
 
   it("ensureWorkspace falls back to init when status fails", async () => {

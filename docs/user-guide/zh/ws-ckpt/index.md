@@ -282,6 +282,29 @@ ws-ckpt init -w /path/to/workspace
 两条命令默认要求交互确认；`--force` 仅跳过确认，不允许覆盖冲突数据，也不会让
 `unregister` 接受仍有 live 子卷的工作区。
 
+### 快照索引无法解码的工作区
+
+如果 daemon 启动时无法解码某个已注册工作区的活动快照索引，
+`ws-ckpt status -w /path/to/workspace --format json` 会在
+`unavailable_workspaces` 中显示该工作区的 ID、路径和原因。此时快照数未知。
+daemon 保留该工作区的注册记录、索引原始字节、工作树和快照。工作树沿用原有文件系统权限。
+
+索引不可用期间，ws-ckpt 拒绝该工作区的快照查询、evidence 查询、策略操作，
+以及 `checkpoint`、`cleanup`、`recover` 和 `unregister` 等管理命令。
+可以用 `-w` 列出或删除可用工作区的快照。全局 `list`（含 `--orphans` 和分页）、
+全局 `delete` 以及 `recover --all` 会在所有已注册索引可用后恢复。
+确认批量恢复时，daemon 会在修改任何工作区前再次检查所有索引。批量恢复要求
+daemon 支持此确认操作。如果 daemon 在查看恢复预览期间重启，请再次运行命令以生成新预览。
+工作区策略汇总不可用时，可用 `config -g` 查看全局设置。
+
+OpenClaw 在设置期间暂停默认工作区操作，并报告默认工作区的索引错误。
+此时仍可显式操作健康工作区并查询 daemon 状态。
+
+要恢复该工作区，先停止 daemon，保留损坏的
+`<state-dir>/indexes/<ws_id>/index.json` 的副本。修复活动索引或换回确认有效的副本后，
+重启 daemon。确认带 `-w` 的 `status` 显示快照数，并用
+`list -w /path/to/workspace` 核对快照，再恢复管理操作。
+
 ### diff 输出标记
 
 默认仍为文本输出。程序读取文件变化时可使用 JSON：
@@ -397,6 +420,15 @@ CLI 与 daemon 应使用同一构建版本一同升级；reload 回复包含扩�
   "workspace": "/home/user/projects/my-project"
 }
 ```
+
+OpenClaw 按顺序将默认工作区切换和 `cronSchedules` 编辑应用到 crontab。
+重载读到不同的工作区或计划时，会按加载的配置同步任务。
+OpenClaw 更新带 `# ws-ckpt:openclaw` 标记的任务，并保留同一工作区下的无标记任务。
+旧版 OpenClaw 创建的任务也没有标记，升级后仍会保留。已有完全相同的无标记任务时，
+OpenClaw 会跳过重复安装。修改或关闭计划时，如果发现同一工作区下仍可能运行的无标记
+checkpoint 任务，OpenClaw 会给出提示。要停用已确认的任务，可用运行 OpenClaw 的系统账号执行
+`crontab -e`，删除对应条目。如果确认任务由旧版 OpenClaw 创建且没有改动过，可在该任务行末
+加上 ` # ws-ckpt:openclaw`，然后重新应用计划设置，由 OpenClaw 管理该任务。
 
 ### Hermes 插件配置
 

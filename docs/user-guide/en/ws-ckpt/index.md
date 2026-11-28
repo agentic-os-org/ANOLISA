@@ -314,6 +314,35 @@ Both commands ask for confirmation by default. `--force` only skips that prompt;
 it does not permit overwriting conflicting data or unregistering a workspace
 whose live subvolume still exists.
 
+### Workspaces with an unreadable snapshot index
+
+When the daemon cannot decode a registered workspace's active snapshot index at
+startup, `ws-ckpt status -w /path/to/workspace --format json` reports its ID, path
+and reason in `unavailable_workspaces`. Its snapshot count is unknown. The
+daemon preserves the registration, index bytes, working tree and snapshots.
+The working tree keeps its existing filesystem permissions.
+
+While the index is unavailable, ws-ckpt rejects that workspace's snapshot
+queries, evidence lookups, policy operations, and management commands such as
+`checkpoint`, `cleanup`, `recover` and `unregister`. Use `-w` to list or delete
+snapshots in an available workspace. The global forms of `list` (including
+`--orphans` and pagination) and `delete`, and `recover --all`, fail until all
+registered indexes are available. The daemon checks this again when you confirm
+the batch, before changing any workspace. Batch recovery requires daemon support
+for this confirmation. If the daemon restarts while you are reviewing a recovery
+preview, run the command again for a fresh preview. Use `config -g` for global
+settings while workspace policy totals are unavailable.
+
+OpenClaw pauses default-workspace operations during setup and reports an
+unavailable default workspace's index error. Explicit operations on healthy
+workspaces and daemon status remain available.
+
+To restore service for the workspace, stop the daemon and save a copy of the
+damaged `<state-dir>/indexes/<ws_id>/index.json`. Repair the active index or
+restore a known-good copy, then restart the daemon. Check that scoped `status`
+shows a snapshot count and that `list -w /path/to/workspace` shows the expected
+snapshots before resuming management operations.
+
 ### diff Output Markers
 
 Text remains the default. Use JSON when consuming file changes programmatically:
@@ -451,6 +480,18 @@ removing the manifest starts a fresh selection and is not a recovery procedure.
   "workspace": "/home/user/projects/my-project"
 }
 ```
+
+OpenClaw applies default workspace changes and `cronSchedules` edits in order
+when updating crontab. A reload synchronizes cron jobs to the settings it
+loads if the workspace or schedule changes.
+OpenClaw updates jobs tagged `# ws-ckpt:openclaw` and preserves untagged jobs
+for the same workspace. Earlier versions created untagged entries too.
+OpenClaw leaves those entries in place and skips installing an exact duplicate.
+When you change or disable schedules, OpenClaw warns if it finds untagged
+checkpoint jobs for the workspace that may still run. To stop a job you
+recognize, remove it with `crontab -e` as the account that runs OpenClaw. To let
+OpenClaw manage an unchanged job you know it created, append ` # ws-ckpt:openclaw`
+to the job line and apply your schedule settings again.
 
 ### Hermes Plugin Configuration
 

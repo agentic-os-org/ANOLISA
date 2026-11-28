@@ -48,14 +48,14 @@ describe("registered rollback and turn-end workspace scope", () => {
     statusFailed = false;
     run.mockImplementation(async (_bin: string, args: string[]) => {
       calls.push(args);
+      if (setupFailed && ["status", "init"].includes(args[0]) && args.includes(other)) {
+        throw Object.assign(new Error("setup failed"), { code: 1, stdout: "", stderr: "setup failed" });
+      }
       if (args[0] === "status" && args.includes("json")) {
         if (statusFailed) throw Object.assign(new Error("status unavailable"), { code: 1, stdout: "", stderr: "status unavailable" });
         const selector = args[args.indexOf("--workspace") + 1];
         const resolved = selector === "ws-other" ? other : workspace;
         return { stdout: statusPayload ?? JSON.stringify({ uptime_secs: 1, workspaces: [{ ws_id: selector, path: resolved, snapshot_count: 1 }], fs_total_bytes: 0, fs_used_bytes: 0 }), stderr: "" };
-      }
-      if (setupFailed && ["status", "init"].includes(args[0]) && args.includes(other)) {
-        throw Object.assign(new Error("setup failed"), { code: 1, stdout: "", stderr: "setup failed" });
       }
       if (failed && args[0] === "rollback") {
         throw Object.assign(new Error("failed"), { code: 1, stdout: "", stderr: "failed" });
@@ -104,6 +104,7 @@ describe("registered rollback and turn-end workspace scope", () => {
       action: "update", key: "workspace", value: next,
     });
     expect(result.details?.status).not.toBe("failed");
+    return result;
   }
   async function end(owner = sessionA) { await hooks.get("agent_end")!({}, owner); }
   function checkpoints() {
@@ -223,7 +224,10 @@ describe("registered rollback and turn-end workspace scope", () => {
     const begun = new Promise<void>((resolve) => { started = resolve; });
     const waiting = new Promise<void>((resolve) => { release = resolve; });
     run.mockImplementation(async (bin: string, args: string[]) => {
-      if (args[0] === "status" && args.includes("json")) { started(); await waiting; }
+      if (args[0] === "status" && args.includes("json") && args.includes("ws-default")) {
+        started();
+        await waiting;
+      }
       return execute(bin, args);
     });
     const pending = rollback();
@@ -247,7 +251,10 @@ describe("registered rollback and turn-end workspace scope", () => {
     const begun = new Promise<void>((resolve) => { started = resolve; });
     const waiting = new Promise<void>((resolve) => { release = resolve; });
     run.mockImplementation(async (bin: string, args: string[]) => {
-      if (args[0] === "status" && args.includes("json")) { started(); await waiting; }
+      if (args[0] === "status" && args.includes("json") && args.includes("ws-default")) {
+        started();
+        await waiting;
+      }
       return execute(bin, args);
     });
     const pending = end();
@@ -393,6 +400,149 @@ describe("registered rollback and turn-end workspace scope", () => {
     await configure(workspace);
     await end();
     expect(checkpoints()).toEqual([other, workspace]);
+  });
+
+  it.each(["isolated index", "failed switch"])("keeps daemon status and explicit workspace tools available (%s)", async (mode) => {
+    const reason = "cannot parse snapshot index";
+    const isolated = path.join(root, "isolated");
+    statusPayload = JSON.stringify({
+      workspaces: [],
+      unavailable_workspaces: [{ path: isolated, reason }],
+    });
+    await configure(isolated);
+    expect(pluginState.defaultWorkspaceError).toContain(reason);
+    statusPayload = undefined;
+    if (mode === "failed switch") {
+      setupFailed = true;
+      const configured = await configure(other);
+      expect(pluginState.defaultWorkspaceError).toContain(`Workspace setup failed for ${other}.`);
+      expect(configured.content[0].text).toContain(pluginState.defaultWorkspaceError);
+    }
+    expect(pluginState.manager!.getWorkspacePath()).toBeNull();
+    const diagnostic = pluginState.defaultWorkspaceError;
+    calls.length = 0;
+
+    for (const [name, args] of [
+      ["ws-ckpt-checkpoint", { id: "snap" }],
+      ["ws-ckpt-rollback", { target: "snap" }],
+      ["ws-ckpt-delete", { snapshot: "snap" }],
+      ["ws-ckpt-list", {}],
+      ["ws-ckpt-diff", { from: "snap" }],
+    ] as const) {
+      const result = await tool(name, sessionA).execute(name, args);
+      expect(result.details?.status).toBe("failed");
+      expect(result.content[0].text).toBe(diagnostic);
+    }
+    await end();
+    await hooks.get("session_start")!({});
+    expect(calls).toEqual([]);
+
+    const checkpoint = await tool("ws-ckpt-checkpoint", sessionA).execute("checkpoint", {
+      id: "snap", workspace,
+    });
+    expect(checkpoint.details?.status).not.toBe("failed");
+    expect((await rollback(workspace)).details?.status).not.toBe("failed");
+    const deletion = await tool("ws-ckpt-delete", sessionA).execute("delete", {
+      snapshot: "snap", workspace,
+    });
+    expect(deletion.details?.status).not.toBe("failed");
+    const status = await tool("ws-ckpt-status", sessionA).execute("status", {});
+    expect(status.details?.status).not.toBe("failed");
+    expect(calls.map((args) => args[0])).toEqual(["checkpoint", "rollback", "delete", "status"]);
+    expect(calls.at(-1)).toEqual(["status"]);
+
+    await configure(workspace);
+    expect(pluginState.defaultWorkspaceError).toBeNull();
+  });
+
+  it.each(["status", "init", "list"])("ignores superseded workspace setup after %s completes", async (phase) => {
+    const isolated = path.join(root, "isolated");
+    const execute = run.getMockImplementation()!;
+    let started!: () => void;
+    let release!: () => void;
+    const blocked = new Promise<void>((resolve) => { started = resolve; });
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    run.mockImplementation(async (bin: string, args: string[]) => {
+      if (args[0] === "status" && args.includes(isolated)) {
+        return {
+          stdout: JSON.stringify({
+            workspaces: [],
+            unavailable_workspaces: [{ path: isolated, reason: "cannot parse snapshot index" }],
+          }),
+          stderr: "",
+        };
+      }
+      if (phase === "init" && args[0] === "status" && args.includes(other)) {
+        throw Object.assign(new Error("not initialized"), { code: 1, stderr: "not initialized" });
+      }
+      if (args[0] === phase && args.includes(other)) {
+        started();
+        await pending;
+        if (phase === "list") {
+          return { stdout: JSON.stringify([{ snapshot: "stale-snapshot" }]), stderr: "" };
+        }
+      }
+      return execute(bin, args);
+    });
+
+    const earlier = tool("ws-ckpt-config", sessionA).execute("config", {
+      action: "update", key: "workspace", value: other,
+    });
+    await blocked;
+    try {
+      const duringSetup = await rollback();
+      expect(duringSetup.details?.status).toBe("failed");
+      expect(duringSetup.content[0].text).toContain("setup is in progress");
+      await configure(isolated);
+      expect(pluginState.defaultWorkspaceError).toContain("cannot parse snapshot index");
+    } finally {
+      release();
+      await earlier;
+    }
+
+    const previous = await earlier;
+    expect(previous.details?.status).toBe("failed");
+    expect(previous.content[0].text).toContain("superseded");
+    expect(pluginState.resolvedConfig!.workspace).toBe(isolated);
+    expect(pluginState.manager!.getWorkspacePath()).toBeNull();
+    expect(pluginState.manager!.getStore().count).toBe(0);
+    expect(pluginState.defaultWorkspaceError).toContain("cannot parse snapshot index");
+    const result = await rollback();
+    expect(result.details?.status).toBe("failed");
+    expect(result.content[0].text).toContain("cannot parse snapshot index");
+    expect(calls.some((args) => args[0] === "rollback")).toBe(false);
+  });
+
+  it("discards session initialization when a newer default is selected", async () => {
+    const execute = run.getMockImplementation()!;
+    let started!: () => void;
+    let release!: () => void;
+    const blocked = new Promise<void>((resolve) => { started = resolve; });
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    run.mockImplementation(async (bin: string, args: string[]) => {
+      if (args[0] === "init" && args.includes(workspace)) {
+        started();
+        await pending;
+      }
+      return execute(bin, args);
+    });
+
+    const sessionStart = hooks.get("session_start")!({});
+    await blocked;
+    try {
+      statusPayload = JSON.stringify({
+        workspaces: [],
+        unavailable_workspaces: [{ path: other, reason: "cannot parse snapshot index" }],
+      });
+      await configure(other);
+    } finally {
+      release();
+      await sessionStart;
+    }
+
+    expect(pluginState.manager!.getWorkspacePath()).toBeNull();
+    expect(pluginState.defaultWorkspaceError).toContain("cannot parse snapshot index");
+    expect(checkpoints()).toEqual([]);
   });
 
   it.each([false, true])("uses the manager workspace after failed setup (explicit=%s)", async (explicit) => {

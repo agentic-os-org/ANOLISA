@@ -6,14 +6,21 @@ import { runCrontab } from "./commands.js";
 const CRON_RE = /^\S+\s+\S+\s+\S+\s+\S+\s+\S+$/;
 const LINE_BREAK_RE = /[\n\r]/;
 const LOCK_DIR = join(tmpdir(), "ws-ckpt-cron.lock");
+const OPENCLAW_CRON_TAG = "# ws-ckpt:openclaw";
+const CHECKPOINT_CRON_PREFIX =
+  /^([^\s#]\S*(?:[ \t]+\S+){4})[ \t]+(?:'(?:[^']|'\\'')*\/ws-ckpt'|(?:[^\s'"]*\/)?ws-ckpt)[ \t]+checkpoint[ \t]+-w[ \t]+('(?:[^']|'\\'')*'|[^\s'"]+)(?=[ \t]|$)/;
+const SCHEDULED_CHECKPOINT_ARGS = ' "cron-$(date +\\%s)" -m "scheduled snapshot"' +
+  ` --metadata '{"auto":true,"type":"cron"}' >/dev/null 2>&1`;
+const MARKED_CHECKPOINT_ARGS = `${SCHEDULED_CHECKPOINT_ARGS} ${OPENCLAW_CRON_TAG}`;
+
+interface CronSyncResult {
+  synced: boolean;
+  unmarkedWarning?: string;
+}
 
 export function validateCronExpr(expr: string): boolean {
   return CRON_RE.test(expr.trim());
 }
-
-// Match: ws-ckpt checkpoint ... -w '<path>' or -w <path>
-const MARKER_RE_QUOTED = /ws-ckpt['"]?\s+checkpoint\s+.*?-w\s+'((?:[^']|'\\'')*)'(?=\s|$)/;
-const MARKER_RE_UNQUOTED = /ws-ckpt['"]?\s+checkpoint\s+.*?-w\s+(\S+)/;
 
 function shellQuote(s: string): string {
   return "'" + s.replace(/'/g, "'\\''") + "'";
@@ -39,16 +46,10 @@ function resolveCronBinary(): string | null {
 }
 
 function buildCronLine(workspace: string, schedule: string, binary: string): string {
-  return (
-    `${schedule} ${shellQuote(binary)} checkpoint -w ${shellQuote(workspace)}` +
-    ` -s "cron-$(date +\\%s)"` +
-    ` -m "scheduled snapshot"` +
-    ` --metadata '{"auto":true,"type":"cron"}'` +
-    ` >/dev/null 2>&1`
-  );
+  return `${schedule.trim()} ${shellQuote(binary)} checkpoint -w ${shellQuote(workspace)} -s${SCHEDULED_CHECKPOINT_ARGS}`;
 }
 
-async function withLock(fn: () => Promise<boolean>): Promise<boolean> {
+async function withLock<T>(fn: () => Promise<T>): Promise<T | null> {
   const maxWait = 5000;
   const interval = 50;
   let waited = 0;
@@ -63,7 +64,7 @@ async function withLock(fn: () => Promise<boolean>): Promise<boolean> {
         (error as NodeJS.ErrnoException).code !== "EEXIST" ||
         waited >= maxWait
       ) {
-        return false;
+        return null;
       }
       await new Promise((r) => setTimeout(r, interval));
       waited += interval;
@@ -101,16 +102,19 @@ async function writeCrontab(lines: string[]): Promise<boolean> {
   return result.exitCode === 0;
 }
 
-function extractWorkspace(line: string): string | null {
-  let m = MARKER_RE_QUOTED.exec(line);
-  if (m) return m[1].replace(/'\\''/g, "'");
-  m = MARKER_RE_UNQUOTED.exec(line);
-  if (m) return m[1];
-  return null;
-}
-
-function matchesWorkspace(line: string, workspace: string): boolean {
-  return extractWorkspace(line) === workspace;
+function checkpointJob(line: string, workspace: string): { schedule: string; owned: boolean } | null {
+  const entry = line.trim();
+  const match = CHECKPOINT_CRON_PREFIX.exec(entry);
+  if (!match) return null;
+  const selector = match[2];
+  const expected = selector.startsWith("'") ? shellQuote(workspace) : workspace;
+  if (selector !== expected) return null;
+  // Treat the tag as ownership only after a generated command, including the old -i form.
+  const args = entry.slice(match[0].length);
+  return {
+    schedule: match[1].split(/\s+/).join(" "),
+    owned: args === ` -s${MARKED_CHECKPOINT_ARGS}` || args === ` -i${MARKED_CHECKPOINT_ARGS}`,
+  };
 }
 
 export type ParseResult = { schedules: string[] } | { error: string };
@@ -154,24 +158,64 @@ export function parseSchedulesUpdate(value: string, current: string[]): ParseRes
   return { schedules: result };
 }
 
+async function syncDetailed(workspace: string, schedules: string[]): Promise<CronSyncResult> {
+  const result = await withLock(async () => {
+    // Fail closed: never touch the crontab when an interpolated value
+    // could split a line (see buildCronLine).
+    if (LINE_BREAK_RE.test(workspace) || schedules.some((s) => LINE_BREAK_RE.test(s))) {
+      return null;
+    }
+    const binary = schedules.length > 0 ? resolveCronBinary() : "";
+    if (binary === null) return null;
+    const lines = await readCrontab();
+    if (lines === null) return null;
+    // Older OpenClaw, other plugins, and manually configured jobs can use the same command.
+    let hasUnmarkedJobs = false;
+    const kept: string[] = [];
+    for (const line of lines) {
+      const job = checkpointJob(line, workspace);
+      if (job?.owned) continue;
+      if (job) hasUnmarkedJobs = true;
+      kept.push(line);
+    }
+    const existing = new Set(kept.map((line) => line.trim()));
+    for (const s of schedules) {
+      const line = buildCronLine(workspace, s, binary);
+      // An identical unmarked job may belong to another caller. Keep it without adding a duplicate.
+      if (!existing.has(line)) kept.push(`${line} ${OPENCLAW_CRON_TAG}`);
+    }
+    const synced = await writeCrontab(kept);
+    const unmarkedWarning = hasUnmarkedJobs
+      ? `WARNING: Unmarked ws-ckpt checkpoint jobs for ${JSON.stringify(workspace)} remain in crontab and may still run. ` +
+        "They may be from an older OpenClaw version or configured separately. " +
+        "Review them with `crontab -e` and remove only jobs you intend to stop."
+      : undefined;
+    return { synced, unmarkedWarning };
+  });
+  return result ?? { synced: false };
+}
+
+export async function syncWithRetryDetailed(workspace: string, schedules: string[], retries = 3): Promise<CronSyncResult> {
+  let result: CronSyncResult = { synced: false };
+  for (let i = 0; i < retries; i++) {
+    result = await syncDetailed(workspace, schedules);
+    if (result.synced) break;
+  }
+  return result;
+}
+
 export class CrontabManager {
+  private static pendingUpdate = Promise.resolve();
+
+  /** Apply plugin configuration changes in order, including multi-step migrations. */
+  static enqueueUpdate<T>(update: () => Promise<T>): Promise<T> {
+    const result = CrontabManager.pendingUpdate.then(update);
+    CrontabManager.pendingUpdate = result.then(() => undefined, () => undefined);
+    return result;
+  }
+
   static async sync(workspace: string, schedules: string[]): Promise<boolean> {
-    return withLock(async () => {
-      // Fail closed: never touch the crontab when an interpolated value
-      // could split a line (see buildCronLine).
-      if (LINE_BREAK_RE.test(workspace) || schedules.some((s) => LINE_BREAK_RE.test(s))) {
-        return false;
-      }
-      const binary = schedules.length > 0 ? resolveCronBinary() : "";
-      if (binary === null) return false;
-      const lines = await readCrontab();
-      if (lines === null) return false;
-      const kept = lines.filter((l) => !matchesWorkspace(l, workspace));
-      for (const s of schedules) {
-        kept.push(buildCronLine(workspace, s, binary));
-      }
-      return writeCrontab(kept);
-    });
+    return (await syncDetailed(workspace, schedules)).synced;
   }
 
   static async remove(workspace: string): Promise<boolean> {
@@ -179,10 +223,7 @@ export class CrontabManager {
   }
 
   static async syncWithRetry(workspace: string, schedules: string[], retries = 3): Promise<boolean> {
-    for (let i = 0; i < retries; i++) {
-      if (await CrontabManager.sync(workspace, schedules)) return true;
-    }
-    return false;
+    return (await syncWithRetryDetailed(workspace, schedules, retries)).synced;
   }
 
   static async removeWithRetry(workspace: string, retries = 3): Promise<boolean> {
@@ -196,19 +237,23 @@ export class CrontabManager {
   ): Promise<string[]> {
     const warnings: string[] = [];
     if (oldWorkspace && oldWorkspace !== newWorkspace) {
-      if (!(await CrontabManager.removeWithRetry(oldWorkspace))) {
+      const result = await syncWithRetryDetailed(oldWorkspace, []);
+      if (result.unmarkedWarning) warnings.push(result.unmarkedWarning);
+      if (!result.synced) {
         warnings.push(
-          `WARNING: Failed to remove cron entries for old workspace ${oldWorkspace}. ` +
-          `Run \`crontab -e\` to manually remove lines containing -w '${oldWorkspace}'.`
+          `WARNING: Failed to remove OpenClaw cron entries for old workspace ${oldWorkspace}. ` +
+          `Run \`crontab -e\` to remove only entries tagged ${OPENCLAW_CRON_TAG} for that workspace.`
         );
       }
     }
-    if (schedules.length > 0) {
-      if (!(await CrontabManager.syncWithRetry(newWorkspace, schedules))) {
-        warnings.push(
-          `WARNING: Failed to install cron entries for ${newWorkspace}. ` +
-          `Cron snapshots will not run until next session start or manual retry.`
-        );
+    if (newWorkspace) {
+      const result = await syncWithRetryDetailed(newWorkspace, schedules);
+      if (result.unmarkedWarning) warnings.push(result.unmarkedWarning);
+      if (!result.synced) {
+        warnings.push(schedules.length > 0
+          ? `WARNING: Failed to install OpenClaw cron entries for ${newWorkspace}. ` +
+            "Retry from the next session start or update the schedule again."
+          : `WARNING: Failed to clear OpenClaw cron entries for ${newWorkspace}. Previous jobs may still run.`);
       }
     }
     return warnings;
@@ -219,9 +264,8 @@ export class CrontabManager {
     if (lines === null) return [];
     const result: string[] = [];
     for (const line of lines) {
-      if (!matchesWorkspace(line, workspace)) continue;
-      const parts = line.split(/\s+/);
-      if (parts.length >= 5) result.push(parts.slice(0, 5).join(" "));
+      const job = checkpointJob(line, workspace);
+      if (job?.owned) result.push(job.schedule);
     }
     return result;
   }

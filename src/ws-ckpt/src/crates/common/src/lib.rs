@@ -240,6 +240,16 @@ pub enum Request {
     /// positionally, so inserting a field would break older clients and
     /// the cosh-ng mirror of the status layout.
     WatcherHealth,
+    /// Status including registrations whose active snapshot index could not be decoded.
+    WorkspaceStatus {
+        /// Workspace path or ID; absent means all registered workspaces.
+        workspace: Option<String>,
+    },
+    /// Confirm a batch covering every registered workspace on this daemon.
+    RecoverAllConfirmed {
+        /// The previews displayed for this batch, in reporting order.
+        previews: Vec<RecoveryPreview>,
+    },
 }
 
 /// Field-level patch op: `Unchanged` (default) / `Set(v)`.
@@ -433,6 +443,36 @@ pub enum Response {
         /// across an overflow until quiescence is re-observed.
         watcher_queue_overflows: u64,
     },
+    /// Reply to [`Request::WorkspaceStatus`].
+    WorkspaceStatusOk {
+        /// The existing status fields, with snapshot counts for available workspaces.
+        report: StatusReport,
+        /// Registered workspaces whose snapshot counts are unknown.
+        unavailable_workspaces: Vec<UnavailableWorkspaceInfo>,
+    },
+    /// Per-workspace results after the batch passed the global scope check.
+    RecoverAllOk {
+        /// Results in the same order as the confirmed previews.
+        outcomes: Vec<RecoveryOutcome>,
+    },
+    /// Starts a multi-frame reply when the batch results exceed one frame.
+    RecoverAllStream,
+    /// Part of one bincode-encoded recovery outcome, ordered by preview.
+    RecoverAllOutcomeChunk {
+        /// Bytes to append to the current outcome.
+        data: Vec<u8>,
+        /// True after the last byte of the current outcome.
+        last: bool,
+    },
+}
+
+/// Result of one registered workspace recovery within a confirmed batch.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub enum RecoveryOutcome {
+    /// The workspace was restored, with an optional cleanup warning.
+    Recovered { warning: Option<String> },
+    /// The workspace could not be recovered.
+    Failed { code: ErrorCode, message: String },
 }
 
 /// Daemon-resolved recovery target; execution revalidates it under lifecycle locks.
@@ -1154,6 +1194,17 @@ pub struct WorkspaceInfo {
     pub snapshot_count: u32,
 }
 
+/// A registered workspace whose active snapshot index could not be decoded.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct UnavailableWorkspaceInfo {
+    /// Workspace ID.
+    pub ws_id: String,
+    /// Normalized registration path.
+    pub path: String,
+    /// Index recovery failure.
+    pub reason: String,
+}
+
 /// Status report for the daemon and its managed workspaces.
 ///
 /// Field order is wire-frozen: this struct crosses the daemon IPC inside
@@ -1572,6 +1623,11 @@ pub fn encoded_size<T: Serialize>(msg: &T) -> Result<u64, WsCkptError> {
     Ok(bincode::serialized_size(msg)?)
 }
 
+/// Serialize a bincode payload without a frame header or frame size limit.
+pub fn encode_payload<T: Serialize>(msg: &T) -> Result<Vec<u8>, WsCkptError> {
+    Ok(bincode::serialize(msg)?)
+}
+
 /// Serialize a message into a length-prefixed frame: [4-byte LE length][bincode payload]
 pub fn encode_frame<T: Serialize>(msg: &T) -> Result<Vec<u8>, WsCkptError> {
     let len = encoded_size(msg)?;
@@ -1581,7 +1637,7 @@ pub fn encode_frame<T: Serialize>(msg: &T) -> Result<Vec<u8>, WsCkptError> {
             max: MAX_FRAME_SIZE,
         });
     }
-    let payload = bincode::serialize(msg)?;
+    let payload = encode_payload(msg)?;
     let mut frame = Vec::with_capacity(4 + payload.len());
     frame.extend_from_slice(&(len as u32).to_le_bytes());
     frame.extend(payload);

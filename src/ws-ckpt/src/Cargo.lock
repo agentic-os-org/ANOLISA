@@ -1427,6 +1427,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "dashmap",
+ "getrandom",
  "hex",
  "libc",
  "nix",

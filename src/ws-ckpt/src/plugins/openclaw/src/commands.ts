@@ -31,6 +31,18 @@ const MAX_OUTPUT_BYTES = 64 * 1024 * 1024;
 /** The ws-ckpt CLI binary name. */
 const WS_CKPT_BIN = "ws-ckpt";
 
+/** Scoped status contains at most one unavailable registration. */
+export function unavailableWorkspaceReason(
+  report: { unavailable_workspaces?: unknown } | null,
+): string | undefined {
+  const unavailable = report?.unavailable_workspaces;
+  if (!Array.isArray(unavailable) || unavailable.length === 0) return undefined;
+  const reason = unavailable[0]?.reason;
+  return typeof reason === "string"
+    ? `workspace index is unavailable: ${reason}`
+    : "workspace index is unavailable";
+}
+
 /**
  * Executes ws-ckpt CLI commands and returns structured output.
  *
@@ -212,6 +224,8 @@ export class CommandExecutor {
       const output = await this.status(workspace, "json");
       if (output.exitCode !== 0) throw new Error(output.stderr || output.stdout);
       const report = JSON.parse(output.stdout);
+      const unavailable = unavailableWorkspaceReason(report);
+      if (unavailable) throw new Error(unavailable);
       const entries = report?.workspaces;
       if (!Array.isArray(entries) || entries.length !== 1
           || typeof entries[0]?.path !== "string" || !isAbsolute(entries[0].path)) {

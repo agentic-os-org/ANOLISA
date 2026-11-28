@@ -26,6 +26,13 @@ const mockRunCrontab = runCrontab as ReturnType<typeof vi.fn>;
 const mockMkdirSync = mkdirSync as ReturnType<typeof vi.fn>;
 const mockAccessSync = vi.mocked(accessSync);
 const mockStatSync = vi.mocked(statSync);
+const cronTag = " # ws-ckpt:openclaw";
+
+function unmarkedJob(workspace: string, schedule = "0 * * * *"): string {
+  return `${schedule} '/usr/bin/ws-ckpt' checkpoint -w '${workspace}'` +
+    ' -s "cron-$(date +\\%s)" -m "scheduled snapshot"' +
+    ` --metadata '{"auto":true,"type":"cron"}' >/dev/null 2>&1`;
+}
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -133,18 +140,21 @@ describe("parseSchedulesUpdate", () => {
 });
 
 describe("CrontabManager.sync", () => {
-  it("replaces old entries and adds new", async () => {
+  it("replaces OpenClaw entries and keeps independent jobs for the same workspace", async () => {
+    const independent = "0 * * * * ws-ckpt checkpoint -w '/ws' -s independent";
     mockRunCrontab
-      .mockResolvedValueOnce({ exitCode: 0, stdout: "0 * * * * ws-ckpt checkpoint -w '/ws' -i x\n# comment\n", stderr: "" })
+      .mockResolvedValueOnce({
+        exitCode: 0,
+        stdout: [unmarkedJob("/ws") + cronTag, independent, "# comment", ""].join("\n"),
+        stderr: "",
+      })
       .mockResolvedValueOnce({ exitCode: 0, stdout: "", stderr: "" });
 
     const result = await CrontabManager.sync("/ws", ["5 4 * * *"]);
     expect(result).toBe(true);
     const writeCall = mockRunCrontab.mock.calls[1];
     const input = writeCall[1].input;
-    expect(input).toContain("5 4 * * *");
-    expect(input).toContain("# comment");
-    expect(input).not.toContain("0 * * * * ws-ckpt");
+    expect(input).toBe([independent, "# comment", unmarkedJob("/ws", "5 4 * * *") + cronTag, ""].join("\n"));
   });
 
   it("returns false when readCrontab fails", async () => {
@@ -200,27 +210,25 @@ describe("cron executable discovery", () => {
   it("removes schedules without requiring the CLI to remain installed", async () => {
     mockAccessSync.mockImplementation(() => { throw new Error("uninstalled"); });
     mockRunCrontab.mockResolvedValueOnce({
-      exitCode: 0, stdout: "0 * * * * '/usr/bin/ws-ckpt' checkpoint -w '/ws'\n# keep\n", stderr: "",
+      exitCode: 0, stdout: unmarkedJob("/ws") + cronTag + "\n# keep\n", stderr: "",
     });
     expect(await CrontabManager.remove("/ws")).toBe(true);
     expect(mockAccessSync).not.toHaveBeenCalled();
     expect(mockRunCrontab.mock.calls[1][1].input).toBe("# keep\n");
   });
 
-  it("replaces legacy entries and remains idempotent after quoting the binary", async () => {
-    let installed = "0 * * * * /usr/local/bin/ws-ckpt checkpoint -w '/ws'\n" +
-      "5 * * * * ws-ckpt checkpoint -w /other\n# keep\n";
+  it("keeps an identical unmarked job without claiming it or scheduling a duplicate", async () => {
+    const existing = unmarkedJob("/ws") + "\n";
+    let installed = existing;
     mockRunCrontab.mockImplementation(async (_args, opts) => {
       if (opts?.input !== undefined) installed = opts.input;
       return { exitCode: 0, stdout: installed, stderr: "" };
     });
     expect(await CrontabManager.sync("/ws", ["0 * * * *"])).toBe(true);
-    const first = installed;
-    expect(first).not.toContain("/usr/local/bin/ws-ckpt");
-    expect(first).toContain("5 * * * * ws-ckpt checkpoint -w /other\n# keep\n");
-    expect(await CrontabManager.sync("/ws", ["0 * * * *"])).toBe(true);
-    expect(installed).toBe(first);
-    expect(await CrontabManager.listInstalled("/ws")).toEqual(["0 * * * *"]);
+    expect(installed).toBe(existing);
+    expect(await CrontabManager.listInstalled("/ws")).toEqual([]);
+    expect(await CrontabManager.remove("/ws")).toBe(true);
+    expect(installed).toBe(existing);
   });
 
   it("keeps single-quoted workspace paths idempotent and isolated from prefix workspaces", async () => {
@@ -265,8 +273,9 @@ describe("cron executable discovery", () => {
       expect(await CrontabManager.sync(workspace, ["0 * * * *"])).toBe(true);
       const line: string = mockRunCrontab.mock.calls[1][1].input.trim();
       expect(line).not.toContain(target);
+      expect(line.endsWith(cronTag)).toBe(true);
       const command = line.replace(/^\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+/, "")
-        .replace(/ >\/dev\/null 2>&1$/, "").replace(/\\%/g, "%");
+        .replace(" >/dev/null 2>&1" + cronTag, cronTag).replace(/\\%/g, "%");
       const output = execFileSync("/bin/sh", ["-c", command], {
         encoding: "utf-8", env: { PATH: "/usr/bin:/bin" },
       });
@@ -274,6 +283,8 @@ describe("cron executable discovery", () => {
         "checkpoint", "-w", workspace, "-s", expect.stringMatching(/^cron-\d+$/),
         "-m", "scheduled snapshot", "--metadata", '{"auto":true,"type":"cron"}', "",
       ]);
+      mockRunCrontab.mockResolvedValue({ exitCode: 0, stdout: line + "\n", stderr: "" });
+      expect(await CrontabManager.listInstalled(workspace)).toEqual(["0 * * * *"]);
     } finally {
       fs.rmSync(directory, { recursive: true, force: true });
     }
@@ -281,15 +292,17 @@ describe("cron executable discovery", () => {
 });
 
 describe("CrontabManager.remove", () => {
-  it("removes all entries for workspace", async () => {
+  it("removes only marked entries for the given workspace", async () => {
+    const own = unmarkedJob("/ws") + cronTag;
+    const manualWithNote = "15 * * * * ws-ckpt checkpoint -w '/ws' -s manual # note about" + cronTag;
+    const kept = [unmarkedJob("/ws"), unmarkedJob("/ws ") + cronTag, manualWithNote, "# " + own, ""].join("\n");
     mockRunCrontab
-      .mockResolvedValueOnce({ exitCode: 0, stdout: "0 * * * * ws-ckpt checkpoint -w '/ws' -i x\nother\n", stderr: "" })
+      .mockResolvedValueOnce({ exitCode: 0, stdout: own + "\n" + kept, stderr: "" })
       .mockResolvedValueOnce({ exitCode: 0, stdout: "", stderr: "" });
 
     expect(await CrontabManager.remove("/ws")).toBe(true);
     const input = mockRunCrontab.mock.calls[1][1].input;
-    expect(input).toContain("other");
-    expect(input).not.toContain("ws-ckpt");
+    expect(input).toBe(kept);
   });
 });
 
@@ -329,10 +342,16 @@ describe("CrontabManager.migrate", () => {
   });
 
   it("warns when remove fails", async () => {
-    mockRunCrontab.mockResolvedValue({ exitCode: 2, stdout: "", stderr: "error" });
+    const failed = { exitCode: 2, stdout: "", stderr: "error" };
+    mockRunCrontab
+      .mockResolvedValueOnce(failed)
+      .mockResolvedValueOnce(failed)
+      .mockResolvedValueOnce(failed)
+      .mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" });
     const warnings = await CrontabManager.migrate("/old", "/new", []);
     expect(warnings.length).toBe(1);
-    expect(warnings[0]).toContain("Failed to remove");
+    expect(warnings[0]).toContain("Failed to remove OpenClaw");
+    expect(warnings[0]).toContain(cronTag);
   });
 
   it("warns when install fails", async () => {
@@ -345,20 +364,32 @@ describe("CrontabManager.migrate", () => {
     expect(warnings.some((w) => w.includes("Failed to install"))).toBe(true);
   });
 
-  it("no warnings when no schedules", async () => {
-    mockRunCrontab
-      .mockResolvedValueOnce({ exitCode: 0, stdout: "", stderr: "" })
-      .mockResolvedValueOnce({ exitCode: 0, stdout: "", stderr: "" });
+  it("clears obsolete OpenClaw jobs on both workspaces when schedules are disabled", async () => {
+    const kept = [
+      unmarkedJob("/old", "10 * * * *"),
+      "20 * * * * ws-ckpt checkpoint -w /new -s independent",
+      unmarkedJob("/unrelated") + cronTag,
+      "",
+    ].join("\n");
+    let installed = [unmarkedJob("/old") + cronTag, unmarkedJob("/new") + cronTag, kept].join("\n");
+    mockRunCrontab.mockImplementation(async (_args, opts) => {
+      if (opts?.input !== undefined) installed = opts.input;
+      return { exitCode: 0, stdout: installed, stderr: "" };
+    });
 
     const warnings = await CrontabManager.migrate("/old", "/new", []);
-    expect(warnings).toEqual([]);
+    expect(warnings).toEqual([
+      expect.stringContaining('jobs for "/old" remain'),
+      expect.stringContaining('jobs for "/new" remain'),
+    ]);
+    expect(installed).toBe(kept);
   });
 });
 
 describe("CrontabManager.listInstalled", () => {
-  it("returns cron expressions for matching workspace", async () => {
-    const line = '0 * * * * ws-ckpt checkpoint -w \'/ws\' -i "cron-$(date +\\%s)"';
-    mockRunCrontab.mockResolvedValue({ exitCode: 0, stdout: line + "\n", stderr: "" });
+  it("returns only OpenClaw cron expressions for the matching workspace", async () => {
+    const stdout = [unmarkedJob("/ws") + cronTag, unmarkedJob("/ws", "20 * * * *"), ""].join("\n");
+    mockRunCrontab.mockResolvedValue({ exitCode: 0, stdout, stderr: "" });
 
     const result = await CrontabManager.listInstalled("/ws");
     expect(result).toEqual(["0 * * * *"]);

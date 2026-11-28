@@ -3,14 +3,15 @@ use std::time::Duration;
 
 use anyhow::Context;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::UnixListener;
+use tokio::net::{UnixListener, UnixStream};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
 
 use crate::state::DaemonState;
 use ws_ckpt_common::{
-    decode_payload, encode_frame, ErrorCode, Request, Response, WsCkptError, MAX_FRAME_SIZE,
+    decode_payload, encode_frame, encode_payload, ErrorCode, RecoveryOutcome, Request, Response,
+    WsCkptError, MAX_FRAME_SIZE,
 };
 
 pub async fn run_listener(
@@ -88,10 +89,7 @@ pub async fn run_listener(
     Ok(())
 }
 
-async fn handle_connection(
-    mut stream: tokio::net::UnixStream,
-    state: Arc<DaemonState>,
-) -> anyhow::Result<()> {
+async fn handle_connection(mut stream: UnixStream, state: Arc<DaemonState>) -> anyhow::Result<()> {
     // Read 4-byte LE length
     let len = stream
         .read_u32_le()
@@ -129,10 +127,21 @@ async fn handle_connection(
 
     // Dispatch
     let context = crate::dispatcher::DispatchContext::new(peer_cred.map(|cred| cred.uid()));
-    let mut response = crate::dispatcher::dispatch_with_context(&state, request, context).await;
+    let response = crate::dispatcher::dispatch_with_context(&state, request, context).await;
+    write_response(&mut stream, response, ops_name, &agent_name).await
+}
 
+async fn write_response(
+    stream: &mut UnixStream,
+    mut response: Response,
+    ops_name: Option<&'static str>,
+    agent_name: &str,
+) -> anyhow::Result<()> {
     let frame = match encode_frame(&response) {
         Err(err @ WsCkptError::FrameTooLarge { .. }) => {
+            if let Response::RecoverAllOk { outcomes } = response {
+                return write_recovery_outcomes(stream, outcomes).await;
+            }
             let advice = if matches!(response, Response::ListOk { .. }) {
                 "; use list --limit <N> and the returned cursor; use status for snapshot counts"
             } else {
@@ -148,7 +157,7 @@ async fn handle_connection(
     };
 
     if let Some(name) = ops_name {
-        crate::ops_log::log_operation(name, &agent_name, &response);
+        crate::ops_log::log_operation(name, agent_name, &response);
     }
 
     // Encode and write response
@@ -160,10 +169,96 @@ async fn handle_connection(
     Ok(())
 }
 
+async fn write_recovery_outcomes(
+    stream: &mut UnixStream,
+    outcomes: Vec<RecoveryOutcome>,
+) -> anyhow::Result<()> {
+    stream
+        .write_all(&encode_frame(&Response::RecoverAllStream)?)
+        .await?;
+    // A single workspace can have enough cleanup warnings to exceed one frame.
+    // Leave room for the envelope and keep the full text across chunk boundaries.
+    for outcome in outcomes {
+        let payload = encode_payload(&outcome)?;
+        let mut chunks = payload.chunks(MAX_FRAME_SIZE as usize / 2).peekable();
+        while let Some(chunk) = chunks.next() {
+            let response = Response::RecoverAllOutcomeChunk {
+                data: chunk.to_vec(),
+                last: chunks.peek().is_none(),
+            };
+            stream.write_all(&encode_frame(&response)?).await?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use ws_ckpt_common::{DaemonConfig, SnapshotIndex, SnapshotMeta};
+
+    #[tokio::test]
+    async fn oversized_recovery_batch_delivers_warnings_and_errors_in_order() {
+        // Both results would fit as individual replies. Their aggregate cannot.
+        let expected = vec![
+            RecoveryOutcome::Recovered {
+                warning: Some("保留备份".repeat(MAX_FRAME_SIZE as usize / 12 - 128)),
+            },
+            RecoveryOutcome::Failed {
+                code: ErrorCode::IoError,
+                message: "backup inaccessible".repeat(256),
+            },
+        ];
+        assert!(matches!(
+            encode_frame(&Response::RecoverAllOk {
+                outcomes: expected.clone()
+            }),
+            Err(WsCkptError::FrameTooLarge { .. })
+        ));
+        let (mut server, mut client) = UnixStream::pair().unwrap();
+        let response = Response::RecoverAllOk {
+            outcomes: expected.clone(),
+        };
+        let task = tokio::spawn(async move {
+            write_response(&mut server, response, None, "test")
+                .await
+                .unwrap();
+        });
+        let mut recovered = Vec::new();
+        let mut bytes = Vec::new();
+        assert_eq!(
+            client.read_u32_le().await.unwrap(),
+            4,
+            "stream starts with a unit response"
+        );
+        let mut header = [0; 4];
+        client.read_exact(&mut header).await.unwrap();
+        assert!(matches!(
+            decode_payload::<Response>(&header).unwrap(),
+            Response::RecoverAllStream
+        ));
+        for _ in 0..expected.len() {
+            loop {
+                let len = client.read_u32_le().await.unwrap();
+                assert!(len <= MAX_FRAME_SIZE);
+                let mut frame = vec![0; len as usize];
+                client.read_exact(&mut frame).await.unwrap();
+                let Response::RecoverAllOutcomeChunk { data, last } =
+                    decode_payload(&frame).unwrap()
+                else {
+                    panic!("expected recovery outcome data");
+                };
+                bytes.extend(data);
+                if last {
+                    recovered.push(decode_payload(&bytes).unwrap());
+                    bytes.clear();
+                    break;
+                }
+            }
+        }
+        assert_eq!(expected, recovered);
+        task.await.unwrap();
+    }
 
     async fn exchange(state: &Arc<DaemonState>, request: Request) -> Response {
         // Exercise the real connection handler without a daemon or background task.

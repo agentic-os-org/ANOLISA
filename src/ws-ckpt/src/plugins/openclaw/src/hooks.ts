@@ -10,7 +10,7 @@ import crypto from "node:crypto";
 import { CommandExecutor } from "./commands.js";
 import type { OpenClawPluginApi, OpenClawSessionContext, PluginHookMessageReceivedEvent } from "../types-shim.js";
 import type { PluginConfig } from "./types.js";
-import { pluginState, cwdInsideWorkspace, cwdInsideWorkspaceReason, workspaceRegistrationPath, takeRollbackWorkspaces } from "./state.js";
+import { captureDefaultWorkspaceSetup, pluginState, cwdInsideWorkspace, cwdInsideWorkspaceReason, workspaceRegistrationPath, takeRollbackWorkspaces } from "./state.js";
 import { mapErrorToLLMMessage } from "./btrfs-manager.js";
 import { CrontabManager } from "./cron.js";
 
@@ -55,7 +55,7 @@ export function registerHooks(api: OpenClawPluginApi, config: PluginConfig): voi
   api.on("agent_end", async (_event: unknown, context: unknown) => {
     const restored = takeRollbackWorkspaces(context as OpenClawSessionContext | undefined);
     if (!config.autoCheckpoint) return;
-    if (!pluginState.manager || !pluginState.environmentReady) return;
+    if (!pluginState.manager || !pluginState.environmentReady || pluginState.defaultWorkspaceError) return;
     if (restored?.size) {
       const checkpointManager = pluginState.manager;
       const checkpointWorkspace = checkpointManager.getWorkspacePath();
@@ -74,7 +74,7 @@ export function registerHooks(api: OpenClawPluginApi, config: PluginConfig): voi
     }
 
     // A bare-selector lookup can yield while the plugin is reconfigured.
-    if (!config.autoCheckpoint || !pluginState.manager || !pluginState.environmentReady) return;
+    if (!config.autoCheckpoint || !pluginState.manager || !pluginState.environmentReady || pluginState.defaultWorkspaceError) return;
     const workspace = pluginState.resolvedConfig?.workspace;
     const cwdCheckEnd = workspace ? cwdInsideWorkspace(workspace) : undefined;
     if (cwdCheckEnd?.inside) {
@@ -108,10 +108,12 @@ export function registerHooks(api: OpenClawPluginApi, config: PluginConfig): voi
     // Sync cron schedules — independent of autoCheckpoint
     const cronWs = pluginState.resolvedConfig?.workspace;
     if (cronWs) {
-      const schedules = config.cronSchedules ?? [];
+      const schedules = [...(config.cronSchedules ?? [])];
       if (schedules.length > 0) {
         try {
-          if (await CrontabManager.syncWithRetry(cronWs, schedules)) {
+          if (await CrontabManager.enqueueUpdate(
+            () => CrontabManager.syncWithRetry(cronWs, schedules),
+          )) {
             console.log(`[ws-ckpt] Cron synced: ${schedules.length} schedule(s)`);
           } else {
             console.warn("[ws-ckpt] Cron sync failed after 3 attempts");
@@ -124,15 +126,17 @@ export function registerHooks(api: OpenClawPluginApi, config: PluginConfig): voi
 
     if (!config.autoCheckpoint) return;
     const workspace = pluginState.resolvedConfig?.workspace;
-    if (!pluginState.manager || !pluginState.environmentReady || !workspace) return;
+    if (!pluginState.manager || !pluginState.environmentReady || pluginState.defaultWorkspaceError || !workspace) return;
 
     const cwdCheckStart = cwdInsideWorkspace(workspace);
     if (cwdCheckStart.inside) {
       config.autoCheckpoint = false;
       console.warn(`[ws-ckpt] Disabling auto-checkpoint: ${cwdInsideWorkspaceReason(cwdCheckStart.cwd, workspace)}`);
     } else {
+      const manager = pluginState.manager;
+      const isCurrentSetup = captureDefaultWorkspaceSetup();
       try {
-        await pluginState.manager.initialize(workspace);
+        if (!(await manager.initialize(workspace, isCurrentSetup)) || !isCurrentSetup()) return;
       } catch (err) {
         console.warn("[ws-ckpt] Session start workspace re-init failed:", err);
         return;
@@ -144,7 +148,7 @@ export function registerHooks(api: OpenClawPluginApi, config: PluginConfig): voi
       console.log(`[ws-ckpt] Initial checkpoint: ${snapshotId}`);
 
       try {
-        const result = await pluginState.manager.createCheckpoint({ id: snapshotId, message: "session start", metadata });
+        const result = await manager.createCheckpoint({ id: snapshotId, message: "session start", metadata });
         if (result.skipped) {
           console.debug(`[ws-ckpt] Initial checkpoint skipped: ${result.reason ?? "no changes"}`);
         } else if (result.success) {

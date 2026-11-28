@@ -9,32 +9,45 @@ use anyhow::Context;
 use sha2::{Digest, Sha256};
 use ws_ckpt_common::{ErrorCode, RecoveryPreview, Response};
 
-use crate::state::{DaemonState, WorkspaceState};
+use crate::state::{DaemonState, WorkspaceRegistration, WorkspaceState};
 
 pub(crate) async fn preview(state: &Arc<DaemonState>, workspace: &str) -> anyhow::Result<Response> {
     let _init_guard = state.init_lock.lock().await;
-    if let Some(arc) = state.resolve_workspace(workspace).await {
-        let Some((_, _mutation_guard)) = state.lock_workspace_mutation_if_current(&arc).await
-        else {
-            return Ok(not_found(workspace));
-        };
-        let ws = arc.read().await;
-        return Ok(Response::RecoverPreviewOk {
-            preview: registered_preview(state, &ws).await?,
-        });
-    }
-    if let Some(original) = crate::workspace_mgr::orphan_workspace_path(workspace).await? {
-        if state.registration_path_is_internal(&original)? || original == Path::new("/") {
-            return Ok(Response::Error {
-                code: ErrorCode::InvalidPath,
-                message: "cannot restore an orphan inside managed storage".into(),
-            });
+    let registration = match state.lookup_workspace(workspace).await {
+        Some(registration) => registration,
+        None => {
+            let Some(original) = crate::workspace_mgr::orphan_workspace_path(workspace).await?
+            else {
+                return Ok(not_found(workspace));
+            };
+            match state.registration_by_path(&original) {
+                Some(registration) => registration,
+                None => {
+                    if state.registration_path_is_internal(&original)? || original == Path::new("/")
+                    {
+                        return Ok(Response::Error {
+                            code: ErrorCode::InvalidPath,
+                            message: "cannot restore an orphan inside managed storage".into(),
+                        });
+                    }
+                    return Ok(Response::RecoverPreviewOk {
+                        preview: orphan_preview(state, &original).await?,
+                    });
+                }
+            }
         }
-        return Ok(Response::RecoverPreviewOk {
-            preview: orphan_preview(state, &original).await?,
-        });
-    }
-    Ok(not_found(workspace))
+    };
+    let arc = match registration {
+        WorkspaceRegistration::Ready(arc) => arc,
+        WorkspaceRegistration::Unavailable(entry) => return Ok(entry.response()),
+    };
+    let Some((_, _mutation_guard)) = state.lock_workspace_mutation_if_current(&arc).await else {
+        return Ok(not_found(workspace));
+    };
+    let ws = arc.read().await;
+    Ok(Response::RecoverPreviewOk {
+        preview: registered_preview(state, &ws).await?,
+    })
 }
 
 fn not_found(workspace: &str) -> Response {
@@ -48,6 +61,24 @@ fn not_found(workspace: &str) -> Response {
 fn digest_field(digest: &mut Sha256, value: &[u8]) {
     digest.update((value.len() as u64).to_le_bytes());
     digest.update(value);
+}
+
+async fn recovery_digest(state: &DaemonState, scope: &[u8]) -> anyhow::Result<Sha256> {
+    let nonce = state
+        .recovery_nonce
+        .get_or_try_init(|| async {
+            let mut nonce = [0; 32];
+            getrandom::fill(&mut nonce).map_err(|error| {
+                anyhow::anyhow!("generate recovery confirmation nonce: {error}")
+            })?;
+            Ok::<_, anyhow::Error>(nonce)
+        })
+        .await?;
+    // Legacy CLIs transmit this digest unchanged on confirmation.
+    let mut digest = Sha256::new();
+    digest_field(&mut digest, scope);
+    digest_field(&mut digest, nonce);
+    Ok(digest)
 }
 
 async fn digest_entry(digest: &mut Sha256, path: &Path) -> anyhow::Result<()> {
@@ -75,8 +106,7 @@ pub(crate) async fn registered_preview(
         .to_str()
         .context("workspace path is not valid UTF-8")?
         .to_string();
-    let mut digest = Sha256::new();
-    digest_field(&mut digest, b"registered-recovery");
+    let mut digest = recovery_digest(state, b"registered-recovery").await?;
     digest_field(&mut digest, ws.ws_id.as_bytes());
     digest_field(&mut digest, registration_path.as_bytes());
     let mut snapshots: Vec<_> = ws.index.snapshots.iter().collect();
@@ -106,7 +136,7 @@ pub(crate) async fn registered_preview(
 
 // Orphan recovery retains migrated storage and snapshots; only the backup is restored.
 pub(crate) async fn orphan_preview(
-    _state: &Arc<DaemonState>,
+    state: &Arc<DaemonState>,
     original: &Path,
 ) -> anyhow::Result<RecoveryPreview> {
     let registration_path = original
@@ -114,8 +144,7 @@ pub(crate) async fn orphan_preview(
         .context("workspace path is not valid UTF-8")?
         .to_string();
     let backup = crate::backends::btrfs_common::backup_path_for(&registration_path);
-    let mut digest = Sha256::new();
-    digest_field(&mut digest, b"orphan-recovery");
+    let mut digest = recovery_digest(state, b"orphan-recovery").await?;
     digest_field(&mut digest, registration_path.as_bytes());
     digest_entry(&mut digest, Path::new(&backup)).await?;
     Ok(RecoveryPreview {

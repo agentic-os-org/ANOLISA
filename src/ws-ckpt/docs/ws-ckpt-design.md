@@ -55,6 +55,9 @@ CLI 与 daemon 通过 Unix Domain Socket + 长度前缀 + bincode 二进制帧�
 
 ### Request / Response 枚举
 
+下表代码列出部分变体。实际顺序和字段以
+[ws-ckpt-common](../src/crates/common/src/lib.rs) 为准。
+
 ```rust
 pub enum Request {
     Init,
@@ -79,6 +82,8 @@ pub enum Request {
     GuardedCheckpointV2,
     CheckpointEvidenceV2,
     Unregister,
+    WorkspaceStatus,
+    RecoverAllConfirmed,
 }
 
 pub enum Response {
@@ -104,6 +109,10 @@ pub enum Response {
     Error,
     RecoverWithWarning,
     UnregisterOk,
+    WorkspaceStatusOk,
+    RecoverAllOk,
+    RecoverAllStream,
+    RecoverAllOutcomeChunk,
 }
 
 pub enum ErrorCode {
@@ -355,10 +364,19 @@ ws-ckpt cleanup -w <workspace> [--keep <N>]
 ws-ckpt status [-w <workspace>] [--format <table|json>]
 ```
 
-返回 `StatusReport { uptime_secs, workspaces[], fs_total_bytes, fs_used_bytes }`。
+CLI 发送 `WorkspaceStatus { workspace }`，daemon 返回
+`WorkspaceStatusOk { report, unavailable_workspaces }`。
+`report` 沿用 `StatusReport`，其 `workspaces` 只包含索引可用的工作区。
+每个不可用条目包含 `ws_id`、`path` 和 `reason`，快照数未知。
+不带 `-w` 时返回全局视图，带 `-w` 时按工作区路径或 ID 查询。
+JSON 输出沿用原有状态字段，并在顶层提供 `unavailable_workspaces`。
 
-- 不传 `-w`：所有工作区 + 全局 fs 使用量
-- 传 `-w`：单工作区视图
+新变体追加在实际 IPC 枚举末尾，保留旧 `Status`、`StatusOk` 和
+`StatusReport` 的 bincode 布局。旧客户端仍可查询可用工作区。
+旧版 scoped `Status` 查询到不可用工作区时返回 `IoError` 和具体原因。
+有任一索引不可用时，旧版全局 `Status` 返回 `IoError`，避免使用它枚举
+`recover --all` 目标的客户端拿到不完整的清单。旧 daemon 收到
+`WorkspaceStatus` 后若因无法解析请求而关闭连接，当前 CLI 会重试旧版 `Status`。
 
 设计取舍：
 
@@ -419,6 +437,19 @@ ws-ckpt recover --all [--force]
 `.pre-init-bak.recovered`（冲突时追加数字后缀，最多尝试 1000 个名称），
 使用不覆盖目标的原子 rename 保留内容并释放原备份名，允许重新 init。
 归档失败会返回包含检查、移动备份指引的警告。
+
+CLI 先收集每个注册的 `RecoverPreview`，在用户确认后发送一个
+`RecoverAllConfirmed { previews }` 请求。`--force` 也走该确认请求。
+daemon 持有 `init_lock` 检查当前注册集合。如有索引不可用，或注册集合与预览
+不匹配，整批在修改任何工作区前被拒绝。通过检查后逐个在工作区锁内核对预览并执行。
+结果按预览顺序返回。结果能装入一帧时使用 `RecoverAllOk`。超出 16 MiB 时，
+同一连接先返回 `RecoverAllStream`，再用一个或多个 `RecoverAllOutcomeChunk`
+传输每个结果的完整内容。CLI 在每个结果的最后一帧到达后输出收据或错误。
+
+注册工作区与孤儿恢复的预览摘要都包含当前 daemon 实例生成的随机值。重启后必须重新预览。
+摘要仍使用原来的 IPC 字段，因此旧 CLI 经由 `RecoverConfirmed` 提交重启前的确认时，
+每个请求都会在恢复前失败。重新预览后，旧 CLI 仍可执行单工作区恢复。
+确认时的全局检查要求 CLI 和 daemon 都支持批量确认。新版 CLI 遇到旧 daemon 时会报错。
 
 常规响应保持 `RecoverOk { workspace }`；需要用户检查保留数据时返回
 `RecoverWithWarning { workspace, warning }`。`Unregister`、`RecoverWithWarning`
@@ -601,10 +632,20 @@ pub struct DaemonState {
 ```
 
 - `state.json`：backend 身份 + 所有已注册 workspace 的 `(ws_id, path)`
-- `index.json`：单个工作区的快照索引；加载失败时从 btrfs snapshots 目录 `rebuild_from_fs` 回填
+- `index.json` 是单个工作区的快照索引。已有清单的启动恢复可为缺失索引从
+  Btrfs 扫描快照；活动文件存在但无法解码为 UTF-8 或快照索引时，注册会进入
+  不可用状态，其余可用注册继续恢复。
 - `policy.toml`：per-ws 策略覆盖（可选，空 = 沿用全局）
 - 所有写盘走 `atomic_write`（tmp + fsync + rename），保证崩溃安全
-- `collect_workspace_entries` 通过 `path_to_wsid` 无锁遍历，避免 write-locked 的 ws 被跳过丢条目
+- `collect_workspace_entries` 在注册表读锁下保留全部注册，无需获取工作区锁。
+  不可用注册写回已解析的注册路径，同时保留原 ID、注册时间和来源后端。
+  路径解析仅跟随父目录别名，保留工作区入口本身。
+
+不可用状态下，快照索引对工作区管理、启动对账、自动保留和退出写回均不可用。
+daemon 保留活动索引的原始字节、工作区数据和快照；健康工作区触发的清单保存
+仍包含不可用注册。修复活动索引并重启后，工作区走正常的加载和对账流程。
+共享清单、注册身份、挂载或后端校验失败仍会终止启动。旧版迁移、索引读取错误、
+启动对账和中断回滚处理沿用各自的错误处理。
 
 ### 快照分页索引
 
@@ -637,7 +678,14 @@ pub struct DaemonState {
 9. `scheduler::start_scheduler` 启动后台任务
 10. 注册 SIGTERM / SIGINT 处理器；SIGHUP 改成 no-op（reload 走 IPC）
 11. spawn `listener::run_listener` 进入 accept 循环
-12. 等待 shutdown 信号 → cancel token → drain listener → flush 所有 index.json → save final state.json → 删 lockfile
+12. 等待 shutdown 信号 → cancel token → drain listener → flush 可用工作区的 index.json → 保存含全部注册的 state.json → 删 lockfile
+
+### Btrfs 集成测试
+
+`tests/integration/e2e.sh` 在私有 mount namespace 中把临时配置和状态目录
+挂载到 daemon 使用的路径。宿主 daemon 仍读取所在 namespace 的配置和状态，
+测试以临时 socket 和 loop-backed Btrfs 运行。卸载或解除 loop 设备失败时，
+脚本报告失败并保留临时目录供检查。
 
 ---
 

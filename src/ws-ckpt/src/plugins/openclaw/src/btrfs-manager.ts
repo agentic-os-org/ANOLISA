@@ -6,7 +6,7 @@
  * {@link CommandExecutor} and maintaining a local {@link SnapshotStore} cache.
  */
 
-import { CommandExecutor, extractTiming } from "./commands.js";
+import { CommandExecutor, extractTiming, unavailableWorkspaceReason } from "./commands.js";
 import { SnapshotStore } from "./snapshot-store.js";
 import type {
   CheckpointResult,
@@ -63,6 +63,9 @@ export function mapErrorToLLMMessage(stderr: string, context?: { id?: string }):
   return stderr.replace(/\x1b\[[0-9;]*m/g, '').trim();
 }
 
+/** Scoped status reported an isolated workspace index. */
+export class WorkspaceIndexUnavailableError extends Error {}
+
 /**
  * BtrfsManager is the high-level API consumed by the plugin entry point.
  *
@@ -100,19 +103,25 @@ export class BtrfsManager {
    * runs `ws-ckpt init`.
    *
    * @param workspacePath - Absolute path to the workspace directory.
-   * @returns `true` if the workspace is ready, `false` otherwise.
+   * @param isCurrent - Whether the caller still owns the pending setup.
+   * @returns `true` if the workspace was bound by this setup.
+   * @throws When status reports an unavailable workspace index.
    */
-  public async ensureWorkspace(workspacePath: string): Promise<boolean> {
+  public async ensureWorkspace(workspacePath: string, isCurrent = () => true): Promise<boolean> {
     // Check if already initialized
-    const status = await this.executor.status(workspacePath);
+    const status = await this.executor.status(workspacePath, "json");
+    if (!isCurrent()) return false;
     if (status.exitCode === 0) {
-      this.workspacePath = workspacePath;
-      // Fill store even if workspace already exists
-      await this.refreshSnapshotCache();
-      return true;
+      const reason = unavailableWorkspaceReason(JSON.parse(status.stdout));
+      if (reason) {
+        this.workspacePath = null;
+        this.store.setAll([]);
+        throw new WorkspaceIndexUnavailableError(reason);
+      }
+      return this.bindWorkspace(workspacePath, isCurrent);
     }
     // Not yet initialized — run init
-    return this.initialize(workspacePath);
+    return this.initialize(workspacePath, isCurrent);
   }
 
   public updateConfig(config: PluginConfig): void {
@@ -125,29 +134,27 @@ export class BtrfsManager {
    * already managed by ws-ckpt, the init command is idempotent.
    *
    * @param workspacePath - Absolute path to the workspace directory.
+   * @param isCurrent - Whether the caller still owns the pending setup.
    * @returns `true` if initialization succeeded, `false` otherwise.
    */
-  public async initialize(workspacePath: string): Promise<boolean> {
+  public async initialize(workspacePath: string, isCurrent = () => true): Promise<boolean> {
+    if (!isCurrent()) return false;
     const output = await this.executor.init(workspacePath);
-    if (output.exitCode !== 0) {
-      // Already initialized is not an error — just use it
-      if (output.stderr.includes("AlreadyInitialized") || output.stderr.includes("already initialized")) {
-        this.workspacePath = workspacePath;
-        await this.refreshSnapshotCache();
-        return true;
-      }
+    if (!isCurrent()) return false;
+    if (output.exitCode !== 0 &&
+        !output.stderr.includes("AlreadyInitialized") &&
+        !output.stderr.includes("already initialized")) {
       console.error(
         `[ws-ckpt] Failed to initialize workspace: ${output.stderr}`,
       );
       return false;
     }
 
-    this.workspacePath = workspacePath;
-    console.log(`[ws-ckpt] Workspace initialized: ${workspacePath}`);
-
-    // Refresh the snapshot cache after init
-    await this.refreshSnapshotCache();
-    return true;
+    const bound = await this.bindWorkspace(workspacePath, isCurrent);
+    if (bound && output.exitCode === 0) {
+      console.log(`[ws-ckpt] Workspace initialized: ${workspacePath}`);
+    }
+    return bound;
   }
 
   // -----------------------------------------------------------------------
@@ -461,21 +468,36 @@ export class BtrfsManager {
   // Private helpers
   // -----------------------------------------------------------------------
 
-  /**
-   * Refresh the local snapshot cache from the CLI.
-   */
-  private async refreshSnapshotCache(): Promise<void> {
-    if (!this.workspacePath) return;
+  private async bindWorkspace(workspacePath: string, isCurrent: () => boolean): Promise<boolean> {
+    const snapshots = await this.fetchSnapshotCache(workspacePath);
+    // Publish the binding and cache together after the final asynchronous step.
+    if (!isCurrent()) return false;
+    if (snapshots || this.workspacePath !== workspacePath) {
+      this.store.setAll(snapshots ?? []);
+    }
+    this.workspacePath = workspacePath;
+    return true;
+  }
 
+  private async refreshSnapshotCache(): Promise<void> {
+    const workspacePath = this.workspacePath;
+    if (!workspacePath) return;
+    const snapshots = await this.fetchSnapshotCache(workspacePath);
+    if (this.workspacePath === workspacePath && snapshots) {
+      this.store.setAll(snapshots);
+    }
+  }
+
+  private async fetchSnapshotCache(workspacePath: string): Promise<SnapshotInfo[] | undefined> {
     try {
-      const output = await this.executor.list(this.workspacePath, "json");
+      const output = await this.executor.list(workspacePath, "json");
       if (output.exitCode === 0) {
-        const parsed = this.parseSnapshotList(output.stdout);
-        this.store.setAll(parsed);
+        return this.parseSnapshotList(output.stdout);
       }
     } catch {
       // Silently ignore — cache may be stale but that's acceptable
     }
+    return undefined;
   }
 
   /**

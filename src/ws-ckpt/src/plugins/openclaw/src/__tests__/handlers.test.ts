@@ -21,8 +21,8 @@ import {
   handleConfig,
 } from "../handlers.js";
 import { pluginState, UNAVAILABLE_MSG, takeRollbackWorkspaces } from "../state.js";
-import { CrontabManager } from "../cron.js";
-import type { BtrfsManager } from "../btrfs-manager.js";
+import * as cron from "../cron.js";
+import { WorkspaceIndexUnavailableError, type BtrfsManager } from "../btrfs-manager.js";
 
 const promisifiedMock = (execFile as any)[
   Symbol.for("nodejs.util.promisify.custom")
@@ -237,6 +237,14 @@ describe("handlers — validation", () => {
     const r = await handleListCheckpoints();
     expect(r.isError).toBe(false);
     expect(r.text).toContain("No checkpoints");
+  });
+
+  it("handleListCheckpoints reports an unbound workspace without a setup diagnostic", async () => {
+    mockManager.getWorkspacePath.mockReturnValue(null);
+    const r = await handleListCheckpoints();
+    expect(r.isError).toBe(true);
+    expect(r.text).toContain("Workspace not initialized");
+    expect(mockManager.listCheckpoints).not.toHaveBeenCalled();
   });
 
   it("handleListCheckpoints reports list failure", async () => {
@@ -462,6 +470,27 @@ describe("handlers — explicit workspace", () => {
     expect(r.text).toContain("snap1");
   });
 
+  it("deletes same-named snapshots from the literal workspace selector", async () => {
+    const snapshots = new Map([
+      ["/ws", new Set(["snap1"])],
+      ["/ws ", new Set(["snap1"])],
+    ]);
+    promisifiedMock.mockImplementation(async (_bin, args: string[]) => {
+      const selector = args[args.indexOf("--workspace") + 1];
+      const id = args[args.indexOf("--snapshot") + 1];
+      expect(snapshots.get(selector)?.delete(id)).toBe(true);
+      return { stdout: "deleted", stderr: "" };
+    });
+
+    expect((await handleDelete("snap1", "/ws ")).isError).toBe(false);
+    expect(snapshots.get("/ws ")?.has("snap1")).toBe(false);
+    expect(snapshots.get("/ws")?.has("snap1")).toBe(true);
+    snapshots.get("/ws ")?.add("snap1");
+    expect((await handleDelete("snap1", "/ws")).isError).toBe(false);
+    expect(snapshots.get("/ws")?.has("snap1")).toBe(false);
+    expect(snapshots.get("/ws ")?.has("snap1")).toBe(true);
+  });
+
   it("delete CLI failure", async () => {
     const err: any = new Error("fail");
     err.code = 1;
@@ -571,7 +600,7 @@ describe("handleConfig", () => {
   });
 
   it("update workspace", async () => {
-    const migrateSpy = vi.spyOn(CrontabManager, "migrate").mockResolvedValue([]);
+    const migrateSpy = vi.spyOn(cron.CrontabManager, "migrate").mockResolvedValue([]);
     const persistSpy = vi.spyOn(await import("../persist.js"), "persistConfig").mockReturnValue("");
     const r = await handleConfig("update", "workspace", "/new/path");
     expect(r.isError).toBe(false);
@@ -581,7 +610,7 @@ describe("handleConfig", () => {
   });
 
   it("update workspace refuses when cwd is inside the new workspace", async () => {
-    const migrateSpy = vi.spyOn(CrontabManager, "migrate").mockResolvedValue([]);
+    const migrateSpy = vi.spyOn(cron.CrontabManager, "migrate").mockResolvedValue([]);
     const persistSpy = vi.spyOn(await import("../persist.js"), "persistConfig").mockReturnValue("");
     process.cwd = () => "/new/path/sub";
     const r = await handleConfig("update", "workspace", "/new/path");
@@ -594,27 +623,43 @@ describe("handleConfig", () => {
     persistSpy.mockRestore();
   });
 
-  it("update workspace warns when setup of the new workspace fails", async () => {
-    const migrateSpy = vi.spyOn(CrontabManager, "migrate").mockResolvedValue([]);
-    const persistSpy = vi.spyOn(await import("../persist.js"), "persistConfig").mockReturnValue("");
-    const origManager = pluginState.manager;
-    pluginState.manager = { ensureWorkspace: vi.fn().mockResolvedValue(false) } as any;
-    try {
-      const r = await handleConfig("update", "workspace", "/new/path");
-      expect(r.isError).toBe(false);
-      expect(r.text).toContain("Config updated: workspace = /new/path");
-      expect(r.text).toContain("WARNING");
-      expect(r.text).toContain("setup failed");
-      expect(pluginState.resolvedConfig!.workspace).toBe("/new/path");
-    } finally {
-      pluginState.manager = origManager;
-      migrateSpy.mockRestore();
-      persistSpy.mockRestore();
-    }
-  });
+  it.each([undefined, "workspace index is unavailable: cannot parse snapshot index"])(
+    "update workspace warns when setup of the new workspace fails (%s)",
+    async (reason) => {
+      const migrateSpy = vi.spyOn(cron.CrontabManager, "migrate").mockResolvedValue([]);
+      const persistSpy = vi.spyOn(await import("../persist.js"), "persistConfig").mockReturnValue("");
+      const origManager = pluginState.manager;
+      const origDefaultError = pluginState.defaultWorkspaceError;
+      pluginState.manager = {
+        ensureWorkspace: reason
+          ? vi.fn().mockRejectedValue(new WorkspaceIndexUnavailableError(reason))
+          : vi.fn().mockResolvedValue(false),
+        getWorkspacePath: () => null,
+      } as any;
+      try {
+        const r = await handleConfig("update", "workspace", "/new/path");
+        expect(r.isError).toBe(false);
+        expect(r.text).toContain("Config updated: workspace = /new/path");
+        expect(r.text).toContain("WARNING");
+        expect(r.text).toContain("setup failed");
+        if (reason) {
+          expect(r.text).toContain(reason);
+          expect(pluginState.environmentReady).toBe(true);
+          expect(pluginState.defaultWorkspaceError).toContain(reason);
+        }
+        expect(pluginState.defaultWorkspaceError).toContain("Workspace setup failed for /new/path.");
+        expect(pluginState.resolvedConfig!.workspace).toBe("/new/path");
+      } finally {
+        pluginState.manager = origManager;
+        pluginState.defaultWorkspaceError = origDefaultError;
+        migrateSpy.mockRestore();
+        persistSpy.mockRestore();
+      }
+    },
+  );
 
   it("update workspace reports clean success when setup succeeds", async () => {
-    const migrateSpy = vi.spyOn(CrontabManager, "migrate").mockResolvedValue([]);
+    const migrateSpy = vi.spyOn(cron.CrontabManager, "migrate").mockResolvedValue([]);
     const persistSpy = vi.spyOn(await import("../persist.js"), "persistConfig").mockReturnValue("");
     const origManager = pluginState.manager;
     pluginState.manager = { ensureWorkspace: vi.fn().mockResolvedValue(true) } as any;
@@ -623,6 +668,7 @@ describe("handleConfig", () => {
       expect(r.isError).toBe(false);
       expect(r.text).toContain("Config updated: workspace = /new/path");
       expect(r.text).not.toContain("WARNING");
+      expect(pluginState.environmentReady).toBe(true);
     } finally {
       pluginState.manager = origManager;
       migrateSpy.mockRestore();
@@ -824,11 +870,8 @@ describe("handleConfig", () => {
   });
 
   it("cronSchedules add success", async () => {
-    // Mock the persist and crontab functions
-    const { persistConfig: origPersist } = await import("../persist.js");
-    const { CrontabManager: origCron } = await import("../cron.js");
     const persistSpy = vi.spyOn(await import("../persist.js"), "persistConfig").mockReturnValue("");
-    const syncSpy = vi.spyOn(CrontabManager, "syncWithRetry").mockResolvedValue(true);
+    const syncSpy = vi.spyOn(cron, "syncWithRetryDetailed").mockResolvedValue({ synced: true });
 
     const r = await handleConfig("update", "cronSchedules", 'add "0 * * * *"');
     expect(r.isError).toBe(false);
@@ -840,7 +883,7 @@ describe("handleConfig", () => {
 
   it("cronSchedules sync failure shows warning", async () => {
     const persistSpy = vi.spyOn(await import("../persist.js"), "persistConfig").mockReturnValue("");
-    const syncSpy = vi.spyOn(CrontabManager, "syncWithRetry").mockResolvedValue(false);
+    const syncSpy = vi.spyOn(cron, "syncWithRetryDetailed").mockResolvedValue({ synced: false });
 
     const r = await handleConfig("update", "cronSchedules", 'add "0 * * * *"');
     expect(r.isError).toBe(false);
@@ -853,7 +896,7 @@ describe("handleConfig", () => {
 
   it("cronSchedules persist failure shows warning", async () => {
     const persistSpy = vi.spyOn(await import("../persist.js"), "persistConfig").mockReturnValue("disk full");
-    const syncSpy = vi.spyOn(CrontabManager, "syncWithRetry").mockResolvedValue(true);
+    const syncSpy = vi.spyOn(cron, "syncWithRetryDetailed").mockResolvedValue({ synced: true });
 
     const r = await handleConfig("update", "cronSchedules", 'add "0 * * * *"');
     expect(r.isError).toBe(false);
@@ -950,7 +993,7 @@ describe("handleRollback — numAncestors", () => {
     }
   });
   it("update workspace rejects line breaks", async () => {
-    const migrateSpy = vi.spyOn(CrontabManager, "migrate").mockResolvedValue([]);
+    const migrateSpy = vi.spyOn(cron.CrontabManager, "migrate").mockResolvedValue([]);
     const r = await handleConfig(
       "update",
       "workspace",

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -6,11 +7,14 @@ use tokio::process::Command;
 use tracing::{error, info, warn};
 
 use ws_ckpt_common::{
-    escape_terminal_text, load_workspace_policy_with_failsafe, ErrorCode, Response, SnapshotIndex,
+    escape_terminal_text, load_workspace_policy_with_failsafe, ErrorCode, RecoveryOutcome,
+    RecoveryPreview, Response, SnapshotIndex,
 };
 
 use crate::index_store;
-use crate::state::{normalize_registration_path, DaemonState};
+use crate::state::{
+    normalize_registration_path, DaemonState, WorkspaceRegistration, WorkspaceState,
+};
 
 // ── helpers ──
 
@@ -206,13 +210,17 @@ pub async fn init(state: &Arc<DaemonState>, workspace: &str) -> anyhow::Result<R
     // Init is globally serialized; use stable path identities if
     // concurrent initialization of unrelated workspaces becomes necessary.
     let init_guard = state.init_lock.lock().await;
-    if let Some(existing) = state.resolve_workspace(workspace).await {
-        if let Some(error) = state.detached_registration_error(&existing).await {
-            return Ok(error);
+    match state.lookup_workspace(workspace).await {
+        Some(WorkspaceRegistration::Ready(existing)) => {
+            if let Some(error) = state.detached_registration_error(&existing).await {
+                return Ok(error);
+            }
+            return Ok(Response::InitOk {
+                ws_id: existing.read().await.ws_id.clone(),
+            });
         }
-        return Ok(Response::InitOk {
-            ws_id: existing.read().await.ws_id.clone(),
-        });
+        Some(WorkspaceRegistration::Unavailable(entry)) => return Ok(entry.response()),
+        None => {}
     }
     if let Some(original) = orphan_workspace_path(workspace).await? {
         if state.registration_path_is_internal(&original)? || original == std::path::Path::new("/")
@@ -225,7 +233,11 @@ pub async fn init(state: &Arc<DaemonState>, workspace: &str) -> anyhow::Result<R
         let original_str = original
             .to_str()
             .context("workspace path is not valid UTF-8")?;
-        if state.get_by_path(&original).is_none() {
+        let registered = state.registration_by_path(&original);
+        if let Some(WorkspaceRegistration::Unavailable(entry)) = &registered {
+            return Ok(entry.response());
+        }
+        if registered.is_none() {
             let candidates = orphan_storage_paths(state, original_str).await?;
             let subvol = candidates
                 .first()
@@ -321,16 +333,17 @@ pub async fn init(state: &Arc<DaemonState>, workspace: &str) -> anyhow::Result<R
             _ => None,
         };
         if let Some(ws_id) = single {
-            if let Some(existing) = state.get_by_wsid(&ws_id) {
-                let ws = existing.read().await;
-                warn!(
-                    "init target {} resolves to managed subvolume {:?}; \
-                     treating as already initialized",
-                    workspace, abs_path
-                );
-                return Ok(Response::InitOk {
-                    ws_id: ws.ws_id.clone(),
-                });
+            match state.registration_by_id(&ws_id) {
+                Some(WorkspaceRegistration::Ready(_)) => {
+                    warn!(
+                        "init target {} resolves to managed subvolume {:?}; \
+                         treating as already initialized",
+                        workspace, abs_path
+                    );
+                    return Ok(Response::InitOk { ws_id });
+                }
+                Some(WorkspaceRegistration::Unavailable(entry)) => return Ok(entry.response()),
+                None => {}
             }
             // Orphan subvol — re-adopt if its snapshot bucket exists
             // (created at init, proving it was a real workspace).
@@ -416,7 +429,7 @@ pub async fn init(state: &Arc<DaemonState>, workspace: &str) -> anyhow::Result<R
     let _wsid_guard = loop {
         let guard = state.lock_wsid(&ws_id).await;
         let index_dir = state.index_dir(&ws_id);
-        let occupied = state.get_by_wsid(&ws_id).is_some()
+        let occupied = state.registration_by_id(&ws_id).is_some()
             || data_root.join(&ws_id).try_exists()?
             || state.backend.snapshots_root().join(&ws_id).try_exists()?
             || index_dir.try_exists()?
@@ -532,14 +545,9 @@ pub async fn delete_snapshot(
     force: bool,
 ) -> anyhow::Result<Response> {
     // 1. Resolve workspace (by ID, absolute path, or relative path)
-    let ws_lock = match state.resolve_workspace(workspace).await {
-        Some(ws) => ws,
-        None => {
-            return Ok(error_resp(
-                ErrorCode::WorkspaceNotFound,
-                format!("workspace not found: {}", workspace),
-            ));
-        }
+    let ws_lock = match state.require_ready_workspace(workspace).await {
+        Ok(arc) => arc,
+        Err(error) => return Ok(error.response(workspace)),
     };
     let Some((_ws_id, _mutation_guard)) = state.lock_workspace_mutation_if_current(&ws_lock).await
     else {
@@ -668,7 +676,7 @@ pub async fn recover_workspace(
 
 pub async fn recover_workspace_confirmed(
     state: &Arc<DaemonState>,
-    preview: &ws_ckpt_common::RecoveryPreview,
+    preview: &RecoveryPreview,
 ) -> anyhow::Result<Response> {
     let workspace = preview
         .ws_id
@@ -677,19 +685,78 @@ pub async fn recover_workspace_confirmed(
     recover_workspace_inner(state, workspace, Some(preview)).await
 }
 
+/// Check the complete registration scope on the same daemon that performs the batch.
+pub(crate) async fn recover_all_confirmed(
+    state: &Arc<DaemonState>,
+    previews: &[RecoveryPreview],
+) -> Response {
+    // Registrations are fixed during the batch. Unavailable entries arise at
+    // startup, which can happen after the CLI displays the original previews.
+    let _init_guard = state.init_lock.lock().await;
+    if let Some(error) = state.incomplete_snapshot_scope_error() {
+        return error;
+    }
+    let scope_changed = || {
+        error_resp(
+            ErrorCode::ConfirmationRequired,
+            "registered workspaces changed since recovery preview; preview and confirm again",
+        )
+    };
+    if previews.len() != state.ready_workspaces().len() {
+        return scope_changed();
+    }
+    let mut ids = HashSet::with_capacity(previews.len());
+    let mut targets = Vec::with_capacity(previews.len());
+    for preview in previews {
+        let Some(id) = preview.ws_id.as_deref().filter(|id| ids.insert(*id)) else {
+            return scope_changed();
+        };
+        let Some(workspace) = state.get_by_wsid(id) else {
+            return scope_changed();
+        };
+        targets.push((preview, workspace));
+    }
+
+    let mut outcomes = Vec::with_capacity(targets.len());
+    for (preview, workspace) in targets {
+        let result = recover_registered_workspace(
+            state,
+            &preview.registration_path,
+            workspace,
+            Some(preview),
+        )
+        .await;
+        outcomes.push(match result {
+            Ok(Response::RecoverOk { .. }) => RecoveryOutcome::Recovered { warning: None },
+            Ok(Response::RecoverWithWarning { warning, .. }) => RecoveryOutcome::Recovered {
+                warning: Some(warning),
+            },
+            Ok(Response::Error { code, message }) => RecoveryOutcome::Failed { code, message },
+            other => RecoveryOutcome::Failed {
+                code: ErrorCode::InternalError,
+                message: match other {
+                    Err(error) => format!("{error:#}"),
+                    Ok(response) => format!("unexpected recovery response: {response:?}"),
+                },
+            },
+        });
+    }
+    Response::RecoverAllOk { outcomes }
+}
+
 async fn recover_workspace_inner(
     state: &Arc<DaemonState>,
     workspace: &str,
-    expected: Option<&ws_ckpt_common::RecoveryPreview>,
+    expected: Option<&RecoveryPreview>,
 ) -> anyhow::Result<Response> {
     let _init_guard = state.init_lock.lock().await;
     // 1. resolve workspace (by ID, path, or relative)
-    let mut resolved = state.resolve_workspace(workspace).await;
+    let mut resolved = state.lookup_workspace(workspace).await;
     if resolved.is_none() {
         if let Some(original) = orphan_workspace_path(workspace).await? {
             // Parent aliases can hide a registered workspace from full-path
             // canonicalization, which follows the final managed symlink.
-            resolved = state.get_by_path(&original);
+            resolved = state.registration_by_path(&original);
             if resolved.is_none() {
                 let original_str = original
                     .to_str()
@@ -721,13 +788,27 @@ async fn recover_workspace_inner(
             }
         }
     }
-    let Some(ws_lock) = resolved else {
-        return Ok(error_resp(
-            ErrorCode::WorkspaceNotFound,
-            format!("workspace not found: {}", workspace),
-        ));
+    let ws_lock = match resolved {
+        Some(WorkspaceRegistration::Ready(arc)) => arc,
+        Some(WorkspaceRegistration::Unavailable(entry)) => return Ok(entry.response()),
+        None => {
+            return Ok(error_resp(
+                ErrorCode::WorkspaceNotFound,
+                format!("workspace not found: {}", workspace),
+            ));
+        }
     };
 
+    recover_registered_workspace(state, workspace, ws_lock, expected).await
+}
+
+// The caller holds init_lock across target resolution and recovery.
+async fn recover_registered_workspace(
+    state: &Arc<DaemonState>,
+    workspace: &str,
+    ws_lock: Arc<tokio::sync::RwLock<WorkspaceState>>,
+    expected: Option<&RecoveryPreview>,
+) -> anyhow::Result<Response> {
     // Block every mutation of this workspace through unregister, index removal,
     // and manifest persistence.
     let Some((ws_id, _mutation_guard)) = state.lock_workspace_mutation_if_current(&ws_lock).await
@@ -814,7 +895,7 @@ async fn recover_workspace_inner(
 fn recovery_preview_changed() -> Response {
     error_resp(
         ErrorCode::ConfirmationRequired,
-        "workspace or snapshots changed since recovery preview; preview and confirm again",
+        "daemon restarted or workspace or snapshots changed since recovery preview; preview and confirm again",
     )
 }
 
@@ -861,11 +942,9 @@ pub async fn unregister_missing_workspace(
     workspace: &str,
 ) -> anyhow::Result<Response> {
     let _init_guard = state.init_lock.lock().await;
-    let Some(ws_lock) = state.resolve_workspace(workspace).await else {
-        return Ok(error_resp(
-            ErrorCode::WorkspaceNotFound,
-            format!("workspace not found: {}", workspace),
-        ));
+    let ws_lock = match state.require_ready_workspace(workspace).await {
+        Ok(arc) => arc,
+        Err(error) => return Ok(error.response(workspace)),
     };
     let Some((ws_id, _mutation_guard)) = state.lock_workspace_mutation_if_current(&ws_lock).await
     else {
@@ -1724,7 +1803,7 @@ mod tests {
                 ),
                 "{response:?}"
             );
-            assert!(state.all_workspaces().is_empty());
+            assert!(state.ready_workspaces().is_empty());
             let response = init(&state, alias.to_str().unwrap()).await.unwrap();
             assert!(matches!(response, Response::InitOk { .. }), "{response:?}");
             let ws = state.get_by_wsid("ws-owned").unwrap();
@@ -1755,7 +1834,7 @@ mod tests {
                 ),
                 "{response:?}"
             );
-            assert!(state.all_workspaces().is_empty());
+            assert!(state.ready_workspaces().is_empty());
         }
     }
 

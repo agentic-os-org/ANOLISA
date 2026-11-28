@@ -23,6 +23,12 @@ export const pluginState = {
   /** Whether the environment check passed. */
   environmentReady: false,
 
+  /** Message that blocks implicit operations during setup or after setup fails. */
+  defaultWorkspaceError: null as string | null,
+
+  /** Identity of the most recent default workspace setup request. */
+  defaultWorkspaceSetup: Symbol(),
+
   /** Saved reference to the plugin API for use in hooks. */
   pluginApi: null as OpenClawPluginApi | null,
 
@@ -32,6 +38,19 @@ export const pluginState = {
   /** Registrations restored by each session; only that session consumes them. */
   rollbackWorkspacesBySession: new Map<string, Set<string>>(),
 };
+
+/** Check whether an asynchronous operation still belongs to the current setup. */
+export function captureDefaultWorkspaceSetup(): () => boolean {
+  const { defaultWorkspaceSetup, manager } = pluginState;
+  return () => pluginState.defaultWorkspaceSetup === defaultWorkspaceSetup && pluginState.manager === manager;
+}
+
+/** Pause implicit operations until this setup publishes its result. */
+export function beginDefaultWorkspaceSetup(): () => boolean {
+  pluginState.defaultWorkspaceSetup = Symbol();
+  pluginState.defaultWorkspaceError = "Default workspace setup is in progress.";
+  return captureDefaultWorkspaceSetup();
+}
 
 function rollbackOwner(context?: OpenClawSessionContext): string | undefined {
   return context?.sessionKey

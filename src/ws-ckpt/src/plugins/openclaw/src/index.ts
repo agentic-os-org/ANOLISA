@@ -12,17 +12,18 @@
 
 import { PluginConfigManager } from "./config.js";
 import { EnvironmentChecker } from "./environment-check.js";
-import { BtrfsManager } from "./btrfs-manager.js";
+import { BtrfsManager, WorkspaceIndexUnavailableError } from "./btrfs-manager.js";
 import type { PluginConfig } from "./types.js";
 import { loadPersistedConfig } from "./persist.js";
 import {
   definePluginEntry,
   type OpenClawPluginApi,
 } from "../types-shim.js";
-import { pluginState, cwdInsideWorkspace, cwdInsideWorkspaceReason } from "./state.js";
+import { beginDefaultWorkspaceSetup, pluginState, cwdInsideWorkspace, cwdInsideWorkspaceReason } from "./state.js";
 import { registerTools } from "./tool-registry.js";
 import { registerHooks } from "./hooks.js";
 import { ensureToolsAllowlist } from "./whitelist.js";
+import { CrontabManager } from "./cron.js";
 
 // ---------------------------------------------------------------------------
 // register() — main entry point called by OpenClaw runtime
@@ -45,11 +46,29 @@ function register(api: OpenClawPluginApi): void {
   // ------------------------------------------------------------------
   const configManager = new PluginConfigManager(loadPersistedConfig());
   const validation = configManager.validate();
+  const previousWorkspace = pluginState.resolvedConfig?.workspace;
+  const previousSchedules = pluginState.resolvedConfig?.cronSchedules ?? [];
   // Keep object identity stable across reloads so stale hook closures stay live.
   const fresh = configManager.getConfig();
   const config = pluginState.resolvedConfig
     ? Object.assign(pluginState.resolvedConfig, fresh)
     : (pluginState.resolvedConfig = fresh);
+
+  const schedules = [...(config.cronSchedules ?? [])];
+  const workspace = config.workspace;
+  if (previousWorkspace !== undefined && (previousWorkspace !== workspace
+      || previousSchedules.length !== schedules.length
+      || schedules.some((schedule, index) => schedule !== previousSchedules[index]))) {
+    // Reconcile a reload that discards an in-memory change after a failed save.
+    // Any already queued writes must finish before this configuration takes effect in crontab.
+    void CrontabManager.enqueueUpdate(
+      () => CrontabManager.migrate(previousWorkspace, workspace, schedules),
+    ).then((warnings) => {
+      for (const warning of warnings) console.warn(`[ws-ckpt] ${warning}`);
+    }).catch((error: unknown) => {
+      console.warn("[ws-ckpt] Cron reload synchronization failed:", error);
+    });
+  }
 
   if (!validation.valid) {
     api.logger?.warn?.(
@@ -61,16 +80,19 @@ function register(api: OpenClawPluginApi): void {
   // 3. Create BtrfsManager (environment check deferred to async init)
   // ------------------------------------------------------------------
   // Idempotent: keep manager identity stable across reloads (config ref already shared).
-  pluginState.manager ??= new BtrfsManager(config);
-  pluginState.manager.updateConfig(config);
+  const manager = pluginState.manager ??= new BtrfsManager(config);
+  manager.updateConfig(config);
+  const isCurrentSetup = beginDefaultWorkspaceSetup();
 
   // Re-check environment on every register (daemon may start/stop between reloads).
   void (async () => {
     const checker = new EnvironmentChecker();
     const envResult = await checker.check();
+    if (!isCurrentSetup()) return;
     pluginState.environmentReady = envResult.passed;
 
     if (!envResult.passed) {
+      pluginState.defaultWorkspaceError = null;
       const missing: string[] = [];
       if (!envResult.cliAvailable) missing.push("ws-ckpt CLI not found");
       if (!envResult.daemonRunning) missing.push("daemon not running");
@@ -80,23 +102,32 @@ function register(api: OpenClawPluginApi): void {
       return;
     }
 
-    const cwdCheck = cwdInsideWorkspace(config.workspace);
+    const cwdCheck = cwdInsideWorkspace(workspace);
     if (cwdCheck.inside) {
       pluginState.environmentReady = false;
-      console.warn(`[ws-ckpt] Refusing: ${cwdInsideWorkspaceReason(cwdCheck.cwd, config.workspace)}`);
+      pluginState.defaultWorkspaceError = null;
+      console.warn(`[ws-ckpt] Refusing: ${cwdInsideWorkspaceReason(cwdCheck.cwd, workspace)}`);
     } else {
       try {
-        const ok = await pluginState.manager!.ensureWorkspace(config.workspace);
+        const ok = await manager.ensureWorkspace(workspace, isCurrentSetup);
+        if (!isCurrentSetup()) return;
+        pluginState.defaultWorkspaceError = null;
         if (!ok) {
           pluginState.environmentReady = false;
           console.warn(
-            `[ws-ckpt] Degraded mode: workspace setup failed (${config.workspace})`,
+            `[ws-ckpt] Degraded mode: workspace setup failed (${workspace})`,
           );
         }
       } catch (err) {
-        pluginState.environmentReady = false;
+        if (!isCurrentSetup()) return;
+        if (err instanceof WorkspaceIndexUnavailableError) {
+          pluginState.defaultWorkspaceError = err.message;
+        } else {
+          pluginState.environmentReady = false;
+          pluginState.defaultWorkspaceError = null;
+        }
         console.warn(
-          `[ws-ckpt] Degraded mode: workspace setup failed (${config.workspace}):`,
+          `[ws-ckpt] Degraded mode: workspace setup failed (${workspace}):`,
           err instanceof Error ? err.message : String(err),
         );
       }
