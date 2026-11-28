@@ -150,6 +150,12 @@ test(
       await readAsync(sdk.asyncChunks({ payload: { command: "raw:stream" } })),
       ["safe:stream", "last"],
     );
+    const chunks = sdk.asyncChunks({ payload: { command: "raw:stream" } });
+    assert.deepEqual(await Promise.all([chunks.next(), chunks.next()]), [
+      { done: false, value: "safe:stream" },
+      { done: false, value: "last" },
+    ]);
+    assert.deepEqual(await chunks.next(), { done: true, value: undefined });
     assert.throws(() => sdk.many({ payload: {} }).next(), {
       code: "source_stream_result_too_large",
     });
