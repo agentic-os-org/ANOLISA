@@ -183,6 +183,32 @@ fn rollback_json_reports_plain_success_preview_and_rejection() {
 }
 
 #[test]
+fn rollback_preview_requires_a_preview_reply() {
+    let socket_dir = SocketDir::new();
+    let args = ["rollback", "--preview", "-w", "ws-abc123", "-s", "s1"];
+    let preview = run_cli(
+        &socket_dir,
+        &args,
+        vec![Response::RollbackPreviewOk {
+            to: "s1".into(),
+            changes: vec![],
+        }],
+    );
+    assert!(String::from_utf8_lossy(&preview.stdout).contains("No differences found."));
+
+    let output = run_cli_with_input(
+        &socket_dir,
+        &args,
+        vec![Response::DiffOk { changes: vec![] }],
+        None,
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr)
+        .contains("unexpected response type while reading rollback preview"));
+}
+
+#[test]
 fn rollback_guarded_checks_protocol_and_uses_operation_evidence() {
     let socket_dir = SocketDir::new();
     let identity = |version| Response::WorkspaceIdentityV2Ok {

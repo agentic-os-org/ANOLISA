@@ -1500,9 +1500,7 @@ fn handle_rollback_preview_response(response: Response) -> Result<()> {
             eprintln!("\x1b[31mError [{:?}]: {}\x1b[0m", code, message);
             process::exit(1);
         }
-        _ => {
-            eprintln!("\x1b[33mUnexpected response type\x1b[0m");
-        }
+        _ => anyhow::bail!("unexpected response type while reading rollback preview"),
     }
     Ok(())
 }
