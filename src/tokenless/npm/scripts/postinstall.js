@@ -385,7 +385,11 @@ function installAdapters() {
     if (platform() !== 'win32') enableClaudeAdapter(dest);
     else console.log('anolisa-tokenless: Windows supports the QwenWork adapter; Claude auto-enable is skipped.');
   } catch (err) {
-    rmSync(staged, { recursive: true, force: true });
+    try {
+      rmSync(staged, { recursive: true, force: true });
+    } catch (cleanupError) {
+      console.warn(`anolisa-tokenless: Could not remove staged adapters at ${staged}: ${cleanupError.message}`);
+    }
     console.warn(`anolisa-tokenless: Could not install adapters to ${dest}: ${err.message}`);
     if (existsSync(dest)) {
       console.warn(`anolisa-tokenless: The adapter resources already in ${dest} were left in place.`);
