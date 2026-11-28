@@ -72,6 +72,14 @@ for subdir in "$EXTENSIONS_DIR"/*; do
     fi
 done
 
+# Native links store source/type metadata without a local manifest or name.
+# Keep their source resources until the CLI can remove the registration.
+if [ -e "$EXTENSIONS_DIR/$EXTENSION_NAME" ] || [ -L "$EXTENSIONS_DIR/$EXTENSION_NAME" ]; then
+    echo "[${COMPONENT}] ERROR: $EXTENSIONS_DIR/$EXTENSION_NAME is still there after manual cleanup." >&2
+    echo "[${COMPONENT}] ${AGENT} plugin removal is incomplete; restore the qwen CLI and re-run this script." >&2
+    exit 1
+fi
+
 # Remove from extension-enablement.json if present.
 ENABLEMENT_FILE="${QWEN_HOME}/extension-enablement.json"
 if [ -f "$ENABLEMENT_FILE" ] && command -v jq &>/dev/null; then
