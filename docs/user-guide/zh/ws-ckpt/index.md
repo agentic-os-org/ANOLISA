@@ -179,6 +179,8 @@ ws-ckpt cleanup -w /home/user/projects/my-project --keep 20
 ws-ckpt config -w /home/user/projects/my-project --enable-auto-cleanup --auto-cleanup-keep 7d
 ```
 
+如果 daemon 返回了非预期的响应，文本格式的回滚预览会以非零状态退出，并在 stderr 报错。
+
 ### 回滚的 JSON 输出
 
 `ws-ckpt rollback --json` 向 stdout 输出一个 JSON 对象。只有传入

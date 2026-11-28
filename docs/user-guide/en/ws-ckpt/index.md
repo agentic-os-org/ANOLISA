@@ -190,6 +190,9 @@ ws-ckpt cleanup -w /home/user/projects/my-project --keep 20
 ws-ckpt config -w /home/user/projects/my-project --enable-auto-cleanup --auto-cleanup-keep 7d
 ```
 
+If the daemon returns an unexpected reply, the text rollback preview exits
+nonzero and reports the error on stderr.
+
 ### Rollback JSON output
 
 `ws-ckpt rollback --json` writes one JSON object to stdout. It still executes
