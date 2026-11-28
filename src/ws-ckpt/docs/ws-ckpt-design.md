@@ -634,10 +634,12 @@ pub struct DaemonState {
 6. `save_manifest`：持久化初始状态（bootstrap 可能改了 backend 选择）
 7. `util::ensure_symlinks`：重启后修复工作区 symlink
 8. `seccomp::apply_seccomp_filter`
-9. `scheduler::start_scheduler` 启动后台任务
-10. 注册 SIGTERM / SIGINT 处理器；SIGHUP 改成 no-op（reload 走 IPC）
-11. spawn `listener::run_listener` 进入 accept 循环
-12. 等待 shutdown 信号 → cancel token → drain listener → flush 所有 index.json → save final state.json → 删 lockfile
+9. 注册 SIGTERM、SIGINT 和 SIGHUP 处理器。SIGHUP 不触发关闭或重载配置，配置重载走 IPC。
+10. `listener::prepare_socket` 清理旧 socket、创建父目录、绑定 Unix socket 并设置权限，成功后记录 `Listening on`。
+11. `scheduler::start_scheduler` 启动后台任务，启动 SIGHUP 接收任务和 `listener::serve_listener` 的 accept 循环。
+12. `wait_for_listener` 同时等待关闭信号和 listener 任务。收到 SIGTERM 或 SIGINT 后取消 listener，等待在途连接结束，再写入所有 `index.json` 和最终的 `state.json`，删除 lockfile 并以状态码 `0` 退出。
+
+信号处理器注册失败、socket 初始化失败或 listener 任务异常结束时，daemon 将错误返回给 CLI。socket 初始化失败时，诊断包含失败步骤、socket 路径和底层错误。CLI 将诊断写入 stderr 并以状态码 `1` 退出，lockfile 保留为非正常退出标记。
 
 ---
 

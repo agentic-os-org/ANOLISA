@@ -344,6 +344,8 @@ successful JSON on stdout; check the exit status before reading `changes`.
 
 ## Service startup failures
 
+If the Unix socket cannot be initialized, `ws-ckpt daemon` writes the failed step, socket path, and underlying error to stderr and exits with status `1`. The packaged systemd service retries under `Restart=on-failure`.
+
 The systemd service waits 10 seconds before retrying after failure and allows four starts within five minutes (the initial start plus three retries). Once the limit is reached, automatic restarts stop. This counts all starts, without distinguishing recovery failures from configuration or environment errors. Failures that take long enough to span the counting window may continue to restart.
 
 Inspect the cause with `sudo journalctl -u ws-ckpt -n 100 --no-pager`. After fixing the cause, run `sudo systemctl start ws-ckpt`. If startup is still rate-limited, run `sudo systemctl reset-failed ws-ckpt` to clear the start counter, then start the service again.
