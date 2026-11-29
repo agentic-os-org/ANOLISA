@@ -132,7 +132,6 @@ export class McpStdioClient {
   private proc: ChildProcess | null = null;
   private nextId = 1;
   private pending: Map<number, PendingCall> = new Map();
-  private buffer = "";
   private initialized = false;
   private disposed = false;
   private respawnAttempts = 0;
@@ -267,11 +266,12 @@ export class McpStdioClient {
 
     const env = buildChildEnv(process.env, pluginEnv);
 
-    this.proc = spawn(this.config.binaryPath, ["serve"], {
+    const child = spawn(this.config.binaryPath, ["serve"], {
       stdio: ["pipe", "pipe", "pipe"],
       env,
       detached: false,
     });
+    this.proc = child;
 
     // Decode both child streams through the stream's own incremental UTF-8
     // decoder. A pipe can split one JSON-RPC reply anywhere, including inside
@@ -280,10 +280,13 @@ export class McpStdioClient {
     // silently corrupting Chinese text, accents and emoji in tool results.
     // setEncoding("utf8") keeps a trailing partial code point buffered until
     // its remaining bytes arrive; the newline framing in handleData is
-    // unchanged, and each spawn gets a fresh stream decoder.
-    this.proc.stdout?.setEncoding("utf8");
-    this.proc.stdout?.on("data", (chunk: string) => {
-      this.handleData(chunk);
+    // unchanged. The decoder and partial frame belong to this worker.
+    let partialFrame = "";
+    child.stdout?.setEncoding("utf8");
+    child.stdout?.on("data", (chunk: string) => {
+      if (this.proc === child) {
+        partialFrame = this.handleData(partialFrame + chunk);
+      }
     });
 
     this.proc.stderr?.setEncoding("utf8");
@@ -408,14 +411,10 @@ export class McpStdioClient {
     });
   }
 
-  /** Parse incoming stdout data for JSON-RPC responses. */
-  private handleData(data: string): void {
-    this.buffer += data;
-
-    // JSON-RPC messages are separated by newlines.
-    const lines = this.buffer.split("\n");
-    // Keep the last (possibly incomplete) fragment in the buffer.
-    this.buffer = lines.pop() ?? "";
+  /** Parse complete JSON-RPC frames and return the incomplete suffix. */
+  private handleData(data: string): string {
+    const lines = data.split("\n");
+    const partial = lines.pop() ?? "";
 
     for (const line of lines) {
       const trimmed = line.trim();
@@ -429,6 +428,7 @@ export class McpStdioClient {
         // Not a JSON-RPC message; skip (could be debug output).
       }
     }
+    return partial;
   }
 
   private handleResponse(msg: JsonRpcResponse): void {
