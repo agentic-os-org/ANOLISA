@@ -248,6 +248,9 @@ ws-ckpt delete -w "/path/to/workspace" -s "complete-snapshot-id" --force
 daemon；不支持恢复预览的旧 daemon 无法执行此 CLI 流程。
 
 正常情况下，`recover` 将已注册工作区复制回普通目录，再删除受管子卷和快照。
+如果文件已恢复，但 daemon 无法保存更新后的注册记录，命令会报错退出并保留索引。
+解决状态目录的写入问题后，运行 `ws-ckpt unregister -w <workspace>` 完成注销。
+
 如果初始化被中断，按以下状态处理：
 
 | 状态 | 处理方式 |

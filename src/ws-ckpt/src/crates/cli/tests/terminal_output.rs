@@ -395,3 +395,77 @@ fn status_and_snapshot_receipts_escape_controls() {
     );
     assert_eq!(output.stderr, b"WARNING: Leftover path: first\\npath\n");
 }
+
+#[test]
+fn partial_recovery_returns_failure_for_a_workspace_and_a_batch() {
+    let socket_dir = SocketDir::new();
+    let preview = Response::RecoverPreviewOk {
+        preview: RecoveryPreview {
+            ws_id: Some("ws-test".into()),
+            registration_path: "/workspace".into(),
+            snapshot_count: 1,
+            confirmation_digest: [0; 32],
+        },
+    };
+    let failure = Response::Error {
+        code: ErrorCode::InternalError,
+        message: "Workspace files were restored. Run `ws-ckpt unregister -w ws-test` to finish."
+            .into(),
+    };
+    let status = Response::StatusOk {
+        report: StatusReport {
+            uptime_secs: 1,
+            workspaces: vec![
+                WorkspaceInfo {
+                    ws_id: "ws-test".into(),
+                    path: "/workspace".into(),
+                    snapshot_count: 1,
+                },
+                WorkspaceInfo {
+                    ws_id: "ws-ok".into(),
+                    path: "/other".into(),
+                    snapshot_count: 0,
+                },
+            ],
+            fs_total_bytes: 0,
+            fs_used_bytes: 0,
+        },
+    };
+    for (args, responses) in [
+        (
+            ["recover", "--force", "-w", "ws-test"].as_slice(),
+            vec![preview.clone(), failure.clone()],
+        ),
+        (
+            ["recover", "--force", "--all"].as_slice(),
+            vec![
+                status,
+                preview,
+                Response::RecoverPreviewOk {
+                    preview: RecoveryPreview {
+                        ws_id: Some("ws-ok".into()),
+                        registration_path: "/other".into(),
+                        snapshot_count: 0,
+                        confirmation_digest: [0; 32],
+                    },
+                },
+                failure,
+                Response::RecoverOk {
+                    workspace: "/other".into(),
+                },
+            ],
+        ),
+    ] {
+        let output = run_cli_with_input(&socket_dir, args, responses, None);
+        assert_eq!(output.status.code(), Some(1));
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("ws-ckpt unregister -w ws-test"), "{stderr}");
+        if args.contains(&"--all") {
+            assert!(stderr.contains("Recover failed for 1/2"), "{stderr}");
+            assert_eq!(stdout, "Workspace recovered: /other\n");
+        } else {
+            assert!(stdout.is_empty(), "{stdout}");
+        }
+    }
+}
