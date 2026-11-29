@@ -181,6 +181,108 @@ test('an aliased orphan child without any parent row stays visible', () => {
   assert.equal(result[0].session_id, child.session_id);
 });
 
+test('ambiguous Codex rollout parents are not combined into the captured UUID row', () => {
+  const uuid = '00000000-0000-0000-0000-000000000abc';
+  const first = `rollout-2026-10-05T09-00-00-${uuid}`;
+  const second = `rollout-2026-10-05T10-00-00-${uuid}`;
+
+  const withParents = merge([captured(uuid)], [
+    logged(first, { source: 'codex', first_user_message: 'first rollout', collected_at_ns: 3_000_000 }),
+    logged(`${first}:subagent:c1`, { source: 'codex', is_subagent: true }),
+    logged(second, { source: 'codex', first_user_message: 'second rollout', collected_at_ns: 4_000_000 }),
+    logged(`${second}:subagent:c2`, { source: 'codex', is_subagent: true }),
+  ]);
+  const byId = new Map(withParents.map((row) => [row.session_id, row]));
+  assert.equal(withParents.length, 3, 'captured UUID and both rollout parents stay distinct');
+  assert.deepEqual(byId.get(uuid).sources, ['ebpf']);
+  assert.equal(byId.get(uuid).subagent_count, 0);
+  assert.equal(byId.get(uuid).first_message, 'capture first');
+  assert.equal(byId.get(first).subagent_count, 1);
+  assert.equal(byId.get(first).first_message, 'first rollout');
+  assert.equal(byId.get(second).subagent_count, 1);
+  assert.equal(byId.get(second).first_message, 'second rollout');
+
+  const withoutParents = merge([captured(uuid)], [
+    logged(`${first}:subagent:c1`, { source: 'codex', is_subagent: true }),
+    logged(`${second}:subagent:c2`, { source: 'codex', is_subagent: true }),
+  ]);
+  assert.equal(withoutParents.length, 3, 'parentless ambiguous rollout children remain reachable');
+  const withoutById = new Map(withoutParents.map((row) => [row.session_id, row]));
+  assert.equal(withoutById.get(uuid).subagent_count, 0);
+  assert.ok(withoutById.has(`${first}:subagent:c1`));
+  assert.ok(withoutById.has(`${second}:subagent:c2`));
+});
+
+test('non-Codex rollout-prefixed trajectories do not alias or block a unique Codex rollout', () => {
+  const uuid = '00000000-0000-0000-0000-000000000def';
+  const other = `rollout-other-${uuid}`;
+  const codexStem = `rollout-2026-10-06T08-00-00-${uuid}`;
+
+  const qoderOnly = merge([captured(uuid)], [
+    logged(other, { source: 'qoder', first_user_message: 'qoder task' }),
+    logged(`${other}:subagent:q1`, { source: 'qoder', is_subagent: true }),
+  ]);
+  assert.equal(qoderOnly.length, 2);
+  const qoderById = new Map(qoderOnly.map((row) => [row.session_id, row]));
+  assert.deepEqual(qoderById.get(uuid).sources, ['ebpf']);
+  assert.equal(qoderById.get(uuid).subagent_count, 0);
+  assert.equal(qoderById.get(other).subagent_count, 1);
+
+  const mixed = merge([captured(uuid)], [
+    logged(`${other}:subagent:q1`, { source: 'qoder', is_subagent: true }),
+    logged(codexStem, { source: 'codex', first_user_message: 'codex task' }),
+    logged(`${codexStem}:subagent:c1`, { source: 'codex', is_subagent: true }),
+  ]);
+  const mixedById = new Map(mixed.map((row) => [row.session_id, row]));
+  assert.equal(mixed.length, 2);
+  assert.deepEqual(mixedById.get(uuid).sources, ['ebpf', 'log']);
+  assert.equal(mixedById.get(uuid).subagent_count, 1);
+  assert.equal(mixedById.get(uuid).first_message, 'codex task');
+  assert.ok(mixedById.has(`${other}:subagent:q1`));
+});
+
+test('exact-ID sessions and subagents take precedence over Codex rollout aliases', () => {
+  const uuid = '00000000-0000-0000-0000-000000000999';
+  const rollout = `rollout-2026-10-07T08-00-00-${uuid}`;
+
+  const exactChildWins = merge([captured(uuid)], [
+    logged(`${uuid}:subagent:exact`, { source: 'qoder', is_subagent: true }),
+    logged(`${rollout}:subagent:first`, { source: 'codex', is_subagent: true }),
+  ]);
+  const childById = new Map(exactChildWins.map((row) => [row.session_id, row]));
+  assert.equal(exactChildWins.length, 2);
+  assert.equal(childById.get(uuid).subagent_count, 1);
+  assert.ok(childById.has(`${rollout}:subagent:first`));
+
+  const exactParentWins = merge([captured(uuid)], [
+    logged(uuid, { source: 'qoder', first_user_message: 'exact parent' }),
+    logged(rollout, { source: 'codex', first_user_message: 'rollout parent' }),
+  ]);
+  const parentById = new Map(exactParentWins.map((row) => [row.session_id, row]));
+  assert.equal(exactParentWins.length, 2);
+  assert.deepEqual(parentById.get(uuid).sources, ['ebpf', 'log']);
+  assert.equal(parentById.get(uuid).first_message, 'exact parent');
+  assert.ok(parentById.has(rollout));
+});
+
+test('composite subagent stems and duplicate log rows keep clean identities and sources', () => {
+  const outerUuid = '00000000-0000-0000-0000-000000000111';
+  const innerUuid = '00000000-0000-0000-0000-000000000222';
+  const composite = `rollout-2026-10-08T08-00-00-${outerUuid}:subagent:child-${innerUuid}`;
+  const result = merge([captured(innerUuid)], [
+    logged(composite, { source: 'codex', is_subagent: false, first_user_message: 'nested run' }),
+    logged(`${composite}:subagent:leaf`, { source: 'codex', is_subagent: true }),
+  ]);
+  const byId = new Map(result.map((row) => [row.session_id, row]));
+  assert.equal(result.length, 2);
+  assert.deepEqual(byId.get(innerUuid).sources, ['ebpf']);
+  assert.equal(byId.get(innerUuid).subagent_count, 0);
+  assert.equal(byId.get(composite).subagent_count, 1);
+
+  const deduped = merge([captured('dup')], [logged('dup'), logged('dup')]);
+  assert.deepEqual(deduped[0].sources, ['ebpf', 'log']);
+});
+
 test('the production page keeps its public model export and consumes the same function', () => {
   const page = {};
   runInNewContext(readFileSync(process.env.AGENTSIGHT_SESSION_PAGE_BUILD, 'utf8'), {

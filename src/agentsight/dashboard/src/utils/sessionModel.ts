@@ -27,6 +27,16 @@ export interface MergedSession {
 const TRAILING_UUID_RE =
   /^rollout-.+-([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$/;
 
+function isCodexTrajectory(t: TrajectorySummary): boolean {
+  return t.source == null || t.source === 'codex';
+}
+
+function codexRolloutUuid(stem: string): string | undefined {
+  if (stem.includes(':subagent:')) return undefined;
+  const uuid = TRAILING_UUID_RE.exec(stem)?.[1];
+  return uuid && uuid !== stem ? uuid : undefined;
+}
+
 /**
  * Merge eBPF-captured sessions with log-collected trajectories by session_id.
  * Qoder sessions share the same UUID across both sources; on overlap, tokens /
@@ -39,6 +49,39 @@ export function mergeSessions(
   const ebpfRows = Array.isArray(ebpf) ? ebpf : [];
   const logRows = Array.isArray(logs) ? logs : [];
   const logSessionIds = new Set(logRows.map((row) => row.session_id));
+  const exactParentIds = new Set<string>();
+  const rolloutStemsByUuid = new Map<string, Set<string>>();
+
+  // Match TrajectoryStore::get_captured_session_subagents: exact collected IDs
+  // take precedence, non-Codex rows are never rollout aliases, and multiple
+  // distinct Codex rollout stems for the same UUID are ambiguous and stay separate.
+  for (const t of logRows) {
+    const stem = t.is_subagent
+      ? (() => {
+          const idx = t.session_id.lastIndexOf(':subagent:');
+          return idx > 0 ? t.session_id.slice(0, idx) : null;
+        })()
+      : t.session_id;
+    if (!stem) continue;
+    exactParentIds.add(stem);
+    if (!isCodexTrajectory(t)) continue;
+    const uuid = codexRolloutUuid(stem);
+    if (!uuid) continue;
+    let stems = rolloutStemsByUuid.get(uuid);
+    if (!stems) {
+      stems = new Set();
+      rolloutStemsByUuid.set(uuid, stems);
+    }
+    stems.add(stem);
+  }
+
+  const aliasUuidForStem = (stem: string, row: TrajectorySummary): string | undefined => {
+    if (!isCodexTrajectory(row)) return undefined;
+    const uuid = codexRolloutUuid(stem);
+    if (!uuid || exactParentIds.has(uuid)) return undefined;
+    return rolloutStemsByUuid.get(uuid)?.size === 1 ? uuid : undefined;
+  };
+
   const byId = new Map<string, MergedSession>();
   const lastPreviewMsById = new Map<string, number | null>();
 
@@ -46,8 +89,8 @@ export function mergeSessions(
   // composite form "<parent>:subagent:<child>"; tally by the parent prefix.
   // A Codex parent captured only by eBPF is keyed by the bare trailing UUID
   // while its children carry the full rollout stem, so tally under that alias
-  // too (same alias the row merge below uses) — an eBPF-only parent row must
-  // still show its child count.
+  // too when it resolves uniquely — an eBPF-only parent row must still show
+  // its child count.
   const subagentCount = new Map<string, number>();
   for (const t of logRows) {
     if (!t.is_subagent) continue;
@@ -55,8 +98,8 @@ export function mergeSessions(
     if (idx > 0) {
       const parent = t.session_id.slice(0, idx);
       subagentCount.set(parent, (subagentCount.get(parent) ?? 0) + 1);
-      const parentUuid = TRAILING_UUID_RE.exec(parent)?.[1];
-      if (parentUuid && parentUuid !== parent) {
+      const parentUuid = aliasUuidForStem(parent, t);
+      if (parentUuid) {
         subagentCount.set(parentUuid, (subagentCount.get(parentUuid) ?? 0) + 1);
       }
     }
@@ -89,18 +132,15 @@ export function mergeSessions(
     if (t.is_subagent) {
       const idx = t.session_id.lastIndexOf(':subagent:');
       const parentId = idx > 0 ? t.session_id.slice(0, idx) : null;
-      // Resolve the parent through the trailing-UUID alias as well: a Codex
-      // parent captured only by eBPF sits in `byId` under the bare UUID while
-      // the child's composite id carries the full rollout stem. Without the
-      // alias the child survives as a stray orphan row next to its parent.
-      const parentUuid = parentId ? TRAILING_UUID_RE.exec(parentId)?.[1] : undefined;
+      // Resolve the parent through the unique Codex rollout UUID alias as well:
+      // a Codex parent captured only by eBPF sits in `byId` under the bare UUID
+      // while the child's composite id carries the full rollout stem.
+      const parentUuid = parentId ? aliasUuidForStem(parentId, t) : undefined;
       const parentKnown =
         !!parentId &&
         (byId.has(parentId) ||
           logSessionIds.has(parentId) ||
-          (!!parentUuid &&
-            parentUuid !== parentId &&
-            (byId.has(parentUuid) || logSessionIds.has(parentUuid))));
+          (!!parentUuid && (byId.has(parentUuid) || logSessionIds.has(parentUuid))));
       if (parentKnown) {
         continue;
       }
@@ -110,12 +150,13 @@ export function mergeSessions(
     const lastMs = endMs ?? (t.collected_at_ns > 0 ? Math.floor(t.collected_at_ns / 1_000_000) : null);
     // Codex rollout trajectories keep the full file stem (`rollout-<ts>-<uuid>`)
     // as session_id while the eBPF side reports the bare trailing UUID; fall
-    // back to it so a session captured by both paths is merged, not duplicated.
-    const uuid = TRAILING_UUID_RE.exec(t.session_id)?.[1];
-    const existing =
-      byId.get(t.session_id) ?? (uuid && uuid !== t.session_id ? byId.get(uuid) : undefined);
+    // back to it when unambiguous so a session captured by both paths is merged.
+    const uuid = aliasUuidForStem(t.session_id, t);
+    const existing = byId.get(t.session_id) ?? (uuid ? byId.get(uuid) : undefined);
     if (existing) {
-      existing.sources.push('log');
+      if (!existing.sources.includes('log')) {
+        existing.sources.push('log');
+      }
       existing.project = t.project || existing.project;
       existing.agent_name = existing.agent_name || t.agent_name;
       existing.model = existing.model || t.model_name;
