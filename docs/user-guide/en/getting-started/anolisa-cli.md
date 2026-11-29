@@ -420,6 +420,13 @@ An invalid `--since` value returns `INVALID_ARGUMENT`. Records whose `started_at
 cannot be parsed as RFC3339 do not match a time filter; omit `--since` to inspect
 them. Malformed JSON remains a query error. These queries do not modify the log.
 
+`anolisa bug --limit N` selects the most recent warn/error records by RFC3339
+timestamp and lists the selected window oldest first. Fractional seconds and
+time-zone offsets compare as instants; equal instants keep their file order.
+Records with invalid timestamps remain available but sort before valid ones,
+so they do not displace dated records from a small report. The source log is
+unchanged.
+
 With `--component cosh-ng`, `anolisa bug` also asks the installed
 `cosh-shell` binary to export its sanitized diagnostic bundle to a fresh
 private path (`0600`, never overwritten) and summarizes the bundle's health
