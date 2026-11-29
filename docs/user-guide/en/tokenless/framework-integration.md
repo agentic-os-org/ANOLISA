@@ -676,6 +676,13 @@ The adapter is a QwenPaw plugin: `anolisa adapter enable tokenless qwenpaw` and 
 
 A running QwenPaw hot-loads the plugin; otherwise start QwenPaw. Schema compression and the `tokenless_retrieve` tool apply from the next model call, and command rewriting runs after QwenPaw's approval step, so an approved `execute_shell_command` executes the rewritten command. Only QwenPaw's built-in tools are classified: `execute_shell_command` is command output, `read_file`, `recall_history`, `view_image`, and `view_video` are file content, and the remaining built-ins are API responses; skills, MCP tools, and tools added by later QwenPaw releases pass through untouched. QwenPaw's own tool-result pruning runs after Tokenless and keeps the head of each result (50000 bytes for the two most recent tool results, 3000 bytes for older ones, overflow written to `tool_results/`), so a recovery instruction at the end of a compressed result survives only while the result fits that budget; the omitted content stays retrievable from the stash with `tokenless retrieve`. Records land under `<workspace>/.tokenless` by default. Set an absolute `TOKENLESS_DATA_DIR` in QwenPaw's environment to override that location; relative paths are rejected. Point `tokenless stats list --data-dir` to the effective directory.
 
+The uninstall script preserves same-name plugins from other authors. It uses
+Python to read the installed manifest before removing an ANOLISA bundle,
+including when the QwenPaw CLI is unavailable. If the script cannot read the
+manifest, it exits with an error and the component uninstaller keeps the
+adapter files for a retry. Inspect the plugin path printed by the script and
+follow the reported steps before retrying.
+
 ## AgentScope framework integration
 
 AgentScope is the second Python SDK layer, not a product adapter. Its complete build, version,
