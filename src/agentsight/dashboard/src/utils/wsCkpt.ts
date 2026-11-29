@@ -71,6 +71,11 @@ function post<T>(path: string, body: unknown, redirectOnUnauthorized = true, sig
   }, redirectOnUnauthorized);
 }
 
+function snapshotTimeKey(timestamp: string): string {
+  // ws-ckpt emits UTC with variable fractional precision; Date would discard nanoseconds.
+  return timestamp.replace(/(?:\.(\d+))?Z$/, (_match, fraction: string = '') => `.${fraction.padEnd(9, '0')}Z`);
+}
+
 /** Read every page before attaching rows; early pages may contain only unassigned snapshots. */
 export async function fetchWorkspaceSnapshots(
   kind: 'session' | 'conversation', id: string, signal?: AbortSignal,
@@ -106,7 +111,7 @@ async function readSnapshotPages(
     cursor = page.completeness?.next_cursor;
   }
   for (const rows of Object.values(batch.step_snapshots)) {
-    rows.sort((a, b) => a.meta.created_at.localeCompare(b.meta.created_at) || a.id.localeCompare(b.id));
+    rows.sort((a, b) => snapshotTimeKey(a.meta.created_at).localeCompare(snapshotTimeKey(b.meta.created_at)) || a.id.localeCompare(b.id));
   }
   return batch;
 }
