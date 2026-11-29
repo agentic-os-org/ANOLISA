@@ -383,6 +383,7 @@ test-adapters: build-openclaw-plugin build-dsh-plugin test-npm-package
 		'bash tests/test-qoder-adapter-install.sh' \
 		'bash tests/test-claude-code-adapter-install.sh' \
 		'bash tests/test-codex-adapter-install.sh' \
+		'python3 tests/test_uninstall_path.py' \
 		'python3 tests/test_qwencode_install.py' \
 		'bash tests/test-opencode-adapter-install.sh' \
 		'node tests/test-opencode-plugin.mjs' \
@@ -444,6 +445,7 @@ test: test-install-methods
 
 test-install-script:
 	@echo "==> Testing standalone install/uninstall scripts..."
+	@python3 tests/test_uninstall_path.py
 	@bash tests/test-install-script.sh
 
 test-install-docs:
