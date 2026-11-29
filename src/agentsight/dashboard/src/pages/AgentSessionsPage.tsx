@@ -265,8 +265,10 @@ export const AgentSessionsPage: React.FC = () => {
   }, [merged]);
 
   const filtered = useMemo(() => {
-    return applySemanticRanking(base, search, semanticMatches, semanticLoading);
-  }, [base, search, semanticMatches, semanticLoading]);
+    return applySemanticRanking(
+      base, search, semanticMatches, semanticLoading, semanticEnabled && !semanticError,
+    );
+  }, [base, search, semanticMatches, semanticLoading, semanticEnabled, semanticError]);
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
   const safePage = Math.min(page, totalPages);
@@ -359,6 +361,12 @@ export const AgentSessionsPage: React.FC = () => {
       {error && (
         <div className="bg-red-50 border border-red-200 text-red-700 px-4 py-2 rounded text-sm">
           {error}
+        </div>
+      )}
+
+      {search.trim() && filtered.length > 0 && (semanticError || !semanticEnabled) && (
+        <div role="status" className="text-sm text-gray-500">
+          {semanticError ? t('as.semanticSearchFailed') : t('as.semanticSearchUnavailable')}
         </div>
       )}
 

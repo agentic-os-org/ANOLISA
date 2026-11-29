@@ -2734,7 +2734,7 @@ async function semanticFilterScenario(mutation, outcome = 'success') {
   render();
   calls.fetchSessions[0].resolve(sessions());
   calls.fetchTrajectories[0].resolve(logs());
-  calls.fetchOptimizeConfig[0].resolve({ configured: true });
+  calls.fetchOptimizeConfig[0].resolve({ configured: outcome !== 'unconfigured' });
   await settle();
   let r = render();
   const input = findElement(
@@ -2744,11 +2744,11 @@ async function semanticFilterScenario(mutation, outcome = 'success') {
   input.props.onChange({ target: { value: 'find the widget' } });
   render();
   fire();
-  assert.equal(calls.semanticSearchSessions.length, 1);
+  assert.equal(calls.semanticSearchSessions.length, outcome === 'unconfigured' ? 0 : 1);
   const original = { results: [{ session_id: 'session-0', relevance: 'high', reason: 'fixture' }] };
   if (outcome === 'failure')
     calls.semanticSearchSessions[0].reject(new Error('fixture unavailable'));
-  else if (outcome !== 'pending')
+  else if (outcome !== 'pending' && outcome !== 'unconfigured')
     calls.semanticSearchSessions[0].resolve(outcome === 'empty' ? { results: [] } : original);
   await settle();
   r = render();
@@ -2804,6 +2804,8 @@ async function semanticFilterScenario(mutation, outcome = 'success') {
     spinner_visible: text.includes('AI ...'),
     displayed_session_ids: text.filter((v) => /^session-\d$/.test(v)),
     semantic_error: driver.slots[10].value,
+    failure_visible: text.includes('as.semanticSearchFailed'),
+    unavailable_visible: text.includes('as.semanticSearchUnavailable'),
   };
 }
 
@@ -2812,12 +2814,12 @@ for (const mutation of [
   'source_same_candidates',
   'range_same_candidates',
 ]) {
-  for (const outcome of ['success', 'empty', 'failure', 'pending']) {
+  for (const outcome of ['success', 'empty', 'failure', 'pending', 'unconfigured']) {
     test(`agent sessions: ${mutation} preserves ${outcome} ranking ownership`, async () => {
       const result = await semanticFilterScenario(mutation, outcome);
       assert.equal(
         result.requests,
-        1,
+        outcome === 'unconfigured' ? 0 : 1,
         'equivalent candidates must not incur another ranking request',
       );
       assert.equal(result.pending_timers, 0, 'no replacement search should be scheduled');
@@ -2830,8 +2832,12 @@ for (const mutation of [
       );
       assert.deepEqual(
         result.displayed_session_ids,
-        ['success', 'pending'].includes(outcome) ? ['session-0'] : [],
+        ['failure', 'unconfigured'].includes(outcome)
+          ? Array.from({ length: 6 }, (_, i) => `session-${i}`)
+          : ['success', 'pending'].includes(outcome) ? ['session-0'] : [],
       );
+      assert.equal(result.failure_visible, outcome === 'failure');
+      assert.equal(result.unavailable_visible, outcome === 'unconfigured');
     });
   }
 }
