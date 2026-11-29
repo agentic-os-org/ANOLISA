@@ -1,3 +1,4 @@
+use std::io::Read;
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -89,7 +90,8 @@ pub fn parse_skill_file(path: &Path) -> Result<SkillEntry, ParseError> {
 
 /// Parse from file with explicit size limit.
 pub fn parse_skill_file_with_limit(path: &Path, max_size: usize) -> Result<SkillEntry, ParseError> {
-    let file_meta = std::fs::metadata(path)?;
+    let file = std::fs::File::open(path)?;
+    let file_meta = file.metadata()?;
     let size = file_meta.len() as usize;
     if size > max_size {
         return Err(ParseError::FileTooLarge {
@@ -98,7 +100,19 @@ pub fn parse_skill_file_with_limit(path: &Path, max_size: usize) -> Result<Skill
         });
     }
 
-    let content = std::fs::read_to_string(path)?;
+    // Metadata is only a snapshot: an editor can grow the skill before the
+    // read. Bound the same handle's bytes before decoding or parsing them.
+    let mut bytes = Vec::new();
+    file.take((max_size as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max_size {
+        return Err(ParseError::FileTooLarge {
+            size: bytes.len(),
+            max: max_size,
+        });
+    }
+    let content = String::from_utf8(bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
     let dir_name = path
         .parent()
         .and_then(|p| p.file_name())
