@@ -107,6 +107,39 @@ describe("McpStdioClient", () => {
     await client.stop();
   });
 
+  it("restarts after the previous worker left a partial stdout frame", async (context) => {
+    const directory = await mkdtemp(join(tmpdir(), "memory-partial-frame-"));
+    const binaryPath = join(directory, "mcp-server");
+    const markerPath = join(directory, "first-worker");
+    const client = new McpStdioClient({ ...cfg, binaryPath });
+    context.after(async () => {
+      await client.stop();
+      await rm(directory, { recursive: true, force: true });
+    });
+    await writeFile(binaryPath, `#!${process.execPath}
+const fs = require("node:fs");
+const readline = require("node:readline");
+const marker = ${JSON.stringify(markerPath)};
+const first = !fs.existsSync(marker);
+if (first) fs.writeFileSync(marker, "started");
+readline.createInterface({ input: process.stdin }).on("line", (line) => {
+  const request = JSON.parse(line);
+  if (request.id === undefined) return;
+  if (first && request.params?.arguments?.crash) process.exit(1);
+  const initialized = request.method === "initialize";
+  const result = initialized ? {} : {
+    content: [{ type: "text", text: first ? "first" : "replacement" }],
+  };
+  const reply = JSON.stringify({ jsonrpc: "2.0", id: request.id, result }) + "\\n";
+  fs.writeSync(1, first && !initialized ? reply + '{"jsonrpc":' : reply);
+});
+`, { mode: 0o700 });
+
+    assert.equal(await client.callTool("memory_get_context", {}), "first");
+    await assert.rejects(client.callTool("memory_get_context", { crash: true }), /process exited/);
+    assert.equal(await client.callTool("memory_get_context", {}), "replacement");
+  });
+
   for (const ignoreEof of [false, true]) {
     it(`stop() waits for ${ignoreEof ? "SIGKILL" : "stdin EOF"} before returning`, {
       timeout: 10_000,
