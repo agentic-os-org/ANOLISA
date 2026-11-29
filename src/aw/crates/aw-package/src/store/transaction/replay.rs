@@ -274,8 +274,14 @@ pub(super) fn finish(
         Err(_) => conflicts.push(workspace),
         Ok(held) => {
             let claimed = if fs::entries_in(&held, &workspace)?.is_empty() {
-                // Nothing to lose, including a directory created before its journal.
-                fs::rmdir(&workspace, Some(&fs::identity_of(&held)?))?
+                // An empty directory holds nothing to lose, but when the journal
+                // recorded a different device or inode the path now belongs to a
+                // replacement and is reported instead of removed.
+                let actual = fs::identity_of(&held)?;
+                let ours = entry.workspace_identity.as_ref().is_none_or(|recorded| {
+                    recorded.dev == actual.dev && recorded.ino == actual.ino
+                });
+                ours && fs::rmdir(&workspace, Some(&actual))?
             } else if let Some(recorded) = entry.workspace_nonce.as_deref() {
                 #[cfg(test)]
                 fs::check_workspace();

@@ -16,6 +16,12 @@ use std::{
 /// owning transaction id after it.
 pub(super) const STAGING_PREFIX: &str = ".aw-staging-";
 
+/// The fallback staging name `owner` generates for one attempt. This is the only
+/// place the shape is formatted, so the parser below cannot drift from the writer.
+fn staged_name(owner: &str, pid: u32, sequence: u64) -> String {
+    format!("{STAGING_PREFIX}{owner}-{pid}-{sequence}")
+}
+
 /// True when `name` is exactly the fallback staging name `owner` generates:
 /// `.aw-staging-<owner>-<pid>-<sequence>`. A same-prefix name with any other
 /// suffix is not ours to reclaim, so recovery never deletes it.
@@ -36,10 +42,13 @@ pub(super) fn staging_name(name: &OsStr, owner: &str) -> bool {
     let (Some(pid), Some(sequence), None) = (parts.next(), parts.next(), parts.next()) else {
         return false;
     };
-    !pid.is_empty()
-        && !sequence.is_empty()
-        && pid.bytes().all(|byte| byte.is_ascii_digit())
-        && sequence.bytes().all(|byte| byte.is_ascii_digit())
+    let (Ok(pid_value), Ok(sequence_value)) = (pid.parse::<u32>(), sequence.parse::<u64>()) else {
+        return false;
+    };
+    // Require the canonical spelling `staged_name` emits: a leading zero or an
+    // out-of-range value can never come from the writer, so such a name is not
+    // ours to reclaim.
+    staged_name(owner, pid_value, sequence_value) == name
 }
 
 #[derive(Debug)]
@@ -151,9 +160,10 @@ fn named_anonymous(directory: &File, parent: &Path, owner: &str) -> Result<(File
     let held = directory.try_clone()?;
     for _ in 0..64 {
         let sequence = ANONYMOUS_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let name = cstring(OsStr::new(&format!(
-            "{STAGING_PREFIX}{owner}-{}-{sequence}",
-            std::process::id()
+        let name = cstring(OsStr::new(&staged_name(
+            owner,
+            std::process::id(),
+            sequence,
         )))?;
         // SAFETY: held is a live directory and name is one fresh child;
         // O_EXCL claims it without following symlinks.
@@ -260,6 +270,11 @@ pub(in crate::store::transaction) fn remove_staging(
             continue;
         }
         let name = cstring(name)?;
+        // A symlink, FIFO or directory that copies the generated name is not a
+        // staging file; leave it for the caller's conflict report.
+        if !regular(directory, &name)? {
+            continue;
+        }
         // SAFETY: name is one child of the verified directory; unlinkat never follows symlinks.
         if unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) } != 0 {
             match std::io::Error::last_os_error().raw_os_error() {
@@ -278,88 +293,10 @@ pub(in crate::store::transaction) fn remove_staging(
     Ok(removed)
 }
 
-/// Prefix of the workspace marker name; the encoded nonce follows it, so only
-/// the transaction that recorded that nonce can create the file.
-pub(in crate::store::transaction) const WORKSPACE_MARKER_PREFIX: &str = ".aw-workspace-nonce.";
-
-const WORKSPACE_NONCE_BYTES: usize = 32;
-
-/// Draw the random bytes that become a workspace marker.
-pub(in crate::store::transaction) fn new_workspace_nonce() -> Result<Vec<u8>> {
-    let mut nonce = vec![0u8; WORKSPACE_NONCE_BYTES];
-    // SAFETY: nonce is a live mutable buffer of exactly the requested length.
-    let filled = unsafe { libc::getrandom(nonce.as_mut_ptr().cast(), nonce.len(), 0) };
-    if filled != nonce.len() as isize {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    Ok(nonce)
-}
-
-/// The journal records this value instead of the raw marker bytes.
-pub(in crate::store::transaction) fn workspace_nonce_hash(nonce: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(nonce))
-}
-
-/// True when the marker name still carries the nonce the journal recorded.
-pub(in crate::store::transaction) fn workspace_nonce_matches(recorded: &str, nonce: &[u8]) -> bool {
-    recorded == workspace_nonce_hash(nonce)
-}
-
-fn marker_name(nonce: &[u8]) -> String {
-    let mut name = String::with_capacity(WORKSPACE_MARKER_PREFIX.len() + 2 * nonce.len());
-    name.push_str(WORKSPACE_MARKER_PREFIX);
-    for byte in nonce {
-        name.push_str(&format!("{byte:02x}"));
-    }
-    name
-}
-
-fn decode_hex(encoded: &str) -> Option<Vec<u8>> {
-    if !encoded.len().is_multiple_of(2) {
-        return None;
-    }
-    let mut bytes = Vec::with_capacity(encoded.len() / 2);
-    let mut digits = encoded.bytes();
-    while let (Some(high), Some(low)) = (digits.next(), digits.next()) {
-        let high = (high as char).to_digit(16)?;
-        let low = (low as char).to_digit(16)?;
-        bytes.push((high * 16 + low) as u8);
-    }
-    Some(bytes)
-}
-
-/// The nonce encoded in a marker name, when `name` has the marker shape.
-pub(in crate::store::transaction) fn workspace_marker_nonce(name: &OsStr) -> Option<Vec<u8>> {
-    let encoded = name.to_str()?.strip_prefix(WORKSPACE_MARKER_PREFIX)?;
-    let nonce = decode_hex(encoded)?;
-    (nonce.len() == WORKSPACE_NONCE_BYTES).then_some(nonce)
-}
-
-/// Publish the marker without an intermediate name: exclusive creation keeps a
-/// second writer out, and the encoded nonce in the name is the ownership proof
-/// recovery compares against the journal.
-pub(in crate::store::transaction) fn write_workspace_marker(
-    workspace: &Path,
-    nonce: &[u8],
-) -> Result<()> {
-    let directory = super::directory(workspace)?;
-    let name = marker_name(nonce);
-    let file = opened(
-        &directory,
-        OsStr::new(&name),
-        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
-        0o600,
-    )?;
-    file.sync_all()?;
-    drop(file);
-    directory.sync_all()?;
-    Ok(())
-}
-
 /// Delete one verified child. A name that stopped being a regular file between
 /// validation and removal is reported as `false` so the caller raises a conflict
 /// instead of failing recovery with an opaque `EISDIR`.
-fn unlink(directory: &File, name: &CString) -> Result<bool> {
+pub(super) fn unlink(directory: &File, name: &CString) -> Result<bool> {
     // SAFETY: `name` is a single child of the verified workspace descriptor.
     if unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) } != 0 {
         let error = std::io::Error::last_os_error();
@@ -373,7 +310,9 @@ fn unlink(directory: &File, name: &CString) -> Result<bool> {
 }
 
 /// True when `name` is still a regular file reachable through the descriptor.
-fn regular(directory: &File, name: &CString) -> Result<bool> {
+/// A name that cannot be inspected is reported as "not ours" instead of failing
+/// recovery, so an unreadable entry becomes a conflict a person can clear.
+pub(super) fn regular(directory: &File, name: &CString) -> Result<bool> {
     let mut status: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: `name` is a single child of the verified workspace descriptor.
     if unsafe {
@@ -386,66 +325,12 @@ fn regular(directory: &File, name: &CString) -> Result<bool> {
     } != 0
     {
         let error = std::io::Error::last_os_error();
-        if error.kind() == std::io::ErrorKind::NotFound {
-            return Ok(false);
-        }
-        return Err(error.into());
+        return match error.raw_os_error() {
+            Some(libc::ENOENT | libc::EACCES | libc::EPERM) => Ok(false),
+            _ => Err(error.into()),
+        };
     }
     Ok(status.st_mode & libc::S_IFMT == libc::S_IFREG)
-}
-
-/// Remove the workspace only when its marker proves ownership by `recorded` and
-/// every other entry is a staging name `owner` generates. Staging files go first
-/// and the directory is synced before the marker is retired, so an interrupted
-/// cleanup still leaves the marker the next pass needs. Unknown content is never
-/// touched: the function reports `false` so the caller raises a conflict.
-pub(in crate::store::transaction) fn clear_workspace(
-    directory: &File,
-    workspace: &Path,
-    owner: &str,
-    recorded: &str,
-) -> Result<bool> {
-    let mut staging = Vec::new();
-    let mut marker = None;
-    for entry in super::entries_in(directory, workspace)? {
-        let Some(name) = entry.file_name() else {
-            return Ok(false);
-        };
-        let staged = staging_name(name, owner);
-        let claims_ownership = !staged
-            && marker.is_none()
-            && workspace_marker_nonce(name)
-                .is_some_and(|nonce| workspace_nonce_matches(recorded, &nonce));
-        if !staged && !claims_ownership {
-            return Ok(false);
-        }
-        let name = cstring(name)?;
-        if !regular(directory, &name)? {
-            return Ok(false);
-        }
-        if staged {
-            staging.push(name);
-        } else {
-            marker = Some(name);
-        }
-    }
-    let Some(marker) = marker else {
-        return Ok(false);
-    };
-    for name in &staging {
-        if !unlink(directory, name)? {
-            return Ok(false);
-        }
-    }
-    if !staging.is_empty() {
-        directory.sync_all()?;
-    }
-    if !unlink(directory, &marker)? {
-        return Ok(false);
-    }
-    directory.sync_all()?;
-    let identity = super::identity_of(directory)?;
-    super::rmdir(workspace, Some(&identity))
 }
 
 #[cfg(test)]
@@ -457,7 +342,6 @@ fn check_staging_write(parent: &Path) -> Result<()> {
 fn check_staging_sync(parent: &Path) -> Result<()> {
     super::faults::check_staging_sync(parent)
 }
-
 #[cfg(test)]
 mod tests {
     use super::super::{fail_staging_sync, fail_staging_write, fail_tmpfile};
@@ -557,6 +441,24 @@ mod tests {
     }
 
     #[test]
+    fn staging_name_rejects_field_spellings_the_writer_never_emits() {
+        let owner = "transaction";
+        let name = |rest: &str| std::ffi::OsString::from(format!("{STAGING_PREFIX}{owner}-{rest}"));
+        assert!(staging_name(&name("1-0"), owner));
+        assert!(staging_name(
+            &name("4294967295-18446744073709551615"),
+            owner
+        ));
+        assert!(!staging_name(&name("01-2"), owner));
+        assert!(!staging_name(&name("1-02"), owner));
+        assert!(!staging_name(&name("4294967296-1"), owner));
+        assert!(!staging_name(&name("1-18446744073709551616"), owner));
+        assert!(!staging_name(&name("+1-2"), owner));
+        assert!(!staging_name(&name("-1-2"), owner));
+        assert!(!staging_name(&name("1-2-3"), owner));
+    }
+
+    #[test]
     fn staging_name_requires_the_complete_generated_format() {
         assert!(staging_name(OsStr::new(".aw-staging-txn-1-0"), "txn"));
         assert!(staging_name(OsStr::new(".aw-staging-txn-42-17"), "txn"));
@@ -568,50 +470,40 @@ mod tests {
     }
 
     #[test]
-    fn marker_names_round_trip_the_nonce_and_reject_foreign_shapes() {
-        let nonce = vec![0xab; WORKSPACE_NONCE_BYTES];
-        let name = marker_name(&nonce);
-        assert!(name.starts_with(WORKSPACE_MARKER_PREFIX));
-        assert_eq!(
-            workspace_marker_nonce(OsStr::new(&name)),
-            Some(nonce.clone())
+    fn generated_staging_names_are_recognised_by_the_parser() {
+        let (_root, parent) = staging_directory();
+        let _fault = fail_tmpfile();
+        let staged = write_bytes(&parent, "txn", b"payload", 0o644).expect("staging");
+        let names: Vec<_> = entries(&parent)
+            .into_iter()
+            .filter_map(|path| path.file_name().map(|name| name.to_os_string()))
+            .collect();
+        assert_eq!(names.len(), 1, "one staging file");
+        assert!(
+            staging_name(&names[0], "txn"),
+            "the writer must emit a name the parser accepts: {:?}",
+            names[0]
         );
-        assert!(workspace_nonce_matches(
-            &workspace_nonce_hash(&nonce),
-            &workspace_marker_nonce(OsStr::new(&name)).unwrap()
-        ));
-        assert_eq!(
-            workspace_marker_nonce(OsStr::new(".aw-workspace-nonce.tmp")),
-            None
-        );
-        assert_eq!(
-            workspace_marker_nonce(OsStr::new(".aw-workspace-nonce.zz")),
-            None
-        );
-        assert_eq!(
-            workspace_marker_nonce(OsStr::new(".aw-workspace-nonce.abcd")),
-            None
-        );
+        assert_eq!(staged_name("txn", 1, 2), format!("{STAGING_PREFIX}txn-1-2"));
+        drop(staged);
     }
 
     #[test]
-    fn clear_workspace_requires_the_recorded_marker() {
+    fn unreadable_staging_names_are_left_for_the_conflict_report() {
         let (_root, parent) = staging_directory();
-        let nonce = vec![7u8; WORKSPACE_NONCE_BYTES];
-        let workspace = parent.join("workspace");
-        std::fs::create_dir(&workspace).expect("workspace");
-        std::fs::write(workspace.join(marker_name(&nonce)), b"").expect("marker");
-        std::fs::write(workspace.join(format!("{STAGING_PREFIX}txn-1-0")), b"stage")
-            .expect("stage");
-        let directory = std::fs::File::open(&workspace).expect("workspace");
-        assert!(!clear_workspace(&directory, &workspace, "txn", &"0".repeat(64)).unwrap());
-        assert!(workspace.join(marker_name(&nonce)).exists());
+        let owned = parent.join(format!("{STAGING_PREFIX}txn-1-0"));
+        std::fs::write(&owned, b"leftover").expect("owned staging file");
+        let link = parent.join(format!("{STAGING_PREFIX}txn-2-0"));
+        std::os::unix::fs::symlink(&owned, &link).expect("staging link");
+        let directory = std::fs::File::open(&parent).expect("staging directory");
+        let removed = remove_staging(&directory, &parent, "txn").expect("reclaim staging");
+        assert_eq!(removed, vec![owned.clone()]);
         assert!(
-            clear_workspace(&directory, &workspace, "txn", &workspace_nonce_hash(&nonce)).unwrap()
+            std::fs::symlink_metadata(&link).is_ok(),
+            "a non-regular name must be left behind"
         );
-        assert!(!workspace.exists());
+        assert!(!owned.exists());
     }
-
     #[test]
     fn remove_staging_reclaims_only_names_owned_by_the_transaction() {
         let (_root, parent) = staging_directory();

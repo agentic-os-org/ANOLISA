@@ -3,16 +3,17 @@
 use aw_exec::PackageLock;
 #[cfg(test)]
 mod faults;
+mod marker;
 mod staging;
 #[cfg(test)]
 pub(super) use faults::{
     check_workspace, fail_database_sync, fail_enumeration, fail_enumeration_nth, fail_staging_sync,
     fail_staging_write, fail_tmpfile, replace_workspace_after_check,
 };
-pub(super) use staging::{
-    anonymous, clear_workspace, new_workspace_nonce, publish, remove_staging, workspace_nonce_hash,
-    write_bytes, write_workspace_marker,
+pub(super) use marker::{
+    clear_workspace, new_workspace_nonce, workspace_nonce_hash, write_workspace_marker,
 };
+pub(super) use staging::{anonymous, publish, remove_staging, write_bytes};
 
 use crate::store::{require, Error, Payload, Result};
 use serde::{Deserialize, Serialize};
