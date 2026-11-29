@@ -4,6 +4,8 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::RecvTimeoutError;
+use std::time::{Duration, Instant};
 
 use skillfs_core::{SharedSkillStore, parser, store::adopt_directory_name};
 use tracing::{info, warn};
@@ -73,36 +75,40 @@ pub(crate) fn spawn_sync_worker(
                 .as_ref()
                 .is_some_and(|m| m.is_staging_root(name))
         };
-        while let Ok(first) = rx.recv() {
-            // Collect more events within a 50 ms window (debounce).
-            // The batch keys every event by its manifest source path:
-            // nested candidates share their leaf name across categories,
-            // and coalescing by the leaf alone overwrote one candidate's
-            // event with another's before either reached the collision
-            // check - the live store then selected the wrong candidate,
-            // or an existing winner's refresh was dropped and the entry
-            // kept serving its pre-write body, while a fresh scan of the
-            // same tree disagrees. The source path identifies the
-            // manifest, so every distinct candidate reaches the
-            // collision check; repeated events for the same manifest
-            // still coalesce (the re-parse reads the file from disk, so
-            // the last one suffices).
-            let mut pending: HashMap<PathBuf, SyncEvent> = HashMap::new();
-            match &first {
-                SyncEvent::Reparse { source_path, .. } => {
-                    pending.insert(source_path.clone(), first);
+        // Debounce each manifest independently: writes to a busy source must
+        // not postpone discovery updates for an unrelated, already quiet one.
+        // Key by source path so colliding leaf names still reach the store's
+        // collision check; repeated writes only need the final disk contents.
+        let mut pending: HashMap<PathBuf, (Instant, SyncEvent)> = HashMap::new();
+        loop {
+            let received = match pending.values().map(|(deadline, _)| *deadline).min() {
+                Some(deadline) => {
+                    rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 }
-            }
-            while let Ok(ev) = rx.recv_timeout(std::time::Duration::from_millis(50)) {
-                match &ev {
+                None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            };
+            let disconnected = matches!(received, Err(RecvTimeoutError::Disconnected));
+            if let Ok(event) = received {
+                match &event {
                     SyncEvent::Reparse { source_path, .. } => {
-                        pending.insert(source_path.clone(), ev);
+                        pending.insert(
+                            source_path.clone(),
+                            (Instant::now() + Duration::from_millis(50), event),
+                        );
                     }
                 }
             }
 
-            // Process the batch.
-            for (_source_path, event) in pending {
+            let now = Instant::now();
+            let due: Vec<_> = pending
+                .iter()
+                .filter(|(_, (deadline, _))| disconnected || *deadline <= now)
+                .map(|(path, _)| path.clone())
+                .collect();
+            for path in due {
+                let Some((_, event)) = pending.remove(&path) else {
+                    continue;
+                };
                 match event {
                     SyncEvent::Reparse {
                         ref skill_name,
@@ -157,10 +163,16 @@ pub(crate) fn spawn_sync_worker(
                     }
                 }
             }
+            if disconnected {
+                break;
+            }
         }
         info!("sync worker exiting");
     })
 }
+
+#[cfg(test)]
+mod debounce_tests;
 
 #[cfg(test)]
 mod tests {

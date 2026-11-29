@@ -135,6 +135,10 @@ Agents access skills under `<MOUNTPOINT>/skills`. Direct writes to the source
 directory bypass SkillFS policy and audit, while writes through the mount pass
 through to the source tree.
 
+After a `SKILL.md` write through the mount, skill discovery metadata refreshes in
+the background with a 50 ms debounce window for that manifest. Writes to other
+skills do not reset its window.
+
 Use normal mount for local development, compatibility checks, and environments
 where the source workspace is managed by another process.
 
