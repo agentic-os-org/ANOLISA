@@ -269,8 +269,12 @@ uses this preview and revalidation. Update the CLI and daemon together; an older
 daemon that does not support recovery preview cannot execute this CLI flow.
 
 Normally, `recover` copies a registered workspace into a plain directory, then
-removes its managed subvolume and snapshots. After interrupted initialization,
-choose the action that matches the remaining state:
+removes its managed subvolume and snapshots. If the files are restored but the
+daemon cannot save the updated registration, the command exits with an error
+and retains the index. Fix the state directory write error, then run
+`ws-ckpt unregister -w <workspace>` to finish removing the registration.
+
+After interrupted initialization, choose the action that matches the remaining state:
 
 | State | Action |
 |-------|--------|

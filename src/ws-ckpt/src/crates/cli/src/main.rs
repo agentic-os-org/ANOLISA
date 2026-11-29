@@ -2585,8 +2585,7 @@ async fn handle_recover(workspace: Option<String>, all: bool, force: bool) -> Re
             // RPM %preun and other automation chain destructive cleanup off
             // this exit code; a partially failed batch must not look successful.
             let summary = format!(
-                "Recover failed for {}/{} workspace(s); failed workspaces \
-                 and their snapshots are preserved for retry.",
+                "Recover failed for {}/{} workspace(s). See the errors above for recovery steps.",
                 failed,
                 workspaces.len(),
             );
