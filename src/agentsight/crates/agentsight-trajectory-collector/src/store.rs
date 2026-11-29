@@ -408,7 +408,7 @@ impl TrajectoryStore {
         // re-upserted (collected_at_ns churn) on every scan round. Maintenance
         // purges the bookkeeping row again once the trajectory row itself
         // carries the same path and file version (it serves the check directly).
-        if record.source == "hermes" {
+        if matches!(record.source.as_str(), "hermes" | "goose") {
             source_state::record(&transaction, record)?;
         } else {
             transaction.execute(
@@ -1117,7 +1117,7 @@ fn preview_chars(text: &str, max: usize) -> (String, bool) {
     (preview, truncated)
 }
 
-fn now_ns() -> i64 {
+pub(super) fn now_ns() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
