@@ -1,13 +1,47 @@
 //! Spawn helper for executors that run ANOLISA-owned executables
 //! (hook scripts, installed binaries).
 
-use std::io;
+use std::io::{self, Read};
+use std::os::fd::AsRawFd;
 use std::process::{Child, Command};
 use std::thread;
 use std::time::Duration;
 
 /// `ETXTBSY` ("text file busy") on Linux and macOS.
 const ETXTBSY: i32 = 26;
+
+// Bound work between deadline checks even when a child writes continuously.
+const DRAIN_BUDGET_PER_POLL: usize = 1 << 20;
+
+pub(crate) fn set_nonblocking(pipe: &impl AsRawFd) -> io::Result<()> {
+    nix::fcntl::fcntl(
+        pipe.as_raw_fd(),
+        nix::fcntl::FcntlArg::F_SETFL(nix::fcntl::OFlag::O_NONBLOCK),
+    )
+    .map(|_| ())
+    .map_err(io::Error::from)
+}
+
+/// Drain a burst from a non-blocking pipe, returning whether any bytes arrived.
+pub(crate) fn drain_pipe(pipe: &mut Option<impl Read>, mut consume: impl FnMut(&[u8])) -> bool {
+    let Some(pipe) = pipe.as_mut() else {
+        return false;
+    };
+    let mut budget = DRAIN_BUDGET_PER_POLL;
+    let mut chunk = [0u8; 8192];
+    while budget > 0 {
+        match pipe.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => {
+                consume(&chunk[..read]);
+                budget = budget.saturating_sub(read);
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    budget < DRAIN_BUDGET_PER_POLL
+}
 
 /// Spawn with a bounded retry on `ETXTBSY`.
 ///
