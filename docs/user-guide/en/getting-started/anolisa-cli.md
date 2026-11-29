@@ -435,6 +435,9 @@ inspection.
 | `--version` | Show the CLI version |
 | `--help` | Show command help |
 
+For `anolisa env`, `--quiet` suppresses human output. When combined with
+`--json`, the command still emits its JSON envelope.
+
 ---
 
 ## Example Workflow
