@@ -147,6 +147,9 @@ user view 中两个 scope 都有同名组件时，user record 为 active，syste
 仍作为 shadowed state 可见。system-mode view 只读取 system root，不枚举其他
 用户的 state。
 
+所选 scope 的安装状态无法读取时，命令会报错。user view 中可见的 system
+状态无法读取时会输出警告，结果可能不完整。状态文件不存在时按空状态处理。
+
 未跟踪的 RPM 观察使用与安装相同的包解析器。index 映射优先于历史包 alias
 和 capability：提供 `anolisa-component(cosh)` 的旧 cosh-ng RPM 显示在
 cosh-ng 下。`action=install` 表示生命周期操作，

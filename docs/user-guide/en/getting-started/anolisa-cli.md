@@ -161,6 +161,10 @@ In a user view with records in both scopes, the user record is active and the
 system record remains visible as shadowed state. A system-mode view reads only
 the system root; it does not enumerate other users' state.
 
+If the selected scope's installed state cannot be read, the command reports an
+error. An unreadable visible system state in a user view produces a warning;
+the visible results may be incomplete. A missing state file is treated as empty.
+
 Untracked RPM observations use the same package resolver as installation.
 An index mapping takes precedence over historical package aliases and
 capabilities: an old cosh-ng RPM providing `anolisa-component(cosh)` is shown
