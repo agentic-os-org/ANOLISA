@@ -92,6 +92,32 @@ fi
 if [ "${1:-}" = "plugins" ] && [ "${2:-}" = "list" ] && [ "${3:-}" = "--json" ]; then
     if [ ! -f "$marker" ]; then
         echo '[]'
+    elif [ -n "${QODER_STUB_INVENTORY_CASE:-}" ]; then
+        python3 - <<'PYEOF'
+import json
+import os
+
+user = {
+    "id": "tokenless@local",
+    "scope": "user",
+    "enabled": True,
+    "resources": {"hooks": ["hooks/hooks.json"]},
+}
+project = {**user, "scope": "project", "projectPath": "/fixture/another-project"}
+local = {**user, "scope": "local", "projectPath": "/fixture/local-project"}
+cases = {
+    "user-and-project": [user, project],
+    "project-and-user": [project, user],
+    "user-and-local": [user, local],
+    "wrapped-mixed-scopes": {"plugins": [project, local, user]},
+    "user-and-unrelated": [user, {**user, "id": "foreign@local"}],
+    "project-only": [project],
+    "duplicate-user": [user, project, user],
+    "disabled-user-and-project": [{**user, "enabled": False}, project],
+    "hookless-user-and-project": [{**user, "resources": {"hooks": []}}, project],
+}
+print(json.dumps(cases[os.environ["QODER_STUB_INVENTORY_CASE"]]))
+PYEOF
     elif [ "${QODER_STUB_NO_HOOKS:-0}" = "1" ]; then
         echo '[{"id":"tokenless@local","scope":"user","enabled":true,"resources":{"hooks":[]}}]'
     else
@@ -177,6 +203,33 @@ if HOME="$FAKE_HOME" ANOLISA_ADAPTER_DIR="$ADAPTER_DIR" bash "$INSTALL_SH" >/dev
 else
     fail "native plugin reinstallation failed"
 fi
+
+# The CLI inventory includes installations outside the requested user scope.
+while IFS='|' read -r scenario expected_status diagnostic; do
+    if inventory_out="$(HOME="$FAKE_HOME" ANOLISA_ADAPTER_DIR="$ADAPTER_DIR" \
+            QODER_STUB_INVENTORY_CASE="$scenario" bash "$INSTALL_SH" 2>&1)"; then
+        inventory_status=0
+    else
+        inventory_status=$?
+    fi
+    if [ "$inventory_status" = "$expected_status" ] && \
+            printf '%s\n' "$inventory_out" | grep -Fq -- "$diagnostic"; then
+        pass "inventory verification: $scenario"
+    else
+        fail "inventory verification: $scenario (expected exit $expected_status, got $inventory_status)"
+        printf '%s\n' "$inventory_out" >&2
+    fi
+done <<'CASEEOF'
+user-and-project|0|installed and activated.
+project-and-user|0|installed and activated.
+user-and-local|0|installed and activated.
+wrapped-mixed-scopes|0|installed and activated.
+user-and-unrelated|0|installed and activated.
+project-only|1|found 0
+duplicate-user|1|found 2
+disabled-user-and-project|1|is not enabled
+hookless-user-and-project|1|loaded no hook resources
+CASEEOF
 
 if HOME="$FAKE_HOME" ANOLISA_ADAPTER_DIR="$ADAPTER_DIR" \
         QODER_STUB_NO_HOOKS=1 bash "$INSTALL_SH" >/dev/null 2>&1; then
