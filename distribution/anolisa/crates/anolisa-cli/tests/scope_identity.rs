@@ -417,6 +417,71 @@ fn json(output: &Output) -> serde_json::Value {
     })
 }
 
+fn block_installed_state_parent(path: &Path) {
+    let parent = path.parent().expect("state parent");
+    std::fs::rename(parent, parent.with_extension("original")).expect("move state directory");
+    std::fs::write(parent, "not a directory").expect("block state path");
+}
+
+#[test]
+fn status_rejects_unreadable_user_state_path() {
+    let fixture = ScopeFixture::new();
+    block_installed_state_parent(&fixture.user_state_path);
+
+    let output = fixture.run_args(&["status"], false);
+    let envelope = json(&output);
+
+    assert!(
+        !output.status.success(),
+        "status hid a read error: {envelope}"
+    );
+    let reason = envelope["error"]["reason"].as_str().expect("error reason");
+    assert!(
+        reason.contains("failed to load installed state"),
+        "{reason}"
+    );
+    assert!(
+        reason.contains(fixture.user_state_path.to_str().expect("fixture path")),
+        "{reason}"
+    );
+}
+
+#[test]
+fn status_warns_about_unreadable_visible_system_state_path() {
+    let fixture = ScopeFixture::new();
+    block_installed_state_parent(&fixture.system_state_path);
+
+    let output = fixture.run_args(&["status"], false);
+    let envelope = json(&output);
+
+    assert!(
+        output.status.success(),
+        "status lost user state: {envelope}"
+    );
+    let components = envelope["data"]["components"]
+        .as_array()
+        .expect("components");
+    assert!(
+        components
+            .iter()
+            .any(|row| row["name"] == "cosh" && row["scope"] == "user")
+    );
+    let warnings = envelope["data"]["warnings"].as_array();
+    let path = fixture.system_state_path.to_str().expect("fixture path");
+    assert!(
+        warnings.is_some_and(
+            |warnings| warnings
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .any(
+                    |warning| warning.contains("failed to load visible system state")
+                        && warning.contains(path)
+                )
+        ),
+        "status hid a system read error: {envelope}"
+    );
+}
+
 #[test]
 fn forget_exact_system_identity_does_not_mutate_user_alias_target() {
     let fixture = ScopeFixture::new();
