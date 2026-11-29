@@ -143,6 +143,9 @@ A session browser rather than a metrics page: filter by capture source (`eBPF ca
 `Log collection`), filter by Agent, or search sessions by meaning — the search uses the configured
 optimization LLM to rank candidates by intent, e.g. "fix build error".
 
+If the eBPF session query fails, successfully collected log sessions remain visible alongside
+the error message. If log collection is unavailable, captured eBPF sessions remain visible.
+
 ![Sessions page with source filters and semantic search](../../../images/agentsight/en/dashboard-sessions.png)
 
 **Analyze** sends the session to the Optimization page.

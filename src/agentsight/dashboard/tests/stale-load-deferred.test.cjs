@@ -1525,6 +1525,90 @@ test('causal attribution: an unrecognized error hides raw API details behind a d
 const sameDeps = (a, b) =>
   a.length === b.length && a.every((dep, i) => Object.is(dep, b[i]));
 
+for (const [ebpfFails, logsFail] of [[false, false], [true, false], [false, true], [true, true]]) {
+  test(`agent sessions: independent sources survive ebpf failure=${ebpfFails}, log failure=${logsFail}`, async () => {
+    const driver = createHooksDriver();
+    const { calls, stubs } = deferredFetchStubs(['fetchSessions', 'fetchTrajectories']);
+    const t = (key) => key;
+    const page = loadPageModule('src/pages/AgentSessionsPage.tsx', {
+      'react-router-dom': { useNavigate: () => () => {} },
+      '../i18n': { useI18n: () => ({ t }), useLocaleTag: () => 'en-US' },
+      '../utils/apiClient': stubs,
+      '../utils/semanticSearchFilter': loadPageModule('src/utils/semanticSearchFilter.ts', {}),
+      '../utils/sessionModel': loadPageModule('src/utils/sessionModel.ts', {}),
+      '../components/CopyButton': componentStub('CopyButton'),
+    }, driver).AgentSessionsPage;
+    const ebpf = [{
+      session_id: 'ebpf-session', agent_name: 'fixture', model: 'fixture-model',
+      conversation_count: 1, total_input_tokens: 2, total_output_tokens: 3,
+      last_seen_ns: Date.now() * 1_000_000,
+    }];
+    const logs = [{
+      session_id: 'collected-session', agent_name: 'fixture', project: '/fixture',
+      model_name: 'fixture-model', num_steps: 1, total_prompt_tokens: 2,
+      total_completion_tokens: 3, collected_at_ns: Date.now() * 1_000_000,
+      start_time: null, end_time: null, is_subagent: false,
+      first_user_message: 'retained log prompt',
+    }];
+    const load = () => driver.render(page).callbacks[0]();
+    const respond = (failEbpf, failLogs) => {
+      const sessionCall = calls.fetchSessions.at(-1);
+      const logCall = calls.fetchTrajectories.at(-1);
+      if (failEbpf) sessionCall.reject(new Error('GenAI store unavailable'));
+      else sessionCall.resolve(ebpf);
+      if (failLogs) logCall.reject(new Error('collector unavailable'));
+      else logCall.resolve(logs);
+    };
+
+    const expectedIds = [!ebpfFails && 'ebpf-session', !logsFail && 'collected-session'].filter(Boolean).sort();
+    let loading = load();
+    respond(ebpfFails, logsFail);
+    await loading;
+    assert.deepEqual(driver.slots[0].value.map((row) => row.session_id).sort(), expectedIds,
+      'the initial query displays every source that succeeded');
+
+    // Populate the previous query first, then change source availability.
+    loading = load();
+    respond(false, false);
+    await loading;
+    loading = load();
+    respond(ebpfFails, logsFail);
+    await loading;
+
+    const tree = driver.render(page).element;
+    const rows = driver.slots[0].value;
+    assert.deepEqual(rows.map((row) => row.session_id).sort(), expectedIds.sort());
+    for (const id of expectedIds) {
+      assert.ok(findElement(tree, (node) => node.type === 'tr' && node.props.key === id),
+        `${id} remains in the visible table`);
+    }
+    assert.equal(driver.slots[1].value, false);
+    assert.equal(driver.slots[2].value, ebpfFails ? 'GenAI store unavailable' : null);
+    if (ebpfFails) {
+      assert.ok(elementText(tree).join('').includes('GenAI store unavailable'));
+    }
+
+    // An older healthy response must not replace a newer degraded result.
+    const older = load();
+    const oldEbpf = calls.fetchSessions.at(-1);
+    const oldLogs = calls.fetchTrajectories.at(-1);
+    loading = load();
+    respond(ebpfFails, logsFail);
+    await loading;
+    oldEbpf.resolve(ebpf);
+    oldLogs.resolve(logs);
+    await older;
+    assert.deepEqual(driver.slots[0].value.map((row) => row.session_id).sort(), expectedIds);
+    assert.equal(driver.slots[2].value, ebpfFails ? 'GenAI store unavailable' : null);
+
+    loading = load();
+    respond(false, false);
+    await loading;
+    assert.equal(driver.slots[0].value.length, 2);
+    assert.equal(driver.slots[2].value, null);
+  });
+}
+
 for (const [initialCount, refreshedCount, direction, expectedPage] of [
   [75, 20, '‹', 1],
   [150, 35, '‹', 2],
