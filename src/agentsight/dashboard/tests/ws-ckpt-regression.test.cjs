@@ -646,3 +646,50 @@ test('another pending rollback leaves this snapshot readable and blocks preparat
   assert.equal(button(tree, 'snapshot.confirm').props.disabled, true);
   assert.equal(find(tree, (node) => node.type === 'input'), undefined);
 });
+
+test('snapshot ordering compares mixed UTC precision by instant across pages', async () => {
+  const ordered = [
+    snapshot('whole', '2026-01-01T00:00:00Z'),
+    snapshot('milli', '2026-01-01T00:00:00.100Z'),
+    snapshot('micro', '2026-01-01T00:00:00.100001Z'),
+    snapshot('nano', '2026-01-01T00:00:00.100001001Z'),
+  ];
+  for (const split of [0, 1, 2, 3]) {
+    const pages = split === 0
+      ? [{ step_snapshots: { '1': ordered.slice().reverse() }, completeness: { next_cursor: null } }]
+      : [
+        { step_snapshots: { '1': ordered.slice(0, split) }, completeness: { next_cursor: 'more' } },
+        { step_snapshots: { '1': ordered.slice(split) }, completeness: { next_cursor: null } },
+      ];
+    const api = loadWsCkpt(async () => ({
+      trajectory: atif, scope, association: { revision: 'r1', as_of: 't1' }, ...pages.shift(),
+    }));
+    const result = await api.fetchWorkspaceSnapshots('session', 'fixture');
+    assert.deepEqual(result.step_snapshots['1'].map(row => row.id), ordered.map(row => row.id), `split=${split}`);
+  }
+});
+
+test('snapshot ordering retains submillisecond precision before using IDs for ties', async () => {
+  const api = loadWsCkpt(async () => ({
+    trajectory: atif, scope,
+    step_snapshots: {
+      '1': [
+        snapshot('a-nano-later', '2026-01-01T00:00:00.100001001Z'),
+        snapshot('z-micro-earlier', '2026-01-01T00:00:00.100001Z'),
+      ],
+      '2': [
+        snapshot('z-tie', '2026-01-01T00:00:00.100Z'),
+        snapshot('a-tie', '2026-01-01T00:00:00.100000000Z'),
+      ],
+      '3': [
+        snapshot('next-second', '2026-01-01T00:00:01Z'),
+        snapshot('previous-second', '2026-01-01T00:00:00.999999999Z'),
+      ],
+    },
+    completeness: { complete: true, next_cursor: null },
+  }));
+  const result = await api.fetchWorkspaceSnapshots('session', 'fixture');
+  assert.deepEqual(result.step_snapshots['1'].map(row => row.id), ['z-micro-earlier', 'a-nano-later']);
+  assert.deepEqual(result.step_snapshots['2'].map(row => row.id), ['a-tie', 'z-tie']);
+  assert.deepEqual(result.step_snapshots['3'].map(row => row.id), ['previous-second', 'next-second']);
+});

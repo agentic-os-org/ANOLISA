@@ -157,7 +157,8 @@ are not combined. If collected children are unavailable, the captured session re
 When a recorded ws-ckpt operation identifies a registered workspace, the ATIF viewer shows its
 path beside **Interaction trajectory** and attaches workspace snapshots to Agent Steps by
 timestamp. This includes snapshots created by other sessions or CLI users; a Step association
-does not identify the snapshot's creator. The server provides the association, and the viewer
+does not identify the snapshot's creator. Within each Step, snapshots appear oldest first;
+equal creation times are ordered by snapshot ID. The server provides the association, and the viewer
 checks that it describes the displayed trajectory. Local JSON imports and embedded child
 trajectories do not inherit the root's snapshot buttons. Unresolved workspaces or unavailable
 snapshot queries leave the existing trajectory view unchanged.
