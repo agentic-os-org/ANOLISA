@@ -144,6 +144,27 @@ fn read_direction_request_headers_use_their_own_direction() {
 }
 
 #[test]
+fn initial_request_fragment_with_sse_header_preserves_both_directions() {
+    for rw in [0, 1] {
+        let mut aggregator = Aggregator::new();
+        assert!(feed(&mut aggregator, rw, b"POST / HTTP/1.1\r\ndata: fixture\r\n").is_empty());
+        assert!(feed(&mut aggregator, rw, b"Content-Length: 2\r\n\r\n{}").is_empty());
+        let results = feed(
+            &mut aggregator,
+            1 - rw,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}",
+        );
+        let [AggregatedResult::HttpComplete(pair)] = results.as_slice() else {
+            panic!("initial request header was discarded for rw={rw}: {results:?}");
+        };
+        assert_eq!(pair.request.path, "/");
+        assert_eq!(pair.request.headers["data"], "fixture");
+        assert_eq!(pair.request.body(), b"{}");
+        assert!(!aggregator.has_pending());
+    }
+}
+
+#[test]
 fn early_response_preserves_the_response_without_inventing_a_request() {
     let mut aggregator = Aggregator::new();
     assert!(feed(&mut aggregator, 1, b"PO").is_empty());

@@ -109,12 +109,14 @@ impl HttpConnectionAggregator {
         true
     }
 
-    /// Original capture bytes owned by an incomplete request header block.
+    /// Original capture bytes that start or extend a request header block.
     pub(crate) fn accepts_request_header_bytes(&self, event: &SslEvent) -> bool {
-        self.connections
-            .peek(&ConnectionId::from_ssl_event(event))
-            .and_then(ConnectionState::pending_header_source)
-            .is_some_and(|source| source.rw == event.rw)
+        match self.connections.peek(&ConnectionId::from_ssl_event(event)) {
+            None | Some(ConnectionState::Idle) => could_start_request(&event.buf),
+            Some(state) => state
+                .pending_header_source()
+                .is_some_and(|source| source.rw == event.rw),
+        }
     }
 }
 
