@@ -19,6 +19,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+from swe_runner.agents.openclaw.identifiers import safe_session_component
 from swe_runner.trace_extraction.helpers import ExtractionError
 from swe_runner.trace_extraction.recording import record_openclaw_jsonl_traces_in_window
 from swe_runner.trace_extraction.sources import (
@@ -58,12 +59,12 @@ def resolve_openclaw_jsonl_trace_source(context: TraceSourceResolveContext) -> T
     metadata = context.metadata
     instance_ids = _resolve_instance_ids(metadata)
     session_ids = _resolve_session_ids(metadata)
-    profile_dirs = _resolve_profile_dirs(metadata)
 
     if context.run_metadata_path is not None and not session_ids:
         raise ExtractionError("OpenClaw JSONL trace collection from run metadata requires session_ids")
 
     profiles_root = _resolve_profiles_root(context)
+    profile_dirs = _resolve_profile_dirs(metadata, profiles_root)
 
     return OpenClawJsonlTraceSourcePlan(
         start_ns=context.start_ns,
@@ -103,15 +104,24 @@ def _resolve_session_ids(metadata: dict[str, object] | None) -> set[str] | None:
     return ids or None
 
 
-def _resolve_profile_dirs(metadata: dict[str, object] | None) -> list[Path] | None:
+def _resolve_profile_dirs(metadata: dict[str, object] | None, profiles_root: Path | None) -> list[Path] | None:
     if metadata is None:
         return None
     raw = metadata.get("openclaw_profile_dirs")
     if not isinstance(raw, dict):
         return None
-    dirs = (value for value in raw.values() if isinstance(value, str) and value)
-    paths = [Path(item) for item in dirs]
-    return paths or None
+    paths = {key: Path(value) for key, value in raw.items() if isinstance(value, str) and value}
+    if not paths:
+        return None
+    # Explicit directories suppress root discovery in the recorder. After a
+    # redo, a sibling case can still have a directory while the new attempt
+    # supplies only its session ID. Look in that case's run-local profile.
+    sessions = metadata.get("session_ids")
+    if profiles_root is not None and isinstance(sessions, dict):
+        for case, session in sessions.items():
+            if case not in paths and isinstance(case, str) and isinstance(session, str) and session:
+                paths[case] = profiles_root / safe_session_component(case)
+    return list(dict.fromkeys(paths.values()))
 
 
 register_trace_source_resolver(resolve_openclaw_jsonl_trace_source)

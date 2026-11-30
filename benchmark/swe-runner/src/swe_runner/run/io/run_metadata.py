@@ -135,8 +135,10 @@ def merge_run_metadata(existing: dict[str, Any] | None, current: dict[str, Any])
     if agent_names:
         merged["agent_names"] = agent_names
 
+    attempted = current.get("instance_ids")
+    replaced = {item for item in attempted if isinstance(item, str)} if isinstance(attempted, list) else set()
     for key in sorted(_run_metadata_mapping_keys(existing, current)):
-        metadata_mapping = _merge_metadata_mapping(existing.get(key), current.get(key))
+        metadata_mapping = _merge_metadata_mapping(existing.get(key), current.get(key), replaced)
         if metadata_mapping:
             merged[key] = metadata_mapping
     return merged
@@ -176,13 +178,14 @@ def _metadata_string_values(value: Any) -> list[str]:
 def _merge_metadata_mapping(
     old_value: Any,
     new_value: dict[str, str] | None,
+    replaced: set[str],
 ) -> dict[str, str] | None:
-    """Merge instance keyed metadata; later runs overwrite the same instance key."""
+    """Carry forward only unattempted cases, then install this attempt's evidence."""
     merged: dict[str, str] = {}
 
     if isinstance(old_value, dict):
         for raw_key, raw_item in old_value.items():
-            if isinstance(raw_key, str) and isinstance(raw_item, str) and raw_item:
+            if isinstance(raw_key, str) and raw_key not in replaced and isinstance(raw_item, str) and raw_item:
                 merged[raw_key] = raw_item
 
     if new_value:
