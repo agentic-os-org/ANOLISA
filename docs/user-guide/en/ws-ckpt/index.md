@@ -277,6 +277,12 @@ daemon cannot save the updated registration, the command exits with an error
 and retains the index. Fix the state directory write error, then run
 `ws-ckpt unregister -w <workspace>` to finish removing the registration.
 
+When `init` copies a workspace to the loop or cross-disk backend, and when
+`recover` copies it back, sparse files such as disk images can keep their small
+disk footprint on a destination that supports holes. Long runs of allocated
+zero bytes can also become holes. If an application relies on preallocated
+space, check the copy's allocated size before resuming writes.
+
 After interrupted initialization, choose the action that matches the remaining state:
 
 | State | Action |
