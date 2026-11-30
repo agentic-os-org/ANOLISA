@@ -224,6 +224,79 @@ test('mounted viewer follows URL target changes without reloading node navigatio
   assert.equal(viewer.calls.fetchAtifByConversation.length, 2);
 });
 
+test('session URL loads a collected trajectory when the captured store returns 500', async () => {
+  const viewer = renderViewerPage();
+  viewer.urlParams.set('type', 'session');
+  viewer.urlParams.set('id', 'collected');
+  for (const effect of viewer.render().effects) effect();
+
+  assert.deepEqual(viewer.calls.fetchAtifBySession[0].args, ['collected']);
+  viewer.calls.fetchAtifBySession[0].reject(
+    Object.assign(new Error('GenAI store unavailable'), { status: 500 }),
+  );
+  await settle();
+  assert.equal(viewer.calls.fetchTrajectoryAtif.length, 1);
+  assert.deepEqual(viewer.calls.fetchTrajectoryAtif[0].args, ['collected']);
+  viewer.calls.fetchTrajectoryAtif[0].resolve(atifDoc('collected'));
+  await settle();
+
+  assert.equal(viewer.driver.slots[4].value.session_id, 'collected');
+  assert.equal(viewer.driver.slots[5].value, false);
+  assert.equal(viewer.driver.slots[6].value, null);
+});
+
+test('session load preserves the captured error if the collected copy is missing', async () => {
+  const viewer = renderViewerPage();
+  const pending = viewer.handleLoad('session', 'missing');
+  viewer.calls.fetchAtifBySession[0].reject(
+    Object.assign(new Error('GenAI store unavailable'), { status: 500 }),
+  );
+  await settle();
+  assert.equal(viewer.calls.fetchTrajectoryAtif.length, 1);
+  viewer.calls.fetchTrajectoryAtif[0].reject(Object.assign(new Error('Missing'), { status: 404 }));
+  await pending;
+
+  assert.equal(viewer.driver.slots[4].value, null);
+  assert.equal(viewer.driver.slots[5].value, false);
+  assert.equal(viewer.driver.slots[6].value, 'GenAI store unavailable');
+});
+
+test('missing capture and collected copy still report that the session was not found', async () => {
+  const viewer = renderViewerPage();
+  const pending = viewer.handleLoad('session', 'missing');
+  viewer.calls.fetchAtifBySession[0].reject(Object.assign(new Error('Missing'), { status: 404 }));
+  await settle();
+  assert.equal(viewer.calls.fetchTrajectoryAtif.length, 1);
+  viewer.calls.fetchTrajectoryAtif[0].reject(Object.assign(new Error('Missing'), { status: 404 }));
+  await pending;
+
+  assert.equal(viewer.driver.slots[4].value, null);
+  assert.equal(viewer.driver.slots[6].value, 'atif.sessionNotFound');
+});
+
+test('session load uses a successful capture without requesting a collected copy', async () => {
+  const viewer = renderViewerPage();
+  const pending = viewer.handleLoad('session', 'captured');
+  const captured = { ...atifDoc('captured'), final_metrics: { total_prompt_tokens: 42 } };
+  viewer.calls.fetchAtifBySession[0].resolve(captured);
+  await pending;
+
+  assert.deepEqual(viewer.driver.slots[4].value, captured);
+  assert.equal(viewer.calls.fetchTrajectoryAtif.length, 0);
+});
+
+test('session load keeps non-fallback client errors without requesting a collected copy', async () => {
+  const viewer = renderViewerPage();
+  const pending = viewer.handleLoad('session', 'unavailable');
+  viewer.calls.fetchAtifBySession[0].reject(
+    Object.assign(new Error('Invalid session'), { status: 400 }),
+  );
+  await pending;
+
+  assert.equal(viewer.driver.slots[6].value, 'Invalid session');
+  assert.equal(viewer.calls.fetchTrajectoryAtif.length, 0);
+});
+
 test('explicit loads and successful imports do not trigger duplicate URL requests', async () => {
   const viewer = renderViewerPage();
   for (const effect of viewer.rendered.effects) effect();
