@@ -12,7 +12,6 @@ use asc_credential_store::{
 use asc_gateway_plan::{Plan, compile_scope};
 use asc_pap::{PapRepository, ScopePublication as Publication};
 use asc_policy_types::Validate as _;
-use asc_policy_types::binding::BindingStatus;
 use asc_policy_types::identifiers::{ResourceId, Revision};
 use asc_policy_types::scope::{PolicyReference, PreparedScope, ScopeStatus};
 use serde::Serialize;
@@ -1205,16 +1204,12 @@ impl GatewayService {
                 continue;
             }
             for (binding_id, attachment) in &domain.bindings {
-                let binding = match self.repository.get_binding(binding_id) {
-                    Ok(view) => view,
+                let snapshot = match self.repository.get_binding_snapshot(binding_id) {
+                    Ok(snapshot) => snapshot,
                     Err(asc_pap::PapError::NotFound) => continue,
                     Err(error) => return Err(error.into()),
                 };
-                if !matches!(
-                    binding.status.phase,
-                    BindingStatus::Applying | BindingStatus::Ready
-                ) || !Self::binding_matches(&binding.spec, scope, attachment)
-                {
+                if !Self::attachment_eligible(&snapshot, scope, attachment)? {
                     continue;
                 }
                 if let Err(fault) = self.check_pinned(inner, binding_id, attachment, domain.uid)? {

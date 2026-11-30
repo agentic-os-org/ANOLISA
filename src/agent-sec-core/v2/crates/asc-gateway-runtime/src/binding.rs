@@ -6,6 +6,7 @@ use std::sync::Arc;
 use asc_credential_store::ScopeId;
 use asc_gateway_plan::{GatewayBindingPlan, Plan};
 use asc_pap::{PapError, ScopeExecution};
+use asc_policy_repository::BindingStateSnapshot;
 use asc_policy_target_contracts::TargetDeploymentClient;
 use asc_policy_types::binding::{BindingStatus, PreparedBinding};
 use asc_policy_types::identifiers::ResourceId;
@@ -42,21 +43,45 @@ struct AttachmentPlan {
 }
 
 impl GatewayService {
-    pub(crate) fn binding_matches(
-        binding: &PreparedBinding,
+    pub(crate) fn attachment_eligible(
+        snapshot: &BindingStateSnapshot,
         scope: &PreparedScope,
         attachment: &Attachment,
-    ) -> bool {
-        binding.scope.scope_id == scope.scope_id
+    ) -> Result<bool, GatewayError> {
+        let binding = &snapshot.binding.spec;
+        // Only a running or ready automatic attachment can follow a new Scope projection.
+        let follows_projection = matches!(
+            snapshot.binding.status.phase,
+            BindingStatus::Applying | BindingStatus::Ready
+        ) && scope.automatic_backend().is_some()
+            && binding.policy.deployment.is_some();
+        let matches_scope = binding.scope.scope_id == scope.scope_id
             && binding.scope.selector == scope.selector
             && binding.scope.process == attachment.process
             && scope.policy_snapshots.iter().any(|policy| {
                 policy.uses_credentials()
                     && (*policy == binding.policy
-                        || (scope.automatic_backend().is_some()
-                            && binding.policy.deployment.is_some()
-                            && policy.policy_id == binding.policy.policy_id))
-            })
+                        || (follows_projection && policy.policy_id == binding.policy.policy_id))
+            });
+        if !matches_scope {
+            return Ok(false);
+        }
+        match snapshot.binding.status.phase {
+            BindingStatus::Applying | BindingStatus::Ready => Ok(true),
+            BindingStatus::PendingApply | BindingStatus::ApplyFailed => {
+                // A sibling can fail after Gateway has confirmed this revision's target.
+                let target = target_of(&cleanup_of(binding)?)?;
+                Ok(snapshot.deployments.iter().any(|deployment| {
+                    deployment.revision == binding.binding_revision
+                        && deployment.target == target
+                        && deployment.presence == Presence::Present
+                }))
+            }
+            BindingStatus::PendingDelete
+            | BindingStatus::Deleting
+            | BindingStatus::DeleteFailed
+            | BindingStatus::Deleted => Ok(false),
+        }
     }
     fn admitted_binding(
         &self,
@@ -187,16 +212,12 @@ impl GatewayService {
             if !attachment.cgroups().any(|path| path == cgroup) {
                 continue;
             }
-            let view = match self.repository.get_binding(binding_id) {
-                Ok(view) => view,
+            let snapshot = match self.repository.get_binding_snapshot(binding_id) {
+                Ok(snapshot) => snapshot,
                 Err(PapError::NotFound) => continue,
                 Err(error) => return Err(error.into()),
             };
-            if !matches!(
-                view.status.phase,
-                BindingStatus::Applying | BindingStatus::Ready
-            ) || !Self::binding_matches(&view.spec, &scope, attachment)
-            {
+            if !Self::attachment_eligible(&snapshot, &scope, attachment)? {
                 // A stale reference cannot veto another live canonical owner's group.
                 continue;
             }
@@ -395,16 +416,12 @@ impl GatewayService {
                 if observed.is_some_and(|(_, selected)| !selected.contains(&attachment.process)) {
                     continue;
                 }
-                let view = match self.repository.get_binding(binding_id) {
-                    Ok(view) => view,
+                let snapshot = match self.repository.get_binding_snapshot(binding_id) {
+                    Ok(snapshot) => snapshot,
                     Err(PapError::NotFound) => continue,
                     Err(error) => return Err(error.into()),
                 };
-                if !matches!(
-                    view.status.phase,
-                    BindingStatus::Applying | BindingStatus::Ready
-                ) || !Self::binding_matches(&view.spec, &scope, attachment)
-                {
+                if !Self::attachment_eligible(&snapshot, &scope, attachment)? {
                     continue;
                 }
                 let recovered: Result<Vec<ProcessIdentity>, GatewayError> = (|| {
@@ -648,19 +665,15 @@ impl GatewayService {
             if binding_id != &binding.binding_id
                 && old.cgroups().any(|path| plan.cgroups.contains(path))
             {
-                let view = self.repository.get_binding(binding_id)?;
-                if !matches!(
-                    view.status.phase,
-                    BindingStatus::Applying | BindingStatus::Ready
-                ) || !Self::binding_matches(&view.spec, scope, old)
-                {
+                let snapshot = self.repository.get_binding_snapshot(binding_id)?;
+                if !Self::attachment_eligible(&snapshot, scope, old)? {
                     return Err(GatewayError::new(
                         GatewayErrorKind::Conflict,
                         "overlapping Binding is not canonical or executable",
                     ));
                 }
                 self.verify_pinned(inner, binding_id, old, plan.uid)?;
-                plan.existing.push((view.spec, old.clone()));
+                plan.existing.push((snapshot.binding.spec, old.clone()));
             }
         }
         for path in &plan.cgroups {
@@ -682,13 +695,8 @@ impl GatewayService {
     ) -> Result<(), GatewayError> {
         self.admitted_binding(binding)?;
         for (spec, old) in &plan.existing {
-            let view = self.repository.get_binding(&spec.binding_id)?;
-            if view.spec != *spec
-                || !matches!(
-                    view.status.phase,
-                    BindingStatus::Applying | BindingStatus::Ready
-                )
-                || !Self::binding_matches(&view.spec, scope, old)
+            let snapshot = self.repository.get_binding_snapshot(&spec.binding_id)?;
+            if snapshot.binding.spec != *spec || !Self::attachment_eligible(&snapshot, scope, old)?
             {
                 return Err(GatewayError::new(
                     GatewayErrorKind::Conflict,

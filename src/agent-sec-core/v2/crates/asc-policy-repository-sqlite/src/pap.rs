@@ -537,9 +537,9 @@ impl PapRepository for SqlitePolicyRepository {
         })
         .map_err(RepositoryError::pap)
     }
-    fn get_binding(&self, key: &ResourceId) -> Result<BindingView, PapError> {
+    fn get_binding_snapshot(&self, key: &ResourceId) -> Result<BindingStateSnapshot, PapError> {
         self.access(false, |tx| {
-            Ok(read_binding(tx, key)?.ok_or(PapError::NotFound)?.binding)
+            read_binding(tx, key)?.ok_or(PapError::NotFound.into())
         })
         .map_err(RepositoryError::pap)
     }
