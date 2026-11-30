@@ -129,6 +129,10 @@ claw-eval/traces/openclaw_<YY-MM-DD-HH-MM>-<unique-suffix>/
 └── batch_summary.json     # 聚合汇总
 ```
 
+使用 `python -m ce_runner.grader_runner --trace TRACE --task-yaml TASK` 重新评分时，
+任务 YAML 的 `task_id` 必须与 trace 头部一致。两者不一致时会报告两个 ID 并保留原 trace。
+重新评分失败且 trace 文件未被替换时，运行器会将本次评分记录为失败，原分数仍保存在文件中。
+
 评分时先在目标文件旁完整写入 UTF-8 trace，再替换原文件。序列化、写入或
 替换失败时保留原 trace 并返回错误，便于重试评分，同时保留既有权限和符号
 链接目标。这保证本地文件系统上读者看到完整的旧文件或新文件，不保证断电

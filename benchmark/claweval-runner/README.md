@@ -131,6 +131,11 @@ claw-eval/traces/openclaw_<YY-MM-DD-HH-MM>-<unique-suffix>/
 └── batch_summary.json     # Aggregate summary
 ```
 
+When regrading with `python -m ce_runner.grader_runner --trace TRACE --task-yaml TASK`,
+the task YAML must match the `task_id` in the trace header. A mismatch reports
+both IDs and preserves the trace. If a regrade fails without replacing the trace,
+the runner reports the failure instead of using the previous score.
+
 Grading stages the complete UTF-8 trace beside the destination before replacing
 it. Serialization, write or replacement failures leave the previous trace intact
 and report an error so grading can be retried. Existing permissions and symlink
