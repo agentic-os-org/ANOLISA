@@ -5,7 +5,7 @@
 use std::ffi::CString;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -118,16 +118,53 @@ fn assert_metadata(path: &Path) {
     );
 }
 
+const IMAGE_SIZE: u64 = 16 * 1024 * 1024;
+
+fn prepare_sparse_image(path: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(path)?;
+    let image = std::fs::File::create(path.join("disk.img"))?;
+    image.set_len(IMAGE_SIZE)?;
+    image.write_all_at(PAYLOAD, IMAGE_SIZE / 2)?;
+    // Only exercise allocation when this filesystem can actually store holes.
+    if image.metadata()?.blocks() * 512 >= IMAGE_SIZE / 2 {
+        return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
+    }
+    Ok(())
+}
+
+fn assert_sparse_image(path: &Path) {
+    let image = std::fs::File::open(path.join("disk.img")).unwrap();
+    let metadata = image.metadata().unwrap();
+    assert_eq!(metadata.len(), IMAGE_SIZE);
+    let mut data = vec![0; PAYLOAD.len()];
+    image.read_exact_at(&mut data, IMAGE_SIZE / 2).unwrap();
+    assert_eq!(data, PAYLOAD);
+    // Allow filesystem allocation granularity without accepting a dense copy.
+    let allocated = metadata.blocks() * 512;
+    assert!(
+        allocated < IMAGE_SIZE / 2,
+        "disk.img occupies {allocated} bytes"
+    );
+}
+
 fn executable(path: &Path, contents: &str) {
     std::fs::write(path, contents).unwrap();
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-fn run_cases(test_name: &str, fail_copy: bool) {
+fn run_cases(
+    test_name: &str,
+    fail_copy: bool,
+    prepare: fn(&Path) -> io::Result<()>,
+    verify: fn(&Path),
+) {
     if let Some(root) = std::env::var_os(CASE_ROOT) {
-        tokio::runtime::Runtime::new()
-            .unwrap()
-            .block_on(run_case(PathBuf::from(root), fail_copy));
+        tokio::runtime::Runtime::new().unwrap().block_on(run_case(
+            PathBuf::from(root),
+            fail_copy,
+            prepare,
+            verify,
+        ));
         return;
     }
 
@@ -140,9 +177,9 @@ fn run_cases(test_name: &str, fail_copy: bool) {
         return;
     }
     let probe = tempfile::tempdir().unwrap();
-    if let Err(error) = prepare_workspace(&probe.path().join("probe")) {
+    if let Err(error) = prepare(&probe.path().join("probe")) {
         if matches!(error.raw_os_error(), Some(libc::EOPNOTSUPP | libc::ENOSYS)) {
-            eprintln!("SKIP {test_name}: filesystem lacks xattr/ACL support: {error}");
+            eprintln!("SKIP {test_name}: filesystem cannot represent the fixture: {error}");
             return;
         }
         panic!("metadata fixture failed: {error}");
@@ -197,7 +234,12 @@ esac
     }
 }
 
-async fn run_case(root: PathBuf, fail_copy: bool) {
+async fn run_case(
+    root: PathBuf,
+    fail_copy: bool,
+    prepare: fn(&Path) -> io::Result<()>,
+    verify: fn(&Path),
+) {
     let backend: Box<dyn StorageBackend> =
         if std::env::var("WS_CKPT_METADATA_TEST_BACKEND").unwrap() == "loop" {
             Box::new(BtrfsLoopBackend::new(
@@ -216,18 +258,18 @@ async fn run_case(root: PathBuf, fail_copy: bool) {
     let snapshots = backend.snapshots_root().join("ws-metadata");
     let operation = std::env::var("WS_CKPT_METADATA_TEST_OPERATION").unwrap();
     if operation == "recover" {
-        prepare_workspace(&live).unwrap();
+        prepare(&live).unwrap();
         std::fs::create_dir_all(snapshots.join("retained-snapshot")).unwrap();
         std::fs::write(snapshots.join("retained-snapshot/data"), PAYLOAD).unwrap();
         std::os::unix::fs::symlink(&live, &workspace).unwrap();
     } else {
-        prepare_workspace(&workspace).unwrap();
+        prepare(&workspace).unwrap();
         let result = backend
             .init_workspace(workspace.to_str().unwrap(), "ws-metadata")
             .await;
         if fail_copy {
             assert!(result.is_err());
-            assert_metadata(&workspace);
+            verify(&workspace);
             assert!(!live.exists());
             return;
         }
@@ -241,7 +283,7 @@ async fn run_case(root: PathBuf, fail_copy: bool) {
             .await;
         if fail_copy {
             assert!(result.is_err());
-            assert_metadata(&live);
+            verify(&live);
             assert_eq!(
                 std::fs::read(snapshots.join("retained-snapshot/data")).unwrap(),
                 PAYLOAD
@@ -252,15 +294,35 @@ async fn run_case(root: PathBuf, fail_copy: bool) {
         assert!(!live.exists());
         assert!(!snapshots.exists());
     }
-    assert_metadata(&workspace);
+    verify(&workspace);
 }
 
 #[test]
 fn rsync_workspace_copies_preserve_metadata() {
-    run_cases("rsync_workspace_copies_preserve_metadata", false);
+    run_cases(
+        "rsync_workspace_copies_preserve_metadata",
+        false,
+        prepare_workspace,
+        assert_metadata,
+    );
 }
 
 #[test]
 fn failed_rsync_preserves_source_metadata() {
-    run_cases("failed_rsync_preserves_source_metadata", true);
+    run_cases(
+        "failed_rsync_preserves_source_metadata",
+        true,
+        prepare_workspace,
+        assert_metadata,
+    );
+}
+
+#[test]
+fn rsync_workspace_copies_keep_images_sparse() {
+    run_cases(
+        "rsync_workspace_copies_keep_images_sparse",
+        false,
+        prepare_sparse_image,
+        assert_sparse_image,
+    );
 }
