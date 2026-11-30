@@ -397,7 +397,8 @@ def cleanup_session(session_file: str, session_id: str = ""):
                 pass
 
 
-def cleanup_config(context=None, config_path: str = None, skip_dirs: bool = False):
+def cleanup_config(context=None, config_path: str = None, skip_dirs: bool = False,
+                   *, preserve_session_file: str | None = None):
     """Remove task agents and clean up generated files.
 
     If *context* is provided (ToolInjectionContext from configure_tools),
@@ -450,12 +451,16 @@ def cleanup_config(context=None, config_path: str = None, skip_dirs: bool = Fals
             cleanup_task_skill(task_id)
 
         if not skip_dirs:
+            # A failed archive may leave the only raw transcript under an agent.
+            retained = Path(preserve_session_file).resolve() if preserve_session_file else None
             agents_root = Path(cleanup_path).parent / "agents"
             workspace_root = Path(cleanup_path).parent
             for aid in removed_ids:
                 agent_dir = agents_root / aid.lower()
                 workspace_dir = workspace_root / f"workspace-{aid.lower()}"
                 for d in (agent_dir, workspace_dir):
+                    if retained is not None and retained.is_relative_to(d.resolve()):
+                        continue
                     if d.is_dir():
                         shutil.rmtree(d, ignore_errors=True)
     except Exception:
