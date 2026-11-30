@@ -605,6 +605,9 @@ If a bare-principal statement can match both a file action and either `process.s
 qualify its principal or split it into statements with explicit actions. PAP checks
 this on every Policy create or update, including single-statement Policies.
 
+File `forbid` statements can carry a nonempty `@id("label")`. The label stays in
+the source and has no effect on file protection.
+
 A mixed Policy can produce automatic Scopes and a separate manually pinned assignment.
 An HTTP restriction scoped to `SecCore::HttpEndpoint` stays in the Gateway view even
 when its action is unconstrained. A manual file Binding can apply its file rules

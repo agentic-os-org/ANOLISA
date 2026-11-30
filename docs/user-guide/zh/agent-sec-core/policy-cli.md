@@ -492,6 +492,8 @@ PAP 按每条语句的主体条件决定部署位置。
 如果一条裸主体语句既能匹配文件动作，又能匹配 `process.spawn` 或 `network.use`，请限定主体，
 或拆成动作明确的多条语句。PAP 在创建和更新 Policy 时逐条检查，单独保存的语句也适用。
 
+文件 `forbid` 语句可以带非空的 `@id("label")`。标签保留在源策略中，不影响文件保护。
+
 一份混合策略可以产生自动 Scope，也可以将其中的裸规则手工绑定。
 即使 `action` 使用通配，限定到 `SecCore::HttpEndpoint` 的 HTTP 规则也归入 Gateway 视图。
 手工文件 Binding 可以独立下发文件规则。Scope 包含凭据授权时，Gateway 会检查完整的网络视图，

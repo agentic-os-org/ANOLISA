@@ -63,10 +63,13 @@ fn mixed_file_rules_pin_only_the_bare_statement_for_manual_assignment() {
             forbid(principal, action == SecCore::Action::"file.write", resource is SecCore::File)
             when { resource.path == "/work/A" &&
                    context.input.operation == SecCore::WriteOperation::"delete" };"#;
+        let type_only = r#"@id("subject-only")
+            forbid(principal is SecCore::Subject, action == SecCore::Action::"file.read", resource is SecCore::File)
+            when { resource.path == "/work/C" && context.input.program == "/bin/cat" };"#;
         policy.text = if add_targeted_rule {
-            format!("{subjectless}\n{}", policy.text)
+            format!("{subjectless}\n{}\n{type_only}", policy.text)
         } else {
-            subjectless.into()
+            format!("{subjectless}\n{type_only}")
         };
         let saved = pap
             .create_policy("file restrictions", &PolicySource::Cedar(policy))
@@ -87,6 +90,7 @@ fn mixed_file_rules_pin_only_the_bare_statement_for_manual_assignment() {
         };
         assert!(source.text.contains("/work/A"));
         assert!(!source.text.contains("/work/B"));
+        assert!(!source.text.contains("/work/C"));
         let scopes = pap.list_scopes(10, 0).unwrap().items;
         assert_eq!(scopes.len(), usize::from(add_targeted_rule));
         if let Some(scope) = scopes.first() {

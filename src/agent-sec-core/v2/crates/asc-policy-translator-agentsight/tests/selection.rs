@@ -22,7 +22,8 @@ fn qoder_fragment_compiles_with_operation_specific_deviations() {
     let source = CedarPolicySource {
         schema: embedded_reference(),
         text:
-            r#"forbid(principal,action == SecCore::Action::"file.write",resource is SecCore::File)
+            r#"@id("reports")
+            forbid(principal is SecCore::Subject,action == SecCore::Action::"file.write",resource is SecCore::File)
             when { principal has agentType && principal.agentType == "qoder" }
             when { resource.path == "/work/reports" || resource.path like "/work/reports/*" }
             when { context.input.operation == SecCore::WriteOperation::"write" ||
@@ -43,6 +44,7 @@ fn qoder_fragment_compiles_with_operation_specific_deviations() {
     let operations: Vec<_> = branches.iter().map(|b| b.operation.as_str()).collect();
     assert_eq!(operations, ["write", "delete"]);
     assert!(cedar.contains("qoder") && !cedar.contains("rename"));
+    assert!(cedar.contains(r#"@id("reports")"#));
     assert_eq!(selected.deviations.len(), 2);
     assert!(
         selected
