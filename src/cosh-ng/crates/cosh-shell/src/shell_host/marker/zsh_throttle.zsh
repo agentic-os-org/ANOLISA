@@ -44,7 +44,9 @@ _cosh_memory_overage() {
   local dir="${_COSH_CGROUP_DIR-}"
   if [[ -z "$dir" ]]; then
     local line=""
-    IFS= read -r line < /proc/self/cgroup 2>/dev/null || true
+    if [[ -r /proc/self/cgroup ]]; then
+      { IFS= read -r line < /proc/self/cgroup; } 2>/dev/null || true
+    fi
     local rel="${line#0::}"
     if [[ "$rel" == /* && "$rel" != "/" && -r "/sys/fs/cgroup${rel}/memory.high" ]]; then
       dir="/sys/fs/cgroup${rel}"
