@@ -4,8 +4,10 @@ import json
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import pytest
 from agent_sec_cli.observability.session_report import (
     SessionReport,
+    _parse_metrics,
     build_session_report,
     format_text,
 )
@@ -34,11 +36,29 @@ def _fake_run(rid="run-1", start=1000.0, end=1020.0, preview="hello", events=3):
     return r
 
 
-def _fake_event(hook, metrics=None):
+def _fake_event(hook, metrics=None, raw_metrics_json=None):
     e = MagicMock()
     e.hook = hook
-    e.metrics_json = json.dumps(metrics or {})
+    e.metrics_json = (
+        raw_metrics_json if raw_metrics_json is not None else json.dumps(metrics or {})
+    )
     return e
+
+
+class TestParseMetrics:
+    def test_object_payload_passes_through(self):
+        assert _parse_metrics('{"request_payload_bytes": 5}') == {
+            "request_payload_bytes": 5
+        }
+
+    @pytest.mark.parametrize("raw", ["null", "[1, 2]", "42", '"metrics"', "true"])
+    def test_non_object_payload_returns_empty_dict(self, raw):
+        assert _parse_metrics(raw) == {}
+
+    def test_missing_or_invalid_payload_returns_empty_dict(self):
+        assert _parse_metrics(None) == {}
+        assert _parse_metrics("") == {}
+        assert _parse_metrics("{not json") == {}
 
 
 class TestBuildSessionReport:
@@ -68,6 +88,22 @@ class TestBuildSessionReport:
         assert rpt.tool_breakdown == {"run_shell_command": 2, "read_file": 1}
         assert rpt.turn_count == 3
         assert rpt.security_hint == "security-events DB not found"
+
+    def test_non_object_metrics_are_skipped(self):
+        reader = MagicMock()
+        reader.list_sessions.return_value = [_fake_session()]
+        reader.list_runs.return_value = [_fake_run()]
+        reader.list_events.return_value = [
+            _fake_event("after_llm_call", raw_metrics_json="null"),
+            _fake_event("after_llm_call", raw_metrics_json="[1, 2]"),
+            _fake_event("before_tool_call", raw_metrics_json="42"),
+            _fake_event("before_tool_call", raw_metrics_json='"tool"'),
+        ]
+        rpt = build_session_report("sess-1", reader)
+        assert rpt.llm_calls == 2
+        assert rpt.request_bytes == 0
+        assert rpt.response_bytes == 0
+        assert rpt.tool_breakdown == {"unknown": 2}
 
     def test_security_verdicts(self):
         reader = MagicMock()
