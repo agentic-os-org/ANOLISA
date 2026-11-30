@@ -29,7 +29,7 @@ use crate::protocol::{
     ShellControlRequest,
 };
 use crate::provider::{
-    ContentGenerator, GenerateConfig, GenerateEvent, Message, MAX_TOOL_CALL_INDEX,
+    ContentGenerator, GenerateConfig, GenerateEvent, GenerateStream, Message, MAX_TOOL_CALL_INDEX,
 };
 use crate::tool::ask_user_question;
 use crate::tool::{
@@ -81,6 +81,8 @@ pub struct CoshCore {
     pub compaction: CompactionRuntime,
     pub model: String,
     session_resumed: bool,
+    session_auth_generation: Option<u64>,
+    session_auth_domain: Option<String>,
     pub shell_context: Option<ShellContext>,
     project_root: PathBuf,
     workspace: SessionWorkspace,
@@ -104,6 +106,7 @@ pub struct CoshCore {
     pub client_capabilities: ClientControlCapabilities,
     pub(crate) trial_access: Option<Arc<provider_access::TrialAccess>>,
     pub(crate) trial_identity_provider: Option<(String, Arc<dyn ContentGenerator>)>,
+    pub(crate) oauth_provider: Option<(u64, String, Arc<dyn ContentGenerator>)>,
     // One-shot mode shortens only this fallback; explicit overrides and
     // receipt-based handoff keep their existing semantics.
     approval_response_timeout_default: Duration,
@@ -130,6 +133,37 @@ impl CoshCore {
 
     pub(crate) fn set_session_resumed(&mut self, resumed: bool) {
         self.session_resumed = resumed;
+    }
+
+    pub(crate) fn session_auth_generation(&self) -> Option<u64> {
+        self.session_auth_generation
+    }
+
+    pub(crate) fn restore_session_auth_generation(&mut self, generation: Option<u64>) {
+        self.session_auth_generation = generation;
+    }
+
+    pub(crate) fn session_auth_domain(&self) -> Option<&str> {
+        self.session_auth_domain.as_deref()
+    }
+
+    pub(crate) fn restore_session_auth_domain(&mut self, domain: Option<String>) {
+        self.session_auth_domain = domain;
+    }
+
+    fn admit_auth_generation(&mut self) -> Result<(), String> {
+        let (current, domain) = crate::auth::oauth::history_admission(
+            self.session_auth_generation,
+            self.session_auth_domain.as_deref(),
+            self.provider.as_ref(),
+            &self.config,
+        )
+        .map_err(|error| format!("provider_access:{}", error.code()))?;
+        if self.session_auth_generation.is_none() {
+            self.session_auth_generation = current;
+            self.session_auth_domain = domain;
+        }
+        Ok(())
     }
 
     pub(crate) fn use_one_shot_approval_timeout(&mut self) {
@@ -474,6 +508,14 @@ impl CoshCore {
         R: AsyncBufReadExt + Unpin,
     {
         self.approval_timed_out.store(false, Ordering::SeqCst);
+        if self.session_auth_generation.is_none()
+            && (self.compaction.state().is_some()
+                || self.messages.iter().any(|message| message.role != "system"))
+            && (self.provider.auth_generation().is_some()
+                || crate::auth::oauth::current_generation(&self.config).is_some())
+        {
+            return Err("provider_access:Cosh.OAuth.GenerationChanged".into());
+        }
         self.bind_current_extension_snapshot();
         let _generation_pin = self.extension_generation.pin();
         // Generate a unique run_id for this agent run.
@@ -670,6 +712,7 @@ impl CoshCore {
         let mut invalid_arguments = InvalidArgumentStreak::default();
 
         for _turn in 0..max_turns {
+            self.admit_auth_generation()?;
             // ─── Context preflight (every provider call, incl. tool loop) ───
             // The loop top is always a complete model/tool exchange boundary
             // with no pending approval or user question, so an emergency
@@ -770,14 +813,35 @@ impl CoshCore {
             self.metrics.api_requests += 1;
             let api_start = Instant::now();
 
-            let stream_result = provider_access::drive(
-                trial_access.as_ref(),
-                self.provider
-                    .generate(&msgs_with_system, turn_tool_decls, &generate_config),
-                reader,
-                writer,
+            let generation_failure = crate::auth::oauth::history_admission(
+                self.session_auth_generation,
+                self.session_auth_domain.as_deref(),
+                self.provider.as_ref(),
+                &self.config,
             )
-            .await;
+            .err()
+            .map(|error| crate::provider::ProviderFailure {
+                code: error.code().into(),
+                kind: crate::provider::ProviderFailureKind::Identity,
+                dispatch: crate::provider::DispatchState::NotDispatched,
+                request_id: None,
+            });
+            let request: std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<GenerateStream, String>> + Send>,
+            > = match generation_failure {
+                Some(failure) => Box::pin(async move {
+                    Ok(Box::pin(futures::stream::once(async move {
+                        GenerateEvent::ProviderFailure(failure)
+                    })) as GenerateStream)
+                }),
+                None => Box::pin(self.provider.generate(
+                    &msgs_with_system,
+                    turn_tool_decls,
+                    &generate_config,
+                )),
+            };
+            let stream_result =
+                provider_access::drive(trial_access.as_ref(), request, reader, writer).await;
 
             let mut stream = match stream_result {
                 Ok(s) => s,

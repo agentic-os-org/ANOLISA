@@ -58,6 +58,7 @@ pub(crate) struct Session {
     /// Guide-lifetime gate: kinds whose earlier result stayed unknown. Reading
     /// current state stays allowed; only re-submitting that kind is held.
     pub(crate) blocked_writes: std::collections::BTreeSet<super::result::ActionKind>,
+    pub(crate) oauth_pending_commit: crate::auth::oauth_task::PendingCommit,
     pub(crate) ai: Reading<GuideAuthSummary>,
     pub(crate) ai_loading: bool,
     pub(crate) ai_rx: Option<std::sync::mpsc::Receiver<(u64, Reading<GuideAuthSummary>)>>,
@@ -88,6 +89,7 @@ impl Session {
             message: None,
             login_guidance: false,
             blocked_writes: std::collections::BTreeSet::new(),
+            oauth_pending_commit: Default::default(),
             ai: Reading::Unknown,
             ai_loading: false,
             ai_rx: None,
@@ -185,6 +187,7 @@ impl Session {
     /// Re-read state after the finite auth task returns and report what it
     /// actually changed. Facts come from the task, never from the exit path.
     pub(crate) fn finish_ai_task(&mut self, outcome: super::result::TaskOutcome) {
+        self.oauth_pending_commit = outcome.oauth_pending_commit.clone();
         self.blocked_writes.extend(outcome.unknown_kinds());
         self.reload();
         self.start_ai_load();

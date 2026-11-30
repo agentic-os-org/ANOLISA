@@ -40,6 +40,7 @@ pub(crate) fn run(
     adapter: &AdapterInstance,
     language: Language,
     blocked_writes: std::collections::BTreeSet<crate::runtime::guide::result::ActionKind>,
+    pending_commit: super::oauth_task::PendingCommit,
 ) -> TaskExit {
     let stdout = io::stdout();
     let mut handle = stdout.lock();
@@ -54,6 +55,7 @@ pub(crate) fn run(
         adapter,
         language,
         blocked_writes,
+        pending_commit,
         &mut output,
     );
     let _ = output.flush();
@@ -86,6 +88,7 @@ fn run_loop<W: Write>(
     adapter: &AdapterInstance,
     language: Language,
     blocked_writes: std::collections::BTreeSet<crate::runtime::guide::result::ActionKind>,
+    pending_commit: super::oauth_task::PendingCommit,
     output: &mut W,
 ) -> TaskExit {
     let mut state = InlineState {
@@ -96,6 +99,7 @@ fn run_loop<W: Write>(
     // Inherited before any load or render, so a reopened management task never
     // offers a write whose earlier result is still unconfirmed.
     state.auth.blocked_writes = blocked_writes;
+    state.auth.outcome.oauth_pending_commit = pending_commit;
     let mut card = AuthCardInput::default();
     let mut event_index = 0usize;
     let mut terminal_lost = false;
@@ -104,7 +108,9 @@ fn run_loop<W: Write>(
     let mut undersized = false;
 
     if let Err(error) = trigger_auth_from_slash(adapter, &mut state, output) {
-        return failed(format!("auth open: {error}"));
+        let mut exit = failed(format!("auth open: {error}"));
+        exit.outcome.oauth_pending_commit = state.auth.outcome.oauth_pending_commit.clone();
+        return exit;
     }
 
     'task: loop {
@@ -226,6 +232,7 @@ fn run_loop<W: Write>(
         let was_pending = submission_pending(&state);
         if let Err(error) = crate::auth::ecs_poll::poll(adapter, &mut state, output)
             .and_then(|()| crate::auth::trial::poll(adapter, &mut state, output))
+            .and_then(|()| crate::auth::oauth_task::poll(&mut state, output))
         {
             state.auth.outcome.reason = EndReason::Failed;
             state.auth.outcome.error = Some(format!("auth task: {error}"));
@@ -380,7 +387,9 @@ pub(super) fn retire_ecs_for_reload<W: Write>(
 /// Cancels what can still be cancelled and reaps what this task owns before
 /// the wizard takes the terminal back.
 fn converge<W: Write>(state: &mut InlineState, output: &mut W) {
-    let in_flight = state.auth.ecs.is_some() || state.auth.ecs_trial.preference_job.is_some();
+    let in_flight = state.auth.ecs.is_some()
+        || state.auth.ecs_trial.preference_job.is_some()
+        || state.auth.oauth_task.is_some();
     let reason = state.auth.outcome.reason;
     let error = state.auth.outcome.error.clone();
     // Only an abandoned task is cancelled. A user who chose "finish and return"

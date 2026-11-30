@@ -25,6 +25,8 @@ mod audit_system_config;
 mod auth;
 #[path = "raw_cli/auth_ecs.rs"]
 mod auth_ecs;
+#[path = "raw_cli/auth_oauth.rs"]
+mod auth_oauth;
 #[path = "raw_cli/cancellation.rs"]
 mod cancellation;
 #[path = "raw_cli/compaction.rs"]

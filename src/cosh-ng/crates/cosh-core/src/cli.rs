@@ -273,6 +273,9 @@ pub struct CliArgs {
     #[arg(long)]
     pub registry: bool,
 
+    #[arg(long, hide = true, value_parser = ["browser"])]
+    pub(crate) oauth_login_task: Option<String>,
+
     /// Enable cosh-shell backed terminal output evidence tool
     #[arg(long)]
     pub enable_shell_evidence_tool: bool,
