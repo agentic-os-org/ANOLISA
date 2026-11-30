@@ -450,6 +450,11 @@ error pointing to the SQLite reader, even when other profiles contain JSONL.
 Concurrent recorders targeting the same instance reserve distinct `traceN.json` files;
 an existing trace is never overwritten when another writer chooses the same number.
 
+When using run metadata, an explicit `--openclaw-profiles-dir` takes precedence
+over recorded per-profile directory paths. Use it to collect relocated or
+replacement profiles while retaining the recorded session identity selection.
+Without the override, recorded profile directories remain authoritative.
+
 Analyze existing traces:
 
 ```bash

@@ -436,6 +436,10 @@ reader，避免其他 profile 的 JSONL 让不完整的导出看起来正常。
 多个 recorder 并发记录同一实例时会独占创建不同的 `traceN.json` 文件；
 即使其他写入者选择了相同编号，也不会覆盖已有 trace。
 
+使用 run metadata 时，显式 `--openclaw-profiles-dir` 优先于记录中的逐 profile
+目录路径。可用它收集迁移或替换后的 profile，并保留已记录的会话身份选择。
+不显式覆盖时，仍以记录中的 profile 目录为准。
+
 分析已有 trace：
 
 ```bash
