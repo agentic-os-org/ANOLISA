@@ -216,6 +216,21 @@ class TestVerifySkillsDir(unittest.TestCase):
             with self.assertRaisesRegex(PermissionError, "denied"):
                 verify_skills_dir(str(root), [])
 
+    def test_dangling_symlink_entry_is_skipped(self):
+        root = Path(self.tmpdir) / "skills"
+        (root / "real-skill").mkdir(parents=True)
+        os.symlink("/nonexistent/target", str(root / "broken-link"))
+
+        with patch(
+            "agent_sec_cli.asset_verify.verifier.verify_skill",
+            side_effect=ErrManifestMissing("real-skill"),
+        ):
+            results = verify_skills_dir(str(root), [])
+
+        self.assertEqual(results["checked"], 1)
+        self.assertEqual(results["passed"], [])
+        self.assertEqual([item["name"] for item in results["failed"]], ["real-skill"])
+
     def test_visible_entry_stat_io_error_is_an_operation_error(self):
         root = Path(self.tmpdir) / "skills"
         (root / "candidate").mkdir(parents=True)
