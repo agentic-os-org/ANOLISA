@@ -550,10 +550,9 @@ def convert_session_to_trace(
         if msg.get("role") != "assistant":
             continue
         content = msg.get("content", [])
-        for block in content:
-            if block.get("type") == "text" and block.get("text", "").strip():
-                final_text = block["text"].strip()
-                break
+        final_text = "\n".join(
+            block.get("text", "") for block in content if block.get("type") == "text"
+        ).strip()
         if final_text:
             break
 
