@@ -1,0 +1,93 @@
+# Copyright 2026 Alibaba Cloud
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""A failed read must not replace predictions from an earlier run."""
+
+import json
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+from swe_runner.common.models import AgentResult, InstanceResult, Prediction, SWEInstance
+from swe_runner.run.io.output_store import RunOutputStore
+
+
+def test_read_error_preserves_existing_predictions_and_allows_retry(tmp_path: Path) -> None:
+    store = RunOutputStore(tmp_path)
+    old = Prediction(instance_id="old", model_name_or_path="test", model_patch="old patch")
+    new = Prediction(instance_id="new", model_name_or_path="test", model_patch="new patch")
+    store.write_prediction(old)
+    original = store.predictions_path.read_bytes()
+
+    with (
+        patch.object(Path, "read_text", side_effect=PermissionError("transient read failure")),
+        pytest.raises(PermissionError, match="transient read failure"),
+    ):
+        store.write_prediction(new)
+
+    assert store.predictions_path.read_bytes() == original
+    assert not (tmp_path / "preds.json.tmp").exists()
+    store.write_prediction(new)
+    assert set(json.loads(store.predictions_path.read_text(encoding="utf-8"))) == {"old", "new"}
+
+
+def test_inaccurate_existence_probe_does_not_hide_read_errors(tmp_path: Path) -> None:
+    store = RunOutputStore(tmp_path)
+    prediction = Prediction(instance_id="new", model_name_or_path="test", model_patch="patch")
+    store.predictions_path.write_text('{"old": {}}', encoding="utf-8")
+
+    with (
+        patch.object(Path, "exists", return_value=False),
+        patch.object(Path, "read_text", side_effect=PermissionError("cannot read predictions")),
+        pytest.raises(PermissionError, match="cannot read predictions"),
+    ):
+        store.write_prediction(prediction)
+
+    assert store.predictions_path.read_text(encoding="utf-8") == '{"old": {}}'
+
+
+def test_failed_prediction_write_does_not_mark_new_instance_as_attempted(tmp_path: Path) -> None:
+    store = RunOutputStore(tmp_path)
+    store.predictions_path.write_text('{"old": {}}', encoding="utf-8")
+    instance = SWEInstance(
+        instance_id="new", repo="example/repo", version="1", base_commit="abc",
+        problem_statement="test", patch="", test_patch="",
+    )
+    result = InstanceResult(
+        instance=instance,
+        prediction=Prediction(instance_id="new", model_name_or_path="test", model_patch="patch"),
+        agent_result=AgentResult(raw_output="", patch="patch", success=True, duration_seconds=1),
+        success=True,
+    )
+
+    with (
+        patch.object(Path, "read_text", side_effect=PermissionError("cannot read predictions")),
+        pytest.raises(PermissionError),
+    ):
+        store.save_instance_result(result)
+
+    assert "new" not in store.load_attempted_instance_ids()
+    store.save_instance_result(result)
+    assert "new" in store.load_attempted_instance_ids()
+
+
+def test_invalid_utf8_retains_existing_recovery_behavior(tmp_path: Path) -> None:
+    store = RunOutputStore(tmp_path)
+    store.predictions_path.write_bytes(b"\xff")
+    prediction = Prediction(instance_id="new", model_name_or_path="test", model_patch="patch")
+
+    store.write_prediction(prediction)
+
+    assert list(json.loads(store.predictions_path.read_text(encoding="utf-8"))) == ["new"]
