@@ -4,6 +4,7 @@ import { mkdtemp, mkdir, readFile, writeFile, rm } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { Instance } from "../../../typescript/src/client.mjs";
+import { installSessionBridge } from "../../../../crates/aw-adapter/native/pi/bridge.mjs";
 import { runPiWorker } from "../src/index.mjs";
 import {
   piProfile,
@@ -16,6 +17,32 @@ const binary = process.env.AW_TEST_BINARY;
 const fixture = JSON.parse(
   await readFile(new URL("../../../tests/fixtures/deployment.json", import.meta.url)),
 );
+
+test("a Pi session start reaches its admitted Scope without a tool", async () => {
+  const observed = [];
+  const scope = { async invoke(hook, payload) {
+    observed.push([hook.step, payload]);
+    return { code: 0, stdout: Buffer.alloc(0) };
+  } };
+  const hook = { event: "session.start", step: "record", on_error: "report", budget_ms: 1000 };
+  const session = {
+    agent: { subscribe: () => () => {} },
+    extensionRunner: { createContext: () => ({ cwd: "/work" }) },
+    sessionManager: { getSessionId: () => "pi-session" },
+  };
+  const bridge = installSessionBridge(session, "/work", scope, { hooks: [hook] });
+  try {
+    await bridge.sessionStart();
+    assert.equal(observed.length, 1);
+    const [[step, payload]] = observed;
+    assert.equal(step, "record");
+    assert.equal(payload.event, "session.start");
+    assert.equal(payload.session_id, "pi-session");
+    assert.ok(payload.session_epoch);
+  } finally {
+    bridge.dispose();
+  }
+});
 
 test("strict output follows the release range shared with managed launch", () => {
   for (const [version, coreVersion, admitted] of [
