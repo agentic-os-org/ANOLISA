@@ -500,7 +500,10 @@ impl PapRepository for SqlitePolicyRepository {
                     BindingStatus::DeleteFailed => BindingStatus::PendingDelete,
                     _ => continue,
                 };
-                change_status(&mut binding, phase.into())?;
+                let mut status = binding.binding.status.clone();
+                status.phase = phase;
+                status.error = None;
+                change_status(&mut binding, status)?;
                 save_binding(tx, &binding)?;
                 changed.push(receipt(&binding));
             }
@@ -525,7 +528,8 @@ impl PapRepository for SqlitePolicyRepository {
             if receipt(&current) != *expected {
                 return Ok(false);
             }
-            let mut status: asc_policy_types::binding::BindingLifecycle = phase.into();
+            let mut status = current.binding.status.clone();
+            status.phase = phase;
             status.error = Some(reason.failure());
             change_status(&mut current, status)?;
             save_binding(tx, &current)?;
@@ -535,9 +539,7 @@ impl PapRepository for SqlitePolicyRepository {
     }
     fn get_binding(&self, key: &ResourceId) -> Result<BindingView, PapError> {
         self.access(false, |tx| {
-            Ok(public_binding(
-                read_binding(tx, key)?.ok_or(PapError::NotFound)?.binding,
-            ))
+            Ok(read_binding(tx, key)?.ok_or(PapError::NotFound)?.binding)
         })
         .map_err(RepositoryError::pap)
     }
@@ -551,11 +553,9 @@ impl PapRepository for SqlitePolicyRepository {
             page(
                 total,
                 keys.into_iter().map(|key| {
-                    Ok(public_binding(
-                        read_binding(tx, &id(key)?)?
-                            .ok_or(StoreError::Corrupt)?
-                            .binding,
-                    ))
+                    Ok(read_binding(tx, &id(key)?)?
+                        .ok_or(StoreError::Corrupt)?
+                        .binding)
                 }),
             )
         })
@@ -626,15 +626,6 @@ fn automatic_policies(
                 .ok_or(StoreError::Corrupt.into())
         })
         .collect()
-}
-
-fn public_binding(mut binding: BindingView) -> BindingView {
-    binding.status.error = binding
-        .status
-        .error
-        .as_ref()
-        .map(|error| asc_policy_types::target::Failure::new(error.kind, &error.code));
-    binding
 }
 
 // Preview and commit exercise the same SQL constraints and complete source CAS.
@@ -836,6 +827,7 @@ fn reconcile_existing(
             .checked_next()
             .map_err(|_| PapError::RevisionExhausted)?;
         binding.binding.spec.policy = policy.clone();
+        binding.binding.status.deployments.clear();
     } else if !(backend == asc_policy_types::policy::DeploymentBackend::ActPlane
         && binding.binding.status.phase == BindingStatus::ApplyFailed
         && binding
@@ -847,7 +839,10 @@ fn reconcile_existing(
     {
         return Ok(false);
     }
-    change_status(binding, BindingStatus::PendingApply.into())?;
+    let mut status = binding.binding.status.clone();
+    status.phase = BindingStatus::PendingApply;
+    status.error = None;
+    change_status(binding, status)?;
     Ok(true)
 }
 
@@ -861,6 +856,9 @@ fn retire(binding: &mut BindingStateSnapshot) -> Result<bool, RepositoryError> {
     ) {
         return Ok(false);
     }
-    change_status(binding, BindingStatus::PendingDelete.into())?;
+    let mut status = binding.binding.status.clone();
+    status.phase = BindingStatus::PendingDelete;
+    status.error = None;
+    change_status(binding, status)?;
     Ok(true)
 }

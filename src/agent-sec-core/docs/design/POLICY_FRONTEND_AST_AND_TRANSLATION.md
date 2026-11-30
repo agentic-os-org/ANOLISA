@@ -789,16 +789,19 @@ with `http::lower`. Unannotated HTTP
 rules, unconstrained or cross-domain actions and non-file statements cannot be
 silently omitted from a credential set. Each Translator still checks its own subset.
 
-One Binding retains the full Policy snapshot and owns both required deployments.
-All targets are translated and prepared before mutation, and their cleanup
-responsibilities are saved before I/O. File protections are applied before Gateway
-can enable routing. `READY` requires every required target to be confirmed present
-at the Binding revision; partial failure retains observations and cleanup ownership.
+One manual mixed Binding retains its manual Scope’s Policy snapshot and owns both deployments.
+Each PEP prepares its own plan and the reconciler records its cleanup responsibility
+before modifying that target. If file translation fails or the file deployment
+returns `UNKNOWN`, Gateway can still attach the process once its credential checks
+pass. `status.deployments[]` reports each PEP's result. The Binding reaches `READY`
+only when both deployments succeed at the current revision.
 Retries may reapply already successful targets. Delete dispatches each target to
 its own Client and retains unresolved targets. This is not an atomic distributed
 transaction or proof of live enforcement. Supported file-only and credential-only
-sources retain their behavior; Sandbox request authorization is unchanged. No SQL
-schema migration is needed. Before rolling back to a runtime without mixed deployment support, delete
+sources retain their behavior; Sandbox request authorization is unchanged. Mixed
+Bindings use the existing SQL tables. The policy database upgrade and backup
+requirements are documented in the [Policy CLI guide](../../../../docs/user-guide/en/agent-sec-core/policy-cli.md).
+Before rolling back to a runtime without mixed deployment support, delete
 mixed Scopes and confirm cleanup, remove their mixed Policy records, then restore
 the intended older policies and assignments.
 

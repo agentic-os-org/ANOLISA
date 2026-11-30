@@ -37,6 +37,8 @@ impl ExpectedBinding {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct AttemptOutcome {
+    #[serde(default)]
+    pub final_route: Option<asc_policy_types::binding::DeploymentStatus>,
     pub expected: ExpectedBinding,
     pub observations: Vec<Observation>,
     pub next_status: BindingStatus,

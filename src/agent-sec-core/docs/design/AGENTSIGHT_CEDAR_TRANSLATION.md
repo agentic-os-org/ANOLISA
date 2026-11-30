@@ -38,8 +38,7 @@ rejects missing capabilities before update cleanup.
 
 This target consumes **additional forbid constraints**. A matching rule blocks
 the covered operation; otherwise this policy adds no restriction. It does not
-execute Cedar Authorizer's default-deny algorithm. `permit` is rejected by this
-Translator in its file view. A revision 2 source may also contain validated HTTP
+execute Cedar Authorizer's default-deny algorithm. The Translator records each validated file-view `permit` as skipped. A plan requires at least one effective denial. A revision 3 source may also contain validated HTTP
 credential permits: `project_pst(&syntax, PolicyDomain::File)` preserves complete
 independent file forbids, while the network PST is consumed by Gateway lowering.
 The composition calls `pst(source)?` once and passes the file view to
@@ -94,7 +93,7 @@ removal. These limits apply after SDK parsing, not to Cedar parser complexity.
 
 ## 3. Rejections and permitted semantic lowering
 
-The following are rejected: permit; unconstrained or mixed read/write actions;
+The following forbids are rejected: unconstrained or mixed read/write actions;
 exec/network actions; unrestricted file.write;
 create/rename/setattr; `context.input.program`,
 `mode`, `ownerUid`, `ownerGid`, `cwd`, `arg_count` and `args` conditions;

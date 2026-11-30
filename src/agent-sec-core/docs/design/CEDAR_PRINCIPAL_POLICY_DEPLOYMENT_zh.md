@@ -150,7 +150,7 @@ unless { principal has agentType && principal.agentType == "qoder" };
 
    **挂接进程。** 新 Qoder 只按仍在服务的 Scope 挂接。Binding 和 Scope 网络计划使用同一快照的语句，按手工路径核验进程实例、UID、凭据及实际 cgroup 是否与其他 Scope 重叠。若挂接期间版本切换，按当前快照重新核验。只满足被拒候选条件的进程，或路由已撤下的进程，都不能通过这次分配取得凭据。若挂接部分完成后失败，Gateway 按现有逻辑隔离该 Binding。其他 Binding 在路由重算成功时继续服务，重算也失败则进入同一停代理、撤路由流程。[Binding 快照检查][binding-snapshot] · [挂接核验][gateway] · [进程重叠检查][overlap] · [Binding 失败处理][binding-isolation]
 
-**混合 Policy。** 手工把文件和凭据放在同一个 Scope 时，先装文件保护，首次失败就结束本轮挂接。自动下发会建两个 Scope，各自走对应后端的手工下发路径。文件保护失败时，只要凭据规则自身通过校验，Gateway 仍可发布，查询分别报告两条规则的结果。写入 v3 Policy 的调用者须具备手工分配所需的管理权限，涉及凭据时还须通过原有凭据管理检查。例如，凭据规则选中了 Qoder 却未指定有效的非 root UID，Gateway 报告缺少目标 UID，不创建挂接。[手工混合下发测试][mixed-manual]
+**混合 Policy。** 手工 Scope 分配一份混合 Policy 时，每个匹配进程为该 Policy 修订生成一个 Binding。文件后端和 Gateway 独立部署，各自的结果记在该 Binding 的 `status.deployments[]`。自动下发为两个后端分别创建 Scope。两种方式下，文件保护失败时，只要凭据规则自身通过校验，Gateway 仍可为该进程启用路由。写入 v3 Policy 的调用者须具备手工分配所需的管理权限，涉及凭据时还须通过原有凭据管理检查。例如，凭据规则选中了 Qoder 却未指定有效的非 root UID，Gateway 报告缺少目标 UID，不创建挂接。[手工混合下发测试][mixed-manual]
 
 **ActPlane 更新。** AgentSight 客户端先校验新目标，再移除旧目标，最后安装新目标。将“禁读 A”改为“禁读 B”时，可能 A 的保护已撤下，B 又安装失败。查询应记录 A 已撤下，并报告 B 的实际结果。如果安装请求超时，B 的状态先记为待核实，由协调器继续核对。[AgentSight 客户端更新流程][actplane-update]
 
@@ -224,7 +224,7 @@ unless { principal has agentType && principal.agentType == "qoder" };
 [pdp-subject]: https://github.com/agentic-os-org/ANOLISA/blob/ce4aa771b64db15cc8740893f0b19873dd1e0275/src/agent-sec-core/v2/crates/asc-pdp-runtime/src/request.rs#L103-L116
 [manual-admission]: https://github.com/agentic-os-org/ANOLISA/blob/ce4aa771b64db15cc8740893f0b19873dd1e0275/src/agent-sec-core/v2/crates/asc-pap/src/service.rs#L482-L490
 [schedule]: https://github.com/agentic-os-org/ANOLISA/blob/ce4aa771b64db15cc8740893f0b19873dd1e0275/src/agent-sec-core/v2/apps/asc-daemon/src/reconciliation.rs#L35-L58
-[mixed-manual]: https://github.com/agentic-os-org/ANOLISA/blob/ce4aa771b64db15cc8740893f0b19873dd1e0275/src/agent-sec-core/v2/apps/asc-daemon/src/reconciliation/mixed_tests.rs#L338-L369
+[mixed-manual]: ../../v2/apps/asc-daemon/src/reconciliation/mixed_tests.rs
 [scope-create]: https://github.com/agentic-os-org/ANOLISA/blob/ce4aa771b64db15cc8740893f0b19873dd1e0275/src/agent-sec-core/v2/crates/asc-pap/src/service.rs#L455-L465
 [snapshot-check]: https://github.com/agentic-os-org/ANOLISA/blob/ce4aa771b64db15cc8740893f0b19873dd1e0275/src/agent-sec-core/v2/crates/asc-gateway-runtime/src/service.rs#L187-L199
 [binding-snapshot]: https://github.com/agentic-os-org/ANOLISA/blob/ce4aa771b64db15cc8740893f0b19873dd1e0275/src/agent-sec-core/v2/crates/asc-gateway-runtime/src/binding.rs#L58-L81
