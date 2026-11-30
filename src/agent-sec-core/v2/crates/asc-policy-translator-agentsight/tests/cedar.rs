@@ -71,6 +71,11 @@ fn mixed_fixture_projects_file_only_with_the_same_binding_identity() {
 fn projected_pst_preserves_source_translation_results_and_binding_metadata() {
     for text in [
         read_rule(r#"resource.path == "/secret""#),
+        format!(
+            r#"@id("read-guard") {}"#,
+            read_rule(r#"resource.path == "/secret""#)
+                .replace("forbid(principal,", "forbid(principal is SecCore::Subject,")
+        ),
         read_rule(r#"resource.path == "/secret" && context.input.program == "/bin/cat""#),
         read_rule(r#"resource.path == "/secret""#).replace("forbid(", "permit("),
     ] {
@@ -278,6 +283,22 @@ fn unsupported_conditions_reject_the_whole_policy_including_later_statements() {
 }
 
 #[test]
+fn subject_header_and_id_lower_to_the_same_plan_as_bare_principal() {
+    let bare = rule(
+        r#"context.input.operation == SecCore::WriteOperation::"write" && resource.path == "/config""#,
+    );
+    let typed = bare.replace("forbid(principal,", "forbid(principal is SecCore::Subject,");
+    let expected = translate(&bare);
+    for text in [
+        format!(r#"@id("8") {bare}"#),
+        format!(r#"@id("8") {typed}"#),
+        typed,
+    ] {
+        assert_eq!(translate(&text), expected);
+    }
+}
+
+#[test]
 fn runtime_only_rules_reject_the_whole_agentsight_binding() {
     let base = rule(
         r#"context.input.operation == SecCore::WriteOperation::"write" && resource.path == "/config""#,
@@ -291,7 +312,7 @@ fn runtime_only_rules_reject_the_whole_agentsight_binding() {
             "when {",
             r#"when { principal == SecCore::Subject::"worker" &&"#,
         ),
-        format!(r#"@id("protected") {base}"#),
+        format!(r#"@modify("credential") {base}"#),
     ] {
         let combined = format!("{base}\n{runtime_rule}");
         let input = binding(&combined);

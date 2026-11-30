@@ -166,15 +166,36 @@ fn agentsight_checks_the_whole_projected_file_view() {
 when { resource.path == "/config" };"#;
     assert!(runtime_view_gaps(file).unwrap().is_empty());
     assert!(requirement_coverage(file).unwrap()[0].contains("AgentSight file protection"));
-    let annotated = format!("@id(\"R3\") {file}");
-    let network = r#"forbid(principal, action == SecCore::Action::"network.use", resource);"#;
+    let annotated = format!("@id(\"R3\") {file}")
+        .replace("forbid(principal,", "forbid(principal is SecCore::Subject,");
+    let network = r#"forbid(principal is SecCore::Subject, action == SecCore::Action::"network.use", resource);"#;
     let policy = format!("{network}\n{annotated}");
     let provider = Scripted::new(vec![Ok(body(&policy))]);
     let candidate = proposed_candidate(&provider);
     assert_eq!(provider.payloads().len(), 1);
     assert_eq!(candidate["artifact"]["text"], policy);
-    assert!(notes(&candidate, RUNTIME_VIEW_NOTE)[0].contains("UNSUPPORTED_ANNOTATION"));
-    assert!(!notes(&candidate, COVERAGE_NOTE)[0].contains("AgentSight file protection"));
+    assert!(notes(&candidate, RUNTIME_VIEW_NOTE).is_empty());
+    assert!(
+        notes(&candidate, COVERAGE_NOTE)
+            .iter()
+            .any(|note| note.contains("R3") && note.contains("AgentSight file protection"))
+    );
+
+    let unsupported = r#"@id("R4")
+forbid(principal is SecCore::Subject, action == SecCore::Action::"file.read", resource is SecCore::File)
+when { resource.path == "/secret" && context.input.program == "/bin/cat" };"#;
+    let mixed = format!("{policy}\n{unsupported}");
+    let candidate = proposed_candidate(&Scripted::new(vec![Ok(body(&mixed))]));
+    assert!(
+        notes(&candidate, RUNTIME_VIEW_NOTE)
+            .iter()
+            .any(|note| note.contains("UNSUPPORTED_CONDITION"))
+    );
+    assert!(
+        notes(&candidate, COVERAGE_NOTE)
+            .iter()
+            .all(|note| !note.contains("AgentSight file protection"))
+    );
     assert!(runtime_view_gaps(network).unwrap().is_empty());
 }
 

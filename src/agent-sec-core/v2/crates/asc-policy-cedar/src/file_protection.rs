@@ -151,10 +151,17 @@ fn extract_rule(
     body: &cedar_policy::pst::Template,
     origins: &mut std::ops::Range<usize>,
 ) -> Result<Vec<FileRule>> {
-    if body.principal != PrincipalConstraint::Any {
-        return Err("UNSUPPORTED_PRINCIPAL_CONSTRAINT");
+    // The embedded schema only allows Subject principals for file actions.
+    match &body.principal {
+        PrincipalConstraint::Any => {}
+        PrincipalConstraint::Is(ty) if ty.to_string() == "SecCore::Subject" => {}
+        _ => return Err("UNSUPPORTED_PRINCIPAL_CONSTRAINT"),
     }
-    if !body.annotations.is_empty() {
+    if body
+        .annotations
+        .iter()
+        .any(|(name, value)| name != "id" || value.is_empty())
+    {
         return Err("UNSUPPORTED_ANNOTATION");
     }
     if body.effect != Effect::Forbid {
