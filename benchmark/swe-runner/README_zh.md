@@ -431,8 +431,9 @@ swe-runner evaluate --namespace none
 详细指标 CSV。它也可以根据 `run_metadata.json` 和 OpenClaw profiles 自动
 从 session JSONL 补录 trace。
 
-多个 recorder 并发记录同一实例时会独占创建不同的 `traceN.json` 文件；
-即使其他写入者选择了相同编号，也不会覆盖已有 trace。
+多个 recorder 并发记录同一实例时，各自将完整的会话发布为独立编号的 `traceN.json`。
+分析可以与记录同时运行，读到的编号文件都已写完并关闭。文件系统不支持硬链接时，
+并发写入同一目录的 recorder 应使用相同版本，以便按同一规则预留文件编号。
 
 分析已有 trace：
 
