@@ -447,8 +447,10 @@ and OpenClaw profiles to collect traces from session JSONL files. Collection
 checks each selected profile. A profile with only a SQLite transcript raises an
 error pointing to the SQLite reader, even when other profiles contain JSONL.
 
-Concurrent recorders targeting the same instance reserve distinct `traceN.json` files;
-an existing trace is never overwritten when another writer chooses the same number.
+Concurrent recorders publish each completed session under a distinct `traceN.json` name.
+Analysis can run during recording and reads only numbered traces whose contents have
+been written and closed. On filesystems without hard links, run the same version of
+the recorder across concurrent writers so they share the same reservation protocol.
 
 Analyze existing traces:
 
