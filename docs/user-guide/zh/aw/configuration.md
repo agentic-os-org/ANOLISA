@@ -73,6 +73,19 @@ session.start:
   steps: []
 ```
 
+QwenPaw、Qoder SDK、Pi、DeepSeek Harness、Codex 和 Hermes 可以共用一份配置。省略目标选择器，在 `spec.events` 下添加以下步骤，即可在各适配器的[会话开始时机](capabilities.md)调用 `audit` Provider 的 `record` 操作。同一文件还可以配置 `tool.after`。
+
+```yaml
+session.start:
+  enabled: true
+  steps:
+    - id: record
+      provider: audit
+      operation: record
+      effects: [observe]
+      on_error: report
+```
+
 ## 选择 Agent
 
 `--agent` 取 `spec.agents` 中的目标名称。Qoder 从当前工作目录启动，`--` 后的参数传给原生程序。

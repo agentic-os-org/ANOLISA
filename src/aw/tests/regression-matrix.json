@@ -1272,6 +1272,10 @@
       "target": "aw-cli/test/deployment_descriptor",
       "test": "qoder_public_descriptor_admits_replacement_with_report_in_both_availability_modes"
     },
+    "shared-session-start-policy": {
+      "target": "aw-cli/test/deployment_descriptor",
+      "test": "one_session_policy_admits_six_targets_and_builds_five_descriptors"
+    },
     "typescript-sdk-package": {
       "target": "aw-cli/test/sdk_protocol",
       "test": "typescript_sdk_contracts_and_out_of_tree_package"
@@ -1546,7 +1550,8 @@
         },
         "session.start": {
           "observe": [
-            "hermes-lifecycle-hooks"
+            "hermes-lifecycle-hooks",
+            "shared-session-start-policy"
           ]
         },
         "turn.stop": {
@@ -1692,7 +1697,8 @@
         },
         "session.start": {
           "observe": [
-            "pi-lifecycle-hooks"
+            "pi-lifecycle-hooks",
+            "shared-session-start-policy"
           ]
         },
         "turn.stop": {
@@ -1857,7 +1863,8 @@
       "events": {
         "session.start": {
           "observe": [
-            "qwenpaw-session-start"
+            "qwenpaw-session-start",
+            "shared-session-start-policy"
           ]
         },
         "tool.before": {
@@ -2038,7 +2045,8 @@
         },
         "session.start": {
           "observe": [
-            "qoder-sdk-lifecycle-hooks"
+            "qoder-sdk-lifecycle-hooks",
+            "shared-session-start-policy"
           ]
         },
         "session.end": {
@@ -2139,7 +2147,8 @@
         },
         "session.start": {
           "observe": [
-            "deepseek-harness-lifecycle-hooks"
+            "deepseek-harness-lifecycle-hooks",
+            "shared-session-start-policy"
           ]
         },
         "turn.stop": {
@@ -2192,7 +2201,8 @@
         },
         "session.start": {
           "observe": [
-            "codex-lifecycle-hooks"
+            "codex-lifecycle-hooks",
+            "shared-session-start-policy"
           ]
         },
         "turn.stop": {

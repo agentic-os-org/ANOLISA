@@ -10,6 +10,7 @@ request = json.load(sys.stdin)
 reply = {"api_version": request["api_version"], "request_id": request["request_id"], "status": "ok"}
 if request["method"] == "describe":
     reply["operations"] = [
+        {"name": "start", "events": ["session.start"], "effects": ["observe"]},
         {"name": "scan_prompt", "events": ["input.submit"], "effects": ["observe", "block"]},
         {"name": "scan", "events": ["tool.before"], "effects": ["observe", "block"]},
         {"name": "slow", "events": ["tool.before"], "effects": ["observe", "block"]},
@@ -19,7 +20,13 @@ if request["method"] == "describe":
 elif request["method"] == "invoke":
     op = request["operation"]
     event = request["event"]
-    mode = event["input"]["text"] if op == "scan_prompt" else event["tool"]["input"]["command"]
+    if op == "start":
+        assert event["session_id"] == "codex-session" and "tool" not in event
+        mode = "start"
+    elif op == "scan_prompt":
+        mode = event["input"]["text"]
+    else:
+        mode = event["tool"]["input"]["command"]
     with (Path(os.environ["FAKE_ROOT"]) / "policy-calls").open("a") as stream:
         stream.write(op + "\n")
     if op == "slow":

@@ -74,6 +74,19 @@ session.start:
   steps: []
 ```
 
+For a shared QwenPaw, Qoder SDK, Pi, DeepSeek Harness, Codex and Hermes policy, omit the target selector. The following step under `spec.events` calls the `record` operation of a Provider named `audit` at each adapter’s [session boundary](capabilities.md). The same file can also define `tool.after`.
+
+```yaml
+session.start:
+  enabled: true
+  steps:
+    - id: record
+      provider: audit
+      operation: record
+      effects: [observe]
+      on_error: report
+```
+
 ## Choose an Agent
 
 `--agent` selects a target name in `spec.agents`. Qoder starts in the current working directory; arguments after `--` pass to the native program.
