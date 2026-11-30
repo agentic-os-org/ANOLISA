@@ -1041,9 +1041,7 @@ where
             }
         }
         // Report a rejected file revision after retrying Bindings for the admitted members.
-        let file_error = retry
-            .and_then(|id| crate::automatic::Derived::file_admission_error(&file_failures, id));
-        desired.diagnostics.extend(file_failures);
+        let file_error = desired.record_file_failures(file_failures, retry);
         *automatic
             .diagnostics
             .lock()

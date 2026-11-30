@@ -618,6 +618,11 @@ continues to serve, if one exists. You can still publish, update or withdraw a s
 Policy. Deleting a file Policy withdraws its Bindings even while a sibling reports a
 compilation failure in `policy get`.
 
+An automatic file Scope holds up to 32 Policies. When additions would exceed
+that limit, `policy get` reports the capacity error for those Policies.
+Deleting a serving Policy still withdraws its Bindings. Other admitted Policies
+continue serving, and the daemon admits the waiting additions once they all fit.
+
 For a generic file rule that should apply to every Sandbox request, write
 `principal is SecCore::Subject`. Sandbox requests carry the available agent type in
 `context.agent.agentType` and omit the process owner UID.

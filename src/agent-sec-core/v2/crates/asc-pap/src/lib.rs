@@ -39,6 +39,28 @@ pub const MAX_ACTIVE_SCOPES: usize = 32;
 /// Maximum serialized size of one Scope assignment, including pinned Policy snapshots.
 pub const MAX_SCOPE_BYTES: usize = 1024 * 1024;
 
+/// Check the complete assignment, including the encoded size of pinned projections.
+///
+/// # Errors
+/// Rejects an invalid or oversized Scope before publication.
+pub fn validate_scope_assignment(
+    scope: &asc_policy_types::scope::PreparedScope,
+) -> Result<(), PapError> {
+    use asc_policy_types::{Validate, ValidationError};
+    scope.validate().map_err(PapError::InvalidScope)?;
+    if serde_json::to_vec(scope)
+        .map_err(|_| PapError::Persistence)?
+        .len()
+        > MAX_SCOPE_BYTES
+    {
+        return Err(PapError::InvalidScope(ValidationError::new(
+            "policyTemplates",
+            "serialized assignment exceeds 1 MiB",
+        )));
+    }
+    Ok(())
+}
+
 /// Validates server-owned rule associations against the entire pinned source.
 /// # Errors
 /// Rejects missing, extraneous or malformed credential associations.

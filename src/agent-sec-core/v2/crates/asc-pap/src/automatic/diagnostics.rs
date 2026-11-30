@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use asc_foundation_types::{ResourceId, Revision};
 
 use super::{Derived, Group, Include, Members};
-use crate::AutomaticDiagnostic;
+use crate::{AutomaticDiagnostic, PapError};
 
 pub(crate) enum ScopeOutcome {
     Assigned,
@@ -28,6 +28,21 @@ pub(crate) struct PlanningDiagnostics {
 }
 
 impl Derived {
+    pub(crate) fn record_file_failures(
+        &mut self,
+        failures: Vec<(AutomaticDiagnostic, PapError)>,
+        retry: Option<&ResourceId>,
+    ) -> Option<PapError> {
+        let mut retry_error = None;
+        for (row, error) in failures {
+            if retry.is_some_and(|id| row.scope_id.as_ref() == Some(id)) && retry_error.is_none() {
+                retry_error = Some(error);
+            }
+            self.diagnostics.push(row);
+        }
+        retry_error
+    }
+
     /// Move the same membership data used for deployment into the completed pass.
     pub(crate) fn into_diagnostics(
         mut self,
