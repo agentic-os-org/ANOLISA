@@ -138,7 +138,7 @@ argv: [/absolute/path/to/codex, app-server, --listen, "stdio://", -c, 'model_pro
    `aw connect --config aw.yaml --agent codex` under that home. This skips
    separate native trust discovery for each worker.
    The launch probe still verifies the effective inventory, trust and cwd. Review
-   new pins when definitions change. Extra lifecycle Hooks require their own trust.
+   new pins when definitions change. When enabling `SessionStart` or `Stop`, include the reviewed hash of each enabled Hook under `session_start` or `stop` in the same pins object.
 3. Start the authenticated loopback Responses gateway and pass its key in
    `LOCAL_CODEX_GATEWAY_KEY`. Change the client's spawn site to start AW with
    the following arguments. Use the same home and cwd for installation and launch.

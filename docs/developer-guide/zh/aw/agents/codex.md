@@ -100,7 +100,7 @@ argv: [/absolute/path/to/codex, app-server, --listen, "stdio://", -c, 'model_pro
    部署时隔离工具对 HOME、工作目录内生效的配置层和网关的写权限。
 2. 在部署镜像上审查三个 AW 命令 Hook 的可执行路径、匹配器、同步模式和超时。
    按 `user_prompt_submit`、`pre_tool_use`、`post_tool_use` 保存对应原生
-   `hooks/list.currentHash`，作为受信部署输入。若新 HOME 中每个 AW Handler 均位于
+   `hooks/list.currentHash`，作为受信部署输入。启用 `SessionStart` 或 `Stop` 时，在同一组 pins 中按 `session_start` 或 `stop` 传入相应 Hook 的审查哈希。若新 HOME 中每个 AW Handler 均位于
    第 0 组第 0 项，向 `reviewedHookTrust(home, pins)` 传入经 `realpath` 解析后的物理规范路径
    （Codex 按 `hooks.json` 的物理路径查找信任键），将其结果追加到生成的 TOML，
    在该 HOME 下执行 `aw connect --config aw.yaml --agent codex`。这可省去每个 HOME

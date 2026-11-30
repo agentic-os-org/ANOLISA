@@ -1,5 +1,6 @@
-/** Operator-reviewed native hashes from one installation of the three AW command Hooks. */
-export type CodexHookPins = Record<"user_prompt_submit" | "pre_tool_use" | "post_tool_use", string>;
+/** Operator-reviewed native hashes from one installation of the installed AW command Hooks. */
+export type CodexHookPins = Record<"user_prompt_submit" | "pre_tool_use" | "post_tool_use", string>
+  & Partial<Record<"session_start" | "stop", string>>;
 
 /**
  * Render native trust entries for the same definitions at group zero in a fresh home.
