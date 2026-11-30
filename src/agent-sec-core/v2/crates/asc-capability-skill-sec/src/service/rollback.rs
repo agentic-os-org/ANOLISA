@@ -179,18 +179,14 @@ impl SkillSecService {
         key: &SigningIdentity,
         deadline: Instant,
     ) -> Result<bool, SkillSecError> {
-        let state = Directory::open(&self.config()?.state_dir)?;
-        let bytes = match state.read(&intent_name(root), MAX_RECORD_BYTES, deadline) {
-            Ok(bytes) => bytes,
-            // No intent: backups are retained. Absence of an intent alone is
-            // not proof that a backup is disposable — a successful rollback
-            // also removes its intent, and its retained backup is exactly
-            // the inspection copy the design keeps. Crash leftovers are
-            // left for explicit, operator-authorized cleanup.
-            Err(error) if missing(&error) => return Ok(false),
-            Err(error) => return Err(error),
+        // No intent: backups are retained. Absence of an intent alone is not
+        // proof that a backup is disposable — a successful rollback also
+        // removes its intent, and its retained backup is exactly the
+        // inspection copy the design keeps. Crash leftovers are left for the
+        // explicit, operator-authorized cleanup in `backups`.
+        let Some(intent) = self.read_intent(root, deadline)? else {
+            return Ok(false);
         };
-        let intent: RollbackIntent = serde_json::from_slice(&bytes)?;
         if intent.identity != root.identity
             || intent.io_dir != root.io_dir
             || !valid_backup_name(&intent.backup_name)
@@ -239,6 +235,108 @@ impl SkillSecService {
         // been the outcome the operator wanted, and this copy is the only
         // record of the tree that was replaced.
         Ok(true)
+    }
+
+    /// Lists retained rollback backups and removes only explicitly named copies.
+    ///
+    /// Retention is never implicit: rollback, recovery and reconcile keep every
+    /// backup because a copy can be the only record of unrecorded changes. This
+    /// operation is therefore the sole deletion path, and only removes names the
+    /// operator passes after inspecting the listing it returns. The backup named
+    /// by the live rollback intent is active recovery state and is refused.
+    ///
+    /// # Errors
+    /// Rejects invalid backup names, a live intent that does not match this
+    /// Skill, and ledger I/O failures.
+    pub fn backups(
+        &self,
+        root: &SkillRoot,
+        remove: &[String],
+        deadline: Instant,
+    ) -> Result<Value, SkillSecError> {
+        self.with_locked_directory(root, deadline, |directory| {
+            let backups = match Ledger::open(directory, false)? {
+                Some(ledger) => match ledger.meta.child("backups", false) {
+                    Ok(backups) => Some(backups),
+                    Err(error) if missing(&error) => None,
+                    Err(error) => return Err(error),
+                },
+                None => None,
+            };
+            let mut retained = match &backups {
+                Some(backups) => backups.names(deadline)?,
+                None => Vec::new(),
+            };
+            retained.sort();
+            let live = self.live_backup_name(root, deadline)?;
+            let mut removed = Vec::new();
+            if !remove.is_empty() {
+                for name in remove {
+                    if !valid_backup_name(name) {
+                        return Err(SkillSecError::Invalid(
+                            "rollback backup names must be rollback-<64 hex digits>".into(),
+                        ));
+                    }
+                }
+                if let Some(live) = &live
+                    && remove.iter().any(|name| name == live)
+                {
+                    return Err(SkillSecError::Integrity(
+                        "rollback backup is referenced by a live rollback intent".into(),
+                    ));
+                }
+                if let Some(backups) = &backups {
+                    for name in remove {
+                        if retained.contains(name) {
+                            backups.remove_child(name, deadline)?;
+                            removed.push(name.clone());
+                        }
+                    }
+                }
+                retained.retain(|name| !removed.contains(name));
+            }
+            Ok(json!({
+                "command": "backups",
+                "canonicalSkillDir": root.identity,
+                "skillName": root.identity.name(),
+                "backups": retained,
+                "removed": removed,
+                "liveBackup": live,
+            }))
+        })
+    }
+
+    fn read_intent(
+        &self,
+        root: &SkillRoot,
+        deadline: Instant,
+    ) -> Result<Option<RollbackIntent>, SkillSecError> {
+        let state = Directory::open(&self.config()?.state_dir)?;
+        match state.read(&intent_name(root), MAX_RECORD_BYTES, deadline) {
+            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+            Err(error) if missing(&error) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Returns the backup a live rollback intent names, refusing a foreign intent.
+    fn live_backup_name(
+        &self,
+        root: &SkillRoot,
+        deadline: Instant,
+    ) -> Result<Option<String>, SkillSecError> {
+        let Some(intent) = self.read_intent(root, deadline)? else {
+            return Ok(None);
+        };
+        if intent.identity != root.identity
+            || intent.io_dir != root.io_dir
+            || !valid_backup_name(&intent.backup_name)
+        {
+            return Err(SkillSecError::Integrity(
+                "rollback intent does not match the resolved Skill".into(),
+            ));
+        }
+        Ok(Some(intent.backup_name))
     }
 
     fn write_intent(
@@ -781,5 +879,96 @@ mod tests {
                 .unwrap(),
             manifest
         );
+    }
+
+    #[test]
+    fn explicit_cleanup_lists_and_removes_only_named_backups() {
+        let (_temp, service, root) = fixture();
+        service
+            .certify(&root, "fixture", None, &json!([]), deadline())
+            .unwrap();
+        fs::write(root.io_dir.join("run.sh"), "edited before rollback\n").unwrap();
+        let result = service
+            .decide(
+                &root,
+                DecisionAction::Rollback,
+                Some("v000001"),
+                None,
+                deadline(),
+            )
+            .unwrap();
+        let backup = PathBuf::from(result["rollbackBackup"].as_str().unwrap());
+        let name = backup.file_name().unwrap().to_str().unwrap().to_owned();
+        assert!(backup.join("run.sh").exists());
+
+        let listed = service.backups(&root, &[], deadline()).unwrap();
+        assert_eq!(listed["backups"], json!([name.clone()]));
+        assert_eq!(listed["removed"], json!([]));
+        assert!(listed["liveBackup"].is_null());
+
+        let cleaned = service
+            .backups(&root, std::slice::from_ref(&name), deadline())
+            .unwrap();
+        assert_eq!(cleaned["removed"], json!([name]));
+        assert_eq!(cleaned["backups"], json!([]));
+        assert!(!backup.exists());
+    }
+
+    #[test]
+    fn explicit_cleanup_refuses_live_intent_and_unexpected_names() {
+        let (_temp, service, root) = fixture();
+        service
+            .certify(&root, "fixture", None, &json!([]), deadline())
+            .unwrap();
+        let directory = Directory::open(&root.io_dir).unwrap();
+        let ledger = required_ledger(&directory).unwrap();
+        let key = KeyStore::open(&service.config().unwrap().state_dir)
+            .unwrap()
+            .load()
+            .unwrap();
+        let backup = Content::capture_backup(&directory, deadline()).unwrap();
+        let mut manifest = ledger
+            .latest(&key, &root.identity, true, deadline())
+            .unwrap()
+            .unwrap();
+        manifest.version_id = "v000002".into();
+        key.sign_manifest(&mut manifest).unwrap();
+        let intent = service
+            .begin_rollback(&root, &ledger, &backup, &manifest, deadline())
+            .unwrap();
+        let backups = ledger.meta.child("backups", false).unwrap();
+        assert!(backups.path.join(&intent.backup_name).exists());
+
+        let refused = service
+            .backups(&root, std::slice::from_ref(&intent.backup_name), deadline())
+            .unwrap_err();
+        assert!(matches!(refused, SkillSecError::Integrity(_)));
+        assert!(
+            backups.path.join(&intent.backup_name).exists(),
+            "the live intent's copy is active recovery state"
+        );
+
+        for name in ["", "rollback-short", "snapshot-0000", "../backups"] {
+            assert!(
+                service
+                    .backups(&root, &[name.to_owned()], deadline())
+                    .is_err(),
+                "{name}"
+            );
+        }
+
+        // An older, unreferenced copy can be removed even while recovery state exists.
+        let older = format!("rollback-{}", "0".repeat(64));
+        backups.fresh_child(&older).unwrap();
+        let cleaned = service
+            .backups(&root, std::slice::from_ref(&older), deadline())
+            .unwrap();
+        assert_eq!(cleaned["removed"], json!([older.clone()]));
+        assert_eq!(cleaned["backups"], json!([intent.backup_name.clone()]));
+        assert!(!backups.path.join(&older).exists());
+        assert!(backups.path.join(&intent.backup_name).exists());
+
+        let listed = service.backups(&root, &[], deadline()).unwrap();
+        assert_eq!(listed["liveBackup"], json!(intent.backup_name));
     }
 }

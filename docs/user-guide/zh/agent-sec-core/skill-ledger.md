@@ -529,6 +529,17 @@ agent-sec-cli skill-ledger decide /path/to/skill --action rollback --version v00
 agent-sec-cli skill-ledger decide /path/to/skill --clear
 ```
 
+每次成功回滚都会在 `<skill>/.skill-meta/backups/rollback-<64 hex>/` 保留一份回滚前的完整目录副本
+作为恢复保障。列出保留的副本，并只删除明确指定的副本：
+
+```bash
+agent-sec-cli skill-ledger backups /path/to/skill
+agent-sec-cli skill-ledger backups /path/to/skill --remove rollback-<64 hex>
+```
+
+`--remove` 只接受列表输出的确切 `rollback-<64 hex>` 名称；活跃回滚意图引用的副本会被拒绝，
+删除不可撤销。
+
 注意：hook 的 `ask` 确认只允许本次宿主操作继续，不等价于 Skill Ledger 的 `allow`。只有 `decide` 会改变后续 activation target。
 
 ### Agent 驱动深度扫描
@@ -668,6 +679,7 @@ agent-sec-cli skill-ledger audit /path/to/my-skill --verify-snapshots
 | `agent-sec-cli skill-ledger status` | 查看整体安全状况（密钥、配置、Skill 健康度） |
 | `agent-sec-cli skill-ledger status --verbose` | 查看整体安全状况（含每个 Skill 详细结果） |
 | `agent-sec-cli skill-ledger audit <dir>` | 深度验证版本链 |
+| `agent-sec-cli skill-ledger backups <dir> [--remove <rollback-name>...]` | 列出保留的回滚备份，并只删除明确指定的副本 |
 | `agent-sec-cli skill-ledger list-scanners` | 查看已注册的扫描器列表 |
 
 `activationPolicy` 和 `show/export --policy` 接受 `pass_warn_only`。通过
