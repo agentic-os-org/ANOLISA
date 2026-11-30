@@ -203,3 +203,23 @@ class TestReapOrphanAgentProcesses:
 
         killed = {c.args[0] for c in mock_killpg.call_args_list}
         assert killed == {200}
+
+    def test_same_pgid_signals_pid_instead_of_caller_group(self):
+        """A matched child in the caller's process group must not killpg the caller."""
+        import signal
+        from ce_runner.infra import reap_orphan_agent_processes
+
+        lines = [
+            "100 1 openclaw agent --session-id claweval-T001-t1",
+        ]
+        with patch("ce_runner.infra.subprocess.run",
+                   return_value=_ps_output(lines)), \
+             patch("ce_runner.infra.os.getpid", return_value=99999), \
+             patch("ce_runner.infra.os.getpgrp", return_value=88888), \
+             patch("ce_runner.infra.os.getpgid", return_value=88888), \
+             patch("ce_runner.infra.os.killpg") as mock_killpg, \
+             patch("ce_runner.infra.os.kill") as mock_kill:
+            reap_orphan_agent_processes()
+
+        mock_killpg.assert_not_called()
+        mock_kill.assert_called_once_with(100, signal.SIGTERM)

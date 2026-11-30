@@ -204,6 +204,19 @@ def cleanup_mock_services():
                         pass
 
 
+def _signal_process_or_group(pid: int, pgid: int | None, caller_pgid: int) -> None:
+    """Terminate a process group unless it matches the caller or init/zero."""
+    if pgid is not None and pgid > 1 and pgid != caller_pgid:
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+            return
+        except (ProcessLookupError, PermissionError):
+            raise
+        except OSError:
+            pass
+    os.kill(pid, signal.SIGTERM)
+
+
 def reap_orphan_agent_processes(markers: list[str] | None = None,
                                 orphans_only: bool = False):
     """Reap stray openclaw agent processes tagged with a claw-eval marker.
@@ -234,6 +247,7 @@ def reap_orphan_agent_processes(markers: list[str] | None = None,
         return
 
     my_pid = os.getpid()
+    caller_pgid = os.getpgrp()
     reaped: list[int] = []
     for line in result.stdout.splitlines()[1:]:  # skip header
         parts = line.split(maxsplit=2)
@@ -259,11 +273,12 @@ def reap_orphan_agent_processes(markers: list[str] | None = None,
 
         try:
             try:
-                os.killpg(os.getpgid(pid), signal.SIGTERM)
+                pgid: int | None = os.getpgid(pid)
             except (ProcessLookupError, PermissionError):
                 continue
             except OSError:
-                os.kill(pid, signal.SIGTERM)
+                pgid = None
+            _signal_process_or_group(pid, pgid, caller_pgid)
             reaped.append(pid)
         except (ProcessLookupError, PermissionError):
             pass
@@ -301,6 +316,7 @@ def kill_mcp_bridges(task_yaml: str | None = None) -> int:
         return 0
 
     my_pid = os.getpid()
+    caller_pgid = os.getpgrp()
     reaped: list[int] = []
     for line in result.stdout.splitlines()[1:]:  # skip header
         parts = line.split(maxsplit=3)
@@ -322,12 +338,7 @@ def kill_mcp_bridges(task_yaml: str | None = None) -> int:
             continue
 
         try:
-            try:
-                os.killpg(pgid, signal.SIGTERM)
-            except (ProcessLookupError, PermissionError):
-                continue
-            except OSError:
-                os.kill(pid, signal.SIGTERM)
+            _signal_process_or_group(pid, pgid, caller_pgid)
             reaped.append(pid)
         except (ProcessLookupError, PermissionError):
             pass
