@@ -73,11 +73,11 @@ class RunOutputStore:
 
     def _load_predictions(self) -> dict[str, Any]:
         """Load ``preds.json``, ignoring a file a previous run left incomplete."""
-        if not self.predictions_path.exists():
-            return {}
         try:
             loaded = json.loads(self.predictions_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
+        except FileNotFoundError:
+            return {}
+        except ValueError as exc:
             logger.warning(
                 "OUTPUT_LOAD_PREDICTIONS_FAILED file=%s error=%s", self.predictions_path, exc
             )
@@ -153,9 +153,9 @@ class RunOutputStore:
             result.prediction is not None,
             self.output_dir,
         )
-        self.write_instance_result_file(result)
         if result.prediction:
             self.write_prediction(result.prediction)
+        self.write_instance_result_file(result)
         logger.info("OUTPUT_SAVE_END instance=%s", result.instance.instance_id)
 
     def _load_existing_run_metadata(self) -> dict[str, Any] | None:
