@@ -3,7 +3,7 @@ import type { Availability } from "./index.js";
 export type ProfileCallShape = "sync" | "async" | "sync_iter" | "async_iter";
 export type ProfileCodec = "text" | "json" | "json_string";
 export type ProfileFieldBinding =
-  | { from: string; codec: ProfileCodec }
+  | { from: string; codec: ProfileCodec; optional?: boolean }
   | { const: string };
 export type ProfileHook = {
   mode: "observe" | "control";

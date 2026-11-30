@@ -213,6 +213,13 @@ Native acceptance is registered as `private-lease` and `private-native` in the
 
 ## MCP and policy updates
 
+Python and Node.js applications can apply AW policy to existing MCP client calls
+by selecting a builtin profile at startup. A before-tool rule can block the
+request or rewrite the arguments sent to the server. An after-tool rule can
+redact the first text field (`content[0].text`) and withhold the result if its
+provider fails. Other content blocks and structured results require their own
+policy boundary. [Supported versions and setup](../../../developer-guide/en/aw/deployment/native-sdk.md#builtin-instrumentation-profiles)
+
 | Entrypoint | Managed MCP | Idle policy updates |
 | --- | --- | --- |
 | Qoder SDK | In-process handlers with Query identity | Ordinary or prepared native factory; all Queries must close |

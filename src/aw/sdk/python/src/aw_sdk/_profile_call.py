@@ -125,6 +125,18 @@ async def _reject_deferred(value: Any) -> None:
     raise AwError("source_target_call_shape_mismatch")
 
 
+def _matches_tool(selectors: list[str], name: str) -> bool:
+    # Semantic SDK callbacks use the same normalized and native tool name.
+    return any(
+        (
+            selector in ("native:sdk:*", f"native:sdk:{name}")
+            if selector.startswith("native:")
+            else selector in ("*", name)
+        )
+        for selector in selectors
+    )
+
+
 class Invocation:
     """One logical call, with immutable identity and a single tool correlation ID."""
 
@@ -196,16 +208,24 @@ class Invocation:
                     )
 
         self.audit_after = "tool.after" in self.hooks and self.session._observe_after()
-        self.strict_after = self.audit_after and self.session._strict_after()
-        self.withhold_on_error = self.audit_after and any(
-            route["event"] == "tool.after"
-            and route.get("on_error") == "withhold_result"
-            for route in self.session.task.routes["hooks"]
-        )
         if "tool.before" not in self.hooks and not self.audit_after:
             return
 
         self.tool_name = validate_identity(self._field("tool_name"))
+        if self.audit_after:
+            after = [
+                hook
+                for hook in self.session.task.routes["hooks"]
+                if hook["event"] == "tool.after"
+                and _matches_tool(hook.get("event_tools", ["*"]), self.tool_name)
+                and _matches_tool(hook.get("step_tools", ["*"]), self.tool_name)
+            ]
+            self.withhold_on_error = any(
+                hook.get("on_error") == "withhold_result" for hook in after
+            )
+            self.strict_after = self.withhold_on_error or any(
+                hook.get("replace_result") for hook in after
+            )
         mapped_id = self._field("call_id", optional=True)
         self.call_id = (
             str(uuid4()) if mapped_id is None else validate_identity(mapped_id)
@@ -232,6 +252,8 @@ class Invocation:
                 ) != _serialize_input_projection(effective):
                     raise AwError("source_input_replace_mismatch")
                 self.tool_input = effective
+            if self._field("tool_name") != self.tool_name:
+                raise AwError("source_input_mutated")
 
     async def before_stream(self) -> tuple[dict[str, Any] | None, bool, bool]:
         await self.before()
@@ -287,7 +309,18 @@ class Invocation:
                 result, snapshot_result=deepcopy, custom_extract=True
             )
         binding = self.bindings["result"]
-        projected = self.fields.read(binding, result)
+        try:
+            projected = self.fields.read(binding, result)
+        except AwError as error:
+            if (
+                not binding.get("optional")
+                or self.withhold_on_error
+                or error.code != "source_profile_field_missing"
+            ):
+                raise
+            # Keep the observation correlated with the executed call. A null
+            # projection records that this result contained no mapped field.
+            projected = None
         if (
             "stream" in self.target
             and json_encoded_bytes(projected) > self.target["stream"]["max_bytes"]

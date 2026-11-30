@@ -107,3 +107,80 @@ fn generic_application_descriptor_retains_the_public_sdk_identity() {
     assert!(descriptor.instrumentation_profiles().is_none());
     assert!(!root.path().join("aw").exists());
 }
+
+#[test]
+fn mcp_descriptors_bind_the_client_runtime_and_both_tool_hooks() {
+    use serde_json::{json, Value};
+    use sha2::{Digest, Sha256};
+    use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+
+    let root = tempfile::tempdir().unwrap();
+    fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let path = root.path().join("aw.json");
+    let mut config = aw_config::Validator::new()
+        .unwrap()
+        .parse(include_bytes!("../../aw-config/examples/aw.minimal.yaml"))
+        .unwrap()
+        .as_value()
+        .clone();
+    for (id, runtime, command) in [
+        ("mcp.client.python", "python", "python3"),
+        ("mcp.client.ts", "js", "node"),
+    ] {
+        config["spec"]["agents"] = json!({"app": {
+            "adapter":"sdk", "argv":[command], "sdk":{"profiles":[id]}
+        }});
+        fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_aw"))
+            .env("XDG_RUNTIME_DIR", root.path())
+            .args(["instance", "setup", "--config"])
+            .arg(&path)
+            .args(["--agent", "app", "--directory"])
+            .arg(root.path().join(runtime))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let setup: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let bootstrap = std::path::Path::new(
+            setup["environment"]["AW_PROFILE_BOOTSTRAP"]
+                .as_str()
+                .unwrap(),
+        );
+        assert_eq!(
+            bootstrap.metadata().unwrap().permissions().mode() & 0o777,
+            0o400
+        );
+        let bootstrap: Value = serde_json::from_slice(&fs::read(bootstrap).unwrap()).unwrap();
+        let descriptor: Value = serde_json::from_slice(
+            &fs::read(bootstrap["descriptorFile"].as_str().unwrap()).unwrap(),
+        )
+        .unwrap();
+        let binding = &descriptor["instrumentation_profiles"];
+        assert_eq!(binding["runtime"], runtime);
+        assert_eq!(
+            binding["events"],
+            json!({"tool.before":["observe","block","replace_input"],
+            "tool.after":["observe","replace_result"]})
+        );
+        assert_eq!(
+            binding["failure_actions"],
+            json!({"tool.after":["withhold_result"]})
+        );
+        let canonical = aw_contracts::instrumentation::builtin::select([id]).unwrap()[0]
+            .to_canonical_bytes()
+            .unwrap();
+        assert_eq!(
+            bootstrap["profiles"][id].as_str().unwrap().as_bytes(),
+            canonical
+        );
+        assert_eq!(
+            binding["profiles"][id],
+            format!("{:x}", Sha256::digest(canonical))
+        );
+    }
+}

@@ -185,6 +185,9 @@ pub enum FieldBinding {
         from: String,
         /// Codec describing how the extracted value is encoded.
         codec: Codec,
+        /// Allow omitted JSON input or missing text in an observation-only result.
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        optional: bool,
     },
     /// Bind a fixed constant string (permitted only for `tool_name`).
     Const {
@@ -340,6 +343,8 @@ enum RawFieldBinding {
 struct RawFromBinding {
     from: String,
     codec: Codec,
+    #[serde(default)]
+    optional: bool,
 }
 
 #[derive(Deserialize)]
@@ -392,6 +397,7 @@ impl From<RawFields> for Fields {
                                 RawFieldBinding::From(b) => FieldBinding::From {
                                     from: b.from,
                                     codec: b.codec,
+                                    optional: b.optional,
                                 },
                                 RawFieldBinding::Const(b) => FieldBinding::Const { value: b.value },
                             };

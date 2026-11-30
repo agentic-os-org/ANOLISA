@@ -147,8 +147,30 @@ fn validate_target(
                     "const field binding must be a non-blank profile string",
                 )?;
             }
-            FieldBinding::From { from, .. } => {
+            FieldBinding::From {
+                from,
+                codec,
+                optional,
+            } => {
                 let root = parse_path_root(runtime, from)?;
+                if *optional {
+                    let segments = from.split('.').count();
+                    let writable = match runtime {
+                        Runtime::Python => root == PathRoot::Kwarg && segments == 2,
+                        Runtime::Js => {
+                            root == PathRoot::Arg
+                                && segments == 3
+                                && from.rsplit('.').next().is_some_and(valid_non_dunder_ident)
+                        }
+                    };
+                    require(
+                        (field_name == "input" && *codec == Codec::Json && writable)
+                            || (field_name == "result"
+                                && *codec == Codec::Text
+                                && root == PathRoot::Result),
+                        "optional binding requires a writable JSON input or result text",
+                    )?;
+                }
                 if root == PathRoot::Result {
                     require(
                         matches!(field_name.as_str(), "result" | "output"),

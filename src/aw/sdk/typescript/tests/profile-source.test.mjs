@@ -18,6 +18,7 @@ import {
   policyFixture,
   profile,
   target,
+  toolRoutes,
 } from "./profile-fixture.mjs";
 import {
   BINARY,
@@ -53,22 +54,6 @@ const tools = (
   session_id: field("arg.0.session"),
   call_id: field("arg.0.call"),
 });
-const toolRoutes = [
-  {
-    event: "tool.before",
-    step: "before",
-    on_error: "block",
-    replace_input: true,
-    budget_ms: 1000,
-  },
-  {
-    event: "tool.after",
-    step: "after",
-    on_error: "withhold_result",
-    replace_result: true,
-    budget_ms: 1000,
-  },
-];
 const bounded = { buffer: true, max_items: 2, max_bytes: 60 };
 const readAsync = async (iterable) => {
   const items = [];

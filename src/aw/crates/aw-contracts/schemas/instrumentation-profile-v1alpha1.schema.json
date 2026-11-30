@@ -354,7 +354,8 @@
         },
         "codec": {
           "$ref": "#/$defs/codec"
-        }
+        },
+        "optional": { "type": "boolean" }
       }
     },
     "fieldConstBinding": {

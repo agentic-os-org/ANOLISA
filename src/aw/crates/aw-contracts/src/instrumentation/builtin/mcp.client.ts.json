@@ -1,0 +1,60 @@
+{
+  "version": "aw-instrumentation-profile/v1alpha1",
+  "id": "mcp.client.ts",
+  "origin": "builtin",
+  "runtime": "js",
+  "package": {
+    "name": "@modelcontextprotocol/sdk",
+    "versions": "==1.32.2"
+  },
+  "targets": [
+    {
+      "id": "call-tool",
+      "module": "@modelcontextprotocol/sdk/client/index.js",
+      "qualname": "Client.prototype.callTool",
+      "call": "async",
+      "code_sha256": "4f9c0b084093e81c9085254cb59655083b8a2e6e86ddae2da1185ec69ed5568b",
+      "hooks": {
+        "tool.before": {
+          "mode": "control",
+          "effects": [
+            "observe",
+            "block",
+            "replace_input"
+          ],
+          "failure_actions": [
+            "report",
+            "block"
+          ]
+        },
+        "tool.after": {
+          "mode": "control",
+          "effects": [
+            "observe",
+            "replace_result"
+          ],
+          "failure_actions": [
+            "report",
+            "withhold_result"
+          ]
+        }
+      },
+      "fields": {
+        "tool_name": {
+          "from": "arg.0.name",
+          "codec": "text"
+        },
+        "input": {
+          "from": "arg.0.arguments",
+          "codec": "json",
+          "optional": true
+        },
+        "result": {
+          "from": "result.content.0.text",
+          "codec": "text",
+          "optional": true
+        }
+      }
+    }
+  ]
+}

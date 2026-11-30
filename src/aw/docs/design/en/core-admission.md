@@ -216,9 +216,26 @@ for documents that omit it.
 
 Managed startup and cooperative setup use the public SDK admission and Scope
 protocol. The language adapters support `session.start`, `session.end`,
-`input.submit`, `turn.stop`, `tool.before`, and `tool.after`. The production
-builtin catalogue is empty at this stage. Compiled test profiles exercise both
-runtimes. M3 tracks custom profiles in deployment configuration and the seven
+`input.submit`, `turn.stop`, `tool.before`, and `tool.after`. The production catalogue ships
+`mcp.client.python` and `mcp.client.ts`. Only the generic SDK application target
+installs these wrappers. The adapter catalog declares the owner of each target's tool boundary and the
+client profiles that cover it. Binding selection and offline candidate assembly
+read that declaration. Native owners skip the corresponding wrappers and explicit
+language candidates before descriptor compilation, launch or resolution.
+Admission uses the native entrypoint's actual effects and failure actions, so a
+missing native capability remains a coverage gap.
+
+The MCP profiles declare `optional: true` on the JSON input binding. It maps a
+Python keyword parameter (also callable positionally) or an own data property of
+a Node request object. Omission projects to `{}` for policy checks. Only an input
+rewrite materializes the argument.
+
+Both profiles also mark their first-item result text binding as optional. Missing
+text produces a null observation. The SDK evaluates the event and step tool
+selectors in its Scope to determine whether the current call requires filtering
+or withholding. Profiles without an optional result retain their field semantics.
+Python rebuilds each container and declared Pydantic v2 field along the replacement path, retaining the native
+result type and the original object. M3 tracks custom profiles in deployment configuration and the seven
 remaining instrumentable events. See [SDK deployment](../../../../../docs/developer-guide/en/aw/deployment/native-sdk.md#builtin-instrumentation-profiles).
 
 ## Immutable Scope route compilation

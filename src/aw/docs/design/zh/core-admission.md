@@ -172,7 +172,17 @@ SDK 启用前验证绑定，Service 拒绝超出能力上限的注册声明。�
 
 托管启动和协作式准备复用公共 SDK 准入与 Scope 协议。语言插桩支持
 `session.start`、`session.end`、`input.submit`、`turn.stop`、`tool.before` 和
-`tool.after`。当前生产构建的内置目录为空，测试构建提供双语言 Profile。
+`tool.after`。生产构建内置 `mcp.client.python` 和 `mcp.client.ts`，仅通用 SDK 应用目标
+安装对应包装器。适配器目录声明各目标的工具边界归属，以及覆盖该边界的客户端 Profile。
+启动绑定和离线候选组装读取同一声明。原生框架在编译 Descriptor、准备或启动时跳过相应包装器，
+离线计划在求解前排除对应的语言 Source。准入以该原生入口实际支持的效果和失败动作为准，缺失的能力保留为覆盖缺口。
+
+MCP Profile 在 JSON 输入绑定上声明 `optional: true`，映射 Python 具名参数（也可按位置传入）
+或 Node 请求对象自身的数据属性。省略参数时向策略提交 `{}`，只有输入改写会补入该参数。
+
+两种 Profile 均将返回结果第一项的文本字段声明为可选。字段缺失时，只观察的回调收到 `null`。
+SDK 按 Scope 中的事件和步骤工具选择器确定本次调用的过滤及扣留要求。已有 Profile 沿用原字段语义。Python 沿替换路径逐层复制容器和声明的
+Pydantic v2 模型字段，保留原生返回类型和原对象。
 部署配置中的自定义 Profile 和其余七个可插桩事件归入 M3。
 参见 [SDK 部署](../../../../../docs/developer-guide/zh/aw/deployment/native-sdk.md#内置插桩-profile)。
 

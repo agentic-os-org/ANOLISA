@@ -27,6 +27,23 @@ export const hook = (effects = [], failure_actions = []) => ({
   effects: ["observe", ...effects],
   failure_actions,
 });
+export const toolRoutes = [
+  {
+    event: "tool.before",
+    step: "before",
+    on_error: "block",
+    replace_input: true,
+    budget_ms: 1000,
+  },
+  {
+    event: "tool.after",
+    step: "after",
+    on_error: "withhold_result",
+    replace_result: true,
+    budget_ms: 1000,
+  },
+];
+
 export const field = (from, codec = "text") => ({ from, codec });
 
 export function target(
@@ -127,6 +144,14 @@ if (!isMainThread) {
         appendFileSync(log, JSON.stringify(payload) + "\n");
         if (payload.text === "deny" || payload.input?.command === "blocked")
           return { ...clean, code: 2 };
+        if (payload.event === "tool.before" && payload.name === "supply")
+          return {
+            ...clean,
+            directive: {
+              type: "replace_input",
+              input: { command: "supplied" },
+            },
+          };
         if (
           payload.event === "tool.before" &&
           payload.input?.command?.startsWith("raw:")

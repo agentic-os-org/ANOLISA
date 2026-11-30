@@ -160,11 +160,25 @@ def _validate_field(name: str, binding: Any) -> None:
             "invalid const field",
         )
     else:
-        _object(binding, {"from", "codec"})
+        _object(binding, {"from", "codec"}, ("optional",))
         require(
             binding["codec"] in ("text", "json", "json_string"), "invalid field codec"
         )
-        root, _ = parse_path(binding["from"])
+        root, parts = parse_path(binding["from"])
+        require(type(binding.get("optional", False)) is bool, "invalid optional flag")
+        if binding.get("optional"):
+            require(
+                (
+                    name == "input"
+                    and binding["codec"] == "json"
+                    and root.startswith("kwarg.")
+                    and not parts
+                )
+                or (
+                    name == "result" and binding["codec"] == "text" and root == "result"
+                ),
+                "optional binding requires a JSON keyword parameter or result text",
+            )
         require(root != "result" or name in ("result", "output"), "invalid result root")
 
 
@@ -568,6 +582,12 @@ class CallFields:
         value = result if root == "result" else self._slot(root)[0]
         for part in parts:
             value = _read(value, part)
+        if (
+            root != "result"
+            and binding.get("optional")
+            and (value is None or value is MISSING)
+        ):
+            return {}
         if nullable and (value is None or value is MISSING):
             return None
         if value is MISSING:
@@ -580,6 +600,8 @@ class CallFields:
         leaf = value
         for part in parts:
             leaf = _read(leaf, part)
+        if binding.get("optional") and (leaf is None or leaf is MISSING):
+            return
         if leaf is MISSING:
             raise AwError("source_profile_field_missing")
         store(_write(value, parts, snapshot_input_arg(leaf, None)))
