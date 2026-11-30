@@ -519,7 +519,24 @@ Sandbox 请求通过 `context.agent.agentType` 提供已知的 Agent 类别，�
 超过 4096 条或合计超过 16 MiB 时，daemon 启动失败，升级事务回滚。
 用旧版本打开原数据库。条数超限时删除策略，大小超限时删除策略或缩短策略内容，再重试升级。
 
-daemon 内置的 `cosh` 对应进程名 `cosh-core`。要自动下发到 Qoder，由管理员在 root 拥有的 `/etc/agent-sec/agent-types.json` 中配置本机实际安装的入口，并重启 daemon。例如，Qoder 的可执行文件安装在 `/opt/qoder/bin/qoder` 时，可以这样配置。
+**Cosh-NG 升级。** 内置的 `cosh` 映射现在匹配 RPM 安装的交互入口进程 `cosh`。
+自动文件策略和符合条件的已有 Gateway 凭据授权都覆盖该进程树，包括交互 Shell。
+Linux raw 安装的交互前端进程名为 `cosh-shell`，`cosh --headless` 运行时的进程名为 `cosh-core`。
+这两种入口都需要显式配置选择器才能自动下发。
+
+如果要为两个后端保留原先仅覆盖 Agent 后端的范围，请在升级 daemon 前，将以下条目合并到
+root 拥有的 `/etc/agent-sec/agent-types.json` 中。
+
+```json
+{"cosh": {"processName": "cosh-core"}}
+```
+
+如果要覆盖整个 Linux raw 交互会话，将 `processName` 设为 `cosh-shell`。
+`cosh` 条目中的一个选择器同时用于 ActPlane 和 Gateway。重启 daemon 后，用 `binding list`
+和 `binding get` 核对实际根 PID 和 `READY` 状态。对于文件策略，在测试文件上验证预期行为。
+如果使用 Gateway 凭据授权，用 `gateway status` 确认正在服务的 Scope。
+
+要自动下发到 Qoder，由管理员在 root 拥有的 `/etc/agent-sec/agent-types.json` 中配置本机实际安装的入口，并重启 daemon。例如，Qoder 的可执行文件安装在 `/opt/qoder/bin/qoder` 时，可以这样配置。
 
 ```json
 {"qoder": {"executable": "/opt/qoder/bin/qoder"}}

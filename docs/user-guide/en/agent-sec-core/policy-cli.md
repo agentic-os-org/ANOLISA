@@ -644,7 +644,27 @@ Policies or they exceed 16 MiB in total, startup fails and the upgrade rolls bac
 Open the database with the previous version. Delete Policies to reduce the count,
 or delete or shorten them to reduce the size, then retry the upgrade.
 
-The daemon's built-in `cosh` mapping matches the process name `cosh-core`.
+**Cosh-NG upgrade.** The built-in `cosh` mapping now matches the process name
+`cosh`, the interactive entry in RPM installations. Automatic file policies and
+eligible existing Gateway credential grants apply to that process tree,
+including its interactive shell. Linux raw installations launch their
+interactive frontend as `cosh-shell`, and `cosh --headless` runs as `cosh-core`.
+Both require an explicit selector for automatic deployment.
+
+To retain the previous backend-only scope for both backends, merge this entry
+into the root-owned `/etc/agent-sec/agent-types.json` before upgrading the daemon.
+
+```json
+{"cosh": {"processName": "cosh-core"}}
+```
+
+For session-wide coverage on Linux raw, use `cosh-shell` as the `processName`.
+The `cosh` entry selects one target for both ActPlane and Gateway. After
+restarting the daemon, use `binding list` and `binding get` to confirm the
+expected root PID and `READY` status. For file policies, check the expected
+behavior on a test file. If you use Gateway grants, confirm the serving Scope
+with `gateway status`.
+
 To deploy to Qoder, configure its installed entry point in the root-owned
 `/etc/agent-sec/agent-types.json` and restart the daemon. For example, if the
 Qoder executable is installed at `/opt/qoder/bin/qoder`, use this mapping.
