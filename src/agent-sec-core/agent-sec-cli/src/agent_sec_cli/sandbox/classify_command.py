@@ -252,6 +252,25 @@ def _extract_subcommand(cmd: str, args: List[str]) -> Optional[str]:
     return None
 
 
+def _sed_edits_in_place(args: List[str]) -> bool:
+    """True when sed in-place editing is requested.
+
+    GNU sed parses ``--in-place`` with getopt_long, which accepts any
+    unambiguous prefix (``--i``, ``--in``, ``--in-pl``, ...), so an
+    abbreviated long option must not be treated as a read-only invocation.
+    """
+    for arg in args:
+        if arg == "--":
+            break
+        if arg.startswith("--"):
+            name = arg[2:].split("=", 1)[0]
+            if name and "in-place".startswith(name):
+                return True
+        elif arg.startswith("-i"):
+            return True
+    return False
+
+
 class RuleEngine:
     """统一规则匹配引擎 - 支持 rules.py 中所有 Match Schema 字段"""
 
@@ -463,9 +482,9 @@ class CommandClassifier:
                 return True, f"安全 git 操作: git {subcmd or ''}"
             return False, ""
 
-        # 4. sed 特殊处理：无 -i 时为只读
+        # 4. sed 特殊处理：无 -i/--in-place 时为只读
         if cmd == "sed":
-            if not any(a == "-i" or a.startswith("-i") for a in args):
+            if not _sed_edits_in_place(args):
                 return True, "sed 只读模式"
             return False, ""
 
