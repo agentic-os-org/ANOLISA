@@ -517,6 +517,43 @@ DPROC-011 和 DPROC-018 的 focused evidence 为 `asc-cli/tests/commands.rs` 的
 装配由 DPROC-021 验证，CLI/daemon 进程链路由上述 pytest E2E 验证。完整范围与命令见
 [生命周期契约的可执行验收](POLICY_SCOPE_BINDING_CONTRACT_zh.md#6-可执行验收)，不扩大其它 DPROC gate。
 
+### Lua-LSM 文件后端接线（DPROC-LUA-LSM-001）
+
+daemon 分别装配 `asc-policy-translator-lua-lsm`、`asc-lua-lsm-client`，通过
+`asc-lua-lsm-protocol` 共享内部产物和标准模板编码。Client 保留源码一致性校验，
+不依赖 Translator 或 Cedar；`asc-file-policy` 只包含共享数据类型，Cedar 文件
+策略翻译统一位于 `asc-policy-cedar::file_protection`。`asc-lua-lsm` 保留兼容
+导出及集成测试入口。
+
+`AGENT_SEC_FILE_BACKEND` 未设置或为 `agentsight` 时使用 AgentSight。
+只有启用了 `lua-lsm-testing` feature 的 Linux 测试构建接受 `lua-lsm`，为新文件 Binding
+使用直接访问 securityfs 的 Client。正式构建遇到此设置会拒绝启动。空值、大小写变体及未知值
+使启动失败。已有 TargetRef 的 route 保留，Gateway 路由不变，不自动迁移部署。
+选择 fixture 为 `v2/apps/asc-daemon/tests/fixtures/file-backends.json`，由 daemon 的
+`file_backend_selection_matches_the_deployment_contract_fixture` 执行。
+
+正式 daemon 不编入或注册原生 Client。已有 Lua-LSM 部署需要更新或撤回时，
+对应路由返回 `RECONCILE_TARGET_UNAVAILABLE` 并保留清理记录。macOS CI 用 `--exclude asc-lua-lsm-client`
+和 `--exclude asc-lua-lsm` 跳过原生 Client 及其集成测试包，继续检查 daemon、
+Translator 和协议。非 Linux 构建显式选择 `lua-lsm` 时，daemon 拒绝启动。
+
+默认 system unit 不增加权限。Lua-LSM 部署额外需要初始 user namespace 中的
+`CAP_MAC_ADMIN`、可写的 `/sys/kernel/security/lua` 和私有
+`/var/lib/agent-sec/lua-lsm` 状态目录。隔离测试构建使用的 drop-in 见
+[后端说明](../../v2/crates/asc-lua-lsm/README_zh.md)。目标 systemd 环境仍需实测。
+
+停止 daemon 时 Lua 模块继续运行。发现根进程退出或管理员删除 Scope 时，daemon 会调度
+Binding 清理。模块卸载后，仍存活的后代失去该 Binding 的保护。Policy Template 删除仍
+保留已有 Scope 快照。
+同一 boot 内重启 daemon 保留 Ready 和各后端回执。等待中的工作继续执行，中断的
+apply/delete 按原重试预算恢复。重试 apply 时，Client 核对本次 boot 的部署记录、
+初始化结果和内核模块列表。缺失模块重下发，无法确认的模块保持 Unknown。
+daemon 的 `root_exit_cleans_up_mixed_lua_deployment` 和
+`restart_preserves_ready_mixed_binding_and_saved_file_route` 验证清理和恢复接线；
+专用内核用例默认忽略。旧版 inode 标签模板已在 Alibaba Cloud Linux 4 上通过 Translator/Client
+直连防护验收，当前路径匹配模板仍待实机复验。隔离 QEMU 客体已运行 daemon 场景；宿主完整 daemon 测试在模块开始
+卸载后遇到 Lua-LSM 负责人确认的已知内核问题，修复正在回移。修复版本及安装包的 systemd 部署尚未验证。
+
 ## 9. 验收矩阵
 
 ### 9.1 **[CURRENT]** V1 oracle

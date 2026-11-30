@@ -153,6 +153,36 @@ class TestDateBuckets(SessionLogsTestCase):
                     list(zip((3, 1), expected_by_session)),
                 )
 
+    def test_boolean_timestamps_are_rejected_and_ignored(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("skill_usage_session", SCRIPT)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        self.assertEqual(mod.parse_timestamp(True), "unknown")
+        self.assertEqual(mod.parse_timestamp(False), "unknown")
+        self.assertEqual(mod.parse_timestamp(0), "1970-01-01")
+        self.assertEqual(mod.parse_timestamp(0.0), "1970-01-01")
+
+        command = "cat /skills/web/SKILL.md"
+        output = self.logs_dir / "usage.json"
+        midnight = 1767225600000
+        cli_cases = (
+            ("boolean true standalone", (True,), "unknown"),
+            ("boolean false standalone", (False,), "unknown"),
+            ("boolean timestamps after valid date", (midnight, True, False), "2026-01-01"),
+        )
+        for label, timestamps, expected_date in cli_cases:
+            with self.subTest(case=label), mock.patch.dict("os.environ", {"TZ": "UTC0"}):
+                self.write_log([tool_call(command, ts) for ts in timestamps])
+                proc = self.run_cli("--mode", "date", "--output", str(output))
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(proc.stderr, "")
+                report = json.loads(output.read_text(encoding="utf-8"))
+                expected = {expected_date: {"web": len(timestamps)}}
+                self.assertEqual(report["by_date"], expected)
+                self.assertEqual(report["by_session"][0]["dates"], expected)
+
 
 class TestLogDecoding(SessionLogsTestCase):
     def test_non_utf8_records_are_skipped(self):
@@ -517,6 +547,23 @@ class TestPrefixedSkillAttribution(SessionLogsTestCase):
         self.assertIn("web: 1", proc.stdout)
         self.assertIn("Total skill calls: 1", proc.stdout)
         self.assertNotIn("skillfs-views", proc.stdout)
+
+    def test_relative_skill_root_is_not_a_directory_suffix(self) -> None:
+        document = "docs/soft-skills/communication/README.md"
+        self.write_log(
+            [
+                tool_call(f"cat {document}"),
+                tool_call("cat docs/tags=skills/notes/index.md"),
+                tool_call(f"cat {document} 'skills/triage/SKILL.md'"),
+                tool_call("grep --file=skills/triage/patterns.txt notes.txt"),
+                tool_call("skills/triage/run.sh"),
+            ]
+        )
+        output = self.logs_dir / "report.json"
+        proc = self.run_cli("--output", str(output))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        report = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(report["by_agent"], {"agent-1": {"triage": 3}})
 
     def test_fallback_does_not_count_extensionless_files(self):
         workspace = self.logs_dir / "ws"

@@ -5,9 +5,13 @@
 //! discovery, private configuration validation and native effect admission belong
 //! to the service and adapter layers; this crate never starts those components.
 
+pub mod instrumentation;
 pub mod native;
 pub mod requirements;
 pub mod service_paths;
+
+mod http_hosts;
+pub use http_hosts::{direct_model_transport, plaintext_http_hosts};
 
 mod parsing;
 mod policy_update;

@@ -241,6 +241,21 @@ pub(crate) fn read_policy(
     .transpose()
 }
 
+// V2 rows contain only the responsibility array. They remain readable until next written.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SavedDeployments {
+    Current(DeploymentDetails),
+    Legacy(Vec<asc_policy_repository::Deployment>),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeploymentDetails {
+    targets: Vec<asc_policy_repository::Deployment>,
+    results: Vec<asc_policy_types::binding::DeploymentStatus>,
+}
+
 pub(crate) fn read_binding(
     tx: &Transaction<'_>,
     key: &ResourceId,
@@ -255,7 +270,15 @@ pub(crate) fn read_binding(
         return Ok(None);
     };
     let spec: PreparedBinding = decode(&row.get::<_, String>(0)?)?;
+    let details = match decode(&row.get::<_, String>(4)?)? {
+        SavedDeployments::Current(details) => details,
+        SavedDeployments::Legacy(targets) => DeploymentDetails {
+            targets,
+            results: Vec::new(),
+        },
+    };
     let status = BindingLifecycle {
+        deployments: details.results,
         phase: decode(&format!("\"{}\"", row.get::<_, String>(1)?))?,
         error: row
             .get::<_, Option<String>>(2)?
@@ -265,7 +288,7 @@ pub(crate) fn read_binding(
     let snapshot = BindingStateSnapshot {
         binding: BindingView { spec, status },
         status_version: row.get(3)?,
-        deployments: decode(&row.get::<_, String>(4)?)?,
+        deployments: details.targets,
     };
     snapshot
         .binding
@@ -331,7 +354,10 @@ pub(crate) fn save_binding(
             phase(b.status.phase)?,
             b.status.error.as_ref().map(encode).transpose()?,
             snapshot.status_version,
-            encode(&snapshot.deployments)?,
+            encode(&DeploymentDetails {
+                targets: snapshot.deployments.clone(),
+                results: b.status.deployments.clone()
+            })?,
         ],
     )?;
     Ok(())
@@ -387,6 +413,7 @@ pub(crate) fn page<T: Serialize>(
 }
 
 pub(crate) fn validate_records(tx: &Transaction<'_>) -> Result<(), RepositoryError> {
+    crate::pap::read_policy_generation(tx)?;
     let mut legacy = BTreeSet::new();
     for (table, key) in [
         ("policies", "policy_id"),

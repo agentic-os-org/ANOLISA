@@ -11,6 +11,7 @@ publish.workspace = true
 [dependencies]
 asc-credential-store = { workspace = true }
 asc-gateway-plan = { workspace = true }
+asc-policy-repository = { workspace = true }
 asc-policy-types = { workspace = true }
 asc-policy-cedar = { workspace = true }
 asc-pap = { workspace = true }
@@ -28,7 +29,6 @@ tracing = { workspace = true }
 asc-agentsight-client = { workspace = true }
 asc-pcp = { workspace = true }
 asc-policy-translator-agentsight = { workspace = true }
-asc-policy-repository = { workspace = true }
 asc-policy-repository-sqlite = { workspace = true }
 tracing-subscriber = { workspace = true }
 

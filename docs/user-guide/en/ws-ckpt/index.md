@@ -190,6 +190,9 @@ ws-ckpt cleanup -w /home/user/projects/my-project --keep 20
 ws-ckpt config -w /home/user/projects/my-project --enable-auto-cleanup --auto-cleanup-keep 7d
 ```
 
+If the daemon returns an unexpected reply, the text rollback preview exits
+nonzero and reports the error on stderr.
+
 ### Rollback JSON output
 
 `ws-ckpt rollback --json` writes one JSON object to stdout. It still executes
@@ -269,8 +272,12 @@ uses this preview and revalidation. Update the CLI and daemon together; an older
 daemon that does not support recovery preview cannot execute this CLI flow.
 
 Normally, `recover` copies a registered workspace into a plain directory, then
-removes its managed subvolume and snapshots. After interrupted initialization,
-choose the action that matches the remaining state:
+removes its managed subvolume and snapshots. If the files are restored but the
+daemon cannot save the updated registration, the command exits with an error
+and retains the index. Fix the state directory write error, then run
+`ws-ckpt unregister -w <workspace>` to finish removing the registration.
+
+After interrupted initialization, choose the action that matches the remaining state:
 
 | State | Action |
 |-------|--------|
@@ -359,6 +366,17 @@ bytes), with a minimum of **5** and a default of **30** when omitted. This is a
 configuration policy, not a universal btrfs safety guarantee. Initial creation
 is still subject to the percentage cap and available host space. Image-size
 changes take effect at the next daemon restart, not on reload.
+
+On restart, if loop-image size reconciliation fails while the existing image
+remains verified as mounted (for example, before unmounting during a shrink or
+during an in-place resize), the daemon logs a warning and continues startup
+with the current image size. If a shrink fails after unmounting the image, or
+if the mount is missing or its mount state cannot be verified after a
+reconciliation failure, bootstrap aborts instead of continuing on an unmounted
+directory or an exposed underlying mount. Retain the existing image file,
+inspect the logs and fix the reported cause (see
+[Service startup failures](#service-startup-failures)), and then restart the
+service.
 
 An invalid file stops daemon startup; unrelated settings are not replaced with
 defaults. CLI updates validate the complete updated configuration before

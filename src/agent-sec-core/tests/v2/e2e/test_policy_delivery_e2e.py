@@ -210,9 +210,23 @@ def test_discovered_binding_delivers_saved_revision_and_cleans_up(
         listing = _wait_for(
             lambda timeout: daemon.request("binding", "list", timeout=timeout),
             lambda value: value["total"] == 1
-            and value["items"][0]["status"] == {"phase": "READY"},
+            and value["items"][0]["status"]["phase"] == "READY",
         )
         binding = listing["items"][0]
+        fetched = daemon.request(
+            "binding", "get", "--binding-id", binding["spec"]["bindingId"]
+        )
+        assert fetched == binding
+        assert fetched["status"] == {
+            "phase": "READY",
+            "deployments": [
+                {
+                    "route": "agentsight",
+                    "translate": {"state": "SUCCEEDED"},
+                    "deploy": {"state": "SUCCEEDED"},
+                }
+            ],
+        }
         spec = binding["spec"]
         assert spec["policy"] == original
         assert spec["scope"] == {
@@ -331,6 +345,15 @@ def test_unsupported_rule_is_saved_but_prevents_partial_http_delivery(
             "kind": "REJECTED",
             "code": "RULE_1_UNSUPPORTED_EFFECT",
         }
+        assert listing["items"][0]["status"]["deployments"] == [
+            {
+                "route": "agentsight",
+                "translate": {
+                    "state": "FAILED",
+                    "error": listing["items"][0]["status"]["error"],
+                },
+            }
+        ]
         assert (
             agentsight_mock.empty()
         ), "an unsupported rule must prevent all HTTP delivery"

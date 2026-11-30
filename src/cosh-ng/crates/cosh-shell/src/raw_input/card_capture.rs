@@ -1,5 +1,5 @@
 use super::draft_editor::PromptDraftEditor;
-use super::{RawInputCapture, RawInputEvent, CTRL_C};
+use super::{AuthNavigation, RawInputCapture, RawInputEvent, CTRL_C};
 use crate::question::choices::toggle_question_option;
 
 use events::{
@@ -19,6 +19,7 @@ mod trial;
 pub(super) struct CardInputState {
     trial: trial::TrialInputState,
     selected: usize,
+    approval_details_open: bool,
     free_text: String,
     active_kind: Option<CardInputKind>,
     selected_options: Vec<usize>,
@@ -32,6 +33,7 @@ pub(super) struct CardInputState {
     /// draft newlines instead of submitting.
     draft_paste: bool,
     draft_selection: Option<prompt_draft::DraftSlashSelection>,
+    guide: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -173,6 +175,7 @@ impl CardInputState {
             let selected = capture_initial_selection(capture);
             self.active_kind = Some(kind);
             self.selected = selected;
+            self.approval_details_open = false;
             self.free_text = match capture {
                 RawInputCapture::TextQuestion { initial_text, .. } => initial_text.clone(),
                 _ => String::new(),
@@ -201,6 +204,7 @@ impl CardInputState {
         self.active_kind = None;
         self.trial = trial::TrialInputState::default();
         self.selected = 0;
+        self.approval_details_open = false;
         self.free_text.clear();
         self.selected_options.clear();
         self.session_marked_for_clear.clear();
@@ -253,6 +257,46 @@ impl CardInputState {
         }
         let mut idx = 0;
         while idx < input.len() {
+            if self.guide {
+                let rest = &input[idx..];
+                let text = matches!(capture, RawInputCapture::TextQuestion { .. });
+                let byte = rest[0];
+                if self.draft_paste && byte != 0x1b && (!text || byte.is_ascii_control()) {
+                    idx += 1;
+                    continue;
+                }
+                if !self.draft_paste {
+                    let navigation = match byte {
+                        0x04 => Some(AuthNavigation::Overview),
+                        b'h' if !text => Some(AuthNavigation::Home),
+                        b'q' | b'Q' if !text => Some(AuthNavigation::Quit),
+                        0x1b if rest.starts_with(b"\x1bOQ") || rest.starts_with(b"\x1b[12~") => {
+                            Some(AuthNavigation::Home)
+                        }
+                        _ => None,
+                    };
+                    if let Some(navigation) = navigation {
+                        events.push(RawInputEvent::GuideAuthNavigation(navigation));
+                        return (events, Vec::new());
+                    }
+                }
+                if rest == [0x1b] {
+                    self.pending_input.push(0x1b);
+                    break;
+                }
+                if self.draft_paste && rest.starts_with(b"\x1bO") {
+                    if rest.len() < 3 {
+                        self.pending_input.extend_from_slice(rest);
+                        break;
+                    }
+                    idx += 3;
+                    continue;
+                }
+                if self.draft_paste && byte == 0x1b && !rest.starts_with(b"\x1b[") {
+                    idx += 1;
+                    continue;
+                }
+            }
             match input[idx] {
                 CTRL_C => {
                     match capture {
@@ -296,6 +340,9 @@ impl CardInputState {
                     }
                     events.extend(self.draft_complete_command_on_submit(capture));
                     let event = self.submit(capture);
+                    if matches!(&event, Some(RawInputEvent::CardDetails(_))) {
+                        self.approval_details_open = true;
+                    }
                     let submitted = event.is_some();
                     events.extend(event);
                     // Always clear free_text after a submit attempt so that a
@@ -463,8 +510,13 @@ impl CardInputState {
                     }
                     RawInputCapture::Approval { id, .. } | RawInputCapture::Consultation { id } => {
                         if (byte == b'd' || byte == b'D') && self.free_text.is_empty() {
-                            self.selected = 2;
-                            events.push(RawInputEvent::CardDetails(id.clone()));
+                            if let Some(details_index) = capture_action_set(capture)
+                                .action_index(crate::ui::ApprovalPanelAction::Details)
+                            {
+                                self.selected = details_index;
+                                self.approval_details_open = true;
+                                events.push(RawInputEvent::CardDetails(id.clone()));
+                            }
                         } else if byte.is_ascii() {
                             self.free_text.push(byte as char);
                         } else {
@@ -570,7 +622,32 @@ impl CardInputState {
                 break;
             }
         }
-        (events, input[idx..].to_vec())
+        let remainder = if self.guide && !self.pending_input.is_empty() {
+            Vec::new()
+        } else {
+            input[idx..].to_vec()
+        };
+        (events, remainder)
+    }
+
+    pub(super) fn consume_guide(
+        &mut self,
+        capture: &RawInputCapture,
+        bytes: &[u8],
+    ) -> (Vec<RawInputEvent>, Vec<u8>) {
+        self.guide = true;
+        self.consume_split(capture, bytes)
+    }
+
+    pub(super) fn finish_guide_escape(
+        &mut self,
+        capture: &RawInputCapture,
+    ) -> Option<RawInputEvent> {
+        if !self.draft_paste && self.pending_input == [0x1b] {
+            Some(cancel_event(capture))
+        } else {
+            None
+        }
     }
 
     fn submit(&self, capture: &RawInputCapture) -> Option<RawInputEvent> {

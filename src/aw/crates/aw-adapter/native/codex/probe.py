@@ -9,36 +9,52 @@ import sys
 import time
 
 
+class ProbeCancelled(Exception):
+    pass
+
+
 def probe():
+    cancelled = False
+    ready = False
     expected = json.loads(sys.argv[2])
-    child = subprocess.Popen(
-        [sys.argv[1], "app-server"], stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
-    )
-    selector = selectors.DefaultSelector()
-    selector.register(child.stdout, selectors.EVENT_READ, "stdout")
-    selector.register(child.stderr, selectors.EVENT_READ, "stderr")
-    deadline = time.monotonic() + 8
-    buffered = b""
-    counts = {"stdout": 0, "stderr": 0}
-    replies = {}
 
     def send(frame):
         child.stdin.write(json.dumps(frame).encode() + b"\n")
         child.stdin.flush()
 
     def interrupted(_signal, _frame):
-        raise InterruptedError("Codex inventory probe cancelled")
+        nonlocal cancelled
+        cancelled = True
+        if ready:
+            raise ProbeCancelled("Codex inventory probe cancelled")
 
     signal.signal(signal.SIGTERM, interrupted)
     signal.signal(signal.SIGINT, interrupted)
+    selector = selectors.DefaultSelector()
+    child = subprocess.Popen(
+        [sys.argv[1], *sys.argv[3:-1]], stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
+    )
     try:
+        ready = True
+        if cancelled:
+            raise ProbeCancelled("Codex inventory probe cancelled")
+        selector.register(child.stdout, selectors.EVENT_READ, "stdout")
+        selector.register(child.stderr, selectors.EVENT_READ, "stderr")
+        deadline = time.monotonic() + 8
+        buffered = b""
+        counts = {"stdout": 0, "stderr": 0}
+        replies = {}
         send({"id": 0, "method": "initialize", "params": {
             "clientInfo": {"name": "aw_hook_inventory", "version": "0.1.0"},
             "capabilities": {"experimentalApi": True},
         }})
         while time.monotonic() < deadline:
+            if cancelled:
+                raise ProbeCancelled("Codex inventory probe cancelled")
             for key, _ in selector.select(0.05):
+                if cancelled:
+                    raise ProbeCancelled("Codex inventory probe cancelled")
                 chunk = os.read(key.fileobj.fileno(), 65536)
                 if not chunk:
                     selector.unregister(key.fileobj)
@@ -83,14 +99,17 @@ def probe():
                               "input.submit": "userPromptSubmit",
                               "tool.before": "preToolUse", "tool.after": "postToolUse"}
                     hooks = {event: [h for h in rows[0]["hooks"]
-                                    if h.get("command") == command and h["eventName"] == events[event]]
+                                    if h.get("handlerType") == "command" and h.get("command") == command
+                                    and h["eventName"] == events[event]]
                              for event, command in expected.items()}
                     other_pre_tool_hooks = sum(
-                        h["eventName"] == "preToolUse" and h.get("command") != expected.get("tool.before")
+                        h["eventName"] == "preToolUse" and (h.get("handlerType") != "command"
+                            or h.get("command") != expected.get("tool.before"))
                         for h in rows[0]["hooks"]
                     )
                     other_post_tool_hooks = sum(
-                        h["eventName"] == "postToolUse" and h.get("command") != expected.get("tool.after")
+                        h["eventName"] == "postToolUse" and (h.get("handlerType") != "command"
+                            or h.get("command") != expected.get("tool.after"))
                         for h in rows[0]["hooks"]
                     )
                     return {"hooks": hooks, "errors": bool(errors),
@@ -100,6 +119,7 @@ def probe():
                             "enabled": features.get("hooks", features.get("codex_hooks", True))}
         raise TimeoutError("Codex inventory deadline exceeded")
     finally:
+        ready = False
         selector.close()
         child.stdin.close()
         try:
@@ -113,7 +133,7 @@ def probe():
 
 if __name__ == "__main__":
     try:
-        with open(sys.argv[3], "w", encoding="utf-8") as result:
+        with open(sys.argv[-1], "w", encoding="utf-8") as result:
             json.dump(probe(), result)
     except Exception as error:
         # Native config and diagnostics may contain credentials; report only the boundary.

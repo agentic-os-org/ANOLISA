@@ -40,7 +40,14 @@ starts the reconciliation service. Its `reconciliation.rs`
 composition module registers `AgentSightClientFactory::default()` without reading
 credentials or contacting the PEP. Each due attempt opens its own Client and reuses
 it through preparation and create/update, or through deletion for a saved route.
-Environment-based PEP selection is deferred. The Client owns endpoint/token-file
+Only Linux test builds with the `lua-lsm-testing` feature accept
+`AGENT_SEC_FILE_BACKEND=lua-lsm`. The packaged daemon rejects that setting at startup.
+The default remains AgentSight and saved deployment routes remain stable.
+See the [Lua-LSM implementation and validation boundaries](crates/asc-lua-lsm/README.md).
+Its production crates separate `asc-policy-translator-lua-lsm`,
+`asc-lua-lsm-protocol` and `asc-lua-lsm-client`; the original `asc-lua-lsm` entry
+retains compatibility exports and integration tests.
+The AgentSight Client owns endpoint/token-file
 defaults; daemon and CLI expose no AgentSight configuration options. Missing or
 invalid credentials are retryable Binding failures; each retry reads the token
 file again. Network failures also follow the Binding retry contract.
@@ -55,7 +62,8 @@ Individual Binding errors are rescheduled without closing PAP admission; exhaust
 CAS contention is distinct from storage unavailability. There is no automatic restart of a failed reconciliation runtime.
 Scope responses confirm intent admission, and GET/LIST expose subsequent completion.
 Startup restores discovery and pending or interrupted reconciliation from SQLite.
-Ready Bindings and terminal failures are not automatically reapplied.
+A same-boot daemon restart preserves Ready Bindings, their deployment receipts
+and terminal failures. Interrupted apply/delete operations follow the existing retry budget.
 
 The Rust `agent-sec-cli` exposes 12 Policy, Scope and Binding administration commands through
 an explicit daemon socket. Its Cargo package and source directory remain `asc-cli`;
@@ -112,13 +120,14 @@ The current crates are:
   receipt handling for embedding applications.
 - `asc-pdp-runtime`: OS request evaluation over a combined Cedar policy set, advice
   handling and five-state decisions within the requested permissions.
-  `from_policy_set` is the sole policy-loading API.
+  PAP supplies revision-pinned Sandbox statement selections to the daemon.
 - `asc-policy-cedar`: library-only Cedar frontend with a pinned file/process and
   whole-network permission schema, strict SDK validation, common-subset checks
   through `validate` and official typed PST output through `pst`. Agent Hook
   actions can add separate typed contexts.
-  PAP/RPC and SQLite retain validated source and exact schema references. Revision 1
-  supports logical subjects, program calls and permit advice for sandbox authorization.
+  CLI, PAP, Intent and the runtime share `seccore.system` revision 3. Bare file rules
+  can be pinned to manual Scopes. Exact agent predicates select automatic process
+  assignments and explicit subjects can authorize Sandbox requests.
   The AgentSight adapter translates and deploys supported deletion, write and file read rules. See the
   [frontend contract and tests](../docs/design/POLICY_FRONTEND_AST_AND_TRANSLATION.md#86-cedar-frontend-library).
 - `asc-policy-translator-agentsight`: translates immutable Binding snapshots into

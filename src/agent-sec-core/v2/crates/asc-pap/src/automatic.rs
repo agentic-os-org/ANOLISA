@@ -2,20 +2,22 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use asc_foundation_types::{ResourceId, Revision};
-use asc_policy_cedar::deployment::{self, DeploymentSelector, Placement};
+use asc_policy_cedar::deployment::{self, Placement, StatementTarget};
+use asc_policy_cedar::selection::SelectedStatement;
 use asc_policy_types::authoring::PolicySource;
 use asc_policy_types::policy::{DeploymentBackend, DeploymentSelection, PreparedPolicy};
 use asc_policy_types::scope::{PreparedScope, ProcessMatcher, ScopeSelector, ScopeStatus};
 use sha2::{Digest, Sha224};
+use std::sync::Arc;
 
 use crate::{AutomaticDiagnostic, PapError};
 
 mod diagnostics;
 pub(super) use diagnostics::{PlanningDiagnostics, ScopeOutcome};
 
-/// The schema version is part of the source contract, independent of the current Policy revision.
+/// Every Cedar source can contribute a process target or a restriction on another source.
 pub fn is_automatic_source(policy: &PreparedPolicy) -> bool {
-    matches!(&policy.template, PolicySource::Cedar(source) if asc_policy_cedar::schema::uses_principal_targeting(&source.schema))
+    matches!(&policy.template, PolicySource::Cedar(_))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -39,6 +41,7 @@ impl Group {
 }
 
 type Members = BTreeMap<usize, BTreeSet<String>>;
+type Groups = BTreeMap<Group, (Members, BTreeSet<Grant>)>;
 
 pub(super) struct Candidate {
     group: Group,
@@ -62,16 +65,41 @@ impl Include {
     }
 }
 
-pub(super) struct Derived<'a> {
-    policies: &'a [PreparedPolicy],
+pub(super) struct Derived {
+    policies: Arc<Vec<PreparedPolicy>>,
+    views: crate::selection::DeploymentViews,
     source_bytes: Vec<usize>,
     includes: Vec<Include>,
     pub sources: Vec<(ResourceId, Revision)>,
     pub scopes: BTreeMap<ResourceId, Candidate>,
-    pub diagnostics: Vec<AutomaticDiagnostic>,
+    pub(super) diagnostics: Vec<AutomaticDiagnostic>,
 }
 
-impl Derived<'_> {
+fn file_failure(
+    policy: &PreparedPolicy,
+    statement_ids: BTreeSet<String>,
+    scope: &ResourceId,
+    error: PapError,
+) -> (AutomaticDiagnostic, PapError) {
+    let reason = match &error {
+        PapError::InvalidCedar(reason) => reason.clone(),
+        other => other.to_string(),
+    };
+    (
+        AutomaticDiagnostic {
+            policy_id: policy.policy_id.clone(),
+            revision: policy.revision,
+            statement_ids,
+            backend: DeploymentBackend::ActPlane,
+            scope_id: Some(scope.clone()),
+            state: "failed".into(),
+            reason: Some(reason),
+        },
+        error,
+    )
+}
+
+impl Derived {
     fn members(&self, scope: &Candidate) -> Members {
         let mut members = scope.bound.clone();
         for rule in &self.includes {
@@ -85,6 +113,51 @@ impl Derived<'_> {
         members
     }
 
+    fn fragments(
+        &self,
+        backend: DeploymentBackend,
+        index: usize,
+        ids: &BTreeSet<String>,
+    ) -> BTreeMap<String, String> {
+        let Some((_, view)) = self
+            .views
+            .iter()
+            .find(|(selector, _)| selector.backend == backend)
+        else {
+            return BTreeMap::new();
+        };
+        let Some((_, rows)) = view.policy(index) else {
+            return BTreeMap::new();
+        };
+        rows.iter()
+            .filter_map(|row| {
+                let id = &row.source.statement_id;
+                match &row.selected {
+                    SelectedStatement::Fragment { cedar, .. } if ids.contains(id) => {
+                        Some((id.clone(), cedar.clone()))
+                    }
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
+    fn same_snapshot(
+        &self,
+        saved: &PreparedPolicy,
+        backend: DeploymentBackend,
+        index: usize,
+        ids: &BTreeSet<String>,
+    ) -> bool {
+        let policy = &self.policies[index];
+        saved.policy_id == policy.policy_id
+            && saved.revision == policy.revision
+            && saved.deployment.as_ref().is_some_and(|selection| {
+                selection.statement_ids == *ids
+                    && selection.fragments == self.fragments(backend, index, ids)
+            })
+    }
+
     fn unchanged(&self, old: &PreparedScope, planned: &Candidate) -> bool {
         let members = self.members(planned);
         members.len() == old.policy_snapshots.len()
@@ -92,23 +165,80 @@ impl Derived<'_> {
                 .iter()
                 .zip(&old.policy_snapshots)
                 .all(|((index, ids), saved)| {
-                    let source = &self.policies[*index];
-                    saved.policy_id == source.policy_id
-                        && saved.revision == source.revision
-                        && saved
-                            .deployment
-                            .as_ref()
-                            .is_some_and(|selection| selection.statement_ids == *ids)
+                    self.same_snapshot(saved, planned.group.backend, *index, ids)
                 })
     }
 
     pub(super) fn prepare(&self, id: &ResourceId) -> Result<PreparedScope, PapError> {
+        let mut failures = Vec::new();
+        self.prepare_scope(id, None, &mut failures)?.ok_or_else(|| {
+            failures
+                .into_iter()
+                .next()
+                .map_or(PapError::NotFound, |(_, e)| e)
+        })
+    }
+
+    fn prepare_scope(
+        &self,
+        id: &ResourceId,
+        serving: Option<&PreparedScope>,
+        failures: &mut Vec<(AutomaticDiagnostic, PapError)>,
+    ) -> Result<Option<PreparedScope>, PapError> {
         let scope = self.scopes.get(id).ok_or(PapError::NotFound)?;
+        let backend = scope.group.backend;
+        let validate = self
+            .views
+            .iter()
+            .find(|(selector, _)| selector.backend == backend)
+            .and_then(|(selector, _)| selector.validate);
+        let previous: BTreeMap<_, _> = serving
+            .filter(|s| s.status == ScopeStatus::Active)
+            .into_iter()
+            .flat_map(|s| &s.policy_snapshots)
+            .map(|p| (&p.policy_id, p))
+            .collect();
         let mut snapshots = Vec::new();
         let mut bytes = 0;
         for (index, statement_ids) in self.members(scope) {
-            // The projections add fields to the source. Reject once the sources alone
-            // exceed the existing limit; storage verifies the final encoded assignment.
+            let policy = &self.policies[index];
+            let selection = DeploymentSelection {
+                backend,
+                fragments: self.fragments(backend, index, &statement_ids),
+                statement_ids,
+            };
+            let saved = previous.get(&policy.policy_id).copied();
+            if let (Some(validate), PolicySource::Cedar(source)) = (validate, &policy.template)
+                && !saved.is_some_and(|p| {
+                    p.revision == policy.revision && p.deployment.as_ref() == Some(&selection)
+                })
+            {
+                let compiled = deployment::selected_pst(source, &selection)
+                    .map_err(|error| error.diagnostic())
+                    .and_then(|view| validate(&view).map_err(|error| error.code));
+                if let Err(error) = compiled {
+                    let reason = format!(
+                        "{} revision {}: {error}",
+                        policy.policy_id,
+                        policy.revision.get()
+                    );
+                    if backend != DeploymentBackend::ActPlane {
+                        return Err(PapError::InvalidCedar(reason));
+                    }
+                    failures.push(file_failure(
+                        policy,
+                        selection.statement_ids,
+                        id,
+                        PapError::InvalidCedar(reason),
+                    ));
+                    // Only this Policy can keep its own last admitted file revision.
+                    if let Some(saved) = saved {
+                        snapshots.push(saved.clone());
+                    }
+                    continue;
+                }
+            }
+            // Bound allocation before cloning all source text into a single assignment.
             bytes += self.source_bytes[index];
             if bytes > crate::MAX_SCOPE_BYTES {
                 return Err(PapError::InvalidScope(
@@ -118,14 +248,14 @@ impl Derived<'_> {
                     ),
                 ));
             }
-            let mut policy = self.policies[index].clone();
-            policy.deployment = Some(DeploymentSelection {
-                backend: scope.group.backend,
-                statement_ids,
-            });
+            let mut policy = policy.clone();
+            policy.deployment = Some(selection);
             snapshots.push(policy);
         }
-        Ok(PreparedScope {
+        if snapshots.is_empty() {
+            return Ok(None);
+        }
+        let candidate = PreparedScope {
             scope_id: id.clone(),
             selector: ScopeSelector::Process {
                 matcher: scope.group.matcher.clone(),
@@ -133,12 +263,60 @@ impl Derived<'_> {
             policy_snapshots: snapshots,
             owner_uid: scope.group.uid,
             status: ScopeStatus::Active,
+        };
+        if backend == DeploymentBackend::ActPlane {
+            crate::validate_scope_assignment(&candidate)?;
+        }
+        Ok(Some(candidate))
+    }
+
+    // Publish withdrawals from the last admitted assignment when replacements do not fit.
+    fn retain_serving_files(
+        &self,
+        scope: &Candidate,
+        serving: &PreparedScope,
+        error: &asc_policy_types::ValidationError,
+        failures: &mut Vec<(AutomaticDiagnostic, PapError)>,
+    ) -> Option<PreparedScope> {
+        let mut retained = Vec::new();
+        let rejected: BTreeSet<_> = failures
+            .iter()
+            .map(|(row, _)| row.policy_id.clone())
+            .collect();
+        for (index, statement_ids) in self.members(scope) {
+            let policy = &self.policies[index];
+            if let Some(saved) = serving
+                .policy_snapshots
+                .iter()
+                .find(|p| p.policy_id == policy.policy_id)
+            {
+                retained.push(saved.clone());
+                if self.same_snapshot(saved, scope.group.backend, index, &statement_ids) {
+                    continue;
+                }
+            }
+            if !rejected.contains(&policy.policy_id) {
+                failures.push(file_failure(
+                    policy,
+                    statement_ids,
+                    &serving.scope_id,
+                    PapError::InvalidScope(error.clone()),
+                ));
+            }
+        }
+        (!retained.is_empty()).then(|| PreparedScope {
+            scope_id: serving.scope_id.clone(),
+            selector: serving.selector.clone(),
+            owner_uid: serving.owner_uid,
+            status: serving.status,
+            policy_snapshots: retained,
         })
     }
 
     pub(super) fn prepare_publication(
         &self,
         updates: &mut ScopePublication,
+        failures: &mut Vec<(AutomaticDiagnostic, PapError)>,
     ) -> Result<(), PapError> {
         // A transfer must admit all destinations together. Keep this failure local to its group.
         if updates
@@ -150,43 +328,63 @@ impl Derived<'_> {
             return Err(PapError::Unavailable);
         }
         for (id, update) in updates {
-            if self.scopes.contains_key(id) {
-                update.candidate = Some(self.prepare(id)?);
+            let Some(planned) = self.scopes.get(id) else {
+                continue;
+            };
+            let active = update
+                .expected
+                .as_ref()
+                .filter(|s| s.status == ScopeStatus::Active);
+            if let Some(saved) = active
+                && self.unchanged(saved, planned)
+            {
+                update.candidate = Some(saved.clone());
+                continue;
             }
+            let mut scope_failures = Vec::new();
+            let result = self.prepare_scope(id, active, &mut scope_failures);
+            let candidate = match (result, active) {
+                (Err(PapError::InvalidScope(error)), Some(saved))
+                    if planned.group.backend == DeploymentBackend::ActPlane =>
+                {
+                    Ok(self.retain_serving_files(planned, saved, &error, &mut scope_failures))
+                }
+                (result, _) => result,
+            };
+            failures.extend(scope_failures);
+            update.candidate = candidate?;
         }
         Ok(())
     }
 }
 
-pub(super) fn derive<'a>(
-    policies: &'a [PreparedPolicy],
+pub(super) fn derive(
+    policies: Arc<Vec<PreparedPolicy>>,
     matchers: Result<&BTreeMap<String, ProcessMatcher>, &String>,
-    selectors: &[DeploymentSelector],
-) -> Result<Derived<'a>, PapError> {
+    views: crate::selection::DeploymentViews,
+) -> Result<Derived, PapError> {
     let mut diagnostics = Vec::new();
     let mut sources = Vec::new();
     let mut source_bytes = vec![0; policies.len()];
     // Each bound statement creates a group. Other statements can only add rules
     // to groups already established by a backend selector.
-    let mut groups: BTreeMap<Group, (Members, BTreeSet<Grant>)> = BTreeMap::new();
+    let mut groups = Groups::new();
     let mut includes = Vec::new();
     for (index, policy) in policies
         .iter()
         .enumerate()
         .filter(|(_, p)| is_automatic_source(p))
     {
-        let PolicySource::Cedar(source) = &policy.template else {
-            continue;
-        };
         sources.push((policy.policy_id.clone(), policy.revision));
         source_bytes[index] = serde_json::to_vec(policy)
             .map_err(|_| PapError::Persistence)?
             .len();
-        for rule in
-            deployment::statements(source).map_err(|e| PapError::InvalidCedar(e.diagnostic()))?
-        {
-            for selector in selectors {
-                let backend = selector.backend;
+        for (selector, view) in &views {
+            let Some((parsed, selections)) = view.policy(index) else {
+                continue;
+            };
+            let backend = selector.backend;
+            for (rule, row) in parsed.statements.iter().zip(selections) {
                 let mut diagnose = |reason: String| {
                     diagnostics.push(AutomaticDiagnostic {
                         policy_id: policy.policy_id.clone(),
@@ -198,7 +396,15 @@ pub(super) fn derive<'a>(
                         reason: Some(reason),
                     });
                 };
-                let placement = (selector.select)(&rule);
+                if let SelectedStatement::Unsupported(reason) = &row.selected
+                    && !matches!((selector.place)(rule), Placement::Ignore)
+                {
+                    diagnose(reason.clone());
+                }
+                if !row.selected.is_selected() {
+                    continue;
+                }
+                let placement = (selector.place)(rule);
                 let matchers = match matchers {
                     Ok(matchers) => matchers,
                     Err(reason) => {
@@ -238,13 +444,7 @@ pub(super) fn derive<'a>(
                         matcher: matcher.clone(),
                         uid: subject.owner_uid,
                     };
-                    let (members, grants) = groups.entry(group).or_default();
-                    members.entry(index).or_default().insert(rule.id.clone());
-                    if backend == DeploymentBackend::Gateway
-                        && let Some(grant) = &rule.credential_rule
-                    {
-                        add_grant(grants, policy, grant.clone());
-                    }
+                    bind_rule(&mut groups, group, index, policy, rule);
                 } else {
                     includes.push(Include {
                         backend,
@@ -258,6 +458,7 @@ pub(super) fn derive<'a>(
     }
     Ok(Derived {
         policies,
+        views,
         source_bytes,
         includes,
         sources,
@@ -266,9 +467,22 @@ pub(super) fn derive<'a>(
     })
 }
 
-fn index_candidates(
-    groups: BTreeMap<Group, (Members, BTreeSet<Grant>)>,
-) -> Result<BTreeMap<ResourceId, Candidate>, PapError> {
+fn bind_rule(
+    groups: &mut Groups,
+    group: Group,
+    index: usize,
+    policy: &PreparedPolicy,
+    rule: &StatementTarget,
+) {
+    let credential = group.backend == DeploymentBackend::Gateway;
+    let (members, grants) = groups.entry(group).or_default();
+    members.entry(index).or_default().insert(rule.id.clone());
+    if credential && let Some(grant) = &rule.credential_rule {
+        add_grant(grants, policy, grant.clone());
+    }
+}
+
+fn index_candidates(groups: Groups) -> Result<BTreeMap<ResourceId, Candidate>, PapError> {
     let mut scopes = BTreeMap::new();
     for (group, (bound, grants)) in groups {
         scopes.insert(
@@ -356,7 +570,7 @@ fn grants(scope: &PreparedScope) -> Result<BTreeSet<Grant>, PapError> {
 /// restriction can occur in several Scopes but cannot cause a credential transfer.
 pub(super) fn publications(
     current: &BTreeMap<ResourceId, PreparedScope>,
-    desired: &Derived<'_>,
+    desired: &Derived,
 ) -> Result<Vec<Vec<ResourceId>>, PapError> {
     // Ordinary additions and unchanged Scopes are independent singleton publications.
     let mut neighbors: BTreeMap<_, BTreeSet<ResourceId>> = desired

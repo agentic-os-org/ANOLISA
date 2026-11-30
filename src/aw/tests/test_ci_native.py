@@ -19,6 +19,7 @@ from native_acceptance import Commands, verify_bundle, verify_case
 from native_reports import validate_case
 from native_summary import summarize
 import native_acceptance
+import test_codex_native
 
 
 class NativeTests(GateFixture):
@@ -164,7 +165,7 @@ class NativeTests(GateFixture):
             result_job.index("Require a trusted integration plan"),
             result_job.index("uses: actions/checkout@v4"),
         )
-        self.assertIn("if: always() && needs.plan.result == 'success'", result_job)
+        self.assertIn("if: always() && needs.plan.result == 'success' && !inputs.packages_only", result_job)
         script = result_job.split("        run: ", 1)[1].splitlines()[0]
         for outcome in ("success", "failure", "cancelled", "skipped"):
             result = subprocess.run(
@@ -181,7 +182,7 @@ class NativeTests(GateFixture):
         for name in ("native", "resident-image"):
             job = jobs.split(f"\n  {name}:\n", 1)[1].split("    name:", 1)[0]
             self.assertIn("needs: [plan, packages]", job)
-            self.assertIn("!cancelled() && needs.plan.result == 'success' && "
+            self.assertIn("!cancelled() && !inputs.packages_only && needs.plan.result == 'success' && "
                           "needs.packages.outputs.native_artifact != ''", job)
         self.assertIn("PACKAGE_RESULT: ${{ needs.packages.result }}", jobs)
 
@@ -194,6 +195,7 @@ class NativeTests(GateFixture):
             ("resident-container", "resident-image.outputs.image_artifact"),
         ):
             job = jobs.split(f"\n  {name}:\n", 1)[1].split("\n\n  ", 1)[0]
+            self.assertIn("!inputs.packages_only", job)
             self.assertIn("needs." + producer + " != ''", job)
             self.assertIn("artifact-ids: ${{ needs." + producer + " }}", job)
             self.assertIn("merge-multiple: true", job)
@@ -205,7 +207,8 @@ class NativeTests(GateFixture):
         workflow = (AW.parents[1] / ".github/workflows/aw-integration.yml").read_text()
         concurrency = workflow.split("\nconcurrency:\n", 1)[1].split("\njobs:", 1)[0]
         self.assertIn(
-            "group: aw-integration-${{ github.event_name == 'schedule' && github.ref || inputs.candidate_sha }}",
+            "group: aw-integration-${{ github.event_name == 'schedule' && github.ref || inputs.candidate_sha }}"
+            "${{ inputs.packages_only && '-packages' || '' }}",
             concurrency,
         )
         self.assertIn("queue: ${{ github.event_name == 'schedule' && 'single' || 'max' }}", concurrency)
@@ -384,6 +387,24 @@ class NativeTests(GateFixture):
             for case in row.get("cases", [])
             if case["report"] == "json"
         ]
+
+    def test_codex_cli_reports_match_both_pinned_contracts(self) -> None:
+        cases = {case["name"]: case for case in self.manifest["agents"]["codex"]["cases"]}
+        for name in ("native-cli", "native-cli-0163"):
+            contract = cases[name]
+            version_index = contract["argv"].index("--expected-version")
+            version = contract["argv"][version_index + 1]
+            output = (self.root / contract["results"][0]["file"]).parent
+            argv = ["test_codex_native.py", "--aw", "aw", "--codex", "codex",
+                    "--expected-version", version, "--output", str(output)]
+            with self.subTest(version=version), patch.object(sys, "argv", argv), patch.object(
+                test_codex_native.subprocess, "check_output", return_value=f"codex-cli {version}"
+            ), patch.object(
+                test_codex_native, "case",
+                side_effect=lambda _args, name: {"case": name, "passed": True, "cleaned": True},
+            ), patch.object(test_codex_native, "print", create=True):
+                test_codex_native.main()
+                verify_case(contract, "", self.root)
 
     def test_every_native_case_requires_a_report_contract(self) -> None:
         for agent, row in self.manifest["agents"].items():

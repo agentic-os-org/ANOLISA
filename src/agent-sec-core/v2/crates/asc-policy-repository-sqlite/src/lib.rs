@@ -1,5 +1,6 @@
 //! Authoritative local Policy state with strict path selection and no automatic database repair.
 #![forbid(unsafe_code)]
+mod cedar_migration;
 mod migration;
 mod pap;
 mod path;
@@ -35,6 +36,13 @@ pub enum RepositoryError {
         .0.iter().map(|(id, revision)| format!("{id} revision {}", revision.get())).collect::<Vec<_>>().join(", ")
     )]
     LegacyAgentType(std::collections::BTreeSet<(ResourceId, Revision)>),
+    /// The converted Cedar heads exceed the automatic planner's capacity.
+    #[error(
+        "Policy database upgrade exceeds the Cedar quota: {count} policies (limit {records}), {bytes} bytes (limit {max_bytes}, 16 MiB). Use the previous version to delete or shrink policies, then retry the upgrade",
+        records = pap::AUTOMATIC_RECORD_LIMIT,
+        max_bytes = pap::AUTOMATIC_BYTE_LIMIT
+    )]
+    CedarUpgradeCapacity { count: usize, bytes: usize },
     #[error("Policy file operation failed: {0}")]
     Io(#[from] std::io::Error),
     #[error("{0}")]
@@ -272,21 +280,21 @@ fn open_connection(lease: &DatabaseLease) -> Result<Connection, RepositoryError>
     if journal != "wal" {
         return Err(StoreError::Incompatible.into());
     }
-    migration::migrate(&mut connection)?;
     let mut expected = Connection::open_in_memory()?;
-    migration::migrate(&mut expected)?;
+    migration::stage_migrations(&mut expected)?.commit()?;
+    let tx = migration::stage_migrations(&mut connection)?;
     let schema =
         |db: &Connection| -> Result<Vec<(String, String, Option<String>)>, rusqlite::Error> {
             db.prepare("SELECT type,name,sql FROM sqlite_schema ORDER BY type,name")?
                 .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
                 .collect()
         };
-    if schema(&connection)? != schema(&expected)? {
+    if schema(&tx)? != schema(&expected)? {
         return Err(StoreError::Incompatible.into());
     }
-    let check: String = connection.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+    let check: String = tx.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
     if check != "ok"
-        || connection
+        || tx
             .prepare("PRAGMA foreign_key_check")?
             .query([])?
             .next()?
@@ -294,7 +302,6 @@ fn open_connection(lease: &DatabaseLease) -> Result<Connection, RepositoryError>
     {
         return Err(StoreError::Corrupt.into());
     }
-    let tx = connection.transaction()?;
     records::validate_records(&tx)?;
     tx.commit()?;
     lease.verify()?;

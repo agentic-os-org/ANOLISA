@@ -76,6 +76,7 @@ fn descriptor_binds_exact_configuration_and_selects_native_waiting() {
     for (adapter, profile, availability) in [
         ("qoder-sdk", "qoder-public-hooks", "native_fallback"),
         ("qwenpaw", "qwenpaw-installed-native-hooks", "required"),
+        ("deepseek-harness", "deepseek-cordis-hooks", "required"),
     ] {
         let mut document = configuration(directory.path(), adapter);
         for input in [false, true] {
@@ -155,6 +156,39 @@ fn descriptor_availability_uses_target_requirements_and_profile_minimum() {
             );
         }
     }
+    assert!(!directory.path().join("state").exists());
+}
+
+#[test]
+fn hermes_frozen_gateway_admits_strict_tools_offline() {
+    let directory = tempfile::tempdir().unwrap();
+    fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let mut document = configuration(directory.path(), "hermes");
+    document["spec"]["providers"]["policy"] = json!({
+        "protocol":"aw-provider/v1alpha1","config":{},
+        "transport":{"type":"stdio","location":"agent","argv":["/absent/provider"]},
+        "timeout_ms":1000,"max_output_bytes":4096
+    });
+    document["spec"]["events"]["tool.after"] = json!({
+        "enabled":true,"required":true,"steps":[{
+            "id":"mask","provider":"policy","operation":"scan",
+            "effects":["observe","replace_result"],"on_error":"withhold_result"
+        }]
+    });
+    let profile = "hermes-installed-native-hooks";
+    let output = invoke(directory.path(), &document, profile);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let descriptor: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(descriptor["profile"]["entrypoint"], "sdk-worker");
+    assert_eq!(descriptor["availability"], "required");
+    document["spec"]["events"]["input.submit"] = json!({"enabled":true,"required":true,"steps":[]});
+    assert!(!invoke(directory.path(), &document, profile)
+        .status
+        .success());
     assert!(!directory.path().join("state").exists());
 }
 
@@ -326,7 +360,9 @@ fn shared_configuration_scopes_descriptor_and_sdk_hints_to_the_selected_target()
     let mut document = configuration(directory.path(), "qoder-sdk");
     document["spec"]["agents"] = json!({
         "qoder": {"adapter": "qoder-sdk", "argv": ["/absent/agent"]},
-        "qwenpaw": {"adapter": "qwenpaw", "argv": ["/absent/agent"]}
+        "qwenpaw": {"adapter": "qwenpaw", "argv": ["/absent/agent"]},
+        "claude": {"adapter": "claude-sdk", "argv": ["/absent/agent"],
+            "claude_sdk":{"allow_plaintext_http_hosts":["model-proxy.cluster.local:8080"]}}
     });
     for event in ["session.start", "input.submit"] {
         document["spec"]["events"][event] = json!({
@@ -338,6 +374,7 @@ fn shared_configuration_scopes_descriptor_and_sdk_hints_to_the_selected_target()
     fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
     for (target, profile, adapter, selected) in [
         ("qoder", "qoder-public-hooks", "qoder-sdk", true),
+        ("claude", "claude-resident-hooks", "claude-sdk", false),
         (
             "qwenpaw",
             "qwenpaw-installed-native-hooks",
@@ -363,6 +400,12 @@ fn shared_configuration_scopes_descriptor_and_sdk_hints_to_the_selected_target()
         let shown = run("show", &["--sdk-target", adapter]);
         for view in [&descriptor, &shown] {
             assert_eq!(view["target"], target);
+            assert_eq!(
+                view.get("allow_plaintext_http_hosts"),
+                (target == "claude")
+                    .then_some(json!(["model-proxy.cluster.local:8080"]))
+                    .as_ref()
+            );
             assert_eq!(
                 view.get("observe_session_start"),
                 selected.then_some(json!(true)).as_ref()

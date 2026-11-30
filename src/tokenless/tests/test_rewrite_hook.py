@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Protocol v2 and cross-operation tests for the Common PreTool hook."""
 
+from __future__ import annotations
+
 import json
 import os
 import shlex
@@ -285,6 +287,193 @@ class HookLifecycleStateTest(unittest.TestCase):
         response = manifest["hooks"]["PostToolUse"][0]["hooks"][0]["command"]
         self.assertIn("rewrite_hook.py --agent-id qwencode", rewrite)
         self.assertIn("compress_response_hook.py --agent-id qwencode", response)
+
+    def test_post_tool_replacement_capability_by_host(self) -> None:
+        from unittest.mock import patch
+
+        adapters_dir = Path(__file__).resolve().parents[1] / "adapters" / "tokenless"
+        hooks_dir = adapters_dir / "common" / "hooks"
+        sys.path.insert(0, str(hooks_dir))
+        sys.path.insert(0, str(adapters_dir))
+        try:
+            import hook_dispatch
+
+            for agent_id in ("codex", "qwencode", "copilot-shell", "unknown"):
+                adapter = hook_dispatch.load_adapter(agent_id)
+                self.assertTrue(hasattr(adapter, "post_tool_replacement_capability"), agent_id)
+                self.assertEqual(adapter.post_tool_replacement_capability(), "none", agent_id)
+
+            for agent_id in ("qoder-cli", "qwenwork", "opencode"):
+                adapter = hook_dispatch.load_adapter(agent_id)
+                self.assertTrue(hasattr(adapter, "post_tool_replacement_capability"), agent_id)
+                with patch.object(adapter, "recovery_available", return_value=True):
+                    self.assertEqual(
+                        adapter.post_tool_replacement_capability(), "full_retrievable", agent_id
+                    )
+                with patch.object(adapter, "recovery_available", return_value=False):
+                    self.assertEqual(
+                        adapter.post_tool_replacement_capability(), "lossless_only", agent_id
+                    )
+
+            claude_adapter = hook_dispatch.load_adapter("claude-code")
+            self.assertTrue(hasattr(claude_adapter, "post_tool_replacement_capability"))
+            with (
+                patch.object(claude_adapter, "_claude_supports_replacement", return_value=False),
+                patch.object(claude_adapter, "recovery_available", return_value=True),
+            ):
+                self.assertEqual(claude_adapter.post_tool_replacement_capability(), "none")
+            with (
+                patch.object(claude_adapter, "_claude_supports_replacement", return_value=True),
+                patch.object(claude_adapter, "recovery_available", return_value=True),
+            ):
+                self.assertEqual(
+                    claude_adapter.post_tool_replacement_capability(), "full_retrievable"
+                )
+            with (
+                patch.object(claude_adapter, "_claude_supports_replacement", return_value=True),
+                patch.object(claude_adapter, "recovery_available", return_value=False),
+            ):
+                self.assertEqual(
+                    claude_adapter.post_tool_replacement_capability(), "lossless_only"
+                )
+
+            cosh_adapter = hook_dispatch.load_adapter("cosh-ng")
+            self.assertTrue(hasattr(cosh_adapter, "post_tool_replacement_capability"))
+            with (
+                patch.object(cosh_adapter, "detect_cosh_ng_runtime", return_value=None),
+                patch.object(cosh_adapter, "recovery_available", return_value=True),
+            ):
+                self.assertEqual(cosh_adapter.post_tool_replacement_capability(), "none")
+            with (
+                patch.object(cosh_adapter, "detect_cosh_ng_runtime", return_value=(0, 21, 0)),
+                patch.object(cosh_adapter, "recovery_available", return_value=True),
+            ):
+                self.assertEqual(
+                    cosh_adapter.post_tool_replacement_capability(), "full_retrievable"
+                )
+            with (
+                patch.object(cosh_adapter, "detect_cosh_ng_runtime", return_value=(0, 21, 0)),
+                patch.object(cosh_adapter, "recovery_available", return_value=False),
+            ):
+                self.assertEqual(cosh_adapter.post_tool_replacement_capability(), "lossless_only")
+        finally:
+            sys.path.remove(str(adapters_dir))
+            sys.path.remove(str(hooks_dir))
+
+        for agent_id, expected_cap in (
+            ("codex", "none"),
+            ("qwencode", "none"),
+            ("copilot-shell", "none"),
+            ("unknown", "none"),
+            ("qoder-cli", None),
+            ("qwenwork", None),
+            ("opencode", None),
+        ):
+            with self.subTest(agent_id=agent_id):
+                self.request_log.unlink(missing_ok=True)
+                self.run_hook(
+                    corpus.PRE_TOOL_HOOK, pre_tool_payload(), "--agent-id", agent_id
+                )
+                caps = self.requests()[-1]["input"]["capabilities"]
+                self.assertEqual(caps.get("post_tool_replacement"), expected_cap)
+
+        for version, expected_cap in (("2.1.120", "none"), ("2.1.121", None)):
+            with self.subTest(claude_version=version):
+                self.request_log.unlink(missing_ok=True)
+                mock_claude = self.bin_dir / "claude"
+                mock_claude.write_text(f"#!/bin/sh\necho '{version}'\n")
+                mock_claude.chmod(0o755)
+                cache_file = self.home / ".tokenless" / ".claude-version"
+                cache_file.unlink(missing_ok=True)
+                self.run_hook(
+                    corpus.PRE_TOOL_HOOK, pre_tool_payload(), "--agent-id", "claude-code"
+                )
+                caps = self.requests()[-1]["input"]["capabilities"]
+                self.assertEqual(caps.get("post_tool_replacement"), expected_cap)
+
+        for cosh_version, expected_cap in (("", "none"), ("0.21.0", None)):
+            with self.subTest(cosh_version=cosh_version):
+                self.request_log.unlink(missing_ok=True)
+                env = {
+                    k: v
+                    for k, v in self.env.items()
+                    if k not in ("COSH_NG_VERSION", "COSH_RUNTIME")
+                }
+                if cosh_version:
+                    env["COSH_NG_VERSION"] = cosh_version
+                self.run_hook(
+                    corpus.PRE_TOOL_HOOK,
+                    pre_tool_payload(),
+                    "--agent-id",
+                    "cosh-ng",
+                    env=env,
+                )
+                caps = self.requests()[-1]["input"]["capabilities"]
+                self.assertEqual(caps.get("post_tool_replacement"), expected_cap)
+
+    def test_post_tool_replacement_downgrades_to_lossless_only_without_recovery(self) -> None:
+        # Install mock tokenless only under ~/.local/bin (outside PATH) so
+        # resolve_binary finds it while tokenless_retrieve_command_available()
+        # returns False, regardless of any host-installed /usr/bin/tokenless.
+        local_bin = self.home / ".local" / "bin"
+        local_bin.mkdir(parents=True, exist_ok=True)
+        mock_src = MOCK_TOKENLESS.read_text()
+        shebang_body = mock_src.split("\n", 1)[1] if mock_src.startswith("#!") else mock_src
+        fallback_tokenless = local_bin / "tokenless"
+        fallback_tokenless.write_text(f"#!{sys.executable}\n{shebang_body}")
+        fallback_tokenless.chmod(0o755)
+
+        isolated_path = Path(self.tmp.name) / "no-tokenless-path"
+        isolated_path.mkdir()
+        mock_claude = isolated_path / "claude"
+        mock_claude.write_text("#!/bin/sh\necho '2.1.121'\n")
+        mock_claude.chmod(0o755)
+
+        base_env = {
+            k: v
+            for k, v in self.env.items()
+            if k not in ("COSH_NG_VERSION", "COSH_RUNTIME", "QODER_PLUGIN_ROOT")
+        }
+        base_env["PATH"] = str(isolated_path)
+
+        for agent_id, extra_env in (
+            ("qoder-cli", {}),
+            ("opencode", {}),
+            ("qwenwork", {}),
+            ("claude-code", {}),
+            ("cosh-ng", {"COSH_NG_VERSION": "0.21.0"}),
+        ):
+            with self.subTest(agent_id=agent_id, mode="fallback_off_path"):
+                self.request_log.unlink(missing_ok=True)
+                (self.home / ".tokenless" / ".claude-version").unlink(missing_ok=True)
+                self.run_hook(
+                    corpus.PRE_TOOL_HOOK,
+                    pre_tool_payload(),
+                    "--agent-id",
+                    agent_id,
+                    env={**base_env, **extra_env},
+                )
+                caps = self.requests()[-1]["input"]["capabilities"]
+                self.assertEqual(caps.get("post_tool_replacement"), "lossless_only")
+
+        # QwenWork private-bin installs without a valid recovery bridge also
+        # lack shell recovery even when a separate tokenless exists on PATH.
+        plugin_root = Path(self.tmp.name) / "qwenwork-plugin"
+        private_bin = plugin_root / "bin"
+        private_bin.mkdir(parents=True)
+        private_tokenless = private_bin / "tokenless"
+        private_tokenless.write_text(f"#!{sys.executable}\n{shebang_body}")
+        private_tokenless.chmod(0o755)
+        self.request_log.unlink(missing_ok=True)
+        self.run_hook(
+            corpus.PRE_TOOL_HOOK,
+            pre_tool_payload(),
+            "--agent-id",
+            "qwenwork",
+            env={**self.env, "QODER_PLUGIN_ROOT": str(plugin_root)},
+        )
+        caps = self.requests()[-1]["input"]["capabilities"]
+        self.assertEqual(caps.get("post_tool_replacement"), "lossless_only")
 
 
 @unittest.skipUnless(os.name == "posix", "POSIX process groups required")

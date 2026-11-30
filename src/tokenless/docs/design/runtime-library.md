@@ -79,8 +79,8 @@ that parser for `command_output` searches and routes them, like the native `Grep
 format recognition and savings checks stay inside the compressor. Disabled search compression
 or no candidate returns the original, including with `force_json`, without trying another domain.
 Qoder's native Bash adapter replaces only a string `stdout`, even when it is short or empty or
-`stderr` is larger. A missing or non-string `stdout` disables replacement; error diagnostics
-can still inspect `stderr`. Rewrapping preserves every other field.
+`stderr` is larger. A missing or non-string `stdout` disables replacement. Rewrapping preserves
+every other field.
 
 This protection covers the complete output of any compound command containing a recognized
 search. For example, `grep -q needle Cargo.toml && cargo build` also keeps its build log
@@ -139,7 +139,7 @@ No separate persistence hook reprocesses the result. Adapter failures retain the
 host result; the adapter catches them because the host treats thrown middleware errors as
 tool failures. Legacy middleware preprocessing can already have clipped text or metadata.
 Tokenless neither rejects such hosts above the API minimum nor reconstructs missing content.
-Only `applied` compression replaces text; tool-error diagnostics may still append context.
+Only `applied` compression replaces text; environment-error `additional_context` is retired and remains `None`.
 See the [host compatibility boundary](../../../../docs/user-guide/en/tokenless/framework-integration.md#openclaw).
 
 After building the CLI and OpenClaw adapter, run the optional container regression from
@@ -158,10 +158,12 @@ requires full native input at middleware entry and lossless JSON candidate deliv
 checks transport behavior, not model answer quality or billing savings.
 
 The Python lifecycle configuration reads the global, search, HTML, and Diff environment switches
-at construction time. Explicit `TokenlessConfig` arguments win over environment defaults, and
-the resolved flags are passed to the in-process Runtime. This also covers QwenPaw and AgentScope;
-the direct Runtime constructor remains explicit. Diff is enabled by default, and disabling global
-compression selects dry-run without disabling PreTool RTK.
+as well as `~/.tokenless/config.json` / environment `rtk_rollout` and `exclude_commands` policy
+at construction time. Explicit `TokenlessConfig` arguments win over file/environment defaults:
+resolved flags and `exclude_commands` are passed to the in-process Runtime, and `rtk_rollout` /
+`exclude_commands` are forwarded to the `pre_tool` child process so CLI and SDK stay aligned.
+This also covers QwenPaw and AgentScope; the direct Runtime constructor remains explicit. Diff is
+enabled by default, and disabling global compression selects dry-run without disabling PreTool RTK.
 
 ## Build-log layout and progress
 

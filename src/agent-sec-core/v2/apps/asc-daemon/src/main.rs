@@ -91,6 +91,14 @@ fn main() -> ExitCode {
     };
     report_startup("policy_storage", startup_started);
     let paths = asc_security_events::config::DaemonDataDirEnv::from_process();
+    let file_backend = match file_backend_from_env() {
+        Ok(backend) => backend,
+        Err(error) => {
+            report_error(&telemetry, &error);
+            telemetry.shutdown(TELEMETRY_SHUTDOWN);
+            return ExitCode::FAILURE;
+        }
+    };
     let data_dir = paths.override_dir.as_ref().unwrap_or(&paths.system_dir);
     let fallback = paths
         .override_dir
@@ -118,7 +126,14 @@ fn main() -> ExitCode {
     report_startup("tokio_runtime", startup_started);
     // Retain the singleton through the outer Tokio blocking-task shutdown window.
     let outcome = match run_with_shutdown_timeout(
-        run(*cli, &lease, &telemetry, repository, startup_started),
+        run(
+            *cli,
+            &lease,
+            &telemetry,
+            repository,
+            startup_started,
+            file_backend,
+        ),
         RUNTIME_SHUTDOWN_TIMEOUT,
     ) {
         Ok((exit_code, shutdown_plan)) => {
@@ -134,6 +149,15 @@ fn main() -> ExitCode {
     };
     telemetry.shutdown(TELEMETRY_SHUTDOWN);
     outcome
+}
+
+fn file_backend_from_env() -> std::io::Result<asc_daemon::FilePolicyBackend> {
+    asc_daemon::FilePolicyBackend::from_env().map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid AGENT_SEC_FILE_BACKEND: expected agentsight, or lua-lsm in a Linux build with the lua-lsm-testing feature",
+        )
+    })
 }
 
 fn report_startup(stage: &'static str, started: Instant) {
@@ -153,6 +177,7 @@ async fn run(
     telemetry: &asc_observability::TelemetryRuntime,
     repository: Arc<SqlitePolicyRepository>,
     startup_started: Instant,
+    file_backend: asc_daemon::FilePolicyBackend,
 ) -> (ExitCode, Option<sinks::ShutdownPlan>) {
     let mapping_path = std::path::Path::new("/etc/agent-sec/agent-types.json");
     let agent_types = agent_types::load(mapping_path).map_err(|error| {
@@ -176,8 +201,8 @@ async fn run(
             return (ExitCode::FAILURE, None);
         }
     };
-    let authorization =
-        asc_daemon::authorization::PapAuthorizationPolicy::new(PapService::new(repository.clone()));
+    let pap = PapService::new(repository.clone());
+    let authorization = asc_daemon::authorization::PapAuthorizationPolicy::new(pap.clone());
     report_startup("skillsec", startup_started);
     let (skill_sec, skillfs_config) = match skill_sec::start(cli.skillsec_config.as_deref()) {
         Ok(service) => service,
@@ -295,9 +320,10 @@ async fn run(
         .as_ref()
         .map(|service| service.clone() as Arc<dyn asc_pap::ScopeExecution>);
     report_startup("policy_runtime", startup_started);
-    let mut policy_runtime = match asc_daemon::start_policy_reconciliation_with_gateway(
+    let mut policy_runtime = match asc_daemon::start_policy_reconciliation_with_backend(
         repository.clone(),
         gateway_service.clone(),
+        file_backend,
     ) {
         Ok(runtime) => runtime,
         Err(error) => {
@@ -311,8 +337,7 @@ async fn run(
         }
     };
     report_startup("scope_recovery", startup_started);
-    let mut pap =
-        PapService::new(repository.clone()).with_reconcile_enqueuer(policy_runtime.enqueuer());
+    let mut pap = pap.with_reconcile_enqueuer(policy_runtime.enqueuer());
     if let Some(execution) = scope_execution.clone() {
         pap = pap.with_scope_execution(execution);
     }
@@ -325,17 +350,10 @@ async fn run(
     )));
     let pap = pap
         .with_scope_discovery(discovery_registry.clone())
-        .with_automatic_scopes(
-            agent_types,
-            &[
-                asc_policy_translator_agentsight::selection::SELECTOR,
-                asc_gateway_plan::selection::SELECTOR,
-            ],
-            {
-                let queue = policy_runtime.enqueuer();
-                move || queue.request_scope_cleanup()
-            },
-        );
+        .with_automatic_scopes(agent_types, file_backend.deployment_selectors(), {
+            let queue = policy_runtime.enqueuer();
+            move || queue.request_scope_cleanup()
+        });
     if let Err(error) = pap.recover_scopes() {
         report_error(telemetry, &error);
         let stop = tokio::time::Instant::now() + RUNTIME_DRAIN_BUDGET;

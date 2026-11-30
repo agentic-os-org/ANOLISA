@@ -40,7 +40,8 @@ pub(crate) fn scan_fingerprint(
     api_mtime_ns: i64,
 ) -> Result<i64> {
     let mut digest = Sha256::new();
-    digest.update(b"agentsight-cline-files-v1\0");
+    // Revisit v1 rows that may have cached an unreadable UI file as absent.
+    digest.update(b"agentsight-cline-files-v2\0");
     digest.update(api_size.to_le_bytes());
     digest.update(api_mtime_ns.to_le_bytes());
     digest.update((project.len() as u64).to_le_bytes());
@@ -193,27 +194,36 @@ pub fn normalize_events(events: &mut Vec<serde_json::Value>) {
 /// ingestion even when the API history has already finished. A
 /// missing or unparsable sibling leaves the events unchanged.
 pub fn append_ui_records(session_path: &Path, events: &mut Vec<serde_json::Value>) {
+    if let Err(error) = try_append_ui_records(session_path, events) {
+        log::debug!("{error:#}");
+    }
+}
+
+pub(crate) fn try_append_ui_records(
+    session_path: &Path,
+    events: &mut Vec<serde_json::Value>,
+) -> Result<()> {
     // Guard against ingesting the ui stream twice when the discovered file
     // is itself `ui_messages.json` (a scan_dirs misconfiguration).
     if session_path
         .file_name()
         .is_some_and(|n| n == "ui_messages.json")
     {
-        return;
+        return Ok(());
     }
     let Some(dir) = session_path.parent() else {
-        return;
+        return Ok(());
     };
-    let Ok(content) = std::fs::read_to_string(dir.join("ui_messages.json")) else {
-        log::debug!(
-            "Cline ui messages missing next to {}",
-            session_path.display()
-        );
-        return;
+    let path = dir.join("ui_messages.json");
+    let content = match std::fs::read_to_string(&path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
     };
     if let Some(records) = record_array(&content) {
         events.extend(records);
     }
+    Ok(())
 }
 
 /// Convert Cline task events into an ATIF v1.7 trajectory.
@@ -351,7 +361,11 @@ pub fn convert_cline_events(
         // look like mixed user turns and leak environment noise into every
         // user step message.
         let content = if role == "user" {
-            strip_environment_details(&content)
+            let stripped = strip_environment_details(&content);
+            if content_is_empty(&stripped) {
+                continue;
+            }
+            stripped
         } else {
             content
         };
@@ -437,6 +451,7 @@ pub fn extract_private_metadata(
 ) -> HashMap<String, serde_json::Value> {
     let mut user_count = 0u64;
     let mut assistant_count = 0u64;
+    let mut in_assistant_turn = false;
 
     for event in events.iter().filter(|e| is_api_record(e)) {
         let content = event.get("content").unwrap_or(&serde_json::Value::Null);
@@ -444,14 +459,20 @@ pub fn extract_private_metadata(
             Some("user") => {
                 if user_yields_step(content) {
                     user_count += 1;
+                    in_assistant_turn = false;
+                } else if !content_is_empty(&strip_environment_details(content)) {
+                    // Tool-result carriers stay in the event stream and end the
+                    // current assistant turn; environment-only user records are skipped.
+                    in_assistant_turn = false;
                 }
             }
             Some("assistant") => {
-                if !content_is_empty(content) {
+                if !content_is_empty(content) && !in_assistant_turn {
                     assistant_count += 1;
+                    in_assistant_turn = true;
                 }
             }
-            _ => {}
+            _ => in_assistant_turn = false,
         }
     }
 
@@ -475,7 +496,9 @@ pub fn extract_private_metadata(
 /// task-history metadata. Returns `None` for content that is not a Cline task.
 pub fn convert_task_file(path: &Path, content: &str) -> Option<Result<AtifTrajectory>> {
     let mut events = record_array(content)?;
-    append_ui_records(path, &mut events);
+    if let Err(error) = try_append_ui_records(path, &mut events) {
+        return Some(Err(error));
+    }
     let session_id = task_session_id(path);
     let project = session_id
         .as_deref()
@@ -837,6 +860,42 @@ mod tests {
     }
 
     #[test]
+    fn path_conversion_distinguishes_optional_ui_from_read_errors() {
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("cline-read-errors-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let _cleanup = Cleanup(dir.clone());
+        let api = dir.join(API_HISTORY_FILENAME);
+        let ui = dir.join("ui_messages.json");
+        let content = api_content();
+        let convert = || convert_task_file(&api, &content).unwrap();
+        assert_eq!(convert().unwrap().steps.len(), 3);
+        for text in ["[]", "malformed"] {
+            std::fs::write(&ui, text).unwrap();
+            assert_eq!(convert().unwrap().steps.len(), 3);
+        }
+        // Invalid UTF-8 makes read_to_string fail even when running as root.
+        std::fs::write(&ui, [0xff]).unwrap();
+        let error = convert().unwrap_err();
+        assert!(error.to_string().contains(ui.to_str().unwrap()));
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        // Backwards-compatible wrapper ignores read errors without mutating events.
+        let mut events = record_array(&content).unwrap();
+        let before = events.len();
+        append_ui_records(&api, &mut events);
+        assert_eq!(events.len(), before);
+    }
+
+    #[test]
     fn test_append_ui_records() {
         let dir = std::env::temp_dir().join(format!("cline-ui-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -863,5 +922,71 @@ mod tests {
         assert_eq!(events3.len(), n);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_consecutive_assistant_and_env_only_user_records_merge_consistently() {
+        let events = vec![
+            serde_json::json!({
+                "role": "user",
+                "content": [{"type": "text", "text": "Fix the bug"}]
+            }),
+            serde_json::json!({
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Part 1"}]
+            }),
+            serde_json::json!({
+                "role": "user",
+                "content": [{"type": "text", "text": "<environment_details>\n# Files\n</environment_details>"}]
+            }),
+            serde_json::json!({
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Part 2"}]
+            }),
+        ];
+
+        let traj = convert_cline_events(&events, "cline").unwrap();
+        let extra = extract_private_metadata(&events, "demo");
+
+        // The environment-details-only user record must neither emit a phantom
+        // empty user step nor split the surrounding assistant records.
+        let user_steps = traj
+            .steps
+            .iter()
+            .filter(|s| s.source == agentsight_atif::StepSource::User)
+            .count();
+        let agent_steps = traj
+            .steps
+            .iter()
+            .filter(|s| s.source == agentsight_atif::StepSource::Agent)
+            .count();
+        assert_eq!(user_steps, 1, "steps: {:?}", traj.steps);
+        assert_eq!(agent_steps, 1, "steps: {:?}", traj.steps);
+        assert_eq!(extra["user_message_count"], serde_json::json!(1));
+        assert_eq!(extra["assistant_message_count"], serde_json::json!(1));
+    }
+
+    #[test]
+    fn test_direct_consecutive_assistant_records_count_as_one_turn() {
+        let events = vec![
+            serde_json::json!({
+                "role": "user",
+                "content": [{"type": "text", "text": "Hi"}]
+            }),
+            serde_json::json!({
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Interrupted"}]
+            }),
+            serde_json::json!({
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Continued"}]
+            }),
+        ];
+
+        let traj = convert_cline_events(&events, "cline").unwrap();
+        let extra = extract_private_metadata(&events, "demo");
+        assert_eq!(traj.steps.len(), 2);
+        assert_eq!(extra["user_message_count"], serde_json::json!(1));
+        assert_eq!(extra["assistant_message_count"], serde_json::json!(1));
     }
 }

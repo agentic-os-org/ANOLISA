@@ -20,6 +20,33 @@ Scope 受理不代表保护已生效。CLI 和 daemon 需一起升级：Scope up
 agent-sec-cli --socket "$SOCKET" policy list
 ```
 
+## Lua-LSM 文件后端
+
+正式包中的 daemon 遇到 `AGENT_SEC_FILE_BACKEND=lua-lsm` 会拒绝启动。
+只有启用了 `lua-lsm-testing` feature 的 Linux 测试构建接受此设置，供新建文件 Binding 使用。
+Lua-LSM 只接受 Cedar 策略。默认仍为 `agentsight`，已有部署保留原 route。该后端需要兼容的 Lua-LSM 内核、
+初始 user namespace 中实际生效的 `CAP_MAC_ADMIN` 和可写的 securityfs，
+旧版 inode 标签模板的 Translator/Client 直连内核用例已在 Alibaba Cloud Linux 4 上通过。随后在同机执行的
+完整 daemon 测试在卸载模块时触发 Lua-LSM 已知内核问题。负责人正在回移修复，
+修复版本和 systemd 部署待验证。切回正式包前，先用测试 daemon 清理 Lua-LSM Scope 并确认
+模块已卸载。操作步骤见[后端说明](../../../../src/agent-sec-core/v2/crates/asc-lua-lsm/README_zh.md)。
+
+Lua-LSM 在每次操作时匹配路径，也能保护下发后才创建的文件。已有硬链接不影响下发；通过保护范围外的硬链接名称访问，暂时不在防护保证内。
+
+如果目标或受保护目录树内的子挂载位于 overlayfs，下发返回 `LUA_LSM_OVERLAYFS_UNSUPPORTED`；
+位于 Btrfs 时返回 `LUA_LSM_BTRFS_UNSUPPORTED`。空目录也会检查。目标尚不存在时，按最近已存在的祖先判断挂载类型。
+
+需要保护全部后代时，应在首次下发期间保持进程树稳定。如果一个尚未打标的后代在被客户端发现前
+就被重新托管到树外，即使 Binding 进入 `Ready`，该后代仍可能不受保护。
+首次下发未完成时，重试会卸载该模块并按根进程当前的进程树重新部署，已离开这棵树的后代会失去该模块的保护。
+
+daemon 停止时 Lua 模块继续运行。发现根进程退出或管理员删除 Scope 时，daemon 会调度
+Binding 清理。模块卸载后，仍存活的后代失去这条 Binding 的保护。同一 boot 内重启 daemon
+会保留 Ready Binding。对禁写的文件，使用 rename 原子替换其内容也会被拒绝。
+恢复时应同时保留 Client 状态目录和 Policy 数据库。切换默认后端不会迁移已有部署。
+下发读保护时拒绝已有文件映射，写保护拒绝已有共享可写映射。已测系统调用、
+语义差异和剩余验收项见后端说明的覆盖对照表。
+
 ## 内置凭据注入（未发布的 V2）
 
 `agent-sec-cli inject-credential` 为随包 GitHub Cedar 模板合并 fake 生成、Policy 创建和
@@ -396,7 +423,7 @@ PolicyTemplate 是可被多个 Scope 按 ID/revision 选用的可复用策略。
 block/allow/require_confirmation 决策均可保存；Network 和 AgentHook 的目标格式尚未定义，
 目前不能保存。
 
-对于原生 JSON，PEP Translator 只支持不带历史条件的 block + file/write + operation=delete 规则。
+对于 SecCore 原生 JSON，AgentSight Translator 只支持不带历史条件的 block + file/write + operation=delete 规则。
 任意规则不支持，整个 Binding 失败，例如返回有界错误码 `RULE_1_UNSUPPORTED_EFFECT`，
 不发送受支持的规则子集。目标 DSL 不支持转义语法，because 包含引号、反斜杠或控制字符时
 转换失败，普通 Unicode 文本保持原样；省略理由时使用 Translator 默认值。
@@ -446,32 +473,70 @@ when {
 ```bash
 agent-sec-cli --socket "$SOCKET" policy create --name "Cedar protection" --file cedar-policy.cedar
 agent-sec-cli --socket "$SOCKET" policy get --policy-id "$POLICY_ID" --revision 1
-agent-sec-cli --socket "$SOCKET" policy update --policy-id "$POLICY_ID" --name "Cedar protection v2" --schema-revision 1 --file cedar-policy-v2.cedar
+agent-sec-cli --socket "$SOCKET" policy update --policy-id "$POLICY_ID" --name "Cedar protection v2" --file cedar-policy-v2.cedar
 ```
 
-文件必须是 UTF-8，按原文保存。`--schema-id` 缺省为 `seccore.system`，`--schema-revision`
-缺省为 1，两者仅用于 `--language cedar`。解析得到的引用随
-Policy 一起保存，用于选择 schema 修订。`agent-sec-cli policy default`
-以 Cedar 文件形式输出内置基线，可直接用上述命令导入；`policy default --json` 改为输出
-JSON 源码封装。
+Cedar 文件使用 UTF-8 编码，默认采用唯一的 `seccore.system` revision 3。
+显式指定 `--schema-revision 3` 的效果相同。`policy get --revision` 中的数字是该策略的内容修订号。
+`policy default` 输出内置 Cedar 原文，`policy default --json` 输出带 schema 引用的 JSON。
 
-指定 `--schema-revision 3` 时，Sandbox PDP 读取整份策略。
-使用 `principal has agentType && principal.agentType == "qoder"` 指定 Agent 类别，
-Sandbox 或 Hook 请求使用 `context.agent.agentType`。
-可用 `ownerUid` 限定进程分配。Sandbox 请求提供可用的 Agent 类别，省略进程 UID。
-手工 `scope create` 可引用 revision 1 或 2 的策略。将 Policy 升级到 revision 3 后，
-已有手工分配仍使用创建时选定的快照。
+PAP 按每条语句的主体条件决定部署位置。
 
-**升级前**，用旧版 daemon 检查当前 Policy 以及 Scope 和 Binding 固定的快照。
-导出受影响的策略，将 Cedar 属性 `agent_type` 改为 `agentType`，包括 `has` 条件。
-在维护窗口用旧版 daemon 撤销受影响的分配和记录。在新版导入改写后的策略，
-重建所需的手工 Scope，并更新请求客户端，再恢复受影响的工作负载。
-新版拒绝导入 `agent_type`。存量快照仍使用旧属性时，daemon 启动会报出
-待迁移的 Policy ID 和修订号。
+| 语句 | 生效范围 |
+|---|---|
+| 文件规则使用裸 `principal`，条件中也没有主体谓词 | 用 `scope create` 将该规则固定到选定进程。 |
+| ActPlane 支持的文件规则包含 `principal has agentType && principal.agentType == "qoder"` | 自动绑定匹配的 Qoder 进程。可再用精确的 `ownerUid` 限定范围。Sandbox 收到请求时按原始条件求值。 |
+| HTTP 凭据授权 | 自动下发要求同一条授权写明精确 Agent 类别和非 root UID。裸授权需创建手工 Scope 并指定非 root UID。 |
+| `process.spawn` 或整网权限 `network.use` | 由 Sandbox 按请求求值。 |
 
-PAP 最多保存 4096 份当前 v3 Policy，序列化后的快照合计最多 16 MiB。写入超过任一限额会报错。已有数据库超过限额时，删除或缩小 v3 Policy 即可恢复自动下发。
+如果一条裸主体语句既能匹配文件动作，又能匹配 `process.spawn` 或 `network.use`，请限定主体，
+或拆成动作明确的多条语句。PAP 在创建和更新 Policy 时逐条检查，单独保存的语句也适用。
 
-daemon 内置的 `cosh` 对应进程名 `cosh-core`。要自动下发到 Qoder，由管理员在 root 拥有的 `/etc/agent-sec/agent-types.json` 中配置本机实际安装的入口，并重启 daemon。例如，Qoder 的可执行文件安装在 `/opt/qoder/bin/qoder` 时，可以这样配置。
+一份混合策略可以产生自动 Scope，也可以将其中的裸规则手工绑定。
+即使 `action` 使用通配，限定到 `SecCore::HttpEndpoint` 的 HTTP 规则也归入 Gateway 视图。
+手工文件 Binding 可以独立下发文件规则。Scope 包含凭据授权时，Gateway 会检查完整的网络视图，
+包括限定主体的 HTTP 规则。每个 ActPlane enforcer 同时只能有一条生效的 Binding，手工和自动绑定共用这个限额。
+
+目标进程条件相同的自动文件策略共用一个 Scope。daemon 按 Policy ID 独立检查文件规则。
+某个版本编译失败时，该策略之前已通过检查的版本会继续生效。同一 Scope 中的其他策略仍可下发、
+更新或撤回。即使另一条策略在 `policy get` 中报告编译失败，删除文件策略仍会撤回它的 Binding。
+
+一个自动文件 Scope 最多容纳 32 个 Policy。新增策略会使 Scope 超限时，可以在这些策略的
+`policy get` 结果中看到容量错误。此时删除已生效的策略仍会撤回它的 Binding，其他已生效策略
+继续执行。剩余候选策略都能放入该 Scope 后，daemon 会自动下发等待中的策略。
+
+需要对所有 Sandbox 请求生效的通用文件规则写作 `principal is SecCore::Subject`。
+Sandbox 请求通过 `context.agent.agentType` 提供已知的 Agent 类别，省略进程 UID。
+
+**升级与回滚。** 停止旧 daemon 后备份 Policy 数据库。启动新版时，当前 Policy 及 Scope、Binding
+中的策略快照在同一事务中迁移。已绑定的内容修订号与进程归属继续保留。改写后的当前策略获得新内容修订号，
+迁移记录保留原文。直接访问旧属性 `principal.agent_type` 的表达式改用 `principal.agentType`；
+原先对所有 Sandbox 主体生效的文件规则补上显式主体。旧手工策略中已指定 Agent 的文件规则也可自动下发。
+当前 schema 包含 revision 1 中没有的 HTTP 动作，升级时请按当前 schema 核对通配规则的范围。
+退役原手工绑定前，先核对 Scope、Binding 和实际执行回执。降级时恢复升级前备份。
+
+提交升级前，daemon 会统计所有当前 Cedar Policy 的条数，以及转换后序列化数据的总大小。
+超过 4096 条或合计超过 16 MiB 时，daemon 启动失败，升级事务回滚。
+用旧版本打开原数据库。条数超限时删除策略，大小超限时删除策略或缩短策略内容，再重试升级。
+
+**Cosh-NG 升级。** 内置的 `cosh` 映射现在匹配 RPM 安装的交互入口进程 `cosh`。
+自动文件策略和符合条件的已有 Gateway 凭据授权都覆盖该进程树，包括交互 Shell。
+Linux raw 安装的交互前端进程名为 `cosh-shell`，`cosh --headless` 运行时的进程名为 `cosh-core`。
+这两种入口都需要显式配置选择器才能自动下发。
+
+如果要为两个后端保留原先仅覆盖 Agent 后端的范围，请在升级 daemon 前，将以下条目合并到
+root 拥有的 `/etc/agent-sec/agent-types.json` 中。
+
+```json
+{"cosh": {"processName": "cosh-core"}}
+```
+
+如果要覆盖整个 Linux raw 交互会话，将 `processName` 设为 `cosh-shell`。
+`cosh` 条目中的一个选择器同时用于 ActPlane 和 Gateway。重启 daemon 后，用 `binding list`
+和 `binding get` 核对实际根 PID 和 `READY` 状态。对于文件策略，在测试文件上验证预期行为。
+如果使用 Gateway 凭据授权，用 `gateway status` 确认正在服务的 Scope。
+
+要自动下发到 Qoder，由管理员在 root 拥有的 `/etc/agent-sec/agent-types.json` 中配置本机实际安装的入口，并重启 daemon。例如，Qoder 的可执行文件安装在 `/opt/qoder/bin/qoder` 时，可以这样配置。
 
 ```json
 {"qoder": {"executable": "/opt/qoder/bin/qoder"}}
@@ -486,7 +551,7 @@ daemon 内置的 `cosh` 对应进程名 `cosh-core`。要自动下发到 Qoder�
 
 `policy get` 有自动分配结果时会返回 `automaticDiagnostics`，按策略修订列出规划状态、
 原因和可用的 `scopeId`。用 Scope ID 查询 Binding，可以查看每个进程的实际安装结果。
-文件规则缺少精确的 `agentType` 时，ActPlane 显示未分配。更新凭据策略后，
+进程发现无法验证主体条件时，诊断会标出相应语句和后端。更新凭据策略后，
 用 `gateway status` 核对正在服务的修订。候选准入被拒时，旧修订仍可能提供凭据服务。
 需要在候选失败期间撤销授权时，删除它的来源 Policy，再到 Gateway 确认撤销结果。
 
@@ -496,7 +561,7 @@ JSON 源码封装在文件内指定 schema，使用 `--language json` 导入：
 {
   "language": "cedar",
   "content": {
-    "schema": {"schemaId": "seccore.system", "revision": 1},
+    "schema": {"schemaId": "seccore.system", "revision": 3},
     "text": "forbid(principal, action == SecCore::Action::\"file.write\", resource) when { context.input.operation == SecCore::WriteOperation::\"delete\" && resource.path == \"/workspace/important\" };"
   }
 }
@@ -512,14 +577,14 @@ Get/list 返回保存的原文及精确 schema 引用。语法、schema 或公�
 
 策略通过 `file.*` 和 `network.*` 动作描述文件和网络要求。网络动作涵盖整体网络权限和
 HTTP 请求，凭据注入只是其中一项能力。当前混合部署支持独立文件防护 `forbid` 规则与
-HTTP 凭据注入 `permit` 规则。手工分配使用 schema revision 2，按主体分配使用 revision 3。凭据管理要求
+HTTP 凭据注入 `permit` 规则。凭据管理要求
 root。降级到不支持混合策略的版本前，先删除混合 Scope 并确认清理完成，再删除对应
 混合 Policy 记录，恢复旧策略及分配。
 
 策略创建成功不代表目标 PEP 支持该策略。当前 PEP Translator 支持限制删除、普通写入和文件禁读的
 Cedar `forbid` 子集。`file.read` 的精确文件目标要求 AgentSight 报告 `file_read_protection`，
 目录树目标要求 `directory_tree_read_protection`。参见 [AgentSight 禁读边界](../agentsight/integrations.md#禁止读取目录树)。
-不支持的语义使整个翻译失败。
+AgentSight 编译支持的文件禁令时跳过文件视图中已通过校验的 `permit`。文件视图只有 `permit` 或包含不支持的文件 `forbid` 时，AgentSight 拒绝该计划。
 Policy 更新或删除后，已有手工 Scope/Binding 快照仍保留原
 Policy revision 和 schema。源码可重新加载为内存 PST，SQLite 不保存 AST/PST。
 旧二进制不能读取新增 Cedar 记录，需要回滚时应保留升级前的数据库备份。
@@ -527,10 +592,12 @@ Policy revision 和 schema。源码可重新加载为内存 PST，SQLite 不保�
 
 Sandbox 运行时授权复用同一组 Cedar Policy。OS 授权 PDP 支持 Agent 主体、`process.spawn` 及 permit 上约定的 advice。
 授权默认启用，无独立权限上限配置。决定须在 60 秒内接收；接收后的审批等待和执行可稍后完成。
-操作方式见 [Sandbox 指南](sandbox.md#接入策略授权)。
-每次求值从 PAP 一起读取当前策略。PDP 完整装载 v3 原文，v1/v2 沿用已有的 principal 分流规则。使用 `principal is SecCore::Subject` 并按可选的 `agentType` 匹配请求。
-更新或删除影响后续请求；集合为空时拒绝，读取或校验失败时停止新授权。
-已有手工 Scope/Binding 快照和已经接收的决定继续保留各自绑定的版本。
+PDP 装载 Sandbox 选中的 Cedar 语句或片段。PAP 策略集版本不变时，
+PDP 复用已装载的规则，由 Cedar 根据每次请求的属性求值。使用
+`principal is SecCore::Subject` 和可选的 `agentType` 属性匹配请求。
+
+更新和删除对后续请求生效。策略集为空时拒绝授权，读取或校验失败时停止新授权。
+已有 Scope/Binding 快照和已经接收的决定保留各自绑定的版本。操作方式见 [Sandbox 指南](sandbox.md#接入策略授权)。
 
 ## 管理 Scope
 
@@ -587,8 +654,16 @@ agent-sec-cli --socket "$SOCKET" binding list --limit 100 --offset 0
 agent-sec-cli --socket "$SOCKET" binding get --binding-id "$BINDING_ID"
 ```
 
+用 `binding get` 查看 `status.deployments[]`，每一项按 `route` 给出当前修订最近一次 Apply 的结果。部分翻译的 `translate` 列出 Binding 策略快照中跳过的语句 ID 和原因码。翻译失败时省略 `deploy`；部署失败单独记录，`UNKNOWN` 表示远端结果尚未确认。单个 PEP 失败时，其他已选路由仍可继续执行。当前修订的所有已选路由均部署成功后，Binding 才进入 `READY`。部分翻译可以产生可部署的计划。重试由 worker 领取后，这些明细才被替换。旧记录没有阶段历史。
+
+Binding 和各路由的 `error.code` 由 1 至 96 个 ASCII 大写字母、数字或下划线组成。
+格式不符的错误码显示为 `RECONCILE_INTERNAL_ERROR`，`error.kind` 保留原值。
+
+升级 daemon 时，请同步升级使用旧版 `BindingView` 严格解码响应的客户端。这类客户端遇到含部署明细的 `binding get` 响应会解码失败，`binding list` 一页中只要有一项含明细，整页就会解码失败。首次启动会将策略数据库升到版本 3，需要回退时请保留升级前的一致备份。
+
 应用从 `PENDING_APPLY` 经 `APPLYING` 到 `READY`。永久或预算耗尽的失败显示为
 `APPLY_FAILED`/`DELETE_FAILED`，原因在 `status.error`；查询命令仍成功退出。
+Binding 进入 `APPLY_FAILED` 前已下发的策略可能继续生效，直到删除该 Binding 时清理。
 进程退出或 selector 失配与 Scope 删除使用同一清理路径。部署结果不确定时，责任保留到
 确认目标不存在。自动重试有界，`scope retry` 重试所属失败工作。目前没有 `--wait`。
 
@@ -615,6 +690,7 @@ offset 按实际返回条数推进；达到 3 MiB 编码条目预算时可能提
 | 成功 | stdout 输出格式化的结果 JSON，stderr 为空 | `0` |
 | 本地 `policy default` | stdout 输出 Cedar 原文；`--json` 改为 JSON 源码封装；不请求 daemon | `0` |
 | daemon 拒绝 | stderr 输出 JSON `{requestId,error:{code,message}}`，stdout 为空 | `1` |
+| 创建或更新 Policy 时指定了不支持的 Cedar schema | stderr 输出相同格式的 JSON，错误码为 `invalid_argument`，`requestId` 由 CLI 生成，以 `cli-` 开头。CLI 在联系 daemon 前拒绝该输入。 | `1` |
 | 文件、连接、响应或输出失败 | stderr 输出错误说明 | `1` |
 | 命令行参数错误 | stderr 输出用法错误 | `2` |
 

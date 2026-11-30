@@ -6,16 +6,16 @@
 `anolisa-aw-sdk` Python 核心包。两个核心包提供连接传输、`Instance`、`Task`、`Admission`、
 `TaskScope`、部署 Descriptor 加载、协作式控制与通用语言级 Source Runtime
 （`@anolisa/aw-sdk/sources` 与 `aw_sdk.sources`）。各框架专属集成作为独立可选适配包分发
-（`@anolisa/aw-sdk-qoder`、`@anolisa/aw-sdk-pi`、`anolisa-aw-sdk-qwenpaw`、
+（`@anolisa/aw-sdk-qoder`、`@anolisa/aw-sdk-pi`、`@anolisa/aw-sdk-deepseek-harness`、`anolisa-aw-sdk-qwenpaw`、
 `anolisa-aw-sdk-claude`），不再物理捆绑在核心包内。要求 Linux，Node 包要求 Node.js 22+。
 AW 与 Provider 分别安装。当前交付源码构建候选，registry 发布沿 AW 发行流程。
 
 AW 应与语言包采用同一候选源码版本构建。未提供 `aw-sdk/v1` 的既有发行版会拒绝
 连接；协作式控制还要求 `aw-sdk-control/v1`。安装语言包不会升级 AW。
 
-## 6 包结构与选型
+## 候选包结构与选型
 
-AW 提供 2 个无框架耦合的核心包与 4 个可选框架适配包（3 个 Python wheel 与 3 个 npm tarball）。
+候选构建产出 2 个通用核心包与 5 个可选框架适配包（3 个 Python wheel 与 4 个 npm tarball）。
 请按适用发行渠道获取 AW 核心包与双语言 SDK 产物（例如可用的 OS 软件包、发布或 CI 归档，或按
 [源码构建指南](../../../../../contribute/zh/aw/building.md)自行构建），并按
 [安装指南](../../../../user-guide/zh/aw/installation.md#获取安装包)校验完整性。
@@ -26,6 +26,7 @@ AW 提供 2 个无框架耦合的核心包与 4 个可选框架适配包（3 个
 | Python（`>=3.11`） | `anolisa-aw-sdk`（核心包） | 传输、`Instance`/`Task`/`Admission`/`TaskScope`、Descriptor 加载、协作控制、`LanguageSource` | `aw_sdk`、`aw_sdk.sources` | —（`adapter: sdk`） |
 | Python（`>=3.11`） | `anolisa-aw-sdk-claude`（可选） | 常驻 Claude Agent SDK Worker | `aw_sdk_claude`（`ResidentClaude`） | `claude-resident-hooks` |
 | Python（`>=3.11`） | `anolisa-aw-sdk-qwenpaw`（可选） | QwenPaw 原生插件与工具后延迟插件 | `aw_sdk_qwenpaw`（`QwenPawPlugin`、`AfterOnlyPlugin`） | `qwenpaw-installed-native-hooks` |
+| TypeScript / Node (`>=22.19`) | `@anolisa/aw-sdk-deepseek-harness` | [Cordis Bridge](../agents/deepseek-harness.md) | `createDeepSeekBridge` | `deepseek-cordis-hooks` |
 | TypeScript / Node（`>=22`） | `@anolisa/aw-sdk`（核心包） | 传输、`Instance`/`Task`/`Admission`/`TaskScope`、Descriptor 加载、协作控制、`LanguageSource` | `@anolisa/aw-sdk`、`@anolisa/aw-sdk/sources` | —（`adapter: sdk`） |
 | TypeScript / Node（`>=22`） | `@anolisa/aw-sdk-qoder`（可选） | Qoder Agent SDK 公开 Hook 桥接 | `@anolisa/aw-sdk-qoder`（`createQoderBridge`） | `qoder-public-hooks` |
 | TypeScript / Node（`>=22.19`） | `@anolisa/aw-sdk-pi`（可选） | 常驻 Pi 编程 Agent Worker | `@anolisa/aw-sdk-pi`（`runPiWorker`） | `pi-worker-hooks` |
@@ -87,8 +88,8 @@ aw connect --config /absolute/aw.yaml --sdk-pid APPLICATION_PID --timeout-ms 100
 `attachTimeoutMs`，默认 5000 ms。回退模式可在 AW 不可用时继续原生运行。只配置工具后策略时，
 仍使用内部工具前观察关联调用。准入后的每个 Query 持有一个 Scope。
 
-启用 `session.start` 时，新生成的 `qoder-public-hooks` Descriptor 包含可选的
-`observe_session_start` 字段；其他 Profile 保持原有 Descriptor 字段不变。
+目标启用 `session.start` 时，新生成的 `qoder-public-hooks` Descriptor 包含可选的
+`observe_session_start` 字段。
 接入层将缺少该字段的旧 Descriptor 按关闭处理。启用 `session.start` 时重新生成
 Descriptor，变更任一启动事件后重启接入模块。
 
@@ -159,6 +160,44 @@ Source 负责在正确边界调用 `prepare()`，SDK 不从 PID 推断模型派�
 Qoder bridge 和[配置式 QwenPaw 插件](python-sdk.md#安装与接入)复用这条生命周期。
 部署 Descriptor 使用现有已安装能力 Profile；自动 Source 发现和解析仍属后续交付。
 
+通用 `adapter: sdk` 目标未配置内置 Profile 时，运行 `aw config descriptor`
+并指定 `--profile application-hooks`，使用公共 `aw-hook-source/v1` 应用能力上限。
+
+## 内置插桩 Profile
+
+使用包含目标包与运行时所需 Profile 的 AW 构建。将
+`spec.agents.<target>.adapter` 设为 `sdk`，在 `spec.agents.<target>.sdk.profiles`
+列出内置 ID。应用的 Python 或 Node.js 环境须安装与 AW 构建匹配的核心 SDK，
+并使用会执行预加载入口的常规启动方式。当前生产构建的内置目录为空，仓库测试构建提供
+Python 和 Node.js 两套测试 Profile。
+
+将 `config` 设为配置绝对路径，`target` 设为 SDK 目标。
+运行 `aw run --config "$config" --agent "$target"`，应用通过 `required`
+模式接入 AW。AW 管理预加载文件及应用进程组，进程组退出后清理文件。进程退出时若缺少
+SDK 排空确认，`aw run` 报告 `source_cleanup_unconfirmed` 并以失败退出。
+Python 在守护线程中运行 SDK 事件循环。未进入显式
+`async with preloaded_profile_source.request()` 的调用使用进程级 Scope。Python 子进程在 fork 后调用继承的 Profile 时会立即收到
+`source_inherited_across_fork`。请在启动 SDK 的进程中执行这些调用。
+
+应用自行启动时，将 `directory` 设为私有启动目录的绝对路径，执行：
+
+```bash
+aw instance setup --config "$config" --agent "$target" --directory "$directory"
+```
+
+将输出中的 `environment` 应用到启动环境。Python 启动脚本会继续加载应用原有的
+`sitecustomize`，Node.js 保留现有的 `NODE_OPTIONS`。预加载入口在应用工作开始前
+消费本次启动的环境变量。用 `aw connect --config "$config" --sdk-pid APPLICATION_PID`
+挂接已运行的应用，用 `aw disconnect --config "$config" --sdk-instance APPLICATION_ID`
+释放空闲连接。挂接结果提供 `application_id`。协作模式下，新调用或显式请求通过当前
+连接准入 Scope，`required` 调用在 SDK 截止时间内等待挂接确认。
+
+可用 `aw config descriptor --config "$config" --agent "$target"` 单独编译并检查同一份
+Descriptor。如需交给 SDK 读取，将输出文件安装为 `0400`。配置或构建内置 Profile 版本
+变更后，选择新的私有目录重新运行 setup。应用退出后可删除 setup 输出列出的文件。
+自定义 Profile 部署和另外七个可插桩事件归入 M3。
+参见 [Profile 能力](../../../../../src/aw/docs/design/zh/core-admission.md#插桩-profile)。
+
 ## 部署 Descriptor
 
 常驻框架应用的协作式挂接分为三步：
@@ -192,10 +231,13 @@ SDK 监听并确认 Ready，不启动 Agent，也不会向任意 PID 注入。
 
 编译 Descriptor 时须使用与 SDK 匹配的 AW 构建及应用和 Service 共同使用的精确配置文件。发布前检查命令退出状态，
 先生成到暂存位置，成功后将 JSON 与 `aw.yaml` 一同安装再启动应用。
+若 `claude-resident-hooks` Descriptor 含非空的 `allow_plaintext_http_hosts` 列表，
+安装时须清除该 Descriptor 文件的所有写权限位，例如使用 `0400`。
 
 | 目标框架 | `--profile` | SDK 入口 |
 | --- | --- | --- |
 | Qoder SDK | `qoder-public-hooks` | `createQoderBridge(..., descriptorFile)`（`@anolisa/aw-sdk-qoder`） |
+| DeepSeek Harness | `deepseek-cordis-hooks` | `createDeepSeekBridge({ configFile, descriptorFile })` |
 | Pi SDK | `pi-worker-hooks` | `runPiWorker({ ..., descriptorFile })`（`@anolisa/aw-sdk-pi`） |
 | QwenPaw | `qwenpaw-installed-native-hooks` | `QwenPawPlugin.from_config(..., descriptor_file=...)`（`anolisa-aw-sdk-qwenpaw`） |
 | Claude SDK | `claude-resident-hooks` | `ResidentClaude.from_config(..., descriptor_file=...)`（`anolisa-aw-sdk-claude`） |
@@ -431,10 +473,10 @@ Service 在有序步骤间持续使用同一事件截止时间。
 在应用目录安装核心候选 tarball，并按需仅安装实际使用的可选框架适配包：
 
 ```bash
-npm install /absolute/artifacts/anolisa-aw-sdk-0.2.1.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-0.2.2.tgz
 # 可选框架适配包（按需安装）：
-npm install /absolute/artifacts/anolisa-aw-sdk-qoder-0.2.1.tgz
-npm install /absolute/artifacts/anolisa-aw-sdk-pi-0.2.1.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-qoder-0.2.2.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-pi-0.2.2.tgz
 ```
 
 使用应用用户持有的私有目录中的绝对 socket 路径。同用户运行 AW，完整配置中设置

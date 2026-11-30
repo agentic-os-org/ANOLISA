@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use asc_foundation_types::{ResourceId, Revision};
 
 use super::{Derived, Group, Include, Members};
-use crate::AutomaticDiagnostic;
+use crate::{AutomaticDiagnostic, PapError};
 
 pub(crate) enum ScopeOutcome {
     Assigned,
@@ -24,10 +24,25 @@ pub(crate) struct PlanningDiagnostics {
     policy_indices: BTreeMap<(ResourceId, Revision), usize>,
     scopes: Vec<ScopeReport>,
     includes: Vec<Include>,
-    unassigned: Vec<AutomaticDiagnostic>,
+    diagnostics: Vec<AutomaticDiagnostic>,
 }
 
-impl Derived<'_> {
+impl Derived {
+    pub(crate) fn record_file_failures(
+        &mut self,
+        failures: Vec<(AutomaticDiagnostic, PapError)>,
+        retry: Option<&ResourceId>,
+    ) -> Option<PapError> {
+        let mut retry_error = None;
+        for (row, error) in failures {
+            if retry.is_some_and(|id| row.scope_id.as_ref() == Some(id)) && retry_error.is_none() {
+                retry_error = Some(error);
+            }
+            self.diagnostics.push(row);
+        }
+        retry_error
+    }
+
     /// Move the same membership data used for deployment into the completed pass.
     pub(crate) fn into_diagnostics(
         mut self,
@@ -56,7 +71,7 @@ impl Derived<'_> {
             policy_indices,
             scopes,
             includes: self.includes,
-            unassigned: self.diagnostics,
+            diagnostics: self.diagnostics,
         }
     }
 }
@@ -71,17 +86,22 @@ impl PlanningDiagnostics {
             return Vec::new();
         };
         let mut rows: Vec<_> = self
-            .unassigned
+            .diagnostics
             .iter()
             .filter(|row| row.policy_id == *id && row.revision == revision)
             .cloned()
             .collect();
+        let failed_scopes: BTreeSet<_> =
+            rows.iter().filter_map(|row| row.scope_id.clone()).collect();
         let includes: Vec<_> = self
             .includes
             .iter()
             .filter(|rule| rule.policy == index)
             .collect();
         for scope in &self.scopes {
+            if failed_scopes.contains(&scope.id) {
+                continue;
+            }
             let mut statement_ids: BTreeSet<_> =
                 scope.bound.get(&index).cloned().unwrap_or_default();
             statement_ids.extend(

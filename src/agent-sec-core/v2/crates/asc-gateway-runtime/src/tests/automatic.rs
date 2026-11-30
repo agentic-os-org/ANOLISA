@@ -18,7 +18,7 @@ fn source_with_pair(
     pair: &CredentialId,
 ) -> PreparedPolicy {
     let source = CedarPolicySource {
-        schema: asc_policy_cedar::schema::principal_reference(),
+        schema: asc_policy_cedar::schema::embedded_reference(),
         text: text.into(),
     };
     let registrations = asc_policy_cedar::http::compile(&source).unwrap();
@@ -47,6 +47,7 @@ fn candidate(
 ) -> PreparedScope {
     let mut selected = policy.clone();
     selected.deployment = Some(DeploymentSelection {
+        fragments: std::collections::BTreeMap::new(),
         backend: DeploymentBackend::Gateway,
         statement_ids: statements.iter().map(|id| (*id).to_owned()).collect(),
     });

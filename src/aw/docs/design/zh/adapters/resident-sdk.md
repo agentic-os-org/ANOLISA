@@ -13,6 +13,24 @@ Pi 和 Claude SDK 可在同一客户端/session 内连续
 每个 Query 持有一个 execution，直到关闭；Query 保持开启时持续回收已完成工具身份。
 其 `--reloadable` 模式使用独立的请求准入路径，详见下文。
 
+## Claude 模型传输
+
+Claude Python Resident 默认使用 `relay`。Relay 独立登记模型发出的工具与参数，并在已识别的结果发往上游前检查回调完成顺序。
+应用信任固定版本的 CLI 和模型网关时，可以在目标配置中显式选择直连。
+
+```yaml
+spec:
+  agents:
+    claude:
+      adapter: claude-sdk
+      claude_sdk:
+        model_transport: direct
+```
+
+直连沿用 CLI 实际生效的 Messages 端点和配置中的明文地址授权，保留 Hook 准入、原生权限与托管 MCP。CLI 负责 HTTP 交互和参数校验。
+AW 在当前执行内跟踪原生工具身份，收到原生结果或执行排空时回收。选择直连的 Descriptor 须以只读权限交付。
+需要独立核对模型调用身份或在上游请求发出前检查顺序时选择 Relay。两种 Resident 模式均不提供最终正文严格扣留能力。
+
 ## 运行时归属
 
 ```mermaid
@@ -40,9 +58,20 @@ binding 内按严格递增序号登记；回调到达时不能靠名称或参数
 大于 2^53 的整数遵循原生舍入语义。字符串、布尔值、工具名及结构变化仍严格区分。
 AW 保留原始工具载荷；此比较规则保持 AW 元数据的独立整数编码合同。需要精确大整数的工具
 应在 schema 中将其定义为字符串。
-Pi 使用公开模型 stream 及其产生的工具对象。Claude 使用私有 loopback Anthropic Messages
+Pi 使用公开模型 stream 及其产生的工具对象。Claude 默认使用私有 loopback Anthropic Messages
 转发层和原生 SDK 传输的回调调度上下文。MCP `_meta.claudecode/toolUseId` 在 SDK 移除
 handler 参数中的元数据前，将原生帧关联到同一个身份。
+转发层支持 SSE 流中的 CRLF、LF 和 CR 行尾，跳过注释和空白数据，允许省略
+`message_start.message.content` 及严格递增的非连续内容块索引（仍拒绝预填充内容和重开块），
+并仅在收到终态 `message_stop` 或 `error` 事件后丢弃尾随的 `[DONE]`。与原生 Claude CLI
+恢复行为一致，损坏或非对象的累积工具输入 JSON 登记 `{}` 并原样转发载荷，使 CLI 参数校验错误沿 `is_error: true`
+路径回收（CLI 回退解析为 `{}` 的损坏输入仍以 `{}` 匹配 `PreToolUse`）；流中 SSE `error` 事件会清理尚未登记的
+打开工具块、标记流终止并原样转发错误，而不会中止会话。丢弃尾随标记、跳过空白数据、空白增量回退到
+初始输入、非法或非对象工具输入 JSON 及上游流错误时，stderr 对每种情况每个请求最多告警一次。
+失败时记录解码或协议处理阶段及结构信息，不记录消息正文、工具输入和凭据。转发层在工具块结束时交付累积的参数。
+非标准 JSON 常量沿用损坏输入的回退规则，溢出数值按 CLI 回调中的 null 值登记。
+含有孤立 UTF-16 代理项或嵌套超出服务 IPC 上限的输入只产生该次调用的工具错误，
+跳过服务登记和工具执行，后续调用可复用同一常驻客户端。
 Qoder 使用 Worker 私有 partial 输出中的完整模型工具块，并按原生 control 调度上下文
 核验每个 Hook。子工具的私有 stream-start 帧在活动且已授权的父 Agent 下预留原生 ID。
 PreTool 或权限回调可能早于完整 assistant 帧到达；回调在原生取消边界内等待该帧及其登记
@@ -90,9 +119,13 @@ SDK session_store、存储镜像和 resume 临时目录仍由 SDK 管理：AW �
 
 转发层使用随机 loopback 端口和每客户端秘密路径，转发原鉴权和请求字节，投射响应工具 ID，
 并在工具结果进入下一次请求前核对采纳状态，不记录凭据和模型内容。
-非 loopback HTTP 被拒绝；HTTPS 使用系统信任及 SSL_CERT_FILE/SSL_CERT_DIR，支持 HTTP(S)
+非回环上游默认要求 TLS。受管启动和应用自主管理的常驻 worker 均可在目标配置中为精确主机或主机与端口组合授权 HTTP。
+详见[配置参考](../../../../../../docs/developer-guide/zh/aw/configuration.md#claude-sdk-模型网关)。
+HTTPS 使用系统信任及 SSL_CERT_FILE/SSL_CERT_DIR，支持 HTTP(S)
 代理与 NO_PROXY，包含按端口匹配的 NO_PROXY=host:port 规则与 IPv6 主机。
-重定向、SOCKS、Bedrock/Vertex/Foundry、未知响应块和非法/中断工具流
+AW 将本次回环地址和端口加入 Claude CLI 的代理排除列表，在提交提示前核对直连规则。
+转发层沿用原有代理配置访问上游模型。
+重定向、SOCKS、Bedrock/Vertex/Foundry、未知响应块、损坏的 SSE 帧和截断流
 明确失败，没有绕过登记的直连后备路径。支持 JSON/SSE Messages 的 text、thinking、
 redacted_thinking 和客户端 tool_use。
 未认证的连接关闭或非法 header 被直接丢弃，保持会话状态。已认证下游断开时取消并等待
@@ -173,7 +206,12 @@ Provider 错误响应、协议错误及已验证清理的执行超时。服务�
 在终态审计和响应中补充 `failure_detail`（`deadline_exceeded`、`cancelled`、`cleanup`、
 `other`）；响应采用层仅放行其中的超时，未知或缺失详情仍作为故障。中性回复保留原生
 HTTP MCP 和内置工具的原始结果，常驻回调在结果进入模型前确认调用完成；排空后的同一
-客户端可接收下一任务。scope、身份、取消、清理、非法原生指令及前置 Hook 故障继续停止任务。
+客户端可接收下一任务。
+
+前置检查无法确认放行时，只要 scope 和调用归属仍然可信，常驻客户端就会在工具执行前拒绝本次调用。
+托管 MCP 处理函数返回无效结果时，适配器会在 `tool.after` 前将结果转成工具错误，Hook 和模型收到相同的错误状态。
+这两种情况下，客户端都可在同一会话中继续调用。scope 或调用归属失信、原生结果指令损坏、
+取消或清理后仍有回调无法排空时，当前执行会中断。
 Pi 沿用已有的后置 report 审计故障恢复行为。
 
 正常策略拒绝与 Tokenless 重试建议保留拒绝语义，新调用重新经过原生权限和 PreTool；成功分类

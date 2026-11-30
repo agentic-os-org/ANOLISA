@@ -115,15 +115,62 @@ impl ReconcileState {
             let Some(next) = register(record.clone(), expected, prepared, targets)? else {
                 return Ok(false);
             };
+            let mut status = next.binding.status;
+            if let Some(saved) = prepared
+                && let Some(route) = status
+                    .deployments
+                    .iter_mut()
+                    .find(|r| r.route == saved.prepared.target.route)
+            {
+                route.deploy =
+                    Some(asc_policy_types::binding::DeployStatus::Unknown { error: None });
+            }
             let write = BindingStateWrite::patch(asc_policy_repository::ReconciliationPatch {
                 deployments: Some(next.deployments),
-                ..Default::default()
+                status: Some(status),
             });
             if self.save(&record, write, pending)? != WriteResult::Conflict {
                 return Ok(true);
             }
         }
         Err(StoreError::Contended)
+    }
+
+    pub fn save_route(
+        &self,
+        expected: &ExpectedBinding,
+        result: &asc_policy_types::binding::DeploymentStatus,
+        observations: &[crate::Observation],
+        pending: &mut Option<PendingWrite>,
+    ) -> Result<bool, StoreError> {
+        let Some(record) = self.read(&expected.id)? else {
+            return Ok(false);
+        };
+        if !expected.matches(&record) {
+            return Ok(false);
+        }
+        let mut status = record.binding.status.clone();
+        if let Some(old) = status
+            .deployments
+            .iter_mut()
+            .find(|entry| entry.route == result.route)
+        {
+            old.clone_from(result);
+        } else {
+            status.deployments.push(result.clone());
+        }
+        let deployments = if observations.is_empty() {
+            None
+        } else {
+            let mut targets = record.deployments.clone();
+            apply_observations(&mut targets, expected, observations)?;
+            Some(targets)
+        };
+        let write = BindingStateWrite::patch(asc_policy_repository::ReconciliationPatch {
+            status: Some(status),
+            deployments,
+        });
+        Ok(self.save(&record, write, pending)? != WriteResult::Conflict)
     }
 
     pub fn finish(
@@ -187,6 +234,9 @@ fn claim(
     if schedule.attempts_started >= policy.max_attempts {
         return Ok(None);
     }
+    if running == BindingStatus::Applying {
+        record.binding.status.deployments.clear();
+    }
     record.binding.status.phase = running;
     record.binding.status.error = None;
     schedule.attempts_started += 1;
@@ -249,6 +299,39 @@ fn register(
         .sort_by(|a, b| (&a.target.route, &a.target.id).cmp(&(&b.target.route, &b.target.id)));
     Ok(Some(record))
 }
+fn apply_observations(
+    deployments: &mut Vec<Deployment>,
+    expected: &ExpectedBinding,
+    observations: &[crate::Observation],
+) -> Result<(), StoreError> {
+    // Validate every observation before changing any part of the aggregate.
+    for (index, observation) in observations.iter().enumerate() {
+        if observations[..index]
+            .iter()
+            .any(|o| o.target.same_identity(&observation.target))
+            || !deployments.iter().any(|d| {
+                d.target == observation.target && d.revision.get() <= expected.revision.get()
+            })
+        {
+            return Err(StoreError::Invalid);
+        }
+    }
+    for observation in observations {
+        if observation.presence == Presence::Absent {
+            deployments.retain(|d| !d.target.same_identity(&observation.target));
+        } else if let Some(deployment) = deployments
+            .iter_mut()
+            .find(|d| d.target.same_identity(&observation.target))
+        {
+            deployment.presence = observation.presence;
+            if observation.presence == Presence::Present {
+                deployment.last_confirmed = Some(Presence::Present);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn finish(
     mut record: ReconcileRecord,
     outcome: &AttemptOutcome,
@@ -278,35 +361,11 @@ fn finish(
     {
         return Err(StoreError::Invalid);
     }
-    // Validate every observation before changing any part of the aggregate.
-    for (index, observation) in outcome.observations.iter().enumerate() {
-        if outcome.observations[..index]
-            .iter()
-            .any(|o| o.target.same_identity(&observation.target))
-            || !record.deployments.iter().any(|d| {
-                d.target == observation.target
-                    && d.revision.get() <= outcome.expected.revision.get()
-            })
-        {
-            return Err(StoreError::Invalid);
-        }
-    }
-    for observation in &outcome.observations {
-        if observation.presence == Presence::Absent {
-            record
-                .deployments
-                .retain(|d| !d.target.same_identity(&observation.target));
-        } else if let Some(deployment) = record
-            .deployments
-            .iter_mut()
-            .find(|d| d.target.same_identity(&observation.target))
-        {
-            deployment.presence = observation.presence;
-            if observation.presence == Presence::Present {
-                deployment.last_confirmed = Some(Presence::Present);
-            }
-        }
-    }
+    apply_observations(
+        &mut record.deployments,
+        &outcome.expected,
+        &outcome.observations,
+    )?;
     if outcome.next_status == BindingStatus::Deleted {
         if !record.deployments.is_empty() {
             return Err(StoreError::Invalid);
@@ -323,6 +382,16 @@ fn finish(
             }))
     {
         return Err(StoreError::Invalid);
+    }
+    if let Some(result) = &outcome.final_route {
+        let entry = record
+            .binding
+            .status
+            .deployments
+            .iter_mut()
+            .find(|entry| entry.route == result.route)
+            .ok_or(StoreError::Invalid)?;
+        entry.clone_from(result);
     }
     record.binding.status.phase = outcome.next_status;
     record.binding.status.error.clone_from(&outcome.error);

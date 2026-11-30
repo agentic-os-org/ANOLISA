@@ -449,6 +449,8 @@ const RoundListItem: React.FC<RoundListItemProps> = ({ round, isActive, onSelect
   return (
     <button
       onClick={onSelect}
+      aria-current={isActive || undefined}
+      data-round-key={round.key}
       className={`w-full text-left px-4 py-3 rounded-xl border transition-colors ${
         isActive
           ? 'bg-blue-50 border-blue-300 shadow-sm'
@@ -1044,6 +1046,7 @@ export const AtifViewerPage: React.FC = () => {
     downloadBlob(blob, `atif-${(doc.session_id ?? 'trajectory').slice(0, 16)}.json`);
   }, [doc]);
 
+  const roundListRef = useRef<HTMLDivElement>(null);
   // Compute metrics (fallback when final_metrics is partial)
   const steps = activeDoc?.steps ?? [];
   const rounds = React.useMemo(() => groupIntoRounds(activeDoc?.steps ?? [], t), [activeDoc, t]);
@@ -1051,6 +1054,31 @@ export const AtifViewerPage: React.FC = () => {
     () => rounds.filter((round) => roundMatchesText(round.steps, roundFilter)),
     [rounds, roundFilter],
   );
+  const hasRoundFilter = roundFilter.trim().length > 0;
+  const canNavigateMatches = hasRoundFilter && visibleRounds.length > 0;
+  const matchIndex = hasRoundFilter ? visibleRounds.findIndex(round => round.key === selectedRound) : -1;
+
+  function navigateRoundMatch(direction: -1 | 1) {
+    if (!canNavigateMatches) return;
+    const count = visibleRounds.length;
+    const boundary = direction === 1 ? 0 : count - 1;
+    const nextIndex = matchIndex < 0 ? boundary : (matchIndex + direction + count) % count;
+    const key = visibleRounds[nextIndex].key;
+    setSelectedRound(key);
+
+    // Scroll only the results pane. Scrolling the row into view through all
+    // ancestors could move the page and take the filter out of view.
+    const list = roundListRef.current;
+    if (!list || list.scrollHeight <= list.clientHeight) return;
+    const row = list.querySelector<HTMLButtonElement>(`[data-round-key="${key}"]`);
+    if (!row) return;
+    const top = list.getBoundingClientRect().top + list.clientTop;
+    const bottom = top + list.clientHeight;
+    const rowBounds = row.getBoundingClientRect();
+    if (rowBounds.top < top) list.scrollTop += rowBounds.top - top;
+    else if (rowBounds.bottom > bottom) list.scrollTop += rowBounds.bottom - bottom;
+  }
+
   const activeRound = rounds.find(r => r.key === selectedRound) ?? null;
   const computedMetrics = activeDoc ? (() => {
     const fm = activeDoc.final_metrics;
@@ -1302,30 +1330,58 @@ export const AtifViewerPage: React.FC = () => {
               ) : (
                 <div className="grid grid-cols-1 lg:grid-cols-[minmax(240px,1fr)_2fr_minmax(300px,380px)] gap-4 items-start">
                   {/* Left: round list */}
-                  <div className="space-y-2 lg:max-h-[calc(100vh-200px)] lg:overflow-y-auto lg:sticky lg:top-4 pr-1">
-                    <div className="bg-white rounded-xl border border-gray-200 p-3 space-y-2">
+                  <div className="space-y-2 lg:sticky lg:top-4 lg:flex lg:max-h-[calc(100vh-200px)] lg:flex-col">
+                    <div className="bg-white rounded-xl border border-gray-200 p-3 space-y-2 lg:shrink-0">
                       <input
                         type="search"
                         value={roundFilter}
                         onChange={(event) => setRoundFilter(event.target.value)}
+                        onKeyDown={(event) => {
+                          if (!canNavigateMatches || event.key !== 'Enter' || event.nativeEvent.isComposing ||
+                              event.altKey || event.ctrlKey || event.metaKey) return;
+                          event.preventDefault();
+                          navigateRoundMatch(event.shiftKey ? -1 : 1);
+                        }}
                         aria-label={t('atif.filterRounds')}
                         placeholder={t('atif.filterRounds')}
                         className="w-full border border-gray-300 rounded-lg px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-blue-400"
                       />
                       <div className="flex items-center justify-between gap-2 text-xs text-gray-500">
-                        <span aria-live="polite">{t('atif.matchingRounds', { matched: visibleRounds.length, total: rounds.length })}</span>
+                        <span aria-live="polite">
+                          {matchIndex < 0
+                            ? t('atif.matchingRounds', { matched: visibleRounds.length, total: rounds.length })
+                            : t('atif.activeRoundMatch', { index: matchIndex + 1, matched: visibleRounds.length, total: rounds.length })}
+                        </span>
                         {roundFilter && <button onClick={() => setRoundFilter('')} className="text-blue-600 hover:text-blue-800">{t('atif.clearRoundFilter')}</button>}
                       </div>
+                      {hasRoundFilter && (
+                        <div className="flex flex-wrap gap-2">
+                          <button
+                            type="button" disabled={!canNavigateMatches} onClick={() => navigateRoundMatch(-1)}
+                            className="rounded-md border border-gray-300 px-2 py-1 text-xs text-gray-700 enabled:hover:bg-gray-50 disabled:opacity-50"
+                          >
+                            {t('atif.previousRoundMatch')}
+                          </button>
+                          <button
+                            type="button" disabled={!canNavigateMatches} onClick={() => navigateRoundMatch(1)}
+                            className="rounded-md border border-gray-300 px-2 py-1 text-xs text-gray-700 enabled:hover:bg-gray-50 disabled:opacity-50"
+                          >
+                            {t('atif.nextRoundMatch')}
+                          </button>
+                        </div>
+                      )}
                     </div>
-                    {visibleRounds.length === 0 && <p className="p-4 text-sm text-gray-500">{t('atif.noMatchingRounds')}</p>}
-                    {visibleRounds.map(round => (
-                      <RoundListItem
-                        key={round.key}
-                        round={round}
-                        isActive={round.key === selectedRound}
-                        onSelect={() => setSelectedRound(round.key)}
-                      />
-                    ))}
+                    <div ref={roundListRef} className="space-y-2 lg:min-h-0 lg:overflow-y-auto lg:pr-1">
+                      {visibleRounds.length === 0 && <p className="p-4 text-sm text-gray-500">{t('atif.noMatchingRounds')}</p>}
+                      {visibleRounds.map(round => (
+                        <RoundListItem
+                          key={round.key}
+                          round={round}
+                          isActive={round.key === selectedRound}
+                          onSelect={() => setSelectedRound(round.key)}
+                        />
+                      ))}
+                    </div>
                   </div>
 
                   {/* Center: selected round detail */}
@@ -1349,13 +1405,28 @@ export const AtifViewerPage: React.FC = () => {
 
                   {/* Right: causal attribution panel */}
                   <div className="lg:sticky lg:top-4 lg:max-h-[calc(100vh-2rem)] lg:overflow-y-auto">
-                    <CausalAttributionPanel
-                      sessionId={loadedQuery?.id ?? ''}
-                      roundIndex={selectedRound ?? undefined}
-                      roundLabel={activeRound?.label}
-                      isPreambleRound={activeRound?.isPreamble ?? false}
-                      idKind={loadedQuery?.type}
-                    />
+                    {(() => {
+                      const isSubagentView = activeDoc !== doc;
+                      const rootIds = new Set<string>();
+                      if (doc?.session_id?.trim()) rootIds.add(doc.session_id.trim());
+                      if (loadedQuery?.id?.trim()) rootIds.add(loadedQuery.id.trim());
+                      const subSessionId = isSubagentView ? (activeDoc?.session_id?.trim() ?? '') : '';
+                      const unsupportedSubagent = isSubagentView && (!subSessionId || rootIds.has(subSessionId));
+                      const causalSessionId = isSubagentView
+                        ? (unsupportedSubagent ? '' : subSessionId)
+                        : (loadedQuery?.id ?? '');
+                      const causalIdKind = isSubagentView ? 'session' : loadedQuery?.type;
+                      return (
+                        <CausalAttributionPanel
+                          sessionId={causalSessionId}
+                          roundIndex={selectedRound ?? undefined}
+                          roundLabel={activeRound?.label}
+                          isPreambleRound={activeRound?.isPreamble ?? false}
+                          idKind={causalIdKind}
+                          unsupportedTarget={unsupportedSubagent}
+                        />
+                      );
+                    })()}
                   </div>
                 </div>
               )}

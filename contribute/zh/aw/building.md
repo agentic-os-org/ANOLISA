@@ -58,7 +58,7 @@ make -C providers/tokenless install PREFIX=/usr/local DESTDIR="$PWD/target/aw-ro
 使用干净源码工作树和空的绝对输出目录：
 
 ```bash
-make -C distribution aw-packages VERSION=0.2.1 COMPONENTS='core sec-core tokenless' \
+make -C distribution aw-packages VERSION=0.2.2 COMPONENTS='core sec-core tokenless' \
   OUTPUT="$PWD/target/aw-packages"
 cd target/aw-packages
 sha256sum -c SHA256SUMS
@@ -68,9 +68,9 @@ sha256sum -c SHA256SUMS
 
 | 条目 | 归档 | 内容 |
 | --- | --- | --- |
-| `core` | `aw-core-0.2.1-linux-<arch>.tar.gz` | `bin/aw`、普通安装 Makefile、来源和许可证文档 |
-| `sec-core` | `aw-provider-sec-core-0.2.1-linux-<arch>.tar.gz` | Provider `package.json`、桥接 payload、schema、示例和配置模板 |
-| `tokenless` | `aw-provider-tokenless-0.2.1-linux-<arch>.tar.gz` | Provider `package.json`、桥接 payload、示例和配置模板 |
+| `core` | `aw-core-0.2.2-linux-<arch>.tar.gz` | `bin/aw`、普通安装 Makefile、来源和许可证文档 |
+| `sec-core` | `aw-provider-sec-core-0.2.2-linux-<arch>.tar.gz` | Provider `package.json`、桥接 payload、schema、示例和配置模板 |
+| `tokenless` | `aw-provider-tokenless-0.2.2-linux-<arch>.tar.gz` | Provider `package.json`、桥接 payload、示例和配置模板 |
 
 选择一个或多个条目，不使用 `all` 或组合归档。`VERSION` 标记产物版本，不选择
 源码 tag。`distribution/packaging/aw/` 负责归档装配与具体模板。后端程序由自己的
@@ -96,6 +96,10 @@ python3 -m pip wheel --no-build-isolation --no-deps src/aw/sdk/python --wheel-di
 
 ## GitHub Release
 
-在官方仓库的 `main` 分支上为待发布提交手动运行 **Release / AW**。工作流检查合同，执行全部原生框架和常驻容器测试，核验三个 Linux x86_64 归档，并重新构建六个 SDK 包比对内容。等待工作流成功后，在该提交上推送 `aw/vX.Y.Z`。候选产物保留 28 天。
+在 `main` 的待发布提交上推送 `aw/vX.Y.Z`。标签工作流检查提交已进入 `main` 且标签与包版本一致，
+构建三个 Linux x86_64 归档并验证安装，再组装配套的六个 SDK 包并核验包收据与校验和。
+工作流安装待发布的 wheel 和 npm 包，并使用已核验的 core 归档中的 AW 程序运行 SDK 协议测试。
+`release` 环境审批通过后，GitHub 发布已验证的产物，附带 `SHA256SUMS` 和 `sdk-candidate.json`。
 
-标签工作流检查提交已进入 main、标签与包版本一致，并查找同一提交最近一次手动候选验收。该次验收通过且产物仍可下载时，工作流复核产物摘要、包收据和校验和后发布。没有可用的已验收候选时，标签工作流执行完整验证，合同通过后启动集成测试。发布文件包含 `SHA256SUMS` 和 `sdk-candidate.json`。
+如需预览发版包，在打标签前为 `main` 上的待发布提交手动运行 **Release / AW**。预览产物保留 28 天。
+原生框架和常驻容器矩阵的夜间与手动验收见[集成测试](testing.md#集成与常驻容器)。

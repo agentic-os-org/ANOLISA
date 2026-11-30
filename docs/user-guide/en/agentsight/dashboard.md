@@ -143,6 +143,9 @@ A session browser rather than a metrics page: filter by capture source (`eBPF ca
 `Log collection`), filter by Agent, or search sessions by meaning — the search uses the configured
 optimization LLM to rank candidates by intent, e.g. "fix build error".
 
+If the eBPF session query fails, successfully collected log sessions remain visible alongside
+the error message. If log collection is unavailable, captured eBPF sessions remain visible.
+
 ![Sessions page with source filters and semantic search](../../../images/agentsight/en/dashboard-sessions.png)
 
 **Analyze** sends the session to the Optimization page.
@@ -157,12 +160,16 @@ are not combined. If collected children are unavailable, the captured session re
 When a recorded ws-ckpt operation identifies a registered workspace, the ATIF viewer shows its
 path beside **Interaction trajectory** and attaches workspace snapshots to Agent Steps by
 timestamp. This includes snapshots created by other sessions or CLI users; a Step association
-does not identify the snapshot's creator. The server provides the association, and the viewer
+does not identify the snapshot's creator. Within each Step, snapshots appear oldest first;
+equal creation times are ordered by snapshot ID. The server provides the association, and the viewer
 checks that it describes the displayed trajectory. Local JSON imports and embedded child
 trajectories do not inherit the root's snapshot buttons. Unresolved workspaces or unavailable
 snapshot queries leave the existing trajectory view unchanged.
 If a registered workspace is available and the snapshot API requires a token, the viewer
 opens the Dashboard login form and returns to the same trajectory after sign-in.
+
+If the server rejects a continuation cursor with HTTP 409, the viewer restarts the snapshot
+list once from its first page.
 
 Select **View snapshot / Roll back** to open the file change list, comparing the target snapshot
 with the current workspace. Lists longer than 20 files show the total and page controls
@@ -274,9 +281,12 @@ This is the page to open when you need to know exactly what the Agent sent and r
 
 **Filter round content** searches the currently selected trajectory locally. It matches a
 case-insensitive literal substring in messages, reasoning, tool names, arguments, and result content,
-and shows the matching/total round count. **Clear filter** restores the full list. The selected round
-detail stays visible while filtering; selecting another trajectory or importing/loading a new
-document clears the filter. Searching sends no model request and leaves **Download JSON** unchanged.
+and shows the matching and total round counts. Use **Previous match** or **Next match** to cycle
+through matching rounds. With focus in the filter field, press **Shift+Enter** or **Enter**
+respectively. The count shows your position when a match is selected. Editing or clearing the
+filter keeps the current round detail open. **Clear filter** restores the full list, and switching
+trajectories or importing or loading a new document clears the filter. Searching sends no model
+request and leaves **Download JSON** unchanged.
 
 ## Settings
 

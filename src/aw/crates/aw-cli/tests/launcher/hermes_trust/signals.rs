@@ -58,7 +58,7 @@ elif probe == 'dotenv':
 elif probe == 'discovery':
     assert os.environ['OTEL_SDK_DISABLED'] == 'true'
     assert 'PYTHONPATH' not in os.environ
-    Path(sys.argv[-1]).write_text(json.dumps([str(Path(__file__).parent), []]))
+    Path(sys.argv[-1]).write_text(json.dumps([str(Path(__file__).parent), False, []]))
 elif writer:
     path = Path(sys.argv[-3]) / 'config.yaml'
     value = json.loads(path.read_text())
@@ -88,25 +88,7 @@ else:
             for file in [&python, &hermes, &git] {
                 fs::set_permissions(file, fs::Permissions::from_mode(0o700)).unwrap();
             }
-            let plugin = profile.join("plugins/aw-native-hooks");
-            fs::create_dir_all(&plugin).unwrap();
-            for directory in [profile.join("plugins"), plugin.clone()] {
-                fs::set_permissions(directory, fs::Permissions::from_mode(0o755)).unwrap();
-            }
-            let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../aw-adapter/native/hermes");
-            for name in [
-                "plugin.yaml",
-                "__init__.py",
-                "aw_gateway.py",
-                "aw_gateway_attach.py",
-                "aw_gateway_lifecycle.py",
-                "aw_skill.py",
-            ] {
-                fs::copy(source.join(name), plugin.join(name)).unwrap();
-                fs::set_permissions(plugin.join(name), fs::Permissions::from_mode(0o600)).unwrap();
-            }
-            fs::write(plugin.join(".aw-owned"), "aw-hermes-plugin/v1alpha1\n").unwrap();
+            super::copy_hermes_plugin(&profile, 0o755);
             let installing = !probe.starts_with("run-");
             let original = if installing {
                 r#"{"plugins":{"enabled":[],"disabled":["aw-native-hooks"]},"unknown":"keep"}"#
@@ -114,9 +96,11 @@ else:
                 r#"{"plugins":{"enabled":["aw-native-hooks"]},"unknown":"keep"}"#
             };
             fs::write(profile.join("config.yaml"), original).unwrap();
-            for file in [plugin.join(".aw-owned"), profile.join("config.yaml")] {
-                fs::set_permissions(file, fs::Permissions::from_mode(0o600)).unwrap();
-            }
+            fs::set_permissions(
+                profile.join("config.yaml"),
+                fs::Permissions::from_mode(0o600),
+            )
+            .unwrap();
             let mut document = fixture.document();
             document["spec"]["agents"] =
                 json!({"hermes":{"adapter":"hermes","argv":[hermes,"chat"]}});

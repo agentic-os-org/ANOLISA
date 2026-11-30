@@ -14,7 +14,7 @@ def deleting_with_unknown(recovery, scope):
     scopes, bindings = recovery.saved()
     assert scopes[0][1] == "DELETING"
     assert len(bindings) == 1 and bindings[0][1] == "PENDING_DELETE"
-    assert json.loads(bindings[0][2])[0]["presence"] == "UNKNOWN"
+    assert json.loads(bindings[0][2])["targets"][0]["presence"] == "UNKNOWN"
 
 
 def test_delete_then_crash_cleans_apply_committed_before_its_reply(recovery):

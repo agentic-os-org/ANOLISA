@@ -8,7 +8,7 @@ Both core packages provide connection transport, `Instance`, `Task`, `Admission`
 `TaskScope`, Deployment Descriptor loading, cooperative control, and the
 framework-free language-level Source Runtime (`@anolisa/aw-sdk/sources` and
 `aw_sdk.sources`). Framework-specific integrations ship as separate optional
-adapter packages (`@anolisa/aw-sdk-qoder`, `@anolisa/aw-sdk-pi`,
+adapter packages (`@anolisa/aw-sdk-qoder`, `@anolisa/aw-sdk-pi`, `@anolisa/aw-sdk-deepseek-harness`,
 `anolisa-aw-sdk-qwenpaw`, and `anolisa-aw-sdk-claude`) rather than being bundled
 into the core packages. Linux is required; the Node packages need Node.js 22+.
 Install AW and Providers separately. These source-built candidate packages await
@@ -18,10 +18,10 @@ Build AW from the same candidate revision as the language package. Existing
 releases without `aw-sdk/v1` reject connection; cooperative control additionally
 requires `aw-sdk-control/v1`. These source-built packages do not upgrade AW.
 
-## Package layout (6 packages)
+## Package layout (7 candidate packages)
 
-AW ships 2 framework-free core packages and 4 optional framework adapter packages
-(3 Python wheels and 3 npm tarballs). Obtain the core and dual-language SDK
+The candidate build produces 2 framework-free core packages and 5 optional framework adapter packages
+(3 Python wheels and 4 npm tarballs). Obtain the core and dual-language SDK
 packages from your applicable distribution channel (such as OS packages when
 available, published release/CI archives, or a
 [source build](../../../../../contribute/en/aw/building.md)), and verify artifact
@@ -34,6 +34,7 @@ only when your application uses that framework:
 | Python (`>=3.11`) | `anolisa-aw-sdk` (core) | Transport, `Instance`/`Task`/`Admission`/`TaskScope`, Descriptor loader, cooperative control, `LanguageSource` | `aw_sdk`, `aw_sdk.sources` | — (`adapter: sdk`) |
 | Python (`>=3.11`) | `anolisa-aw-sdk-claude` (optional) | Resident Claude Agent SDK worker | `aw_sdk_claude` (`ResidentClaude`) | `claude-resident-hooks` |
 | Python (`>=3.11`) | `anolisa-aw-sdk-qwenpaw` (optional) | QwenPaw native plugin & deferred after-only plugin | `aw_sdk_qwenpaw` (`QwenPawPlugin`, `AfterOnlyPlugin`) | `qwenpaw-installed-native-hooks` |
+| TypeScript / Node (`>=22.19`) | `@anolisa/aw-sdk-deepseek-harness` | [Cordis Bridge](../agents/deepseek-harness.md) | `createDeepSeekBridge` | `deepseek-cordis-hooks` |
 | TypeScript / Node (`>=22`) | `@anolisa/aw-sdk` (core) | Transport, `Instance`/`Task`/`Admission`/`TaskScope`, Descriptor loader, cooperative control, `LanguageSource` | `@anolisa/aw-sdk`, `@anolisa/aw-sdk/sources` | — (`adapter: sdk`) |
 | TypeScript / Node (`>=22`) | `@anolisa/aw-sdk-qoder` (optional) | Public-Hook Qoder Agent SDK bridge | `@anolisa/aw-sdk-qoder` (`createQoderBridge`) | `qoder-public-hooks` |
 | TypeScript / Node (`>=22.19`) | `@anolisa/aw-sdk-pi` (optional) | Resident Pi coding agent worker | `@anolisa/aw-sdk-pi` (`runPiWorker`) | `pi-worker-hooks` |
@@ -111,9 +112,8 @@ unavailable. An internal tool-before observation still correlates an
 after-only policy. Once admitted, each Query uses one Scope.
 
 Current `qoder-public-hooks` deployment descriptors include the optional
-`observe_session_start` hint when `session.start` is enabled; other profiles
-leave their descriptor fields unchanged. The bridge reads older descriptors
-with the hint absent as disabled. Regenerate the descriptor when enabling
+`observe_session_start` hint when `session.start` is enabled for the target.
+The bridge reads older descriptors with the hint absent as disabled. Regenerate the descriptor when enabling
 `session.start`, and restart the bridge when changing either startup event.
 
 `aw.query` accepts the original Query input and returns a proxy preserving native
@@ -203,6 +203,57 @@ The Qoder bridge and configured [QwenPaw plugin](python-sdk.md#install-and-integ
 reuse this common lifecycle. Deployment Descriptors use the existing installed
 capability profiles. Automatic Source discovery and resolution remain planned.
 
+For a generic `adapter: sdk` target without builtins, pass
+`--profile application-hooks` to `aw config descriptor`. This selects the
+public `aw-hook-source/v1` application capability ceiling.
+
+## Builtin instrumentation profiles
+
+In a build that bundles a profile for your package and runtime, set
+`spec.agents.<target>.adapter` to `sdk` and list the builtin IDs under
+`spec.agents.<target>.sdk.profiles`. Install the matching core SDK in the
+application's Python or Node.js environment. Use the interpreter's normal
+startup path so it executes the configured preload. Production builds currently
+bundle no profile IDs. The repository's test build supplies fixtures for
+Python and Node.js.
+
+Set `config` to the absolute configuration path and `target` to the SDK target.
+Run `aw run --config "$config" --agent "$target"` to launch the configured
+application with required AW protection. AW owns the preload files and the
+application process group. It removes the files when the group exits. If the
+process exits without confirming SDK drain, `aw run` reports
+`source_cleanup_unconfirmed` and returns a failure. Python uses an SDK loop
+in a daemon thread and a process Scope for calls outside an explicit
+`async with preloaded_profile_source.request()` context. A forked Python worker that calls an
+inherited profile raises `source_inherited_across_fork`. Run profiled calls in
+the process that started the SDK.
+
+For an application that owns startup, set `directory` to an absolute private
+startup directory and run:
+
+```bash
+aw instance setup --config "$config" --agent "$target" --directory "$directory"
+```
+
+Apply the returned `environment` entries to the application's startup
+environment. Python's shim chains the existing `sitecustomize`. Node.js
+retains the application's existing `NODE_OPTIONS`. The preload consumes its
+bootstrap environment before starting application work. Run
+`aw connect --config "$config" --sdk-pid APPLICATION_PID` to attach the live
+application and `aw disconnect --config "$config" --sdk-instance APPLICATION_ID`
+to release an idle connection. The attach result supplies `application_id`.
+Each new cooperative call or explicit request admits a Scope through the
+current connection. Required calls wait for a verified attachment within the
+SDK deadline.
+
+To compile the same descriptor for inspection, run
+`aw config descriptor --config "$config" --agent "$target"` and install its
+output with mode `0400` if passing it to the SDK. Re-run setup into a fresh
+private directory after changing the configuration or the bundled profile
+version. Once the application has exited, remove the files listed by setup.
+Custom profile deployment and seven additional instrumentable events are
+planned for M3. See [profile capabilities](../../../../../src/aw/docs/design/en/core-admission.md#instrumentation-profiles).
+
 ## Deployment Descriptor
 
 For resident framework applications, the cooperative attachment workflow has
@@ -243,10 +294,14 @@ Generate the Descriptor using the same AW build and exact configuration file
 that the application and Service will use. Check the command's exit status
 before publishing the output; generate into a staging location and install the
 JSON together with `aw.yaml` before starting the application.
+If a `claude-resident-hooks` Descriptor contains a nonempty
+`allow_plaintext_http_hosts` list, install the Descriptor with all write bits
+cleared (for example, mode `0400`).
 
 | Target framework | `--profile` | SDK entrypoint |
 | --- | --- | --- |
 | Qoder SDK | `qoder-public-hooks` | `createQoderBridge(..., descriptorFile)` (`@anolisa/aw-sdk-qoder`) |
+| DeepSeek Harness | `deepseek-cordis-hooks` | `createDeepSeekBridge({ configFile, descriptorFile })` |
 | Pi SDK | `pi-worker-hooks` | `runPiWorker({ ..., descriptorFile })` (`@anolisa/aw-sdk-pi`) |
 | QwenPaw | `qwenpaw-installed-native-hooks` | `QwenPawPlugin.from_config(..., descriptor_file=...)` (`anolisa-aw-sdk-qwenpaw`) |
 | Claude SDK | `claude-resident-hooks` | `ResidentClaude.from_config(..., descriptor_file=...)` (`anolisa-aw-sdk-claude`) |
@@ -542,10 +597,10 @@ Install the core candidate tarball (and only the optional framework adapter
 tarball your application uses) in the application directory:
 
 ```bash
-npm install /absolute/artifacts/anolisa-aw-sdk-0.2.1.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-0.2.2.tgz
 # Optional framework adapters (install only when needed):
-npm install /absolute/artifacts/anolisa-aw-sdk-qoder-0.2.1.tgz
-npm install /absolute/artifacts/anolisa-aw-sdk-pi-0.2.1.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-qoder-0.2.2.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-pi-0.2.2.tgz
 ```
 
 Use an absolute socket path in a private directory owned by the application

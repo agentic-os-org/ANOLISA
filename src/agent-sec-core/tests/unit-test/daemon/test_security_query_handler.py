@@ -479,6 +479,19 @@ def test_security_query_validation_errors_are_bad_request(tmp_path: Path) -> Non
     assert invalid_since.error is not None
     assert invalid_since.error["code"] == "bad_request"
 
+    for boundary in (
+        "0001-01-01T00:00:00+01:00",
+        "9999-12-31T23:59:59-01:00",
+    ):
+        out_of_range = _call_daemon(
+            tmp_path,
+            "sec.events.list",
+            {"since": boundary},
+        )
+        assert out_of_range.ok is False
+        assert out_of_range.error is not None
+        assert out_of_range.error["code"] == "bad_request"
+
     count_by_offset = _call_daemon(
         tmp_path,
         "sec.events.count_by",

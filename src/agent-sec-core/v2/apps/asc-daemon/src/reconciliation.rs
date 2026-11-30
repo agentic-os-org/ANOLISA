@@ -1,5 +1,8 @@
 //! Target-specific composition; queue and lifecycle remain in Policy Runtime.
 use asc_agentsight_client::AgentSightClientFactory;
+#[cfg(all(target_os = "linux", feature = "lua-lsm-testing"))]
+use asc_lua_lsm_client::LuaLsmClient;
+use asc_lua_lsm_protocol::LUA_LSM_ROUTE;
 use asc_pcp::{
     AttemptSchedule, BindingReconciler, Clock, Disposition, RetryPolicy, StoreError,
     TargetDeploymentClient, TargetDeploymentClientFactory,
@@ -9,12 +12,67 @@ use asc_policy_runtime::reconciliation::{
     MonotonicClock, ReconcileAttempt, ReconciliationRuntime, RuntimeConfig,
 };
 use asc_policy_translator_agentsight::AgentSightTranslator;
+use asc_policy_translator_lua_lsm::LuaLsmTranslator;
 use asc_policy_types::binding::PreparedBinding;
-use asc_policy_types::target::{
-    AdapterFault, Failure, FailureKind, TargetBindingPlan, TranslationOutcome,
-};
+use asc_policy_types::target::{Failure, FailureKind, TargetBindingPlan};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, TryLockError};
+
+/// File-policy backend selected for new Bindings; saved deployments retain their route.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum FilePolicyBackend {
+    /// Existing `AgentSight` HTTP deployment.
+    #[default]
+    AgentSight,
+    /// Direct Lua-LSM securityfs deployment.
+    LuaLsm,
+}
+
+impl FilePolicyBackend {
+    /// Reads the explicit daemon selection, preserving `AgentSight` when unset.
+    /// # Errors
+    /// Rejects unknown, unavailable or non-Unicode selections.
+    pub fn from_env() -> Result<Self, StoreError> {
+        match std::env::var("AGENT_SEC_FILE_BACKEND") {
+            Ok(value) => Self::parse(Some(&value)),
+            Err(std::env::VarError::NotPresent) => Self::parse(None),
+            _ => Err(StoreError::Invalid),
+        }
+    }
+    fn parse(value: Option<&str>) -> Result<Self, StoreError> {
+        match value {
+            None | Some("agentsight") => Ok(Self::AgentSight),
+            Some("lua-lsm") => Self::LuaLsm.validate_selection(),
+            _ => Err(StoreError::Invalid),
+        }
+    }
+    fn validate_selection(self) -> Result<Self, StoreError> {
+        if self == Self::LuaLsm && !cfg!(all(target_os = "linux", feature = "lua-lsm-testing")) {
+            return Err(StoreError::Invalid);
+        }
+        Ok(self)
+    }
+    /// Automatic PAP admission must use the compiler that will build new file Bindings.
+    #[must_use]
+    pub fn deployment_selectors(
+        self,
+    ) -> &'static [asc_policy_cedar::deployment::DeploymentSelector] {
+        use asc_gateway_plan::selection::SELECTOR as GATEWAY;
+        match self {
+            Self::AgentSight => &[
+                asc_policy_translator_agentsight::selection::SELECTOR,
+                GATEWAY,
+            ],
+            Self::LuaLsm => &[asc_policy_translator_lua_lsm::SELECTOR, GATEWAY],
+        }
+    }
+    fn route(self) -> &'static str {
+        match self {
+            Self::AgentSight => "agentsight",
+            Self::LuaLsm => LUA_LSM_ROUTE,
+        }
+    }
+}
 
 struct GatewayAdmission<R> {
     repository: Arc<R>,
@@ -80,6 +138,33 @@ pub fn start_policy_reconciliation_with_gateway<
         repository,
         Arc::new(AgentSightClientFactory::default()),
         Some(factory),
+        FilePolicyBackend::AgentSight,
+    )
+}
+
+/// Composes the selected file backend while preserving routes of saved Bindings.
+/// # Errors
+/// Returns storage, recovery, configuration or worker startup failures.
+pub fn start_policy_reconciliation_with_backend<
+    R: BindingStateRepository + BindingReconcileCatalog + 'static,
+>(
+    repository: Arc<R>,
+    gateway: Option<Arc<asc_gateway_runtime::GatewayService>>,
+    backend: FilePolicyBackend,
+) -> Result<ReconciliationRuntime, StoreError> {
+    let factory: Arc<dyn TargetDeploymentClientFactory> = Arc::new(move || {
+        let service = gateway
+            .as_ref()
+            .ok_or_else(|| Failure::new(FailureKind::Retryable, "GATEWAY_UNAVAILABLE"))?;
+        Ok(Arc::new(asc_gateway_runtime::GatewayBindingClient::new(
+            service.clone(),
+        )) as Arc<dyn TargetDeploymentClient>)
+    });
+    start_with_factories(
+        repository,
+        Arc::new(AgentSightClientFactory::default()),
+        Some(factory),
+        backend,
     )
 }
 
@@ -92,19 +177,26 @@ pub fn start_policy_reconciliation_with_client<
     repository: Arc<R>,
     client: Arc<dyn TargetDeploymentClient>,
 ) -> Result<ReconciliationRuntime, StoreError> {
-    start_with_factories(repository, Arc::new(move || Ok(client.clone())), None)
+    start_with_factories(
+        repository,
+        Arc::new(move || Ok(client.clone())),
+        None,
+        FilePolicyBackend::AgentSight,
+    )
 }
 
 fn start_with_factories<R: BindingStateRepository + BindingReconcileCatalog + 'static>(
     repository: Arc<R>,
     file_factory: Arc<dyn TargetDeploymentClientFactory>,
     gateway_factory: Option<Arc<dyn TargetDeploymentClientFactory>>,
+    backend: FilePolicyBackend,
 ) -> Result<ReconciliationRuntime, StoreError> {
     let core = Arc::new(build_reconciler(
         repository.clone(),
         file_factory,
         gateway_factory,
         Arc::new(MonotonicClock::default()),
+        backend,
     )?);
     let attempt = Arc::new(GatewayAdmission {
         repository: repository.clone(),
@@ -114,18 +206,26 @@ fn start_with_factories<R: BindingStateRepository + BindingReconcileCatalog + 's
     ReconciliationRuntime::start(repository, attempt, RuntimeConfig::default())
 }
 
-fn build_reconciler<R: BindingStateRepository + 'static>(
+fn build_reconciler<R: BindingStateRepository + BindingReconcileCatalog + 'static>(
     repository: Arc<R>,
     file_factory: Arc<dyn TargetDeploymentClientFactory>,
     gateway_factory: Option<Arc<dyn TargetDeploymentClientFactory>>,
     clock: Arc<dyn Clock>,
+    backend: FilePolicyBackend,
 ) -> Result<BindingReconciler, StoreError> {
+    backend.validate_selection()?;
+    let routes = recover_file_bindings(repository.as_ref())?;
     let mut factories = BTreeMap::from([("agentsight".into(), file_factory)]);
+    #[cfg(all(target_os = "linux", feature = "lua-lsm-testing"))]
+    {
+        let lua: Arc<dyn TargetDeploymentClient> = Arc::new(LuaLsmClient::default());
+        factories.insert(LUA_LSM_ROUTE.into(), Arc::new(move || Ok(lua.clone())));
+    }
     if let Some(factory) = gateway_factory {
         factories.insert("gateway".into(), factory);
     }
     Ok(BindingReconciler::new(
-        repository,
+        repository.clone(),
         Arc::new(|binding: &PreparedBinding| AgentSightTranslator.translate(binding)),
         factories,
         "agentsight".into(),
@@ -136,26 +236,70 @@ fn build_reconciler<R: BindingStateRepository + 'static>(
             max_delay_ms: 30_000,
         },
     )?
-    .with_plan_builder(target_plans))
+    .with_route_planner(move |binding| {
+        let backend = routes.get(&binding.binding_id).map_or(backend, |route| {
+            if route == LUA_LSM_ROUTE {
+                FilePolicyBackend::LuaLsm
+            } else {
+                FilePolicyBackend::AgentSight
+            }
+        });
+        let plans = route_plans(binding, backend)?;
+        Ok(plans
+            .into_iter()
+            .map(|(route, result)| {
+                let result = result.map_err(|failure| {
+                    manual_source_failure(repository.as_ref(), binding, failure)
+                });
+                (route, result)
+            })
+            .collect())
+    }))
 }
 
-fn translated_plan(
-    outcome: Result<TranslationOutcome, AdapterFault>,
-) -> Result<TargetBindingPlan, Failure> {
-    match outcome {
-        Ok(TranslationOutcome::Translated(plan)) => Ok(plan),
-        Ok(TranslationOutcome::Rejected(rejection)) => {
-            Err(Failure::new(FailureKind::Rejected, &rejection.code))
-        }
-        Err(fault) => Err(Failure::new(FailureKind::Retryable, &fault.code)),
+fn manual_source_failure(
+    repository: &impl BindingStateRepository,
+    binding: &PreparedBinding,
+    failure: Failure,
+) -> Failure {
+    use asc_policy_types::authoring::PolicySource;
+    let (None, PolicySource::Cedar(pinned)) =
+        (&binding.policy.deployment, &binding.policy.template)
+    else {
+        return failure;
+    };
+    let Some((index, reason)) = failure
+        .code
+        .strip_prefix("CEDAR_RULE_")
+        .and_then(|code| code.split_once('_'))
+        .and_then(|(index, reason)| Some((index.parse::<usize>().ok()?, reason)))
+    else {
+        return failure;
+    };
+    let policy = &binding.policy;
+    match repository.archived_cedar_source(&policy.policy_id, policy.revision) {
+        Ok(Some(source)) => match asc_pap::manual_source_index(&source, pinned, index) {
+            Some(original) => {
+                Failure::new(failure.kind, &format!("CEDAR_RULE_{original}_{reason}"))
+            }
+            None => failure,
+        },
+        Ok(None) => failure,
+        Err(_) => Failure::new(FailureKind::Retryable, "POLICY_SOURCE_HISTORY_UNAVAILABLE"),
     }
 }
 
-fn target_plans(binding: &PreparedBinding) -> Result<Vec<(String, TargetBindingPlan)>, Failure> {
+fn route_plans(
+    binding: &PreparedBinding,
+    backend: FilePolicyBackend,
+) -> Result<Vec<asc_pcp::RoutePlan>, Failure> {
     let asc_policy_types::authoring::PolicySource::Cedar(source) = &binding.policy.template else {
         return Ok(vec![(
-            "agentsight".into(),
-            translated_plan(AgentSightTranslator.translate(binding))?,
+            backend.route().into(),
+            asc_pcp::route_translation(match backend {
+                FilePolicyBackend::AgentSight => AgentSightTranslator.translate(binding),
+                FilePolicyBackend::LuaLsm => LuaLsmTranslator::default().translate(binding),
+            }),
         )]);
     };
     let invalid_source = |_| Failure::new(FailureKind::Rejected, "INVALID_CEDAR_POLICY");
@@ -168,35 +312,44 @@ fn target_plans(binding: &PreparedBinding) -> Result<Vec<(String, TargetBindingP
         }
     } else {
         let syntax = asc_policy_cedar::pst(source).map_err(invalid_source)?;
-        (
-            asc_policy_cedar::project_pst(&syntax, asc_policy_cedar::PolicyDomain::File),
-            asc_policy_cedar::project_pst(&syntax, asc_policy_cedar::PolicyDomain::Network),
-        )
+        asc_policy_cedar::manual_binding_views(&syntax, binding.policy.uses_credentials())
     };
     let mut plans = Vec::new();
     if let Some(files) = files {
         plans.push((
-            "agentsight".into(),
-            translated_plan(AgentSightTranslator.translate_cedar_pst(binding, &files))?,
+            backend.route().into(),
+            asc_pcp::route_translation(match backend {
+                FilePolicyBackend::AgentSight => {
+                    AgentSightTranslator.translate_cedar_pst(binding, &files)
+                }
+                FilePolicyBackend::LuaLsm => {
+                    LuaLsmTranslator::default().translate_cedar_pst(binding, &files)
+                }
+            }),
         ));
     }
     if let Some(network) = network {
-        let plan = asc_gateway_plan::compile_binding(asc_gateway_plan::GatewayBindingView {
-            source: asc_gateway_plan::GatewayBindingSource::from_binding(binding),
-            schema: &source.schema,
-            credential_bindings: &binding.policy.credential_bindings,
-            network: &network,
-        })
-        .map_err(|_| Failure::new(FailureKind::Rejected, "GATEWAY_UNSUPPORTED_NETWORK_POLICY"))?;
-        let content = serde_json::to_vec(&plan)
-            .map_err(|_| Failure::new(FailureKind::Retryable, "GATEWAY_ENCODING_FAILED"))?;
-        plans.push((
-            "gateway".into(),
-            TargetBindingPlan {
-                format: asc_gateway_plan::GATEWAY_BINDING_FORMAT.into(),
-                content,
-            },
-        ));
+        let compile = || {
+            let plan = asc_gateway_plan::compile_binding(asc_gateway_plan::GatewayBindingView {
+                source: asc_gateway_plan::GatewayBindingSource::from_binding(binding),
+                schema: &source.schema,
+                credential_bindings: &binding.policy.credential_bindings,
+                network: &network,
+            })
+            .map_err(|_| {
+                Failure::new(FailureKind::Rejected, "GATEWAY_UNSUPPORTED_NETWORK_POLICY")
+            })?;
+            let content = serde_json::to_vec(&plan)
+                .map_err(|_| Failure::new(FailureKind::Retryable, "GATEWAY_ENCODING_FAILED"))?;
+            Ok((
+                TargetBindingPlan {
+                    format: asc_gateway_plan::GATEWAY_BINDING_FORMAT.into(),
+                    content,
+                },
+                Vec::new(),
+            ))
+        };
+        plans.push(("gateway".into(), compile()));
     }
     Ok(plans)
 }
@@ -204,6 +357,35 @@ fn target_plans(binding: &PreparedBinding) -> Result<Vec<(String, TargetBindingP
 #[cfg(test)]
 #[path = "reconciliation/mixed_tests.rs"]
 mod mixed_tests;
+
+fn recover_file_bindings<R: BindingStateRepository + BindingReconcileCatalog>(
+    repository: &R,
+) -> Result<BTreeMap<asc_policy_types::identifiers::ResourceId, String>, StoreError> {
+    let mut routes = BTreeMap::new();
+    let mut cursor = None;
+    loop {
+        let batch = repository.scan_reconciliation(cursor.as_ref(), 128)?;
+        for candidate in &batch {
+            let Some(record) = repository.get_binding_state(&candidate.id)? else {
+                continue;
+            };
+            if let Some(route) = record.deployments.iter().find_map(|deployment| {
+                matches!(
+                    deployment.target.route.as_str(),
+                    "agentsight" | LUA_LSM_ROUTE
+                )
+                .then(|| deployment.target.route.clone())
+            }) {
+                routes.insert(candidate.id.clone(), route);
+            }
+        }
+        if batch.len() < 128 {
+            break;
+        }
+        cursor = batch.last().map(|candidate| candidate.id.clone());
+    }
+    Ok(routes)
+}
 
 #[cfg(test)]
 mod tests {
@@ -219,6 +401,60 @@ mod tests {
     use std::time::Duration;
 
     const WAIT: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn file_backend_selection_matches_the_deployment_contract_fixture() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/file-backends.json")).unwrap();
+        for case in fixture.as_array().unwrap() {
+            let selected = FilePolicyBackend::parse(case["value"].as_str());
+            let expected = if cfg!(all(target_os = "linux", feature = "lua-lsm-testing")) {
+                case.get("linuxTestRoute").unwrap_or(&case["route"])
+            } else {
+                &case["route"]
+            };
+            if let Some(route) = expected.as_str() {
+                assert_eq!(selected.unwrap().route(), route);
+            } else {
+                assert_eq!(selected, Err(StoreError::Invalid));
+            }
+        }
+    }
+
+    #[test]
+    fn restart_preserves_ready_mixed_binding_and_saved_file_route() {
+        let repository = SqlitePolicyRepository::temporary().unwrap();
+        let scope = admit_scope(&repository, "lua-recovery", false, 1);
+        let id = binding_ids(&repository, &scope).remove(0);
+        let original = repository.get_binding_state(&id).unwrap().unwrap();
+        let mut ready = original.clone();
+        ready.binding.status = BindingStatus::Ready.into();
+        ready.deployments = vec![Deployment {
+            target: TargetRef {
+                route: LUA_LSM_ROUTE.into(),
+                id: "asc_recovery_r1".into(),
+                cleanup: b"asc_recovery_r1".to_vec(),
+            },
+            revision: ready.binding.spec.binding_revision,
+            presence: Presence::Present,
+            last_confirmed: Some(Presence::Present),
+        }];
+        ready.deployments.push(Deployment {
+            target: TargetRef {
+                route: "gateway".into(),
+                id: "gateway_recovery".into(),
+                cleanup: b"gateway_recovery".to_vec(),
+            },
+            ..ready.deployments[0].clone()
+        });
+        repository
+            .compare_exchange_binding_state(&original, &BindingStateWrite::new(ready))
+            .unwrap();
+        let before = repository.get_binding_state(&id).unwrap().unwrap();
+        let routes = recover_file_bindings(&repository).unwrap();
+        assert_eq!(routes.get(&id).unwrap(), LUA_LSM_ROUTE);
+        assert_eq!(repository.get_binding_state(&id).unwrap().unwrap(), before);
+    }
 
     struct TestClock;
     impl Clock for TestClock {
@@ -328,7 +564,7 @@ mod tests {
             spec.policy.template = serde_json::from_value(serde_json::json!({
                 "language": "cedar",
                 "content": {
-                    "schema": {"schemaId": "seccore.system", "revision": 2},
+                    "schema": {"schemaId": "seccore.system", "revision": 3},
                     "text": r#"@id("reconciliation-credential")
 @modify("inject_credential")
 @real_token_file("/secure/github-real")
@@ -387,19 +623,20 @@ when {
             .collect()
     }
 
-    fn prepare_gateway_delete(
+    fn prepare_saved_delete(
         repository: &SqlitePolicyRepository,
         scope: &PreparedScope,
         ids: &[ResourceId],
+        route: &str,
     ) {
-        // Model durable gateway responsibility even when the current template is file-only.
+        // Cleanup follows the saved target even when the current template uses a different route.
         for id in ids {
             let current = repository.get_binding_state(id).unwrap().unwrap();
             let mut ready = current.clone();
             ready.binding.status = BindingStatus::Ready.into();
             ready.deployments = vec![Deployment {
                 target: TargetRef {
-                    route: "gateway".into(),
+                    route: route.into(),
                     id: id.to_string(),
                     cleanup: vec![1],
                 },
@@ -425,6 +662,37 @@ when {
         Arc::new(move || Ok(client.clone()))
     }
 
+    #[cfg(not(all(target_os = "linux", feature = "lua-lsm-testing")))]
+    #[test]
+    fn default_daemon_retains_saved_lua_cleanup_when_client_is_unavailable() {
+        let repository = Arc::new(SqlitePolicyRepository::temporary().unwrap());
+        let scope = admit_scope(&repository, "saved-lua-cleanup", false, 1);
+        let ids = binding_ids(&repository, &scope);
+        prepare_saved_delete(&repository, &scope, &ids, LUA_LSM_ROUTE);
+        let id = &ids[0];
+        let pending = repository.get_binding_state(id).unwrap().unwrap();
+        let reconciler = build_reconciler(
+            repository.clone(),
+            Arc::new(|| panic!("saved Lua-LSM cleanup reached AgentSight")),
+            None,
+            Arc::new(TestClock),
+            FilePolicyBackend::AgentSight,
+        )
+        .unwrap();
+        let result = reconciler
+            .reconcile(id, &mut AttemptSchedule::default())
+            .unwrap();
+        assert!(matches!(result, Disposition::RetryAt { .. }));
+        let after = repository.get_binding_state(id).unwrap().unwrap();
+        assert_eq!(after.binding.status.phase, BindingStatus::PendingDelete);
+        assert_eq!(
+            after.binding.status.error.unwrap().code,
+            "RECONCILE_TARGET_UNAVAILABLE"
+        );
+        assert_eq!(after.deployments.len(), 1);
+        assert_eq!(after.deployments[0].target, pending.deployments[0].target);
+    }
+
     fn test_admission(
         repository: Arc<SqlitePolicyRepository>,
         gateway: Arc<ScriptedTargetClient>,
@@ -438,10 +706,12 @@ when {
             BindingReconciler::new(
                 repository.clone(),
                 Arc::new(|binding: &PreparedBinding| {
-                    Ok(TranslationOutcome::Translated(TargetBindingPlan {
-                        format: "test-binding/v1".into(),
-                        content: serde_json::to_vec(binding).unwrap(),
-                    }))
+                    Ok(asc_policy_types::target::TranslationOutcome::Translated(
+                        TargetBindingPlan {
+                            format: "test-binding/v1".into(),
+                            content: serde_json::to_vec(binding).unwrap(),
+                        },
+                    ))
                 }),
                 factories,
                 "agentsight".into(),
@@ -493,7 +763,7 @@ when {
             let file_id = binding_ids(&repository, &file_scope)[0].clone();
             let ids = binding_ids(&repository, &deferred_scope);
             if !matches!(work, PendingWork::CredentialApply) {
-                prepare_gateway_delete(&repository, &deferred_scope, &ids);
+                prepare_saved_delete(&repository, &deferred_scope, &ids, "gateway");
             }
             let pending: Vec<_> = ids
                 .iter()

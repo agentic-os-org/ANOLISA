@@ -10,15 +10,26 @@ import time
 
 root = Path(os.environ["FAKE_ROOT"])
 home = Path(os.environ["CODEX_HOME"])
+
+
+def write_pid(name):
+    pid = os.getpid()
+    started = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+    temporary = root / f"{name}.tmp"
+    temporary.write_text(f"{pid} {started}")
+    temporary.replace(root / name)
+
+
 if sys.argv[1:] == ["--version"]:
     print("codex-cli " + os.environ.get("FAKE_CODEX_VERSION", "0.163.0"))
     sys.exit(0)
 hooks = json.loads((home / "hooks.json").read_text())["hooks"]
-if sys.argv[1:] == ["app-server"] and "AW_CODEX_CONFIG" not in os.environ:
+if sys.argv[1:2] == ["app-server"] and "AW_CODEX_CONFIG" not in os.environ:
     (root / "codex-probe-remote-control").write_text(
         os.environ.get("CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED", ""))
+    (root / "codex-probe-args").write_text(json.dumps(sys.argv[1:]))
     if os.environ.get("FAKE_CODEX_PROBE_HOLD") == "1":
-        (root / "codex-probe.pid").write_text(str(os.getpid()))
+        write_pid("codex-probe.pid")
         time.sleep(30)
         sys.exit(1)
     for line in sys.stdin:
@@ -31,7 +42,7 @@ if sys.argv[1:] == ["app-server"] and "AW_CODEX_CONFIG" not in os.environ:
             result = {"data": [{"cwd": os.getcwd(), "errors": [], "warnings": [], "hooks": [
                 {"eventName": {"UserPromptSubmit": "userPromptSubmit",
                                "PreToolUse": "preToolUse", "PostToolUse": "postToolUse"}[event],
-                 "command": hook["command"], "enabled": True, "async": False,
+                 "handlerType": hook["type"], "command": hook.get("command"), "enabled": True, "async": False,
                  "matcher": group.get("matcher"), "timeoutSec": hook["timeout"],
                  "trustStatus": os.environ.get("FAKE_CODEX_TRUST", "trusted")}
                 for event, groups in hooks.items() for group in groups for hook in group["hooks"]
@@ -72,12 +83,12 @@ if mode == "capacity":
         time.sleep(0.01)
     mode = "allow"
 if mode == "hold":
-    (root / "codex.pid").write_text(str(os.getpid()))
+    write_pid("codex.pid")
     time.sleep(30)
     sys.exit(1)
 native = {"cwd": os.getcwd(), "session_id": "codex-session", "turn_id": "turn",
           "tool_use_id": "call", "tool_name": "Bash", "tool_input": {"command": mode}, "scenario": mode}
-if mode in ("replace-mcp", "replace-mcp-failure"):
+if mode in ("replace-mcp", "replace-mcp-failure", "replace-media"):
     native["tool_name"] = "mcp__fixture__echo"
 results = []
 for event in ("UserPromptSubmit", "PreToolUse", "PostToolUse"):
@@ -85,7 +96,9 @@ for event in ("UserPromptSubmit", "PreToolUse", "PostToolUse"):
     if event == "UserPromptSubmit":
         native["prompt"] = mode
     if event == "PostToolUse":
-        if native["tool_name"] == "mcp__fixture__echo":
+        if mode == "replace-media":
+            native["tool_response"] = {"content": [{"type": "image", "data": "abc"}], "isError": False}
+        elif native["tool_name"] == "mcp__fixture__echo":
             native["tool_response"] = {"content": [{"type": "text", "text": "original output"}], "isError": False}
         elif mode in ("replace", "replace-failure"):
             native["tool_response"] = "original output"

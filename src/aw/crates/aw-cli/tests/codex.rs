@@ -1,6 +1,8 @@
 //! Codex launcher contracts; pinned CLI/model acceptance runs separately in nightly.
 #![cfg(target_os = "linux")]
 
+#[path = "codex/app_server.rs"]
+mod app_server;
 #[path = "codex/audit.rs"]
 mod audit;
 #[allow(dead_code)]
@@ -144,79 +146,6 @@ fn native_launch_preserves_config_serializes_steps_and_cleans_instances() {
 }
 
 #[test]
-fn app_server_uses_local_stdio_and_the_same_hook_chain() {
-    for args in [
-        vec![],
-        vec!["--listen", "stdio://"],
-        vec!["--listen=stdio://"],
-    ] {
-        let f = Fixture::new();
-        let mut doc = setup(&f);
-        let cli = doc["spec"]["agents"]["codex"]["argv"][0].clone();
-        doc["spec"]["agents"]["codex"]["argv"] = json!([cli, "app-server"]);
-        f.save(&doc);
-        let service = Service::start(&f, &doc);
-        install(&f);
-        let mut launch = command(&f, "run");
-        launch.env("CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED", "0");
-        launch.arg("--").args(&args);
-        let output = f.run(launch);
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert_eq!(
-            fs::read_to_string(f.root.join("policy-calls")).unwrap(),
-            "scan_prompt\nscan\nretry\nrecord\n"
-        );
-        let mut expected = vec!["app-server"];
-        expected.extend(args);
-        assert_eq!(
-            serde_json::from_slice::<Value>(&fs::read(f.root.join("codex-started")).unwrap())
-                .unwrap(),
-            json!(expected)
-        );
-        assert_eq!(
-            fs::read_to_string(f.root.join("codex-probe-remote-control")).unwrap(),
-            "1"
-        );
-        assert_eq!(
-            fs::read_to_string(f.root.join("codex-started-remote-control")).unwrap(),
-            "1"
-        );
-        service.released(&f);
-    }
-}
-
-#[test]
-fn app_server_rejects_remote_and_mutating_startup_options() {
-    for args in [
-        vec!["--stdio"],
-        vec!["--listen", "ws://127.0.0.1:9000"],
-        vec!["--listen", "unix:///tmp/codex.sock"],
-        vec!["daemon", "start"],
-        vec!["--config", "features.hooks=false"],
-        vec!["--print-startup-config"],
-    ] {
-        let f = Fixture::new();
-        let mut doc = setup(&f);
-        let cli = doc["spec"]["agents"]["codex"]["argv"][0].clone();
-        doc["spec"]["agents"]["codex"]["argv"] = json!([cli, "app-server"]);
-        f.save(&doc);
-        let service = Service::start(&f, &doc);
-        install(&f);
-        let mut launch = command(&f, "run");
-        launch.arg("--").args(args);
-        let output = f.run(launch);
-        assert_eq!(output.status.code(), Some(1));
-        assert!(String::from_utf8_lossy(&output.stderr).contains("local stdio"));
-        assert!(!f.root.join("codex-started").exists());
-        assert_eq!(service.status()["bindings"], 0);
-    }
-}
-
-#[test]
 fn submission_denial_prevents_tool_execution_and_releases_event() {
     let f = Fixture::new();
     let doc = setup(&f);
@@ -243,25 +172,58 @@ fn submission_denial_prevents_tool_execution_and_releases_event() {
 
 #[test]
 fn native_replacement_returns_feedback_to_codex() {
-    for (mode, reason, failure_action) in [
-        ("replace", "AW_REDACTED_RESULT", None),
-        ("replace-mcp", "AW_REDACTED_RESULT", None),
+    for (on_error, mode, expected_reply, failure_action) in [
         (
+            "withhold_result",
+            "replace",
+            json!({"continue":false,"reason":"AW_REDACTED_RESULT"}),
+            None,
+        ),
+        (
+            "withhold_result",
+            "replace-mcp",
+            json!({"continue":false,"reason":"AW_REDACTED_RESULT"}),
+            None,
+        ),
+        (
+            "withhold_result",
             "replace-mcp-failure",
-            "AW result withheld",
+            json!({"continue":false,"reason":"AW result withheld"}),
             Some("withhold_result"),
         ),
         (
+            "withhold_result",
             "replace-failure",
-            "AW result withheld",
+            json!({"continue":false,"reason":"AW result withheld"}),
             Some("withhold_result"),
         ),
+        (
+            "withhold_result",
+            "replace-media",
+            json!({"continue":false,"reason":"AW result withheld"}),
+            None,
+        ),
+        (
+            "report",
+            "replace",
+            json!({"continue":false,"reason":"AW_REDACTED_RESULT"}),
+            None,
+        ),
+        (
+            "report",
+            "replace-mcp",
+            json!({"continue":false,"reason":"AW_REDACTED_RESULT"}),
+            None,
+        ),
+        ("report", "replace-mcp-failure", json!({}), Some("report")),
+        ("report", "replace-failure", json!({}), Some("report")),
+        ("report", "replace-media", json!({}), None),
     ] {
         let f = Fixture::new();
         let mut doc = setup(&f);
         doc["spec"]["events"]["tool.after"]["steps"][0]["effects"] =
             json!(["observe", "replace_result"]);
-        doc["spec"]["events"]["tool.after"]["steps"][0]["on_error"] = json!("withhold_result");
+        doc["spec"]["events"]["tool.after"]["steps"][0]["on_error"] = json!(on_error);
         f.save(&doc);
         let service = Service::start(&f, &doc);
         install(&f);
@@ -271,19 +233,19 @@ fn native_replacement_returns_feedback_to_codex() {
         let output = f.run(launch);
         assert!(
             output.status.success(),
-            "{}",
+            "{on_error}/{mode}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
         let result: Value = serde_json::from_slice(&output.stdout).unwrap();
         let reply: Value =
             serde_json::from_str(result["results"][2]["stdout"].as_str().unwrap()).unwrap();
-        assert_eq!(reply, json!({"continue":false,"reason":reason}));
+        assert_eq!(reply, expected_reply, "{on_error}/{mode}");
         assert_eq!(
             fs::read_to_string(f.root.join("policy-calls")).unwrap(),
             "scan_prompt\nscan\nretry\nrecord\n"
         );
         service.released(&f);
-        if mode.starts_with("replace-mcp") {
+        if mode.starts_with("replace-mcp") || mode == "replace-media" {
             assert_eq!(result["response"]["isError"], false);
             assert_after_audit(&f, &result["response"], "success", failure_action);
         } else {
@@ -314,7 +276,6 @@ fn untrusted_disabled_and_unsupported_launches_never_start_tools() {
         "modified",
         "disabled",
         "version",
-        "replace",
         "native",
         "args",
         "args-login",
@@ -330,9 +291,6 @@ fn untrusted_disabled_and_unsupported_launches_never_start_tools() {
     ] {
         let f = Fixture::new();
         let mut doc = setup(&f);
-        if case == "replace" {
-            doc["spec"]["events"]["tool.after"]["steps"][0]["effects"] = json!(["replace_result"]);
-        }
         if case == "native" {
             doc["spec"]["providers"]["policy"]["protocol"] = json!("native-hook/v1alpha1");
             doc["spec"]["events"] = json!({"tool.before":{"enabled":true,"steps":[{"id":"native","provider":"policy","native":{},"on_error":"block"}]}});
@@ -397,6 +355,25 @@ fn untrusted_disabled_and_unsupported_launches_never_start_tools() {
     }
 }
 
+fn assert_reaped(marker: &Path) {
+    let identity = fs::read_to_string(marker).unwrap();
+    let (pid, started) = identity.split_once(' ').unwrap();
+    let pid: u32 = pid.parse().unwrap();
+    let stat = match fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => stat,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(error) => panic!("cannot inspect Codex fixture {pid}: {error}"),
+    };
+    let (_, fields) = stat.rsplit_once(')').unwrap();
+    let mut fields = fields.split_whitespace();
+    let state = fields.next().unwrap();
+    let starttime = fields.nth(18).unwrap();
+    assert_ne!(
+        starttime, started,
+        "Codex fixture {pid} remains in state {state}"
+    );
+}
+
 #[test]
 fn interrupted_native_launch_releases_binding_and_owned_process() {
     for signal in [libc::SIGINT, libc::SIGTERM] {
@@ -413,12 +390,11 @@ fn interrupted_native_launch_releases_binding_and_owned_process() {
             assert!(Instant::now() < deadline, "Codex fixture never started");
             thread::sleep(Duration::from_millis(5));
         }
-        let pid = fs::read_to_string(marker).unwrap();
         assert_eq!(service.status()["bindings"], 1);
         process.signal(signal);
         assert_eq!(process.finish().status.signal(), Some(signal));
         service.released(&f);
-        assert!(!Path::new(&format!("/proc/{pid}")).exists());
+        assert_reaped(&marker);
         assert!(!f.root.join("policy-calls").exists());
         assert!(!f.root.join("codex-tool-executed").exists());
     }
@@ -443,12 +419,11 @@ fn interrupted_inventory_probe_reaps_child_without_binding() {
             );
             thread::sleep(Duration::from_millis(5));
         }
-        let pid = fs::read_to_string(marker).unwrap();
         assert_eq!(service.status()["bindings"], 0);
         process.signal(signal);
         assert_eq!(process.finish().status.signal(), Some(signal));
         service.released(&f);
-        assert!(!Path::new(&format!("/proc/{pid}")).exists());
+        assert_reaped(&marker);
         assert!(!f.root.join("codex-started").exists());
         assert!(!f.root.join("policy-calls").exists());
     }

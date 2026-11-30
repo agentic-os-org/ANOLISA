@@ -45,7 +45,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "aw-adapter"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "aw-config",
  "aw-contracts",
@@ -65,8 +65,9 @@ dependencies = [
 
 [[package]]
 name = "aw-config"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
+ "aw-contracts",
  "jsonschema",
  "serde",
  "serde_json",
@@ -76,7 +77,7 @@ dependencies = [
 
 [[package]]
 name = "aw-contracts"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "jsonschema",
  "serde",
@@ -87,7 +88,7 @@ dependencies = [
 
 [[package]]
 name = "aw-core"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "aw-config",
  "aw-contracts",
@@ -100,7 +101,7 @@ dependencies = [
 
 [[package]]
 name = "aw-exec"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "libc",
  "thiserror",
@@ -108,7 +109,7 @@ dependencies = [
 
 [[package]]
 name = "aw-host"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "aw-config",
  "aw-core",
@@ -121,7 +122,7 @@ dependencies = [
 
 [[package]]
 name = "aw-package"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "aw-config",
  "aw-exec",
@@ -136,7 +137,7 @@ dependencies = [
 
 [[package]]
 name = "aw-provider"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "jsonschema",
  "serde",
@@ -147,7 +148,7 @@ dependencies = [
 
 [[package]]
 name = "aw-provider-sec-core"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "aw-adapter",
  "aw-exec",

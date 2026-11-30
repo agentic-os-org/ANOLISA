@@ -2,6 +2,8 @@
 
 [中文版](POLICY_FRONTEND_AST_AND_TRANSLATION_zh.md)
 
+The revision 1 and 2 contracts below document the original frontend integration. The unified frontend accepts `seccore.system` revision 3 and shares one schema with the request and process consumers. See the [single-revision deployment contract](CEDAR_PRINCIPAL_POLICY_DEPLOYMENT.md#single-revision-contract).
+
 This document describes the existing AgentSecCore V2 policy pipeline and the
 Cedar integration design. Sections 1–4 cover the current implementation;
 sections 5–7 retain the earlier Cedar/Dogwood import assessment. Section 8 records
@@ -405,7 +407,32 @@ the backend contract defines what taking effect guarantees.
 Translator denotes pure conversion; Adapter includes Translator and Deployment
 Client. The translation port remains `TargetBindingAdapter`. See the [target contracts](../../v2/crates/asc-policy-target-contracts/src/lib.rs)
 and [Reconciler](../../v2/crates/asc-pcp/src/reconciler.rs).
-The target interface carries a source snapshot; the PEP Translator calls `pst` for Cedar translation.
+For a mixed Cedar Binding, the daemon validates the source snapshot once and passes
+the file and network projections of the parsed syntax tree (PST) to their translators.
+
+#### 8.2.1 Cedar semantics and backend capabilities
+
+Switching the file backend must preserve the meaning of an admitted policy. Use
+the following boundaries when adding a file condition or a backend.
+
+| Decision | Owner |
+|---|---|
+| Can SecCore accept this source? | The Cedar frontend checks syntax, the referenced schema and the common authoring rules. PAP uses this result when saving the source, independently of the selected file backend. |
+| What does the file rule require? | Shared file translation extracts the operation, path conditions and exclusions from the file-domain PST. It preserves the source matching semantics, including negation and escaping. |
+| Can the selected backend enforce the complete rule? | Its Translator owns that decision and generates the target plan. If a required condition cannot be represented, it rejects the translation before deployment. Keep backend capability switches out of shared expression parsing. |
+| Can this host install the plan now? | The Deployment Client checks host prerequisites and reports the deployment result. For Lua-LSM, a missing target can be deployed, while a conflicting existing memory mapping blocks deployment. |
+
+For example, Cedar `resource.path like "/work/*.txt"` matches both `/work/a.txt`
+and `/work/sub/a.txt`. The Lua-LSM Translator accepts only Cedar policies and
+preserves the predicate for the kernel module.
+The AgentSight Translator currently rejects this general pattern. The mixed
+Binding test uses the same policy with both file backends and also checks the
+Gateway projection. [Backend selection test](../../v2/apps/asc-daemon/src/reconciliation/mixed_tests.rs)
+
+The shared parser extracts the same conjunction of file conditions for either backend.
+For `resource.path like "/work/*" && resource.path like "*.txt"`, the Lua-LSM
+Translator chooses `/work` as its scan directory and passes both predicates to Lua.
+The AgentSight Translator rejects general patterns before producing a plan.
 
 ### 8.3 Representation choice and remaining design questions
 
@@ -418,14 +445,14 @@ existing PEP Adapter handles `PolicyTemplate` and a Cedar PST subset; see
 There is no common native-JSON-to-Cedar or Cedar-to-native-AST conversion layer.
 Sections 5–7 retain the earlier alternative assessment only.
 
-The frontend checks syntax, schema and the common subset. Translator checks whether
-the backend can express conditions, effects and matching behavior within its limits.
-Unsupported semantics must reject the unit as a whole, not disappear during deployment.
+Each Translator must account for every statement in its domain projection.
+If any condition or effect cannot be enforced with its original meaning, planning
+for that Binding fails before any target receives a partial policy.
 
 | Design question | Processing stages | Decisions and remaining boundaries |
 |---|---|---|
 | D1: System protection semantics | Frontend schema, runtime request construction, Translator | File/invocation/coarse-network fields exist; file deletion/ordinary-write translation is connected to the existing PEP Adapter; trusted runtime field sources, request mapping and approved-constraint mapping remain open; Hook contracts are deferred |
-| D2: Multiple PEP selection and cooperation | Target planning, deployment orchestration, PEP enforcement | Mixed HTTP/file deployment requires Gateway and AgentSight, with aggregate readiness; general capability selection, alternatives and Sandbox coordination remain open |
+| D2: Multiple PEP selection and cooperation | Target planning, deployment orchestration, PEP enforcement | Mixed HTTP/file deployment uses Gateway and the selected file backend, with aggregate readiness. General capability selection, alternatives and sandbox coordination remain open. |
 | D3: Base and runtime composition | PAP policy assembly, PDP loading and decisions | Permission ceiling, composition, conflicts, lifetime and recovery after revocation need separate design; dynamic policies must not implicitly expand permissions |
 | D4: AST and validation placement | Frontend admission, loading, Translator | Native `PolicyTemplate` and Cedar PST; PAP validates and saves source, `pst` reparses saved Cedar source; Cedar file translation is connected to the existing PEP Adapter |
 
@@ -762,16 +789,19 @@ with `http::lower`. Unannotated HTTP
 rules, unconstrained or cross-domain actions and non-file statements cannot be
 silently omitted from a credential set. Each Translator still checks its own subset.
 
-One Binding retains the full Policy snapshot and owns both required deployments.
-All targets are translated and prepared before mutation, and their cleanup
-responsibilities are saved before I/O. File protections are applied before Gateway
-can enable routing. `READY` requires every required target to be confirmed present
-at the Binding revision; partial failure retains observations and cleanup ownership.
+One manual mixed Binding retains its manual Scope’s Policy snapshot and owns both deployments.
+Each PEP prepares its own plan and the reconciler records its cleanup responsibility
+before modifying that target. If file translation fails or the file deployment
+returns `UNKNOWN`, Gateway can still attach the process once its credential checks
+pass. `status.deployments[]` reports each PEP's result. The Binding reaches `READY`
+only when both deployments succeed at the current revision.
 Retries may reapply already successful targets. Delete dispatches each target to
 its own Client and retains unresolved targets. This is not an atomic distributed
 transaction or proof of live enforcement. Supported file-only and credential-only
-sources retain their behavior; Sandbox request authorization is unchanged. No SQL
-schema migration is needed. Before rolling back to a runtime without mixed deployment support, delete
+sources retain their behavior; Sandbox request authorization is unchanged. Mixed
+Bindings use the existing SQL tables. The policy database upgrade and backup
+requirements are documented in the [Policy CLI guide](../../../../docs/user-guide/en/agent-sec-core/policy-cli.md).
+Before rolling back to a runtime without mixed deployment support, delete
 mixed Scopes and confirm cleanup, remove their mixed Policy records, then restore
 the intended older policies and assignments.
 

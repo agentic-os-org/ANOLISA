@@ -45,6 +45,11 @@ Scope 的映射，并在改变任一绑定前提供迁移方案和回归覆盖�
 `aw_contracts::hook_plan::ResolvedHookPlan`（`resolved-hook-plan-v1alpha1`）以及
 无副作用纯求解器 `aw_core::resolver` 已定义并完成契约与离线 Shadow Plan 等价测试
 （见 [Core 准入](../core-admission.md#多源-hook-求解与-shadow-plan-等价核对)）。
+声明式插桩合同 `aw_contracts::instrumentation::InstrumentationProfile`
+（`instrumentation-profile-v1alpha1`）同样已完成离线契约测试并可编译为
+`SourceCapability`。Python 与 JS 应用可在运行时通过现有 SDK Scope 启用可选 ProfileSource。
+SDK 目标还可声明内置 Profile，通过托管启动或协作式准备进入同一条 ProfileSource 准入路径
+（见 [插桩 Profile](../core-admission.md#插桩-profile)）。
 当前 Adapter 提供准备后的能力和原生接线；引入共享抽象时保留现有可执行合同。未接入运行期主路径的
 SPI、wire 字段和 CLI 不得写成已激活的运行期功能。
 
@@ -86,11 +91,12 @@ Resolved Hook Plan 表达接入绑定，与独立 `Core::prepare/execute` 计划
 
 ## 输入替换与原生授权
 
-安全拒绝和原生权限拒绝优先。经准入的 `replace_input` 是首个适用的 `tool.before`
-步骤，只声明该效果，并要求 before 步骤失败关闭。Host 绑定候选输入，不刷新身份、
-claims 或预算；Service 对候选输入执行后续 Provider 和原生 Hook，只在最终回调
-成功时发布。Adapter 在同一调用内采用输入并保留原生授权。旧 Tokenless `block`
-建议仍为显式重试模式，输入替换不产生原生批准。
+一次 `tool.before` 最多准入一个声明 `replace_input` 的执行步骤，所有执行步骤都须配置
+`on_error: block`。首位逻辑改写可同时声明 `observe`。Host 将候选参数绑定到当前调用，
+Service 在后续检查全部通过后才交付参数。如果改写前已有检查，或改写步骤同时声明
+`block`，该步骤必须放在末位，并要求 Adapter 入口支持在原生权限检查后采用执行参数。
+两种改写都沿用本次调用的身份、claims 和预算。原生拒绝会阻止执行。按 Tokenless
+建议重试会发起新调用。
 
 ## 新增 Agent 或调整支持
 

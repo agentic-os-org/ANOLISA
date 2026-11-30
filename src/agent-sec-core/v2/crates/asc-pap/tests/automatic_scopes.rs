@@ -41,7 +41,7 @@ fn file(path: &str) -> PolicySource {
 }
 
 #[test]
-fn automatic_file_rule_without_agent_type_reports_its_statement_without_binding() {
+fn mixed_file_rules_pin_only_the_bare_statement_for_manual_assignment() {
     for add_targeted_rule in [false, true] {
         let repo = Arc::new(SqlitePolicyRepository::temporary().unwrap());
         let pap = PapService::new(repo)
@@ -75,24 +75,18 @@ fn automatic_file_rule_without_agent_type_reports_its_statement_without_binding(
         let details = pap
             .policy_details(&saved.policy_id, saved.revision)
             .unwrap();
-        let diagnostic = details
-            .automatic_diagnostics
-            .iter()
-            .find(|entry| entry.state == "unassigned")
-            .unwrap();
-        assert_eq!(
-            diagnostic.backend,
-            asc_policy_types::policy::DeploymentBackend::ActPlane
-        );
-        assert_eq!(diagnostic.statement_ids, ["policy0".to_owned()].into());
-        assert_eq!(diagnostic.scope_id, None);
         assert!(
-            diagnostic
-                .reason
-                .as_deref()
-                .unwrap()
-                .contains("requires an exact principal.agentType")
+            details
+                .automatic_diagnostics
+                .iter()
+                .all(|entry| entry.state != "unassigned")
         );
+        let manual = asc_pap::manual_snapshot(saved.clone()).unwrap();
+        let PolicySource::Cedar(source) = manual.template else {
+            unreachable!()
+        };
+        assert!(source.text.contains("/work/A"));
+        assert!(!source.text.contains("/work/B"));
         let scopes = pap.list_scopes(10, 0).unwrap().items;
         assert_eq!(scopes.len(), usize::from(add_targeted_rule));
         if let Some(scope) = scopes.first() {
@@ -100,6 +94,222 @@ fn automatic_file_rule_without_agent_type_reports_its_statement_without_binding(
             assert_eq!(selected.statement_ids, ["policy1".to_owned()].into());
         }
     }
+}
+
+fn unlowerable_file() -> PolicySource {
+    let PolicySource::Cedar(mut source) = file("/new") else {
+        unreachable!()
+    };
+    source.text = source.text.replace(
+        "resource.path ==",
+        r#"context.input.program == "/bin/cat" && resource.path =="#,
+    );
+    PolicySource::Cedar(source)
+}
+
+#[test]
+fn unlowerable_file_candidate_keeps_only_its_own_previous_revision() {
+    let (pap, repo) = automatic_file_service();
+    let saved = pap.create_policy("targeted", &file("/old")).unwrap();
+    pap.recover_scopes().unwrap();
+    let scope = pap.list_scopes(10, 0).unwrap().items.pop().unwrap();
+    let updated = pap
+        .update_policy(&saved.policy_id, "targeted", &unlowerable_file())
+        .unwrap();
+    pap.recover_scopes().unwrap();
+    assert_eq!(pap.get_scope(&scope.scope_id).unwrap(), scope);
+    let diagnostics = pap
+        .policy_details(&updated.policy_id, updated.revision)
+        .unwrap()
+        .automatic_diagnostics;
+    assert!(diagnostics.iter().any(|d| {
+        d.reason
+            .as_ref()
+            .is_some_and(|reason| reason.contains("CEDAR_RULE_0"))
+    }));
+
+    let sibling = pap.create_policy("sibling", &file("/sibling")).unwrap();
+    pap.recover_scopes().unwrap();
+    let snapshots = pap.get_scope(&scope.scope_id).unwrap().policy_snapshots;
+    assert_eq!(snapshots.len(), 2);
+    assert!(snapshots.contains(&scope.policy_snapshots[0]));
+    assert!(snapshots.iter().any(|p| p.policy_id == sibling.policy_id));
+    let process = ProcessIdentity {
+        boot_id: "boot".into(),
+        pid_namespace: "pid:[1]".into(),
+        pid: 31,
+        start_time: 42,
+    };
+    let binding = repo
+        .sync_observed_scope_instances(
+            &scope.scope_id,
+            std::slice::from_ref(&process),
+            &BTreeMap::from([(process.clone(), 1000)]),
+            repo.automatic_scope_generation(&scope.scope_id).unwrap(),
+        )
+        .unwrap()
+        .into_iter()
+        .find(|r| r.binding.spec.policy.policy_id == sibling.policy_id)
+        .unwrap();
+    assert!(
+        repo.fail_pending_binding(&binding, asc_pap::EnqueueError::Full)
+            .unwrap()
+    );
+    assert!(matches!(
+        pap.retry_scope(&scope.scope_id),
+        Err(PapError::InvalidCedar(_))
+    ));
+    assert_eq!(
+        pap.get_binding(&binding.binding.spec.binding_id)
+            .unwrap()
+            .status
+            .phase,
+        BindingStatus::PendingApply
+    );
+    pap.delete_policy_revision(&updated.policy_id, updated.revision)
+        .unwrap();
+    pap.recover_scopes().unwrap();
+    let snapshots = pap.get_scope(&scope.scope_id).unwrap().policy_snapshots;
+    assert_eq!(snapshots.len(), 1);
+    assert_eq!(snapshots[0].policy_id, sibling.policy_id);
+}
+
+#[test]
+fn failed_file_policy_does_not_block_a_siblings_update_or_withdrawal() {
+    let (pap, _) = automatic_file_service();
+    let a = pap.create_policy("A", &file("/first")).unwrap();
+    pap.recover_scopes().unwrap();
+    let id = pap.list_scopes(1, 0).unwrap().items.remove(0).scope_id;
+    let b = pap.create_policy("B", &unlowerable_file()).unwrap();
+    let updated = pap
+        .update_policy(&a.policy_id, "A", &file("/updated"))
+        .unwrap();
+    pap.recover_scopes().unwrap();
+    let snapshots = pap.get_scope(&id).unwrap().policy_snapshots;
+    assert_eq!(snapshots.len(), 1);
+    assert_eq!(snapshots[0].policy_id, a.policy_id);
+    assert_eq!(snapshots[0].revision, updated.revision);
+    let diagnostics = pap
+        .policy_details(&a.policy_id, updated.revision)
+        .unwrap()
+        .automatic_diagnostics;
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0].state, "waitingForProcess");
+    let check_b = || {
+        let rows = pap
+            .policy_details(&b.policy_id, b.revision)
+            .unwrap()
+            .automatic_diagnostics;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].scope_id.as_ref(), Some(&id));
+        assert_eq!(rows[0].state, "failed");
+        assert!(rows[0].reason.as_ref().unwrap().contains("CEDAR_RULE_0"));
+    };
+    check_b();
+    pap.delete_policy_revision(&a.policy_id, updated.revision)
+        .unwrap();
+    for _ in 0..2 {
+        pap.recover_scopes().unwrap();
+        assert_eq!(pap.get_scope(&id), Err(PapError::NotFound));
+        check_b();
+    }
+}
+
+#[test]
+fn deleted_file_policy_withdraws_while_its_scope_remains_over_capacity() {
+    let (pap, repo) = automatic_file_service();
+    let source = file("/protected");
+    let a = pap.create_policy("A", &source).unwrap();
+    for i in 1..32 {
+        pap.create_policy(&format!("sibling {i}"), &source).unwrap();
+    }
+    pap.sweep_deleting_scopes().unwrap();
+    let mut serving = pap.list_scopes(1, 0).unwrap().items.pop().unwrap();
+    let id = &serving.scope_id;
+    assert_eq!(serving.policy_snapshots.len(), 32);
+
+    let existing = ProcessIdentity {
+        boot_id: "boot".into(),
+        pid_namespace: "pid:[1]".into(),
+        pid: 31,
+        start_time: 42,
+    };
+    let observe = |processes: &[ProcessIdentity]| {
+        let owners = processes.iter().cloned().map(|p| (p, 1000)).collect();
+        repo.sync_observed_scope_instances(
+            id,
+            processes,
+            &owners,
+            repo.automatic_scope_generation(id).unwrap(),
+        )
+        .unwrap()
+    };
+    let a_binding = observe(std::slice::from_ref(&existing))
+        .into_iter()
+        .find(|r| r.binding.spec.policy.policy_id == a.policy_id)
+        .unwrap()
+        .binding
+        .spec
+        .binding_id;
+    let extra = pap.create_policy("extra", &source).unwrap();
+    let waiting = pap.create_policy("waiting", &source).unwrap();
+    pap.sweep_deleting_scopes().unwrap();
+    assert_eq!(pap.get_scope(id).unwrap(), serving);
+
+    pap.delete_policy_revision(&a.policy_id, a.revision)
+        .unwrap();
+    pap.sweep_deleting_scopes().unwrap();
+    serving
+        .policy_snapshots
+        .retain(|p| p.policy_id != a.policy_id);
+    assert_eq!(pap.get_scope(id).unwrap(), serving);
+    for policy in [&extra, &waiting] {
+        let rows = pap
+            .policy_details(&policy.policy_id, policy.revision)
+            .unwrap()
+            .automatic_diagnostics;
+        assert!(rows.iter().any(|row| {
+            row.state == "failed"
+                && row
+                    .reason
+                    .as_ref()
+                    .is_some_and(|reason| reason.contains("32"))
+        }));
+    }
+    assert!(matches!(
+        pap.retry_scope(id),
+        Err(PapError::InvalidScope(_))
+    ));
+
+    let new = ProcessIdentity {
+        pid: 32,
+        ..existing.clone()
+    };
+    let changes = observe(&[existing, new.clone()]);
+    assert_eq!(
+        pap.get_binding(&a_binding).unwrap().status.phase,
+        BindingStatus::PendingDelete
+    );
+    let new_ids: std::collections::BTreeSet<_> = changes
+        .iter()
+        .filter(|r| r.binding.spec.scope.process == new)
+        .map(|r| &r.binding.spec.policy.policy_id)
+        .collect();
+    assert_eq!(
+        new_ids,
+        serving
+            .policy_snapshots
+            .iter()
+            .map(|p| &p.policy_id)
+            .collect()
+    );
+
+    pap.delete_policy_revision(&extra.policy_id, extra.revision)
+        .unwrap();
+    pap.sweep_deleting_scopes().unwrap();
+    let admitted = pap.get_scope(id).unwrap().policy_snapshots;
+    assert_eq!(admitted.len(), 32);
+    assert!(admitted.iter().any(|p| p.policy_id == waiting.policy_id));
 }
 
 #[test]
@@ -528,7 +738,7 @@ fn gateway_selects_each_grants_own_uid_and_keeps_cross_policy_http_restrictions(
     );
 
     let restriction = PolicySource::Cedar(CedarPolicySource {
-        schema: asc_policy_cedar::schema::principal_reference(),
+        schema: asc_policy_cedar::schema::embedded_reference(),
         text: r#"forbid(principal, action == SecCore::Action::"network.send", resource is SecCore::HttpEndpoint)
             when {principal has agentType && principal.agentType == "qoder"};"#.into(),
     });
@@ -828,4 +1038,125 @@ fn automatic_retry_pins_the_authorized_candidate_or_serving_snapshot() {
     let applied = pap.retry_scope_snapshot(&serving).unwrap();
     assert_eq!(applied.policy_snapshots[0].revision, third.revision);
     assert_eq!(pap.get_scope(id).unwrap(), applied);
+}
+
+#[test]
+fn selection_is_shared_per_consumer_and_bindings_pin_the_selected_fragment() {
+    use asc_policy_cedar::{
+        deployment::DeploymentSelector,
+        selection::{SelectedStatement, Selection, ValidatedStatement},
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static PASSES: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+    fn sandbox(input: &ValidatedStatement<'_>) -> Selection {
+        PASSES[0].fetch_add(1, Ordering::SeqCst);
+        input.selection(input.select_operations(&["write"]))
+    }
+    fn actplane(input: &ValidatedStatement<'_>) -> Selection {
+        PASSES[1].fetch_add(1, Ordering::SeqCst);
+        (SELECTORS[0].select)(input)
+    }
+    fn gateway(input: &ValidatedStatement<'_>) -> Selection {
+        PASSES[2].fetch_add(1, Ordering::SeqCst);
+        (SELECTORS[1].select)(input)
+    }
+    const COUNTED: &[DeploymentSelector] = &[
+        DeploymentSelector {
+            select: actplane,
+            ..asc_policy_translator_agentsight::selection::SELECTOR
+        },
+        DeploymentSelector {
+            select: gateway,
+            ..asc_gateway_plan::selection::SELECTOR
+        },
+    ];
+    let (pap, repo) = automatic_file_service();
+    let pap = pap.with_automatic_scopes(
+        Ok(BTreeMap::from([(
+            "qoder".into(),
+            ProcessMatcher::Name {
+                process_name: "qoder".into(),
+            },
+        )])),
+        COUNTED,
+        || {},
+    );
+    let mut source = file("/work/reports");
+    let PolicySource::Cedar(cedar) = &mut source else {
+        unreachable!()
+    };
+    cedar.text =
+        r#"forbid(principal, action == SecCore::Action::"file.write", resource is SecCore::File)
+        when {principal has agentType && principal.agentType == "qoder"}
+        when {resource.path == "/work/reports" || resource.path like "/work/reports/*"}
+        when {context.input.operation == SecCore::WriteOperation::"write" ||
+              context.input.operation == SecCore::WriteOperation::"delete" ||
+              context.input.operation == SecCore::WriteOperation::"rename"};"#
+            .into();
+    let policy = pap.create_policy("reports", &source).unwrap();
+    let requests = pap.clone();
+    let first = requests.sandbox_selections(sandbox).unwrap();
+    let (_, row) = first.iter().next().unwrap();
+    let SelectedStatement::Fragment { cedar, .. } = &row.selected else {
+        panic!("expected Sandbox fragment")
+    };
+    assert!(cedar.contains("write") && !cedar.contains("delete") && !cedar.contains("rename"));
+    for _ in 0..1000 {
+        assert!(Arc::ptr_eq(
+            &first,
+            &requests.sandbox_selections(sandbox).unwrap()
+        ));
+    }
+    for _ in 0..3 {
+        pap.sweep_deleting_scopes().unwrap();
+    }
+    let scopes = pap.list_scopes(10, 0).unwrap().items;
+    assert_eq!(scopes.len(), 1);
+    let scope = &scopes[0];
+    let selected = scope.policy_snapshots[0].deployment.as_ref().unwrap();
+    let fragment = selected.fragments.values().next().unwrap();
+    assert!(
+        fragment.contains("write") && fragment.contains("delete") && !fragment.contains("rename")
+    );
+    let instances: Vec<_> = (31..34)
+        .map(|pid| ProcessIdentity {
+            boot_id: "boot1".into(),
+            pid_namespace: "pid:[1]".into(),
+            pid,
+            start_time: 42,
+        })
+        .collect();
+    let bindings = repo
+        .sync_observed_scope_instances(
+            &scope.scope_id,
+            &instances,
+            &BTreeMap::new(),
+            repo.automatic_scope_generation(&scope.scope_id).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(bindings.len(), 3);
+    for binding in bindings {
+        assert_eq!(
+            binding.binding.spec.policy.deployment.as_ref(),
+            Some(selected)
+        );
+    }
+    assert_eq!(
+        PASSES.each_ref().map(|n| n.load(Ordering::SeqCst)),
+        [1, 1, 1]
+    );
+    let PolicySource::Cedar(cedar) = &mut source else {
+        unreachable!()
+    };
+    cedar.text = cedar.text.replace("/work/reports", "/work/new");
+    pap.update_policy(&policy.policy_id, "reports", &source)
+        .unwrap();
+    let next = requests.sandbox_selections(sandbox).unwrap();
+    assert!(next.generation > first.generation);
+    pap.retry_scope(&scope.scope_id).unwrap();
+    assert_eq!(
+        PASSES.each_ref().map(|n| n.load(Ordering::SeqCst)),
+        [2, 2, 2]
+    );
 }

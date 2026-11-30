@@ -1500,9 +1500,7 @@ fn handle_rollback_preview_response(response: Response) -> Result<()> {
             eprintln!("\x1b[31mError [{:?}]: {}\x1b[0m", code, message);
             process::exit(1);
         }
-        _ => {
-            eprintln!("\x1b[33mUnexpected response type\x1b[0m");
-        }
+        _ => anyhow::bail!("unexpected response type while reading rollback preview"),
     }
     Ok(())
 }
@@ -2585,8 +2583,7 @@ async fn handle_recover(workspace: Option<String>, all: bool, force: bool) -> Re
             // RPM %preun and other automation chain destructive cleanup off
             // this exit code; a partially failed batch must not look successful.
             let summary = format!(
-                "Recover failed for {}/{} workspace(s); failed workspaces \
-                 and their snapshots are preserved for retry.",
+                "Recover failed for {}/{} workspace(s). See the errors above for recovery steps.",
                 failed,
                 workspaces.len(),
             );

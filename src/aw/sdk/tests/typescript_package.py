@@ -43,7 +43,7 @@ def assert_core_tarball_boundary(artifact: Path) -> None:
         name
         for name in names
         if name.startswith(
-            ("package/dist/native/qoder-sdk/", "package/dist/native/pi/")
+            ("package/dist/native/qoder-sdk/", "package/dist/native/pi/", "package/dist/native/deepseek-harness/")
         )
     ]
     assert not forbidden, f"core npm package must not bundle framework adapters: {forbidden}"
@@ -54,13 +54,14 @@ def assert_core_tarball_boundary(artifact: Path) -> None:
         "package/dist/sources.mjs",
         "package/dist/sources.d.ts",
         "package/dist/source-mutation.mjs",
+        "package/dist/vendor/es-module-lexer/LICENSE",
         "package/dist/native/shared/scope.mjs",
         "package/dist/native/shared/transport.mjs",
     ):
         assert required in names, f"core npm package missing {required}"
 
 
-def main(binary: str) -> None:
+def main(binary: str, packages: tuple[Path, Path, Path, Path] | None = None) -> None:
     sdk = Path(__file__).resolve().parents[1]
     core_package = sdk / "typescript"
     adapters = sdk / "typescript-adapters"
@@ -77,6 +78,7 @@ def main(binary: str) -> None:
                 core_package / "tests",
                 adapters / "qoder/tests",
                 adapters / "pi/tests",
+                adapters / "deepseek-harness/tests",
             )
         ]
         for future in test_futures:
@@ -85,13 +87,18 @@ def main(binary: str) -> None:
         root = Path(temporary)
         # npm's cache stays private and needs no registry access for these tarballs.
         environment["npm_config_cache"] = str(root / "cache")
-        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
-            core_f = pool.submit(pack, core_package, root / "pack-core", environment)
-            qoder_f = pool.submit(pack, adapters / "qoder", root / "pack-qoder", environment)
-            pi_f = pool.submit(pack, adapters / "pi", root / "pack-pi", environment)
-            core_artifact = core_f.result()
-            qoder_artifact = qoder_f.result()
-            pi_artifact = pi_f.result()
+        if packages is None:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+                core_f = pool.submit(pack, core_package, root / "pack-core", environment)
+                qoder_f = pool.submit(pack, adapters / "qoder", root / "pack-qoder", environment)
+                pi_f = pool.submit(pack, adapters / "pi", root / "pack-pi", environment)
+                dsh_f = pool.submit(pack, adapters / "deepseek-harness", root / "pack-dsh", environment)
+                dsh_artifact = dsh_f.result()
+                core_artifact = core_f.result()
+                qoder_artifact = qoder_f.result()
+                pi_artifact = pi_f.result()
+        else:
+            core_artifact, qoder_artifact, pi_artifact, dsh_artifact = packages
         assert_core_tarball_boundary(core_artifact)
         core_root = root / "core-app"
         core_root.mkdir(mode=0o700)
@@ -124,10 +131,12 @@ def main(binary: str) -> None:
             """import assert from 'node:assert/strict';
 import { Instance } from '@anolisa/aw-sdk';
 import { LanguageSource } from '@anolisa/aw-sdk/sources';
+import { ProfileSource } from '@anolisa/aw-sdk/profile-source';
 import { runPiWorker } from '@anolisa/aw-sdk/pi';
 import { qoderOptions, createQoderBridge } from '@anolisa/aw-sdk/qoder';
 assert.equal(typeof Instance, 'function');
 assert.equal(typeof LanguageSource, 'function');
+assert.equal(typeof ProfileSource.probe, 'function');
 assert.throws(
   () => qoderOptions({}, {}),
   (error) => error.code === 'optional_adapter_not_installed' && error.message.includes('@anolisa/aw-sdk-qoder'),
@@ -171,6 +180,7 @@ await assert.rejects(
                 str(core_root),
                 str(qoder_artifact),
                 str(pi_artifact),
+                str(dsh_artifact),
             ],
             core_root,
             environment,
@@ -235,6 +245,9 @@ await assert.rejects(
             """import assert from 'node:assert/strict';
 import { Instance } from '@anolisa/aw-sdk';
 import { runPiWorker } from '@anolisa/aw-sdk/pi';
+import { createDeepSeekBridge } from '@anolisa/aw-sdk-deepseek-harness';
+import '@anolisa/aw-sdk-deepseek-harness/preload';
+assert.equal(typeof createDeepSeekBridge, 'function');
 import { runPiWorker as directPiWorker } from '@anolisa/aw-sdk-pi';
 import { qoderOptions, createQoderBridge } from '@anolisa/aw-sdk/qoder';
 import {

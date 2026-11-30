@@ -65,6 +65,19 @@ the output then instructs the model to call that Tool with `hash_or_marker=HASH`
 the static Tool method. Historical angle-bracket markers remain readable, but new output uses
 optional `If needed` instructions.
 
+`PreToolCapabilities.post_tool_replacement` (`PostToolReplacementCapability`) defaults to
+`FULL_RETRIEVABLE` and `PostToolRequest` optional v2 fields (`exit_code`, `stderr`,
+`original_command`, `cwd`) default to `None` (omitted on the wire when default). Passing
+`exit_code` on `ToolResultStatus.ERROR` opts into Level E1/E2 error-log compression, and
+`original_command` is checked alongside `command` against `exclude_commands`; `stderr` and
+`cwd` are currently reserved fields accepted by Core for wire compatibility and not yet
+consumed (leave them `None` to avoid serializing no-op fields). Upgrade Core before or
+together with callers that populate non-default v2 fields, as Core rejects unknown request
+fields. `TokenlessConfig.rtk_rollout` (`RtkRolloutConfig` / `DomainRolloutMode`)
+and `TokenlessConfig.exclude_commands` inherit `~/.tokenless/config.json` and
+`TOKENLESS_RTK_ROLLOUT` / `TOKENLESS_EXCLUDE_COMMANDS` defaults, applying explicit overrides
+consistently across `pre_tool` and in-process `post_tool`.
+
 The public `TokenlessStats` client provides typed, read-only status, summary, recent-record,
 record-detail, structured-diff, and session-comparison queries over the Runtime's `stats.db`.
 Token counts are estimates and only operations with positive savings are recorded. Record details

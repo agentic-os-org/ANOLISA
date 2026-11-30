@@ -7,6 +7,7 @@ mod command_risk_compound;
 mod command_risk_git;
 mod command_risk_launcher;
 mod command_risk_model;
+pub(crate) mod command_risk_output;
 mod command_risk_parser;
 mod command_risk_pipeline;
 #[cfg(test)]
@@ -19,6 +20,8 @@ pub(crate) mod readonly_compound;
 mod readonly_compound_tests;
 pub(crate) mod readonly_interceptor;
 pub(crate) mod readonly_pipeline;
+#[cfg(test)]
+mod readonly_pipeline_tests;
 pub(crate) mod readonly_rules;
 mod temp_output;
 

@@ -41,6 +41,7 @@ Three invariants repeated here so agents orient contributors accurately without 
 | **ws-ckpt** | `src/ws-ckpt/` | Rust + TypeScript | Linux only |
 | **ktuner** | `src/ktuner/` | Rust | Linux only |
 | **aw** | `src/aw/` | Rust | Linux only |
+| **Omarchy integration** (`omarchy`) | `distribution/omarchy/` | Python + QML | Omarchy Linux x86_64 |
 
 > `agent-sec-core`, `agent-memory`, `skillfs`, `ktuner`, and `aw` require Linux. `agentsight` provides full eBPF tracing on Linux and limited trajectory collection plus the local viewer on macOS. `cosh-ng` is Linux-first and supports limited functionality on macOS. Do **not** attempt to build the Linux-only components on macOS or Windows.
 
@@ -167,7 +168,7 @@ Components with complex architectures maintain their own AGENTS.md for module-sp
 | **agent-sec-core** | [`src/agent-sec-core/AGENTS.md`](src/agent-sec-core/AGENTS.md) | Python environment, ruff/black rules, hermes-plugin, capability system |
 | **anolisa** | [`distribution/anolisa/AGENTS.md`](distribution/anolisa/AGENTS.md) | Workspace structure, crate responsibilities |
 | **cosh-ng** | [`src/cosh-ng/AGENTS.md`](src/cosh-ng/AGENTS.md) | 5-crate workspace, security heuristics, PTY testing strategy |
-| **tokenless** | [`src/tokenless/AGENTS.md`](src/tokenless/AGENTS.md) | Build/install entrypoints, RPM ownership, ANOLISA metadata boundaries |
+| **tokenless** | [`src/tokenless/AGENTS.md`](src/tokenless/AGENTS.md) | Workspace gotchas, validation gates, core invariants, build/install entrypoints, RPM ownership, ANOLISA metadata boundaries |
 | **agent-memory** | [`src/agent-memory/AGENTS.md`](src/agent-memory/AGENTS.md) | Packaging inputs, service path rendering, RPM and raw metadata ownership |
 | **skillfs** | [`src/skillfs/AGENTS.md`](src/skillfs/AGENTS.md) | Three-crate layout, dependency exceptions, FUSE e2e testing |
 | **aw** | [`src/aw/AGENTS.md`](src/aw/AGENTS.md) | Framework crates and native Hook gates |
@@ -214,7 +215,8 @@ Three invariants repeated here:
 > GitHub workflow mechanics for `/claim` and `/unclaim` are documented in
 > [`.github/TRIAGE.md`](.github/TRIAGE.md).
 
-Three invariants repeated here so agents do not conflict across components:
+Four invariants keep agents from conflicting across components or with PR
+authors:
 
 - **Check all active locks before implementing**: inspect trusted
   `github-actions[bot]` claim markers (`<!-- anolisa-claim ... state=claimed -->`),
@@ -228,4 +230,14 @@ Three invariants repeated here so agents do not conflict across components:
   resolved or closed as not planned, superseded **non-draft** competing PRs
   must be closed with a polite note linking the resolution; lingering
   unconverted **Draft PRs** do not block closing the issue.
+- **Assist another contributor's PR only when authorized**: follow [lifecycle rules §7](specs/issue-claim-and-pr-lifecycle.md#7-mandatory-rules-for-ai-agents-and-automation)
+  and the [maintainer assistance scope](CONTRIBUTING.md#maintainer-assistance).
+  When assisting another contributor's PR, a review request authorizes
+  diagnosis and recommendations only; CI retries, PR metadata edits, and
+  source-branch updates require explicit direction from an authorized
+  maintainer and the relevant permissions. Branch rewrites MUST use an explicit
+  lease tied to the reviewed head SHA. The authorization and lease requirements
+  apply only when assisting another contributor's PR; authors directing their
+  own agents on their own PR remain subject to all other repository
+  requirements.
 

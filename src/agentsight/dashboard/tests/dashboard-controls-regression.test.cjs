@@ -393,6 +393,72 @@ test('conversation-list: model names cannot overwrite the time-axis label', () =
 
 // ─── Bug 4: the risk sort only covers one page of the server result ──────────
 
+for (const action of ['new scan', 'edit sources', 'close', 'reopen']) {
+  test(`protection preview cannot overwrite a later ${action}`, async () => {
+    const { calls, stubs } = deferredFetchStubs(['fetchAgentProtectionPreview', 'createCredentialBinding']);
+    const fixture = protectionFixture(stubs);
+    fixture.open();
+    const preview = (directory, target) => ({ workspace_path: directory, source_paths: [directory+'/.env'], trusted_endpoints: [target] });
+    const first = calls.fetchAgentProtectionPreview[0];
+    if (action === 'new scan') {
+      const directory = collectElements(fixture.render(), n => n.type === 'input' && n.props.value === '/project')[0];
+      directory.props.onChange({ target: { value: '/other' } });
+      fixture.button('扫描').props.onClick();
+      calls.fetchAgentProtectionPreview[1].resolve(preview('/other', '192.0.2.2:443'));
+      await settle();
+    } else if (action === 'edit sources') {
+      collectElements(fixture.render(), n => n.type === 'textarea')[0].props.onChange({ target: { value: '/manual/.env' } });
+    } else {
+      fixture.button('取消').props.onClick();
+      if (action === 'reopen') {
+        fixture.open();
+        calls.fetchAgentProtectionPreview[1].resolve(preview('/project', '192.0.2.2:443'));
+        await settle();
+      }
+    }
+    const expected = JSON.stringify(fixture.render());
+    first.resolve(preview('/project', '192.0.2.1:443'));
+    await settle();
+    assert.equal(JSON.stringify(fixture.render()), expected, 'a retired scan must not mutate the active draft');
+    if (action === 'new scan' || action === 'edit sources') {
+      fixture.button('开启审计保护').props.onClick();
+      assert.deepEqual(calls.createCredentialBinding[0].args[0].source_paths,
+        [action === 'new scan' ? '/other/.env' : '/manual/.env']);
+      calls.createCredentialBinding[0].resolve({ request: { binding_id: 'created' } });
+      await settle();
+    }
+  });
+}
+
+test('late scan failure does not report an error on a closed dialog', async () => {
+  const { calls, stubs } = deferredFetchStubs(['fetchAgentProtectionPreview']);
+  const fixture = protectionFixture(stubs);
+  fixture.open();
+  calls.fetchAgentProtectionPreview[0].resolve({ workspace_path: '/project', source_paths: ['/project/.env'] });
+  await settle();
+  fixture.button('扫描').props.onClick();
+  fixture.button('取消').props.onClick();
+  calls.fetchAgentProtectionPreview[1].reject(new Error('obsolete scan failed'));
+  await settle();
+  assert.deepEqual(fixture.notices, []);
+});
+
+test('opening settings retires a pending one-click activation', async () => {
+  const { calls, stubs } = deferredFetchStubs(['fetchAgentProtectionPreview', 'createCredentialBinding']);
+  const fixture = protectionFixture(stubs);
+  collectElements(fixture.render(), node => node.props?.role === 'switch')[0].props.onClick();
+  fixture.open();
+  calls.fetchAgentProtectionPreview[0].resolve({ workspace_path: '/project', source_paths: ['/old/.env'] });
+  await settle();
+  assert.equal(calls.createCredentialBinding.length, 0, 'superseded quick action must not apply old sources');
+  calls.fetchAgentProtectionPreview[1].resolve({ workspace_path: '/project', source_paths: ['/current/.env'] });
+  await settle();
+  fixture.button('开启审计保护').props.onClick();
+  assert.deepEqual(calls.createCredentialBinding[0].args[0].source_paths, ['/current/.env']);
+  calls.createCredentialBinding[0].resolve({ request: { binding_id: 'current' } });
+  await settle();
+});
+
 test('system-audit: risk sort is disabled and annotated while more than one page exists', () => {
   const source = readSource('src/pages/SystemAuditPage.tsx');
 
@@ -1001,6 +1067,53 @@ test('conversation-list: session disclosure and time presets expose accessible s
   assert.equal(collectElements(rendered.element, (node) => node.type?.name === 'TraceSubTable').length, 0);
 });
 
+
+
+for (const operation of ['onDelete', 'onRestart']) {
+  for (const succeeds of [true, false]) {
+    test(`health ${operation}: ${succeeds ? 'acknowledgement retires' : 'failure retains'} an in-flight poll`, async t => {
+      const driver = createHooksDriver();
+      const { calls, stubs } = deferredFetchStubs(['fetchAgentProcessHealth', 'deleteAgentHealth', 'restartAgentHealth']);
+      const { AgentStatusSection } = loadPageModule('src/pages/AgentHealthPage.tsx', {
+        '../utils/apiClient': { ...stubs, fetchLatencyMetrics: async () => [],
+          fetchEnforcementBindings: async () => ({ bindings: [] }), fetchSecurityCases: async () => ({ data: { items: [] } }) },
+        '../i18n': { useI18n: () => ({ t: key => key }), useLocaleTag: () => 'en-US', INTERRUPTION_TYPES: [] },
+        '../utils/datetime': { formatNs: String }, '../constants/policyIds': {},
+        '../components/CacheDiagnosisPanel': componentStub('CacheDiagnosisPanel'),
+      }, driver, '\nexports.AgentStatusSection = AgentStatusSection;');
+      const previousInterval = global.setInterval, previousClear = global.clearInterval;
+      let poll;
+      global.setInterval = fn => { poll = fn; return 1; };
+      global.clearInterval = () => {};
+      t.after(() => { global.setInterval = previousInterval; global.clearInterval = previousClear; });
+      const props = { addToast() {} };
+      const render = () => driver.render(AgentStatusSection, props);
+      const rows = [123, 456].map(pid => ({ pid, agent_name: `agent-${pid}`, role: 'gateway', status: 'offline', ports: [] }));
+      const fixture = { agents: rows, last_scan_time: 100 };
+      const mounted = render();
+      const cleanup = mounted.effects[0]();
+      calls.fetchAgentProcessHealth[0].resolve(fixture);
+      await settle();
+      poll();
+      const card = collectElements(render().element, node => node.props?.agent?.pid === 123)[0];
+      const pending = card.props[operation](123);
+      const mutation = calls[operation === 'onDelete' ? 'deleteAgentHealth' : 'restartAgentHealth'][0];
+      if (succeeds) mutation.resolve({ new_pid: 789 });
+      else mutation.reject(new Error('operation failed'));
+      await pending;
+      calls.fetchAgentProcessHealth[1].resolve(fixture);
+      await settle();
+      const pids = collectElements(render().element, node => node.props?.agent).map(node => node.props.agent.pid);
+      assert.deepEqual(pids, succeeds ? [456] : [123, 456], 'a pre-mutation snapshot must not resurrect the retired card');
+      // A later scan remains authoritative, including a reused PID.
+      poll();
+      calls.fetchAgentProcessHealth.at(-1).resolve(fixture);
+      await settle();
+      assert.equal(collectElements(render().element, node => node.props?.agent?.pid === 123).length, 1);
+      cleanup();
+    });
+  }
+}
 
 for (const outcome of ['success', 'failure', 'unmount']) {
   test(`agent activity: superseded poll ${outcome} cannot change the displayed snapshot`, async t => {

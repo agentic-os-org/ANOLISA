@@ -17,7 +17,7 @@ from importlib.resources import files
 from pathlib import Path
 from typing import Any
 
-from anolisa_tokenless._native import TokenlessRuntime
+from anolisa_tokenless._native import TokenlessRuntime, _load_policy_config
 from anolisa_tokenless.stats import TokenlessStats
 
 _LOGGER = logging.getLogger(__name__)
@@ -36,6 +36,69 @@ class PreToolAction(StrEnum):
     PASSTHROUGH = "passthrough"
     REPLACE_ARGUMENTS = "replace_arguments"
     BLOCK_AND_SUGGEST = "block_and_suggest"
+
+
+class PostToolReplacementCapability(StrEnum):
+    """Level of PostTool output replacement supported by the calling host."""
+
+    FULL_RETRIEVABLE = "full_retrievable"
+    LOSSLESS_ONLY = "lossless_only"
+    NONE = "none"
+
+
+class DomainRolloutMode(StrEnum):
+    """Per-domain routing switch between PreTool RTK and PostTool native execution."""
+
+    PRETOOL_RTK = "pretool_rtk"
+    POSTTOOL_NATIVE = "posttool_native"
+
+
+_RTK_ROLLOUT_DOMAINS = ("search", "vcs", "build_test", "lint", "cloud_net")
+
+
+@dataclass(frozen=True)
+class RtkRolloutConfig:
+    """Domain-level switches between PreTool RTK and PostTool native compression."""
+
+    search: DomainRolloutMode = DomainRolloutMode.POSTTOOL_NATIVE
+    vcs: DomainRolloutMode = DomainRolloutMode.PRETOOL_RTK
+    build_test: DomainRolloutMode = DomainRolloutMode.POSTTOOL_NATIVE
+    lint: DomainRolloutMode = DomainRolloutMode.PRETOOL_RTK
+    cloud_net: DomainRolloutMode = DomainRolloutMode.PRETOOL_RTK
+
+    def __post_init__(self) -> None:
+        for domain in _RTK_ROLLOUT_DOMAINS:
+            value = getattr(self, domain)
+            if not isinstance(value, DomainRolloutMode):
+                object.__setattr__(self, domain, DomainRolloutMode(value))
+
+    def as_dict(self) -> dict[str, str]:
+        """Serializes the five rollout domains using canonical snake_case wire values."""
+        return {domain: getattr(self, domain).value for domain in _RTK_ROLLOUT_DOMAINS}
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> RtkRolloutConfig:
+        """Constructs rollout switches from a partial or complete domain mapping."""
+        unknown = sorted((repr(k) for k in data if k not in _RTK_ROLLOUT_DOMAINS))
+        if unknown:
+            raise ValueError(f"unknown rtk_rollout domain(s): {', '.join(unknown)}")
+        defaults = cls()
+        return cls(
+            **{
+                domain: DomainRolloutMode(data.get(domain, getattr(defaults, domain)))
+                for domain in _RTK_ROLLOUT_DOMAINS
+            }
+        )
+
+
+_UNSET: Any = object()
+
+
+def _load_default_policy() -> tuple[RtkRolloutConfig, tuple[str, ...]]:
+    decoded = json.loads(_load_policy_config())
+    rollout = RtkRolloutConfig.from_dict(decoded.get("rtk_rollout") or {})
+    excluded = tuple(str(item) for item in (decoded.get("exclude_commands") or ()))
+    return rollout, excluded
 
 
 @dataclass(frozen=True)
@@ -209,6 +272,8 @@ class TokenlessConfig:
     browser_snapshot_enabled: bool = field(
         default_factory=lambda: _env_flag("TOKENLESS_BROWSER_SNAPSHOT_ENABLED", True)
     )
+    rtk_rollout: RtkRolloutConfig = _UNSET
+    exclude_commands: tuple[str, ...] = _UNSET
 
     def __post_init__(self) -> None:
         try:
@@ -220,6 +285,22 @@ class TokenlessConfig:
             if not data_dir.is_absolute():
                 raise ValueError("data_dir must be an absolute path")
             object.__setattr__(self, "data_dir", os.fspath(data_dir))
+        if self.rtk_rollout is _UNSET or self.exclude_commands is _UNSET:
+            default_rollout, default_excludes = _load_default_policy()
+            if self.rtk_rollout is _UNSET:
+                object.__setattr__(self, "rtk_rollout", default_rollout)
+            if self.exclude_commands is _UNSET:
+                object.__setattr__(self, "exclude_commands", default_excludes)
+        if isinstance(self.rtk_rollout, dict):
+            object.__setattr__(self, "rtk_rollout", RtkRolloutConfig.from_dict(self.rtk_rollout))
+        elif not isinstance(self.rtk_rollout, RtkRolloutConfig):
+            raise TypeError("rtk_rollout must be an RtkRolloutConfig or dict")
+        if isinstance(self.exclude_commands, (str, bytes)):
+            raise TypeError("exclude_commands must be a sequence of strings, not str or bytes")
+        normalized_excludes = tuple(self.exclude_commands)
+        if not all(isinstance(item, str) for item in normalized_excludes):
+            raise TypeError("exclude_commands entries must be strings")
+        object.__setattr__(self, "exclude_commands", normalized_excludes)
 
 
 @dataclass(frozen=True)
@@ -257,6 +338,12 @@ class PreToolCapabilities:
 
     replace_arguments: bool
     block_and_suggest: bool
+    #: PostTool output replacement capability advertised by the host.
+    #: Defaults to ``FULL_RETRIEVABLE`` and is omitted on the wire when default;
+    #: sending non-default values requires a Core that supports this v2 field.
+    post_tool_replacement: PostToolReplacementCapability = (
+        PostToolReplacementCapability.FULL_RETRIEVABLE
+    )
 
 
 @dataclass(frozen=True)
@@ -319,6 +406,22 @@ class PostToolRequest:
     #: it. Core reports a plain print of local files such as ``cat page.html``
     #: as ``FILE_READ``; ignored for every other origin.
     command: str | None = None
+    #: Process exit status for a failed or completed command. Omitted on the wire
+    #: when ``None``; passing it on ``ToolResultStatus.ERROR`` opts the result into
+    #: Level E1/E2 error compression and requires a Core supporting Protocol v2
+    #: optional error fields.
+    exit_code: int | None = None
+    #: Reserved Protocol v2 field for a separate ``stderr`` stream when a host
+    #: keeps ``stderr`` out of band. Currently unconsumed by Core; omitted on
+    #: the wire when ``None``.
+    stderr: str | None = None
+    #: Unmodified user/agent shell command prior to PreTool rewriting, if
+    #: tracked by the host adapter. Checked alongside ``command`` against
+    #: ``exclude_commands``; omitted on the wire when ``None``.
+    original_command: str | None = None
+    #: Reserved Protocol v2 field for the command working directory. Currently
+    #: unconsumed by Core; omitted on the wire when ``None``.
+    cwd: str | None = None
 
     def __post_init__(self) -> None:
         if not self.tool_name:
@@ -373,6 +476,7 @@ class TokenlessSdk:
             mixed_content_enabled=self.config.mixed_content_enabled,
             html_extraction_enabled=self.config.html_extraction_enabled,
             browser_snapshot_enabled=self.config.browser_snapshot_enabled,
+            exclude_commands=list(self.config.exclude_commands),
         )
         self._rtk_launcher = self._resolve_launcher() if self.config.rtk_enabled else None
         self._rewrite_failure_reported = False
@@ -414,6 +518,17 @@ class TokenlessSdk:
         """
         if self._rtk_launcher is None:
             raise RuntimeError("Tokenless RTK is disabled")
+        capabilities_payload: dict[str, Any] = {
+            "replace_arguments": request.capabilities.replace_arguments,
+            "block_and_suggest": request.capabilities.block_and_suggest,
+        }
+        if (
+            request.capabilities.post_tool_replacement
+            != PostToolReplacementCapability.FULL_RETRIEVABLE
+        ):
+            capabilities_payload["post_tool_replacement"] = (
+                request.capabilities.post_tool_replacement
+            )
         envelope = _json_dumps(
             {
                 "protocol_version": 2,
@@ -423,16 +538,18 @@ class TokenlessSdk:
                     "tool_name": request.tool_name,
                     "arguments": request.arguments,
                     "command_field": request.command_field,
-                    "capabilities": {
-                        "replace_arguments": request.capabilities.replace_arguments,
-                        "block_and_suggest": request.capabilities.block_and_suggest,
-                    },
+                    "capabilities": capabilities_payload,
                 },
             }
         ).encode("utf-8")
         try:
             output = await asyncio.to_thread(
-                _run_compress, self._rtk_launcher, envelope, self.runtime.data_dir
+                _run_compress,
+                self._rtk_launcher,
+                envelope,
+                self.runtime.data_dir,
+                rtk_rollout_json=_json_dumps(self.config.rtk_rollout.as_dict()),
+                exclude_commands_json=_json_dumps(list(self.config.exclude_commands)),
             )
             return _pre_tool_response(output)
         except _RewriteUnavailable as failure:
@@ -460,6 +577,14 @@ class TokenlessSdk:
         }
         if request.command is not None:
             payload["command"] = request.command
+        if request.exit_code is not None:
+            payload["exit_code"] = request.exit_code
+        if request.stderr is not None:
+            payload["stderr"] = request.stderr
+        if request.original_command is not None:
+            payload["original_command"] = request.original_command
+        if request.cwd is not None:
+            payload["cwd"] = request.cwd
         response = await asyncio.to_thread(
             self.runtime._post_tool_json,
             _json_dumps(payload),
@@ -522,7 +647,14 @@ class _RewriteUnavailable(Exception):
     """PreTool produced no usable result, so the command runs unchanged."""
 
 
-def _run_compress(launcher: Path, envelope: bytes, data_dir: str) -> bytes:
+def _run_compress(
+    launcher: Path,
+    envelope: bytes,
+    data_dir: str,
+    *,
+    rtk_rollout_json: str | None = None,
+    exclude_commands_json: str | None = None,
+) -> bytes:
     """Returns the stdout of one `tokenless compress`, bounded by the PreTool deadline."""
     isolation: dict[str, Any]
     if sys.platform == "win32":
@@ -530,13 +662,18 @@ def _run_compress(launcher: Path, envelope: bytes, data_dir: str) -> bytes:
     else:
         # A new session is a new process group, which a timeout kills as a whole.
         isolation = {"start_new_session": True}
+    child_env = {**os.environ, "TOKENLESS_DATA_DIR": data_dir}
+    if rtk_rollout_json is not None:
+        child_env["TOKENLESS_RTK_ROLLOUT"] = rtk_rollout_json
+    if exclude_commands_json is not None:
+        child_env["TOKENLESS_EXCLUDE_COMMANDS"] = exclude_commands_json
     try:
         process = subprocess.Popen(
             [os.fspath(launcher), "compress"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            env={**os.environ, "TOKENLESS_DATA_DIR": data_dir},
+            env=child_env,
             **isolation,
         )
     except OSError as error:
@@ -596,7 +733,12 @@ def _kill_process_tree(process: subprocess.Popen[bytes]) -> None:
 
 def _pre_tool_response(output: bytes) -> PreToolResponse:
     try:
-        value = _json_object(output)["result"]
+        decoded = _json_object(output)
+        # A version-skewed or mismatched envelope must not be trusted: its
+        # result-shaped body would otherwise replace the original command.
+        if decoded.get("protocol_version") != 2 or decoded.get("operation") != "pre_tool":
+            raise ValueError("PreTool response does not match Protocol v2")
+        value = decoded["result"]
         arguments = value["arguments"]
         if not isinstance(arguments, dict):
             raise TypeError("non-object PreTool arguments")

@@ -71,9 +71,11 @@ Provider 效果。
 返回值可用 `serde_json` 序列化；`DeploymentDescriptor::parse` 读取已保存的字节，
 拒绝重复键、未知字段、非法结构和不支持的版本。
 
-Descriptor 仅携带原始字节 `configuration_sha256`、配置目标 `target`、Profile 的
+Descriptor 携带原始字节 `configuration_sha256`、配置目标 `target`、Profile 的
 `adapter`/`version`/`entrypoint`、绝对路径 `endpoint`、`wait_for_input_submit`、
-`availability` 和合同版本，不包含 Provider 配置或执行计划。`auto` endpoint
+`availability` 和合同版本。若目标适用 `session.start`，编译器在 `qoder-public-hooks`
+中写入 `observe_session_start: true`。若目标授权一个或多个主机使用明文 HTTP，
+编译器在 `claude-resident-hooks` 中写入 `allow_plaintext_http_hosts`。Descriptor 不包含 Provider 配置或执行计划。`auto` endpoint
 解析为 `state_dir/aw.sock`；未解析或相对服务路径会被拒绝。编译不读取环境，不启动
 进程，不执行安装。
 
@@ -120,6 +122,59 @@ Profile 身份、能力声明和更严格的服务要求；CLI 从 Adapter 声�
 - `resolve_shadow_preflight` 在离线测试中将 `AdapterCapabilities` 输入 `resolve`
   并独立编译 `AdmittedStep`，在全部已注册框架 Profile 与 SDK 部署 Profile 上核对
   Shadow Plan 与 `admission::preflight` 的准入判定及步骤编译结果完全一致，同时保持当前运行期准入主路径不变。
+
+准入预检、Source 求解和解析后计划校验共用 `tool.before` 输入改写规则。每个
+事件最多允许一个执行策略的步骤声明 `replace_input`，所有执行策略的步骤均须使用
+`on_error: block`。首位逻辑改写可附带 `observe`。改写前已有其他执行步骤，或改写同时声明
+`block` 时，准入要求该步骤位于末位，且执行入口支持在原生权限检查后采用参数。
+准入为该步骤标记 `post_permission`，路由编译将标记和两级工具选择器传给 Pi。
+对命中交接的工具，Pi 先执行原生检查，再运行 AW。Host 将绑定目录写入 Provider 请求的 `event.cwd`。
+
+<a id="插桩-profile仅合同层"></a>
+
+## 插桩 Profile
+
+`aw_contracts::instrumentation::InstrumentationProfile`
+（`instrumentation-profile-v1alpha1`，版本
+`aw-instrumentation-profile/v1alpha1`）是无副作用的声明式合同，用于描述要包装的
+Python 或 JS SDK 函数／方法、所服务的语义 Hook 以及 Hook 字段从调用参数、接收者、
+常量或返回值的映射关系。调用
+`InstrumentationProfile::source_capability(adapter, entrypoint)` 可将已校验的
+Profile 纯函数编译为 `python` 或 `js` 类型的 `SourceCapability`，供离线求解器推演候选语言插桩 Source：
+
+- Python 应用可通过 `aw_sdk.profile_source.ProfileSource` 显式启用插桩 Profile。
+  Python SDK 校验并包装声明的调用点，复用现有 SDK 准入和 Hook 路由。
+  Service、CLI 和离线求解器沿用各自的职责。
+- Node.js SDK 的可选 ProfileSource 核验包身份、安装 CJS 或 ESM 绑定，并通过现有
+  SDK Scope 准入所支持的 Hook。Service 和 Provider 沿用应用直接接入 SDK 时的执行路由。
+  接入步骤见 [TypeScript SDK 指南](../../../sdk/typescript/README.md)。
+- **多目标保守合并**：同一 Profile 中多个目标声明同一语义 Hook 事件时，
+  `source_capability` 对 `effects` 与 `failure_actions` 取交集，仅当该事件的全部目标均为
+  `control` 时才保留 `HookAuthority::Control`；否则降级为 `HookAuthority::Observe`
+  并丢弃控制类效果与失败动作。只有所有被包装路径都能执行的效果，Source 才可宣称。
+- **自定义接点指纹约束**：`builtin` Profile 可省略 `code_sha256`，但 `origin: "custom"`
+  Profile 的每个目标都必须提供 64 位小写十六进制 SHA-256 `code_sha256` 指纹。
+- **JS 包版本绑定**：JS 目标的 `module` 必须等于声明的 `package.name`，或为该包内的
+  子路径，使版本范围对应目标所属的包。
+- **最终结果候选映射**：声明 `security.violation` 的目标必须提供 `output` 字段绑定，
+  用于映射待检查的候选输出。
+- **流式与事件边界约束**：由 AW 自身产生的事件（`runtime.observed`、`runtime.exited`、
+  `coverage.changed`）不可插桩；迭代器调用形态（`sync_iter` / `async_iter`）在
+  `tool.after` 声明 `replace_result` 或 `withhold_result`，或声明 `output` 读取
+  `result` 及其子路径的 `security.violation` 控制门时，必须声明带 `buffer: true`
+  的有界 `stream` 配置。
+
+`adapter: sdk` 目标通过 `sdk.profiles` 选择 AW 构建中内置的 Profile ID。
+配置校验拒绝未知 ID、重复项、混用运行时和重叠接点。离线求解与运行时预检使用同一套
+SDK 协议能力投影。同一事件由多个 Profile 声明时，效果与失败动作取交集。
+Descriptor 将该能力上限与 Profile ID、规范化 JSON 的 SHA-256 摘要绑定。
+SDK 启用前验证绑定，Service 拒绝超出能力上限的注册声明。旧 Descriptor 可继续省略该字段。
+
+托管启动和协作式准备复用公共 SDK 准入与 Scope 协议。语言插桩支持
+`session.start`、`session.end`、`input.submit`、`turn.stop`、`tool.before` 和
+`tool.after`。当前生产构建的内置目录为空，测试构建提供双语言 Profile。
+部署配置中的自定义 Profile 和其余七个可插桩事件归入 M3。
+参见 [SDK 部署](../../../../../docs/developer-guide/zh/aw/deployment/native-sdk.md#内置插桩-profile)。
 
 ## 不可变 Scope 路由编译与缓存
 

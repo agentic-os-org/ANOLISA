@@ -19,6 +19,16 @@ LIFECYCLE_EVENTS = {
 EVENTS = {**LIFECYCLE_EVENTS, "tool.before": "pre_tool_call", "tool.after": "post_tool_call"}
 
 
+def callback_event(hook: dict[str, Any], final_result: bool) -> str:
+    """Select the native registry entry for one managed policy step."""
+    if hook.get("replace_result"):
+        if hook["event"] != "tool.after":
+            raise ValueError("AW replacements require a completed tool")
+        if not final_result:
+            return "transform_tool_result"
+    return EVENTS[hook["event"]]
+
+
 def _read_private_json(path: str) -> Any:
     descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(descriptor, "rb") as handle:
@@ -74,15 +84,16 @@ def register(ctx: Any) -> None:
             config = os.environ.get("AW_HERMES_GATEWAY_CONFIG")
             if config is not None and not _gateway_run(sys.argv[1:]):
                 config = None
-            aw_gateway.register(ctx, _read_launch, gateway_config=config)
+            global start_sdk
+            start_sdk = aw_gateway.register(ctx, _read_launch, gateway_config=config)
         return
 
     from agent.shell_hooks import ShellHookSpec, _make_callback
-    from hermes_cli.version_info import get_version_info
+    from .aw_identity import runtime_revision
     from hermes_constants import get_hermes_home
 
     launch = _read_launch(session.launch_path)
-    if get_version_info().commit != launch["revision"]:
+    if runtime_revision() != launch["revision"]:
         raise ValueError("AW Hermes checkout changed after launch preparation")
     if get_hermes_home().resolve() != Path(launch["profile"]):
         raise ValueError("AW Hermes launch profile changed")
@@ -97,26 +108,31 @@ def register(ctx: Any) -> None:
         action = hook.get("on_error")
         timeout = hook.get("timeout")
         if (event not in EVENTS or not isinstance(step, str) or not step
-                or action not in ("report", "block")
+                or (action not in ("report", "block") and not (event == "tool.after" and action == "withhold_result" and launch.get("final_result")))
                 or isinstance(timeout, bool) or not isinstance(timeout, int)
                 or not 1 <= timeout <= 300 or (event, step) in seen):
             raise ValueError("invalid AW Hermes callback registration")
         seen.add((event, step))
+        native_event = callback_event(hook, launch.get("final_result", False))
+        if event == "tool.after" and launch.get("final_result"):
+            # Receipt and discovery still attest the registered Hook. Evaluation occurs
+            # after other plugins' transforms at the verified model-history boundary.
+            from .aw_result import remember_post
+            callbacks.append((native_event, remember_post))
+            continue
         command_args = [
             launch["binary"], "hook", "--binding", launch["binding"],
             "--adapter", "hermes", "--event", event, "--step", step, "--on-error", action,
         ]
         if event in LIFECYCLE_EVENTS:
-            callbacks.append((EVENTS[event], _lifecycle_callback(event, command_args, timeout)))
+            callbacks.append((native_event, _lifecycle_callback(event, command_args, timeout)))
             continue
         command = shlex.join(command_args)
-        if hook.get("replace_result"):
-            if event != "tool.after":
-                raise ValueError("AW replacements require a completed tool")
-            callbacks.append(("transform_tool_result", _replacement_callback(launch, hook)))
+        if native_event == "transform_tool_result":
+            callbacks.append((native_event, _replacement_callback(launch, hook)))
             continue
         spec = ShellHookSpec(
-            event=EVENTS[event], command=command, timeout=timeout,
+            event=native_event, command=command, timeout=timeout,
             fail_closed=action == "block",
         )
         callback = _input_callback(spec, session) if event == "tool.before" else _make_callback(spec)
@@ -125,12 +141,27 @@ def register(ctx: Any) -> None:
                 spec, lambda response, result: _record_input(response, result, session)
             ) if launch.get("reloadable")
                         else session.skills.callback(callback, hook))
-        callbacks.append((EVENTS[event], callback))
+        callbacks.append((native_event, callback))
 
     # Hermes owns callback order, tool concurrency, timeout handling and the
     # interpretation of stdout/exit 2. AW does not introduce another scheduler.
     for event, callback in callbacks:
         ctx.register_hook(event, callback)
+    if launch.get("final_result"):
+        from . import aw_result
+
+        def final(ids, name, args, result, outcome):
+            payload = aw_result.payload(launch["cwd"], ids, name, args, result, outcome)
+            return aw_result.evaluate(launch, launch["binding"], payload)
+
+        restores = aw_result.install(final)
+
+        def restore():
+            for module, name, original, installed in reversed(restores):
+                if getattr(module, name) is installed:
+                    setattr(module, name, original)
+
+        ctx.on_unload(restore)
     receipt = {"version": 1, "adapter": "hermes", "token": launch["token"],
                "pid": os.getpid(), "hooks": len(callbacks)}
     with tempfile.NamedTemporaryFile(mode="w", dir=Path(launch["ready_path"]).parent) as handle:

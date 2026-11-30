@@ -35,11 +35,31 @@ pub fn is_codex_rollout(events: &[serde_json::Value]) -> bool {
     })
 }
 
+/// Version 1 complements the byte count so every pre-classification (raw size)
+/// entry is rescanned. The store compares mtime separately.
+pub(crate) fn scan_fingerprint_v1(file_size: i64) -> i64 {
+    !file_size
+}
+
+pub(crate) fn is_subagent(events: &[serde_json::Value]) -> bool {
+    events.iter().any(|event| {
+        if envelope_type(event) != "session_meta" {
+            return false;
+        }
+        let source = &event["payload"]["source"];
+        source == "subagent"
+            || source
+                .get("subagent")
+                .is_some_and(|marker| !marker.is_null() && marker.as_bool() != Some(false))
+    })
+}
+
 /// Accumulates one agent turn (reasoning + tool calls + assistant text)
 /// before it is flushed into a single ATIF agent step.
 #[derive(Default)]
-struct AgentTurn {
-    timestamp: Option<String>,
+struct AgentTurn<'event> {
+    timestamp: Option<&'event str>,
+    latest_activity: Option<(chrono::DateTime<chrono::FixedOffset>, &'event str)>,
     model: Option<String>,
     effort: Option<serde_json::Value>,
     reasoning: Vec<String>,
@@ -96,7 +116,7 @@ impl PendingCalls {
     }
 }
 
-impl AgentTurn {
+impl AgentTurn<'_> {
     fn is_empty(&self) -> bool {
         self.reasoning.is_empty()
             && self.messages.is_empty()
@@ -106,9 +126,14 @@ impl AgentTurn {
     }
 
     fn into_step(self, step_id: usize) -> Step {
+        // Equal instants retain the first spelling, so the opening event needs no extra.
+        let extra = self
+            .latest_activity
+            .filter(|(_, raw)| Some(*raw) != self.timestamp)
+            .map(|(_, raw)| HashMap::from([("end_timestamp".into(), raw.into())]));
         Step {
             step_id,
-            timestamp: self.timestamp,
+            timestamp: self.timestamp.map(String::from),
             source: StepSource::Agent,
             message: self.messages.join("\n"),
             model_name: self.model,
@@ -131,7 +156,7 @@ impl AgentTurn {
                 })
             },
             metrics: self.metrics,
-            extra: None,
+            extra,
             llm_call_count: None,
             is_copied_context: None,
         }
@@ -159,9 +184,7 @@ pub fn convert_codex_events(
     // Latest turn_context values, applied to the next agent turn.
     let mut current_model: Option<String> = None;
     let mut current_effort: Option<serde_json::Value> = None;
-    // Latest cumulative usage, extended by any subsequent last-call-only events.
-    let mut last_total_usage: Option<(u64, u64, u64)> = None;
-    let mut previous_total_usage: Option<(u64, u64, u64)> = None;
+    let mut tracker = CodexUsageTracker::default();
 
     let flush = |turn: &mut Option<AgentTurn>, steps: &mut Vec<Step>, step_id: &mut usize| {
         if let Some(t) = turn.take() {
@@ -217,29 +240,12 @@ pub fn convert_codex_events(
                     }
                 }
                 "token_count" => {
-                    if let Some(info) = payload.get("info") {
-                        let total = usage_triple(info.get("total_token_usage"));
-                        let last = usage_triple(info.get("last_token_usage"));
-                        let incremental = incremental_usage(total, previous_total_usage, last);
-                        // Missing totals use last-call accounting, so a later total
-                        // must not include that already-counted gap in its delta.
-                        previous_total_usage = total;
-                        if let Some(total) = total {
-                            last_total_usage = Some(total);
-                        } else if let (Some(known), Some(delta)) =
-                            (&mut last_total_usage, incremental)
-                        {
-                            known.0 = known.0.saturating_add(delta.0);
-                            known.1 = known.1.saturating_add(delta.1);
-                            known.2 = known.2.saturating_add(delta.2);
-                        }
-                        if let Some((pt, ct, cache)) = incremental {
-                            let t = ensure_turn(&mut turn, ts, &current_model, &current_effort);
-                            let m = t.metrics.get_or_insert_with(zero_metrics);
-                            *m.prompt_tokens.get_or_insert(0) += pt;
-                            *m.completion_tokens.get_or_insert(0) += ct;
-                            *m.cached_tokens.get_or_insert(0) += cache;
-                        }
+                    if let Some((pt, ct, cache)) = tracker.observe(payload) {
+                        let t = ensure_turn(&mut turn, ts, &current_model, &current_effort);
+                        let m = t.metrics.get_or_insert_with(zero_metrics);
+                        *m.prompt_tokens.get_or_insert(0) += pt;
+                        *m.completion_tokens.get_or_insert(0) += ct;
+                        *m.cached_tokens.get_or_insert(0) += cache;
                     }
                 }
                 "item_completed" => {
@@ -379,17 +385,17 @@ pub fn convert_codex_events(
 
     // Prefer the latest cumulative total plus its last-call-only tail;
     // without a cumulative snapshot, fall back to summing per-step metrics.
-    let final_metrics =
-        last_total_usage
-            .or_else(|| sum_step_usage(&steps))
-            .map(|(pt, ct, cache)| FinalMetrics {
-                total_prompt_tokens: Some(pt),
-                total_completion_tokens: Some(ct),
-                total_cached_tokens: Some(cache),
-                total_cost_usd: None,
-                total_steps: Some(steps.len()),
-                extra: None,
-            });
+    let final_metrics = tracker
+        .final_total()
+        .or_else(|| sum_step_usage(&steps))
+        .map(|(pt, ct, cache)| FinalMetrics {
+            total_prompt_tokens: Some(pt),
+            total_completion_tokens: Some(ct),
+            total_cached_tokens: Some(cache),
+            total_cost_usd: None,
+            total_steps: Some(steps.len()),
+            extra: None,
+        });
 
     Ok(AtifTrajectory {
         schema_version: ATIF_SCHEMA_VERSION.into(),
@@ -444,7 +450,7 @@ pub fn extract_private_metadata(
     let has_user_event_msg = has_user_message_event(events);
     // A snapshot only opens a turn when the converter would charge its delta,
     // so the counter replays the same cumulative sequence.
-    let mut previous_total_usage: Option<(u64, u64, u64)> = None;
+    let mut tracker = CodexUsageTracker::default();
 
     for e in events {
         let payload = e.get("payload").unwrap_or(&serde_json::Value::Null);
@@ -474,17 +480,8 @@ pub fn extract_private_metadata(
             // Token deltas are content of the turn they are charged to, the
             // condition `convert_codex_events` opens its turn with.
             "event_msg" if payload_type(e) == "token_count" => {
-                if let Some(info) = payload.get("info") {
-                    let total = usage_triple(info.get("total_token_usage"));
-                    let incremental = incremental_usage(
-                        total,
-                        previous_total_usage,
-                        usage_triple(info.get("last_token_usage")),
-                    );
-                    previous_total_usage = total;
-                    if incremental.is_some() {
-                        count_turn(&mut assistant_count, &mut in_assistant_turn);
-                    }
+                if tracker.observe(payload).is_some() {
+                    count_turn(&mut assistant_count, &mut in_assistant_turn);
                 }
             }
             "response_item" if payload_type(e) == "message" => {
@@ -623,18 +620,26 @@ fn user_step(step_id: usize, ts: Option<&str>, message: String) -> Step {
     }
 }
 
-fn ensure_turn<'a>(
-    turn: &'a mut Option<AgentTurn>,
-    ts: Option<&str>,
+fn ensure_turn<'turn, 'event>(
+    turn: &'turn mut Option<AgentTurn<'event>>,
+    ts: Option<&'event str>,
     model: &Option<String>,
     effort: &Option<serde_json::Value>,
-) -> &'a mut AgentTurn {
-    turn.get_or_insert_with(|| AgentTurn {
-        timestamp: ts.map(String::from),
+) -> &'turn mut AgentTurn<'event> {
+    let turn = turn.get_or_insert_with(|| AgentTurn {
+        timestamp: ts,
         model: model.clone(),
         effort: effort.clone(),
         ..Default::default()
-    })
+    });
+    if let Some(raw) = ts {
+        if let Ok(time) = chrono::DateTime::parse_from_rfc3339(raw) {
+            if turn.latest_activity.is_none_or(|(latest, _)| time > latest) {
+                turn.latest_activity = Some((time, raw));
+            }
+        }
+    }
+    turn
 }
 
 fn zero_metrics() -> Metrics {
@@ -663,6 +668,42 @@ fn usage_triple(usage: Option<&serde_json::Value>) -> Option<(u64, u64, u64)> {
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
     Some((pt.unwrap_or(0), ct.unwrap_or(0), cache))
+}
+
+type UsageTriple = (u64, u64, u64);
+
+#[derive(Default)]
+struct CodexUsageTracker {
+    effective_total: Option<UsageTriple>,
+}
+
+impl CodexUsageTracker {
+    fn observe(&mut self, payload: &serde_json::Value) -> Option<UsageTriple> {
+        let (total, last) = token_count_usage(payload)?;
+        let delta = incremental_usage(total, self.effective_total, last);
+        if let Some(total) = total {
+            self.effective_total = Some(total);
+        } else if let (Some(known), Some(delta)) = (&mut self.effective_total, delta) {
+            // Extend a known baseline so a resumed snapshot excludes calls already charged.
+            known.0 = known.0.saturating_add(delta.0);
+            known.1 = known.1.saturating_add(delta.1);
+            known.2 = known.2.saturating_add(delta.2);
+        }
+        delta
+    }
+
+    fn final_total(&self) -> Option<UsageTriple> {
+        self.effective_total
+    }
+}
+
+fn token_count_usage(
+    payload: &serde_json::Value,
+) -> Option<(Option<UsageTriple>, Option<UsageTriple>)> {
+    let info = payload.get("info").filter(|v| !v.is_null())?;
+    let total = usage_triple(info.get("total_token_usage"));
+    let last = usage_triple(info.get("last_token_usage"));
+    (total.is_some() || last.is_some()).then_some((total, last))
 }
 
 // Rate-limit updates can repeat the current usage snapshot. Only cumulative
@@ -860,6 +901,11 @@ mod tests {
 
         let agent_step = &traj.steps[1];
         assert_eq!(agent_step.source, StepSource::Agent);
+        // The trailing token delta contributes activity; the task_complete envelope does not.
+        assert_eq!(
+            agent_step.extra.as_ref().unwrap()["end_timestamp"],
+            "2026-08-03T09:57:00.500Z"
+        );
         assert_eq!(agent_step.message, "记录在 ~/.codex/sessions 下");
         assert_eq!(agent_step.model_name.as_deref(), Some("gpt-5.6-sol"));
         assert_eq!(
@@ -883,6 +929,28 @@ mod tests {
         assert_eq!(fm.total_prompt_tokens, Some(22161));
         assert_eq!(fm.total_completion_tokens, Some(188));
         assert_eq!(fm.total_cached_tokens, Some(11008));
+    }
+
+    #[test]
+    fn turn_without_later_activity_omits_extra() {
+        let start = "2026-11-08T00:00:01Z";
+        for timestamps in [
+            vec![start, start],
+            vec![
+                start,
+                "2026-11-08T08:00:01+08:00",
+                "2026-11-07T23:59:59Z",
+                "invalid",
+            ],
+        ] {
+            let events: Vec<_> = timestamps.into_iter().map(|ts| serde_json::json!({
+                "type":"response_item","timestamp":ts,"payload":{"type":"reasoning","summary":"plan"}
+            })).collect();
+            let traj = convert_codex_events(&events, "codex").unwrap();
+            let step = &traj.steps[0];
+            assert_eq!(step.timestamp.as_deref(), Some(start));
+            assert!(step.extra.is_none());
+        }
     }
 
     #[test]

@@ -237,6 +237,154 @@ test('a reuse decision still matching the filters preserves order and selection'
   assert.deepEqual([...driver.slots[3].value], ['target']);
 });
 
+test('reuse confirm supersedes a pending pre-commit list read under the active filter', async () => {
+  const { driver, page, calls, original, button } = await renderReuseReview('unknown');
+  const decidePromise = button('reuse.confirm').props.onClick();
+
+  driver.slots[1].setter('');
+  const staleLoadPromise = driver.render(page).effects[0]();
+  const staleRead = calls.fetchReuseSessions[1];
+  assert.equal(driver.slots[4].value, true);
+
+  const confirmed = { ...original, confirm_state: 'confirmed', human_backed: true };
+  calls.decideReuseLabel[0].resolve(confirmed);
+  await settle();
+
+  assert.equal(calls.fetchReuseSessions.length, 3, 'pending pre-commit read must trigger fresh load');
+  assert.deepEqual(calls.fetchReuseSessions[2].args[0], {
+    label: undefined,
+    confirmState: undefined,
+    limit: 200,
+  });
+
+  const postCommitOther = {
+    session_id: 'other',
+    effective_label: 'good',
+    confirm_state: 'unconfirmed',
+    human_backed: false,
+    auto_rules: [],
+  };
+  calls.fetchReuseSessions[2].resolve({ sessions: [confirmed, postCommitOther] });
+  await decidePromise;
+
+  // Older pre-commit read resolves LAST and must be dropped.
+  staleRead.resolve({ sessions: [original] });
+  await staleLoadPromise;
+
+  assert.equal(driver.slots[0].value[0].confirm_state, 'confirmed');
+  assert.equal(driver.slots[0].value.length, 2);
+  assert.equal(driver.slots[4].value, false);
+  assert.equal(driver.slots[7].value, null);
+});
+
+test('reuse confirm suppresses an error from a superseded pre-commit list read', async () => {
+  const { driver, page, calls, original, button } = await renderReuseReview('unknown');
+  const decidePromise = button('reuse.confirm').props.onClick();
+
+  driver.slots[1].setter('good');
+  const staleLoadPromise = driver.render(page).effects[0]();
+  const staleRead = calls.fetchReuseSessions[1];
+
+  const confirmed = { ...original, confirm_state: 'confirmed', human_backed: true };
+  calls.decideReuseLabel[0].resolve(confirmed);
+  await settle();
+
+  assert.equal(calls.fetchReuseSessions.length, 3);
+  calls.fetchReuseSessions[2].resolve({ sessions: [confirmed] });
+  await decidePromise;
+
+  // Older pre-commit read rejects LAST; error must stay cleared.
+  staleRead.reject(new Error('stale list failed'));
+  await staleLoadPromise;
+
+  assert.deepEqual(driver.slots[0].value, [confirmed]);
+  assert.equal(driver.slots[4].value, false);
+  assert.equal(driver.slots[7].value, null);
+});
+
+test('reuse rejudge retires an in-flight pre-rejudge list read and honours current filters', async () => {
+  const { driver, page, calls, original, button } = await renderReuseReview('unknown');
+  const rejudgePromise = button('reuse.rejudge').props.onClick();
+
+  driver.slots[1].setter('good');
+  const staleLoadPromise = driver.render(page).effects[0]();
+  const staleRead = calls.fetchReuseSessions[1];
+
+  calls.runReuseJudgements[0].resolve({ examined: 1, judged: 1 });
+  await settle();
+
+  assert.equal(calls.fetchReuseSessions.length, 3);
+  assert.deepEqual(calls.fetchReuseSessions[2].args[0], {
+    label: 'good',
+    confirmState: undefined,
+    limit: 200,
+  });
+
+  const rejudged = { ...original, effective_label: 'good', llm_label: 'good' };
+  calls.fetchReuseSessions[2].resolve({ sessions: [rejudged] });
+  await rejudgePromise;
+
+  // Older pre-rejudge read settles LAST and must not restore the old label.
+  staleRead.resolve({ sessions: [original] });
+  await staleLoadPromise;
+
+  assert.deepEqual(driver.slots[0].value, [rejudged]);
+  assert.equal(driver.slots[4].value, false);
+  assert.equal(driver.slots[7].value, null);
+});
+
+test('reuse rejudge suppresses an error from a superseded pre-rejudge list read', async () => {
+  const { driver, page, calls, original, button } = await renderReuseReview('unknown');
+  const rejudgePromise = button('reuse.rejudge').props.onClick();
+
+  driver.slots[1].setter('');
+  const staleLoadPromise = driver.render(page).effects[0]();
+  const staleRead = calls.fetchReuseSessions[1];
+
+  calls.runReuseJudgements[0].resolve({ examined: 1, judged: 1 });
+  await settle();
+
+  assert.equal(calls.fetchReuseSessions.length, 3);
+  const rejudged = { ...original, effective_label: 'good', llm_label: 'good' };
+  calls.fetchReuseSessions[2].resolve({ sessions: [rejudged] });
+  await rejudgePromise;
+
+  staleRead.reject(new Error('stale rejudge list failed'));
+  await staleLoadPromise;
+
+  assert.deepEqual(driver.slots[0].value, [rejudged]);
+  assert.equal(driver.slots[4].value, false);
+  assert.equal(driver.slots[7].value, null);
+});
+
+test('failed reuse decision leaves an in-flight list read intact without issuing another load', async () => {
+  const { driver, page, calls, button } = await renderReuseReview('unknown');
+  const decidePromise = button('reuse.confirm').props.onClick();
+
+  driver.slots[1].setter('');
+  const activeLoadPromise = driver.render(page).effects[0]();
+  const activeRead = calls.fetchReuseSessions[1];
+
+  calls.decideReuseLabel[0].reject(new Error('decision failed'));
+  await decidePromise;
+  assert.equal(calls.fetchReuseSessions.length, 2, 'failed mutation must not start a replacement load');
+  assert.equal(driver.slots[7].value, 'decision failed');
+
+  const fresh = {
+    session_id: 'fresh',
+    effective_label: 'good',
+    confirm_state: 'unconfirmed',
+    human_backed: false,
+    auto_rules: [],
+  };
+  activeRead.resolve({ sessions: [fresh] });
+  await activeLoadPromise;
+
+  assert.deepEqual(driver.slots[0].value, [fresh]);
+  assert.equal(driver.slots[4].value, false);
+  assert.equal(driver.slots[7].value, 'decision failed');
+});
+
 // Mirrors the shared helper's contract: the evidence link may only name a case
 // belonging to a visible (agent-filtered) violation row. The real derivation is
 // covered against the compiled module in apiClient-regression.
@@ -790,6 +938,167 @@ test('skill metrics: a failed reload must not keep the previous report', async (
   assert.equal(driver.slots[7].value, 'boom', 'the error banner must explain the newest failure');
 });
 
+function renderSkillMetricsPage() {
+  const { calls, stubs } = deferredFetchStubs(['fetchSkillMetrics', 'fetchAgentNames']);
+  const driver = createHooksDriver();
+  const moduleStubs = {
+    '../i18n': { useI18n: () => ({ t: (key) => key }) },
+    recharts: {
+      ...componentStub('BarChart'), ...componentStub('Bar'), ...componentStub('XAxis'),
+      ...componentStub('YAxis'), ...componentStub('Tooltip'), ...componentStub('ResponsiveContainer'),
+    },
+    '../utils/apiClient': { ...stubs },
+    '../components/DateTimePicker': componentStub('DateTimePicker'),
+  };
+  const pageModule = loadPageModule('src/pages/SkillMetricsPage.tsx', moduleStubs, driver);
+  const page = pageModule.SkillMetricsPage;
+  assert.equal(typeof page, 'function', 'SkillMetricsPage must be a component');
+  const rendered = driver.render(page);
+  assert.equal(driver.slots[2].value, '', 'slot 2 must be agentName');
+  assert.deepEqual(driver.slots[3].value, [], 'slot 3 must be agents');
+  return { calls, driver, page, rendered };
+}
+
+test('skill metrics: switching to a range without the selected agent resets to all agents', async () => {
+  const { calls, driver, page, rendered: initial } = renderSkillMetricsPage();
+  let rendered = initial;
+
+  // Initial range offers alpha and beta; the user selects alpha.
+  const cleanup1 = rendered.effects[1]();
+  assert.equal(calls.fetchAgentNames.length, 1);
+  calls.fetchAgentNames[0].resolve(['alpha', 'beta']);
+  await settle();
+  rendered = driver.render(page);
+  const agentSelect = findElement(rendered.element, (node) => node.type === 'select');
+  assert.ok(agentSelect, 'the agent <select> must be rendered');
+  agentSelect.props.onChange({ target: { value: 'alpha' } });
+  assert.equal(driver.slots[2].value, 'alpha', 'sanity: alpha must be selected');
+
+  // Switching to a range whose agents exclude alpha must reset agentName to ''.
+  driver.slots[0].setter(1_000);
+  driver.slots[1].setter(2_000);
+  rendered = driver.render(page);
+  if (typeof cleanup1 === 'function') cleanup1();
+  rendered.effects[1]();
+  assert.equal(calls.fetchAgentNames.length, 2);
+  calls.fetchAgentNames[1].resolve(['beta']);
+  await settle();
+
+  assert.deepEqual(driver.slots[3].value, ['beta'], 'agents must update to the new range');
+  assert.equal(
+    driver.slots[2].value,
+    '',
+    'selected agent absent from the new range must reset to All agents',
+  );
+
+  // Re-rendering with the reconciled selection drives fetchSkillMetrics without agentName.
+  rendered = driver.render(page);
+  const updatedSelect = findElement(rendered.element, (node) => node.type === 'select');
+  assert.equal(updatedSelect.props.value, '', 'the rendered <select> must show All agents');
+  rendered.effects[0]();
+  assert.equal(calls.fetchSkillMetrics.length, 1);
+  assert.deepEqual(
+    calls.fetchSkillMetrics[0].args,
+    [1_000 * 1_000_000, 2_000 * 1_000_000, undefined, 'day'],
+    'subsequent fetchSkillMetrics must omit the removed agentName',
+  );
+});
+
+test('skill metrics: switching to a range with no agents resets the selected agent', async () => {
+  const { calls, driver, page, rendered: initial } = renderSkillMetricsPage();
+  let rendered = initial;
+
+  const cleanup1 = rendered.effects[1]();
+  calls.fetchAgentNames[0].resolve(['alpha']);
+  await settle();
+  rendered = driver.render(page);
+  const agentSelect = findElement(rendered.element, (node) => node.type === 'select');
+  agentSelect.props.onChange({ target: { value: 'alpha' } });
+  assert.equal(driver.slots[2].value, 'alpha', 'sanity: alpha must be selected');
+
+  driver.slots[0].setter(3_000);
+  driver.slots[1].setter(4_000);
+  rendered = driver.render(page);
+  if (typeof cleanup1 === 'function') cleanup1();
+  rendered.effects[1]();
+  calls.fetchAgentNames[1].resolve([]);
+  await settle();
+
+  assert.deepEqual(driver.slots[3].value, [], 'agents must update to empty list');
+  assert.equal(
+    driver.slots[2].value,
+    '',
+    'selected agent must reset to All agents when the new range has no agents',
+  );
+
+  rendered = driver.render(page);
+  const updatedSelect = findElement(rendered.element, (node) => node.type === 'select');
+  assert.equal(updatedSelect.props.value, '', 'the rendered <select> must show All agents');
+  rendered.effects[0]();
+  assert.equal(calls.fetchSkillMetrics.length, 1);
+  assert.deepEqual(
+    calls.fetchSkillMetrics[0].args,
+    [3_000 * 1_000_000, 4_000 * 1_000_000, undefined, 'day'],
+    'subsequent fetchSkillMetrics must omit agentName when the new range is empty',
+  );
+});
+
+test('skill metrics: a still-present agent stays selected and a stale range list cannot clobber it', async () => {
+  const { calls, driver, page, rendered: initial } = renderSkillMetricsPage();
+  let rendered = initial;
+
+  // Initial range populates alpha and the user selects it.
+  const cleanup0 = rendered.effects[1]();
+  calls.fetchAgentNames[0].resolve(['alpha']);
+  await settle();
+  rendered = driver.render(page);
+  const agentSelect = findElement(rendered.element, (node) => node.type === 'select');
+  agentSelect.props.onChange({ target: { value: 'alpha' } });
+  assert.equal(driver.slots[2].value, 'alpha', 'sanity: alpha must be selected');
+
+  // Range 1 fires a slow agent-list request that will resolve with a list lacking alpha.
+  driver.slots[0].setter(1_000);
+  driver.slots[1].setter(2_000);
+  rendered = driver.render(page);
+  if (typeof cleanup0 === 'function') cleanup0();
+  const cleanup1 = rendered.effects[1]();
+  assert.equal(calls.fetchAgentNames.length, 2);
+
+  // Range 2 supersedes Range 1 and still includes alpha.
+  driver.slots[0].setter(3_000);
+  driver.slots[1].setter(4_000);
+  rendered = driver.render(page);
+  if (typeof cleanup1 === 'function') cleanup1();
+  rendered.effects[1]();
+  assert.equal(calls.fetchAgentNames.length, 3);
+
+  // Range 2 resolves first with alpha present; Range 1 lands last without alpha.
+  calls.fetchAgentNames[2].resolve(['alpha', 'beta']);
+  calls.fetchAgentNames[1].resolve(['gamma']);
+  await settle();
+  await settle();
+
+  assert.deepEqual(
+    driver.slots[3].value,
+    ['alpha', 'beta'],
+    'stale range response must not overwrite the newer agent list',
+  );
+  assert.equal(
+    driver.slots[2].value,
+    'alpha',
+    'a still-present agent must remain selected and survive a stale range response',
+  );
+
+  rendered = driver.render(page);
+  rendered.effects[0]();
+  assert.equal(calls.fetchSkillMetrics.length, 1);
+  assert.deepEqual(
+    calls.fetchSkillMetrics[0].args,
+    [3_000 * 1_000_000, 4_000 * 1_000_000, 'alpha', 'day'],
+    'subsequent fetchSkillMetrics must retain the still-present agentName',
+  );
+});
+
 test('security overview: a failed card must not keep the previous range payload', async () => {
   const { calls, driver, rendered } = renderSecurityPage();
   const loadOverview = rendered.callbacks[1];
@@ -1215,6 +1524,90 @@ test('causal attribution: an unrecognized error hides raw API details behind a d
 
 const sameDeps = (a, b) =>
   a.length === b.length && a.every((dep, i) => Object.is(dep, b[i]));
+
+for (const [ebpfFails, logsFail] of [[false, false], [true, false], [false, true], [true, true]]) {
+  test(`agent sessions: independent sources survive ebpf failure=${ebpfFails}, log failure=${logsFail}`, async () => {
+    const driver = createHooksDriver();
+    const { calls, stubs } = deferredFetchStubs(['fetchSessions', 'fetchTrajectories']);
+    const t = (key) => key;
+    const page = loadPageModule('src/pages/AgentSessionsPage.tsx', {
+      'react-router-dom': { useNavigate: () => () => {} },
+      '../i18n': { useI18n: () => ({ t }), useLocaleTag: () => 'en-US' },
+      '../utils/apiClient': stubs,
+      '../utils/semanticSearchFilter': loadPageModule('src/utils/semanticSearchFilter.ts', {}),
+      '../utils/sessionModel': loadPageModule('src/utils/sessionModel.ts', {}),
+      '../components/CopyButton': componentStub('CopyButton'),
+    }, driver).AgentSessionsPage;
+    const ebpf = [{
+      session_id: 'ebpf-session', agent_name: 'fixture', model: 'fixture-model',
+      conversation_count: 1, total_input_tokens: 2, total_output_tokens: 3,
+      last_seen_ns: Date.now() * 1_000_000,
+    }];
+    const logs = [{
+      session_id: 'collected-session', agent_name: 'fixture', project: '/fixture',
+      model_name: 'fixture-model', num_steps: 1, total_prompt_tokens: 2,
+      total_completion_tokens: 3, collected_at_ns: Date.now() * 1_000_000,
+      start_time: null, end_time: null, is_subagent: false,
+      first_user_message: 'retained log prompt',
+    }];
+    const load = () => driver.render(page).callbacks[0]();
+    const respond = (failEbpf, failLogs) => {
+      const sessionCall = calls.fetchSessions.at(-1);
+      const logCall = calls.fetchTrajectories.at(-1);
+      if (failEbpf) sessionCall.reject(new Error('GenAI store unavailable'));
+      else sessionCall.resolve(ebpf);
+      if (failLogs) logCall.reject(new Error('collector unavailable'));
+      else logCall.resolve(logs);
+    };
+
+    const expectedIds = [!ebpfFails && 'ebpf-session', !logsFail && 'collected-session'].filter(Boolean).sort();
+    let loading = load();
+    respond(ebpfFails, logsFail);
+    await loading;
+    assert.deepEqual(driver.slots[0].value.map((row) => row.session_id).sort(), expectedIds,
+      'the initial query displays every source that succeeded');
+
+    // Populate the previous query first, then change source availability.
+    loading = load();
+    respond(false, false);
+    await loading;
+    loading = load();
+    respond(ebpfFails, logsFail);
+    await loading;
+
+    const tree = driver.render(page).element;
+    const rows = driver.slots[0].value;
+    assert.deepEqual(rows.map((row) => row.session_id).sort(), expectedIds.sort());
+    for (const id of expectedIds) {
+      assert.ok(findElement(tree, (node) => node.type === 'tr' && node.props.key === id),
+        `${id} remains in the visible table`);
+    }
+    assert.equal(driver.slots[1].value, false);
+    assert.equal(driver.slots[2].value, ebpfFails ? 'GenAI store unavailable' : null);
+    if (ebpfFails) {
+      assert.ok(elementText(tree).join('').includes('GenAI store unavailable'));
+    }
+
+    // An older healthy response must not replace a newer degraded result.
+    const older = load();
+    const oldEbpf = calls.fetchSessions.at(-1);
+    const oldLogs = calls.fetchTrajectories.at(-1);
+    loading = load();
+    respond(ebpfFails, logsFail);
+    await loading;
+    oldEbpf.resolve(ebpf);
+    oldLogs.resolve(logs);
+    await older;
+    assert.deepEqual(driver.slots[0].value.map((row) => row.session_id).sort(), expectedIds);
+    assert.equal(driver.slots[2].value, ebpfFails ? 'GenAI store unavailable' : null);
+
+    loading = load();
+    respond(false, false);
+    await loading;
+    assert.equal(driver.slots[0].value.length, 2);
+    assert.equal(driver.slots[2].value, null);
+  });
+}
 
 for (const [initialCount, refreshedCount, direction, expectedPage] of [
   [75, 20, '‹', 1],
@@ -2425,7 +2818,7 @@ async function semanticFilterScenario(mutation, outcome = 'success') {
   render();
   calls.fetchSessions[0].resolve(sessions());
   calls.fetchTrajectories[0].resolve(logs());
-  calls.fetchOptimizeConfig[0].resolve({ configured: true });
+  calls.fetchOptimizeConfig[0].resolve({ configured: outcome !== 'unconfigured' });
   await settle();
   let r = render();
   const input = findElement(
@@ -2435,11 +2828,11 @@ async function semanticFilterScenario(mutation, outcome = 'success') {
   input.props.onChange({ target: { value: 'find the widget' } });
   render();
   fire();
-  assert.equal(calls.semanticSearchSessions.length, 1);
+  assert.equal(calls.semanticSearchSessions.length, outcome === 'unconfigured' ? 0 : 1);
   const original = { results: [{ session_id: 'session-0', relevance: 'high', reason: 'fixture' }] };
   if (outcome === 'failure')
     calls.semanticSearchSessions[0].reject(new Error('fixture unavailable'));
-  else if (outcome !== 'pending')
+  else if (outcome !== 'pending' && outcome !== 'unconfigured')
     calls.semanticSearchSessions[0].resolve(outcome === 'empty' ? { results: [] } : original);
   await settle();
   r = render();
@@ -2495,6 +2888,8 @@ async function semanticFilterScenario(mutation, outcome = 'success') {
     spinner_visible: text.includes('AI ...'),
     displayed_session_ids: text.filter((v) => /^session-\d$/.test(v)),
     semantic_error: driver.slots[10].value,
+    failure_visible: text.includes('as.semanticSearchFailed'),
+    unavailable_visible: text.includes('as.semanticSearchUnavailable'),
   };
 }
 
@@ -2503,12 +2898,12 @@ for (const mutation of [
   'source_same_candidates',
   'range_same_candidates',
 ]) {
-  for (const outcome of ['success', 'empty', 'failure', 'pending']) {
+  for (const outcome of ['success', 'empty', 'failure', 'pending', 'unconfigured']) {
     test(`agent sessions: ${mutation} preserves ${outcome} ranking ownership`, async () => {
       const result = await semanticFilterScenario(mutation, outcome);
       assert.equal(
         result.requests,
-        1,
+        outcome === 'unconfigured' ? 0 : 1,
         'equivalent candidates must not incur another ranking request',
       );
       assert.equal(result.pending_timers, 0, 'no replacement search should be scheduled');
@@ -2521,8 +2916,12 @@ for (const mutation of [
       );
       assert.deepEqual(
         result.displayed_session_ids,
-        ['success', 'pending'].includes(outcome) ? ['session-0'] : [],
+        ['failure', 'unconfigured'].includes(outcome)
+          ? Array.from({ length: 6 }, (_, i) => `session-${i}`)
+          : ['success', 'pending'].includes(outcome) ? ['session-0'] : [],
       );
+      assert.equal(result.failure_visible, outcome === 'failure');
+      assert.equal(result.unavailable_visible, outcome === 'unconfigured');
     });
   }
 }
@@ -2762,5 +3161,180 @@ for (const outcome of ['success', 'failure']) {
       if (previousWindow === undefined) delete global.window;
       else global.window = previousWindow;
     }
+  });
+}
+
+// A resolve acknowledgement also retires reads started before that mutation.
+for (const { unresolvedOnly, readOutcome = 'success', actionOutcome = 'success', refresh = 'poll', toggleResolved = false, replacementFirst = false } of [
+  { unresolvedOnly: true },
+  { unresolvedOnly: false },
+  { unresolvedOnly: true, readOutcome: 'error' },
+  { unresolvedOnly: true, actionOutcome: 'failure' },
+  { unresolvedOnly: true, refresh: 'filter' },
+  { unresolvedOnly: true, refresh: 'filter', readOutcome: 'error' },
+  { unresolvedOnly: true, refresh: 'filter', toggleResolved: true },
+  { unresolvedOnly: false, refresh: 'filter', toggleResolved: true },
+  { unresolvedOnly: true, replacementFirst: true },
+]) {
+  test(`health resolve and older ${refresh}: unresolved=${unresolvedOnly}, read=${readOutcome}, action=${actionOutcome}, toggle=${toggleResolved}, replacementFirst=${replacementFirst}`, async () => {
+    const t = (key) => key;
+    const { calls, stubs } = deferredFetchStubs(['fetchInterruptions', 'resolveInterruption']);
+    const driver = createHooksDriver();
+    const module = loadPageModule('src/pages/AgentHealthPage.tsx', {
+      '../utils/apiClient': {
+        ...stubs,
+        fetchAgentHealth: async () => [],
+        fetchAgentProcessHealth: async () => ({ roots: [], agents: [] }),
+        deleteAgentHealth: async () => {}, restartAgentHealth: async () => {},
+        createCredentialBinding: async () => ({}),
+        fetchAgentProtectionPreview: async () => ({ paths: [] }),
+        fetchEnforcementBindings: async () => ({ bindings: [] }),
+        detachEnforcementBinding: async () => {},
+        fetchSecurityCases: async () => ({ data: { items: [], total: 0 } }),
+        fetchLatencyMetrics: async () => ({}),
+      },
+      '../i18n': { useI18n: () => ({ t }), useLocaleTag: () => 'en-US',
+        INTERRUPTION_TYPES: [], interruptionTypeKey: () => null },
+      '../utils/datetime': { formatNs: String },
+      '../constants/policyIds': { CREDENTIAL_POLICY_ID: 'policy' },
+      '../components/CacheDiagnosisPanel': { CacheDiagnosisPanel: () => null },
+    }, driver);
+    const page = driver.render(module.AgentHealthPage).element;
+    const section = findElement(page, (el) => el.type?.name === 'InterruptionSection');
+    assert.ok(section);
+    driver.slots.length = driver._memos.length = driver._callbackCache.length = 0;
+    const intervals = [];
+    const mounted = [];
+    const realSetInterval = global.setInterval;
+    const realClearInterval = global.clearInterval;
+    const render = () => {
+      const result = driver.render(section.type, section.props);
+      result.effects.forEach((effect, index) => {
+        const prev = mounted[index];
+        const deps = effect.__deps;
+        if (prev && deps.length === prev.deps.length
+            && deps.every((v, i) => Object.is(v, prev.deps[i]))) return;
+        prev?.cleanup?.();
+        global.setInterval = (cb) => { intervals.push(cb); return intervals.length; };
+        global.clearInterval = () => {};
+        try { mounted[index] = { deps, cleanup: effect() }; }
+        finally { global.setInterval = realSetInterval; global.clearInterval = realClearInterval; }
+      });
+      return result.element;
+    };
+    const rows = () => {
+      const found = [];
+      const visit = (node) => {
+        if (Array.isArray(node)) return node.forEach(visit);
+        if (!node || typeof node !== 'object') return;
+        if (node.type?.name === 'InterruptionEventRow') found.push(node);
+        visit(node.children);
+      };
+      visit(render());
+      return found;
+    };
+    const event = (id, resolved = false) => ({ interruption_id: id, resolved,
+      severity: 'high', interruption_type: 'loop', occurred_at_ns: 1,
+      call_id: null, detail: null });
+    render();
+    if (!unresolvedOnly) {
+      const checkbox = findElement(render(), (el) => el.type === 'input' && el.props.type === 'checkbox');
+      checkbox.props.onChange({ target: { checked: false } });
+      render();
+    }
+    calls.fetchInterruptions.at(-1).resolve([event('resolved-locally'), event('unrelated')]);
+    await settle();
+    const row = rows().find((el) => el.props.event.interruption_id === 'resolved-locally');
+    assert.ok(row);
+    // Render the real row with independent hook slots, then restore the parent.
+    const parentSlots = driver.slots.slice();
+    driver.slots.length = 0;
+    const rowTree = driver.render(row.type, row.props).element;
+    driver.slots.splice(0, driver.slots.length, ...parentSlots);
+    const resolveButton = findElement(rowTree, (el) => el.type === 'button'
+      && elementText(el).join('') === 'common.resolve');
+    assert.ok(resolveButton);
+    const oldWindow = global.window;
+    global.window = { confirm: () => true };
+    let action;
+    try { action = resolveButton.props.onClick(); }
+    finally { global.window = oldWindow; }
+    assert.deepEqual(calls.resolveInterruption.at(-1).args, ['resolved-locally']);
+    if (refresh === 'filter') {
+      const hours = findElement(render(), (el) => el.type === 'select' && el.props.value === 24);
+      assert.ok(hours);
+      hours.props.onChange({ target: { value: '1' } });
+      if (toggleResolved) {
+        const checkbox = findElement(render(), (el) => el.type === 'input' && el.props.type === 'checkbox');
+        checkbox.props.onChange({ target: { checked: !unresolvedOnly } });
+      }
+      render();
+    } else {
+      intervals.at(-1)();
+    }
+    const oldPoll = calls.fetchInterruptions.at(-1);
+    if (actionOutcome === 'failure') calls.resolveInterruption.at(-1).reject(new Error('fixture action failure'));
+    else calls.resolveInterruption.at(-1).resolve();
+    await action;
+    const replacement = calls.fetchInterruptions.at(-1);
+    const activeUnresolvedOnly = toggleResolved ? !unresolvedOnly : unresolvedOnly;
+    const freshEvents = [event('unrelated'), event('from-fresh-read')];
+    if (!activeUnresolvedOnly) freshEvents.unshift(event('resolved-locally', true));
+    if (actionOutcome === 'success') {
+      assert.notEqual(replacement, oldPoll, 'successful resolve must replace the invalidated read');
+      const params = replacement.args[0];
+      assert.equal(params.resolved, activeUnresolvedOnly ? false : undefined);
+      assert.equal(params.endNs - params.startNs, (refresh === 'filter' ? 1 : 24) * 3600 * 1_000_000_000,
+        'replacement must use the current time filter, even from an older row callback');
+      if (refresh === 'filter') {
+        assert.ok(elementText(render()).join('').includes('common.loading'),
+          'filter loading must wait for replacement data');
+      } else {
+        const immediate = rows().map((el) => el.props.event);
+        assert.ok(!immediate.some((e) => e.interruption_id === 'resolved-locally' && !e.resolved));
+        assert.equal(immediate.some((e) => e.interruption_id === 'resolved-locally' && e.resolved),
+          !activeUnresolvedOnly, 'all-events view must retain the resolved row immediately');
+      }
+      if (replacementFirst) {
+        replacement.resolve(freshEvents);
+        await settle();
+      }
+    } else {
+      assert.equal(replacement, oldPoll, 'failed resolve must not replace a valid read');
+    }
+    if (readOutcome === 'error') oldPoll.reject(new Error('fixture stale read error'));
+    else oldPoll.resolve([event('resolved-locally'), event('unrelated'), event('from-old-poll')]);
+    await settle();
+    if (actionOutcome === 'success' && !replacementFirst) {
+      if (refresh === 'filter') {
+        assert.ok(elementText(render()).join('').includes('common.loading'),
+          'a retired read must not finish replacement loading');
+      } else {
+        assert.ok(!rows().some((el) => el.props.event.interruption_id === 'from-old-poll'));
+      }
+      replacement.resolve(freshEvents);
+      await settle();
+    }
+    const after = rows().map((el) => el.props.event);
+    if (actionOutcome === 'failure') {
+      assert.ok(after.some((e) => e.interruption_id === 'resolved-locally' && !e.resolved));
+      assert.ok(after.some((e) => e.interruption_id === 'from-old-poll'), 'a failed action must not retire a valid read');
+    } else {
+      assert.ok(!after.some((e) => e.interruption_id === 'resolved-locally' && !e.resolved),
+        'an acknowledged resolve must survive an older read');
+      assert.ok(!after.some((e) => e.interruption_id === 'from-old-poll'));
+      assert.ok(after.some((e) => e.interruption_id === 'from-fresh-read'));
+      assert.equal(after.some((e) => e.interruption_id === 'resolved-locally' && e.resolved),
+        !activeUnresolvedOnly, 'all-events view must retain the resolved row');
+    }
+    assert.ok(!elementText(render()).join('').includes('fixture stale read error'));
+    if (refresh === 'filter') {
+      assert.ok(!elementText(render()).join('').includes('common.loading'), 'replacement filter load must settle');
+    }
+    assert.ok(after.some((e) => e.interruption_id === 'unrelated'));
+    intervals.at(-1)();
+    calls.fetchInterruptions.at(-1).resolve([event('new-arrival')]);
+    await settle();
+    assert.deepEqual(rows().map((el) => el.props.event.interruption_id), ['new-arrival']);
   });
 }

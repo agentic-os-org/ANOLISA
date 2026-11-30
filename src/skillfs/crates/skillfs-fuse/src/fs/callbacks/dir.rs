@@ -16,7 +16,41 @@ use crate::security::{
 };
 use crate::sys::errno;
 
+/// Only UTF-8 child names are addressable through the virtual namespace.
+fn named_entry(entry: std::fs::DirEntry) -> Option<(std::fs::DirEntry, String)> {
+    let name = entry.file_name().into_string().ok()?;
+    Some((entry, name))
+}
+
 impl SkillFs {
+    /// Names actually enumerated under the flat /skills directory. A secondary
+    /// skill can still be addressed directly even when absent from this list.
+    pub(in crate::fs) fn listed_skill_names(&self, sorted: bool) -> Vec<String> {
+        let mut names = self.primary_skill_names();
+        names.retain(|n| !is_reserved_lifecycle_name(n));
+        if self.staging_matcher.is_some() {
+            let store = self.store.read();
+            names.retain(|n| !self.store_entry_is_staging_private(&store, n));
+        }
+        if self.pending_install_controller.is_some() {
+            names.retain(|n| !self.is_pending_install(n));
+        }
+        if self.active_resolver.is_some() {
+            names.retain(|n| {
+                n == "skill-discover"
+                    || !matches!(self.resolve_skill_read(n), ReadResolution::Hidden)
+            });
+        }
+        if sorted {
+            names.sort();
+        }
+        // The generated discover entry is available even with an empty store.
+        if !names.iter().any(|n| n == "skill-discover") {
+            names.push("skill-discover".to_owned());
+        }
+        names
+    }
+
     pub(in crate::fs) fn readdir_dynamic(
         &mut self,
         req: &Request,
@@ -62,14 +96,13 @@ impl SkillFs {
                     (FUSE_ROOT_ID, FileType::Directory, "..".to_string()),
                 ];
                 if let Ok(dir_iter) = std::fs::read_dir(self.source_base()) {
-                    for entry in dir_iter.flatten() {
+                    for (entry, name) in dir_iter.flatten().filter_map(named_entry) {
                         if entry
                             .file_type()
                             .is_ok_and(|file_type| file_type.is_symlink())
                         {
                             continue;
                         }
-                        let name = entry.file_name().to_string_lossy().to_string();
                         // The ordinary view hides the same top-level entries
                         // the flat `/skills` listing hides (S3 reserved roots,
                         // I2 staging roots, D1.1 hidden skills).
@@ -106,34 +139,7 @@ impl SkillFs {
                 entries
             }
             PathType::SkillsDir => {
-                let mut skill_names = self.primary_skill_names();
-                // S3: lifecycle namespaces never appear in ordinary
-                // `/skills` listings. The store loader already skips
-                // hidden top-level directories, but defend in depth here
-                // in case a placeholder lands in the store via mkdir
-                // before the S3 mkdir gate fires.
-                skill_names.retain(|n| !is_reserved_lifecycle_name(n));
-                // I2: staging roots are installer-private workspaces,
-                // not skills. Hide them — and any store entry scanned
-                // out of a pre-seeded staging category — from the
-                // /skills listing. One guard covers the whole filter.
-                if self.staging_matcher.is_some() {
-                    let store = self.store.read();
-                    skill_names.retain(|n| !self.store_entry_is_staging_private(&store, n));
-                }
-                // Pending installs are hidden from discovery until
-                // completeness check passes and activation exists.
-                if self.pending_install_controller.is_some() {
-                    skill_names.retain(|n| !self.is_pending_install(n));
-                }
-                // D1.1: mirror the opendir filter so the dynamic
-                // fallback path also hides ledger-hidden skills.
-                if self.active_resolver.is_some() {
-                    skill_names.retain(|n| {
-                        n == "skill-discover"
-                            || !matches!(self.resolve_skill_read(n), ReadResolution::Hidden)
-                    });
-                }
+                let skill_names = self.listed_skill_names(false);
                 let skills_dir_ino = self.skills_dir_ino();
 
                 let mut entries: Vec<(u64, FileType, String)> = vec![
@@ -145,16 +151,6 @@ impl SkillFs {
                     let skill_path = self.skill_inode_path(name);
                     let skill_ino = self.inodes.readdir_ino(&skill_path);
                     entries.push((skill_ino, FileType::Directory, name.clone()));
-                }
-
-                if !skill_names.iter().any(|n| n == "skill-discover") {
-                    let discover_path = self.skill_inode_path("skill-discover");
-                    let discover_ino = self.inodes.readdir_ino(&discover_path);
-                    entries.push((
-                        discover_ino,
-                        FileType::Directory,
-                        "skill-discover".to_string(),
-                    ));
                 }
 
                 // L1: in in-place mode, the FUSE root IS the skills
@@ -193,8 +189,7 @@ impl SkillFs {
                     ];
                     let phys_dir = self.source_base().join(&skill_name);
                     if let Ok(dir_iter) = std::fs::read_dir(&phys_dir) {
-                        for entry in dir_iter.flatten() {
-                            let name = entry.file_name().to_string_lossy().to_string();
+                        for (entry, name) in dir_iter.flatten().filter_map(named_entry) {
                             if name == SKILL_META_DIR && !show_meta {
                                 continue;
                             }
@@ -239,8 +234,7 @@ impl SkillFs {
                             .skill_read_dir(&skill_name)
                             .unwrap_or_else(|| self.skill_physical_dir(&skill_name));
                         if let Ok(dir_iter) = std::fs::read_dir(&phys_dir) {
-                            for entry in dir_iter.flatten() {
-                                let name = entry.file_name().to_string_lossy().to_string();
+                            for (entry, name) in dir_iter.flatten().filter_map(named_entry) {
                                 if name == "SKILL.md" {
                                     continue;
                                 }
@@ -285,8 +279,7 @@ impl SkillFs {
                             (parent_ino, FileType::Directory, "..".to_string()),
                         ];
                         if let Ok(dir_iter) = std::fs::read_dir(&phys_dir) {
-                            for entry in dir_iter.flatten() {
-                                let name = entry.file_name().to_string_lossy().to_string();
+                            for (entry, name) in dir_iter.flatten().filter_map(named_entry) {
                                 let kind = dir_entry_file_type(&entry);
                                 let entry_path = format!("{}/{}", path, name);
                                 let entry_ino = self.inodes.readdir_ino(&entry_path);
@@ -349,8 +342,7 @@ impl SkillFs {
                         let mut listed: std::collections::HashSet<String> =
                             std::collections::HashSet::new();
                         if let Ok(dir_iter) = std::fs::read_dir(&phys_dir) {
-                            for entry in dir_iter.flatten() {
-                                let name = entry.file_name().to_string_lossy().to_string();
+                            for (entry, name) in dir_iter.flatten().filter_map(named_entry) {
                                 let kind = match self.grace_child_kind(
                                     &skill_name,
                                     &gate,
@@ -383,8 +375,7 @@ impl SkillFs {
                         if let Some(snapshot_dir) = gate.snapshot_dir.as_deref() {
                             let snap_dir = snapshot_dir.join(&relative_path);
                             if let Ok(dir_iter) = std::fs::read_dir(&snap_dir) {
-                                for entry in dir_iter.flatten() {
-                                    let name = entry.file_name().to_string_lossy().to_string();
+                                for (entry, name) in dir_iter.flatten().filter_map(named_entry) {
                                     if self.is_post_publish_grace_allowed(
                                         &skill_name,
                                         Some(&relative_path.join(&name)),
@@ -412,8 +403,7 @@ impl SkillFs {
                     (parent_ino, FileType::Directory, "..".to_string()),
                 ];
                 if let Ok(dir_iter) = std::fs::read_dir(self.source_base()) {
-                    for entry in dir_iter.flatten() {
-                        let name = entry.file_name().to_string_lossy().to_string();
+                    for (entry, name) in dir_iter.flatten().filter_map(named_entry) {
                         if !Self::is_inbox_skill_name_allowed(&name) {
                             continue;
                         }
@@ -447,8 +437,7 @@ impl SkillFs {
                 ];
                 match std::fs::read_dir(&phys_dir) {
                     Ok(dir_iter) => {
-                        for entry in dir_iter.flatten() {
-                            let name = entry.file_name().to_string_lossy().to_string();
+                        for (entry, name) in dir_iter.flatten().filter_map(named_entry) {
                             let kind = dir_entry_file_type(&entry);
                             let entry_path = format!("{}/{}", path, name);
                             let entry_ino = self.inodes.readdir_ino(&entry_path);
@@ -484,8 +473,7 @@ impl SkillFs {
                 ];
                 match std::fs::read_dir(&phys_dir) {
                     Ok(dir_iter) => {
-                        for entry in dir_iter.flatten() {
-                            let name = entry.file_name().to_string_lossy().to_string();
+                        for (entry, name) in dir_iter.flatten().filter_map(named_entry) {
                             let kind = dir_entry_file_type(&entry);
                             let entry_path = format!("{}/{}", path, name);
                             let entry_ino = self.inodes.readdir_ino(&entry_path);
@@ -507,8 +495,7 @@ impl SkillFs {
                     (parent_ino, FileType::Directory, "..".to_string()),
                 ];
                 if let Ok(dir_iter) = std::fs::read_dir(&phys_dir) {
-                    for entry in dir_iter.flatten() {
-                        let name = entry.file_name().to_string_lossy().to_string();
+                    for (entry, name) in dir_iter.flatten().filter_map(named_entry) {
                         let kind = dir_entry_file_type(&entry);
                         let entry_path = format!("{}/{}", path, name);
                         let entry_ino = self.inodes.readdir_ino(&entry_path);
@@ -538,8 +525,7 @@ impl SkillFs {
                     (parent_ino, FileType::Directory, "..".to_string()),
                 ];
                 if let Ok(dir_iter) = std::fs::read_dir(&phys_dir) {
-                    for entry in dir_iter.flatten() {
-                        let name = entry.file_name().to_string_lossy().to_string();
+                    for (entry, name) in dir_iter.flatten().filter_map(named_entry) {
                         let kind = dir_entry_file_type(&entry);
                         let entry_path = format!("{}/{}", path, name);
                         let entry_ino = self.inodes.readdir_ino(&entry_path);
@@ -557,14 +543,13 @@ impl SkillFs {
                     (parent_ino, FileType::Directory, "..".to_string()),
                 ];
                 if let Ok(dir_iter) = std::fs::read_dir(&phys_dir) {
-                    for entry in dir_iter.flatten() {
+                    for (entry, name) in dir_iter.flatten().filter_map(named_entry) {
                         if entry
                             .file_type()
                             .is_ok_and(|file_type| file_type.is_symlink())
                         {
                             continue;
                         }
-                        let name = entry.file_name().to_string_lossy().to_string();
                         let is_dir = entry.path().is_dir();
                         // Activation gating applies only to real nested
                         // skill leaves (directories with SKILL.md). Plain
@@ -644,8 +629,7 @@ impl SkillFs {
                     (parent_ino, FileType::Directory, "..".to_string()),
                 ];
                 if let Ok(dir_iter) = std::fs::read_dir(&phys_dir) {
-                    for entry in dir_iter.flatten() {
-                        let name = entry.file_name().to_string_lossy().to_string();
+                    for (entry, name) in dir_iter.flatten().filter_map(named_entry) {
                         if name == SKILL_META_DIR && !show_meta {
                             continue;
                         }
@@ -691,8 +675,7 @@ impl SkillFs {
                             (parent_ino, FileType::Directory, "..".to_string()),
                         ];
                         if let Ok(dir_iter) = std::fs::read_dir(&phys_dir) {
-                            for entry in dir_iter.flatten() {
-                                let name = entry.file_name().to_string_lossy().to_string();
+                            for (entry, name) in dir_iter.flatten().filter_map(named_entry) {
                                 let kind = dir_entry_file_type(&entry);
                                 let entry_path = format!("{}/{}", path, name);
                                 let entry_ino = self.inodes.readdir_ino(&entry_path);
@@ -727,8 +710,7 @@ impl SkillFs {
                             (parent_ino, FileType::Directory, "..".to_string()),
                         ];
                         if let Ok(dir_iter) = std::fs::read_dir(&phys_dir) {
-                            for entry in dir_iter.flatten() {
-                                let name = entry.file_name().to_string_lossy().to_string();
+                            for (entry, name) in dir_iter.flatten().filter_map(named_entry) {
                                 let kind = dir_entry_file_type(&entry);
                                 let entry_path = format!("{}/{}", path, name);
                                 let entry_ino = self.inodes.readdir_ino(&entry_path);
@@ -800,14 +782,13 @@ impl SkillFs {
                     Ok(dir_iter) => {
                         let mut phys_entries: Vec<_> = dir_iter.flatten().collect();
                         phys_entries.sort_by_key(|e| e.file_name());
-                        for entry in phys_entries {
+                        for (entry, name) in phys_entries.into_iter().filter_map(named_entry) {
                             if entry
                                 .file_type()
                                 .is_ok_and(|file_type| file_type.is_symlink())
                             {
                                 continue;
                             }
-                            let name = entry.file_name().to_string_lossy().to_string();
                             // The ordinary view hides the same top-level
                             // entries the flat `/skills` listing hides (S3
                             // reserved roots, I2 staging roots, D1.1 hidden
@@ -847,33 +828,7 @@ impl SkillFs {
                 (entries, dir_file)
             }
             PathType::SkillsDir => {
-                let mut skill_names = self.primary_skill_names();
-                // S3: lifecycle namespaces are hidden from ordinary
-                // `/skills` listings; mirror the `readdir_dynamic` filter
-                // so the snapshot taken at `opendir` cannot leak them
-                // even if a placeholder lands in the store later.
-                skill_names.retain(|n| !is_reserved_lifecycle_name(n));
-                // I2: staging roots — and store entries scanned out of
-                // a pre-seeded staging category — are hidden from the
-                // opendir snapshot. One guard covers the whole filter.
-                if self.staging_matcher.is_some() {
-                    let store = self.store.read();
-                    skill_names.retain(|n| !self.store_entry_is_staging_private(&store, n));
-                }
-                // Pending installs are hidden from opendir snapshot.
-                if self.pending_install_controller.is_some() {
-                    skill_names.retain(|n| !self.is_pending_install(n));
-                }
-                // D1.1: ledger-hidden skills are also dropped from the
-                // opendir snapshot so readdir cannot leak them.
-                // skill-discover is exempt — it is always virtual and
-                // visible.
-                if self.active_resolver.is_some() {
-                    skill_names.retain(|n| {
-                        n == "skill-discover"
-                            || !matches!(self.resolve_skill_read(n), ReadResolution::Hidden)
-                    });
-                }
+                let skill_names = self.listed_skill_names(true);
                 let skills_dir_ino = if self.in_place {
                     FUSE_ROOT_ID
                 } else {
@@ -888,24 +843,10 @@ impl SkillFs {
                     (FUSE_ROOT_ID, FileType::Directory, "..".to_string()),
                 ];
 
-                let mut sorted_names = skill_names;
-                sorted_names.sort();
-
-                for name in &sorted_names {
+                for name in &skill_names {
                     let skill_path = self.skill_inode_path(name);
                     let skill_ino = self.inodes.readdir_ino(&skill_path);
                     entries.push((skill_ino, FileType::Directory, name.clone()));
-                }
-
-                // Always include skill-discover
-                if !sorted_names.iter().any(|n| n == "skill-discover") {
-                    let discover_path = self.skill_inode_path("skill-discover");
-                    let discover_ino = self.inodes.readdir_ino(&discover_path);
-                    entries.push((
-                        discover_ino,
-                        FileType::Directory,
-                        "skill-discover".to_string(),
-                    ));
                 }
 
                 // L1: in in-place mode, the inbox lives next to the
@@ -943,8 +884,7 @@ impl SkillFs {
                     if let Ok(dir_iter) = std::fs::read_dir(&phys_dir) {
                         let mut phys_entries: Vec<_> = dir_iter.flatten().collect();
                         phys_entries.sort_by_key(|e| e.file_name());
-                        for entry in phys_entries {
-                            let name = entry.file_name().to_string_lossy().to_string();
+                        for (entry, name) in phys_entries.into_iter().filter_map(named_entry) {
                             if name == SKILL_META_DIR && !show_meta {
                                 continue;
                             }
@@ -1000,8 +940,7 @@ impl SkillFs {
                             let mut phys_entries: Vec<_> = dir_iter.flatten().collect();
                             phys_entries.sort_by_key(|e| e.file_name());
 
-                            for entry in phys_entries {
-                                let name = entry.file_name().to_string_lossy().to_string();
+                            for (entry, name) in phys_entries.into_iter().filter_map(named_entry) {
                                 if name == "SKILL.md" {
                                     continue;
                                 }
@@ -1048,8 +987,7 @@ impl SkillFs {
                         if let Ok(dir_iter) = std::fs::read_dir(&phys_dir) {
                             let mut phys_entries: Vec<_> = dir_iter.flatten().collect();
                             phys_entries.sort_by_key(|e| e.file_name());
-                            for entry in phys_entries {
-                                let name = entry.file_name().to_string_lossy().to_string();
+                            for (entry, name) in phys_entries.into_iter().filter_map(named_entry) {
                                 let kind = dir_entry_file_type(&entry);
                                 let entry_path = format!("{}/{}", path, name);
                                 let entry_ino = self.inodes.readdir_ino(&entry_path);
@@ -1119,8 +1057,7 @@ impl SkillFs {
                             let mut phys_entries: Vec<_> = dir_iter.flatten().collect();
                             phys_entries.sort_by_key(|e| e.file_name());
 
-                            for entry in phys_entries {
-                                let name = entry.file_name().to_string_lossy().to_string();
+                            for (entry, name) in phys_entries.into_iter().filter_map(named_entry) {
                                 let kind = match self.grace_child_kind(
                                     skill_name,
                                     &gate,
@@ -1157,8 +1094,7 @@ impl SkillFs {
                                 Err(_) => Vec::new(),
                             };
                             snap_entries.sort_by_key(|e| e.file_name());
-                            for entry in snap_entries {
-                                let name = entry.file_name().to_string_lossy().to_string();
+                            for (entry, name) in snap_entries.into_iter().filter_map(named_entry) {
                                 if self.is_post_publish_grace_allowed(
                                     skill_name,
                                     Some(&relative_path.join(&name)),
@@ -1188,8 +1124,7 @@ impl SkillFs {
                 if let Ok(dir_iter) = std::fs::read_dir(self.source_base()) {
                     let mut phys_entries: Vec<_> = dir_iter.flatten().collect();
                     phys_entries.sort_by_key(|e| e.file_name());
-                    for entry in phys_entries {
-                        let name = entry.file_name().to_string_lossy().to_string();
+                    for (entry, name) in phys_entries.into_iter().filter_map(named_entry) {
                         if !Self::is_inbox_skill_name_allowed(&name) {
                             continue;
                         }
@@ -1224,8 +1159,7 @@ impl SkillFs {
                     Ok(dir_iter) => {
                         let mut phys_entries: Vec<_> = dir_iter.flatten().collect();
                         phys_entries.sort_by_key(|e| e.file_name());
-                        for entry in phys_entries {
-                            let name = entry.file_name().to_string_lossy().to_string();
+                        for (entry, name) in phys_entries.into_iter().filter_map(named_entry) {
                             let kind = dir_entry_file_type(&entry);
                             let entry_path = format!("{}/{}", path, name);
                             let entry_ino = self.inodes.readdir_ino(&entry_path);
@@ -1260,8 +1194,7 @@ impl SkillFs {
                     Ok(dir_iter) => {
                         let mut phys_entries: Vec<_> = dir_iter.flatten().collect();
                         phys_entries.sort_by_key(|e| e.file_name());
-                        for entry in phys_entries {
-                            let name = entry.file_name().to_string_lossy().to_string();
+                        for (entry, name) in phys_entries.into_iter().filter_map(named_entry) {
                             let kind = dir_entry_file_type(&entry);
                             let entry_path = format!("{}/{}", path, name);
                             let entry_ino = self.inodes.readdir_ino(&entry_path);
@@ -1295,8 +1228,7 @@ impl SkillFs {
                     Ok(dir_iter) => {
                         let mut phys_entries: Vec<_> = dir_iter.flatten().collect();
                         phys_entries.sort_by_key(|e| e.file_name());
-                        for entry in phys_entries {
-                            let name = entry.file_name().to_string_lossy().to_string();
+                        for (entry, name) in phys_entries.into_iter().filter_map(named_entry) {
                             let kind = dir_entry_file_type(&entry);
                             let entry_path = format!("{}/{}", path, name);
                             let entry_ino = self.inodes.readdir_ino(&entry_path);
@@ -1329,14 +1261,13 @@ impl SkillFs {
                     Ok(dir_iter) => {
                         let mut phys_entries: Vec<_> = dir_iter.flatten().collect();
                         phys_entries.sort_by_key(|e| e.file_name());
-                        for entry in phys_entries {
+                        for (entry, name) in phys_entries.into_iter().filter_map(named_entry) {
                             if entry
                                 .file_type()
                                 .is_ok_and(|file_type| file_type.is_symlink())
                             {
                                 continue;
                             }
-                            let name = entry.file_name().to_string_lossy().to_string();
                             // A dot-prefixed directory with SKILL.md is never
                             // a managed Skill (the store loader skips hidden
                             // directories and the resolver refuses dot
@@ -1416,8 +1347,7 @@ impl SkillFs {
                     Ok(dir_iter) => {
                         let mut phys_entries: Vec<_> = dir_iter.flatten().collect();
                         phys_entries.sort_by_key(|e| e.file_name());
-                        for entry in phys_entries {
-                            let name = entry.file_name().to_string_lossy().to_string();
+                        for (entry, name) in phys_entries.into_iter().filter_map(named_entry) {
                             if name == SKILL_META_DIR && !show_meta {
                                 continue;
                             }
@@ -1465,8 +1395,7 @@ impl SkillFs {
                         if let Ok(dir_iter) = std::fs::read_dir(&phys_dir) {
                             let mut phys_entries: Vec<_> = dir_iter.flatten().collect();
                             phys_entries.sort_by_key(|e| e.file_name());
-                            for entry in phys_entries {
-                                let name = entry.file_name().to_string_lossy().to_string();
+                            for (entry, name) in phys_entries.into_iter().filter_map(named_entry) {
                                 let kind = dir_entry_file_type(&entry);
                                 let entry_path = format!("{}/{}", path, name);
                                 let entry_ino = self.inodes.readdir_ino(&entry_path);
@@ -1504,8 +1433,9 @@ impl SkillFs {
                             Ok(dir_iter) => {
                                 let mut phys_entries: Vec<_> = dir_iter.flatten().collect();
                                 phys_entries.sort_by_key(|e| e.file_name());
-                                for entry in phys_entries {
-                                    let name = entry.file_name().to_string_lossy().to_string();
+                                for (entry, name) in
+                                    phys_entries.into_iter().filter_map(named_entry)
+                                {
                                     let kind = dir_entry_file_type(&entry);
                                     let entry_path = format!("{}/{}", path, name);
                                     let entry_ino = self.inodes.readdir_ino(&entry_path);

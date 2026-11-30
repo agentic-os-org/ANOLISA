@@ -1,11 +1,64 @@
 import type { DatabaseSync } from "node:sqlite";
 
+const FTS_UPDATE_TRIGGER_SQL = `CREATE TRIGGER messages_au AFTER UPDATE ON messages
+  WHEN old.message_id IS NOT new.message_id OR old.content IS NOT new.content
+  BEGIN
+    INSERT INTO messages_fts(messages_fts, rowid, content)
+      VALUES('delete', old.message_id, old.content);
+    INSERT INTO messages_fts(rowid, content)
+      VALUES (new.message_id, new.content);
+  END`;
+
 function columnExists(db: DatabaseSync, table: string, column: string): boolean {
   const rows = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
   return rows.some((r) => r.name === column);
 }
 
+function upgradeFtsUpdateTrigger(db: DatabaseSync): void {
+  const trigger = db.prepare(
+    "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'messages_au'",
+  ).get() as { sql: string } | undefined;
+  // Keep ordinary archive opens read-only with respect to the trigger schema.
+  if (trigger?.sql === FTS_UPDATE_TRIGGER_SQL) return;
+
+  db.exec("SAVEPOINT selective_claw_fts_update");
+  try {
+    db.exec("DROP TRIGGER IF EXISTS messages_au");
+    db.exec(FTS_UPDATE_TRIGGER_SQL);
+    db.exec("RELEASE selective_claw_fts_update");
+  } catch (error) {
+    try {
+      db.exec("ROLLBACK TO selective_claw_fts_update");
+      db.exec("RELEASE selective_claw_fts_update");
+    } catch (cleanupError) {
+      console.warn(
+        "[selective-claw] FTS trigger upgrade failed; cleanup also failed",
+        cleanupError,
+      );
+    }
+    throw error;
+  }
+}
+
 export function runMigrations(db: DatabaseSync): void {
+  // Schema presence is the migration marker, so it must commit with its data.
+  // A savepoint also preserves transactions owned by the caller.
+  db.exec("SAVEPOINT selective_claw_migrate");
+  try {
+    migrate(db);
+    db.exec("RELEASE selective_claw_migrate");
+  } catch (error) {
+    try {
+      db.exec("ROLLBACK TO selective_claw_migrate");
+      db.exec("RELEASE selective_claw_migrate");
+    } catch (cleanupError) {
+      console.warn("[selective-claw] migration rollback failed", cleanupError);
+    }
+    throw error;
+  }
+}
+
+function migrate(db: DatabaseSync): void {
   db.exec(`
     CREATE TABLE IF NOT EXISTS messages (
       message_id      INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -27,6 +80,7 @@ export function runMigrations(db: DatabaseSync): void {
   ).get();
 
   if (!ftsExists) {
+    db.exec("SAVEPOINT selective_claw_fts");
     try {
       db.exec(`
         CREATE VIRTUAL TABLE messages_fts USING fts5(
@@ -44,16 +98,19 @@ export function runMigrations(db: DatabaseSync): void {
           INSERT INTO messages_fts(messages_fts, rowid, content) VALUES('delete', old.message_id, old.content);
         END;
 
-        CREATE TRIGGER messages_au AFTER UPDATE ON messages BEGIN
-          INSERT INTO messages_fts(messages_fts, rowid, content) VALUES('delete', old.message_id, old.content);
-          INSERT INTO messages_fts(rowid, content) VALUES (new.message_id, new.content);
-        END;
+        ${FTS_UPDATE_TRIGGER_SQL};
 
         INSERT INTO messages_fts(messages_fts) VALUES('rebuild');
       `);
+      db.exec("RELEASE selective_claw_fts");
     } catch {
-      // FTS5 not available in this SQLite build — full-text search will be unavailable
+      // Optional FTS may be unavailable. Remove every partial installation so
+      // table existence cannot prevent a complete retry on the next startup.
+      db.exec("ROLLBACK TO selective_claw_fts");
+      db.exec("RELEASE selective_claw_fts");
     }
+  } else {
+    upgradeFtsUpdateTrigger(db);
   }
 
   if (!columnExists(db, "messages", "turn_seq")) {

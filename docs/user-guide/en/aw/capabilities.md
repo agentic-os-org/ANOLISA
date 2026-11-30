@@ -21,6 +21,17 @@ from the application's native boundaries. The application adopts the returned
 `turn.stop` decision before allowing the turn to end.
 [Runtime SDK integration](../../../developer-guide/en/aw/deployment/native-sdk.md#framework-free-integration)
 
+Python applications using an SDK build that includes `aw_sdk.profile_source` can
+declare call sites for `session.start`, `input.submit`, `tool.before`, `tool.after`,
+`turn.stop` and `session.end`. `ProfileSource.probe()` checks the profile and rejects
+unsupported events. Call `install()` and `verify()`, then await `activate()` for a
+direct connection or use `cooperative=True` with `aw connect --sdk-pid`. Bind each
+business request with `async with profile.request()` or pass its existing SDK session.
+Use iterator call shapes for lazy results. A buffered stream delivers the checked
+items only. Tool inputs require a JSON object or its JSON string encoding. Writable
+paths traverse built-in dictionaries, lists and tuples. Stored object attributes
+remain available for read-only mappings.
+
 ## Hook support matrix
 
 ✓ Declared with contract coverage; × unsupported. Most Adapters replace authorized text slots while preserving native envelopes and failure status. Codex has a narrower model-text contract described below.
@@ -47,7 +58,9 @@ Qoder CLI has no failed-tool Post callback integration. Codex CLI 0.163.0 and
 PostToolUse with Code Mode disabled
 and no peer PostToolUse Hooks; this does not protect prior capture, telemetry or
 Hook failures. Local app-server stdio has the same verified effects when its
-trusted client keeps thread and turn cwd and configuration unchanged. See the
+trusted client keeps thread and turn cwd and configuration unchanged. The 0.166.0
+gateway launch enforces fresh fixed-cwd threads and supports a separate credential
+check at model egress. Shell and MCP notifications can contain raw output. See the
 [Codex guide](../../../developer-guide/en/aw/agents/codex.md). See each Agent
 page for result types and callback limits.
 Required Codex `tool.before` rejects other native PreToolUse Hooks because they
@@ -82,6 +95,29 @@ See [PII policy setup](security.md#check-tool-pii-with-qoder-sdk-or-qwenpaw) and
 Qoder SDK foreground `Read` text results support PII replacement of file content while preserving file metadata. Image and other non-text Read results require separate acceptance.
 
 Qoder SDK 1.0.57 / Worker 1.1.81 also supports a required final result gate for one foreground Bash Query on Linux arm64/x64. It checks post-Hook text before native request encoding; unsupported transports, extra context turns and runtime builds fail closed. See [setup and scope](../../../developer-guide/en/aw/agents/qoder-sdk.md#final-tool-result-gate).
+
+### 16-Hook coverage by Agent
+
+Legend: `o` observe, `b` block, `ri` replace_input, `rr` replace_result, `a` ask, `×` unsupported.
+
+Generated from [tests/regression-matrix.json](../../../../src/aw/tests/regression-matrix.json); it shows declared default profiles, not conditional profiles or native-adoption certification.
+`runtime.observed`, `runtime.exited` and `coverage.changed` are produced by AW (Service/AgentSight), not by Agent adapters, and are therefore not listed.
+
+<!-- aw-hook-coverage:start -->
+| Agent | `session.start` | `input.submit` | `tool.before` | `tool.after` | `permission.request` | `compact.before` | `compact.after` | `subagent.start` | `subagent.stop` | `turn.stop` | `session.end` | `model.before_request` | `security.violation` |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `agentscope` | × | o b | o b ri | o rr | × | × | × | × | × | o | × | × | × |
+| `claude-sdk` | o | o b | o b ri | o rr | × | × | × | × | × | o b | o | × | × |
+| `codex` | o | o b | o b | o rr | × | × | × | × | × | o | × | × | × |
+| `deepseek-harness` | o | o b | o b | o rr | × | × | × | × | × | o | × | × | o b |
+| `hermes` | o | o b | o b ri | o rr | × | × | × | × | × | o | o | × | × |
+| `openclaw` | o | × | o b | o rr | × | × | × | × | × | o | o | × | × |
+| `pi` | o | o b | o b ri | o rr | × | × | × | × | × | o | o | × | × |
+| `qoder` | o | o b | o b ri | o rr | × | × | × | × | × | × | o | × | × |
+| `qoder-sdk` | o | o b | o b ri | o rr | × | × | × | × | × | × | o | × | × |
+| `qwenpaw` | × | o b | o b ri | o rr | × | × | × | × | × | o | × | × | × |
+| `sdk` | o | o b | o b ri | o rr | × | × | × | × | × | o b | o | × | × |
+<!-- aw-hook-coverage:end -->
 
 ## Lifecycle boundaries
 
@@ -211,10 +247,12 @@ are outside the final-input guarantee. See [native configuration](../../../devel
 
 ## Boundaries
 
+- DeepSeek Harness 0.2.1-rc.5 can mask both foreground bash stdout copies and withhold the entire result on a strict output fault before tool observers and model delivery. [DeepSeek Harness](../../../developer-guide/en/aw/agents/deepseek-harness.md)
+- Hermes 0.23.1 at the verified revision supports `tool.after` with `on_error: withhold_result`. A failed strict check replaces the model-bound result with `AW result withheld` before it enters tool history. Earlier tool side effects persist.
 - Ordinary Qoder SDK and QwenPaw accept Post failure action `withhold_result`, withholding delivery and stopping subsequent dispatch. Existing tool side effects remain.
 - AgentScope 2.0.6+ accepts Post failure action `withhold_result` for tool.after: a failed strict check replaces the unchecked native result with an error-state placeholder at the end of the middleware chain, so other after hooks still observe the original result. Admitted only when the bridge supports result replacement.
 - Pi managed tool.after steps with `on_error: report` keep the checked original result when a Provider or transport fault occurs, and the same session continues with its next prompt. Before-tool faults, post-tool `block`/`withhold_result` faults, cancellation, identity and cleanup failures still stop the task. Input refusal and blocking input-check faults reject that prompt and allow another prompt after cleanup.
-- Claude SDK resident `tool.after` steps with `on_error: report` keep the original result and continue model calls for audited, recoverable Provider failures. This covers native HTTP MCP text and `structuredContent` results and built-in tools such as Bash; managed SDK MCP retains its existing recovery. The same client accepts another task after callbacks drain. Identity/scope failures, cancellation, lifecycle/cleanup failures, before-Hook failures, invalid native responses, unknown transport details and audit failures remain fail-stop. `on_error: block` and native security denial retain their blocking semantics. See [resident deployment](../../../developer-guide/en/aw/deployment/resident.md) for the recoverable categories. Post checks cannot undo an executed tool.
+- Claude SDK resident `tool.after` steps with `on_error: report` keep the original result and continue model calls for audited, recoverable Provider failures. This covers native HTTP MCP text and `structuredContent` results and built-in tools such as Bash. An unconfirmed pre-tool check denies the affected call. Managed SDK MCP converts invalid handler results to tool errors before `tool.after`. The same client accepts another task after callbacks drain. Identity/scope failures, cancellation, lifecycle/cleanup failures, invalid native responses, unknown transport details and audit failures remain fail-stop. `on_error: block` and native security denial retain their blocking semantics. See [resident deployment](../../../developer-guide/en/aw/deployment/resident.md) for the recoverable categories. Post checks cannot undo an executed tool.
 - The Hook matrix lists the public Provider events and effects for each Adapter. Use the lifecycle boundaries above to select a supported launch mode for session and turn events.
 - AW enforces policy through native Hooks. Deploy OS sandbox isolation separately.
 

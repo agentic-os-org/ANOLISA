@@ -384,10 +384,10 @@ Python SDK 分为两层。`anolisa-tokenless` 包开放通用 `TokenlessSdk`、�
 | 能力 | 当前代码实际执行的行为 | 重要边界 |
 |------|------------------------|----------|
 | Schema 压缩 | 移除 `title` 和 `examples`，删除描述中的围栏代码和行内代码，合并空白并截断描述 | Common BeforeModel 在没有 Marker 授权恢复时透传有损变换；OpenCode 逐工具路径和直接 CLI 仍会压缩（Qwen Code 会跳过声明的事件） |
-| Content-aware 响应压缩 | 成功的 PostTool JSON 路由给 `JsonCompressor`；已识别的成功构建/测试/包安装输出路由给 `BuildLogCompressor`，用于 SGR 清理、无需恢复的 pnpm、Maven、Gradle 和 CTest 布局压紧和可恢复进度缩减；CSV/TSV 路由给 `TabularCompressor`；支持的搜索列表交给 `SearchResultsCompressor`；HTML 页面、Git Diff 与浏览器无障碍快照由各自领域处理，完整原文经 Stash 可取回；只接受端到端更小的结果 | 其他内容域与 Tool Error 透传；可恢复缩减需要受 Marker 授权的 Framework 恢复或受支持的 Marker 命令路径 |
+| Content-aware 响应压缩 | 成功的或携带 `exit_code` 的失败 PostTool JSON 路由给 `JsonCompressor`；已识别的成功或携带 `exit_code` 失败构建/测试/包安装输出路由给 `BuildLogCompressor`，用于 SGR 清理、无需恢复的 pnpm、Maven、Gradle、CTest、CMake/Ninja 与 C/C++ 编译命令行布局压紧和可恢复进度缩减（错误状态启用 `DiagnosticFailure` 模式）；CSV/TSV 路由给 `TabularCompressor`；支持的搜索列表交给 `SearchResultsCompressor`；HTML 页面、Git Diff 与浏览器无障碍快照由各自领域处理（HTML 与浏览器快照排除错误状态），完整原文经 Stash 可取回；只接受端到端更小的结果 | 其他内容域透传；未携带 `exit_code` 的 Tool Error 同样透传，仅在宿主显式传入 `exit_code` 时才进入 Level E1 硬退出/短错误透传或经 `FactInvariantGuard` 守卫的 Level E2 压缩（任一类别超过 256 锚点或丢失诊断事实即回滚）；可恢复缩减需要受 Marker 授权的 Framework 恢复或受支持的 Marker 命令路径 |
 | 搜索路径共享 | 在带行号的 API 搜索记录（含 Claude 原生 Grep）及已识别的原生 Shell 搜索中共享连续路径，或在命令与 API 的纯路径列表中共享目录前缀；保留全部已收到记录 | 默认开启；要求文本替换和更小的字节可逆视图；文件读取跳过路径列表策略 |
 | TOON 编码 | 编码 JSON；估算 Token 没有下降时保留 JSON 输入 | 宿主支持文本替换时替换原文；无替换能力的宿主透传 |
-| 命令重写 | 有匹配规则时使用 RTK 改写，再向框架提交通过 `tokenless rtk` 执行的 Shell 输入 | 已识别的构建/测试命令，以及直接或经内置 Wrapper 调用的 `find`、`head`、`tail`、`grep`、`rg`，使整条命令保持原生形式；关闭搜索路径共享不会恢复这些调用的改写；RTK 自定义 Wrapper 前缀不在此保护范围 |
+| 命令重写 | 有匹配规则时使用 RTK 改写，再向框架提交通过 `tokenless rtk` 执行的 Shell 输入 | 当宿主的 `post_tool_replacement` 能力允许时，已识别的构建/测试命令（默认 `full_retrievable`）以及直接或经内置 Wrapper 调用的 `find`、`head`、`tail`、`grep`、`rg`（`full_retrievable` 或 `lossless_only`）使整条命令保持原生形式；声明为 `none` 时关闭上述豁免并恢复 RTK 改写（仅关闭搜索路径共享不会恢复改写）；RTK 自定义 Wrapper 前缀不在此保护范围 |
 | Tool Ready | 旧版调用前能力，用于检查声明的二进制、版本、配置、权限和可选依赖 | 已硬关闭；不会检查、修复或阻断工具调用 |
 | Stash | 保存因字符串、数组、深度或 Schema 描述截断而省略的内容、Record Reduction 背后的完整原始数组，被省略的 Build Log 进度区间 | 默认 TTL 一小时、最多 10,000 个有效条目；JSON 字段名称和空值本身不会触发 Stash 写入 |
 
@@ -446,7 +446,7 @@ Adapter 不会压缩每一次工具结果。以响应压缩为例，只有以下
 2. Read/Glob/LSP/NotebookRead 等文件内容工具及别名保留原文。Claude Code 原生 `Grep` 的无上下文 content 模式结果可以使用无损搜索路径共享。非文件来源的命令和 API 结果也可按内容共享纯路径列表，不扩大文件读取的适用范围（见[控制搜索路径共享](#控制搜索路径共享)）。
 3. 响应长度达到最小阈值。Core 在共享响应 Hook、OpenClaw 和 Hermes 路径上跳过短于 200 字符的响应。长度按字符数而非字节数计算。
 4. 内容命中受支持的压缩域。按阈值截断的响应压缩只处理 JSON 对象和数组；纯文本只有命中匹配的文本压缩器才会被压缩，且各路径可触发的压缩器不同：
-   - **4a. 共享响应 Hook 路径**：到达时不是 JSON 的纯文本会交给内容感知的文本压缩（构建/测试日志的终端输出清理与进度缩减、CSV/TSV 表格压紧、API 记录、已识别 Shell 搜索及非文件来源命令/API 路径列表的搜索路径共享、HTML 页面转写，以及恢复通道可用时默认开启的 Git Diff 上下文裁剪和浏览器快照重编码），见[Adapter 处理规则](framework-integration.md#adapter-处理规则)；表格的具体规则见 [CSV/TSV 压紧保留完整表格](#csvtsv-压紧保留完整表格)，搜索的规则见[控制搜索路径共享](#控制搜索路径共享)。对 Shell 工具，Hook 会先拆出信封中的主文本字段（`stdout` 或 `stderr`，至少 200 字符，Cosh-NG 结构化对象信封仍为 2,000 字符；以 `diff --git` 开头的 Bash `stdout` 不受该下限限制）送入文本槽位，压缩后再回填到同形状的信封中。Qoder 原生 Bash 始终选择字符串 `stdout`，包括较短或为空的值；`stderr` 及其他字段保持不变。独立的 `stderr` 字段不压缩，也不生成检索标记。真实 Qoder 1.1.78 Bash 探针中，进程 stderr 合并进入 `stdout`；失败命令保留错误文本且未调用 PostToolUse。空 Hook 响应表示不替换，不表示工具结果为空。
+   - **4a. 共享响应 Hook 路径**：到达时不是 JSON 的纯文本会交给内容感知的文本压缩（构建/测试日志的终端输出清理、诊断错误日志压缩与进度缩减、CSV/TSV 表格压紧、API 记录、已识别 Shell 搜索及非文件来源命令/API 路径列表的搜索路径共享、HTML 页面转写，以及恢复通道可用时默认开启的 Git Diff 上下文裁剪和浏览器快照重编码），见[Adapter 处理规则](framework-integration.md#adapter-处理规则)；表格的具体规则见 [CSV/TSV 压紧保留完整表格](#csvtsv-压紧保留完整表格)，搜索的规则见[控制搜索路径共享](#控制搜索路径共享)。对 Shell 工具，Hook 会转发 `exit_code`，先拆出信封中的主文本字段（`stdout` 或 `stderr`，至少 200 字符，Cosh-NG 结构化对象信封仍为 2,000 字符；以 `diff --git` 开头的 Bash `stdout` 不受该下限限制）送入文本槽位，压缩后再回填到同形状的信封中；带 `exit_code` 的可替换纯字符串失败结果也会送入 Core 做错误日志压缩。Qoder 原生 Bash 始终选择字符串 `stdout`，包括较短或为空的值；`stderr` 及其他字段保持不变。千问办公会转发 `exit_code`，并在具有净收益时把本地同级 `[stderr]`/`[stdout]` 与 `[exit code: N]` 组合为单文本替换。真实 Qoder 1.1.78 Bash 探针中，进程 stderr 合并进入 `stdout`；失败命令保留错误文本且未调用 PostToolUse。空 Hook 响应表示不替换，不表示工具结果为空。
    - **4b. OpenClaw**：纯字符串、或内容恰好是单个合法文本块的 `toolResult` 消息走可替换的文本路径。其余 `toolResult`（多个文本块、图片块、空或无效 content）原样跳过——Plugin 直接返回、不调用 Core，这类结果既不压缩也不产生统计。非 `toolResult` 的对象和数组——包括 `{"stdout": ...}` 这类 Shell 信封——整体作为结构化 JSON 传给 Core 且禁用文本替换，信封保持顶层结构，只适用 JSON 域压缩。
    - **4c. Hermes**：对 Shell 工具，Hermes 会拆出信封中的 `output` 字段，把该文本送入 Core 并允许替换，压缩后再回填到同一信封；其他工具的结果直接传递。
 
@@ -559,14 +559,14 @@ Generic 进度。该回退报告 `retrievable` 并保留恢复指令；没有恢
 
 仅完整且已识别的记录可以压缩。每块上限为 256 条记录、64 KiB，超限块整体保留。
 每个结果最多应用 256 次编辑；达到上限后保留已完成的编辑，其余后缀保持原样。
-结果中任何单条记录超过 64 KiB 时，禁用该结果的 Maven 编辑。含 CR 的记录在 SGR 清理后
+结果中任何单条记录超过 64 KiB 时，仅关闭当前活动范围，不禁用其余有效块的 Maven 编辑。含 CR 的记录在 SGR 清理后
 逐字节保留，压缩块不得跨越它们。严格验证的传输重绘只维持当前识别范围，不进行压缩。
 警告、异常、畸形记录及未知文本关闭该范围；仅完整插件阶段、模块标题或三行测试标题能
 重新开启。下载样式文本或空行不能重新开启未知范围。带凭据、查询参数、片段或百分号转义的
 URL 不在初版下载语法内，保持原样。已经压缩的结果不会再次处理。
 
 每块及完整候选都必须同时减少字符数和估算 token 数。Runtime 和适配层现有的大小、状态、
-来源及替换保护继续生效，Tool Error 保持原始输出。Maven 命令保留当前 PreTool RTK 行为；
+来源及替换保护继续生效：除非宿主显式传入 `exit_code`（进入 Level E1 透传或经事实守卫的 Level E2 压缩），否则 Tool Error 保持原始输出。Maven 命令保留当前 PreTool RTK 行为；
 本功能不新增命令改写豁免，也不从 PostTool 调用 RTK。本地语料与适配层回放结果不能证明
 真实 Agent、完整任务或账单收益。
 
@@ -582,7 +582,7 @@ JSON 头部开始；将后续每行的 TAB 分隔字段按模板编号与字面�
 `> Task :... FAILED` 头、编译与构建告警、弃用提示及异常堆栈均在原位保留纯文本。全部采用
 CRLF 换行、含非 SGR 控制字符、位于 Markdown 代码围栏内，或无法同时减少字符数与估算
 token 数的输出保持原样；若没有可应用的 Gradle 布局编辑，带命令或退出码锚点的日志在 Stash
-与恢复通道可用时仍可使用既有的 `retrievable` 通用进度缩减。`Tool Error` 继续保持原文，
+与恢复通道可用时仍可使用既有的 `retrievable` 通用进度缩减。除非宿主显式传入 `exit_code`（进入 Level E1 透传或经事实守卫的 Level E2 压缩），否则 `Tool Error` 继续保持原文；
 PreTool RTK 命令改写行为不变。
 
 ### CTest 测试输出
@@ -598,13 +598,19 @@ SGR 颜色清理后逐字还原串行 `Start`/结果成对行（`SP`、`SK`、`S
 缩进的 `The following tests FAILED:` / `did not run:` 汇总行、全部采用 CRLF 换行、含非
 SGR 控制字符、位于 Markdown 代码围栏内，或无法同时减少字符数与估算 token 数的输出均保持原样；
 若没有可应用的 CTest 布局编辑，带命令或退出码锚点的日志在 Stash 与恢复通道可用时仍可使用既有的
-`retrievable` 通用进度缩减。`Tool Error` 继续保持原文，PreTool RTK 命令改写行为不变。
+`retrievable` 通用进度缩减。除非宿主显式传入 `exit_code`（进入 Level E1 透传或经事实守卫的 Level E2 压缩），否则 `Tool Error` 继续保持原文；PreTool RTK 命令改写行为不变。
 
 ### CMake 与 Ninja 构建输出
 
 已识别的成功 Ninja（`[k/N] <action>`）与非冗长 CMake Unix Makefiles（`[PPP%] <action>`）构建进度输出会通过现有 PostTool 内容路由压紧连续的编译、链接、符号链接、目标完成、代码生成及 Qt AutoMOC/UIC/RCC 进度行，沿用 `build_log_reduction` 操作并报告 `lossless`，无需恢复能力且不写入 Stash。压缩块以 `CMake/Ninja templates (id<TAB>fields; interleave with literals): ` 与包含模板字面量及行数的 JSON 头部开始；将后续每行的步数/百分比字段及目标短名按模板编号与字面量交错拼接，即可在既有 SGR 颜色清理后按原顺序逐字还原每条步数、动态 `/total`、空格对齐百分比、目标路径与扩展名后缀。
 
-`FAILED:`、`ninja: build stopped:`、自定义 `[k/N]` / `[PPP%]` 计数步骤、编译器告警/错误/注释诊断、源码摘录、全部采用 CRLF 换行、含非 SGR 控制字符、位于 Markdown 代码围栏内，或无法同时减少字符数与估算 token 数的块均在原位保持原文。手写 `Makefile` 继续沿用既有 `Make` 路由，`Make VERBOSE=1` 编译命令行亦不进入该无损布局通道；在开启 Stash 与恢复通道时，混合输出会在已压紧的 CMake/Ninja 块、自定义计数步骤、Markdown 代码围栏与含非 SGR 控制字符行之外保留既有的可恢复常规省略（包括 `Make`、`Cargo` 等评分格式以及带命令/退出码锚点的 `Generic` 通用进度缩减），合并配置与构建等未命中 `CmakeBuild` 头部检测的输出同样继续支持带锚点的 `Generic` 缩减。`Tool Error` 继续保持原文，PreTool RTK 命令改写行为不变。
+`FAILED:`、`ninja: build stopped:`、自定义 `[k/N]` / `[PPP%]` 计数步骤、编译器告警/错误/注释诊断、源码摘录、全部采用 CRLF 换行、含非 SGR 控制字符、位于 Markdown 代码围栏内，或无法同时减少字符数与估算 token 数的块均在原位保持原文。手写短 `Makefile` 继续沿用既有 `Make` 路由，而 `VERBOSE=1`、`ninja -v` 与 GNU Make `V=1` 编译命令行会由同一统一的 `BuildSteps` Stage 1 规划器按不重叠块级区间压紧；在开启 Stash 与恢复通道时，混合输出会在已压紧的模板块、自定义计数步骤、Markdown 代码围栏与含非 SGR 控制字符行之外保留既有的可恢复常规省略（包括 `Make`、`Cargo` 等评分格式以及带命令/退出码锚点的 `Generic` 通用进度缩减），合并配置与构建等未命中 `BuildSteps` 头部检测的输出同样继续支持带锚点的 `Generic` 缩减。除非宿主显式传入 `exit_code`（进入 Level E1 透传或经事实守卫的 Level E2 压缩），否则 `Tool Error` 继续保持原文；PreTool RTK 命令改写行为不变。
+
+### C/C++ 编译命令行输出
+
+已识别的 CMake `VERBOSE=1`、Ninja `-v` 与原生 GNU Make `V=1` 编译命令行输出（匹配 `cc`、`gcc`、`c++`、`g++`、`gcc-<N>`、`g++-<N>`、`clang`、`clang++`、`clang-<N>`、`clang++-<N>`，并支持 `-MQ`/`-MT`/`-MF` 依赖选项）会通过现有 PostTool 内容路由压紧连续的 `-c` 编译命令及块级配对的 `[PPP%] Building ...` / `CC` / `CXX` / `AS` 标签行，沿用 `build_log_reduction` 操作并报告 `lossless`，无需恢复能力且不写入 Stash；开头由计数器前缀引导的自定义或代码生成步骤（如 `[1/N] cd ... && /usr/bin/cmake -E ...`）保持原文，同时允许后续编译命令行建立格式识别；同时包含非冗长 Ninja/CMake 进度与冗长 `-c` 编译块的混合日志由统一 `BuildSteps` Stage 1 规划器自动隔离与切分（`ninja -v` 不与 `[PPP%]` 粘块，紧贴 Make `VERBOSE=1` 首尾的纯 `[PPP%]` 进度会自动剥离给 `CMake/Ninja templates`）。对于此前会落入 `Make` 或 `Generic` 可恢复（Stash）省略的冗长 GNU Make `V=1` / `VERBOSE=1` 编译输出，该通道以略高的原始 token 占用换取无需 Stash 写入与取回往返的无损原位还原。压缩块以 `C/C++ compile templates (id<TAB>fields; interleave with literals): ` 与包含共享编译选项字面量（含成本感知目录分桶与归一化公共目录前缀）及行数的 JSON 头部开始；将后续每行的步数/百分比字段及变化的目标与源码路径片段按模板编号与字面量交错拼接，即可在既有 SGR 颜色清理后按原顺序逐字还原每条编译命令行。
+
+`FAILED:`、`ninja: build stopped:`、`make[N]: ***`、编译器告警/错误/注释诊断、源码摘录、编译启动器包装（`ccache`、`sccache`）、目标三元组编译器名（如 `x86_64-linux-gnu-gcc`）、含 shell 元字符的命令、手写短 `Makefile`（保留走既有 `Make` 路由）、非冗长 CMake/Ninja 进度（输出为 `CMake/Ninja templates`）、全部采用 CRLF 换行、含非 SGR 控制字符以及位于 Markdown 代码围栏内的文本均不进入编译模板压紧；单行超过 4 KiB 或 64 KiB 时仅关闭当前活动范围，不会禁用其余有效块的 Stage 1 模板编辑，无法同时减少字符数与估算 token 数的块在无损模式下保持原样。开启 Stash 与恢复通道时，混合输出会在已压紧的编译块、未处理计数步骤、Markdown 围栏与非 SGR 控制字符行之外保留可恢复常规省略（包括 `Make`、`Cargo` 等评分格式以及带命令/退出码锚点的 `Generic` 进度），同时保持既有 `Make` 路由的裸编译器常规行分类不变（`cd <dir> &&` 与绝对路径形式的串联命令不被省略，而符合条件的裸 `cc`/`gcc`/`clang`/`c++`/`g++` 连续行——即使超过 Stage 1 的 4 KiB/64 KiB 模板阈值——仍按既有 `Make` 回退策略进入可恢复省略）。除非宿主显式传入 `exit_code`（进入 Level E1 透传或经事实守卫的 Level E2 压缩），否则 `Tool Error` 继续保持原文；PreTool RTK 命令改写行为不变。
 
 ### CSV/TSV 压紧保留完整表格
 
@@ -671,23 +677,23 @@ JSON 响应压缩保留诊断类名称的字段、`null` 和空值。Stash 并�
 `compress` 的正常未应用结果使用退出码 `0`；Transport 格式错误退出 `2`；缺少 RTK 启动程序、
 未授权 Retrieve、Stash 或 Pipeline 失败退出 `1`，且不输出 Response JSON。`pre_tool` 改写超过
 5 秒时同样不输出 Response JSON，见 [CLI 参考](cli-reference.md)。Tool Ready 会在
-旧版检查、修复和阻断逻辑之前硬退出；工具执行后的失败归因是独立能力，保持不变。
+旧版检查、修复和阻断逻辑之前硬退出；工具执行后的 `[tokenless:env]` 环境失败归因也已下线。
 
-命令重写也会改变宿主提交的 Shell 命令。大多数 Adapter 会直接替换命令输入；Hermes 会先阻止第一次调用，再提示 Agent 使用改写命令重试。因此，除了压缩结果，还应验证重要命令工作流。
+命令重写也会改变宿主提交的 Shell 命令。大多数 Adapter 会直接替换命令输入；Hermes（`TOKENLESS_HERMES_PRETOOL_RTK=1`）和 DSH（`rtkEnabled: true`）默认关闭 PreTool RTK，仅在显式开启时先阻止第一次调用，再提示 Agent 使用改写命令重试。因此，除了压缩结果，还应验证重要命令工作流。
 
 ## 支持的 Agent Adapter
 
 | Agent 产品 | 集成方式 | 当前代码路径 |
 |------|----------|--------------|
 | cosh | Extension | Tool Ready（已硬关闭）、命令重写、Schema；Cosh-NG 替换符合条件的 Pipeline 输出并支持 Marker 命令恢复，旧版 Copilot Shell 透传工具后输出 |
-| OpenClaw | Plugin | Tool Ready（已硬关闭）、`exec` 命令重写、替换持久化结果、可选 TOON；无 Schema |
-| Hermes | Plugin | Tool Ready（已硬关闭）、Core-owned 阻止后重试改写、用 Core 选择的 TOON 替换结果、Marker 命令恢复；无 Schema |
+| OpenClaw | Plugin | Tool Ready（已硬关闭）、带 `post_tool_replacement` 上报的 `exec` 命令重写、实时结果替换（含带 `exit_code` 的错误日志）、可选 TOON 与静态 `tokenless_retrieve`；无 Schema |
+| Hermes | Plugin | Tool Ready（已硬关闭）、按需开启的 PreTool 阻止后重试改写（`TOKENLESS_HERMES_PRETOOL_RTK=1`）、用 Core 选择的 TOON 替换正常/失败终端结果、Marker 命令恢复；无 Schema |
 | Qoder | Plugin | Tool Ready（已硬关闭）、命令重写、通过 `updatedToolOutput` 交付响应 Pipeline 和 Marker 命令恢复；无 Schema |
 | Claude Code | Marketplace Plugin | Tool Ready（已硬关闭）、Bash 命令重写；Claude Code 2.1.121 及以上可替换响应并支持 Marker 命令恢复；条件式 TOON；无 Schema |
-| Codex | Plugin | Tool Ready（已硬关闭）、RTK 命令重写、环境失败诊断；不替换响应/TOON，无 Schema |
-| OpenCode | Plugin | Tool Ready（已硬关闭）、Bash 命令重写、用响应压缩 + TOON 替换工具输出、Marker 命令恢复、Schema |
+| Codex | Plugin | Tool Ready（已硬关闭）与已下线的 PostTool 环境诊断、RTK 命令重写；不替换响应/TOON，无 Schema |
+| OpenCode | Plugin | Tool Ready（已硬关闭）、Bash 命令重写、用响应压缩 + TOON 替换工具输出、转发 `exit_code`、Marker 命令恢复、Schema |
 | Qwen Code | Extension | Tool Ready（已硬关闭）、命令重写；当前宿主缺少工具后替换能力，并跳过声明的 BeforeModel 事件 |
-| DeepSeek Harness | 原生 Plugin | 单文本结果替换、Marker 命令恢复和环境错误归因；无 Schema 或命令重写 |
+| DeepSeek Harness | 原生 Plugin | 按需开启的 PreTool RTK（`rtkEnabled: true`）、单文本与可替换命令错误结果替换、Marker 命令恢复；无 Schema |
 
 ## 支持的 Agent 开发框架
 

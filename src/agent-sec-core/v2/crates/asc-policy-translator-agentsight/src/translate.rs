@@ -2,6 +2,8 @@
 
 use std::fmt::Write as _;
 
+use asc_agentsight_protocol::FileProtectionTarget;
+use asc_policy_cedar::file_protection::FileRule;
 use asc_policy_types::Validate;
 use asc_policy_types::authoring::{
     Action, Category, Comparison, Condition, Effect, PolicySource, Resource, Scalar, Value,
@@ -65,7 +67,8 @@ impl AgentSightTranslator {
             Ok(scope) => scope,
             Err(rejection) => return Ok(TranslationOutcome::Rejected(rejection)),
         };
-        let policy = match compile_policy(binding, syntax) {
+        let mut skipped = Vec::new();
+        let policy = match compile_policy(binding, syntax, &mut skipped) {
             Ok(policy_dsl) => policy_dsl,
             Err(rejection) => return Ok(TranslationOutcome::Rejected(rejection)),
         };
@@ -88,7 +91,11 @@ impl AgentSightTranslator {
             format: AGENTSIGHT_BINDING_PLAN_FORMAT.to_owned(),
             content,
         };
-        Ok(TranslationOutcome::Translated(plan))
+        Ok(if skipped.is_empty() {
+            TranslationOutcome::Translated(plan)
+        } else {
+            TranslationOutcome::Partial(plan, skipped)
+        })
     }
 }
 
@@ -107,19 +114,41 @@ fn translate_scope(scope: &BindingScope) -> Result<AgentSightScopePlan, Translat
 fn compile_policy(
     binding: &PreparedBinding,
     syntax: Option<&cedar_policy::pst::PolicySet>,
+    skipped: &mut Vec<asc_policy_types::binding::SkippedStatement>,
 ) -> Result<AgentSightPolicyPlan, TranslationRejection> {
     match &binding.policy.template {
         PolicySource::Cedar(source) => {
-            let policy = if let Some(syntax) = syntax {
-                crate::cedar::translate(syntax)?
+            let mut files = if let Some(syntax) = syntax {
+                syntax.clone()
+            } else if let Some(selected) = &binding.policy.deployment {
+                if selected.backend != asc_policy_types::policy::DeploymentBackend::ActPlane {
+                    return Err(rejection("INVALID_DEPLOYMENT_BACKEND"));
+                }
+                asc_policy_cedar::deployment::selected_pst(source, selected)
+                    .map_err(|_| rejection("INVALID_CEDAR_POLICY"))?
             } else {
                 let syntax =
                     asc_policy_cedar::pst(source).map_err(|_| rejection("INVALID_CEDAR_POLICY"))?;
-                let files =
-                    asc_policy_cedar::project_pst(&syntax, asc_policy_cedar::PolicyDomain::File)
-                        .ok_or_else(|| rejection("CEDAR_EMPTY_EFFECTIVE_POLICY"))?;
-                crate::cedar::translate(&files)?
+                asc_policy_cedar::project_pst(&syntax, asc_policy_cedar::PolicyDomain::File)
+                    .ok_or_else(|| rejection("CEDAR_EMPTY_EFFECTIVE_POLICY"))?
             };
+            files.policies = files
+                .policies
+                .into_iter()
+                .filter(|(id, policy)| {
+                    if policy.body().effect == cedar_policy::pst::Effect::Permit {
+                        skipped.push(asc_policy_types::binding::SkippedStatement {
+                            statement_id: id.to_string(),
+                            code: "UNSUPPORTED_EFFECT".into(),
+                        });
+                        false
+                    } else {
+                        true
+                    }
+                })
+                .collect();
+            let (policy, _) =
+                asc_policy_cedar::file_protection::translate_pst(&files, cedar_target)?;
             let content = serde_json::to_string(&policy)
                 .map_err(|_| rejection("POLICY_SERIALIZATION_FAILED"))?;
             Ok(AgentSightPolicyPlan {
@@ -137,6 +166,22 @@ fn compile_policy(
             })
         }
     }
+}
+
+pub(super) fn cedar_target(rule: &FileRule) -> Result<Option<FileProtectionTarget>, &'static str> {
+    if !rule.patterns.is_empty() {
+        return Err("UNSUPPORTED_CONDITION");
+    }
+    let range = rule.range.as_ref().ok_or("UNBOUNDED_PATH_SCOPE")?;
+    let target = rule.target(range)?;
+    if let Some(target) = &target
+        && std::iter::once(&target.path)
+            .chain(target.exclusions.iter().map(|e| &e.path))
+            .any(|path| path.contains(['*', '?', '[', ']', '{', '}', '\\']))
+    {
+        return Err("UNSUPPORTED_PATH");
+    }
+    Ok(target)
 }
 
 fn compile_native(

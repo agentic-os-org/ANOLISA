@@ -25,6 +25,7 @@ fn prepared(profile: &Profile, mode: &str) -> Prepared {
 
 fn action(event: &str) -> AdmittedStep {
     AdmittedStep {
+        post_permission: false,
         event: event.into(),
         step_id: "record".into(),
         provider: "fixture".into(),
@@ -36,6 +37,40 @@ fn action(event: &str) -> AdmittedStep {
             effects: vec!["observe".into()],
         },
     }
+}
+
+#[test]
+fn strict_result_requires_the_verified_history_commit() {
+    let profile = Profile::new("plugins: {}\n");
+    let mut prepared = prepared(&profile, "auto");
+    assert!(!prepared
+        .capabilities()
+        .failure_actions
+        .contains_key("tool.after"));
+    prepared.revision = VERIFIED_GATEWAY.into();
+    for gateway in [false, true] {
+        prepared.gateway = gateway;
+        assert_eq!(
+            prepared.capabilities().failure_actions["tool.after"],
+            ["withhold_result"]
+        );
+    }
+    let directory = profile.0.join("strict");
+    fs::create_dir(&directory).unwrap();
+    let files = crate::test_support::Artifacts(directory);
+    let mut after = action("tool.after");
+    after.on_error = "withhold_result".into();
+    prepared
+        .configure(&LaunchContext {
+            files: &files,
+            binding_path: &profile.0.join("binding"),
+            executable: std::path::Path::new("/usr/bin/aw"),
+            steps: &[after],
+        })
+        .unwrap();
+    let launch: Value =
+        serde_json::from_slice(&fs::read(files.0.join("hermes-launch.json")).unwrap()).unwrap();
+    assert_eq!(launch["final_result"], true);
 }
 
 #[test]

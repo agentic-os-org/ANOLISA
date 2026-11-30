@@ -111,6 +111,27 @@ class TestRunReport:
 class TestRunSession:
     """Tests for RunSession.execute() lifecycle."""
 
+    def test_redo_keeps_new_session_without_inheriting_old_profile(self, tmp_path):
+        from swe_runner.run.io.output_store import load_run_metadata
+
+        settings = self._make_settings(tmp_path, "openclaw")
+        old = _make_result("case", session_id="before", profile_dir="/tmp/previous-attempt")
+        new = _make_result("case", success=False, session_id="after")
+        with (
+            patch("swe_runner.run.session.check_agent_environment"),
+            patch("swe_runner.run.session.get_agent"),
+            patch("swe_runner.run.session.load_dataset", return_value=[old.instance]),
+            patch("swe_runner.run.session.Orchestrator") as orchestrator,
+        ):
+            orchestrator.return_value.run_batch.side_effect = [[old], [new]]
+            RunSession(settings).execute()
+            report = RunSession(settings, redo=True).execute()
+
+        saved = load_run_metadata(report.metadata_path)
+        assert saved["session_ids"] == {"case": "after"}
+        assert "openclaw_profile_dirs" not in saved
+        assert (saved["attempt_count"], saved["succeeded"], saved["failed"]) == (2, 1, 1)
+
     def _make_settings(self, tmp_path: Path, agent_name: str = "cosh") -> Settings:
         return Settings(
             agent=AgentConfig(name=agent_name),

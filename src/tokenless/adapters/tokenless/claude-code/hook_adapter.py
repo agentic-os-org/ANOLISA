@@ -90,6 +90,12 @@ is_retrieve_result = is_tokenless_retrieve_command
 schema_input = None  # This host has no BeforeModel schema replacement contract.
 
 
+def post_tool_replacement_capability() -> str:
+    if not _claude_supports_replacement():
+        return "none"
+    return "full_retrievable" if recovery_available() else "lossless_only"
+
+
 def prepare_input(data: dict) -> dict:
     return data
 

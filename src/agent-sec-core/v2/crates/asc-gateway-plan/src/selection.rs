@@ -1,15 +1,30 @@
 //! Automatic placement of credential grants and HTTP rules which may constrain them.
 
 use asc_policy_cedar::deployment::{DeploymentSelector, Placement, StatementTarget};
+use asc_policy_cedar::selection::{SelectedStatement, Selection, ValidatedStatement};
 use asc_policy_types::policy::DeploymentBackend;
 
 /// HTTP credential scopes are created only by grants with their own verified target.
 pub const SELECTOR: DeploymentSelector = DeploymentSelector {
     backend: DeploymentBackend::Gateway,
     select,
+    place,
+    validate: None,
 };
 
-fn select(rule: &StatementTarget) -> Placement<'_> {
+fn select(input: &ValidatedStatement<'_>) -> Selection {
+    let selected = match place(input.rule) {
+        Placement::Ignore => SelectedStatement::Unrelated,
+        Placement::Unassigned(reason) => SelectedStatement::Unsupported(reason),
+        Placement::Bind(_) => SelectedStatement::Whole,
+        // The full restriction is required for Scope admission. Selection alone
+        // cannot promise that the resulting combination can be installed.
+        Placement::Include(_) => SelectedStatement::Undetermined,
+    };
+    input.selection(selected)
+}
+
+fn place(rule: &StatementTarget) -> Placement<'_> {
     if !rule.may_match(&["network.send"], "SecCore::HttpEndpoint") {
         return Placement::Ignore;
     }
@@ -20,6 +35,7 @@ fn select(rule: &StatementTarget) -> Placement<'_> {
     }
     match &rule.subject {
         Ok(Some(subject)) if subject.owner_uid.is_some_and(|uid| uid != 0) => Placement::Bind(subject),
+        Ok(None) if rule.bare_principal() => Placement::Ignore,
         Ok(_) => Placement::Unassigned("automatic credential grants require an exact agentType and a non-root ownerUid on this statement".into()),
         Err(error) => Placement::Unassigned(error.to_string()),
     }

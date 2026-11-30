@@ -18,6 +18,14 @@ Hook，支持显式启用的 `replace_input`、`replace_result` 与 `withhold_re
 调用对应的 `SourceSession` 方法。应用在结束轮次前采用 `turn.stop` 返回的决策。
 [通用 Runtime SDK 接入](../../../developer-guide/zh/aw/deployment/native-sdk.md#通用应用接入)
 
+使用包含 `aw_sdk.profile_source` 的 Python SDK 时，应用可为 `session.start`、`input.submit`、
+`tool.before`、`tool.after`、`turn.stop` 和 `session.end` 声明调用点。
+`ProfileSource.probe()` 校验 Profile 并拒绝不支持的事件。依次调用 `install()` 和 `verify()`，
+再等待 `activate()` 建立直连，或指定 `cooperative=True` 后通过 `aw connect --sdk-pid` 挂接。
+每个业务请求进入 `async with profile.request()`，也可传入已有的 SDK Session。
+迭代器结果须声明对应的流式调用形态，有界缓冲流只交付检查后的分块。工具输入须为 JSON 对象或其
+JSON 字符串编码。可写路径支持内置字典、列表和元组，只读字段映射还可读取对象已存储的属性。
+
 ## Hook 支持矩阵
 
 ✓ 已声明且有契约测试覆盖，× 尚不支持。多数 Adapter 在获准文本槽中替换结果并保留原生回执与失败状态；Codex 的普通模型文本替换范围见下文。
@@ -43,7 +51,8 @@ Qoder CLI 尚未接入失败工具的 Post 回调。Codex CLI 0.163.0 和 0.166.
 已验收提交与工具执行前阻断，
 并可在关闭 Code Mode 且没有其他 PostToolUse Hook 时替换普通模型请求中的文本；
 策略前捕获、遥测和 Hook 故障仍不受保护。本地 app-server stdio 在受信客户端保持线程与轮次
-工作目录和配置不变时通过同等效果验收，见 [Codex 指南](../../../developer-guide/zh/aw/agents/codex.md)。
+工作目录和配置不变时通过同等效果验收。0.166.0 网关入口限制线程为本进程新建且 cwd 固定，
+可在模型出口接入独立的凭证检查。Shell 和 MCP 原生通知仍可能携带原文。见 [Codex 指南](../../../developer-guide/zh/aw/agents/codex.md)。
 其他结果类型和接点限制见各 Agent 页。
 Codex 的 `tool.before` 标为必需时，AW 拒绝其他可在检查后改写参数的原生 PreToolUse Hook；
 非必需检查仅覆盖原始输入。
@@ -69,6 +78,29 @@ Claude SDK 对精确匹配的 Python／TypeScript SDK／bundled CLI 构建开放
 [Claude 最终结果限制](../../../developer-guide/zh/aw/agents/claude-sdk.md#最终工具结果安全边界)。
 
 Qoder SDK 1.0.57 / Worker 1.1.81 在 Linux arm64/x64 上支持单次前台 Bash Query 的必需最终结果检查，在原生请求编码前检查 Post Hook 后的文本；未覆盖的传输、额外上下文轮次和运行时构建均拒绝放行。参见[配置与范围](../../../developer-guide/zh/aw/agents/qoder-sdk.md#最终工具结果检查)。
+
+### 按 Agent 的 16 Hook 覆盖
+
+图例：`o` observe、`b` block、`ri` replace_input、`rr` replace_result、`a` ask、`×` 不支持。
+
+本表由 [tests/regression-matrix.json](../../../../src/aw/tests/regression-matrix.json) 生成，展示已声明的默认 Profile，不代表条件准备的 Profile 或原生采纳认证。
+`runtime.observed`、`runtime.exited` 与 `coverage.changed` 由 AW（Service/AgentSight）产生而非 Agent Adapter，因此未列入下表。
+
+<!-- aw-hook-coverage:start -->
+| Agent | `session.start` | `input.submit` | `tool.before` | `tool.after` | `permission.request` | `compact.before` | `compact.after` | `subagent.start` | `subagent.stop` | `turn.stop` | `session.end` | `model.before_request` | `security.violation` |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `agentscope` | × | o b | o b ri | o rr | × | × | × | × | × | o | × | × | × |
+| `claude-sdk` | o | o b | o b ri | o rr | × | × | × | × | × | o b | o | × | × |
+| `codex` | o | o b | o b | o rr | × | × | × | × | × | o | × | × | × |
+| `deepseek-harness` | o | o b | o b | o rr | × | × | × | × | × | o | × | × | o b |
+| `hermes` | o | o b | o b ri | o rr | × | × | × | × | × | o | o | × | × |
+| `openclaw` | o | × | o b | o rr | × | × | × | × | × | o | o | × | × |
+| `pi` | o | o b | o b ri | o rr | × | × | × | × | × | o | o | × | × |
+| `qoder` | o | o b | o b ri | o rr | × | × | × | × | × | × | o | × | × |
+| `qoder-sdk` | o | o b | o b ri | o rr | × | × | × | × | × | × | o | × | × |
+| `qwenpaw` | × | o b | o b ri | o rr | × | × | × | × | × | o | × | × | × |
+| `sdk` | o | o b | o b ri | o rr | × | × | × | × | × | o b | o | × | × |
+<!-- aw-hook-coverage:end -->
 
 ## 生命周期边界
 
@@ -176,10 +208,12 @@ MCP、Pilot 接入与覆盖边界见[原生配置](../../../developer-guide/zh/a
 
 ## 使用边界
 
+- DeepSeek Harness 0.2.1-rc.5 支持前台 bash 两处 stdout 同步脱敏。严格输出检查故障时，工具观察者和模型收到固定错误。[DeepSeek Harness](../../../developer-guide/zh/aw/agents/deepseek-harness.md)
+- 已验证的 Hermes 0.23.1 修订支持在 `tool.after` 配置 `on_error: withhold_result`。严格检查失败时，模型历史只会写入 `AW result withheld`，已发生的工具副作用保留。
 - 普通 Qoder SDK、QwenPaw 可配置后置故障 `withhold_result`，暂扣结果并停止后续派发；已发生的工具副作用保留。
 - AgentScope 2.0.6+ 的 tool.after 可配置 `withhold_result`：严格检查失败时在中间件链末端以错误态占位结果替换未检查原文，其余 after Hook 仍观察原始结果；仅在桥支持结果替换时准入。
 - Pi 受管 tool.after 配置 `on_error: report` 时，Provider 或传输故障保留已检查的原始结果，同一会话可继续下一次 prompt；before 故障、tool.after 的 `block`/`withhold_result` 故障、取消、身份与清理失败仍停止任务。输入拒绝及 block 输入检查故障只拒绝该次 prompt，清理后允许继续提交。
-- Claude SDK resident 的 `tool.after` 配置 `on_error: report` 时，已审计且可恢复的 Provider 故障保留原始结果并继续模型调用。范围包括原生 HTTP MCP 的文本及 `structuredContent` 结果、Bash 等内置工具；受管 SDK MCP 保留既有恢复行为。回调排空后，同一客户端可继续下一轮任务。身份/scope 失效、取消、生命周期/清理失败、before-Hook 故障、非法原生响应、未知传输详情及审计失败仍停止任务。`on_error: block` 与原生安全拒绝保留阻断语义。可恢复类别见[常驻部署](../../../developer-guide/zh/aw/deployment/resident.md)。后置检查无法撤销已执行工具。
+- Claude SDK resident 的 `tool.after` 配置 `on_error: report` 时，已审计且可恢复的 Provider 故障保留原始结果并继续模型调用。范围包括原生 HTTP MCP 的文本及 `structuredContent` 结果、Bash 等内置工具；前置检查无法确认放行时，AW 拒绝本次调用。受管 SDK MCP 在 `tool.after` 前将无效的 handler 结果转换为工具错误。回调排空后，同一客户端可继续下一轮任务。身份/scope 失效、取消、生命周期/清理失败、非法原生响应、未知传输详情及审计失败仍停止任务。`on_error: block` 与原生安全拒绝保留阻断语义。可恢复类别见[常驻部署](../../../developer-guide/zh/aw/deployment/resident.md)。后置检查无法撤销已执行工具。
 - 上方矩阵列出各 Adapter 支持的公共 Provider 事件和效果。配置会话与轮次事件时，按生命周期接点选择受支持的启动模式。
 - AW 通过原生 Hook 执行策略，OS 沙箱隔离需另行部署。
 

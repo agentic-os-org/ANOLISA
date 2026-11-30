@@ -1,7 +1,29 @@
 //! Offline wiring profiles for the configuration-driven public SDK integrations.
 
 use crate::{adapter::catalog, Result};
-use aw_core::admission::AdapterCapabilities;
+use aw_contracts::{
+    deployment::{SDK_ENTRYPOINT, SDK_PROTOCOL},
+    instrumentation::InstrumentationProfile,
+};
+use aw_core::{admission::AdapterCapabilities, instrumentation};
+
+/// Python startup shim installed in a private profile bootstrap directory.
+pub const PYTHON_PROFILE_STARTUP: &[u8] = include_bytes!("../native/sdk/profile_sitecustomize.py");
+
+/// Builds the SDK registration ceiling for a configured builtin profile set.
+///
+/// # Errors
+/// Rejects absent profiles or declarations outside the SDK integration surface.
+pub fn instrumentation_capabilities(
+    profiles: &[&InstrumentationProfile],
+) -> Result<AdapterCapabilities> {
+    let source = instrumentation::source(profiles, catalog::SDK.name)
+        .map_err(|error| error.to_string())?
+        .ok_or("SDK target requires configured builtin instrumentation profiles")?;
+    let capabilities = instrumentation::capabilities(&source);
+    crate::adapters::sdk::validate_capabilities(&capabilities)?;
+    Ok(capabilities)
+}
 
 /// Declared wiring used to compile a deployment descriptor, before installation.
 pub struct DeploymentProfile {
@@ -18,7 +40,24 @@ struct ProfileDefinition {
     build: fn() -> DeploymentProfile,
 }
 
+/// Deployment profile for application-owned semantic SDK callbacks.
+pub const APPLICATION_HOOKS: &str = "application-hooks";
+
 const PROFILES: &[ProfileDefinition] = &[
+    ProfileDefinition {
+        name: APPLICATION_HOOKS,
+        build: || {
+            let mut capabilities = catalog::SDK.capabilities(SDK_PROTOCOL, SDK_ENTRYPOINT);
+            capabilities
+                .failure_actions
+                .insert("tool.after".into(), vec!["withhold_result".into()]);
+            DeploymentProfile {
+                capabilities,
+                requires_service: false,
+                session_start_hint: false,
+            }
+        },
+    },
     ProfileDefinition {
         name: "qoder-public-hooks",
         build: || {
@@ -48,6 +87,34 @@ const PROFILES: &[ProfileDefinition] = &[
             }
         },
     },
+    ProfileDefinition {
+        name: "deepseek-cordis-hooks",
+        build: || {
+            let mut capabilities = catalog::DEEPSEEK.capabilities("cordis-hooks/v1", "cordis");
+            capabilities.events.retain(|event, _| {
+                matches!(
+                    event.as_str(),
+                    "input.submit" | "tool.before" | "tool.after"
+                )
+            });
+            capabilities
+                .failure_actions
+                .insert("tool.after".into(), vec!["withhold_result".into()]);
+            DeploymentProfile {
+                capabilities,
+                requires_service: true,
+                session_start_hint: false,
+            }
+        },
+    },
+    ProfileDefinition {
+        name: "hermes-installed-native-hooks",
+        build: || DeploymentProfile {
+            capabilities: hermes_gateway_sdk(),
+            requires_service: true,
+            session_start_hint: false,
+        },
+    },
     // Cooperative resident workers reuse the managed bridges and their fail-closed
     // cleanup, so AW must be available for every admitted Task.
     ProfileDefinition {
@@ -75,6 +142,18 @@ const PROFILES: &[ProfileDefinition] = &[
         },
     },
 ];
+
+pub(crate) fn hermes_gateway_sdk() -> AdapterCapabilities {
+    let mut capabilities = catalog::HERMES.capabilities("installed-native-hooks/v1", "sdk-worker");
+    capabilities
+        .events
+        .retain(|event, _| matches!(event.as_str(), "tool.before" | "tool.after"));
+    observe_or_block_before(&mut capabilities);
+    capabilities
+        .failure_actions
+        .insert("tool.after".into(), vec!["withhold_result".into()]);
+    capabilities
+}
 
 /// Returns whether any deployment profile for `adapter` requests the `observe_session_start` hint.
 pub fn emits_session_start_hint(adapter: &str) -> bool {
@@ -151,7 +230,13 @@ mod tests {
         }
         for name in profile_names() {
             let enabled = profile(name, true).unwrap().capabilities;
-            assert_eq!(enabled.events["input.submit"], ["observe", "block"]);
+            if enabled.adapter == "hermes" {
+                assert!(!enabled.events.contains_key("input.submit"));
+                assert_eq!(enabled.events.len(), 2);
+                assert_eq!(enabled.failure_actions["tool.after"], ["withhold_result"]);
+            } else {
+                assert_eq!(enabled.events["input.submit"], ["observe", "block"]);
+            }
             assert!(!profile(name, false)
                 .unwrap()
                 .capabilities

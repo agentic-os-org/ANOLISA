@@ -6,10 +6,7 @@ import {
   fetchOptimizeConfig,
   semanticSearchSessions,
 } from '../utils/apiClient';
-import type {
-  TrajectorySummary,
-  SemanticSearchResult,
-} from '../utils/apiClient';
+import type { SemanticSearchResult } from '../utils/apiClient';
 import { applySemanticRanking } from '../utils/semanticSearchFilter';
 import { mergeSessions } from '../utils/sessionModel';
 import type { MergedSession, SessionSource } from '../utils/sessionModel';
@@ -104,14 +101,17 @@ export const AgentSessionsPage: React.FC = () => {
     try {
       const endNs = Date.now() * 1_000_000;
       const startNs = endNs - rangeMs * 1_000_000;
-      // /api/trajectories degrades to [] when collection never ran.
-      const [ebpf, logs] = await Promise.all([
+      // Collected logs remain usable when the independent GenAI store fails.
+      const [ebpf, logs] = await Promise.allSettled([
         fetchSessions(startNs, endNs),
-        fetchTrajectories().catch(() => [] as TrajectorySummary[]),
+        fetchTrajectories(),
       ]);
       if (requestId !== loadRequestIdRef.current) return;
-      setMerged(mergeSessions(ebpf, logs));
-      setError(null);
+      setMerged(mergeSessions(
+        ebpf.status === 'fulfilled' ? ebpf.value : [],
+        logs.status === 'fulfilled' ? logs.value : [],
+      ));
+      setError(ebpf.status === 'rejected' ? ebpf.reason?.message || t('as.fetchError') : null);
     } catch (e: any) {
       if (requestId === loadRequestIdRef.current) {
         setError(e.message || t('as.fetchError'));
@@ -265,8 +265,10 @@ export const AgentSessionsPage: React.FC = () => {
   }, [merged]);
 
   const filtered = useMemo(() => {
-    return applySemanticRanking(base, search, semanticMatches, semanticLoading);
-  }, [base, search, semanticMatches, semanticLoading]);
+    return applySemanticRanking(
+      base, search, semanticMatches, semanticLoading, semanticEnabled && !semanticError,
+    );
+  }, [base, search, semanticMatches, semanticLoading, semanticEnabled, semanticError]);
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
   const safePage = Math.min(page, totalPages);
@@ -359,6 +361,12 @@ export const AgentSessionsPage: React.FC = () => {
       {error && (
         <div className="bg-red-50 border border-red-200 text-red-700 px-4 py-2 rounded text-sm">
           {error}
+        </div>
+      )}
+
+      {search.trim() && filtered.length > 0 && (semanticError || !semanticEnabled) && (
+        <div role="status" className="text-sm text-gray-500">
+          {semanticError ? t('as.semanticSearchFailed') : t('as.semanticSearchUnavailable')}
         </div>
       )}
 

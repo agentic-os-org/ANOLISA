@@ -1,4 +1,6 @@
 //! Client initialization is attempt-local and uses the normal retry bookkeeping.
+#[path = "support/stage.rs"]
+mod stage;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -149,6 +151,13 @@ fn initialization_failure_retries_apply_update_and_delete_without_losing_target_
         ));
         if status == BindingStatus::PendingDelete {
             expected.deployments[0].presence = Presence::Unknown;
+        } else {
+            expected.binding.status.deployments = vec![stage::stage(
+                "test",
+                Some(asc_policy_types::binding::DeployStatus::Failed {
+                    error: expected.binding.status.error.clone().unwrap(),
+                }),
+            )];
         }
         assert_eq!(repo.get_binding_state(&id).unwrap(), Some(expected));
         assert_eq!(
@@ -173,7 +182,10 @@ fn initialization_failure_retries_apply_update_and_delete_without_losing_target_
                     spec: spec.clone(),
                     status: (BindingStatus::Ready).into(),
                 };
-                binding.status.error = None;
+                binding.status.deployments = vec![stage::stage(
+                    "test",
+                    Some(asc_policy_types::binding::DeployStatus::Succeeded),
+                )];
                 binding
             },
 

@@ -42,7 +42,7 @@ def test_unusable_policy_database_rejects_startup_without_losing_responsibility(
         before = list(database.iterdump())
         version = database.execute("PRAGMA user_version").fetchone()
     saved = recovery.saved()
-    assert json.loads(saved[1][0][2])[0]["presence"] == "UNKNOWN"
+    assert json.loads(saved[1][0][2])["targets"][0]["presence"] == "UNKNOWN"
     calls = list(recovery.remote.requests)
     socket_path = recovery.directory / "rejected.sock"
     config, environment = daemon_settings(socket_path)
@@ -95,7 +95,9 @@ def test_shared_sqlite_write_lock_retains_both_results_and_recovers_without_http
     saved = recovery.saved()
     assert len(saved[1]) == 2
     assert all(row[1] == "APPLYING" for row in saved[1])
-    assert all(json.loads(row[2])[0]["presence"] == "UNKNOWN" for row in saved[1])
+    assert all(
+        json.loads(row[2])["targets"][0]["presence"] == "UNKNOWN" for row in saved[1]
+    )
     with closing(sqlite3.connect(recovery.database)) as lock:
         lock.execute("BEGIN IMMEDIATE")
         first.release.set()
@@ -193,9 +195,12 @@ def test_failed_binding_survives_restart_until_explicit_scope_retry(recovery):
         len(recovery.remote.posts()) == 2
     ), "restart automatically retried a terminal failure"
     recovery.daemon.request("scope", "retry", "--scope-id", scope["scopeId"])
-    assert next(item for item in recovery.ready(2) if item["spec"] == failed["spec"])[
-        "status"
-    ] == {"phase": "READY"}
+    assert (
+        next(item for item in recovery.ready(2) if item["spec"] == failed["spec"])[
+            "status"
+        ]["phase"]
+        == "READY"
+    )
     assert len(recovery.remote.posts()) == 3
     for assignment in [scope, other]:
         recovery.daemon.request("scope", "delete", "--scope-id", assignment["scopeId"])

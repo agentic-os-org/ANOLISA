@@ -16,6 +16,8 @@ script 以非阻塞方式打开，再通过描述符核验类型并限量读取 
 替换为 FIFO，也不会阻塞 shebang 解析。执行探测前，AW 要求脚本、解释器及路径
 组成项属于调用者或 root，除 sticky 目录外均不可被组或其他用户写入；符号链接
 目标也会校验。AW 固定解析后的脚本路径，保留 venv 解释器路径，不修改原生文件权限。
+冻结安装的 0.23.1 使用官方启动脚本，通过 `AW_HERMES_PYTHON` 指定独立依赖 venv。隔离探测在导入框架前核对官方完整源码树摘要。摘要按目录逐层以文件名的字节序遍历，每个普通文件依次计入相对路径、NUL、表示所有者可执行位的 `x` 或 `-`，以及内容的二进制 SHA-256。如果镜像记录了打包修订，该值须与固定提交一致。应用自行启动 Gateway 时，插件在 API 开放前安装轮次守卫，控制端连接时确认运行代码和原生回调。见[SDK 部署](../../../../../../docs/developer-guide/zh/aw/deployment/python-sdk.md#hermes-gateway-工作进程)。
+
 来源发现使用 console script 的 venv 解释器，以 `-I -S` 和标准库发行包元数据
 读取本地 editable `hermes-agent` 安装的 `direct_url.json`。venv 和 editable
 checkout 路径须为 UTF-8；不支持非 UTF-8 安装路径，发现阶段会在原生导入或发布
@@ -93,8 +95,8 @@ checkout 检查前，非空 `GIT_CONFIG_SYSTEM`、`GIT_CONFIG_GLOBAL`、
 原有 Hook 和配置保持不变，原生操作继续使用原值。
 临时索引目录显式指定 0700 权限，在成功、失败或取消后清理。
 这些覆盖只用于 AW 检查，原生 Git 命令保留原有环境与行为。
-随后要求 `git status --porcelain --untracked-files=no` 输出为空。这些检查限时且
-可取消，允许未跟踪的环境与构建文件，不承担包完整性审计。
+随后要求 `git status --porcelain --untracked-files=no` 输出为空。这些检查按每项
+Git 探测限制 30 秒且可取消，允许未跟踪的环境与构建文件，不承担包完整性审计。
 
 版本探测通过已校验的解释器以 `-P` 运行已检查的脚本，排除脚本目录的隐式导入，
 即使该目录带 sticky bit 且可写也不会从中加载同名包。调用者管理的 Python 配置
@@ -106,12 +108,12 @@ AW 保留这些配置，不递归审计它们选择的外部导入根或依赖�
 该设置，也不重试失败。输出的安装目录必须与已校验的元数据来源一致，不使用可能
 随 `origin/main` 变化的 banner 作为版本依据。
 
-元数据发现探针复用已有有界数据执行器，JSON 输出限制为 4 MiB，保留 5 秒期限和
+元数据发现探针复用已有有界数据执行器，JSON 输出限制为 4 MiB，保留 30 秒期限和
 取消；版本字符串仍限制为 4 KiB。原生导入前继续检查 source 和 site 路径。
 
 dotenv 探针通过字节数组传递选定环境的名称和值，复用 Python 文件系统编码和
 Rust OsString 保留 Linux 环境字节，包括非 UTF-8 的 PATH 项。JSON 使用已有
-4 MiB 数据输出限额，保留 5 秒期限、取消和 stderr
+4 MiB 数据输出限额，保留 30 秒期限、取消和 stderr
 限额；版本输出仍限制为 4 KiB。超过 4 KiB 的继承 PATH 与 profile 定义 PATH
 均在共享预检及真实 install/chat 入口验证。限额作用于序列化 JSON，包括字节数组
 开销；序列化 JSON 超过该限额的环境不属于此有界探针的支持范围。
@@ -256,8 +258,8 @@ before 回调停止执行。原生 `action: approve` 表示请求人工确认，
 都会在工具执行处再次比较参数，原生 Hook 或 middleware 后续改写时返回工具错误。
 Gateway 的 registry 和 inline 工具在 schema 参数转换后也会检查受检输入。
 原生阻断继续生效。空策略和仅 after 路由保留原生改写
-行为。Post 回调不能撤销工具；`transform_tool_result` 可替换模型接收的结果，
-回调失败时 Hermes 保留原始结果。
+行为。固定的 0.23.1 修订支持在 `tool.after` 配置 `on_error: withhold_result`。AW 在 Hermes 写入工具历史前检查最终结果，严格检查失败时模型只会收到 `AW result withheld`。
+若 Hermes 将多个连接器结果收进同一个 `tool_call`，该历史条目缺少独立工具身份，严格策略会暂扣整个聚合结果。
 
 AW 事件期限与 Hermes 回调期限共同生效。原生命令期限及清理余量超过
 `plugins.hook_callback_timeout` 时，启动会拒绝该配置。自动补入的纯观测回调与配置中的
@@ -325,6 +327,15 @@ before+after 和仅 after 路由均不能进入最终 handler，空路由保持�
 python src/aw/crates/aw-cli/tests/fixtures/hermes/native_contract.py \
   --source /absolute/hermes-agent \
   --plugin /absolute/anolisa/src/aw/crates/aw-adapter/native/hermes
+```
+
+SDK 原生验收覆盖服务启动前的 Gateway 引导、首个工具等待超时、PID 挂接、结果替换和 Provider 故障。使用 Gateway venv 的 Python、可导入的匹配版本 AW SDK，以及通过权限检查的冻结源码树执行。
+
+```bash
+cd /absolute/anolisa/src/aw
+PYTHONPATH=/opt/hermes-agent PYTHONDONTWRITEBYTECODE=1 /opt/hermes-venv/bin/python \
+  crates/aw-cli/tests/fixtures/hermes/gateway_live.py --sdk \
+  --aw "$PWD/target/debug/aw" --hermes /opt/hermes-agent/hermes --output /tmp/hermes-sdk-results
 ```
 
 `live_cli.py` 使用确定性的本地 OpenAI 兼容服务、真实 AW daemon 与示例

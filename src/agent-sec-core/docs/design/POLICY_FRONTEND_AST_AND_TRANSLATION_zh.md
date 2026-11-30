@@ -2,6 +2,8 @@
 
 [English](POLICY_FRONTEND_AST_AND_TRANSLATION.md)
 
+下文的 revision 1 和 2 约定记录了早期前端集成。统一后的前端接受 `seccore.system` revision 3，请求授权和进程部署共用同一份 schema。见[统一 revision 后的部署约定](CEDAR_PRINCIPAL_POLICY_DEPLOYMENT_zh.md#统一-revision-后的部署约定)。
+
 本文整理 AgentSecCore V2 的现有策略链路与 Cedar 集成设计。第 1–4 节说明现有实现，
 第 5–7 节保留早期 Cedar/Dogwood 导入评估，第 8 节记录当前选定的架构、数据结构、
 版本与持久化约定。选定方案采用双前端，不实施 Cedar 与原有 JSON 策略之间的转换器。
@@ -343,7 +345,28 @@ SecCore 以该接口的成功回执记录部署成功，具体生效保证由后
 
 Translator 表示纯翻译组件；Adapter 包括 Translator 和 Deployment Client，翻译端口仍名为 `TargetBindingAdapter`。
 职责对应参见[目标接口](../../v2/crates/asc-policy-target-contracts/src/lib.rs)和
-[Reconciler](../../v2/crates/asc-pcp/src/reconciler.rs)。目标接口携带源码快照；PEP Translator 在翻译时调用 `pst`。
+[Reconciler](../../v2/crates/asc-pcp/src/reconciler.rs)。对于同时含文件和网络规则的 Cedar Binding，
+daemon 对源码快照做一次校验，再将解析后的语法树（PST）按文件域和网络域分别交给对应的翻译器。
+
+#### 8.2.1 Cedar 语义与后端能力
+
+切换文件后端必须保持已准入策略的含义。新增文件条件或后端时，按下表确定责任归属。
+
+| 要判断的事 | 负责方 |
+|---|---|
+| SecCore 能否接受这份源码？ | Cedar 前端检查语法、引用的 schema 和公共编写规则。PAP 据此保存源码，准入结果与选用哪个文件后端无关。 |
+| 文件规则要求保护什么？ | 共享文件翻译逻辑从文件域 PST 提取操作、路径条件和排除项，保留原有的匹配、取反和转义语义。 |
+| 所选后端能否完整执行规则？ | 该后端的 Translator 作出判断并生成计划。任何必要条件无法表达时，Translator 在部署前拒绝翻译。共享表达式解析层应独立于后端能力开关。 |
+| 这台主机现在能否安装计划？ | Deployment Client 检查主机条件并报告部署结果。例如，目标路径缺失时仍可下发 Lua-LSM 策略；已有内存映射与策略冲突时会阻止部署。 |
+
+例如，Cedar 的 `resource.path like "/work/*.txt"` 同时匹配 `/work/a.txt` 和
+`/work/sub/a.txt`。Lua-LSM Translator 只接受 Cedar 策略，保留匹配条件并交由
+内核模块执行。AgentSight Translator 当前拒绝这一通用模式。
+混合 Binding 用例用同一份策略验证两种文件后端的翻译结果，同时核对 Gateway 收到的网络规则。[后端选择用例](../../v2/apps/asc-daemon/src/reconciliation/mixed_tests.rs)
+
+共享解析器为两个后端提取同一组文件条件。例如，对 `resource.path like "/work/*" && resource.path like "*.txt"`，
+Lua-LSM Translator 选取 `/work` 作为扫描目录，把两个条件都交给 Lua 匹配。
+AgentSight Translator 遇到通用模式会在生成计划前拒绝翻译。
 
 ### 8.3 表示选择与剩余设计问题
 
@@ -353,13 +376,13 @@ Translator 表示纯翻译组件；Adapter 包括 Translator 和 Deployment Clie
 `PolicyTemplate` 和 Cedar PST；[目标契约](AGENTSIGHT_CEDAR_TRANSLATION_zh.md)列明支持范围。
 不新增旧 JSON 转 Cedar、Cedar 转旧 AST 的公共转换层。第 5–7 节仅保留早期方案评估。
 
-前端检查语法、schema 和公共支持子集；Translator 检查后端能否表达条件、效果、匹配方式
-和容量约束。当前支持范围之外的语义须整体拒绝，不能删除不支持的语句后继续下发。
+每个 Translator 都要处理所属域中的全部语句。只要有一个条件或效果无法按原意执行，
+该 Binding 的计划生成就应失败，避免向任一目标下发不完整的策略。
 
 | 设计问题 | 对应阶段 | 已确定与待定边界 |
 |---|---|---|
 | D1：系统防护语义映射 | 前端 schema、运行时请求构造、Translator | 文件/程序调用/整体网络字段已定义；删除/普通写翻译已接入现有 PEP Adapter；运行时字段可信来源、请求映射和授权结果到约束的接口待实现；Hook 契约另议 |
-| D2：多 PEP 选择与协同 | 目标规划、部署编排、PEP 实施 | HTTP/文件混合部署要求 Gateway 与 AgentSight，并汇总就绪状态；通用能力选择、替代关系及 Sandbox 协同仍待设计 |
+| D2：多 PEP 选择与协同 | 目标规划、部署编排、PEP 实施 | HTTP/文件混合部署使用 Gateway 和选定的文件后端，并汇总就绪状态。通用能力选择、替代关系及 Sandbox 协同仍待设计。 |
 | D3：基础与运行时策略叠加 | PAP 组织策略、PDP 加载与决策 | 权限上限、组合方式、冲突、有效期、撤销后的恢复仍需单独设计；动态策略不能默认扩权 |
 | D4：AST 与检查位置 | 前端准入、加载、Translator | 原生 `PolicyTemplate` 与 Cedar PST；PAP 校验并保存源码，`pst` 重新解析保存的 Cedar 源码；Cedar 文件翻译已接入现有 PEP Adapter |
 
@@ -642,12 +665,14 @@ AgentSight 翻译 file 视图，Gateway 通过 `http::lower` 降低 network 视�
 凭据集合中的无注解 HTTP 规则、未限定或跨域
 action，以及其他非文件语句不能被静默忽略。各 Translator 仍检查自己的支持子集。
 
-一个 Binding 保留完整 Policy 快照，拥有两端必要部署。所有目标在修改前完成翻译和
-prepare，并在 I/O 前保存清理责任；先实施文件防护，再允许 Gateway 开启路由。
-全部必要目标均确认在当前 Binding revision 存在，才进入 `READY`；部分失败保留观察
-结果和清理责任。重试可能重新应用已成功目标；Delete 按目标原 Client 清理，保留未确认
+手工混合 Binding 保留该手工 Scope 的 Policy 快照，负责两端部署。每个 PEP 准备自己的计划，
+Reconciler 在修改该目标前保存其清理责任。文件翻译失败或文件部署返回 `UNKNOWN` 时，
+只要凭据校验通过，Gateway 仍可为该进程启用路由。`status.deployments[]` 分别报告两端结果。
+两端部署均在当前 Binding revision 成功后，Binding 才进入 `READY`。
+重试可能重新应用已成功目标；Delete 按目标原 Client 清理，保留未确认
 移除的目标。这不是分布式原子事务，也不构成运行时防护证据。已支持的纯文件和纯凭据源码保持原行为，
-Sandbox 请求授权不变，无需 SQL schema 迁移。回滚到不支持混合部署的版本前，先删除
+Sandbox 请求授权不变。混合 Binding 复用已有 SQL 表。策略数据库的升级和备份要求见
+[Policy CLI 指南](../../../../docs/user-guide/zh/agent-sec-core/policy-cli.md)。回滚到不支持混合部署的版本前，先删除
 混合 Scope 并确认清理完成，再删除对应混合 Policy 记录，恢复所需旧策略及分配。
 
 每条注入 permit 必须含六个注解：

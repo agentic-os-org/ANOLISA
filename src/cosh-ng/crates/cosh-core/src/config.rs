@@ -101,6 +101,11 @@ pub struct CoreConfig {
     pub logging: LoggingConfig,
 }
 
+pub(crate) struct PublicHeadlessConfig {
+    pub config: CoreConfig,
+    pub allow_host_exec: bool,
+}
+
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct AiConfig {
     pub active_provider: Option<String>,
@@ -541,6 +546,19 @@ struct PartialCoreConfig {
     logging: Option<PartialLoggingConfig>,
 }
 
+#[derive(Debug, Deserialize)]
+struct PublicSystemConfig {
+    #[serde(flatten)]
+    config: PartialCoreConfig,
+    headless: Option<PartialHeadlessConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct PartialHeadlessConfig {
+    allow_host_exec: Option<bool>,
+}
+
 #[derive(Debug, Clone, Deserialize, Default)]
 struct PartialAiConfig {
     active_provider: Option<String>,
@@ -958,6 +976,50 @@ impl CoreConfig {
         config
     }
 
+    pub(crate) fn load_public_headless() -> Result<PublicHeadlessConfig, String> {
+        Self::load_public_headless_from_paths(
+            Path::new("/etc/copilot-shell/config.toml"),
+            &config_dir().join("config.toml"),
+            0,
+        )
+    }
+
+    fn load_public_headless_from_paths(
+        system_path: &Path,
+        user_path: &Path,
+        trusted_system_uid: u32,
+    ) -> Result<PublicHeadlessConfig, String> {
+        let system = read_public_system_config(system_path, trusted_system_uid)?;
+        let allow_host_exec = system
+            .as_ref()
+            .and_then(|layer| layer.headless.as_ref())
+            .and_then(|headless| headless.allow_host_exec)
+            .unwrap_or(true);
+        let mut config = Self::default();
+        if let Some(system) = system {
+            apply_user_layer(&mut config, &system.config);
+            let mut system_snapshot = CoreConfig::default();
+            apply_user_layer(&mut system_snapshot, &system.config);
+            config.system_ai = system_snapshot.ai;
+        }
+        if let Some(user) = read_partial_config(user_path) {
+            apply_user_layer(&mut config, &user);
+            let mut user_snapshot = CoreConfig::default();
+            apply_user_layer(&mut user_snapshot, &user);
+            user_snapshot.user_ai = user_snapshot.ai.clone();
+            config.user_ai = user_snapshot.ai.clone();
+        }
+        config.session.compaction.sanitize_ratios();
+        config.apply_env_overrides();
+        config.apply_bare_isolation();
+        config.mcp = McpConfig::default();
+        config.agent.allowed_tools.clear();
+        Ok(PublicHeadlessConfig {
+            config,
+            allow_host_exec,
+        })
+    }
+
     /// Loads provider credentials for Gateway brokered mode without migration.
     ///
     /// The launch profile is already fixed before this method is called. It
@@ -1130,6 +1192,34 @@ impl CoreConfig {
             explicit_cache,
         }
     }
+}
+
+fn read_public_system_config(
+    path: &Path,
+    trusted_uid: u32,
+) -> Result<Option<PublicSystemConfig>, String> {
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("cannot inspect system config: {error}")),
+    };
+    if !metadata.is_file() {
+        return Err("system config is not a regular file".to_string());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.uid() != trusted_uid || metadata.mode() & 0o022 != 0 {
+            return Err("system config ownership or permissions are unsafe".to_string());
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = trusted_uid;
+    let content = std::fs::read_to_string(path)
+        .map_err(|error| format!("cannot read system config: {error}"))?;
+    toml::from_str::<PublicSystemConfig>(&content)
+        .map(Some)
+        .map_err(|error| format!("invalid system config: {error}"))
 }
 
 #[derive(Debug, Clone)]
@@ -1317,6 +1407,24 @@ fn persist_config_inner(
         if let Some(true) = provider.explicit_cache {
             preserved.push_str("explicit_cache = true\n");
         }
+        if let Some(ref extra_params) = provider.extra_params {
+            // `toml::Value`'s Display renders a string containing newlines as a
+            // multi-line basic string, and `line`-based section scanning above
+            // ends `[ai]` at any line starting with `[`; a `[END]`-style line in
+            // such a value would be lifted out of the section and corrupt the
+            // file on the next save. Render the inline table single-line
+            // instead. JSON shapes TOML cannot express (null, integers above
+            // i64::MAX) fail conversion, so skip only this field instead of
+            // dropping the whole provider section.
+            match toml::Value::try_from(extra_params) {
+                Ok(value) => {
+                    preserved.push_str(&format!("extra_params = {}\n", render_toml_inline(&value)))
+                }
+                Err(error) => eprintln!(
+                    "[cosh-core] Warning: skipping extra_params for provider {name}: {error}"
+                ),
+            }
+        }
         preserved.push('\n');
     }
 
@@ -1391,10 +1499,60 @@ fn scan_toml_multiline_string(line: &str, multiline_quote: &mut Option<u8>) {
     }
 }
 
+/// Render a `toml::Value` as a single-line TOML value.
+///
+/// Only inline tables and arrays recurse; scalars reuse `Value`'s Display,
+/// which already emits valid single-line literals for every non-string scalar.
+/// Strings must be escaped by hand because Display picks a multi-line basic
+/// string whenever the content contains a newline.
+fn render_toml_inline(value: &toml::Value) -> String {
+    match value {
+        toml::Value::String(s) => format!("\"{}\"", escape_toml_value(s)),
+        toml::Value::Array(items) => {
+            let rendered: Vec<String> = items.iter().map(render_toml_inline).collect();
+            format!("[{}]", rendered.join(", "))
+        }
+        toml::Value::Table(table) => {
+            let rendered: Vec<String> = table
+                .iter()
+                .map(|(key, value)| {
+                    format!("{} = {}", render_toml_key(key), render_toml_inline(value))
+                })
+                .collect();
+            format!("{{ {} }}", rendered.join(", "))
+        }
+        scalar => scalar.to_string(),
+    }
+}
+
+fn render_toml_key(key: &str) -> String {
+    let bare = !key.is_empty()
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    if bare {
+        key.to_string()
+    } else {
+        format!("\"{}\"", escape_toml_value(key))
+    }
+}
+
 fn escape_toml_value(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
+    let mut escaped = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            // Remaining control characters are not allowed literally in a TOML
+            // basic string.
+            ch if ch.is_control() => escaped.push_str(&format!("\\u{:04X}", ch as u32)),
+            ch => escaped.push(ch),
+        }
+    }
+    escaped
 }
 
 #[cfg(test)]
@@ -1411,6 +1569,37 @@ mod tests {
         assert!(config.session.auto_persist);
         assert!(config.hooks.enabled);
         assert_eq!(config.hooks.enabled_override, None);
+    }
+
+    #[test]
+    fn legacy_layers_ignore_public_headless_settings() {
+        let temporary = tempfile::tempdir().expect("config fixture");
+        let path = temporary.path().join("config.toml");
+        for headless in [
+            "",
+            "[headless]\nallow_host_exec = false\n",
+            "[headless]\nallow_host_exec = 'invalid'\n",
+            "[headless]\nfuture_option = true\n",
+        ] {
+            std::fs::write(
+                &path,
+                format!("[ai]\noutput_language = 'fixture'\n[hooks]\nenabled = false\n{headless}"),
+            )
+            .expect("config fixture");
+            for paths in [
+                (Some(path.as_path()), None, None),
+                (None, Some(path.as_path()), None),
+                (None, None, Some(path.as_path())),
+            ] {
+                let config = CoreConfig::load_from_paths(paths.0, paths.1, paths.2, true);
+                assert_eq!(
+                    config.ai.output_language.as_deref(),
+                    Some("fixture"),
+                    "{headless}"
+                );
+                assert!(!config.hooks.enabled, "{headless}");
+            }
+        }
     }
 
     #[test]
@@ -2331,6 +2520,164 @@ sysom_endpoint = "https://sysom.cn-shanghai.aliyuncs.com"
     }
 
     #[test]
+    fn persist_round_trips_provider_extra_params() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        std::fs::write(
+            &path,
+            r#"
+[ai]
+active_provider = "dashscope"
+[ai.providers.dashscope]
+type = "dashscope"
+api_key = "sk-user"
+extra_params = { enable_thinking = false, top_p = 0.5 }
+"#,
+        )
+        .unwrap();
+
+        let config = CoreConfig::load_from_paths(None, Some(&path), None, false);
+        persist_config_to_dir(&config, tmp.path()).unwrap();
+
+        let persisted = std::fs::read_to_string(&path).unwrap();
+        assert!(persisted.contains("extra_params"), "{persisted}");
+        let reloaded =
+            CoreConfig::load_from_paths(None, Some(&path), None, false).resolve_provider();
+        assert_eq!(
+            reloaded.extra_params,
+            Some(serde_json::json!({"enable_thinking": false, "top_p": 0.5}))
+        );
+    }
+
+    #[test]
+    fn persist_repeated_saves_keep_extra_params_with_newlines() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        let extra_params = serde_json::json!({"stop": ["\n[END]\n"], "top_p": 0.5});
+        let mut config = CoreConfig::default();
+        config.user_ai.providers.insert(
+            "dashscope".to_string(),
+            ProviderConfig {
+                provider_type: Some("dashscope".to_string()),
+                api_key: Some("sk-user".to_string()),
+                extra_params: Some(extra_params.clone()),
+                ..Default::default()
+            },
+        );
+
+        // The first save writes the value; the second one rewrites the file it
+        // just produced. A newline in the value used to leak out of `[ai]` on
+        // that second pass and leave the file unparseable.
+        persist_config_to_dir(&config, tmp.path()).unwrap();
+        persist_config_to_dir(&config, tmp.path()).unwrap();
+
+        let persisted = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            persisted.contains(r#"extra_params = { stop = ["\n[END]\n"], top_p = 0.5 }"#),
+            "{persisted}"
+        );
+
+        let reloaded = CoreConfig::load_from_paths(None, Some(&path), None, false);
+        let provider = &reloaded.ai.providers["dashscope"];
+        assert_eq!(provider.extra_params, Some(extra_params));
+        assert_eq!(provider.api_key.as_deref(), Some("sk-user"));
+        assert_eq!(provider.provider_type.as_deref(), Some("dashscope"));
+    }
+
+    #[test]
+    fn persist_escapes_carriage_return_and_control_characters_in_extra_params() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        let extra_params = serde_json::json!({"stop": ["x\ry", "x\u{0007}y"]});
+        let mut config = CoreConfig::default();
+        config.user_ai.providers.insert(
+            "dashscope".to_string(),
+            ProviderConfig {
+                provider_type: Some("dashscope".to_string()),
+                api_key: Some("sk-user".to_string()),
+                extra_params: Some(extra_params.clone()),
+                ..Default::default()
+            },
+        );
+
+        // A carriage return and a control character are only legal in a TOML
+        // basic string when escaped; written raw they leave a config.toml the
+        // next load cannot parse and silently drops.
+        persist_config_to_dir(&config, tmp.path()).unwrap();
+        persist_config_to_dir(&config, tmp.path()).unwrap();
+
+        let persisted = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            persisted.contains(r#"extra_params = { stop = ["x\ry", "x\u0007y"] }"#),
+            "{persisted}"
+        );
+        assert!(!persisted.contains('\r'), "{persisted}");
+
+        let reloaded = CoreConfig::load_from_paths(None, Some(&path), None, false);
+        let provider = &reloaded.ai.providers["dashscope"];
+        assert_eq!(provider.extra_params, Some(extra_params));
+        assert_eq!(provider.api_key.as_deref(), Some("sk-user"));
+    }
+
+    #[test]
+    fn persist_quotes_extra_params_keys_that_need_quoting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        let extra_params = serde_json::json!({"a b": true, "plain": 1});
+        let mut config = CoreConfig::default();
+        config.user_ai.providers.insert(
+            "dashscope".to_string(),
+            ProviderConfig {
+                provider_type: Some("dashscope".to_string()),
+                api_key: Some("sk-user".to_string()),
+                extra_params: Some(extra_params.clone()),
+                ..Default::default()
+            },
+        );
+
+        // A key outside the bare-key character set is only legal in TOML when
+        // quoted; written bare it leaves a config.toml the next load drops.
+        persist_config_to_dir(&config, tmp.path()).unwrap();
+
+        let persisted = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            persisted.contains(r#"extra_params = { "a b" = true, plain = 1 }"#),
+            "{persisted}"
+        );
+
+        let reloaded = CoreConfig::load_from_paths(None, Some(&path), None, false);
+        let provider = &reloaded.ai.providers["dashscope"];
+        assert_eq!(provider.extra_params, Some(extra_params));
+        assert_eq!(provider.api_key.as_deref(), Some("sk-user"));
+    }
+
+    #[test]
+    fn persist_skips_extra_params_toml_cannot_represent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = CoreConfig::default();
+        config.user_ai.providers.insert(
+            "dashscope".to_string(),
+            ProviderConfig {
+                provider_type: Some("dashscope".to_string()),
+                api_key: Some("sk-user".to_string()),
+                extra_params: Some(serde_json::json!({"stop": null})),
+                ..Default::default()
+            },
+        );
+
+        persist_config_to_dir(&config, tmp.path()).unwrap();
+
+        let path = tmp.path().join("config.toml");
+        let persisted = std::fs::read_to_string(&path).unwrap();
+        // Only the unrepresentable extra_params is skipped; the rest of the
+        // provider section must still be written and remain loadable.
+        assert!(persisted.contains("api_key = \"sk-user\""), "{persisted}");
+        assert!(!persisted.contains("extra_params"), "{persisted}");
+        let reloaded = CoreConfig::load_from_paths(None, Some(&path), None, false);
+        assert!(reloaded.ai.providers["dashscope"].extra_params.is_none());
+    }
+
+    #[test]
     fn persist_user_config_refuses_to_save_without_shared_lock() {
         let dir = tempfile::tempdir().expect("config directory");
         let path = dir.path().join("config.toml");
@@ -2573,5 +2920,45 @@ approval_mode = "balanced"
         assert_eq!(parsed.ai.active_provider.as_deref(), Some("new-provider"));
         assert!(parsed.ai.providers.contains_key("new-provider"));
         assert_eq!(parsed.ai.providers.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn public_system_policy_disables_host_exec_without_affecting_legacy_loading() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let temp = tempfile::tempdir().unwrap();
+        let system = temp.path().join("system.toml");
+        let user = temp.path().join("user.toml");
+        std::fs::write(&system, "[headless]\nallow_host_exec = false\n").unwrap();
+        std::fs::set_permissions(&system, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let owner = std::fs::metadata(&system).unwrap().uid();
+
+        let loaded = CoreConfig::load_public_headless_from_paths(&system, &user, owner).unwrap();
+        assert!(!loaded.allow_host_exec);
+        assert!(loaded.config.mcp.servers.is_empty());
+        assert!(!loaded.config.session.auto_persist);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn public_system_policy_rejects_malformed_or_writable_config() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let temp = tempfile::tempdir().unwrap();
+        let system = temp.path().join("system.toml");
+        let user = temp.path().join("user.toml");
+        std::fs::write(&system, "not valid TOML").unwrap();
+        let owner = std::fs::metadata(&system).unwrap().uid();
+        assert!(CoreConfig::load_public_headless_from_paths(&system, &user, owner).is_err());
+
+        for headless in ["allow_host_exec = 'invalid'", "future_option = true"] {
+            std::fs::write(&system, format!("[headless]\n{headless}\n")).unwrap();
+            assert!(CoreConfig::load_public_headless_from_paths(&system, &user, owner).is_err());
+        }
+
+        std::fs::write(&system, "[headless]\nallow_host_exec = true\n").unwrap();
+        std::fs::set_permissions(&system, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(CoreConfig::load_public_headless_from_paths(&system, &user, owner).is_err());
     }
 }

@@ -261,6 +261,25 @@ pub struct BeforeModelResponse {
     pub visible_markers: Vec<String>,
 }
 
+/// Level of PostTool output replacement supported by the calling host.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PostToolReplacementCapability {
+    /// Host supports full PostTool replacement including CCR/stash recovery.
+    #[default]
+    FullRetrievable,
+    /// Host supports lossless PostTool replacement only (no retrievable stash markers).
+    LosslessOnly,
+    /// Host does not support PostTool output replacement.
+    None,
+}
+
+impl PostToolReplacementCapability {
+    fn is_default(&self) -> bool {
+        *self == Self::FullRetrievable
+    }
+}
+
 /// Host capabilities relevant to PreTool.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -271,6 +290,12 @@ pub struct PreToolCapabilities {
     /// The host can block this call and suggest a retry.
     #[serde(default)]
     pub block_and_suggest: bool,
+    /// PostTool replacement capability declared by the host.
+    #[serde(
+        default,
+        skip_serializing_if = "PostToolReplacementCapability::is_default"
+    )]
+    pub post_tool_replacement: PostToolReplacementCapability,
 }
 
 /// Input for the PreTool lifecycle operation.
@@ -413,6 +438,25 @@ pub struct PostToolRequest {
     pub output_optimization: OutputOptimization,
     /// Host capabilities for applying the result.
     pub capabilities: PostToolCapabilities,
+    /// Process exit status reported by the host, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// Separate stderr stream when the host keeps stdout and stderr split.
+    ///
+    /// Reserved for forward compatibility; currently unconsumed by Core.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stderr: Option<String>,
+    /// Original pre-rewrite command line, when retained by the host.
+    ///
+    /// Checked alongside `command` against `exclude_commands` so rewritten
+    /// shell calls still honor command exclusions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_command: Option<String>,
+    /// Working directory where the command ran, when provided by the host.
+    ///
+    /// Reserved for forward compatibility; currently unconsumed by Core.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
 }
 
 /// Final PostTool disposition.
@@ -594,7 +638,8 @@ pub struct PostToolResponse {
     pub stash_keys: Vec<String>,
     /// Token estimator identity for both counts.
     pub tokenizer_id: String,
-    /// Additive context for a tool error.
+    /// Optional additive context; reserved for wire compatibility (always None while
+    /// environment-error attribution is retired).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub additional_context: Option<String>,
 }

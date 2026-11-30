@@ -127,7 +127,7 @@ Operations:
   a missing or modified command retains the bypass. Core restores the original command before routing. Changed or unconfirmed
   output retains the bypass; a tied token estimate does not authorize fallback. Receipt-state
   failures warn and retain the bypass without failing the PostTool operation.
-- Tool errors pass through unchanged and may include bounded `additional_context` diagnostics.
+- Tool errors pass through unchanged as `tool_error` when `exit_code` is omitted (preserving prior behavior for unmodified hosts). When a caller supplies `exit_code`, hard execution/signal exits (`126`, `127`, `< 0`, `>= 128`) or outputs shorter than `error_min_input_chars` (default `400` chars) enter Level E1 passthrough, while longer failures enter Level E2 compression across `BuildLogCompressor` (`DiagnosticFailure`), Diff, JSON, and lossless Search path sharing (excluding HTML, Browser Snapshot, Tabular, and Mixed domains) and require `FactInvariantGuard` verification before commit (rolling back to `tool_error` if any fact disappears or any anchor category exceeds `256`). Environment-error attribution (`additional_context`) is retired (`None`).
 - Successful JSON uses `JsonCompressor`; compact JSON or TOON may be selected.
 - Recognized successful build/test/package-install output uses `BuildLogCompressor`.
   `terminal_cleanup` removes SGR colors. The existing `build_log_reduction` label covers
@@ -150,7 +150,7 @@ transformations instead of a configured compressor list.
 `{"kind":"shell"}`, or `{"kind":"tool","name":"tokenless_retrieve"}`. Tool names contain
 1–64 ASCII letters, digits, underscores, or hyphens. Unknown fields, missing recovery, and the former
 `retrieval_available` boolean are rejected. The wire version remains 2; BuildLog uses
-existing operation labels and adds no SDK enum. Only a static Tool enables recoverable
+existing operation labels and adds no SDK enum. Optional v2 fields (`PreToolCapabilities.post_tool_replacement` and `PostToolRequest.exit_code`, `stderr`, `original_command`, `cwd`) default to backward-compatible behavior when omitted; Core actively consumes `post_tool_replacement`, `exit_code`, and `original_command` (checked alongside `command` against `exclude_commands`), while `stderr` and `cwd` are currently reserved fields accepted for wire compatibility and not yet read by Core (callers can omit them). Because Protocol v2 request payloads enforce `#[serde(deny_unknown_fields)]`, Core must be upgraded before or alongside callers that send any of these fields. Only a static Tool enables recoverable
 BeforeModel schema truncation; shell recovery applies to PostTool and does not add
 or change Agent tools.
 
@@ -176,12 +176,10 @@ and exits `1` without running RTK.
 The `pre_tool` operation rewrites commands with the RTK library linked into Tokenless; it does not
 search `PATH` for a separate `rtk` executable. Rewritten commands call the running `tokenless`
 executable by its absolute path as `tokenless rtk`, so they always run the same RTK version.
-Recognized Cargo, pytest, npm/Jest, Go, and Make build/test commands stay native so their output has
-a single PostTool owner. Entire commands containing a recognized native `find`, `head`, `tail`, `grep`, or `rg`
-invocation also stay native. The protection covers direct calls and RTK's built-in prefixes:
-`env`, `command`, `exec`,
+Under the default `capabilities.post_tool_replacement: "full_retrievable"`, recognized Cargo, pytest,
+npm/Jest, Go, and Make build/test commands (direct or wrapped) stay native so their output has a single PostTool owner, and entire commands containing a recognized native `find`, `head`, `tail`, `grep`, or `rg` invocation also stay native. `"lossless_only"` restricts native preservation to `head`/`tail` previews and `find`/`grep`/`rg` searches while letting RTK rewrite build/test calls, and `"none"` disables both exemptions so RTK rewriting applies. Wrapper protection covers direct calls and RTK's built-in prefixes: `env` (including `-u`/`--unset`, `-C`/`--chdir`, `-P`, `--`, clustered short flags such as `-vS`/`-iS`/`-vC`, and bounded GNU `-S`/`--split-string` operands), `command`, `exec`,
 `noglob`, `nocorrect`, `builtin`, `timeout`, `time`, `nice`, `nohup`, and `uv run`, including nesting
-and shell backslash-newline continuations. Process-wrapper options follow the bundled RTK grammar;
+and shell backslash-newline continuations. `post_tool` shares the same wrapper stripping to recognize shell-invoked `tokenless retrieve` calls and pass their output through unchanged. Process-wrapper options follow the bundled RTK grammar;
 unknown options stop recognition. This remains true when `TOKENLESS_SEARCH_PATH_SHARING_ENABLED=0`.
 Custom `hooks.transparent_prefixes` are not inspected and may still let RTK rewrite wrapped calls;
 other supported commands may also be rewritten.
@@ -556,8 +554,13 @@ tokenless stats diff --session <session-id>
 tokenless stats status
 tokenless stats enable
 tokenless stats disable
+tokenless stats prune --older-than 30
+tokenless stats prune --older-than 7 --trim-text --compact
+tokenless stats compact
 tokenless stats clear --yes
 ```
+
+Without `--yes`, `stats clear` requires terminal input and output for the confirmation. Automation must pass `--yes` explicitly.
 
 Dual-run comparison:
 
@@ -592,7 +595,27 @@ tokenless stats diff --session <session-id> \
 
 Content diffing is omitted when either endpoint is unavailable or exceeds 1 MiB, and rendered hunks stop after 500 lines. Take care when using a shared terminal or collecting output because record and tool-use diffs can contain stored source text. See [Measuring savings](measuring-savings.md) and [Configuration and data privacy](configuration-and-privacy.md).
 
-`stats status` reports the local-statistics and SLS switches and their source. The current status path does not read the compression switch, so it does not display `compression_enabled`; inspect `TOKENLESS_COMPRESSION_ENABLED` and `~/.tokenless/config.json` for that setting.
+`stats status` reports the local-statistics and SLS switches plus the configured `stats.db` row and text retention policies and their source (`env override`, `config file`, or `default`). The current status path does not read the compression switch, so it does not display `compression_enabled`; inspect `TOKENLESS_COMPRESSION_ENABLED` and `~/.tokenless/config.json` for that setting.
+
+Prune old records or stored text payloads, and reclaim SQLite disk space:
+
+```bash
+tokenless stats prune --older-than 30 --json
+tokenless stats prune --older-than 7 --trim-text --compact
+tokenless stats prune
+tokenless stats compact --json
+```
+
+`stats prune` options:
+
+| Option | Behavior |
+|--------|----------|
+| `--older-than <days>` | Positive integer cutoff in days; omitting it applies the effective policy (default `30` days for rows, `7` days for text; exits `2` if both windows are disabled via `0`/`null`) |
+| `--trim-text` | Clear stored before/after text payloads and orphaned `compression_artifacts` while preserving numeric counts and `retrieve_events` |
+| `--compact` | Run best-effort `VACUUM` and non-blocking `PRAGMA wal_checkpoint(TRUNCATE)` after pruning |
+| `--json` | Output schema `1.0` JSON counts (and optional `reclaim` details when `--compact` is set) |
+
+`stats compact` runs best-effort `VACUUM` and non-blocking `PRAGMA wal_checkpoint(TRUNCATE)` while keeping `0600` permissions on `stats.db`. `stats clear --yes` also runs best-effort WAL truncation and `VACUUM` after clearing all tables.
 
 ## Errors and degradation
 

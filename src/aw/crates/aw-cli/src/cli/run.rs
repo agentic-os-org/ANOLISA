@@ -21,10 +21,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-static SIGNAL: AtomicI32 = AtomicI32::new(0);
+pub(super) static SIGNAL: AtomicI32 = AtomicI32::new(0);
 pub(super) static CANCELLED: AtomicBool = AtomicBool::new(false);
 const HERMES_RETIRE_SCRIPT: &str = r#"import json, sys
 from pathlib import Path
+# The parent passes only the frozen source directory checked during preflight.
+sys.path[:0] = sys.argv[3:]
 from hermes_cli.gateway_connection import GatewayConnection
 
 launch_path = Path(sys.argv[1])
@@ -50,14 +52,14 @@ extern "C" fn signal(value: libc::c_int) {
 pub(super) struct Artifacts(pub(super) PathBuf, bool);
 
 impl Artifacts {
-    fn create(state: &Path) -> Result<Self> {
+    pub(super) fn create(state: &Path) -> Result<Self> {
         let id = fs::read_to_string("/proc/sys/kernel/random/uuid")?;
         let path = state.join(format!("launch-{}", id.trim()));
         DirBuilder::new().mode(0o700).create(&path)?;
         Ok(Self(path, false))
     }
 
-    fn cleanup(&self) -> Result<()> {
+    pub(super) fn cleanup(&self) -> Result<()> {
         fs::remove_dir_all(&self.0)?;
         Ok(())
     }
@@ -136,6 +138,18 @@ pub(super) fn launch(args: &Arguments) -> Result<Exit> {
         cwd: cwd.clone(),
         environment: std::env::vars_os().collect::<BTreeMap<_, _>>(),
     };
+    let profiles = aw_config::instrumentation::profiles(target, agent)?;
+    if !profiles.is_empty() {
+        return super::profile_launch::launch(
+            args,
+            &bytes,
+            target,
+            name,
+            &profiles,
+            command,
+            shutdown_grace,
+        );
+    }
     let _agent_package_leases = PackageLeases::acquire([&mut command])?;
     let prepared = adapter.prepare(
         LaunchInput {
@@ -461,16 +475,40 @@ fn hermes_retired(artifacts: &Artifacts, command: &CommandSpec, deadline: Instan
     retire
         .environment
         .insert(OsString::from("HERMES_HOME"), OsString::from(profile));
+    let frozen_source = if command
+        .environment
+        .contains_key(&OsString::from("AW_HERMES_PYTHON"))
+    {
+        // Preflight prepends the verified stock launcher's directory to this parent-owned snapshot.
+        Some(
+            command
+                .environment
+                .get(&OsString::from("PYTHONPATH"))
+                .and_then(|path| std::env::split_paths(path).next())
+                .filter(|path| path.is_absolute())
+                .ok_or("Hermes retirement requires its verified source directory")?,
+        )
+    } else {
+        None
+    };
+    let cache = tempfile::tempdir_in(&artifacts.0)?;
+    let mut prefix = OsString::from("pycache_prefix=");
+    prefix.push(cache.path());
     let uncancelled = AtomicBool::new(false);
     for session in sessions {
         retire.args = vec![
             OsString::from("-I"),
             OsString::from("-B"),
+            OsString::from("-X"),
+            prefix.clone(),
             OsString::from("-c"),
             OsString::from(HERMES_RETIRE_SCRIPT),
             artifacts.0.join("hermes-launch.json").into_os_string(),
             OsString::from(session),
         ];
+        if let Some(source) = &frozen_source {
+            retire.args.push(source.as_os_str().into());
+        }
         loop {
             let attempt_deadline = (Instant::now() + Duration::from_secs(8)).min(deadline);
             if attempt_deadline <= Instant::now() {
@@ -558,6 +596,41 @@ mod tests {
         fs::set_permissions(&sessions, fs::Permissions::from_mode(0o600)).unwrap();
         fs::write(&sessions, r#"[""]"#).unwrap();
         assert!(hermes_retired(&artifacts, &command, deadline()).is_err());
+    }
+
+    #[test]
+    fn hermes_frozen_retirement_imports_the_verified_source() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let package = root.join("source/hermes_cli");
+        fs::create_dir_all(&package).unwrap();
+        fs::write(package.join("__init__.py"), "").unwrap();
+        fs::write(package.join("gateway_connection.py"),
+            "class GatewayConnection:\n    def call(self, *args, **kwargs): return {'retired': True}\n    def close(self): pass\n").unwrap();
+        let artifacts = Artifacts(root.to_path_buf(), true);
+        fs::write(
+            root.join("hermes-launch.json"),
+            r#"{"profile":"/tmp","token":"token"}"#,
+        )
+        .unwrap();
+        let sessions = root.join("hermes-sessions.json");
+        fs::write(&sessions, r#"["session"]"#).unwrap();
+        fs::set_permissions(&sessions, fs::Permissions::from_mode(0o600)).unwrap();
+        let command = CommandSpec {
+            program: "/usr/bin/python3".into(),
+            args: vec![],
+            cwd: root.to_path_buf(),
+            environment: BTreeMap::from([
+                ("AW_HERMES_PYTHON".into(), "/usr/bin/python3".into()),
+                ("PYTHONPATH".into(), root.join("source").into_os_string()),
+            ]),
+        };
+        assert!(hermes_retired(
+            &artifacts,
+            &command,
+            Instant::now() + Duration::from_secs(3)
+        )
+        .unwrap());
     }
 
     #[test]

@@ -83,9 +83,13 @@ registered as `deployment-descriptor-v1alpha1`; its `version` is
 stored bytes with `DeploymentDescriptor::parse`, which rejects duplicate keys,
 unknown fields, invalid shapes and unsupported versions.
 
-The descriptor carries only the exact-byte `configuration_sha256`, configured
+The descriptor carries the exact-byte `configuration_sha256`, configured
 `target`, profile `adapter`/`version`/`entrypoint`, absolute `endpoint`,
-`wait_for_input_submit` and `availability`, plus the contract version. It excludes
+`wait_for_input_submit` and `availability`, plus the contract version.
+The compiler emits `observe_session_start: true` for `qoder-public-hooks` when
+`session.start` applies to the target. For `claude-resident-hooks`, it emits
+`allow_plaintext_http_hosts` when the target grants plaintext HTTP access to
+one or more hosts. The descriptor excludes
 Provider configuration and execution plans. An `auto` endpoint resolves to
 `state_dir/aw.sock`; compilation rejects unresolved or relative service paths.
 The compiler reads no environment, starts no process and performs no installation.
@@ -145,6 +149,77 @@ sockets, reading files or invoking `Core::prepare/execute`:
   Plan equivalence with `admission::preflight` across all registered framework
   and SDK deployment profiles while leaving the active runtime admission path
   unchanged.
+
+Admission, Source resolution and resolved plan validation share the
+`tool.before` input replacement rule. An event can have one enforcing
+`replace_input` step, and all enforcing steps must use `on_error: block`.
+A first logical rewrite may also observe. A replacement after an earlier
+enforcing step, or one that also declares `block`, requires terminal placement
+and a dispatch owner with post-permission adoption capability. Admission marks
+that step with `post_permission`; route compilation forwards it with the two
+tool selectors. Pi checks the original arguments before AW for matching tools.
+The Host adds the bound directory to the Provider request as `event.cwd`.
+
+<a id="instrumentation-profiles-contract-only"></a>
+
+## Instrumentation profiles
+
+`aw_contracts::instrumentation::InstrumentationProfile`
+(`instrumentation-profile-v1alpha1`, version
+`aw-instrumentation-profile/v1alpha1`) is a declarative, side-effect-free
+contract describing which Python or JS SDK functions or methods to wrap, which
+semantic Hooks they serve, and how Hook fields map from call arguments,
+receivers, constants, or return values. Calling
+`InstrumentationProfile::source_capability(adapter, entrypoint)` compiles a
+validated profile purely into a `python` or `js` `SourceCapability` so the
+offline resolver can reason about candidate language-instrumentation Sources:
+
+- Python applications can opt into an executable profile through
+  `aw_sdk.profile_source.ProfileSource`. It verifies and wraps Python call sites
+  and uses the existing SDK admission and Hook routes. Service, CLI and the
+  offline resolver retain their existing responsibilities.
+- The optional Node.js SDK ProfileSource probes package identity, installs CJS
+  or ESM bindings, and admits its supported Hooks through the existing SDK Scope.
+  Service and Provider execution use the same routes as an application-owned
+  SDK integration. See the [TypeScript SDK guide](../../../sdk/typescript/README.md).
+- **Conservative multi-target merge**: when multiple targets in one profile
+  declare the same semantic Hook event, `source_capability` intersects their
+  `effects` and `failure_actions` and retains `HookAuthority::Control` only if
+  every target for that event is `control`; otherwise the merged event
+  downgrades to `HookAuthority::Observe` and drops control effects and control
+  failure actions. A Source claims an effect only when every wrapped path for
+  that event can enforce it.
+- **Custom seam fingerprint requirement**: builtin profiles may omit
+  `code_sha256`, whereas `origin: "custom"` profiles must carry a 64-character
+  lowercase SHA-256 `code_sha256` fingerprint on every target.
+- **Versioned JS package binding**: a JS target's `module` must equal the
+  declared `package.name` or a subpath within that package, so the version range
+  describes the target's package.
+- **Final-result candidate mapping**: a target declaring `security.violation`
+  must provide an `output` field binding for the candidate output to be checked.
+- **Honest streaming and event boundaries**: AW-produced events
+  (`runtime.observed`, `runtime.exited`, `coverage.changed`) are rejected as
+  non-instrumentable, and iterator targets (`sync_iter` / `async_iter`) that
+  declare `tool.after` `replace_result` or `withhold_result`, or a
+  `security.violation` control gate whose `output` reads `result` or a result
+  subpath, must declare a bounded `stream` configuration with `buffer: true`.
+
+For an `adapter: sdk` target, `sdk.profiles` selects builtin IDs compiled into
+AW. Configuration validation rejects unknown IDs, duplicates, mixed runtimes,
+and overlapping seams. The resolver and runtime preflight use the same SDK
+wire projection. When profiles share an event, its ceiling is the intersection
+of their effects and failure actions. The descriptor binds that ceiling to the
+profile IDs and SHA-256 digests of their canonical JSON. The SDK validates the
+binding before activation, and Service rejects registration claims above it.
+The optional descriptor field preserves existing descriptor readers' behavior
+for documents that omit it.
+
+Managed startup and cooperative setup use the public SDK admission and Scope
+protocol. The language adapters support `session.start`, `session.end`,
+`input.submit`, `turn.stop`, `tool.before`, and `tool.after`. The production
+builtin catalogue is empty at this stage. Compiled test profiles exercise both
+runtimes. M3 tracks custom profiles in deployment configuration and the seven
+remaining instrumentable events. See [SDK deployment](../../../../../docs/developer-guide/en/aw/deployment/native-sdk.md#builtin-instrumentation-profiles).
 
 ## Immutable Scope route compilation
 
