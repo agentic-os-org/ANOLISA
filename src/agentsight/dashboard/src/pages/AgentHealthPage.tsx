@@ -1456,12 +1456,14 @@ const InterruptionSection: React.FC<{ addToast: (msg: string) => void }> = ({ ad
     }
   }, [hours, typeFilter, severityFilter, unresolvedOnly, t]);
 
+  const latestLoadRef = useRef({ load, unresolvedOnly });
   useEffect(() => {
+    latestLoadRef.current = { load, unresolvedOnly };
     setLoading(true);
     void load();
     const timer = setInterval(load, 30_000);
     return () => clearInterval(timer);
-  }, [load]);
+  }, [load, unresolvedOnly]);
 
   // Reset to page 1 when filters change to avoid staying on an empty page
   useEffect(() => {
@@ -1469,7 +1471,10 @@ const InterruptionSection: React.FC<{ addToast: (msg: string) => void }> = ({ ad
   }, [hours, typeFilter, severityFilter, unresolvedOnly]);
 
   const handleResolved = (id: string) => {
-    if (unresolvedOnly) {
+    // Retire pre-resolve reads and refresh the current filters, even if this row's
+    // callback was captured before a filter change while the resolve was pending.
+    void latestLoadRef.current.load();
+    if (latestLoadRef.current.unresolvedOnly) {
       setEvents(prev => prev.filter(e => e.interruption_id !== id));
     } else {
       setEvents(prev =>
