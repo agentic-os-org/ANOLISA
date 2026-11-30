@@ -7,9 +7,10 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from pydantic import BaseModel, Field, model_validator
+
 from agent_sec_cli.skill_ledger.models.scan import ScanEntry
 from agent_sec_cli.skill_ledger.utils import utc_now_iso
-from pydantic import BaseModel, Field, model_validator
 
 
 class ManifestSignature(BaseModel):
@@ -43,10 +44,21 @@ class UserDecision(BaseModel):
         return self
 
 
+class ManifestIdentity(BaseModel):
+    """Signed central-store identity bound into a schema-v2 manifest."""
+
+    skillId: str
+    canonicalSkillDir: str
+    generationId: str
+
+
 class SignedManifest(BaseModel):
     """The canonical signed manifest stored in ``.skill-meta/``.
 
-    See the design doc §1 *SignedManifest 结构* for field semantics.
+    See the design doc §1 *SignedManifest 结构* for field semantics. Manifests
+    written to the embedded store stay at ``schemaVersion`` 1 and carry no
+    identity; the central store writes ``schemaVersion`` 2 manifests whose
+    signed identity binds them to one skill id and generation.
     """
 
     version: int = 1
@@ -74,6 +86,10 @@ class SignedManifest(BaseModel):
 
     signature: ManifestSignature | None = None
 
+    # ── Schema version / central identity (schema v2 only) ──────
+    schemaVersion: int = 1
+    identity: ManifestIdentity | None = None
+
     # ------------------------------------------------------------------
     # Canonical JSON
     # ------------------------------------------------------------------
@@ -81,11 +97,15 @@ class SignedManifest(BaseModel):
     def _signable_dict(self) -> dict[str, Any]:
         """Return all fields **except** ``manifestHash`` and ``signature``.
 
-        This is the data covered by the hash and signature.
+        This is the data covered by the hash and signature. Schema-v2 fields
+        are omitted for schema-v1 manifests so existing hashes stay stable.
         """
         d = self.model_dump()
         d.pop("manifestHash", None)
         d.pop("signature", None)
+        if self.schemaVersion == 1 and self.identity is None:
+            d.pop("schemaVersion", None)
+            d.pop("identity", None)
         return d
 
     def canonical_json_bytes(self) -> bytes:
@@ -109,8 +129,13 @@ class SignedManifest(BaseModel):
 
     def to_json(self, indent: int = 2) -> str:
         """Full JSON representation (including ``manifestHash`` and ``signature``)."""
+        data = self.model_dump()
+        if self.schemaVersion == 1 and self.identity is None:
+            # Keep schema-v1 on-disk JSON byte-identical to pre-v2 output.
+            data.pop("schemaVersion", None)
+            data.pop("identity", None)
         return json.dumps(
-            self.model_dump(),
+            data,
             indent=indent,
             ensure_ascii=False,
         )

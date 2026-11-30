@@ -202,6 +202,7 @@ class SigningBackend(Protocol):
 {
   "signingBackend": "ed25519",  // 当前实现固定使用 ed25519；该字段保留给未来扩展
   "activationPolicy": "pass_warn_only", // 运行态策略
+  "ledgerStore": "embedded",     // embedded（默认）| central，详见 §7
   "enableDefaultSkillDirs": true,   // 默认 true；false 时仅使用 managedSkillDirs
   "managedSkillDirs": [
     "/opt/custom-skills/*",         // glob 匹配目录下所有 skill
@@ -779,3 +780,40 @@ OpenClaw、Cosh（Legacy 与 NG）、Hermes、Codex 和 Qwen Code 遇到 CLI 不
 `qwen-code-extension` 为模型触发的 `skill` Tool 注册同步 `PreToolUse` hook，仅覆盖 project `.qwen/skills` 和 `$QWEN_HOME/skills` 中可向模型暴露且已纳管的 Skill。hook 解析 canonical Skill 目录并调用 `skill-ledger show`；`observe` 只记录诊断，`warn` 返回非阻断 `systemMessage`，`ask` 返回原生 `permissionDecision="ask"`，`block` 返回 `permissionDecision="deny"`。未纳管、被 settings 或 frontmatter 禁用、来源不明确或 CLI 基础设施异常的 Skill 均 fail-open；`SKILL_LEDGER_HOOK_ENABLED=false` 会在读取 hook input、初始化密钥和调用 CLI 前短路。
 
 Skill Ledger 全局 `activationPolicy` 属于 SkillFS/daemon activation，宿主 hook 的 `policy` 只控制 hook/capability 的用户可见行为和日志等级。
+
+## 7. 外部 Central Ledger Store（可选）
+
+默认 `ledgerStore: "embedded"` 把签名元数据保存在每个 Skill 自己的 `.skill-meta/` 下，行为与本设计前文完全一致（schema v1 manifest、相对 locator、xattr 激活契约）。当 Skill 目录同时承载需要写入的 ledger 元数据、且该目录不能可靠写入或需要与其它宿主共享审计证据时，可配置 `ledgerStore: "central"`，把所有持久化产物移出全部 Skill 发现树。
+
+### 7.1 布局
+
+Central store 根目录为 `$XDG_DATA_HOME/agent-sec/skill-ledger/store/`（未设置时为 `~/.local/share/agent-sec/skill-ledger/store/`）：
+
+```
+store/
+  registry.json                      # 规范化目录 <-> 不透明 skillId / 当前 generation
+  skills/<opaque-skill-id>/
+    identity.json                    # skillId、canonicalSkillDir、generationId、安装标记
+    generations/<generation-id>/
+      latest.json                    # schema v2 签名 manifest
+      versions/<version-id>.json
+      snapshots/<version-id>/...
+      activation.json                # schema v2 类型化 locator
+```
+
+- **不透明 skillId**：由规范化路径派生的 32 位十六进制 token，绝不是 Skill basename；同一路径重试稳定，避免中断遗留孤儿目录。
+- **generation 轮转**：以目录 `dev:ino` 安装标记判定安装身份；目录被删除重建（inode 变化）时分配新的 `generationId`，历史 generation 保留为审计证据。
+- **schema v2 manifest**：`schemaVersion: 2` 且带签名绑定的 `identity`（`skillId` / `canonicalSkillDir` / `generationId`）。schema v1 manifest 的哈希与磁盘 JSON 字节保持不变。
+- **schema v2 activation**：`{schemaVersion: 2, skillId, generationId, target: {kind: "snapshot", versionId} | null}`，由 SkillFS 在可信 store 根下按 beneath/no-follow 语义解析。`target: null` 表示应隐藏。
+
+### 7.2 命令与迁移
+
+- `skill-ledger store-status`：输出 store 根、registry 路径与已登记 Skill。
+- `skill-ledger store-verify <skill_dir>|--all`：校验 v2 身份、签名、父链、快照哈希与 activation locator。
+- `skill-ledger store-migrate <skill_dir> [--keep-embedded]`：按「校验 embedded 链 → 暂存并重签 v2 generation → 原子发布 → 复核 → 删除旧 `.skill-meta`」的顺序迁移。暂存目录位于 `store/.staging/`，中断后要么保留原 embedded 状态、要么留下可复核的 central generation；重复执行幂等。
+
+迁移会拒绝任何签名、哈希、快照或 latest 不一致的 embedded 账本，不做部分迁移。
+
+### 7.3 fail-closed 与推进边界
+
+`ledgerStore: "central"` 下不做 embedded 回退、不做双写。本轮已实现 central store 的 schema、身份/generation、迁移与校验；尚未改造的 embedded 命令（`check` / `scan` / `certify` / `decide` / `audit` / `show` / `export` 等）在 central 模式下 fail-closed 拒绝执行，避免静默读取旧 `.skill-meta`。将这些命令与 Rust `skillfs` activation v2 消费端、Hermes central-only 发现接入 central 布局属于后续阶段。

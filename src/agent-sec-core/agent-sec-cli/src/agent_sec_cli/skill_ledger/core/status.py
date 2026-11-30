@@ -15,6 +15,7 @@ from agent_sec_cli.skill_ledger.config import (
     deprecated_skill_dir_entries,
     effective_skill_dir_entries,
     load_config,
+    resolve_ledger_store,
     resolve_skill_dirs,
 )
 from agent_sec_cli.skill_ledger.core.checker import check_batch
@@ -73,6 +74,7 @@ def _config_info() -> dict[str, Any]:
     return {
         "configPath": str(cp),
         "customized": cp.is_file(),
+        "ledgerStore": resolve_ledger_store(cfg),
         "defaultSkillDirsEnabled": bool(cfg.get("enableDefaultSkillDirs", True)),
         "defaultSkillDirPatterns": len(default_skill_dir_entries()),
         "managedSkillDirPatterns": len(cfg.get("managedSkillDirs", [])),

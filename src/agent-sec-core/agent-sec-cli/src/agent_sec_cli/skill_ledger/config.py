@@ -53,9 +53,15 @@ _IGNORED_RECURSIVE_DIRS = frozenset(
     {".git", ".github", ".hub", ".archive", ".skill-meta"}
 )
 
+LEDGER_STORE_EMBEDDED = "embedded"
+LEDGER_STORE_CENTRAL = "central"
+LEDGER_STORES = (LEDGER_STORE_EMBEDDED, LEDGER_STORE_CENTRAL)
+DEFAULT_LEDGER_STORE = LEDGER_STORE_EMBEDDED
+
 _DEFAULT_CONFIG: dict[str, Any] = {
     "signingBackend": "ed25519",
     "activationPolicy": DEFAULT_ACTIVATION_POLICY,
+    "ledgerStore": DEFAULT_LEDGER_STORE,
     "enableDefaultSkillDirs": True,
     "managedSkillDirs": [],
     # ── Scanner / parser registry (see design doc §2) ──
@@ -198,6 +204,10 @@ def load_config() -> dict[str, Any]:
             resolve_activation_policy(cfg)
         except ConfigError as exc:
             raise ConfigError(f"{path}: {exc.reason}") from exc
+        try:
+            resolve_ledger_store(cfg)
+        except ConfigError as exc:
+            raise ConfigError(f"{path}: {exc.reason}") from exc
         scanners = cfg.get("scanners", [])
         for index, scanner in enumerate(scanners if isinstance(scanners, list) else []):
             if isinstance(scanner, dict) and "name" in scanner:
@@ -227,6 +237,23 @@ def resolve_activation_policy(config: dict[str, Any] | None = None) -> str:
         return validate_activation_policy(policy)
     except ValueError as exc:
         raise ConfigError(f"Invalid activationPolicy: {exc}") from exc
+
+
+def validate_ledger_store(value: Any) -> str:
+    """Return a validated ``ledgerStore`` mode or raise :class:`ConfigError`."""
+    if not isinstance(value, str) or value not in LEDGER_STORES:
+        raise ConfigError(
+            f"ledgerStore must be one of {list(LEDGER_STORES)}, got {value!r}"
+        )
+    return value
+
+
+def resolve_ledger_store(config: dict[str, Any] | None = None) -> str:
+    """Return the configured ledger store mode (``embedded`` by default)."""
+    if config is None:
+        config = load_config()
+    value = config.get("ledgerStore", DEFAULT_LEDGER_STORE)
+    return validate_ledger_store(value)
 
 
 def resolve_skill_dirs(config: dict[str, Any] | None = None) -> list[Path]:
