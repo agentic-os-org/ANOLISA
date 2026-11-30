@@ -21,6 +21,7 @@ class DeferredPlugin:
         reconnect_ms: int = 100,
         cwd: str | None = None,
         input_enabled: bool = False,
+        session_start_enabled: bool = False,
     ) -> None:
         if type(attach_timeout_ms) is not int or not 100 <= attach_timeout_ms <= 60000:
             raise AwError("invalid_attach_timeout")
@@ -34,6 +35,7 @@ class DeferredPlugin:
             capabilities={
                 **PROFILE,
                 "events": {
+                    **({"session.start": ["observe"]} if session_start_enabled else {}),
                     "turn.stop": ["observe"],
                     "tool.before": ["observe", "block"],
                     "tool.after": ["observe", "replace_result"],
@@ -60,9 +62,10 @@ class DeferredPlugin:
         from .plugin import AwToolMiddleware
 
         install_guard()
+        config = {"hooks": [], "deferred_plugin": self}
         api.register_middleware(
             lambda ctx, _config: DeferredResident(
-                {"hooks": [], "deferred_plugin": self}, AwToolMiddleware, ctx
+                config, AwToolMiddleware, ctx
             ),
             priority=0,
         )

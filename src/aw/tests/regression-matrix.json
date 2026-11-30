@@ -1300,6 +1300,10 @@
       "target": "aw-adapter/lib/aw_adapter",
       "test": "adapters::claude_sdk::tests::stop_uses_native_session_and_the_active_sdk_turn"
     },
+    "qwenpaw-session-start": {
+      "target": "aw-cli/test/qwenpaw",
+      "test": "resident::first_reply_observes_session_before_any_tool"
+    },
     "qwenpaw-lifecycle-hooks": {
       "target": "aw-adapter/lib/aw_adapter",
       "test": "adapters::qwenpaw::tests::turn_stop_retains_native_reply_identity_and_reason"
@@ -1851,6 +1855,11 @@
     },
     "qwenpaw": {
       "events": {
+        "session.start": {
+          "observe": [
+            "qwenpaw-session-start"
+          ]
+        },
         "tool.before": {
           "observe": [
             "security-retry"

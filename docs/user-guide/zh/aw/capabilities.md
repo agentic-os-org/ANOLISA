@@ -42,7 +42,7 @@ JSON 字符串编码。可写路径支持内置字典、列表和元组，只读
 | `pi` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | ✓ | ✓ | ✓ | × |
 | `qoder` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | ✓ | ✓ | × | × |
 | `qoder-sdk` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | ✓ | ✓ | × | × |
-| `qwenpaw` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | × | × | ✓ | × |
+| `qwenpaw` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | × | ✓ | ✓ | × |
 | `sdk` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | ✓ | ✓ | ✓ | ✓ |
 <!-- aw-regression-matrix:end -->
 `tool.before` 可观察或阻断，`tool.after` 可观察或通过结构化 Provider 替换结果。布尔脚本和原生命令不能请求结果替换。
@@ -98,7 +98,7 @@ Qoder SDK 1.0.57 / Worker 1.1.81 在 Linux arm64/x64 上支持单次前台 Bash 
 | `pi` | o | o b | o b ri | o rr | × | × | × | × | × | o | o | × | × |
 | `qoder` | o | o b | o b ri | o rr | × | × | × | × | × | × | o | × | × |
 | `qoder-sdk` | o | o b | o b ri | o rr | × | × | × | × | × | × | o | × | × |
-| `qwenpaw` | × | o b | o b ri | o rr | × | × | × | × | × | o | × | × | × |
+| `qwenpaw` | o | o b | o b ri | o rr | × | × | × | × | × | o | × | × | × |
 | `sdk` | o | o b | o b ri | o rr | × | × | × | × | × | o b | o | × | × |
 <!-- aw-hook-coverage:end -->
 
@@ -113,7 +113,7 @@ Qoder SDK 1.0.57 / Worker 1.1.81 在 Linux arm64/x64 上支持单次前台 Bash 
 | Qoder CLI | 普通托管启动使用原生 `SessionStart` 和 `SessionEnd`。当前固定版本的 Stop 回调缺少轮次 ID。启动挂接与 reloadable 模式沿用原有就绪和清理协议。 |
 | Qoder SDK | 普通托管 Query 观察原生会话开始和结束。应用自行安装的公开 Hook bridge 观察会话开始。受限 reloadable 模式及精确最终结果 profile 暂不覆盖这些接点。 |
 | Claude SDK | Python 前台及常驻工厂在 SDK 活跃轮次的原生 `Stop` 接点执行检查。阻断时将 Provider 原因交给 Claude 请求继续。消费端收到带原生会话 ID 的 SDK `init` 消息时记录会话开始，确认断开后记录会话结束。这些接点适用于 Python SDK profile。同一原生控制请求 ID 的 Stop 重送复用当前轮次决策。阻断后收到新请求 ID 时重新执行策略。 |
-| QwenPaw、AgentScope | 普通回复观察原生 `ReplyEndEvent`，保留中断、迭代耗尽等原因。继续已挂起的回复沿用原生回复 ID。此处覆盖回复轮次。 |
+| QwenPaw、AgentScope | 普通回复观察原生 `ReplyEndEvent`，保留中断、迭代耗尽等原因。继续已挂起的回复沿用原生回复 ID。QwenPaw 还在每个原生会话 ID 的首次已准入 `on_reply` 观察会话开始。 |
 | Hermes | 普通本地 chat 使用 `on_session_start`、含轮次标识的 `on_session_end` 以及 `on_session_finalize`。Gateway 和 reloadable 模式另有原生边界。 |
 | Pi | 工厂创建和释放时报告会话，原生 Agent 的 `turn_end` 记录模型停止原因，包含错误和中断。 |
 | OpenClaw | 已验证构建的普通 Gateway 使用原生会话 Hook。首次 `before_agent_finalize` 以原生轮次或运行标识观察停止请求。 |
@@ -222,7 +222,7 @@ MCP、Pilot 接入与覆盖边界见[原生配置](../../../developer-guide/zh/a
 框架版本沿用[原生接入检查](../../../developer-guide/zh/aw/native-agents.md)。记录的测试基线用于复现验收，其他版本可通过相同原生合同接入。
 
 
-配置式 QwenPaw SDK 插件从 AW 文件选择输入或首次工具准入。
+配置式 QwenPaw SDK 插件按 AW 配置选择准入点。会话开始观察在首次回复准入，输入检查在提交时准入，仅工具策略在首次工具调用时准入。
 配置输入检查时，在模型派发前等待；仅工具策略时，模型推理与 AW 接入可重叠，
 原生工具进入前固定 Scope。required resident 路径保留结果扣留和原生清理。
 AfterOnlyPlugin 保持范围较窄的兼容合同。固定原生套件覆盖

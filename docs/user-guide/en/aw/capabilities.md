@@ -48,7 +48,7 @@ remain available for read-only mappings.
 | `pi` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | ✓ | ✓ | ✓ | × |
 | `qoder` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | ✓ | ✓ | × | × |
 | `qoder-sdk` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | ✓ | ✓ | × | × |
-| `qwenpaw` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | × | × | ✓ | × |
+| `qwenpaw` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | × | ✓ | ✓ | × |
 | `sdk` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | ✓ | ✓ | ✓ | ✓ |
 <!-- aw-regression-matrix:end -->
 `tool.before` can observe or block; `tool.after` can observe or replace results through a structured Provider. Boolean scripts and native commands cannot request result replacement.
@@ -115,7 +115,7 @@ Generated from [tests/regression-matrix.json](../../../../src/aw/tests/regressio
 | `pi` | o | o b | o b ri | o rr | × | × | × | × | × | o | o | × | × |
 | `qoder` | o | o b | o b ri | o rr | × | × | × | × | × | × | o | × | × |
 | `qoder-sdk` | o | o b | o b ri | o rr | × | × | × | × | × | × | o | × | × |
-| `qwenpaw` | × | o b | o b ri | o rr | × | × | × | × | × | o | × | × | × |
+| `qwenpaw` | o | o b | o b ri | o rr | × | × | × | × | × | o | × | × | × |
 | `sdk` | o | o b | o b ri | o rr | × | × | × | × | × | o b | o | × | × |
 <!-- aw-hook-coverage:end -->
 
@@ -132,7 +132,7 @@ records the outcome of the policy step separately from the native result.
 | Qoder CLI | Ordinary managed launches use native `SessionStart` and `SessionEnd`. The pinned Stop payload lacks a turn ID. Startup attachment and reloadable mode use their existing readiness and drain protocol. |
 | Qoder SDK | Ordinary managed Queries observe native session start and end. The application-owned public-Hook bridge observes session starts. The restricted reloadable and final-result profiles exclude these routes. |
 | Claude SDK | Python foreground and resident factories check the native `Stop` callback for an active SDK turn. A block asks Claude to continue with the Provider's reason. The SDK `init` message and confirmed disconnect supply session boundaries when the consumer receives the native session ID. These entries cover the Python SDK profile. Repeated Stop deliveries with the same native control request ID share the turn’s decision. A new request ID, including a follow-up after a veto, runs the policy again. |
-| QwenPaw and AgentScope | Ordinary replies observe the native `ReplyEndEvent`, including interruption and iteration limits. A resumed reply uses the native reply ID. The boundary represents a reply, so session Hooks remain unavailable. |
+| QwenPaw and AgentScope | Ordinary replies observe the native `ReplyEndEvent`, including interruption and iteration limits. A resumed reply uses the native reply ID. QwenPaw also observes the first admitted `on_reply` for each distinct native session ID. |
 | Hermes | Ordinary local chat uses `on_session_start`, the turn-aware form of `on_session_end`, and `on_session_finalize`. Gateway and reloadable mode retain their separate boundaries. |
 | Pi | Factory creation and disposal report the session. The native Agent's `turn_end` reports the model's stop reason, including errors and cancellation. |
 | OpenClaw | Verified bundle, ordinary Gateway. Native session hooks report start and end. The initial `before_agent_finalize` observes a stop request with a turn or run ID. |
@@ -261,8 +261,7 @@ The matrix is generated from the [regression manifest](../../../../src/aw/tests/
 Framework releases use the [native integration checks](../../../developer-guide/en/aw/native-agents.md). The recorded test baselines identify reproducible validation inputs; other releases can use the same native contracts.
 
 
-The configuration-driven QwenPaw SDK plugin selects input or first-tool
-admission from the AW file. Configured input checks wait before model dispatch;
+The configuration-driven QwenPaw SDK plugin admits at the first reply for a session observer, at input submission for input checks, or at the first tool for tool-only policies. Configured input checks wait before model dispatch;
 tool-only policies let model inference overlap AW attachment, then fix the Scope
 before native tool entry. The required resident path retains result withholding
 and native cleanup. `AfterOnlyPlugin` keeps its narrower compatibility contract.

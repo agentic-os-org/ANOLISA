@@ -47,8 +47,15 @@ class DeferredScope:
             cwd=self.cwd,
             environment=self.environment,
         )
-        if self.plugin.input_enabled:
+        first_reply = (
+            "session.start" in self.plugin.instance.capabilities["events"]
+            and self.owner.session not in self.owner.started_sessions
+        )
+        if self.plugin.input_enabled or first_reply:
             await self.ensure()
+            # An enabled event can have no steps in this Task's routes.
+            if first_reply and not any(hook["event"] == "session.start" for hook in self.task.routes["hooks"]):
+                self.owner.started_sessions.add(self.owner.session)
 
     async def ensure(self):
         if self.preparing is None:

@@ -83,7 +83,7 @@ const PROFILES: &[ProfileDefinition] = &[
             DeploymentProfile {
                 capabilities,
                 requires_service: true,
-                session_start_hint: false,
+                session_start_hint: true,
             }
         },
     },
@@ -216,8 +216,8 @@ mod tests {
         assert!(qoder.capabilities.failure_actions.is_empty());
         let qwenpaw = profile("qwenpaw-installed-native-hooks", true).unwrap();
         assert!(qwenpaw.requires_service);
-        assert!(!qwenpaw.session_start_hint);
-        assert!(!emits_session_start_hint("qwenpaw"));
+        assert!(qwenpaw.session_start_hint);
+        assert!(emits_session_start_hint("qwenpaw"));
         assert_eq!(qwenpaw.capabilities.version, "installed-native-hooks/v1");
         assert_eq!(
             qwenpaw.capabilities.events["tool.after"],

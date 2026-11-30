@@ -127,7 +127,7 @@ accelerated = prepare_runtime()  # Before QwenPaw starts loading plugins.
 
 只有一个 `qwenpaw` 目标时自动选择，多个目标时传入 `target`。
 `daemon.endpoint` 或 `daemon.state_dir` 采用明确的私有路径。
-配置决定最早保护边界：启用 `input.submit` 时，每个 reply 在模型派发前等待 Ready 和 Scope；
+配置 `session.start` 观察步骤后，每个 `agent.state.session_id` 的首次原生 `on_reply` 会在模型派发前打开 Scope 并报告开始，无工具回复同样适用。启用 `input.submit` 时，每个 reply 在模型派发前等待 Ready 和 Scope；
 仅配置 `tool.before`／`tool.after` 时，模型调用可与部署准备重叠，首次工具进入前等待
 Ready 并固定 Scope。内部准入门不执行未配置的 before 策略；工具策略下的纯文本回复不建远端 Scope。
 

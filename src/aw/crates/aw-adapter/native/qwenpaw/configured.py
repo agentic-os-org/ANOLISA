@@ -30,4 +30,5 @@ def from_config(
         reconnect_ms=reconnect_ms,
         cwd=cwd,
         input_enabled=wiring["input_enabled"],
+        session_start_enabled=wiring.get("session_start_enabled", False),
     )
