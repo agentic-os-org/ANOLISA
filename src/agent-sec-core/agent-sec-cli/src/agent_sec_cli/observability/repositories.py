@@ -152,7 +152,7 @@ class ObservabilityEventRepository:
         limit: int | None = None,
         offset: int = 0,
     ) -> list[SessionSummary]:
-        """Return all sessions ordered by most recent activity descending."""
+        """Return sessions by most recent activity, then by session ID."""
         session_factory = self._store.session_factory()
         if session_factory is None:
             return []
@@ -177,7 +177,10 @@ class ObservabilityEventRepository:
             )
             .where(*conditions)
             .group_by(ObservabilityEventRecord.session_id)
-            .order_by(func.max(ObservabilityEventRecord.observed_at_epoch).desc())
+            .order_by(
+                func.max(ObservabilityEventRecord.observed_at_epoch).desc(),
+                ObservabilityEventRecord.session_id.asc(),
+            )
         )
         if limit is not None:
             stmt = stmt.limit(limit)
@@ -211,7 +214,7 @@ class ObservabilityEventRepository:
         limit: int | None = None,
         offset: int = 0,
     ) -> list[RunSummary]:
-        """Return all runs in *session_id* ordered chronologically.
+        """Return runs in *session_id* chronologically, breaking ties by run ID.
 
         Two queries (constant, not N+1):
           1. GROUP BY run_id for stats.
@@ -238,7 +241,10 @@ class ObservabilityEventRepository:
             )
             .where(*conditions)
             .group_by(ObservabilityEventRecord.run_id)
-            .order_by(func.min(ObservabilityEventRecord.observed_at_epoch).asc())
+            .order_by(
+                func.min(ObservabilityEventRecord.observed_at_epoch).asc(),
+                ObservabilityEventRecord.run_id.asc(),
+            )
         )
         if limit is not None:
             stats_stmt = stats_stmt.limit(limit)
@@ -299,7 +305,7 @@ class ObservabilityEventRepository:
         limit: int | None = None,
         offset: int = 0,
     ) -> list[ObservabilityEventRecord]:
-        """Return all events for *run_id* in *session_id* ordered ascending."""
+        """Return events chronologically, breaking ties in persisted ID order."""
         session_factory = self._store.session_factory()
         if session_factory is None:
             return []
@@ -316,7 +322,10 @@ class ObservabilityEventRepository:
         stmt = (
             select(ObservabilityEventRecord)
             .where(*conditions)
-            .order_by(ObservabilityEventRecord.observed_at_epoch.asc())
+            .order_by(
+                ObservabilityEventRecord.observed_at_epoch.asc(),
+                ObservabilityEventRecord.id.asc(),
+            )
         )
         if limit is not None:
             stmt = stmt.limit(limit)
