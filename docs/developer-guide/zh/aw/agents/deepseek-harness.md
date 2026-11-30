@@ -144,6 +144,8 @@ const context = await bootProfile(ctx => ctx.plugin(aw.plugin));
 aw connect --config "$AW_CONFIG" --sdk-pid "$BRIDGE_PID" --timeout-ms 5000
 ```
 
+配置 `session.start` 观察步骤后，Bridge 在每个原生会话 ID 的首个 Task 准入后、执行 `work` 前调用观察步骤。后续 Task 复用该会话。缓存的 Cordis Agent 可能早于 Task 创建，因此 Bridge 记录的接点为 `bridge/runTask`，受管启动记录原生 `agent/created`。
+
 用 `aw.runTask(sessionId, work, { cwd, signal })` 包装完整的异步运行。
 在 `work` 内提交受保护输入，等待工具和会话结束后再返回。多轮 Bridge 应覆盖
 `followup()`、`whenIdle()` 和子任务收尾。SDK 等待 AW 挂接的期限由

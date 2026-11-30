@@ -161,6 +161,8 @@ Use the Node Bridge PID in the controller.
 aw connect --config "$AW_CONFIG" --sdk-pid "$BRIDGE_PID" --timeout-ms 5000
 ```
 
+With a configured `session.start` observer, the first admitted Task for each native session ID invokes the observer before `work`. Later Tasks for that ID reuse the session. The Bridge records `bridge/runTask` as the seam because a cached Cordis agent can predate Task admission. Managed launches observe `agent/created`.
+
 Wrap the full asynchronous run in
 `aw.runTask(sessionId, work, { cwd, signal })`. Start the protected input
 inside `work` and await tool completion and session settlement before returning.
