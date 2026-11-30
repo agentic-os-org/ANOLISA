@@ -169,6 +169,11 @@ describe("normalizePositiveInt", () => {
     assert.equal(normalizePositiveInt(2048.9, 42), 2048);
   });
 
+  it("returns fallback for positive fractions below 1", () => {
+    assert.equal(normalizePositiveInt(0.5, 42), 42);
+    assert.equal(normalizePositiveInt(0.99, 42), 42);
+  });
+
   it("rejects values above the hard cap (4 GiB)", () => {
     const fourG = 4 * 1024 * 1024 * 1024;
     // Anything beyond the cap falls back, with a stderr warning.
