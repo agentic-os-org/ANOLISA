@@ -16,6 +16,9 @@ use super::{Tool, ToolContext, ToolKind, ToolResult};
 const MAX_RESPONSE_BYTES: usize = 512 * 1024;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_REDIRECTS: usize = 5;
+/// Identifies cosh-ng to servers; some APIs (for example the GitHub REST API)
+/// reject requests that omit a User-Agent with HTTP 403.
+const COSH_USER_AGENT: &str = concat!("cosh-ng/", env!("CARGO_PKG_VERSION"));
 
 /// Addresses a fetched page must never reach: the machine's own network and
 /// the ranges cloud providers serve instance metadata from.
@@ -185,13 +188,13 @@ impl WebFetchTool {
     fn build(enforce_target_guard: bool, first_hop_precheck: bool) -> Self {
         // Same system snapshot reqwest's own proxy matcher reads at build time.
         let proxy_matcher = Arc::new(ProxyMatcher::from_system());
-        let mut builder =
-            reqwest::Client::builder()
-                .timeout(FETCH_TIMEOUT)
-                .redirect(redirect_policy(
-                    enforce_target_guard,
-                    Arc::clone(&proxy_matcher),
-                ));
+        let mut builder = reqwest::Client::builder()
+            .user_agent(COSH_USER_AGENT)
+            .timeout(FETCH_TIMEOUT)
+            .redirect(redirect_policy(
+                enforce_target_guard,
+                Arc::clone(&proxy_matcher),
+            ));
         if enforce_target_guard {
             builder = builder.dns_resolver(Arc::new(GuardedResolver));
         }
@@ -392,6 +395,54 @@ mod tests {
         assert!(!result.is_error);
         assert!(result.output.contains("Content-Type: text/plain"));
         assert!(result.output.ends_with("hello"));
+    }
+
+    #[tokio::test]
+    async fn sends_identifiable_user_agent() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 1024];
+            loop {
+                let read = stream.read(&mut buffer).await.unwrap();
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..read]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello",
+                )
+                .await
+                .unwrap();
+            String::from_utf8_lossy(&request).to_ascii_lowercase()
+        });
+        let ctx = ToolContext::new(
+            PathBuf::from("/tmp"),
+            "test".to_string(),
+            PathBuf::from("/tmp"),
+        );
+
+        let result = WebFetchTool::without_target_guard()
+            .invoke(
+                serde_json::json!({"url": format!("http://{address}/")}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let request = server.await.unwrap();
+
+        assert!(!result.is_error);
+        assert!(
+            request.contains(&format!("user-agent: {}", COSH_USER_AGENT).to_ascii_lowercase()),
+            "web_fetch must send `{COSH_USER_AGENT}` as its User-Agent; request was:\n{request}"
+        );
     }
 
     #[tokio::test]
