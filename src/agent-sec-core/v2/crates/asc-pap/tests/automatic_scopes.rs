@@ -216,6 +216,103 @@ fn failed_file_policy_does_not_block_a_siblings_update_or_withdrawal() {
 }
 
 #[test]
+fn deleted_file_policy_withdraws_while_its_scope_remains_over_capacity() {
+    let (pap, repo) = automatic_file_service();
+    let source = file("/protected");
+    let a = pap.create_policy("A", &source).unwrap();
+    for i in 1..32 {
+        pap.create_policy(&format!("sibling {i}"), &source).unwrap();
+    }
+    pap.sweep_deleting_scopes().unwrap();
+    let mut serving = pap.list_scopes(1, 0).unwrap().items.pop().unwrap();
+    let id = &serving.scope_id;
+    assert_eq!(serving.policy_snapshots.len(), 32);
+
+    let existing = ProcessIdentity {
+        boot_id: "boot".into(),
+        pid_namespace: "pid:[1]".into(),
+        pid: 31,
+        start_time: 42,
+    };
+    let observe = |processes: &[ProcessIdentity]| {
+        let owners = processes.iter().cloned().map(|p| (p, 1000)).collect();
+        repo.sync_observed_scope_instances(
+            id,
+            processes,
+            &owners,
+            repo.automatic_scope_generation(id).unwrap(),
+        )
+        .unwrap()
+    };
+    let a_binding = observe(std::slice::from_ref(&existing))
+        .into_iter()
+        .find(|r| r.binding.spec.policy.policy_id == a.policy_id)
+        .unwrap()
+        .binding
+        .spec
+        .binding_id;
+    let extra = pap.create_policy("extra", &source).unwrap();
+    let waiting = pap.create_policy("waiting", &source).unwrap();
+    pap.sweep_deleting_scopes().unwrap();
+    assert_eq!(pap.get_scope(id).unwrap(), serving);
+
+    pap.delete_policy_revision(&a.policy_id, a.revision)
+        .unwrap();
+    pap.sweep_deleting_scopes().unwrap();
+    serving
+        .policy_snapshots
+        .retain(|p| p.policy_id != a.policy_id);
+    assert_eq!(pap.get_scope(id).unwrap(), serving);
+    for policy in [&extra, &waiting] {
+        let rows = pap
+            .policy_details(&policy.policy_id, policy.revision)
+            .unwrap()
+            .automatic_diagnostics;
+        assert!(rows.iter().any(|row| {
+            row.state == "failed"
+                && row
+                    .reason
+                    .as_ref()
+                    .is_some_and(|reason| reason.contains("32"))
+        }));
+    }
+    assert!(matches!(
+        pap.retry_scope(id),
+        Err(PapError::InvalidScope(_))
+    ));
+
+    let new = ProcessIdentity {
+        pid: 32,
+        ..existing.clone()
+    };
+    let changes = observe(&[existing, new.clone()]);
+    assert_eq!(
+        pap.get_binding(&a_binding).unwrap().status.phase,
+        BindingStatus::PendingDelete
+    );
+    let new_ids: std::collections::BTreeSet<_> = changes
+        .iter()
+        .filter(|r| r.binding.spec.scope.process == new)
+        .map(|r| &r.binding.spec.policy.policy_id)
+        .collect();
+    assert_eq!(
+        new_ids,
+        serving
+            .policy_snapshots
+            .iter()
+            .map(|p| &p.policy_id)
+            .collect()
+    );
+
+    pap.delete_policy_revision(&extra.policy_id, extra.revision)
+        .unwrap();
+    pap.sweep_deleting_scopes().unwrap();
+    let admitted = pap.get_scope(id).unwrap().policy_snapshots;
+    assert_eq!(admitted.len(), 32);
+    assert!(admitted.iter().any(|p| p.policy_id == waiting.policy_id));
+}
+
+#[test]
 fn running_instance_follows_current_revision_and_new_policy_waits_for_fresh_uid() {
     let repo = Arc::new(SqlitePolicyRepository::temporary().unwrap());
     let (wake, notifications) = mpsc::sync_channel(1);

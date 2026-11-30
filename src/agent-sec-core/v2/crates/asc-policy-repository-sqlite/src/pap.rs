@@ -172,17 +172,8 @@ impl PapRepository for SqlitePolicyRepository {
         .map_err(RepositoryError::pap)
     }
     fn put_scope(&self, scope: &PreparedScope) -> Result<PreparedScope, PapError> {
-        scope.validate().map_err(PapError::InvalidScope)?;
+        asc_pap::validate_scope_assignment(scope)?;
         self.access(true, |tx| {
-            if encode(scope)?.len() > asc_pap::MAX_SCOPE_BYTES {
-                return Err(
-                    PapError::InvalidScope(asc_policy_types::error::ValidationError::new(
-                        "policyTemplates",
-                        "serialized assignment exceeds 1 MiB",
-                    ))
-                    .into(),
-                );
-            }
             if scope.status != ScopeStatus::Active || read_scope(tx, &scope.scope_id)?.is_some() {
                 return Err(PapError::Conflict.into());
             }
@@ -673,7 +664,7 @@ fn apply_automatic_scopes(
             )?;
             continue;
         };
-        candidate.validate().map_err(PapError::InvalidScope)?;
+        asc_pap::validate_scope_assignment(candidate)?;
         if &candidate.scope_id != id
             || candidate.automatic_backend().is_none()
             || candidate.status != ScopeStatus::Active
@@ -684,15 +675,6 @@ fn apply_automatic_scopes(
             })
         {
             return Err(PapError::Conflict.into());
-        }
-        if encode(candidate)?.len() > asc_pap::MAX_SCOPE_BYTES {
-            return Err(
-                PapError::InvalidScope(asc_policy_types::ValidationError::new(
-                    "policyTemplates",
-                    "serialized assignment exceeds 1 MiB",
-                ))
-                .into(),
-            );
         }
         check_originals(tx, candidate, current.as_ref().map(|row| &row.scope))?;
         if let Some(row) = current {

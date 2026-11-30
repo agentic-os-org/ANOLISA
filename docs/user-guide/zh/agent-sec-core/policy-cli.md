@@ -501,6 +501,10 @@ PAP 按每条语句的主体条件决定部署位置。
 某个版本编译失败时，该策略之前已通过检查的版本会继续生效。同一 Scope 中的其他策略仍可下发、
 更新或撤回。即使另一条策略在 `policy get` 中报告编译失败，删除文件策略仍会撤回它的 Binding。
 
+一个自动文件 Scope 最多容纳 32 个 Policy。新增策略会使 Scope 超限时，可以在这些策略的
+`policy get` 结果中看到容量错误。此时删除已生效的策略仍会撤回它的 Binding，其他已生效策略
+继续执行。剩余候选策略都能放入该 Scope 后，daemon 会自动下发等待中的策略。
+
 需要对所有 Sandbox 请求生效的通用文件规则写作 `principal is SecCore::Subject`。
 Sandbox 请求通过 `context.agent.agentType` 提供已知的 Agent 类别，省略进程 UID。
 
