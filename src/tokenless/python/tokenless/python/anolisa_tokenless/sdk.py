@@ -411,15 +411,16 @@ class PostToolRequest:
     #: Level E1/E2 error compression and requires a Core supporting Protocol v2
     #: optional error fields.
     exit_code: int | None = None
-    #: Separate diagnostic stream captured alongside ``content``, when the host
-    #: keeps ``stderr`` out of band. Used as fallback for ``ENV_*`` diagnosis;
-    #: omitted on the wire when ``None``.
+    #: Reserved Protocol v2 field for a separate ``stderr`` stream when a host
+    #: keeps ``stderr`` out of band. Currently unconsumed by Core; omitted on
+    #: the wire when ``None``.
     stderr: str | None = None
-    #: Unmodified user/agent shell command prior to PreTool rewriting, if tracked
-    #: by the host adapter; omitted on the wire when ``None``.
+    #: Unmodified user/agent shell command prior to PreTool rewriting, if
+    #: tracked by the host adapter. Checked alongside ``command`` against
+    #: ``exclude_commands``; omitted on the wire when ``None``.
     original_command: str | None = None
-    #: Working directory in which the command executed, if known by the host;
-    #: omitted on the wire when ``None``.
+    #: Reserved Protocol v2 field for the command working directory. Currently
+    #: unconsumed by Core; omitted on the wire when ``None``.
     cwd: str | None = None
 
     def __post_init__(self) -> None:

@@ -150,7 +150,7 @@ transformations instead of a configured compressor list.
 `{"kind":"shell"}`, or `{"kind":"tool","name":"tokenless_retrieve"}`. Tool names contain
 1–64 ASCII letters, digits, underscores, or hyphens. Unknown fields, missing recovery, and the former
 `retrieval_available` boolean are rejected. The wire version remains 2; BuildLog uses
-existing operation labels and adds no SDK enum. Optional v2 fields (`PreToolCapabilities.post_tool_replacement` and `PostToolRequest.exit_code`, `stderr`, `original_command`, `cwd`) default to backward-compatible behavior when omitted; because Protocol v2 request payloads enforce `#[serde(deny_unknown_fields)]`, Core must be upgraded before or alongside callers that send them. Only a static Tool enables recoverable
+existing operation labels and adds no SDK enum. Optional v2 fields (`PreToolCapabilities.post_tool_replacement` and `PostToolRequest.exit_code`, `stderr`, `original_command`, `cwd`) default to backward-compatible behavior when omitted; Core actively consumes `post_tool_replacement`, `exit_code`, and `original_command` (checked alongside `command` against `exclude_commands`), while `stderr` and `cwd` are currently reserved fields accepted for wire compatibility and not yet read by Core (callers can omit them). Because Protocol v2 request payloads enforce `#[serde(deny_unknown_fields)]`, Core must be upgraded before or alongside callers that send any of these fields. Only a static Tool enables recoverable
 BeforeModel schema truncation; shell recovery applies to PostTool and does not add
 or change Agent tools.
 
