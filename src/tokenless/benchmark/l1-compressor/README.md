@@ -39,6 +39,7 @@ l1-compressor/
 │   ├── records.json              #   1000 uniform records
 │   ├── record_reduction.json     #   middle critical-record fixture
 │   ├── tool_response.json        #   canonical response payload
+│   ├── pytest_evidence/          #   four single-module pytest cases
 │   └── schema_search.json        #   canonical function schema
 ├── src/lib.rs                    # payload generators; loads fixtures for canonical inputs
 ├── src/metrics.rs                # in-process compression-rate measurement + cost analysis
@@ -59,10 +60,14 @@ l1-compressor/
 │   ├── l1_adversarial_response.rs#  16 tests
 │   ├── l1_adversarial_toon.rs    #  10 tests
 │   ├── l1_worst_case.rs          #   9 tests
+│   ├── test_l1_pytest_evidence.py #  offline scorer and native pytest checks
 │   └── l1_compression_rate.rs    #   5 rate-regression guards
-├── python/                       # fixture generation
+├── python/
+│   ├── l1_pytest_evidence.py     #   run native pytest and RTK; write report.json
+│   ├── pytest_evidence.py        #   score diagnostic evidence in the logs
 │   └── gen_fixtures.py           #   single source of truth for input data
 ├── reports/                      # L1 result reports (gitignored, never committed)
+│   └── pytest-evidence/          #   one directory per evaluation, including raw logs
 └── run-benchmarks.sh             # orchestrator script
 ```
 
@@ -81,9 +86,8 @@ attach them to the PR as CI artifacts.
   tests skip if missing). They run `tokenless rtk` from the Tokenless release
   build (`just setup-rtk && cargo build --release` in the tokenless tree),
   from `TOKENLESS_BIN`, or from `tokenless` on `PATH`.
-- Python 3.11+ for fixture regeneration only — `gen_fixtures.py` uses the
-  standard library exclusively, no third-party packages
-  (fixtures are committed; Python is NOT required for benchmarks or tests).
+- Python 3.11+ for optional fixture regeneration and the standalone pytest
+  evaluation below. The default Cargo benchmarks do not require Python.
 
 ## Running
 
@@ -106,6 +110,51 @@ the rate/cost report (no Python dependency). All post-processing (cost model,
 stacking report) is computed in Rust in-process.
 
 ## Methodology
+
+### Can you diagnose a failure from the RTK pytest log?
+
+This optional offline evaluation runs **real pytest twice** per case, once
+directly and once via `tokenless rtk pytest`. Both get the same module,
+arguments, fresh pytest configuration, isolated home and disabled third-party
+plugin autoloading. The four fixtures cover a parameterized assertion (actual
+vs expected), a fixture setup error, two independent failures (each reason
+must still belong to the right test), and a two-pass control.
+
+From `benchmark/l1-compressor` on Linux, with Python 3.11.6 and a Tokenless
+CLI from the revision or release you are evaluating:
+
+```bash
+python3.11 -m venv .venv
+. .venv/bin/activate
+python -m pip install pytest==8.3.5
+python -m pytest -q tests/test_l1_pytest_evidence.py
+export TOKENLESS_BIN=/absolute/path/to/tokenless
+python python/l1_pytest_evidence.py
+python python/l1_pytest_evidence.py
+```
+
+Only environment preparation needs network access. Each invocation prints a
+fresh `reports/pytest-evidence/run-*/report.json` path. Compare `outcome` and
+both `evidence` maps across runs, not timings or byte-for-byte log equality.
+The report links to the complete combined stdout/stderr logs and records
+versions, checkout commit when available (not the binary's build commit),
+exit codes, errors and actual byte sizes, even when RTK is larger.
+
+`retained` means all required evidence and the exit status survived; `loss`
+means at least one check failed. `full node ID` and `reason present anywhere`
+search the entire log for the literal rerun selector (`file.py::test_name[param]`)
+and diagnostic text. In the two-failure case, `attributed reason` also checks
+each test's own output. If both reasons are visible but swapped or the layout
+does not establish ownership, the literal checks pass and attribution fails.
+A setup error must explicitly mention the setup phase and
+not also label that test a normal failure. These are checks on visible output,
+not model task success, billed tokens or recovery via a separate command.
+`invalid-baseline` means native pytest did not establish the expected result;
+`run-error` means the wrapper could not start or timed out. Exit status is 0
+for all retained, 1 for measured loss, and 2 for an invalid or incomplete
+run. Do not drop a run just because it returns nonzero.
+
+### Other L1 measurements
 
 - **Token counting**: `(bytes + 3) / 4` (div_ceil) — identical to the engine's
   own `estimate_tokens_from_bytes` heuristic. Not a real tokenizer; exists only
@@ -159,6 +208,10 @@ stacking report) is computed in Rust in-process.
    after the deadline so a binary that ignores `SIGTERM` cannot stall the
    runner; a host with no `timeout`/`gtimeout` helper falls back to an
    unbounded probe. None of this affects the benchmark results.
+7. **Pytest evidence**: This opt-in suite is manual, not part of CI, and
+   uses pytest 8.3.5 for its native baseline. For an unfamiliar diagnostic
+   layout, inspect the raw logs before treating an attribution failure as
+   literal information loss.
 
 ## Behavior note
 
