@@ -231,6 +231,20 @@ def _data_directory_notice(resolve_directory: Callable[[], str]) -> None:
     print("RTK's native database uses its own path configuration, independently of Tokenless.")
 
 
+def _powershell_quote(value: str) -> str:
+    """Single-quote a value for PowerShell.
+
+    PowerShell treats the smart quotation marks ‘ ’ “ ” as ordinary string
+    delimiters (about_Quoting_Rules), so each of them — like the ASCII
+    apostrophe — must be doubled inside a single-quoted string.
+    """
+    delimiters = ("'", "‘", "’", "“", "”")
+    return "'" + "".join(
+        character + character if character in delimiters else character
+        for character in value
+    ) + "'"
+
+
 def _inventory(root: Path) -> dict:
     entries = {}
 
@@ -308,12 +322,18 @@ def _install(data: Path, target: Path, previous: dict | None) -> None:
                     script = (
                         "rewrite_hook.py" if event == "PreToolUse" else "compress_response_hook.py"
                     )
-                    python = sys.executable.replace("'", "''")
+                    # The source PreToolUse command dispatches
+                    # rewrite_hook.py with --recovery-only; the rewrite must
+                    # keep that flag so ordinary commands pass through and
+                    # only standalone retrieves are rewritten.
+                    flags = " --recovery-only" if event == "PreToolUse" else ""
+                    python = _powershell_quote(sys.executable)
                     for hook in group["hooks"]:
                         hook["shell"] = "powershell"
                         hook["command"] = (
-                            f"& '{python}' -X utf8 -B "
-                            f'"${{env:QODER_PLUGIN_ROOT}}/hooks/shared/{script}" --agent-id qwenwork'
+                            f"& {python} -X utf8 -B "
+                            f'"${{env:QODER_PLUGIN_ROOT}}/hooks/shared/{script}" '
+                            f"--agent-id qwenwork{flags}"
                         )
                     if event == "PreToolUse":
                         # The rewrite hook is recovery-only. Windows hosts may

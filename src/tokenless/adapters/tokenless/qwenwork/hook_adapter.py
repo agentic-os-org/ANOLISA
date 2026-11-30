@@ -121,10 +121,16 @@ def _prepare_qwenwork_recovery(
                     if re.fullmatch(group.get("matcher", ".*"), tool)
                 )
         # `Bash` is the required anchor: every host emits it (the POSIX
-        # source matcher covers only Bash and the workspace shells; the
-        # Windows installer additionally appends `|PowerShell`, an optional
-        # extra this rewrite fully supports).
-        if not {"Bash", *_QWENWORK_WORKSPACE_SHELLS} <= covered:
+        # source matcher covers only Bash and the workspace shells). On
+        # Windows the installer additionally appends `|PowerShell` because
+        # Windows hosts may deliver shell tool events as PowerShell; a
+        # registered matcher without that coverage cannot receive every
+        # shell event, so the bridge stays unavailable and only lossless
+        # candidates apply.
+        required = {"Bash", *_QWENWORK_WORKSPACE_SHELLS}
+        if os.name == "nt":
+            required.add("PowerShell")
+        if not required <= covered:
             return None
     except (
         OSError,
@@ -159,8 +165,19 @@ _QWENWORK_RETRIEVE_ENV = (
 
 
 def _powershell_quote(value: str) -> str:
-    """Single-quote a value for PowerShell; only '' escapes a quote."""
-    return "'" + value.replace("'", "''") + "'"
+    """Single-quote a value for PowerShell.
+
+    PowerShell treats the smart quotation marks ‘ ’ “ ” as ordinary string
+    delimiters (about_Quoting_Rules), so each of them — like the ASCII
+    apostrophe — must be doubled inside a single-quoted string. Doubling is
+    the only escape form inside single quotes; anything else would corrupt
+    Stash paths passed verbatim.
+    """
+    delimiters = ("'", "‘", "’", "“", "”")
+    return "'" + "".join(
+        character + character if character in delimiters else character
+        for character in value
+    ) + "'"
 
 
 _MANAGED_TOOL_HOOKS = "managed-tool-hooks-v1"

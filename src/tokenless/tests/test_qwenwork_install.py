@@ -1102,6 +1102,15 @@ runpy.run_path(str(Path(__file__).parent / "contract.py"), run_name="__main__")
                 # /usr/bin/env prefix works. The binary name changes to .exe.
                 with mock.patch.dict(os.environ, {"QWENWORK_PLUGIN_HOOK_COMPATIBILITY": ""}):
                     shutil.copy2(self.bin / "tokenless", self.target / "bin/tokenless.exe")
+                    # Mirror the modern installer's matcher: on Windows the
+                    # gate requires `|PowerShell` coverage because Windows
+                    # hosts may deliver shell events as PowerShell
+                    # (test_windows_gate_requires_powershell_matcher_coverage).
+                    hooks_path = self.target / "hooks/hooks.json"
+                    hooks = json.loads(hooks_path.read_text())
+                    hooks["hooks"]["PreToolUse"][0]["matcher"] += "|PowerShell"
+                    hooks_path.write_text(json.dumps(hooks))
+                    self.hooks = hooks["hooks"]
                     # A POSIX interpreter cannot query a process token; the
                     # configured data directory also mirrors the live
                     # installation, which always sets one.
@@ -1134,6 +1143,13 @@ runpy.run_path(str(Path(__file__).parent / "contract.py"), run_name="__main__")
                     {"QWENWORK_PLUGIN_HOOK_COMPATIBILITY": "managed-tool-hooks-v1"},
                 ):
                     shutil.copy2(self.bin / "tokenless", self.target / "bin/tokenless.exe")
+                    # Mirror the modern installer's matcher (see the legacy
+                    # block above): the Windows gate requires `|PowerShell`.
+                    hooks_path = self.target / "hooks/hooks.json"
+                    hooks = json.loads(hooks_path.read_text())
+                    hooks["hooks"]["PreToolUse"][0]["matcher"] += "|PowerShell"
+                    hooks_path.write_text(json.dumps(hooks))
+                    self.hooks = hooks["hooks"]
                     # A POSIX interpreter cannot query a process token; the
                     # configured data directory also mirrors the live
                     # installation, which always sets one.
@@ -1249,6 +1265,10 @@ runpy.run_path(str(Path(__file__).parent / "contract.py"), run_name="__main__")
         self.assertEqual(set(installed["hooks"]), {"PreToolUse", "PostToolUse"})
         pre_group = installed["hooks"]["PreToolUse"][0]
         self.assertIn("rewrite_hook.py", pre_group["hooks"][0]["command"])
+        # The rewrite must keep the source recovery-only dispatch: ordinary
+        # commands pass through and only standalone retrieves are rewritten.
+        self.assertIn("--recovery-only", pre_group["hooks"][0]["command"])
+        self.assertIn("--agent-id qwenwork", pre_group["hooks"][0]["command"])
         self.assertIn("PowerShell", pre_group["matcher"])
         self.assertEqual(pre_group["hooks"][0]["shell"], "powershell")
         with mock.patch.object(
@@ -1320,6 +1340,157 @@ runpy.run_path(str(Path(__file__).parent / "contract.py"), run_name="__main__")
                 qwenwork_adapter.recovery_available(),
                 "the bridge must enable without run-hook.sh on Windows",
             )
+
+    def test_installed_windows_pretool_passthrough_and_retrieve_rewrite(self) -> None:
+        # 必修-1 contract: execute the installed PreToolUse hook script (the
+        # Python program behind the generated PowerShell command) against a
+        # contract mock. Ordinary commands pass through with zero CLI calls;
+        # a standalone retrieve is rewritten to the private runtime.
+        self.prepare_detached_plugin()
+        self.run_action("uninstall")
+        ignored = shutil.ignore_patterns("__pycache__", "*.pyc")
+        shutil.copytree(SOURCE, self.source, symlinks=True, ignore=ignored)
+        shutil.copytree(COMMON, self.adapters / "common/hooks", ignore=ignored)
+        template = (self.source / ".qoder-plugin/plugin.json.in").read_text(encoding="utf-8")
+        self.manifest.write_text(template.replace("@VERSION@", "1.0.0"), encoding="utf-8")
+        with mock.patch.object(
+            lifecycle.platform, "system", return_value="Windows"
+        ), mock.patch.object(
+            lifecycle, "_application", return_value=(self.app, "1.3.2")
+        ):
+            self.run_action("install")
+        private_bin = self.target / "bin"
+        private_bin.mkdir(exist_ok=True)
+        os.chmod(private_bin, 0o755)
+        # The bridge requires a private runtime binary next to the plugin.
+        _create_mock_tokenless(str(private_bin))
+        (private_bin / "tokenless.exe").write_text(
+            "#!/usr/bin/env python3\nprint('win')\n"
+        )
+        os.chmod(private_bin / "tokenless.exe", 0o755)
+        self.use_contract_mock()
+        installed = json.loads((self.target / "hooks/hooks.json").read_text())
+        pre_command = installed["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+        self.assertIn("--recovery-only", pre_command)
+        hook_script = self.target / "hooks/shared/rewrite_hook.py"
+        request_log = self.root / "requests.jsonl"
+        key = "abcdef0123456789abcdef01"
+
+        def run_installed_pretool(command: str, tool_name: str = "PowerShell") -> dict:
+            payload = {
+                "tool_name": tool_name,
+                "tool_input": {"command": command},
+                "session_id": "win-pretool",
+                "tool_use_id": "call-pretool",
+                "cwd": str(self.root),
+            }
+            result = subprocess.run(
+                [sys.executable, "-B", str(hook_script),
+                 "--agent-id", "qwenwork", "--recovery-only"],
+                input=json.dumps(payload),
+                capture_output=True, text=True,
+                env={**self.env, "QODER_PLUGIN_ROOT": str(self.target)},
+                timeout=15,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout or "{}")
+
+        # An ordinary PowerShell command passes through untouched and the
+        # CLI is never invoked.
+        self.assertEqual(run_installed_pretool("git status"), {})
+        self.assertFalse(request_log.exists())
+        # A standalone retrieve is rewritten by the installed hook.
+        rewritten = run_installed_pretool(f"tokenless retrieve {key}")
+        updated = rewritten["hookSpecificOutput"]["updatedInput"]
+        self.assertIn("retrieve", updated["command"])
+        self.assertNotEqual(updated["command"], f"tokenless retrieve {key}")
+
+    def test_windows_gate_requires_powershell_matcher_coverage(self) -> None:
+        # 必修-2 contract: on Windows, a registered matcher without
+        # `|PowerShell` cannot receive PowerShell shell events, so the gate
+        # must keep the bridge unavailable (lossless candidates only).
+        self.prepare_detached_plugin()
+        self.run_action("uninstall")
+        ignored = shutil.ignore_patterns("__pycache__", "*.pyc")
+        shutil.copytree(SOURCE, self.source, symlinks=True, ignore=ignored)
+        shutil.copytree(COMMON, self.adapters / "common/hooks", ignore=ignored)
+        template = (self.source / ".qoder-plugin/plugin.json.in").read_text(encoding="utf-8")
+        self.manifest.write_text(template.replace("@VERSION@", "1.0.0"), encoding="utf-8")
+        with mock.patch.object(
+            lifecycle.platform, "system", return_value="Windows"
+        ), mock.patch.object(
+            lifecycle, "_application", return_value=(self.app, "1.3.2")
+        ):
+            self.run_action("install")
+        private_bin = self.target / "bin"
+        private_bin.mkdir(exist_ok=True)
+        os.chmod(private_bin, 0o755)
+        _create_mock_tokenless(str(private_bin))
+        (private_bin / "tokenless.exe").write_text("#!/usr/bin/env python3\nprint('win')\n")
+        os.chmod(private_bin / "tokenless.exe", 0o755)
+        installed_path = self.target / "hooks/hooks.json"
+        installed = json.loads(installed_path.read_text())
+        stripped = installed["hooks"]["PreToolUse"][0]["matcher"].replace("|PowerShell", "")
+        installed["hooks"]["PreToolUse"][0]["matcher"] = stripped
+        installed_path.write_text(json.dumps(installed))
+        payload = {
+            "tool_name": "PowerShell", "tool_response": "", "tool_input": {},
+            "session_id": "win-gate", "tool_use_id": "call-gate", "cwd": str(self.root),
+        }
+        key = "abcdef0123456789abcdef01"
+        with mock.patch.object(
+            qwenwork_adapter, "Path", PosixPath
+        ), mock.patch.object(qwenwork_adapter.hook_utils, "Path", PosixPath), mock.patch.object(
+            qwenwork_adapter.os, "name", "nt"
+        ), mock.patch.dict(
+            os.environ,
+            {
+                "TOKENLESS_DATA_DIR": str(self.root / "win databases"),
+                "QODER_PLUGIN_ROOT": str(self.target),
+            },
+        ):
+            qwenwork_adapter.prepare_input(payload)
+            self.assertFalse(
+                qwenwork_adapter.recovery_available(),
+                "a matcher without |PowerShell must not claim recovery on Windows",
+            )
+            self.assertIsNone(
+                qwenwork_adapter.rewrite_qwenwork_retrieve(
+                    "PowerShell", {"command": f"tokenless retrieve {key}"}
+                )
+            )
+        # Restoring the matcher re-enables the bridge.
+        installed = json.loads(installed_path.read_text())
+        installed["hooks"]["PreToolUse"][0]["matcher"] = f"{stripped}|PowerShell"
+        installed_path.write_text(json.dumps(installed))
+        with mock.patch.object(
+            qwenwork_adapter, "Path", PosixPath
+        ), mock.patch.object(qwenwork_adapter.hook_utils, "Path", PosixPath), mock.patch.object(
+            qwenwork_adapter.os, "name", "nt"
+        ), mock.patch.dict(
+            os.environ,
+            {
+                "TOKENLESS_DATA_DIR": str(self.root / "win databases"),
+                "QODER_PLUGIN_ROOT": str(self.target),
+            },
+        ):
+            qwenwork_adapter.prepare_input(payload)
+            self.assertTrue(qwenwork_adapter.recovery_available())
+
+    def test_powershell_quote_escapes_smart_quotation_marks(self) -> None:
+        # 必修-3 contract: PowerShell treats ‘ ’ “ ” as string delimiters;
+        # each must be doubled inside single quotes so Stash paths under
+        # names like `Ada’s stash.db` reach the CLI byte-for-byte.
+        quoted = qwenwork_adapter._powershell_quote("/data/Ada’s stash.db")
+        self.assertEqual(quoted, "'/data/Ada’’s stash.db'")
+        for mark in ("‘", "’", "“", "”", "'"):
+            with self.subTest(mark=mark):
+                value = f"/data/x{mark}y.db"
+                round_trip = qwenwork_adapter._powershell_quote(value)
+                self.assertEqual(round_trip, f"'/data/x{mark}{mark}y.db'")
+        # The installer quotes the Python path with the same rule.
+        source = (SOURCE / "scripts/lifecycle.py").read_text(encoding="utf-8")
+        self.assertIn("_powershell_quote(sys.executable)", source)
 
     def test_pre_tool_input_fails_open_on_non_string_tool_name(self) -> None:
         # A malformed payload must never crash the host's PreToolUse hook
