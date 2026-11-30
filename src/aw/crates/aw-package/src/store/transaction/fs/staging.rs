@@ -64,6 +64,9 @@ pub(in crate::store::transaction) struct Staged {
 struct NamedStaging {
     directory: File,
     name: Option<CString>,
+    /// Identity of the inode the name was created for: a name resolving to a
+    /// different inode belongs to whoever replaced it, not to this staging file.
+    identity: (u64, u64),
 }
 
 impl NamedStaging {
@@ -74,11 +77,34 @@ impl NamedStaging {
 
 impl Drop for NamedStaging {
     fn drop(&mut self) {
-        if let Some(name) = &self.name {
-            // SAFETY: name is one child of the anchored directory; unlinkat never follows symlinks.
-            let _ = unsafe { libc::unlinkat(self.directory.as_raw_fd(), name.as_ptr(), 0) };
+        let Some(name) = &self.name else {
+            return;
+        };
+        if !names_identity(&self.directory, name, self.identity) {
+            // Removing a replaced name would destroy an unrelated entry; it stays.
+            return;
         }
+        // SAFETY: name is one child of the anchored directory; unlinkat never follows symlinks.
+        let _ = unsafe { libc::unlinkat(self.directory.as_raw_fd(), name.as_ptr(), 0) };
     }
+}
+
+/// True when `name`, resolved through the anchored directory, still refers to
+/// the regular file identified by `(dev, ino)`.
+fn names_identity(directory: &File, name: &CString, identity: (u64, u64)) -> bool {
+    // SAFETY: name is one child of a live directory and status is writable.
+    let mut status: libc::stat = unsafe { std::mem::zeroed() };
+    let listed = unsafe {
+        libc::fstatat(
+            directory.as_raw_fd(),
+            name.as_ptr(),
+            &mut status,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    listed == 0
+        && status.st_mode & libc::S_IFMT == libc::S_IFREG
+        && (status.st_dev as u64, status.st_ino as u64) == identity
 }
 
 pub(in crate::store::transaction) fn anonymous(
@@ -193,12 +219,22 @@ fn named_anonymous(directory: &File, parent: &Path, owner: &str) -> Result<(File
         }
         // SAFETY: successful openat transferred ownership of a new descriptor.
         let file = unsafe { File::from_raw_fd(fd) };
+        let mut status: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: the descriptor is live and status is writable.
+        if unsafe { libc::fstat(file.as_raw_fd(), &mut status) } != 0 {
+            let error = std::io::Error::last_os_error();
+            // The name was created here, so it is still ours to remove.
+            // SAFETY: name is one child of the live anchored directory.
+            unsafe { libc::unlinkat(held.as_raw_fd(), name.as_ptr(), 0) };
+            return Err(error.into());
+        }
         // The guard exists before the descriptor can be used by fallible code.
         return Ok((
             file,
             NamedStaging {
                 directory: held,
                 name: Some(name),
+                identity: (status.st_dev as u64, status.st_ino as u64),
             },
         ));
     }
@@ -214,26 +250,32 @@ pub(in crate::store::transaction) fn publish(mut staged: Staged, destination: &P
     let name = cstring(name)?;
     match staged.fallback.as_mut() {
         Some(staging) => {
-            // The named staging file keeps its private name until this point;
-            // renameat2 moves it into place without needing privileges, unlike
-            // linking a file that no directory references.
+            // Publish the descriptor whose digest the journal records. Resolving the
+            // private name again could promote an inode that replaced it; linkat both
+            // binds the held descriptor and keeps the destination exclusive.
             let Some(source_name) = staging.name.clone() else {
                 return Err(Error::Invalid("staging file already published".into()));
             };
-            // SAFETY: both names are one-component children of live anchored directory fds.
-            if unsafe {
-                libc::renameat2(
-                    staging.directory.as_raw_fd(),
-                    source_name.as_ptr(),
-                    parent.as_raw_fd(),
-                    name.as_ptr(),
-                    libc::RENAME_NOREPLACE,
-                )
-            } != 0
+            link_descriptor(&staged.file, &parent, &name)?;
+            parent.sync_all()?;
+            #[cfg(test)]
+            super::faults::check_publish_link();
+            if !names_identity(&staging.directory, &source_name, staging.identity) {
+                // Keep the replaced entry for the caller's report instead of
+                // deleting somebody else's file.
+                return Err(Error::Invalid(format!(
+                    "staging name {} no longer refers to the staged file; leaving it in place",
+                    source_name.to_string_lossy()
+                )));
+            }
+            staging.disarm();
+            // SAFETY: the name is one child of the live anchored directory and
+            // still refers to the inode just published.
+            if unsafe { libc::unlinkat(staging.directory.as_raw_fd(), source_name.as_ptr(), 0) }
+                != 0
             {
                 return Err(std::io::Error::last_os_error().into());
             }
-            staging.disarm();
             staging.directory.sync_all()?;
         }
         None => link_descriptor(&staged.file, &parent, &name)?,
@@ -344,7 +386,9 @@ fn check_staging_sync(parent: &Path) -> Result<()> {
 }
 #[cfg(test)]
 mod tests {
-    use super::super::{fail_staging_sync, fail_staging_write, fail_tmpfile};
+    use super::super::{
+        after_publishing_link, fail_staging_sync, fail_staging_write, fail_tmpfile,
+    };
     use super::*;
     use std::os::fd::AsRawFd;
 
@@ -518,5 +562,56 @@ mod tests {
         assert_eq!(removed, vec![owned]);
         assert!(other.exists(), "unrelated staging names must stay");
         assert!(payload.exists(), "payload files must stay");
+    }
+
+    #[test]
+    fn publish_never_promotes_a_file_that_replaced_the_staging_name() {
+        let (_root, parent) = staging_directory();
+        let _fault = fail_tmpfile();
+        let staged = write_bytes(&parent, "txn", b"staged bytes", 0o644).expect("staged");
+        let names = entries(&parent);
+        assert_eq!(names.len(), 1, "one staging name");
+        // Replace the private name with a different inode; only the descriptor the
+        // digest was computed from still refers to the staged file.
+        let intruder = parent.join("intruder");
+        std::fs::write(&intruder, b"foreign bytes").expect("intruder");
+        std::fs::rename(&intruder, &names[0]).expect("replace staging name");
+        let destination = parent.join("published");
+        publish(staged, &destination).expect_err("must not publish a replaced name");
+        assert!(!destination.exists(), "nothing is published");
+        assert_eq!(
+            std::fs::read(&names[0]).expect("replaced name survives"),
+            b"foreign bytes"
+        );
+    }
+
+    #[test]
+    fn publish_retains_a_staging_name_that_changed_hands_after_linking() {
+        let (_root, parent) = staging_directory();
+        let _fault = fail_tmpfile();
+        let staged = write_bytes(&parent, "txn", b"staged bytes", 0o644).expect("staged");
+        let names = entries(&parent);
+        assert_eq!(names.len(), 1, "one staging name");
+        let name = names[0].clone();
+        let hook_parent = parent.clone();
+        let hook_name = name.clone();
+        let _hook = after_publishing_link(move || {
+            let intruder = hook_parent.join("intruder");
+            std::fs::write(&intruder, b"foreign bytes").expect("intruder");
+            std::fs::rename(&intruder, &hook_name).expect("replace staging name");
+        });
+        let error = publish(staged, &parent.join("published")).expect_err("must report the swap");
+        assert!(
+            format!("{error}").contains("no longer refers to the staged file"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(
+            std::fs::read(parent.join("published")).expect("published bytes"),
+            b"staged bytes"
+        );
+        assert_eq!(
+            std::fs::read(&name).expect("retained name"),
+            b"foreign bytes"
+        );
     }
 }

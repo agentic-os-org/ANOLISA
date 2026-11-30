@@ -258,3 +258,38 @@ pub(super) fn enumeration_failure(path: &Path, collected: usize) -> bool {
         true
     })
 }
+
+thread_local! {
+    static PUBLISH_LINK: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+}
+
+/// Restore the previous hook when the isolated test scope exits, including unwinding.
+pub(crate) struct PublishLinkHook {
+    previous: Option<Box<dyn FnOnce()>>,
+    _same_thread: PhantomData<Rc<()>>,
+}
+
+impl Drop for PublishLinkHook {
+    fn drop(&mut self) {
+        PUBLISH_LINK.with(|hook| {
+            let _ = hook.replace(self.previous.take());
+        });
+    }
+}
+
+/// Run `action` once, after publication linked the held descriptor and before
+/// the private staging name is retired; lets tests replace the name in that window.
+pub(crate) fn after_publishing_link(action: impl FnOnce() + 'static) -> PublishLinkHook {
+    let previous = PUBLISH_LINK.with(|hook| hook.replace(Some(Box::new(action))));
+    PublishLinkHook {
+        previous,
+        _same_thread: PhantomData,
+    }
+}
+
+pub(super) fn check_publish_link() {
+    let action = PUBLISH_LINK.with(|hook| hook.borrow_mut().take());
+    if let Some(action) = action {
+        action();
+    }
+}

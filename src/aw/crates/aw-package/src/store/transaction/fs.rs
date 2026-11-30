@@ -7,8 +7,9 @@ mod marker;
 mod staging;
 #[cfg(test)]
 pub(super) use faults::{
-    check_workspace, fail_database_sync, fail_enumeration, fail_enumeration_nth, fail_staging_sync,
-    fail_staging_write, fail_tmpfile, replace_workspace_after_check,
+    after_publishing_link, check_workspace, fail_database_sync, fail_enumeration,
+    fail_enumeration_nth, fail_staging_sync, fail_staging_write, fail_tmpfile,
+    replace_workspace_after_check,
 };
 pub(super) use marker::{
     clear_workspace, new_workspace_nonce, workspace_nonce_hash, write_workspace_marker,
