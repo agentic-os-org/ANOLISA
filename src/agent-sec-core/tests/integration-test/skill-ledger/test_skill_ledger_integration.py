@@ -27,8 +27,10 @@ import types
 from dataclasses import dataclass
 from pathlib import Path
 
-import agent_sec_cli.security_events as security_events
 import pytest
+from typer.testing import CliRunner
+
+import agent_sec_cli.security_events as security_events
 from agent_sec_cli.cli import app as cli_app
 from agent_sec_cli.daemon.handlers.security_query import (
     security_events_list_handler,
@@ -48,12 +50,12 @@ from agent_sec_cli.skill_ledger.core.certifier import (
     _prepare_manifest_for_update,
 )
 from agent_sec_cli.skill_ledger.core.file_hasher import compute_file_hashes
+from agent_sec_cli.skill_ledger.core.layout import skill_layout
 from agent_sec_cli.skill_ledger.core.live_root import ResolvedSkillRoot
 from agent_sec_cli.skill_ledger.core.resolver import resolve_activation
 from agent_sec_cli.skill_ledger.errors import KeyNotFoundError
 from agent_sec_cli.skill_ledger.signing.base import SigningBackend
 from agent_sec_cli.skill_ledger.signing.ed25519 import NativeEd25519Backend
-from typer.testing import CliRunner
 
 # ── Helpers ────────────────────────────────────────────────────────────────
 
@@ -3747,13 +3749,16 @@ def test_resolve_current_policy_excludes_none_snapshot(ws):
     os.environ.update(env)
     try:
         backend = NativeEd25519Backend()
+        root = ResolvedSkillRoot(skill, skill, "host")
+        layout = skill_layout(root, create=True)
         manifest, _state, new_version_created = _prepare_manifest_for_update(
-            str(skill),
+            layout,
             compute_file_hashes(skill),
             backend,
         )
         _persist_manifest_update(
-            ResolvedSkillRoot(skill, skill, "host"),
+            root,
+            layout,
             manifest,
             [],
             backend,

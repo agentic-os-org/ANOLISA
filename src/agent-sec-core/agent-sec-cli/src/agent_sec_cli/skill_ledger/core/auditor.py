@@ -10,10 +10,13 @@ Implements ``agent-sec-cli skill-ledger audit <skill_dir> [--verify-snapshots]``
 
 from typing import Any
 
+from pydantic import ValidationError
+
 from agent_sec_cli.skill_ledger.core.file_hasher import (
     compute_snapshot_file_hashes,
     diff_file_hashes,
 )
+from agent_sec_cli.skill_ledger.core.layout import layout_identity, skill_layout
 from agent_sec_cli.skill_ledger.core.live_root import (
     SkillRootInput,
     canonical_skill_operation,
@@ -24,17 +27,10 @@ from agent_sec_cli.skill_ledger.core.manifest_integrity import (
     MISSING_SIGNATURE_ERROR,
     verify_manifest_authenticity,
 )
-from agent_sec_cli.skill_ledger.core.version_chain import (
-    latest_json_path,
-    list_version_artifact_ids,
-    load_latest_manifest,
-    load_version_manifest,
-    snapshot_dir_path,
-)
 from agent_sec_cli.skill_ledger.errors import KeyNotFoundError
 from agent_sec_cli.skill_ledger.models.manifest import SignedManifest
 from agent_sec_cli.skill_ledger.signing.base import SigningBackend
-from pydantic import ValidationError
+from agent_sec_cli.skill_ledger.store import LedgerLayout
 
 
 def _public_manifest_error(error: ValueError) -> str:
@@ -65,17 +61,18 @@ def audit(
     """
     root = resolve_skill_root(skill_dir)
     validate_resolved_skill_root(root)
-    io_skill_dir = str(root.io_dir)
+    layout = skill_layout(root, create=False)
+    expected_identity = layout_identity(layout)
 
     errors: list[dict[str, Any]] = []
-    version_ids = list_version_artifact_ids(io_skill_dir)
+    version_ids = layout.list_version_artifact_ids()
 
     manifests: dict[str, SignedManifest | None] = {}
     authenticated: dict[str, bool] = {}
 
     for vid in version_ids:
         try:
-            manifest = load_version_manifest(io_skill_dir, vid)
+            manifest = layout.load_version(vid)
         except (ValueError, ValidationError) as exc:
             manifests[vid] = None
             authenticated[vid] = False
@@ -105,6 +102,7 @@ def audit(
                 backend,
                 expected_skill_name=root.skill_name,
                 expected_version_id=vid,
+                expected_identity=expected_identity,
             )
         except KeyNotFoundError:
             authenticity_valid = False
@@ -120,7 +118,7 @@ def audit(
 
         # Never compare a snapshot against attacker-controlled fileHashes.
         if verify_snapshots and authenticity_valid:
-            snap_path = snapshot_dir_path(io_skill_dir, vid)
+            snap_path = layout.snapshot_dir(vid)
             if snap_path.is_dir():
                 try:
                     snap_hashes = compute_snapshot_file_hashes(str(snap_path))
@@ -219,23 +217,15 @@ def audit(
             )
 
     # Verify latest.json consistency
-    latest_exists = latest_json_path(io_skill_dir).is_file()
-    try:
-        latest = load_latest_manifest(io_skill_dir)
-    except (ValueError, ValidationError) as exc:
-        errors.append(
-            {
-                "versionId": "latest.json",
-                "error": f"latest.json is corrupted: {_public_manifest_error(exc)}",
-            }
-        )
-        latest = None
+    latest_exists = layout.registered and layout.latest_json().is_file()
+    latest = _load_latest(layout, errors)
     if latest is not None:
         try:
             latest_valid, latest_error = verify_manifest_authenticity(
                 latest,
                 backend,
                 expected_skill_name=root.skill_name,
+                expected_identity=expected_identity,
             )
         except KeyNotFoundError:
             latest_valid = False
@@ -310,3 +300,21 @@ def audit(
     if not version_ids and not errors:
         result["message"] = "No versions found — nothing to audit"
     return root.canonicalize_payload(result)
+
+
+def _load_latest(
+    layout: LedgerLayout,
+    errors: list[dict[str, Any]],
+) -> SignedManifest | None:
+    if not layout.registered:
+        return None
+    try:
+        return layout.load_latest()
+    except (ValueError, ValidationError) as exc:
+        errors.append(
+            {
+                "versionId": "latest.json",
+                "error": f"latest.json is corrupted: {_public_manifest_error(exc)}",
+            }
+        )
+        return None

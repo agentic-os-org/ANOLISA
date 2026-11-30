@@ -650,6 +650,63 @@ agent-sec-cli skill-ledger audit /path/to/my-skill --verify-snapshots
 
 ---
 
+## 第三部分：集中式账本存储（central）
+
+`ledgerStore` 可选 `embedded`（默认）或 `central`。embedded 把签名元数据放在每个
+Skill 的 `.skill-meta/` 内；central 则把所有持久产物移出 Skill 发现树，统一放到：
+
+```text
+$XDG_DATA_HOME/agent-sec/skill-ledger/store/    # 未设置时回退 ~/.local/share/...
+  registry.json
+  skills/<opaque-skill-id>/
+    identity.json
+    generations/<generation-id>/
+      latest.json
+      versions/<version-id>.json
+      snapshots/<version-id>/...
+      activation.json
+```
+
+切换到 central：
+
+```bash
+# config.json: {"ledgerStore": "central", "managedSkillDirs": [...]}
+agent-sec-cli skill-ledger store-migrate <skill_dir>   # 迁移已有 embedded 账本
+agent-sec-cli skill-ledger scan <skill_dir>            # 或直接建立 central baseline
+```
+
+关键语义：
+
+- `skill-id` 是 `canonicalSkillDir` 的域分隔 SHA-256 截断值，不是目录名；canonical
+  路径只做词法归一化（`abspath` + `normpath`），不解析符号链接。
+- central manifest 是 schema-v2 签名文档，`identity` 绑定 `skillId` /
+  `canonicalSkillDir` / `generationId`；安装目录被替换（`dev:ino` marker 变化）时分配
+  新 generation。
+- `activation.json` 是 schema-v2 类型化 locator：`{"schemaVersion": 2, "skillId",
+  "generationId", "target": {"kind": "snapshot", "versionId"} | null}`；`null` 表示
+  hidden。
+- 存储 fail-closed：不读取也不写回 embedded 元数据；store 根不可用时读取为空、
+  写入报错。
+- 相关命令：`store-status` 查看 store 状态、`store-verify` 验证单个或全部 Skill 的
+  central 链、`store-migrate` 原子迁移 embedded 账本（`--keep-embedded` 保留旧目录）。
+
+### SkillFS 消费 central activation
+
+`skillfs mount --security --activation-mode central` 从 central store 读取 activation
+contract：bootstrap、poll reload 与 convergence watcher 都只访问
+`skills/<id>/generations/<g>/activation.json`，并在可信 store 根下按 no-follow 语义
+解析 `snapshots/<versionId>`。schema-v1 contract、路径越界、符号链接或身份不一致一律
+fail-safe hidden。control socket 仍只支持 `--activation-mode file`，因为它写入逐 Skill
+文件。
+
+### Hermes 场景
+
+Hermes 的 skill_view 仍按 `~/.hermes/skills` 下的真实目录发现与解析，并对 live 目录
+执行 `skill-ledger show <dir>`；central store 的 snapshot 位于数据目录，不会出现在
+Hermes 发现路径中。未注册目录返回 `managed: false` 的 unmanaged 摘要，hook 按
+fail-open 放行；已注册 Skill 的状态与告警来自 central generation 与其 v2 activation
+contract。
+
 ## 命令速查表
 
 | 命令 | 用途 |
@@ -669,6 +726,9 @@ agent-sec-cli skill-ledger audit /path/to/my-skill --verify-snapshots
 | `agent-sec-cli skill-ledger status --verbose` | 查看整体安全状况（含每个 Skill 详细结果） |
 | `agent-sec-cli skill-ledger audit <dir>` | 深度验证版本链 |
 | `agent-sec-cli skill-ledger list-scanners` | 查看已注册的扫描器列表 |
+| `agent-sec-cli skill-ledger store-status` | 查看集中式账本 store 状态 |
+| `agent-sec-cli skill-ledger store-verify <dir>` | 验证该 Skill 在 central store 中的账本链 |
+| `agent-sec-cli skill-ledger store-migrate <dir>` | 将 embedded `.skill-meta` 原子迁移到 central store |
 
 `activationPolicy` 和 `show/export --policy` 接受 `pass_warn_only`。通过
 `list-scanners` 查询 `init/scan --scanners`、`certify --scanner` 可用的注册名称；
@@ -687,3 +747,5 @@ agent-sec-cli skill-ledger audit /path/to/my-skill --verify-snapshots
 | `~/.config/agent-sec/skill-ledger/config.json` | 配置文件（managedSkillDirs、scanners） |
 | `<skill_dir>/.skill-meta/latest.json` | 当前 manifest（由 `scan`、`certify` 或 `init` baseline 写入） |
 | `<skill_dir>/.skill-meta/versions/` | 版本链历史 |
+| `$XDG_DATA_HOME/agent-sec/skill-ledger/store/` | central store 根（`ledgerStore: central` 时） |
+| `skills/<id>/generations/<g>/activation.json` | schema-v2 activation contract（由 SkillFS central mode 消费） |

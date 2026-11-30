@@ -252,7 +252,7 @@ impl WatcherInner {
 
         for name in &skills {
             let skill_dir = source_root.join(name);
-            let current = ActivationFreshness::snapshot(&skill_dir);
+            let current = self.reload_controller.freshness(&skill_dir);
             let needs_reload = {
                 let baselines = self.baselines.lock();
                 match baselines.get(name) {
@@ -279,7 +279,7 @@ impl WatcherInner {
 
                 self.baselines
                     .lock()
-                    .insert(name.clone(), ActivationFreshness::snapshot(&skill_dir));
+                    .insert(name.clone(), self.reload_controller.freshness(&skill_dir));
                 outcomes.push((name.clone(), outcome));
             }
         }

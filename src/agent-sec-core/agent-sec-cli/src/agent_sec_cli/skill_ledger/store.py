@@ -509,6 +509,10 @@ class LedgerLayout:
 
     # ── paths ────────────────────────────────────────────────
 
+    def meta_dir(self) -> Path:
+        """Return the durable metadata root for this layout."""
+        return self._require_meta()
+
     def _require_meta(self) -> Path:
         if self.meta_root is None:
             raise CentralStoreError(

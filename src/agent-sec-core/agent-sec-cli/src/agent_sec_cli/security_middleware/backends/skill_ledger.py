@@ -16,9 +16,7 @@ from agent_sec_cli.skill_ledger.activation_policy import (
     validate_activation_policy,
 )
 from agent_sec_cli.skill_ledger.config import (
-    LEDGER_STORE_CENTRAL,
     load_config,
-    resolve_ledger_store,
     resolve_skill_dirs,
 )
 from agent_sec_cli.skill_ledger.core.auditor import audit
@@ -158,36 +156,6 @@ def _project_event_verdict(data: dict[str, Any]) -> str | None:
     return None
 
 
-#: Commands that are safe while ``ledgerStore`` is ``central``.
-_CENTRAL_SAFE_COMMANDS = frozenset(
-    {"store-status", "store-verify", "store-migrate", "list-scanners", "rotate-keys"}
-)
-
-
-def _central_mode_block(
-    config: dict[str, Any],
-    command: str,
-    kwargs: dict[str, Any],
-) -> str | None:
-    """Refuse embedded-only commands while the central store is active.
-
-    The embedded commands have not been retrofitted to the central layout yet;
-    silently reading stale ``.skill-meta`` state would violate the central
-    store's fail-closed contract.
-    """
-    if resolve_ledger_store(config) != LEDGER_STORE_CENTRAL:
-        return None
-    if command in _CENTRAL_SAFE_COMMANDS:
-        return None
-    if command == "init" and not kwargs.get("baseline", True):
-        return None
-    return (
-        f"ledgerStore is 'central'; '{command}' still addresses the embedded "
-        "store and is disabled. Use 'skill-ledger store-status', 'store-verify' "
-        "or 'store-migrate', or set ledgerStore back to 'embedded'."
-    )
-
-
 def _normalize_event_result(data: dict[str, Any]) -> dict[str, Any]:
     """Build the Skill Ledger event-only result payload."""
     normalized = _snake_case_event_keys(data)
@@ -242,15 +210,7 @@ class SkillLedgerBackend(BaseBackend):
             )
         try:
             # Validate before handlers can initialize keys or mutate ledger state.
-            config = load_config()
-            blocked = _central_mode_block(config, command, kwargs)
-            if blocked is not None:
-                return ActionResult(
-                    success=False,
-                    error=blocked,
-                    exit_code=1,
-                    error_type="CentralStoreError",
-                )
+            load_config()
             for name in kwargs.get("scanner_names") or []:
                 validate_scanner_name(name)
             if "scanner" in kwargs:
