@@ -262,6 +262,62 @@ def test_upstream_sbom_must_bind_selected_archive() -> None:
         release.verify_inventory(document, component)
 
 
+@pytest.mark.parametrize("provider_error", [False, True])
+def test_tokenless_compatibility_uses_real_provider_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider_error: bool
+) -> None:
+    def invoke(command: list, **kwargs: object) -> subprocess.CompletedProcess:
+        assert command[:3] == [
+            str(tmp_path / "bin/aw-provider-tokenless"),
+            "--cli",
+            str(tmp_path / "bin/tokenless"),
+        ]
+        assert command[3] == "--data-dir" and Path(command[4]).is_dir()
+        request = json.loads(kwargs["input"])
+        assert request["operation"] == "pre_tool"
+        assert request["event"]["tool"]["input"] == {"command": "git status --short"}
+        assert kwargs["check"] is True and kwargs["timeout"] == 15
+        reply = {
+            "status": "error" if provider_error else "ok",
+            "request_id": request["request_id"],
+            "input_digest": request["input_digest"],
+            "effects": [],
+        }
+        if provider_error:
+            reply["error_code"] = "cli_failed"
+        return subprocess.CompletedProcess(command, 0, json.dumps(reply), "")
+
+    monkeypatch.setattr(release.subprocess, "run", invoke)
+    if provider_error:
+        # Providers can exit successfully while reporting a CLI protocol failure.
+        with pytest.raises(ValueError, match="compatibility.*cli_failed"):
+            release.verify_tokenless_provider(tmp_path)
+    else:
+        release.verify_tokenless_provider(tmp_path)
+
+
+def test_incompatible_tokenless_exposes_no_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = dict(package.settings(), upstream={})
+    receipt = {"commit": "a" * 40, "dirty": True, "tree_sha256": "b" * 64}
+    monkeypatch.setattr(release.package, "settings", lambda: config)
+    monkeypatch.setattr(release, "source_receipt", lambda *_: receipt)
+    monkeypatch.setattr(release, "git", lambda *_: "1234567890")
+    monkeypatch.setattr(release, "build_bridges", lambda *_: ({}, {}))
+    monkeypatch.setattr(release, "verify_programs", lambda *_: None)
+
+    def incompatible(*_args: object) -> None:
+        raise ValueError("Tokenless Provider/CLI compatibility check failed")
+
+    monkeypatch.setattr(release, "verify_tokenless_provider", incompatible)
+    output = tmp_path / "candidate"
+    with pytest.raises(ValueError, match="compatibility"):
+        release.build(output, tmp_path / "cache", config["version"], allow_dirty=True)
+    assert not output.exists()
+    assert not list(tmp_path.glob(".omarchy-build-*"))
+
+
 def cargo_fixture(name: str) -> dict:
     return {
         "packages": [{"id": "root", "name": name, "version": "0.1.1", "license": "Apache-2.0"}],
