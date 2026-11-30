@@ -2,8 +2,8 @@
 
 use rusqlite::{Connection, TransactionBehavior, params};
 
-use super::GenAISqliteStore;
 use super::schema::MAX_PRUNE_RETRIES;
+use super::{GenAISqliteStore, billed_input_col};
 use crate::genai::exporter::GenAIExporter;
 use crate::genai::semantic::GenAISemanticEvent;
 
@@ -78,6 +78,26 @@ pub struct TraceEventDetail {
     pub interruption_type: Option<String>,
 }
 
+// Keep the projection and its column order identical for every detail reader.
+macro_rules! trace_event_select {
+    ($filter:literal) => {
+        concat!(
+            "SELECT id, call_id, start_timestamp_ns, end_timestamp_ns, model, ",
+            billed_input_col!(),
+            " AS input_tokens, COALESCE(output_tokens, 0) AS output_tokens,
+             COALESCE((",
+            billed_input_col!(),
+            "), 0) + COALESCE(output_tokens, 0) AS total_tokens,
+             input_messages, output_messages, system_instructions,
+             agent_name, process_name, pid, user_query, event_json,
+             trace_id, cache_read_tokens, conversation_id, status, interruption_type
+             FROM genai_events WHERE event_type = 'llm_call' AND ",
+            $filter,
+            " ORDER BY start_timestamp_ns ASC"
+        )
+    };
+}
+
 impl GenAISqliteStore {
     /// Fetch all LLM call events for a given trace ID (response_id).
     pub fn get_trace_events(
@@ -85,23 +105,7 @@ impl GenAISqliteStore {
         trace_id: &str,
     ) -> Result<Vec<TraceEventDetail>, Box<dyn std::error::Error>> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let mut stmt = conn.prepare(
-            "SELECT id, call_id, start_timestamp_ns, end_timestamp_ns,
-                    model,
-                    CASE WHEN input_tokens_includes_cache = 1 THEN COALESCE(input_tokens, 0)
-                         WHEN LOWER(COALESCE(provider, '')) = 'anthropic'
-                         THEN COALESCE(input_tokens, 0) + COALESCE(cache_creation_tokens, 0) + COALESCE(cache_read_tokens, 0)
-                         ELSE COALESCE(input_tokens, 0) END AS input_tokens,
-                    COALESCE(output_tokens, 0) AS output_tokens,
-                    COALESCE(total_tokens, 0)  AS total_tokens,
-                    input_messages, output_messages, system_instructions,
-                    agent_name, process_name, pid, user_query, event_json,
-                    trace_id, cache_read_tokens, conversation_id, status, interruption_type
-             FROM genai_events
-             WHERE trace_id = ?1
-               AND event_type = 'llm_call'
-             ORDER BY start_timestamp_ns ASC",
-        )?;
+        let mut stmt = conn.prepare(trace_event_select!("trace_id = ?1"))?;
         let rows = stmt.query_map(params![trace_id], |row| {
             Ok(TraceEventDetail {
                 id: row.get(0)?,
@@ -202,23 +206,7 @@ impl GenAISqliteStore {
         conversation_id: &str,
     ) -> Result<Vec<TraceEventDetail>, Box<dyn std::error::Error>> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let mut stmt = conn.prepare(
-            "SELECT id, call_id, start_timestamp_ns, end_timestamp_ns,
-                    model,
-                    CASE WHEN input_tokens_includes_cache = 1 THEN COALESCE(input_tokens, 0)
-                         WHEN LOWER(COALESCE(provider, '')) = 'anthropic'
-                         THEN COALESCE(input_tokens, 0) + COALESCE(cache_creation_tokens, 0) + COALESCE(cache_read_tokens, 0)
-                         ELSE COALESCE(input_tokens, 0) END AS input_tokens,
-                    COALESCE(output_tokens, 0) AS output_tokens,
-                    COALESCE(total_tokens, 0)  AS total_tokens,
-                    input_messages, output_messages, system_instructions,
-                    agent_name, process_name, pid, user_query, event_json,
-                    trace_id, cache_read_tokens, conversation_id, status, interruption_type
-             FROM genai_events
-             WHERE conversation_id = ?1
-               AND event_type = 'llm_call'
-             ORDER BY start_timestamp_ns ASC",
-        )?;
+        let mut stmt = conn.prepare(trace_event_select!("conversation_id = ?1"))?;
         let rows = stmt.query_map(params![conversation_id], |row| {
             Ok(TraceEventDetail {
                 id: row.get(0)?,
@@ -257,23 +245,7 @@ impl GenAISqliteStore {
         session_id: &str,
     ) -> Result<Vec<TraceEventDetail>, Box<dyn std::error::Error>> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let mut stmt = conn.prepare(
-            "SELECT id, call_id, start_timestamp_ns, end_timestamp_ns,
-                    model,
-                    CASE WHEN input_tokens_includes_cache = 1 THEN COALESCE(input_tokens, 0)
-                         WHEN LOWER(COALESCE(provider, '')) = 'anthropic'
-                         THEN COALESCE(input_tokens, 0) + COALESCE(cache_creation_tokens, 0) + COALESCE(cache_read_tokens, 0)
-                         ELSE COALESCE(input_tokens, 0) END AS input_tokens,
-                    COALESCE(output_tokens, 0) AS output_tokens,
-                    COALESCE(total_tokens, 0)  AS total_tokens,
-                    input_messages, output_messages, system_instructions,
-                    agent_name, process_name, pid, user_query, event_json,
-                    trace_id, cache_read_tokens, conversation_id, status, interruption_type
-             FROM genai_events
-             WHERE session_id = ?1
-               AND event_type = 'llm_call'
-             ORDER BY start_timestamp_ns ASC",
-        )?;
+        let mut stmt = conn.prepare(trace_event_select!("session_id = ?1"))?;
         let rows = stmt.query_map(params![session_id], |row| {
             Ok(TraceEventDetail {
                 id: row.get(0)?,
@@ -317,38 +289,10 @@ impl GenAISqliteStore {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
 
         let sql = if agent_name.is_some() {
-            "SELECT id, call_id, start_timestamp_ns, end_timestamp_ns,
-                    model,
-                    CASE WHEN input_tokens_includes_cache = 1 THEN COALESCE(input_tokens, 0)
-                         WHEN LOWER(COALESCE(provider, '')) = 'anthropic'
-                         THEN COALESCE(input_tokens, 0) + COALESCE(cache_creation_tokens, 0) + COALESCE(cache_read_tokens, 0)
-                         ELSE COALESCE(input_tokens, 0) END AS input_tokens,
-                    COALESCE(output_tokens, 0) AS output_tokens,
-                    COALESCE(total_tokens, 0)  AS total_tokens,
-                    input_messages, output_messages, system_instructions,
-                    agent_name, process_name, pid, user_query, event_json,
-                    trace_id, cache_read_tokens, conversation_id, status, interruption_type
-             FROM genai_events
-             WHERE start_timestamp_ns BETWEEN ?1 AND ?2
-               AND event_type = 'llm_call'
-               AND COALESCE(NULLIF(TRIM(agent_name), ''), NULLIF(TRIM(process_name), '')) COLLATE NOCASE = ?3 COLLATE NOCASE
-             ORDER BY start_timestamp_ns ASC"
+            trace_event_select!("start_timestamp_ns BETWEEN ?1 AND ?2
+               AND COALESCE(NULLIF(TRIM(agent_name), ''), NULLIF(TRIM(process_name), '')) COLLATE NOCASE = ?3 COLLATE NOCASE")
         } else {
-            "SELECT id, call_id, start_timestamp_ns, end_timestamp_ns,
-                    model,
-                    CASE WHEN input_tokens_includes_cache = 1 THEN COALESCE(input_tokens, 0)
-                         WHEN LOWER(COALESCE(provider, '')) = 'anthropic'
-                         THEN COALESCE(input_tokens, 0) + COALESCE(cache_creation_tokens, 0) + COALESCE(cache_read_tokens, 0)
-                         ELSE COALESCE(input_tokens, 0) END AS input_tokens,
-                    COALESCE(output_tokens, 0) AS output_tokens,
-                    COALESCE(total_tokens, 0)  AS total_tokens,
-                    input_messages, output_messages, system_instructions,
-                    agent_name, process_name, pid, user_query, event_json,
-                    trace_id, cache_read_tokens, conversation_id, status, interruption_type
-             FROM genai_events
-             WHERE start_timestamp_ns BETWEEN ?1 AND ?2
-               AND event_type = 'llm_call'
-             ORDER BY start_timestamp_ns ASC"
+            trace_event_select!("start_timestamp_ns BETWEEN ?1 AND ?2")
         };
 
         let mut stmt = conn.prepare(sql)?;
