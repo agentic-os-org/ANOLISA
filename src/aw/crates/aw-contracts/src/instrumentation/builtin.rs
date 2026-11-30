@@ -5,6 +5,8 @@ use crate::Error;
 use std::{collections::BTreeSet, sync::OnceLock};
 
 const DOCUMENTS: &[&[u8]] = &[
+    include_bytes!("builtin/mcp.client.python.json"),
+    include_bytes!("builtin/mcp.client.ts.json"),
     #[cfg(feature = "profile-fixtures")]
     include_bytes!("builtin/fixture.python.json"),
     #[cfg(feature = "profile-fixtures")]
@@ -22,6 +24,17 @@ pub const MAX_PROFILES: usize = 16;
 /// Rejects unknown or duplicate IDs, mixed runtimes and overlapping seams.
 pub fn select<'a>(
     ids: impl IntoIterator<Item = &'a str>,
+) -> Result<Vec<&'static InstrumentationProfile>, &'static str> {
+    select_where(ids, |_| Ok(true))
+}
+
+/// Validates configured IDs and binds the profiles selected by the deployment catalog.
+///
+/// # Errors
+/// Rejects invalid IDs, incompatible SDK bindings and SDK-only profiles on native targets.
+pub fn select_where<'a>(
+    ids: impl IntoIterator<Item = &'a str>,
+    bind: impl Fn(&str) -> Result<bool, &'static str>,
 ) -> Result<Vec<&'static InstrumentationProfile>, &'static str> {
     static REGISTRY: OnceLock<Result<Vec<InstrumentationProfile>, Error>> = OnceLock::new();
     let registry = REGISTRY
@@ -45,6 +58,9 @@ pub fn select<'a>(
             .iter()
             .find(|p| p.id() == id && p.origin() == Origin::Builtin)
             .ok_or("unknown builtin instrumentation profile")?;
+        if !bind(id)? {
+            continue;
+        }
         if runtime
             .replace(profile.runtime())
             .is_some_and(|previous| previous != profile.runtime())

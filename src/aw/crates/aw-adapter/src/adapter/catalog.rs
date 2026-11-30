@@ -278,6 +278,15 @@ mod tests {
             .map(|v| v.as_str().unwrap())
             .collect();
         assert_eq!(names, actual.keys().copied().collect());
+        let boundaries: Value =
+            serde_json::from_str(include_str!("../../native/tool-boundaries.json")).unwrap();
+        let owners: BTreeSet<_> = boundaries["adapters"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(names, owners, "declare tool ownership for every adapter");
     }
 
     #[test]

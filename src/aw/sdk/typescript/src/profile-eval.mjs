@@ -262,8 +262,23 @@ function validateFields({ hooks, fields }) {
         "Invalid constant field",
       );
     } else {
-      record(binding, ["from", "codec"]);
-      const { root } = parseFieldPath(binding.from);
+      record(binding, ["from", "codec"], ["optional"]);
+      const { root, parts } = parseFieldPath(binding.from);
+      if (Object.hasOwn(binding, "optional")) {
+        check(typeof binding.optional === "boolean", "Invalid optional flag");
+        if (binding.optional)
+          check(
+            (field === "input" &&
+              binding.codec === "json" &&
+              root === "arg" &&
+              parts.length === 1 &&
+              SEGMENT.test(parts[0])) ||
+              (field === "result" &&
+                binding.codec === "text" &&
+                root === "result"),
+            "Optional binding requires a JSON request property or result text",
+          );
+      }
       check(
         root !== "result" || ["result", "output"].includes(field),
         "The result root is unavailable for this field",
@@ -453,6 +468,16 @@ export function fieldValue(binding, context) {
   if (!binding) return undefined;
   if (Object.hasOwn(binding, "const")) return binding.const;
   const { root, arg, parts } = parseFieldPath(binding.from);
+  if (binding.optional && root === "arg") {
+    const request = context.args[arg];
+    if (types.isProxy(request) || !isPlainObject(request))
+      throw new AwError("source_input_isolation_required");
+    const key = parts[0];
+    const property = Object.getOwnPropertyDescriptor(request, key);
+    if (property ? !Object.hasOwn(property, "value") : key in request)
+      throw new AwError("source_input_isolation_required");
+    return property?.value;
+  }
   return parts.reduce(
     child,
     root === "arg" ? context.args[arg] : context[root],
@@ -520,13 +545,22 @@ export function writeField(binding, context, encoded, root) {
     const property = Object.hasOwn(descriptors, key)
       ? descriptors[key]
       : undefined;
-    if (
+    if (root === "arg" && binding.optional && !property && !(key in value)) {
+      // Preserve omission while isolating the request, materialize only a rewrite.
+      if (encoded !== undefined)
+        descriptors[key] = {
+          value: encoded,
+          writable: true,
+          configurable: true,
+          enumerable: true,
+        };
+    } else if (
       !property ||
       !Object.hasOwn(property, "value") ||
       (/^[0-9]/.test(key) && !Array.isArray(value))
     )
       throw new AwError(code);
-    property.value = rebuild(property.value, depth + 1);
+    else property.value = rebuild(property.value, depth + 1);
     const prototype = Object.getPrototypeOf(value);
     const copy = Array.isArray(value)
       ? Object.setPrototypeOf([], prototype)

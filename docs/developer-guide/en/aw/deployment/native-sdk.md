@@ -209,13 +209,49 @@ public `aw-hook-source/v1` application capability ceiling.
 
 ## Builtin instrumentation profiles
 
-In a build that bundles a profile for your package and runtime, set
-`spec.agents.<target>.adapter` to `sdk` and list the builtin IDs under
-`spec.agents.<target>.sdk.profiles`. Install the matching core SDK in the
-application's Python or Node.js environment. Use the interpreter's normal
-startup path so it executes the configured preload. Production builds currently
-bundle no profile IDs. The repository's test build supplies fixtures for
-Python and Node.js.
+Use a builtin profile to apply tool policy to an existing MCP client without editing
+its call sites. Install the AW core SDK in the application's environment and use the
+interpreter's normal startup path. Select the target matching your application in
+the `spec.agents` section of your AW configuration.
+
+```yaml
+spec:
+  agents:
+    reports-py:
+      adapter: sdk
+      argv: [python3, reports.py]
+      sdk: {profiles: [mcp.client.python]}
+    reports-js:
+      adapter: sdk
+      argv: [node, reports.mjs]
+      sdk: {profiles: [mcp.client.ts]}
+```
+
+| Profile | Verified client | Protected method |
+| --- | --- | --- |
+| `mcp.client.python` | `mcp` 2.3.0 on CPython 3.11 | `mcp.client.session.ClientSession.call_tool` |
+| `mcp.client.ts` | `@modelcontextprotocol/sdk` 1.32.2, Node.js ESM | `Client.prototype.callTool` from `@modelcontextprotocol/sdk/client/index.js` |
+
+AW checks the package version and the client method fingerprint before admitting
+the call. The Python fingerprint depends on the interpreter bytecode. The Node.js
+profile pins the ESM export. CommonJS loads a different implementation and fails
+fingerprint verification.
+
+Both SDKs accept calls that omit `arguments`. AW checks an omitted argument
+object as `{}` and leaves it omitted unless `tool.before` supplies a replacement.
+Python accepts positional and keyword arguments. The policy can also block the
+call before it reaches the server.
+
+Use `tool.after` with a result filter to replace the first content item's `text`
+in the returned MCP result. Additional items, structured content and metadata are
+outside the filter's scope. Choose `on_error: withhold_result` to withhold delivery
+when the filter fails after execution, including when the text is missing. With
+`on_error: report`, observation and replacement steps receive a `tool.after`
+event for the missing text, and the caller receives the original result. When
+tools share a Scope, these actions follow the event and step selectors that
+match each call. With an older service that omits selectors,
+the SDK applies the strictest result requirement in that Scope. The MCP transport
+keeps stdout for protocol traffic. See [tool policy configuration](../../../../user-guide/en/aw/configuration.md).
 
 Set `config` to the absolute configuration path and `target` to the SDK target.
 Run `aw run --config "$config" --agent "$target"` to launch the configured

@@ -165,11 +165,41 @@ Qoder bridge 和[配置式 QwenPaw 插件](python-sdk.md#安装与接入)复用�
 
 ## 内置插桩 Profile
 
-使用包含目标包与运行时所需 Profile 的 AW 构建。将
-`spec.agents.<target>.adapter` 设为 `sdk`，在 `spec.agents.<target>.sdk.profiles`
-列出内置 ID。应用的 Python 或 Node.js 环境须安装与 AW 构建匹配的核心 SDK，
-并使用会执行预加载入口的常规启动方式。当前生产构建的内置目录为空，仓库测试构建提供
-Python 和 Node.js 两套测试 Profile。
+已有 MCP 客户端可通过内置 Profile 接入工具策略，无需修改应用调用点。在应用环境中安装
+AW 核心 SDK，保留解释器的常规启动方式。在现有 AW 配置的 `spec.agents` 中选择对应目标。
+
+```yaml
+spec:
+  agents:
+    reports-py:
+      adapter: sdk
+      argv: [python3, reports.py]
+      sdk: {profiles: [mcp.client.python]}
+    reports-js:
+      adapter: sdk
+      argv: [node, reports.mjs]
+      sdk: {profiles: [mcp.client.ts]}
+```
+
+| Profile | 已验证客户端 | 受保护方法 |
+| --- | --- | --- |
+| `mcp.client.python` | CPython 3.11 上的 `mcp` 2.3.0 | `mcp.client.session.ClientSession.call_tool` |
+| `mcp.client.ts` | Node.js ESM 加载的 `@modelcontextprotocol/sdk` 1.32.2 | `@modelcontextprotocol/sdk/client/index.js` 导出的 `Client.prototype.callTool` |
+
+准入调用前会核对包版本和方法指纹。Python 指纹取决于解释器字节码。Node.js Profile 固定了 ESM 导出方法的指纹，
+CommonJS 加载的实现会在指纹校验时被拒绝。
+
+两端 SDK 均可省略 `arguments`。AW 将省略的参数按 `{}` 提交策略检查，仅在 `tool.before` 返回改写时补入参数。
+Python 支持位置参数和关键字参数。策略也可以在请求发往服务器前阻断调用。
+
+在 `tool.after` 配置结果过滤器，可以替换 MCP 返回对象中第一项内容的 `text`。
+缺少该字段时，配置 `on_error: report` 的观察和替换步骤仍会处理 `tool.after`，调用方收到原结果。
+配置 `withhold_result` 的路由会扣留结果。
+多个工具共用 Scope 时，SDK 按与本次调用匹配的事件和步骤选择器处理。旧服务省略选择器时，
+SDK 按该 Scope 中最严格的结果要求处理。
+其他内容项、结构化数据和元数据在此过滤范围之外。设置 `on_error: withhold_result` 后，
+工具已执行但过滤失败时，调用方会收到扣留错误。标准输出保留给 MCP 协议通信。
+[工具策略配置](../../../../user-guide/zh/aw/configuration.md)
 
 将 `config` 设为配置绝对路径，`target` 设为 SDK 目标。
 运行 `aw run --config "$config" --agent "$target"`，应用通过 `required`

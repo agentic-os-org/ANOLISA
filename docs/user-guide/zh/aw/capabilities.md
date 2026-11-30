@@ -178,6 +178,11 @@ AgentScope SDK 2.0.6 工厂回复支持应用自有私有租约。工具显式�
 
 ## MCP 与策略更新
 
+Python 和 Node.js 应用可在启动配置中选择内置 Profile，为现有 MCP 客户端调用接入 AW 策略。
+工具执行前可阻断请求或改写发往服务器的参数，执行后可脱敏 `content[0].text`，并在检查失败时
+扣留结果。其他内容块和结构化结果需要在各自的交付边界检查。
+[支持版本与部署步骤](../../../developer-guide/zh/aw/deployment/native-sdk.md#内置插桩-profile)
+
 | 入口 | 受管 MCP | 空闲策略更新 |
 | --- | --- | --- |
 | Qoder SDK | 进程内 handler，提供 Query 身份 | 普通或已准备的原生工厂；全部 Query 关闭后更新 |

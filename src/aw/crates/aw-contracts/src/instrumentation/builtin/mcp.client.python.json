@@ -1,0 +1,60 @@
+{
+  "version": "aw-instrumentation-profile/v1alpha1",
+  "id": "mcp.client.python",
+  "origin": "builtin",
+  "runtime": "python",
+  "package": {
+    "name": "mcp",
+    "versions": "==2.3.0"
+  },
+  "targets": [
+    {
+      "id": "call-tool",
+      "module": "mcp.client.session",
+      "qualname": "ClientSession.call_tool",
+      "call": "async",
+      "code_sha256": "64b64918a788c0382ea1d8519e9c809b1f7d53507f6f5ca26887cd48a745b3f1",
+      "hooks": {
+        "tool.before": {
+          "mode": "control",
+          "effects": [
+            "observe",
+            "block",
+            "replace_input"
+          ],
+          "failure_actions": [
+            "report",
+            "block"
+          ]
+        },
+        "tool.after": {
+          "mode": "control",
+          "effects": [
+            "observe",
+            "replace_result"
+          ],
+          "failure_actions": [
+            "report",
+            "withhold_result"
+          ]
+        }
+      },
+      "fields": {
+        "tool_name": {
+          "from": "kwarg.name",
+          "codec": "text"
+        },
+        "input": {
+          "from": "kwarg.arguments",
+          "codec": "json",
+          "optional": true
+        },
+        "result": {
+          "from": "result.content.0.text",
+          "codec": "text",
+          "optional": true
+        }
+      }
+    }
+  ]
+}

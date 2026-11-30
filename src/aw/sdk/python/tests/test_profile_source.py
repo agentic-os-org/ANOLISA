@@ -165,9 +165,10 @@ class ProfileFixture(unittest.IsolatedAsyncioTestCase):
         handler: Any,
         *,
         routes: list[dict] | None = None,
+        origin: str = "builtin",
         **options: Any,
     ) -> ProfileSource:
-        profile = ProfileSource.probe(document(*declarations), **options)
+        profile = ProfileSource.probe(document(*declarations, origin=origin), **options)
         self.addAsyncCleanup(profile.teardown)
         profile.install()
         profile.verify()

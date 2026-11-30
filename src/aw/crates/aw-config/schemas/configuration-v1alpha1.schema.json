@@ -269,8 +269,6 @@
     "agent": {
       "type": "object",
       "additionalProperties": false,
-      "if": { "required": ["sdk"] },
-      "then": { "properties": { "adapter": { "const": "sdk" } } },
       "required": [
         "adapter",
         "argv"
@@ -295,6 +293,7 @@
           "$ref": "#/$defs/argv"
         },
         "sdk": {
+          "description": "Builtin instrumentation for an SDK application. Native frameworks skip MCP client profiles and reject other profile IDs.",
           "type": "object",
           "additionalProperties": false,
           "required": ["profiles"],
