@@ -316,6 +316,7 @@ def load_descriptor(
         raise AwError("sdk_descriptor_stale")
     return {
         **hints,
+        **({"session_start_enabled": True} if value.get("observe_session_start") else {}),
         "target": value["target"],
         "endpoint": value["endpoint"],
         "input_enabled": value["wait_for_input_submit"],

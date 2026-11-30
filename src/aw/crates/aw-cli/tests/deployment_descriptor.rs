@@ -417,7 +417,7 @@ fn shared_configuration_scopes_descriptor_and_sdk_hints_to_the_selected_target()
 }
 
 #[test]
-fn session_start_hint_is_scoped_to_qoder_public_hooks() {
+fn session_start_hint_is_scoped_to_profiles_with_a_startup_boundary() {
     let directory = tempfile::tempdir().unwrap();
     fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let base_fields = [
@@ -431,6 +431,7 @@ fn session_start_hint_is_scoped_to_qoder_public_hooks() {
     ];
     for (adapter, profile, expects_hint) in [
         ("qoder-sdk", "qoder-public-hooks", true),
+        ("hermes", "hermes-installed-native-hooks", true),
         ("claude-sdk", "claude-resident-hooks", false),
         ("pi", "pi-worker-hooks", false),
     ] {

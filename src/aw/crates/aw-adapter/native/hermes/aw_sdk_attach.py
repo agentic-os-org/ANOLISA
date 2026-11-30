@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 from pathlib import Path
 from threading import Event, get_ident
 
@@ -16,6 +17,32 @@ def _callback_timeout(hook):
     return hook["budget_ms"] / 1000 + 5
 
 
+def create_attachment(ctx, verify_hooks, bridge_hooks, config_file, descriptor_file, target, timeout_ms):
+    from . import aw_gateway
+
+    attachment = SdkAttachment(ctx, verify_hooks, config_file, descriptor_file, target, timeout_ms)
+    if "session.start" in attachment.instance.capabilities["events"]:
+        started_sessions = set()
+
+        def session_start(session_id, **_):
+            with aw_gateway._lock:
+                turn = aw_gateway._deferred.get(session_id)
+                if turn is None or session_id in started_sessions:
+                    return
+            binding = turn.resolve(aw_gateway.Binding)
+            binding.check()
+            # Admission can overlap. Claim the session before invoking any observer.
+            with aw_gateway._lock:
+                if session_id in started_sessions:
+                    return
+                started_sessions.add(session_id)
+            binding.observe_start(session_id)
+
+        ctx.register_hook("on_session_start", session_start)
+        bridge_hooks.append(("on_session_start", session_start))
+    return attachment
+
+
 class SdkAttachment:
     def __init__(self, ctx, verify_hooks, config_file, descriptor_file, target, timeout_ms):
         profile = {"adapter": "hermes", "version": "installed-native-hooks/v1", "entrypoint": "sdk-worker"}
@@ -25,10 +52,17 @@ class SdkAttachment:
         self.loop = asyncio.get_running_loop()
         self.thread = get_ident()
         self.failed = Event()
+        events = {"tool.before": ["observe", "block"], "tool.after": ["observe", "replace_result"]}
+        if wiring.get("session_start_enabled"):
+            from hermes_cli.plugins import _resolve_hook_callback_timeout
+
+            # Hermes 0.23.1's timed dispatcher gives concurrent session starts the same key.
+            if _resolve_hook_callback_timeout() != 0:
+                raise ValueError("Hermes SDK session.start requires plugins.hook_callback_timeout = 0")
+            events["session.start"] = ["observe"]
         self.instance = Instance(
             endpoint=wiring["endpoint"], target=wiring["target"], availability="required",
-            capabilities={**profile, "events": {"tool.before": ["observe", "block"],
-                          "tool.after": ["observe", "replace_result"]},
+            capabilities={**profile, "events": events,
                           "failure_actions": {"tool.after": ["withhold_result"]}},
             install=self.ready, reconnect_ms=100)
 
@@ -50,6 +84,8 @@ class SdkAttachment:
                for module, name, _, installed in aw_gateway._restores if installed is not None):
             return False
         timeout = _resolve_hook_callback_timeout()
+        if "session.start" in self.instance.capabilities["events"] and timeout != 0:
+            return False
         for hook in routes["hooks"]:
             if hook["event"] not in self.instance.capabilities["events"]:
                 return False
@@ -85,13 +121,13 @@ class SdkTurn(Turn):
         if not cwd or not Path(cwd).is_absolute():
             raise ValueError("Hermes Gateway requires an absolute session workspace")
         wait_ms = self.owner.wait_ms
-        self.scope = Admission(self.owner.instance, events=["tool.before", "tool.after"],
+        self.scope = Admission(self.owner.instance, events=list(self.owner.instance.capabilities["events"]),
                                timeout_ms=wait_ms, cwd=str(Path(cwd).resolve(strict=True)),
                                install=self.owner.callbacks_installed)
         try:
             self.owner.call(self.scope.prepare, timeout=wait_ms / 1000 + 5)
         except Exception as error:
-            raise RuntimeError("AW Hermes first tool could not be admitted") from error
+            raise RuntimeError("AW Hermes turn could not be admitted") from error
         self.binding = SdkBinding(self.owner, self.scope.task, self.session)
 
     def finish(self):
@@ -115,6 +151,19 @@ class SdkBinding:
         cwd = self.owner.ctx.session_cwd()
         if not cwd or not Path(cwd).is_absolute() or Path(cwd).resolve(strict=True) != Path(self.cwd):
             raise ValueError("Hermes Gateway session workspace changed")
+
+    def observe_start(self, session_id):
+        payload = {"hook_event_name": "on_session_start", "session_id": session_id, "cwd": self.cwd}
+        for hook in self.task.routes["hooks"]:
+            if hook["event"] == "session.start":
+                try:
+                    code, stdout, _ = self.owner.call(self.task.invoke_native, hook, payload,
+                                                      timeout=_callback_timeout(hook))
+                    if code or json.loads(stdout or b"{}") != {}:
+                        raise ValueError("invalid lifecycle reply")
+                except Exception as error:
+                    logging.getLogger(__name__).error("AW session.start step %s failed: %s",
+                                                      hook["step"], type(error).__name__)
 
     def invoke(self, hook, spec, event, values):
         from agent.shell_hooks import _parse_pre_tool_call
