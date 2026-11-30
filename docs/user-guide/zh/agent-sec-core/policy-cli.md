@@ -584,7 +584,7 @@ root。降级到不支持混合策略的版本前，先删除混合 Scope 并确
 策略创建成功不代表目标 PEP 支持该策略。当前 PEP Translator 支持限制删除、普通写入和文件禁读的
 Cedar `forbid` 子集。`file.read` 的精确文件目标要求 AgentSight 报告 `file_read_protection`，
 目录树目标要求 `directory_tree_read_protection`。参见 [AgentSight 禁读边界](../agentsight/integrations.md#禁止读取目录树)。
-不支持的语义使整个翻译失败。
+AgentSight 编译支持的文件禁令时跳过文件视图中已通过校验的 `permit`。文件视图只有 `permit` 或包含不支持的文件 `forbid` 时，AgentSight 拒绝该计划。
 Policy 更新或删除后，已有手工 Scope/Binding 快照仍保留原
 Policy revision 和 schema。源码可重新加载为内存 PST，SQLite 不保存 AST/PST。
 旧二进制不能读取新增 Cedar 记录，需要回滚时应保留升级前的数据库备份。
@@ -654,8 +654,16 @@ agent-sec-cli --socket "$SOCKET" binding list --limit 100 --offset 0
 agent-sec-cli --socket "$SOCKET" binding get --binding-id "$BINDING_ID"
 ```
 
+用 `binding get` 查看 `status.deployments[]`，每一项按 `route` 给出当前修订最近一次 Apply 的结果。部分翻译的 `translate` 列出 Binding 策略快照中跳过的语句 ID 和原因码。翻译失败时省略 `deploy`；部署失败单独记录，`UNKNOWN` 表示远端结果尚未确认。单个 PEP 失败时，其他已选路由仍可继续执行。当前修订的所有已选路由均部署成功后，Binding 才进入 `READY`。部分翻译可以产生可部署的计划。重试由 worker 领取后，这些明细才被替换。旧记录没有阶段历史。
+
+Binding 和各路由的 `error.code` 由 1 至 96 个 ASCII 大写字母、数字或下划线组成。
+格式不符的错误码显示为 `RECONCILE_INTERNAL_ERROR`，`error.kind` 保留原值。
+
+升级 daemon 时，请同步升级使用旧版 `BindingView` 严格解码响应的客户端。这类客户端遇到含部署明细的 `binding get` 响应会解码失败，`binding list` 一页中只要有一项含明细，整页就会解码失败。首次启动会将策略数据库升到版本 3，需要回退时请保留升级前的一致备份。
+
 应用从 `PENDING_APPLY` 经 `APPLYING` 到 `READY`。永久或预算耗尽的失败显示为
 `APPLY_FAILED`/`DELETE_FAILED`，原因在 `status.error`；查询命令仍成功退出。
+Binding 进入 `APPLY_FAILED` 前已下发的策略可能继续生效，直到删除该 Binding 时清理。
 进程退出或 selector 失配与 Scope 删除使用同一清理路径。部署结果不确定时，责任保留到
 确认目标不存在。自动重试有界，`scope retry` 重试所属失败工作。目前没有 `--wait`。
 

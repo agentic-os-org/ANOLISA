@@ -729,7 +729,7 @@ restrictions and file read denial. With `file.read`, exact-file targets require
 AgentSight's `file_read_protection`, and directory-tree targets require
 `directory_tree_read_protection`. See [AgentSight's read-protection
 boundaries](../agentsight/integrations.md#deny-reads-below-a-directory-tree).
-Unsupported semantics reject the entire translation. Existing
+AgentSight skips validated file-view `permit` statements when compiling supported denials. A permit-only view or an unsupported file `forbid` rejects the AgentSight plan. Existing
 manual Scope/Binding snapshots retain their saved Policy revision and schema when a
 Policy is updated or deleted. Source can be reloaded into an in-memory PST;
 neither AST nor PST is stored in SQLite. An older binary cannot read new Cedar
@@ -815,9 +815,17 @@ agent-sec-cli --socket "$SOCKET" binding list --limit 100 --offset 0
 agent-sec-cli --socket "$SOCKET" binding get --binding-id "$BINDING_ID"
 ```
 
+`binding get` returns the current revision’s latest Apply results in `status.deployments[]`. Each entry identifies a PEP by `route`. A partial `translate` lists skipped statement IDs from the Binding’s Policy snapshot and their reason codes. A translation failure leaves `deploy` absent. A deployment error is recorded separately; `UNKNOWN` means the remote outcome is unconfirmed. Other selected routes can still run if one PEP fails. A Binding reaches `READY` when every selected route deploys successfully. A partial translation can produce a deployable plan. A retry replaces these results when the worker claims the attempt. Older records have no stage history.
+
+Binding and route `error.code` values contain 1–96 uppercase ASCII letters, digits,
+or underscores. A malformed code appears as `RECONCILE_INTERNAL_ERROR` with its original `error.kind`.
+
+When upgrading the daemon, also upgrade clients that decode responses with the older strict `BindingView` type. They reject a `binding get` response containing deployment details and any `binding list` page containing such a record. The first start upgrades the policy database to version 3. Retain a consistent pre-upgrade database backup for rollback.
+
 Application progresses from `PENDING_APPLY` through `APPLYING` to `READY`.
 Permanent or exhausted failures appear as `APPLY_FAILED` or `DELETE_FAILED` with
-`status.error`; query commands still exit successfully. Process exit or selector
+`status.error`; query commands still exit successfully. A target applied before
+`APPLY_FAILED` can remain active until the Binding is deleted. Process exit or selector
 mismatch retires the Binding through the same cleanup path as Scope deletion.
 Cleanup retains uncertain deployment outcomes until absence is confirmed. Automatic
 retries are bounded; `scope retry` retries failed owned work. There is no `--wait`.

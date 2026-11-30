@@ -268,6 +268,65 @@ def bind_alias(tmp_path: Path) -> Iterator[Path]:
         subprocess.run(["umount", str(alias)], check=True)
 
 
+def test_mixed_permit_and_file_denials_on_a_live_kernel(
+    start_daemon: Callable[[], "DaemonHandle"], tmp_path: Path
+) -> None:
+    protected = tmp_path / "protected"
+    protected.write_text("before")
+    allowed = tmp_path / "allowed"
+    allowed.write_text("control")
+    read = (
+        'principal, action == SecCore::Action::"file.read", resource is SecCore::File'
+    )
+    write = (
+        'principal, action == SecCore::Action::"file.write", resource is SecCore::File'
+    )
+    cedar = (
+        f'permit({read}) when {{ resource.path == "{protected}" }};'
+        f'forbid({read}) when {{ resource.path == "{protected}" }};'
+        f'forbid({write}) when {{ resource.path == "{protected}" && '
+        'context.input.operation == SecCore::WriteOperation::"write" };'
+    )
+    daemon = start_daemon()
+    with subprocess.Popen(
+        [sys.executable, "-u", "-c", _WORKER, str(protected)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    ) as worker:
+        assert worker.stdout.readline().strip() == "ready"
+
+        def attempt(action: str, path: Path) -> int:
+            worker.stdin.write(json.dumps([action, str(path)]) + "\n")
+            worker.stdin.flush()
+            return int(worker.stdout.readline())
+
+        try:
+            assert attempt("read", protected) == 0
+            with _assignment(
+                daemon, tmp_path / "policy.json", worker.pid, cedar
+            ) as binding:
+                (route,) = binding["status"]["deployments"]
+                assert route == {
+                    "route": "agentsight",
+                    "translate": {
+                        "state": "PARTIAL",
+                        "skipped": [
+                            {"statementId": "policy0", "code": "UNSUPPORTED_EFFECT"}
+                        ],
+                    },
+                    "deploy": {"state": "SUCCEEDED"},
+                }, binding
+                assert binding["status"]["phase"] == "READY"
+                assert attempt("read", protected) == errno.EPERM
+                assert attempt("write", protected) == errno.EPERM
+                assert attempt("read", allowed) == 0
+            assert attempt("read", protected) == 0
+        finally:
+            worker.stdin.close()
+            worker.wait(timeout=5)
+
+
 def test_directory_read_policy_on_a_live_kernel(
     start_daemon: Callable[[], "DaemonHandle"],
     monkeypatch: pytest.MonkeyPatch,
@@ -336,7 +395,7 @@ def test_directory_read_policy_on_a_live_kernel(
             hardlink.unlink()
 
             with _assignment(daemon, source, process.pid, cedar) as binding:
-                assert binding["status"] == {"phase": "READY"}, binding
+                assert binding["status"]["phase"] == "READY", binding
                 spec = binding["spec"]
                 binding_id = str(
                     uuid.uuid5(
@@ -428,7 +487,7 @@ def test_directory_read_policy_on_a_live_kernel(
                 process.pid,
                 f'{read} when {{ resource.path == "{existing}" }};',
             ) as binding:
-                assert binding["status"] == {"phase": "READY"}, binding
+                assert binding["status"]["phase"] == "READY", binding
                 check(denied, "readfd")
                 check(0, "read", deep)
             write = 'forbid(principal, action == SecCore::Action::"file.write", resource is SecCore::File)'
@@ -442,7 +501,7 @@ def test_directory_read_policy_on_a_live_kernel(
                 process.pid,
                 f"{write} when {{ {operations} && {tree_match} }};",
             ) as binding:
-                assert binding["status"] == {"phase": "READY"}, binding
+                assert binding["status"]["phase"] == "READY", binding
                 check(denied, "write", existing)
                 check(denied, "unlink", existing)
                 check(0, "read", existing)

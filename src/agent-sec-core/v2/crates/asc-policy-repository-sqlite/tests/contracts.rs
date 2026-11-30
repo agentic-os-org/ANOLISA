@@ -1627,3 +1627,40 @@ fn automatic_recovery_reports_corrupt_storage() {
     assert_eq!(service.recover_scopes(), Err(PapError::Persistence));
     assert_eq!(service.sweep_deleting_scopes(), Err(PapError::Persistence));
 }
+
+#[test]
+fn v2_responsibilities_survive_upgrade_without_synthesized_stage_results() {
+    let dir = private_dir();
+    let path = dir.path().join("policy-state.db");
+    let repo = SqlitePolicyRepository::open(&path).unwrap();
+    let initial = seed(&repo);
+    let id = &initial.binding.spec.binding_id;
+    let existing = Deployment {
+        target: target(),
+        revision: initial.binding.spec.binding_revision,
+        presence: Presence::Unknown,
+        last_confirmed: Some(Presence::Present),
+    };
+    drop(repo);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("DROP TABLE cedar_source_history; PRAGMA user_version=2")
+        .unwrap();
+    let targets = vec![existing];
+    db.execute(
+        "UPDATE bindings SET deployments_json=?1",
+        [serde_json::to_string(&targets).unwrap()],
+    )
+    .unwrap();
+    drop(db);
+    let repo = SqlitePolicyRepository::open(&path).unwrap();
+    let saved = repo.get_binding_state(id).unwrap().unwrap();
+    assert_eq!(saved.deployments, targets);
+    assert!(repo.get_binding(id).unwrap().status.deployments.is_empty());
+    drop(repo);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+            .unwrap(),
+        3
+    );
+}

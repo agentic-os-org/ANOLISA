@@ -30,8 +30,8 @@ Client 对精确文件检查 `file_read_protection`，对目录树检查
 `directory_tree_read_protection`。能力缺失时在清理旧目标前拒绝下发。
 
 此目标接收**附加 forbid 限制**：命中时阻止对应操作，未命中时本策略不增加限制。
-这里不执行 Cedar Authorizer 的默认拒绝算法。Translator 拒绝文件视图中的 permit。
-revision 2 源码还可包含 HTTP 凭据 permit；`project_pst(&syntax, PolicyDomain::File)`
+这里不执行 Cedar Authorizer 的默认拒绝算法。Translator 记录跳过的已校验文件 permit，计划至少需要一条有效禁令。
+revision 3 源码还可包含 HTTP 凭据 permit；`project_pst(&syntax, PolicyDomain::File)`
 保留独立文件 forbid 的完整条件，network PST 交给 Gateway lowering。
 组合层只调用一次 `pst(source)?`，将 file 视图传给 `AgentSightTranslator::translate_cedar_pst`，
 保留规范 Binding 的元数据。
@@ -75,7 +75,7 @@ revision 2 源码还可包含 HTTP 凭据 permit；`project_pst(&syntax, PolicyD
 
 ## 3. 拒绝规则与允许的语义降低
 
-以下输入被拒绝：permit；未限制 action 或混合读写 action；exec/network；未限制 operation 的 file.write；
+以下 forbid 被拒绝：未限制 action 或混合读写 action；exec/network；未限制 operation 的 file.write；
 create/rename/setattr；`context.input` 下的 `program`、`mode`、`ownerUid`、`ownerGid`、
 `cwd`、`arg_count`、`args` 条件；resource 身份或层级条件；
 任意 like 模式；无界补集；未支持的函数或表达式。常量 false 分支中的不支持条件也拒绝。

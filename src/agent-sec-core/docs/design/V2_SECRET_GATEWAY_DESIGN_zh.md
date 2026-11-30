@@ -91,8 +91,9 @@ path 字面量/模式最多 512 字节，Cedar `*` 跨 `/`，不是旧分段 glo
 不同 file/network Policy 可在同一个 Scope 分别执行；revision 2 单份
 Policy 也允许凭据注入语句与独立文件 forbid 混写。完整快照仍由同一个 Binding 持有，
 `project_pst` 统一返回 file/network PST 视图，再分别由 AgentSight 翻译和 Gateway
-HTTP lowering 消费；两端均为必要部署。先完成两端准备并
-保存清理责任，再先应用文件防护、后开启 Gateway 路由，全部确认成功才报告 `READY`。
+HTTP lowering 消费。两个 PEP 各自准备计划，并在修改各自的目标前登记清理责任。
+文件翻译失败或文件部署返回 `UNKNOWN` 时，通过凭据校验的 Gateway 路由仍可启用。
+`status.deployments[]` 分别记录两端结果，两端部署都成功后 Binding 才进入 `READY`。
 无注解 HTTP 规则、未限定或跨域 action 及无法实施的文件条件仍明确拒绝，不能部分部署
 后报告成功。Sandbox 不参与该混合部署链路。
 
