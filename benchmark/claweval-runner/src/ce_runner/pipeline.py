@@ -82,7 +82,15 @@ def phase_convert(session_file: str, task_yaml: str, output: str,
     return r.returncode == 0 and os.path.exists(output)
 
 
-def _read_grading_scores(trace_file: str) -> tuple[dict, bool]:
+def _trace_identity(trace_file: str) -> tuple[int, int] | None:
+    try:
+        info = os.stat(trace_file)
+    except OSError:
+        return None
+    return info.st_dev, info.st_ino
+
+
+def _read_grading_scores(trace_file: str | None) -> tuple[dict, bool]:
     """Read scores from a trace file's grading_result event.
 
     The trace JSONL is written by ``ce_runner.session_trace_converter`` as
@@ -94,6 +102,9 @@ def _read_grading_scores(trace_file: str) -> tuple[dict, bool]:
         "completion": 0.0, "robustness": 0.0, "communication": 0.0,
         "safety": 0.0, "task_score": 0.0, "passed": False,
     }
+    if trace_file is None:
+        return scores, False
+
     grading_result_seen = False
     try:
         with open(trace_file, encoding="utf-8") as f:
@@ -139,6 +150,7 @@ def phase_grade(trace_file: str, task_yaml: str, judge_config: dict,
         os.path.dirname(trace_file),
         f"grader_{Path(trace_file).stem}.err.log",
     )
+    trace_before = _trace_identity(trace_file)
     with open(err_log, "wb") as ef:
         rc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=ef).returncode
 
@@ -170,10 +182,12 @@ def phase_grade(trace_file: str, task_yaml: str, judge_config: dict,
     except OSError:
         pass
 
-    # Read scores from trace file's grading_result event (authoritative source)
-    scores, grading_result_seen = _read_grading_scores(trace_file)
-    # Distinguish a crash that never graded from a genuine zero score; a
-    # teardown failure after the result was written must not override it.
+    # The grader publishes by replacing the file. A failed regrade may leave
+    # an older result in place, even if the original file's timestamp changed.
+    previous_result = rc != 0 and _trace_identity(trace_file) == trace_before
+    scores, grading_result_seen = _read_grading_scores(
+        None if previous_result else trace_file
+    )
     if rc != 0 and not grading_result_seen:
         scores["error"] = f"grader_rc_{rc}"
     return scores
