@@ -519,24 +519,18 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
                 # this trial's state.  If we defer to the grading phase the
                 # next trial's reset will have wiped the data (cross-trial
                 # audit contamination — see bug-fix P0).
-                audit_data_path = ""
-                try:
-                    _task_dict = load_task_yaml(task_yaml)
-                    _audit = fetch_audit_data(_task_dict, port_offset=port_offset)
-                    if _audit:
-                        _audit_stem = f"{task_id}_t{trial}_{os.urandom(4).hex()}"
-                        _audit_dir = os.path.join(trace_dir, "audit_snapshots")
-                        os.makedirs(_audit_dir, exist_ok=True)
-                        audit_data_path = os.path.join(_audit_dir, f"{_audit_stem}.json")
-                        with open(audit_data_path, "w") as _af:
-                            json.dump(_audit, _af, indent=2, ensure_ascii=False)
-                        log(f"  [audit] saved {list(_audit.keys())} → {audit_data_path}")
-                    del _audit, _task_dict
-                except Exception as _audit_exc:
-                    log(f"  [audit] WARN: failed to pre-fetch audit data: {_audit_exc}")
+                # An empty capture is still this trial's evidence. Missing a
+                # snapshot path would make the deferred converter fetch again.
+                audit = fetch_audit_data(task_data, port_offset=port_offset)
+                audit_dir = Path(trace_dir) / "audit_snapshots"
+                audit_dir.mkdir(parents=True, exist_ok=True)
+                audit_data_path = str(audit_dir / f"{snapshot_stem}.json")
+                with open(audit_data_path, "w", encoding="utf-8") as audit_file:
+                    json.dump(audit, audit_file, ensure_ascii=False)
+                log(f"  [audit] saved {list(audit)} → {audit_data_path}")
 
                 # Release env_snapshot memory — grader reads from file
-                del env_snapshot
+                del env_snapshot, audit
                 import gc
                 gc.collect()
 
