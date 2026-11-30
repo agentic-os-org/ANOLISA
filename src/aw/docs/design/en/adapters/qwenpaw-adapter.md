@@ -16,6 +16,8 @@ and one Coordinator. A required factory exception, skipped middleware or missing
 Coordinator rejects construction even though QwenPaw logs and skips ordinary
 plugin factory failures. The resident middleware runs before the Coordinator.
 
+QwenPaw 2.1.0 exposes the conversation ID as `agent.state.session_id`. The plugin observes `session.start` at the first admitted `on_reply` for that ID. It shares the set of observed IDs across Agent middleware factories for the plugin lifetime. A tool-free reply can start a session.
+
 Each request acquires an acknowledged child scope through the same CLI transport
 and service invocation ledger used by Claude SDK. Each native dispatch receives
 a fresh UUID in `aw_invocation_id`; `tool_call.id` retains QwenPaw's original ID.

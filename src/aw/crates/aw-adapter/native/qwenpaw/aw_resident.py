@@ -186,6 +186,7 @@ class ResidentMiddleware(MiddlewareBase):
     """One request scope survives until all its Coordinator work has drained."""
 
     def __init__(self, config: dict, evaluate: Any, context: Any) -> None:
+        self.started_sessions = config.setdefault("started_sessions", set())
         self.root_config = {**config, "adapter": "qwenpaw"}
         self.config = dict(self.root_config)
         self.evaluate = evaluate
@@ -288,6 +289,10 @@ class ResidentMiddleware(MiddlewareBase):
             else:
                 await self.scope.open(cwd, self.lease.hook_environment)
             self.check()
+            from .plugin import observe_session_start
+            await observe_session_start(
+                self.started_sessions, self.session, self.config["hooks"], self.scope
+            )
             await check_submission(self, input_kwargs)
             self.check()
             stream = next_handler(**input_kwargs)

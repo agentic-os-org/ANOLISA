@@ -432,6 +432,7 @@ fn session_start_hint_is_scoped_to_profiles_with_a_startup_boundary() {
     for (adapter, profile, expects_hint) in [
         ("qoder-sdk", "qoder-public-hooks", true),
         ("hermes", "hermes-installed-native-hooks", true),
+        ("qwenpaw", "qwenpaw-installed-native-hooks", true),
         ("claude-sdk", "claude-resident-hooks", false),
         ("pi", "pi-worker-hooks", false),
     ] {

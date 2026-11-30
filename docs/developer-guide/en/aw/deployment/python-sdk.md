@@ -147,7 +147,7 @@ explicit preparation call, then restart the App to restore the original resolver
 
 A single `qwenpaw` target is selected automatically; pass `target` for multiple
 targets. Set an explicit private `daemon.endpoint` or `daemon.state_dir`.
-The configuration selects the earliest protected boundary. With `input.submit`
+With a `session.start` observer, the first native `on_reply` for each `agent.state.session_id` opens a Scope and reports the start before model dispatch, including for a tool-free reply. With `input.submit`
 enabled, each reply waits for Ready and its Scope before model dispatch. With only
 `tool.before` and/or `tool.after`, model calls can overlap deployment preparation;
 the first tool waits for Ready and fixes the Scope before native execution.

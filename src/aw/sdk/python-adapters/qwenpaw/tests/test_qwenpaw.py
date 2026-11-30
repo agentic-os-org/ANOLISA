@@ -6,7 +6,7 @@ import json
 import sys
 from types import ModuleType, SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 
 
 class Response:
@@ -22,7 +22,7 @@ class Response:
 
 
 class Middleware(unittest.IsolatedAsyncioTestCase):
-    async def test_before_order_and_after_unwind_preserve_replacement_chain(self) -> None:
+    def native_modules(self):
         modules = {}
         for name, values in {
             "agentscope": {},
@@ -35,7 +35,64 @@ class Middleware(unittest.IsolatedAsyncioTestCase):
         }.items():
             modules[name] = ModuleType(name)
             modules[name].__dict__.update(values)
-        with patch.dict(sys.modules, modules):
+        return patch.dict(sys.modules, modules)
+
+    async def test_first_reply_observes_each_session_before_work_across_agents(self):
+        with self.native_modules():
+            native = importlib.import_module("aw_sdk_qwenpaw._native.sdk")
+            started = []
+            hook = {"event": "session.start", "step": "start"}
+            async def invoke(_hook, payload):
+                self.assertEqual(payload["seam"], "on_reply")
+                started.append(payload["session_id"])
+                return 0, b"", b""
+
+            task = SimpleNamespace(routes={"hooks": [hook]}, fallback=False, invoke_native=invoke,
+                                   close=AsyncMock())
+            plugin = native.QwenPawPlugin(SimpleNamespace(task=AsyncMock(return_value=task), close=Mock()))
+            api = Mock()
+            plugin.register(api)
+            factory = api.register_middleware.call_args.args[0]
+            for session, expected in [("one", ["one"]), ("two", ["one", "two"]), ("one", ["one", "two"])]:
+                async def reply():
+                    self.assertEqual(started, expected)
+                    yield "text"
+
+                agent = SimpleNamespace(state=SimpleNamespace(session_id=session))
+                result = [value async for value in factory(None, None).on_reply(agent, {}, reply)]
+                self.assertEqual(result, ["text"])
+
+    async def test_empty_session_start_route_admits_only_the_first_tool_free_reply(self):
+        with self.native_modules(), patch.dict(sys.modules, {
+            "agentscope._utils._common": SimpleNamespace(_json_loads_with_repair=json.loads),
+            "aw_sdk_qwenpaw._native.aw_scope": SimpleNamespace(Scope=Mock()),
+        }):
+            sys.modules["agentscope.tool"]._toolkit = Mock()
+            native = importlib.import_module("aw_sdk_qwenpaw._native.after_resident")
+            events = {"session.start": ["observe"], "tool.after": ["observe"]}
+            plugin = Mock(input_enabled=False, attach_timeout_ms=1000)
+            plugin.instance.capabilities = {"events": events}
+            agent = SimpleNamespace(state=SimpleNamespace(session_id="one"))
+            task = Mock(routes={"hooks": [{"event": "tool.after"}], "policy_revision": "revision"},
+                        call=AsyncMock(return_value={"invocations_per_binding": 1}),
+                        watch_scope=AsyncMock(return_value=Mock()), binding={"instance_id": "scope"})
+            admission = Mock(task=task, prepare=AsyncMock(), close=AsyncMock())
+
+            async def reply():
+                yield "text"
+
+            with (patch.object(native, "Admission", return_value=admission),
+                  patch.object(native.DeferredResident, "check_seams")):
+                middleware = native.DeferredResident({"deferred_plugin": plugin, "hooks": []}, None, None)
+                for session, count in [("one", 1), ("one", 1), ("two", 2)]:
+                    agent.state.session_id = session
+                    result = [item async for item in middleware.on_reply(agent, {}, reply)]
+                    self.assertEqual(result, ["text"])
+                    self.assertEqual(admission.prepare.await_count, count)
+            task.invoke_native.assert_not_called()
+
+    async def test_before_order_and_after_unwind_preserve_replacement_chain(self) -> None:
+        with self.native_modules():
             native = importlib.import_module("aw_sdk_qwenpaw._native.sdk")
             calls = []
             hooks = [
