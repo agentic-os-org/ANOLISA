@@ -7,6 +7,83 @@ mod common;
 #[path = "jsonl_protocol/trial_access.rs"]
 mod trial_access;
 
+#[test]
+#[cfg(not(feature = "oauth-pre"))]
+fn private_oauth_task_stays_closed_without_pre_profile() {
+    let home = tempfile::tempdir().unwrap();
+    let invalid_workspace = tempfile::NamedTempFile::new().unwrap();
+    {
+        let output = common::cosh_core_command(home.path())
+            .args(["--oauth-login-task", "browser", "--workspace"])
+            .arg(invalid_workspace.path())
+            .env_remove("SSH_CONNECTION")
+            .env_remove("SSH_TTY")
+            .env("COSH_TEST_PRIVATE_TASK_ROOT", home.path())
+            .env("COSH_TEST_PRIVATE_TASK_MODE", "confirm")
+            .env("COSH_SYSOM_ENDPOINT", "http://127.0.0.1:1")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let code = if cfg!(any(target_os = "linux", target_os = "macos")) {
+            "Cosh.OAuth.Unavailable"
+        } else {
+            "Cosh.OAuth.BrowserUnavailable"
+        };
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            serde_json::json!({"phase":"failed","code":code})
+        );
+    }
+    assert!(!home.path().join(".copilot-shell/oauth-state.json").exists());
+    assert!(!home
+        .path()
+        .join(".copilot-shell/oauth-state.pre.json")
+        .exists());
+}
+
+#[test]
+fn remote_oauth_login_exits_before_challenge_or_browser() {
+    let home = tempfile::tempdir().unwrap();
+    let mut command = common::cosh_core_command(home.path());
+    let output = command
+        .args(["--oauth-login-task", "browser", "--bare"])
+        .env("SSH_CONNECTION", "synthetic-remote")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let events: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        events,
+        [serde_json::json!({"phase":"failed","code":"Cosh.OAuth.BrowserUnavailable"})]
+    );
+    assert!(!home.path().join(".copilot-shell/oauth-state.json").exists());
+    assert!(!home
+        .path()
+        .join(".copilot-shell/oauth-state.pre.json")
+        .exists());
+}
+
+#[test]
+fn removed_login_entry_does_not_initialize_workspace() {
+    let workspace_file = tempfile::NamedTempFile::new().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let output = common::cosh_core_command(home.path())
+        .args(["--oauth-login", "--bare", "--workspace"])
+        .arg(workspace_file.path())
+        .env("SSH_CONNECTION", "synthetic-remote")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("unexpected argument '--oauth-login'"));
+}
+
 fn private_wire_corpus() -> Value {
     serde_json::from_str(include_str!("fixtures/cosh-private-wire-dual-version.json"))
         .expect("valid private wire corpus")

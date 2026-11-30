@@ -216,11 +216,7 @@ pub async fn run(
     )
     .with_workspace_file_tools(workspace_file_tools);
     engine.extra_params = extra_params;
-    engine.messages = session.record.messages.clone();
-    engine.compaction.load_state(
-        session.record.compaction.clone(),
-        session.record.compaction_revision,
-    );
+    session.restore_context(&mut engine);
     if !session.record.model.is_empty() {
         engine.model = session.record.model.clone();
     }
@@ -853,7 +849,13 @@ where
             let trial_capable =
                 auth::defer_auth(args) && engine.client_capabilities.can_handle_ecs_trial_v1;
             let previous_model = engine.model.clone();
-            let selection = match trial::prepare(engine, trial_capable, ecs_trial_context).await {
+            let mut selection = match trial::prepare(
+                engine,
+                trial_capable,
+                ecs_trial_context.clone(),
+            )
+            .await
+            {
                 Ok(selection) => selection,
                 Err(code) => {
                     let preference_error = code.starts_with("trial_preferences_");
@@ -884,6 +886,113 @@ where
                     return InputLineResult::Continue;
                 }
             };
+
+            if selection == trial::Prepared::OAuthLogin {
+                if !engine.client_capabilities.can_handle_oauth_first_use_v1 {
+                    engine.emit(writer, &OutputMessage::result_error_with_code(&engine.session_id, "first-use access selection requires a matching Cosh Shell; use /auth to configure a provider", Some("ModelNotConfigured")));
+                    return InputLineResult::Continue;
+                }
+                let mut buffered = Vec::new();
+                let authenticated =
+                    auth::request_oauth(&mut engine.config, lines, writer, &mut buffered).await;
+                protocol.pending_input.extend(buffered);
+                let Some(authenticated) = authenticated else {
+                    engine.emit(
+                        writer,
+                        &OutputMessage::result_error_with_code(
+                            &engine.session_id,
+                            "authentication cancelled or unavailable; question was not sent",
+                            Some("AuthenticationCancelled"),
+                        ),
+                    );
+                    return InputLineResult::Continue;
+                };
+                engine.provider = crate::create_provider(&engine.config);
+                let resolved = engine.config.resolve_provider();
+                engine.model = resolved.model;
+                engine.extra_params = resolved.extra_params;
+                let expected = match &authenticated {
+                    auth::FirstUseAuth::Configured => (None, None),
+                    auth::FirstUseAuth::OAuth { generation, domain } => {
+                        (Some(*generation), Some(domain.as_str()))
+                    }
+                };
+                if !crate::auth::oauth::resume_binding_allowed(
+                    engine.session_auth_generation(),
+                    engine.session_auth_domain(),
+                    expected.0,
+                    expected.1,
+                ) && (session.resumed
+                    || session.record.compaction.is_some()
+                    || engine
+                        .messages
+                        .iter()
+                        .any(|message| message.role != "system"))
+                {
+                    engine.emit(
+                        writer,
+                        &OutputMessage::result_error_with_code(
+                            &engine.session_id,
+                            "login changed; start a new session",
+                            Some("Cosh.OAuth.GenerationChanged"),
+                        ),
+                    );
+                    return InputLineResult::Continue;
+                }
+                selection = match trial::prepare(engine, trial_capable, ecs_trial_context).await {
+                    Ok(selection) if selection != trial::Prepared::OAuthLogin => selection,
+                    _ => {
+                        engine.emit(
+                            writer,
+                            &OutputMessage::result_error_with_code(
+                                &engine.session_id,
+                                "login is no longer available; question was not sent",
+                                Some("OAuthLoginRequired"),
+                            ),
+                        );
+                        return InputLineResult::Continue;
+                    }
+                };
+                if let auth::FirstUseAuth::OAuth { generation, domain } = authenticated {
+                    if crate::auth::oauth::history_admission(
+                        Some(generation),
+                        Some(&domain),
+                        engine.provider.as_ref(),
+                        &engine.config,
+                    )
+                    .is_err()
+                    {
+                        engine.emit(
+                            writer,
+                            &OutputMessage::result_error_with_code(
+                                &engine.session_id,
+                                "login changed; question was not sent",
+                                Some("Cosh.OAuth.GenerationChanged"),
+                            ),
+                        );
+                        return InputLineResult::Continue;
+                    }
+                    engine.restore_session_auth_generation(Some(generation));
+                    engine.restore_session_auth_domain(Some(domain));
+                } else if selection != trial::Prepared::Existing
+                    || !matches!(
+                        crate::auth::oauth::effective(&engine.config),
+                        crate::auth::oauth::SourceState::NotSelected
+                    )
+                    || engine.provider.auth_generation().is_some()
+                    || engine.provider.auth_domain().is_some()
+                {
+                    engine.emit(
+                        writer,
+                        &OutputMessage::result_error_with_code(
+                            &engine.session_id,
+                            "model access changed; question was not sent",
+                            Some("Cosh.OAuth.GenerationChanged"),
+                        ),
+                    );
+                    return InputLineResult::Continue;
+                }
+            }
 
             if selection == trial::Prepared::Trial && engine.model != previous_model {
                 engine.emit(
@@ -1125,8 +1234,26 @@ impl Drop for SessionRuntime {
 }
 
 impl SessionRuntime {
+    fn restore_context(&self, engine: &mut CoshCore) {
+        engine.messages = self.record.messages.clone();
+        engine.restore_session_auth_generation(self.record.auth_generation);
+        engine.restore_session_auth_domain(self.record.auth_domain.clone());
+        engine.compaction.load_state(
+            self.record.compaction.clone(),
+            self.record.compaction_revision,
+        );
+    }
     fn initialize(args: &CliArgs, config: &CoreConfig) -> Result<Self, SessionError> {
         let workspace = args.workspace_root();
+        let binding = if args.resume.is_some() {
+            crate::auth::oauth::current_binding(config).map_err(|_| {
+                SessionError::InvalidRequest {
+                    message: "OAuth history binding unavailable".into(),
+                }
+            })?
+        } else {
+            None
+        };
         #[cfg(not(test))]
         let store_result = SessionStore::for_workspace(&config.session.persist_dir, &workspace);
         #[cfg(test)]
@@ -1149,6 +1276,7 @@ impl SessionRuntime {
             .map(|store| store.workspace_scope().to_string())
             .unwrap_or_else(|| workspace.to_string_lossy().into_owned());
         let mut live_lease = None;
+        let mut resumed_flag = args.resume.is_some();
         let record = match (args.resume.as_deref(), store.as_ref()) {
             (Some(value), Some(store)) => {
                 let session_id = ProviderSessionId::parse(value)?;
@@ -1168,23 +1296,50 @@ impl SessionRuntime {
                         return Err(error);
                     }
                 };
-                // A resumed session is being interacted with right now, but its
-                // envelope still carries the clock of the last turn before the
-                // idle gap. Without a re-commit here, the task budget's
-                // least-recently-interacted ordering sees the oldest session of
-                // this user, so a sweep from any other process can reclaim it
-                // mid-turn; this turn's own commit then fails with Conflict and
-                // the work is lost.
-                //
-                // Best effort on purpose: refusing the resume when the stamp
-                // cannot be written would block the current interaction, which
-                // the budget contract forbids. The turn's own commit retries it.
-                if config.session.auto_persist {
-                    if let Err(error) = store.persist(&mut resumed) {
-                        tracing::warn!("resumed session clock not refreshed: {error}");
+                if !crate::auth::oauth::resume_binding_allowed(
+                    resumed.auth_generation,
+                    resumed.auth_domain.as_deref(),
+                    binding.as_ref().map(|(generation, _)| *generation),
+                    binding.as_ref().map(|(_, domain)| domain.as_str()),
+                ) {
+                    tracing::info!(
+                        code = "Cosh.OAuth.GenerationChanged",
+                        "resumed history belongs to a different login generation; starting a new session"
+                    );
+                    if let Some(lease) = live_lease.take() {
+                        if let Err(cleanup_error) = store.cleanup_failed_resume(&session_id, &lease)
+                        {
+                            tracing::warn!(
+                                "generation-mismatched resume cleanup failed: {cleanup_error}"
+                            );
+                        }
                     }
+                    resumed_flag = false;
+                    PersistedSession::new(
+                        ProviderSessionId::new(),
+                        workspace_scope.clone(),
+                        String::new(),
+                        Vec::new(),
+                    )
+                } else {
+                    // A resumed session is being interacted with right now, but its
+                    // envelope still carries the clock of the last turn before the
+                    // idle gap. Without a re-commit here, the task budget's
+                    // least-recently-interacted ordering sees the oldest session of
+                    // this user, so a sweep from any other process can reclaim it
+                    // mid-turn; this turn's own commit then fails with Conflict and
+                    // the work is lost.
+                    //
+                    // Best effort on purpose: refusing the resume when the stamp
+                    // cannot be written would block the current interaction, which
+                    // the budget contract forbids. The turn's own commit retries it.
+                    if config.session.auto_persist {
+                        if let Err(error) = store.persist(&mut resumed) {
+                            tracing::warn!("resumed session clock not refreshed: {error}");
+                        }
+                    }
+                    resumed
                 }
-                resumed
             }
             _ => PersistedSession::new(
                 ProviderSessionId::new(),
@@ -1199,7 +1354,7 @@ impl SessionRuntime {
             workspace_scope,
             record,
             auto_persist: config.session.auto_persist,
-            resumed: args.resume.is_some(),
+            resumed: resumed_flag,
             notice: PersistenceNotice::default(),
         })
     }
@@ -1236,6 +1391,14 @@ impl SessionRuntime {
         {
             return;
         }
+        if !crate::auth::oauth::resume_binding_allowed(
+            saved.auth_generation,
+            saved.auth_domain.as_deref(),
+            engine.session_auth_generation(),
+            engine.session_auth_domain(),
+        ) {
+            return;
+        }
         // Compare the durable redaction without changing live provider context.
         let mut persisted_messages = engine.messages.clone();
         crate::redaction::redact_messages(&mut persisted_messages);
@@ -1257,6 +1420,8 @@ impl SessionRuntime {
         }
         self.record.messages = engine.messages.clone();
         self.record.model = engine.model.clone();
+        self.record.auth_generation = engine.session_auth_generation();
+        self.record.auth_domain = engine.session_auth_domain().map(str::to_owned);
         // Emergency in-run compaction updates the projection in memory; it
         // commits together with the transcript it belongs to.
         self.record.compaction = engine.compaction.state().cloned();
@@ -2104,6 +2269,325 @@ mod tests {
         assert!(
             age_ms < 60_000,
             "resume left the commit clock {age_ms} ms old, so a concurrent budget              sweep can still reclaim the session mid-turn"
+        );
+    }
+
+    #[test]
+    fn resume_under_a_different_login_generation_starts_a_new_session() {
+        let temp = tempfile::tempdir().expect("temp workspace");
+        let workspace = temp.path().join("workspace");
+        let sessions = temp.path().join("sessions");
+        fs::create_dir_all(workspace.join(".copilot-shell")).expect("create config dir");
+        fs::write(
+            workspace.join(".copilot-shell/config.toml"),
+            format!("[session]\npersist_dir = \"{}\"\n", sessions.display()),
+        )
+        .expect("write project config");
+        let store =
+            SessionStore::for_test_workspace(sessions.to_str().expect("utf-8 root"), &workspace)
+                .expect("build store");
+        let mut envelope = PersistedSession::new(
+            ProviderSessionId::new(),
+            store.workspace_scope().to_string(),
+            "auto".to_string(),
+            vec![crate::provider::Message::user("old-generation-canary")],
+        );
+        envelope.auth_generation = Some(1);
+        store
+            .persist(&mut envelope)
+            .expect("commit planted session");
+        let old_id = envelope.session_id.clone();
+        let old_bytes = fs::read(store.session_file(&old_id)).expect("read old envelope");
+
+        let args = CliArgs::try_parse_from([
+            "cosh-core",
+            "--headless",
+            "--workspace",
+            workspace.to_str().expect("utf-8 workspace"),
+            "--resume",
+            old_id.as_str(),
+        ])
+        .expect("parse resume args");
+        let config = load_runtime_config(&args, &workspace);
+
+        let mismatched = SessionRuntime::initialize(&args, &config).expect("initialize");
+        assert!(!mismatched.resumed);
+        assert!(mismatched.record.messages.is_empty());
+        assert_ne!(mismatched.record.session_id.as_str(), old_id.as_str());
+        assert_eq!(
+            fs::read(store.session_file(&old_id)).expect("old envelope intact"),
+            old_bytes,
+            "old-generation history must stay on disk untouched"
+        );
+
+        let matched = SessionRuntime::initialize(&args, &config).expect("initialize");
+        assert!(
+            !matched.resumed,
+            "legacy OAuth history lacks a domain binding"
+        );
+        assert!(matched.record.messages.is_empty());
+        assert_ne!(matched.record.session_id.as_str(), old_id.as_str());
+    }
+
+    #[tokio::test]
+    async fn same_generation_resume_requires_the_same_local_oauth_domain() {
+        use crate::provider::sysom::oauth::contract::OAuthError;
+        use crate::provider::sysom::oauth::store::{OAuthSecretBackend, OAuthStore};
+        struct MemoryBackend;
+        impl OAuthSecretBackend for MemoryBackend {
+            fn set(&self, _: &str, _: &str) -> Result<(), OAuthError> {
+                Ok(())
+            }
+            fn get(&self, _: &str) -> Result<Option<String>, OAuthError> {
+                Ok(Some("synthetic-refresh".into()))
+            }
+            fn delete(&self, _: &str) -> Result<(), OAuthError> {
+                Ok(())
+            }
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let config_directory = directory.path().join("config");
+        let workspace = directory.path().join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let backend = std::sync::Arc::new(MemoryBackend);
+        let oauth = OAuthStore::new(&config_directory, backend.clone());
+        let client_id =
+            crate::provider::sysom::oauth::contract::expected_client_id().unwrap_or("fixture-app");
+        oauth
+            .commit_login(
+                &oauth.read_state().unwrap(),
+                client_id,
+                "synthetic-refresh",
+                None,
+            )
+            .unwrap();
+        let mut config = CoreConfig::default();
+        config.session.persist_dir = directory
+            .path()
+            .join("sessions")
+            .to_string_lossy()
+            .into_owned();
+        let store =
+            SessionStore::for_test_workspace(&config.session.persist_dir, &workspace).unwrap();
+        let mut record = PersistedSession::new(
+            ProviderSessionId::new(),
+            store.workspace_scope().into(),
+            "auto".into(),
+            vec![crate::provider::Message::user("old-domain-marker")],
+        );
+        record.auth_generation = Some(1);
+        record.auth_domain = Some("different-domain".into());
+        store.persist(&mut record).unwrap();
+        let args = CliArgs::try_parse_from([
+            "cosh-core",
+            "--headless",
+            "--workspace",
+            workspace.to_str().unwrap(),
+            "--resume",
+            record.session_id.as_str(),
+        ])
+        .unwrap();
+        let original = fs::read(store.session_file(&record.session_id)).unwrap();
+        crate::auth::oauth::TEST_CONFIG_DIR
+            .scope(
+                config_directory,
+                crate::auth::oauth::TEST_BACKEND.scope(backend, async {
+                    let rejected = SessionRuntime::initialize(&args, &config).unwrap();
+                    assert!(!rejected.resumed && rejected.record.messages.is_empty());
+                    assert_eq!(
+                        fs::read(store.session_file(&record.session_id)).unwrap(),
+                        original
+                    );
+                    record.auth_domain = crate::auth::oauth::current_domain(&config).unwrap();
+                    store.persist(&mut record).unwrap();
+                    let accepted = SessionRuntime::initialize(&args, &config).unwrap();
+                    assert!(accepted.resumed && accepted.record.messages.len() == 1);
+                }),
+            )
+            .await;
+    }
+
+    #[test]
+    fn restored_session_context_restores_the_auth_generation_with_history() {
+        let (root, mut runtime, mut engine) = live_state_tests::background_compaction_fixture();
+        runtime.record.auth_generation = Some(7);
+        runtime.record.messages = vec![crate::provider::Message::user("old-auth-history")];
+        runtime.restore_context(&mut engine);
+        assert_eq!(engine.session_auth_generation(), Some(7));
+        assert_eq!(engine.messages.len(), 1);
+        assert!(engine.messages[0]
+            .content
+            .as_text()
+            .contains("old-auth-history"));
+        drop(root);
+    }
+
+    #[tokio::test]
+    async fn switching_after_history_restore_rejects_before_any_provider_send() {
+        struct MemoryBackend;
+        impl crate::provider::sysom::oauth::store::OAuthSecretBackend for MemoryBackend {
+            fn set(
+                &self,
+                _: &str,
+                _: &str,
+            ) -> Result<(), crate::provider::sysom::oauth::contract::OAuthError> {
+                Ok(())
+            }
+            fn get(
+                &self,
+                _: &str,
+            ) -> Result<Option<String>, crate::provider::sysom::oauth::contract::OAuthError>
+            {
+                Ok(Some("synthetic-refresh".into()))
+            }
+            fn delete(
+                &self,
+                _: &str,
+            ) -> Result<(), crate::provider::sysom::oauth::contract::OAuthError> {
+                Ok(())
+            }
+        }
+        struct CapturingProvider(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+        #[async_trait::async_trait]
+        impl crate::provider::ContentGenerator for CapturingProvider {
+            async fn generate(
+                &self,
+                _: &[crate::provider::Message],
+                _: &[crate::provider::ToolDeclaration],
+                _: &crate::provider::GenerateConfig,
+            ) -> Result<crate::provider::GenerateStream, String> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(Box::pin(futures::stream::iter([
+                    crate::provider::GenerateEvent::MessageEnd,
+                ])))
+            }
+            fn cancel(&self) {}
+            fn auth_generation(&self) -> Option<u64> {
+                Some(2)
+            }
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let backend = std::sync::Arc::new(MemoryBackend);
+        let store = crate::provider::sysom::oauth::store::OAuthStore::new(
+            directory.path(),
+            backend.clone(),
+        );
+        let client =
+            crate::provider::sysom::oauth::contract::expected_client_id().unwrap_or("fixture-app");
+        store
+            .commit_login(
+                &store.read_state().unwrap(),
+                client,
+                "synthetic-refresh",
+                None,
+            )
+            .unwrap();
+        let (root, mut runtime, mut engine) = live_state_tests::background_compaction_fixture();
+        runtime.record.auth_generation = Some(1);
+        runtime.record.messages = vec![crate::provider::Message::user(
+            "RESTORED_OLD_ACCOUNT_HISTORY",
+        )];
+        runtime.restore_context(&mut engine);
+        store
+            .commit_login(
+                &store.read_state().unwrap(),
+                client,
+                "synthetic-refresh-next",
+                None,
+            )
+            .unwrap();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        engine.provider = Box::new(CapturingProvider(calls.clone()));
+        crate::auth::oauth::TEST_CONFIG_DIR
+            .scope(
+                directory.path().to_path_buf(),
+                crate::auth::oauth::TEST_BACKEND.scope(backend, async {
+                    let mut lines = tokio::io::BufReader::new(&b""[..]).lines();
+                    let result = engine
+                        .handle_user_message(
+                            "new question after switch",
+                            &mut lines,
+                            &mut Vec::new(),
+                        )
+                        .await;
+                    assert_eq!(
+                        result.unwrap_err(),
+                        "provider_access:Cosh.OAuth.GenerationChanged"
+                    );
+                }),
+            )
+            .await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(engine.session_auth_generation(), Some(1));
+        drop(root);
+    }
+
+    #[test]
+    fn background_compaction_does_not_load_across_login_generations() {
+        let temp = tempfile::tempdir().expect("temp workspace");
+        let workspace = temp.path().join("workspace");
+        let sessions = temp.path().join("sessions");
+        fs::create_dir_all(workspace.join(".copilot-shell")).expect("create config dir");
+        fs::write(
+            workspace.join(".copilot-shell/config.toml"),
+            format!("[session]\npersist_dir = \"{}\"\n", sessions.display()),
+        )
+        .expect("write project config");
+        let store =
+            SessionStore::for_test_workspace(sessions.to_str().expect("utf-8 root"), &workspace)
+                .expect("build store");
+        let mut envelope = PersistedSession::new(
+            ProviderSessionId::new(),
+            store.workspace_scope().to_string(),
+            "auto".to_string(),
+            vec![crate::provider::Message::user("SYNTH_MARKER_GEN1_ALPHA")],
+        );
+        envelope.auth_generation = Some(1);
+        envelope.compaction = Some(crate::compaction::CompactionState {
+            revision: 1,
+            compacted_through: 1,
+            summary: "SYNTH_MARKER_GEN1_ALPHA summary".to_string(),
+            model: "auto".to_string(),
+            prompt_version: 1,
+            source_digest: "digest".to_string(),
+            tokens_before: None,
+            tokens_after: None,
+            created_at_ms: 0,
+        });
+        envelope.compaction_revision = 1;
+        store.persist(&mut envelope).expect("persist gen1");
+        let session_id = envelope.session_id.clone();
+
+        let args = CliArgs::try_parse_from([
+            "cosh-core",
+            "--headless",
+            "--workspace",
+            workspace.to_str().expect("utf-8 workspace"),
+            "--resume",
+            session_id.as_str(),
+        ])
+        .expect("parse resume args");
+        let config = load_runtime_config(&args, &workspace);
+        let mut runtime = runtime_for_store(store);
+        runtime.record = runtime.store.as_ref().unwrap().load(&session_id).unwrap();
+        assert!(runtime.record.was_loaded);
+        assert!(runtime.record.compaction.is_some());
+
+        let mut engine = crate::core::CoshCore::new_legacy(
+            config.clone(),
+            Box::new(crate::provider::mock::MockProvider::new(Vec::new())),
+            crate::tool::ToolRegistry::new(),
+        );
+        engine.session_id = session_id.to_string();
+        assert!(engine.session_auth_generation().is_none());
+        runtime.refresh_background_compaction(&mut engine);
+        assert!(
+            engine.compaction.state().is_none(),
+            "gen1 compaction must not load into an unbound/other-generation engine"
+        );
+        assert!(
+            !format!("{:?}", engine.compaction.state()).contains("SYNTH_MARKER_GEN1_ALPHA"),
+            "old-generation synthetic marker must stay out of the live compaction"
         );
     }
 }

@@ -139,6 +139,8 @@ impl CoshCore {
             compaction: CompactionRuntime::default(),
             model,
             session_resumed: false,
+            session_auth_generation: None,
+            session_auth_domain: None,
             shell_context: None,
             project_root,
             workspace,
@@ -156,6 +158,7 @@ impl CoshCore {
             client_capabilities: crate::protocol::ClientControlCapabilities::default(),
             trial_access: None,
             trial_identity_provider: None,
+            oauth_provider: None,
             approval_response_timeout_default: Duration::from_secs(
                 APPROVAL_RESPONSE_TIMEOUT_DEFAULT_SECS,
             ),

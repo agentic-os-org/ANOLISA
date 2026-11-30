@@ -1,6 +1,53 @@
 //! Cumulative SSE reassembly: event ordering, tool identity, bounded failures.
 
 use super::*;
+
+#[tokio::test]
+async fn structured_empty_response_never_finishes_successfully() {
+    let bytes: SysomByteStream = Box::pin(futures::stream::iter([Ok(
+        b"event: OK\ndata: {}\n\n".to_vec()
+    )]));
+    let events: Vec<_> = sysom_event_stream_structured(bytes, Arc::new(AtomicBool::new(false)))
+        .collect()
+        .await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, GenerateEvent::ProviderFailure(_))),
+        "{events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, GenerateEvent::MessageEnd)),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn json_error_mislabeled_as_sse_uses_existing_classification() {
+    for (payload, expected) in [
+        (
+            r#"{"code":"Forbidden","request_id":"req-json","message":"secret-canary"}"#,
+            "Forbidden",
+        ),
+        (
+            r#"{"code":"unknown-secret-canary","request_id":"req-json","message":"secret-canary"}"#,
+            "Sysom.ProviderFailure",
+        ),
+    ] {
+        let bytes: SysomByteStream =
+            Box::pin(futures::stream::iter([Ok(payload.as_bytes().to_vec())]));
+        let events: Vec<_> = sysom_event_stream_structured(bytes, Arc::new(AtomicBool::new(false)))
+            .collect()
+            .await;
+        assert!(
+            matches!(events.as_slice(), [GenerateEvent::ProviderFailure(failure)] if failure.code == expected && failure.request_id.as_deref() == Some("req-json") && failure.dispatch == DispatchState::Unknown),
+            "{events:?}"
+        );
+        assert!(!format!("{events:?}").contains("canary"));
+    }
+}
 use std::pin::Pin;
 use std::task::{Context, Poll};
 

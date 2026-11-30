@@ -254,6 +254,23 @@ pub async fn compact_session(
 
     // 1. Snapshot: capture generation and digest before any provider work.
     let session = store.load(session_id).map_err(CompactionError::Session)?;
+    let (current_auth, current_domain) = crate::auth::oauth::history_admission(
+        session.auth_generation,
+        session.auth_domain.as_deref(),
+        provider,
+        config,
+    )
+    .map_err(auth_failure)?;
+    if !crate::auth::oauth::resume_binding_allowed(
+        session.auth_generation,
+        session.auth_domain.as_deref(),
+        current_auth,
+        current_domain.as_deref(),
+    ) {
+        return Err(auth_failure(
+            crate::provider::sysom::oauth::contract::OAuthError::GenerationChanged,
+        ));
+    }
     let base_generation = session.generation;
 
     // 1a. Fail closed on a stale automatic recommendation *before* spending a
@@ -322,6 +339,13 @@ pub async fn compact_session(
     let digest = source_digest(&session.messages[..cut]);
 
     // 4. Summarize without holding the session lock.
+    crate::auth::oauth::history_admission(
+        session.auth_generation,
+        session.auth_domain.as_deref(),
+        provider,
+        config,
+    )
+    .map_err(auth_failure)?;
     let summary = generate_summary(provider, &model, &input).await?;
 
     // 5. Validate the candidate before touching persistence.
@@ -347,6 +371,13 @@ pub async fn compact_session(
 
     // 6. Reacquire, revalidate, and commit atomically.
     let mut current = store.load(session_id).map_err(CompactionError::Session)?;
+    crate::auth::oauth::history_admission(
+        session.auth_generation,
+        session.auth_domain.as_deref(),
+        provider,
+        config,
+    )
+    .map_err(auth_failure)?;
     if current.generation != base_generation {
         return Err(CompactionError::Conflict);
     }
@@ -429,7 +460,21 @@ pub(crate) async fn compact_in_memory(
         summary_input_token_budget(&capability),
     )?;
     let digest = source_digest(&messages[..cut]);
+    crate::auth::oauth::history_admission(
+        provider.auth_generation(),
+        provider.auth_domain(),
+        provider,
+        config,
+    )
+    .map_err(auth_failure)?;
     let summary = generate_summary(provider, model, &input).await?;
+    crate::auth::oauth::history_admission(
+        provider.auth_generation(),
+        provider.auth_domain(),
+        provider,
+        config,
+    )
+    .map_err(auth_failure)?;
 
     let estimated_before = estimate_messages_tokens(&effective_messages(messages, previous));
     let candidate = CompactionState {
@@ -450,6 +495,15 @@ pub(crate) async fn compact_in_memory(
     let mut candidate = candidate;
     candidate.tokens_after = Some(measure_history(None, estimated_after));
     Ok(candidate)
+}
+
+fn auth_failure(error: crate::provider::sysom::oauth::contract::OAuthError) -> CompactionError {
+    CompactionError::Access(crate::provider::ProviderFailure {
+        code: error.code().into(),
+        kind: crate::provider::ProviderFailureKind::Identity,
+        dispatch: crate::provider::DispatchState::NotDispatched,
+        request_id: None,
+    })
 }
 
 /// Clamps a selected cut so the projection never covers messages that the
