@@ -467,3 +467,63 @@ fn empty_replacement_directory_with_a_different_identity_is_a_conflict() {
     assert!(workspace.exists());
     assert!(moved.exists());
 }
+
+fn staging_names(workspace: &std::path::Path) -> Vec<std::path::PathBuf> {
+    fs::entries(workspace)
+        .expect("workspace entries")
+        .into_iter()
+        .filter(|path| is_staging(path))
+        .collect()
+}
+
+#[test]
+fn recorded_publication_conflict_survives_two_recovery_passes() {
+    let fixture = Fixture::new();
+    fixture.kill_with_env(
+        "staged-bytes-unpublished",
+        false,
+        &[("AW_PACKAGE_TEST_FORCE_FALLBACK", "yes")],
+    );
+    let entry = pending(&fixture);
+    let workspace = entry.workspace();
+    let before = staging_names(&workspace);
+    let _fallback = fs::fail_tmpfile();
+    let staged = fs::write_bytes(
+        &workspace,
+        &entry.transaction_id,
+        b"replacement target",
+        0o644,
+    )
+    .expect("staged");
+    let after = staging_names(&workspace);
+    let name = after
+        .iter()
+        .find(|path| !before.contains(path))
+        .expect("new staging name")
+        .clone();
+    // A same-account process replaces the private name after the descriptor was
+    // linked into place, so publication has to notice the swap and keep the entry.
+    let hook_workspace = workspace.clone();
+    let hook_name = name.clone();
+    let _hook = fs::after_publishing_link(move || {
+        let intruder = hook_workspace.join("intruder");
+        std::fs::write(&intruder, b"foreign bytes\n").expect("intruder");
+        std::fs::rename(&intruder, &hook_name).expect("replace staging name");
+    });
+    fs::publish(staged, &workspace.join("published"))
+        .expect_err("publication must report the swap");
+    let record = workspace.join(format!(
+        ".aw-conflict-{}",
+        name.file_name().unwrap().to_string_lossy()
+    ));
+    assert!(record.exists(), "the conflict must be recorded");
+    for pass in 0..2 {
+        let report = fixture.recover();
+        assert_eq!(report.conflicts, vec![workspace.clone()], "pass {pass}");
+        assert_eq!(
+            std::fs::read(&name).expect("replacement survives"),
+            b"foreign bytes\n",
+            "pass {pass}"
+        );
+    }
+}

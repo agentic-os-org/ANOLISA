@@ -133,17 +133,22 @@ fn classify(directory: &Path) -> Result<PendingDirectory> {
     let Some(owner) = directory.file_name().and_then(|name| name.to_str()) else {
         return Ok(PendingDirectory::Conflict);
     };
-    let entries = fs::entries_in(&held, directory)?;
-    // A crash between named staging creation and publication leaves only
-    // staging files, and their names carry this transaction id; reclaim them
-    // before deciding, so recovery is not stranded on a synthetic conflict.
-    let entries = if entries.is_empty() || fs::remove_staging(&held, directory, owner)?.is_empty() {
-        entries
-    } else {
-        fs::entries_in(&held, directory)?
-    };
+    let mut entries = fs::entries_in(&held, directory)?;
+    if !entries.is_empty() {
+        // A crash between named staging creation and publication leaves only
+        // staging files, and their names carry this transaction id; reclaim them
+        // before deciding, so recovery is not stranded on a synthetic conflict.
+        let cleanup = fs::remove_staging(&held, directory, owner)?;
+        if !cleanup.conflicts.is_empty() {
+            // A replacement holds one of our names; keep everything and report it.
+            return Ok(PendingDirectory::Conflict);
+        }
+        if !cleanup.removed.is_empty() {
+            entries = fs::entries_in(&held, directory)?;
+        }
+    }
     if entries.is_empty() {
-        // SIGKILL may interrupt mkdir→first journal or final unlink→rmdir. Empty reserved
+        // SIGKILL may interrupt mkdir->first journal or final unlink->rmdir. Empty reserved
         // directories contain no evidence to replay; retire only the observed empty inode.
         return Ok(if fs::rmdir(directory, Some(&identity))? {
             PendingDirectory::Retired

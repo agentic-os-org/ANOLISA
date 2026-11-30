@@ -77,15 +77,12 @@ impl NamedStaging {
 
 impl Drop for NamedStaging {
     fn drop(&mut self) {
-        let Some(name) = &self.name else {
+        let Some(name) = self.name.clone() else {
             return;
         };
-        if !names_identity(&self.directory, name, self.identity) {
-            // Removing a replaced name would destroy an unrelated entry; it stays.
-            return;
-        }
-        // SAFETY: name is one child of the anchored directory; unlinkat never follows symlinks.
-        let _ = unsafe { libc::unlinkat(self.directory.as_raw_fd(), name.as_ptr(), 0) };
+        // A name that changed hands is moved aside, found to be somebody else's
+        // and put back, so no error path deletes an unrelated entry.
+        let _ = remove_owned(&self.directory, Path::new("."), &name, self.identity);
     }
 }
 
@@ -105,6 +102,149 @@ fn names_identity(directory: &File, name: &CString, identity: (u64, u64)) -> boo
     listed == 0
         && status.st_mode & libc::S_IFMT == libc::S_IFREG
         && (status.st_dev as u64, status.st_ino as u64) == identity
+}
+
+/// Prefix of durable conflict records: a record names the staging entry that a
+/// replacement took over, so cleanup and recovery keep that entry and report a
+/// conflict instead of reclaiming it.
+const CONFLICT_PREFIX: &str = ".aw-conflict-";
+
+fn conflict_name(name: &CString) -> String {
+    format!("{CONFLICT_PREFIX}{}", name.to_string_lossy())
+}
+
+fn scratch_name() -> String {
+    format!(
+        "{CONFLICT_PREFIX}check-{}-{}",
+        std::process::id(),
+        ANONYMOUS_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// Record that `name` changed hands. A record that already exists means the
+/// conflict was reported before, so recording twice is not an error.
+fn record_conflict(directory: &File, _path: &Path, name: &CString) -> Result<()> {
+    let record = conflict_name(name);
+    let mut file = match opened(
+        directory,
+        OsStr::new(&record),
+        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+        0o600,
+    ) {
+        Ok(file) => file,
+        Err(Error::Io(error)) if error.raw_os_error() == Some(libc::EEXIST) => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    file.write_all(name.to_bytes())?;
+    file.sync_all()?;
+    directory.sync_all()?;
+    Ok(())
+}
+
+/// True when a conflict was recorded for `name`, so it is not ours to reclaim.
+pub(super) fn conflicted(directory: &File, name: &CString) -> Result<bool> {
+    let record = cstring(OsStr::new(&conflict_name(name)))?;
+    let mut status: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: record is one child of a live directory and status is writable.
+    Ok(unsafe {
+        libc::fstatat(
+            directory.as_raw_fd(),
+            record.as_ptr(),
+            &mut status,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } == 0)
+}
+
+/// Move `from` to `to` without replacing anything; `Ok(false)` when `from` is gone.
+fn rename_noreplace(directory: &File, from: &CString, to: &CString, path: &Path) -> Result<bool> {
+    // SAFETY: both names are one-component children of the same live directory.
+    let renamed = unsafe {
+        libc::renameat2(
+            directory.as_raw_fd(),
+            from.as_ptr(),
+            directory.as_raw_fd(),
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if renamed == 0 {
+        return Ok(true);
+    }
+    let error = std::io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::ENOENT) => Ok(false),
+        _ => Err(Error::Filesystem {
+            operation: "move a staging entry aside",
+            path: path.to_owned(),
+            source: error,
+        }),
+    }
+}
+
+/// Remove `name` only while it still refers to `identity`. The name is moved
+/// aside first, so a replacement that appears after the check is never deleted:
+/// it is put back under its own name and reported as a conflict.
+fn remove_owned(
+    directory: &File,
+    path: &Path,
+    name: &CString,
+    identity: (u64, u64),
+) -> Result<bool> {
+    let scratch = cstring(OsStr::new(&scratch_name()))?;
+    if !rename_noreplace(directory, name, &scratch, path)? {
+        return Ok(true);
+    }
+    if names_identity(directory, &scratch, identity) {
+        // SAFETY: scratch is one child of the live directory.
+        if unsafe { libc::unlinkat(directory.as_raw_fd(), scratch.as_ptr(), 0) } != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ENOENT) {
+                return Err(Error::Filesystem {
+                    operation: "remove the verified staging file",
+                    path: path.to_owned(),
+                    source: error,
+                });
+            }
+        }
+        return Ok(true);
+    }
+    if !rename_noreplace(directory, &scratch, name, path)? {
+        return Err(Error::Filesystem {
+            operation: "put a replaced staging entry back",
+            path: path.to_owned(),
+            source: std::io::Error::from_raw_os_error(libc::EEXIST),
+        });
+    }
+    Ok(false)
+}
+
+/// Remove a staging entry that carries no recorded identity. Moving it aside
+/// first means a replacement that takes the name between listing and removal
+/// keeps its bytes instead of losing them to an unlink by name.
+fn discard(directory: &File, path: &Path, name: &CString) -> Result<bool> {
+    let scratch = cstring(OsStr::new(&scratch_name()))?;
+    if !rename_noreplace(directory, name, &scratch, path)? {
+        return Ok(false);
+    }
+    // SAFETY: scratch is one child of the live directory.
+    if unsafe { libc::unlinkat(directory.as_raw_fd(), scratch.as_ptr(), 0) } != 0 {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ENOENT) {
+            return Err(Error::Filesystem {
+                operation: "discard a staging entry",
+                path: path.to_owned(),
+                source: error,
+            });
+        }
+    }
+    Ok(true)
+}
+
+/// Outcome of reclaiming the staging entries of one transaction.
+pub(in crate::store::transaction) struct Cleanup {
+    pub(in crate::store::transaction) removed: Vec<PathBuf>,
+    pub(in crate::store::transaction) conflicts: Vec<PathBuf>,
 }
 
 pub(in crate::store::transaction) fn anonymous(
@@ -260,22 +400,21 @@ pub(in crate::store::transaction) fn publish(mut staged: Staged, destination: &P
             parent.sync_all()?;
             #[cfg(test)]
             super::faults::check_publish_link();
-            if !names_identity(&staging.directory, &source_name, staging.identity) {
-                // Keep the replaced entry for the caller's report instead of
-                // deleting somebody else's file.
+            if !remove_owned(
+                &staging.directory,
+                destination,
+                &source_name,
+                staging.identity,
+            )? {
+                // Record the conflict so cleanup and recovery keep the replacement
+                // instead of reclaiming the name it took over.
+                record_conflict(&staging.directory, destination, &source_name)?;
                 return Err(Error::Invalid(format!(
-                    "staging name {} no longer refers to the staged file; leaving it in place",
+                    "staging name {} no longer refers to the staged file; the conflict is recorded and the entry stays",
                     source_name.to_string_lossy()
                 )));
             }
             staging.disarm();
-            // SAFETY: the name is one child of the live anchored directory and
-            // still refers to the inode just published.
-            if unsafe { libc::unlinkat(staging.directory.as_raw_fd(), source_name.as_ptr(), 0) }
-                != 0
-            {
-                return Err(std::io::Error::last_os_error().into());
-            }
             staging.directory.sync_all()?;
         }
         None => link_descriptor(&staged.file, &parent, &name)?,
@@ -302,8 +441,11 @@ pub(in crate::store::transaction) fn remove_staging(
     directory: &File,
     path: &Path,
     owner: &str,
-) -> Result<Vec<PathBuf>> {
-    let mut removed = Vec::new();
+) -> Result<Cleanup> {
+    let mut cleanup = Cleanup {
+        removed: Vec::new(),
+        conflicts: Vec::new(),
+    };
     for entry in super::entries_in(directory, path)? {
         let Some(name) = entry.file_name() else {
             continue;
@@ -317,22 +459,20 @@ pub(in crate::store::transaction) fn remove_staging(
         if !regular(directory, &name)? {
             continue;
         }
-        // SAFETY: name is one child of the verified directory; unlinkat never follows symlinks.
-        if unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) } != 0 {
-            match std::io::Error::last_os_error().raw_os_error() {
-                Some(libc::ENOENT) => {}
-                // A directory shaped like a staging name is left for the caller's
-                // conflict report instead of aborting recovery.
-                Some(libc::EISDIR | libc::EPERM | libc::EACCES) => continue,
-                _ => return Err(std::io::Error::last_os_error().into()),
-            }
+        if conflicted(directory, &name)? {
+            // A replacement took this name over and the conflict is already on
+            // record: keep the entry and report it on every recovery.
+            cleanup.conflicts.push(entry);
+            continue;
         }
-        removed.push(entry);
+        if discard(directory, path, &name)? {
+            cleanup.removed.push(entry);
+        }
     }
-    if !removed.is_empty() {
+    if !cleanup.removed.is_empty() {
         directory.sync_all()?;
     }
-    Ok(removed)
+    Ok(cleanup)
 }
 
 /// Delete one verified child. A name that stopped being a regular file between
@@ -385,233 +525,5 @@ fn check_staging_sync(parent: &Path) -> Result<()> {
     super::faults::check_staging_sync(parent)
 }
 #[cfg(test)]
-mod tests {
-    use super::super::{
-        after_publishing_link, fail_staging_sync, fail_staging_write, fail_tmpfile,
-    };
-    use super::*;
-    use std::os::fd::AsRawFd;
-
-    fn staging_directory() -> (tempfile::TempDir, PathBuf) {
-        let root = tempfile::tempdir_in("/tmp").expect("tempdir");
-        let parent = root.path().join("staging");
-        std::fs::create_dir_all(&parent).expect("staging directory");
-        (root, parent)
-    }
-
-    fn entries(parent: &Path) -> Vec<PathBuf> {
-        std::fs::read_dir(parent)
-            .expect("list staging directory")
-            .map(|entry| entry.expect("entry").path())
-            .collect()
-    }
-
-    #[test]
-    fn anonymous_staging_falls_back_when_tmpfile_is_unsupported() {
-        let (_root, parent) = staging_directory();
-        let _fault = fail_tmpfile();
-        let staged = write_bytes(&parent, "txn", b"fallback payload", 0o644)
-            .expect("staging must fall back");
-        assert_eq!(staged.identity.mode, 0o644);
-        assert_eq!(
-            staged.identity.sha256,
-            format!("{:x}", Sha256::digest(b"fallback payload"))
-        );
-        assert_eq!(
-            std::fs::read_to_string(format!("/proc/self/fd/{}", staged.file.as_raw_fd()))
-                .expect("read staged bytes"),
-            "fallback payload"
-        );
-        publish(staged, &parent.join("published")).expect("publish must move the staged file");
-        assert_eq!(
-            std::fs::read(parent.join("published")).expect("published bytes"),
-            b"fallback payload"
-        );
-        assert_eq!(
-            entries(&parent),
-            vec![parent.join("published")],
-            "staging file must leave no residue behind"
-        );
-    }
-
-    #[test]
-    fn dropping_an_unpublished_staged_file_removes_the_private_name() {
-        let (_root, parent) = staging_directory();
-        let _fault = fail_tmpfile();
-        let staged = write_bytes(&parent, "txn", b"payload", 0o644).expect("staging");
-        assert_eq!(entries(&parent).len(), 1);
-        drop(staged);
-        assert!(entries(&parent).is_empty());
-    }
-
-    #[test]
-    fn a_failing_write_removes_the_named_staging_file() {
-        let (_root, parent) = staging_directory();
-        let _fault = fail_tmpfile();
-        let error = anonymous(&parent, "txn", 0o644, |file| {
-            file.write_all(b"partial")?;
-            Err(Error::Io(std::io::Error::from_raw_os_error(libc::ENOSPC)))
-        })
-        .expect_err("the staging write must fail");
-        assert!(matches!(error, Error::Io(error) if error.raw_os_error() == Some(libc::ENOSPC)));
-        assert!(
-            entries(&parent).is_empty(),
-            "no named staging file may remain"
-        );
-    }
-
-    #[test]
-    fn an_injected_write_failure_removes_the_named_staging_file() {
-        let (_root, parent) = staging_directory();
-        let _fault = fail_tmpfile();
-        let _write = fail_staging_write(&parent);
-        assert!(write_bytes(&parent, "txn", b"payload", 0o644).is_err());
-        assert!(
-            entries(&parent).is_empty(),
-            "no named staging file may remain"
-        );
-    }
-
-    #[test]
-    fn an_injected_sync_failure_removes_the_named_staging_file() {
-        let (_root, parent) = staging_directory();
-        let _fault = fail_tmpfile();
-        let _sync = fail_staging_sync(&parent);
-        assert!(write_bytes(&parent, "txn", b"payload", 0o644).is_err());
-        assert!(
-            entries(&parent).is_empty(),
-            "no named staging file may remain"
-        );
-    }
-
-    #[test]
-    fn staging_name_rejects_field_spellings_the_writer_never_emits() {
-        let owner = "transaction";
-        let name = |rest: &str| std::ffi::OsString::from(format!("{STAGING_PREFIX}{owner}-{rest}"));
-        assert!(staging_name(&name("1-0"), owner));
-        assert!(staging_name(
-            &name("4294967295-18446744073709551615"),
-            owner
-        ));
-        assert!(!staging_name(&name("01-2"), owner));
-        assert!(!staging_name(&name("1-02"), owner));
-        assert!(!staging_name(&name("4294967296-1"), owner));
-        assert!(!staging_name(&name("1-18446744073709551616"), owner));
-        assert!(!staging_name(&name("+1-2"), owner));
-        assert!(!staging_name(&name("-1-2"), owner));
-        assert!(!staging_name(&name("1-2-3"), owner));
-    }
-
-    #[test]
-    fn staging_name_requires_the_complete_generated_format() {
-        assert!(staging_name(OsStr::new(".aw-staging-txn-1-0"), "txn"));
-        assert!(staging_name(OsStr::new(".aw-staging-txn-42-17"), "txn"));
-        assert!(!staging_name(OsStr::new(".aw-staging-txn-notes"), "txn"));
-        assert!(!staging_name(OsStr::new(".aw-staging-txn-1"), "txn"));
-        assert!(!staging_name(OsStr::new(".aw-staging-txn-1-2-3"), "txn"));
-        assert!(!staging_name(OsStr::new(".aw-staging-txn--1"), "txn"));
-        assert!(!staging_name(OsStr::new(".aw-staging-other-1-0"), "txn"));
-    }
-
-    #[test]
-    fn generated_staging_names_are_recognised_by_the_parser() {
-        let (_root, parent) = staging_directory();
-        let _fault = fail_tmpfile();
-        let staged = write_bytes(&parent, "txn", b"payload", 0o644).expect("staging");
-        let names: Vec<_> = entries(&parent)
-            .into_iter()
-            .filter_map(|path| path.file_name().map(|name| name.to_os_string()))
-            .collect();
-        assert_eq!(names.len(), 1, "one staging file");
-        assert!(
-            staging_name(&names[0], "txn"),
-            "the writer must emit a name the parser accepts: {:?}",
-            names[0]
-        );
-        assert_eq!(staged_name("txn", 1, 2), format!("{STAGING_PREFIX}txn-1-2"));
-        drop(staged);
-    }
-
-    #[test]
-    fn unreadable_staging_names_are_left_for_the_conflict_report() {
-        let (_root, parent) = staging_directory();
-        let owned = parent.join(format!("{STAGING_PREFIX}txn-1-0"));
-        std::fs::write(&owned, b"leftover").expect("owned staging file");
-        let link = parent.join(format!("{STAGING_PREFIX}txn-2-0"));
-        std::os::unix::fs::symlink(&owned, &link).expect("staging link");
-        let directory = std::fs::File::open(&parent).expect("staging directory");
-        let removed = remove_staging(&directory, &parent, "txn").expect("reclaim staging");
-        assert_eq!(removed, vec![owned.clone()]);
-        assert!(
-            std::fs::symlink_metadata(&link).is_ok(),
-            "a non-regular name must be left behind"
-        );
-        assert!(!owned.exists());
-    }
-    #[test]
-    fn remove_staging_reclaims_only_names_owned_by_the_transaction() {
-        let (_root, parent) = staging_directory();
-        let owned = parent.join(format!("{STAGING_PREFIX}txn-1-0"));
-        let other = parent.join(format!("{STAGING_PREFIX}other-1-0"));
-        let payload = parent.join("file-0-new");
-        std::fs::write(&owned, b"leftover").expect("owned staging file");
-        std::fs::write(&other, b"other").expect("other staging file");
-        std::fs::write(&payload, b"payload").expect("payload file");
-        let directory = std::fs::File::open(&parent).expect("staging directory");
-        let removed = remove_staging(&directory, &parent, "txn").expect("reclaim staging");
-        assert_eq!(removed, vec![owned]);
-        assert!(other.exists(), "unrelated staging names must stay");
-        assert!(payload.exists(), "payload files must stay");
-    }
-
-    #[test]
-    fn publish_never_promotes_a_file_that_replaced_the_staging_name() {
-        let (_root, parent) = staging_directory();
-        let _fault = fail_tmpfile();
-        let staged = write_bytes(&parent, "txn", b"staged bytes", 0o644).expect("staged");
-        let names = entries(&parent);
-        assert_eq!(names.len(), 1, "one staging name");
-        // Replace the private name with a different inode; only the descriptor the
-        // digest was computed from still refers to the staged file.
-        let intruder = parent.join("intruder");
-        std::fs::write(&intruder, b"foreign bytes").expect("intruder");
-        std::fs::rename(&intruder, &names[0]).expect("replace staging name");
-        let destination = parent.join("published");
-        publish(staged, &destination).expect_err("must not publish a replaced name");
-        assert!(!destination.exists(), "nothing is published");
-        assert_eq!(
-            std::fs::read(&names[0]).expect("replaced name survives"),
-            b"foreign bytes"
-        );
-    }
-
-    #[test]
-    fn publish_retains_a_staging_name_that_changed_hands_after_linking() {
-        let (_root, parent) = staging_directory();
-        let _fault = fail_tmpfile();
-        let staged = write_bytes(&parent, "txn", b"staged bytes", 0o644).expect("staged");
-        let names = entries(&parent);
-        assert_eq!(names.len(), 1, "one staging name");
-        let name = names[0].clone();
-        let hook_parent = parent.clone();
-        let hook_name = name.clone();
-        let _hook = after_publishing_link(move || {
-            let intruder = hook_parent.join("intruder");
-            std::fs::write(&intruder, b"foreign bytes").expect("intruder");
-            std::fs::rename(&intruder, &hook_name).expect("replace staging name");
-        });
-        let error = publish(staged, &parent.join("published")).expect_err("must report the swap");
-        assert!(
-            format!("{error}").contains("no longer refers to the staged file"),
-            "unexpected error: {error}"
-        );
-        assert_eq!(
-            std::fs::read(parent.join("published")).expect("published bytes"),
-            b"staged bytes"
-        );
-        assert_eq!(
-            std::fs::read(&name).expect("retained name"),
-            b"foreign bytes"
-        );
-    }
-}
+#[cfg(test)]
+mod tests;

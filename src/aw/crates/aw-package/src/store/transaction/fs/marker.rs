@@ -1,7 +1,7 @@
 //! Workspace ownership marker: only the transaction that recorded the nonce may
 //! reclaim the workspace.
 
-use super::staging::{regular, staging_name, unlink};
+use super::staging::{conflicted, regular, staging_name, unlink};
 use super::{cstring, directory, entries_in, identity_of, opened, rmdir};
 use crate::store::Result;
 use sha2::{Digest, Sha256};
@@ -112,6 +112,12 @@ pub(in crate::store::transaction) fn clear_workspace(
         }
         let name = cstring(name)?;
         if !regular(directory, &name)? {
+            return Ok(false);
+        }
+
+        if staged && conflicted(directory, &name)? {
+            // A recorded conflict means the name belongs to a replacement;
+            // the workspace keeps its evidence and recovery reports it.
             return Ok(false);
         }
         if staged {
