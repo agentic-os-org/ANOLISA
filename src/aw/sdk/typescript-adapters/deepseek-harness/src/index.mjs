@@ -1,7 +1,7 @@
 /** Application-owned Cordis profile with one immutable AW Task per Bridge request. */
 import { Admission, AwError, Instance } from "../../../typescript/src/client.mjs";
 import { loadConfiguration } from "../../../typescript/src/configuration.mjs";
-import { identity, installTools, validatePolicy } from "../../../../crates/aw-adapter/native/deepseek-harness/hooks.mjs";
+import { identity, installTools, observeSessionStart, validatePolicy } from "../../../../crates/aw-adapter/native/deepseek-harness/hooks.mjs";
 import { parseDirective } from "../../../../crates/aw-adapter/native/deepseek-harness/callback.mjs";
 
 const profile = Object.freeze({
@@ -16,9 +16,10 @@ export async function createDeepSeekBridge({
   const configured = await loadConfiguration({
     configFile, descriptorFile, target, executable, profile, requiresService: true,
   });
-  const events = { "tool.before": ["observe", "block"], "tool.after": ["observe", "replace_result"] };
+  const events = { "session.start": ["observe"], "tool.before": ["observe", "block"], "tool.after": ["observe", "replace_result"] };
   if (configured.inputEnabled) events["input.submit"] = ["observe", "block"];
   const sessions = new Map();
+  const started = new Set();
   let installed = false;
   let closed = false;
   const instance = new Instance({
@@ -34,6 +35,7 @@ export async function createDeepSeekBridge({
   let closing;
   const close = () => {
     closed = true;
+    started.clear();
     return closing ??= instance.close();
   };
   return {
@@ -81,6 +83,11 @@ export async function createDeepSeekBridge({
           },
         };
         sessions.set(sessionId, binding);
+        if (!started.has(sessionId) && hooks.some(hook => hook.event === "session.start")) {
+          started.add(sessionId);
+          await observeSessionStart(binding, sessionId, { seam: "bridge/runTask" }, signal);
+          signal?.throwIfAborted();
+        }
         return await work();
       } finally {
         sessions.set(sessionId, null);

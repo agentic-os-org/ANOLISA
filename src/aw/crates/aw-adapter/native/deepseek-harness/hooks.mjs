@@ -52,6 +52,12 @@ export async function evaluate(binding, event, payload, signal) {
   return withhold ? { aw_withheld: true } : {};
 }
 
+export function observeSessionStart(binding, sessionId, fields, signal) {
+  return evaluate(binding, "session.start", {
+    session_id: identity(sessionId, "session id"), ...fields,
+  }, signal);
+}
+
 function withheld() {
   const message = "AW withheld the tool result";
   return { isError: true, content: [{ type: "text", text: message }], error: { message } };

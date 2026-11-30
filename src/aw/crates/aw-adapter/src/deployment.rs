@@ -94,7 +94,7 @@ const PROFILES: &[ProfileDefinition] = &[
             capabilities.events.retain(|event, _| {
                 matches!(
                     event.as_str(),
-                    "input.submit" | "tool.before" | "tool.after"
+                    "session.start" | "input.submit" | "tool.before" | "tool.after"
                 )
             });
             capabilities
