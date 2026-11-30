@@ -120,6 +120,14 @@ pub enum SkillSecCommand {
         /// Root being activated.
         skill_dir: SkillIdentity,
     },
+    /// List retained rollback backups and remove only explicitly named copies.
+    Backups {
+        /// Root whose retained recovery backups are inspected or removed.
+        skill_dir: SkillIdentity,
+        /// Explicit rollback-<64 hex> backup names to delete; empty only lists.
+        #[serde(default)]
+        remove: Vec<String>,
+    },
     /// Startup-only recovery; never accepted from an RPC body.
     #[serde(skip)]
     Reconcile {
@@ -156,6 +164,7 @@ impl SkillSecCommand {
             Self::Show { .. } => "show",
             Self::Export { .. } => "export",
             Self::Activate { .. } => "activate",
+            Self::Backups { .. } => "backups",
             Self::RotateKeys {} => "rotate-keys",
             Self::Reconcile { .. } => "reconcile",
         }
@@ -222,6 +231,7 @@ impl SkillSecCommand {
             | Self::Show { skill_dir }
             | Self::Export { skill_dir, .. }
             | Self::Activate { skill_dir }
+            | Self::Backups { skill_dir, .. }
             | Self::Reconcile { skill_dir }
             | Self::StartupScan { skill_dir } => vec![skill_dir.clone()],
         };
