@@ -13,8 +13,11 @@
 # limitations under the License.
 
 import json
+import sys
 from contextlib import suppress
 from pathlib import Path
+from types import ModuleType
+from unittest.mock import Mock
 
 import pytest
 from pytest_mock import MockerFixture
@@ -26,6 +29,7 @@ from swe_runner.common.dataset_registry import get_dataset_name as _get_dataset_
 from swe_runner.evaluation import (
     EvalInstanceResult,
     EvalReport,
+    PredictionInputError,
     _load_normalized_predictions,
     generate_report_text,
     run_evaluation,
@@ -128,7 +132,7 @@ def test_load_normalized_predictions_skips_null_prediction(tmp_path: Path) -> No
 def test_load_normalized_predictions_diagnoses_malformed_list_entries(tmp_path: Path) -> None:
     """list 形态里的非 dict / 缺 instance_id 条目被逐一诊断后跳过。"""
     preds_file = tmp_path / "preds.json"
-    preds_file.write_text(json.dumps([_PRED_I1, None, 42, {"model_patch": "diff"}]))
+    preds_file.write_text(json.dumps([_PRED_I1, None, 42, {"model_patch": "diff"}, {"instance_id": ["bad"]}]))
     result = _load_normalized_predictions(preds_file)
     assert result == {"i1": _PRED_I1}
 
@@ -147,8 +151,10 @@ def test_load_normalized_predictions_jsonl_format(tmp_path: Path) -> None:
     """
     preds_file = tmp_path / "preds.jsonl"
     preds_file.write_text(
-        json.dumps(_PRED_I1) + "\n"
-        + json.dumps({"instance_id": "i2", "model_name_or_path": "cosh", "model_patch": ""}) + "\n"
+        json.dumps(_PRED_I1)
+        + "\n"
+        + json.dumps({"instance_id": "i2", "model_name_or_path": "cosh", "model_patch": ""})
+        + "\n"
     )
     result = _load_normalized_predictions(preds_file)
     assert result == {"i1": _PRED_I1}
@@ -244,22 +250,95 @@ def test_generate_report_text() -> None:
     assert "RESOLVED_NO" in text
 
 
-def test_run_evaluation_empty_predictions(tmp_path: Path, mocker: MockerFixture) -> None:
+@pytest.mark.parametrize(
+    ("raw", "message"),
+    [
+        (b"{}", "No usable model_patch"),
+        (
+            b'{"blank": {"model_patch": ""}, "spaces": {"model_patch": "  \\n"}, "null": {"model_patch": null}}',
+            "No usable model_patch",
+        ),
+        (b"[", "Could not read predictions"),
+        (b"\xff", "Could not read predictions"),
+        (b"[]", "No usable model_patch"),
+        (b'{"case": []}', "No usable model_patch"),
+        (b'{"case": {}}', "No usable model_patch"),
+        (b'{"case": {"model_patch": 7}}', "Expected a string or null model_patch for 'case'"),
+        (
+            b'{"good": {"model_patch": "diff"}, "case": {"model_patch": true}}',
+            "Expected a string or null model_patch for 'case'",
+        ),
+        (b'"bad"', "Predictions must be a JSON object"),
+    ],
+)
+def test_run_evaluation_rejects_unusable_predictions_before_backend(
+    tmp_path: Path, mocker: MockerFixture, raw: bytes, message: str
+) -> None:
     preds_file = tmp_path / "preds.json"
-    preds_file.write_text("{}")
+    preds_file.write_bytes(raw)
     output_dir = tmp_path / "output"
+    backend = Mock()
+    module = ModuleType("swebench")
+    vars(module)["run_evaluation"] = backend
+    mocker.patch.dict(sys.modules, {"swebench": module})
+    setup = mocker.patch("swe_runner.evaluation.service._install_swebench_rootless_copy_patch")
+    probe = mocker.patch("swe_runner.evaluation.service._ensure_docker_host_for_rootless_context")
 
-    mock_swebench = mocker.patch("swebench.run_evaluation", return_value=None)
+    with pytest.raises(PredictionInputError, match=message) as error:
+        run_evaluation(preds_file, output_dir, run_id="preflight-test")
 
-    run_evaluation(preds_file, output_dir, run_id="empty-test")
+    assert str(preds_file) in str(error.value)
+    setup.assert_not_called()
+    probe.assert_not_called()
+    backend.assert_not_called()
+    assert not output_dir.exists()
 
-    mock_swebench.assert_called_once()
-    call_kwargs = mock_swebench.call_args[1]
-    assert call_kwargs["instance_ids"] == []
-    snapshot = Path(call_kwargs["predictions_path"])
+
+@pytest.mark.parametrize(
+    ("name", "contents"),
+    [
+        ("empty.jsonl", ""),
+        ("blank.jsonl", '{"instance_id": "blank", "model_patch": "  "}\n'),
+    ],
+)
+def test_run_evaluation_rejects_empty_jsonl_before_backend(
+    tmp_path: Path, mocker: MockerFixture, name: str, contents: str
+) -> None:
+    preds_file = tmp_path / name
+    preds_file.write_text(contents, encoding="utf-8")
+    output_dir = tmp_path / "output"
+    setup = mocker.patch("swe_runner.evaluation.service._install_swebench_rootless_copy_patch")
+    probe = mocker.patch("swe_runner.evaluation.service._ensure_docker_host_for_rootless_context")
+
+    with pytest.raises(PredictionInputError, match="No usable model_patch") as error:
+        run_evaluation(preds_file, output_dir)
+
+    assert str(preds_file) in str(error.value)
+    setup.assert_not_called()
+    probe.assert_not_called()
+    assert not output_dir.exists()
+
+
+def test_preflight_snapshot_uses_the_validated_predictions(tmp_path: Path, mocker: MockerFixture) -> None:
+    preds_file = tmp_path / "preds.json"
+    preds_file.write_text(json.dumps({"i1": _PRED_I1}), encoding="utf-8")
+    output_dir = tmp_path / "output"
+    mocker.patch(
+        "swe_runner.evaluation.service._install_swebench_rootless_copy_patch",
+        side_effect=lambda: preds_file.write_text(json.dumps({"i2": _PRED_I2}), encoding="utf-8"),
+    )
+    mocker.patch("swe_runner.evaluation.service._ensure_docker_host_for_rootless_context")
+    backend = mocker.patch("swebench.run_evaluation")
+
+    run_evaluation(preds_file, output_dir)
+
+    kwargs = backend.call_args.kwargs
+    snapshot = Path(kwargs["predictions_path"])
+    assert kwargs["instance_ids"] == ["i1"]
     assert snapshot.parent == output_dir.resolve() / "prediction-inputs"
-    assert json.loads(snapshot.read_text()) == {}
-    assert json.loads((output_dir / "predictions.normalized.json").read_text()) == {}
+    assert json.loads(snapshot.read_text(encoding="utf-8")) == {"i1": _PRED_I1}
+    assert json.loads((output_dir / "predictions.normalized.json").read_text(encoding="utf-8")) == {"i1": _PRED_I1}
+    assert json.loads(preds_file.read_text(encoding="utf-8")) == {"i2": _PRED_I2}
 
 
 def test_run_evaluation_calls_swebench(tmp_path: Path, mocker: MockerFixture) -> None:
@@ -293,9 +372,7 @@ def test_run_evaluation_calls_swebench(tmp_path: Path, mocker: MockerFixture) ->
     assert call_kwargs["modal"] is False
 
 
-def test_run_evaluation_gives_harness_the_processed_data(
-    tmp_path: Path, mocker: MockerFixture
-) -> None:
+def test_run_evaluation_gives_harness_the_processed_data(tmp_path: Path, mocker: MockerFixture) -> None:
     """The skip contract must reach the harness input (#4636 P1).
 
     swebench's parser validates every prediction before applying the
@@ -322,9 +399,7 @@ def test_run_evaluation_gives_harness_the_processed_data(
     assert json.loads(preds_file.read_text()) == original
 
 
-def test_run_evaluation_accepts_custom_dataset_name(
-    tmp_path: Path, mocker: MockerFixture
-) -> None:
+def test_run_evaluation_accepts_custom_dataset_name(tmp_path: Path, mocker: MockerFixture) -> None:
     """run/dataset.py passes custom subsets straight through; evaluation
     must resolve the same way instead of raising Unknown subset.
     """
@@ -334,9 +409,7 @@ def test_run_evaluation_accepts_custom_dataset_name(
 
     mock_swebench = mocker.patch("swebench.run_evaluation", return_value=None)
 
-    run_evaluation(
-        preds_file, output_dir, subset="my-org/my-swe-dataset", run_id="custom-test"
-    )
+    run_evaluation(preds_file, output_dir, subset="my-org/my-swe-dataset", run_id="custom-test")
 
     call_kwargs = mock_swebench.call_args[1]
     assert call_kwargs["dataset_name"] == "my-org/my-swe-dataset"
@@ -368,15 +441,18 @@ def test_run_evaluation_accepts_multilingual_subset(tmp_path: Path, mocker: Mock
 
 
 def test_run_evaluation_skips_empty_patches(tmp_path: Path, mocker: MockerFixture) -> None:
-    """Verify run_evaluation skips instances with empty patches."""
+    """Verify mixed inputs submit only IDs with a patch."""
     preds_file = tmp_path / "preds.json"
     preds_file.write_text(
         json.dumps(
             {
                 "i1": {"instance_id": "i1", "model_name_or_path": "cosh", "model_patch": "diff"},
                 "i2": {"instance_id": "i2", "model_name_or_path": "cosh", "model_patch": ""},
+                "i3": {"instance_id": "i3", "model_name_or_path": "cosh", "model_patch": "  \n"},
+                "i4": {"instance_id": "i4", "model_name_or_path": "cosh", "model_patch": None},
             }
-        )
+        ),
+        encoding="utf-8",
     )
     output_dir = tmp_path / "output"
 
