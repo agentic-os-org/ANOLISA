@@ -96,6 +96,18 @@ fn full_bash_scan_handles_many_rejected_persistence_candidates() {
     assert!(result.elapsed_ms < max_ms);
 }
 
+#[test]
+fn multi_megabyte_python_input_is_scanned_instead_of_exhausting_the_engine() {
+    // A plain Python rule scans the whole input, so a single `eval("...")` with
+    // a frame-sized argument grows the matching work past the ceiling the
+    // scaled budget stops at. The prefilter keeps the scan within budget and
+    // returns a verdict instead of `scan error: engine resource exhausted`.
+    let argument = "a".repeat(4 * 1024 * 1024 - 4096);
+    let code = format!("result = eval(\"{argument}\")\n");
+    let result = scan(&code, Language::Python, None, "regex");
+    assert!(result.ok, "{} bytes: {}", code.len(), result.summary);
+}
+
 /// Rule file stems present on disk for `language`, excluding shared data files.
 fn stems_on_disk(language: Language) -> Vec<String> {
     let directory = format!("{}/rules/{}", env!("CARGO_MANIFEST_DIR"), language.as_str());
