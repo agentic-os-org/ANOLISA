@@ -25,6 +25,23 @@ const PURGEABLE_CASES: &str = "SELECT cases.case_id
              )
        )";
 
+const PURGEABLE_POLICY_REVISIONS: &str = "EXISTS (
+        SELECT 1
+        FROM policy_revisions AS newer
+        WHERE newer.policy_id = revisions.policy_id
+          AND newer.revision > revisions.revision
+    )
+    AND NOT EXISTS (
+        SELECT 1 FROM security_events AS events
+        WHERE events.policy_id = revisions.policy_id
+          AND events.policy_revision = revisions.revision
+    )
+    AND NOT EXISTS (
+        SELECT 1 FROM risk_cases AS cases
+        WHERE cases.policy_id = revisions.policy_id
+          AND cases.policy_revision = revisions.revision
+    )";
+
 /// Retention and capacity limits for security audit data.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AuditMaintenancePolicy {
@@ -79,7 +96,7 @@ impl AuditStore {
                )",
             params![cutoff_ns],
         )? as u64;
-        deleted += delete_unreferenced_policy_revisions(&transaction)? as u64;
+        deleted += delete_expired_superseded_policy_revisions(&transaction, cutoff_ns)? as u64;
 
         transaction.commit()?;
         Ok(deleted)
@@ -215,7 +232,7 @@ impl AuditStore {
             )",
             params![event_limit],
         )?;
-        deleted += delete_unreferenced_policy_revisions(&transaction)?;
+        deleted += delete_oldest_superseded_policy_revisions(&transaction, fraction)?;
         transaction.commit()?;
         Ok(deleted)
     }
@@ -243,21 +260,49 @@ fn fractional_count(count: i64, fraction: f64) -> i64 {
     }
 }
 
-fn delete_unreferenced_policy_revisions(
+fn delete_expired_superseded_policy_revisions(
     transaction: &rusqlite::Transaction<'_>,
+    cutoff_ns: i64,
 ) -> Result<usize, rusqlite::Error> {
     transaction.execute(
-        "DELETE FROM policy_revisions AS revisions
-         WHERE NOT EXISTS (
-             SELECT 1 FROM security_events AS events
-             WHERE events.policy_id = revisions.policy_id
-               AND events.policy_revision = revisions.revision
-         )
-           AND NOT EXISTS (
-             SELECT 1 FROM risk_cases AS cases
-             WHERE cases.policy_id = revisions.policy_id
-               AND cases.policy_revision = revisions.revision
-         )",
+        &format!(
+            "DELETE FROM policy_revisions AS revisions
+             WHERE revisions.created_at_ns < ?1
+               AND {PURGEABLE_POLICY_REVISIONS}"
+        ),
+        params![cutoff_ns],
+    )
+}
+
+fn delete_oldest_superseded_policy_revisions(
+    transaction: &rusqlite::Transaction<'_>,
+    fraction: f64,
+) -> Result<usize, rusqlite::Error> {
+    let revision_count: i64 = transaction.query_row(
+        &format!(
+            "SELECT COUNT(*) FROM policy_revisions AS revisions
+             WHERE {PURGEABLE_POLICY_REVISIONS}"
+        ),
         [],
+        |row| row.get(0),
+    )?;
+    let revision_limit = fractional_count(revision_count, fraction);
+    if revision_limit == 0 {
+        return Ok(0);
+    }
+    transaction.execute(
+        &format!(
+            "DELETE FROM policy_revisions
+             WHERE rowid IN (
+                 SELECT revisions.rowid
+                 FROM policy_revisions AS revisions
+                 WHERE {PURGEABLE_POLICY_REVISIONS}
+                 ORDER BY revisions.created_at_ns ASC,
+                          revisions.policy_id ASC,
+                          revisions.revision ASC
+                 LIMIT ?1
+             )"
+        ),
+        params![revision_limit],
     )
 }
