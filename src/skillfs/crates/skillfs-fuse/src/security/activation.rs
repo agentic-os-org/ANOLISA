@@ -89,6 +89,14 @@ pub enum ActivationError {
     XattrReadError {
         errno: i32,
     },
+    /// `skill_dir`, `.skill-meta`, or `activation.json` is a symbolic link or
+    /// non-regular file (e.g. FIFO, directory, socket). Rejected deterministically
+    /// so poll-based reload transitions to `FailSafeHidden` instead of retrying
+    /// like a transient `ENOENT` I/O race.
+    UnsafeActivationFile {
+        path: PathBuf,
+        reason: String,
+    },
 }
 
 impl std::fmt::Display for ActivationError {
@@ -152,6 +160,13 @@ impl std::fmt::Display for ActivationError {
                 write!(
                     f,
                     "activation xattr read failed with unexpected errno {errno}"
+                )
+            }
+            ActivationError::UnsafeActivationFile { path, reason } => {
+                write!(
+                    f,
+                    "activation file rejected ({reason}): '{}'",
+                    path.display()
                 )
             }
         }
@@ -355,6 +370,164 @@ fn validate_activation_target(raw: &str) -> Result<PathBuf, ActivationError> {
 // Conversion to ActiveTarget
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Open a single path component relative to an open directory fd without
+/// following symlinks, requiring a directory.
+fn open_dir_nofollow_at(parent: &std::fs::File, component: &str) -> std::io::Result<std::fs::File> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    let c_name =
+        CString::new(component).map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            c_name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENOTDIR) && is_symlink_at(parent, component) {
+            return Err(std::io::Error::from_raw_os_error(libc::ELOOP));
+        }
+        return Err(err);
+    }
+    // SAFETY: `fd` was just returned by `openat(2)` and is uniquely owned here.
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+/// Check whether `component` under `parent` is a symbolic link (`lstat` via `fstatat`).
+fn is_symlink_at(parent: &std::fs::File, component: &str) -> bool {
+    use std::os::fd::AsRawFd;
+
+    let Ok(c_name) = CString::new(component) else {
+        return false;
+    };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::fstatat(
+            parent.as_raw_fd(),
+            c_name.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    rc == 0 && (st.st_mode & libc::S_IFMT) == libc::S_IFLNK
+}
+
+/// Open `skill_dir` itself without following a final symlink component.
+fn open_skill_dir_nofollow(skill_dir: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = CString::new(skill_dir.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENOTDIR)
+            && std::fs::symlink_metadata(skill_dir).is_ok_and(|m| m.file_type().is_symlink())
+        {
+            return Err(std::io::Error::from_raw_os_error(libc::ELOOP));
+        }
+        return Err(err);
+    }
+    // SAFETY: `fd` was just returned by `open(2)` and is uniquely owned here.
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+/// Read `<skill_dir>/.skill-meta/activation.json` without following symlinks on
+/// `skill_dir`, `.skill-meta`, or `activation.json`, and rejecting non-regular files.
+///
+/// Symlinks and non-regular files return [`ActivationError::UnsafeActivationFile`]
+/// rather than [`ActivationError::Io`] so poll-based reload treats them as a
+/// deterministic fail-safe error instead of a transient `ENOENT` race.
+fn read_activation_file_nofollow(skill_dir: &Path) -> Result<String, ActivationError> {
+    use std::io::Read;
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    let mut cur_fd = open_skill_dir_nofollow(skill_dir).map_err(|e| match e.raw_os_error() {
+        Some(libc::ELOOP) => ActivationError::UnsafeActivationFile {
+            path: skill_dir.to_path_buf(),
+            reason: "skill directory is a symbolic link".to_string(),
+        },
+        Some(libc::ENOTDIR) => ActivationError::UnsafeActivationFile {
+            path: skill_dir.to_path_buf(),
+            reason: "skill directory is not a directory".to_string(),
+        },
+        _ => ActivationError::Io(e),
+    })?;
+
+    let mut components = Path::new(ACTIVATION_FILE).components().peekable();
+    let mut cur_path = skill_dir.to_path_buf();
+    let file_name = loop {
+        let Some(Component::Normal(seg)) = components.next() else {
+            return Err(ActivationError::Io(std::io::Error::from_raw_os_error(
+                libc::EINVAL,
+            )));
+        };
+        let seg_str = seg
+            .to_str()
+            .ok_or_else(|| ActivationError::Io(std::io::Error::from_raw_os_error(libc::EINVAL)))?;
+        cur_path.push(seg);
+        if components.peek().is_none() {
+            break seg_str;
+        }
+        cur_fd = open_dir_nofollow_at(&cur_fd, seg_str).map_err(|e| match e.raw_os_error() {
+            Some(libc::ELOOP) => ActivationError::UnsafeActivationFile {
+                path: cur_path.clone(),
+                reason: format!("'{seg_str}' is a symbolic link"),
+            },
+            Some(libc::ENOTDIR) => ActivationError::UnsafeActivationFile {
+                path: cur_path.clone(),
+                reason: format!("'{seg_str}' is not a directory"),
+            },
+            _ => ActivationError::Io(e),
+        })?;
+    };
+
+    let c_file = CString::new(file_name)
+        .map_err(|_| ActivationError::Io(std::io::Error::from_raw_os_error(libc::EINVAL)))?;
+    let fd = unsafe {
+        libc::openat(
+            cur_fd.as_raw_fd(),
+            c_file.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(match err.raw_os_error() {
+            Some(libc::ELOOP) => ActivationError::UnsafeActivationFile {
+                path: cur_path,
+                reason: format!("'{file_name}' is a symbolic link"),
+            },
+            Some(libc::ENXIO) | Some(libc::EOPNOTSUPP) => ActivationError::UnsafeActivationFile {
+                path: cur_path,
+                reason: format!("'{file_name}' is not a regular file"),
+            },
+            _ => ActivationError::Io(err),
+        });
+    }
+    // SAFETY: `fd` was just returned by `openat(2)` and is uniquely owned here.
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let meta = file.metadata().map_err(ActivationError::Io)?;
+    if !meta.file_type().is_file() {
+        return Err(ActivationError::UnsafeActivationFile {
+            path: cur_path,
+            reason: format!("'{file_name}' is not a regular file"),
+        });
+    }
+    let mut content = String::new();
+    file.read_to_string(&mut content)
+        .map_err(ActivationError::Io)?;
+    Ok(content)
+}
+
 /// Read and parse `<skill_dir>/.skill-meta/activation.json`, validate
 /// the target path against the real filesystem, and return the
 /// corresponding [`ActiveTarget`].
@@ -363,14 +536,14 @@ fn validate_activation_target(raw: &str) -> Result<PathBuf, ActivationError> {
 /// [`ActiveTarget::Hidden`] — this function does **not** do that
 /// automatically so the caller can log the diagnostic reason.
 pub fn load_activation(skill_dir: &Path) -> Result<ActiveTarget, ActivationError> {
-    let activation_path = skill_dir.join(ACTIVATION_FILE);
-    let content = std::fs::read_to_string(&activation_path).map_err(ActivationError::Io)?;
+    let content = read_activation_file_nofollow(skill_dir)?;
     let record = ActivationRecord::from_json_str(&content)?;
     resolve_activation(skill_dir, &record)
 }
 
 /// Convert a parsed [`ActivationRecord`] into an [`ActiveTarget`],
-/// validating the snapshot path against the filesystem.
+/// validating the snapshot path against the filesystem without following
+/// symlinks at any component beneath `skill_dir`.
 pub fn resolve_activation(
     skill_dir: &Path,
     record: &ActivationRecord,
@@ -380,29 +553,86 @@ pub fn resolve_activation(
             reason: "activation target is null".to_string(),
         }),
         Some(rel_target) => {
-            let snapshot_dir = skill_dir.join(rel_target);
+            let raw_target = rel_target
+                .to_str()
+                .ok_or_else(|| ActivationError::InvalidTarget {
+                    reason: "target must be valid UTF-8".to_string(),
+                })?;
+            let validated_rel = validate_activation_target(raw_target)?;
+            let snapshot_dir = skill_dir.join(&validated_rel);
 
-            if !snapshot_dir.exists() {
-                return Err(ActivationError::SnapshotNotFound { path: snapshot_dir });
-            }
-            if !snapshot_dir.is_dir() {
-                return Err(ActivationError::SnapshotNotDirectory { path: snapshot_dir });
+            // Reject a symlinked `skill_dir` before traversing its children.
+            let mut cur_fd = match open_skill_dir_nofollow(skill_dir) {
+                Ok(fd) => fd,
+                Err(e) => {
+                    return match e.raw_os_error() {
+                        Some(libc::ENOENT) => {
+                            Err(ActivationError::SnapshotNotFound { path: snapshot_dir })
+                        }
+                        Some(libc::ELOOP) => Err(ActivationError::SnapshotEscapesSkillDir {
+                            path: skill_dir.to_path_buf(),
+                        }),
+                        Some(libc::ENOTDIR) => Err(ActivationError::SnapshotNotDirectory {
+                            path: skill_dir.to_path_buf(),
+                        }),
+                        _ => Err(ActivationError::Io(e)),
+                    };
+                }
+            };
+
+            // Step through `.skill-meta` -> `versions` -> `<version>.snapshot`
+            // with O_DIRECTORY | O_NOFOLLOW so an intra-skill symlink (such as
+            // `v000001.snapshot -> ../..` back to live source or `..` to
+            // `.skill-meta`) cannot pass containment.
+            let mut cur_path = skill_dir.to_path_buf();
+            for comp in validated_rel.components() {
+                let Component::Normal(name_os) = comp else {
+                    return Err(ActivationError::InvalidTarget {
+                        reason: format!("unexpected path component in '{raw_target}'"),
+                    });
+                };
+                let name = name_os
+                    .to_str()
+                    .ok_or_else(|| ActivationError::InvalidTarget {
+                        reason: "target must be valid UTF-8".to_string(),
+                    })?;
+                cur_path.push(name);
+                match open_dir_nofollow_at(&cur_fd, name) {
+                    Ok(next_fd) => cur_fd = next_fd,
+                    Err(e) => {
+                        return match e.raw_os_error() {
+                            Some(libc::ENOENT) => {
+                                Err(ActivationError::SnapshotNotFound { path: snapshot_dir })
+                            }
+                            Some(libc::ELOOP) => {
+                                Err(ActivationError::SnapshotEscapesSkillDir { path: cur_path })
+                            }
+                            Some(libc::ENOTDIR) => {
+                                Err(ActivationError::SnapshotNotDirectory { path: cur_path })
+                            }
+                            _ => Err(ActivationError::Io(e)),
+                        };
+                    }
+                }
             }
 
-            // Canonicalize both to check containment.
+            // Defense in depth: require exact canonical placement under
+            // `<skill_canon>/.skill-meta/versions/<version>.snapshot`, not
+            // merely `starts_with(&skill_canon)`.
             let skill_canon = skill_dir.canonicalize().map_err(ActivationError::Io)?;
             let snapshot_canon = snapshot_dir.canonicalize().map_err(ActivationError::Io)?;
+            let expected_canon = skill_canon.join(&validated_rel);
 
-            if !snapshot_canon.starts_with(&skill_canon) {
+            if snapshot_canon != expected_canon {
                 return Err(ActivationError::SnapshotEscapesSkillDir {
                     path: snapshot_canon,
                 });
             }
 
-            let version = rel_target
+            let version = validated_rel
                 .file_name()
                 .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| rel_target.to_string_lossy().into_owned());
+                .unwrap_or_else(|| validated_rel.to_string_lossy().into_owned());
 
             Ok(ActiveTarget::Snapshot {
                 snapshot_dir,
@@ -443,9 +673,9 @@ pub fn load_activation_prefer_xattr(skill_dir: &Path) -> Result<ActiveTarget, Ac
                 }
             })?;
 
-            // Check whether activation.json also exists and agrees.
-            let activation_path = skill_dir.join(ACTIVATION_FILE);
-            if let Ok(json_content) = std::fs::read_to_string(&activation_path) {
+            // Check whether activation.json also exists and agrees (without
+            // following symlinks or blocking on non-regular files).
+            if let Ok(json_content) = read_activation_file_nofollow(skill_dir) {
                 if let Ok(json_record) = ActivationRecord::from_json_str(&json_content) {
                     if xattr_record.target != json_record.target {
                         return Err(ActivationError::XattrJsonMismatch {
@@ -1710,5 +1940,291 @@ mod tests {
             classify_xattr_errno(libc::EPERM),
             XattrReadOutcome::OsError(libc::EPERM)
         ));
+    }
+
+    // ─────────────────────────────────────────────────────────────────────
+    // Symlink & containment hardening
+    // ─────────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn resolve_rejects_snapshot_symlink_pointing_to_live_skill_or_meta() {
+        let dir = tempfile::tempdir().unwrap();
+        let versions = dir.path().join(".skill-meta/versions");
+        std::fs::create_dir_all(&versions).unwrap();
+        let live_sub = dir.path().join("scripts");
+        std::fs::create_dir_all(&live_sub).unwrap();
+
+        // Intra-skill symlinks: live skill root, `.skill-meta`, and a live subdir.
+        for (name, target) in [
+            ("v000001.snapshot", "../.."),
+            ("v000002.snapshot", ".."),
+            ("v000003.snapshot", "../../scripts"),
+        ] {
+            std::os::unix::fs::symlink(target, versions.join(name)).unwrap();
+            let record = ActivationRecord {
+                schema_version: 1,
+                target: Some(PathBuf::from(format!(".skill-meta/versions/{name}"))),
+            };
+            let err = resolve_activation(dir.path(), &record).unwrap_err();
+            assert!(
+                matches!(err, ActivationError::SnapshotEscapesSkillDir { .. }),
+                "intra-skill symlink '{name} -> {target}' must be rejected, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_rejects_snapshot_symlink_pointing_outside_or_dangling() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let versions = dir.path().join(".skill-meta/versions");
+        std::fs::create_dir_all(&versions).unwrap();
+
+        std::os::unix::fs::symlink(outside.path(), versions.join("v000001.snapshot")).unwrap();
+        let outside_rec = ActivationRecord {
+            schema_version: 1,
+            target: Some(PathBuf::from(".skill-meta/versions/v000001.snapshot")),
+        };
+        assert!(matches!(
+            resolve_activation(dir.path(), &outside_rec),
+            Err(ActivationError::SnapshotEscapesSkillDir { .. })
+        ));
+
+        std::os::unix::fs::symlink("missing-target", versions.join("v000002.snapshot")).unwrap();
+        let dangling_rec = ActivationRecord {
+            schema_version: 1,
+            target: Some(PathBuf::from(".skill-meta/versions/v000002.snapshot")),
+        };
+        assert!(matches!(
+            resolve_activation(dir.path(), &dangling_rec),
+            Err(ActivationError::SnapshotEscapesSkillDir { .. })
+        ));
+    }
+
+    #[test]
+    fn resolve_rejects_symlinked_meta_versions_and_skill_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_dir = dir.path().join("real");
+        std::fs::create_dir_all(real_dir.join(".skill-meta/versions/v000001.snapshot")).unwrap();
+
+        let record = ActivationRecord {
+            schema_version: 1,
+            target: Some(PathBuf::from(".skill-meta/versions/v000001.snapshot")),
+        };
+
+        // Symlinked `skill_dir` itself.
+        let linked_skill = dir.path().join("linked-skill");
+        std::os::unix::fs::symlink(&real_dir, &linked_skill).unwrap();
+        assert!(matches!(
+            resolve_activation(&linked_skill, &record),
+            Err(ActivationError::SnapshotEscapesSkillDir { .. })
+        ));
+
+        // Symlinked `.skill-meta` pointing to a sibling live subdir.
+        let skill_meta_link = dir.path().join("skill-meta-link");
+        std::fs::create_dir_all(skill_meta_link.join("live/versions/v000001.snapshot")).unwrap();
+        std::os::unix::fs::symlink("live", skill_meta_link.join(".skill-meta")).unwrap();
+        assert!(matches!(
+            resolve_activation(&skill_meta_link, &record),
+            Err(ActivationError::SnapshotEscapesSkillDir { .. })
+        ));
+
+        // Symlinked `.skill-meta/versions` pointing to a live subdir inside `skill_dir`.
+        let skill_versions_link = dir.path().join("skill-versions-link");
+        std::fs::create_dir_all(skill_versions_link.join(".skill-meta")).unwrap();
+        std::fs::create_dir_all(skill_versions_link.join("live/v000001.snapshot")).unwrap();
+        std::os::unix::fs::symlink("../live", skill_versions_link.join(".skill-meta/versions"))
+            .unwrap();
+        assert!(matches!(
+            resolve_activation(&skill_versions_link, &record),
+            Err(ActivationError::SnapshotEscapesSkillDir { .. })
+        ));
+    }
+
+    #[test]
+    fn resolve_revalidates_manually_constructed_target_path() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("live")).unwrap();
+
+        for target in [".", "live", ".skill-meta", ".skill-meta/versions/../live"] {
+            let record = ActivationRecord {
+                schema_version: 1,
+                target: Some(PathBuf::from(target)),
+            };
+            assert!(
+                matches!(
+                    resolve_activation(dir.path(), &record),
+                    Err(ActivationError::InvalidTarget { .. })
+                ),
+                "manually constructed target '{target}' must fail validation"
+            );
+        }
+    }
+
+    #[test]
+    fn load_activation_rejects_symlinked_meta_or_activation_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let valid_json =
+            r#"{"schemaVersion": 1, "target": ".skill-meta/versions/v000001.snapshot"}"#;
+        let outside_json = outside.path().join("activation.json");
+        std::fs::write(&outside_json, valid_json).unwrap();
+
+        // Symlinked `activation.json` inside a real `.skill-meta`.
+        let skill_a = dir.path().join("skill-a");
+        std::fs::create_dir_all(skill_a.join(".skill-meta/versions/v000001.snapshot")).unwrap();
+        std::os::unix::fs::symlink(&outside_json, skill_a.join(".skill-meta/activation.json"))
+            .unwrap();
+        let err = load_activation(&skill_a).unwrap_err();
+        assert!(
+            matches!(err, ActivationError::UnsafeActivationFile { .. }),
+            "symlinked activation.json must fail with UnsafeActivationFile, got {err:?}"
+        );
+
+        // Symlinked `.skill-meta` directory.
+        let skill_b = dir.path().join("skill-b");
+        std::fs::create_dir_all(&skill_b).unwrap();
+        std::os::unix::fs::symlink(outside.path(), skill_b.join(".skill-meta")).unwrap();
+        let err = load_activation(&skill_b).unwrap_err();
+        assert!(
+            matches!(err, ActivationError::UnsafeActivationFile { .. }),
+            "symlinked .skill-meta must fail with UnsafeActivationFile, got {err:?}"
+        );
+
+        // FIFO at `.skill-meta/activation.json` must fail immediately without blocking.
+        let skill_c = dir.path().join("skill-c");
+        std::fs::create_dir_all(skill_c.join(".skill-meta")).unwrap();
+        let fifo = skill_c.join(".skill-meta/activation.json");
+        let c_fifo = CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        let err = load_activation(&skill_c).unwrap_err();
+        assert!(
+            matches!(err, ActivationError::UnsafeActivationFile { .. }),
+            "FIFO activation.json must fail with UnsafeActivationFile, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn poll_reload_hides_existing_snapshot_when_activation_becomes_symlink_or_fifo() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use super::super::activation_reload::{
+            ActivationFreshness, ActivationReloadController, ReloadOutcome,
+        };
+        use super::super::active::ActiveSkillResolver;
+
+        let source = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let valid_snapshot_json =
+            r#"{"schemaVersion": 1, "target": ".skill-meta/versions/v000001.snapshot"}"#;
+
+        let seed_active_snapshot = |name: &str| {
+            let skill_dir = source.path().join(name);
+            let snap = skill_dir.join(".skill-meta/versions/v000001.snapshot");
+            std::fs::create_dir_all(&snap).unwrap();
+            std::fs::write(
+                skill_dir.join(".skill-meta/activation.json"),
+                valid_snapshot_json,
+            )
+            .unwrap();
+            let resolver = Arc::new(ActiveSkillResolver::new(source.path().to_path_buf()));
+            let initial = load_activation(&skill_dir).unwrap();
+            assert!(matches!(initial, ActiveTarget::Snapshot { .. }));
+            resolver.set(name.to_string(), initial);
+            let controller = ActivationReloadController::new(
+                source.path().to_path_buf(),
+                Arc::clone(&resolver),
+                Duration::from_millis(10),
+                Duration::from_millis(300),
+            );
+            let baseline = controller.snapshot_freshness(name);
+            (skill_dir, resolver, controller, baseline)
+        };
+
+        // Case 1: activation.json replaced with a symlink to a fresh null-target file.
+        let (skill_sym, resolver_sym, controller_sym, baseline_sym) =
+            seed_active_snapshot("skill-symlink");
+        let outside_null = outside.path().join("null-activation.json");
+        let sym_path = skill_sym.join(".skill-meta/activation.json");
+        std::fs::remove_file(&sym_path).unwrap();
+        std::os::unix::fs::symlink(&outside_null, &sym_path).unwrap();
+        loop {
+            std::thread::sleep(Duration::from_millis(15));
+            std::fs::write(&outside_null, r#"{"schemaVersion": 1, "target": null}"#).unwrap();
+            if baseline_sym.has_advanced(&ActivationFreshness::snapshot(&skill_sym)) {
+                break;
+            }
+        }
+        let outcome = controller_sym.poll_reload_skill("skill-symlink", baseline_sym);
+        assert!(
+            matches!(outcome, ReloadOutcome::FailSafeHidden { .. }),
+            "symlinked activation.json must fail-safe hide during poll reload, got {outcome:?}"
+        );
+        assert!(
+            matches!(
+                resolver_sym.get("skill-symlink"),
+                Some(ActiveTarget::Hidden { .. })
+            ),
+            "existing Snapshot mapping must be replaced with Hidden"
+        );
+
+        // Case 2: activation.json replaced with a fresh FIFO (must not block or time out).
+        let (skill_fifo, resolver_fifo, controller_fifo, baseline_fifo) =
+            seed_active_snapshot("skill-fifo");
+        let fifo_path = skill_fifo.join(".skill-meta/activation.json");
+        let c_fifo = CString::new(fifo_path.as_os_str().as_encoded_bytes()).unwrap();
+        loop {
+            std::thread::sleep(Duration::from_millis(15));
+            let _ = std::fs::remove_file(&fifo_path);
+            assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+            if baseline_fifo.has_advanced(&ActivationFreshness::snapshot(&skill_fifo)) {
+                break;
+            }
+        }
+        let outcome = controller_fifo.poll_reload_skill("skill-fifo", baseline_fifo);
+        assert!(
+            matches!(outcome, ReloadOutcome::FailSafeHidden { .. }),
+            "FIFO activation.json must fail-safe hide during poll reload, got {outcome:?}"
+        );
+        assert!(
+            matches!(
+                resolver_fifo.get("skill-fifo"),
+                Some(ActiveTarget::Hidden { .. })
+            ),
+            "existing Snapshot mapping must be replaced with Hidden on FIFO"
+        );
+
+        // Case 3: `.skill-meta` itself replaced with a symlink to a fresh directory.
+        let (skill_meta_sym, resolver_meta_sym, controller_meta_sym, baseline_meta_sym) =
+            seed_active_snapshot("skill-meta-symlink");
+        let outside_meta = outside.path().join("meta-dir");
+        std::fs::create_dir_all(&outside_meta).unwrap();
+        std::fs::remove_dir_all(skill_meta_sym.join(".skill-meta")).unwrap();
+        std::os::unix::fs::symlink(&outside_meta, skill_meta_sym.join(".skill-meta")).unwrap();
+        loop {
+            std::thread::sleep(Duration::from_millis(15));
+            std::fs::write(
+                outside_meta.join("activation.json"),
+                r#"{"schemaVersion": 1, "target": null}"#,
+            )
+            .unwrap();
+            if baseline_meta_sym.has_advanced(&ActivationFreshness::snapshot(&skill_meta_sym)) {
+                break;
+            }
+        }
+        let outcome =
+            controller_meta_sym.poll_reload_skill("skill-meta-symlink", baseline_meta_sym);
+        assert!(
+            matches!(outcome, ReloadOutcome::FailSafeHidden { .. }),
+            "symlinked .skill-meta must fail-safe hide during poll reload, got {outcome:?}"
+        );
+        assert!(
+            matches!(
+                resolver_meta_sym.get("skill-meta-symlink"),
+                Some(ActiveTarget::Hidden { .. })
+            ),
+            "existing Snapshot mapping must be replaced with Hidden on symlinked .skill-meta"
+        );
     }
 }
