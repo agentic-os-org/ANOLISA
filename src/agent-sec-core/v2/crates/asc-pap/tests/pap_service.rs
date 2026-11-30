@@ -261,7 +261,7 @@ impl PapRepository for FakeRepository {
         self.inner.fail_pending_binding(expected, reason)
     }
 
-    fn get_binding(&self, id: &ResourceId) -> Result<BindingView, PapError> {
+    fn get_binding_snapshot(&self, id: &ResourceId) -> Result<BindingStateSnapshot, PapError> {
         if self
             .failure_write_mode
             .load(std::sync::atomic::Ordering::SeqCst)
@@ -269,7 +269,7 @@ impl PapRepository for FakeRepository {
         {
             return Err(PapError::Persistence);
         }
-        self.inner.get_binding(id)
+        self.inner.get_binding_snapshot(id)
     }
 
     fn list_bindings(&self, limit: u32, offset: u32) -> Result<Page<BindingView>, PapError> {
