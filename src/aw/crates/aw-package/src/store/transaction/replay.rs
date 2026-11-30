@@ -290,7 +290,16 @@ pub(super) fn finish(
             } else if let Some(recorded) = entry.workspace_nonce.as_deref() {
                 #[cfg(test)]
                 fs::check_workspace();
-                fs::clear_workspace(&held, &workspace, &entry.transaction_id, recorded)?
+                fs::clear_workspace(
+                    &held,
+                    &workspace,
+                    &entry.transaction_id,
+                    recorded,
+                    entry
+                        .workspace_identity
+                        .as_ref()
+                        .map(|identity| (identity.dev, identity.ino)),
+                )?
             } else {
                 false
             };

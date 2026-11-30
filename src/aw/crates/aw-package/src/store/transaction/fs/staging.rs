@@ -82,7 +82,7 @@ impl Drop for NamedStaging {
         };
         // A name that changed hands is moved aside, found to be somebody else's
         // and put back, so no error path deletes an unrelated entry.
-        let _ = remove_owned(&self.directory, Path::new("."), &name, self.identity);
+        let _ = reclaim(&self.directory, Path::new("."), &name, self.identity);
     }
 }
 
@@ -109,16 +109,20 @@ fn names_identity(directory: &File, name: &CString, identity: (u64, u64)) -> boo
 /// conflict instead of reclaiming it.
 const CONFLICT_PREFIX: &str = ".aw-conflict-";
 
+/// Prefix of the transient name a reclaim moves an entry to. The original name
+/// follows it, so a crash between the move and the check is undone by the next
+/// pass instead of stranding the entry under a name nobody recognises.
+const SCRATCH_PREFIX: &str = ".aw-conflict-reclaim-";
+
 fn conflict_name(name: &CString) -> String {
     format!("{CONFLICT_PREFIX}{}", name.to_string_lossy())
 }
 
-fn scratch_name() -> String {
-    format!(
-        "{CONFLICT_PREFIX}check-{}-{}",
-        std::process::id(),
-        ANONYMOUS_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-    )
+fn scratch_name(name: &CString) -> Result<CString> {
+    cstring(OsStr::new(&format!(
+        "{SCRATCH_PREFIX}{}",
+        name.to_string_lossy()
+    )))
 }
 
 /// Record that `name` changed hands. A record that already exists means the
@@ -182,20 +186,74 @@ fn rename_noreplace(directory: &File, from: &CString, to: &CString, path: &Path)
     }
 }
 
-/// Remove `name` only while it still refers to `identity`. The name is moved
-/// aside first, so a replacement that appears after the check is never deleted:
-/// it is put back under its own name and reported as a conflict.
-fn remove_owned(
+/// Identity of the regular file `name` currently resolves to through
+/// `directory`; `None` when it is gone, unreadable or not a regular file.
+pub(super) fn identity_at(directory: &File, name: &CString) -> Result<Option<(u64, u64)>> {
+    let mut status: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: name is one child of a live directory and status is writable.
+    if unsafe {
+        libc::fstatat(
+            directory.as_raw_fd(),
+            name.as_ptr(),
+            &mut status,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        let error = std::io::Error::last_os_error();
+        return match error.raw_os_error() {
+            Some(libc::ENOENT | libc::EACCES | libc::EPERM) => Ok(None),
+            _ => Err(error.into()),
+        };
+    }
+    if status.st_mode & libc::S_IFMT != libc::S_IFREG {
+        return Ok(None);
+    }
+    Ok(Some((status.st_dev as u64, status.st_ino as u64)))
+}
+
+/// Undo a move-aside that a crash interrupted: a scratch entry whose original
+/// name is free is put back, so the next pass sees the entry it can verify.
+pub(super) fn restore_scratch(directory: &File, path: &Path) -> Result<()> {
+    for entry in super::entries_in(directory, path)? {
+        let Some(name) = entry.file_name() else {
+            continue;
+        };
+        let Some(original) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(SCRATCH_PREFIX))
+        else {
+            continue;
+        };
+        let original = cstring(OsStr::new(original))?;
+        let name = cstring(name)?;
+        match rename_noreplace(directory, &name, &original, path) {
+            Ok(_) => {}
+            // The original name is taken again: keep the scratch entry, and the
+            // caller reports it as a conflict instead of deleting either side.
+            Err(Error::Filesystem { source, .. })
+                if source.raw_os_error() == Some(libc::EEXIST) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+/// Remove `name` only while it still refers to `expected`. The name is moved
+/// aside first, so the entry that is checked is exactly the entry that gets
+/// removed: a replacement arriving after the check is put back under its own
+/// name and reported instead of being deleted.
+pub(super) fn reclaim(
     directory: &File,
     path: &Path,
     name: &CString,
-    identity: (u64, u64),
+    expected: (u64, u64),
 ) -> Result<bool> {
-    let scratch = cstring(OsStr::new(&scratch_name()))?;
+    let scratch = scratch_name(name)?;
     if !rename_noreplace(directory, name, &scratch, path)? {
         return Ok(true);
     }
-    if names_identity(directory, &scratch, identity) {
+    if names_identity(directory, &scratch, expected) {
         // SAFETY: scratch is one child of the live directory.
         if unsafe { libc::unlinkat(directory.as_raw_fd(), scratch.as_ptr(), 0) } != 0 {
             let error = std::io::Error::last_os_error();
@@ -217,28 +275,6 @@ fn remove_owned(
         });
     }
     Ok(false)
-}
-
-/// Remove a staging entry that carries no recorded identity. Moving it aside
-/// first means a replacement that takes the name between listing and removal
-/// keeps its bytes instead of losing them to an unlink by name.
-fn discard(directory: &File, path: &Path, name: &CString) -> Result<bool> {
-    let scratch = cstring(OsStr::new(&scratch_name()))?;
-    if !rename_noreplace(directory, name, &scratch, path)? {
-        return Ok(false);
-    }
-    // SAFETY: scratch is one child of the live directory.
-    if unsafe { libc::unlinkat(directory.as_raw_fd(), scratch.as_ptr(), 0) } != 0 {
-        let error = std::io::Error::last_os_error();
-        if error.raw_os_error() != Some(libc::ENOENT) {
-            return Err(Error::Filesystem {
-                operation: "discard a staging entry",
-                path: path.to_owned(),
-                source: error,
-            });
-        }
-    }
-    Ok(true)
 }
 
 /// Outcome of reclaiming the staging entries of one transaction.
@@ -400,7 +436,7 @@ pub(in crate::store::transaction) fn publish(mut staged: Staged, destination: &P
             parent.sync_all()?;
             #[cfg(test)]
             super::faults::check_publish_link();
-            if !remove_owned(
+            if !reclaim(
                 &staging.directory,
                 destination,
                 &source_name,
@@ -435,13 +471,16 @@ pub(in crate::store::transaction) fn write_bytes(
     })
 }
 
-/// Remove the staging leftovers a crash between creation and publication can
-/// leave in a directory owned by `owner`. Names owned by anything else stay.
+/// Reclaim the staging leftovers a crash between creation and publication can
+/// leave in a directory owned by `owner`. The identity each entry was listed
+/// under is the one removal requires, so a name that changed hands between the
+/// listing and the removal keeps its bytes and is reported as a conflict.
 pub(in crate::store::transaction) fn remove_staging(
     directory: &File,
     path: &Path,
     owner: &str,
 ) -> Result<Cleanup> {
+    restore_scratch(directory, path)?;
     let mut cleanup = Cleanup {
         removed: Vec::new(),
         conflicts: Vec::new(),
@@ -456,18 +495,15 @@ pub(in crate::store::transaction) fn remove_staging(
         let name = cstring(name)?;
         // A symlink, FIFO or directory that copies the generated name is not a
         // staging file; leave it for the caller's conflict report.
-        if !regular(directory, &name)? {
+        let Some(identity) = identity_at(directory, &name)? else {
             continue;
-        }
-        if conflicted(directory, &name)? {
-            // A replacement took this name over and the conflict is already on
-            // record: keep the entry and report it on every recovery.
+        };
+        if conflicted(directory, &name)? || !reclaim(directory, path, &name, identity)? {
+            // The name was taken over; keep the entry and report it.
             cleanup.conflicts.push(entry);
             continue;
         }
-        if discard(directory, path, &name)? {
-            cleanup.removed.push(entry);
-        }
+        cleanup.removed.push(entry);
     }
     if !cleanup.removed.is_empty() {
         directory.sync_all()?;

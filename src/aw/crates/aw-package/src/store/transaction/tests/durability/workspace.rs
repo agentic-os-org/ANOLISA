@@ -527,3 +527,82 @@ fn recorded_publication_conflict_survives_two_recovery_passes() {
         );
     }
 }
+
+#[test]
+fn interrupted_reclaim_is_finished_by_the_next_recovery() {
+    let fixture = Fixture::new();
+    fixture.kill_with_env(
+        "staged-bytes-unpublished",
+        false,
+        &[("AW_PACKAGE_TEST_FORCE_FALLBACK", "yes")],
+    );
+    let directory = fs::entries(&fixture.paths.root.join("transactions")).unwrap();
+    let entry = journal::read(&fixture.paths, &directory[0]).unwrap();
+    let workspace = entry.workspace();
+    let staged = fs::entries(&workspace)
+        .unwrap()
+        .into_iter()
+        .find(|path| is_staging(path))
+        .expect("a named staging file");
+    let original = staged.file_name().unwrap().to_string_lossy().into_owned();
+    let scratch = workspace.join(format!(".aw-conflict-reclaim-{original}"));
+    std::fs::rename(&staged, &scratch).unwrap();
+
+    let report = fixture.recover();
+    assert_eq!((report.committed, report.rolled_back), (0, 1));
+    assert!(report.conflicts.is_empty(), "{:?}", report.conflicts);
+    assert!(!workspace.exists(), "the workspace must be retired");
+    assert!(!scratch.exists(), "the scratch entry must be reclaimed");
+}
+
+#[test]
+fn reclaim_scratch_keeps_both_sides_when_the_original_name_is_taken() {
+    let fixture = Fixture::new();
+    fixture.kill_with_env(
+        "staged-bytes-unpublished",
+        false,
+        &[("AW_PACKAGE_TEST_FORCE_FALLBACK", "yes")],
+    );
+    let directory = fs::entries(&fixture.paths.root.join("transactions")).unwrap();
+    let entry = journal::read(&fixture.paths, &directory[0]).unwrap();
+    let workspace = entry.workspace();
+    let staged = fs::entries(&workspace)
+        .unwrap()
+        .into_iter()
+        .find(|path| is_staging(path))
+        .expect("a named staging file");
+    let original = staged.file_name().unwrap().to_string_lossy().into_owned();
+    let scratch = workspace.join(format!(".aw-conflict-reclaim-{original}"));
+    std::fs::rename(&staged, &scratch).unwrap();
+    std::fs::write(&staged, b"foreign bytes\n").unwrap();
+
+    let report = fixture.recover();
+    assert_eq!((report.committed, report.rolled_back), (0, 0));
+    assert_eq!(report.conflicts, vec![workspace.clone()]);
+    assert_eq!(std::fs::read(&staged).unwrap(), b"foreign bytes\n");
+    assert!(
+        scratch.exists(),
+        "the interrupted entry must stay for review"
+    );
+}
+
+#[test]
+fn empty_workspace_without_a_marker_is_retired() {
+    let fixture = Fixture::new();
+    fixture.kill_with_env(
+        "staged-bytes-unpublished",
+        false,
+        &[("AW_PACKAGE_TEST_FORCE_FALLBACK", "yes")],
+    );
+    let directory = fs::entries(&fixture.paths.root.join("transactions")).unwrap();
+    let entry = journal::read(&fixture.paths, &directory[0]).unwrap();
+    let workspace = entry.workspace();
+    for path in fs::entries(&workspace).unwrap() {
+        std::fs::remove_file(path).unwrap();
+    }
+
+    let report = fixture.recover();
+    assert_eq!((report.committed, report.rolled_back), (0, 1));
+    assert!(report.conflicts.is_empty(), "{:?}", report.conflicts);
+    assert!(!workspace.exists());
+}

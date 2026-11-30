@@ -1,7 +1,9 @@
 //! Workspace ownership marker: only the transaction that recorded the nonce may
 //! reclaim the workspace.
 
-use super::staging::{conflicted, regular, staging_name, unlink};
+use super::staging::{
+    conflicted, identity_at, reclaim, regular, restore_scratch, staging_name, unlink,
+};
 use super::{cstring, directory, entries_in, identity_of, opened, rmdir};
 use crate::store::Result;
 use sha2::{Digest, Sha256};
@@ -95,42 +97,56 @@ pub(in crate::store::transaction) fn clear_workspace(
     workspace: &Path,
     owner: &str,
     recorded: &str,
+    expected: Option<(u64, u64)>,
 ) -> Result<bool> {
+    restore_scratch(directory, workspace)?;
+    let actual = identity_of(directory)?;
+    if expected.is_some_and(|(dev, ino)| (actual.dev, actual.ino) != (dev, ino)) {
+        // A different directory sits at the path now; keep it.
+        return Ok(false);
+    }
+    let entries = entries_in(directory, workspace)?;
+    if entries.is_empty() {
+        // A crash may interrupt cleanup after the marker is retired; an empty
+        // workspace holds no bytes, and `rmdir` still checks the inode.
+        return rmdir(workspace, Some(&actual));
+    }
     let mut staging = Vec::new();
     let mut marker = None;
-    for entry in entries_in(directory, workspace)? {
+    for entry in entries {
         let Some(name) = entry.file_name() else {
             return Ok(false);
         };
-        let staged = staging_name(name, owner);
-        let claims_ownership = !staged
-            && marker.is_none()
+        if staging_name(name, owner) {
+            let name = cstring(name)?;
+            let Some(identity) = identity_at(directory, &name)? else {
+                return Ok(false);
+            };
+            if conflicted(directory, &name)? {
+                // A recorded conflict means the name belongs to a replacement;
+                // the workspace keeps its evidence and recovery reports it.
+                return Ok(false);
+            }
+            staging.push((name, identity));
+        } else if marker.is_none()
             && workspace_marker_nonce(name)
-                .is_some_and(|nonce| workspace_nonce_matches(recorded, &nonce));
-        if !staged && !claims_ownership {
-            return Ok(false);
-        }
-        let name = cstring(name)?;
-        if !regular(directory, &name)? {
-            return Ok(false);
-        }
-
-        if staged && conflicted(directory, &name)? {
-            // A recorded conflict means the name belongs to a replacement;
-            // the workspace keeps its evidence and recovery reports it.
-            return Ok(false);
-        }
-        if staged {
-            staging.push(name);
-        } else {
+                .is_some_and(|nonce| workspace_nonce_matches(recorded, &nonce))
+        {
+            let name = cstring(name)?;
+            if !regular(directory, &name)? {
+                return Ok(false);
+            }
             marker = Some(name);
+        } else {
+            return Ok(false);
         }
     }
     let Some(marker) = marker else {
+        // The marker is the ownership proof; without it the workspace stays.
         return Ok(false);
     };
-    for name in &staging {
-        if !unlink(directory, name)? {
+    for (name, identity) in &staging {
+        if !reclaim(directory, workspace, name, *identity)? {
             return Ok(false);
         }
     }
@@ -141,8 +157,7 @@ pub(in crate::store::transaction) fn clear_workspace(
         return Ok(false);
     }
     directory.sync_all()?;
-    let identity = identity_of(directory)?;
-    rmdir(workspace, Some(&identity))
+    rmdir(workspace, Some(&actual))
 }
 
 #[cfg(test)]
@@ -193,11 +208,16 @@ mod tests {
         std::fs::write(workspace.join(format!("{STAGING_PREFIX}txn-1-0")), b"stage")
             .expect("stage");
         let directory = std::fs::File::open(&workspace).expect("workspace");
-        assert!(!clear_workspace(&directory, &workspace, "txn", &"0".repeat(64)).unwrap());
+        assert!(!clear_workspace(&directory, &workspace, "txn", &"0".repeat(64), None).unwrap());
         assert!(workspace.join(marker_name(&nonce)).exists());
-        assert!(
-            clear_workspace(&directory, &workspace, "txn", &workspace_nonce_hash(&nonce)).unwrap()
-        );
+        assert!(clear_workspace(
+            &directory,
+            &workspace,
+            "txn",
+            &workspace_nonce_hash(&nonce),
+            None
+        )
+        .unwrap());
         assert!(!workspace.exists());
     }
 
@@ -207,7 +227,7 @@ mod tests {
         std::fs::write(workspace.join(format!("{STAGING_PREFIX}txn-1-0")), b"stage")
             .expect("stage");
         let directory = std::fs::File::open(&workspace).expect("workspace");
-        assert!(!clear_workspace(&directory, &workspace, "txn", &"1".repeat(64)).unwrap());
+        assert!(!clear_workspace(&directory, &workspace, "txn", &"1".repeat(64), None).unwrap());
         assert!(workspace.exists(), "an unowned workspace must stay");
         assert_eq!(std::fs::read_dir(&workspace).unwrap().count(), 1);
     }
