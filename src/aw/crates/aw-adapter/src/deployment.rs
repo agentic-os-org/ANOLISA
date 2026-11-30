@@ -73,7 +73,7 @@ const PROFILES: &[ProfileDefinition] = &[
         build: || DeploymentProfile {
             capabilities: hermes_gateway_sdk(),
             requires_service: true,
-            session_start_hint: false,
+            session_start_hint: true,
         },
     },
     // Cooperative resident workers reuse the managed bridges and their fail-closed
@@ -106,9 +106,12 @@ const PROFILES: &[ProfileDefinition] = &[
 
 pub(crate) fn hermes_gateway_sdk() -> AdapterCapabilities {
     let mut capabilities = catalog::HERMES.capabilities("installed-native-hooks/v1", "sdk-worker");
-    capabilities
-        .events
-        .retain(|event, _| matches!(event.as_str(), "tool.before" | "tool.after"));
+    capabilities.events.retain(|event, _| {
+        matches!(
+            event.as_str(),
+            "session.start" | "tool.before" | "tool.after"
+        )
+    });
     observe_or_block_before(&mut capabilities);
     capabilities
         .failure_actions
@@ -193,7 +196,8 @@ mod tests {
             let enabled = profile(name, true).unwrap().capabilities;
             if enabled.adapter == "hermes" {
                 assert!(!enabled.events.contains_key("input.submit"));
-                assert_eq!(enabled.events.len(), 2);
+                assert_eq!(enabled.events["session.start"], ["observe"]);
+                assert_eq!(enabled.events.len(), 3);
                 assert_eq!(enabled.failure_actions["tool.after"], ["withhold_result"]);
             } else {
                 assert_eq!(enabled.events["input.submit"], ["observe", "block"]);
