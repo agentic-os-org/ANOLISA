@@ -172,6 +172,15 @@ under cosh-ng. `action=install`
 identifies a lifecycle action; it is not a native dependency check. Use the
 RPM install dry-run to check whether the packages can coexist.
 
+### env
+
+`anolisa env` reports detected host facts. On Linux and macOS, each external
+`uname` and Linux `ldd` probe has a three-second timeout and a 64 KiB limit
+per output stream.
+If a probe times out or exceeds the limit, the kernel is reported as unknown
+or the existing Linux libc fallback is used. Commands may perform more than
+one detection, so their total duration can exceed one probe timeout.
+
 ### doctor
 
 Run read-only health, dependency, service, state, and recovery-journal checks:
