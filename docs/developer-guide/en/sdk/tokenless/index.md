@@ -273,9 +273,9 @@ result = await sdk.post_tool(
         attribution=attribution,
         command=None,  # the executed command line for a shell tool
         exit_code=None,  # process exit status; opts ERROR results into Level E1/E2 error pipeline
-        stderr=None,  # separate stderr text captured by the host (optional)
-        original_command=None,  # pre-rewrite command, when tracked by the host
-        cwd=None,  # working directory, when tracked by the host
+        stderr=None,  # reserved Protocol v2 field; currently unconsumed by Core
+        original_command=None,  # pre-rewrite command, if tracked; checked alongside command against exclude_commands
+        cwd=None,  # reserved Protocol v2 field; currently unconsumed by Core
     )
 )
 ```
@@ -284,16 +284,18 @@ Set `content_origin` from the tool's registered contract; do not infer it from r
 shell tool, pass the command line that actually ran (the PreTool result when RTK rewrote it) as
 `command`: Core reports a plain print of local files as `file_read`, so a printed HTML page, and
 HTML inside printed JSON values, stays verbatim while data in that output still compresses. Leave
-`command` unset for other tools. Optional error metadata (`exit_code`, `stderr`, `original_command`,
-`cwd`) are omitted on the wire when `None`; passing `exit_code` on `ToolResultStatus.ERROR` opts
-the call into Level E1/E2 error-log handling (with fact-guard verification) instead of unconditional
-`tool_error` passthrough. Because Protocol v2 denies unknown fields, upgrade Core before or
-together with callers that populate these fields. Core routes Retrieve output, errors, interrupted
-or denied calls,
-RTK-optimized output, and ordinary successful output. It returns the final output plus
-disposition, operations, recoverability, token counts, Stash keys, and optional diagnostic
-context. Adapters should pass intermediate streaming chunks through and call PostTool only for
-final model-visible text.
+`command` unset for other tools. Optional v2 error metadata (`exit_code`, `stderr`,
+`original_command`, `cwd`) are omitted on the wire when `None`. Passing `exit_code` on
+`ToolResultStatus.ERROR` opts the call into Level E1/E2 error-log handling (with fact-guard
+verification) instead of unconditional `tool_error` passthrough, and `original_command` is checked
+alongside `command` against `exclude_commands` so rewritten calls still honor exclusions. `stderr`
+and `cwd` are reserved Protocol v2 fields accepted by Core for forward compatibility and are
+currently unconsumed; leave them `None` to avoid serializing no-op fields. Because Protocol v2
+denies unknown fields, upgrade Core before or together with callers that populate these fields. Core routes
+Retrieve output, errors, interrupted or denied calls, RTK-optimized output, and ordinary successful
+output. It returns the final output plus disposition, operations, recoverability, token counts,
+Stash keys, and the reserved `additional_context` field (currently `None`). Adapters should pass
+intermediate streaming chunks through and call PostTool only for final model-visible text.
 
 #### Marker-scoped retrieval
 
