@@ -51,6 +51,11 @@ def _pushd(path: Path) -> Iterator[None]:
 # Prediction loading
 # ---------------------------------------------------------------------------
 
+
+class PredictionInputError(ValueError):
+    """The predictions file is unreadable or cannot be evaluated."""
+
+
 def _load_normalized_predictions(preds_path: Path) -> dict[str, dict]:
     """Load predictions and return the instance_id-keyed entries worth evaluating.
 
@@ -69,10 +74,10 @@ def _load_normalized_predictions(preds_path: Path) -> dict[str, dict]:
     if preds_path.suffix == ".jsonl":
         # swebench's parser accepts .jsonl records the same way; one
         # JSON object per line.
-        with open(preds_path) as f:
+        with preds_path.open(encoding="utf-8") as f:
             data = [json.loads(line) for line in f if line.strip()]
     else:
-        with open(preds_path) as f:
+        with preds_path.open(encoding="utf-8") as f:
             data = json.load(f)
 
     if not data:
@@ -82,15 +87,11 @@ def _load_normalized_predictions(preds_path: Path) -> dict[str, dict]:
         keyed: dict[str, dict] = {}
         for pred in data:
             if not isinstance(pred, dict):
-                logger.warning(
-                    "EVAL_SKIP_MALFORMED_PREDICTION type=%s", type(pred).__name__
-                )
+                logger.warning("EVAL_SKIP_MALFORMED_PREDICTION type=%s", type(pred).__name__)
                 continue
             iid = pred.get("instance_id")
-            if not iid:
-                logger.warning(
-                    "EVAL_SKIP_PREDICTION_MISSING_ID keys=%s", sorted(pred)
-                )
+            if not isinstance(iid, str) or not iid:
+                logger.warning("EVAL_SKIP_PREDICTION_MISSING_ID keys=%s", sorted(pred))
                 continue
             keyed[iid] = pred
         data = keyed
@@ -102,9 +103,17 @@ def _load_normalized_predictions(preds_path: Path) -> dict[str, dict]:
 
     normalized: dict[str, dict] = {}
     for iid, pred in data.items():
-        # A null/None entry follows the empty-patch skip path instead of
-        # crashing on .get — swebench would reject it just the same.
-        if not isinstance(pred, dict) or not pred.get("model_patch", ""):
+        # Keep the existing skip behavior for malformed or empty records.
+        if not isinstance(pred, dict):
+            logger.warning("EVAL_SKIP_EMPTY_PATCH instance=%s", iid)
+            continue
+        patch = pred.get("model_patch")
+        if patch is None:
+            logger.warning("EVAL_SKIP_EMPTY_PATCH instance=%s", iid)
+            continue
+        if not isinstance(patch, str):
+            raise ValueError(f"Expected a string or null model_patch for {iid!r}")
+        if not patch.strip():
             logger.warning("EVAL_SKIP_EMPTY_PATCH instance=%s", iid)
             continue
         normalized[iid] = pred
@@ -114,6 +123,7 @@ def _load_normalized_predictions(preds_path: Path) -> dict[str, dict]:
 # ---------------------------------------------------------------------------
 # Evaluation runner
 # ---------------------------------------------------------------------------
+
 
 def _normalize_tar_owner(tar_info: tarfile.TarInfo) -> tarfile.TarInfo:
     tar_info.uid = 0
@@ -181,6 +191,7 @@ def _ensure_docker_host_for_rootless_context(
     os.environ["DOCKER_HOST"] = f"unix://{rootless_socket}"
     logger.info("EVAL_DOCKER_HOST_ROOTLESS docker_host=%s", os.environ["DOCKER_HOST"])
 
+
 def run_evaluation(
     preds_path: Path,
     output_dir: Path,
@@ -193,30 +204,27 @@ def run_evaluation(
     cache_level: str = "env",
     namespace: str | None = "swebench",
 ) -> None:
+    # Validate before importing the harness or probing Docker. The same
+    # normalized predictions must be passed to the harness after validation.
+    try:
+        predictions = _load_normalized_predictions(preds_path)
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise PredictionInputError(f"Could not read predictions from {preds_path}: {exc}") from exc
+    except ValueError as exc:
+        raise PredictionInputError(f"Invalid predictions in {preds_path}: {exc}") from exc
+    if not predictions:
+        raise PredictionInputError(f"No usable model_patch in {preds_path}. Generate predictions before evaluating.")
+    instance_ids = list(predictions)
+
     from swebench import run_evaluation as swebench_run_evaluation
 
     _install_swebench_rootless_copy_patch()
     _ensure_docker_host_for_rootless_context()
 
     output_dir = output_dir.resolve()
-    preds_path = preds_path.resolve()
-
-    # The harness must see exactly the predictions counted here: entries
-    # the wrapper skipped (null, empty patch, malformed records) never
-    # reach it, or its parser rejects input the wrapper just claimed to
-    # skip successfully. The user's file stays untouched; the normalized
-    # subset is materialized next to the reports as an audit artifact of
-    # what was actually evaluated.
-    predictions = _load_normalized_predictions(preds_path)
-    instance_ids = list(predictions)
-    if not instance_ids:
-        logger.warning("EVAL_NO_VALID_PREDICTIONS preds_path=%s", preds_path)
-
     output_dir.mkdir(parents=True, exist_ok=True)
     normalized_path = output_dir / "predictions.normalized.json"
-    normalized_path.write_text(
-        json.dumps(predictions, indent=2), encoding="utf-8"
-    )
+    normalized_path.write_text(json.dumps(predictions, indent=2), encoding="utf-8")
 
     # run/dataset.py passes custom subset paths straight through; the
     # evaluator must resolve the same way so a dataset the run command
@@ -260,8 +268,7 @@ def run_evaluation(
         )
         if missing:
             raise RuntimeError(
-                "installed swebench requires arguments this runner does not supply: "
-                f"{', '.join(missing)}"
+                f"installed swebench requires arguments this runner does not supply: {', '.join(missing)}"
             )
         candidate_kwargs = {k: v for k, v in candidate_kwargs.items() if k in accepted}
 
@@ -272,6 +279,7 @@ def run_evaluation(
 # ---------------------------------------------------------------------------
 # Report generation
 # ---------------------------------------------------------------------------
+
 
 def generate_report_text(report: EvalReport) -> str:
     table = Table(title="SWE-bench Evaluation Results")

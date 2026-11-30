@@ -401,8 +401,10 @@ swe-runner evaluate \
   --workers 4
 ```
 
-`evaluate` 的 `--subset` 只接受 `lite`、`verified`、`full`、`multilingual`
-四个内置别名。
+`evaluate` 的 `--subset` 接受 `lite`、`verified`、`full`、`multilingual`
+四个内置别名，也接受自定义数据集名称或路径。`evaluate` 会跳过空白或为
+`null` 的 `model_patch`。
+如果没有可评估的补丁，命令会在调用 SWE-bench 前报告输入错误。
 
 如果要本地构建 evaluation 镜像，使用：
 
