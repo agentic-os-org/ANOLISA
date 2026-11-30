@@ -39,6 +39,13 @@ test("new home uses approved hashes and a literal local gateway", () => {
   const settings = reviewedHookTrust('/new/"home', pins);
   assert.equal(settings.split("trusted_hash").length, 4);
   assert.ok(settings.includes(JSON.stringify('/new/"home/hooks.json:post_tool_use:0:0')));
+  for (const event of ["session_start", "stop"]) {
+    const pin = "sha256:" + "b".repeat(64);
+    const trust = reviewedHookTrust("/new", { ...pins, [event]: pin });
+    assert.ok(trust.includes(`[hooks.state."/new/hooks.json:${event}:0:0"]\ntrusted_hash = "${pin}"`));
+    assert.throws(() => reviewedHookTrust("/new", { ...pins, [event]: undefined }));
+    assert.throws(() => reviewedHookTrust("/new", { ...pins, [event]: "invalid" }));
+  }
   assert.throws(() => reviewedHookTrust("/new", {}));
   assert.throws(() => reviewedHookTrust("relative", pins));
   const options = { provider: "gateway", name: "Local Gateway", envKey: "LOCAL_CODEX_GATEWAY_KEY" };

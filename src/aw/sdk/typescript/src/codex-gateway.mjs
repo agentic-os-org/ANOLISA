@@ -11,7 +11,8 @@ const reviewedEvents = ["user_prompt_submit", "pre_tool_use", "post_tool_use"];
  */
 export function reviewedHookTrust(home, pins) {
   if (!isAbsolute(home)) throw new Error("Codex home must be absolute");
-  return reviewedEvents.map(event => {
+  const lifecycle = ["session_start", "stop"].filter(event => Object.hasOwn(pins, event));
+  return [...reviewedEvents, ...lifecycle].map(event => {
     const pin = pins[event];
     if (typeof pin !== "string" || !/^sha256:[a-f0-9]{64}$/.test(pin))
       throw new Error(`Missing reviewed Codex Hook hash for ${event}`);
