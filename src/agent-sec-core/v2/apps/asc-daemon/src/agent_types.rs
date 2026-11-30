@@ -9,7 +9,9 @@ pub(super) fn load(path: &Path) -> io::Result<BTreeMap<String, ProcessMatcher>> 
     let mut matchers = BTreeMap::from([(
         "cosh".to_owned(),
         ProcessMatcher::Name {
-            process_name: "cosh-core".into(),
+            // TODO(sec-core): Include the raw launcher's `cosh-shell` process name
+            // once an agent type can map to multiple process selectors.
+            process_name: "cosh".into(),
         },
     )]);
     match std::fs::symlink_metadata(path) {

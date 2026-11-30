@@ -107,7 +107,7 @@ def _wait_for(probe: Callable[[], Any], ready: Callable[[Any], bool]) -> Any:
 
 @contextmanager
 def _matching_reader(path: Path) -> Iterator[tuple[int, Callable[[], int]]]:
-    name = os.environ.get("ASC_TEST_PROCESS_NAME", "cosh-core")
+    name = os.environ.get("ASC_TEST_PROCESS_NAME", "cosh")
     with subprocess.Popen(
         [sys.executable, "-u", "-c", _WORKER, str(path), name],
         stdin=subprocess.PIPE,
@@ -463,7 +463,7 @@ children = []
 def spawn(role):
     children.append(subprocess.Popen([sys.executable, __file__, str(work), role]))
 if role == "root":
-    Path("/proc/self/comm").write_text(os.environ.get("ASC_TEST_PROCESS_NAME", "cosh-core"))
+    Path("/proc/self/comm").write_text(os.environ.get("ASC_TEST_PROCESS_NAME", "cosh"))
     spawn("early")
 (work / (role + ".ready")).touch()
 signal = work / ("probe-manual" if role == "manual" else "probe")
@@ -542,6 +542,7 @@ def test_automatic_file_scope_covers_existing_and_future_children(
             assert [b["status"]["phase"] for b in listing["items"]] == [
                 "READY"
             ], listing
+            assert listing["items"][0]["spec"]["scope"]["process"]["pid"] == process.pid
             (receipt,) = _sight("bindings")["bindings"]
             assert receipt["state"] == "enforced", receipt
             assert receipt["request"]["root_pid"] == process.pid
