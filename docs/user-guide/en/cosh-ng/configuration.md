@@ -37,6 +37,64 @@ change it, and project models are never saved by selecting this access method.
 Use `/auth` to configure another provider when you want to choose a model;
 automatic ECS access does not require `/auth` first.
 
+On non-ECS hosts without a configured provider, your first question offers
+Alibaba Cloud login in the default browser or configuration of another model.
+The menu does not open a browser by itself. Browser login is enabled in Linux
+and macOS builds with `cosh-core/oauth-pre`, bound to preproduction and its
+Native application. Default builds keep the login task unavailable; configuring another model
+can continue the original question. Use a matching Core and Shell for the menu.
+The unused preview `--oauth-login` entry is removed; login is managed by Shell.
+Remote SSH browser login is not supported.
+`/auth` also offers "Alibaba Cloud account login (browser)" and starts the same
+task directly, without another browser-choice page. An unavailable login stays
+on provider management without starting authorization. When the
+login capability is available, Cosh uses the account authorized in the selected
+browser. First login, relogin and account changes do not show a separate Cosh
+account-confirmation page. The verified owning main account remains bound to
+the login; Cosh does not request a RAM user ID. Normal STS renewal runs in the
+background without opening a browser; an explicit relogin starts browser
+authorization again. Cosh then uses short-lived STS to reach the existing SysOM
+models and agents. A callback alone does not prove a successful exchange or
+model access. Cosh uses the standard `xdg-open` or `open` command; temporary
+authorization URLs may enter browser-opener arguments, but code, verifier,
+refresh tokens and STS never do. No native account window, browser enumeration
+or clipboard helper is used. Linux automatic opening requires a graphical
+session; SSH forwarding is not supported. The refresh token lives in an isolated
+namespace of the OS secure store; STS stays in memory only. Switching accounts
+or re-logging in starts a new session generation, so old history is never sent
+to the new identity; logout invalidates locally first, then attempts remote
+revoke. When the account is not activated or the service-linked role is missing,
+the same reviewed activation guidance as ECS is shown, and the original login
+can resume renewing after the fix. The selection is written to a dedicated local
+state file that older versions ignore; `[ai]` and the original credential
+sources stay unchanged. This preview does not enable production browser OAuth.
+
+For `Sysom.Identity.SysomNotActivated`, opening the console alone does not
+complete activation. A failed first exchange saves no new login; after service
+activation or role authorization, select Alibaba Cloud account login in `/auth`
+and press `Enter` to start a new authorization attempt. In the first-question
+flow, Cosh retains the unsent question. Browser waiting has no Continue action;
+a failed attempt must use a new challenge. First-use browser selection remains
+unavailable in default builds. Cancelling does not send the question or replay
+the failed attempt. A failed renewal keeps the existing login so renewal can
+continue after the issue is resolved.
+
+`Sysom.EntitlementUnavailable` means the service could not confirm account
+eligibility. It preserves the login and requires a deliberate later retry,
+not another OAuth authorization. HTTP 200 or an empty stream is not a successful
+model answer; Cosh reports the business error rather than silently ending.
+
+Unreadable OAuth state is an explicit error, not permission to fall back to
+environment access keys. Resumed history and compaction retain their original
+authentication generation; changing login cannot rebind that history to the new
+account. OAuth history also carries a non-secret local domain binding for the
+environment, application, configuration directory and login slot. A matching
+numeric generation alone does not permit restoration across those domains.
+Older OAuth history without that binding remains on disk but starts a new
+session; legacy non-OAuth history keeps its existing behavior.
+Cancelling while secure storage is waiting prevents the pending login
+from replacing the existing one before its commit starts.
+
 ## Minimal user configuration
 
 ```toml
