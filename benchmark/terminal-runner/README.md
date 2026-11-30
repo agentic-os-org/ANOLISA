@@ -140,6 +140,11 @@ harbor run \
   --agent-env OPENAI_API_KEY=sk-xxxxx
 ```
 
+The external agent attributes per-round token usage to the session ID returned
+by OpenClaw. When that ID is known, the matching session JSONL must be present
+to include `session_tokens` in the trial metadata. If OpenClaw returns no ID,
+the runner uses the newest session JSONL in the trial profile.
+
 ### Installed mode (harbor built-in)
 
 In installed mode, harbor's built-in `openclaw` agent runs OpenClaw **inside** the

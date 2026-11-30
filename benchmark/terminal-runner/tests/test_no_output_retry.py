@@ -21,6 +21,7 @@ import asyncio
 import importlib.util
 import json
 import logging
+import os
 import sys
 import types
 from pathlib import Path
@@ -91,7 +92,9 @@ def _reply(text: str) -> tuple[int, str, str]:
 
 
 def _run_loop(
-    runner: Any, replies: list[tuple[int, str, str]]
+    runner: Any,
+    replies: list[tuple[int, str, str]],
+    session_files: dict[str, int] | None = None,
 ) -> tuple[dict[str, Any], list[list[str]]]:
     agent = runner.OpenClawExternalAgent()
     agent._profile_name = "fixture"
@@ -99,6 +102,15 @@ def _run_loop(
     commands = []
 
     def run(cmd: list[str], extra_env: Any = None) -> tuple[int, str, str]:
+        if not commands and session_files:
+            sessions = Path.home() / ".openclaw-fixture" / "agents" / "main" / "sessions"
+            sessions.mkdir(parents=True)
+            for mtime, (name, tokens) in enumerate(session_files.items(), start=1):
+                path = sessions / name
+                usage = {"input": tokens - 1, "output": 1, "totalTokens": tokens}
+                event = {"type": "message", "message": {"usage": usage}}
+                path.write_text(json.dumps(event) + "\n", encoding="utf-8")
+                os.utime(path, (mtime, mtime))
         commands.append(list(cmd))
         assert replies, "unexpected extra OpenClaw invocation"
         return replies.pop(0)
@@ -165,3 +177,53 @@ def test_ordinary_failure_is_not_retried(runner: Any) -> None:
     result, commands = _run_loop(runner, [(2, "", "ordinary failure")])
     assert result["returncode"] == 2
     assert len(commands) == 1
+
+
+@pytest.mark.parametrize(
+    ("session_id", "expected_file", "expected_tokens"),
+    [
+        ("fixture-session", "fixture-session.jsonl", 6),
+        ("missing-session", None, None),
+        (None, "fixture-session-extra.jsonl", 91),
+    ],
+)
+def test_completed_trial_attributes_tokens_to_its_session(
+    runner: Any,
+    session_id: str | None,
+    expected_file: str | None,
+    expected_tokens: int | None,
+) -> None:
+    def reply(text: str) -> tuple[int, str, str]:
+        response = {
+            "meta": {"agentMeta": {"sessionId": session_id}},
+            "payloads": [{"text": text}],
+        }
+        return 0, json.dumps(response), ""
+
+    result, commands = _run_loop(
+        runner,
+        [reply("```bash\nprintf done\n```"), reply("TASK_COMPLETE")],
+        session_files={"fixture-session.jsonl": 6, "fixture-session-extra.jsonl": 91},
+    )
+
+    assert result["returncode"] == 0
+    assert len(commands) == 2
+    if expected_file is None:
+        assert "session_tokens" not in result
+    else:
+        assert result["session_tokens"]["session_file"] == expected_file
+        assert result["session_tokens"]["total_tokens"] == expected_tokens
+
+
+def test_failed_trial_uses_the_session_in_its_response(runner: Any) -> None:
+    _, response, _ = _reply("trial failed")
+    result, commands = _run_loop(
+        runner,
+        [(2, response, "ordinary failure")],
+        session_files={"fixture-session.jsonl": 6, "fixture-session-extra.jsonl": 91},
+    )
+
+    assert result["returncode"] == 2
+    assert len(commands) == 1
+    assert result["session_tokens"]["session_file"] == "fixture-session.jsonl"
+    assert result["session_tokens"]["total_tokens"] == 6

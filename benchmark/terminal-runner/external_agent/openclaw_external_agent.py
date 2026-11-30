@@ -495,29 +495,30 @@ class OpenClawExternalAgent(BaseAgent):
                     )
                     parsed = self._try_parse_json(stderr_text) or self._try_parse_json(stdout_text)
 
-                if returncode != 0:
-                    final_result = self._build_result(
-                        returncode,
-                        stdout_text,
-                        stderr_text,
-                        parsed,
-                        container_id,
-                        iteration,
-                        all_executions,
-                    )
-                    break
-
-            # A successful retry response also establishes the session that the
-        # following rounds need.
+            # Even an unsuccessful response can identify the trial transcript.
             if not oc_session_id and isinstance(parsed, dict):
-                agent_meta = (parsed.get("meta") or {}).get("agentMeta") or {}
-                oc_session_id = agent_meta.get("sessionId")
-                if oc_session_id:
+                meta = parsed.get("meta")
+                agent_meta = meta.get("agentMeta") if isinstance(meta, dict) else None
+                session_id = agent_meta.get("sessionId") if isinstance(agent_meta, dict) else None
+                if isinstance(session_id, str) and session_id:
+                    oc_session_id = session_id
                     self.logger.info(
                         "%s: session established (%s...)",
                         _LOG_PREFIX,
                         oc_session_id[:12],
                     )
+
+            if returncode != 0:
+                final_result = self._build_result(
+                    returncode,
+                    stdout_text,
+                    stderr_text,
+                    parsed,
+                    container_id,
+                    iteration,
+                    all_executions,
+                )
+                break
 
             # Extract commands from parsed response.
             commands = self._extract_commands(parsed)
@@ -623,7 +624,9 @@ class OpenClawExternalAgent(BaseAgent):
             }
 
         # Collect per-round token usage from OpenClaw session JSONL.
-        session_token_report = self._collect_session_tokens(profile_config_dir, agent_id)
+        session_token_report = self._collect_session_tokens(
+            profile_config_dir, agent_id, oc_session_id
+        )
         if session_token_report:
             final_result["session_tokens"] = session_token_report
 
@@ -636,15 +639,25 @@ class OpenClawExternalAgent(BaseAgent):
     # Session token collection
     # ==================================================================
 
-    def _collect_session_tokens(self, profile_dir: str, agent_id: str) -> dict[str, Any] | None:
+    def _collect_session_tokens(
+        self, profile_dir: str, agent_id: str, session_id: str | None = None
+    ) -> dict[str, Any] | None:
         """Read OpenClaw session JSONL and extract per-round token usage."""
         sessions_dir = os.path.join(profile_dir, "agents", agent_id, "sessions")
         jsonl_files = sorted(glob.glob(os.path.join(sessions_dir, "*.jsonl")))
         if not jsonl_files:
             return None
 
-        # Use the most recent session file (by mtime).
-        jsonl_path = max(jsonl_files, key=os.path.getmtime)
+        if session_id:
+            session_filename = f"{session_id}.jsonl"
+            jsonl_path = next(
+                (path for path in jsonl_files if os.path.basename(path) == session_filename),
+                None,
+            )
+            if jsonl_path is None:
+                return None
+        else:
+            jsonl_path = max(jsonl_files, key=os.path.getmtime)
 
         rounds: list[dict[str, Any]] = []
         total_input = 0

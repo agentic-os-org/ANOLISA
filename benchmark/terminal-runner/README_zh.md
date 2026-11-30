@@ -139,6 +139,10 @@ harbor run \
   --agent-env OPENAI_API_KEY=sk-xxxxx
 ```
 
+External agent 按 OpenClaw 返回的会话 ID 统计每轮 token 用量。已知 ID 时，
+只有对应的会话 JSONL 存在才会在试验元数据中写入 `session_tokens`。
+OpenClaw 未返回 ID 时，运行器读取本次试验配置目录中最新的会话 JSONL。
+
 ### Installed mode（harbor 内置）
 
 Installed 模式下，harbor 内置的 `openclaw` agent 在**容器内**运行 OpenClaw（通过 nvm + npm 自动安装）。内置 agent 仅支持固定的一组 provider（`openai`、`anthropic`、`nvidia`）；对于任何 OpenAI 兼容端点（如 DashScope），请使用 `openai` provider 配合 `OPENAI_BASE_URL` / `OPENAI_API_KEY`。Qwen 模型不支持 thinking 模式，需传 `--agent-kwarg thinking=off`。
