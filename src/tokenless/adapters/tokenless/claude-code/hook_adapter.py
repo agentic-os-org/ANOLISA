@@ -91,7 +91,9 @@ schema_input = None  # This host has no BeforeModel schema replacement contract.
 
 
 def post_tool_replacement_capability() -> str:
-    return "full_retrievable" if _claude_supports_replacement() else "none"
+    if not _claude_supports_replacement():
+        return "none"
+    return "full_retrievable" if recovery_available() else "lossless_only"
 
 
 def prepare_input(data: dict) -> dict:
