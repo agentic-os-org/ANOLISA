@@ -3163,3 +3163,178 @@ for (const outcome of ['success', 'failure']) {
     }
   });
 }
+
+// A resolve acknowledgement also retires reads started before that mutation.
+for (const { unresolvedOnly, readOutcome = 'success', actionOutcome = 'success', refresh = 'poll', toggleResolved = false, replacementFirst = false } of [
+  { unresolvedOnly: true },
+  { unresolvedOnly: false },
+  { unresolvedOnly: true, readOutcome: 'error' },
+  { unresolvedOnly: true, actionOutcome: 'failure' },
+  { unresolvedOnly: true, refresh: 'filter' },
+  { unresolvedOnly: true, refresh: 'filter', readOutcome: 'error' },
+  { unresolvedOnly: true, refresh: 'filter', toggleResolved: true },
+  { unresolvedOnly: false, refresh: 'filter', toggleResolved: true },
+  { unresolvedOnly: true, replacementFirst: true },
+]) {
+  test(`health resolve and older ${refresh}: unresolved=${unresolvedOnly}, read=${readOutcome}, action=${actionOutcome}, toggle=${toggleResolved}, replacementFirst=${replacementFirst}`, async () => {
+    const t = (key) => key;
+    const { calls, stubs } = deferredFetchStubs(['fetchInterruptions', 'resolveInterruption']);
+    const driver = createHooksDriver();
+    const module = loadPageModule('src/pages/AgentHealthPage.tsx', {
+      '../utils/apiClient': {
+        ...stubs,
+        fetchAgentHealth: async () => [],
+        fetchAgentProcessHealth: async () => ({ roots: [], agents: [] }),
+        deleteAgentHealth: async () => {}, restartAgentHealth: async () => {},
+        createCredentialBinding: async () => ({}),
+        fetchAgentProtectionPreview: async () => ({ paths: [] }),
+        fetchEnforcementBindings: async () => ({ bindings: [] }),
+        detachEnforcementBinding: async () => {},
+        fetchSecurityCases: async () => ({ data: { items: [], total: 0 } }),
+        fetchLatencyMetrics: async () => ({}),
+      },
+      '../i18n': { useI18n: () => ({ t }), useLocaleTag: () => 'en-US',
+        INTERRUPTION_TYPES: [], interruptionTypeKey: () => null },
+      '../utils/datetime': { formatNs: String },
+      '../constants/policyIds': { CREDENTIAL_POLICY_ID: 'policy' },
+      '../components/CacheDiagnosisPanel': { CacheDiagnosisPanel: () => null },
+    }, driver);
+    const page = driver.render(module.AgentHealthPage).element;
+    const section = findElement(page, (el) => el.type?.name === 'InterruptionSection');
+    assert.ok(section);
+    driver.slots.length = driver._memos.length = driver._callbackCache.length = 0;
+    const intervals = [];
+    const mounted = [];
+    const realSetInterval = global.setInterval;
+    const realClearInterval = global.clearInterval;
+    const render = () => {
+      const result = driver.render(section.type, section.props);
+      result.effects.forEach((effect, index) => {
+        const prev = mounted[index];
+        const deps = effect.__deps;
+        if (prev && deps.length === prev.deps.length
+            && deps.every((v, i) => Object.is(v, prev.deps[i]))) return;
+        prev?.cleanup?.();
+        global.setInterval = (cb) => { intervals.push(cb); return intervals.length; };
+        global.clearInterval = () => {};
+        try { mounted[index] = { deps, cleanup: effect() }; }
+        finally { global.setInterval = realSetInterval; global.clearInterval = realClearInterval; }
+      });
+      return result.element;
+    };
+    const rows = () => {
+      const found = [];
+      const visit = (node) => {
+        if (Array.isArray(node)) return node.forEach(visit);
+        if (!node || typeof node !== 'object') return;
+        if (node.type?.name === 'InterruptionEventRow') found.push(node);
+        visit(node.children);
+      };
+      visit(render());
+      return found;
+    };
+    const event = (id, resolved = false) => ({ interruption_id: id, resolved,
+      severity: 'high', interruption_type: 'loop', occurred_at_ns: 1,
+      call_id: null, detail: null });
+    render();
+    if (!unresolvedOnly) {
+      const checkbox = findElement(render(), (el) => el.type === 'input' && el.props.type === 'checkbox');
+      checkbox.props.onChange({ target: { checked: false } });
+      render();
+    }
+    calls.fetchInterruptions.at(-1).resolve([event('resolved-locally'), event('unrelated')]);
+    await settle();
+    const row = rows().find((el) => el.props.event.interruption_id === 'resolved-locally');
+    assert.ok(row);
+    // Render the real row with independent hook slots, then restore the parent.
+    const parentSlots = driver.slots.slice();
+    driver.slots.length = 0;
+    const rowTree = driver.render(row.type, row.props).element;
+    driver.slots.splice(0, driver.slots.length, ...parentSlots);
+    const resolveButton = findElement(rowTree, (el) => el.type === 'button'
+      && elementText(el).join('') === 'common.resolve');
+    assert.ok(resolveButton);
+    const oldWindow = global.window;
+    global.window = { confirm: () => true };
+    let action;
+    try { action = resolveButton.props.onClick(); }
+    finally { global.window = oldWindow; }
+    assert.deepEqual(calls.resolveInterruption.at(-1).args, ['resolved-locally']);
+    if (refresh === 'filter') {
+      const hours = findElement(render(), (el) => el.type === 'select' && el.props.value === 24);
+      assert.ok(hours);
+      hours.props.onChange({ target: { value: '1' } });
+      if (toggleResolved) {
+        const checkbox = findElement(render(), (el) => el.type === 'input' && el.props.type === 'checkbox');
+        checkbox.props.onChange({ target: { checked: !unresolvedOnly } });
+      }
+      render();
+    } else {
+      intervals.at(-1)();
+    }
+    const oldPoll = calls.fetchInterruptions.at(-1);
+    if (actionOutcome === 'failure') calls.resolveInterruption.at(-1).reject(new Error('fixture action failure'));
+    else calls.resolveInterruption.at(-1).resolve();
+    await action;
+    const replacement = calls.fetchInterruptions.at(-1);
+    const activeUnresolvedOnly = toggleResolved ? !unresolvedOnly : unresolvedOnly;
+    const freshEvents = [event('unrelated'), event('from-fresh-read')];
+    if (!activeUnresolvedOnly) freshEvents.unshift(event('resolved-locally', true));
+    if (actionOutcome === 'success') {
+      assert.notEqual(replacement, oldPoll, 'successful resolve must replace the invalidated read');
+      const params = replacement.args[0];
+      assert.equal(params.resolved, activeUnresolvedOnly ? false : undefined);
+      assert.equal(params.endNs - params.startNs, (refresh === 'filter' ? 1 : 24) * 3600 * 1_000_000_000,
+        'replacement must use the current time filter, even from an older row callback');
+      if (refresh === 'filter') {
+        assert.ok(elementText(render()).join('').includes('common.loading'),
+          'filter loading must wait for replacement data');
+      } else {
+        const immediate = rows().map((el) => el.props.event);
+        assert.ok(!immediate.some((e) => e.interruption_id === 'resolved-locally' && !e.resolved));
+        assert.equal(immediate.some((e) => e.interruption_id === 'resolved-locally' && e.resolved),
+          !activeUnresolvedOnly, 'all-events view must retain the resolved row immediately');
+      }
+      if (replacementFirst) {
+        replacement.resolve(freshEvents);
+        await settle();
+      }
+    } else {
+      assert.equal(replacement, oldPoll, 'failed resolve must not replace a valid read');
+    }
+    if (readOutcome === 'error') oldPoll.reject(new Error('fixture stale read error'));
+    else oldPoll.resolve([event('resolved-locally'), event('unrelated'), event('from-old-poll')]);
+    await settle();
+    if (actionOutcome === 'success' && !replacementFirst) {
+      if (refresh === 'filter') {
+        assert.ok(elementText(render()).join('').includes('common.loading'),
+          'a retired read must not finish replacement loading');
+      } else {
+        assert.ok(!rows().some((el) => el.props.event.interruption_id === 'from-old-poll'));
+      }
+      replacement.resolve(freshEvents);
+      await settle();
+    }
+    const after = rows().map((el) => el.props.event);
+    if (actionOutcome === 'failure') {
+      assert.ok(after.some((e) => e.interruption_id === 'resolved-locally' && !e.resolved));
+      assert.ok(after.some((e) => e.interruption_id === 'from-old-poll'), 'a failed action must not retire a valid read');
+    } else {
+      assert.ok(!after.some((e) => e.interruption_id === 'resolved-locally' && !e.resolved),
+        'an acknowledged resolve must survive an older read');
+      assert.ok(!after.some((e) => e.interruption_id === 'from-old-poll'));
+      assert.ok(after.some((e) => e.interruption_id === 'from-fresh-read'));
+      assert.equal(after.some((e) => e.interruption_id === 'resolved-locally' && e.resolved),
+        !activeUnresolvedOnly, 'all-events view must retain the resolved row');
+    }
+    assert.ok(!elementText(render()).join('').includes('fixture stale read error'));
+    if (refresh === 'filter') {
+      assert.ok(!elementText(render()).join('').includes('common.loading'), 'replacement filter load must settle');
+    }
+    assert.ok(after.some((e) => e.interruption_id === 'unrelated'));
+    intervals.at(-1)();
+    calls.fetchInterruptions.at(-1).resolve([event('new-arrival')]);
+    await settle();
+    assert.deepEqual(rows().map((el) => el.props.event.interruption_id), ['new-arrival']);
+  });
+}
