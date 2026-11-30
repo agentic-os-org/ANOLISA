@@ -3,10 +3,12 @@
 import base64
 import hashlib
 import json
+import os
 import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -323,6 +325,68 @@ class MigrationTests(StoreTestCase):
         )
         self.assertEqual(report["versionsImported"], 1)
         self.assertFalse((orphan / "stale.txt").exists())
+
+    def test_interruption_before_publish_resumes(self) -> None:
+        self._write_embedded(scan_status="pass", versions=2)
+        real_replace = os.replace
+
+        def fail_publish(src, dst):
+            if Path(dst).name == "g000001":
+                raise OSError("simulated crash before atomic publish")
+            return real_replace(src, dst)
+
+        with patch(
+            "agent_sec_cli.skill_ledger.store.os.replace", side_effect=fail_publish
+        ):
+            with self.assertRaises(OSError):
+                migrate_skill_to_central(self.skill_dir, self.backend, store=self.store)
+
+        self.assertTrue((self.skill_dir / ".skill-meta").is_dir())
+        self.assertEqual(self.store.list_identities(), [])
+        if self.store.staging_dir.exists():
+            self.assertEqual(list(self.store.staging_dir.iterdir()), [])
+
+        report = migrate_skill_to_central(
+            self.skill_dir, self.backend, store=self.store
+        )
+        self.assertFalse(report["alreadyMigrated"])
+        self.assertEqual(report["versionsImported"], 2)
+        identity = self.store.plan_identity(self.skill_dir, create=False)
+        assert identity is not None
+        contract = json.loads(
+            (self.store.generation_dir(identity) / "activation.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(contract["target"]["versionId"], "v000002")
+        verified = verify_central_skill(self.skill_dir, self.backend, store=self.store)
+        self.assertTrue(verified["valid"], verified["errors"])
+
+    def test_interruption_after_publish_resumes(self) -> None:
+        self._write_embedded(scan_status="pass")
+        with patch.object(
+            CentralStore,
+            "commit_identity",
+            side_effect=RuntimeError("simulated crash before registration"),
+        ):
+            with self.assertRaises(RuntimeError):
+                migrate_skill_to_central(self.skill_dir, self.backend, store=self.store)
+
+        # Published generation exists but is unregistered; embedded source intact.
+        self.assertTrue((self.skill_dir / ".skill-meta").is_dir())
+        self.assertEqual(self.store.list_identities(), [])
+        plan = self.store.plan_identity(self.skill_dir, create=True)
+        assert plan is not None
+        published = self.store.generation_dir(plan)
+        self.assertTrue((published / "activation.json").is_file())
+
+        report = migrate_skill_to_central(
+            self.skill_dir, self.backend, store=self.store
+        )
+        self.assertFalse(report["alreadyMigrated"])
+        self.assertFalse((self.skill_dir / ".skill-meta").exists())
+        verified = verify_central_skill(self.skill_dir, self.backend, store=self.store)
+        self.assertTrue(verified["valid"], verified["errors"])
 
     def test_verify_detects_tampered_snapshot(self) -> None:
         self._write_embedded(scan_status="pass")
