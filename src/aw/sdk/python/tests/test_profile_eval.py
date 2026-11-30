@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import inspect
 import json
+import sys
 import unittest
 from copy import deepcopy
+from dataclasses import dataclass, replace
 from pathlib import Path
+from types import ModuleType
 from typing import Any
+from unittest.mock import patch
 
 from aw_sdk import AwError
 from aw_sdk._profile_eval import (
@@ -210,6 +214,64 @@ class ProfileFieldsTests(unittest.TestCase):
             call.isolate_input(binding)
         self.assertFalse(hasattr(envelope, "fail_copy"))
         self.assertIs(call.args[0], envelope)
+
+    def test_immutable_model_result_writeback(self) -> None:
+        class BaseModel:
+            def __copy__(self):
+                return replace(self)
+
+            def model_copy(self, *, update):
+                return replace(self, **update)
+
+        @dataclass(frozen=True)
+        class TextContent(BaseModel):
+            __pydantic_fields__ = {"text": None}
+            text: str
+
+        @dataclass(frozen=True)
+        class CallToolResult(BaseModel):
+            __pydantic_fields__ = {"content": None}
+            content: list
+
+        module = ModuleType("pydantic.main")
+        module.BaseModel = BaseModel
+        with patch.dict(sys.modules, {"pydantic.main": module}):
+            call = CallFields(None, False, (), {})
+            slot = field("result.content.0.text")
+            original = CallToolResult([TextContent("sensitive"), TextContent("tail")])
+            updated = call.write_result(slot, original, "masked")
+            self.assertEqual(
+                updated.content, [TextContent("masked"), TextContent("tail")]
+            )
+            self.assertEqual(original.content[0].text, "sensitive")
+            self.assertIsNot(updated.content, original.content)
+            with self.assertRaisesRegex(AwError, "source_profile_field_missing"):
+                call.write_result(field("result.content.2.text"), original, "masked")
+
+            class NonCloneable(TextContent):
+                def __copy__(self):
+                    raise AssertionError("custom copy hook must never run")
+
+            with self.assertRaisesRegex(
+                AwError, "source_profile_field_write_unsupported"
+            ):
+                call.write_result(
+                    slot, CallToolResult([NonCloneable("secret")]), "masked"
+                )
+
+            @dataclass(frozen=True)
+            class Unsupported:
+                text: str
+
+                def model_copy(self, *, update):
+                    raise AssertionError("an unrelated model_copy must never run")
+
+            with self.assertRaisesRegex(
+                AwError, "source_profile_field_write_unsupported"
+            ):
+                call.write_result(
+                    slot, CallToolResult([Unsupported("secret")]), "masked"
+                )
 
     def test_signature_and_raw_argument_forms(self) -> None:
         def invoke(payload: str, *, turn: str | None = None) -> None:

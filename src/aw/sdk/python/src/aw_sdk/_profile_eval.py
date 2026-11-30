@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import operator
 import re
+import sys
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass
@@ -409,7 +410,7 @@ def _read(value: Any, segment: str) -> Any:
 
 
 def _write(value: Any, parts: tuple[str, ...], replacement: Any) -> Any:
-    """Rebuild the path from plain containers without invoking application copy hooks."""
+    """Rebuild stored fields from the leaf up, preserving the original path."""
     if not parts:
         return replacement
     first, *rest = parts
@@ -423,6 +424,32 @@ def _write(value: Any, parts: tuple[str, ...], replacement: Any) -> Any:
         items = list(value)
         items[int(first)] = updated
         return tuple(items) if type(value) is tuple else items
+    # A real model has already loaded pydantic.main. Use its v2 copy contract
+    # only for declared fields; arbitrary application copy hooks are unsupported.
+    base = getattr_static(sys.modules.get("pydantic.main"), "BaseModel", None)
+    if base in type(value).__mro__:
+        cls = type(value)
+        fields = getattr_static(cls, "__pydantic_fields__", None)
+        copy_model = getattr_static(base, "model_copy", None)
+        if (
+            type(fields) is dict
+            and first in fields
+            and callable(copy_model)
+            and getattr_static(value, "model_copy", None) is copy_model
+            and getattr_static(value, "__copy__", None)
+            is getattr_static(base, "__copy__")
+            and getattr_static(cls, "__new__") is getattr_static(base, "__new__")
+        ):
+            try:
+                copied = copy_model(value, update={first: updated})
+            except Exception as error:
+                raise AwError("source_profile_field_write_unsupported") from error
+            if (
+                type(copied) is cls
+                and copied is not value
+                and _read(copied, first) is updated
+            ):
+                return copied
     raise AwError("source_profile_field_write_unsupported")
 
 
