@@ -435,7 +435,9 @@ fn journal_staging_name_shaped_like_a_symlink_is_a_conflict() {
     symlink(&target, &link).unwrap();
 
     let report = fixture.recover();
-    assert_eq!(report.conflicts, vec![link.clone()]);
+    // The contested name is reported at the reserved directory, which is kept
+    // with every entry inside it.
+    assert_eq!(report.conflicts, vec![directories[0].clone()]);
     assert!(
         link.symlink_metadata().is_ok(),
         "recovery must not unlink a symlink that only shares the name"
@@ -615,4 +617,22 @@ fn empty_workspace_without_a_marker_is_retired() {
     assert_eq!((report.committed, report.rolled_back), (0, 1));
     assert!(report.conflicts.is_empty(), "{:?}", report.conflicts);
     assert!(!workspace.exists());
+}
+
+#[test]
+fn empty_workspace_without_a_recorded_identity_is_a_conflict() {
+    let fixture = Fixture::new();
+    fixture.kill("workspace-created", false);
+    let journal = pending(&fixture);
+    let workspace = journal.workspace();
+    assert!(workspace.is_dir(), "the crash left an empty workspace");
+
+    let first = fixture.recover();
+    assert_eq!((first.committed, first.rolled_back), (0, 0));
+    assert_eq!(first.conflicts, vec![workspace.clone()]);
+    assert!(workspace.is_dir(), "an unproven directory is not removed");
+
+    let second = fixture.recover();
+    assert_eq!(second.conflicts, vec![workspace.clone()]);
+    assert!(workspace.is_dir());
 }

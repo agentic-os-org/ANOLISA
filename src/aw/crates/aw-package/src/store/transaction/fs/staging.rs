@@ -1,5 +1,6 @@
 //! Fallback staging keeps a private name until publication so recovery can reclaim it.
 
+use super::claim::{record_conflict, retire_conflict};
 use super::{cstring, directory, from_metadata, link_descriptor, opened, parent, Identity};
 use crate::store::{Error, Result};
 use sha2::{Digest, Sha256};
@@ -104,20 +105,11 @@ fn names_identity(directory: &File, name: &CString, identity: (u64, u64)) -> boo
         && (status.st_dev as u64, status.st_ino as u64) == identity
 }
 
-/// Prefix of durable conflict records: a record names the staging entry that a
-/// replacement took over, so cleanup and recovery keep that entry and report a
-/// conflict instead of reclaiming it.
-const CONFLICT_PREFIX: &str = ".aw-conflict-";
-
 /// Prefix of the transient name a reclaim moves an entry to. The identity the
 /// entry was expected to have and its original name follow, so a later pass can
 /// tell an interrupted reclaim of our own file from a replacement that took the
 /// name even when no record could be written.
 const SCRATCH_PREFIX: &str = ".aw-conflict-reclaim-";
-
-fn conflict_name(name: &CString) -> String {
-    format!("{CONFLICT_PREFIX}{}", name.to_string_lossy())
-}
 
 /// Move-aside name that carries the expected identity and the original name.
 fn scratch_name(name: &CString, expected: (u64, u64)) -> Result<CString> {
@@ -152,70 +144,6 @@ fn parse_scratch(name: &OsStr, owner: &str) -> Option<Scratch> {
         original: cstring(OsStr::new(original)).ok()?,
         expected: (device, inode),
     })
-}
-
-/// Record that `name` changed hands. A record that already exists means the
-/// conflict was reported before, so recording twice is not an error.
-fn record_conflict(directory: &File, _path: &Path, name: &CString) -> Result<()> {
-    #[cfg(test)]
-    super::faults::check_conflict_record(_path)?;
-    let record = conflict_name(name);
-    let mut file = match opened(
-        directory,
-        OsStr::new(&record),
-        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
-        0o600,
-    ) {
-        Ok(file) => file,
-        Err(Error::Io(error)) if error.raw_os_error() == Some(libc::EEXIST) => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    file.write_all(name.to_bytes())?;
-    file.sync_all()?;
-    directory.sync_all()?;
-    Ok(())
-}
-
-/// Drop the record of `name` once the entry under it is provably ours again.
-/// A record is evidence only while the name holds a replacement; leaving it
-/// behind after the occupant went away would keep the entry a conflict forever.
-fn retire_conflict(directory: &File, name: &CString) -> Result<()> {
-    let record = cstring(OsStr::new(&conflict_name(name)))?;
-    if unlink(directory, &record)? {
-        directory.sync_all()?;
-    }
-    Ok(())
-}
-
-/// True when a conflict was recorded for `name`, so it is not ours to reclaim.
-/// Only a missing record counts as absence: an unreadable one leaves the entry
-/// alone, because deleting on a failed lookup is how a replacement is lost.
-pub(super) fn conflicted(directory: &File, path: &Path, name: &CString) -> Result<bool> {
-    #[cfg(test)]
-    super::faults::check_marker_lookup(path)?;
-    let record = cstring(OsStr::new(&conflict_name(name)))?;
-    let mut status: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: record is one child of a live directory and status is writable.
-    if unsafe {
-        libc::fstatat(
-            directory.as_raw_fd(),
-            record.as_ptr(),
-            &mut status,
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    } == 0
-    {
-        return Ok(true);
-    }
-    let error = std::io::Error::last_os_error();
-    match error.raw_os_error() {
-        Some(libc::ENOENT) => Ok(false),
-        _ => Err(Error::Filesystem {
-            operation: "look up a recorded staging conflict",
-            path: path.to_owned(),
-            source: error,
-        }),
-    }
 }
 
 /// Move `from` to `to` without replacing anything; `Ok(false)` when `from` is gone.
@@ -530,9 +458,13 @@ fn verify_contents(file: &File, identity: &Identity) -> Result<()> {
 pub(in crate::store::transaction) fn publish(mut staged: Staged, destination: &Path) -> Result<()> {
     let (parent, name) = parent(destination)?;
     let name = cstring(name)?;
-    verify_contents(&staged.file, &staged.identity)?;
     match staged.fallback.as_mut() {
         Some(staging) => {
+            // The named fallback stays reachable to the account, so re-hash it
+            // before linking. This only catches bytes changed before the check:
+            // a writable descriptor for the same inode can still change them
+            // afterwards.
+            verify_contents(&staged.file, &staged.identity)?;
             // Publish the descriptor whose digest the journal records. Resolving the
             // private name again could promote an inode that replaced it; linkat both
             // binds the held descriptor and keeps the destination exclusive.
@@ -599,17 +531,21 @@ pub(in crate::store::transaction) fn remove_staging(
             continue;
         }
         let name = cstring(name)?;
-        // A symlink, FIFO or directory that copies the generated name is not a
-        // staging file; leave it for the caller's conflict report.
-        let Some(identity) = identity_at(directory, &name)? else {
-            continue;
-        };
-        if conflicted(directory, path, &name)? || !reclaim(directory, path, &name, identity)? {
-            // The name was taken over; keep the entry and report it.
-            cleanup.conflicts.push(entry);
-            continue;
+        // The one ownership question every cleanup path asks: name shape,
+        // regular-file type and a recorded conflict all answer it here.
+        match super::claim::entry(directory, path, &name, owner)? {
+            // The identity the entry was listed under is the one removal
+            // requires, so a name that changed hands keeps its bytes.
+            super::claim::Ownership::Ours(identity) => {
+                if !reclaim(directory, path, &name, identity)? {
+                    cleanup.conflicts.push(entry);
+                    continue;
+                }
+                cleanup.removed.push(entry);
+            }
+            super::claim::Ownership::Conflict => cleanup.conflicts.push(entry),
+            super::claim::Ownership::Gone => continue,
         }
-        cleanup.removed.push(entry);
     }
     if !cleanup.removed.is_empty() {
         directory.sync_all()?;

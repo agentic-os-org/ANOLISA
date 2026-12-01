@@ -133,6 +133,7 @@ fn execute(
     )?;
     prepare::recheck(changes)?;
     fs::mkdir(&entry.workspace(), 0o700)?;
+    journal::checkpoint("workspace-created");
     entry.workspace_identity = Some(fs::directory_identity(&entry.workspace())?);
     // The journal records the nonce before the marker exists, so a crash in
     // this window leaves an empty workspace; afterwards the marker name carries

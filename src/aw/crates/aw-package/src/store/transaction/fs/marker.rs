@@ -1,9 +1,8 @@
 //! Workspace ownership marker: only the transaction that recorded the nonce may
 //! reclaim the workspace.
 
-use super::staging::{
-    conflicted, identity_at, reclaim, regular, restore_scratch, staging_name, unlink,
-};
+use super::claim::{empty_workspace, entry as claim_entry, identity_matches, Ownership};
+use super::staging::{reclaim, regular, restore_scratch, staging_name, unlink};
 use super::{cstring, directory, entries_in, identity_of, opened, rmdir};
 use crate::store::Result;
 use sha2::{Digest, Sha256};
@@ -100,7 +99,7 @@ pub(in crate::store::transaction) fn clear_workspace(
     expected: Option<(u64, u64)>,
 ) -> Result<bool> {
     let actual = identity_of(directory)?;
-    if expected.is_some_and(|(dev, ino)| (actual.dev, actual.ino) != (dev, ino)) {
+    if !identity_matches((actual.dev, actual.ino), expected) {
         // A different directory sits at the path now; keep it and its entries.
         return Ok(false);
     }
@@ -137,10 +136,10 @@ pub(in crate::store::transaction) fn clear_workspace(
         // An empty workspace holds no bytes, but `rmdir` can only compare the
         // inode the caller recorded: without one the directory at the path may
         // be a replacement, so it stays and no name is moved.
-        return match expected {
-            Some((dev, ino)) if (actual.dev, actual.ino) == (dev, ino) => {
-                rmdir(workspace, Some(&actual))
-            }
+        return match empty_workspace((actual.dev, actual.ino), expected) {
+            // Only a recorded identity that still matches proves the empty
+            // directory at the path is the one this transaction created.
+            Ownership::Ours(_) => rmdir(workspace, Some(&actual)),
             _ => Ok(false),
         };
     }
@@ -152,15 +151,15 @@ pub(in crate::store::transaction) fn clear_workspace(
         };
         if staging_name(name, owner) {
             let name = cstring(name)?;
-            let Some(identity) = identity_at(directory, &name)? else {
-                return Ok(false);
-            };
-            if conflicted(directory, workspace, &name)? {
-                // A recorded conflict means the name belongs to a replacement;
+            match claim_entry(directory, workspace, &name, owner)? {
+                // Recovery keeps the listed identity, so a name that changes
+                // hands between this scan and the reclaim keeps its bytes.
+                Ownership::Ours(identity) => staging.push((name, identity)),
+                // A recorded conflict, a non-regular entry or a foreign name:
                 // the workspace keeps its evidence and recovery reports it.
-                return Ok(false);
+                Ownership::Conflict => return Ok(false),
+                Ownership::Gone => continue,
             }
-            staging.push((name, identity));
         } else if marker.is_none()
             && workspace_marker_nonce(name)
                 .is_some_and(|nonce| workspace_nonce_matches(recorded, &nonce))

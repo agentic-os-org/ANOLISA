@@ -1,3 +1,4 @@
+use super::super::claim::{conflict_name, record_conflict};
 use super::super::{
     after_publishing_link, fail_conflict_record, fail_marker_lookup, fail_staging_sync,
     fail_staging_write, fail_tmpfile,
@@ -441,4 +442,65 @@ fn restoring_our_own_entry_retires_a_stale_record() {
         vec![name],
         "the restored entry is ours to reclaim again"
     );
+}
+
+#[test]
+fn a_conflict_record_occupied_by_another_file_is_never_taken_over() {
+    let (_root, parent) = staging_directory();
+    let directory = std::fs::File::open(&parent).expect("directory");
+    let _fallback = fail_tmpfile();
+    let staged = write_bytes(&parent, "txn", b"staged bytes", 0o644).expect("staged");
+    let name = std::fs::read_dir(&parent)
+        .expect("entries")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name())
+        .find(|name| name.to_string_lossy().starts_with(".aw-staging-txn-"))
+        .expect("staging name");
+    let record = parent.join(format!(".aw-conflict-{}", name.to_string_lossy()));
+    std::fs::write(&record, b"foreign record").expect("occupant");
+
+    let error = record_conflict(
+        &directory,
+        &parent,
+        &cstring(name.as_os_str()).expect("name"),
+    )
+    .expect_err("occupied record");
+    assert!(
+        matches!(&error, Error::Invalid(message) if message.contains("occupied by another file")),
+        "unexpected error: {error}"
+    );
+    assert_eq!(std::fs::read(&record).expect("occupant"), b"foreign record");
+    drop(staged);
+}
+
+#[test]
+fn restoring_our_entry_leaves_a_foreign_conflict_record_alone() {
+    let (_root, parent) = staging_directory();
+    let directory = std::fs::File::open(&parent).expect("directory");
+    let _fallback = fail_tmpfile();
+    let staged = write_bytes(&parent, "txn", b"staged bytes", 0o644).expect("staged");
+    let name = std::fs::read_dir(&parent)
+        .expect("entries")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name())
+        .find(|name| name.to_string_lossy().starts_with(".aw-staging-txn-"))
+        .expect("staging name");
+    let original = cstring(name.as_os_str()).expect("name");
+    let record = parent.join(conflict_name(&original));
+    std::fs::write(&record, b"foreign record").expect("occupant");
+    let aside = parent.join(
+        scratch_name(&original, (staged.identity.dev, staged.identity.ino))
+            .expect("scratch")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    std::fs::rename(parent.join(&name), &aside).expect("move aside");
+    drop(staged);
+
+    restore_scratch(&directory, &parent, "txn").expect("restore");
+    assert_eq!(
+        std::fs::read(parent.join(&name)).expect("restored"),
+        b"staged bytes"
+    );
+    assert_eq!(std::fs::read(&record).expect("occupant"), b"foreign record");
 }

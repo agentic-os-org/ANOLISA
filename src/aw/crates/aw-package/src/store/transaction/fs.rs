@@ -1,10 +1,12 @@
 //! Descriptor-relative mutation refuses symlinks and never overwrites an unclaimed file.
 
 use aw_exec::PackageLock;
+mod claim;
 #[cfg(test)]
 mod faults;
 mod marker;
 mod staging;
+pub(super) use claim::{empty_workspace, Ownership};
 #[cfg(test)]
 pub(super) use faults::{
     after_publishing_link, check_workspace, fail_conflict_record, fail_database_sync,

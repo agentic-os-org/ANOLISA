@@ -283,10 +283,19 @@ pub(super) fn finish(
                 // recorded a different device or inode the path now belongs to a
                 // replacement and is reported instead of removed.
                 let actual = fs::identity_of(&held)?;
-                let ours = entry.workspace_identity.as_ref().is_none_or(|recorded| {
-                    recorded.dev == actual.dev && recorded.ino == actual.ino
-                });
-                ours && fs::rmdir(&workspace, Some(&actual))?
+                // The same ownership rule as every other cleanup path: an empty
+                // directory is retired only when the journal recorded this exact
+                // device and inode, and is reported otherwise.
+                match fs::empty_workspace(
+                    (actual.dev, actual.ino),
+                    entry
+                        .workspace_identity
+                        .as_ref()
+                        .map(|identity| (identity.dev, identity.ino)),
+                ) {
+                    fs::Ownership::Ours(_) => fs::rmdir(&workspace, Some(&actual))?,
+                    _ => false,
+                }
             } else if let Some(recorded) = entry.workspace_nonce.as_deref() {
                 #[cfg(test)]
                 fs::check_workspace();
