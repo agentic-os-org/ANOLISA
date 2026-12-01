@@ -258,7 +258,8 @@ impl Judge {
             let (send, receive) = mpsc::sync_channel(1);
             std::thread::spawn(move || {
                 let max_tokens = judge_max_tokens(client.model());
-                let _ = send.send(client.messages(&system, &user, max_tokens, high, timeout));
+                let _ =
+                    send.send(client.streaming_messages(&system, &user, max_tokens, high, timeout));
             });
             receive
         })
