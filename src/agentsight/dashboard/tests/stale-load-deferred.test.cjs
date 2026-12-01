@@ -1551,6 +1551,17 @@ for (const [ebpfFails, logsFail] of [[false, false], [true, false], [false, true
       first_user_message: 'retained log prompt',
     }];
     const load = () => driver.render(page).callbacks[0]();
+    const initialLoad = load();
+    const initialSessionCall = calls.fetchSessions.at(-1);
+    const initialLogCall = calls.fetchTrajectories.at(-1);
+    assert.equal(initialLogCall.args[0], 1000);
+    assert.equal(initialLogCall.args[1], initialSessionCall.args[0]);
+    assert.equal(initialLogCall.args[2], initialSessionCall.args[1]);
+    assert.ok(initialLogCall.args[1] < initialLogCall.args[2]);
+    initialSessionCall.resolve([]);
+    initialLogCall.resolve([]);
+    await initialLoad;
+
     const respond = (failEbpf, failLogs) => {
       const sessionCall = calls.fetchSessions.at(-1);
       const logCall = calls.fetchTrajectories.at(-1);
