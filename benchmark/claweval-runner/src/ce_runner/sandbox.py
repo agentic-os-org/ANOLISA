@@ -112,6 +112,21 @@ def collect_env_snapshot(sandbox_url: str, task_data: dict) -> dict:
     return snapshot
 
 
+def attach_local_grader_files(env_snapshot: dict, task_def, task_dir: str) -> None:
+    """Populate host-side local grader files into *env_snapshot* before saving."""
+    if not (hasattr(task_def, "local_grader_files") and task_def.local_grader_files):
+        return
+    task_root = Path(task_dir)
+    for rel_path in task_def.local_grader_files:
+        local_path = task_root / rel_path
+        if local_path.exists():
+            content = base64.b64encode(local_path.read_bytes()).decode()
+            env_snapshot[f"local_file:{rel_path}"] = {
+                "encoding": "base64",
+                "content": content,
+            }
+
+
 def save_env_snapshot(snapshot: dict, trace_path: str, task_id: str) -> str:
     """Save env_snapshot to JSON file alongside the trace. Returns the JSON path."""
     if not snapshot:
@@ -213,28 +228,28 @@ def execute_task_sandbox(task_yaml: str, task_dir: str, trace_dir: str,
             if task_def.sandbox_grader_files and n_grader < len(task_def.sandbox_grader_files):
                 log(f"  [WARNING] inject_grader_files: only {n_grader}/{len(task_def.sandbox_grader_files)} files injected")
 
-            # --- Collect env snapshot before destroying container ---
+            # --- Collect env snapshot + host local grader files before destroying container ---
             env_snapshot = collect_env_snapshot(sandbox_url, task_data)
+            attach_local_grader_files(env_snapshot, task_def, task_dir)
             # Use a temp path for snapshot (will be updated with actual trace path later)
             snapshot_stem = f"{task_id}_{os.urandom(4).hex()}"
             temp_trace_path = os.path.join(trace_dir, f"{snapshot_stem}.jsonl")
             env_snapshot_path = save_env_snapshot(env_snapshot, temp_trace_path, task_id)
 
-            # Read local grader files from host
-            if hasattr(task_def, "local_grader_files") and task_def.local_grader_files:
-                task_root = Path(task_dir)
-                for rel_path in task_def.local_grader_files:
-                    local_path = task_root / rel_path
-                    if local_path.exists():
-                        content = base64.b64encode(local_path.read_bytes()).decode()
-                        env_snapshot[f"local_file:{rel_path}"] = {
-                            "encoding": "base64",
-                            "content": content,
-                        }
-                # Re-save with local files
-                if env_snapshot_path:
-                    with open(env_snapshot_path, "w") as f:
-                        json.dump(env_snapshot, f, indent=2, ensure_ascii=False)
+            # Pre-fetch mock-service audit data BEFORE finally stops mock services.
+            audit_data_path = ""
+            try:
+                from .session_trace_converter import fetch_audit_data
+                audit = fetch_audit_data(task_data)
+                if audit:
+                    audit_dir = os.path.join(trace_dir, "audit_snapshots")
+                    os.makedirs(audit_dir, exist_ok=True)
+                    audit_data_path = os.path.join(audit_dir, f"{snapshot_stem}.json")
+                    with open(audit_data_path, "w", encoding="utf-8") as af:
+                        json.dump(audit, af, indent=2, ensure_ascii=False)
+                    log(f"  [audit] saved {list(audit.keys())} -> {audit_data_path}")
+            except Exception as audit_exc:
+                log(f"  [audit] WARN: failed to pre-fetch audit data: {audit_exc}")
 
         finally:
             cleanup_mock_services()
@@ -245,6 +260,7 @@ def execute_task_sandbox(task_yaml: str, task_dir: str, trace_dir: str,
             "session_file": session_file,
             "session_id": session_id,
             "env_snapshot_path": env_snapshot_path,
+            "audit_data_path": audit_data_path,
         }
 
     except Exception as e:

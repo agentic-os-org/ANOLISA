@@ -45,8 +45,8 @@ from .parallel import (PORT_STRIDE, cleanup_parallel_workers,
                        reset_services_with_offset,
                        setup_parallel_workers, start_mock_services_with_offset)
 from .preflight import find_missing_fixtures, run_preflight_checks
-from .sandbox import (collect_env_snapshot, convert_and_grade_sandbox,
-                      save_env_snapshot)
+from .sandbox import (attach_local_grader_files, collect_env_snapshot,
+                      convert_and_grade_sandbox, save_env_snapshot)
 from .session_trace_converter import fetch_audit_data
 
 
@@ -496,27 +496,14 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
                 n_grader = runner.inject_grader_files(handle, task_def,
                                                       task_dir=task_dir)
 
-                # Collect env_snapshot from sandbox container
+                # Collect env_snapshot from sandbox container + host local grader files
                 task_data = load_task_yaml(task_yaml)
                 env_snapshot = collect_env_snapshot(slot["sandbox_url"], task_data)
+                attach_local_grader_files(env_snapshot, task_def, task_dir)
 
                 snapshot_stem = f"{task_id}_t{trial}_{os.urandom(4).hex()}"
                 temp_trace_path = os.path.join(trace_dir, f"{snapshot_stem}.jsonl")
                 env_snapshot_path = save_env_snapshot(env_snapshot, temp_trace_path, task_id)
-
-                # Read local grader files
-                if hasattr(task_def, "local_grader_files") and task_def.local_grader_files:
-                    task_root = Path(task_dir)
-                    for rel_path in task_def.local_grader_files:
-                        local_path = task_root / rel_path
-                        if local_path.exists():
-                            content = base64.b64encode(local_path.read_bytes()).decode()
-                            env_snapshot[f"local_file:{rel_path}"] = {
-                                "encoding": "base64", "content": content,
-                            }
-                    if env_snapshot_path:
-                        with open(env_snapshot_path, "w") as f:
-                            json.dump(env_snapshot, f, indent=2, ensure_ascii=False)
 
                 # ── Fetch audit data NOW while mock services still hold
                 # this trial's state.  If we defer to the grading phase the
