@@ -295,6 +295,39 @@ test('a malformed export falls back to a valid collected document and validates 
   }
 });
 
+test('a captured export server error falls back to a valid collected document', async () => {
+  const page = viewer();
+  page.load();
+  page.requests[0].reject(Object.assign(new Error('GenAI store unavailable'), { status: 500 }));
+  await new Promise(setImmediate);
+  assert.equal(page.requests[1]?.kind, 'collected');
+  page.requests[1].resolve(document());
+  await new Promise(setImmediate);
+  assert.equal(page.session(), 'fixture');
+  assert.equal(page.error(), undefined);
+});
+
+test('a captured export server error remains visible when the collected copy is absent', async () => {
+  const page = viewer();
+  page.load();
+  page.requests[0].reject(Object.assign(new Error('GenAI store unavailable'), { status: 500 }));
+  await new Promise(setImmediate);
+  assert.equal(page.requests[1]?.kind, 'collected');
+  page.requests[1].reject(Object.assign(new Error('not found'), { status: 404 }));
+  await new Promise(setImmediate);
+  assert.equal(page.session(), undefined);
+  assert.equal(page.error(), 'GenAI store unavailable');
+});
+
+test('authorization failures do not fall back to the collected endpoint', async () => {
+  const page = viewer();
+  page.load();
+  page.requests[0].reject(Object.assign(new Error('unauthorized'), { status: 401 }));
+  await new Promise(setImmediate);
+  assert.equal(page.requests[1], undefined);
+  assert.equal(page.error(), 'unauthorized');
+});
+
 test('embedded document identities survive validation and render in the actual graph', () => {
   const data = document({ subagent_trajectories: [document({ session_id: 'child', trajectory_id: 'child/id', agent: { name: 'agentsight-opt:child', version: '1' }, steps: [] })] });
   const page = viewer();
