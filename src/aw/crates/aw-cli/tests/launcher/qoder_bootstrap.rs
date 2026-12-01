@@ -350,3 +350,86 @@ fn shared_profile_owners_reject_missing_stale_and_cross_owner_locators() {
             .to_string_lossy()
             .starts_with("native-")));
 }
+
+#[test]
+fn single_use_approval_requires_a_supported_native_source() {
+    for (event, diagnostic) in [
+        (
+            "tool.before",
+            "requested effect is not supported by the implementation and Adapter",
+        ),
+        (
+            "permission.request",
+            "Adapter evidence lacks an enabled event",
+        ),
+    ] {
+        let fixture = Fixture::new();
+        let mut document = fixture.document();
+        fixture.provider(&mut document);
+        document["spec"]["events"] = if event == "permission.request" {
+            json!({event: {"enabled": true, "steps": []}})
+        } else {
+            json!({event: {"enabled": true, "steps": [{
+                "id":"confirm","provider":"policy","operation":"check",
+                "effects":["ask"],"on_error":"block"
+            }]}})
+        };
+        let service = Service::start(&fixture, &document);
+
+        for args in [vec!["-p"], vec![]] {
+            let output = fixture.run(fixture.launch(&args, None));
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                !output.status.success() && stderr.contains(diagnostic),
+                "{stderr}"
+            );
+            assert!(!fixture.root.join("started-one").exists());
+        }
+
+        let (native, pid) = super::attachment::native(&fixture);
+        let output = super::attachment::install(&fixture, pid, false);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && stderr.contains(diagnostic),
+            "{stderr}"
+        );
+        send_action(&fixture.root, 0, "stop");
+        assert!(native.finish().status.success());
+        fs::remove_file(fixture.root.join("attach-command-0.json")).unwrap();
+
+        setup(&fixture, false);
+        let mut command = native_command(&fixture);
+        command
+            .args(["-p", "fixture"])
+            .current_dir(&fixture.root)
+            .env("HOME", fixture.root.join("home"))
+            .env("FAKE_ROOT", &fixture.root)
+            .env("FAKE_NATIVE_START", "1");
+        let process = Process::spawn(&fixture, command);
+        let callbacks = wait(&fixture.root.join("native-start.json"));
+        assert!(
+            callbacks
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|call| call["code"] == 2
+                    && call["stderr"].as_str().unwrap().contains(diagnostic)),
+            "{callbacks}"
+        );
+        let prompt = action(&fixture, 0, "turn");
+        assert!(
+            prompt
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|call| call["code"] == 2),
+            "{prompt}"
+        );
+        assert!(!fixture.root.join("model-dispatch-0.json").exists());
+        send_action(&fixture.root, 1, "stop");
+        assert!(process.finish().status.success());
+        setup(&fixture, true);
+        assert!(!fixture.root.join("qoder-version-describe.txt").exists());
+        service.released(&fixture);
+    }
+}

@@ -1355,6 +1355,10 @@
     "agentscope-session-start": {
       "target": "aw-adapter/lib/aw_adapter",
       "test": "adapters::agentscope::tests::session_start_uses_first_native_reply_identity"
+    },
+    "qoder-cli-approval-admission": {
+      "target": "aw-cli/test/launcher",
+      "test": "qoder_bootstrap::single_use_approval_requires_a_supported_native_source"
     }
   },
   "agents": {
@@ -1883,7 +1887,8 @@
         "security-retry",
         "scope-native-skips",
         "coverage-native-identity",
-        "input-rewrite"
+        "input-rewrite",
+        "qoder-cli-approval-admission"
       ],
       "tokenless": [
         "final-replacement",
