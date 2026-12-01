@@ -386,3 +386,59 @@ fn marker_lookup_error_preserves_the_entry() {
         b"kept"
     );
 }
+
+#[test]
+fn publish_rejects_content_written_after_staging() {
+    let (_root, parent) = staging_directory();
+    let _fallback = fail_tmpfile();
+    let staged = write_bytes(&parent, "txn", b"staged bytes", 0o644).expect("staging");
+    let name = entries(&parent)
+        .into_iter()
+        .find(|path| {
+            path.file_name()
+                .is_some_and(|name| staging_name(name, "txn"))
+        })
+        .expect("a named staging file");
+    std::fs::write(&name, b"altered bytes").expect("rewrite the staging file in place");
+    let error = publish(staged, &parent.join("published"))
+        .expect_err("rewritten bytes must not be published");
+    assert!(
+        matches!(error, Error::Invalid(ref message) if message.contains("content changed")),
+        "unexpected error: {error:?}"
+    );
+    assert!(!parent.join("published").exists());
+}
+
+#[test]
+fn restoring_our_own_entry_retires_a_stale_record() {
+    let (_root, parent) = staging_directory();
+    let _fallback = fail_tmpfile();
+    let staged = write_bytes(&parent, "txn", b"payload", 0o644).expect("staging");
+    let name = entries(&parent).into_iter().next().expect("staging name");
+    let original = cstring(name.file_name().expect("staging file name")).expect("cstring");
+    let scratch = scratch_name(&original, (staged.identity.dev, staged.identity.ino))
+        .expect("move-aside name");
+    let directory = directory(&parent).expect("staging directory");
+    std::fs::rename(&name, parent.join(scratch.to_string_lossy().as_ref()))
+        .expect("interrupted move-aside");
+    record_conflict(&directory, &parent, &original).expect("record");
+    drop(staged);
+
+    restore_scratch(&directory, &parent, "txn").expect("restore");
+
+    assert!(
+        name.exists(),
+        "our own entry must be back under its generated name"
+    );
+    assert!(
+        !parent.join(conflict_name(&original)).exists(),
+        "a record must not outlive the occupant it described"
+    );
+    assert_eq!(
+        remove_staging(&directory, &parent, "txn")
+            .expect("cleanup")
+            .removed,
+        vec![name],
+        "the restored entry is ours to reclaim again"
+    );
+}

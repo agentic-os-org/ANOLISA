@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use std::{
     ffi::{CString, OsStr},
     fs::File,
-    io::Write,
+    io::{Read, Seek, SeekFrom, Write},
     os::fd::{AsRawFd, FromRawFd},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
@@ -176,6 +176,17 @@ fn record_conflict(directory: &File, _path: &Path, name: &CString) -> Result<()>
     Ok(())
 }
 
+/// Drop the record of `name` once the entry under it is provably ours again.
+/// A record is evidence only while the name holds a replacement; leaving it
+/// behind after the occupant went away would keep the entry a conflict forever.
+fn retire_conflict(directory: &File, name: &CString) -> Result<()> {
+    let record = cstring(OsStr::new(&conflict_name(name)))?;
+    if unlink(directory, &record)? {
+        directory.sync_all()?;
+    }
+    Ok(())
+}
+
 /// True when a conflict was recorded for `name`, so it is not ours to reclaim.
 /// Only a missing record counts as absence: an unreadable one leaves the entry
 /// alone, because deleting on a failed lookup is how a replacement is lost.
@@ -280,6 +291,11 @@ pub(super) fn restore_scratch(directory: &File, path: &Path, owner: &str) -> Res
             // entry gets its name back; a record that cannot be written leaves
             // the name here, where the encoded identity keeps it foreign.
             record_conflict(directory, path, &scratch.original)?;
+        } else {
+            // The move-aside still holds our file. A record left behind by an
+            // earlier occupant must not keep it a conflict after that occupant
+            // went away, so it is retired before the name comes back.
+            retire_conflict(directory, &scratch.original)?;
         }
         match rename_noreplace(directory, &scratch.name, &scratch.original, path) {
             Ok(_) => {}
@@ -486,9 +502,35 @@ fn named_anonymous(directory: &File, parent: &Path, owner: &str) -> Result<(File
     })
 }
 
+/// Require the held file to still hash to the digest staged with it. The
+/// fallback name stays reachable to the account that owns it, so a process
+/// could rewrite the bytes in place without changing the file's identity.
+fn verify_contents(file: &File, identity: &Identity) -> Result<()> {
+    let mut file = file.try_clone()?;
+    file.seek(SeekFrom::Start(0))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    let digest = format!("{:x}", hasher.finalize());
+    if digest != identity.sha256 {
+        return Err(Error::Invalid(format!(
+            "staging file content changed after it was staged: expected {}, found {}",
+            identity.sha256, digest
+        )));
+    }
+    Ok(())
+}
+
 pub(in crate::store::transaction) fn publish(mut staged: Staged, destination: &Path) -> Result<()> {
     let (parent, name) = parent(destination)?;
     let name = cstring(name)?;
+    verify_contents(&staged.file, &staged.identity)?;
     match staged.fallback.as_mut() {
         Some(staging) => {
             // Publish the descriptor whose digest the journal records. Resolving the

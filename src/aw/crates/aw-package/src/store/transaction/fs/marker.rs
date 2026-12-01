@@ -134,9 +134,15 @@ pub(in crate::store::transaction) fn clear_workspace(
     restore_scratch(directory, workspace, owner)?;
     let entries = entries_in(directory, workspace)?;
     if entries.is_empty() {
-        // A crash may interrupt cleanup after the marker is retired; an empty
-        // workspace holds no bytes, and `rmdir` still checks the inode.
-        return rmdir(workspace, Some(&actual));
+        // An empty workspace holds no bytes, but `rmdir` can only compare the
+        // inode the caller recorded: without one the directory at the path may
+        // be a replacement, so it stays and no name is moved.
+        return match expected {
+            Some((dev, ino)) if (actual.dev, actual.ino) == (dev, ino) => {
+                rmdir(workspace, Some(&actual))
+            }
+            _ => Ok(false),
+        };
     }
     let mut staging = Vec::new();
     let mut marker = None;
@@ -303,5 +309,29 @@ mod tests {
             "no name may move before the marker type is checked"
         );
         assert!(!staged.exists());
+    }
+
+    #[test]
+    fn clear_workspace_retires_an_empty_directory_only_with_a_recorded_identity() {
+        use std::os::unix::fs::MetadataExt;
+
+        let (_root, workspace) = workspace_directory();
+        let directory = std::fs::File::open(&workspace).expect("workspace");
+        assert!(
+            !clear_workspace(&directory, &workspace, "txn", &"3".repeat(64), None).unwrap(),
+            "an empty directory without a recorded identity is not proven ours"
+        );
+        assert!(workspace.exists());
+
+        let metadata = std::fs::metadata(&workspace).expect("workspace metadata");
+        assert!(clear_workspace(
+            &directory,
+            &workspace,
+            "txn",
+            &"3".repeat(64),
+            Some((metadata.dev(), metadata.ino()))
+        )
+        .unwrap());
+        assert!(!workspace.exists());
     }
 }
