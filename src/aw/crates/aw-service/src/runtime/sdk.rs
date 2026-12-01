@@ -252,12 +252,12 @@ impl Runtime {
         };
         let mut reply = json!({"code":code,"stdout":output.stdout,"stderr":diagnostics});
         if let Some(directive) = directive {
-            if directive["type"] == "replace_input" {
-                if let Some(raw) = replacement_json {
-                    reply["replacement_json"] = raw;
-                }
-            }
             reply["directive"] = directive;
+        }
+        if reply["directive"]["type"] == "replace_input" || native.get("raw_input_json").is_some() {
+            if let Some(raw) = replacement_json {
+                reply["replacement_json"] = raw;
+            }
         }
         Ok(reply)
     }

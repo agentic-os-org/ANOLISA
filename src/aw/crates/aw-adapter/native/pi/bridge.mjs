@@ -3,7 +3,7 @@ import { run } from "./transport.mjs";
 import { modelProducer } from "./producer.mjs";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { readFileSync, writeFileSync, renameSync, unlinkSync } from "node:fs";
+import { realpathSync, readFileSync, writeFileSync, renameSync, unlinkSync } from "node:fs";
 
 export function configuration(config = JSON.parse(readFileSync(process.env.AW_NATIVE_CONFIG, "utf8"))) {
   for (const key of ["executable", "binding", "ready_path", "ready_token"]) {
@@ -65,24 +65,26 @@ function identifier(value, label) {
   return value;
 }
 
-async function invoke(config, hook, payload, signal) {
+async function invoke(config, hook, payload, signal, verify) {
   const input = Buffer.from(JSON.stringify(payload));
   if (input.length > 1024 * 1024) throw new Error("native_input_limit");
   if (signal?.aborted) throw new Error("callback_aborted");
   // A scoped invoke can await before encoding. Bind replacement validation and
   // adoption to the same wire snapshot even if the tool retains its result.
   if (hook.event === "tool.after" && hook.step === config.replacement_step)
-    payload = JSON.parse(input);
+    payload = { ...JSON.parse(input), tool_call: payload.tool_call };
   const response = config.scope
     ? (hook.event === "session.end"
         ? await config.scope.command("invoke", {
             scope: config.scope.handle, native_input: input.toString("utf8"),
           }, hook.budget_ms + 3000, hook)
-        : await config.scope.invoke(hook, payload, signal))
+        : await config.scope.invoke(hook, payload, signal, verify))
     : await run(config.executable, ["hook", "--adapter", "pi", "--binding", config.binding,
         "--event", hook.event, "--step", hook.step, "--on-error", hook.on_error],
         input, hook.budget_ms + 3000, signal);
   const { code, stdout } = response;
+  if (verify && code === 2 && response.reasonCode)
+    return { block: true, reason: response.reasonCode };
   if (code !== 0) throw new Error(`callback_exit_${code}`);
   let directive;
   try { directive = stdout.length ? JSON.parse(stdout.toString("utf8")) : {}; }
@@ -106,6 +108,10 @@ async function invoke(config, hook, payload, signal) {
       (hook.event !== "tool.before" ||
        Object.keys(directive).length !== 1 || !directive.aw_updated_input || typeof directive.aw_updated_input !== "object" ||
        Array.isArray(directive.aw_updated_input))) throw new Error("invalid_pi_input_replacement");
+  if (verify && directive.aw_updated_input) {
+    // Bind the ledger to Provider number tokens as well as Pi's executable projection.
+    directive.wireInput = config.scope.approvalInput(response.replacementJson, directive.aw_updated_input);
+  }
   if (Object.hasOwn(directive, "aw_withheld") &&
       (hook.event !== "tool.after" || hook.on_error !== "withhold_result" ||
        directive.aw_withheld !== true || Object.keys(directive).length !== 1))
@@ -182,10 +188,11 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
   const previousAfter = agent.afterToolCall;
   const active = new Map();
   const checkedResults = new Map();
-  const producer = scope ? modelProducer(scope) : null;
   const beforeRoutes = config.hooks.filter(
     (hook) => hook.event === "tool.before",
   );
+  const askRoutes = beforeRoutes.filter(hook => hook.ask);
+  const producer = scope ? modelProducer(scope, askRoutes.length > 0) : null;
   const inputRoute = beforeRoutes.find(hook => hook.replace_input);
   const afterRoutes = config.hooks.filter(
     (hook) => hook.event === "tool.after",
@@ -194,15 +201,16 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
   const previousEvents = agent.processEvents;
   if (strict && typeof previousEvents !== "function")
     throw new Error("AW strict Pi output requires the native event dispatch seam");
-  const evaluate = async (routes, payload, signal, rewrite = false) => {
+  const evaluate = async (routes, payload, signal, rewrite = false, verify) => {
     let withhold = false;
     for (const hook of routes) {
       try {
-        const directive = await invoke(config, hook, payload, signal);
+        const directive = await invoke(config, hook, payload, signal, verify);
+        verify?.();
         if (directive.aw_updated_input) {
           // Service publishes checked arguments on the final callback, including early rewrites.
           if (!rewrite || hook !== routes.at(-1)) throw new Error("invalid_pi_input_replacement");
-          return { input: directive.aw_updated_input };
+          return { input: directive.aw_updated_input, wireInput: directive.wireInput };
         }
         if (directive.aw_withheld) { withhold = true; continue; }
         if (Object.hasOwn(directive, "aw_replacement"))
@@ -257,28 +265,47 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
   };
   let before = async function (context, signal) {
     config.scope?.checkExecution();
-    producer?.claim(context);
+    const raw = producer?.claim(context);
     const toolName = identifier(context.toolCall.name, "tool name");
     const rewrite = inputRoute && matchesTool(inputRoute.event_tools, toolName) &&
       matchesTool(inputRoute.step_tools, toolName);
     const postPermission = rewrite && inputRoute.post_permission === true;
+    const approval = askRoutes.some(hook => matchesTool(hook.event_tools, toolName) &&
+      matchesTool(hook.step_tools, toolName));
     const unsupportedHandoff = postPermission && !isBoundBuiltin(session, context, toolName);
     const earlyRewrite = rewrite && !postPermission;
-    let original = earlyRewrite ? undefined : await nativeBefore(context, signal, postPermission);
+    const call = identifier(context.toolCall.id, "tool call id");
+    const sessionId = identifier(session.sessionManager.getSessionId(), "session id");
+    const args = approval ? structuredClone(context.args) : undefined;
+    const approvedExecute = approval && session._toolRegistry?.get(toolName)?.execute;
+    const checkApproval = () => {
+      signal?.throwIfAborted();
+      config.scope.checkExecution();
+      if (toolName !== "bash" || !isBoundBuiltin(session, context, toolName) ||
+          approvedExecute !== session._toolRegistry.get(toolName)?.execute ||
+          context.toolCall.id !== call || context.toolCall.name !== toolName ||
+          (context.assistantMessage && !context.assistantMessage.content.includes(context.toolCall)) ||
+          session.sessionManager.getSessionId() !== sessionId ||
+          session.extensionRunner.createContext().cwd !== cwd || realpathSync(cwd) !== cwd ||
+          !isDeepStrictEqual(args, context.args) || !isDeepStrictEqual(args, context.toolCall.arguments))
+        throw new Error("Pi approval snapshot changed or the tool is not the built-in Bash");
+    };
+    let wireInput;
+    if (approval) {
+      checkApproval();
+      wireInput = scope.approvalInput(raw, args);
+    }
+    let original = earlyRewrite ? undefined : await nativeBefore(context, signal, postPermission || approval);
     if (original?.block) return original;
     if (unsupportedHandoff)
       return { block: true, reason: "AW execution handoff requires a bound Pi built-in tool" };
-    const call = identifier(context.toolCall.id, "tool call id");
     const identity = {
       invocation_id: scope ? call : randomUUID(),
-      session_id: identifier(
-        session.sessionManager.getSessionId(),
-        "session id",
-      ),
+      session_id: sessionId,
       tool_call: {
         id: call,
         name: toolName,
-        input: JSON.parse(JSON.stringify(context.args)),
+        input: wireInput ?? JSON.parse(JSON.stringify(context.args)),
       },
     };
     if (active.has(call))
@@ -289,18 +316,23 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
       await config.scope.register(identity.invocation_id, identity.tool_call.name, identity.tool_call.input);
     const denied = await evaluate(
       beforeRoutes,
-      { ...identity, event: "tool.before" },
+      { ...identity, event: "tool.before", ...(approval && { raw_input_json: raw, cwd }) },
       signal,
       rewrite,
+      approval ? checkApproval : undefined,
     );
     if (denied?.block) {
       if (config.scope) await config.scope.finish(identity.invocation_id);
       return denied;
     }
+    if (approval) {
+      await config.scope.validate();
+      checkApproval();
+    }
     if (denied?.input) {
       for (const key of Object.keys(context.args)) delete context.args[key];
       Object.defineProperties(context.args, Object.getOwnPropertyDescriptors(structuredClone(denied.input)));
-      identity.tool_call.input = denied.input;
+      identity.tool_call.input = denied.wireInput ?? denied.input;
     }
     if (earlyRewrite) {
       original = await nativeBefore(context, signal, true);
@@ -309,7 +341,7 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
         return original;
       }
     }
-    if (config.scope) await config.scope.validate();
+    if (config.scope && !approval) await config.scope.validate();
     active.set(call, { identity, object: context.toolCall });
     return original;
   };
