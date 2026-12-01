@@ -22,23 +22,31 @@ env:
 jobs:
   build-rpm:
     name: Build agent-sec-core RPM
-    # workflow_dispatch (manual/fork) -> GitHub-hosted; pull_request -> ARC runner.
-    runs-on: ${{ github.event_name == 'workflow_dispatch' && 'ubuntu-22.04' || 'anolisa-k8s-general-ci-x64' }}
+    runs-on: &rpm-runner ${{ github.repository == 'agentic-os-org/ANOLISA' && 'anolisa-k8s-general-ci-x64' || 'ubuntu-22.04' }}
     container:
-      # Manual jobs use the public image; pull requests use the runner alias.
-      image: >-
-        ${{ github.event_name == 'workflow_dispatch'
-            && 'anolis-registry.cn-zhangjiakou.cr.aliyuncs.com/anolis-docker-images/docker-temp:alinux4@sha256:9659406e2b8d87cbfc105db373919cb73eeaa4b8051527a73ab6190955257625'
-            || 'ci-images.invalid/sec-core:sha256-9659406e2b8d87cbfc105db373919cb73eeaa4b8051527a73ab6190955257625' }}
+      image: &rpm-image >-
+        ${{ github.repository == 'agentic-os-org/ANOLISA'
+            && 'ci-images.invalid/sec-core:sha256-9659406e2b8d87cbfc105db373919cb73eeaa4b8051527a73ab6190955257625'
+            || 'alibaba-cloud-linux-4-registry.cn-hangzhou.cr.aliyuncs.com/alinux4/alinux4@sha256:e3fd398154003b60e9a1649ae6a2f209dc0466bae971ba21afcc4e5c5cb5dff8' }}
     steps:
-      - name: Configure mirrors and install dependencies
+      - &bootstrap-checkout
+        name: Install checkout tools on the fork runner
+        if: github.repository != 'agentic-os-org/ANOLISA'
         run: |
-          # The image configures the mirrors and provides these packages.
-          # Add job-specific dnf install commands here.
-          rpm -q tar git rpm-build systemd-rpm-macros gcc glibc-static make clang llvm \
-                 openssl-devel libseccomp-devel bubblewrap python3-pip
+          sed -i 's/mirrors\.cloud\.aliyuncs\.com/mirrors.aliyun.com/g; s|http://mirrors.aliyun.com/|https://mirrors.aliyun.com/|g' /etc/yum.repos.d/*.repo
+          dnf install -y git tar gzip
 
       - uses: actions/checkout@v4
+
+      - &prepare-fork
+        name: Prepare the fork test container
+        if: github.repository != 'agentic-os-org/ANOLISA'
+        run: sh .github/runner-images/alinux4-sec-core-ci/setup.sh
+
+      - name: Verify RPM prerequisites
+        run: |
+          rpm -q tar git rpm-build systemd-rpm-macros gcc glibc-static make clang llvm \
+                 openssl-devel libseccomp-devel bubblewrap python3-pip
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -255,23 +263,20 @@ jobs:
   # checkout supplies the packaging inputs and test harness, never the RPM build.
   build-rpm-v2:
     name: Test agent-sec-core V2 RPM from packaged sources
-    # workflow_dispatch (manual/fork) -> GitHub-hosted; pull_request -> ARC runner.
-    runs-on: ${{ github.event_name == 'workflow_dispatch' && 'ubuntu-22.04' || 'anolisa-k8s-general-ci-x64' }}
+    runs-on: *rpm-runner
     container:
-      # Manual jobs use the public image; pull requests use the runner alias.
-      image: >-
-        ${{ github.event_name == 'workflow_dispatch'
-            && 'anolis-registry.cn-zhangjiakou.cr.aliyuncs.com/anolis-docker-images/docker-temp:alinux4@sha256:9659406e2b8d87cbfc105db373919cb73eeaa4b8051527a73ab6190955257625'
-            || 'ci-images.invalid/sec-core:sha256-9659406e2b8d87cbfc105db373919cb73eeaa4b8051527a73ab6190955257625' }}
+      image: *rpm-image
     steps:
-      - name: Configure mirrors and install build and test prerequisites
-        run: |
-          # The image configures the mirrors and provides these packages.
-          # Add job-specific dnf install commands here.
-          rpm -q rpm-build rpmdevtools dnf-plugins-core systemd-rpm-macros \
-                 tar gzip findutils sed git make bubblewrap python3 python3-pip
+      - *bootstrap-checkout
 
       - uses: actions/checkout@v4
+
+      - *prepare-fork
+
+      - name: Verify V2 RPM prerequisites
+        run: |
+          rpm -q rpm-build rpmdevtools dnf-plugins-core systemd-rpm-macros \
+                 tar gzip findutils sed git make bubblewrap python3 python3-pip
 
       - name: Resolve V2 version
         id: version

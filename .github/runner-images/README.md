@@ -20,3 +20,9 @@ resolved by the managed test runners. A newly added alias becomes usable
 after publication and reader refresh; a fork can build a new recipe before
 that point. Removing an entry stops renewal of its pull grant. Previously
 issued short-lived grants expire and the published artifacts are retained.
+
+For sec-core RPM builds in the upstream repository, both pull requests and
+manual runs use the pinned image on the managed x64 runners. To test an RPM
+in your own fork, run **CI / sec-core RPM Build** on your branch. It prepares
+the public base image using the same setup script as the Dockerfile, runs
+the RPM tests, and uploads the packages to the workflow run.
