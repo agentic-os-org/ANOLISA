@@ -246,7 +246,15 @@ Every wrapper Query requires an explicit `canUseTool` callback and `default` or
 modes. Every Bash Hook also checks the Worker-reported mode before acquisition.
 PreTool retains the logical command through native rule evaluation; only an
 explicit callback allowance publishes the wrapper through the SDK permission
-result. Application Hooks cannot rewrite the approved input.
+result. Application Hooks cannot rewrite the approved input. If the permission
+callback changes its input or returns a different
+`updatedInput`, AW denies that Bash call and releases its unused ticket.
+
+SDK 1.0.56 / Worker 1.1.78 passes parsed JavaScript numbers to both
+`PreToolUse` and `canUseTool`. For example, a numeric field containing
+`9007199254740993` in the model stream reaches both callbacks as
+`9007199254740992`. The public callbacks alone cannot attest the original
+numeric tokens for an AW single-use approval.
 
 The factory receives frozen `{invocationId, nativeToolUseId, sessionId,
 policyRevision, toolName, input}` and `{signal}`. Its lease accepts exactly the
