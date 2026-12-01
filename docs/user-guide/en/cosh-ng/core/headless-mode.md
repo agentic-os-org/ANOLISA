@@ -8,18 +8,35 @@ existing clients and frontend adapters.
 
 ## Public one-shot task
 
-```bash
-cosh --headless 'Explain Linux load average'
-cosh --headless --output json - < prompt.txt
-cosh --headless --workspace "$PWD" --file-tools=read 'Find the startup entry'
-cosh --headless --workspace "$PWD" --file-tools=write --exec=host \
-  'Reproduce the failing test, fix it, and rerun it'
-```
+`cosh --headless` has two common modes: text-only or file-based work, or
+host command execution. The full option list is available offline with
+`cosh --headless --help`.
+`--file-tools` and `--exec=host` are independent grants: enable either one,
+or both.
 
-The full option list is available offline with `cosh --headless --help`.
 The prompt is one non-empty UTF-8 argument, or `-` to read non-terminal stdin
 through EOF. Input is limited to 1 MiB. A prompt argument does not consume
 stdin.
+
+### Without command execution
+
+No tools are granted by default; this suits Q&A, summaries, and design work:
+
+```bash
+cosh --headless 'Explain Linux load average'
+cosh --headless --output json 'Give me a troubleshooting plan'
+cosh --headless --output json - < prompt.txt
+```
+
+Grant file tools when the task needs to inspect or edit the workspace:
+
+```bash
+# Read-only: read_file, grep, glob, list_directory
+cosh --headless --workspace "$PWD" --file-tools=read 'Find the startup entry'
+
+# Read/write: also enables edit and write_file
+cosh --headless --workspace "$PWD" --file-tools=write 'Fix the typo in the workspace config'
+```
 
 File tools default to `none`; `read` enables read, grep, glob, and directory
 listing, while `write` also enables edit and write. Either grant requires an
@@ -27,27 +44,84 @@ existing `--workspace`. Core file operations are confined to that pinned
 workspace, including protection against path and symlink escapes. Public mode
 does not implicitly load global or project `.copilot-shell/CONTEXT.md` files.
 
-`--exec=host` independently enables the `run_command` tool, which accepts a
-program and an argv array. It requires `--workspace`, uses that directory as
-the initial cwd, and runs as the calling UID. **This is not a Cosh sandbox.**
-Commands retain the account's ability to modify files, access paths outside
-the workspace, and use the network. Commands start in a new session without a
-controlling terminal, receive closed stdin, and have bounded output and
-supervised process-group cleanup.
+### With command execution
 
-A nonzero command status is returned to the model as a tool result so it can
-repair and retry. The `cosh` status describes the overall Agent run, not proof
-that a caller's own acceptance check passed. Run that check separately in CI.
+Only an explicit `--exec=host` grants the `run_command` tool, allowing the
+model to run commands such as `ps`, `git`, tests, and builds:
+
+```bash
+cosh --headless --workspace "$PWD" --exec=host \
+  'Show the top 10 processes by memory usage'
+
+cosh --headless --workspace "$PWD" --exec=host --timeout 10m \
+  'Reproduce the failing test, find the cause, and rerun it'
+```
+
+Add file access when the task also needs to read or edit code:
+
+```bash
+cosh --headless --workspace "$PWD" --file-tools=write --exec=host --timeout 10m \
+  'Reproduce the failing test, fix it, and rerun it'
+```
+
+Boundaries of `--exec=host`:
+
+- `--exec=host` requires an existing `--workspace`.
+- `run_command` takes a program and an argv array; it is not a shell string,
+  but the model can invoke `/bin/sh -c` or `bash -lc`.
+- Commands start in `--workspace` and run as the calling user; they do not
+  elevate privileges.
+- Each command is a separate process; cwd, environment changes, and shell
+  variables do not persist. Its process group is cleaned up on exit, so do
+  not rely on it to start long-lived background services.
+- **This is not a Cosh sandbox.** Commands can access paths outside the
+  workspace, modify files, and use the network.
+- There is no controlling terminal and stdin is closed; interactive prompts
+  fail and commands waiting for stdin read EOF immediately.
+- Each command defaults to a 30-second timeout (the model can set `timeout_ms`);
+  stdout and stderr are each capped at 32 MiB. A timeout or either cap kills
+  the whole process group.
+- These environment variables are removed: `DASHSCOPE_API_KEY`,
+  `OPENAI_API_KEY`, `ALIBABA_CLOUD_ACCESS_KEY_ID`,
+  `ALIBABA_CLOUD_ACCESS_KEY_SECRET`, and `ALIBABA_CLOUD_SECURITY_TOKEN`.
+  Other environment variables are inherited; do not put credentials in
+  variables that are not listed here.
+- With no audit policy configured, there is no command allowlist; system or
+  user policies can deny a command or require approval, and approval in
+  headless fails the task.
+- A nonzero exit status is returned to the model as a tool result so it can
+  repair and retry.
+
+### Permission matrix
+
+| Task | Options | What the model can do |
+|---|---|---|
+| Q&A | no tool options | Generate text only |
+| Read files | `--workspace PATH --file-tools=read` | Read, grep, glob, list directories |
+| Edit files | `--workspace PATH --file-tools=write` | Read, edit, write files |
+| Run commands | `--workspace PATH --exec=host` | Run programs subject to policy and OS permissions |
+| Edit and verify | `--workspace PATH --file-tools=write --exec=host` | Files plus commands |
+
+### Output and status
 
 Text is the default stdout format. `--output json` emits one object with
 `schema_version`, `status`, `error_code`, and `answer`. Exit `0` means
 `completed`; exit `1` covers provider, authorization, policy, budget, timeout,
-and cleanup failures; exit `2` is invalid input. Missing credentials return
-`auth_required`, required user input returns `user_input_required`, and a tool
-requiring human approval returns `approval_required` without sending a control
-request or starting later calls in that batch.
-Failure to install the task's cancellation handlers returns `runtime_unavailable`,
-not a policy-loading error, and exits with code `1` before Provider contact.
+and cleanup failures; exit `2` is invalid input. The final answer is capped at
+1 MiB. A deployment policy that blocks host execution fails the task with
+`execution_forbidden`.
+Public mode emits only the final result; use `cosh-core --headless` below
+when you need streaming events. Missing credentials return `auth_required`.
+Required user input returns `user_input_required` without sending a control
+request. A tool requiring human approval returns `approval_required` without
+sending a control request or starting later calls in that batch. Failure to
+install the task's cancellation handlers returns `runtime_unavailable`, not a
+policy-loading error, and exits with code `1` before Provider contact.
+
+The `cosh` status describes the overall Agent run, not proof that a caller's
+own acceptance check passed. Run that check separately in CI.
+
+### Timeouts, budgets, and deployment limits
 
 The default timeout is 2 minutes for text/read tasks and 5 minutes when write
 or host execution is enabled. `--timeout` accepts seconds or minutes up to
@@ -60,7 +134,9 @@ deliberately leave the supervised group are not covered. `--max-turns` accepts
 
 Public mode does not discover or start project runtime configuration, Skills,
 Hooks, MCP, or Extensions, and does not write a resumable transcript. It uses
-the trusted user/system Provider configuration without interactive login.
+the trusted user/system Provider configuration without interactive login;
+credentials come from configuration or environment variables, and
+non-interactive scripts do not load shell startup files such as `.zshrc`.
 An administrator can set `[headless] allow_host_exec = false` in the protected
 `/etc/copilot-shell/config.toml`. Setting `AGENT_SEC_COSH_SANDBOX_ALL_SHELL=1`
 or `true` also rejects `--exec=host` before Provider contact. Unreadable,
@@ -76,6 +152,10 @@ versions are recorded without logging raw argv. The Shell entry also verifies
 that its sibling Core has the same package version before starting the task.
 
 ## Core JSONL one-shot prompt
+
+This is the lower-level JSONL entry. Tool and approval behavior follows Core's
+`--tools`, `--allowed-tools`, and `--approval-mode`; it is not the
+no-tools-by-default policy of the public one-shot task.
 
 ```bash
 cosh-core --headless "Check disk usage; do not modify anything"
