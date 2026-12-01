@@ -217,6 +217,9 @@ fn capture_env_vars() -> HashMap<String, String> {
 // Keep valid UTF-8 values verbatim while prefixing escaped raw OS payloads
 // with `\0raw:` (impossible in NUL-terminated OS env vars) so raw bytes never
 // collide with literal UTF-8 escapes in `TransformPipeline::identity`.
+//
+// Unix: `OsStr` carries arbitrary bytes, so escape them byte-wise.
+#[cfg(unix)]
 fn encode_raw_os_str(raw: &std::ffi::OsStr) -> String {
     use std::fmt::Write;
     use std::os::unix::ffi::OsStrExt;
@@ -232,6 +235,13 @@ fn encode_raw_os_str(raw: &std::ffi::OsStr) -> String {
         }
     }
     out
+}
+
+// Windows: `OsStr` is WTF-8, not arbitrary bytes; a lossy conversion is the
+// closest faithful representation and keeps every target compiling.
+#[cfg(not(unix))]
+fn encode_raw_os_str(raw: &std::ffi::OsStr) -> String {
+    format!("\0raw:{}", raw.to_string_lossy())
 }
 
 // ---------------------------------------------------------------------------
