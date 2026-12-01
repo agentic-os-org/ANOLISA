@@ -8,8 +8,12 @@ tool result compression after every tool call, and a marker-authorized
 
 QwenPaw imports this file once at install time before the plugin's
 ``requirements.txt`` is installed, so ``anolisa_tokenless`` is imported inside
-``register`` rather than at module level. Tools outside the built-in contract
-table are passed through untouched.
+``register`` rather than at module level. Explicit file-reading, media-viewing,
+and context-recall built-ins pass through untouched as ``file_content``,
+``execute_shell_command`` routes to ``command_output`` with PreTool RTK
+rewriting, and every other tool (remaining built-ins, MCP tools, skills, and
+custom plugins) defaults to ``api_response`` without PreTool RTK rewriting,
+matching the other Tokenless host adapters.
 """
 
 from __future__ import annotations
@@ -56,47 +60,37 @@ RETRIEVE_DECLARATION = {
     },
 }
 
-# tool name -> (content_origin wire value, RTK command field) for QwenPaw
-# 2.2.0's built-in tools. Core passes `file_content` through untouched, so a
-# tool absent from this table (skills, MCP servers, newer built-ins) falls
-# back to it and is never compressed or rewritten.
+# Explicit non-default tool name -> (content_origin wire value, RTK command
+# field) contracts for QwenPaw 2.2.x. File readers, media viewers, and
+# QwenPaw's own history/context recall tools stay on `file_content` so Core
+# passes them through untouched (preserving verbatim file anchors for
+# `edit_file` and avoiding re-compressing recall output). Every other tool
+# falls through to `_DEFAULT_CONTRACT` (`api_response`, no PreTool RTK),
+# matching Claude Code, OpenCode, Qoder, Hermes, OpenClaw, and DeepSeek
+# Harness without inspecting `agent.toolkit` or assuming a POSIX shell contract
+# for third-party MCP or plugin tools.
 _CONTRACTS: dict[str, tuple[str, str | None]] = {
     "execute_shell_command": ("command_output", "command"),
     **{
         name: ("file_content", None)
-        for name in ("read_file", "recall_history", "view_image", "view_video")
-    },
-    **{
-        name: ("api_response", None)
         for name in (
-            "glob_search",
-            "grep_search",
-            "ast_search",
-            "web_fetch",
-            "web_search",
-            "memory_search",
-            "get_current_time",
-            "get_token_usage",
-            "list_agents",
-            "check_agent_task",
-            "chat_with_agent",
-            "submit_to_agent",
-            "spawn_subagent",
-            "delegate_external_agent",
-            "browser",
-            "desktop_screenshot",
-            "run_tool_batch",
-            "send_file_to_user",
-            "set_user_timezone",
-            "activate_f1_exploration_mode",
-            "edit_file",
-            "write_file",
-            "append_file",
-            "materialize_skill",
+            "read_file",
+            "migration_compat_read_file",
+            "recall_context",
+            "recall_history",
+            "recall_history_python",
+            "view_image",
+            "view_video",
+            "view_audio",
         )
     },
 }
-_DEFAULT_CONTRACT: tuple[str, str | None] = ("file_content", None)
+# Unlisted tools (other built-ins, Driver/native MCP tools, skills, and custom
+# plugins) route to `api_response` with no PreTool RTK command field. Unlike
+# QwenWork's explicit built-in workspace-shell MCP allowlist, third-party tools
+# do not guarantee a POSIX shell contract, and Core leaves plain text and source
+# code untouched under `api_response`.
+_DEFAULT_CONTRACT: tuple[str, str | None] = ("api_response", None)
 
 # Every name the middleware and the retrieve tool import from
 # anolisa_tokenless. A released wheel that predates one of them imports fine
