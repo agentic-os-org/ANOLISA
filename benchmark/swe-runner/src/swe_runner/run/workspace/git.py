@@ -114,7 +114,7 @@ def cached_diff(
     pathspecs: Sequence[str] = (),
 ) -> str:
     """Return the cached text diff for *work_dir*."""
-    args = ["diff", "--cached", "--no-color", "--no-ext-diff"]
+    args = ["diff", "--cached", "--no-color", "--no-ext-diff", "--no-textconv"]
     if base_revision:
         args.append(base_revision)
     args.extend(["--", ".", *pathspecs])
