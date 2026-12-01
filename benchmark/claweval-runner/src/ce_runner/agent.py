@@ -244,7 +244,8 @@ def _run_first_turn_via_api(text: str,
             continue
         except httpx.RequestError as exc:
             wall = time.monotonic() - t_attempt
-            ctx = diag_tpl.format(cls=type(exc).__name__, wall=wall, attempt=attempt)
+            ctx = diag_tpl.format(cls=type(exc).__name__, wall=wall,
+                                  attempt=attempt, read_s=read_s)
             reason = f"http_error: {exc!r} {ctx}"
             log(f"  [ERROR] HTTP API /v1/chat/completions failed: {reason}")
             _set_agent_error(reason)
