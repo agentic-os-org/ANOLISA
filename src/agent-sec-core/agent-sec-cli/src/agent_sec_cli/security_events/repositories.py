@@ -193,8 +193,36 @@ class SecurityEventRepository:
         until_epoch: float | None = None,
     ) -> list[CorrelationCandidate]:
         """Query up to 1000 read-only candidates for observability correlation."""
+        candidates, _saturated = self.query_correlation_candidates_page(
+            session_id=session_id,
+            categories=categories,
+            run_id=run_id,
+            tool_call_id=tool_call_id,
+            tool_call_ids=tool_call_ids,
+            since_epoch=since_epoch,
+            until_epoch=until_epoch,
+        )
+        return candidates
+
+    def query_correlation_candidates_page(
+        self,
+        *,
+        session_id: str,
+        categories: Sequence[str],
+        run_id: str | None = None,
+        tool_call_id: str | None = None,
+        tool_call_ids: Sequence[str] | None = None,
+        since_epoch: float | None = None,
+        until_epoch: float | None = None,
+    ) -> tuple[list[CorrelationCandidate], bool]:
+        """Query a candidate page and report whether the raw SQL page filled.
+
+        The row limit applies before undecodable rows are skipped, so callers
+        must read ``saturated`` instead of the decoded candidate count to know
+        whether more matching rows may exist beyond the page.
+        """
         if not categories:
-            return []
+            return [], False
 
         conditions: list[Any] = [
             SecurityEventRecord.session_id == session_id,
@@ -205,7 +233,7 @@ class SecurityEventRepository:
         if tool_call_ids is not None:
             normalized_tool_call_ids = tuple(value for value in tool_call_ids if value)
             if not normalized_tool_call_ids:
-                return []
+                return [], False
             conditions.append(
                 SecurityEventRecord.tool_call_id.in_(normalized_tool_call_ids)
             )
@@ -228,7 +256,7 @@ class SecurityEventRepository:
 
         session_factory = self._store.session_factory()
         if session_factory is None:
-            return []
+            return [], False
 
         try:
             with session_factory() as session:
@@ -243,8 +271,10 @@ class SecurityEventRepository:
                 },
             )
             self._store.dispose()
-            return []
+            return [], False
 
+        # Saturation is the full raw page, before undecodable rows are skipped.
+        saturated = len(records) >= CORRELATION_CANDIDATE_LIMIT
         candidates: list[CorrelationCandidate] = []
         for record in records:
             event = self._record_to_event(record)
@@ -255,7 +285,7 @@ class SecurityEventRepository:
                         timestamp_epoch=record.timestamp_epoch,
                     )
                 )
-        return candidates
+        return candidates, saturated
 
     def count(
         self,

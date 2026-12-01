@@ -28,6 +28,11 @@ class _FakeReader:
         self.calls.append(kwargs)
         return self.candidates
 
+    def query_correlation_candidates_page(
+        self, **kwargs: object
+    ) -> tuple[list[_Candidate], bool]:
+        return self.query_correlation_candidates(**kwargs), False
+
 
 def _record(
     *,
@@ -1027,6 +1032,51 @@ class _CappedReader:
         since_epoch: float | None = None,
         until_epoch: float | None = None,
     ) -> list[_Candidate]:
+        return self._select(
+            session_id,
+            categories,
+            run_id,
+            tool_call_id,
+            tool_call_ids,
+            since_epoch,
+            until_epoch,
+        )[:_REPOSITORY_PAGE_CAP]
+
+    def query_correlation_candidates_page(
+        self,
+        *,
+        session_id: str,
+        categories: tuple[str, ...],
+        run_id: str | None = None,
+        tool_call_id: str | None = None,
+        tool_call_ids: "list[str] | tuple[str, ...] | None" = None,
+        since_epoch: float | None = None,
+        until_epoch: float | None = None,
+    ) -> tuple[list[_Candidate], bool]:
+        selected = self._select(
+            session_id,
+            categories,
+            run_id,
+            tool_call_id,
+            tool_call_ids,
+            since_epoch,
+            until_epoch,
+        )
+        return (
+            selected[:_REPOSITORY_PAGE_CAP],
+            len(selected) >= _REPOSITORY_PAGE_CAP,
+        )
+
+    def _select(
+        self,
+        session_id: str,
+        categories: tuple[str, ...],
+        run_id: str | None,
+        tool_call_id: str | None,
+        tool_call_ids: "list[str] | tuple[str, ...] | None",
+        since_epoch: float | None,
+        until_epoch: float | None,
+    ) -> list[_Candidate]:
         selected = [
             candidate
             for candidate in self._candidates
@@ -1044,7 +1094,7 @@ class _CappedReader:
         selected.sort(
             key=lambda candidate: (candidate.timestamp_epoch, candidate.event.event_id)
         )
-        return selected[:_REPOSITORY_PAGE_CAP]
+        return selected
 
 
 def _truncation_fixture() -> tuple[list[_Candidate], list[ObservabilityRecordFields]]:
