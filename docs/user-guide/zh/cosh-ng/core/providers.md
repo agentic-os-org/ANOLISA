@@ -2,7 +2,7 @@
 
 [English](../../../en/cosh-ng/core/providers.md)
 
-交互式终端可使用 `/auth` 配置模型。托管或 headless 环境请在系统或用户配置文件中定义 Provider；项目配置不能添加凭据或 Provider 定义。
+交互式终端可使用 `/auth` 配置模型。托管或 headless 环境请使用系统／用户配置或环境变量定义 Provider；项目配置不能添加凭据或 Provider 定义。
 
 ## ECS 免配置接入
 
@@ -116,6 +116,6 @@ model = "qwen3.7-plus"
 | `DASHSCOPE_API_KEY`，然后 `OPENAI_API_KEY` | API-key Provider |
 | `ALIBABA_CLOUD_ACCESS_KEY_ID`、`ALIBABA_CLOUD_ACCESS_KEY_SECRET`、`ALIBABA_CLOUD_SECURITY_TOKEN` | Aliyun 凭据 |
 
-缺少 key 时，交互式 Core 会请求认证。独立 headless client 必须回复该 control request，或在启动前配置凭据。配置层规则见[配置](../configuration.md)，control protocol 见 [Headless 模式](headless-mode.md)。
+缺少 key 时，交互式 Core 会请求认证。独立 `cosh-core` headless client 必须回复该 control request，或在启动前通过配置或环境变量提供凭据。配置层规则见[配置](../configuration.md)，control protocol 见 [Headless 模式](headless-mode.md)。
 
 已配置的 OpenAI-compatible Provider 在建立模型流时返回 HTTP 401 或 403，本轮以 Provider 错误结束，问题保留在会话中。回到 Shell 提示符后，可用 `/auth` 更新凭据或切换 Provider，再重新提问。
