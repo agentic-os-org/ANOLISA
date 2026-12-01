@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from aw_sdk import AwError, Instance
+from aw_sdk import AwError, Instance, Task
 from aw_sdk.transport import rpc
 
 BINARY = os.environ["AW_TEST_BINARY"]
@@ -127,6 +127,106 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(task.closed)
         self.assertNotIn(task, instance.tasks)
         await task.close()
+
+    async def lose_release_reply(self, task: Task) -> None:
+        read = asyncio.StreamReader.readexactly
+
+        async def lose_reply(reader, size):
+            data = await read(reader, size)
+            if size != 4:
+                reply = json.loads(data)
+                self.assertEqual(reply["identity"], task.connection["identity"])
+                self.assertIs(reply["result"]["released"], True)
+                raise TimeoutError
+            return data
+
+        with patch.object(asyncio.StreamReader, "readexactly", lose_reply):
+            with self.assertRaisesRegex(AwError, "^ETIMEDOUT$"):
+                await task.close()
+        self.assertFalse(task.closed)
+        self.assertIn(task, task.instance.tasks)
+
+    async def test_close_after_release_reply_loss(self) -> None:
+        await self.start()
+        instance = self.instance(availability="required")
+        await instance.connect()
+        task = await instance.task()
+        await self.lose_release_reply(task)
+        with patch.dict(task.connection["identity"], generation="changed"):
+            with self.assertRaisesRegex(AwError, "^stale_service$"):
+                await task.close()
+        with patch.dict(task.binding, instance_id="another-missing-scope"):
+            with self.assertRaisesRegex(AwError, "^unknown_instance$"):
+                await task.close()
+
+        read = asyncio.StreamReader.readexactly
+
+        async def stale_reply(reader, size):
+            data = await read(reader, size)
+            if size == 4:
+                return data
+            reply = json.loads(data)
+            self.assertEqual(reply["error"], "unknown_instance")
+            reply["identity"]["generation"] = "other-service"
+            return json.dumps(reply).encode()
+
+        with patch.object(asyncio.StreamReader, "readexactly", stale_reply):
+            with self.assertRaisesRegex(AwError, "^stale_service$"):
+                await task.close()
+        await task.close()
+        self.assertTrue(task.closed)
+        self.assertNotIn(task, instance.tasks)
+
+    async def test_retire_uncertain_release_after_registration_recovers(self) -> None:
+        await self.start()
+        instance = self.instance(availability="required")
+        await instance.connect()
+        task = await instance.task()
+        original = task.connection["identity"]
+        await self.lose_release_reply(task)
+
+        self.stop()
+        await self.start()
+        with self.assertRaisesRegex(AwError, "^stale_service$"):
+            await task.close()
+        self.assertFalse(task.fallback)
+        self.assertIsNone(task.connection_error)
+        self.assertIn(task, instance.tasks)
+
+        with self.assertRaises(AwError) as lost:
+            await task.call({"method": "status"})
+        self.assertTrue(lost.exception.unavailable)
+        self.assertIs(task.connection_error, lost.exception)
+        self.assertTrue(await instance.connect())
+        current = instance.connection["identity"]
+        self.assertNotEqual(current["generation"], original["generation"])
+
+        # A changed local identity must never send the old Scope to the new peer.
+        with patch.dict(task.connection, identity=current), patch("aw_sdk.client.rpc") as release:
+            await task.close()
+            release.assert_not_called()
+        self.assertTrue(task.closed)
+        self.assertNotIn(task, instance.tasks)
+        await instance.detach_control()
+        await instance.close()
+
+    async def test_unknown_scope_requires_a_previous_sent_release(self) -> None:
+        await self.start()
+        instance = self.instance(availability="required")
+        await instance.connect()
+        for pre_send_timeout in (False, True):
+            with self.subTest(pre_send_timeout=pre_send_timeout):
+                task = await instance.task()
+                with patch.dict(task.binding, instance_id="missing-scope"):
+                    if pre_send_timeout:
+                        with patch("asyncio.open_unix_connection", side_effect=TimeoutError):
+                            with self.assertRaisesRegex(AwError, "^ETIMEDOUT$"):
+                                await task.close()
+                    with self.assertRaisesRegex(AwError, "^unknown_instance$"):
+                        await task.close()
+                    self.assertFalse(task.closed)
+                    self.assertIn(task, instance.tasks)
+                await task.close()
 
     async def test_absence_loss_recovery_and_independent_instances(self) -> None:
         instance = self.instance()

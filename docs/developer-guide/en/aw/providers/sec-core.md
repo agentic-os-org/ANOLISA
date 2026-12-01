@@ -16,7 +16,7 @@ See the [user guide](../../../../user-guide/en/aw/security.md) for installation 
 ## Prerequisites and build
 
 Install sec-core using the [sec-core guide](../../../../user-guide/en/agent-sec-core/index.md).
-Both transports require an accessible, running Rust V2 sec-core daemon (`--socket`).
+Scans on either transport require an accessible, running Rust V2 sec-core daemon (`--socket`).
 `--transport daemon` connects directly over its Unix socket without `agent-sec-cli`,
 except for `check_skill`. `--transport cli` (default) and `check_skill` also require
 the Rust V2 CLI (`--cli`) supporting `--socket`, `--timeout-ms` and
@@ -44,6 +44,76 @@ and optional for `--transport daemon` unless the policy calls `check_skill`.
 `--help` prints usage.
 The process reads one EOF-terminated AW Provider JSON request on stdin and writes
 one response on stdout. It is normally launched by the Host, not interactively.
+
+## Bind Linux tool sessions
+
+A resident agent can share a process across sessions. The `bind_session`
+operation publishes a stable nonzero u32 slot for each admitted session. The
+Python tool carrier publishes that slot on the native thread executing the tool.
+Create an owner-controlled directory (mode `0700`) under trusted ancestors and
+use its canonical absolute path. The Provider and SDK must run as its owner.
+
+In the security Provider's private configuration, set:
+
+```yaml
+version: 1
+mode: observe
+session:
+  registry_path: /run/aw-agent/sessions.json
+  notify_daemon: false
+```
+
+Configure the following step on each supported lifecycle event under
+`spec.events`. For QwenPaw use the native `session.start` route. A lifecycle
+owner with `session.end` coverage can also publish retirement.
+
+```yaml
+session.start:
+  enabled: true
+  required: true
+  steps:
+    - {id: bind, provider: security, operation: bind_session, effects: [observe], on_error: report}
+```
+
+The registry has version `aw-sec-session-registry/v1alpha1`, a `next_slot`
+counter starting at 1 and a `sessions` object keyed by canonical session ID.
+An entry contains `slot`, Host-bound `cwd`, `adapter`, `binding_id`,
+`instance_id` and `active`. Starts return `session_bound`. Repeating the
+same active binding returns the same slot. Conflicting metadata or re-opening a
+retired ID yields `session_binding_conflict`. An end returns `session_ended`
+and retains the inactive entry. End and start must match the same workspace,
+adapter, target, instance and binding epoch. The Provider stores native
+`session_binding_epoch` in the registry’s `session_epoch` field, falling back
+to native `session_epoch` when the binding field is absent. QwenPaw keeps
+`session_binding_epoch` fixed across retries and sends a fresh native
+`session_epoch` for each AW callback delivery. A matching pending or active reservation
+is the Provider’s receipt for a binding attempt. The adapter keeps acknowledgements
+for the other start steps when reconciling a lost binding reply. Exhausting u32 slots fails admission.
+
+Writers serialize on the adjacent `.lock` file and publish a synced replacement
+by rename. Registry and lock must be regular owner-only files (mode `0600`).
+Keep the registry and all session IDs unique within the consumer's deployment.
+Retain the allocation history until all producers, inherited tasks and kernel
+policies using this registry have drained, including across restarts.
+
+Local binding works with `--transport daemon --socket /run/agent-sec-core/daemon.sock`
+even before daemon startup. Setting `notify_daemon: true` requires a backend
+implementing the V2 method `session.bind`. Its parameters contain `version`
+(the registry version), `session_id` and the full `binding` with desired
+`active` state. The daemon must acknowledge durable application with a V2
+success envelope and accept identical retries. A new slot stays reserved with
+`pending: true, active: false` until acknowledgement. Retirement makes the
+entry inactive before notification. RPC failures follow AW's reporting policy.
+The Provider checks the remaining budget after the RPC and immediately before
+renaming each synced snapshot. Expiry before activation leaves a new session
+absent or pending. If the caller loses the reply after rename, replay the same
+event with the original ownership fields and epoch to reconcile the slot.
+A new application registration must use a fresh session ID if the original
+ownership cannot be re-established. The SDK requires an active slot for entry.
+
+The native layout and fork/inheritance responsibilities are defined in the
+[ABI header](../../../../../providers/agent-sec-core/include/tid_session_abi.h).
+See the [Python carrier setup](../deployment/python-sdk.md#attribute-native-tool-threads).
 
 ## Overlap backend and Agent startup
 

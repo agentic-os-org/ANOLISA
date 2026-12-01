@@ -351,6 +351,7 @@ class Task:
         self.binding: dict | None = None
         self.closed = False
         self._closing: asyncio.Task | None = None
+        self._uncertain_release: tuple[dict, str] | None = None
         self.connection_error: AwError | None = None
         self.watch: ScopeWatch | None = None
 
@@ -556,17 +557,28 @@ class Task:
         if self.watch is not None:
             await self.watch.close()
         if self.binding and not self.connection.get("released"):
+            identity = self.connection["identity"].copy()
+            scope_id = self.binding["instance_id"]
+            uncertain = self._uncertain_release
             try:
+                if uncertain and not same_identity(uncertain[0], identity):
+                    raise AwError("stale_service")
                 await rpc(
                     self.instance.endpoint,
-                    self.connection["identity"],
-                    {"method": "release_instance", "instance_id": self.binding["instance_id"]},
+                    identity,
+                    {"method": "release_instance", "instance_id": scope_id},
                     self.instance.timeout_ms,
                 )
             except AwError as error:
-                if not (self.fallback or self.connection_error) or not (
+                if error.unavailable and error.request_sent:
+                    self._uncertain_release = (identity, scope_id)
+                already_released = (
+                    error.code == "unknown_instance" and uncertain == (identity, scope_id)
+                )
+                lost_connection = (self.fallback or self.connection_error) and (
                     error.unavailable or error.code == "stale_service"
-                ):
+                )
+                if not (already_released or lost_connection):
                     raise
         self.closed = True
         self.instance.tasks.discard(self)
