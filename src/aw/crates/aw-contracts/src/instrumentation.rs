@@ -223,6 +223,13 @@ impl FieldBinding {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(super) enum CodeFingerprint {
+    Shared(String),
+    Releases(BTreeMap<String, String>),
+}
+
 /// One wrappable function or method seam declared by an [`InstrumentationProfile`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct InstrumentationTarget {
@@ -233,7 +240,7 @@ pub struct InstrumentationTarget {
     pub(super) hooks: BTreeMap<String, HookPointCapability>,
     pub(super) fields: BTreeMap<String, FieldBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) code_sha256: Option<String>,
+    pub(super) code_sha256: Option<CodeFingerprint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) stream: Option<StreamConfig>,
 }
@@ -279,9 +286,21 @@ impl InstrumentationTarget {
         self.fields.get(name)
     }
 
-    /// Optional lowercase SHA-256 fingerprint of the target seam (required for custom profiles).
+    /// Single fingerprint shared across the package range, if declared.
+    /// For release-specific pins see [Self::code_sha256_by_version].
     pub fn code_sha256(&self) -> Option<&str> {
-        self.code_sha256.as_deref()
+        match &self.code_sha256 {
+            Some(CodeFingerprint::Shared(digest)) => Some(digest),
+            _ => None,
+        }
+    }
+
+    /// Exact package releases and their target fingerprints, when individually pinned.
+    pub fn code_sha256_by_version(&self) -> Option<&BTreeMap<String, String>> {
+        match &self.code_sha256 {
+            Some(CodeFingerprint::Releases(releases)) => Some(releases),
+            _ => None,
+        }
     }
 
     /// Optional bounded streaming configuration for iterator call shapes.
@@ -364,7 +383,7 @@ struct RawTarget {
     hooks: BTreeMap<String, HookPointCapability>,
     fields: BTreeMap<String, RawFieldBinding>,
     #[serde(default)]
-    code_sha256: Option<String>,
+    code_sha256: Option<CodeFingerprint>,
     #[serde(default)]
     stream: Option<RawStreamConfig>,
 }

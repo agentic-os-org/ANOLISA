@@ -189,6 +189,42 @@ class ProfilePatchTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await profile.teardown()
 
+    async def test_release_pins_bind_the_installed_version_to_one_digest(self) -> None:
+        module = self.eager_module()
+        pins = {
+            "1.30.0": function_code_sha256(module.module_function),
+            "2.3.0": function_code_sha256(module.Base.static),
+        }
+        for installed, actual in (
+            ("1.30.0", "1.30.0"),
+            ("2.3.0", "2.3.0"),
+            ("2.3.0", "1.30.0"),
+            ("1.30.0", "2.3.0"),
+            ("1.30.1", "1.30.0"),
+            ("1.30.0+local", "1.30.0"),
+        ):
+            method = "module_function" if actual == "1.30.0" else "Base.static"
+            doc = document(target(MODULE, method, code_sha256=pins), origin="custom")
+            doc["package"]["versions"] = ">=1,<=3"
+            with (
+                self.subTest(installed=installed, actual=actual),
+                patch("aw_sdk.profile_source.version", return_value=installed),
+            ):
+                if installed == actual:
+                    source = ProfileSource.probe(doc)
+                    source.install()
+                    source.verify()
+                    await source.teardown()
+                else:
+                    error = (
+                        "source_probe_fingerprint_mismatch"
+                        if installed in pins
+                        else "source_probe_package_mismatch"
+                    )
+                    with self.assertRaisesRegex(AwError, error):
+                        ProfileSource.probe(doc)
+                self.assertEqual(doc["targets"][0]["code_sha256"], pins)
+
     async def test_eager_custom_fingerprint(self) -> None:
         module = self.eager_module()
         seam = target(MODULE, "module_function", code_sha256="0" * 64)

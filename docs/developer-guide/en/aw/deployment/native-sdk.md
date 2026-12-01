@@ -236,7 +236,7 @@ spec:
 
 | Profile | Verified client | Protected method |
 | --- | --- | --- |
-| `mcp.client.python` | `mcp` 2.3.0 on CPython 3.11 | `mcp.client.session.ClientSession.call_tool` |
+| `mcp.client.python` | `mcp` 1.26.0, 1.29.1, 1.30.0, and 2.3.0 on CPython 3.11 | `mcp.client.session.ClientSession.call_tool` |
 | `mcp.client.ts` | `@modelcontextprotocol/sdk` 1.32.2, Node.js ESM | `Client.prototype.callTool` from `@modelcontextprotocol/sdk/client/index.js` |
 
 AW checks the package version and the client method fingerprint before admitting

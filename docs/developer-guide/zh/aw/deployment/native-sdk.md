@@ -188,7 +188,7 @@ spec:
 
 | Profile | 已验证客户端 | 受保护方法 |
 | --- | --- | --- |
-| `mcp.client.python` | CPython 3.11 上的 `mcp` 2.3.0 | `mcp.client.session.ClientSession.call_tool` |
+| `mcp.client.python` | CPython 3.11 上的 `mcp` 1.26.0、1.29.1、1.30.0 和 2.3.0 | `mcp.client.session.ClientSession.call_tool` |
 | `mcp.client.ts` | Node.js ESM 加载的 `@modelcontextprotocol/sdk` 1.32.2 | `@modelcontextprotocol/sdk/client/index.js` 导出的 `Client.prototype.callTool` |
 
 准入调用前会核对包版本和方法指纹。Python 指纹取决于解释器字节码。Node.js Profile 固定了 ESM 导出方法的指纹，

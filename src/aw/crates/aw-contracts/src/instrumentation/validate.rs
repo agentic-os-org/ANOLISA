@@ -1,6 +1,8 @@
 //! Semantic validation rules (R1–R15) for instrumentation profiles.
 
-use super::{Codec, FieldBinding, Fields, InstrumentationTarget, Origin, Runtime, VERSION};
+use super::{
+    CodeFingerprint, Codec, FieldBinding, Fields, InstrumentationTarget, Origin, Runtime, VERSION,
+};
 use crate::{
     require,
     source::{is_hook_event, FailureAction, HookAuthority, HookEffect},
@@ -298,8 +300,16 @@ fn validate_stream_and_fingerprint(
 
     if let Some(sha) = &target.code_sha256 {
         require(
-            valid_sha256(sha),
-            "target code_sha256 must be 64 lowercase hexadecimal characters",
+            match sha {
+                CodeFingerprint::Shared(digest) => valid_sha256(digest),
+                CodeFingerprint::Releases(releases) => {
+                    (1..=32).contains(&releases.len())
+                        && releases.iter().all(|(version, digest)| {
+                            version.len() <= 128 && numeric_release(version) && valid_sha256(digest)
+                        })
+                }
+            },
+            "invalid target code fingerprint",
         )?;
     } else if origin == Origin::Custom {
         return Err(Error::Invariant(
@@ -474,18 +484,17 @@ fn valid_version_range(versions: &str) -> bool {
         let Some(version) = rest else {
             return false;
         };
-        let mut parts = 0usize;
-        for part in version.split('.') {
-            parts += 1;
-            if parts > 4 || part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
-                return false;
-            }
-        }
-        if parts == 0 {
+        if !numeric_release(version) {
             return false;
         }
     }
     count >= 1
+}
+
+fn numeric_release(version: &str) -> bool {
+    let mut parts = version.split('.');
+    parts.clone().count() <= 4
+        && parts.all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn valid_python_module(module: &str) -> bool {

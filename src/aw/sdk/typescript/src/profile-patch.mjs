@@ -242,6 +242,13 @@ export class ProfilePatches {
     );
     this.enabled = new Int32Array(new SharedArrayBuffer(4));
     for (const target of profile.targets) {
+      let resolved = target;
+      const pins = target.code_sha256;
+      if (pins && typeof pins === "object") {
+        if (!Object.hasOwn(pins, metadata.version))
+          throw new AwError("source_probe_package_mismatch");
+        resolved = Object.freeze({ ...target, code_sha256: pins[metadata.version] });
+      }
       if (!this.modules.has(target.module)) {
         const found = resolveRequire(require, target.module);
         const path =
@@ -255,7 +262,7 @@ export class ProfilePatches {
           targets: [],
         });
       }
-      this.modules.get(target.module).targets.push(target);
+      this.modules.get(target.module).targets.push(resolved);
     }
     this.loaderOptions = {
       id: this.id,

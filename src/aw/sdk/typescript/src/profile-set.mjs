@@ -5,11 +5,12 @@ import { ProfilePatches } from "./profile-patch.mjs";
 import { AwError } from "./transport.mjs";
 
 function canonical(value) {
-  if (Array.isArray(value)) return value.map(canonical);
-  if (value === null || typeof value !== "object") return value;
-  return Object.fromEntries(
-    Object.keys(value).sort().map((key) => [key, canonical(value[key])]),
-  );
+  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  // JSON.stringify would reorder integer release keys after sorting them.
+  const members = Object.keys(value).sort().map((key) =>
+    `${JSON.stringify(key)}:${canonical(value[key])}`);
+  return `{${members.join(",")}}`;
 }
 
 export function verifyProfileBinding(binding, documents, capabilities) {
@@ -17,10 +18,10 @@ export function verifyProfileBinding(binding, documents, capabilities) {
   const digests = Object.fromEntries(
     documents.map((doc) => [
       doc.id,
-      createHash("sha256").update(JSON.stringify(canonical(doc))).digest("hex"),
+      createHash("sha256").update(canonical(doc)).digest("hex"),
     ]),
   );
-  const equal = (a, b) => JSON.stringify(canonical(a)) === JSON.stringify(canonical(b));
+  const equal = (a, b) => canonical(a) === canonical(b);
   const normalized = (value) => Object.fromEntries(
     Object.entries(value).map(([event, effects]) => [event, [...effects].sort()]),
   );
@@ -50,7 +51,8 @@ export class ProfileSet {
       if (docs.some(({ package: spec }) => !versionMatches(patches.packageVersion, spec.versions)))
         throw new AwError("source_probe_package_mismatch");
       this.patches.push(patches);
-      for (const target of targets) this.owners.set(target, patches);
+      for (const file of patches.modules.values())
+        for (const target of file.targets) this.owners.set(target, patches);
     }
     this.packageVersion = this.patches[0].packageVersion;
   }
