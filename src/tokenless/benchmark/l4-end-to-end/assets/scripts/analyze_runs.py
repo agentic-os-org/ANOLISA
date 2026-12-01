@@ -480,6 +480,10 @@ def prompt_guidance(runs, hosts_map):
                 host: doc.get("summary", {}).get("measured_shard")
                 for host, doc in audits.items()
             },
+            "shard_coverage_by_host": {
+                host: doc.get("summary", {}).get("shard_coverage")
+                for host, doc in audits.items()
+            },
             "all_corpus": first.get("summary", {}).get("all_corpus")
             if consistent
             else None,

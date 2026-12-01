@@ -524,6 +524,13 @@ sweep invalidates its prior clean verdict, report and scoring marker.
 
 ## Inputs this repository does not contain
 
+The disclosure audit checks the selected instance list against both the prompt
+directory and the local gold dataset. If either input is missing for a selected
+instance, `measured_shard` is null. Inspect `summary.shard_coverage` in the
+host audit or `fix_disclosure.shard_coverage_by_host` in the campaign's prompt
+guidance to find the missing IDs. The all-corpus summary still describes the
+prompts with available gold patches.
+
 The per-instance prompt corpus lives in a separate internal `swe-runner` clone,
 not here, and `swe-runner`'s own default prompt directory
 (`src/swe_runner/prompts/`) does not exist in this monorepo. The guided arms
