@@ -2,11 +2,10 @@
 
 from pathlib import Path
 
-from standalone_hook_test_loader import load_module_from_path
-
 from agent_sec_cli.correlation_context import parse_trace_context_payload
 from agent_sec_cli.security_events.schema import SecurityEvent
 from agent_sec_cli.telemetry.schema import build_telemetry_security_event
+from standalone_hook_test_loader import load_module_from_path
 
 _ROOT = Path(__file__).resolve().parents[3]
 trace_context_helper = load_module_from_path(
