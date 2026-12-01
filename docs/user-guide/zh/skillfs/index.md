@@ -788,11 +788,9 @@ SkillFS 的 effective UID 所有，不给 group 或 other 任何权限，并直�
 匹配且不给 group 或 other 任何权限的目录下，目录推荐使用 `0700`。兼容的
 agent-sec-core listener 会以 `0600` 创建该 endpoint；SkillFS 每次连接前都会检查
 这些属性。因此首版 profile 要求 SkillFS 与 agent-sec-core 使用相同的 effective
-UID。Runtime socket volume 只能以 read-write 方式挂载到可信容器；负向测试中的
-workload 可以只读挂载，但不能替换 socket entry。
-resolver 仍返回 `transport: shared_path`，因此
-SkillFS 和 resolver peer 必须在同一个绝对路径看到物理 source。不要把 source 或
-Secret 挂载到 workload 容器。
+UID。运行时 socket 卷和 HMAC Secret 只挂载到可信容器。
+`transport: shared_path` 要求 SkillFS 与 resolver peer 在同一绝对路径访问物理
+source。工作负载只挂载传播后的 SkillFS 视图，配置见 [Pod 必需结构](kubernetes-sidecar.md#pod-必需结构)。
 
 本仓库改动只实现 SkillFS server/client surface，不配置或实现 agent-sec-core。
 Peer-side 行为是

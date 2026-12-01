@@ -896,11 +896,10 @@ is the recommended directory mode. The compatible agent-sec-core listener
 creates that endpoint with mode `0600`; SkillFS checks these properties before
 every connection. This initial profile therefore requires SkillFS and
 agent-sec-core to run with the same effective UID. Mount the runtime socket
-volume read-write only into the trusted containers. A negative-test workload
-may receive it read-only, but never with permission to replace socket entries.
-SkillFS and a resolver peer must see the physical source at the same absolute
-path because the resolver continues to return `transport: shared_path`. Do not
-mount the source or Secret into the workload container.
+volume and the HMAC Secret only in trusted containers. SkillFS and the resolver
+peer also need the physical source at the same absolute path for
+`transport: shared_path`. Give the workload only the propagated SkillFS view
+as described in the [Pod topology](kubernetes-sidecar.md#required-pod-topology).
 
 This repository change implements only the SkillFS server/client surfaces. It
 does not configure or implement agent-sec-core. The peer-side behavior is the

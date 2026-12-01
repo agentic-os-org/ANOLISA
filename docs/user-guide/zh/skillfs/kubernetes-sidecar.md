@@ -185,7 +185,16 @@ workload 两侧读取、恢复日志及容器 restart count；本地 supervisor 
 
 ## Pod 必需结构
 
-参考 Pod 不向工作负载暴露物理 source，只共享传播后的 FUSE view。
+参考 Pod 只向工作负载共享传播后的 FUSE 视图。启用 Ledger 或 HMAC 对端认证时，
+控制 socket、签名密钥和物理 source 仅供可信容器使用。部署不支持 root agent 与
+可信容器共享运行时卷。只读挂载仍允许读取密钥和连接 Unix socket。agent 的
+home 和工作目录应使用独立卷。
+
+自定义 Pod 部署前，在渲染后的清单中核对工作负载、SkillFS 和 Ledger 的
+`volumeMounts`，确认工作负载与可信容器之间只共享 FUSE 视图卷。卷名不同时也要核对底层
+PVC 或宿主机路径。工作负载保留 `runAsNonRoot: true`。ANOLISA 镜像入口在
+UID 0 可见 `/run/agent-sec` 时输出启动告警。自定义运行时路径或覆盖镜像入口时，
+同样需要在清单中隔离这些卷。
 
 | Volume | Sidecar mount | 工作负载 mount | 要求 |
 | --- | --- | --- | --- |

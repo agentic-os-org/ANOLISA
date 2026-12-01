@@ -210,7 +210,19 @@ restart counts; local supervisor tests do not validate mount propagation.
 ## Required Pod topology
 
 The reference Pod keeps the physical source away from the workload and shares
-only the propagated FUSE view.
+only the propagated FUSE view. When using Ledger or HMAC peer authentication,
+reserve the control socket, signing keys and physical source for the trusted
+containers. A root agent sharing their runtime volume is unsupported. A
+read-only volume still permits reading keys and connecting to Unix sockets.
+Use separate volumes for the agent's own home and workspace.
+
+For a custom Pod, compare the workload's `volumeMounts` with the volumes used
+by SkillFS and Ledger in the rendered manifest. The propagated view should be
+their only shared storage. Check the backing PVC or host path too when volume
+names differ. Keep `runAsNonRoot: true` on the workload. The ANOLISA image
+entrypoint warns on startup when UID 0 can see `/run/agent-sec`. Custom
+runtime paths and workloads that override the entrypoint need the same volume
+separation.
 
 | Volume | Sidecar mount | Workload mount | Requirement |
 | --- | --- | --- | --- |

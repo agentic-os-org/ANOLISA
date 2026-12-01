@@ -3,6 +3,11 @@ set -e
 
 echo "[anolisa] Starting ANOLISA Agentic OS container..."
 
+if (( EUID == 0 )) && [[ -d /run/agent-sec ]]; then
+  echo "[anolisa] WARNING: UID 0 can see /run/agent-sec. Running an untrusted agent here is unsupported." >&2
+  echo "[anolisa] Keep the control socket and signing keys private. Mount only the SkillFS view in the agent." >&2
+fi
+
 # ---------------------------------------------------------------------------
 # AgentSight: start if binary is available and eBPF capabilities are present
 # ---------------------------------------------------------------------------
