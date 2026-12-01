@@ -21,7 +21,7 @@ struct Envelope {
 #[serde(tag = "event", deny_unknown_fields)]
 enum Event {
     #[serde(rename = "session.start")]
-    SessionStart,
+    SessionStart { session_epoch: Option<String> },
     #[serde(rename = "turn.stop")]
     TurnStop {
         turn_id: String,
@@ -30,7 +30,10 @@ enum Event {
         attempt_id: Option<String>,
     },
     #[serde(rename = "session.end")]
-    SessionEnd { reason: String },
+    SessionEnd {
+        reason: String,
+        session_epoch: Option<String>,
+    },
     #[serde(rename = "input.submit")]
     Input { turn_id: String, text: String },
     #[serde(rename = "tool.before")]
@@ -70,7 +73,11 @@ impl Adapter for Sdk {
             "agent":{"adapter":"sdk","binding_id":context.target,"instance_id":context.instance_id},
             "native":native});
         match envelope.event {
-            Event::SessionStart => {}
+            Event::SessionStart { session_epoch } => {
+                if let Some(epoch) = session_epoch {
+                    identity(&epoch)?;
+                }
+            }
             Event::TurnStop {
                 turn_id,
                 reason,
@@ -83,7 +90,15 @@ impl Adapter for Sdk {
                 }
                 output["turn_id"] = json!(turn_id);
             }
-            Event::SessionEnd { reason } => super::lifecycle::reason(&reason)?,
+            Event::SessionEnd {
+                reason,
+                session_epoch,
+            } => {
+                if let Some(epoch) = session_epoch {
+                    identity(&epoch)?;
+                }
+                super::lifecycle::reason(&reason)?;
+            }
             Event::Input { turn_id, text } => {
                 identity(&turn_id)?;
                 output["turn_id"] = json!(turn_id);

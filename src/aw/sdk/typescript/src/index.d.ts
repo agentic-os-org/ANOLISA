@@ -112,9 +112,9 @@ export class Task {
 }
 
 export interface SemanticLifecycle {
-  "session.start": { session_id: string };
+  "session.start": { session_id: string; session_epoch?: string };
   "turn.stop": { session_id: string; turn_id: string; reason: string; attempt_id?: string };
-  "session.end": { session_id: string; reason: string };
+  "session.end": { session_id: string; reason: string; session_epoch?: string };
 }
 
 export interface SemanticTool {

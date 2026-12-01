@@ -175,9 +175,11 @@ class SourceSession:
         return self.session_id if session_id is None else validate_identity(session_id)
 
     async def _lifecycle(
-        self, event: str, *, session_id: str | None = None, **fields: str
+        self, event: str, *, session_id: str | None = None, session_epoch: str | None = None, **fields: str
     ) -> dict[str, str]:
         resolved_session = self._session_identity(session_id)
+        if session_epoch is not None:
+            fields["session_epoch"] = validate_identity(session_epoch)
         if event not in self.events:
             raise AwError("semantic_event_unavailable")
         await self.prepare()
@@ -199,9 +201,11 @@ class SourceSession:
         assert self.task is not None
         return await self.task.emit(event, {"session_id": session_id, **fields})
 
-    async def session_start(self, *, session_id: str | None = None) -> dict[str, str]:
+    async def session_start(
+        self, *, session_id: str | None = None, session_epoch: str | None = None
+    ) -> dict[str, str]:
         """Observe native session admission before processing its first turn."""
-        return await self._lifecycle("session.start", session_id=session_id)
+        return await self._lifecycle("session.start", session_id=session_id, session_epoch=session_epoch)
 
     async def turn_stop(
         self, turn_id: str, reason: str, *, attempt_id: str | None = None,
@@ -213,10 +217,12 @@ class SourceSession:
             fields["attempt_id"] = validate_identity(attempt_id)
         return await self._lifecycle("turn.stop", session_id=session_id, **fields)
 
-    async def session_end(self, reason: str, *, session_id: str | None = None) -> dict[str, str]:
+    async def session_end(
+        self, reason: str, *, session_id: str | None = None, session_epoch: str | None = None
+    ) -> dict[str, str]:
         """Observe actual native session termination before releasing the Scope."""
         return await self._lifecycle(
-            "session.end", session_id=session_id, reason=validate_identity(reason)
+            "session.end", session_id=session_id, session_epoch=session_epoch, reason=validate_identity(reason)
         )
 
     async def submit(
