@@ -110,15 +110,20 @@ fn synthesize_profile_keeps_legacy_queries_that_end_in_a_length_marker() {
         })
         .to_string()
     };
+    // Each marker repeats enough times to become a topic if it is counted.
+    let marker = sanitized_query_path("bm25", "quantum lattice");
+    let fallback_marker = sanitized_query_path(
+        &agent_memory::audit::fallback_query_mode("hybrid"),
+        "kernel",
+    );
     let log = [
         row(LEGACY_PATH),
         row(LEGACY_PATH),
         row(LEGACY_PATH),
-        row(&sanitized_query_path("bm25", "quantum lattice")),
-        row(&sanitized_query_path(
-            &agent_memory::audit::fallback_query_mode("hybrid"),
-            "kernel",
-        )),
+        row(&marker),
+        row(&marker),
+        row(&fallback_marker),
+        row(&fallback_marker),
     ]
     .join("\n");
     std::fs::write(logs_dir.join("session-legacy.jsonl"), log + "\n").unwrap();
@@ -131,11 +136,13 @@ fn synthesize_profile_keeps_legacy_queries_that_end_in_a_length_marker() {
         .collect();
 
     assert!(
-        topics.contains(&"interested in: packet"),
+        topics.contains(&format!("interested in: {LEGACY_QUERY}").as_str()),
         "the recorded legacy query must still synthesize its topic: {topics:?}"
     );
     assert!(
-        !topics.iter().any(|t| t.contains("len=")),
+        !topics.iter().any(|t| {
+            t.contains("len=15") || t.contains("len=6") || t.starts_with("interested in: len=")
+        }),
         "a sanitized marker must not synthesize a topic: {topics:?}"
     );
 }
