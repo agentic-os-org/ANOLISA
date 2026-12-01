@@ -957,6 +957,7 @@ def _tokenize_shell_segments(command: str) -> list[_ShellSegment]:
     word_quoted = False
     word_malformed = False
     pending_heredocs: list[tuple[str, bool]] = []
+    heredoc_bindings: list[tuple[int, tuple[tuple[str, bool], ...]]] = []
     pending_payloads: list[str] = []
     expect_heredoc_delimiter = False
     heredoc_strip_tabs = False
@@ -986,6 +987,7 @@ def _tokenize_shell_segments(command: str) -> list[_ShellSegment]:
         nonlocal cur_tokens, cur_subs
         flush_word()
         if cur_tokens or cur_subs or pending_payloads:
+            segment_index = len(segments)
             segments.append(
                 _ShellSegment(
                     tokens=cur_tokens,
@@ -994,9 +996,37 @@ def _tokenize_shell_segments(command: str) -> list[_ShellSegment]:
                     separator_after=separator,
                 )
             )
+            if pending_heredocs:
+                heredoc_bindings.append((segment_index, tuple(pending_heredocs)))
+                pending_heredocs.clear()
             cur_tokens = []
             cur_subs = []
             pending_payloads.clear()
+
+    def materialize_heredocs(start: int) -> None:
+        """Attach heredoc bodies to the segment that declared them.
+
+        A heredoc declaration can end its segment at `&&`, `;`, `|` or `&`
+        before the body starts at the next newline. Bind the declaration to
+        its segment index first, then fill every binding once the body starts.
+        """
+        if not heredoc_bindings:
+            return
+        all_specs = [spec for _, specs in heredoc_bindings for spec in specs]
+        payloads = _read_heredoc_bodies(command, start, all_specs)
+        cursor = 0
+        for segment_index, specs in heredoc_bindings:
+            count = len(specs)
+            segment = segments[segment_index]
+            segments[segment_index] = _ShellSegment(
+                tokens=segment.tokens,
+                substitutions=segment.substitutions,
+                stdin_payloads=segment.stdin_payloads
+                + tuple(payloads[cursor : cursor + count]),
+                separator_after=segment.separator_after,
+            )
+            cursor += count
+        heredoc_bindings.clear()
 
     idx = 0
     length = len(command)
@@ -1009,12 +1039,8 @@ def _tokenize_shell_segments(command: str) -> list[_ShellSegment]:
             continue
         if ch == "\n":
             flush_word()
-            if pending_heredocs:
-                pending_payloads.extend(
-                    _read_heredoc_bodies(command, idx + 1, pending_heredocs)
-                )
-                pending_heredocs.clear()
             flush_segment("\n")
+            materialize_heredocs(idx + 1)
             idx += 1
             continue
         if ch == "#" and not word_active:
@@ -1136,6 +1162,7 @@ def _tokenize_shell_segments(command: str) -> list[_ShellSegment]:
         idx += 1
 
     flush_segment()
+    materialize_heredocs(length)
     return segments
 
 
@@ -2089,9 +2116,61 @@ def _first_command_index(tokens: list[_ShellToken]) -> int | None:
     return None
 
 
+def _resolve_command_index(tokens: list[_ShellToken], start: int) -> int | None:
+    """Skip wrapper options to find the command that receives piped stdin.
+
+    Handles the wrapper forms that may sit between a pipe and an interpreter:
+    `env`, `sudo`, `timeout`, `nice` and the other `_WRAPPER_SPECS` commands.
+    """
+    idx = start
+    while idx < len(tokens):
+        token = tokens[idx]
+        if token.is_redirect:
+            idx += 2
+            continue
+        if token.has_malformed_expansion:
+            return None
+        text = token.text
+        if text == "env":
+            idx += 1
+            while idx < len(tokens):
+                env_token = tokens[idx]
+                if env_token.is_redirect:
+                    idx += 2
+                    continue
+                env_text = env_token.text
+                if env_text == "--":
+                    idx += 1
+                    break
+                if env_text == "-" or _ENV_ASSIGN_RE.match(env_text):
+                    idx += 1
+                    continue
+                if env_text.startswith("--"):
+                    if "=" not in env_text and env_text in _ENV_LONG_ARG_OPTS:
+                        idx += 2
+                    else:
+                        idx += 1
+                    continue
+                if env_text.startswith("-") and len(env_text) > 1:
+                    idx += 1
+                    continue
+                break
+            continue
+        if text in _WRAPPER_SPECS:
+            next_idx, unresolved = _parse_wrapper_options(
+                tokens, idx + 1, _WRAPPER_SPECS[text]
+            )
+            if unresolved or next_idx >= len(tokens):
+                return None
+            idx = next_idx
+            continue
+        return idx
+    return None
+
+
 def _segment_reads_program_from_stdin(tokens: list[_ShellToken]) -> bool:
     """Whether an interpreter segment takes its program from piped stdin."""
-    command_index = _first_command_index(tokens)
+    command_index = _resolve_command_index(tokens, 0)
     if command_index is None:
         return False
     command_name = tokens[command_index].text.rsplit("/", 1)[-1]
@@ -2157,6 +2236,20 @@ def _pipe_source_has_dangerous_rm(segment: _ShellSegment, depth: int) -> bool:
     return False
 
 
+def _pipeline_source_has_dangerous_rm(
+    segments: list[_ShellSegment],
+    index: int,
+    depth: int,
+) -> bool:
+    """Check every contiguous pipe producer feeding an interpreter segment."""
+    position = index - 1
+    while position >= 0 and segments[position].separator_after in ("|", "|&"):
+        if _pipe_source_has_dangerous_rm(segments[position], depth):
+            return True
+        position -= 1
+    return False
+
+
 def _is_dangerous_rm_command(command: str, _depth: int = 0) -> bool:
     """检测命令中是否包含带递归/强制标志的 rm 调用。
 
@@ -2181,7 +2274,7 @@ def _is_dangerous_rm_command(command: str, _depth: int = 0) -> bool:
             index > 0
             and segments[index - 1].separator_after in ("|", "|&")
             and _segment_reads_program_from_stdin(segment.tokens)
-            and _pipe_source_has_dangerous_rm(segments[index - 1], _depth)
+            and _pipeline_source_has_dangerous_rm(segments, index, _depth)
         ):
             return True
     return False

@@ -581,9 +581,42 @@ class TestInterpreterPayloadPatterns:
     @pytest.mark.parametrize(
         "command",
         [
+            "python <<'PY' && echo done\nimport os\nos.system('rm -rf /opt/review-example')\nPY",
+            "python <<'PY'; echo done\nimport os\nos.system('rm -rf /opt/review-example')\nPY",
+            "python <<'PY' | cat\nimport os\nos.system('rm -rf /opt/review-example')\nPY",
+            "python <<'PY' & echo done\nimport os\nos.system('rm -rf /opt/review-example')\nPY",
+        ],
+    )
+    def test_heredoc_control_operator_payload_matches(self, command):
+        """R2-1: heredoc bodies stay bound to the declaring segment."""
+        reasons = sandbox_guard.detect_patterns(
+            command, sandbox_guard.DANGEROUS_PATTERNS
+        )
+        assert "递归/强制删除" in reasons, f"Expected sandbox for payload: {command}"
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "echo 'rm -rf /opt/review-example' | cat | python",
+            "echo 'rm -rf /opt/review-example' | env python",
+            "echo 'rm -rf /opt/review-example' | sudo python",
+            "echo 'rm -rf /opt/review-example' | timeout 10 python",
+        ],
+    )
+    def test_pipeline_wrapper_payload_matches(self, command):
+        """M-2: wrapper/multi-stage pipelines feeding interpreters are payloads."""
+        reasons = sandbox_guard.detect_patterns(
+            command, sandbox_guard.DANGEROUS_PATTERNS
+        )
+        assert "递归/强制删除" in reasons, f"Expected sandbox for payload: {command}"
+
+    @pytest.mark.parametrize(
+        "command",
+        [
             "python3.11 script.py",
             "/usr/bin/python3.12 -m http.server 8080",
             "python <<'PY'\nprint('hello')\nPY",
+            "python <<'PY' && echo done\nprint('hello')\nPY",
             "perl <<'PL'\nprint 'hello';\nPL",
             "echo 'console.log(1)' | node",
         ],
@@ -1084,9 +1117,50 @@ class TestMainDecision:
     @pytest.mark.parametrize(
         "command",
         [
+            "python <<'PY' && echo done\nimport os\nos.system('rm -rf /opt/review-example')\nPY",
+            "python <<'PY'; echo done\nimport os\nos.system('rm -rf /opt/review-example')\nPY",
+            "python <<'PY' | cat\nimport os\nos.system('rm -rf /opt/review-example')\nPY",
+            "python <<'PY' & echo done\nimport os\nos.system('rm -rf /opt/review-example')\nPY",
+        ],
+    )
+    def test_heredoc_control_operator_payload_routed_to_restricted_sandbox(
+        self, command, monkeypatch
+    ):
+        """R2-1: heredoc payloads followed by control operators must be sandboxed."""
+        result = self._run_main(command, monkeypatch)
+        assert result["decision"] == "allow"
+        assert "hookSpecificOutput" in result
+        sandboxed_cmd = result["hookSpecificOutput"]["tool_input"]["command"]
+        assert "linux-sandbox" in sandboxed_cmd
+        assert "--network-sandbox-policy '\"restricted\"'" in sandboxed_cmd
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "echo 'rm -rf /opt/review-example' | cat | python",
+            "echo 'rm -rf /opt/review-example' | env python",
+            "echo 'rm -rf /opt/review-example' | sudo python",
+            "echo 'rm -rf /opt/review-example' | timeout 10 python",
+        ],
+    )
+    def test_pipeline_wrapper_payload_routed_to_restricted_sandbox(
+        self, command, monkeypatch
+    ):
+        """M-2: wrapper/multi-stage interpreter pipelines must be sandboxed."""
+        result = self._run_main(command, monkeypatch)
+        assert result["decision"] == "allow"
+        assert "hookSpecificOutput" in result
+        sandboxed_cmd = result["hookSpecificOutput"]["tool_input"]["command"]
+        assert "linux-sandbox" in sandboxed_cmd
+        assert "--network-sandbox-policy '\"restricted\"'" in sandboxed_cmd
+
+    @pytest.mark.parametrize(
+        "command",
+        [
             "python3.11 script.py",
             "/usr/bin/python3.12 -m http.server 8080",
             "python <<'PY'\nprint('hello')\nPY",
+            "python <<'PY' && echo done\nprint('hello')\nPY",
             "perl <<'PL'\nprint 'hello';\nPL",
             "echo 'console.log(1)' | node",
         ],
