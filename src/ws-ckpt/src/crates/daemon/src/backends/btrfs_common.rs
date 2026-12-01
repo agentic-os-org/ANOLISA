@@ -1756,7 +1756,7 @@ pub async fn diff_against_live(
 fn diff_between_snapshots_blocking(snap_from: &Path, snap_to: &Path) -> Result<Vec<DiffEntry>> {
     use std::process::{Command as StdCommand, Stdio};
 
-    let mut sender = StdCommand::new("btrfs")
+    let sender = StdCommand::new("btrfs")
         .args(["send", "--no-data", "-p"])
         .arg(snap_from)
         .arg(snap_to)
@@ -1765,44 +1765,113 @@ fn diff_between_snapshots_blocking(snap_from: &Path, snap_to: &Path) -> Result<V
         .spawn()
         .context("failed to spawn btrfs send")?;
 
-    let sender_stdout = sender
-        .stdout
-        .take()
-        .ok_or_else(|| anyhow::anyhow!("Failed to capture btrfs send stdout"))?;
+    let mut receiver = StdCommand::new("btrfs");
+    receiver.args(["receive", "--dump"]);
+    run_btrfs_diff_pipeline(sender, receiver)
+}
 
-    // Take sender's stderr before passing stdout to receiver, so we can
-    // read the correct error stream when btrfs send fails.
-    let sender_stderr = sender
-        .stderr
-        .take()
-        .ok_or_else(|| anyhow::anyhow!("Failed to capture btrfs send stderr"))?;
+fn run_btrfs_diff_pipeline(
+    mut sender: std::process::Child,
+    mut receiver: std::process::Command,
+) -> Result<Vec<DiffEntry>> {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    let Some(sender_stdout) = sender.stdout.take() else {
+        terminate_and_reap(&mut sender);
+        bail!("Failed to capture btrfs send stdout");
+    };
+    let Some(mut sender_stderr) = sender.stderr.take() else {
+        terminate_and_reap(&mut sender);
+        bail!("Failed to capture btrfs send stderr");
+    };
+
+    // Drain diagnostics concurrently: a full stderr pipe otherwise prevents
+    // send from closing its stdout, so receive can never reach EOF.
+    const MAX_SEND_DIAGNOSTIC_BYTES: u64 = 64 * 1024;
+    let diagnostic_reader = std::thread::Builder::new().spawn(move || {
+        let mut bytes = Vec::new();
+        sender_stderr
+            .by_ref()
+            .take(MAX_SEND_DIAGNOSTIC_BYTES)
+            .read_to_end(&mut bytes)?;
+        let discarded = std::io::copy(&mut sender_stderr, &mut std::io::sink())?;
+        Ok::<_, std::io::Error>((bytes, discarded > 0))
+    });
+    let diagnostic_reader = match diagnostic_reader {
+        Ok(reader) => reader,
+        Err(err) => {
+            terminate_and_reap(&mut sender);
+            return Err(err).context("failed to start btrfs send diagnostic reader");
+        }
+    };
 
     // std::process::ChildStdout implements Into<Stdio>, keeping the fd in blocking mode
-    let receiver_output = StdCommand::new("btrfs")
-        .args(["receive", "--dump"])
+    let receiver_output = receiver
         .stdin(sender_stdout)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
-        .context("failed to run btrfs receive --dump")?;
+        .output();
 
-    let sender_status = sender.wait().context("failed to wait for btrfs send")?;
+    let receiver_output = match receiver_output {
+        Ok(output) => output,
+        Err(err) => {
+            terminate_and_reap(&mut sender);
+            let _ = diagnostic_reader.join();
+            return Err(err).context("failed to run btrfs receive --dump");
+        }
+    };
 
-    if !sender_status.success() {
-        let mut err_msg = String::new();
-        use std::io::Read;
-        let _ = std::io::BufReader::new(sender_stderr).read_to_string(&mut err_msg);
-        error!("btrfs send failed (exit={}): {}", sender_status, err_msg);
-        bail!("btrfs send failed: {}", err_msg.trim());
+    // A failing receiver will no longer consume the stream. Do not wait for
+    // a sender that may still be running or blocked on that stream.
+    if !receiver_output.status.success() {
+        let _ = sender.kill();
     }
+
+    let sender_status = match sender.wait() {
+        Ok(status) => status,
+        Err(err) => {
+            terminate_and_reap(&mut sender);
+            let _ = diagnostic_reader.join();
+            return Err(err).context("failed to wait for btrfs send");
+        }
+    };
+    let (sender_stderr, truncated) = diagnostic_reader
+        .join()
+        .map_err(|_| anyhow::anyhow!("btrfs send diagnostic reader panicked"))?
+        .context("failed to read btrfs send diagnostics")?;
+    let sender_stderr = String::from_utf8_lossy(&sender_stderr);
+    let sender_message = sender_stderr.trim();
+    let truncation_note = if truncated { " [truncated]" } else { "" };
 
     if !receiver_output.status.success() {
         let stderr = String::from_utf8_lossy(&receiver_output.stderr);
         error!("btrfs receive --dump failed: {}", stderr);
+        if !sender_message.is_empty() {
+            bail!(
+                "btrfs receive --dump failed: {}; btrfs send diagnostics: {}{}",
+                stderr.trim(),
+                sender_message,
+                truncation_note
+            );
+        }
         bail!("btrfs receive --dump failed: {}", stderr.trim());
     }
 
+    if !sender_status.success() {
+        error!(
+            "btrfs send failed (exit={}): {}",
+            sender_status, sender_stderr
+        );
+        bail!("btrfs send failed: {}{}", sender_message, truncation_note);
+    }
+
     parse_btrfs_diff_bytes(&receiver_output.stdout)
+}
+
+fn terminate_and_reap(child: &mut std::process::Child) {
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn parse_btrfs_diff_bytes(output: &[u8]) -> Result<Vec<DiffEntry>> {
@@ -2494,6 +2563,29 @@ pub async fn warmup_snapshot_metadata(snap_path: &Path) {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn diff_pipeline_reaps_sender_when_receiver_cannot_start() {
+        use std::process::{Command, Stdio};
+
+        let mut command = Command::new("/bin/sleep");
+        let sender = command
+            .arg("20")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start fake sender");
+        let pid = sender.id();
+        let dir = tempfile::tempdir().expect("create temporary directory");
+        let receiver = Command::new(dir.path().join("missing-receiver"));
+        let error =
+            run_btrfs_diff_pipeline(sender, receiver).expect_err("receiver spawn must fail");
+        assert!(error.to_string().contains("failed to run btrfs receive"));
+        assert!(
+            !Path::new("/proc").join(pid.to_string()).exists(),
+            "sender must be reaped before returning"
+        );
+    }
 
     #[tokio::test]
     async fn auto_selection_skips_live_invalid_candidates_and_stops_at_first_valid() {
