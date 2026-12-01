@@ -218,44 +218,20 @@ fn capture_env_vars() -> HashMap<String, String> {
 // with `\0raw:` (impossible in NUL-terminated OS env vars) so raw bytes never
 // collide with literal UTF-8 escapes in `TransformPipeline::identity`.
 fn encode_raw_os_str(raw: &std::ffi::OsStr) -> String {
-    #[cfg(unix)]
-    {
-        use std::fmt::Write;
-        use std::os::unix::ffi::OsStrExt;
+    use std::fmt::Write;
+    use std::os::unix::ffi::OsStrExt;
 
-        let mut out = String::from("\0raw:");
-        for &byte in raw.as_bytes() {
-            match byte {
-                b'\\' => out.push_str("\\\\"),
-                0x20..=0x7e => out.push(char::from(byte)),
-                _ => {
-                    let _ = write!(out, "\\x{byte:02x}");
-                }
+    let mut out = String::from("\0raw:");
+    for &byte in raw.as_bytes() {
+        match byte {
+            b'\\' => out.push_str("\\\\"),
+            0x20..=0x7e => out.push(char::from(byte)),
+            _ => {
+                let _ = write!(out, "\\x{byte:02x}");
             }
         }
-        out
     }
-    #[cfg(windows)]
-    {
-        use std::fmt::Write;
-        use std::os::windows::ffi::OsStrExt;
-
-        let mut out = String::from("\0raw:");
-        for unit in raw.encode_wide() {
-            match unit {
-                0x005c => out.push_str("\\\\"),
-                0x0020..=0x007e => out.push(char::from(unit as u8)),
-                _ => {
-                    let _ = write!(out, "\\u{unit:04x}");
-                }
-            }
-        }
-        out
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        format!("\0raw:{}", raw.to_string_lossy())
-    }
+    out
 }
 
 // ---------------------------------------------------------------------------
