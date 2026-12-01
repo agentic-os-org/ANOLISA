@@ -567,11 +567,12 @@ fn connect_installs_lifecycle_hooks_only_for_the_selected_target() {
             "id":"record","provider":"policy","operation":"record","effects":["observe"],
             "on_error":"report","match":{"agents":[owner]}
         }]});
+        doc["spec"]["events"]["session.end"] = doc["spec"]["events"]["turn.stop"].clone();
         f.save(&doc);
         install(&f);
         let installed: Value =
             serde_json::from_slice(&fs::read(f.root.join("home/hooks.json")).unwrap()).unwrap();
-        for event in ["SessionStart", "Stop"] {
+        for event in ["SessionStart", "Stop", "SessionEnd"] {
             assert_eq!(
                 installed["hooks"].get(event).is_some(),
                 owner == "codex",

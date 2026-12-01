@@ -9,7 +9,7 @@ mode, path = sys.argv[1:]
 reply = {"api_version": request["api_version"], "request_id": request["request_id"], "status": "ok"}
 if request["method"] == "describe":
     reply["operations"] = [
-        {"name": "lifecycle", "events": ["session.start", "turn.stop"], "effects": ["observe"]},
+        {"name": "lifecycle", "events": ["session.start", "turn.stop", "session.end"], "effects": ["observe"]},
         {"name": "scan_prompt", "events": ["input.submit"], "effects": ["observe", "block"]},
         {"name": "scan", "events": ["tool.before"], "effects": ["observe", "block"]},
         {"name": "retry", "events": ["tool.before"], "effects": ["observe", "block"]},

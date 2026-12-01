@@ -40,7 +40,7 @@ if sys.argv[1:2] == ["app-server"] and "AW_CODEX_CONFIG" not in os.environ:
         result = {}
         if method == "hooks/list":
             result = {"data": [{"cwd": os.getcwd(), "errors": [], "warnings": [], "hooks": [
-                {"eventName": {"SessionStart": "sessionStart", "Stop": "stop",
+                {"eventName": {"SessionStart": "sessionStart", "SessionEnd": "sessionEnd", "Stop": "stop",
                                "UserPromptSubmit": "userPromptSubmit",
                                "PreToolUse": "preToolUse", "PostToolUse": "postToolUse"}[event],
                  "handlerType": hook["type"], "command": hook.get("command"), "enabled": True, "async": False,

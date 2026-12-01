@@ -25,6 +25,10 @@ const EVENTS: &[&str] = &[
     "turn.stop",
 ];
 
+fn native_events() -> impl Iterator<Item = &'static str> {
+    EVENTS.iter().copied().chain(["session.end"])
+}
+
 pub(crate) struct Codex;
 pub(super) fn sdk_routes(source: &str) -> aw_core::routes::RouteOptions<'_> {
     aw_core::routes::RouteOptions {
@@ -131,10 +135,13 @@ impl Adapter for Codex {
             aw_config::requirements::project_document(&input.document, &input.target)
                 .map_err(|_| "could not project native Hook requirements")?;
         let selected = |event: &str| requirements.iter().find(|route| route.event == event);
+        if selected("session.end").is_some() && !invocation.session_end(&version) {
+            return Err(
+                "Codex session.end requires exec --ephemeral on CLI 0.163.0 or 0.166.0".into(),
+            );
+        }
         let observe = adapter::observation_enabled(&input.document, &input.target);
-        let events: Vec<_> = EVENTS
-            .iter()
-            .copied()
+        let events: Vec<_> = native_events()
             .filter(|event| {
                 (observe && !crate::callback::lifecycle(event))
                     || selected(event).is_some_and(|route| !route.steps.is_empty())
@@ -236,6 +243,11 @@ impl PreparedLaunch for Prepared {
     fn capabilities(&self) -> Capabilities {
         let mut capabilities = adapter::catalog::CODEX
             .capabilities(&self.version, self.invocation.entrypoint.as_str());
+        if self.invocation.session_end(&self.version) {
+            capabilities
+                .events
+                .insert("session.end".into(), vec!["observe".into()]);
+        }
         capabilities
             .failure_actions
             .insert("tool.after".into(), vec!["withhold_result".into()]);
@@ -326,6 +338,7 @@ impl PreparedLaunch for Prepared {
 pub(super) fn native_event(event: &str) -> Result<&'static str> {
     match event {
         "session.start" => Ok("SessionStart"),
+        "session.end" => Ok("SessionEnd"),
         "turn.stop" => Ok("Stop"),
         "input.submit" => Ok("UserPromptSubmit"),
         "tool.before" => Ok("PreToolUse"),
@@ -348,13 +361,21 @@ pub(super) fn hook_command(executable: &Path, event: &str) -> Result<String> {
     ))
 }
 
+fn hook_timeout(event: &str) -> u64 {
+    if event == "session.end" {
+        3
+    } else {
+        60
+    }
+}
+
 fn routes(
     input: &LaunchInput,
     steps: &[AdmittedStep],
 ) -> Result<(BTreeMap<String, HookEvent>, Value)> {
     let mut events = BTreeMap::new();
     let mut chains = json!({});
-    for &event in EVENTS {
+    for event in native_events() {
         let selected = adapter::native_steps(
             &input.document,
             steps,
@@ -375,6 +396,9 @@ fn routes(
             })
             .ok_or("Codex event budget must be an integer in 1..55000 ms")?
             as u64;
+        if event == "session.end" && budget > 1000 {
+            return Err("Codex SessionEnd requires an event budget of at most 1000 ms".into());
+        }
         chains[event] = json!({"budget_ms":budget,"steps":selected.iter()
             .map(|s| json!({"id":s.step_id,"on_error":s.on_error})).collect::<Vec<_>>()});
         events.insert(

@@ -10,7 +10,7 @@ import time
 
 def main() -> None:
     event = sys.argv[1]
-    if event not in {"session.start", "turn.stop"}:
+    if event not in {"session.start", "turn.stop", "session.end"}:
         raise ValueError("unsupported Codex lifecycle event")
     config = json.loads(Path(os.environ["AW_CODEX_CONFIG"]).read_bytes())
     route = config["chains"].get(event)
@@ -22,7 +22,9 @@ def main() -> None:
     native = json.loads(data)
     if event == "turn.stop" and native.get("stop_hook_active") is True:
         return
-    deadline = time.monotonic() + (route["budget_ms"] + 2000) / 1000
+    # Native SessionEnd terminates commands after three seconds.
+    grace_ms = 1000 if event == "session.end" else 2000
+    deadline = time.monotonic() + (route["budget_ms"] + grace_ms) / 1000
     for step in route["steps"]:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
