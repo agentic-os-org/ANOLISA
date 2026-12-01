@@ -935,6 +935,11 @@ def clear_openclaw_gateway_port(args):
             os.kill(int(pid), 15)
         except ProcessLookupError:
             pass
+        except PermissionError as exc:
+            raise SystemExit(
+                f"Cannot stop stale OpenClaw listener pid {pid} on port {args.gateway_port}: {exc}. "
+                "Stop that process with sufficient privileges or rerun with --gateway-port to choose another port."
+            ) from exc
     time.sleep(1)
 
 
