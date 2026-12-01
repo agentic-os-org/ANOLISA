@@ -71,6 +71,8 @@ pub struct TrajectorySummary {
     /// Which product wrote the file: "qoder" or "qoderwork".
     pub source: String,
     pub is_subagent: bool,
+    /// Collected parent for sources whose child IDs do not encode ownership.
+    pub parent_session_id: Option<String>,
     pub collected_at_ns: i64,
 }
 
@@ -210,6 +212,11 @@ pub struct TrajectoryStore {
 const DIRECT_SUBAGENT_CHILDREN: &str = "is_subagent = 1 \
      AND substr(session_id, 1, length(?1)) = ?1 \
      AND instr(substr(session_id, length(?1) + 1), ':') = 0";
+
+/// Reads the parent reference that converters such as Hermes store in ATIF
+/// `extra` when the child's session ID is an opaque hash.
+const ATIF_PARENT_SESSION_ID: &str = "CASE WHEN is_subagent = 1 AND json_valid(atif_json) \
+     THEN json_extract(atif_json, '$.extra.parent_session_id') END";
 
 impl TrajectoryStore {
     /// Opens (creating if needed) the database at `path` and ensures the schema.
@@ -495,7 +502,7 @@ impl TrajectoryStore {
         let mut sql = format!(
             "SELECT session_id, schema_version, agent_name, model_name, num_steps,
                     total_prompt_tokens, total_completion_tokens, start_time, end_time,
-                    project, source, is_subagent, collected_at_ns,
+                    project, source, is_subagent, {ATIF_PARENT_SESSION_ID}, collected_at_ns,
                     {}, {}
              FROM collected_trajectories",
             self.first_message_sql, self.last_message_sql
@@ -547,9 +554,10 @@ impl TrajectoryStore {
                 project: row.get(9)?,
                 source: row.get(10)?,
                 is_subagent: row.get::<_, i64>(11)? != 0,
-                collected_at_ns: row.get(12)?,
-                first_user_message: row.get(13)?,
-                last_user_message: row.get(14)?,
+                parent_session_id: row.get(12)?,
+                collected_at_ns: row.get(13)?,
+                first_user_message: row.get(14)?,
+                last_user_message: row.get(15)?,
             })
         })?;
         let mut out = Vec::new();
@@ -620,7 +628,9 @@ impl TrajectoryStore {
     }
 
     /// Returns the ATIF JSON strings of all subagent trajectories belonging to
-    /// the given parent session (matching `<parent>:subagent:<stem>`).
+    /// the given parent session, using either the composite
+    /// `<parent>:subagent:<stem>` ID or the ATIF `extra.parent_session_id`
+    /// emitted by converters whose child IDs are opaque.
     ///
     /// # Errors
     /// Returns an error on SQL failure or poisoned mutex.
@@ -628,10 +638,11 @@ impl TrajectoryStore {
         let conn = self.lock_conn()?;
         let prefix = format!("{parent_session_id}:subagent:");
         let mut stmt = conn.prepare(&format!(
-            "SELECT atif_json FROM collected_trajectories WHERE {DIRECT_SUBAGENT_CHILDREN} \
+            "SELECT atif_json FROM collected_trajectories \
+             WHERE ({DIRECT_SUBAGENT_CHILDREN}) OR ({ATIF_PARENT_SESSION_ID} = ?2) \
              ORDER BY session_id"
         ))?;
-        let rows = stmt.query_map(params![prefix], |row| row.get(0))?;
+        let rows = stmt.query_map(params![prefix, parent_session_id], |row| row.get(0))?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row?);
