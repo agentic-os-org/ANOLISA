@@ -1372,6 +1372,10 @@
       "target": "aw-adapter/lib/aw_adapter",
       "test": "adapters::claude_sdk::tests::sdk_session_reports_require_initialized_session_and_disconnect_reason"
     },
+    "agentscope-factory-approvals": {
+      "target": "aw-adapter/lib/aw_adapter",
+      "test": "adapters::agentscope::tests::single_use_approvals_bind_the_pinned_factory_and_native_call"
+    },
     "agentscope-session-start": {
       "target": "aw-adapter/lib/aw_adapter",
       "test": "adapters::agentscope::tests::session_start_uses_first_native_reply_identity"
@@ -1387,6 +1391,14 @@
   },
   "agents": {
     "agentscope": {
+      "approval_profiles": {
+        "agentscope-factory-approvals": {
+          "version": "2.0.6",
+          "tool": "OpenAIChatModel(stream=False), local Toolkit",
+          "events": ["permission.request", "tool.before"],
+          "cases": ["agentscope-factory-approvals"]
+        }
+      },
       "events": {
         "tool.before": {
           "observe": [

@@ -3,6 +3,7 @@
 import concurrent.futures
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -93,7 +94,13 @@ def main(binary: str, packages: tuple[Path, Path, Path] | None = None) -> None:
             stale_native = sdk.parent / "target/python-sdk/build/lib/aw_sdk/_native/qwenpaw/stale.py"
             stale_native.parent.mkdir(parents=True, exist_ok=True)
             stale_native.write_text("# stale legacy bridge\n")
-            with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+            # Build the standalone adapter with ordinary setuptools in a clean staging tree.
+            agentscope_package = root / "agentscope-package"
+            shutil.copytree(adapters / "agentscope", agentscope_package, ignore=shutil.ignore_patterns("build", "*.egg-info"))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                agentscope_future = pool.submit(
+                    build_wheel, python, agentscope_package, root / "wheels-agentscope", environment
+                )
                 core_future = pool.submit(
                     build_wheel, python, core_package, root / "wheels-core", environment
                 )
@@ -103,11 +110,13 @@ def main(binary: str, packages: tuple[Path, Path, Path] | None = None) -> None:
                 qwenpaw_future = pool.submit(
                     build_wheel, python, adapters / "qwenpaw", root / "wheels-qwenpaw", environment
                 )
+                agentscope_wheels = [str(agentscope_future.result())]
                 core_wheel = core_future.result()
                 claude_wheel = claude_future.result()
                 qwenpaw_wheel = qwenpaw_future.result()
         else:
             core_wheel, claude_wheel, qwenpaw_wheel = packages
+            agentscope_wheels = []  # Existing release bundles contain three Python wheels.
         assert_core_wheel_boundary(core_wheel)
         core_installed = root / "installed-core"
         run(
@@ -201,6 +210,7 @@ def main(binary: str, packages: tuple[Path, Path, Path] | None = None) -> None:
                 str(core_installed),
                 str(claude_wheel),
                 str(qwenpaw_wheel),
+                *agentscope_wheels,
             ],
             root,
             environment,
@@ -221,6 +231,10 @@ def main(binary: str, packages: tuple[Path, Path, Path] | None = None) -> None:
             root,
             core_env,
         )
+        if agentscope_wheels:
+            run([sys.executable, "-c", "from aw_sdk_agentscope import approval_agent; "
+                 "import sys; assert callable(approval_agent) and 'agentscope' not in sys.modules"],
+                root, core_env)
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
             adapter_futures = [
                 pool.submit(

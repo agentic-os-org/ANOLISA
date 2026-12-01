@@ -133,9 +133,9 @@ const RESIDENT_DIALECTS: &[ResidentDialect] = &[
     ResidentDialect {
         adapter: "agentscope",
         entrypoint: Some("factory"),
-        options: Some(|_| super::agentscope::route_options()),
+        options: Some(super::agentscope::route_options),
         project_after_validation: false,
-        validate: None,
+        validate: Some(super::agentscope::validate_sdk),
         budget_errors: (
             "invalid native event budget",
             "AgentScope native event budgets must be 1..55000 ms",
@@ -285,6 +285,10 @@ pub(crate) fn compile_resident_routes(
             .options
             .ok_or("unsupported resident policy adapter")?;
         let mut options = build(&capabilities.adapter);
+        if super::agentscope::approval_factory(capabilities) {
+            options.events = &["permission.request", "tool.before"];
+            options.include_tool_selectors = true;
+        }
         if dialect.project_after_validation {
             options.event_filter = EventFilter::ProjectAfterValidation(&capabilities.events);
         }
