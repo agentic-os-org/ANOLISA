@@ -175,24 +175,15 @@ pub fn run(
     deadline: Instant,
     cancelled: &AtomicBool,
 ) -> Result<Output, Error> {
-    #[cfg(target_os = "linux")]
-    {
-        linux::run(
-            command,
-            input,
-            limits,
-            deadline,
-            cancelled,
-            CleanupMode::Immediate,
-            None,
-        )
-        .map(|(output, _)| output)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (command, input, limits, deadline, cancelled);
-        Err(Error::UnsupportedPlatform)
-    }
+    run_observed(
+        command,
+        input,
+        limits,
+        deadline,
+        cancelled,
+        CleanupMode::Immediate,
+        || {},
+    )
 }
 
 /// Run a cooperative wrapper, notifying it before forced cleanup on transport failure.
@@ -214,22 +205,45 @@ pub fn run_cooperative(
     deadline: Instant,
     cancelled: &AtomicBool,
 ) -> Result<Output, Error> {
+    run_observed(
+        command,
+        input,
+        limits,
+        deadline,
+        cancelled,
+        CleanupMode::Cooperative,
+        || {},
+    )
+}
+
+/// Run a bounded command and notify the caller once its process has spawned.
+///
+/// The notification runs on the calling thread before pipe exchange. It must
+/// return promptly. The executor retains ownership of the child and cleanup.
+///
+/// # Errors
+/// Returns the same errors as [`run`]. Pre-spawn failures skip the notification.
+pub fn run_observed(
+    command: &CommandSpec,
+    input: &[u8],
+    limits: Limits,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+    cleanup: CleanupMode,
+    started: impl FnOnce(),
+) -> Result<Output, Error> {
     #[cfg(target_os = "linux")]
     {
         linux::run(
-            command,
-            input,
-            limits,
-            deadline,
-            cancelled,
-            CleanupMode::Cooperative,
-            None,
+            command, input, limits, deadline, cancelled, cleanup, None, started,
         )
         .map(|(output, _)| output)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (command, input, limits, deadline, cancelled);
+        let _ = (
+            command, input, limits, deadline, cancelled, cleanup, started,
+        );
         Err(Error::UnsupportedPlatform)
     }
 }
@@ -270,6 +284,7 @@ pub fn run_with_result_pipe(
             cancelled,
             cleanup,
             Some(path),
+            || {},
         )
     }
     #[cfg(not(target_os = "linux"))]
