@@ -66,6 +66,8 @@ def load_rules(language: Language) -> List[RuleDefinition]:
                 raise ErrRuleYamlParse(yaml_file.stem)
         if data is None:
             continue
+        if not isinstance(data, dict) or not isinstance(data.get("regex"), str):
+            raise ErrRuleValidation(yaml_file.stem)
         data["regex"] = data["regex"].replace("\n", "")
         _resolve_refs(data, shared, yaml_file.stem)
         try:
