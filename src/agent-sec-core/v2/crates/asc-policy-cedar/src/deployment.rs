@@ -472,6 +472,7 @@ mod tests {
         let selected = selected_pst(
             &source,
             &DeploymentSelection {
+                skipped: Vec::new(),
                 backend: DeploymentBackend::ActPlane,
                 statement_ids: ["policy0".into()].into(),
                 fragments: std::collections::BTreeMap::new(),

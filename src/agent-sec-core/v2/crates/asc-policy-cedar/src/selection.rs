@@ -78,6 +78,8 @@ pub enum SelectedStatement {
     },
     /// Statement outside the consumer's domain.
     Unrelated,
+    /// Omit the statement from this backend's plan and report the reason with its source ID.
+    Skipped(&'static str),
     /// Relevant statement the adapter cannot consume.
     Unsupported(String),
 }

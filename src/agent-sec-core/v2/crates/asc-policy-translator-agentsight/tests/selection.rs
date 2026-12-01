@@ -59,6 +59,7 @@ fn qoder_fragment_compiles_with_operation_specific_deviations() {
             .any(|d| d.direction == Direction::Stricter && d.branch == branches[1])
     );
     let scope = DeploymentSelection {
+        skipped: Vec::new(),
         backend: DeploymentBackend::ActPlane,
         statement_ids: [selected.source.statement_id.clone()].into(),
         fragments: [(selected.source.statement_id, cedar)].into(),
@@ -158,6 +159,7 @@ fn deviations_follow_each_operation_to_its_surviving_target() {
         let plan = binding_plan(
             source,
             DeploymentSelection {
+                skipped: Vec::new(),
                 backend: DeploymentBackend::ActPlane,
                 statement_ids: [statement_id].into(),
                 fragments,
@@ -200,6 +202,7 @@ fn unlowerable_file_restriction_keeps_the_candidate_in_admission() {
     };
     let validated = ValidatedPolicy::parse(&source).unwrap();
     let mut scope = DeploymentSelection {
+        skipped: Vec::new(),
         backend: DeploymentBackend::ActPlane,
         statement_ids: std::collections::BTreeSet::new(),
         fragments: std::collections::BTreeMap::new(),

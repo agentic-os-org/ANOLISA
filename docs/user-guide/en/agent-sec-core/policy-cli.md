@@ -732,11 +732,21 @@ restrictions and file read denial. With `file.read`, exact-file targets require
 AgentSight's `file_read_protection`, and directory-tree targets require
 `directory_tree_read_protection`. See [AgentSight's read-protection
 boundaries](../agentsight/integrations.md#deny-reads-below-a-directory-tree).
-AgentSight skips validated file-view `permit` statements when compiling supported denials. A permit-only view or an unsupported file `forbid` rejects the AgentSight plan. Existing
-manual Scope/Binding snapshots retain their saved Policy revision and schema when a
+With the AgentSight file backend, `policy get` lists each file `permit` skipped during automatic deployment
+in `automaticDiagnostics` with its source statement ID and reason `UNSUPPORTED_EFFECT`.
+A policy whose file rules are all permits creates no automatic ActPlane Scope or
+Binding. In a mixed policy, supported file `forbid` rules can still deploy.
+When skipped permits cover the Binding's whole process scope, `binding get` shows
+`PARTIAL` under `status.deployments[].translate.state` and lists them in `translate.skipped`.
+For a Scope covering all UIDs, look up UID-specific skips in `policy get`.
+For a manual Binding, AgentSight rejects a file view containing only permits.
+An unsupported file denial in the selected view also rejects the plan.
+
+Existing manual Scope/Binding snapshots retain their saved Policy revision and schema when a
 Policy is updated or deleted. Source can be reloaded into an in-memory PST;
-neither AST nor PST is stored in SQLite. An older binary cannot read new Cedar
-records, so preserve a pre-upgrade database backup when planning rollback.
+neither AST nor PST is stored in SQLite. Keep a pre-upgrade database backup.
+When rolling back to a daemon that cannot read the saved Cedar revision or
+the `skipped` field on automatic snapshots, restore its matching backup.
 The known SDK stack-overflow limit for deeply nested source remains unresolved;
 use administrator-reviewed policies rather than untrusted generated input.
 

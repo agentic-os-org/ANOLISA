@@ -631,6 +631,7 @@ fn automatic_scope_compiles_only_selected_rules_and_requires_their_registered_pa
         r#"when { principal has agentType && principal.agentType == "qoder" &&"#,
     );
     policy.deployment = Some(DeploymentSelection {
+        skipped: Vec::new(),
         backend: DeploymentBackend::Gateway,
         statement_ids: ["policy0".to_owned()].into_iter().collect(),
         fragments: std::collections::BTreeMap::new(),

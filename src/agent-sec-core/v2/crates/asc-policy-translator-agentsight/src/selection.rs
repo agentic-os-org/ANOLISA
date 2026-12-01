@@ -10,6 +10,8 @@ use asc_policy_cedar::{
 };
 use asc_policy_types::policy::DeploymentBackend;
 
+pub(crate) const UNSUPPORTED_EFFECT: &str = "UNSUPPORTED_EFFECT";
+
 /// File statements establish their own process target, optionally restricted by UID.
 pub const SELECTOR: DeploymentSelector = DeploymentSelector {
     backend: DeploymentBackend::ActPlane,
@@ -20,6 +22,11 @@ pub const SELECTOR: DeploymentSelector = DeploymentSelector {
 
 fn select(input: &ValidatedStatement<'_>) -> Selection {
     let selected = file_protection::select_operations(input);
+    if selected != SelectedStatement::Unrelated
+        && input.rule.policy().effect() == cedar_policy::Effect::Permit
+    {
+        return input.selection(SelectedStatement::Skipped(UNSUPPORTED_EFFECT));
+    }
     let fragment = match &selected {
         SelectedStatement::Fragment { cedar, .. } => Some(cedar.as_str()),
         SelectedStatement::Unrelated | SelectedStatement::Unsupported(_) => {

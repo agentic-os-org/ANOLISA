@@ -67,7 +67,12 @@ impl AgentSightTranslator {
             Ok(scope) => scope,
             Err(rejection) => return Ok(TranslationOutcome::Rejected(rejection)),
         };
-        let mut skipped = Vec::new();
+        let mut skipped = binding
+            .policy
+            .deployment
+            .as_ref()
+            .map(|selection| selection.skipped.clone())
+            .unwrap_or_default();
         let policy = match compile_policy(binding, syntax, &mut skipped) {
             Ok(policy_dsl) => policy_dsl,
             Err(rejection) => return Ok(TranslationOutcome::Rejected(rejection)),
@@ -139,7 +144,7 @@ fn compile_policy(
                     if policy.body().effect == cedar_policy::pst::Effect::Permit {
                         skipped.push(asc_policy_types::binding::SkippedStatement {
                             statement_id: id.to_string(),
-                            code: "UNSUPPORTED_EFFECT".into(),
+                            code: crate::selection::UNSUPPORTED_EFFECT.into(),
                         });
                         false
                     } else {

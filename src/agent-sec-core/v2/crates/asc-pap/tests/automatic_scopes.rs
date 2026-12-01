@@ -112,6 +112,97 @@ fn unlowerable_file() -> PolicySource {
 }
 
 #[test]
+fn agentsight_skips_file_permits_without_binding_them() {
+    use asc_policy_translator_agentsight::AgentSightTranslator;
+    use asc_policy_types::{binding::SkippedStatement, target::TranslationOutcome};
+
+    let (pap, repo) = automatic_file_service();
+    let PolicySource::Cedar(mut source) = file("/protected") else {
+        unreachable!()
+    };
+    let forbid = source.text.clone();
+    let permit = forbid
+        .replace("forbid(", "permit(")
+        .replace("/protected", "/allowed");
+    let other_uid = permit.replace("1000", "1001");
+    let any_uid = permit.replace(
+        " && principal has ownerUid && principal.ownerUid == 1000",
+        "",
+    );
+    let process = r#"permit(principal, action == SecCore::Action::"process.spawn", resource is SecCore::Process);"#;
+    source.text = format!("{process}\n@id(\"allow-read\") {permit}\n{other_uid}\n{any_uid}");
+    let policy = pap
+        .create_policy("files", &PolicySource::Cedar(source.clone()))
+        .unwrap();
+    pap.recover_scopes().unwrap();
+    assert!(pap.list_scopes(10, 0).unwrap().items.is_empty());
+    let details = pap
+        .policy_details(&policy.policy_id, policy.revision)
+        .unwrap();
+    let skipped_ids: std::collections::BTreeSet<_> = details
+        .automatic_diagnostics
+        .iter()
+        .filter(|d| d.state == "skipped" && d.reason.as_deref() == Some("UNSUPPORTED_EFFECT"))
+        .flat_map(|d| &d.statement_ids)
+        .map(String::as_str)
+        .collect();
+    assert_eq!(skipped_ids, ["policy1", "policy2", "policy3"].into());
+
+    source.text.push_str(&forbid);
+    let policy = pap
+        .update_policy(&policy.policy_id, "files", &PolicySource::Cedar(source))
+        .unwrap();
+    pap.recover_scopes().unwrap();
+    let scopes = pap.list_scopes(10, 0).unwrap().items;
+    assert_eq!(scopes.len(), 1);
+    let scope = &scopes[0];
+    let snapshot = &scope.policy_snapshots[0];
+    assert_eq!(snapshot.revision, policy.revision);
+    let selection = snapshot.deployment.as_ref().unwrap();
+    assert_eq!(selection.statement_ids, ["policy4".to_owned()].into());
+    let expected = ["policy1", "policy3"].map(|id| SkippedStatement {
+        statement_id: id.into(),
+        code: "UNSUPPORTED_EFFECT".into(),
+    });
+    assert_eq!(selection.skipped, expected);
+
+    let process = ProcessIdentity {
+        boot_id: "boot".into(),
+        pid_namespace: "pid:[1]".into(),
+        pid: 31,
+        start_time: 42,
+    };
+    let bindings = repo
+        .sync_observed_scope_instances(
+            &scope.scope_id,
+            std::slice::from_ref(&process),
+            &BTreeMap::from([(process.clone(), 1000)]),
+            repo.automatic_scope_generation(&scope.scope_id).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(bindings.len(), 1);
+    let binding = &bindings[0].binding.spec;
+    let PolicySource::Cedar(pinned) = &binding.policy.template else {
+        unreachable!()
+    };
+    let files = asc_policy_cedar::deployment::selected_pst(pinned, selection).unwrap();
+    let outcome = AgentSightTranslator
+        .translate_cedar_pst(binding, &files)
+        .unwrap();
+    assert_eq!(outcome, AgentSightTranslator.translate(binding).unwrap());
+    let TranslationOutcome::Partial(plan, skipped) = outcome else {
+        panic!("expected a deployable plan with the matching file permit reported");
+    };
+    assert_eq!(skipped, expected);
+    let plan: asc_policy_translator_agentsight::AgentSightBindingPlan =
+        serde_json::from_slice(&plan.content).unwrap();
+    let file_plan: serde_json::Value = serde_json::from_str(&plan.policy.content).unwrap();
+    let targets = file_plan["targets"].as_array().unwrap();
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0]["path"], "/protected");
+}
+
+#[test]
 fn unlowerable_file_candidate_keeps_only_its_own_previous_revision() {
     let (pap, repo) = automatic_file_service();
     let saved = pap.create_policy("targeted", &file("/old")).unwrap();

@@ -81,7 +81,9 @@ impl CompiledPolicySet {
                     .map_err(|error| PdpError::Evaluation(error.to_string()))?;
                 &fragment
             }
-            SelectedStatement::Unrelated | SelectedStatement::Unsupported(_) => return Ok(()),
+            SelectedStatement::Unrelated
+            | SelectedStatement::Skipped(_)
+            | SelectedStatement::Unsupported(_) => return Ok(()),
         };
         self.add(statement.policy_id, statement.revision, policy)
     }
