@@ -280,6 +280,12 @@ aw disconnect --socket "$AW_SOCKET" --sdk-instance "$AW_SDK_INSTANCE"
 协作式工厂准入已配置的 `input.submit`、含 `replace_input` 的 `tool.before` 和含
 `replace_result` 的 `tool.after`。最终工具结果安全检查沿用对应的前台入口。
 
+使用 `claude-resident-hooks` 时，若原生 Bash 的前置检查配置了
+`on_error: block`，且 Provider 启动后执行失败，Service 会记录该故障。
+确认清理完成且调用归属有效后，模型收到一次工具错误，Bash 执行次数为零。
+relay 和 direct 模式均可在同一客户端继续调用 Bash 和受管 MCP 工具。
+若故障发生在 Provider 启动前、原生前置检查响应格式无效，或无法确认清理结果或调用归属，客户端会停止。
+
 ## Bash 单次审批
 
 Python 协作式 worker 可在常驻 Messages Relay 上为 Bash 调用申请单次审批。

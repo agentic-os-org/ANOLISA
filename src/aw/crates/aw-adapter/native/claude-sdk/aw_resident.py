@@ -78,9 +78,13 @@ class ResidentBridge(Bridge):
         return await self.scope.invoke(hook, payload)
 
     def failure_reply(self, event: str, hook: dict[str, Any]) -> dict[str, Any]:
-        if event == "tool.before" and hook and not self.failure and not self.scope.failed:
-            # An unconfirmed decision cannot authorize a side effect.
-            return _deny("AW could not confirm this tool check")
+        if event == "tool.before" and hook:
+            # Attached SDK scopes already return verified denials through _invoke.
+            # Propagate an unconfirmed reply to callback's stop path before retirement.
+            if not isinstance(self.scope, Scope):
+                raise CallbackFailure("unconfirmed_native_response")
+            if not self.failure and not self.scope.failed:
+                return _deny("AW could not confirm this tool check")
         if event == "tool.after" and hook.get("on_error") == "report" and not self.failure and not self.scope.failed:
             return {}
         self.failure = "AW managed task stopped after a callback failure"

@@ -226,6 +226,14 @@ pub fn response(
             return Ok(adapter.reply(on_error == "block"));
         }
         let claude_fault = adapter_id == "claude-sdk" && provider_fault;
+        if claude_fault
+            && event == "tool.before"
+            && on_error == "block"
+            && output["failure_action"] == "block"
+            && output["execution_failed"] == true
+        {
+            return Err(crate::Error::ProviderCheckFailed);
+        }
         if claude_fault && event == "input.submit" && output["failure_action"] == on_error {
             writeln!(
                 diagnostics,
@@ -325,6 +333,17 @@ pub fn response(
             let specific = &value["hookSpecificOutput"];
             if specific["hookEventName"] == "PreToolUse" && specific["permissionDecision"] == "deny"
             {
+                if adapter_id == "claude-sdk"
+                    && (specific
+                        .get("permissionDecisionReason")
+                        .is_some_and(|v| !v.is_string())
+                        || specific
+                            .get("additionalContext")
+                            .is_some_and(|v| !v.is_string())
+                        || specific.get("updatedInput").is_some_and(|v| !v.is_object()))
+                {
+                    return Err("invalid_native_response".into());
+                }
                 let mut reply = adapter.reply(true);
                 if let Some(reason) = specific["permissionDecisionReason"]
                     .as_str()

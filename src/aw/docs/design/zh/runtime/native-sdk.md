@@ -69,7 +69,9 @@ resident 路由：Qoder SDK、QwenPaw、AgentScope、Pi、Claude SDK。Capabilit
 `SdkCallback` 对应 wire 方法 `sdk_callback`，字段为 `instance_id`、`event`、`step_id`、
 `native_input`（原生 JSON 对象）和 `close`（布尔值）。Service 从不可变 Scope 选择 Adapter
 及步骤错误策略，复用现有 CLI 路径的 Adapter 归一化和响应处理。返回 `{code, stdout, stderr}`，
-输出使用字节数组；code 2 保留原生拒绝。Provider 故障返回 `sdk_step_failed`，不得转为回退。
+输出使用字节数组，code 2 保留原生拒绝。挂接的 Claude 执行阻断式工具前置检查时，
+`sdk_provider_check_failed` 表示 Provider 执行失败且已完成审计。其他响应处理错误返回
+`sdk_step_failed`。这两类错误均禁止原生回退。
 回调沿既有 Hook 路径记录原生元数据，不将返回效果声明为应用已采用。
 
 按返回的原生 Hook 顺序调用；同事件跨调用共享原预算及单次步骤账本。`close: true` 等待该

@@ -186,7 +186,10 @@ impl Runtime {
                     &mut diagnostics,
                 )
                 .map(|output| withheld.unwrap_or(output))
-                .map_err(|_| rejected("sdk_step_failed"))
+                .map_err(|error| match error {
+                    aw_adapter::Error::ProviderCheckFailed => rejected("sdk_provider_check_failed"),
+                    _ => rejected("sdk_step_failed"),
+                })
             });
             if adapter_id == "sdk" && !native_only {
                 if let Ok(ref out) = result {

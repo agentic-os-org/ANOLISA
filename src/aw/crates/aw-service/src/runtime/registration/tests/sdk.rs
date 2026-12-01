@@ -54,6 +54,7 @@ fn callback(f: &Fixture, id: &str) -> Operation {
     }
 }
 
+mod claude;
 mod codex;
 mod connections;
 

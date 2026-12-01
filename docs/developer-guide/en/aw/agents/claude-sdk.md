@@ -330,6 +330,13 @@ factory admits `input.submit` (when configured), `tool.before` with
 `replace_input` and `tool.after` with `replace_result`. The final tool-result
 security boundary uses the separate foreground entrypoint.
 
+With the `claude-resident-hooks` profile, a native Bash pre-tool
+check with `on_error: block` can fail after the Provider starts. If the Service records the failure
+and confirms cleanup and ownership, Bash does not run and the model receives
+one tool error. The same client can continue with Bash and managed MCP calls
+in relay or direct mode. A failure before the Provider starts, a malformed
+native pre-tool reply, or unconfirmed cleanup or ownership stops the client.
+
 ## Single-use Bash approvals
 
 A cooperative Python worker can present one Bash decision at a time per call on
