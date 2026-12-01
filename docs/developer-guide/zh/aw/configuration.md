@@ -41,6 +41,7 @@ Provider 发现与准入，所选 Adapter 在绑定前执行原生准备检查�
 | `events.<name>.enabled` | 已声明事件必填布尔值；省略事件等同关闭 |
 | `events.<name>.required` | 默认 `false`；关闭事件不能标为必需 |
 | `events.<name>.budget_ms` | 可选正整数，覆盖默认事件预算 |
+| `events.<name>.approval_timeout_ms` | `tool.before` 或 `permission.request` 等待人工答复的时限，100 至 300000 毫秒，默认 60000 毫秒 |
 | `events.<name>.steps` | 必填有序数组；空数组不调用 Provider |
 | `events.<name>.match.agents`、`steps[].match.agents` | 可选的非空目标名称列表，名称须在 `spec.agents` 中声明且互不重复。省略时，该层选择全部目标。 |
 | `events.tool.before.match.tools`、`events.tool.after.match.tools` | 可选非空选择器数组；省略表示全部原生工具，`['*']` 不与精确选择器混用 |
@@ -164,7 +165,7 @@ stdin 未完整交付、非法或超限输出仍为错误，由 `on_error` 处�
 
 静态校验与库级 `aw-provider`、`aw-core`、`aw-host` 准入 `session.start`、`session.end`
 （`observe`）、`input.submit` 与 `turn.stop`（`observe`/`block`）、`tool.before`
-（`observe`/`block`/`replace_input`）、`tool.after`（`observe` 或唯一且最后的结构化
+（`observe`/`block`/`ask`/`replace_input`）、`tool.after`（`observe` 或唯一且最后的结构化
 `replace_result`），以及 Adapter 提供经检查交付边界时的 `security.violation`
 （`observe`/`block`）；`tool.before` 和 `tool.after` 同时支持原生步骤。内置 Agent
 能力 profile 与 `aw run` 派发当前覆盖 `input.submit`、`tool.before`、`tool.after`
@@ -210,11 +211,10 @@ Session 提交前的 Agent loop 结果，支持 `observe`/`block`；结果替换
 运行时准入支持 `session.start` 与 `session.end` 的观察、`input.submit` 与 `turn.stop`
 的观察/阻断、`tool.before` 的观察/阻断/输入替换、`tool.after` 的观察/结果替换，
 以及 DeepSeek Harness `security.violation` 的观察/阻断。
-`replace_input` 步骤必须排在首个适用的 before 位置，
-只声明该效果，且整个 before 链使用 `on_error: block`。后续检查接收候选输入，
-最后一个成功回调交付改写，原生授权继续生效。`ask` 保留在 before 步骤中，
-启用步骤请求它时拒绝配置。显式关闭的 before 步骤可以保留 `ask` 供后续编辑，
-不因此获得审批能力。宿主原生审批不受影响。
+逻辑输入改写在首步执行，支持授权后执行交接的目标可以在末步改写。两种模式都要求整条
+before 链遇错阻断。装有审批回调的目标可在 `tool.before` 和 `permission.request` 上
+准入显式 `ask`。原生权限请求通过已配置的检查后交给宿主审批。拒绝、取消或到期均阻断后续
+步骤。批准后，同一轮 `tool.before` 继续执行，可在末步通过 `replace_input` 交付执行输入。
 
 `on_error: block` 在 `input.submit`、`tool.before`、`turn.stop` 及经验证的
 DeepSeek Harness `security.violation` 结果边界上可通过静态校验，运行期准入要求所选

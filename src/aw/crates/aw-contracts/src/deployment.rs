@@ -11,7 +11,7 @@ pub const VERSION: &str = "aw-deployment/v1alpha1";
 pub const SDK_PROTOCOL: &str = "aw-hook-source/v1";
 /// Entrypoint for application-owned SDK callbacks.
 pub const SDK_ENTRYPOINT: &str = "application";
-/// Maximum semantic effects carried by public SDK callbacks.
+/// Default semantic effects available without a presenter.
 pub const SDK_EVENTS: &[(&str, &[&str])] = &[
     ("session.start", &["observe"]),
     ("turn.stop", &["observe", "block"]),
@@ -20,6 +20,18 @@ pub const SDK_EVENTS: &[(&str, &[&str])] = &[
     ("tool.before", &["observe", "block", "replace_input"]),
     ("tool.after", &["observe", "replace_result"]),
 ];
+
+/// Maximum effects a caller can implement on one public SDK event.
+pub fn sdk_effects(event: &str) -> Option<&'static [&'static str]> {
+    match event {
+        "tool.before" => Some(&["observe", "block", "ask", "replace_input"]),
+        "permission.request" => Some(&["observe", "block", "ask"]),
+        _ => SDK_EVENTS
+            .iter()
+            .find(|(name, _)| *name == event)
+            .map(|(_, effects)| *effects),
+    }
+}
 
 /// Canonical profile digests and the resulting SDK capability ceiling.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,11 +119,10 @@ impl DeploymentDescriptor {
                 || fields.profile.entrypoint != SDK_ENTRYPOINT
                 || binding.events.iter().any(|(event, effects)| {
                     !effects.iter().any(|effect| effect == "observe")
-                        || !SDK_EVENTS.iter().any(|(name, allowed)| {
-                            *name == event
-                                && effects
-                                    .iter()
-                                    .all(|effect| allowed.contains(&effect.as_str()))
+                        || !sdk_effects(event).is_some_and(|allowed| {
+                            effects
+                                .iter()
+                                .all(|effect| allowed.contains(&effect.as_str()))
                         })
                 })
                 || binding

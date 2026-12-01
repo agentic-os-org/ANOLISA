@@ -100,12 +100,7 @@ impl Transport<'_> {
             let budget_ms =
                 remaining_millis(self.deadline.saturating_duration_since(Instant::now()))?;
             let request = build(budget_ms)?;
-            let input = serde_json::to_vec(if boolean {
-                &request.as_value()["event"]
-            } else {
-                request.as_value()
-            })
-            .map_err(|_| aw_provider::Error::Invalid("request encoding failed"))?;
+            let input = request.wire_bytes(boolean)?;
             check(self.deadline, self.cancelled)?;
             let run = if boolean {
                 aw_exec::run

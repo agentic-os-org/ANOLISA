@@ -17,6 +17,7 @@ use std::{
 use super::evidence;
 
 impl Runtime {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn event_loop(
         &self,
         identity: (&str, &str, &Value),
@@ -25,6 +26,8 @@ impl Runtime {
         receiver: Receiver<Job>,
         automatic: bool,
         ordered: bool,
+        approval_timeout: Option<std::time::Duration>,
+        prompt_selected: bool,
     ) {
         let (key, instance_id, original) = identity;
         let rewrite = Mutex::new(input::State::default());
@@ -36,11 +39,21 @@ impl Runtime {
         let settled_steps = Mutex::new(0);
         let completed_mask = AtomicU64::new(0);
         let callbacks = event.callback_steps();
-        let step_count = callbacks.len() as u64;
+        let native_prompt = original["name"] == "permission.request" && approval_timeout.is_some();
+        let permission_metadata = Mutex::new(Value::Null);
+        let approval_denied = AtomicBool::new(false);
+        let step_count = callbacks.len() as u64 + u64::from(native_prompt);
         let has_shadows = event.shadow_steps().next().is_some();
         let replays_stop = lifecycle::replays_stop(original);
         let shadow_reserved = AtomicBool::new(false);
         let reservation = has_shadows.then(|| ShadowReservation { runtime: self, key });
+        let holding = || approval_timeout.is_some() && self.approvals.holding(key);
+        let reserve_shadow = || {
+            shadow_reserved.store(
+                self.reserve_shadow(key, automatic && !replays_stop),
+                Ordering::Release,
+            );
+        };
         let deliver = |reply: SyncSender<Result<Value>>, result| {
             // Publish the native replies in the same order as settlement. The
             // final reply may immediately cause another event to be opened.
@@ -49,24 +62,22 @@ impl Runtime {
                 return;
             };
             *settled += 1;
-            if *settled == step_count && has_shadows {
+            if *settled == step_count && has_shadows && !holding() {
                 // A replayable Stop still owns its business slot until the terminal
                 // receipt commits. Optional work starts after that retirement.
-                shadow_reserved.store(
-                    self.reserve_shadow(key, automatic && !replays_stop),
-                    Ordering::Release,
-                );
+                reserve_shadow();
             }
-            let _ = reply.send(result);
             completed_steps.fetch_add(1, Ordering::Release);
+            let _ = reply.send(result);
         };
         thread::scope(|scope| {
             let mut children = Vec::new();
             let mut shadow_worker = None;
-            while Instant::now() < event.deadline()
-                && !self.stopped.load(Ordering::Acquire)
-                && !cancelled.load(Ordering::Acquire)
-            {
+            while !self.stopped.load(Ordering::Acquire) && !cancelled.load(Ordering::Acquire) {
+                let pending = holding();
+                if !pending && Instant::now() >= event.deadline() {
+                    break;
+                }
                 let callbacks_done = completed_steps.load(Ordering::Acquire) == step_count;
                 if !automatic
                     && callbacks_done
@@ -77,20 +88,49 @@ impl Runtime {
                         self.evaluate_shadows(key, instance_id, event, execution, cancelled);
                     }));
                 }
-                if automatic && callbacks_done {
+                if automatic && callbacks_done && !holding() {
                     break;
                 }
-                let job = match receiver.recv_timeout(
+                let job = match receiver.recv_timeout(if pending {
+                    std::time::Duration::from_millis(20)
+                } else {
                     event
                         .deadline()
                         .saturating_duration_since(Instant::now())
-                        .min(std::time::Duration::from_millis(20)),
-                ) {
+                        .min(std::time::Duration::from_millis(20))
+                }) {
                     Ok(job) => job,
                     Err(mpsc::RecvTimeoutError::Timeout) => continue,
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 };
                 match job {
+                    Job::Resume {
+                        request_id,
+                        raw,
+                        cwd,
+                        reply,
+                    } => {
+                        let result = self.resume_approval(key, &request_id, &raw, &cwd, event).and_then(|mut result| {
+                            if callbacks_done && result["decision"] == "allow_once" {
+                                let state = rewrite.lock().map_err(|_| rejected("input_replacement_state"))?;
+                                if let Some(replacement) = self.publish_input(instance_id, original, &state)? {
+                                    result["directive"] = json!({"type":"replace_input","input":replacement.input});
+                                    result["replacement_json"] = json!(replacement.raw);
+                                }
+                            }
+                            Ok(result)
+                        });
+                        if callbacks_done
+                            && has_shadows
+                            && result.as_ref().is_ok_and(|v| v["decision"] == "allow_once")
+                        {
+                            reserve_shadow();
+                        }
+                        if pending && result.is_err() && !holding() {
+                            cancelled.store(true, Ordering::Release);
+                        }
+                        let _ = reply.send(result);
+                    }
                     Job::Completion {
                         value,
                         input,
@@ -118,6 +158,45 @@ impl Runtime {
                         }
                         if let Err(error) = self.check_execution_admission(instance_id, execution) {
                             let _ = reply.send(Err(error));
+                            continue;
+                        }
+                        if approval_timeout.is_some()
+                            && (holding()
+                                || approval_denied.load(Ordering::Acquire)
+                                || completed_steps.load(Ordering::Acquire) != claimed.len() as u64
+                                || callbacks
+                                    .get(claimed.len())
+                                    .map(|s| s.step_id.as_str())
+                                    .or(native_prompt.then_some(aw_core::routes::PERMISSION_STEP))
+                                    != Some(step.as_str()))
+                        {
+                            let _ = reply.send(Err(rejected("approval_step_order")));
+                            continue;
+                        }
+                        if native_prompt && step == aw_core::routes::PERMISSION_STEP {
+                            if !prompt_selected {
+                                claimed.insert(step);
+                                deliver(reply, Ok(audit::shadow_reply()));
+                                continue;
+                            }
+                            let result = permission_metadata
+                                .lock()
+                                .map_err(|_| rejected("state_poisoned"))
+                                .and_then(|metadata| {
+                                    self.begin_approval(
+                                        key,
+                                        original,
+                                        &metadata,
+                                        None,
+                                        approval_timeout.unwrap_or_default(),
+                                        execution,
+                                    )
+                                });
+                            if result.is_err() {
+                                cancelled.store(true, Ordering::Release);
+                            }
+                            claimed.insert(step);
+                            deliver(reply, result);
                             continue;
                         }
                         let Some(index) = callbacks
@@ -172,6 +251,8 @@ impl Runtime {
                         let completed_mask = &completed_mask;
                         let rewrite = &rewrite;
                         let replaces_input = callbacks[index].execution.replaces_input();
+                        let approval_denied = &approval_denied;
+                        let permission_metadata = &permission_metadata;
                         let terminal_rewrite = index > 0 && replaces_input;
                         children.push(scope.spawn(move || {
                             let call = CallGuard(&self.calls);
@@ -244,7 +325,8 @@ impl Runtime {
                                     result["effects"] = serde_json::json!([]);
                                 }
                                 if let Some(input) = replacement {
-                                    result["input_replacement"] = input;
+                                    result["input_replacement"] = input.input;
+                                    result["replacement_json"] = json!(input.raw);
                                 }
                                 self.record_stop_reply(
                                     key,
@@ -255,9 +337,17 @@ impl Runtime {
                                     &result,
                                 )?;
                                 self.audit.append(key, record)?;
+                                if let Some(timeout) = approval_timeout {
+                                    let state = rewrite.lock().map_err(|_| rejected("input_replacement_state"))?;
+                                    return self.settle_approval_step((key, original, execution), timeout, result, permission_metadata, approval_denied, state.replacement.as_ref());
+                                }
+                                if result["effects"].as_array().is_some_and(|effects| effects.iter().any(|e| e["type"] == "ask")) {
+                                    result["effects"] = json!([{"type":"block","reason_code":"provider_decision_approval_required"}]);
+                                }
                                 Ok(result)
                             })();
                             if result.is_err() {
+                                approval_denied.store(true,Ordering::Release);
                                 if let Ok(mut state) = rewrite.lock() {
                                     state.denied = true;
                                 }
@@ -292,6 +382,9 @@ impl Runtime {
             } else {
                 "cancelled"
             };
+            if self.discard_approval(key).is_err() {
+                self.stopped.store(true, Ordering::Release);
+            }
             let completed = self.retire_event(
                 (key, instance_id),
                 event,

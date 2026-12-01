@@ -11,6 +11,7 @@ for (const file of [
   "vendor/es-module-lexer/lexer.mjs",
   "vendor/es-module-lexer/LICENSE",
   "client.mjs",
+  "approval.mjs",
   "admission.mjs",
   "configuration.mjs",
   "codex-gateway.mjs",

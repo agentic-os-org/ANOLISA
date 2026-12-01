@@ -574,7 +574,7 @@ class CallFields:
         return bound.arguments[key], replace_default
 
     def read(
-        self, binding: dict[str, str], result: Any = MISSING, *, nullable: bool = False
+        self, binding: dict[str, str], result: Any = MISSING, *, nullable: bool = False, raw: bool = False
     ) -> Any:
         if "const" in binding:
             return binding["const"]
@@ -592,7 +592,7 @@ class CallFields:
             return None
         if value is MISSING:
             raise AwError("source_profile_field_missing")
-        return decode(value, binding["codec"])
+        return value if raw else decode(value, binding["codec"])
 
     def isolate_input(self, binding: dict[str, str]) -> None:
         root, parts = parse_path(binding["from"])
@@ -606,10 +606,11 @@ class CallFields:
             raise AwError("source_profile_field_missing")
         store(_write(value, parts, snapshot_input_arg(leaf, None)))
 
-    def write_input(self, binding: dict[str, str], replacement: Any) -> None:
+    def write_input(self, binding: dict[str, str], replacement: Any, raw_json: str | None = None) -> None:
         root, parts = parse_path(binding["from"])
         value, store = self._slot(root)
-        store(_write(value, parts, encode(replacement, binding["codec"])))
+        encoded = raw_json if raw_json is not None and binding["codec"] == "json_string" else encode(replacement, binding["codec"])
+        store(_write(value, parts, encoded))
 
     def write_result(
         self, binding: dict[str, str], result: Any, replacement: Any

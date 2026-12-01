@@ -41,6 +41,75 @@ def submit_target() -> dict:
 
 @unittest.skipUnless("AW_TEST_BINARY" in os.environ, "requires AW_TEST_BINARY")
 class ProfileServiceTests(unittest.IsolatedAsyncioTestCase):
+
+    async def test_profile_presents_both_gates_and_adopts_the_approved_rewrite(
+        self,
+    ) -> None:
+        module = load_module()
+        self.addCleanup(sys.modules.pop, MODULE, None)
+
+        async def run(payload: str) -> str:
+            return json.loads(payload)["command"]
+
+        module.run = run
+        spec = target(
+            MODULE,
+            "run",
+            call="async",
+            hooks={
+                "tool.before": capability(
+                    "block",
+                    "ask",
+                    "replace_input",
+                    actions=("report", "block"),
+                    mode="control",
+                ),
+                "permission.request": capability(
+                    "block", "ask", actions=("report", "block"), mode="control"
+                ),
+            },
+            fields={"tool_name": {"const": "Shell"}, "input": field("arg.0", "json_string")},
+        )
+        raw = '{ "n":9007199254740993,"values":[-0,1.0,1e2,1000.5] }'
+        command = '{"command":"raw:date"}'
+        seen = []
+
+        def present(request, cancel_event):
+            snapshot = request["toolCall"]["rawInputJson"]
+            seen.append((request["event"], snapshot))
+            return "reject_once" if snapshot == raw else "allow_once"
+
+        with (
+            tempfile.TemporaryDirectory(dir="/tmp") as tmp,
+            patch("aw_sdk.profile_source.version", return_value="1.4"),
+        ):
+            service, endpoint, _ = await asyncio.to_thread(
+                start_aw_service, Path(tmp), approvals=True, logical_rewrite=True
+            )
+            try:
+                profile = ProfileSource.probe(
+                    document(spec), on_approval_requested=present
+                )
+                self.assertFalse(profile.capabilities.get("post_permission", False))
+                profile.install()
+                try:
+                    profile.verify()
+                    await profile.activate(endpoint=str(endpoint), target="app")
+                    async with profile.request():
+                        with self.assertRaisesRegex(AwError, "approval_input_mismatch"):
+                            await module.run('{"f":1.0000000000000001}')
+                        self.assertEqual(seen, [])
+                        self.assertEqual(
+                            await module.run(command), "safe:date"
+                        )
+                        with self.assertRaises(SourceDenied):
+                            await module.run(raw)
+                    self.assertEqual(seen, [("permission.request", command), ("tool.before", '{"command": "safe:date"}'), ("permission.request", raw)])
+                finally:
+                    await profile.teardown()
+            finally:
+                stop_service(service)
+
     async def test_real_service_direct_and_cooperative_descriptor(self) -> None:
         module = load_module()
         self.addCleanup(sys.modules.pop, MODULE, None)

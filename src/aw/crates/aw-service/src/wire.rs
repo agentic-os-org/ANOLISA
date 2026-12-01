@@ -207,6 +207,33 @@ pub enum Operation {
         /// Versioned independent lifecycle action.
         command: RegistrationCommand,
     },
+    /// Fetch the next request and cancellations for the authenticated root presenter.
+    ApprovalNext {
+        /// Presenter root.
+        instance_id: String,
+        /// Requests currently displayed by this presenter.
+        active: Vec<String>,
+    },
+    /// Resolve one request delivered to the authenticated presenter.
+    ApprovalReply {
+        /// Presenter root.
+        instance_id: String,
+        /// Single-use wire response.
+        response: Value,
+    },
+    /// Check the held call and consume its answer on the original event worker.
+    ApprovalPoll {
+        /// Execution owner.
+        instance_id: String,
+        /// Held event and its fresh approval identifier.
+        event_id: String,
+        /// Approval request being awaited.
+        request_id: String,
+        /// Current logical input snapshot.
+        raw_input_json: String,
+        /// Current effective directory, explicitly null for independent tools.
+        cwd: Value,
+    },
     /// Execute one installed SDK callback through the canonical Adapter mapping.
     SdkCallback {
         /// Acknowledged task Scope of an SDK registration.

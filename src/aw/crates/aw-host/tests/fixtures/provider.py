@@ -42,7 +42,7 @@ if preparation_mode == "slow-preparation":
 
 if method == "describe" and preparation_mode == "arbiter":
     reply["operations"] = [
-        {"name": "evaluate", "events": ["tool.before"], "effects": ["observe", "block"],
+        {"name": "evaluate", "events": ["tool.before"], "effects": ["observe", "block", "ask"],
          "decision": True, "binding": True}
     ]
 elif method == "describe" and preparation_mode == "executor":
@@ -121,6 +121,8 @@ elif method == "invoke":
             time.sleep(4)
         reply["decision"] = scenario if scenario in ("allow", "block", "ask", "abstain") else "allow"
         reply["effects"] = []
+        if scenario == "ask":
+            reply.update(reason_code="approval_required", reason="Review tool", requested_permissions={"paths":["/tmp"]})
         if scenario == "direct-block":
             reply["effects"] = [{"type": "block"}]
         if scenario == "route-unknown":

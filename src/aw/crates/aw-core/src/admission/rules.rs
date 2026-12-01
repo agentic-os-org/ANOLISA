@@ -135,6 +135,10 @@ pub fn preflight(
                 "Adapter evidence lacks an enabled event",
             ))?;
         require(
+            event_name != "permission.request" || effects.iter().any(|e| e == "ask"),
+            "native permission prompts require a single-use presenter",
+        )?;
+        require(
             event.get("guard").is_none(),
             "event guards are not supported",
         )?;
@@ -200,6 +204,15 @@ fn preflight_step(
 ) -> Result<AdmittedStep, AdmissionError> {
     let event = gate.event();
     let step = requirement.configuration();
+    if step["effects"]
+        .as_array()
+        .is_some_and(|effects| effects.iter().any(|e| e == "ask"))
+    {
+        require(
+            adapter_effects.iter().any(|e| e == "ask"),
+            "requested effect is not supported by the implementation and Adapter",
+        )?;
+    }
     let provider_name = requirement.provider;
     let provider = spec["providers"]
         .get(provider_name)

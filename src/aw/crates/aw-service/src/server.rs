@@ -276,6 +276,17 @@ fn serve_connection(
     });
     // Failed or expired writes also return their slot before binding cleanup.
     drop(connection);
+    if write.is_err() {
+        if let Some(pending) = response
+            .result
+            .as_ref()
+            .filter(|v| v.get("approval_pending").is_some())
+        {
+            if let Some(event_id) = pending["event_id"].as_str() {
+                runtime.cancel_undelivered_approval(event_id);
+            }
+        }
+    }
     if write.is_err() && binding {
         if let Some(instance_id) = response
             .result

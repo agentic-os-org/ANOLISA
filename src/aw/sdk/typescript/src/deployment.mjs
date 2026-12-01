@@ -287,6 +287,8 @@ function validateInstrumentation(binding, profile) {
       replaceInput: names.includes("tool.before"),
       replaceResult: names.includes("tool.after"),
     }).events;
+    for (const event of ["tool.before", "permission.request"])
+      if (allowed[event]) allowed[event].push("ask");
     for (const [name, effects] of Object.entries(events)) {
       if (
         !Array.isArray(effects) ||

@@ -1,0 +1,234 @@
+"""Single-use AW/ACP v1 projection and authenticated presenter delivery."""
+
+import asyncio
+import inspect
+import json
+from copy import deepcopy
+from decimal import Decimal
+from threading import Event
+from typing import Any, Callable
+
+from aw_sdk.transport import AwError, rpc
+
+VERSION = "aw-approval/v1alpha1"
+
+
+def to_acp_permission_request(request: dict) -> dict:
+    call = request["toolCall"]
+    scope = {"cwd": call["cwd"]}
+    for source, key in (
+        (call, "nativeName"),
+        (call, "requestedPermissions"),
+        (request, "reasonCode"),
+        (request, "reason"),
+    ):
+        if key in source:
+            scope[key] = source[key]
+    snapshot = call["rawInputJson"]
+    text = "Approval scope\n" + json.dumps(
+        scope, indent=2, ensure_ascii=False, sort_keys=True
+    )
+    tool = {
+        "toolCallId": call["toolCallId"],
+        "title": call["name"],
+        "rawInput": json.loads(snapshot, parse_float=Decimal),
+        "content": [
+            {
+                "type": "content",
+                "content": {
+                    "type": "text",
+                    "text": text + "\n\nTool input (JSON)\n" + snapshot,
+                },
+            }
+        ],
+    }
+    if call["cwd"] is not None:
+        tool["locations"] = [{"path": call["cwd"]}]
+    return {
+        "sessionId": request["sessionId"],
+        "toolCall": tool,
+        "options": [
+            {"optionId": "allow-once", "kind": "allow_once", "name": "Allow once"},
+            {"optionId": "reject-once", "kind": "reject_once", "name": "Reject once"},
+        ],
+    }
+
+
+class SingleUseAcpOptions:
+    def __init__(self, choices: dict[str, str]) -> None:
+        self._choices = choices
+
+    @classmethod
+    def from_native(cls, options: list[dict]) -> "SingleUseAcpOptions":
+        seen, choices = set(), {}
+        for option in options:
+            if not isinstance(option, dict):
+                raise AwError("invalid_acp_permission")
+            key, kind = option.get("optionId"), option.get("kind")
+            if (
+                not isinstance(key, str)
+                or not isinstance(option.get("name"), str)
+                or key in seen
+            ):
+                raise AwError("invalid_acp_permission")
+            seen.add(key)
+            if kind in ("allow_always", "reject_always"):
+                continue
+            if kind not in ("allow_once", "reject_once") or kind in choices:
+                raise AwError("invalid_acp_permission")
+            choices[kind] = key
+        if len(choices) != 2:
+            raise AwError("invalid_acp_permission")
+        return cls(choices)
+
+    def response(self, decision: str) -> dict:
+        if decision == "cancelled":
+            return {"outcome": {"outcome": "cancelled"}}
+        if decision not in self._choices:
+            raise AwError("invalid_acp_permission")
+        return {"outcome": {"outcome": "selected", "optionId": self._choices[decision]}}
+
+
+def resolve_acp_permission_response(
+    request_id: str, offered_options: list[dict], response: Any
+) -> dict:
+    if (
+        len(offered_options) != 2
+        or not isinstance(response, dict)
+        or set(response) - {"outcome", "_meta"}
+    ):
+        raise AwError("invalid_acp_permission")
+    options = SingleUseAcpOptions.from_native(offered_options)
+    body = response.get("outcome")
+    if isinstance(body, dict):
+        for decision in ("cancelled", "allow_once", "reject_once"):
+            if {k: v for k, v in body.items() if k != "_meta"} == options.response(
+                decision
+            )["outcome"]:
+                return {
+                    "version": VERSION,
+                    "requestId": request_id,
+                    "decision": decision,
+                }
+    raise AwError("invalid_acp_permission")
+
+
+async def present_approvals(
+    endpoint: str, identity: dict, instance_id: str, callback: Callable
+) -> None:
+    active = {}
+    asynchronous = inspect.iscoroutinefunction(callback) or (
+        callable(callback) and inspect.iscoroutinefunction(getattr(callback, "__call__", None))
+    )
+
+    async def call(method: str, **fields: Any) -> dict:
+        result = await rpc(
+            endpoint,
+            identity,
+            {"method": method, "instance_id": instance_id, **fields},
+            2000,
+        )
+        return result["result"]
+
+    async def respond(request: dict, cancel: Event | asyncio.Event) -> None:
+        key = request["requestId"]
+        try:
+            try:
+                if asynchronous:
+                    response = await callback(request, cancel)
+                else:
+                    response = await asyncio.to_thread(callback, request, cancel)
+                    if inspect.isawaitable(response):
+                        response = await response
+                if isinstance(response, str):
+                    response = {
+                        "version": VERSION,
+                        "requestId": key,
+                        "decision": response,
+                    }
+                if (
+                    response["requestId"] != key
+                    or response["version"] != VERSION
+                    or response["decision"]
+                    not in ("allow_once", "reject_once", "cancelled")
+                ):
+                    raise ValueError("invalid approval response")
+            except Exception:
+                response = {
+                    "version": VERSION,
+                    "requestId": key,
+                    "decision": "cancelled",
+                }
+            if not cancel.is_set():
+                await call("approval_reply", response=response)
+        except AwError:
+            cancel.set()
+        finally:
+            active.pop(key, None)
+
+    backoff = 0.04
+    try:
+        while True:
+            try:
+                result = await call("approval_next", active=list(active))
+                backoff = 0.04
+            except AwError as error:
+                if error.code not in {"ETIMEDOUT", "ECONNRESET", "EPIPE", "connection_limit"}:
+                    raise
+                await asyncio.sleep(backoff)
+                backoff = min(0.5, 2 * backoff)
+                continue
+            for key in result["cancelled"]:
+                if key in active:
+                    active[key][0].set()
+                    active[key][1].cancel()
+            if (request := result["request"]) and request["requestId"] not in active:
+                cancel = asyncio.Event() if asynchronous else Event()
+                active[request["requestId"]] = (
+                    cancel,
+                    asyncio.create_task(respond(request, cancel)),
+                )
+            await asyncio.sleep(0.04)
+    finally:
+        tasks = []
+        for key, (cancel, task) in active.items():
+            tasks.append(
+                call(
+                    "approval_reply",
+                    response={
+                        "version": VERSION,
+                        "requestId": key,
+                        "decision": "cancelled",
+                    },
+                )
+            )
+            cancel.set()
+            tasks.append(task)
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def presenter_capabilities(capabilities: dict, on_approval_requested: Callable | None) -> dict:
+    """Bind the SDK capability offer to its installed callback."""
+    result = deepcopy(capabilities)
+    if on_approval_requested is not None and not callable(on_approval_requested):
+        raise AwError("approval_presenter_required")
+    infer = (
+        on_approval_requested
+        and capabilities["adapter"] == "sdk"
+        and not any("ask" in effects for effects in capabilities["events"].values())
+    )
+    if infer:
+        result["events"].setdefault(
+            "permission.request", ["observe", "block"]
+        )
+    for event, effects in result.get("events", {}).items():
+        if (
+            infer
+            and event in ("tool.before", "permission.request")
+            and "ask" not in effects
+        ):
+            effects.append("ask")
+        if "ask" in effects and not on_approval_requested:
+            raise AwError("approval_presenter_required")
+    return result

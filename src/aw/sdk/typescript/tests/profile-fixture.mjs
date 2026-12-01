@@ -109,6 +109,7 @@ export async function policyFixture(t, root, hooks) {
   await once(worker, "message");
   return {
     endpoint,
+    capabilities() { return JSON.parse(readFileSync(log + ".registration")); },
     events() {
       return readFileSync(log, "utf8")
         .trim()
@@ -129,9 +130,13 @@ if (!isMainThread) {
       case "status":
         return { sdk_protocol: SDK };
       case "registration":
-        if (command.action === "register_sdk")
+        if (command.action === "register_sdk") {
+          writeFileSync(log + ".registration", JSON.stringify(command.capabilities));
           return { state: "pending_ready", handle, routes };
+        }
         return { state: command.action === "ready" ? "ready" : "released" };
+      case "approval_next":
+        return { request: null, cancelled: [] };
       case "open_scope":
         return { instance_id: "task" };
       case "scope_policy":

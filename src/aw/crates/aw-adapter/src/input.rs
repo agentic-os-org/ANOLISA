@@ -1,5 +1,7 @@
 //! Adopt checked arguments using native envelopes without granting execution permission.
 
+pub use aw_provider::approval_input_matches;
+
 use crate::{HookOutput, NativeExit, Result};
 use serde_json::{json, Value};
 

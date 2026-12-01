@@ -155,9 +155,8 @@ test("intersects Hook capabilities across all declared seams", () => {
   });
 });
 
-test("the seven valid unwired Hooks report semantic_event_unavailable", async () => {
+test("valid unwired Hooks report semantic_event_unavailable", async () => {
   for (const [event, fields] of [
-    ["permission.request", { tool_name: { const: "tool" } }],
     ["compact.before", {}],
     ["compact.after", {}],
     ["subagent.start", {}],

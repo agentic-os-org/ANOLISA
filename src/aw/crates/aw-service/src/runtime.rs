@@ -20,6 +20,7 @@ use std::{
     time::Instant,
 };
 
+mod approval;
 mod binding;
 mod dispatch;
 mod event_loop;
@@ -68,6 +69,12 @@ struct EventEntry {
 }
 
 enum Job {
+    Resume {
+        request_id: String,
+        raw: String,
+        cwd: Value,
+        reply: SyncSender<Result<Value>>,
+    },
     Completion {
         value: Value,
         input: Vec<u8>,
@@ -84,6 +91,7 @@ enum Job {
 }
 
 pub(crate) struct Runtime {
+    approvals: approval::Broker,
     pub(crate) identity: Identity,
     bytes: Vec<u8>,
     admission: AdmissionEngine,
@@ -132,6 +140,7 @@ impl Runtime {
         let contexts = evidence::Contexts::new(configuration)?;
         let limits = limits::Limits::from_configuration(configuration)?;
         Ok(Arc::new(Self {
+            approvals: approval::Broker::default(),
             contexts,
             limits,
             resources: limits::Resources::default(),
@@ -277,6 +286,15 @@ impl Runtime {
         } else {
             None
         };
+        let prompt_selected = value["name"] == "permission.request"
+            && instance
+                .routes
+                .as_ref()
+                .is_some_and(|r| r.matches_permission_prompt(&value));
+        let approval_timeout = value["name"]
+            .as_str()
+            .and_then(|name| instance.routes.as_ref()?.event(name)?.approval_timeout_ms())
+            .map(std::time::Duration::from_millis);
         let host = Arc::clone(&instance.host);
         if value["agent"]["instance_id"] != instance_id {
             return Err(rejected("event_instance_mismatch"));
@@ -355,7 +373,7 @@ impl Runtime {
             let automatic = native_input.is_some();
             let association = evidence::association(&host.capabilities().adapter, &value, native_input.as_deref());
             let candidate = value.clone();
-            let ordered = automatic && ((value["name"] == "tool.before" && host.steps().iter().any(|step| step.event == "tool.before" && step.execution.replaces_input())) || aw_adapter::completion::ordered_after(&host.capabilities().adapter, &value,
+            let ordered = approval_timeout.is_some() || automatic && ((value["name"] == "tool.before" && host.steps().iter().any(|step| step.event == "tool.before" && step.execution.replaces_input())) || aw_adapter::completion::ordered_after(&host.capabilities().adapter, &value,
                 host.steps().iter().any(|step| step.event == "tool.after" && step.execution.replaces_result())));
             let binding_active = || runtime.check_provider_admission(&instance_id, execution.as_ref()).is_ok();
             let obligation_audit = |update: aw_host::ObligationUpdate<'_>| runtime.audit.obligation(&thread_key, update).is_ok();
@@ -385,7 +403,10 @@ impl Runtime {
                             return;
                         }
                     };
-                    let handle = EventHandle { event_id: thread_key.clone(), instance_id: instance_id.clone(), steps: event.callback_steps().into_iter().map(|step| step.step_id.clone()).collect(), candidate_revision };
+                    let mut handle = EventHandle { event_id: thread_key.clone(), instance_id: instance_id.clone(), steps: event.callback_steps().into_iter().map(|step| step.step_id.clone()).collect(), candidate_revision };
+                    if approval_timeout.is_some() && candidate["name"] == "permission.request" {
+                        handle.steps.push(aw_core::routes::PERMISSION_STEP.into());
+                    }
                     let public_event = if lifecycle {
                         Ok(None)
                     } else if result_status.is_some() {
@@ -414,7 +435,7 @@ impl Runtime {
                             } else {
                                 let _ = ready.send(Ok(json!(handle)));
                             }
-                            runtime.event_loop((&thread_key, &instance_id, &candidate), &event, (&cancelled, &context, execution.as_ref()), receiver, automatic, ordered);
+                            runtime.event_loop((&thread_key, &instance_id, &candidate), &event, (&cancelled, &context, execution.as_ref()), receiver, automatic, ordered, approval_timeout, prompt_selected);
                         }
                         Err(error) => { let _ = ready.send(Err(error)); }
                     }

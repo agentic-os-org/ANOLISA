@@ -163,7 +163,11 @@ impl Runtime {
         if !(lifecycle
             || matches!(
                 event,
-                "input.submit" | "tool.before" | "tool.after" | "security.violation"
+                "permission.request"
+                    | "input.submit"
+                    | "tool.before"
+                    | "tool.after"
+                    | "security.violation"
             ))
             || session.is_empty()
             || call.is_empty()
