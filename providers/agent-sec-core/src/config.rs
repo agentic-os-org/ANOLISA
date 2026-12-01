@@ -19,6 +19,15 @@ pub(super) struct Config {
     #[serde(default)]
     pub(super) prompt: Option<Prompt>,
     pub(super) pii: Option<Pii>,
+    pub(super) session: Option<Session>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Session {
+    pub(super) registry_path: std::path::PathBuf,
+    #[serde(default)]
+    pub(super) notify_daemon: bool,
 }
 
 #[derive(Deserialize)]
@@ -96,7 +105,13 @@ impl Config {
             || (config.tools.is_empty()
                 && !config.skill
                 && config.prompt.is_none()
-                && config.pii.is_none())
+                && config.pii.is_none()
+                && config.session.is_none())
+            || config.session.as_ref().is_some_and(|s| {
+                !s.registry_path.is_absolute()
+                    || s.registry_path.file_name().is_none()
+                    || s.registry_path.as_os_str().as_encoded_bytes().contains(&0)
+            })
             || config.tools.len() > 128
         {
             return Err("invalid_config");

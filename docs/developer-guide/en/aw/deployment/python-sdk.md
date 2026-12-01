@@ -171,6 +171,81 @@ existing `Instance` API, optional availability and per-reply Task ownership. Its
 The configured factory above additionally uses the resident result guard;
 select the integration according to the required native effects.
 
+### Attribute native tool threads
+
+Enable the [sec-core session registry](../providers/sec-core.md#bind-linux-tool-sessions)
+and provision a trusted Linux process in the host PID namespace. The shipped
+QwenPaw examples read these variables at plugin construction:
+
+```bash
+export AW_TID_CARRIER_MAP=/sys/fs/bpf/aw/tid_sessions
+export AW_TID_SESSION_REGISTRY=/run/aw-agent/sessions.json
+```
+
+The pin must refer to a writable, initially zeroed `BPF_F_MMAPABLE` array with
+1024 entries, 4-byte keys and 16-byte values. For userspace inspection, set
+`AW_TID_CARRIER_MAP=file:/run/aw-agent/threads.bin` and provision a new
+zero-filled 16384-byte, mode-`0600` file owned by the application. File
+backing lets two userspace mappings observe the same ABI. Kernel enforcement
+requires a BPF consumer with session policies and fork inheritance.
+
+Alternatively pass `tid_carrier=carrier` to `QwenPawPlugin(instance)`,
+`QwenPawPlugin.from_config(...)` or `AfterOnlyPlugin(...)`. After-only
+deployments need an external lifecycle owner to publish the session before
+tool dispatch. With the lifecycle-owning plugin, concurrent replies for a session
+wait for one start on the current SDK registration. Each dispatch checks the active
+row against the lifecycle Scope's instance ID, binding epoch, target and workspace.
+The plugin records each acknowledged step. After an uncertain callback it checks
+whether that step created a pending or active reservation for this exact Scope and
+binding epoch. A later reply can retry that binding on the same registration.
+With no such receipt the session stays fenced with `tid_carrier_session_step_uncertain`.
+After verification, concurrent replies join the same Scope release. Cancelling one
+waiter preserves the receipt and release operation. A new registration cannot adopt
+the earlier binding.
+
+Direct SDK callers can borrow a writable descriptor:
+
+```python
+from aw_sdk.tid_carrier import SessionSlotResolver, TidCarrier
+
+carrier = TidCarrier.from_fd(fd, SessionSlotResolver(registry_path), translate_eperm=True)
+tool = carrier.wrap(tool_function)
+try:
+    carrier.install_executor()  # Call on the application's asyncio loop.
+    with carrier.request(session_id):
+        result = await tool(**arguments)  # An async tool in this example.
+finally:
+    carrier.close()  # After all tool streams and submitted work have drained.
+```
+
+The carrier requires lock-free 64-bit atomics from Linux `libatomic.so.1`.
+QwenPaw resolves the active slot before each tool dispatch and wraps the
+effective registered tool body, including instance overrides and later decorators. A tool can also return
+an awaitable that resolves to a generator. Each synchronous call, coroutine resume, generator pull
+and finalizer restores its previous thread state on return. Native framework
+work between pulls sees zero. Each async stream resumes and finalizes on one
+asyncio Task, so a timeout opened inside the stream can span a yield.
+Closing the public Toolkit iterator or leaving a
+tool or reply closes any remaining inner streams under their captured slots.
+Asynchronous stream cleanup has a 60-second event-loop deadline. If a finalizer
+is still pending, the caller receives `tid_carrier_cleanup_timeout`, subsequent
+dispatch fails with `tid_carrier_cleanup_fenced`, and the mapping and its thread
+rows stay owned until cleanup finishes. Drain the retained work before closing
+the carrier and restarting the worker. The deadline requires a responsive event
+loop. Live TID collisions also prevent tool entry. `translate_eperm=True` converts a tool's `EPERM` into
+`AwError("tid_carrier_policy_denied")`. The environment-configured plugin
+enables this translation.
+
+The loop's default and explicit thread pools propagate attribution for
+`asyncio.to_thread` and `run_in_executor` jobs submitted by a running tool.
+Detached asyncio tasks and independently scheduled C-extension callbacks need
+their own execution boundary. Forked children use kernel task inheritance.
+The Python mapping uses `MADV_DONTFORK` and rejects child-side access.
+The shared table assumes trusted in-process producers. Drain requests and
+workers before plugin shutdown. Explicitly close unfinished async tool streams with
+`aclose()` before event-loop async-generator shutdown. After a producer crash, drain inherited tasks
+and replace its table before starting a new producer.
+
 ## Async lifecycle and availability
 
 Call `await instance.connect()` for one connection attempt, or `instance.start()`
