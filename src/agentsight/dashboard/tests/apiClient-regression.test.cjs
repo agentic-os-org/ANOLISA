@@ -5,6 +5,7 @@ const {
   containmentTargetCandidates,
   createFileReadBinding,
   defaultContainmentTargetPid,
+  deleteAgentHealth,
   enforcementSupportsContainment,
   enforcementSupportsMode,
   enforcementViolationTotal,
@@ -16,7 +17,10 @@ const {
   fetchSecurityStatus,
   fetchStorageStatus,
   fetchTrajectories,
+  resolveInterruption,
+  restartAgentHealth,
   reviewSecurityCase,
+  saveStorageLimit,
   semanticSearchSessions,
 } = require(process.env.AGENTSIGHT_API_CLIENT_BUILD);
 const {
@@ -452,6 +456,24 @@ test('reviewSecurityCase redirects unauthenticated requests to login', async () 
     /Authentication required/,
   );
   assert.equal(global.window.location.hash, '#/login');
+});
+
+test('authenticated dashboard mutators redirect unauthenticated 401 responses to login', async () => {
+  const cases = [
+    ['resolveInterruption', '#/health', () => resolveInterruption('intr-1')],
+    ['deleteAgentHealth', '#/health', () => deleteAgentHealth(1234)],
+    ['restartAgentHealth', '#/health', () => restartAgentHealth(1234)],
+    ['saveStorageLimit', '#/settings', () => saveStorageLimit(2048)],
+  ];
+  for (const [name, startHash, invoke] of cases) {
+    global.window = { location: { hash: startHash } };
+    global.fetch = async () => new Response(
+      JSON.stringify({ error: 'unauthorized', message: 'Authentication required' }),
+      { status: 401, statusText: 'Unauthorized' },
+    );
+    await assert.rejects(invoke, /Authentication required/, `${name} must reject with auth error on 401`);
+    assert.equal(global.window.location.hash, '#/login', `${name} must redirect to #/login on 401`);
+  }
 });
 
 test('enforcement capabilities fail closed while the backend is not ready', () => {
