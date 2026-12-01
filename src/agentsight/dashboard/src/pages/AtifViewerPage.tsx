@@ -691,11 +691,13 @@ async function loadSessionDoc(
   sessionId: string,
   t: (key: MessageKey, params?: Record<string, string | number>) => string,
 ): Promise<AtifDocument> {
+  let exportError: any;
   try {
     const exported = await fetchAtifBySession(sessionId);
     if (isAtifDocument(exported)) return exported;
   } catch (e: any) {
-    if (e?.status !== 404) throw e;
+    if (e?.status !== 404 && !(e?.status >= 500 && e?.status < 600)) throw e;
+    if (e?.status >= 500) exportError = e;
   }
 
   try {
@@ -704,6 +706,11 @@ async function loadSessionDoc(
     throw new Error(t('atif.malformedCollected', { id: sessionId }));
   } catch (fallbackErr: any) {
     if (fallbackErr?.status === 404) {
+      // A captured-store failure can mean the independent GenAI store is
+      // unavailable even for a session that the trajectory store still has.
+      // If there is no collected copy either, show the original failure
+      // rather than replacing it with a misleading "session not found".
+      if (exportError) throw exportError;
       throw new Error(t('atif.sessionNotFound', { id: sessionId }));
     }
     throw fallbackErr;
