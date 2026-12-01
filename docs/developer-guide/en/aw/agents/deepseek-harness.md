@@ -202,3 +202,22 @@ delivery. Nested/PTC results and direct `ToolRuntime.execute` consumers do not
 cross this commit point; same-process `tools/result` observers see the tool.after result
 before this independent security check. DSH's `skill` tool exposes only its name to the Hook,
 so `check_skill` cannot receive a resolved Skill object and fails admission.
+
+## Observe an application-owned ACP session closing
+
+For DeepSeek Harness 0.2.1-rc.5 with ACP SDK 1.4.0, an application that owns the ACP client can observe an acknowledged session close. Configure an AW `sdk` target with a `session.end` step using `observe` and `on_error: report`. Use an AW CLI/Service, `@anolisa/aw-sdk` and DeepSeek SDK built together with session activation epoch support, or install a coordinated release containing that support. Earlier 0.2.2 builds of the core SDK silently ignore `sessionEpoch`. Connect a TypeScript `LanguageSource` to the target and keep its `SourceSession` open through the close.
+
+```js
+import { openDeepSeekAcpSession } from "@anolisa/aw-sdk-deepseek-harness/acp";
+
+await source.withSession({ sessionId: "acp-owner" }, async observer => {
+  const params = { cwd: process.cwd(), mcpServers: [] };
+  const active = await openDeepSeekAcpSession(connection.agent, observer, params);
+  await active.close();
+
+  const resumed = await openDeepSeekAcpSession(connection.agent, observer, { ...params, sessionId: active.sessionId });
+  await resumed.close();
+});
+```
+
+Keep one ACP connection responsible for the native session and use each activation’s handle to close it. The pinned server rejects resume for an active ID. If two resumes race after a close on that connection, one acquires the activation and the other receives an ACP error. Concurrent calls and later calls to the same handle share its native close result. A successful resume retains the native ID and assigns a fresh AW epoch. A rejected close propagates the ACP error and emits no observation. The helper reports observation failures after successful native close. The managed headless, ACP launcher and Cordis tool profiles retain their existing Hook sets.

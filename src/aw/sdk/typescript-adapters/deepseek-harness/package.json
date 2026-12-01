@@ -15,9 +15,14 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.mjs"
     },
+    "./acp": {
+      "types": "./dist/acp.d.ts",
+      "import": "./dist/acp.mjs"
+    },
     "./preload": "./dist/native/deepseek-harness/result-preload.mjs"
   },
   "peerDependencies": {
+    "@agentclientprotocol/sdk": "1.4.0",
     "@anolisa/aw-sdk": "0.2.3",
     "@deepseek-ai/cordis": "4.0.5"
   },
@@ -30,6 +35,9 @@
     "test": "node --test tests/*.test.mjs"
   },
   "peerDependenciesMeta": {
+    "@agentclientprotocol/sdk": {
+      "optional": true
+    },
     "@deepseek-ai/cordis": {
       "optional": true
     }

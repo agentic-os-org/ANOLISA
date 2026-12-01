@@ -6619,6 +6619,25 @@
               }
             }
           ]
+        },
+        {
+          "name": "acp-owner-close",
+          "argv": [
+            "{python}",
+            "crates/aw-cli/tests/fixtures/deepseek-harness/acp_owner.py",
+            "--bin", "{bin}", "--npm", "{npm}", "--output", "{output}/acp-owner-close"
+          ],
+          "timeout_seconds": 90,
+          "report": "json",
+          "results": [
+            {
+              "file": "fixtures/acp-owner-close/result.json",
+              "cases": {
+                "at": "", "key": "case", "names": ["acp-owner-close"],
+                "values": {"passed": true}
+              }
+            }
+          ]
         }
       ]
     },
