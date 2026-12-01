@@ -162,6 +162,47 @@ fn renameat2(old: &Path, new: &Path, flags: u32) -> Result<(), i32> {
 }
 
 #[test]
+fn secondary_source_writes_and_renames_refresh_discovery() {
+    skip_if_no_fuse!();
+
+    let primary = tempfile::tempdir().unwrap();
+    let secondary = tempfile::tempdir().unwrap();
+    let mount = tempfile::tempdir().unwrap();
+    let skill = secondary.path().join("demo");
+    std::fs::create_dir(&skill).unwrap();
+    let manifest =
+        |description: &str| format!("---\nname: demo\ndescription: {description}\n---\nbody\n");
+    std::fs::write(skill.join("SKILL.md"), manifest("original")).unwrap();
+    let mut store = SkillStore::new();
+    for source in [&primary, &secondary] {
+        store.load_from_directory(source.path(), &ParseConfig::default());
+    }
+    let handle = mount_background_configured(
+        mount.path(),
+        primary.path(),
+        Arc::new(RwLock::new(store)),
+        MountOptions::default(),
+        false,
+        MountConfig::default(),
+    )
+    .unwrap();
+
+    let skills = mount.path().join("skills");
+    let discover = || std::fs::read_to_string(skills.join("skill-discover/SKILL.md")).unwrap();
+    assert!(discover().contains("| demo | original |"));
+    std::fs::write(skills.join("demo/SKILL.md"), manifest("updated")).unwrap();
+    assert!(wait_for(Duration::from_secs(3), || discover()
+        .contains("| demo | updated |")));
+
+    std::fs::rename(skills.join("demo"), skills.join("renamed")).unwrap();
+    let listing = discover();
+    assert!(listing.contains("| renamed | updated |"));
+    assert!(!listing.contains("| demo |"));
+    assert!(secondary.path().join("renamed/SKILL.md").is_file());
+    handle.unmount().unwrap();
+}
+
+#[test]
 fn categorized_source_supports_flat_reads_writes_and_sync() {
     skip_if_no_fuse!();
 

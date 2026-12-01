@@ -1,3 +1,4 @@
+pub mod backing;
 pub mod compiler;
 pub mod env;
 pub mod os_adapter;

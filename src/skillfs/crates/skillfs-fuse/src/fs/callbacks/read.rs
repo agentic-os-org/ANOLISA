@@ -9,11 +9,11 @@ use tracing::{debug, warn};
 
 use super::super::SkillFs;
 use super::super::read_resolution::ReadResolution;
-use crate::handles::open_options_from_flags;
+use crate::handles::backing_file_flags;
 use crate::path::{PathType, hermes_nested_sync_eligible, is_skill_discover_path};
 use crate::security::{SkillEventAction, SkillEventKind};
 use crate::sync::SyncEvent;
-use crate::sys::{errno, openat_leaf};
+use crate::sys::errno;
 
 impl SkillFs {
     pub(in crate::fs) fn read_impl(
@@ -396,7 +396,7 @@ impl SkillFs {
                     _ => None,
                 };
                 if let Some(physical) = physical {
-                    match open_options_from_flags(flags).open(&physical) {
+                    match self.open_backing_file(&physical, backing_file_flags(flags), 0) {
                         Ok(file) => {
                             let fh = self.handles.allocate(ino, flags, Some(file), None);
                             reply.opened(fh, 0);
@@ -628,7 +628,7 @@ impl SkillFs {
         // When O_DIRECTORY is also set, kernel sees symlink as non-directory → ENOTDIR.
         // Otherwise, O_NOFOLLOW alone → ELOOP.
         if (flags & libc::O_NOFOLLOW) != 0 {
-            if let Ok(m) = std::fs::symlink_metadata(&physical) {
+            if let Ok(m) = self.backing_metadata(&physical) {
                 if m.file_type().is_symlink() {
                     if (flags & libc::O_DIRECTORY) != 0 {
                         // O_NOFOLLOW|O_DIRECTORY on symlink: kernel sees symlink as non-directory
@@ -642,7 +642,7 @@ impl SkillFs {
         }
 
         if (flags & libc::O_DIRECTORY) != 0 {
-            if let Ok(meta) = std::fs::metadata(&physical) {
+            if let Ok(meta) = self.backing_metadata(&physical) {
                 if !meta.is_dir() {
                     reply.error(libc::ENOTDIR);
                     return;
@@ -653,7 +653,7 @@ impl SkillFs {
         // Directory file open: O_DIRECTORY + read-only is allowed (allocate empty handle);
         // write modes on directories return EISDIR (matching Linux semantics).
         if let PathType::Passthrough { .. } = &path_type {
-            if let Ok(meta) = std::fs::metadata(&physical) {
+            if let Ok(meta) = self.backing_metadata(&physical) {
                 if meta.is_dir() {
                     if (flags & libc::O_DIRECTORY) != 0 {
                         // O_DIRECTORY on actual directory: only O_RDONLY is permitted
@@ -751,10 +751,7 @@ impl SkillFs {
 
             // O_TRUNC always truncates source, regardless of access mode
             if is_trunc {
-                if let Err(e) = std::fs::OpenOptions::new()
-                    .write(true)
-                    .truncate(true)
-                    .open(&physical)
+                if let Err(e) = self.open_backing_file(&physical, libc::O_WRONLY | libc::O_TRUNC, 0)
                 {
                     warn!(op = "open", ?physical, error = %e, "SKILL.md O_TRUNC failed");
                     reply.error(errno(&e));
@@ -774,7 +771,7 @@ impl SkillFs {
 
             if is_write {
                 // Open physical file for writing
-                match open_options_from_flags(flags).open(&physical) {
+                match self.open_backing_file(&physical, backing_file_flags(flags), 0) {
                     Ok(file) => {
                         let fh =
                             self.handles
@@ -807,7 +804,7 @@ impl SkillFs {
             {
                 // I2/pending: staging and pending install SKILL.md is
                 // served as raw physical file.
-                match open_options_from_flags(flags).open(&physical) {
+                match self.open_backing_file(&physical, backing_file_flags(flags), 0) {
                     Ok(file) => {
                         let fh = self.handles.allocate(ino, flags, Some(file), None);
                         reply.opened(fh, 0);
@@ -850,10 +847,7 @@ impl SkillFs {
             let is_trunc = (flags & libc::O_TRUNC) != 0;
 
             if is_trunc {
-                if let Err(e) = std::fs::OpenOptions::new()
-                    .write(true)
-                    .truncate(true)
-                    .open(&physical)
+                if let Err(e) = self.open_backing_file(&physical, libc::O_WRONLY | libc::O_TRUNC, 0)
                 {
                     warn!(op = "open", ?physical, error = %e, "nested SKILL.md O_TRUNC failed");
                     reply.error(errno(&e));
@@ -882,7 +876,7 @@ impl SkillFs {
             }
 
             if is_write {
-                match open_options_from_flags(flags).open(&physical) {
+                match self.open_backing_file(&physical, backing_file_flags(flags), 0) {
                     Ok(file) => {
                         let fh = self.handles.allocate(ino, flags, Some(file), None);
                         self.emit_op_event(
@@ -912,7 +906,7 @@ impl SkillFs {
             } else if self.is_staging_skill_root(&nested_id) || self.is_pending_install(&nested_id)
             {
                 // Staging / pending nested SKILL.md is served raw.
-                match open_options_from_flags(flags).open(&physical) {
+                match self.open_backing_file(&physical, backing_file_flags(flags), 0) {
                     Ok(file) => {
                         let fh = self.handles.allocate(ino, flags, Some(file), None);
                         reply.opened(fh, 0);
@@ -949,23 +943,7 @@ impl SkillFs {
         let is_trunc = (flags & libc::O_TRUNC) != 0;
         if is_trunc && access_mode == libc::O_RDONLY {
             // Perform truncation as a separate operation (Linux allows O_RDONLY|O_TRUNC to truncate)
-            let trunc_result = match std::fs::OpenOptions::new()
-                .write(true)
-                .truncate(true)
-                .open(&physical)
-            {
-                Ok(f) => Ok(f),
-                Err(e) if e.raw_os_error() == Some(libc::ENAMETOOLONG) => {
-                    match self.open_parent_dir_for(&path) {
-                        Ok((parent_fd, leaf)) => {
-                            openat_leaf(&parent_fd, &leaf, libc::O_WRONLY | libc::O_TRUNC, 0)
-                        }
-                        Err(_) => Err(e),
-                    }
-                }
-                Err(e) => Err(e),
-            };
-            if let Err(e) = trunc_result {
+            if let Err(e) = self.open_backing_file(&physical, libc::O_WRONLY | libc::O_TRUNC, 0) {
                 let err = errno(&e);
                 self.emit_op_event(
                     req,
@@ -999,20 +977,7 @@ impl SkillFs {
             }
         }
 
-        // Then open with the requested access mode (open_options_from_flags handles non-RDONLY truncate)
-        let opts = open_options_from_flags(flags);
-        let primary_open = opts.open(&physical);
-        let final_open = match primary_open {
-            Ok(f) => Ok(f),
-            Err(e) if e.raw_os_error() == Some(libc::ENAMETOOLONG) => {
-                match self.open_parent_dir_for(&path) {
-                    Ok((parent_fd, leaf)) => openat_leaf(&parent_fd, &leaf, flags, 0),
-                    Err(_) => Err(e),
-                }
-            }
-            Err(e) => Err(e),
-        };
-        match final_open {
+        match self.open_backing_file(&physical, backing_file_flags(flags), 0) {
             Ok(file) => {
                 let fh = self.handles.allocate(ino, flags, Some(file), pinned_target);
                 if is_trunc && access_mode != libc::O_RDONLY {

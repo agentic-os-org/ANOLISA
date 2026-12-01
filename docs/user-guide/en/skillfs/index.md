@@ -492,13 +492,16 @@ to persist assignments and remount to apply changed view configuration.
 | Operation | Behavior |
 | --- | --- |
 | `readdir` | Controlled by views and runtime activation state |
-| Read `SKILL.md` | Compiled content by default; the selected target's raw content when the directive stage is disabled with no other transform |
+| Read `SKILL.md` | Serves compiled content by default and raw content when no transform is enabled. The daemon reads regular manifests below the selected source or snapshot, including when refreshing discovery after writes or renames. |
 | Read ordinary files | Passes through to the physical source tree |
 | Write `SKILL.md` | Writes through and reparses the store |
 | Write ordinary files | Writes through without changing skill metadata |
 | Rename skill directory | Uses the directory name as the authoritative key |
-| Symlink or hardlink | Restricted to safe same-skill relative targets |
+| Read or create a symlink | The target must be relative. Leading `..` steps may ascend within the skill. A `..` after a named component is rejected because that component can itself be a symlink. This applies to pre-existing links too. |
+| Create a hardlink | Restricted to ordinary files within the same skill |
 | `user.*` xattr | Conservative passthrough on ordinary paths |
+
+Installer staging and pending-install roots must be directories. When reading mounted files or listing a staging directory, the daemon follows no directory links beneath the configured source. Discovery also requires `_category.yaml` to be a regular file and uses the directory name if the metadata is unavailable.
 
 In-place authoring supports newly created skill directories. A fresh directory
 does not expose a phantom `SKILL.md` before the manifest exists; once

@@ -441,13 +441,16 @@ default view 会直接出现在挂载后的 skill 视图中。Secondary views �
 | 操作 | 行为 |
 | --- | --- |
 | `readdir` | 由 views 和 runtime activation state 控制 |
-| 读取 `SKILL.md` | 默认返回编译后内容；directive stage 关闭且无其他 stage 时返回选定目标的 raw 内容 |
+| 读取 `SKILL.md` | 默认返回编译后的内容，所有转换均关闭时返回原文。daemon 只读取所选 source 或快照下的普通 manifest，写入或重命名后刷新发现信息时也遵循这一规则。 |
 | 读取普通文件 | 透传到底层物理 source 树 |
 | 写入 `SKILL.md` | 写透传，并重新解析 store |
 | 写入普通文件 | 写透传，不改变 skill 元数据 |
 | rename skill 目录 | 目录名是权威 key |
-| symlink 或 hardlink | 限制为安全的同 skill 相对目标 |
+| 读取或创建符号链接 | 目标必须是相对路径。开头的 `..` 可以回到同一 skill 的上级目录。具名路径分量也可能是链接，因此后续出现 `..` 时会被拒绝。已有符号链接同样适用。 |
+| 创建硬链接 | 仅限同一 skill 中的普通文件 |
 | `user.*` xattr | 普通路径上保守透传 |
+
+安装器的暂存目录和待安装目录都必须是真实目录。通过挂载点读取文件或列出暂存目录时，daemon 从配置的 source 逐级打开目录，途中不跟随符号链接。发现分类时，`_category.yaml` 必须是普通文件，元数据不可用则沿用目录名。
 
 In-place authoring 支持新建 skill 目录。刚创建但尚未写入 manifest 的目录不会暴露
 phantom `SKILL.md`；写入 `SKILL.md` 后，SkillFS 会重新解析并暴露编译后的视图。

@@ -212,32 +212,11 @@ impl HandleManager {
     }
 }
 
-pub(crate) fn open_options_from_flags(flags: i32) -> std::fs::OpenOptions {
-    let mut opts = std::fs::OpenOptions::new();
-    let access = flags & libc::O_ACCMODE;
-    match access {
-        libc::O_RDONLY => {
-            opts.read(true);
-        }
-        libc::O_WRONLY => {
-            opts.write(true);
-        }
-        libc::O_RDWR => {
-            opts.read(true).write(true);
-        }
-        _ => {
-            opts.read(true);
-        }
+pub(crate) fn backing_file_flags(flags: i32) -> i32 {
+    match flags & libc::O_ACCMODE {
+        libc::O_WRONLY | libc::O_RDWR => flags & (libc::O_ACCMODE | libc::O_APPEND | libc::O_TRUNC),
+        _ => libc::O_RDONLY,
     }
-    // O_APPEND only takes effect when the file is opened for writing
-    if (flags & libc::O_APPEND) != 0 && access != libc::O_RDONLY {
-        opts.append(true);
-    }
-    // O_TRUNC only takes effect when the file is opened for writing
-    if (flags & libc::O_TRUNC) != 0 && access != libc::O_RDONLY {
-        opts.truncate(true);
-    }
-    opts
 }
 
 #[cfg(test)]
