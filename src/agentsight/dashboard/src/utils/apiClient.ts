@@ -579,8 +579,15 @@ export interface TrajectorySummary {
  * List log-collected trajectories (newest first). Returns an empty list when
  * trajectory collection has never run (graceful degradation).
  */
-export async function fetchTrajectories(limit = 1000): Promise<TrajectorySummary[]> {
-  return apiFetch<TrajectorySummary[]>(`${API_BASE}/api/trajectories?limit=${limit}`);
+export async function fetchTrajectories(
+  limit = 1000,
+  startNs?: number | null,
+  endNs?: number | null,
+): Promise<TrajectorySummary[]> {
+  const params = new URLSearchParams({ limit: String(limit) });
+  if (startNs != null) params.set('start_ns', String(startNs));
+  if (endNs != null) params.set('end_ns', String(endNs));
+  return apiFetch<TrajectorySummary[]>(`${API_BASE}/api/trajectories?${params.toString()}`);
 }
 
 /**
