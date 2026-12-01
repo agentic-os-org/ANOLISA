@@ -1920,8 +1920,27 @@
         "url": "https://github.com/NousResearch/hermes-agent.git",
         "revision": "3b421578588243f920886e6fe79a6faa87ea026e"
       },
-      "boundary": "Official Hermes v0.23.1 CLI/Gateway hooks on a pinned source checkout. Native contract covers active Gateway Hook registration, server-owned admission binding, automatic and manually resolved unknown admission settlement, idempotent drained session retirement, adopted queued turns, compaction lineage, registered-session reload rejection, JSON argument freezing, deferred Tool Search dispatch, denial, and model-bound text replacement. The live CLI/Gateway case checks both model-visible replacement and tool denial. The attach contract covers native argument parsing, fail-closed options, workspace binding, cancellation, and normal release. The older in-process baseline runs in the separate hermes job.",
+      "boundary": "Official Hermes v0.23.1 CLI/Gateway hooks on a pinned source checkout. Native contract covers active Gateway Hook registration, server-owned admission binding, automatic and manually resolved unknown admission settlement, idempotent drained session retirement, adopted queued turns, compaction lineage, registered-session reload rejection, JSON argument freezing, deferred Tool Search dispatch, denial, and model-bound text replacement. The live CLI/Gateway case checks both model-visible replacement and tool denial. The attach contract covers native argument parsing, fail-closed options, workspace binding, cancellation, and normal release. The frozen SDK Gateway approval case verifies raw arguments, the independently answered native requests, denial, expiry and execution counts. The older in-process baseline runs in the separate hermes job.",
       "cases": [
+        {
+          "name": "gateway-approvals",
+          "argv": [
+            "{python}",
+            "-B",
+            "crates/aw-cli/tests/fixtures/hermes/frozen_approvals.py",
+            "{source}",
+            "{bin}/aw",
+            "{output}/gateway-approvals"
+          ],
+          "timeout_seconds": 1200,
+          "report": "json",
+          "results": [
+            {
+              "file": "fixtures/gateway-approvals/result.json",
+              "values": {"status": "passed"}
+            }
+          ]
+        },
         {
           "name": "gateway-contract",
           "argv": [
@@ -1935,7 +1954,7 @@
           ],
           "timeout_seconds": 180,
           "report": "unittest",
-          "tests": 93
+          "tests": 96
         },
         {
           "name": "gateway-live",

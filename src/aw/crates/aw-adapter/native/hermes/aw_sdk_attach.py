@@ -17,10 +17,12 @@ def _callback_timeout(hook):
     return hook["budget_ms"] / 1000 + 5
 
 
-def create_attachment(ctx, verify_hooks, bridge_hooks, config_file, descriptor_file, target, timeout_ms):
+def create_attachment(ctx, verify_hooks, bridge_hooks, config_file, descriptor_file, target, timeout_ms,
+                      on_approval_requested=None):
     from . import aw_gateway
 
-    attachment = SdkAttachment(ctx, verify_hooks, config_file, descriptor_file, target, timeout_ms)
+    attachment = SdkAttachment(ctx, verify_hooks, config_file, descriptor_file, target, timeout_ms,
+                               on_approval_requested)
     if "session.start" in attachment.instance.capabilities["events"]:
         started_sessions = set()
 
@@ -44,8 +46,11 @@ def create_attachment(ctx, verify_hooks, bridge_hooks, config_file, descriptor_f
 
 
 class SdkAttachment:
-    def __init__(self, ctx, verify_hooks, config_file, descriptor_file, target, timeout_ms):
+    def __init__(self, ctx, verify_hooks, config_file, descriptor_file, target, timeout_ms, on_approval_requested=None):
         profile = {"adapter": "hermes", "version": "installed-native-hooks/v1", "entrypoint": "sdk-worker"}
+        self.interactive = on_approval_requested is not None
+        if self.interactive:
+            profile["version"] = "0.23.1"
         wiring = load_descriptor(config_file, descriptor_file, profile, target, requires_service=True)
         self.ctx, self.verify_hooks = ctx, verify_hooks
         self.wait_ms = timeout_ms
@@ -53,6 +58,9 @@ class SdkAttachment:
         self.thread = get_ident()
         self.failed = Event()
         events = {"tool.before": ["observe", "block"], "tool.after": ["observe", "replace_result"]}
+        if self.interactive:
+            events["tool.before"].append("ask")
+            events["permission.request"] = ["observe", "block", "ask"]
         if wiring.get("session_start_enabled"):
             from hermes_cli.plugins import _resolve_hook_callback_timeout
 
@@ -64,7 +72,7 @@ class SdkAttachment:
             endpoint=wiring["endpoint"], target=wiring["target"], availability="required",
             capabilities={**profile, "events": events,
                           "failure_actions": {"tool.after": ["withhold_result"]}},
-            install=self.ready, reconnect_ms=100)
+            install=self.ready, reconnect_ms=100, on_approval_requested=on_approval_requested)
 
     async def ready(self, routes):
         from hermes_cli import version_info
@@ -86,6 +94,10 @@ class SdkAttachment:
         timeout = _resolve_hook_callback_timeout()
         if "session.start" in self.instance.capabilities["events"] and timeout != 0:
             return False
+        if self.interactive:
+            from .aw_approval import valid_routes
+            if not valid_routes(routes, timeout):
+                return False
         for hook in routes["hooks"]:
             if hook["event"] not in self.instance.capabilities["events"]:
                 return False
@@ -95,6 +107,9 @@ class SdkAttachment:
 
     def install(self, guards, add_turn, remove_turn, idle):
         guards()
+        if self.interactive:
+            from . import aw_approval, aw_gateway
+            aw_approval.install(aw_gateway._bound)
         self.idle = idle
         self.turns_installed = install_turns(lambda *ids: SdkTurn(self, *ids), add_turn, remove_turn)
         self.instance.listen()
@@ -116,6 +131,10 @@ class SdkAttachment:
 
 
 class SdkTurn(Turn):
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.calls = {}
+
     def admit(self, make_binding):
         cwd = self.owner.ctx.session_cwd()
         if not cwd or not Path(cwd).is_absolute():
@@ -147,6 +166,12 @@ class SdkBinding:
         self.cwd = task.cwd
         self.before = [(hook, None) for hook in task.routes["hooks"] if hook["event"] == "tool.before"]
 
+        self.permission = [hook for hook in task.routes["hooks"] if hook["event"] == "permission.request"]
+        self.interactive = bool(self.permission or any(hook.get("ask") for hook, _ in self.before))
+        if self.interactive:
+            # Freeze the original arguments even for a permission-only configuration.
+            self.before.insert(0, ({"event": "approval_binding"}, None))
+
     def check(self):
         cwd = self.owner.ctx.session_cwd()
         if not cwd or not Path(cwd).is_absolute() or Path(cwd).resolve(strict=True) != Path(self.cwd):
@@ -168,11 +193,28 @@ class SdkBinding:
     def invoke(self, hook, spec, event, values):
         from agent.shell_hooks import _parse_pre_tool_call
 
+        if hook["event"] == "approval_binding":
+            if values["tool_name"] == "terminal":
+                from .aw_approval import selected_payload
+                selected_payload(self, event, values)
+            return None, {}
         native = {"hook_event_name": event, "cwd": self.cwd, "tool_name": values["tool_name"],
                   "session_id": values["session_id"], "tool_input": values["args"], "extra": values}
+        timeout = _callback_timeout(hook)
+        verify = None
+        if self.interactive and values["tool_name"] == "terminal":
+            from .aw_approval import selected_payload
+            native = selected_payload(self, event, values)
+            verify = lambda: selected_payload(self, event, values)
+            if hook.get("ask"):
+                timeout += self.task.routes["events"]["tool.before"]["approval_timeout_ms"] / 1000
         try:
-            code, stdout, _ = self.owner.call(self.task.invoke_native, hook, native,
-                                              timeout=_callback_timeout(hook))
+            if verify:
+                async def invoke():
+                    return await self.task.invoke_native(hook, native, verify_native=verify)
+                code, stdout, _ = self.owner.call(invoke, timeout=timeout)
+            else:
+                code, stdout, _ = self.owner.call(self.task.invoke_native, hook, native, timeout=timeout)
             try:
                 reply = json.loads(stdout or b"{}")
             except (ValueError, RecursionError):
@@ -186,8 +228,12 @@ class SdkBinding:
             if code or reply != {}:
                 raise ValueError("unexpected AW before-tool reply")
         except Exception:
-            if hook["on_error"] == "block":
+            if hook["on_error"] == "block" or hook.get("ask"):
                 raise
+        finally:
+            # Provider report failures may continue only with an intact binding.
+            if verify:
+                verify()
         return None, {}
 
     def evaluate(self, payload):

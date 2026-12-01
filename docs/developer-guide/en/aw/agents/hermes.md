@@ -50,6 +50,56 @@ The Gateway checks that its four bridge callbacks are active in the native Hook 
 before confirming, including when the policy has zero tool steps.
 For the pinned 0.23.1 revision, `tool.after` with `on_error: withhold_result` checks the final result before Hermes commits it to history. A failed strict check supplies `AW result withheld` to the model. The application-owned API also supports [Hermes SDK attachment](../deployment/python-sdk.md#hermes-gateway-workers).
 
+## Single-use terminal approvals
+
+A dedicated in-process Hermes 0.23.1 Gateway can present the local foreground
+`terminal` call to its application. The frozen source revision is
+`3b421578588243f920886e6fe79a6faa87ea026e`. Install the native hooks and the
+Python SDK as described above, then compile the presenter profile.
+
+```sh
+aw config descriptor --config /absolute/aw.yaml --agent hermes \
+  --profile hermes-gateway-approvals > /absolute/hermes-descriptor.json
+```
+
+Select `native:hermes:terminal` in the event or approval step's tool selectors.
+For a native dangerous-command prompt, enable `permission.request` with
+`steps: []` and use Hermes' built-in approval transport. For a separate policy
+prompt, enable `tool.before` with a Provider step declaring `ask` and
+`on_error: block`. Set `approval_timeout_ms` on each event. A finite Hermes
+`plugins.hook_callback_timeout` must cover the before-event budget, one approval
+window per asking step, and five seconds for callback settlement. For native requests,
+Hermes `approvals.timeout` in seconds must cover the `permission.request` budget,
+its approval window and five seconds for settlement. Admission checks both limits.
+
+Install the presenter on the Gateway loop before publishing the application API.
+The application's `confirm_terminal` displays the complete request and returns
+`allow_once`, `reject_once` or `cancelled`. Use its cancellation event to close
+a withdrawn prompt.
+
+```python
+from aw_sdk.hermes import listen
+
+control = listen(runner, config_file="/absolute/aw.yaml",
+                 descriptor_file="/absolute/hermes-descriptor.json",
+                 on_approval_requested=confirm_terminal)
+```
+
+The presenter receives the model's original argument text in
+`toolCall.rawInputJson`, the native tool-call ID, the effective absolute
+directory and the reason. Display the raw text or decode it with
+`json.loads(raw, parse_float=Decimal)`. The bridge checks that Hermes will
+execute the displayed values. The integer `9007199254740993`, the decimal
+`1000.5` and Unicode keys survive this check. Hermes parses
+`1.0000000000000001` as `1.0`, so the bridge blocks that call before display
+and execution. Duplicate keys and unverified working directories also block.
+
+One native reply resolves one pending request ID. Rejection, cancellation,
+expiry and native denial prevent execution. A second identical command needs
+its own decision. Background and remote terminals are outside this profile.
+Unattended `aw run` rejects a policy requiring `ask` at admission. Hermes
+retains `post_permission: false` for terminal input replacement.
+
 ## Run a native Gateway with background attachment
 
 For a dedicated Hermes 0.23.1 Gateway at the pinned revision above, install the

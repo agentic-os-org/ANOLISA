@@ -116,6 +116,10 @@
       "target": "aw-cli/test/openclaw",
       "test": "plugin_callbacks_preserve_configuration_profile_raw_events_and_native_parallelism"
     },
+    "hermes-gateway-approvals": {
+      "target": "aw-adapter/lib/aw_adapter",
+      "test": "adapters::hermes::sdk::gateway_approval_profile_binds_native_identity_and_directory"
+    },
     "hermes-lifecycle": {
       "target": "aw-cli/test/launcher",
       "test": "hermes_trust::signals::hermes_probes_and_install_writers_cancel_and_reap_on_signals"
@@ -1546,6 +1550,14 @@
       ]
     },
     "hermes": {
+      "approval_profiles": {
+        "hermes-gateway-approvals": {
+          "version": "0.23.1",
+          "tool": "terminal",
+          "events": ["permission.request", "tool.before"],
+          "cases": ["hermes-gateway-approvals"]
+        }
+      },
       "events": {
         "tool.before": {
           "observe": [

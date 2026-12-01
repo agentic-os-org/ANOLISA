@@ -45,6 +45,32 @@ CLI 会拒绝提交轮次。`transform_tool_result` 在模型收到工具结果�
 Gateway 确认绑定前会检查原生 Hook 注册表中的四个桥接回调；空策略也执行此检查。
 固定的 0.23.1 修订支持在 `tool.after` 配置 `on_error: withhold_result`。AW 在 Hermes 写入工具历史前检查最终结果，严格检查失败时模型只会收到 `AW result withheld`。 应用自行启动 API 时可按 PID 挂接，见[Hermes SDK 挂接](../deployment/python-sdk.md#hermes-gateway-工作进程)。
 
+## 终端单次审批
+
+Hermes 0.23.1 的独立进程内 Gateway 可将本地前台 `terminal` 调用交给宿主审批。
+使用固定源码 `3b421578588243f920886e6fe79a6faa87ea026e` 的冻结部署，按上文安装原生插件和 Python SDK，再生成审批描述文件。
+
+```sh
+aw config descriptor --config /absolute/aw.yaml --agent hermes \
+  --profile hermes-gateway-approvals > /absolute/hermes-descriptor.json
+```
+
+在事件或审批步骤的工具选择器中指定 `native:hermes:terminal`。原生危险命令使用 Hermes 内置审批通道，启用 `permission.request` 并设置 `steps: []`；策略审批在 `tool.before` 配置声明 `ask`、`on_error: block` 的 Provider 步骤。各事件可设置 `approval_timeout_ms`。若 Hermes 的 `plugins.hook_callback_timeout` 有限，它必须覆盖前置事件预算、每个可询问步骤的审批等待时间及五秒回调收尾时间。启用原生审批时，Hermes 的 `approvals.timeout`（秒）须覆盖 `permission.request` 的事件预算、审批等待时间及五秒收尾时间。准入时会检查这两个期限。
+
+在 Gateway 事件循环内安装宿主回调，再开放应用 API。应用实现的 `confirm_terminal` 展示完整请求，返回 `allow_once`、`reject_once` 或 `cancelled`，收到取消信号时关闭对应提示。
+
+```python
+from aw_sdk.hermes import listen
+
+control = listen(runner, config_file="/absolute/aw.yaml",
+                 descriptor_file="/absolute/hermes-descriptor.json",
+                 on_approval_requested=confirm_terminal)
+```
+
+宿主收到原生工具调用 ID、实际绝对工作目录、原因和 `toolCall.rawInputJson` 中的原始参数文本。可直接显示文本，也可用 `json.loads(raw, parse_float=Decimal)` 读取。桥接层在展示前核对 Hermes 的执行值。整数 `9007199254740993`、小数 `1000.5` 和 Unicode 键可完整保留。Hermes 会将 `1.0000000000000001` 解析成 `1.0`，因此该调用在展示前被阻断，工具执行次数为零。重复键和无法核实的工作目录也会阻断。
+
+一次原生答复只结算一个待处理请求 ID。拒绝、撤销、超时和原生拒绝都阻止执行。相同命令再次调用时独立审批。此配置适用于本地前台终端。无人值守的 `aw run` 在准入时拒绝要求 `ask` 的策略。终端参数改写维持 `post_permission: false`。
+
 ## 原生 Gateway 启动与后台挂接
 
 独立部署的 Hermes 0.23.1 Gateway 使用上文固定源码版本。部署前用

@@ -2,6 +2,8 @@
 
 mod install;
 mod preflight;
+mod sdk;
+pub(super) use sdk::{sdk_routes, validate_sdk};
 
 #[cfg(test)]
 use preflight::python_entrypoint;
@@ -24,30 +26,6 @@ use std::{collections::BTreeMap, ffi::OsString, path::PathBuf, time::Duration};
 pub(crate) struct Hermes;
 
 const VERIFIED_GATEWAY: &str = "3b421578588243f920886e6fe79a6faa87ea026e";
-
-pub(super) fn sdk_routes(source: &str) -> aw_core::routes::RouteOptions<'_> {
-    use aw_core::routes::{RouteOptions, SkillCheck};
-    RouteOptions {
-        events: &["session.start", "tool.before", "tool.after"],
-        skill_check: SkillCheck::Unsupported,
-        ..super::sdk_tools::sdk_worker_observed(source)
-    }
-}
-
-pub(super) fn validate_sdk(capabilities: &Capabilities) -> Result<()> {
-    let mut allowed = crate::deployment::hermes_gateway_sdk();
-    // Workers without the startup observer retain first-tool admission.
-    if !capabilities.events.contains_key("session.start") {
-        allowed.events.remove("session.start");
-    }
-    if capabilities.version != allowed.version
-        || capabilities.events != allowed.events
-        || capabilities.failure_actions != allowed.failure_actions
-    {
-        return Err("unsupported Hermes Gateway SDK capabilities".into());
-    }
-    Ok(())
-}
 
 struct Prepared {
     input: LaunchInput,
@@ -134,9 +112,14 @@ impl Adapter for Hermes {
     }
 
     fn normalize(&self, binding: &NativeContext, event: &str, native: &Value) -> Result<Value> {
+        let workspace = if native.get("raw_input_json").is_some() {
+            &native["workspace"]
+        } else {
+            &native["cwd"]
+        };
         if (native["hook_event_name"] != event_name(event)?
             && !(event == "tool.after" && native["hook_event_name"] == "transform_tool_result"))
-            || native["cwd"].as_str() != binding.cwd.to_str()
+            || workspace.as_str() != binding.cwd.to_str()
         {
             return Err(
                 "Hermes callback event or working directory differs from its binding".into(),
@@ -172,7 +155,7 @@ impl Adapter for Hermes {
         } else {
             native["extra"]["result"].clone()
         };
-        Ok(json!({
+        let mut normalized = json!({
             "name": event,
             "agent": {"adapter": "hermes", "binding_id": binding.target,
                       "instance_id": binding.instance_id},
@@ -180,7 +163,9 @@ impl Adapter for Hermes {
             "tool": {"name": tool, "native_name": tool, "call_id": call,
                      "input": input, "result": result},
             "native": native,
-        }))
+        });
+        sdk::approval_fields(&mut normalized, event, tool, &native)?;
+        Ok(normalized)
     }
 
     fn reply(&self, blocked: bool) -> HookOutput {
@@ -584,6 +569,7 @@ fn event_name(event: &str) -> Result<&'static str> {
         "turn.stop" => Ok("on_session_end"),
         "session.end" => Ok("on_session_finalize"),
         "input.submit" => Ok("AWInputSubmit"),
+        "permission.request" => Ok("gateway_approval"),
         "tool.before" => Ok("pre_tool_call"),
         "tool.after" => Ok("post_tool_call"),
         _ => Err("unsupported Hermes hook event".into()),

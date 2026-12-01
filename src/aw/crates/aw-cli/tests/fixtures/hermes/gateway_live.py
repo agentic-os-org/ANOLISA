@@ -23,6 +23,7 @@ parser.add_argument("--output", type=Path, required=True)
 mode = parser.add_mutually_exclusive_group()
 mode.add_argument("--attach", action="store_true")
 mode.add_argument("--sdk", action="store_true", help="use a frozen application-owned Gateway")
+mode.add_argument("--approvals", action="store_true", help="exercise the SDK single-use presenter")
 args = parser.parse_args()
 args.output.mkdir(parents=True, exist_ok=True)
 requests = []
@@ -39,10 +40,21 @@ class Model(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if args.approvals and (not request.get("messages") or "AW_CASE_" not in str(request["messages"])):
+            self.send_json({})
+            return
         results = [message.get("content") for message in request.get("messages", [])
                    if message.get("role") == "tool"]
-        requests.append(results)
-        if results:
+        if args.approvals:
+            from gateway_approvals import CASES
+            case = next(case for case in CASES if f"AW_CASE_{case}." in str(request["messages"]))
+            requests.append({"case": case, "results": results})
+        else:
+            requests.append(results)
+        repeat = args.approvals and case == "rounds" and results and sum(
+            row["case"] == case and bool(row["results"]) for row in requests
+        ) == 1
+        if results and not repeat:
             if args.attach and any("AW_PARALLEL" in str(message.get("content"))
                                    for message in request.get("messages", [])
                                    if message.get("role") == "user"):
@@ -60,6 +72,9 @@ class Model(BaseHTTPRequestHandler):
                 "function": {"name": "terminal", "arguments": json.dumps({"command": command})},
             }]}
             finish = "tool_calls"
+        if args.approvals and (not results or repeat):
+            from gateway_approvals import model_calls
+            delta["tool_calls"] = model_calls(request, deny_marker.parent)
         chunks = [
             {"id": "gateway-fixture", "object": "chat.completion.chunk", "created": 1,
              "model": "aw-gateway-fixture", "choices": [{"index": 0, "delta": delta,
@@ -226,6 +241,8 @@ def main() -> None:
                 "plugins": {"enabled": [], "disabled": [], "hook_callback_timeout": 80},
                 "approvals": {"single_query_mode": "approve"},
             }
+            if args.approvals:
+                native["approvals"] = {"mode": "manual", "deny": ["*native-denied*"]}
             (profile / "config.yaml").write_text(json.dumps(native))
             (profile / "config.yaml").chmod(0o600)
             policy = Path(__file__).with_name("gateway_policy.py").resolve()
@@ -253,6 +270,9 @@ def main() -> None:
             if args.sdk:
                 config["spec"]["daemon"]["startup"] = "on_demand"
                 config["spec"]["events"]["tool.after"]["steps"][0]["on_error"] = "withhold_result"
+            if args.approvals:
+                from gateway_approvals import configure
+                configure(config)
             config_path = root / "aw.json"
             config_path.write_text(json.dumps(config))
             env = {key: value for key, value in os.environ.items()
@@ -264,7 +284,7 @@ def main() -> None:
                        PYTHONDONTWRITEBYTECODE="1",
                        NO_PROXY="127.0.0.1,localhost", no_proxy="127.0.0.1,localhost",
                        GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_SYSTEM="/dev/null")
-            if args.sdk:
+            if args.sdk or args.approvals:
                 env["AW_HERMES_PYTHON"] = sys.executable
             env["PATH"] = "/usr/bin:/bin"
             def stop_gateway() -> None:
@@ -285,6 +305,10 @@ def main() -> None:
                                        (args.output / f"{name}.log").read_text()[-1200:])
 
             checked([base[0], "connect", *base[1:]], "connect")
+            if args.approvals:
+                from gateway_approvals import exercise
+                exercise(args.aw, root, work, config_path, args.output, env, requests, native["model"]["base_url"])
+                return
             if args.sdk:
                 from sdk_gateway_live import test_gateway
                 try:

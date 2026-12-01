@@ -126,7 +126,15 @@ const PROFILES: &[ProfileDefinition] = &[
     ProfileDefinition {
         name: "hermes-installed-native-hooks",
         build: || DeploymentProfile {
-            capabilities: hermes_gateway_sdk(),
+            capabilities: hermes_gateway_sdk(false),
+            requires_service: true,
+            session_start_hint: true,
+        },
+    },
+    ProfileDefinition {
+        name: "hermes-gateway-approvals",
+        build: || DeploymentProfile {
+            capabilities: hermes_gateway_sdk(true),
             requires_service: true,
             session_start_hint: true,
         },
@@ -179,8 +187,13 @@ pub(crate) fn codex_approval_sdk() -> AdapterCapabilities {
     caps
 }
 
-pub(crate) fn hermes_gateway_sdk() -> AdapterCapabilities {
-    let mut capabilities = catalog::HERMES.capabilities("installed-native-hooks/v1", "sdk-worker");
+pub(crate) fn hermes_gateway_sdk(interactive: bool) -> AdapterCapabilities {
+    let version = if interactive {
+        "0.23.1"
+    } else {
+        "installed-native-hooks/v1"
+    };
+    let mut capabilities = catalog::HERMES.capabilities(version, "sdk-worker");
     capabilities.events.retain(|event, _| {
         matches!(
             event.as_str(),
@@ -191,6 +204,17 @@ pub(crate) fn hermes_gateway_sdk() -> AdapterCapabilities {
     capabilities
         .failure_actions
         .insert("tool.after".into(), vec!["withhold_result".into()]);
+    if interactive {
+        capabilities
+            .events
+            .get_mut("tool.before")
+            .expect("before route")
+            .push("ask".into());
+        capabilities.events.insert(
+            "permission.request".into(),
+            vec!["observe".into(), "block".into(), "ask".into()],
+        );
+    }
     capabilities
 }
 
@@ -272,7 +296,16 @@ mod tests {
             if enabled.adapter == "hermes" {
                 assert!(!enabled.events.contains_key("input.submit"));
                 assert_eq!(enabled.events["session.start"], ["observe"]);
-                assert_eq!(enabled.events.len(), 3);
+                let interactive = name == "hermes-gateway-approvals";
+                assert_eq!(
+                    enabled.events.contains_key("permission.request"),
+                    interactive
+                );
+                assert_eq!(
+                    enabled.events["tool.before"].iter().any(|e| e == "ask"),
+                    interactive
+                );
+                assert!(!enabled.post_permission);
                 assert_eq!(enabled.failure_actions["tool.after"], ["withhold_result"]);
             } else {
                 assert_eq!(enabled.events["input.submit"], ["observe", "block"]);
