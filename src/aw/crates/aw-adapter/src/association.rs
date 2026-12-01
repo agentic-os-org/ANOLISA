@@ -58,6 +58,18 @@ fn matches_native(
                 && matches!(event["name"].as_str(), Some("tool.before" | "tool.after"))
                 && native["event"] == event["name"],
         ),
+        "codex" => (
+            native["session_id"].clone(),
+            native["tool_use_id"].clone(),
+            native["tool_name"].clone(),
+            native["tool_input"].clone(),
+            native["tool_response"].clone(),
+            matches!(
+                (event["name"].as_str(), native["hook_event_name"].as_str()),
+                (Some("tool.before"), Some("PreToolUse"))
+                    | (Some("tool.after"), Some("PostToolUse"))
+            ),
+        ),
         "qoder" | "qoder-sdk" => (
             native["session_id"].clone(),
             native["tool_use_id"].clone(),

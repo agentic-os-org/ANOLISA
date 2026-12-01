@@ -11,13 +11,14 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Admission, Instance } from "./client.mjs";
 import { loadDescriptor } from "./deployment.mjs";
+import { approvalGate, isApproval } from "./codex-worker-approval.mjs";
 import { gatewayArgs } from "./codex-gateway.mjs";
 import {
   allowed, decodeJSON, decodeNativeFrame, directCatalog, frameLimit, frameLines, frames,
   protectsResults, verifyLiveInventory, writeFrame, writeLine,
 } from "./codex-worker-rpc.mjs";
 
-const profile = { adapter: "codex", version: "0.166.0", entrypoint: "gateway-worker" };
+
 const nativeNames = {
   "session.start": "SessionStart", "input.submit": "UserPromptSubmit",
   "tool.before": "PreToolUse", "tool.after": "PostToolUse", "turn.stop": "Stop",
@@ -52,10 +53,14 @@ async function callback(socket, nonce, run) {
 export async function startCodexWorker({
   configFile, descriptorFile, target, executable, awExecutable, gateway, port, modelCatalogFile,
   cwd = process.cwd(), environment = process.env, attachTimeoutMs = 5000,
-  input = process.stdin, output = process.stdout,
+  onApprovalRequested, input = process.stdin, output = process.stdout,
 }) {
   if (!Number.isInteger(attachTimeoutMs) || attachTimeoutMs < 100 || attachTimeoutMs > 55000)
     throw Error("Invalid Codex attach timeout");
+  const interactive = typeof onApprovalRequested === "function";
+  if (onApprovalRequested !== undefined && !interactive) throw Error("Invalid Codex approval presenter");
+  const profile = { adapter: "codex", version: "0.166.0",
+    entrypoint: interactive ? "gateway-approval-worker" : "gateway-worker" };
   const configured = await loadDescriptor({ configFile, descriptorFile, target, profile, requiresService: true });
   const provider = gateway.provider;
   const selector = `model_provider=${JSON.stringify(provider)}`;
@@ -66,6 +71,10 @@ export async function startCodexWorker({
   const codex = await realpath(executable);
   const events = { "session.start": ["observe"], "turn.stop": ["observe"],
     "tool.before": ["observe", "block"], "tool.after": ["observe", "replace_result"] };
+  if (interactive) {
+    events["tool.before"].push("ask");
+    events["permission.request"] = ["observe", "block", "ask"];
+  }
   if (configured.inputEnabled) events["input.submit"] = ["observe", "block"];
 
   // mkdtemp creates a 0700 directory before bind; keep the Unix path short.
@@ -73,6 +82,8 @@ export async function startCodexWorker({
   const path = join(directory, "hooks.sock");
   const nonce = Buffer.from(randomBytes(32).toString("hex"));
   const threads = new Map(), pending = new Map(), clients = new Set(), sockets = new Set();
+  const approvals = interactive && approvalGate(threads, cwd);
+  const reverse = new Set();
   const admissions = new Set();
   let child, pgid, exited, catalogPath, closing, initialized = false, closingRequested = false;
   const incoming = new PassThrough();
@@ -114,6 +125,10 @@ export async function startCodexWorker({
     if (event === "turn.stop" && payload.stop_hook_active === true) return { code: 0, data: "{}" };
     const { task } = admission;
     if (task.closed || task.connectionError) throw Error("Codex Task unavailable");
+    if (approvals && event === "tool.before") {
+      await approvals.preTool(payload);
+      return { code: 0, data: "{}" };
+    }
     const hooks = task.routes.hooks.filter(hook => hook.event === event);
     if (hooks.length && ++eventCount > 1024) throw Error("Codex event limit");
     const deadline = AbortSignal.timeout((task.routes.events[event]?.budget_ms ?? 0) + 1000);
@@ -160,11 +175,11 @@ export async function startCodexWorker({
   }
 
   function inventory(routes, threadId, revision) {
-    return verifyLiveInventory(query, routes, { cwd, provider, aw, catalogPath }, threadId, revision);
+    return verifyLiveInventory(query, routes, { cwd, provider, aw, catalogPath, interactive }, threadId, revision);
   }
 
   const instance = new Instance({
-    ...configured, cwd, environment, reconnectMs: 100, timeoutMs: 6000,
+    ...configured, cwd, environment, onApprovalRequested, reconnectMs: 100, timeoutMs: 6000,
     capabilities: { ...profile, events, failure_actions: { "tool.after": ["withhold_result"] } },
     async install(routes) {
       if (!initialized || closingRequested || !routes.native_argv ||
@@ -187,6 +202,9 @@ export async function startCodexWorker({
 
   async function finishTurn(thread) {
     const admission = thread.admission;
+    thread.abort?.abort();
+    thread.calls?.clear();
+    thread.turnId = undefined;
     thread.admission = undefined;
     thread.active = false;
     await release(admission);
@@ -208,7 +226,7 @@ export async function startCodexWorker({
           // Bind the verified environment even if project configuration is reloaded.
           const config = { ...frame.params?.config, "shell_environment_policy.inherit": "none",
             "shell_environment_policy.experimental_use_profile": false };
-          if (protectsResults(routes)) {
+          if (interactive || protectsResults(routes)) {
             config["features.code_mode"] = false;
             config["features.code_mode_only"] = false;
           }
@@ -257,6 +275,11 @@ export async function startCodexWorker({
       const thread = threads.get(frame.params.threadId);
       if (thread.active) return failure(frame.id, "Codex turn already active");
       thread.active = true;
+      if (interactive) {
+        thread.abort = new AbortController();
+        thread.started = new EventTarget();
+        thread.calls = new Map();
+      }
       thread.admission ??= openAdmission();
       try {
         await thread.admission.prepare();
@@ -272,6 +295,15 @@ export async function startCodexWorker({
         throw error;
       }
     }
+    if (interactive && frame.method === "turn/interrupt") {
+      const thread = threads.get(frame.params.threadId);
+      const interrupt = () => {
+        if (thread.turnId === frame.params.turnId) thread.abort.abort();
+      };
+      if (thread?.active && thread.turnId === undefined) {
+        thread.started.addEventListener("started", interrupt, { once: true, signal: thread.abort.signal });
+      } else if (thread?.active) interrupt();
+    }
     return native(frame);
   }
 
@@ -280,13 +312,13 @@ export async function startCodexWorker({
     for await (const frame of frames(incoming)) {
       if (closingRequested) break;
       if (!Object.hasOwn(frame, "id")) {
-        if (frame.method !== "initialized" || !initialized || !allowed(frame, cwd, provider, threads))
+        if (frame.method !== "initialized" || !initialized || !allowed(frame, cwd, provider, threads, interactive))
           throw Error("Invalid Codex client notification");
         continue;
       }
       if (clients.has(frame.id)) throw Error("Duplicate Codex request ID");
       if (!Number.isSafeInteger(frame.id) || clients.size >= 128 ||
-          !allowed(frame, cwd, provider, threads)) {
+          !allowed(frame, cwd, provider, threads, interactive)) {
         await writeFrame(output, failure(frame.id, "Outside AW fixed-thread contract"));
         continue;
       }
@@ -312,6 +344,14 @@ export async function startCodexWorker({
       const frame = decodeNativeFrame(line);
       if (Object.hasOwn(frame, "id")) {
         if (Object.hasOwn(frame, "method")) {
+          if (approvals && isApproval(frame.method)) {
+            if (reverse.has(frame.id) || reverse.size >= 128) throw Error("Invalid Codex reverse request");
+            reverse.add(frame.id);
+            approvals.permission(frame.method, frame.params).catch(() => "decline")
+              .then(decision => writeFrame(child.stdin, { id: frame.id, result: { decision } }))
+              .finally(() => reverse.delete(frame.id)).catch(outputError);
+            continue;
+          }
           await writeFrame(child.stdin, { id: frame.id, error: { code: -32601, message: "Unsupported server request" } });
         } else {
           const request = pending.get(frame.id);
@@ -319,8 +359,21 @@ export async function startCodexWorker({
           request.resolve(frame);
         }
       } else {
+        if (interactive && frame.method === "turn/started") {
+          const thread = threads.get(frame.params?.threadId);
+          if (!thread?.active || thread.turnId || typeof frame.params.turn?.id !== "string")
+            throw Error("Unexpected Codex turn identity");
+          thread.turnId = frame.params.turn.id;
+          thread.started.dispatchEvent(new Event("started"));
+        }
+        if (interactive && frame.method === "item/completed") {
+          const thread = threads.get(frame.params?.threadId);
+          const id = frame.params?.item?.id;
+          if (thread?.turnId === frame.params?.turnId && thread.calls?.has(id)) thread.calls.set(id, null);
+        }
         if (frame.method === "turn/completed") {
           const thread = threads.get(frame.params?.threadId);
+          if (interactive && thread?.turnId !== frame.params?.turn?.id) throw Error("Unexpected completed turn");
           if (thread?.admission) await finishTurn(thread);
         }
         await writeLine(output, line);
@@ -356,6 +409,7 @@ export async function startCodexWorker({
       output.off("error", outputError);
       input.unpipe(incoming);
       incoming.destroy();
+      for (const thread of threads.values()) thread.abort?.abort();
       for (const admission of admissions) admission.cancel();
       for (const request of pending.values()) request.reject(Error("Codex worker closed"));
       for (const socket of sockets) socket.destroy();
@@ -410,7 +464,7 @@ export async function startCodexWorker({
     input.pipe(incoming);
     const done = Promise.race([stopped.promise, fromClient(), fromNative()]).finally(close);
     done.catch(() => {}); // close() callers can observe completion without consuming done.
-    return { done, close };
+    return { done, close, ...(interactive && { gateToolCall: approvals.gateToolCall }) };
   } catch (error) {
     await close();
     throw error;

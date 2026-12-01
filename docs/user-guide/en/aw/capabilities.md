@@ -50,6 +50,8 @@ remain available for read-only mappings.
 | `qoder-sdk` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | ✓ | ✓ | × | × |
 | `qwenpaw` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | × | ✓ | ✓ | × |
 | `sdk` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | ✓ | ✓ | ✓ | ✓ |
+
+> `codex-gateway-approvals` (0.166.0) · `exec_command, apply_patch` · `permission.request / ask`, `tool.before / ask`
 <!-- aw-regression-matrix:end -->
 `tool.before` can observe or block; `tool.after` can observe or replace results through a structured Provider. Boolean scripts and native commands cannot request result replacement.
 Configuration can [select steps by tool](configuration.md#select-tools-for-a-hook-step); native permissions and denial retain precedence.
@@ -182,7 +184,7 @@ Public Provider Hook status; see the matrix above for effects supported by each 
 | `input.submit` | All ten adapters support observe and block on their documented text entry points. OpenClaw requires the verified 2026.9.6 foreground Gateway. |
 | `tool.before` | Implemented |
 | `tool.after` | Implemented |
-| `permission.request` | Planned |
+| `permission.request` | Available on the interactive profiles listed above |
 | `compact.before` | Planned |
 | `compact.after` | Planned |
 | `subagent.start` | Planned |

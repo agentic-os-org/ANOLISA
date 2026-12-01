@@ -175,3 +175,73 @@ lines.on('line', line => {
   for (const pid of [child.pid, descendant, -child.pid])
     assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
 });
+
+test("native approval requires the same gateway item, checked cwd and one PreToolUse", async () => {
+  const { approvalGate } = await import("../src/codex-worker-approval.mjs");
+  const events = [];
+  const task = {
+    routes: { events: { "tool.before": {}, "permission.request": {} },
+      hooks: [{ event: "tool.before" }, { event: "permission.request" }] },
+    async invokeSemantic(hook) {
+      events.push(hook.event);
+      return { code: 0, approvalDecision: "allow_once" };
+    },
+  };
+  const thread = { turnId: "turn", active: true, admission: { task }, calls: new Map(), abort: new AbortController() };
+  const gate = approvalGate(new Map([["thread", thread]]), "/workspace");
+  const item = { type: "function_call", name: "exec_command", arguments: '{"cmd": "pwd"}' };
+  const hook = { hook_event_name: "PreToolUse", session_id: "thread", turn_id: "turn", tool_name: "Bash", tool_input: { command: "pwd" },
+    cwd: "/workspace" };
+  const method = "item/commandExecution/requestApproval";
+  const params = { threadId: "thread", turnId: "turn", kind: "command", environmentId: "local",
+    command: "/bin/bash -lc pwd", availableDecisions: ["accept"], cwd: "/workspace" };
+  for (const [id, change] of [["missing", { cwd: undefined }], ["changed", { tool_input: { command: "ls" } }]]) {
+    await gate.gateToolCall("thread", "turn", { ...item, call_id: id });
+    await assert.rejects(gate.preTool({ ...hook, tool_use_id: id, ...change }));
+    await assert.rejects(gate.permission(method, { ...params, itemId: id }));
+  }
+  await gate.gateToolCall("thread", "turn", { ...item, call_id: "ok" });
+  await gate.preTool({ ...hook, tool_use_id: "ok" });
+  await assert.rejects(gate.permission(method, { ...params, itemId: "ok", cwd: undefined }));
+  await assert.rejects(gate.permission(method, { ...params, itemId: "ok" }));
+  assert.deepEqual(events, ["tool.before", "tool.before", "tool.before"]);
+
+  events.length = 0;
+  task.routes.hooks[0].step = "$aw.observe";
+  task.invokeSemantic = async (_route, payload) => {
+    events.push(payload.hook_event_name);
+    return { code: 0, approvalDecision: "allow_once" };
+  };
+  await gate.gateToolCall("thread", "turn", { ...item, call_id: "native" });
+  assert.deepEqual(events, []);
+  await assert.rejects(gate.permission(method, { ...params, itemId: "native" }));
+  await gate.preTool({ ...hook, tool_use_id: "native" });
+  assert.equal(await gate.permission(method, { ...params, itemId: "native" }), "accept");
+  assert.deepEqual(events, ["PreToolUse", "RequestApproval"]);
+});
+
+test("an early gateway item waits for the worker turn and retains its original input", async () => {
+  const { approvalGate } = await import("../src/codex-worker-approval.mjs");
+  const task = {
+    routes: { events: { "tool.before": {} }, hooks: [{ event: "tool.before" }] },
+    async invokeSemantic() { return { code: 0 }; },
+  };
+  const thread = { active: true, admission: { task }, calls: new Map(),
+    abort: new AbortController(), started: new EventTarget() };
+  const gate = approvalGate(new Map([["thread", thread]]), "/workspace");
+  const item = { type: "function_call", name: "exec_command", call_id: "first", arguments: '{"cmd":"pwd"}' };
+  const first = gate.gateToolCall("thread", "turn", item);
+  const stale = assert.rejects(gate.gateToolCall("thread", "other", item));
+  item.arguments = '{"cmd":"ls"}';
+  assert.equal(thread.calls.size, 0);
+  thread.turnId = "turn";
+  thread.started.dispatchEvent(new Event("started"));
+  assert.equal((await first).arguments, '{"cmd":"pwd"}');
+  await stale;
+
+  thread.turnId = undefined;
+  const cancelled = assert.rejects(gate.gateToolCall("thread", "next", { ...item, call_id: "next" }));
+  thread.abort.abort();
+  await cancelled;
+  assert.equal(thread.calls.has("next"), false);
+});

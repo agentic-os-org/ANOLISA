@@ -96,6 +96,14 @@ const PROFILES: &[ProfileDefinition] = &[
         },
     },
     ProfileDefinition {
+        name: "codex-gateway-approvals",
+        build: || DeploymentProfile {
+            capabilities: codex_approval_sdk(),
+            requires_service: true,
+            session_start_hint: false,
+        },
+    },
+    ProfileDefinition {
         name: "deepseek-cordis-hooks",
         build: || {
             let mut capabilities = catalog::DEEPSEEK.capabilities("cordis-hooks/v1", "cordis");
@@ -157,6 +165,18 @@ pub(crate) fn codex_gateway_sdk() -> AdapterCapabilities {
         .failure_actions
         .insert("tool.after".into(), vec!["withhold_result".into()]);
     capabilities
+}
+
+pub(crate) fn codex_approval_sdk() -> AdapterCapabilities {
+    let mut caps = codex_gateway_sdk();
+    caps.entrypoint = "gateway-approval-worker".into();
+    for event in ["tool.before", "permission.request"] {
+        caps.events.insert(
+            event.into(),
+            vec!["observe".into(), "block".into(), "ask".into()],
+        );
+    }
+    caps
 }
 
 pub(crate) fn hermes_gateway_sdk() -> AdapterCapabilities {

@@ -44,6 +44,8 @@ JSON 字符串编码。可写路径支持内置字典、列表和元组，只读
 | `qoder-sdk` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | ✓ | ✓ | × | × |
 | `qwenpaw` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | × | ✓ | ✓ | × |
 | `sdk` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | ✓ | ✓ | ✓ | ✓ |
+
+> `codex-gateway-approvals` (0.166.0) · `exec_command, apply_patch` · `permission.request / ask`, `tool.before / ask`
 <!-- aw-regression-matrix:end -->
 `tool.before` 可观察或阻断，`tool.after` 可观察或通过结构化 Provider 替换结果。布尔脚本和原生命令不能请求结果替换。
 配置可按[工具选择步骤](configuration.md#为-hook-步骤选择工具)，原生权限和拒绝优先。
@@ -155,7 +157,7 @@ AgentScope 和 QwenPaw 需要应用持有明确的关闭动作。回复结束、
 | `input.submit` | 十个 Adapter 均在各自已验证的文本入口支持观察和阻断。OpenClaw 限已核验的 2026.9.6 前台 Gateway。 |
 | `tool.before` | 已实现 |
 | `tool.after` | 已实现 |
-| `permission.request` | 规划中 |
+| `permission.request` | 见上表支持此事件的交互 Profile |
 | `compact.before` | 规划中 |
 | `compact.after` | 规划中 |
 | `subagent.start` | 规划中 |

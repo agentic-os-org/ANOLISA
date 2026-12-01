@@ -510,7 +510,7 @@ export class Task {
       } while (result?.approval_pending === op.request_id);
       if (result?.decision === "allow_once") {
         checkSnapshot?.();
-        return { ...neutral(), directive: result.directive, replacementJson: result.replacement_json };
+        return { ...neutral(), approvalDecision: "allow_once", directive: result.directive, replacementJson: result.replacement_json };
       }
       if (result?.decision === "block") return { ...neutral(), code: 2, reasonCode: result.reason_code };
       throw new AwError("approval_closed");

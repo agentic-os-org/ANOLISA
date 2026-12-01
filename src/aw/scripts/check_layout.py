@@ -16,6 +16,7 @@ def structure(metadata: dict, root: Path) -> None:
             "aw-config", "aw-contracts", "aw-core", "aw-exec", "aw-provider",
             "serde", "serde_json", "serde_yaml_ng", "sha2", "thiserror",
             "libc", "semver", "tempfile", "reqwest",
+            "shlex",  # Match the pinned Codex app-server's shell argv rendering.
         },
         "aw-package": {
             "serde",

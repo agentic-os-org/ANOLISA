@@ -476,3 +476,28 @@ fn strict_worker_result_checks_the_retained_whole_projection() {
         }
     }
 }
+
+#[test]
+fn single_use_approval_requires_the_pinned_gateway_worker() {
+    let mut caps = crate::deployment::profile("codex-gateway-approvals", false)
+        .unwrap()
+        .capabilities;
+    assert!(validate_sdk(&caps).is_ok());
+    assert_eq!(
+        caps.events["permission.request"],
+        ["observe", "block", "ask"]
+    );
+    assert!(!caps.post_permission);
+    caps.version = "0.163.0".into();
+    assert!(validate_sdk(&caps).is_err());
+    for entrypoint in ["tui", "exec", "app-server"] {
+        let caps = adapter::catalog::CODEX.capabilities("0.166.0", entrypoint);
+        assert!(!caps.events.contains_key("permission.request"));
+        assert!(!caps.events["tool.before"]
+            .iter()
+            .any(|effect| effect == "ask"));
+    }
+    assert!(!crate::deployment::codex_gateway_sdk()
+        .events
+        .contains_key("permission.request"));
+}
