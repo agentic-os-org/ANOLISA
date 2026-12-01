@@ -131,6 +131,9 @@ skillfs mount /path/to/skills /mnt/skillfs --foreground
 Agent 通过 `<MOUNTPOINT>/skills` 访问 skill。直接写 source 目录会绕过 SkillFS
 policy 和 audit；通过挂载路径写入时会透传到底层 source 树。
 
+通过挂载路径写入 `SKILL.md` 后，skill 发现元数据会在后台更新，每个 manifest
+独立使用 50 ms 的 debounce 窗口。其他 skill 的写入不会重置该窗口。
+
 适合本地开发、兼容性检查，以及 source workspace 由其他进程管理的环境。
 
 ### In-place Mount

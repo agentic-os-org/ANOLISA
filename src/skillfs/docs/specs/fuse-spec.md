@@ -172,7 +172,7 @@ Phase 1 非目标：
 
 - `EnvironmentProfile::detect()` 在 FUSE 启动时构建一次，用于 `compiler::compile`。
 - in-place mount 会预打开 source dir fd，并通过 `/proc/self/fd/{n}` 避免 over-mount 自回环。
-- sync worker 以 50 ms debounce 批量处理 `SKILL.md` reparse。
+- sync worker 按 manifest source path 独立使用 50 ms debounce 窗口处理 `SKILL.md` reparse，其他 source 的持续写入不会延后已静默 source 的处理。
 - store 的权威 key 是目录名，而不是 frontmatter 中可能滞后的 `name:` 字段。
 - `mount_background` 主要用于测试。
 
