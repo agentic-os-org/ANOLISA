@@ -41,7 +41,7 @@ pub(super) fn recover(
     let mut report = RecoveryReport::default();
     for directory in entries {
         journal::check_cancel(cancel)?;
-        match classify(&directory)? {
+        match classify(paths, &directory)? {
             PendingDirectory::Retired => continue,
             PendingDirectory::Conflict => {
                 report.conflicts.push(directory);
@@ -121,7 +121,7 @@ enum PendingDirectory {
     Journal,
 }
 
-fn classify(directory: &Path) -> Result<PendingDirectory> {
+fn classify(paths: &DatabasePaths, directory: &Path) -> Result<PendingDirectory> {
     if !directory.file_name().is_some_and(journal::generated_id) || fs::owned(directory).is_err() {
         return Ok(PendingDirectory::Conflict);
     }
@@ -134,18 +134,11 @@ fn classify(directory: &Path) -> Result<PendingDirectory> {
         return Ok(PendingDirectory::Conflict);
     };
     let mut entries = fs::entries_in(&held, directory)?;
-    if !entries.is_empty() {
-        // A crash between named staging creation and publication leaves only
-        // staging files, and their names carry this transaction id; reclaim them
-        // before deciding, so recovery is not stranded on a synthetic conflict.
-        let cleanup = fs::remove_staging(&held, directory, owner)?;
-        if !cleanup.conflicts.is_empty() {
-            // A replacement holds one of our names; keep everything and report it.
-            return Ok(PendingDirectory::Conflict);
-        }
-        if !cleanup.removed.is_empty() {
-            entries = fs::entries_in(&held, directory)?;
-        }
+    if !entries.is_empty() && journal::adopt_staged(paths, directory, &held, owner)? {
+        // The crash interrupted a journal write. Its staged bytes are the journal
+        // itself and validated as this transaction's, so they are evidence the
+        // entry is ours: publish it and let the normal reader take over.
+        entries = fs::entries_in(&held, directory)?;
     }
     if entries.is_empty() {
         // SIGKILL may interrupt mkdir->first journal or final unlink->rmdir. Empty reserved
@@ -269,6 +262,7 @@ pub(super) fn finish(
     if !conflicts.is_empty() {
         return Ok(conflicts);
     }
+    let stages = recorded_stages(entry);
     let workspace = entry.workspace();
     // A reusable (dev, ino) cannot prove the workspace survived: a replacement
     // created at the same path may reuse it. Reclaim only a directory whose
@@ -308,6 +302,7 @@ pub(super) fn finish(
                         .workspace_identity
                         .as_ref()
                         .map(|identity| (identity.dev, identity.ino)),
+                    &stages,
                 )?
             } else {
                 false
@@ -342,7 +337,7 @@ pub(super) fn finish(
     }
     let directory = entry.directory();
     let held = fs::directory(&directory)?;
-    fs::remove_staging(&held, &directory, &entry.transaction_id)?;
+    fs::remove_staging(&held, &directory, &entry.transaction_id, &stages)?;
     let extras = fs::entries_in(&held, &directory)?
         .into_iter()
         .filter(|path| path != &entry.path())
@@ -358,6 +353,21 @@ pub(super) fn finish(
         conflicts.push(directory);
     }
     Ok(conflicts)
+}
+
+/// Identities the journal recorded for the staging entries of this
+/// transaction: the only evidence that lets cleanup remove a name.
+fn recorded_stages(entry: &Journal) -> std::collections::BTreeSet<(u64, u64)> {
+    let mut stages = std::collections::BTreeSet::new();
+    for action in &entry.actions {
+        if let Some(after) = &action.after {
+            stages.insert((after.dev, after.ino));
+        }
+    }
+    if let Some(stage) = &entry.database_stage {
+        stages.insert((stage.dev, stage.ino));
+    }
+    stages
 }
 
 fn remove_if_owned(

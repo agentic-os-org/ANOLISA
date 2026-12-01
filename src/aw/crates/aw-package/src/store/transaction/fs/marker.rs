@@ -97,6 +97,7 @@ pub(in crate::store::transaction) fn clear_workspace(
     owner: &str,
     recorded: &str,
     expected: Option<(u64, u64)>,
+    stages: &std::collections::BTreeSet<(u64, u64)>,
 ) -> Result<bool> {
     let actual = identity_of(directory)?;
     if !identity_matches((actual.dev, actual.ino), expected) {
@@ -151,7 +152,7 @@ pub(in crate::store::transaction) fn clear_workspace(
         };
         if staging_name(name, owner) {
             let name = cstring(name)?;
-            match claim_entry(directory, workspace, &name, owner)? {
+            match claim_entry(directory, workspace, &name, owner, stages)? {
                 // Recovery keeps the listed identity, so a name that changes
                 // hands between this scan and the reclaim keeps its bytes.
                 Ownership::Ours(identity) => staging.push((name, identity)),
@@ -234,20 +235,33 @@ mod tests {
 
     #[test]
     fn clear_workspace_requires_the_recorded_marker() {
+        use std::os::unix::fs::MetadataExt;
+
         let (_root, workspace) = workspace_directory();
         let nonce = vec![7u8; WORKSPACE_NONCE_BYTES];
         std::fs::write(workspace.join(marker_name(&nonce)), b"").expect("marker");
-        std::fs::write(workspace.join(format!("{STAGING_PREFIX}txn-1-0")), b"stage")
-            .expect("stage");
+        let staged = workspace.join(format!("{STAGING_PREFIX}txn-1-0"));
+        std::fs::write(&staged, b"stage").expect("stage");
+        let metadata = std::fs::metadata(&staged).expect("staged");
+        let stages = std::collections::BTreeSet::from([(metadata.dev(), metadata.ino())]);
         let directory = std::fs::File::open(&workspace).expect("workspace");
-        assert!(!clear_workspace(&directory, &workspace, "txn", &"0".repeat(64), None).unwrap());
+        assert!(!clear_workspace(
+            &directory,
+            &workspace,
+            "txn",
+            &"0".repeat(64),
+            None,
+            &stages
+        )
+        .unwrap());
         assert!(workspace.join(marker_name(&nonce)).exists());
         assert!(clear_workspace(
             &directory,
             &workspace,
             "txn",
             &workspace_nonce_hash(&nonce),
-            None
+            None,
+            &stages
         )
         .unwrap());
         assert!(!workspace.exists());
@@ -259,7 +273,15 @@ mod tests {
         let scratch = workspace.join(".aw-conflict-reclaim-1-2-.aw-staging-txn-1-0");
         std::fs::write(&scratch, b"foreign").expect("scratch");
         let directory = std::fs::File::open(&workspace).expect("workspace");
-        assert!(!clear_workspace(&directory, &workspace, "txn", &"2".repeat(64), None).unwrap());
+        assert!(!clear_workspace(
+            &directory,
+            &workspace,
+            "txn",
+            &"2".repeat(64),
+            None,
+            &std::collections::BTreeSet::new()
+        )
+        .unwrap());
         assert!(
             scratch.exists(),
             "an unowned workspace must keep every name"
@@ -273,7 +295,15 @@ mod tests {
         std::fs::write(workspace.join(format!("{STAGING_PREFIX}txn-1-0")), b"stage")
             .expect("stage");
         let directory = std::fs::File::open(&workspace).expect("workspace");
-        assert!(!clear_workspace(&directory, &workspace, "txn", &"1".repeat(64), None).unwrap());
+        assert!(!clear_workspace(
+            &directory,
+            &workspace,
+            "txn",
+            &"1".repeat(64),
+            None,
+            &std::collections::BTreeSet::new()
+        )
+        .unwrap());
         assert!(workspace.exists(), "an unowned workspace must stay");
         assert_eq!(std::fs::read_dir(&workspace).unwrap().count(), 1);
     }
@@ -300,7 +330,8 @@ mod tests {
             &workspace,
             "txn",
             &workspace_nonce_hash(&nonce),
-            None
+            None,
+            &std::collections::BTreeSet::new()
         )
         .unwrap());
         assert!(
@@ -317,7 +348,15 @@ mod tests {
         let (_root, workspace) = workspace_directory();
         let directory = std::fs::File::open(&workspace).expect("workspace");
         assert!(
-            !clear_workspace(&directory, &workspace, "txn", &"3".repeat(64), None).unwrap(),
+            !clear_workspace(
+                &directory,
+                &workspace,
+                "txn",
+                &"3".repeat(64),
+                None,
+                &std::collections::BTreeSet::new()
+            )
+            .unwrap(),
             "an empty directory without a recorded identity is not proven ours"
         );
         assert!(workspace.exists());
@@ -328,7 +367,8 @@ mod tests {
             &workspace,
             "txn",
             &"3".repeat(64),
-            Some((metadata.dev(), metadata.ino()))
+            Some((metadata.dev(), metadata.ino())),
+            &std::collections::BTreeSet::new()
         )
         .unwrap());
         assert!(!workspace.exists());

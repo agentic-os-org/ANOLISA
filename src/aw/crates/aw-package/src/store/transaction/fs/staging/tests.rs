@@ -20,6 +20,23 @@ fn entries(parent: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Identities a journal would have recorded for the named staging entries.
+fn recorded(names: &[&Path]) -> std::collections::BTreeSet<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+
+    names
+        .iter()
+        .filter_map(|path| {
+            let metadata = std::fs::symlink_metadata(path).ok()?;
+            metadata.is_file().then(|| (metadata.dev(), metadata.ino()))
+        })
+        .collect()
+}
+
+fn recorded_one(identity: (u64, u64)) -> std::collections::BTreeSet<(u64, u64)> {
+    std::collections::BTreeSet::from([identity])
+}
+
 #[test]
 fn anonymous_staging_falls_back_when_tmpfile_is_unsupported() {
     let (_root, parent) = staging_directory();
@@ -154,7 +171,8 @@ fn unreadable_staging_names_are_left_for_the_conflict_report() {
     let link = parent.join(format!("{STAGING_PREFIX}txn-2-0"));
     std::os::unix::fs::symlink(&owned, &link).expect("staging link");
     let directory = std::fs::File::open(&parent).expect("staging directory");
-    let removed = remove_staging(&directory, &parent, "txn")
+    let recorded = recorded(&[&owned]);
+    let removed = remove_staging(&directory, &parent, "txn", &recorded)
         .expect("reclaim staging")
         .removed;
     assert_eq!(removed, vec![owned.clone()]);
@@ -174,7 +192,8 @@ fn remove_staging_reclaims_only_names_owned_by_the_transaction() {
     std::fs::write(&other, b"other").expect("other staging file");
     std::fs::write(&payload, b"payload").expect("payload file");
     let directory = std::fs::File::open(&parent).expect("staging directory");
-    let removed = remove_staging(&directory, &parent, "txn")
+    let recorded = recorded(&[&owned]);
+    let removed = remove_staging(&directory, &parent, "txn", &recorded)
         .expect("reclaim staging")
         .removed;
     assert_eq!(removed, vec![owned]);
@@ -242,16 +261,17 @@ fn reclaim_records_a_replacement_before_a_later_pass() {
     let intruder = parent.join("intruder");
     std::fs::write(&intruder, b"foreign bytes").expect("intruder");
     std::fs::rename(&intruder, &name).expect("replace the staging name");
+    let recorded = recorded_one((staged.identity.dev, staged.identity.ino));
     drop(staged);
 
     let directory = std::fs::File::open(&parent).expect("staging directory");
-    let first = remove_staging(&directory, &parent, "txn").expect("first pass");
+    let first = remove_staging(&directory, &parent, "txn", &recorded).expect("first pass");
     assert_eq!(first.conflicts, vec![name.clone()]);
     assert_eq!(
         std::fs::read(&name).expect("replacement survives"),
         b"foreign bytes"
     );
-    let second = remove_staging(&directory, &parent, "txn").expect("second pass");
+    let second = remove_staging(&directory, &parent, "txn", &recorded).expect("second pass");
     assert_eq!(
         second.conflicts,
         vec![name.clone()],
@@ -277,6 +297,7 @@ fn replacement_keeps_its_bytes_when_the_record_cannot_be_written() {
         .expect("replace the staging name");
     let directory = std::fs::File::open(&parent).expect("staging directory");
 
+    let recorded_entry = recorded_one(expected);
     let _record = fail_conflict_record(&parent);
     let error = reclaim(&directory, &parent, &name, expected)
         .expect_err("the armed fault must fire on the reclaim path");
@@ -293,7 +314,7 @@ fn replacement_keeps_its_bytes_when_the_record_cannot_be_written() {
         parent.join(scratch.to_string_lossy().as_ref()).exists(),
         "the replacement must stay under the move-aside name"
     );
-    let cleanup = remove_staging(&directory, &parent, "txn").expect("later pass");
+    let cleanup = remove_staging(&directory, &parent, "txn", &recorded_entry).expect("later pass");
     assert_eq!(
         cleanup.conflicts,
         vec![parent.join(name.to_string_lossy().as_ref())]
@@ -329,11 +350,12 @@ fn an_occupying_name_is_recorded_before_the_move_aside_stays() {
         b"occupant bytes",
     )
     .expect("occupant");
+    let recorded = recorded_one(expected);
     drop(staged);
 
     let directory = std::fs::File::open(&parent).expect("staging directory");
     for pass in 0..2 {
-        let cleanup = remove_staging(&directory, &parent, "txn").expect("cleanup");
+        let cleanup = remove_staging(&directory, &parent, "txn", &recorded).expect("cleanup");
         assert!(
             cleanup
                 .conflicts
@@ -378,8 +400,9 @@ fn marker_lookup_error_preserves_the_entry() {
     std::fs::write(parent.join(&name), b"kept").expect("staging file");
     std::fs::write(parent.join(format!(".aw-conflict-{name}")), b"").expect("record");
     let directory = std::fs::File::open(&parent).expect("staging directory");
+    let recorded = recorded(&[&parent.join(&name)]);
     let _lookup = fail_marker_lookup(&parent);
-    let error = remove_staging(&directory, &parent, "txn")
+    let error = remove_staging(&directory, &parent, "txn", &recorded)
         .expect_err("an unreadable record must surface instead of deleting");
     assert!(matches!(error, Error::Io(error) if error.raw_os_error() == Some(libc::EIO)));
     assert_eq!(
@@ -423,6 +446,7 @@ fn restoring_our_own_entry_retires_a_stale_record() {
     std::fs::rename(&name, parent.join(scratch.to_string_lossy().as_ref()))
         .expect("interrupted move-aside");
     record_conflict(&directory, &parent, &original).expect("record");
+    let recorded = recorded_one((staged.identity.dev, staged.identity.ino));
     drop(staged);
 
     restore_scratch(&directory, &parent, "txn").expect("restore");
@@ -436,12 +460,57 @@ fn restoring_our_own_entry_retires_a_stale_record() {
         "a record must not outlive the occupant it described"
     );
     assert_eq!(
-        remove_staging(&directory, &parent, "txn")
+        remove_staging(&directory, &parent, "txn", &recorded)
             .expect("cleanup")
             .removed,
         vec![name],
         "the restored entry is ours to reclaim again"
     );
+}
+
+#[test]
+fn an_incomplete_record_does_not_abort_cleanup() {
+    let (_root, parent) = staging_directory();
+    let _fault = fail_tmpfile();
+    let staged = write_bytes(&parent, "txn", b"staged bytes", 0o644).expect("staged");
+    let name = entries(&parent)
+        .into_iter()
+        .find(|path| super::staging_name(path.file_name().unwrap(), "txn"))
+        .expect("staging entry");
+    let recorded = recorded_one((staged.identity.dev, staged.identity.ino));
+    let replacement = parent.join(".replacement");
+    std::fs::write(&replacement, b"foreign bytes\n").expect("replacement");
+    std::fs::rename(&replacement, &name).expect("replacement takes the name");
+    // A crash between creating the record and writing the name leaves it empty:
+    // not proof of anything, but also not a reason to abort the whole recovery.
+    let record = parent.join(format!(
+        ".aw-conflict-{}",
+        name.file_name().unwrap().to_string_lossy()
+    ));
+    std::fs::write(&record, b"").expect("incomplete record");
+
+    let directory = std::fs::File::open(&parent).expect("staging directory");
+    let cleanup = remove_staging(&directory, &parent, "txn", &recorded).expect("cleanup continues");
+
+    assert_eq!(cleanup.conflicts, vec![name.clone()]);
+    assert_eq!(std::fs::read(&name).expect("kept"), b"foreign bytes\n");
+    assert!(record.exists());
+}
+
+#[test]
+fn retiring_a_record_leaves_a_name_it_did_not_write_alone() {
+    let (_root, parent) = staging_directory();
+    let directory = std::fs::File::open(&parent).expect("staging directory");
+    let name = super::super::cstring(OsStr::new(".aw-staging-txn-1-2-0")).expect("name");
+    record_conflict(&directory, &parent, &name).expect("record");
+    let record = parent.join(conflict_name(&name));
+    std::fs::write(&record, b"foreign bytes\n").expect("foreign record");
+
+    // The record name now holds bytes this transaction never wrote, so retiring
+    // it would delete an unrelated file.
+    super::super::claim::retire_conflict(&directory, &parent, &name).expect("retire");
+
+    assert_eq!(std::fs::read(&record).expect("kept"), b"foreign bytes\n");
 }
 
 #[test]
@@ -459,16 +528,13 @@ fn a_conflict_record_occupied_by_another_file_is_never_taken_over() {
     let record = parent.join(format!(".aw-conflict-{}", name.to_string_lossy()));
     std::fs::write(&record, b"foreign record").expect("occupant");
 
-    let error = record_conflict(
+    let recorded = record_conflict(
         &directory,
         &parent,
         &cstring(name.as_os_str()).expect("name"),
     )
-    .expect_err("occupied record");
-    assert!(
-        matches!(&error, Error::Invalid(message) if message.contains("occupied by another file")),
-        "unexpected error: {error}"
-    );
+    .expect("an occupied record must not abort recovery");
+    assert!(!recorded, "a foreign record is not this entry's record");
     assert_eq!(std::fs::read(&record).expect("occupant"), b"foreign record");
     drop(staged);
 }

@@ -363,23 +363,27 @@ pub(super) fn stage_source(
             )
         },
     )?;
-    #[cfg(test)]
-    journal::checkpoint("staged-source-unpublished");
     require(
         staged.identity.sha256 == source.metadata.sha256 && fs::same(&source.source, &before)?,
         "bundle source changed while staging",
     )?;
     entry.actions[index].after = Some(staged.identity.clone());
     entry.write()?;
+    // Cleanup can only recognise this entry through the identity the journal
+    // records, so that record is durable before the unpublished window opens.
+    #[cfg(test)]
+    journal::checkpoint("staged-source-unpublished");
     fs::publish(staged, &workspace.join(&entry.actions[index].stage))
 }
 
 pub(super) fn stage_bytes(entry: &mut Journal, index: usize, bytes: &[u8]) -> Result<()> {
     let workspace = entry.workspace();
     let staged = fs::write_bytes(&workspace, &entry.transaction_id, bytes, 0o644)?;
-    #[cfg(test)]
-    journal::checkpoint("staged-bytes-unpublished");
     entry.actions[index].after = Some(staged.identity.clone());
     entry.write()?;
+    // Cleanup can only recognise this entry through the identity the journal
+    // records, so that record is durable before the unpublished window opens.
+    #[cfg(test)]
+    journal::checkpoint("staged-bytes-unpublished");
     fs::publish(staged, &workspace.join(&entry.actions[index].stage))
 }

@@ -136,7 +136,7 @@ fn staging_failure(fixture: &Fixture, write: bool) -> MutationFailure {
 }
 
 #[test]
-fn staging_only_transaction_directory_is_retired_without_a_journal() {
+fn staging_only_transaction_directory_without_a_journal_is_a_conflict() {
     let fixture = Fixture::new();
     super::super::apply(
         &fixture.paths,
@@ -158,21 +158,27 @@ fn staging_only_transaction_directory_is_retired_without_a_journal() {
         fixture.record(&staging, b"partial payload", 0o600);
     }
 
+    // Without a journal nothing proves these names belong to a transaction of
+    // this store, so recovery keeps every one of them and reports the conflict.
     let report = fixture.recover();
     assert_eq!((report.committed, report.rolled_back), (0, 0));
-    assert!(report.conflicts.is_empty(), "{:?}", report.conflicts);
-    assert!(!directory.exists());
-    assert!(fs::entries(&transactions).unwrap().is_empty());
+    assert_eq!(report.conflicts, vec![directory.clone()]);
+    for index in 0..2 {
+        let staging = directory.join(format!(
+            ".aw-staging-{transaction}-{}-{index}",
+            std::process::id()
+        ));
+        assert_eq!(std::fs::read(&staging).unwrap(), b"partial payload");
+    }
+    assert!(directory.exists());
     let again = fixture.recover();
-    assert!(again.conflicts.is_empty());
+    assert_eq!(again.conflicts, report.conflicts);
 
-    // The retired staging directory must not block later transactions.
-    let removal = crate::store::plan::uninstall(&fixture.paths, &fixture.prefix, &[]).unwrap();
-    assert!(removal.ready(), "{:?}", removal.problems);
-    crate::store::plan::execute(&fixture.paths, &removal, &AtomicBool::new(false)).unwrap();
-    let inventory = Inventory::read(&fixture.paths, None).unwrap();
-    assert!(inventory.installations[0].packages.is_empty());
-    assert!(inventory.doctor().unwrap().healthy());
+    // The unresolved conflict keeps the store from accepting new transactions.
+    assert!(matches!(
+        Inventory::read(&fixture.paths, None),
+        Err(Error::NeedsRecovery(_))
+    ));
 }
 
 #[test]
@@ -189,8 +195,10 @@ fn sigkill_between_journal_staging_creation_and_publication_is_retired() {
     let entries = fs::entries(&directories[0]).unwrap();
     assert!(entries.iter().all(|path| is_staging(path)), "{entries:?}");
 
+    // The staged journal is adopted from its contents and then rolled back, so
+    // the interrupted publication is completed instead of retired.
     let report = fixture.recover();
-    assert_eq!((report.committed, report.rolled_back), (0, 0));
+    assert_eq!((report.committed, report.rolled_back), (0, 1));
     assert!(report.conflicts.is_empty(), "{:?}", report.conflicts);
     assert!(!directories[0].exists());
     let inventory = Inventory::read(&fixture.paths, None).unwrap();
@@ -378,6 +386,53 @@ fn recovery_uninstall_rollback_restores_verified_files_and_retains_user_edits() 
 }
 
 #[test]
+fn a_broken_record_does_not_stop_another_transaction() {
+    let fixture = Fixture::new();
+    fixture.kill_with_env(
+        "staged-bytes-unpublished",
+        false,
+        &[("AW_PACKAGE_TEST_FORCE_FALLBACK", "yes")],
+    );
+    let transactions = fixture.paths.root.join("transactions");
+    let directories = fs::entries(&transactions).unwrap();
+    let entry = journal::read(&fixture.paths, &directories[0]).unwrap();
+    let workspace = entry.workspace();
+    let staged = fs::entries(&workspace)
+        .unwrap()
+        .into_iter()
+        .find(|path| is_staging(path))
+        .expect("staging entry");
+    // A crash between creating the record and writing the name leaves an empty
+    // file behind. It is not proof of anything, so the entry stays a conflict.
+    let record = workspace.join(format!(
+        ".aw-conflict-{}",
+        staged.file_name().unwrap().to_string_lossy()
+    ));
+    std::fs::write(&record, b"").expect("incomplete record");
+
+    // A second, unrelated pending transaction must still be examined.
+    let second = journal::new_id().unwrap();
+    let second_directory = transactions.join(&second);
+    fixture.directory(&second_directory);
+    let stray = second_directory.join(format!(".aw-staging-{second}-{}-0", std::process::id()));
+    fixture.record(&stray, b"partial payload", 0o600);
+
+    let report = fixture.recover();
+    assert!(
+        report.conflicts.contains(&workspace),
+        "{:?}",
+        report.conflicts
+    );
+    assert!(
+        report.conflicts.contains(&second_directory),
+        "{:?}",
+        report.conflicts
+    );
+    assert_eq!(std::fs::read(&stray).expect("kept"), b"partial payload");
+    assert!(record.exists());
+}
+
+#[test]
 fn journal_directory_conflict_survives_two_recovery_passes() {
     use std::os::unix::fs::MetadataExt;
 
@@ -410,18 +465,23 @@ fn journal_directory_conflict_survives_two_recovery_passes() {
     let mut reported: Option<Vec<std::path::PathBuf>> = None;
     for pass in 0..2 {
         let report = fixture.recover();
-        assert_eq!(
-            report.conflicts,
-            vec![directory.clone()],
-            "pass {pass} must report the directory before touching either name"
+        // Both entries are kept: one occupies the generated name, the other is
+        // the interrupted move-aside, and neither is the identity the journal
+        // recorded for this name.
+        assert!(
+            report.conflicts.contains(&name) && report.conflicts.contains(&scratch),
+            "pass {pass} must report both entries: {:?}",
+            report.conflicts
         );
+        let mut sorted = report.conflicts.clone();
+        sorted.sort();
         if let Some(earlier) = &reported {
             assert_eq!(
-                &report.conflicts, earlier,
-                "pass {pass} must repeat what the earlier pass reported"
+                &sorted, earlier,
+                "pass {pass} must repeat the earlier conflicts"
             );
         }
-        reported = Some(report.conflicts.clone());
+        reported = Some(sorted);
         assert_eq!(
             std::fs::read(&name).expect("occupant survives"),
             b"occupant bytes",

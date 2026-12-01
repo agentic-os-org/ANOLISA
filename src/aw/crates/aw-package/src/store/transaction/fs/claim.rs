@@ -1,14 +1,14 @@
 //! One ownership rule for recovery: an entry is removed only when the
 //! transaction can prove it owns it, and preserved when it cannot.
 
-use super::staging::{staging_name, unlink};
+use super::staging::{remove_verified, staging_name};
 use super::{cstring, opened};
 use crate::store::{Error, Result};
 use std::{
     ffi::{CString, OsStr},
     fs::File,
     io::{Read, Write},
-    os::{fd::AsRawFd, unix::ffi::OsStrExt},
+    os::{fd::AsRawFd, unix::ffi::OsStrExt, unix::fs::MetadataExt},
     path::Path,
 };
 
@@ -59,13 +59,16 @@ fn lookup(directory: &File, name: &CString) -> Result<Lookup> {
 }
 
 /// Decide whether the transaction owns the staging entry `name` in `directory`.
-/// Every cleanup path asks this one question, so a recorded conflict, a name
-/// another file took over and a non-regular entry all get the same answer.
+/// Every cleanup path asks this one question. `recorded` holds the identities the
+/// journal wrote down for this transaction's staging entries; an entry is only
+/// ours when the identity found now is one of them, so a replacement that
+/// already holds a generated name when recovery starts is preserved.
 pub(in crate::store::transaction) fn entry(
     directory: &File,
     path: &Path,
     name: &CString,
     owner: &str,
+    recorded: &std::collections::BTreeSet<(u64, u64)>,
 ) -> Result<Ownership> {
     if !staging_name(OsStr::from_bytes(name.as_bytes()), owner) {
         return Ok(Ownership::Conflict);
@@ -73,22 +76,27 @@ pub(in crate::store::transaction) fn entry(
     match lookup(directory, name)? {
         Lookup::Missing => Ok(Ownership::Gone),
         Lookup::Other => Ok(Ownership::Conflict),
-        Lookup::Regular(identity) => {
+        Lookup::Regular(observed) => {
             if conflicted(directory, path, name)? {
                 return Ok(Ownership::Conflict);
             }
-            Ok(Ownership::Ours(identity))
+            Ok(if recorded.contains(&observed) {
+                Ownership::Ours(observed)
+            } else {
+                Ownership::Conflict
+            })
         }
     }
 }
 
-/// Whether a recorded identity still matches the directory at the path. A
-/// journal that recorded nothing places no restriction: the workspace marker
-/// carries the ownership proof for a non-empty directory.
+/// Whether a recorded identity still matches the directory at the path.
 pub(in crate::store::transaction) fn identity_matches(
     actual: (u64, u64),
     expected: Option<(u64, u64)>,
 ) -> bool {
+    // A workspace with content proves itself through its marker, so a missing
+    // recorded identity is not a reason to refuse; an empty one cannot, and
+    // `empty_workspace` keeps that path strict.
     expected.is_none_or(|recorded| recorded == actual)
 }
 
@@ -114,10 +122,14 @@ pub(super) fn conflict_name(name: &CString) -> String {
     format!("{CONFLICT_PREFIX}{}", name.to_string_lossy())
 }
 
-/// True when the file under `record` is exactly the record written for `name`:
-/// a regular file whose bytes are the entry name. Anything else is another file
-/// that happens to carry the record name, and is left alone.
-fn record_is_ours(directory: &File, record: &CString, name: &CString) -> Result<bool> {
+/// Identity of the record written for `name`, when the file under `record` is
+/// exactly that record: a regular file whose bytes are the entry name. Anything
+/// else is another file that happens to carry the record name.
+fn verified_record(
+    directory: &File,
+    record: &CString,
+    name: &CString,
+) -> Result<Option<(u64, u64)>> {
     let file = match opened(
         directory,
         OsStr::from_bytes(record.as_bytes()),
@@ -125,20 +137,25 @@ fn record_is_ours(directory: &File, record: &CString, name: &CString) -> Result<
         0,
     ) {
         Ok(file) => file,
-        Err(_) => return Ok(false),
+        Err(_) => return Ok(None),
     };
-    if !file.metadata()?.is_file() {
-        return Ok(false);
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Ok(None);
     }
     let mut bytes = Vec::new();
     file.take(4096).read_to_end(&mut bytes)?;
-    Ok(bytes == name.as_bytes())
+    if bytes != name.as_bytes() {
+        return Ok(None);
+    }
+    Ok(Some((metadata.dev(), metadata.ino())))
 }
 
-/// Record that `name` changed hands. An existing record counts only when it is
-/// the record written for this name; a record name occupied by another file is
-/// reported, never taken over or removed.
-pub(super) fn record_conflict(directory: &File, path: &Path, name: &CString) -> Result<()> {
+/// Record that `name` changed hands. Returns whether a record for this name
+/// exists afterwards. A record name occupied by another file is never taken
+/// over or removed: the entry is preserved and the caller reports it, so one
+/// unfinished record cannot stop recovery of the transactions behind it.
+pub(super) fn record_conflict(directory: &File, path: &Path, name: &CString) -> Result<bool> {
     #[cfg(not(test))]
     let _ = path;
     #[cfg(test)]
@@ -155,28 +172,24 @@ pub(super) fn record_conflict(directory: &File, path: &Path, name: &CString) -> 
             if !matches!(&error, Error::Io(source) if source.raw_os_error() == Some(libc::EEXIST)) {
                 return Err(error);
             }
-            if record_is_ours(directory, &record, name)? {
-                return Ok(());
-            }
-            return Err(Error::Invalid(format!(
-                "conflict record {} is occupied by another file; leaving the entry in place",
-                record.to_string_lossy()
-            )));
+            return Ok(verified_record(directory, &record, name)?.is_some());
         }
     };
     file.write_all(name.as_bytes())?;
     file.sync_all()?;
     directory.sync_all()?;
-    Ok(())
+    Ok(true)
 }
 
-/// Retire the record once the entry is provably ours again. A record name that
-/// holds anything else stays where it is.
-pub(super) fn retire_conflict(directory: &File, name: &CString) -> Result<()> {
+/// Retire the record once the entry is provably ours again. The record is
+/// removed through the same identity check as any other entry, so a record name
+/// that changed hands after the content check keeps its new occupant.
+pub(super) fn retire_conflict(directory: &File, path: &Path, name: &CString) -> Result<()> {
     let record = cstring(OsStr::new(&conflict_name(name)))?;
-    if record_is_ours(directory, &record, name)? && unlink(directory, &record)? {
-        directory.sync_all()?;
-    }
+    let Some(identity) = verified_record(directory, &record, name)? else {
+        return Ok(());
+    };
+    let _removed = remove_verified(directory, path, &record, identity)?;
     Ok(())
 }
 

@@ -13,6 +13,7 @@ use crate::store::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
+    io::Read,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -237,6 +238,64 @@ pub(super) fn read(paths: &DatabasePaths, directory: &Path) -> Result<Journal> {
         fs::replace(&next, &journal.path())?;
     }
     Ok(journal)
+}
+
+/// Read the journal a crash left under its staging name. The staged bytes are
+/// the journal itself, so a file that decodes and validates as this
+/// transaction's journal is evidence the transaction owns that entry; anything
+/// else is left for the caller to report.
+fn staged_journal(
+    paths: &DatabasePaths,
+    directory: &Path,
+    held: &std::fs::File,
+    name: &std::ffi::OsStr,
+) -> Result<Option<Journal>> {
+    let mut file = match fs::opened(held, name, libc::O_RDONLY, 0) {
+        Ok(file) => file,
+        Err(_) => return Ok(None),
+    };
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take(MAX_JOURNAL_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_JOURNAL_BYTES {
+        return Ok(None);
+    }
+    let Ok(journal) = database::decode::<Journal>(&bytes) else {
+        return Ok(None);
+    };
+    if journal.validate(paths, directory).is_err() {
+        return Ok(None);
+    }
+    Ok(Some(journal))
+}
+
+/// Publish a staged journal left by a crash so the normal reader picks it up.
+/// Only a file whose content validates as this transaction's journal is moved
+/// into place; any other staging entry stays and is reported by recovery.
+pub(super) fn adopt_staged(
+    paths: &DatabasePaths,
+    directory: &Path,
+    held: &std::fs::File,
+    owner: &str,
+) -> Result<bool> {
+    let next = directory.join("journal.next");
+    for entry in fs::entries_in(held, directory)? {
+        let Some(name) = entry.file_name() else {
+            continue;
+        };
+        if !fs::staging_name(name, owner) || staged_journal(paths, directory, held, name)?.is_none()
+        {
+            continue;
+        }
+        if fs::exists(&next)? {
+            return Ok(false);
+        }
+        let from = fs::cstring(name)?;
+        let to = fs::cstring(std::ffi::OsStr::new("journal.next"))?;
+        return fs::rename_noreplace(held, &from, &to, directory);
+    }
+    Ok(false)
 }
 
 pub(super) fn current_database(paths: &DatabasePaths) -> Result<Option<Vec<u8>>> {

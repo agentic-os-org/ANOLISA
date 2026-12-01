@@ -24,11 +24,18 @@ fn staging_cleanup_never_deletes_unrecognized_files() {
     let unrelated = directory.join("unrelated");
     fixture.record(&unrelated, b"foreign bytes", 0o600);
 
+    // Nothing in this directory identifies the staging name as ours: without a
+    // journal there is no recorded identity, so every entry survives and the
+    // conflict is reported instead of guessed away.
     let report = fixture.recover();
-    assert_eq!(report.conflicts, vec![directory.clone()]);
     assert!(
-        !staging.exists(),
-        "cleanup must drop the owned staging file"
+        report.conflicts.contains(&directory),
+        "{:?}",
+        report.conflicts
+    );
+    assert_eq!(
+        std::fs::read(&staging).expect("staging file survives"),
+        b"partial payload"
     );
     assert_eq!(std::fs::read(&unrelated).unwrap(), b"foreign bytes");
 }
@@ -413,6 +420,38 @@ fn workspace_moved_away_after_the_crash_preserves_both_directories() {
 }
 
 #[test]
+fn a_replacement_present_at_the_first_pass_is_kept_and_reported() {
+    let fixture = Fixture::new();
+    fixture.kill_with_env(
+        "staged-bytes-unpublished",
+        false,
+        &[("AW_PACKAGE_TEST_FORCE_FALLBACK", "yes")],
+    );
+    let transactions = fixture.paths.root.join("transactions");
+    let directories = fs::entries(&transactions).unwrap();
+    let entry = journal::read(&fixture.paths, &directories[0]).unwrap();
+    let workspace = entry.workspace();
+    let staged = fs::entries(&workspace)
+        .unwrap()
+        .into_iter()
+        .find(|path| is_staging(path))
+        .expect("staging entry");
+    let replacement = workspace.join(".replacement");
+    std::fs::write(&replacement, b"foreign bytes\n").expect("replacement");
+    std::fs::rename(&replacement, &staged).expect("replacement takes the name");
+
+    for pass in 0..2 {
+        let report = fixture.recover();
+        assert_eq!(report.conflicts, vec![workspace.clone()], "pass {pass}");
+        assert_eq!(
+            std::fs::read(&staged).expect("kept"),
+            b"foreign bytes\n",
+            "pass {pass} must keep a replacement it never recorded"
+        );
+    }
+}
+
+#[test]
 fn journal_staging_name_shaped_like_a_symlink_is_a_conflict() {
     let fixture = Fixture::new();
     fixture.kill_with_env(
@@ -435,9 +474,9 @@ fn journal_staging_name_shaped_like_a_symlink_is_a_conflict() {
     symlink(&target, &link).unwrap();
 
     let report = fixture.recover();
-    // The contested name is reported at the reserved directory, which is kept
-    // with every entry inside it.
-    assert_eq!(report.conflicts, vec![directories[0].clone()]);
+    // The symlink is reported by its own path: the name is ours, the entry is
+    // not, so it is kept and named in the conflict list.
+    assert_eq!(report.conflicts, vec![link.clone()]);
     assert!(
         link.symlink_metadata().is_ok(),
         "recovery must not unlink a symlink that only shares the name"

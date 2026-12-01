@@ -16,7 +16,9 @@ pub(super) use faults::{
 pub(super) use marker::{
     clear_workspace, new_workspace_nonce, workspace_nonce_hash, write_workspace_marker,
 };
-pub(super) use staging::{anonymous, publish, remove_staging, write_bytes};
+pub(super) use staging::{
+    anonymous, publish, remove_staging, rename_noreplace, staging_name, write_bytes,
+};
 
 use crate::store::{require, Error, Payload, Result};
 use serde::{Deserialize, Serialize};
@@ -63,11 +65,11 @@ pub(super) fn relative(path: &Path) -> Result<()> {
     )
 }
 
-fn cstring(name: &OsStr) -> Result<CString> {
+pub(super) fn cstring(name: &OsStr) -> Result<CString> {
     CString::new(name.as_bytes()).map_err(|_| Error::Invalid("NUL in package path".into()))
 }
 
-fn opened(parent: &File, name: &OsStr, flags: i32, mode: u32) -> Result<File> {
+pub(super) fn opened(parent: &File, name: &OsStr, flags: i32, mode: u32) -> Result<File> {
     let name = cstring(name)?;
     // SAFETY: parent is a live directory and name is terminated; the returned fd is new.
     let fd = unsafe {
