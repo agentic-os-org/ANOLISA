@@ -302,11 +302,12 @@ fn manual_file_rejection_names_the_authored_statement_after_policy_deletion() {
     }
 }
 
-#[test]
-fn automatic_file_admission_uses_the_configured_backend_for_path_patterns() {
+fn automatic_file_service(
+    repo: Arc<SqlitePolicyRepository>,
+    backend: FilePolicyBackend,
+) -> asc_pap::PapService<SqlitePolicyRepository> {
     use asc_foundation_types::ResourceId;
     use asc_pap::{PapError, PapService, ScopeDiscovery, ScopeDiscoverySeed};
-    use asc_policy_types::{authoring::PolicySource, cedar::CedarPolicySource};
     struct Discovery;
     impl ScopeDiscovery for Discovery {
         fn start(&self, _: &ScopeDiscoverySeed) -> Result<(), PapError> {
@@ -317,6 +318,86 @@ fn automatic_file_admission_uses_the_configured_backend_for_path_patterns() {
         }
     }
 
+    PapService::new(repo)
+        .with_scope_discovery(Arc::new(Discovery))
+        .with_automatic_scopes(
+            Ok(BTreeMap::from([(
+                "qoder".into(),
+                ProcessMatcher::Name {
+                    process_name: "qoder".into(),
+                },
+            )])),
+            backend.deployment_selectors(),
+            || {},
+        )
+}
+
+#[test]
+fn lua_rejects_a_retained_agentsight_selection_for_a_new_binding() {
+    use asc_policy_types::{authoring::PolicySource, cedar::CedarPolicySource};
+
+    let repo = Arc::new(SqlitePolicyRepository::temporary().unwrap());
+    let pap = automatic_file_service(repo.clone(), FilePolicyBackend::AgentSight);
+    let file = r#"(principal, action == SecCore::Action::"file.read", resource is SecCore::File)
+        when { principal has agentType && principal.agentType == "qoder" }
+        when { resource.path == "/work/data" };"#;
+    let policy = pap
+        .create_policy(
+            "mixed file effects",
+            &PolicySource::Cedar(CedarPolicySource {
+                schema: asc_policy_cedar::schema::embedded_reference(),
+                text: format!("forbid{file}\npermit{file}"),
+            }),
+        )
+        .unwrap();
+    pap.recover_scopes().unwrap();
+    let saved = pap.list_scopes(10, 0).unwrap().items.pop().unwrap();
+    drop(pap);
+
+    let pap = automatic_file_service(repo.clone(), FilePolicyBackend::LuaLsm);
+    pap.recover_scopes().unwrap();
+    let diagnostics = pap
+        .policy_details(&policy.policy_id, policy.revision)
+        .unwrap()
+        .automatic_diagnostics;
+    assert!(diagnostics.iter().any(|row| {
+        row.state == "failed"
+            && row
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("UNSUPPORTED_EFFECT"))
+    }));
+    assert_eq!(pap.get_scope(&saved.scope_id).unwrap(), saved);
+
+    let seed: PreparedBinding = serde_json::from_value(fixture()["binding"].clone()).unwrap();
+    let bindings = repo
+        .sync_observed_scope_instances(
+            &saved.scope_id,
+            &[seed.scope.process],
+            &BTreeMap::new(),
+            repo.automatic_scope_generation(&saved.scope_id).unwrap(),
+        )
+        .unwrap();
+    let [record] = bindings.as_slice() else {
+        panic!("expected one new binding")
+    };
+    let binding = &record.binding.spec;
+    let agentsight = route_plans(binding, FilePolicyBackend::AgentSight).unwrap();
+    assert_eq!(
+        agentsight[0].1.as_ref().unwrap().1[0].statement_id,
+        "policy1"
+    );
+    assert_eq!(
+        target_plans(binding, FilePolicyBackend::LuaLsm)
+            .unwrap_err()
+            .code,
+        "LUA_LSM_INCOMPATIBLE_SELECTION"
+    );
+}
+
+#[test]
+fn automatic_file_admission_uses_the_configured_backend_for_path_patterns() {
+    use asc_policy_types::{authoring::PolicySource, cedar::CedarPolicySource};
     for (backend, with_rename) in [
         (FilePolicyBackend::AgentSight, false),
         (FilePolicyBackend::LuaLsm, false),
@@ -337,18 +418,7 @@ fn automatic_file_admission_uses_the_configured_backend_for_path_patterns() {
             ),
         });
         let repo = Arc::new(SqlitePolicyRepository::temporary().unwrap());
-        let pap = PapService::new(repo)
-            .with_scope_discovery(Arc::new(Discovery))
-            .with_automatic_scopes(
-                Ok(BTreeMap::from([(
-                    "qoder".into(),
-                    ProcessMatcher::Name {
-                        process_name: "qoder".into(),
-                    },
-                )])),
-                backend.deployment_selectors(),
-                || {},
-            );
+        let pap = automatic_file_service(repo, backend);
         let saved = pap.create_policy("file patterns", &source).unwrap();
         pap.recover_scopes().unwrap();
         let diagnostics = pap
@@ -826,6 +896,7 @@ fn automatic_file_and_gateway_plans_use_only_their_selected_source_statements() 
     );
     let selection = |backend, ids: &[&str]| {
         Some(DeploymentSelection {
+            skipped: Vec::new(),
             fragments: std::collections::BTreeMap::new(),
             backend,
             statement_ids: ids.iter().map(|id| (*id).to_owned()).collect(),

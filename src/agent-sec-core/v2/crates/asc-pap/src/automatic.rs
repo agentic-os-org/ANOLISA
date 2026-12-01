@@ -5,6 +5,7 @@ use asc_foundation_types::{ResourceId, Revision};
 use asc_policy_cedar::deployment::{self, Placement, StatementTarget};
 use asc_policy_cedar::selection::SelectedStatement;
 use asc_policy_types::authoring::PolicySource;
+use asc_policy_types::binding::SkippedStatement;
 use asc_policy_types::policy::{DeploymentBackend, DeploymentSelection, PreparedPolicy};
 use asc_policy_types::scope::{PreparedScope, ProcessMatcher, ScopeSelector, ScopeStatus};
 use sha2::{Digest, Sha224};
@@ -28,6 +29,10 @@ struct Group {
 }
 
 impl Group {
+    fn matches_target(&self, matcher: &ProcessMatcher, uid: Option<u32>) -> bool {
+        self.matcher == *matcher && (uid.is_none() || uid == self.uid)
+    }
+
     fn id(&self) -> Result<ResourceId, PapError> {
         // Include all selection criteria, allowing retries to find the same candidate
         // even if the initial admission failed before any Scope was persisted.
@@ -59,9 +64,10 @@ struct Include {
 impl Include {
     fn applies_to(&self, group: &Group) -> bool {
         self.backend == group.backend
-            && self.target.as_ref().is_none_or(|(matcher, uid)| {
-                matcher == &group.matcher && (uid.is_none() || *uid == group.uid)
-            })
+            && self
+                .target
+                .as_ref()
+                .is_none_or(|(matcher, uid)| group.matches_target(matcher, *uid))
     }
 }
 
@@ -70,6 +76,7 @@ pub(super) struct Derived {
     views: crate::selection::DeploymentViews,
     source_bytes: Vec<usize>,
     includes: Vec<Include>,
+    skipped: BTreeMap<usize, Vec<(Group, SkippedStatement)>>,
     pub sources: Vec<(ResourceId, Revision)>,
     pub scopes: BTreeMap<ResourceId, Candidate>,
     pub(super) diagnostics: Vec<AutomaticDiagnostic>,
@@ -100,6 +107,18 @@ fn file_failure(
 }
 
 impl Derived {
+    fn skipped(&self, group: &Group, index: usize) -> impl Iterator<Item = &SkippedStatement> {
+        self.skipped
+            .get(&index)
+            .into_iter()
+            .flatten()
+            .filter_map(move |(target, statement)| {
+                (group.backend == target.backend
+                    && group.matches_target(&target.matcher, target.uid))
+                .then_some(statement)
+            })
+    }
+
     fn members(&self, scope: &Candidate) -> Members {
         let mut members = scope.bound.clone();
         for rule in &self.includes {
@@ -145,7 +164,7 @@ impl Derived {
     fn same_snapshot(
         &self,
         saved: &PreparedPolicy,
-        backend: DeploymentBackend,
+        scope: &Candidate,
         index: usize,
         ids: &BTreeSet<String>,
     ) -> bool {
@@ -154,7 +173,11 @@ impl Derived {
             && saved.revision == policy.revision
             && saved.deployment.as_ref().is_some_and(|selection| {
                 selection.statement_ids == *ids
-                    && selection.fragments == self.fragments(backend, index, ids)
+                    && selection.fragments == self.fragments(scope.group.backend, index, ids)
+                    && selection
+                        .skipped
+                        .iter()
+                        .eq(self.skipped(&scope.group, index))
             })
     }
 
@@ -164,9 +187,7 @@ impl Derived {
             && members
                 .iter()
                 .zip(&old.policy_snapshots)
-                .all(|((index, ids), saved)| {
-                    self.same_snapshot(saved, planned.group.backend, *index, ids)
-                })
+                .all(|((index, ids), saved)| self.same_snapshot(saved, planned, *index, ids))
     }
 
     pub(super) fn prepare(&self, id: &ResourceId) -> Result<PreparedScope, PapError> {
@@ -205,6 +226,7 @@ impl Derived {
             let selection = DeploymentSelection {
                 backend,
                 fragments: self.fragments(backend, index, &statement_ids),
+                skipped: self.skipped(&scope.group, index).cloned().collect(),
                 statement_ids,
             };
             let saved = previous.get(&policy.policy_id).copied();
@@ -291,7 +313,7 @@ impl Derived {
                 .find(|p| p.policy_id == policy.policy_id)
             {
                 retained.push(saved.clone());
-                if self.same_snapshot(saved, scope.group.backend, index, &statement_ids) {
+                if self.same_snapshot(saved, scope, index, &statement_ids) {
                     continue;
                 }
             }
@@ -369,6 +391,7 @@ pub(super) fn derive(
     // Each bound statement creates a group. Other statements can only add rules
     // to groups already established by a backend selector.
     let mut groups = Groups::new();
+    let mut skipped = BTreeMap::<_, Vec<_>>::new();
     let mut includes = Vec::new();
     for (index, policy) in policies
         .iter()
@@ -385,73 +408,53 @@ pub(super) fn derive(
             };
             let backend = selector.backend;
             for (rule, row) in parsed.statements.iter().zip(selections) {
-                let mut diagnose = |reason: String| {
+                let mut diagnose = |state: &str, reason: String| {
                     diagnostics.push(AutomaticDiagnostic {
                         policy_id: policy.policy_id.clone(),
                         revision: policy.revision,
                         statement_ids: BTreeSet::from([rule.id.clone()]),
                         backend,
                         scope_id: None,
-                        state: "unassigned".into(),
+                        state: state.into(),
                         reason: Some(reason),
                     });
                 };
-                if let SelectedStatement::Unsupported(reason) = &row.selected
-                    && !matches!((selector.place)(rule), Placement::Ignore)
-                {
-                    diagnose(reason.clone());
-                }
-                if !row.selected.is_selected() {
+                if matches!(row.selected, SelectedStatement::Unrelated) {
                     continue;
                 }
                 let placement = (selector.place)(rule);
-                let matchers = match matchers {
-                    Ok(matchers) => matchers,
-                    Err(reason) => {
-                        if !matches!(placement, Placement::Ignore) {
-                            diagnose(reason.clone());
-                        }
-                        continue;
+                if let SelectedStatement::Unsupported(reason) = &row.selected {
+                    if !matches!(placement, Placement::Ignore) {
+                        diagnose("unassigned", reason.clone());
                     }
-                };
-                let subject = match placement {
-                    Placement::Ignore => continue,
-                    Placement::Unassigned(reason) => {
-                        diagnose(reason);
-                        continue;
-                    }
-                    Placement::Bind(subject) | Placement::Include(Some(subject)) => subject,
-                    Placement::Include(None) => {
-                        includes.push(Include {
-                            backend,
-                            target: None,
-                            policy: index,
-                            statement: rule.id.clone(),
-                        });
-                        continue;
-                    }
-                };
-                let Some(matcher) = matchers.get(&subject.agent_type) else {
-                    diagnose(format!(
-                        "no process matcher configured for agentType {}",
-                        subject.agent_type
-                    ));
                     continue;
-                };
-                if matches!(placement, Placement::Bind(_)) {
-                    let group = Group {
+                }
+                let target = resolve_target(backend, &placement, matchers);
+                if let SelectedStatement::Skipped(code) = row.selected {
+                    diagnose("skipped", code.into());
+                    if let (Placement::Bind(_), Ok(Some(group))) = (placement, target) {
+                        skipped.entry(index).or_default().push((
+                            group,
+                            SkippedStatement {
+                                statement_id: rule.id.clone(),
+                                code: code.into(),
+                            },
+                        ));
+                    }
+                    continue;
+                }
+                match (placement, target) {
+                    (Placement::Bind(_), Ok(Some(group))) => {
+                        bind_rule(&mut groups, group, index, policy, rule);
+                    }
+                    (Placement::Include(_), Ok(target)) => includes.push(Include {
                         backend,
-                        matcher: matcher.clone(),
-                        uid: subject.owner_uid,
-                    };
-                    bind_rule(&mut groups, group, index, policy, rule);
-                } else {
-                    includes.push(Include {
-                        backend,
-                        target: Some((matcher.clone(), subject.owner_uid)),
+                        target: target.map(|group| (group.matcher, group.uid)),
                         policy: index,
                         statement: rule.id.clone(),
-                    });
+                    }),
+                    (_, Err(reason)) => diagnose("unassigned", reason),
+                    _ => {}
                 }
             }
         }
@@ -461,10 +464,38 @@ pub(super) fn derive(
         views,
         source_bytes,
         includes,
+        skipped,
         sources,
         scopes: index_candidates(groups)?,
         diagnostics,
     })
+}
+
+fn resolve_target(
+    backend: DeploymentBackend,
+    placement: &Placement<'_>,
+    matchers: Result<&BTreeMap<String, ProcessMatcher>, &String>,
+) -> Result<Option<Group>, String> {
+    if matches!(placement, Placement::Ignore) {
+        return Ok(None);
+    }
+    let matchers = matchers.map_err(Clone::clone)?;
+    let subject = match placement {
+        Placement::Bind(subject) | Placement::Include(Some(subject)) => subject,
+        Placement::Unassigned(reason) => return Err(reason.clone()),
+        Placement::Include(None) | Placement::Ignore => return Ok(None),
+    };
+    let matcher = matchers.get(&subject.agent_type).ok_or_else(|| {
+        format!(
+            "no process matcher configured for agentType {}",
+            subject.agent_type
+        )
+    })?;
+    Ok(Some(Group {
+        backend,
+        matcher: matcher.clone(),
+        uid: subject.owner_uid,
+    }))
 }
 
 fn bind_rule(

@@ -586,10 +586,17 @@ root。降级到不支持混合策略的版本前，先删除混合 Scope 并确
 策略创建成功不代表目标 PEP 支持该策略。当前 PEP Translator 支持限制删除、普通写入和文件禁读的
 Cedar `forbid` 子集。`file.read` 的精确文件目标要求 AgentSight 报告 `file_read_protection`，
 目录树目标要求 `directory_tree_read_protection`。参见 [AgentSight 禁读边界](../agentsight/integrations.md#禁止读取目录树)。
-AgentSight 编译支持的文件禁令时跳过文件视图中已通过校验的 `permit`。文件视图只有 `permit` 或包含不支持的文件 `forbid` 时，AgentSight 拒绝该计划。
+使用 AgentSight 文件后端时，`policy get` 的 `automaticDiagnostics` 会列出自动部署中跳过的每条文件 `permit`，
+包括源语句 ID 和原因 `UNSUPPORTED_EFFECT`。如果一份策略的文件规则全是 `permit`，
+它不会创建自动 ActPlane Scope 或 Binding。混合策略中受支持的文件 `forbid` 仍可部署。
+如果被跳过的 `permit` 适用于 Binding 的整个进程范围，`binding get` 会在
+`status.deployments[].translate.state` 显示 `PARTIAL`，并在 `translate.skipped` 列出这些语句。
+Scope 覆盖所有 UID 时，可在 `policy get` 中查询限定了 UID 的跳过项。
+手工 Binding 的文件视图只有 `permit` 时，AgentSight 会拒绝该计划。选中的文件视图包含不支持的禁令时，计划也会被拒绝。
+
 Policy 更新或删除后，已有手工 Scope/Binding 快照仍保留原
 Policy revision 和 schema。源码可重新加载为内存 PST，SQLite 不保存 AST/PST。
-旧二进制不能读取新增 Cedar 记录，需要回滚时应保留升级前的数据库备份。
+升级前请备份数据库。回滚到无法读取已保存的 Cedar 修订或自动快照中 `skipped` 字段的旧版 daemon 时，恢复与该版本匹配的备份。
 深层嵌套源码导致 SDK 栈溢出的已知限制仍未解决，应使用管理员审阅的策略，避免不可信生成输入。
 
 Sandbox 运行时授权复用同一组 Cedar Policy。OS 授权 PDP 支持 Agent 主体、`process.spawn` 及 permit 上约定的 advice。

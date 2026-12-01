@@ -84,6 +84,15 @@ impl LuaLsmTranslator {
         let PolicySource::Cedar(source) = &binding.policy.template else {
             return reject("LUA_LSM_CEDAR_REQUIRED");
         };
+        // A backend switch can retain an AgentSight snapshot that omitted file permits.
+        if binding
+            .policy
+            .deployment
+            .as_ref()
+            .is_some_and(|selection| !selection.skipped.is_empty())
+        {
+            return reject("LUA_LSM_INCOMPATIBLE_SELECTION");
+        }
         let policy = match syntax {
             Some(syntax) => file_protection::translate_pst(syntax, cedar_target),
             None => file_protection::translate(source, cedar_target),
