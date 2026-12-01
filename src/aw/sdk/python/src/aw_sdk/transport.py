@@ -92,7 +92,7 @@ async def rpc(
             ):
                 raise AwError("invalid_response")
             if identity is not None and not same_identity(identity, received):
-                if operation.get("method") == "release_instance":
+                if operation.get("method") in ("release_instance", "approval_next"):
                     raise AwError("stale_service")
                 raise AwError("ECONNRESET", unavailable=True)
             remote_error = response.get("error")

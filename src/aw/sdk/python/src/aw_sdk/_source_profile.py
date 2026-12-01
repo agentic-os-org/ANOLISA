@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 
 from aw_sdk.transport import AwError
 
@@ -13,6 +13,7 @@ SUPPORTED_EVENTS: dict[str, tuple[str, ...]] = {
     "turn.stop": ("observe", "block"),
     "session.end": ("observe",),
     "input.submit": ("observe", "block"),
+    "permission.request": ("observe", "block"),
     "tool.before": ("observe", "block"),
     "tool.after": ("observe",),
 }
@@ -61,12 +62,15 @@ class SourceResultWithheld(AwError):
 def source_capabilities(
     events: Iterable[str] = DEFAULT_EVENTS,
     *,
+    on_approval_requested: Callable | None = None,
     replace_input: bool = False,
     replace_result: bool = False,
     withhold_result: bool = False,
 ) -> dict[str, Any]:
     """Build canonical aw-hook-source/v1 capabilities for the selected events."""
     selected = list(dict.fromkeys(events))
+    if events is DEFAULT_EVENTS and on_approval_requested:
+        selected.append("permission.request")
     if not selected or any(
         not isinstance(event, str) or event not in SUPPORTED_EVENTS for event in selected
     ):
@@ -76,6 +80,10 @@ def source_capabilities(
     if (replace_result or withhold_result) and "tool.after" not in selected:
         raise AwError("semantic_event_unavailable")
     declared: dict[str, list[str]] = {event: list(SUPPORTED_EVENTS[event]) for event in selected}
+    if on_approval_requested:
+        for event in ("tool.before", "permission.request"):
+            if event in declared:
+                declared[event].append("ask")
     if replace_input:
         declared["tool.before"].append("replace_input")
     if replace_result:
@@ -131,3 +139,30 @@ def route_has_strict_after(routes: Mapping[str, Any] | None) -> bool:
         and (bool(hook.get("replace_result")) or hook.get("on_error") == "withhold_result")
         for hook in hooks
     )
+
+
+def profile_capabilities(hooks: dict, on_approval_requested: Callable | None) -> dict:
+    """Project verified profile effects onto the installed presentation surface."""
+    capabilities: dict[str, Any] = {
+        "adapter": "sdk",
+        "version": SOURCE_PROTOCOL,
+        "entrypoint": "application",
+        "events": {
+            event: [
+                effect
+                for effect in cap["effects"]
+                if effect != "ask" or on_approval_requested
+            ]
+            for event, cap in hooks.items()
+        },
+    }
+    if (
+        "permission.request" in hooks
+        and "ask" not in capabilities["events"]["permission.request"]
+    ):
+        raise AwError("approval_presenter_required")
+    if "withhold_result" in hooks.get("tool.after", {}).get(
+        "failure_actions", ()
+    ):
+        capabilities["failure_actions"] = {"tool.after": ["withhold_result"]}
+    return capabilities

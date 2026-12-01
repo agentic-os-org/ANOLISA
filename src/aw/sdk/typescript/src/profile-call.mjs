@@ -22,22 +22,12 @@ import {
 import {
   isAbortReason,
   jsonEqual,
+  matchesTool,
   snapshotToolInput,
   toolExecuted,
   validateIdentity,
 } from "./source-helpers.mjs";
 import { AwError } from "./transport.mjs";
-
-function matchesTool(selectors, name) {
-  return (
-    selectors === undefined ||
-    selectors.some((selector) =>
-      selector.startsWith("native:")
-        ? selector === "native:sdk:*" || selector === `native:sdk:${name}`
-        : selector === "*" || selector === name,
-    )
-  );
-}
 
 function beforeOptions(context) {
   return { sessionId: context.sessionId, callId: context.callId };
@@ -55,16 +45,19 @@ function checkedField(binding, context) {
     (object || (parts.length && context.target.call !== "sync"))
   )
     throw new AwError("source_input_isolation_required");
-  function prepare() {
+  function verify() {
     const current = fieldValue(binding, context);
     const matches = json
       ? jsonEqual(value, readField(binding, context, current))
       : Object.is(raw, current);
     if (!matches) throw new AwError("source_input_mutated");
+  }
+  function prepare() {
+    verify();
     if (root === "arg" && (object || parts.length))
       context.args = writeField(binding, context, json ? value : raw, "arg");
   }
-  return { value, prepare };
+  return { raw, value, verify, prepare };
 }
 
 function* before(context) {
@@ -79,7 +72,7 @@ function* before(context) {
     context.preparePrompt = prompt.prepare;
     yield ["submit", prompt.value, { ...options, turnId: context.turnId }];
   }
-  if (hooks.has("tool.before") || hooks.has("tool.after")) {
+  if (hooks.has("tool.before") || hooks.has("permission.request") || hooks.has("tool.after")) {
     context.name = validateIdentity(readField(fields.tool_name, context));
     if (hooks.has("tool.after")) {
       const after = context.routes.hooks.filter(
@@ -98,7 +91,7 @@ function* before(context) {
       readField(fields.call_id, context) ?? randomUUID(),
     );
     const binding = fields.input;
-    const checked = hooks.has("tool.before")
+    const checked = hooks.has("tool.before") || hooks.has("permission.request")
       ? checkedField(binding, context)
       : undefined;
     const projected = checked ? checked.value : readField(binding, context);
@@ -110,17 +103,32 @@ function* before(context) {
       );
     }
     context.input = binding ? toolInput(projected) : {};
-    if (checked) {
+    function gateOptions(event) {
+      const options = beforeOptions(context);
+      if (context.routes.events?.[event]?.approval_timeout_ms) {
+        options.verifyNative = checked.verify;
+      }
+      if (binding.codec === "json_string" && checked.raw !== undefined) {
+        options.rawInputJson = checked.raw;
+        options.stringBinding = true;
+      }
+      return options;
+    }
+    if (hooks.has("permission.request")) {
+      yield ["permissionRequest", context.name, context.input, gateOptions("permission.request")];
+      context.prepareInput = checked.prepare;
+    }
+    if (hooks.has("tool.before")) {
       const { decision, input } = yield [
         "beforeTool",
         context.name,
         context.input,
-        beforeOptions(context),
+        gateOptions("tool.before"),
       ];
       context.prepareInput = () => {
         checked.prepare();
         if (Object.hasOwn(decision, "updated_input")) {
-          context.args = replaceField(binding, context, input, "arg");
+          context.args = replaceField(binding, context, input, "arg", decision.updated_input_json);
           if (!jsonEqual(input, toolInput(readField(binding, context))))
             throw new AwError("source_input_replace_mismatch");
           context.input = input;

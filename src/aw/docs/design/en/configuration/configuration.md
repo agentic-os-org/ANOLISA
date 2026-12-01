@@ -62,8 +62,10 @@ when another group requests sequential execution.
 
 Static checks reject unknown public fields, duplicate keys and step IDs,
 unresolved Provider/guard references, invalid tool selectors, mismatched event
-effects/failure actions, mismatched step protocols and active structured `ask`
-steps. DeepSeek Harness admits an independent `security.violation` final-result
+effects/failure actions and mismatched step protocols. Active `tool.before` and
+`permission.request` steps can declare `ask` when the target admits a presenter.
+On these events, `approval_timeout_ms` sets the human response window from
+100 to 300000 ms (default 60000 ms), independent of Provider `budget_ms`. DeepSeek Harness admits an independent `security.violation` final-result
 step at its verified Agent-loop commit boundary. The runtime still rejects
 `tool.before.guard` and does not establish global Hook ordering.
 

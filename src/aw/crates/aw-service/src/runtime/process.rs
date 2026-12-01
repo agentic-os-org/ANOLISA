@@ -81,6 +81,14 @@ impl Process {
         Ok(())
     }
 
+    pub(super) fn presenter(&self, peer: &Self) -> Result<()> {
+        if self.pid != peer.pid || self.start != peer.start || self.namespace != peer.namespace {
+            return Err(rejected("registration_peer_mismatch"));
+        }
+        self.check()?;
+        peer.check()
+    }
+
     /// Authenticate a direct caller or its immediately spawned CLI transport.
     pub(super) fn caller(&self, peer: &Self) -> Result<()> {
         self.check()?;

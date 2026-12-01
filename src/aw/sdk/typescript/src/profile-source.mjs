@@ -29,8 +29,9 @@ const unavailable = (cause) => new AwError("source_unavailable", { cause });
 const cleanupUnconfirmed = (cause) =>
   new AwError("source_cleanup_unconfirmed", { cause });
 
-function wireCapabilities(hooks, targets) {
+function wireCapabilities(hooks, targets, onApprovalRequested) {
   const base = sourceCapabilities(Object.keys(hooks), {
+    onApprovalRequested,
     replaceInput: hooks["tool.before"]?.effects.includes("replace_input"),
     replaceResult: hooks["tool.after"]?.effects.includes("replace_result"),
     withholdResult:
@@ -196,6 +197,8 @@ export class ProfileSource {
       throw new AwError("source_field_unavailable", {
         message: "turn.stop.output",
       });
+    if (targets.some(target => target.hooks["permission.request"] && !target.fields.input))
+      throw new AwError("source_field_unavailable", { message: "permission.request.input" });
     const hooks = intersectHooks(document.targets);
     wireCapabilities(hooks, document.targets);
     if (
@@ -280,7 +283,11 @@ export class ProfileSource {
 
   async #open(options, waitForAttach) {
     const availability = this.#availability;
-    const capabilities = wireCapabilities(this.hooks, this.profile.targets);
+    const capabilities = wireCapabilities(this.hooks, this.profile.targets, options.onApprovalRequested);
+    const interactive = Object.values(capabilities.events).some(effects => effects.includes("ask"));
+    if (interactive && needsWorker(this.profile.targets)) throw new AwError("approval_requires_async_profile");
+    if (this.hooks["permission.request"] && !capabilities.events["permission.request"].includes("ask"))
+      throw new AwError("approval_presenter_required");
     const {
       endpoint,
       target,
@@ -320,6 +327,7 @@ export class ProfileSource {
       cooperative,
       waitForAttach,
       connection: {
+        ...(interactive && { onApprovalRequested: options.onApprovalRequested }),
         endpoint: location.endpoint,
         target: location.target,
         availability: location.availability,

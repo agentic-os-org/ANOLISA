@@ -92,6 +92,9 @@ pub fn scope_routes(
     }
     let mut routes =
         crate::adapters::sdk_tools::compile_resident_routes(document, steps, capabilities)?;
+    routes
+        .bind_approvals(document, target, capabilities)
+        .map_err(|error| error.to_string())?;
     if capabilities.adapter == "codex" {
         crate::adapters::codex::bind_worker(&mut routes, document, target, steps)?;
     }

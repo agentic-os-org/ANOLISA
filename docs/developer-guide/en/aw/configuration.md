@@ -48,6 +48,7 @@ All fields below are inside `spec` unless stated otherwise.
 | `events.<name>.enabled` | Required boolean for a declared event; omitted events are disabled |
 | `events.<name>.required` | Defaults to `false`; a disabled event cannot be required |
 | `events.<name>.budget_ms` | Optional positive override of the default event budget |
+| `events.<name>.approval_timeout_ms` | Human wait on `tool.before` or `permission.request`, 100–300000 ms, default 60000 ms |
 | `events.<name>.steps` | Required ordered array; an empty array invokes no Provider |
 | `events.<name>.match.agents`, `steps[].match.agents` | Optional nonempty list of distinct target names declared in `spec.agents`. Omit to select every target at that level. |
 | `events.tool.before.match.tools`, `events.tool.after.match.tools` | Optional nonempty selector array; omitted means all native tools; `['*']` cannot be mixed with exact selectors |
@@ -200,7 +201,7 @@ native approvals or input rewrites.
 
 Static validation and the `aw-provider`, `aw-core` and `aw-host` libraries admit
 `session.start` and `session.end` (`observe`), `input.submit` and `turn.stop`
-(`observe`/`block`), `tool.before` (`observe`/`block`/`replace_input`),
+(`observe`/`block`), `tool.before` (`observe`/`block`/`ask`/`replace_input`),
 `tool.after` (`observe` or a single final structured `replace_result`), and
 `security.violation` (`observe`/`block` where an Adapter provides a checked
 delivery boundary), plus native steps on `tool.before` and `tool.after`.
@@ -254,13 +255,13 @@ Runtime admission supports `session.start` and `session.end` observation,
 `input.submit` and `turn.stop` observation/blocking, `tool.before`
 observation/blocking/input replacement, `tool.after` observation/result replacement,
 and DeepSeek Harness `security.violation` observation/blocking.
-A `replace_input` step must be the first applicable before step, declare only
-that effect, and use fail-closed (`on_error: block`) actions throughout the before
-chain. Later checks receive the candidate input; only the final successful
-callback publishes it. Native authorization remains independent.
-`ask` is reserved for before steps; an active step requesting it is rejected.
-An explicitly disabled before step can retain `ask` for future editing, without
-acquiring approval capability. Native host approval is unaffected.
+A logical `replace_input` runs first. A post-permission execution handoff runs
+last on targets that support it. Both require fail-closed checks throughout the
+before chain. A presenter-equipped target can admit explicit `ask` on
+`tool.before` and `permission.request`. A native permission prompt proceeds to
+the presenter after its configured checks pass. Rejection, cancellation or
+expiry blocks further steps. An allowed `tool.before` resumes the same event and
+can hand off a terminal `replace_input` to the caller.
 
 `on_error: block` passes static validation for `input.submit`, `tool.before`,
 `turn.stop`, and the verified DeepSeek Harness `security.violation` result

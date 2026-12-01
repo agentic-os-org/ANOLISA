@@ -373,11 +373,18 @@ pub fn response(
             effect["text"].as_str().ok_or("missing replacement text")?,
         );
     }
+    if effects.iter().any(|effect| effect["type"] == "ask") {
+        return Err("unresolved approval".into());
+    }
     let blocked = effects.iter().any(|effect| effect["type"] == "block");
     if blocked {
         if !matches!(
             event,
-            "input.submit" | "tool.before" | "security.violation" | "turn.stop"
+            "permission.request"
+                | "input.submit"
+                | "tool.before"
+                | "security.violation"
+                | "turn.stop"
         ) {
             return Err("block requires an admitted blocking event".into());
         }

@@ -52,7 +52,7 @@ fn turn_stop_event() -> Value {
 
 #[test]
 fn gate_classification_covers_implemented_hooks_and_matches_config_rules() {
-    assert_eq!(EventGate::ALL.len(), 7);
+    assert_eq!(EventGate::ALL.len(), 8);
     for (event, kind, has_tool, native_hook, effects, actions) in [
         (
             "session.start",
@@ -95,11 +95,19 @@ fn gate_classification_covers_implemented_hooks_and_matches_config_rules() {
             &["report", "block"][..],
         ),
         (
+            "permission.request",
+            GateKind::Decision,
+            true,
+            false,
+            &["observe", "block", "ask"][..],
+            &["report", "block"][..],
+        ),
+        (
             "tool.before",
             GateKind::Mutation(MutationSlot::PreToolInput),
             true,
             true,
-            &["observe", "block", "replace_input"][..],
+            &["observe", "block", "ask", "replace_input"][..],
             &["report", "block"][..],
         ),
         (
@@ -137,7 +145,6 @@ fn gate_classification_covers_implemented_hooks_and_matches_config_rules() {
     }
 
     for unimplemented in [
-        "permission.request",
         "compact.before",
         "compact.after",
         "subagent.start",

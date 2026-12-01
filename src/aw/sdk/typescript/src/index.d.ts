@@ -26,6 +26,7 @@ export interface Routes {
     string,
     {
       budget_ms: number;
+      approval_timeout_ms?: number;
       steps: Record<string, string>;
       replacement_step?: string;
     }
@@ -33,7 +34,38 @@ export interface Routes {
   hooks: Hook[];
   policy_revision?: string;
 }
+export type ApprovalDecision = "allow_once" | "reject_once" | "cancelled";
+export interface ApprovalRequest {
+  version: "aw-approval/v1alpha1";
+  requestId: string;
+  event: "permission.request" | "tool.before";
+  instanceId: string;
+  sessionId: string;
+  configRevision: string;
+  expiresAtMs: number;
+  reason?: string;
+  reasonCode?: string;
+  toolCall: { toolCallId: string; name: string; nativeName?: string; rawInputJson: string;
+    cwd: string | null; requestedPermissions?: Record<string, string[]> };
+}
+export interface ApprovalResponse { version: "aw-approval/v1alpha1"; requestId: string; decision: ApprovalDecision }
+export interface AcpPermissionOption { optionId: string; kind: "allow_once" | "reject_once" | "allow_always" | "reject_always"; name: string }
+export type AcpPermissionResponse = { outcome: { outcome: "cancelled" } | { outcome: "selected"; optionId: string } };
+export function toAcpPermissionRequest(request: ApprovalRequest): { sessionId: string; toolCall: {
+  toolCallId: string; title: string; rawInput: unknown; locations?: { path: string }[];
+  content: { type: "content"; content: { type: "text"; text: string } }[] }; options: AcpPermissionOption[] };
+export function resolveAcpPermissionResponse(requestId: string, offeredOptions: readonly AcpPermissionOption[], response: unknown): ApprovalResponse;
+export class SingleUseAcpOptions {
+  private constructor();
+  static fromNative(options: readonly AcpPermissionOption[]): SingleUseAcpOptions;
+  response(decision: ApprovalDecision): AcpPermissionResponse;
+}
+export type ApprovalPresenter = (request: ApprovalRequest, signal: AbortSignal) =>
+  ApprovalDecision | ApprovalResponse | Promise<ApprovalDecision | ApprovalResponse>;
+export function presentApprovals(endpoint: string, identity: { generation: string; config_revision: string },
+  instanceId: string, callback: ApprovalPresenter, signal: AbortSignal): Promise<void>;
 export interface InstanceOptions {
+  onApprovalRequested?: ApprovalPresenter;
   endpoint: string;
   target: string;
   capabilities: Capabilities;
@@ -88,7 +120,7 @@ export class Task {
     signal?: AbortSignal,
   ): Promise<SemanticDecision>;
   emit(
-    event: "tool.before",
+    event: "tool.before" | "permission.request",
     payload: SemanticTool,
     signal?: AbortSignal,
   ): Promise<SemanticDecision>;
@@ -118,12 +150,19 @@ export interface SemanticLifecycle {
 }
 
 export interface SemanticTool {
+  raw_input_json?: string;
+  cwd?: string | null;
+  native_name?: string;
+  requested_permissions?: Record<string, string[]>;
+  reason?: string;
+  reason_code?: string;
   session_id: string;
   call_id: string;
   name: string;
   input: Record<string, unknown>;
 }
 export interface SemanticDecision {
+  reason_code?: string;
   decision: "continue" | "block" | "withhold";
   coverage: "checked" | "unavailable" | "not_configured";
   updated_input?: Record<string, unknown>;

@@ -177,7 +177,7 @@ impl Event<'_> {
             result.1?;
         }
         self.check_binding()?;
-        check(self.deadline, self.cancelled)?;
+        check(self.deadline(), self.cancelled)?;
         outcome.apply_decision();
         Ok(())
     }
@@ -232,7 +232,9 @@ impl Event<'_> {
             (record, Err(error))
         } else {
             let request_id = record.request_id.clone();
-            let transport = self.host.transport(provider, self.deadline, self.cancelled);
+            let transport = self
+                .host
+                .transport(provider, self.deadline(), self.cancelled);
             let exchange = transport.exchange(record, |budget_ms| {
                 self.host.protocol.bind_obligation(json!({
                     "api_version": VERSION, "method": "execute_obligation",

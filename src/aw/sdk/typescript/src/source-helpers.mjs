@@ -5,6 +5,17 @@ import { AwError } from "./transport.mjs";
 
 const MAX_DEPTH = 32;
 
+export function matchesTool(selectors, name, nativeName) {
+  return (
+    selectors === undefined ||
+    selectors.some((selector) =>
+      selector.startsWith("native:")
+        ? selector === "native:sdk:*" || selector === `native:sdk:${nativeName ?? name}`
+        : selector === "*" || selector === name,
+    )
+  );
+}
+
 export function validateIdentity(value) {
   if (
     typeof value !== "string" ||
@@ -22,6 +33,49 @@ export function setDataProperty(target, key, value) {
     writable: true,
     configurable: true,
   });
+}
+
+// Compare decimal coefficients and exponents so trailing zeroes and exponent
+// notation remain usable in a plain number binding when their value survives.
+function decimalValue(text) {
+  const [mantissa, exponent = "0"] = text.toLowerCase().split("e");
+  const fraction = mantissa.split(".")[1]?.length ?? 0;
+  const digits = mantissa.replace(".", "").replace(/^(-?)0+/, "$1");
+  if (digits === "" || digits === "-") return "0";
+  const coefficient = digits.replace(/0+$/, "");
+  const scale = BigInt(exponent) - BigInt(fraction) + BigInt(digits.length - coefficient.length);
+  return coefficient + "e" + scale;
+}
+
+// JSON.parse validates the grammar but discards earlier members with the same
+// decoded name. Walk the original strings and object boundaries to find them.
+function checkUniqueMembers(raw) {
+  const objects = [];
+  const tokens = /[{}]|("(?:[^"\\]|\\.)*")(?:[ \t\r\n]*(:))?/g;
+  for (const [token, name, colon] of raw.matchAll(tokens)) {
+    if (token === "{") objects.push(new Set());
+    else if (token === "}") objects.pop();
+    else if (colon) {
+      const keys = objects.at(-1);
+      const key = JSON.parse(name);
+      if (keys.has(key)) throw new AwError("source_input_duplicate_key");
+      keys.add(key);
+    }
+  }
+}
+
+export function checkedReplacement(raw, projection, stringBinding) {
+  const decoded = JSON.parse(raw, (_key, value, context) => {
+    if (!stringBinding && typeof value === "number" &&
+        (!Number.isFinite(value) || Object.is(value, -0) ||
+         (Number.isInteger(value) && !Number.isSafeInteger(value)) ||
+         (String(value) !== context.source && decimalValue(String(value)) !== decimalValue(context.source)))) {
+      throw new AwError("source_input_not_lossless");
+    }
+    return value;
+  });
+  checkUniqueMembers(raw);
+  if (!jsonEqual(decoded, projection)) throw new AwError("source_input_replace_mismatch");
 }
 
 export function normalizeJson(value, depth = 0, seen = new Set()) {
@@ -116,8 +170,8 @@ export function cloneStrictPlainJson(value) {
   return cloneJsonValue(value, false);
 }
 
-export function jsonEqual(a, b) {
-  if (Object.is(a, b)) return true;
+export function jsonEqual(a, b, same = Object.is) {
+  if (same(a, b)) return true;
   if (
     a === null ||
     b === null ||
@@ -127,12 +181,12 @@ export function jsonEqual(a, b) {
     return false;
   if (Array.isArray(a) !== Array.isArray(b)) return false;
   if (Array.isArray(a))
-    return a.length === b.length && a.every((item, i) => jsonEqual(item, b[i]));
+    return a.length === b.length && a.every((item, i) => jsonEqual(item, b[i], same));
   const keysA = Object.keys(a);
   const keysB = Object.keys(b);
   if (keysA.length !== keysB.length) return false;
   return keysA.every(
-    (key) => Object.hasOwn(b, key) && jsonEqual(a[key], b[key]),
+    (key) => Object.hasOwn(b, key) && jsonEqual(a[key], b[key], same),
   );
 }
 

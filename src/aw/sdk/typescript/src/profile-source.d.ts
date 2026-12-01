@@ -1,4 +1,4 @@
-import type { Availability } from "./index.js";
+import type { ApprovalPresenter, Availability } from "./index.js";
 
 export type ProfileCallShape = "sync" | "async" | "sync_iter" | "async_iter";
 export type ProfileCodec = "text" | "json" | "json_string";
@@ -49,6 +49,7 @@ export interface ProfileProbeOptions {
   resolveSignal?: (context: ProfileInvocation) => AbortSignal | undefined;
 }
 export interface ProfileActivationOptions {
+  onApprovalRequested?: ApprovalPresenter;
   endpoint?: string;
   target?: string;
   /** The existing aw-deployment/v1alpha1 descriptor for the SDK adapter. */

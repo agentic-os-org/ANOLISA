@@ -512,9 +512,9 @@ export function readField(
   throw new AwError("source_invalid_payload");
 }
 
-export function replaceField(binding, context, replacement, root) {
+export function replaceField(binding, context, replacement, root, rawJson) {
   const encoded =
-    binding.codec === "json_string" ? JSON.stringify(replacement) : replacement;
+    binding.codec === "json_string" ? (rawJson ?? JSON.stringify(replacement)) : replacement;
   if (binding.codec === "text" && typeof encoded !== "string")
     throw new AwError(
       root === "arg"

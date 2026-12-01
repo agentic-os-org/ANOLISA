@@ -639,3 +639,49 @@ for (const action of ["return", "abort"])
         error.cause.message === "native cleanup failed",
     );
   });
+
+test("async profile presents native and policy approvals before adopting a rewrite", { skip: !BINARY, timeout: 15000 }, async (t) => {
+  const { root, entry } = appFixture(t, { "main.cjs": "exports.run = async (input) => JSON.parse(input).command;" });
+  const service = await startAwService(root, { approvals: true, logicalRewrite: true });
+  t.after(() => service.stop());
+  const source = await installProfile(t, profile([target("run", { call: "async",
+    hooks: { "tool.before": hook(["block", "ask", "replace_input"], ["report", "block"]),
+      "permission.request": hook(["block", "ask"], ["report", "block"]) },
+    fields: { tool_name: { const: "Shell" }, input: field("arg.0", "json_string") },
+  })]), { resolveFrom: entry });
+  const raw = '{ "n":9007199254740993,"values":[-0,1.0,1e2,1000.5] }';
+  const presented = [];
+  await source.activate({ endpoint: service.endpoint, target: "app", onApprovalRequested(request) {
+    presented.push([request.event, request.toolCall.rawInputJson]);
+    return request.toolCall.rawInputJson === raw ? "reject_once" : "allow_once";
+  } });
+  const { run } = createRequire(entry)("profile-fixture");
+  const command = '{"command":"raw:date"}';
+  try {
+    await assert.rejects(run('{"f":1.0000000000000001}'), { code: "approval_input_mismatch" });
+    assert.deepEqual(presented, []);
+    assert.equal(await run(command), "safe:date");
+    await assert.rejects(run(raw), SourceDenied);
+    assert.deepEqual(presented, [["permission.request", command], ["tool.before", '{"command": "safe:date"}'], ["permission.request", raw]]);
+  } finally {
+    await source.teardown();
+  }
+});
+
+test("interactive generic profiles register pre-permission capabilities", async (t) => {
+  const { root, entry } = appFixture(t, { "main.cjs": "exports.run = async (value) => value;" });
+  const service = await policyFixture(t, root, []);
+  const source = await installProfile(t, profile([target("run", { call: "async",
+    hooks: { "tool.before": hook(["block", "ask", "replace_input"], ["report", "block"]) },
+    fields: { tool_name: { const: "Shell" }, input: field("arg.0", "json") },
+  })]), { resolveFrom: entry });
+  try {
+    await source.activate({ endpoint: service.endpoint, target: "fixture", onApprovalRequested: () => "reject_once" });
+    const caps = service.capabilities();
+    assert.ok(caps.events["tool.before"].includes("ask"));
+    assert.ok(caps.events["tool.before"].includes("replace_input"));
+    assert.equal(caps.post_permission ?? false, false);
+  } finally {
+    await source.teardown();
+  }
+});

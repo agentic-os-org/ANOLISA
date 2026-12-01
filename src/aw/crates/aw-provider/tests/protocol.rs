@@ -256,7 +256,7 @@ fn hook_binding_keeps_request_shape_and_capability_validation() {
         ("/request_id", json!("R".repeat(129))),
         ("/config_revision", json!("invalid")),
         ("/budget_ms", json!(0)),
-        ("/allowed_effects", json!(["ask"])),
+        ("/allowed_effects", json!(["replace_result"])),
         ("/event/tool/result", json!({"unexpected":true})),
     ] {
         let mut invalid = value.clone();
@@ -314,7 +314,7 @@ fn responses_cannot_escalate_effects_or_change_request_binding() {
     reply["input_digest"] = json!(format!("sha256:{}", "0".repeat(64)));
     assert!(protocol.check_response(&request, &bytes(&reply)).is_err());
     for (event, effect) in [
-        ("tool.before", "ask"),
+        ("tool.after", "ask"),
         ("input.submit", "replace_input"),
         ("tool.after", "block"),
         ("tool.before", "replace_result"),
@@ -662,4 +662,26 @@ fn input_replacement_is_a_single_bound_object_effect_before_execution() {
         reply["effects"] = effects;
         assert!(protocol.check_response(&request, &bytes(&reply)).is_err());
     }
+}
+
+#[test]
+fn permission_prompt_requires_a_pre_tool_snapshot_and_bounded_ask_metadata() {
+    let protocol = Protocol::new().unwrap();
+    let mut value = invoke("permission.request", json!(["ask"]));
+    let tool = &mut value["event"]["tool"];
+    tool["requested_permissions"] = json!({"read":["/work"]});
+    tool["reason_code"] = json!("read_workspace");
+    let request = protocol.bind_invocation(value.clone()).unwrap();
+    let mut reply = response();
+    reply["input_digest"] = request.as_value()["input_digest"].clone();
+    reply["effects"] =
+        json!([{"type":"ask","requested_permissions":{"read":["/work"]},"text":"Read workspace"}]);
+    assert!(matches!(
+        protocol.check_response(&request, &bytes(&reply)),
+        Ok(Reply::Invocation(_))
+    ));
+    reply["effects"][0]["requested_permissions"]["read"] = json!(["/work", "/work"]);
+    assert!(protocol.check_response(&request, &bytes(&reply)).is_err());
+    value["event"]["tool"]["result"] = json!("already executed");
+    assert!(protocol.bind_invocation(value).is_err());
 }

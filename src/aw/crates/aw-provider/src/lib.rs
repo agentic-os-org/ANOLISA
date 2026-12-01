@@ -5,11 +5,14 @@
 //! A successful check yields candidate effects, never a Core receipt or proof of
 //! adoption. Trusted Hosts retain execution, budget and audit responsibilities.
 
+mod approval_input;
+mod exact_input;
 mod gate;
 mod parsing;
 mod protocol;
 pub mod view;
 
+pub use approval_input::approval_input_matches;
 pub use gate::{EventGate, GateKind, MutationSlot};
 pub use protocol::{
     Description, Outcome, Protocol, ProviderEvidence, Reply, Request, ValidatedConfig,

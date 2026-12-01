@@ -23,7 +23,7 @@ from aw_sdk._source_helpers import (
     tool_executed,
     validate_identity,
 )
-from aw_sdk._source_mutation import build_tool_wrapper
+from aw_sdk._source_mutation import build_tool_wrapper, emit_tool_gate
 from aw_sdk._source_profile import (
     DEFAULT_EVENTS,
     DEFAULT_MAX_STREAM_BYTES,
@@ -252,46 +252,40 @@ class SourceSession:
         return await self._run_admitted_call(emit)
 
     async def before_tool(
-        self, name: str, tool_input: Mapping[str, Any], *, call_id: str | None = None,
+        self,
+        name: str,
+        tool_input: Mapping[str, Any],
+        *,
+        call_id: str | None = None,
         session_id: str | None = None,
+        raw_input_json: str | None = None,
+        verify_native: Callable | None = None,
     ) -> tuple[str, dict[str, Any], dict[str, Any]]:
-        """Emit tool.before and raise SourceDenied before native tool execution."""
-        self._require_open()
-        resolved_session = self._session_identity(session_id)
-        tool_name = validate_identity(name)
-        resolved_call = validate_identity(str(uuid4()) if call_id is None else call_id)
-        snapshot = snapshot_tool_input(tool_input)
-        await self.prepare()
-        if "tool.before" in self.events:
+        return await emit_tool_gate(
+            self,
+            "tool.before", name, tool_input, call_id=call_id, session_id=session_id,
+            raw_input_json=raw_input_json, verify_native=verify_native,
+        )
 
-            async def emit() -> tuple[str, dict[str, Any], dict[str, Any]]:
-                assert self.task is not None
-                decision = await self.task.emit(
-                    "tool.before",
-                    {
-                        "session_id": resolved_session,
-                        "call_id": resolved_call,
-                        "name": tool_name,
-                        "input": snapshot,
-                    },
-                )
-                if decision["decision"] == "block":
-                    raise SourceDenied(
-                        "tool.before",
-                        session_id=resolved_session,
-                        call_id=resolved_call,
-                        tool_name=tool_name,
-                    )
-                self._require_open()
-                effective = snapshot
-                if "updated_input" in decision:
-                    effective = snapshot_tool_input(decision["updated_input"])
-                    decision = {**decision, "updated_input": effective}
-                return resolved_call, effective, decision
-
-            return await self._run_admitted_call(emit)
-        self._require_open()
-        return resolved_call, snapshot, {"decision": "continue", "coverage": "not_configured"}
+    async def permission_request(
+        self,
+        name: str,
+        tool_input: Mapping[str, Any],
+        *,
+        call_id: str | None = None,
+        session_id: str | None = None,
+        raw_input_json: str | None = None,
+        verify_native: Callable | None = None,
+    ) -> tuple[str, dict[str, Any], dict[str, Any]]:
+        return await emit_tool_gate(
+            self,
+            "permission.request",
+            name,
+            tool_input,
+            call_id=call_id,
+            session_id=session_id,
+            raw_input_json=raw_input_json, verify_native=verify_native,
+        )
 
     async def after_tool(
         self, name: str, tool_input: Mapping[str, Any], result: Any, *, call_id: str,
@@ -576,7 +570,8 @@ class LanguageSource:
         endpoint: str,
         target: str,
         availability: str = "required",
-        events: Iterable[str] = DEFAULT_EVENTS,
+        on_approval_requested: Callable | None = None,
+        events: Iterable[str] | None = None,
         replace_input: bool = False,
         replace_result: bool = False,
         withhold_result: bool = False,
@@ -587,13 +582,21 @@ class LanguageSource:
         reconnect_ms: int = 1000,
     ) -> "LanguageSource":
         """Create an owned sdk/application Instance with canonical route confirmation."""
+        if events is None:
+            events = (
+                (*DEFAULT_EVENTS, "permission.request")
+                if on_approval_requested
+                else DEFAULT_EVENTS
+            )
         capabilities = source_capabilities(
             events,
+            on_approval_requested=on_approval_requested,
             replace_input=replace_input,
             replace_result=replace_result,
             withhold_result=withhold_result,
         )
         instance = Instance(
+            on_approval_requested=on_approval_requested,
             endpoint=endpoint,
             target=target,
             capabilities=capabilities,

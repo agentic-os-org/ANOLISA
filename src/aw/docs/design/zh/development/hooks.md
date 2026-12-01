@@ -93,7 +93,7 @@ Resolved Hook Plan 表达接入绑定，与独立 `Core::prepare/execute` 计划
 
 一次 `tool.before` 最多准入一个声明 `replace_input` 的执行步骤，所有执行步骤都须配置
 `on_error: block`。首位逻辑改写可同时声明 `observe`。Host 将候选参数绑定到当前调用，
-Service 在后续检查全部通过后才交付参数。如果改写前已有检查，或改写步骤同时声明
+Service 在后续检查全部通过后才交付参数。如果改写前已有步骤（包括审批），或改写步骤同时声明
 `block`，该步骤必须放在末位，并要求 Adapter 入口支持在原生权限检查后采用执行参数。
 两种改写都沿用本次调用的身份、claims 和预算。原生拒绝会阻止执行。按 Tokenless
 建议重试会发起新调用。
@@ -146,12 +146,28 @@ case。包验收另覆盖真实 Tokenless 二进制。
 
 ## 单次工具审批
 
-离线合同 `aw-approval/v1alpha1` 定义拟议宿主回调 `onApprovalRequested(request, signal)` 的请求与答复。
-框架原生权限请求使用 `permission.request`，策略在工具执行前要求审批时使用 `tool.before`。
-当前只有未启用的 `tool.before` 步骤可显式声明 `ask`，`permission.request` 步骤只接受 `observe`，
-Provider 返回 `ask` 时会阻断调用。交互审批与恢复执行仍需 Service 和 Adapter 接入。
+SDK 实例通过 TypeScript 的 `onApprovalRequested(request, signal)` 或 Python 的
+`on_approval_requested(request, cancel_event)` 安装审批回调。回调可返回 `allow_once`、
+`reject_once`、`cancelled` 或带请求 ID 的完整答复。来源须安装回调，才能为相应事件声明
+`ask`。原生权限提示走 `permission.request`，先执行策略检查。Provider 也可以在
+`tool.before` 返回 `ask` 暂停调用。十个框架 Adapter 的原生审批覆盖仍为零。
+TypeScript ProfileSource 支持在异步目标上运行审批回调。
 
-执行方分配新的 `requestId`，保留原调用及其 `instanceId`、`sessionId`、准入配置修订 `configRevision`
+Service 验证实例所有者的进程身份。`approval_next` 向所有者返回本实例及其子任务的待审请求，
+并列出已撤回的请求 ID，宿主据此取消提示。所有者通过 `approval_reply` 答复。执行方保留 Hook，
+携带原输入文本和目录调用 `approval_poll` 领取结果。步骤暂停时返回 `approval_pending`（请求 ID）和 `event_id`。
+轮询时携带这两个 ID、`instance_id`、`raw_input_json` 和显式 `cwd`。首位逻辑改写后，
+审批方看到 Service 持有的候选参数，执行方持续核对手中的原参数。末步放行可一并返回
+`replace_input` 指令和 `replacement_json`，供 JSON 字符串入口逐字采纳 Provider 的参数。
+Service 逐项核对原输入和改写输入中的数值。JSON 原文中的每个数都须等于工具参数中的值：
+整数须能用有符号或无符号 64 位整数精确表示，浮点数须能精确表示原文中的十进制值。
+例如，`-0`、`1.0`、`1e2` 和 `1000.5` 的原文均可送达审批方。
+若 `1.0000000000000001` 舍入为 `1.0`，Service 会在展示该快照前拒绝调用。
+SDK 每 40 毫秒轮询一次，
+单次 RPC 上限为两秒。桥接进程在原生调用存续期间须续订三秒的执行方租约。Service 另按单调时钟
+判定审批到期。关闭 Hook、执行方租约失效或 Scope 关闭会撤回请求。私有日志按请求 ID 和摘要关联决定。
+
+Service 分配新的 `requestId`，保留原调用及其 `instanceId`、`sessionId`、准入配置修订 `configRevision`
 和 Unix 毫秒到期时刻 `expiresAtMs`。请求记录事件、`toolCallId`、工具 `name`，并将完整的逻辑输入
 一次编码成 JSON 原文保存在 `rawInputJson` 中。原生字符串保留 JSON 引号。必填的 `cwd` 保存生效的绝对
 工作目录，与目录无关的工具显式传 `null`。依赖目录的工具无法确认目录时终止准入。
@@ -183,9 +199,20 @@ Service 可为审计计算原请求摘要，宿主与 ACP 桥接通过请求关�
   单次选项 ID 的 ACP `selected` 结果，或返回 ACP `cancelled` 结果。可选的 `_meta` 不参与授权。
   [ACP v1 工具审批](https://agentclientprotocol.com/protocol/v1/tool-calls#requesting-permission)
 
+TypeScript 提供 `toAcpPermissionRequest`、`resolveAcpPermissionResponse` 和
+`SingleUseAcpOptions.fromNative(options).response(decision)`。Python 提供
+`to_acp_permission_request`、`resolve_acp_permission_response` 和
+`SingleUseAcpOptions.from_native(options).response(decision)`。Python 的结构化输入
+以 `Decimal` 保存小数，发送该投影时应使用支持十进制数的 JSON 编码器。独立进程所有者
+可用 `presentApprovals` 或 `present_approvals` 处理已注册实例的审批请求。
+
 恢复时，Service 鉴别答复会话，核对待审批请求 ID，并在到期前只采纳一次决定。执行方确认等待期间
 原调用的逻辑输入和 `cwd` 与快照一致。调用丢失、内容变化、拒绝、取消或到期均终止执行。
 `allow_once` 恢复同一轮 `tool.before` 流程后，后续已准入的步骤可以通过 `replace_input`
-改写执行输入。例如 sec-core 可将已批准的 Shell 命令包装成一次性沙箱启动器。
-原生授权仍检查原逻辑命令，原生拒绝阻止执行。审计分别记录用户决定、原生采纳情况和工具结果。
+改写输入。这种末位改写要求入口具备已验证的权限检查后采纳能力。原生权限校验原命令，
+拒绝即终止执行。通用 ProfileSource 可以先做首位逻辑改写，再请求审批；审批方看到的参数
+与原生目标收到的参数一致。Service 在审批通过后才交付参数。
+审批方每次轮询上报处理中请求的 ID。未答复的请求如果缺席，Service 会重新交付，
+以便在首次轮询响应丢失后恢复。
+原生权限提示同样遵循事件级工具选择器。审计分别记录用户决定、原生采纳情况和工具结果。
 [沙箱恢复执行需求](https://github.com/agentic-os-org/ANOLISA/issues/10744)

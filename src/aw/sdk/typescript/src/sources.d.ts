@@ -1,5 +1,6 @@
 import type {
   Admission,
+  ApprovalPresenter,
   Availability,
   Capabilities,
   Instance,
@@ -12,6 +13,7 @@ import { AwError } from "./index.js";
 export type SourceEvent =
   | "session.start"
   | "input.submit"
+  | "permission.request"
   | "tool.before"
   | "tool.after"
   | "turn.stop"
@@ -55,6 +57,7 @@ export class SourceResultWithheld extends AwError {
 }
 
 export interface SourceCapabilityOptions {
+  onApprovalRequested?: ApprovalPresenter;
   replaceInput?: boolean;
   replaceResult?: boolean;
   withholdResult?: boolean;
@@ -363,6 +366,7 @@ export class SourceSession {
     text: string,
     options?: { turnId?: string; sessionId?: string; signal?: AbortSignal },
   ): Promise<SemanticDecision>;
+  permissionRequest: SourceSession["beforeTool"];
   beforeTool(
     name: string,
     input: Record<string, unknown>,
