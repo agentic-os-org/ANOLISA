@@ -1967,7 +1967,7 @@
         "url": "https://github.com/NousResearch/hermes-agent.git",
         "revision": "3b421578588243f920886e6fe79a6faa87ea026e"
       },
-      "boundary": "Official Hermes v0.23.1 CLI/Gateway hooks on a pinned source checkout. Native contract covers active Gateway Hook registration, server-owned admission binding, automatic and manually resolved unknown admission settlement, idempotent drained session retirement, adopted queued turns, compaction lineage, registered-session reload rejection, JSON argument freezing, deferred Tool Search dispatch, denial, and model-bound text replacement. The live CLI/Gateway case checks both model-visible replacement and tool denial. The attach contract covers native argument parsing, fail-closed options, workspace binding, cancellation, and normal release. The frozen SDK Gateway approval case verifies raw arguments, the independently answered native requests, denial, expiry and execution counts. The older in-process baseline runs in the separate hermes job.",
+      "boundary": "Official Hermes v0.23.1 CLI/Gateway hooks on a pinned source checkout. Native contract covers active Gateway Hook registration, server-owned admission binding, automatic and manually resolved unknown admission settlement, idempotent drained session retirement, adopted queued turns, compaction lineage, registered-session reload rejection, JSON argument freezing, deferred Tool Search dispatch, denial, and model-bound text replacement. The live CLI and attached Gateway cases check ordered session start, turn stop and session end alongside tool adoption. The attach contract covers native argument parsing, fail-closed options, workspace binding, cancellation, and normal release. The frozen SDK Gateway approval case verifies raw arguments, the independently answered native requests, denial, expiry and execution counts. The older in-process baseline runs in the separate hermes job.",
       "cases": [
         {
           "name": "gateway-approvals",
@@ -2001,7 +2001,7 @@
           ],
           "timeout_seconds": 180,
           "report": "unittest",
-          "tests": 96
+          "tests": 106
         },
         {
           "name": "gateway-live",
@@ -2014,7 +2014,8 @@
             "--hermes",
             "{source}/.venv/bin/hermes",
             "--output",
-            "{output}/gateway-live"
+            "{output}/gateway-live",
+            "--lifecycle"
           ],
           "timeout_seconds": 600,
           "report": "json",
@@ -2028,6 +2029,7 @@
                 "denied_marker_absent": true,
                 "denied_policy_blocks": 1,
                 "gateway_confirmation_logged": true,
+                "lifecycle_sessions": 2,
                 "pre_events": 2,
                 "after_events": 1,
                 "instance_released": true,
@@ -2048,7 +2050,8 @@
             "{source}/.venv/bin/hermes",
             "--output",
             "{output}/gateway-attach",
-            "--attach"
+            "--attach",
+            "--lifecycle"
           ],
           "timeout_seconds": 600,
           "report": "json",
@@ -2058,6 +2061,7 @@
               "values": {
                 "status": "passed",
                 "parallel_tools": true,
+                "lifecycle_sessions": 3,
                 "alternate_workspace": true,
                 "pre_events": 3,
                 "after_events": 3,

@@ -11,11 +11,8 @@ import tempfile
 from typing import Any
 
 
-LIFECYCLE_EVENTS = {
-    "session.start": "on_session_start",
-    "turn.stop": "on_session_end",
-    "session.end": "on_session_finalize",
-}
+from .aw_gateway_lifecycle import LIFECYCLE_EVENTS, observe_command, payload
+
 EVENTS = {**LIFECYCLE_EVENTS, "tool.before": "pre_tool_call", "tool.after": "post_tool_call"}
 
 
@@ -178,26 +175,9 @@ def register(ctx: Any) -> None:
 
 def _lifecycle_callback(event: str, command: list[str], timeout: int) -> Any:
     def callback(session_id: str = "", **native: Any) -> None:
-        if not session_id:
-            return
-        payload = {"hook_event_name": LIFECYCLE_EVENTS[event], "session_id": session_id,
-                   "cwd": os.getcwd()}
-        if event == "turn.stop":
-            turn = native.get("turn_id")
-            reason = native.get("turn_exit_reason")
-            # Legacy CLI shutdown also emits on_session_end, without a turn.
-            if not isinstance(turn, str) or not turn or not isinstance(reason, str):
-                return
-            payload["turn_id"] = turn
-            # Diagnostic suffixes may include application error text.
-            payload["reason"] = reason.partition("(")[0]
-        elif event == "session.end":
-            payload["reason"] = native.get("reason") or "unknown"
-        try:
-            subprocess.run(command, input=json.dumps(payload).encode(), stdout=subprocess.DEVNULL,
-                           timeout=timeout, check=True)
-        except (OSError, subprocess.SubprocessError) as error:
-            sys.stderr.write(f"AW Hermes {event} observation failed: {type(error).__name__}\n")
+        event_payload = payload(event, session_id, os.getcwd(), native)
+        if event_payload is not None:
+            observe_command(command, event_payload, timeout)
 
     return callback
 

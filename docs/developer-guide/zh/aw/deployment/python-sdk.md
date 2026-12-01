@@ -313,7 +313,7 @@ aw connect --config /srv/hermes/aw.yaml --sdk-pid "$WORKER_PID" --timeout-ms 300
 ```
 
 启用 `session.start` 时，先在 Hermes 配置中设置 `plugins.hook_callback_timeout: 0`，再挂接 SDK Worker。Hermes 0.23.1 会在各自的调用线程上执行回调，并发启动的会话都能到达 AW。
-SDK Worker 首次收到受保护会话的 `on_session_start` 时，在会话工作目录中打开本轮 AW Task 并调用观察步骤，无工具调用的轮次也可触发。Worker 在本次挂接期间记住该会话 ID，同一会话切换模型并重建提示词时只保留首次上报。关闭该事件时，由本轮首次工具调用打开 Task。
+SDK Worker 首次收到受保护会话的 `on_session_start` 时，在会话工作目录中打开本轮 AW Task 并调用观察步骤，无工具调用的轮次也可触发。Worker 在本次挂接期间记住该会话 ID，同一会话切换模型并重建提示词时只保留首次上报。纯工具策略由本轮首次工具调用打开 Task，无工具轮次不会打开 Task。订阅 `turn.stop` 后，轮次完成时可以打开 Task。订阅 `session.end` 后，即使首轮中断，最终关闭时也可在已记录的工作目录中执行观察步骤。
 挂接超时会阻断工具派发。仅配置工具 Hook 且启用 `tool.before` 时，将 Hermes 的 `plugins.hook_callback_timeout`
 设为至少覆盖 AW 事件预算加 5 秒清理时间，或设为 0 表示不限时。此 profile 支持工具前的 `observe`、`block` 和工具后的
 `observe`、`replace_result`。配置 `on_error: withhold_result` 后，结果检查失败会向模型历史写入

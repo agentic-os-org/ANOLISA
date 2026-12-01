@@ -565,8 +565,13 @@ impl Runtime {
             .and_then(|owner| owner.sdk);
         super::sdk::validate_availability(&candidate, &target, sdk)?;
         if resident {
-            aw_adapter::reload::validate_resident(candidate.as_value(), &target, &capabilities)
-                .map_err(|_| rejected("native_policy_unsupported"))?;
+            let routes =
+                aw_adapter::reload::resident_candidate_routes(&candidate, &target, &capabilities)
+                    .map_err(|_| rejected("native_policy_unsupported"))?;
+            let owners = self.owners.lock().map_err(|_| rejected("state_poisoned"))?;
+            if let Some(owner) = owners.get(id) {
+                super::sdk::validate_callback_windows(&routes, &owner.callback_windows)?;
+            }
         } else {
             aw_adapter::reload::validate(candidate.as_value(), &target, &capabilities)
                 .map_err(|_| rejected("native_policy_unsupported"))?;

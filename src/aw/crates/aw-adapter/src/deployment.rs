@@ -311,7 +311,7 @@ pub(crate) fn hermes_gateway_sdk(interactive: bool) -> AdapterCapabilities {
     capabilities.events.retain(|event, _| {
         matches!(
             event.as_str(),
-            "session.start" | "tool.before" | "tool.after"
+            "session.start" | "turn.stop" | "session.end" | "tool.before" | "tool.after"
         )
     });
     observe_or_block_before(&mut capabilities);
@@ -431,7 +431,9 @@ mod tests {
                 );
             } else if enabled.adapter == "hermes" {
                 assert!(!enabled.events.contains_key("input.submit"));
-                assert_eq!(enabled.events["session.start"], ["observe"]);
+                for event in ["session.start", "turn.stop", "session.end"] {
+                    assert_eq!(enabled.events[event], ["observe"]);
+                }
                 let interactive = name == "hermes-gateway-approvals";
                 assert_eq!(
                     enabled.events.contains_key("permission.request"),
@@ -442,6 +444,7 @@ mod tests {
                     interactive
                 );
                 assert!(!enabled.post_permission);
+                assert_eq!(enabled.events.len(), if interactive { 6 } else { 5 });
                 assert_eq!(enabled.failure_actions["tool.after"], ["withhold_result"]);
             } else if name == "openclaw-exec-approvals" {
                 assert_eq!(enabled.events.len(), 1);

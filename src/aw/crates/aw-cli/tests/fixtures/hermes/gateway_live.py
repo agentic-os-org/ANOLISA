@@ -24,6 +24,7 @@ mode = parser.add_mutually_exclusive_group()
 mode.add_argument("--attach", action="store_true")
 mode.add_argument("--sdk", action="store_true", help="use a frozen application-owned Gateway")
 mode.add_argument("--approvals", action="store_true", help="exercise the SDK single-use presenter")
+parser.add_argument("--lifecycle", action="store_true", help="also verify session and turn observers")
 args = parser.parse_args()
 args.output.mkdir(parents=True, exist_ok=True)
 requests = []
@@ -163,6 +164,8 @@ def test_attachment(stack, env, root, profile, work, state, config_path):
     original = config_path.read_bytes()
     candidate = json.loads(original)
     candidate["spec"]["providers"]["policy"]["config"]["replacement"] = "UPDATED_POLICY_REPLACEMENT"
+    if args.lifecycle:
+        candidate["spec"]["events"]["session.end"]["steps"][0]["id"] = "close-updated"
     next_policy = root / "next-policy.json"
     next_policy.write_text(json.dumps(candidate))
     update = run([str(args.aw), "update", "--config", str(config_path), "--policy",
@@ -210,8 +213,26 @@ def test_attachment(stack, env, root, profile, work, state, config_path):
         "updated_workspace_policy": True, "workspace_scopes_released": True,
         "launch_assets_released": True, "gateway_stopped": True,
     }, report
+    if args.lifecycle:
+        report["lifecycle_sessions"] = verify_lifecycle(events, 3)
     (args.output / "result.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report))
+
+
+def verify_lifecycle(events, count):
+    sessions = {}
+    for event in events:
+        if event["name"] in ("session.start", "turn.stop", "session.end"):
+            sessions.setdefault(event["session_id"], []).append(event["name"])
+            if event["name"] == "turn.stop":
+                assert event["turn_id"] and event["native"]["reason"]
+            if event["name"] == "session.end":
+                assert event["native"]["reason"]
+    (args.output / "lifecycle.json").write_text(json.dumps(sessions, indent=2))
+    assert len(sessions) == count, sessions
+    assert all(rows == ["session.start", "turn.stop", "session.end"]
+               for rows in sessions.values()), sessions
+    return len(sessions)
 
 
 def main() -> None:
@@ -234,6 +255,7 @@ def main() -> None:
                           "key_env": "OPENAI_API_KEY",
                           "base_url": f"http://127.0.0.1:{server.server_port}/v1",
                           "api_mode": "chat_completions"},
+                "gateway": {"multiplex_profiles": False, "managed_workers": False},
                 "updates": {"check": False},
                 "terminal": {"backend": "local", "cwd": str(work)},
                 "memory": {"memory_enabled": False, "user_profile_enabled": False},
@@ -267,6 +289,14 @@ def main() -> None:
                                   "id": "record", "provider": "policy", "operation": "record",
                                   "effects": ["observe", "replace_result"], "on_error": "report"}]},
                           }}}
+            if args.lifecycle:
+                for event in ("session.start", "turn.stop", "session.end"):
+                    config["spec"]["events"][event] = {"enabled": True, "steps": [{
+                        "id": "observe", "provider": "policy", "operation": "lifecycle",
+                        "effects": ["observe"], "on_error": "report"}]}
+                if args.sdk:
+                    native["plugins"]["hook_callback_timeout"] = 0
+                    (profile / "config.yaml").write_text(json.dumps(native))
             if args.sdk:
                 config["spec"]["daemon"]["startup"] = "on_demand"
                 config["spec"]["events"]["tool.after"]["steps"][0]["on_error"] = "withhold_result"
@@ -275,6 +305,7 @@ def main() -> None:
                 configure(config)
             config_path = root / "aw.json"
             config_path.write_text(json.dumps(config))
+            config_path.chmod(0o600)
             env = {key: value for key, value in os.environ.items()
                    if not key.startswith(("HERMES_", "OPENAI_", "AW_HERMES_"))}
             env.update(HOME=str(home), HERMES_HOME=str(profile),
@@ -313,7 +344,7 @@ def main() -> None:
                 from sdk_gateway_live import test_gateway
                 try:
                     test_gateway(args.aw, env, root, work, config_path, args.output, requests,
-                                 f"http://127.0.0.1:{server.server_port}/v1")
+                                 native["model"]["base_url"], lifecycle=args.lifecycle)
                 finally:
                     if (state / "aw.sock").is_socket():
                         checked([str(args.aw), "service", "stop", "--config", str(config_path)], "aw-stop")
@@ -381,6 +412,8 @@ def main() -> None:
                               "gateway_confirmation_logged": True,
                               "pre_events": 2, "after_events": 1, "instance_released": True,
                               "gateway_stopped": True}, report
+            if args.lifecycle:
+                report["lifecycle_sessions"] = verify_lifecycle(events, 2)
             (args.output / "result.json").write_text(json.dumps(report, indent=2) + "\n")
             print(json.dumps(report))
     finally:

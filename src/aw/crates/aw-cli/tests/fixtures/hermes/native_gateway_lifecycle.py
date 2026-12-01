@@ -21,6 +21,74 @@ class GatewayLifecycleTests(NativeFixture):
         self.bind_gateway([("tool.before", "block"), ("tool.after", "observe")],
                           prime_only=True, missing_hook="pre_tool_call")
 
+    def test_lifecycle_uses_owned_session_and_preserves_native_boundaries(self):
+        hooks, _ = self.bind_gateway([(event, "observe") for event in
+                                      ("session.start", "turn.stop", "session.end")])
+        hooks["on_session_start"](session_id="other")
+        hooks["on_session_start"](session_id="session")
+        hooks["on_session_start"](session_id="session")
+        hooks["on_session_end"](session_id="session", reason="shutdown")
+        hooks["on_session_end"](session_id="session", turn_id="turn", turn_exit_reason="completed")
+        hooks["on_session_finalize"](session_id="session", reason="cli_close")
+        hooks["on_session_finalize"](session_id="session", reason="cli_close")
+        rows = [json.loads(line)["payload"] for line in self.trace.read_text().splitlines()]
+        self.assertEqual([r["hook_event_name"] for r in rows],
+                         ["on_session_start", "on_session_end", "on_session_finalize"])
+        self.assertEqual([r["session_id"] for r in rows], ["session"] * 3)
+        self.assertEqual((rows[1]["turn_id"], rows[2]["reason"]), ("turn", "cli_close"))
+
+    def check_end_only(self, **turn):
+        hooks, _ = self.bind_gateway([("session.end", "observe")])
+        hooks["on_session_start"](session_id="session")
+        hooks["on_session_end"](session_id="session", **turn)
+        for _ in range(2):
+            hooks["on_session_finalize"](session_id="session", reason="closed")
+        events = [json.loads(line)["payload"] for line in self.trace.read_text().splitlines()]
+        self.assertEqual(events, [{"hook_event_name": "on_session_finalize", "session_id": "session",
+                                   "cwd": str(Path.cwd()), "reason": "closed"}])
+
+    def test_end_only_after_interrupted_first_turn(self):
+        self.check_end_only(interrupted=True)
+
+    def test_end_only_after_completed_turn(self):
+        self.check_end_only(turn_id="first", turn_exit_reason="completed")
+
+    def test_timeout_identity_only_qualifies_the_installed_start_observer(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        from hermes_cli import plugins_dispatch
+        hooks, _ = self.bind_gateway([("session.start", "observe")])
+        manager = self.gateway_manager
+        callback = hooks["on_session_start"]
+        release, entered = Event(), Event()
+        second = Event()
+
+        def dispatch(fn, values):
+            if values["session_id"] == "one":
+                entered.set()
+                release.wait(3)
+            else:
+                second.set()
+
+        def overlap(fn):
+            release.clear()
+            entered.clear()
+            second.clear()
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                first = pool.submit(manager._run_hook_callback_bounded, "on_session_start",
+                                    fn, {"session_id": "one"}, 5)
+                try:
+                    self.assertTrue(entered.wait(2))
+                    result = manager._run_hook_callback_bounded("on_session_start", fn, {"session_id": "two"}, 5)
+                    return second.is_set(), result
+                finally:
+                    release.set()
+                    first.result(timeout=5)
+
+        with patch.object(manager, "_invoke_hook_callback", side_effect=dispatch):
+            self.assertEqual(overlap(callback), (True, None))
+            self.assertEqual(overlap(lambda **_: None), (False, plugins_dispatch._HOOK_SKIPPED))
+
     def test_empty_policy_still_registers_gateway_bridge(self):
         hooks, _ = self.bind_gateway([], prime_only=True)
         self.assertEqual(self.gateway_receipt["hooks"], 0)
@@ -92,6 +160,45 @@ class GatewayLifecycleTests(NativeFixture):
               patch("hermes_state_runtime.list_session_admissions", return_value=[])):
             self.assertEqual(self.gateway_rpc["retire"](params), {"retired": True})
         self.gateway_manager.unload()
+
+    def test_retirement_waits_for_pending_and_running_end_observation(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+
+        hooks, _ = self.bind_gateway([("session.end", "observe")])
+        from aw_hermes_gateway_fixture import aw_gateway, aw_gateway_lifecycle
+
+        hooks["on_session_start"](session_id="session")
+        launch = __import__("os").environ["AW_HERMES_LAUNCH"]
+        params = {"target_session_id": "session", "launch_path": launch, "token": "fixture-token"}
+        retire = self.gateway_rpc["retire"]
+        entered, proceed = Event(), Event()
+        original = aw_gateway.observe_command
+
+        def observe(*args):
+            entered.set()
+            self.assertTrue(proceed.wait(5))
+            original(*args)
+
+        authority = SimpleNamespace(db=SimpleNamespace(get_session=lambda _: {"ended_at": "closed"}))
+        with (patch.object(aw_gateway_lifecycle, "_authority", return_value=authority),
+              patch("hermes_state_runtime.get_session_admission",
+                    return_value={"target_session_id": "session", "status": "terminal"}),
+              patch("hermes_state_runtime.list_session_admissions", return_value=[]),
+              patch.object(aw_gateway, "observe_command", side_effect=observe),
+              ThreadPoolExecutor(max_workers=1) as pool):
+            self.assertEqual(retire(params), {"retired": False})
+            finalizer = pool.submit(hooks["on_session_finalize"], session_id="session")
+            try:
+                self.assertTrue(entered.wait(3))
+                self.assertEqual(retire(params), {"retired": False})
+                hooks["on_session_finalize"](session_id="session")
+            finally:
+                proceed.set()
+            finalizer.result(timeout=5)
+            self.assertEqual(retire(params), {"retired": True})
+            self.assertEqual(retire(params), {"retired": True})
+        self.assertEqual(len(self.trace.read_text().splitlines()), 1)
 
     def test_changed_launch_snapshot_keeps_active_registration(self):
         async def run(_authority, _ref, _live, _row):

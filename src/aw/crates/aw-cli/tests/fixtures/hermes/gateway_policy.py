@@ -12,6 +12,7 @@ reply = {"api_version": "aw-provider/v1alpha1", "request_id": request["request_i
 if request["method"] == "describe":
     reply["operations"] = [
         {"name": "confirm", "events": ["tool.before"], "effects": ["ask"]},
+        {"name": "lifecycle", "events": ["session.start", "turn.stop", "session.end"], "effects": ["observe"]},
         {"name": "check", "events": ["tool.before"], "effects": ["observe", "block"]},
         {"name": "record", "events": ["tool.after"], "effects": ["observe", "replace_result"]},
     ]

@@ -73,10 +73,18 @@ pub fn validate_resident(
         .map_err(|error| error.to_string())?
         .parse(&serde_json::to_vec(document)?)
         .map_err(|error| error.to_string())?;
-    let steps = aw_core::admission::preflight(&config, target, capabilities)
+    resident_candidate_routes(&config, target, capabilities).map(|_| ())
+}
+
+/// Compile an idle resident update before preparing its Providers.
+pub fn resident_candidate_routes(
+    config: &aw_config::Configuration,
+    target: &str,
+    capabilities: &AdapterCapabilities,
+) -> Result<PreparedRoutes> {
+    let steps = aw_core::admission::preflight(config, target, capabilities)
         .map_err(|error| error.to_string())?;
-    scope_routes(document, target, &steps, capabilities)?;
-    Ok(())
+    scope_routes(config.as_value(), target, &steps, capabilities)
 }
 
 /// Compile an immutable task's [`PreparedRoutes`] without exposing Provider configuration.
@@ -148,6 +156,15 @@ pub fn validate(document: &Value, target: &str, capabilities: &AdapterCapabiliti
     {
         return Err("native policy updates currently require tool events".into());
     }
+    if capabilities.adapter == "hermes" && capabilities.entrypoint == "gateway" {
+        for event in capabilities
+            .events
+            .keys()
+            .filter(|event| crate::callback::lifecycle(event))
+        {
+            plan(document, target, &steps, event)?;
+        }
+    }
     for event in ["tool.before", "tool.after"] {
         plan(document, target, &steps, event)?;
     }
@@ -172,6 +189,7 @@ pub fn plan(document: &Value, target: &str, steps: &[AdmittedStep], event: &str)
     if !matches!(event, "tool.before" | "tool.after")
         && !(event == "input.submit" && matches!(adapter, "qoder" | "hermes"))
         && !(adapter == "qoder" && matches!(event, "session.start" | "session.end"))
+        && !(adapter == "hermes" && crate::callback::lifecycle(event))
     {
         return Err("unsupported native event".into());
     }

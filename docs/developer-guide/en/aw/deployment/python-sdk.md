@@ -425,7 +425,7 @@ aw connect --config /srv/hermes/aw.yaml --sdk-pid "$WORKER_PID" --timeout-ms 300
 ```
 
 To enable `session.start`, set `plugins.hook_callback_timeout: 0` in the Hermes profile before attaching the SDK worker. Hermes 0.23.1 then runs each callback on its calling thread, so overlapping session starts can both reach AW.
-The first protected `on_session_start` for each session ID opens the turn’s AW Task in the session workspace and invokes the observer, including on tool-free turns. The SDK worker remembers the ID for the lifetime of the attachment, so rebuilding the prompt after a model switch keeps the original start. With `session.start` disabled, the first tool opens the Task. A missed attach deadline blocks tool dispatch.
+The first protected `on_session_start` for each session ID opens the turn’s AW Task in the session workspace and invokes the observer, including on tool-free turns. The SDK worker remembers the ID for the lifetime of the attachment, so rebuilding the prompt after a model switch keeps the original start. With a tool-only policy, the first tool opens the Task, and a tool-free turn opens none. A subscribed `turn.stop` can open the Task at turn completion. A subscribed `session.end` uses the recorded workspace at finalization, even if the first turn was interrupted. A missed attach deadline blocks tool dispatch.
 For tool-only configurations with `tool.before`, set Hermes' `plugins.hook_callback_timeout` to at least the
 AW event budget plus five seconds for cleanup, or to zero for unlimited time.
 This profile supports `observe` and `block` before a tool, and `observe` and
