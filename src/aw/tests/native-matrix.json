@@ -2014,7 +2014,7 @@
       "npm_packages": [
         "openclaw@2026.9.6"
       ],
-      "boundary": "Official plugin loader, runtime-scoped result middleware, native policy aliases and Hook adoption. Native Gateway startup uses explicit private preload setup, real local-model tool turns, same-process idle policy updates and confirmed shutdown; no hosted model or messaging consumer. OpenClaw retains block-and-retry PreTool because earlier approval hooks can freeze arguments; the other Adapters cover same-call replace_input in the shared service regression.",
+      "boundary": "Official plugin loader, runtime-scoped result middleware, native policy aliases and Hook adoption. User input is checked once across a real model fallback. Isolated cron executes without invoking the input Provider. Native Gateway startup uses explicit private preload setup, real local-model tool turns, same-process idle policy updates and confirmed shutdown; no hosted model or messaging consumer. OpenClaw retains block-and-retry PreTool because earlier approval hooks can freeze arguments; the other Adapters cover same-call replace_input in the shared service regression.",
       "cases": [
         {
           "name": "hooks",
@@ -2086,7 +2086,8 @@
             "--output",
             "{output}/final-result-order-baseline",
             "--model-turn",
-            "--final-gate-order-probe"
+            "--final-gate-order-probe",
+            "--input-submit"
           ],
           "timeout_seconds": 600,
           "report": "json",
@@ -2096,7 +2097,10 @@
               "values": {
                 "status": "passed",
                 "proof/final_gate_order_probe": "baseline_red",
-                "model_calls": 4,
+                "model_calls": 7,
+                "fallback_input_checks": 1,
+                "cron_input_checks": 0,
+                "blocked_input_model_calls": 0,
                 "bindings_after_exit": 0,
                 "port_closed": true
               }

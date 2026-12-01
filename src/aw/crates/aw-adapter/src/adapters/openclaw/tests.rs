@@ -1,6 +1,36 @@
 use super::*;
 
 #[test]
+fn gateway_input_binds_the_checked_prompt_to_its_native_run() {
+    let binding = NativeContext {
+        target: "gateway".into(),
+        instance_id: "instance".into(),
+        cwd: "/tmp".into(),
+    };
+    let mut native = json!({"hook":"before_agent_run","trigger":"user","session_id":"s","run_id":"r","prompt":"hello"});
+    let event = OpenClaw
+        .normalize(&binding, "input.submit", &native)
+        .unwrap();
+    assert_eq!(event["turn_id"], "r");
+    assert_eq!(event["session_id"], "s");
+    assert_eq!(event["input"], json!({"text":"hello"}));
+    native["hook"] = json!("llm_input");
+    assert!(OpenClaw
+        .normalize(&binding, "input.submit", &native)
+        .is_err());
+    native["hook"] = json!("before_agent_run");
+    native["trigger"] = json!("cron");
+    assert!(OpenClaw
+        .normalize(&binding, "input.submit", &native)
+        .is_err());
+    native["trigger"] = json!("user");
+    native["run_id"] = Value::Null;
+    assert!(OpenClaw
+        .normalize(&binding, "input.submit", &native)
+        .is_err());
+}
+
+#[test]
 fn final_gate_admission_requires_an_explicit_verified_model_api() {
     let mut settings = json!({"agents":{"defaults":{"model":{"primary":"fixture/model"}}},
         "models":{"providers":{"fixture":{"api":"openai-completions"}}}});

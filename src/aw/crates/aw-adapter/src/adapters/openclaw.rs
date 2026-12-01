@@ -109,6 +109,16 @@ impl Adapter for OpenClaw {
     }
 
     fn normalize(&self, binding: &NativeContext, name: &str, native: &Value) -> Result<Value> {
+        if name == "input.submit" {
+            if native["hook"] != "before_agent_run" || native["trigger"] != "user" {
+                return Err(
+                    "OpenClaw submission requires a user-triggered before_agent_run".into(),
+                );
+            }
+            return super::submission::normalize_turn(
+                binding, native, "openclaw", "prompt", "run_id",
+            );
+        }
         if crate::callback::lifecycle(name) {
             let hook = match name {
                 "session.start" => "session_start",
@@ -196,6 +206,9 @@ impl PreparedLaunch for Prepared {
                 capabilities.events.remove(name);
             }
         }
+        if !self.bundle_verified || self.version != "2026.9.6" || self.input.options.reloadable {
+            capabilities.events.remove("input.submit");
+        }
         if self.bundle_verified
             && !self.input.options.reloadable
             && verified_model_api(&self.settings)
@@ -249,6 +262,7 @@ impl PreparedLaunch for Prepared {
         let mut events = BTreeMap::new();
         for name in [
             "session.start",
+            "input.submit",
             "tool.before",
             "tool.after",
             "security.violation",
@@ -325,8 +339,11 @@ impl PreparedLaunch for Prepared {
                 "reloadable":self.input.options.reloadable,
             }}),
         );
-        if self.input.options.reloadable || events.contains_key("turn.stop") {
-            // The native request and finalization gates is conversation-scoped; only the AW entry
+        if self.input.options.reloadable
+            || events.contains_key("turn.stop")
+            || events.contains_key("input.submit")
+        {
+            // The native request and finalization gates are conversation-scoped; only the AW entry
             // receives permission in this private overlay.
             entries.get_mut(PLUGIN).ok_or("missing AW plugin entry")?["hooks"] =
                 json!({"allowConversationAccess":true});

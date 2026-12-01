@@ -20,11 +20,11 @@ const lifecycleHooks = {
 
 function invokeEvent(api, handler, phase, event, context, completion, signal, close = false) {
   const config = api.pluginConfig;
-  const lifecycle = lifecycleHooks[phase];
-  const awEvent = lifecycle ? phase : phase === 'final' ? 'security.violation' : `tool.${phase}`;
+  const envelopeHook = phase === 'input.submit' ? 'before_agent_run' : lifecycleHooks[phase];
+  const awEvent = envelopeHook ? phase : phase === 'final' ? 'security.violation' : `tool.${phase}`;
   let input;
   try {
-    input = JSON.stringify(lifecycle ? { hook: lifecycle, ...event } : {
+    input = JSON.stringify(envelopeHook ? { hook: envelopeHook, ...event } : {
       hook: phase === 'before' ? 'before_tool_call' : phase === 'after' ? 'after_tool_call' : 'final_tool_result',
       event, context,
     });
@@ -384,6 +384,49 @@ export function register(api, sanitizeToolResult) {
       api.on(hook, (event, context) => invoke(api, handler, group === 'before', event, context));
       count += 1;
     }
+  }
+  const submissions = config.hooks['input.submit'] ?? [];
+  if (submissions.length) {
+    // The foreground Gateway has one fixed policy. Model fallbacks may replay
+    // the same user submission while its first check is still in flight.
+    const decisions = new Map();
+    const digestText = text => createHash('sha256').update(JSON.stringify(text)).digest('hex');
+    // OpenClaw 2026.9.6 resolveFallbackRetryPrompt adds this prelude when a
+    // different model retries the same input in a session with history.
+    const retryPrelude = '[Retry after the previous model attempt failed or timed out]\n\n';
+    const evaluate = async input => {
+      for (const handler of submissions) {
+        const reply = await invokeEvent(api, handler, 'input.submit', input);
+        if (reply?.block === true)
+          return { outcome: 'block', reason: reply.blockReason ?? 'Input blocked by AW policy' };
+      }
+      return { outcome: 'pass' };
+    };
+    api.on('before_agent_run', ({ prompt }, { sessionId, runId, trigger, inputProvenance, modelProviderId, modelId }) => {
+      if (trigger !== 'user' || (inputProvenance && inputProvenance.kind !== 'external_user')) return { outcome: 'pass' };
+      const input = { session_id: sessionId, run_id: runId, trigger, prompt };
+      if (![sessionId, runId].every(id => typeof id === 'string' && id.trim() && Buffer.byteLength(id) <= 512)
+          || typeof prompt !== 'string') return evaluate(input);
+      const key = JSON.stringify([sessionId, runId]);
+      const digest = digestText(prompt);
+      const previous = decisions.get(key);
+      if (previous) {
+        const switchedModel = modelId && modelProviderId &&
+          (previous.modelId !== modelId || previous.modelProviderId !== modelProviderId);
+        if (previous.digest === digest || (switchedModel && prompt.startsWith(retryPrelude) &&
+            previous.digest === digestText(prompt.slice(retryPrelude.length)))) return previous.decision;
+        return { outcome: 'block', reason: 'Input changed during the same OpenClaw run' };
+      }
+      const decision = evaluate(input);
+      // The Service admits at most 1,024 legacy event identities per binding.
+      // Leave additional requests to its configured error handling.
+      if (decisions.size < 1024) {
+        decisions.set(key, { digest, modelId, modelProviderId, decision });
+      }
+      return decision;
+    });
+    api.on('gateway_stop', () => decisions.clear());
+    count += submissions.length;
   }
   for (const [event, native] of Object.entries(lifecycleHooks)) {
     const handlers = config.hooks[event];
