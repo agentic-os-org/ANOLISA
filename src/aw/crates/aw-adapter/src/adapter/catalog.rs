@@ -78,6 +78,7 @@ pub(crate) const SDK: Profile = Profile {
     events: aw_contracts::deployment::SDK_EVENTS,
 };
 
+// Qoder command Hooks receive parsed arguments and return to native permissions on timeout.
 pub(crate) const QODER: Profile = Profile {
     name: "qoder",
     adapter: &super::super::qoder::Qoder,
