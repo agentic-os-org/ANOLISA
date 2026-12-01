@@ -8,7 +8,6 @@ use std::time::{Duration, Instant};
 pub use asc_intent::{CommandInput, CommandPolicyOutcome};
 use asc_intent::{
     IntentError, PolicyError, ProposalContext, ProposalError, ProposalOutcome, TaskInput,
-    propose_task,
 };
 use asc_model_client::provider::{ModelProvider, ProviderError};
 use sha2::{Digest as _, Sha256};
@@ -41,6 +40,8 @@ pub struct IntentInput {
     pub task: String,
     /// Requested lifetime in seconds.
     pub ttl: u32,
+    /// Optional agent category to embed in the generated policy.
+    pub agent_type: Option<String>,
 }
 
 /// Initial proposal use case shared by the daemon composition root.
@@ -99,6 +100,10 @@ impl IntentService {
         if input.task.trim().is_empty() || !(1..=1800).contains(&input.ttl) {
             return Err(IntentServiceError::InvalidArgument);
         }
+        if let Some(name) = input.agent_type.as_deref() {
+            asc_intent::validate_task_agent_type(name)
+                .map_err(|_| IntentServiceError::InvalidArgument)?;
+        }
         if self.model.trim().is_empty()
             || self.model.len() > 256
             || self.model.chars().any(char::is_control)
@@ -130,12 +135,13 @@ impl IntentService {
                     u64::try_from(remaining).map_err(|_| IntentServiceError::DeadlineExceeded)?,
                 ),
         );
-        let result = propose_task(
+        let result = asc_intent::propose_task_for_agent(
             self.provider.as_ref(),
             &self.model,
             &task,
             &context,
             model_deadline,
+            input.agent_type.as_deref(),
         );
         check()?;
         if (self.clock)() >= expires_at {
@@ -270,6 +276,7 @@ mod tests {
 
     fn input(ttl: u32) -> IntentInput {
         IntentInput {
+            agent_type: None,
             task: "Read /work/report.csv".into(),
             ttl,
         }
@@ -445,7 +452,7 @@ mod tests {
             use serde_json::json;
             self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let input: serde_json::Value = serde_json::from_str(input).unwrap();
-            assert_eq!(input["task"]["text"], "Read /work/report.csv");
+            assert_eq!(input["task"]["text"], "[L1] Read /work/report.csv");
             assert!(input.get("paths").is_none());
             let policy = "permit(principal, action == SecCore::Action::\"file.read\", resource is SecCore::File) when { resource.path == \"/work/report.csv\" };";
             Ok(json!({"policy":policy,"unresolved":[]}).to_string())

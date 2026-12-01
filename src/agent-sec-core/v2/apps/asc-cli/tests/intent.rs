@@ -47,8 +47,15 @@ impl ModelProvider for Replay {
         assert_eq!(input.as_object().unwrap().len(), 1);
         assert!(input.get("paths").is_none());
         assert_eq!(input["task"].as_object().unwrap().len(), 2);
-        let text = input["task"]["text"].as_str().unwrap();
+        let text = input["task"]["text"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("[L1] ")
+            .unwrap();
         let (path, tree) = match text {
+            "Build and review reports" => {
+                return Ok(json!({"policy": COMPACT_TASK_POLICY, "unresolved": []}).to_string());
+            }
             "Read report.csv" | "Read report.csv\u{1b}[2J\u{202e}" => {
                 ("/work/report.csv".to_owned(), false)
             }
@@ -90,6 +97,17 @@ impl ModelProvider for Replay {
         Ok(json!({"policy":policy,"unresolved":[]}).to_string())
     }
 }
+
+const COMPACT_TASK_POLICY: &str = r#"// Launch bash
+@id("R4") permit(principal, action == SecCore::Action::"process.spawn", resource is SecCore::Process) when {resource.program == "/bin/bash"};
+// Read source
+@id("R2.1") permit(principal, action == SecCore::Action::"file.read", resource is SecCore::File) when {resource.path == "/work/report"};
+// Write output
+permit(principal, action == SecCore::Action::"file.write", resource is SecCore::File) when {resource.path == "/work/output"};
+// Keep the baseline
+@id("R2.2") forbid(principal, action == SecCore::Action::"file.write", resource is SecCore::File) when {resource.path == "/work/baseline" && context.input.operation == SecCore::WriteOperation::"delete"};
+// Ask before networking
+@id("R5") @advice("{\"verdict\":\"escalate\",\"message\":\"Confirm network access\"}") permit(principal, action == SecCore::Action::"network.use", resource == SecCore::Network::"all");"#;
 
 struct Recording {
     inner: DaemonDispatcher,
@@ -372,10 +390,117 @@ fn check_unprivileged_peer(directory: &common::Directory, socket: &Path, server:
     );
 }
 
-/// A task the model and schema cannot express stays a successful run: the JSON says so, the reasons
-/// stay visible and no caller has to infer the outcome from an exit code.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn unsupported_task_is_a_successful_run() {
+async fn task_agent_type_is_applied_to_the_candidate_without_changing_the_model_draft() {
+    let directory = common::Directory::new();
+    let socket = directory.0.join("daemon.sock");
+    let server = Server::start(&socket, Arc::new(Replay::default()), None).await;
+    let task = "Read /outside/missing.csv";
+    let default = cli(&socket, &directory.0, task)
+        .args(["--format", "json"])
+        .output()
+        .unwrap();
+    let default = output_json(&default, 0);
+    let scoped = cli(&socket, &directory.0, task)
+        .args(["--format", "json", "--agent-type", "cosh"])
+        .output()
+        .unwrap();
+    let scoped = output_json(&scoped, 0);
+    let default_text = default["candidate"]["artifact"]["text"].as_str().unwrap();
+    let scoped_text = scoped["candidate"]["artifact"]["text"].as_str().unwrap();
+    assert!(default_text.contains("principal is SecCore::Subject"));
+    assert!(!default_text.contains("agentType"));
+    assert!(
+        scoped_text.contains("principal has agentType"),
+        "{scoped_text}"
+    );
+    assert!(scoped_text.contains("principal.agentType"), "{scoped_text}");
+    assert!(scoped_text.contains(r#""cosh""#), "{scoped_text}");
+    assert!(scoped_text.contains("/outside/missing.csv"));
+    assert_eq!(
+        scoped["candidate"]["draft"]["policy"],
+        default["candidate"]["draft"]["policy"]
+    );
+    assert_eq!(
+        server.requests.lock().unwrap().last().unwrap().1["params"]["agent_type"],
+        "cosh"
+    );
+    let before = server.requests.lock().unwrap().len();
+    let invalid = cli(&socket, &directory.0, task)
+        .args(["--format", "cedar", "--agent-type", " "])
+        .output()
+        .unwrap();
+    assert_eq!(invalid.status.code(), Some(2));
+    assert!(invalid.stdout.is_empty());
+    assert_eq!(server.requests.lock().unwrap().len(), before);
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_cedar_export_formats_and_numbers_rules_in_source_order() {
+    let directory = common::Directory::new();
+    let socket = directory.0.join("daemon.sock");
+    let server = Server::start(&socket, Arc::new(Replay::default()), None).await;
+    for agent_flag in [None, Some("--agent-type"), Some("--agent")] {
+        let mut command = cli(&socket, &directory.0, "Build and review reports");
+        command.args(["--format", "cedar"]);
+        if let Some(agent_flag) = agent_flag {
+            command.args([agent_flag, "cosh"]);
+        }
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = String::from_utf8(output.stdout).unwrap();
+        let ids = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("@id(\""))
+            .map(|id| id.strip_suffix("\")").unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["1", "2", "3", "4", "5"], "{text}");
+        assert!(
+            text.contains(
+                "// Launch bash\n@id(\"1\")\npermit (\n    principal is SecCore::Subject,"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("// Keep the baseline\n@id(\"4\")\nforbid (\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("// Ask before networking\n@id(\"5\")\n@advice"),
+            "{text}"
+        );
+        assert!(text.contains("};\n\n// Read source"), "{text}");
+        let guarded = agent_flag.is_some();
+        assert_eq!(
+            text.matches("\nwhen {").count(),
+            if guarded { 5 } else { 4 }
+        );
+        assert_eq!(
+            text.matches("principal has agentType").count(),
+            if guarded { 5 } else { 0 }
+        );
+        assert!(text.contains("//   #5 @id(\"5\") network.use"), "{text}");
+        assert!(
+            text.find("// COVERAGE:").unwrap() > text.find("@id(\"5\")\n").unwrap(),
+            "{text}"
+        );
+        asc_policy_cedar::validate(&asc_policy_types::cedar::CedarPolicySource {
+            schema: asc_policy_cedar::schema::embedded_reference(),
+            text,
+        })
+        .unwrap();
+    }
+    server.stop().await;
+}
+
+/// Inspection formats retain clarification details while Cedar export reports that it wrote no artifact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unsupported_task_reports_no_cedar_export() {
     let directory = common::Directory::new();
     let socket = directory.0.join("daemon.sock");
     let server = Server::start(&socket, Arc::new(Replay::default()), None).await;
@@ -402,6 +527,17 @@ async fn unsupported_task_is_a_successful_run() {
     assert!(text.contains("review the draft and clarification reasons"));
     assert!(text.contains("canonical absolute"));
     assert!(text.contains("Model Cedar draft (unconfirmed)"));
+    let exported = cli(&socket, &directory.0, "Read work/report.csv")
+        .args(["--format", "cedar"])
+        .output()
+        .unwrap();
+    assert_eq!(exported.status.code(), Some(2));
+    assert!(exported.stdout.is_empty());
+    assert!(
+        String::from_utf8(exported.stderr)
+            .unwrap()
+            .contains("canonical absolute")
+    );
     server.stop().await;
 }
 
@@ -449,7 +585,7 @@ async fn request_carries_only_task_text_and_ttl() {
     let text = String::from_utf8(output.stdout).unwrap();
     for expected in [
         "Rule review (pending confirmation)",
-        "Allow reading file contents when the path is \"/work/docs\" or a descendant",
+        "Allow reading file contents for SecCore subjects when the path is \"/work/docs\" or a descendant",
         "Read file contents of the current directory and subdirectories",
         "resource.path like",
         "Validated Cedar",

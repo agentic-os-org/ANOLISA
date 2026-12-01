@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use asc_intent::{
     COVERAGE_NOTE, HUMAN_GATE_NOTE, LAUNCH_VIEW_NOTE, PolicyError, ProposalContext, ProposalError,
     ProposalOutcome, RUNTIME_VIEW_NOTE, TaskInput, confirmation_gaps, human_gates,
-    launch_view_gaps, prepare_policy, prepare_task_policy, propose_task, requirement_coverage,
-    runtime_view_gaps,
+    launch_view_gaps, prepare_policy, prepare_task_candidate, prepare_task_policy, propose_task,
+    requirement_coverage, runtime_view_gaps,
 };
 use asc_model_client::provider::{ModelProvider, ProviderError};
 use serde_json::{Value, json};
@@ -114,8 +114,18 @@ when { context.input.cwd == "/work" };"#;
         assert!(notes(&candidate, HUMAN_GATE_NOTE)[0].contains(action));
         assert!(notes(&candidate, COVERAGE_NOTE)[0].contains("PDP (launch approval)"));
     }
-    let operation = PLAIN_SPAWN.replace("(principal,", "(principal is SecCore::Subject,");
-    assert!(!launch_view_gaps(&operation).unwrap().is_empty());
+    let operation = PLAIN_SPAWN
+        .replace("(principal,", "(principal is SecCore::Subject,")
+        .replace("forbid(", "@id(\"R1\")\nforbid(");
+    assert!(launch_view_gaps(&operation).unwrap().is_empty());
+    let coverage = requirement_coverage(&operation).unwrap();
+    let r1 = coverage.iter().find(|row| row.starts_with("R1 ")).unwrap();
+    assert!(r1.contains("AgentSight file protection"));
+    assert!(!r1.contains("PDP"));
+
+    let unsupported = r#"forbid(principal is SecCore::Subject, action == SecCore::Action::"file.read", resource is SecCore::File)
+when { resource.path == "/work/private" && context.input.program == "/bin/cat" };"#;
+    assert!(launch_view_gaps(unsupported).unwrap()[0].contains("runtime file-operation context"));
 }
 
 #[test]
@@ -123,7 +133,10 @@ fn compatibility_findings_preserve_the_cwd_restriction_without_a_retry() {
     let provider = Scripted::new(vec![Ok(body(CWD_SPAWN)), Ok(body(PLAIN_SPAWN))]);
     let candidate = proposed_candidate(&provider);
     assert_eq!(candidate["draft"]["policy"], CWD_SPAWN);
-    assert_eq!(candidate["artifact"]["text"], CWD_SPAWN);
+    assert_eq!(
+        candidate["artifact"]["text"],
+        prepare_task_candidate(CWD_SPAWN, None).unwrap().text
+    );
     assert!(launch_notes(&candidate).is_empty());
     assert_eq!(provider.payloads().len(), 1);
 }
@@ -132,7 +145,10 @@ fn compatibility_findings_preserve_the_cwd_restriction_without_a_retry() {
 fn a_clean_draft_is_not_retried() {
     let provider = Scripted::new(vec![Ok(body(PLAIN_SPAWN))]);
     let candidate = proposed_candidate(&provider);
-    assert_eq!(candidate["artifact"]["text"], PLAIN_SPAWN);
+    assert_eq!(
+        candidate["artifact"]["text"],
+        prepare_task_candidate(PLAIN_SPAWN, None).unwrap().text
+    );
     assert_eq!(provider.payloads().len(), 1);
 }
 
@@ -155,7 +171,13 @@ when {{ resource.path == "{}" }};"#,
     let linked = proposed_candidate(&provider);
     std::fs::remove_dir_all(&root).unwrap();
     let absent = proposed_candidate(&Scripted::new(vec![Ok(body(&policy))]));
-    assert_eq!(linked["artifact"]["text"], policy);
+    assert_eq!(linked["draft"]["policy"], policy);
+    assert!(
+        linked["artifact"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("principal is SecCore::Subject")
+    );
     assert_eq!(linked, absent);
     assert!(!linked.to_string().contains(target.to_str().unwrap()));
 }
@@ -173,12 +195,17 @@ when { resource.path == "/config" };"#;
     let provider = Scripted::new(vec![Ok(body(&policy))]);
     let candidate = proposed_candidate(&provider);
     assert_eq!(provider.payloads().len(), 1);
-    assert_eq!(candidate["artifact"]["text"], policy);
+    assert_eq!(
+        candidate["artifact"]["text"],
+        prepare_task_candidate(&policy, None).unwrap().text
+    );
     assert!(notes(&candidate, RUNTIME_VIEW_NOTE).is_empty());
     assert!(
         notes(&candidate, COVERAGE_NOTE)
             .iter()
-            .any(|note| note.contains("R3") && note.contains("AgentSight file protection"))
+            .flat_map(|note| note.lines())
+            .any(|line| line.trim().starts_with("2  #2  ")
+                && line.contains("AgentSight file protection"))
     );
 
     let unsupported = r#"@id("R4")
@@ -236,10 +263,18 @@ when { resource.path like "/*" };"#;
             .any(|row| row.contains("R1") && row.contains("#2 #4"))
     );
     assert!(coverage.iter().all(|row| row.contains("sandbox input")));
+    assert!(coverage.iter().all(|row| !row.contains("PDP")));
+    assert_eq!(
+        coverage
+            .iter()
+            .filter(|row| row.contains("AgentSight file protection"))
+            .count(),
+        1
+    );
     assert!(
         coverage
             .iter()
-            .all(|row| !row.contains("AgentSight") && !row.contains("PDP"))
+            .any(|row| row.contains("R2") && row.contains("AgentSight"))
     );
 }
 
@@ -267,10 +302,14 @@ fn network_coverage_distinguishes_sandbox_projection_from_launch_approval() {
         );
     }
     let bare = GATED_NETWORK.replace("principal is SecCore::Subject,", "principal,");
-    assert!(matches!(
-        prepare_task_policy(&bare),
-        Err(PolicyError::PrincipalHeaders)
-    ));
+    let candidate = proposed_candidate(&Scripted::new(vec![Ok(body(&bare))]));
+    assert!(
+        candidate["artifact"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("principal is SecCore::Subject")
+    );
+    assert!(notes(&candidate, HUMAN_GATE_NOTE)[0].contains("network.use"));
 }
 
 /// Writes everything under `out/`, as a task that only names `out/` in its goal would.
@@ -451,7 +490,7 @@ fn an_admitted_gate_travels_with_its_paths_and_message() {
     assert_eq!(provider.payloads().len(), 1);
     let gates = notes(&candidate, HUMAN_GATE_NOTE);
     assert!(gates[0].contains("before launching a command"));
-    assert!(gates[0].contains(r#"#2 @id("R2") /srv/demo/out -- Ask before writing to out/"#));
+    assert!(gates[0].contains(r#"#2 @id("2") /srv/demo/out -- Ask before writing to out/"#));
 }
 
 /// Requests approval before launching a command with network access.
@@ -477,13 +516,13 @@ fn a_whole_network_gate_needs_no_other_grant() {
     let gates = notes(&candidate, HUMAN_GATE_NOTE);
     assert_eq!(gates.len(), 1);
     assert!(
-        gates[0].contains("#1 @id(\"R2\") network.use -- Allow network access for this command?"),
+        gates[0].contains("#1 @id(\"1\") network.use -- Allow network access for this command?"),
         "{gates:?}"
     );
     let coverage = notes(&candidate, "COVERAGE:");
     assert_eq!(coverage.len(), 1);
     assert!(
-        coverage[0].ends_with("  R2  #1  PDP (launch approval)"),
+        coverage[0].ends_with("  1  #1  PDP (launch approval)"),
         "{coverage:?}"
     );
 }
@@ -517,12 +556,123 @@ fn a_rejected_draft_is_repaired_by_one_retry() {
         let Ok(ProposalOutcome::Candidate { candidate }) = outcome else {
             panic!("expected a candidate after the retry of {first}");
         };
-        assert_eq!(candidate.policy_text(), VALID);
+        assert_eq!(
+            candidate.policy_text(),
+            prepare_task_candidate(VALID, None).unwrap().text
+        );
         assert_eq!(payloads.len(), 2);
         assert!(!payloads[0].contains("The previous response failed local validation"));
         assert!(payloads[1].contains("The previous response failed local validation"));
         assert!(payloads[1].contains(reason), "{}", payloads[1]);
     }
+}
+
+#[test]
+fn task_launch_retries_when_the_model_grants_a_resolved_alias() {
+    let equality = r#"action == SecCore::Action::"process.spawn""#;
+    let action_list = r#"action in [SecCore::Action::"process.spawn"]"#;
+    let rule = |action: &str, clauses: &str| {
+        format!(
+            "permit(principal is SecCore::Subject, {action}, resource is SecCore::Process) {clauses};"
+        )
+    };
+    let canonical = rule(equality, r#"when { resource.program == "/bin/sh" }"#);
+    let resolved = r#"when { resource.resolved_program == "/usr/bin/dash" }"#;
+    for (action, clauses) in [
+        (equality, resolved),
+        (action_list, resolved),
+        ("action", resolved),
+        (
+            equality,
+            r#"unless { resource.resolved_program != "/usr/bin/dash" }"#,
+        ),
+        (
+            equality,
+            r#"when { resource.program == "/bin/sh" || resource.resolved_program == "/usr/bin/dash" }"#,
+        ),
+        (
+            equality,
+            r#"unless { resource.program != "/bin/sh" && resource.resolved_program != "/usr/bin/dash" }"#,
+        ),
+    ] {
+        let draft = rule(action, clauses);
+        assert!(
+            matches!(prepare_task_policy(&draft), Err(PolicyError::TaskProgram)),
+            "{draft}"
+        );
+        let (outcome, payloads) = try_responses(vec![Ok(body(&draft)), Ok(body(&canonical))]);
+        let Ok(ProposalOutcome::Candidate { candidate }) = outcome else {
+            panic!("expected a repaired task proposal for {draft}");
+        };
+        assert!(!candidate.policy_text().contains("resolved_program"));
+        assert_eq!(payloads.len(), 2);
+        assert!(payloads[1].contains("using resource.program"));
+    }
+}
+
+#[test]
+fn unresolved_task_requirements_get_one_recheck() {
+    let incomplete =
+        json!({"policy": VALID, "unresolved": ["unknown requirement from the model"]}).to_string();
+    for retry in [
+        Ok(body(VALID)),
+        Ok(incomplete.clone()),
+        Ok(body(SYNTAX)),
+        Err(ProviderError::Transport),
+    ] {
+        let recovered = retry.as_ref().is_ok_and(|value| value == &body(VALID));
+        let (outcome, payloads) = try_responses(vec![Ok(incomplete.clone()), retry]);
+        let Ok(ProposalOutcome::Candidate { candidate }) = outcome else {
+            panic!("expected an admitted draft for review");
+        };
+        assert_eq!(candidate.unresolved().is_empty(), recovered);
+        assert_eq!(payloads.len(), 2);
+        assert!(payloads[1].contains("recheck the outstanding requirements"));
+        assert!(!payloads[1].contains("unknown requirement from the model"));
+    }
+}
+
+#[test]
+fn bounded_normalization_matches_the_split_and_whole_read_forms() {
+    let read = r#"@id("L1")
+permit(principal, action == SecCore::Action::"file.read", resource is SecCore::File)
+when { resource.path == "/" || resource.path like "/*" };"#;
+    let excluded = read.replace(
+        r#"resource.path == "/" || resource.path like "/*""#,
+        r#"!(resource.path == "/safe/private" || resource.path like "/safe/private/*")"#,
+    );
+    let protection = r#"@id("L2")
+forbid(principal, action == SecCore::Action::"file.read", resource is SecCore::File)
+when { resource.path == "/safe/private" || resource.path like "/safe/private/*" };"#;
+    let write = r#"@id("L3")
+forbid(principal, action == SecCore::Action::"file.write", resource is SecCore::File)
+when { (resource.path == "/safe/private" || resource.path like "/safe/private/*")
+    && context.input.operation == SecCore::WriteOperation::"write" };"#;
+    let delete = write.replace(r#"::"write" }"#, r#"::"delete" }"#);
+    let grouped = write.replace(
+        r#"context.input.operation == SecCore::WriteOperation::"write""#,
+        r#"(context.input.operation == SecCore::WriteOperation::"delete" ||
+             context.input.operation == SecCore::WriteOperation::"write")"#,
+    );
+    let normalize = |text| {
+        asc_intent::prepare_task_candidate_with_source(
+        text, Some("example"), "Read the filesystem except private data.\nBlock reads of private data.\nBlock writes and deletions.",
+    ).unwrap().text
+    };
+    assert_eq!(
+        normalize(&format!("{read}\n{protection}\n{write}\n{delete}")),
+        normalize(&format!("{excluded}\n{protection}\n{grouped}")),
+    );
+    assert_eq!(prepare_task_policy(&excluded).unwrap().text, excluded);
+    let limited = protection.replace(
+        "resource.path like",
+        r#"resource.path == "/different" || resource.path like"#,
+    );
+    let differently_protected = format!("{excluded}\n{limited}");
+    assert_eq!(
+        prepare_task_policy(&differently_protected).unwrap().text,
+        differently_protected
+    );
 }
 
 #[test]

@@ -13,7 +13,10 @@ asc-model-client = { workspace = true }
 asc-pdp-runtime = { workspace = true }
 asc-policy-cedar = { workspace = true }
 asc-policy-translator-agentsight = { workspace = true }
+asc-policy-types = { workspace = true }
 cedar-policy = { workspace = true }
+cedar-policy-core = { workspace = true }
+cedar-policy-formatter = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

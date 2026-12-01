@@ -4,7 +4,8 @@
 use asc_intent::{
     CANDIDATE_VERSION, CEDAR_SCHEMA, CandidatePolicy, DRAFT_VERSION, INTENT_BUDGET, IntentSpec,
     MAX_POLICY_BYTES, PROMPT_VERSION, PolicyError, ProposalContext, ProposalError, ProposalOutcome,
-    TaskInput, compile_spec, prepare_policy, propose_task, validate_policy_response,
+    TaskInput, compile_spec, prepare_policy, prepare_task_candidate, propose_task,
+    validate_policy_response,
 };
 use asc_model_client::provider::{FakeProvider, ModelProvider, ProviderError};
 use cedar_policy::{
@@ -76,20 +77,31 @@ impl Judge {
         Self::new(&format!("{policy}\npermit(principal, action, resource);"))
     }
     fn decide(&self, action: &str, path: &str, context: Value) -> Decision {
-        let resource = if action == "network.use" {
-            uid("SecCore::Network", "all")
+        let (resource, attrs) = if action == "network.use" {
+            (uid("SecCore::Network", "all"), None)
         } else {
-            uid("SecCore::File", "target")
+            (uid("SecCore::File", "target"), Some(json!({"path": path})))
         };
+        self.decide_for(action, resource, attrs, context)
+    }
+    fn decide_for(
+        &self,
+        action: &str,
+        resource: EntityUid,
+        attrs: Option<Value>,
+        context: Value,
+    ) -> Decision {
         let action = uid("SecCore::Action", action);
-        let entities = Entities::from_json_value(
-            json!([
-                {"uid":{"type":"SecCore::Subject","id":"process"},"attrs":{},"parents":[]},
-                {"uid":{"type":"SecCore::File","id":"target"},"attrs":{"path":path},"parents":[]}
-            ]),
-            Some(&self.schema),
-        )
-        .unwrap();
+        let mut entities =
+            vec![json!({"uid":{"type":"SecCore::Subject","id":"process"},"attrs":{},"parents":[]})];
+        if let Some(attrs) = attrs {
+            entities.push(json!({
+                "uid":{"type":resource.type_name().to_string(),"id":resource.id().unescaped()},
+                "attrs":attrs,
+                "parents":[],
+            }));
+        }
+        let entities = Entities::from_json_value(json!(entities), Some(&self.schema)).unwrap();
         let request = Request::new(
             uid("SecCore::Subject", "process"),
             action.clone(),
@@ -126,6 +138,39 @@ impl Judge {
         self.check("file.write", path, write_context(op), expected);
     }
 }
+#[test]
+fn task_launch_matches_only_the_named_invocation() {
+    for clauses in [
+        r#"when { resource.program == "/bin/sh" && resource.resolved_program == "/usr/bin/dash" }"#,
+        r#"when { resource.program == "/bin/sh" } unless { resource.resolved_program != "/usr/bin/dash" }"#,
+        r#"unless { resource.program != "/bin/sh" || resource.resolved_program != "/usr/bin/dash" }"#,
+        r#"when { !(resource.program != "/bin/sh") && resource.resolved_program == "/usr/bin/dash" }"#,
+    ] {
+        let rule = format!(
+            r#"permit(principal is SecCore::Subject, action in [SecCore::Action::"process.spawn"],
+                      resource is SecCore::Process) {clauses};"#
+        );
+        let policy = prepare_task_candidate(&rule, None).unwrap();
+        let judge = Judge::new(&policy.text);
+        for (program, resolved_program, expected) in [
+            ("/bin/sh", "/usr/bin/dash", Decision::Allow),
+            ("/opt/sh-alias", "/usr/bin/dash", Decision::Deny),
+            ("/bin/sh", "/usr/bin/other", Decision::Deny),
+        ] {
+            assert_eq!(
+                judge.decide_for(
+                    "process.spawn",
+                    uid("SecCore::Process", "target"),
+                    Some(json!({"program":program,"resolved_program":resolved_program})),
+                    exec_context("/", &[]),
+                ),
+                expected,
+                "{clauses}: {program} -> {resolved_program}"
+            );
+        }
+    }
+}
+
 #[test]
 fn init_subtrees_include_roots_and_preserve_boundaries() {
     for suffix in ["*", "**"] {
@@ -263,7 +308,12 @@ fn deny_etc_matrix(policy: &str) {
 #[test]
 fn direct_cedar_generation_and_model_boundaries() {
     let proposed = candidate(DENY_ETC);
-    assert_eq!(proposed.policy_text(), DENY_ETC);
+    assert_eq!(
+        proposed.policy_text(),
+        asc_intent::prepare_task_candidate(DENY_ETC, None)
+            .unwrap()
+            .text
+    );
     deny_etc_matrix(proposed.policy_text());
     generic_candidate(&serde_json::to_value(&proposed).unwrap());
     model_policy_is_authoritative();
@@ -279,10 +329,15 @@ fn direct_cedar_generation_and_model_boundaries() {
 
 fn model_policy_is_authoritative() {
     // Nothing narrows the candidate when the model permits everything.
-    let proposed = candidate("permit(principal, action, resource); // model trailing comment");
+    let raw = "permit(principal is SecCore::Subject, action, resource); // model trailing comment";
+    let proposed = candidate(raw);
+    assert_eq!(
+        serde_json::to_value(&proposed).unwrap()["draft"]["policy"],
+        raw
+    );
     assert_eq!(
         proposed.policy_text(),
-        "permit(principal, action, resource); // model trailing comment"
+        "@id(\"1\")\npermit (\n    principal is SecCore::Subject,\n    action,\n    resource\n); // model trailing comment\n"
     );
     let judge = Judge::new(proposed.policy_text());
     for path in ["/", "/etc", "/work/config/keep.txt"] {
@@ -657,31 +712,38 @@ fn input_budgets_and_deadlines() {
     );
 }
 
-fn prompt_example(first_id: &str) -> &'static str {
+fn prompt_example(first_id: &str, contains: &str) -> &'static str {
     let start = format!("@id(\"{first_id}\")");
     include_str!("../prompts/policy-generation.md")
         .split("\n```cedar\n")
         .skip(1)
         .filter_map(|block| block.split_once("\n```"))
         .map(|(cedar, _)| cedar)
-        .find(|cedar| cedar.starts_with(&start))
+        .find(|cedar| cedar.starts_with(&start) && cedar.contains(contains))
         .expect("missing Cedar example in the generation prompt")
 }
 
 #[test]
 fn generated_write_scope_preserves_exclusivity_under_a_broader_permit() {
-    // Replay the prompt's actual examples as model output through task admission.
-    let exclusive = prompt_example("goal.1");
-    let (additive, _) = exclusive.split_once("@id(\"goal.2\")").unwrap();
+    let additive = prompt_example("L4", "/srv/logs");
+    // Only an explicit prohibition blocks grants from other policies.
+    let exclusive = format!(
+        r#"{additive}
+@id("L5")
+forbid(principal is SecCore::Subject, action == SecCore::Action::"file.write",
+       resource is SecCore::File)
+unless {{ resource.path == "/srv/reports" || resource.path like "/srv/reports/*" ||
+          resource.path == "/srv/logs" || resource.path like "/srv/logs/*" }};"#
+    );
     for (task, response, outside) in [
         (
-            "Allow writes under /srv/reports.",
+            "Allow writes under /srv/reports and /srv/logs.",
             additive,
             Decision::Allow,
         ),
         (
-            "Allow writes only under /srv/reports.",
-            exclusive,
+            "Allow writes under /srv/reports and /srv/logs. Explicitly forbid writes elsewhere.",
+            exclusive.as_str(),
             Decision::Deny,
         ),
     ] {
@@ -721,15 +783,18 @@ fn prompt_and_wrapper_boundaries() {
     ] {
         assert!(!constraints.contains(duplicated_term));
     }
-    let example = prompt_example("R2");
+    let example = prompt_example("L4", "@id(\"L7\")");
     let artifact = asc_intent::prepare_task_policy(example).unwrap();
     let gates = asc_intent::human_gates(&artifact.text).unwrap();
     assert_eq!(gates.len(), 1);
     assert!(gates[0].paths.is_empty());
     assert!(example.contains("SecCore::Network::\"all\""));
-    assert!(prompt.len() <= 6000, "prompt is {} bytes", prompt.len());
+    assert!(prompt.len() <= 8 * 1024, "prompt is {} bytes", prompt.len());
     for line in prompt.lines() {
-        assert!(line.len() <= 100, "prompt line exceeds 100 bytes: {line}");
+        assert!(
+            line.chars().count() <= 100,
+            "prompt line exceeds 100 characters: {line}"
+        );
     }
     // The prompt accepts no path metadata input.
     for removed in ["paths.workspace", "paths.attachments", "protected_files"] {

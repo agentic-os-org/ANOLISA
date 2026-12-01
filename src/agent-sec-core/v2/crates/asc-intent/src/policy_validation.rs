@@ -1,5 +1,11 @@
 //! Validates model-generated Cedar against the shared schema and task or command constraints.
 
+use asc_pdp_runtime::{PdpError, PdpRuntime};
+use asc_policy_cedar::selection::{ValidatedPolicy, ValidatedStatement};
+use asc_policy_types::{
+    cedar::CedarPolicySource,
+    identifiers::{ResourceId, Revision},
+};
 use cedar_policy::{
     ActionConstraint, PolicySet, PrincipalConstraint, Schema, ValidationMode, ValidationWarning,
     Validator,
@@ -7,6 +13,7 @@ use cedar_policy::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
+use std::collections::BTreeSet;
 use std::str::FromStr as _;
 use thiserror::Error;
 
@@ -58,10 +65,16 @@ pub enum PolicyError {
     #[error("policy contains unsupported templates, identity references or annotations")]
     UnsupportedPolicy,
     /// Task rules cannot be published together with mixed principal headers.
-    #[error(
-        "use consistent principal headers across all statements; launch approval requires principal is SecCore::Subject on every statement"
-    )]
+    #[error("use consistent principal headers across all statements")]
     PrincipalHeaders,
+    /// A task launch permit that matches a resolved path must also name the invocation.
+    #[error(
+        "match task launch paths using resource.program; use resource.resolved_program only as an additional restriction on the named invocation"
+    )]
+    TaskProgram,
+    /// The requested agent category is empty or unsafe to display.
+    #[error("agent type must be a nonempty name without control characters")]
+    AgentType,
     /// A confirmation annotation is outside the one contract a task permit may carry.
     #[error(
         "advice must be a single escalation with a message, on a permit whose paths the policy \
@@ -118,7 +131,68 @@ pub(crate) fn prepare_command_policy(
 /// # Errors
 /// Rejects invalid Cedar, paths, unsupported policy features and malformed confirmation advice.
 pub fn prepare_task_policy(model_text: &str) -> Result<Artifact, PolicyError> {
-    prepare(model_text, &parse(model_text)?, true)
+    let policies = parse(model_text)?;
+    let mut artifact = prepare(model_text, &policies, true)?;
+    let text = crate::task_normalization::normalize(model_text, &policies)?;
+    if text != model_text {
+        parse(&text)?;
+        artifact.text = text;
+    }
+    Ok(artifact)
+}
+
+/// Validates an optional task deployment target before model work.
+///
+/// # Errors
+/// Rejects empty names and names containing control characters.
+pub fn validate_task_agent_type(name: &str) -> Result<(), PolicyError> {
+    if name.trim().is_empty() || name.chars().any(char::is_control) {
+        return Err(PolicyError::AgentType);
+    }
+    Ok(())
+}
+
+/// Rebuilds the generated artifact from the model draft and the caller's agent target.
+///
+/// # Errors
+/// Rejects invalid drafts, invalid agent names or an oversized policy.
+pub fn prepare_task_candidate(
+    model_text: &str,
+    agent_type: Option<&str>,
+) -> Result<Artifact, PolicyError> {
+    render_task_artifact(&prepare_task_policy(model_text)?, agent_type, None)
+}
+
+/// Rebuilds a task artifact with source-line comments from the original task text.
+///
+/// # Errors
+/// Rejects invalid drafts, invalid agent names or an oversized policy.
+pub fn prepare_task_candidate_with_source(
+    model_text: &str,
+    agent_type: Option<&str>,
+    task: &str,
+) -> Result<Artifact, PolicyError> {
+    render_task_artifact(&prepare_task_policy(model_text)?, agent_type, Some(task))
+}
+
+pub(crate) fn render_task_artifact(
+    draft: &Artifact,
+    agent_type: Option<&str>,
+    task: Option<&str>,
+) -> Result<Artifact, PolicyError> {
+    if let Some(name) = agent_type {
+        validate_task_agent_type(name)?;
+    }
+    let text = crate::render_task_policy(&draft.text, agent_type, task)
+        .map_err(|_| PolicyError::Validation)?;
+    if text.len() > MAX_POLICY_BYTES {
+        return Err(PolicyError::TooLarge);
+    }
+    Ok(Artifact {
+        text,
+        language: draft.language.clone(),
+        schema_sha256: draft.schema_sha256.clone(),
+    })
 }
 
 /// Shared admission; `confirmations` decides whether an escalation advice is within contract.
@@ -151,15 +225,8 @@ fn prepare(
         check_entity_references(&est)?;
     }
     if confirmations {
-        let eligible = asc_policy_cedar::request_policy_headers(policies)
+        asc_policy_cedar::request_policy_headers(policies)
             .map_err(|_| PolicyError::PrincipalHeaders)?;
-        if !eligible
-            && policies
-                .policies()
-                .any(|policy| policy.annotation("advice").is_some())
-        {
-            return Err(PolicyError::PrincipalHeaders);
-        }
     }
     let (schema, _) =
         Schema::from_cedarschema_str(CEDAR_SCHEMA).map_err(|_| PolicyError::Validation)?;
@@ -186,20 +253,71 @@ pub(crate) struct ConsumerReview {
     pub(crate) coverage: Vec<String>,
 }
 
+fn review_launch_statements(text: &str) -> Result<BTreeSet<String>, PdpError> {
+    let source = CedarPolicySource {
+        schema: asc_policy_cedar::schema::embedded_reference(),
+        text: text.to_owned(),
+    };
+    let parsed = ValidatedPolicy::parse(&source)?;
+    parsed.request_eligible.map_err(PdpError::Configuration)?;
+    let policy_id = ResourceId::new("intent-preview")
+        .map_err(|error| PdpError::Configuration(error.to_string()))?;
+    let revision = Revision::new(1).map_err(|error| PdpError::Configuration(error.to_string()))?;
+    let (statements, selections): (Vec<_>, Vec<_>) = parsed
+        .statements
+        .iter()
+        .map(|rule| {
+            let statement = ValidatedStatement {
+                policy_id: &policy_id,
+                revision,
+                schema: &source.schema,
+                rule,
+            };
+            let selection = asc_pdp_runtime::selection::select(&statement);
+            (statement, selection)
+        })
+        .unzip();
+    PdpRuntime::from_selected(
+        policy_id.to_string(),
+        statements.into_iter().zip(&selections),
+    )?;
+    Ok(selections
+        .into_iter()
+        .filter(|choice| choice.selected.is_selected())
+        .map(|choice| choice.source.statement_id)
+        .collect())
+}
+
 pub(crate) fn consumer_review(text: &str) -> Result<ConsumerReview, PolicyError> {
     let policies = parse(text)?;
     let eligible = asc_policy_cedar::request_policy_headers(&policies)
         .map_err(|_| PolicyError::PrincipalHeaders)?;
     let mut launch = Vec::new();
-    if eligible && let Err(error) = asc_pdp_runtime::validate_os_policy_regions(&policies) {
-        launch.push(error.to_string());
+    let mut launch_statements = BTreeSet::new();
+    if eligible {
+        match review_launch_statements(text) {
+            Ok(statements) => launch_statements = statements,
+            Err(error) => launch.push(error.to_string()),
+        }
     }
 
     let syntax = policies
         .clone()
         .try_into_pst()
         .map_err(|_| PolicyError::Encoding)?;
-    let files = asc_policy_cedar::project_pst(&syntax, asc_policy_cedar::PolicyDomain::File);
+    // AgentSight carries the file denials of this view; a grant alone authorizes requests
+    // elsewhere, so a view without a forbid raises no file-protection result.
+    let files = asc_policy_cedar::project_pst(&syntax, asc_policy_cedar::PolicyDomain::File)
+        .map(|view| cedar_policy::pst::PolicySet {
+            policies: view
+                .policies
+                .into_iter()
+                .filter(|(_, rule)| rule.body().effect == cedar_policy::pst::Effect::Forbid)
+                .collect(),
+            templates: view.templates,
+            template_links: view.template_links,
+        })
+        .filter(|view| !view.policies.is_empty());
     let mut protection = Vec::new();
     if let Some(files) = &files
         && let Err(error) = asc_policy_translator_agentsight::validate_file_protection(files)
@@ -222,7 +340,7 @@ pub(crate) fn consumer_review(text: &str) -> Result<ConsumerReview, PolicyError>
                 "sandbox input (projection required)"
             });
         }
-        if eligible && launch.is_empty() {
+        if launch_statements.contains::<str>(policy.id().as_ref()) {
             consumers.push(if policy.annotation("advice").is_some() {
                 "PDP (launch approval)"
             } else {
