@@ -567,6 +567,55 @@ fn parent_reference_uses_same_database_namespace() {
     assert_eq!(doc["extra"]["hermes_parent_session_id"], "parent-001");
 }
 
+#[test]
+fn hermes_child_is_discoverable_from_collected_parent() {
+    let base = tmp_dir("subagent-link");
+    let writer = create_hermes_db(&base);
+    let child_original_id = "agent-run-child-link-0001";
+    writer
+        .execute(
+            "INSERT INTO sessions (id, source, model, parent_session_id, started_at)
+             VALUES (?1, 'hermes', 'claude-sonnet', ?2, 1781517605.0)",
+            params![child_original_id, SESSION_ID],
+        )
+        .unwrap();
+    writer
+        .execute(
+            "INSERT INTO messages (session_id, role, content, timestamp)
+             VALUES (?1, 'user', 'Inspect the parser.', 1781517605.0)",
+            params![child_original_id],
+        )
+        .unwrap();
+
+    let store = TrajectoryStore::new_with_path(&base.join("trajectories.db")).unwrap();
+    let outcome = hermes::collect_database(&store, &base.join("state.db"), 0).unwrap();
+    assert_eq!(outcome.ingested, 2);
+
+    let parent_id = stored_id(&base, SESSION_ID);
+    let child_id = stored_id(&base, child_original_id);
+    let child_payload = store.get_atif_json(&child_id).unwrap().unwrap();
+    assert_eq!(
+        store.get_subagent_atif_jsons(&parent_id).unwrap(),
+        vec![child_payload.clone()]
+    );
+    assert_eq!(
+        store.get_captured_session_subagents(&parent_id).unwrap(),
+        vec![child_payload]
+    );
+
+    let summaries = store.list_summaries(None, None, None, 10).unwrap();
+    let child = summaries
+        .iter()
+        .find(|summary| summary.session_id == child_id)
+        .unwrap();
+    let child = serde_json::to_value(child).unwrap();
+    assert_eq!(child["parent_session_id"], parent_id);
+
+    drop(store);
+    drop(writer);
+    std::fs::remove_dir_all(base).unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 fn database_symlink_aliases_share_one_identity() {
