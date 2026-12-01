@@ -12,7 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import shlex
 import subprocess
+import sys
 from pathlib import Path
 
 from swe_runner.run.workspace.git import get_git_revision
@@ -204,3 +206,62 @@ class TestExtractPatch:
         assert "Binary files" not in result
         assert "asset.bin" not in result
         assert "+print('new')" in result
+
+    @staticmethod
+    def _configure_utf16_textconv(repo: Path) -> bytes:
+        original_bytes = "line one\n".encode("utf-16")
+        (repo / ".gitattributes").write_text("*.utf16 diff=utf16\n", encoding="utf-8")
+        (repo / "note.utf16").write_bytes(original_bytes)
+        _run_git(repo, "add", ".gitattributes", "note.utf16")
+        _run_git(repo, "commit", "-m", "add utf16 fixture")
+
+        driver = repo / ".git" / "utf16_textconv.py"
+        driver.write_text(
+            "from pathlib import Path\nimport sys\nsys.stdout.write(Path(sys.argv[1]).read_bytes().decode('utf-16'))\n",
+            encoding="utf-8",
+        )
+        textconv_cmd = f"{shlex.quote(Path(sys.executable).as_posix())} {shlex.quote(driver.as_posix())}"
+        _run_git(repo, "config", "diff.utf16.textconv", textconv_cmd)
+        return original_bytes
+
+    def test_extract_patch_ignores_textconv_for_binary_only_utf16_edit(self, tmp_path: Path) -> None:
+        repo = tmp_path / "repo"
+        _init_repo(repo)
+        self._configure_utf16_textconv(repo)
+        base_revision = get_git_revision(repo)
+        assert base_revision is not None
+
+        (repo / "note.utf16").write_bytes("line one\nline two\n".encode("utf-16"))
+
+        ordinary_diff = _run_git(repo, "diff").stdout
+        assert "+line two" in ordinary_diff
+        assert extract_patch(work_dir=repo, base_revision=base_revision) is None
+
+    def test_extract_patch_ignores_textconv_for_mixed_utf16_and_source_edit(self, tmp_path: Path) -> None:
+        repo = tmp_path / "repo"
+        _init_repo(repo)
+        original_bytes = self._configure_utf16_textconv(repo)
+        base_revision = get_git_revision(repo)
+        assert base_revision is not None
+
+        (repo / "note.utf16").write_bytes("line one\nline two\n".encode("utf-16"))
+        (repo / "foo.py").write_text("print('new')\n", encoding="utf-8")
+
+        ordinary_diff = _run_git(repo, "diff").stdout
+        assert "+line two" in ordinary_diff
+
+        patch = extract_patch(work_dir=repo, base_revision=base_revision)
+        assert patch is not None
+        assert "+print('new')" in patch
+        assert "note.utf16" not in patch
+        assert "line two" not in patch
+
+        clean_checkout = tmp_path / "clean"
+        subprocess.run(["git", "clone", str(repo), str(clean_checkout)], capture_output=True, text=True, check=True)
+        _run_git(clean_checkout, "checkout", base_revision)
+        patch_file = tmp_path / "pred.patch"
+        patch_file.write_text(patch, encoding="utf-8", newline="\n")
+        _run_git(clean_checkout, "apply", str(patch_file))
+
+        assert (clean_checkout / "foo.py").read_text(encoding="utf-8") == "print('new')\n"
+        assert (clean_checkout / "note.utf16").read_bytes() == original_bytes
