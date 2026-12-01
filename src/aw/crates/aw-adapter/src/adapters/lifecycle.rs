@@ -77,6 +77,7 @@ pub(super) const QODER_SDK: &[&str] = &[
 ];
 
 pub(super) const CLAUDE_SDK: &[&str] = &[
+    "permission.request",
     "session.start",
     "session.end",
     "input.submit",

@@ -77,6 +77,11 @@ class ManagedTransport(Transport):
         # Let the CLI resolve inline/file, filesystem and managed source precedence.
         response = await query._send_control_request({"subtype": "get_settings"})
         settings = response.get("effective") if isinstance(response, dict) else None
+        if getattr(self.bridge, "approvals", None) and (
+            not isinstance(settings, dict) or settings.get("disableAllHooks") or settings.get("hooks")
+            or settings.get("allowManagedHooksOnly")
+        ):
+            raise CallbackFailure("Claude approvals require the installed SDK hooks")
         environment = settings.get("env", {}) if isinstance(settings, dict) else None
         if not isinstance(environment, dict) or any(
             not isinstance(key, str) or not isinstance(value, str)

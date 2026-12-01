@@ -12,7 +12,10 @@ from aw_sdk.task_scope import TaskScope
 PROFILE = {"adapter": "claude-sdk", "version": "resident-hooks/v1", "entrypoint": "sdk-worker"}
 
 
-def capabilities(input_enabled: bool) -> dict:
+APPROVAL_PROFILE = {**PROFILE, "version": "resident-approvals/0.2.88-2.1.161"}
+
+
+def capabilities(input_enabled: bool, interactive: bool = False) -> dict:
     """Capability ceiling installed by the resident Bridge for this worker."""
     events = {
         "session.start": ["observe"],
@@ -23,7 +26,10 @@ def capabilities(input_enabled: bool) -> dict:
     }
     if input_enabled:
         events = {"input.submit": ["observe", "block"], **events}
-    return {**PROFILE, "events": events}
+    if interactive:
+        events["tool.before"] = ["observe", "block", "ask"]
+        events["permission.request"] = ["observe", "block", "ask"]
+    return {**(APPROVAL_PROFILE if interactive else PROFILE), "events": events}
 
 
 def validate_routes(routes: dict) -> bool:
@@ -36,6 +42,10 @@ def validate_routes(routes: dict) -> bool:
 
 class SdkScope(TaskScope):
     """Resident Claude Scope carried by the public SDK Task."""
+
+    @property
+    def interactive(self) -> bool:
+        return self.instance.capabilities["version"] == APPROVAL_PROFILE["version"]
 
     async def invoke(self, hook: dict, payload: dict) -> tuple[int, bytes]:
         from .aw_scope import diagnostics

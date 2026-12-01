@@ -71,13 +71,14 @@ class Bridge:
         if not isinstance(hooks, list):
             raise ValueError("AW configuration requires hooks")
         for hook in hooks:
+            event = hook.get("event")
             if (
-                hook.get("event") not in {"session.start", "input.submit", "tool.before", "tool.after", "security.violation",
+                event not in {"session.start", "input.submit", "permission.request", "tool.before", "tool.after", "security.violation",
                                           "turn.stop", "session.end"}
                 or not isinstance(hook.get("step"), str)
                 or not hook["step"]
                 or hook.get("on_error") not in {"report", "block"}
-                or type(hook.get("replace_result")) is not bool
+                or (event != "permission.request" and type(hook.get("replace_result")) is not bool)
                 or type(hook.get("budget_ms")) is not int
                 or not 1 <= hook["budget_ms"] <= 55000
             ):
@@ -375,7 +376,7 @@ class Bridge:
                     safe_callbacks.append(checked)
                 safe_matchers.append(replace(matcher, hooks=safe_callbacks))
             hooks["PreToolUse"] = safe_matchers
-        if any(hook["replace_result"] for hook in self.config["hooks"]):
+        if any(hook.get("replace_result") for hook in self.config["hooks"]):
             matchers = []
             for matcher in hooks.get("PostToolUse", []):
                 callbacks = []

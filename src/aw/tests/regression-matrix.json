@@ -1312,6 +1312,10 @@
       "target": "aw-adapter/lib/aw_adapter",
       "test": "adapters::qoder_sdk::lifecycle_tests::session_callbacks_preserve_the_native_session_end_reason"
     },
+    "claude-resident-approvals": {
+      "target": "aw-adapter/lib/aw_adapter",
+      "test": "adapters::claude_sdk::tests::approvals_require_the_pinned_resident_profile"
+    },
     "claude-sdk-lifecycle-hooks": {
       "target": "aw-adapter/lib/aw_adapter",
       "test": "adapters::claude_sdk::tests::stop_uses_native_session_and_the_active_sdk_turn"
@@ -1439,6 +1443,14 @@
       ]
     },
     "claude-sdk": {
+      "approval_profiles": {
+        "claude-resident-approvals": {
+          "version": "Python 0.2.88 / CLI 2.1.161",
+          "tool": "bash",
+          "events": ["permission.request", "tool.before"],
+          "cases": ["claude-resident-approvals"]
+        }
+      },
       "events": {
         "tool.before": {
           "observe": [
