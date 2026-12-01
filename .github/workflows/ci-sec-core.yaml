@@ -487,7 +487,7 @@ jobs:
       - name: Install strict sandbox dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libc6-dev meson ninja-build pkg-config libcap-dev libseccomp-dev
+          sudo apt-get install -y libc6-dev meson ninja-build pkg-config libcap-dev libseccomp-dev nftables
           git clone --depth 1 --branch v0.10.0 https://github.com/containers/bubblewrap.git /tmp/asc-bubblewrap
           meson setup /tmp/asc-bubblewrap/build /tmp/asc-bubblewrap -Dman=disabled
           ninja -C /tmp/asc-bubblewrap/build
@@ -532,6 +532,13 @@ jobs:
       - name: Verify Cedar authorization and Cosh sandbox lifecycle
         working-directory: src/agent-sec-core
         run: ASC_SANDBOX_INTEGRATION=1 ASC_SANDBOX_HELPER="$PWD/linux-sandbox/target/debug/linux-sandbox" make test-authorized-sandbox-coverage
+      - name: Verify unified Cedar policy translation through agent-sec-cli
+        working-directory: src/agent-sec-core
+        run: |
+          # Reuse the instrumented binaries from the preceding step.
+          sudo bash tests/e2e/intent-policy-enforcement/policy_translation_cli.sh \
+            "$PWD/v2/target/llvm-cov-target/debug" \
+            "$PWD/v2/fixtures/reconciliation/task-policy.cedar"
       - name: Verify host cgroups and private credential files
         working-directory: src/agent-sec-core/v2
         run: |
