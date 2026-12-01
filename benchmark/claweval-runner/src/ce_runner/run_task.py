@@ -256,6 +256,7 @@ def run_single(args):
         task_id, exec_result["session_file"], task_yaml, trace_dir, judge_config,
         env_snapshot_path=exec_result.get("env_snapshot_path"),
         session_id=exec_result.get("session_id", ""),
+        audit_data_path=exec_result.get("audit_data_path") or None,
     )
     cleanup_config(skip_dirs=skip_cleanup_dirs)
     atexit.unregister(_emergency_cleanup)
