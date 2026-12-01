@@ -335,9 +335,36 @@ pub(crate) struct UsageFoldState {
     pub locked_input: bool,
     pub locked_cache_creation: bool,
     pub locked_cache_read: bool,
+    pub framed_provider: bool,
+    pub response_model: Option<String>,
 }
 
 impl UsageFoldState {
+    /// Capture non-usage metadata (such as Gemini's `modelVersion`) from a
+    /// parsed SSE JSON chunk so a later usage-only chunk preserves the server's
+    /// explicit model version instead of falling back to a URL alias.
+    pub(crate) fn note_event_metadata(&mut self, event: &serde_json::Value) {
+        if let Some(version) = event
+            .get("modelVersion")
+            .and_then(serde_json::Value::as_str)
+            .filter(|version| !version.is_empty())
+        {
+            self.response_model = Some(version.to_string());
+        }
+    }
+
+    /// Finalize folded usage, applying any chunk-level response model version
+    /// observed outside the usage-bearing chunk.
+    pub(crate) fn into_usage(mut self) -> Option<TokenUsage> {
+        let mut usage = self.usage?;
+        if usage.model.as_deref().unwrap_or_default().is_empty() {
+            if let Some(model) = self.response_model.take() {
+                usage.model = Some(model);
+            }
+        }
+        Some(usage)
+    }
+
     /// Merge a parsed `TokenUsage` snapshot without locking any authoritative
     /// `message_delta` fields, preserving already-locked input/cache values.
     pub(crate) fn merge_unframed(&mut self, next: TokenUsage) {
@@ -359,7 +386,7 @@ impl UsageFoldState {
             cur.cache_read_input_tokens =
                 max_opt(cur.cache_read_input_tokens, next.cache_read_input_tokens);
         }
-        if cur.model.is_none() {
+        if cur.model.as_deref().unwrap_or_default().is_empty() {
             cur.model = next.model;
         }
         if cur.provider == LLMProvider::Unknown {
@@ -369,7 +396,15 @@ impl UsageFoldState {
 
     /// Merge one parsed usage snapshot together with its source JSON event.
     pub(crate) fn merge_from_event(&mut self, next: TokenUsage, event: &serde_json::Value) {
+        let framed_provider = next.provider;
+        self.note_event_metadata(event);
         self.merge_unframed(next);
+        if framed_provider != LLMProvider::Unknown && !self.framed_provider {
+            if let Some(cur) = &mut self.usage {
+                cur.provider = framed_provider;
+            }
+            self.framed_provider = true;
+        }
         if event.get("type").and_then(serde_json::Value::as_str) != Some("message_delta") {
             return;
         }

@@ -1038,3 +1038,444 @@ fn capped_prefix_continuation_does_not_override_authoritative_message_delta() {
         }
     }
 }
+
+#[test]
+fn delivery_recovers_truncated_sse_event_usage_across_http1_and_http2() {
+    use crate::ConnectionId;
+    use crate::aggregator::{Http2Stream, StreamId};
+    use crate::parser::http2::{Http2FrameType, ParsedHttp2Frame};
+    use crate::parser::sse::ParsedSseEvent;
+    use std::rc::Rc;
+
+    let raw_sse_event = |payload: &[u8]| {
+        let ssl = Rc::new(SslEvent {
+            source: 0,
+            timestamp_ns: 1_000,
+            delta_ns: 0,
+            pid: std::process::id(),
+            tid: 1,
+            uid: 0,
+            len: payload.len() as u32,
+            rw: 0,
+            comm: "fixture".into(),
+            buf: payload.to_vec(),
+            is_handshake: false,
+            ssl_ptr: 1,
+        });
+        ParsedSseEvent::new(None, None, None, 0, payload.len(), ssl)
+    };
+
+    let token_from = |results: &[AnalysisResult]| {
+        results
+            .iter()
+            .find_map(|r| match r {
+                AnalysisResult::Token(t) => Some(t.clone()),
+                _ => None,
+            })
+            .expect("expected Token result")
+    };
+
+    let analyzer = Analyzer::new();
+
+    // 1. OpenAI Responses API: truncated terminal response.completed inside sse_events with no
+    //    sse_continuation_bytes (e.g., compact capture or post-1 MiB continuation cap).
+    let mut responses_result = captured(
+        "/v1/responses",
+        json!({"model":"gpt-4.1","stream":true,"input":"hello"}),
+        json!([]),
+        true,
+    );
+    if let AggregatedResult::SseComplete(pair) = &mut responses_result {
+        pair.response.sse_continuation_bytes = None;
+        pair.response.sse_events = vec![raw_sse_event(
+            br#"{"type":"response.completed","response":{"usage":{"input_tokens":140,"output_tokens":23,"total_tokens":163"#,
+        )];
+    }
+
+    // 2. Anthropic: valid message_start followed by truncated message_delta inside sse_events
+    //    with no sse_continuation_bytes.
+    let mut anthropic_result = captured(
+        "/v1/messages",
+        json!({"model":"claude-sonnet-4","max_tokens":100,"messages":[{"role":"user","content":"hello"}]}),
+        json!([
+            {"type":"message_start","message":{"id":"trunc-anthropic","role":"assistant","model":"claude-sonnet-4","content":[],"usage":{"input_tokens":10,"cache_creation_input_tokens":0,"cache_read_input_tokens":50,"output_tokens":1}}},
+            {"type":"content_block_start","index":0,"content_block":{"type":"text","text":"hi"}}
+        ]),
+        true,
+    );
+    if let AggregatedResult::SseComplete(pair) = &mut anthropic_result {
+        pair.response.sse_continuation_bytes = None;
+        pair.response.sse_events.push(raw_sse_event(
+            br#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":42"#,
+        ));
+    }
+
+    // 3. HTTP/2 Gemini stream with reduced_sse_events ending in a truncated usageMetadata chunk
+    //    and no "model" field in the request body (model lives only in the URL path).
+    let h2_req_bytes = br#"{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}"#;
+    let h2_req_ssl = Rc::new(SslEvent {
+        source: 0,
+        timestamp_ns: 900,
+        delta_ns: 0,
+        pid: std::process::id(),
+        tid: 1,
+        uid: 0,
+        len: h2_req_bytes.len() as u32,
+        rw: 1,
+        comm: "fixture".into(),
+        buf: h2_req_bytes.to_vec(),
+        is_handshake: false,
+        ssl_ptr: 9,
+    });
+    let h2_resp_ssl = Rc::new(SslEvent {
+        source: 0,
+        timestamp_ns: 1_000,
+        delta_ns: 0,
+        pid: std::process::id(),
+        tid: 1,
+        uid: 0,
+        len: 0,
+        rw: 0,
+        comm: "fixture".into(),
+        buf: Vec::new(),
+        is_handshake: false,
+        ssl_ptr: 9,
+    });
+    let mut h2_stream = Http2Stream::new(
+        StreamId {
+            connection_id: ConnectionId {
+                pid: std::process::id(),
+                ssl_ptr: 9,
+            },
+            stream_id: 1,
+        },
+        900,
+    );
+    h2_stream.request_headers = Some(ParsedHttp2Frame {
+        frame_type: Http2FrameType::Headers,
+        flags: 0x4,
+        stream_id: 1,
+        payload_offset: 0,
+        payload_len: 0,
+        source_event: Rc::clone(&h2_req_ssl),
+    });
+    h2_stream.decoded_request_headers = Some(vec![
+        (":method".to_string(), "POST".to_string()),
+        (
+            ":path".to_string(),
+            "/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse".to_string(),
+        ),
+        ("content-type".to_string(), "application/json".to_string()),
+    ]);
+    h2_stream.request_data_frames.push(ParsedHttp2Frame {
+        frame_type: Http2FrameType::Data,
+        flags: 0x1,
+        stream_id: 1,
+        payload_offset: 0,
+        payload_len: h2_req_bytes.len(),
+        source_event: h2_req_ssl,
+    });
+    h2_stream.response_headers = Some(ParsedHttp2Frame {
+        frame_type: Http2FrameType::Headers,
+        flags: 0x4,
+        stream_id: 1,
+        payload_offset: 0,
+        payload_len: 0,
+        source_event: Rc::clone(&h2_resp_ssl),
+    });
+    h2_stream.decoded_response_headers = Some(vec![
+        (":status".to_string(), "200".to_string()),
+        ("content-type".to_string(), "text/event-stream".to_string()),
+    ]);
+    h2_stream.reduced_sse_events = Some(vec![
+        ParsedSseEvent::from_json(
+            None,
+            None,
+            None,
+            json!({"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]},"index":0}]}),
+            (*h2_resp_ssl).clone(),
+        ),
+        raw_sse_event(
+            br#"{"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":88,"candidatesTokenCount":12,"thoughtsTokenCount":5"#,
+        ),
+    ]);
+    h2_stream.request_complete = true;
+    h2_stream.response_complete = true;
+    h2_stream.end_timestamp_ns = 1_100;
+    let h2_gemini_result = AggregatedResult::Http2StreamComplete(h2_stream);
+
+    // 4. Truncated Anthropic message_start (missing cache keys, so partial scan
+    //    guesses OpenAI) followed by a valid framed message_delta carrying
+    //    Anthropic cache counters: framed provider must override the partial
+    //    guess so total_tokens includes Anthropic cache billing.
+    let mut anthropic_partial_start = captured(
+        "/v1/messages",
+        json!({"model":"claude-sonnet-4","max_tokens":100,"messages":[{"role":"user","content":"hello"}]}),
+        json!([
+            {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":12,"cache_creation_input_tokens":8,"cache_read_input_tokens":500,"output_tokens":20}}
+        ]),
+        true,
+    );
+    if let AggregatedResult::SseComplete(pair) = &mut anthropic_partial_start {
+        pair.response.sse_continuation_bytes = None;
+        pair.response.sse_events.insert(
+            0,
+            raw_sse_event(
+                br#"{"type":"message_start","message":{"id":"partial-start","usage":{"input_tokens":12,"output_tokens":1"#,
+            ),
+        );
+    }
+
+    // 5. Truncated SSE event cut mid-UTF-8 multibyte character after complete
+    //    ASCII usage counters: lossy UTF-8 scan must still recover usage.
+    let mut split_utf8_result = captured(
+        "/v1/responses",
+        json!({"model":"gpt-4.1","stream":true,"input":"hello"}),
+        json!([]),
+        true,
+    );
+    if let AggregatedResult::SseComplete(pair) = &mut split_utf8_result {
+        pair.response.sse_continuation_bytes = None;
+        let mut payload =
+            br#"{"type":"response.completed","response":{"usage":{"input_tokens":75,"output_tokens":11,"total_tokens":86},"text":""#.to_vec();
+        // Leading two bytes of 3-byte UTF-8 character '中' (E4 B8 AD), cut off mid-character.
+        payload.extend_from_slice(&[0xE4, 0xB8]);
+        pair.response.sse_events = vec![raw_sse_event(&payload)];
+    }
+
+    for (
+        name,
+        result,
+        expected_provider,
+        expected_model,
+        expected_in,
+        expected_out,
+        expected_total,
+    ) in [
+        (
+            "responses_truncated",
+            &responses_result,
+            "openai",
+            "gpt-4.1",
+            140u64,
+            23u64,
+            163u64,
+        ),
+        (
+            "anthropic_truncated_delta",
+            &anthropic_result,
+            "anthropic",
+            "claude-sonnet-4",
+            10u64,
+            42u64,
+            102u64,
+        ),
+        (
+            "http2_gemini_truncated",
+            &h2_gemini_result,
+            "gemini",
+            "gemini-2.5-pro",
+            88u64,
+            17u64,
+            105u64,
+        ),
+        (
+            "anthropic_partial_start_then_framed_delta",
+            &anthropic_partial_start,
+            "anthropic",
+            "claude-sonnet-4",
+            12u64,
+            20u64,
+            540u64,
+        ),
+        (
+            "split_utf8_truncated_sse",
+            &split_utf8_result,
+            "openai",
+            "gpt-4.1",
+            75u64,
+            11u64,
+            86u64,
+        ),
+    ] {
+        let mut runs = vec![("aggregated", analyzer.analyze_aggregated(result))];
+        for raw in [false, true] {
+            runs.push((
+                if raw {
+                    "delivery_raw"
+                } else {
+                    "delivery_compact"
+                },
+                analyzer.analyze_for_delivery(result, raw),
+            ));
+            runs.push((
+                if raw { "owned_raw" } else { "owned_compact" },
+                analyzer.analyze_for_owned_delivery(result.clone(), raw),
+            ));
+        }
+
+        for (mode, analyzed) in runs {
+            let token = token_from(&analyzed);
+            assert_eq!(token.provider, expected_provider, "{name}/{mode} provider");
+            assert_eq!(
+                token.model.as_deref(),
+                Some(expected_model),
+                "{name}/{mode} model"
+            );
+            assert_eq!(token.input_tokens, expected_in, "{name}/{mode} input");
+            assert_eq!(token.output_tokens, expected_out, "{name}/{mode} output");
+            assert_eq!(token.total_tokens(), expected_total, "{name}/{mode} total");
+
+            let call = build(&analyzed);
+            assert_eq!(
+                call["token_usage"]["output_tokens"], expected_out,
+                "{name}/{mode} genai output"
+            );
+            assert_eq!(
+                call["token_usage"]["total_tokens"], expected_total,
+                "{name}/{mode} genai total"
+            );
+        }
+    }
+}
+
+#[test]
+fn gemini_model_backfills_from_path_when_response_omits_model_version() {
+    let analyzer = Analyzer::new();
+
+    // 1. Standard Gemini non-streaming generateContent without modelVersion in response
+    //    and with empty request model string (must ignore "" and fall back to URL path).
+    let non_stream = captured(
+        "/v1beta/models/gemini-2.5-flash:generateContent",
+        json!({"model":"","contents":[{"role":"user","parts":[{"text":"hi"}]}]}),
+        json!({
+            "candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],
+            "usageMetadata":{"promptTokenCount":20,"candidatesTokenCount":4,"totalTokenCount":24}
+        }),
+        false,
+    );
+
+    // 2. Vertex AI publisher streaming path without modelVersion in SSE chunks.
+    let vertex_stream = captured(
+        "/v1/projects/demo/locations/us-central1/publishers/google/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
+        json!({"contents":[{"role":"user","parts":[{"text":"hi"}]}]}),
+        json!([
+            {"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":30,"candidatesTokenCount":6,"totalTokenCount":36}}
+        ]),
+        true,
+    );
+
+    // 3. Explicit response modelVersion must keep precedence over the URL path.
+    let explicit_version = captured(
+        "/v1beta/models/gemini-2.5-flash:generateContent",
+        json!({"contents":[{"role":"user","parts":[{"text":"hi"}]}]}),
+        json!({
+            "modelVersion":"gemini-2.5-flash-002",
+            "candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],
+            "usageMetadata":{"promptTokenCount":15,"candidatesTokenCount":3,"totalTokenCount":18}
+        }),
+        false,
+    );
+
+    // 4. Split Gemini SSE chunks where an earlier content chunk carries
+    //    modelVersion and a later usage-only chunk omits it: the explicit
+    //    modelVersion must win over the URL alias.
+    let split_version_stream = captured(
+        "/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse",
+        json!({"contents":[{"role":"user","parts":[{"text":"hi"}]}]}),
+        json!([
+            {"modelVersion":"gemini-2.5-flash-002","candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"index":0}]},
+            {"candidates":[{"finishReason":"STOP","index":0}],"usageMetadata":{"promptTokenCount":18,"candidatesTokenCount":5,"totalTokenCount":23}}
+        ]),
+        true,
+    );
+
+    for (name, result, expected_model) in [
+        ("gemini_non_stream", &non_stream, "gemini-2.5-flash"),
+        ("vertex_stream", &vertex_stream, "gemini-2.5-pro"),
+        (
+            "explicit_version",
+            &explicit_version,
+            "gemini-2.5-flash-002",
+        ),
+        (
+            "split_version_stream",
+            &split_version_stream,
+            "gemini-2.5-flash-002",
+        ),
+    ] {
+        for (mode, analyzed) in [
+            ("aggregated", analyzer.analyze_aggregated(result)),
+            (
+                "delivery_compact",
+                analyzer.analyze_for_delivery(result, false),
+            ),
+            ("delivery_raw", analyzer.analyze_for_delivery(result, true)),
+            (
+                "owned_compact",
+                analyzer.analyze_for_owned_delivery(result.clone(), false),
+            ),
+            (
+                "owned_raw",
+                analyzer.analyze_for_owned_delivery(result.clone(), true),
+            ),
+        ] {
+            let token = analyzed
+                .iter()
+                .find_map(|r| match r {
+                    AnalysisResult::Token(t) => Some(t),
+                    _ => None,
+                })
+                .expect("expected Token result");
+            assert_eq!(
+                token.model.as_deref(),
+                Some(expected_model),
+                "{name}/{mode} model"
+            );
+            if name == "gemini_non_stream" {
+                let audit_model = analyzed.iter().find_map(|r| match r {
+                    AnalysisResult::Audit(audit) => match &audit.extra {
+                        crate::analyzer::AuditExtra::LlmCall { model, .. } => model.as_deref(),
+                        _ => None,
+                    },
+                    _ => None,
+                });
+                assert_eq!(
+                    audit_model,
+                    Some("gemini-2.5-flash"),
+                    "{name}/{mode} audit must ignore empty request model and use Gemini path"
+                );
+            }
+        }
+    }
+
+    // 5. Empty request model without any token record (e.g. safety-blocked Gemini
+    //    stream with no usageMetadata): GenAIBuilder must ignore "" and resolve
+    //    the model from the Gemini URL path.
+    let no_usage_empty_model = captured(
+        "/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse",
+        json!({"model":"","contents":[{"role":"user","parts":[{"text":"hi"}]}]}),
+        json!([{"candidates":[{"finishReason":"SAFETY","index":0}]}]),
+        true,
+    );
+    for raw in [false, true] {
+        let analyzed = analyzer.analyze_for_delivery(&no_usage_empty_model, raw);
+        let call = build(&analyzed);
+        assert_eq!(
+            call["model"], "gemini-2.5-flash",
+            "GenAIBuilder(raw={raw}) must ignore empty request model"
+        );
+        let audit_model = analyzed.iter().find_map(|r| match r {
+            AnalysisResult::Audit(audit) => match &audit.extra {
+                crate::analyzer::AuditExtra::LlmCall { model, .. } => model.as_deref(),
+                _ => None,
+            },
+            _ => None,
+        });
+        assert_eq!(
+            audit_model,
+            Some("gemini-2.5-flash"),
+            "Audit(raw={raw}) must ignore empty request model"
+        );
+    }
+}

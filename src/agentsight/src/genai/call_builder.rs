@@ -183,6 +183,7 @@ impl GenAIBuilder {
             .or_else(|| {
                 context
                     .and_then(|context| context.request.as_ref()?.get("model")?.as_str())
+                    .filter(|m| !m.is_empty())
                     .map(str::to_owned)
             })
             // Gemini names the model in the URL path
