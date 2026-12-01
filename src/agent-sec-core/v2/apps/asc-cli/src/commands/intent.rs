@@ -60,12 +60,20 @@ pub(crate) struct Propose {
     /// Complete task text; never interpreted as CLI options.
     #[arg(long, allow_hyphen_values = true)]
     task: String,
+    /// Restrict the generated task policy to this agent category.
+    #[arg(long, visible_alias = "agent", value_name = "NAME", value_parser = task_agent_type)]
+    agent_type: Option<String>,
     /// Candidate lifetime in seconds, starting at the daemon request time.
     #[arg(long, default_value_t = 1800, value_parser = clap::value_parser!(u32).range(1..=1800))]
     ttl: u32,
     /// Output format; printing a candidate never requests, records or implies approval.
     #[arg(long, value_enum, default_value_t = Format::Text)]
     format: Format,
+}
+
+fn task_agent_type(name: &str) -> Result<String, asc_intent::PolicyError> {
+    asc_intent::validate_task_agent_type(name)?;
+    Ok(name.to_owned())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -287,15 +295,15 @@ impl Propose {
         let result = self.propose(socket, timeout, interrupted, &self.task)?;
         check_interrupt(interrupted)?;
         if let IntentProposeResult::Candidate { candidate } = &result {
-            render::validate(candidate, &self.task, self.ttl)?;
+            render::validate(candidate, &self.task, self.ttl, self.agent_type.as_deref())?;
             fresh(candidate)?;
         }
         render::validate_draft(&result, &self.task)?;
         render::render(&result, &self.task, self.format)?;
-        // A rendered result is a successful run even when the model and schema cannot express the
-        // task: the candidate is informational, so callers must not read its exit code as
-        // enforcement.
-        Ok(0)
+        match (self.format, result) {
+            (Format::Cedar, IntentProposeResult::NeedsClarification { .. }) => Ok(2),
+            _ => Ok(0),
+        }
     }
 
     fn propose(
@@ -309,6 +317,7 @@ impl Propose {
             format_version: INTENT_REQUEST_VERSION.into(),
             task: task.into(),
             ttl: self.ttl,
+            agent_type: self.agent_type.clone(),
         };
         let request = DaemonRequest {
             method: INTENT_PROPOSE.into(),

@@ -128,6 +128,7 @@ asc-sqlite-kernel = { path = "crates/asc-sqlite-kernel" }
 base64 = "0.22"
 cedar-policy = "=4.14.0"
 cedar-policy-core = "=4.14.0"
+cedar-policy-formatter = "=4.14.0"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 clap = { version = "4.6", features = ["derive"] }
 signal-hook = { version = "0.3", default-features = false }
