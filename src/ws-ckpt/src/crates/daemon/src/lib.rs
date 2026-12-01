@@ -90,6 +90,7 @@ pub async fn run_daemon(config: DaemonConfig) -> anyhow::Result<()> {
 
     // 11. Register signal handlers
     let mut sigterm = signal(SignalKind::terminate())?;
+    let mut sigint = signal(SignalKind::interrupt())?;
 
     // SIGHUP no-op handler
     match signal(SignalKind::hangup()) {
@@ -115,22 +116,15 @@ pub async fn run_daemon(config: DaemonConfig) -> anyhow::Result<()> {
     let listener_handle =
         tokio::spawn(async move { listener::run_listener(listener_state, listener_cancel).await });
 
-    // 13. Wait for shutdown signal
-    tokio::select! {
-        _ = sigterm.recv() => {
-            info!("Received SIGTERM, shutting down...");
+    // A listener failure must stop the daemon as well as a shutdown signal.
+    // Keep the result until after the normal state and lockfile cleanup.
+    let listener_result = supervise_listener(listener_handle, cancel, async {
+        tokio::select! {
+            _ = sigterm.recv() => info!("Received SIGTERM, shutting down..."),
+            _ = sigint.recv() => info!("Received SIGINT, shutting down..."),
         }
-        _ = tokio::signal::ctrl_c() => {
-            info!("Received SIGINT (Ctrl+C), shutting down...");
-        }
-    }
-
-    cancel.cancel();
-
-    // 14. Wait for listener to finish
-    if let Err(e) = listener_handle.await {
-        tracing::error!("Listener task panicked: {}", e);
-    }
+    })
+    .await;
 
     // 15. Flush all workspace index.json files
     info!("Flushing workspace indexes...");
@@ -157,5 +151,76 @@ pub async fn run_daemon(config: DaemonConfig) -> anyhow::Result<()> {
     let _ = std::fs::remove_file(&lockfile_path);
 
     info!("daemon shutdown complete");
-    Ok(())
+    listener_result
+}
+
+async fn supervise_listener<F>(
+    mut listener: tokio::task::JoinHandle<anyhow::Result<()>>,
+    cancel: CancellationToken,
+    shutdown: F,
+) -> anyhow::Result<()>
+where
+    F: std::future::Future<Output = ()>,
+{
+    tokio::select! {
+        biased;
+        result = &mut listener => {
+            cancel.cancel();
+            result.context("Listener task failed")??;
+            anyhow::bail!("Listener exited unexpectedly")
+        }
+        _ = shutdown => {
+            cancel.cancel();
+            listener.await.context("Listener task failed during shutdown")??;
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod listener_supervision_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn shutdown_cancels_and_waits_for_listener() {
+        let cancel = CancellationToken::new();
+        let listener_cancel = cancel.clone();
+        let listener = tokio::spawn(async move {
+            listener_cancel.cancelled().await;
+            Ok(())
+        });
+        supervise_listener(listener, cancel.clone(), async {})
+            .await
+            .unwrap();
+        assert!(cancel.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn listener_error_during_shutdown_is_not_lost() {
+        let cancel = CancellationToken::new();
+        let listener_cancel = cancel.clone();
+        let listener = tokio::spawn(async move {
+            listener_cancel.cancelled().await;
+            anyhow::bail!("listener cleanup failed")
+        });
+        let error = supervise_listener(listener, cancel, async {})
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("listener cleanup failed"));
+    }
+
+    #[tokio::test]
+    async fn unexpected_listener_exit_and_panic_are_errors() {
+        let listener = tokio::spawn(async { Ok(()) });
+        let error = supervise_listener(listener, CancellationToken::new(), std::future::pending())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("exited unexpectedly"));
+
+        let listener = tokio::spawn(async { panic!("listener panicked") });
+        let error = supervise_listener(listener, CancellationToken::new(), std::future::pending())
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("listener panicked"));
+    }
 }

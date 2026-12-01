@@ -317,6 +317,10 @@ ws-ckpt diff -w /home/user/projects/my-project -f snap-001 --format json
 
 ## 服务启动失败
 
+如果 daemon 无法绑定 Unix socket，会退出并报告包含 socket 路径的错误。
+请检查配置的路径是否过长，以及该路径是否被目录占用。修复后，
+打包的 systemd 服务可按失败重启策略重新启动 daemon。
+
 systemd 服务在失败后等待 10 秒重试，5 分钟内最多启动 4 次（首次启动加 3 次重试）。达到限制后停止自动重启；此限制统计所有启动，不区分恢复失败和配置、环境错误。若每轮失败耗时较长、跨过计数窗口，仍可能继续重试。
 
 先运行 `sudo journalctl -u ws-ckpt -n 100 --no-pager` 查看具体原因。修复原因后，运行 `sudo systemctl start ws-ckpt`。若仍提示启动频率受限，先执行 `sudo systemctl reset-failed ws-ckpt`清除启动计数，再重新启动。
