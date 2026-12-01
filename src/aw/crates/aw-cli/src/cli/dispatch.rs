@@ -39,7 +39,14 @@ pub(super) fn invoke_bound(
     let normalized = adapter.normalize(&context, event, &raw)?;
     let client = Client::from_identity(&binding.socket, binding.binding.identity.clone());
     let id = &binding.binding.instance_id;
-    let key = if event == "input.submit" {
+    let session_hook =
+        binding.adapter == "qoder" && matches!(event, "session.start" | "session.end");
+    let key = if session_hook {
+        aw_adapter::reload::session_hook_key(
+            event,
+            normalized["session_id"].as_str().ok_or("missing session")?,
+        )?
+    } else if event == "input.submit" {
         normalized["session_id"]
             .as_str()
             .ok_or("missing session")?
@@ -67,7 +74,19 @@ pub(super) fn invoke_bound(
         )?;
         Ok(())
     };
-    if binding.adapter == "qoder" && event == "tool.before" {
+    let session_lease = |finish| {
+        client.call(
+            Operation::SessionHook {
+                instance_id: id.clone(),
+                key: key.clone(),
+                finish,
+            },
+            transport_deadline,
+        )
+    };
+    if session_hook {
+        session_lease(false)?;
+    } else if binding.adapter == "qoder" && event == "tool.before" {
         lifecycle(LifecyclePhase::ToolStart)?;
     }
     let result = (|| {
@@ -79,6 +98,10 @@ pub(super) fn invoke_bound(
             transport_deadline,
         )?;
         let plan: Plan = serde_json::from_value(route["plan"].clone())?;
+        // The startup owner delivers each boundary once and releases on SessionEnd.
+        if session_hook && plan.groups.is_empty() {
+            return Ok(adapter.reply(false));
+        }
         let deadline =
             transport_deadline.min(Instant::now() + Duration::from_millis(plan.budget_ms + 2000));
         let (normalized, native, input) = aw_adapter::callback::normalize(
@@ -254,6 +277,13 @@ pub(super) fn invoke_bound(
             },
             Instant::now() + Duration::from_secs(2),
         )?;
+    }
+    if session_hook {
+        session_lease(true)?;
+        return Ok(result.unwrap_or_else(|error| {
+            eprintln!("AW session observation failed: {error}");
+            adapter.reply(false)
+        }));
     }
     let denied = result.as_ref().is_ok_and(aw_adapter::reload::denied);
     if binding.adapter == "qoder"

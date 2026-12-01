@@ -211,6 +211,7 @@ fn serve_connection(
             | Operation::CloseEvent { .. }
             | Operation::CloseHookEvent { .. }
             | Operation::CloseInputEvent { .. }
+            | Operation::SessionHook { finish: true, .. }
             | Operation::FinishInvocation { .. }
             | Operation::CheckScope { .. }
             | Operation::Registration {
@@ -230,6 +231,21 @@ fn serve_connection(
         runtime.authorize_registration_peer(&request.operation, process.as_ref())?;
         if binding {
             prepare_connected(stream, &runtime, request, deadline, peer, process.as_ref())
+        } else if let Operation::SessionHook {
+            instance_id,
+            key,
+            finish,
+        } = request.operation
+        {
+            runtime.session_hook(
+                &instance_id,
+                key,
+                finish,
+                process
+                    .as_ref()
+                    .ok_or_else(|| rejected("registration_peer_mismatch"))?,
+                deadline,
+            )
         } else if let Operation::SdkControl { command } = request.operation {
             runtime.sdk_control(
                 command,
@@ -253,6 +269,7 @@ fn serve_connection(
                 deadline,
                 &runtime.stopped,
                 Some(&connection),
+                process.as_ref(),
             )
         }
     })();

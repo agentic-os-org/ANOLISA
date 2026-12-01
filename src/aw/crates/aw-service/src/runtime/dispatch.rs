@@ -19,7 +19,7 @@ impl Runtime {
         deadline: Instant,
         cancelled: &AtomicBool,
     ) -> Result<Value> {
-        self.handle_connected(operation, deadline, cancelled, None)
+        self.handle_connected(operation, deadline, cancelled, None, None)
     }
 
     pub(crate) fn handle_connected(
@@ -28,6 +28,7 @@ impl Runtime {
         deadline: Instant,
         cancelled: &AtomicBool,
         connection: Option<&Connection>,
+        peer: Option<&super::process::Process>,
     ) -> Result<Value> {
         if Instant::now() >= deadline {
             return Err(rejected("deadline_exceeded"));
@@ -36,9 +37,9 @@ impl Runtime {
             return Err(rejected("service_stopping"));
         }
         match operation {
-            Operation::Registration { .. } | Operation::SdkControl { .. } => {
-                Err(rejected("registration_requires_peer"))
-            }
+            Operation::Registration { .. }
+            | Operation::SdkControl { .. }
+            | Operation::SessionHook { .. } => Err(rejected("registration_requires_peer")),
             Operation::ApprovalNext {
                 instance_id,
                 active,
@@ -90,7 +91,7 @@ impl Runtime {
                 let policies = self.policy_status()?;
                 let resources = self.resource_status()?;
                 Ok(
-                    json!({"sdk_control_protocol": crate::SDK_CONTROL_VERSION, "sdk_protocol": crate::SDK_VERSION, "registration_protocol": crate::REGISTRATION_VERSION, "pid": std::process::id(), "bindings": self.instances.lock().map_err(|_| rejected("state_poisoned"))?.len(),
+                    json!({"session_hook_protocol": crate::SESSION_HOOK_VERSION, "sdk_control_protocol": crate::SDK_CONTROL_VERSION, "sdk_protocol": crate::SDK_VERSION, "registration_protocol": crate::REGISTRATION_VERSION, "pid": std::process::id(), "bindings": self.instances.lock().map_err(|_| rejected("state_poisoned"))?.len(),
                 "events": self.events.lock().map_err(|_| rejected("state_poisoned"))?.len(), "audit_healthy": self.audit.healthy(),
                 "resources": resources, "observations": observations, "configured_sources": self.contexts.configured_sources(), "instances": policies, "guarantee": "native_hook", "adoption": "unverified"}),
                 )
@@ -184,8 +185,7 @@ impl Runtime {
             } => self.open(
                 instance_id,
                 event,
-                None,
-                result_status,
+                super::EventInput::Reported(result_status),
                 deadline,
                 Arc::new(AtomicBool::new(false)),
             ),
@@ -193,7 +193,7 @@ impl Runtime {
                 instance_id,
                 event,
                 native_input,
-            } => self.open_hook(instance_id, event, native_input, deadline),
+            } => self.open_hook(peer, instance_id, event, native_input, deadline),
             Operation::CloseHookEvent {
                 instance_id,
                 event,

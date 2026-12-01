@@ -142,9 +142,14 @@ impl Runtime {
             adapter.reply(false)
         } else {
             let has_projection = normalized["tool"].get("result_projection").is_some();
-            let handle: EventHandle =
-                serde_json::from_value(self.open_hook(id.into(), normalized, input, deadline)?)
-                    .map_err(|_| rejected("sdk_event_invalid"))?;
+            let handle: EventHandle = serde_json::from_value(self.open_hook(
+                None,
+                id.into(),
+                normalized,
+                input,
+                deadline,
+            )?)
+            .map_err(|_| rejected("sdk_event_invalid"))?;
             let invoked = self.invoke_event_step(
                 &handle.event_id,
                 id,

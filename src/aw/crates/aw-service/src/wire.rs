@@ -17,6 +17,9 @@ pub use sdk_control::{SdkControl, SdkIntent, SDK_CONTROL_VERSION};
 /// Experimental local protocol, separate from the Provider stdio protocol.
 pub const VERSION: &str = "aw-service/v1alpha7";
 
+/// Session observation reservations bound to the authenticated callback process.
+pub const SESSION_HOOK_VERSION: &str = "aw-session-hook/v1";
+
 /// Bootstrap configuration and daemon lifetime to which mutable requests bind.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -368,6 +371,15 @@ pub enum Operation {
         phase: LifecyclePhase,
         /// Request or tool identity; ready uses an empty identity.
         key: String,
+    },
+    /// Reserve or finish a session observation for the authenticated callback process.
+    SessionHook {
+        /// Owning native instance.
+        instance_id: String,
+        /// Adapter-normalized event and session identity.
+        key: String,
+        /// Finish the reservation held by this peer.
+        finish: bool,
     },
     /// Read the active Adapter callback plan; never activates a pending update.
     HookPlan {
