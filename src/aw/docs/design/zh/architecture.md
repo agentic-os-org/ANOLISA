@@ -210,6 +210,7 @@ O(1) 定位事件与步骤。`aw_core::resolver` 基于配置需求投影 `HookR
 
 | 契约 | 归属 |
 | --- | --- |
+| 单次工具审批（`aw-approval/v1alpha1`） | `aw-contracts/schemas/approval-request-v1alpha1` 和 `approval-response-v1alpha1` |
 | 活跃能力、计划与证据 Schema | `aw-contracts/schemas/` |
 | 配置 | `aw-config/schemas/` |
 | Provider 消息与 View 协议 | `aw-provider/schemas/` |

@@ -262,6 +262,7 @@ development environment and checks.
 
 | Contract | Owner |
 | --- | --- |
+| Single-use tool approval (`aw-approval/v1alpha1`) | `aw-contracts/schemas/approval-request-v1alpha1` and `approval-response-v1alpha1` |
 | Active capability, plan and evidence schemas | `aw-contracts/schemas/` |
 | Configuration | `aw-config/schemas/` |
 | Provider messages and View protocol | `aw-provider/schemas/` |

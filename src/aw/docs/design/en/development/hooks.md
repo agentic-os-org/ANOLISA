@@ -208,3 +208,70 @@ real SDK/CLI adoption checks explicit and pinned; describe which native seam
 was exercised. A callback transport test does not certify native adoption.
 Do not substitute ignored, opt-in or credential-dependent tests for a required
 matrix case. Package acceptance separately covers the real Tokenless binary.
+
+## Single-use tool approval
+
+The offline `aw-approval/v1alpha1` contract defines the exchange for the proposed
+host callback `onApprovalRequested(request, signal)`. A native permission prompt
+retains `permission.request`. A policy-triggered check retains `tool.before`.
+Today an explicit `ask` is valid only on an inactive `tool.before` step,
+`permission.request` steps accept `observe`, and a Provider's `ask` blocks the
+call. Interactive admission and resumption require Service and Adapter integration.
+
+The execution owner allocates a fresh `requestId` and holds the native call under
+its `instanceId`, `sessionId`, admitted `configRevision` and exclusive Unix
+millisecond deadline `expiresAtMs`. The request carries the event, `toolCallId`,
+tool `name`, and the complete logical native input captured once as JSON text
+in `rawInputJson`. A native string includes its JSON quotes. The required `cwd`
+holds the effective absolute directory, or explicit `null` for directory-independent
+tools. An unknown required directory prevents admission. Include `nativeName`,
+structured `requestedPermissions`, machine-readable `reasonCode` and human-readable
+`reason` when available. The permission map admits up to 16 categories with
+32 distinct strings of up to 512 characters each per category. The complete
+canonical AW envelope, including the input snapshot, must fit within 4 MiB.
+The response contains only `version`, `requestId` and
+`decision`, one of `allow_once`, `reject_once` or `cancelled`.
+[Request schema](../../../../crates/aw-contracts/schemas/approval-request-v1alpha1.schema.json) ·
+[Response schema](../../../../crates/aw-contracts/schemas/approval-response-v1alpha1.schema.json)
+
+The host presents the complete logical call, directory, permissions and reason
+to the authorized user. Hosts MUST display `rawInputJson` verbatim or decode
+and render its numbers losslessly. For example, `9007199254740993` and
+`1.0000000000000001` must retain their exact values. JavaScript and TypeScript
+can render the numeric source tokens from a `JSON.parse` reviver's
+`context.source`. Python can retain integers as `int` and decode decimals with
+`json.loads(snapshot, parse_float=Decimal)`. Keep the input private. The Service may hash the original
+request for audit. Hosts and ACP bridges correlate replies without hashing.
+
+- **Host to ACP client.** Project the session ID, tool call ID, tool name as
+  the title, and decoded `rawInput` into `session/request_permission`. The ACP
+  tool call's text content carries the effective `cwd` (including null), any
+  native name, permissions and reason fields, and the verbatim input snapshot.
+  Use this text for approval display: the structured `rawInput` view can round
+  decimals. An effective directory also appears in `locations`. Associate the
+  RPC with the pending AW request.
+  ACP v1 permits automatic selection under client settings. Both manual and
+  automatic choices return the same `selected` result. Production hosts MUST
+  enable this route only with a trusted client configured to display the full
+  snapshot losslessly and require an authorized user to choose manually for
+  each request. If the host cannot verify these conditions, it MUST keep the
+  route disabled.
+  Offer one allow-once and one reject-once option. Map the selected offered ID
+  to its decision, or forward cancellation. Reject ambiguous or unoffered IDs.
+- **Native ACP Agent to AW.** Retain the Agent's original option IDs. Require
+  unique IDs and exactly one option of each single-use kind. Withhold persistent
+  choices such as “allow for this session.” Map the AW decision to the original
+  single-use ID inside the ACP selected outcome, or return the ACP cancelled
+  outcome. Optional ACP `_meta` carries no approval authority.
+  [ACP v1 tool permissions](https://agentclientprotocol.com/protocol/v1/tool-calls#requesting-permission)
+
+At resumption the Service authenticates the answering session, checks the
+pending request ID and deadline, and consumes the request once. The execution
+owner verifies that the held call's logical input and `cwd` still match the
+snapshot taken before the wait. A changed or lost call, denial, cancellation or
+expiry ends the operation. After `allow_once`, subsequent admitted `tool.before`
+steps in the same turn may apply `replace_input`. For example, sec-core may wrap
+the approved Shell command in a one-time sandbox launcher. Native authorization
+still checks the original logical command, and native denial prevents execution.
+Audit the decision, native adoption and tool result separately.
+[Sandbox resumption requirements](https://github.com/agentic-os-org/ANOLISA/issues/10744)
