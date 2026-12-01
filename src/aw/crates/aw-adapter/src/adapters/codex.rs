@@ -26,10 +26,69 @@ const EVENTS: &[&str] = &[
 ];
 
 pub(crate) struct Codex;
+pub(super) fn sdk_routes(source: &str) -> aw_core::routes::RouteOptions<'_> {
+    aw_core::routes::RouteOptions {
+        events: EVENTS,
+        skill_check: aw_core::routes::SkillCheck::Unsupported,
+        ..super::sdk_tools::sdk_worker_observed(source)
+    }
+}
+
+pub(crate) fn bind_worker(
+    routes: &mut aw_core::routes::PreparedRoutes,
+    document: &Value,
+    target: &str,
+    steps: &[AdmittedStep],
+) -> Result<()> {
+    if steps
+        .iter()
+        .any(|step| matches!(step.execution, StepExecution::Native))
+    {
+        return Err("Codex AW chains accept boolean Hooks or Providers".into());
+    }
+    let argv: Vec<String> =
+        serde_json::from_value(document["spec"]["agents"][target]["argv"].clone())?;
+    let args: Vec<_> = argv.iter().map(String::as_str).collect();
+    let (exe, setting) = match args.as_slice() {
+        [exe, "app-server", "-c", setting]
+        | [exe, "app-server", "--listen", "stdio://", "-c", setting]
+        | [exe, "app-server", "--listen=stdio://", "-c", setting] => (*exe, *setting),
+        _ => return Err("Codex gateway target requires a fixed local stdio provider".into()),
+    };
+    if !Path::new(exe).is_absolute()
+        || !setting
+            .strip_prefix("model_provider=\"")
+            .and_then(|s| s.strip_suffix('"'))
+            .is_some_and(preflight::provider_id)
+    {
+        return Err("invalid Codex gateway target executable or provider selector".into());
+    }
+    let required = document["spec"]["events"]["tool.before"]["required"] == true
+        && steps.iter().any(|step| step.event == "tool.before");
+    routes.bind_native_launch(argv, required);
+    Ok(())
+}
+
+pub(super) fn validate_sdk(capabilities: &Capabilities) -> Result<()> {
+    let mut allowed = crate::deployment::codex_gateway_sdk();
+    if !capabilities.events.contains_key("input.submit") {
+        allowed.events.remove("input.submit");
+    }
+    if capabilities.version != allowed.version
+        || capabilities.post_permission
+        || capabilities.events != allowed.events
+        || capabilities.failure_actions != allowed.failure_actions
+    {
+        return Err("unsupported Codex gateway worker capabilities".into());
+    }
+    Ok(())
+}
+
 struct Prepared {
     input: LaunchInput,
     invocation: preflight::Invocation,
     version: String,
+    direct_catalog: Option<Vec<u8>>,
 }
 
 impl Adapter for Codex {
@@ -81,23 +140,24 @@ impl Adapter for Codex {
                     || selected(event).is_some_and(|route| !route.steps.is_empty())
             })
             .collect();
-        let replacement = selected("tool.after").is_some_and(|route| {
-            route
-                .steps
-                .iter()
-                .any(|step| step.effects.contains(&"replace_result"))
+        let protects_results = selected("tool.after").is_some_and(|route| {
+            route.steps.iter().any(|step| {
+                step.effects.contains(&"replace_result") || step.on_error == "withhold_result"
+            })
         });
-        preflight::hooks(
+        let direct_catalog = preflight::hooks(
             &input.command,
             &events,
             invocation.bypass_hook_trust,
             selected("tool.before").is_some_and(|route| route.required && !route.steps.is_empty()),
-            replacement,
+            protects_results,
+            &version,
             cancelled,
         )?;
         Ok(Box::new(Prepared {
             input,
             invocation,
+            direct_catalog,
             version,
         }))
     }
@@ -202,6 +262,23 @@ impl PreparedLaunch for Prepared {
             }))?,
         )?;
         let mut command = self.input.command.clone();
+        if let Some(bytes) = &self.direct_catalog {
+            let catalog = context.files.write("codex-models.json", bytes)?;
+            // Codex resolves model metadata before a turn. Pin the inspected catalog
+            // and both fallback feature flags across native configuration reloads.
+            let index = usize::from(self.invocation.entrypoint != preflight::Entrypoint::Tui);
+            command.args.splice(
+                index..index,
+                [
+                    "-c".into(),
+                    format!("model_catalog_json={}", serde_json::to_string(&catalog)?).into(),
+                    "-c".into(),
+                    "features.code_mode=false".into(),
+                    "-c".into(),
+                    "features.code_mode_only=false".into(),
+                ],
+            );
+        }
         if self.invocation.entrypoint == preflight::Entrypoint::Tui {
             command.args.insert(0, "--no-daemon".into());
         }

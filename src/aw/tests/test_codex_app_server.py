@@ -12,7 +12,7 @@ import tempfile
 import time
 
 from codex_model import Model
-from test_codex_native import document, run
+from test_codex_native import direct_catalog, document, run
 
 
 class Rpc:
@@ -92,7 +92,7 @@ def initialize(rpc):
     rpc.send({"method": "initialized"})
 
 
-def trust_hooks(codex, workspace, environment, home, output):
+def trust_hooks(codex, workspace, environment, home, output, expected=3):
     child = start_child([str(codex), "app-server"], workspace, environment,
                         output / "inventory-stderr.log")
     try:
@@ -100,7 +100,7 @@ def trust_hooks(codex, workspace, environment, home, output):
         initialize(rpc)
         rows = rpc.call(1, "hooks/list", {"cwds": [str(workspace)]})["data"]
         hooks = rows[0]["hooks"]
-        assert len(hooks) == 3 and not rows[0]["errors"], rows
+        assert len(hooks) == expected and not rows[0]["errors"], rows
         with (home / "config.toml").open("a") as config:
             for hook in hooks:
                 config.write(f'\n[hooks.state.{json.dumps(hook["key"])}]\n')
@@ -149,6 +149,8 @@ def main():
                   f'base_url="http://127.0.0.1:{model.server.server_port}/v1"\n'
                   'requires_openai_auth=false\nsupports_websockets=false\n'
                   '[features]\ncode_mode=false\n')
+        if args.expected_version == "0.166.0":
+            native = direct_catalog(home) + native
         (home / "config.toml").write_text(native)
         policy = document(args.aw, args.codex, state, "replace", args.output)
         policy["spec"]["agents"]["codex"]["argv"] = [str(args.codex), "app-server"]
@@ -192,9 +194,12 @@ def main():
         if args.expected_version == "0.166.0":
             from codex_gateway import exercise_gateway
             exercise_gateway(args, root, workspace, environment, pins, model)
+            from test_codex_worker import run_worker
+            run_worker(args.aw, args.codex, args.output / "cooperative")
     (args.output / "result.json").write_text(json.dumps({
         "version": version, "entrypoint": "app-server stdio", "output_replaced": True,
-        "gateway_checked": args.expected_version == "0.166.0", "code_blocked": True, "prompt_blocked": True,
+        "gateway_checked": args.expected_version == "0.166.0",
+        "cooperative_checked": args.expected_version == "0.166.0", "code_blocked": True, "prompt_blocked": True,
         "cleaned": not root.exists()}, indent=2))
     print(f"{version} app-server stdio: output replaced, code and prompt blocked, cleaned")
 

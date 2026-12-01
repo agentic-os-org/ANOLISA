@@ -58,7 +58,7 @@ impl Runtime {
         deadline: Instant,
         connection: Option<&super::limits::Connection>,
     ) -> Result<Value> {
-        let (adapter_id, context, environment, on_error, replaces_result) = {
+        let (adapter_id, context, environment, on_error, replacement_step) = {
             let instances = self
                 .instances
                 .lock()
@@ -101,7 +101,7 @@ impl Runtime {
                 },
                 instance.context.environment.clone(),
                 on_error,
-                route.replacement_step().is_some(),
+                route.replacement_step().map(str::to_owned),
             )
         };
         let adapter = aw_adapter::select(&adapter_id).map_err(|_| rejected("sdk_adapter"))?;
@@ -112,7 +112,7 @@ impl Runtime {
             &context,
             event,
             input,
-            replaces_result,
+            replacement_step.is_some(),
         )
         .map_err(|_| rejected("sdk_input_invalid"))?;
         if close {
@@ -140,6 +140,7 @@ impl Runtime {
             self.observe_hook(id, normalized, input, deadline)?;
             adapter.reply(false)
         } else {
+            let has_projection = normalized["tool"].get("result_projection").is_some();
             let handle: EventHandle =
                 serde_json::from_value(self.open_hook(id.into(), normalized, input, deadline)?)
                     .map_err(|_| rejected("sdk_event_invalid"))?;
@@ -157,6 +158,13 @@ impl Runtime {
                 value["kind"] == "native" && value.get("input_replacement").is_none()
             });
             let result = invoked.and_then(|value| {
+                let withheld = aw_adapter::callback::unprojected_result(
+                    &adapter_id,
+                    &on_error,
+                    replacement_step.as_deref() == Some(step),
+                    has_projection,
+                    &value,
+                );
                 aw_adapter::callback::response(
                     adapter,
                     event,
@@ -166,6 +174,7 @@ impl Runtime {
                     &native,
                     &mut diagnostics,
                 )
+                .map(|output| withheld.unwrap_or(output))
                 .map_err(|_| rejected("sdk_step_failed"))
             });
             if adapter_id == "sdk" && !native_only {

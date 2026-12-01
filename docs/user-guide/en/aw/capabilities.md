@@ -55,7 +55,7 @@ remain available for read-only mappings.
 Configuration can [select steps by tool](configuration.md#select-tools-for-a-hook-step); native permissions and denial retain precedence.
 Qoder CLI has no failed-tool Post callback integration. Codex CLI 0.163.0 and
 0.166.0 have been verified for ordinary model-visible text replacement through
-PostToolUse with Code Mode disabled
+PostToolUse with Code Mode disabled (0.166.0 also requires a static direct-tool model catalog for replacement or failure withholding)
 and no peer PostToolUse Hooks; this does not protect prior capture, telemetry or
 Hook failures. Local app-server stdio has the same verified effects when its
 trusted client keeps thread and turn cwd and configuration unchanged. The 0.166.0
@@ -63,6 +63,10 @@ gateway launch enforces fresh fixed-cwd threads and supports a separate credenti
 check at model egress. Shell and MCP notifications can contain raw output. See the
 [Codex guide](../../../developer-guide/en/aw/agents/codex.md). See each Agent
 page for result types and callback limits.
+Codex 0.166.0 also supports late attachment to an application-owned local
+Responses gateway worker. Protected threads wait for AW Ready. The same five
+native Hooks and ordinary model-result limits apply. [Worker setup](../../../developer-guide/en/aw/agents/codex.md#attach-after-app-server-initialization)
+
 Required Codex `tool.before` rejects other native PreToolUse Hooks because they
 can rewrite arguments after AW checks them. Optional checks cover original input.
 

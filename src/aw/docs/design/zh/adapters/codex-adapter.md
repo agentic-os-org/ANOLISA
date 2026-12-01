@@ -37,11 +37,24 @@ Bearer 密钥的环境变量名。五项 Provider 设置须归属 `model_provide
 最多保留 128 个待响应请求和 1024 个线程 ID，单帧上限 4 MiB。转发器允许创建新线程，从原生响应中
 登记线程 ID，拒绝能够恢复其他配置或注入 Hook 的请求。未知请求收到协议错误；
 服务端发起的动态工具或审批请求收到不支持该方法的响应。原生通知按原数据转发。
-此版本的 Codex 只能在启动时绑定，缺少协作注册工厂和运行中 PID 挂接入口。
+协作入口 `gateway-worker` 在原生初始化后绑定 Node PID。离线描述符
+`codex-gateway-hooks` 要求服务可用。确认 Ready 前，worker 核对已审查的可执行文件
+与 Provider 选择，在实际子进程的 stdio 上查询 `hooks/list`、`config/read`。
+原生初始化响应标识 0.166.0 版本。每个新 Task 确认前会按自身路由重新核对清单。
+
+两种入口共用已安装的命令定义和原生信任键。worker 向子进程传入私有 Unix socket
+和独立凭据；生命周期、提示词和工具命令经同一回调进入该线程的 Task。worker 顺序执行
+准入步骤并返回 Adapter 生成的原生退出码和决定。每轮开始前读取 Scope 核实服务仍可用，
+收到原生轮次完成通知后释放 Scope。
 
 Adapter 以会话和工具调用身份标准化原生事件。单个 AW 命令经 Service、Host、Provider
 依次执行准入步骤。工具执行前的阻断使用 Codex 原生拒绝状态；允许结果仍由原生审批决定。
 Codex 0.163.0 和 0.166.0 可将 PostToolUse 的 `continue:false` reason 用作普通模型请求中的文本。
+结果替换和失败扣留共用交付检查。0.166.0 使用固定的直接工具模型目录，检查两个
+Code Mode 特性的实际状态，并要求 PostToolUse 只有 AW 处理器。每轮开始前，worker
+按已加载的线程 ID 调用 `hooks/list`，核对创建线程时的策略修订。原生 shell 使用隔离
+环境；回调客户端在发送凭据和输入前验证私有套接字 inode 及 Linux 对端 UID。
+
 AW 只在关闭 Code Mode、没有其他 PostToolUse Hook 时准入这一 Hook 路径；最终替换步骤
 支持按需配置 `on_error: withhold_result`（Provider 失败或结果缺少可投影文本时扣留）或
 `on_error: report`（记录失败审计并放行原结果）。Codex 仍在 Hook 前捕获和记录

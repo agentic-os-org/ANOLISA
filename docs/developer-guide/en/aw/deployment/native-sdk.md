@@ -18,6 +18,12 @@ Build AW from the same candidate revision as the language package. Existing
 releases without `aw-sdk/v1` reject connection; cooperative control additionally
 requires `aw-sdk-control/v1`. These source-built packages do not upgrade AW.
 
+The core npm package also ships two explicit CLI-gateway subpaths,
+`./codex-gateway` and `./codex-worker`. They use the Node standard library and
+a Python standard-library lifecycle shim to communicate with the installed
+Codex CLI. Importing the SDK root loads neither subpath. Both fit in the
+existing seven-package distribution.
+
 ## Package layout (7 candidate packages)
 
 The candidate build produces 2 framework-free core packages and 5 optional framework adapter packages
@@ -337,6 +343,7 @@ cleared (for example, mode `0400`).
 | Target framework | `--profile` | SDK entrypoint |
 | --- | --- | --- |
 | Qoder SDK | `qoder-public-hooks` | `createQoderBridge(..., descriptorFile)` (`@anolisa/aw-sdk-qoder`) |
+| Codex 0.166.0 gateway | `codex-gateway-hooks` | [Cooperative worker](../agents/codex.md#attach-after-app-server-initialization) (`@anolisa/aw-sdk/codex-worker`) |
 | DeepSeek Harness | `deepseek-cordis-hooks` | `createDeepSeekBridge({ configFile, descriptorFile })` |
 | Pi SDK | `pi-worker-hooks` | `runPiWorker({ ..., descriptorFile })` (`@anolisa/aw-sdk-pi`) |
 | QwenPaw | `qwenpaw-installed-native-hooks` | `QwenPawPlugin.from_config(..., descriptor_file=...)` (`anolisa-aw-sdk-qwenpaw`) |

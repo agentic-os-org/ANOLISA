@@ -146,6 +146,28 @@ fn native_launch_preserves_config_serializes_steps_and_cleans_instances() {
 }
 
 #[test]
+fn unavailable_cooperative_socket_preserves_native_denial_and_withholding() {
+    let root = tempfile::tempdir().unwrap();
+    let endpoint = format!("unix:{}/missing.sock", root.path().display());
+    for event in ["input.submit", "tool.before", "tool.after"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_aw"))
+            .args(["codex-hook", "--event", event])
+            .env("AW_CODEX_CONFIG", &endpoint)
+            .output()
+            .unwrap();
+        if event == "tool.after" {
+            assert!(output.status.success());
+            assert_eq!(
+                serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+                json!({"continue":false,"reason":"AW result withheld"})
+            );
+        } else {
+            assert_eq!(output.status.code(), Some(2));
+        }
+    }
+}
+
+#[test]
 fn submission_denial_prevents_tool_execution_and_releases_event() {
     let f = Fixture::new();
     let doc = setup(&f);

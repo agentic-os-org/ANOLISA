@@ -88,6 +88,14 @@ const PROFILES: &[ProfileDefinition] = &[
         },
     },
     ProfileDefinition {
+        name: "codex-gateway-hooks",
+        build: || DeploymentProfile {
+            capabilities: codex_gateway_sdk(),
+            requires_service: true,
+            session_start_hint: false,
+        },
+    },
+    ProfileDefinition {
         name: "deepseek-cordis-hooks",
         build: || {
             let mut capabilities = catalog::DEEPSEEK.capabilities("cordis-hooks/v1", "cordis");
@@ -142,6 +150,14 @@ const PROFILES: &[ProfileDefinition] = &[
         },
     },
 ];
+
+pub(crate) fn codex_gateway_sdk() -> AdapterCapabilities {
+    let mut capabilities = catalog::CODEX.capabilities("0.166.0", "gateway-worker");
+    capabilities
+        .failure_actions
+        .insert("tool.after".into(), vec!["withhold_result".into()]);
+    capabilities
+}
 
 pub(crate) fn hermes_gateway_sdk() -> AdapterCapabilities {
     let mut capabilities = catalog::HERMES.capabilities("installed-native-hooks/v1", "sdk-worker");

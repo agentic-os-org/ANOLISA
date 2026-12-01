@@ -269,11 +269,19 @@ impl HookRoute {
 /// Immutable route snapshot compiled once per Scope/Instance policy revision.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PreparedRoutes {
+    native_argv: Option<Vec<String>>,
+    require_final_input: bool,
     events: HashMap<String, EventRoute>,
     hooks: Vec<HookRoute>,
 }
 
 impl PreparedRoutes {
+    /// Bind a reviewed launch prefix and its subsequent input-integrity requirement.
+    pub fn bind_native_launch(&mut self, argv: Vec<String>, require_final_input: bool) {
+        self.native_argv = Some(argv);
+        self.require_final_input = require_final_input;
+    }
+
     /// Looks up a compiled [`EventRoute`] by event name in O(1) time.
     pub fn event(&self, name: &str) -> Option<&EventRoute> {
         self.events.get(name)
@@ -299,10 +307,14 @@ impl PreparedRoutes {
             .map(|(name, route)| (name.clone(), route.to_value()))
             .collect();
         let hooks: Vec<Value> = self.hooks.iter().map(HookRoute::to_value).collect();
-        json!({
-            "events": Value::Object(events),
-            "hooks": hooks,
-        })
+        let mut value = json!({"events": Value::Object(events), "hooks": hooks});
+        if let Some(argv) = &self.native_argv {
+            value["native_argv"] = json!(argv);
+        }
+        if self.require_final_input {
+            value["require_final_input"] = true.into();
+        }
+        value
     }
 }
 
@@ -513,7 +525,12 @@ pub fn compile(
             );
         }
     }
-    Ok(PreparedRoutes { events, hooks })
+    Ok(PreparedRoutes {
+        events,
+        hooks,
+        native_argv: None,
+        require_final_input: false,
+    })
 }
 
 /// Compiles step groups and budget metadata for one dynamic native reload event.

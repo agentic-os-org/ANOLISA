@@ -1,5 +1,7 @@
 //! Own ordered callback execution, private bindings and event closure for native bridges.
 
+mod worker;
+
 use super::{adapter, hook, run, Arguments, Exit, Result};
 use aw_adapter::{Adapter, HookOutput, NativeExit};
 use aw_exec::{CommandSpec, Limits};
@@ -37,21 +39,33 @@ struct Step {
 pub(super) fn callback(args: &Arguments, adapter_id: &str, config_env: &str) -> Result<Exit> {
     args.check(&["--event"], false)?;
     let event = args.required("--event")?;
-    if !matches!(event, "input.submit" | "tool.before" | "tool.after") {
+    let config = std::env::var_os(config_env);
+    let socket = config
+        .as_deref()
+        .and_then(|s| s.to_str())
+        .and_then(|s| s.strip_prefix("unix:"));
+    if !(matches!(event, "input.submit" | "tool.before" | "tool.after")
+        || (socket.is_some() && matches!(event, "session.start" | "turn.stop")))
+    {
         return Err("unsupported hook chain event".into());
     }
     let native = aw_adapter::select(adapter_id)?;
-    let Some(config) = std::env::var_os(config_env) else {
+    let Some(ref config) = config else {
         // Installed hooks remain dormant for sessions launched without AW.
         return hook::emit(native.reply(false));
     };
     run::install_signals()?;
-    let output = match invoke(Path::new(&config), event, adapter_id, native) {
+    let result = if let Some(path) = socket {
+        worker::callback(path, event)
+    } else {
+        invoke(Path::new(config), event, adapter_id, native)
+    };
+    let output = match result {
         Ok(output) => output,
         Err(error) => {
             eprintln!("AW {adapter_id} hook failed: {error}");
             if event == "tool.after" {
-                withheld_result()
+                aw_adapter::callback::codex_withheld()
             } else {
                 native.reply(true)
             }
@@ -158,16 +172,10 @@ fn invoke(
                         return Ok(reply);
                     }
                     std::io::stderr().write_all(&reply.stderr)?;
-                    if event == "tool.after"
-                        && step.on_error == "withhold_result"
-                        && route.replacement_step.as_deref() == Some(step.id.as_str())
-                        && normalized["tool"].get("result_projection").is_none()
-                    {
-                        return Ok(withheld_result());
-                    }
                     if output.status.success() {
                         if event == "tool.after"
-                            && route.replacement_step.as_deref() == Some(step.id.as_str())
+                            && (step.on_error == "withhold_result"
+                                || route.replacement_step.as_deref() == Some(step.id.as_str()))
                             && serde_json::from_slice::<serde_json::Value>(&reply.stdout).is_ok_and(
                                 |value| value["continue"] == false && value["reason"].is_string(),
                             )
@@ -191,7 +199,7 @@ fn invoke(
                 return Ok(reply);
             }
             if event == "tool.after" && step.on_error == "withhold_result" {
-                return Ok(withheld_result());
+                return Ok(aw_adapter::callback::codex_withheld());
             }
         }
         Ok(native.reply(false))
@@ -231,12 +239,4 @@ fn invoke(
         eprintln!("AW {adapter_id} event cleanup failed: {error}");
     }
     result
-}
-
-fn withheld_result() -> HookOutput {
-    HookOutput {
-        exit: NativeExit::Code(0),
-        stdout: br#"{"continue":false,"reason":"AW result withheld"}"#.to_vec(),
-        stderr: Vec::new(),
-    }
 }

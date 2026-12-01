@@ -31,7 +31,7 @@ fn invoke(root: &std::path::Path, document: &Value, profile: &str) -> std::proce
 }
 
 #[test]
-fn one_session_policy_admits_six_targets_and_builds_five_descriptors() {
+fn one_policy_builds_six_offline_descriptors() {
     use sha2::{Digest, Sha256};
 
     let targets = [
@@ -43,7 +43,7 @@ fn one_session_policy_admits_six_targets_and_builds_five_descriptors() {
             "deepseek-harness",
             Some("deepseek-cordis-hooks"),
         ),
-        ("codex", "codex", None),
+        ("codex", "codex", Some("codex-gateway-hooks")),
         ("hermes", "hermes", Some("hermes-installed-native-hooks")),
     ];
     let directory = tempfile::tempdir().unwrap();
@@ -57,7 +57,7 @@ fn one_session_policy_admits_six_targets_and_builds_five_descriptors() {
         "transport":{"type":"stdio","location":"agent","argv":["/absent/provider"]},
         "timeout_ms":1000,"max_output_bytes":4096
     });
-    for event in ["session.start", "tool.after"] {
+    for event in ["session.start", "tool.before", "tool.after"] {
         document["spec"]["events"][event] = json!({"enabled":true, "required":true, "steps":[{
             "id":"record","provider":"audit","operation":"record","effects":["observe"],"on_error":"report"
         }]});
@@ -86,7 +86,7 @@ fn one_session_policy_admits_six_targets_and_builds_five_descriptors() {
     let digest = format!("{:x}", Sha256::digest(bytes.as_bytes()));
     let coverage = aw_adapter::coverage_cells().unwrap();
     for (target, adapter, profile) in targets {
-        for event in ["session.start", "tool.after"] {
+        for event in ["session.start", "tool.before", "tool.after"] {
             assert!(
                 coverage[adapter][event]
                     .effects
@@ -152,6 +152,7 @@ fn descriptor_binds_exact_configuration_and_selects_native_waiting() {
         ("qoder-sdk", "qoder-public-hooks", "native_fallback"),
         ("qwenpaw", "qwenpaw-installed-native-hooks", "required"),
         ("deepseek-harness", "deepseek-cordis-hooks", "required"),
+        ("codex", "codex-gateway-hooks", "required"),
     ] {
         let mut document = configuration(directory.path(), adapter);
         for input in [false, true] {

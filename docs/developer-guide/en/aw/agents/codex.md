@@ -10,8 +10,22 @@ Provider steps in order within one command Hook per event.
 Use the [sec-core example](../../../../../src/aw/crates/aw-service/examples/aw.codex-security.yaml)
 as one `aw.yaml` for prompt, tool-input and tool-output checks. Set the absolute
 paths to Codex, the sec-core Provider and CLI, and the running sec-core socket.
-Install Codex and sign in separately. From the directory where
-`aw.yaml` resides, run:
+Install Codex and sign in. On Codex 0.166.0, the example's output policy
+requires a static catalog of direct-tool models. Use the same Codex executable
+as in `aw.yaml` and run this command with `jq` installed.
+
+```bash
+catalog="${CODEX_HOME:-$HOME/.codex}/aw-direct-models.json"
+codex debug models --bundled |
+  jq -e '.models |= map(select((.tool_mode // "direct") == "direct")) | select(.models | length > 0)' > "$catalog" &&
+  jq -nr --arg path "$(realpath "$catalog")" '"model_catalog_json = " + ($path | @json)'
+```
+
+Copy the printed `model_catalog_json` setting to the top level of
+`$CODEX_HOME/config.toml` (default `~/.codex/config.toml`), before the first
+table. Update the existing setting if present. Set both `code_mode` and
+`code_mode_only` to `false` in the `[features]` table. Then run the
+following commands from the directory containing `aw.yaml`.
 
 ```bash
 aw config validate --config aw.yaml
@@ -83,7 +97,8 @@ for detected output PII in ordinary model-visible text. Its
 `on_error: withhold_result` supplies fixed withheld text when the Provider
 fails or the Hook result lacks a supported text projection; setting
 `on_error: report` instead audits the failure and allows the original result
-through. A bound PostToolUse
+through. If the tool falls outside the step's `match.tools`, AW skips the
+step and passes its result through without calling that Provider. A bound PostToolUse
 Hook still withholds if callback preparation fails, including inputs above the
 1 MiB Hook limit, before Provider scanning. Admission rejects Code Mode and
 other PostToolUse Hooks for this configuration. The example sets
@@ -169,7 +184,7 @@ worker. A new thread can select the launch cwd, model, fixed provider, ephemeral
 flag, developer instructions, context window and reasoning effort. The relay
 rejects resume, fork, dynamic tools, remote environments, Hook injection, config
 writes and other overrides. Use a new worker when the workspace changes.
-`aw instance prepare` requires a native registration or SDK factory. Codex 0.166.0 supports binding only at launch.
+`aw instance prepare` requires a native registration or SDK factory. For late attachment, start the cooperative worker described below.
 
 Remove the Bash MCP PostToolUse declaration from the controller's thread
 configuration. AW owns the native result decision. At the authenticated model
@@ -202,3 +217,76 @@ with a policy that permits native input rewriting. Required AW input checks reje
 that peer. Shell `aggregatedOutput`, MCP `item/completed.result`, transcripts and
 notification consumers can see original data before model egress. Protect each
 consumer that stores or exports these fields.
+
+## Attach after app-server initialization
+
+Use a dedicated Node process with the same private `CODEX_HOME`, reviewed
+definitions, fixed target argv and authenticated Responses gateway described
+above. Compile the descriptor in an application-owned directory. Install and
+review all configured command Hooks, including SessionStart and Stop when used.
+
+```sh
+umask 077
+aw config descriptor --config aw.yaml --agent codex --profile codex-gateway-hooks > deployment.json
+```
+
+In `CODEX_HOME/config.toml`, set `[shell_environment_policy]` with
+`inherit = "none"`. Leave shell profile loading off and keep `AW_CODEX_*`
+out of the shell policy's `set` table. This keeps the reviewed callbacks'
+environment out of native shell commands.
+
+For Codex 0.166.0, a policy that can replace or withhold a result needs a
+static native model catalog. Supply its path as `modelCatalogFile` to the
+worker or set `model_catalog_json` in Codex configuration for managed launch.
+Use a valid Codex catalog whose entries specify `tool_mode: "direct"` or
+omit tool mode. AW pins a private copy for the child. Both Code Mode feature
+flags must be off. Codex then resolves catalog matches and fallback models
+to direct tools. Observation with `on_error: report` needs no catalog.
+
+The application's worker entrypoint takes the absolute config and descriptor
+paths, the installed AW and Codex executables, and the gateway's listening port.
+
+```js
+import { startCodexWorker } from "@anolisa/aw-sdk/codex-worker";
+
+const worker = await startCodexWorker({
+  configFile, descriptorFile, executable: codexPath, awExecutable: awPath,
+  modelCatalogFile: directModelCatalogPath,
+  port, gateway: { provider: "gateway", name: "Local Gateway", envKey: "LOCAL_GATEWAY_KEY" },
+  attachTimeoutMs: 5000,
+});
+process.once("SIGTERM", () => { void worker.close(); });
+await worker.done;
+```
+
+Connect the app-server client to this process's stdin and stdout. Send
+`initialize` and `initialized`. Initialization returns the native version
+before AW service startup. Run the following command with the **Node process
+PID**. With on-demand startup the controller starts or reuses the configured
+service. With an external service, start it before attaching.
+
+```sh
+aw connect --config aw.yaml --sdk-pid "$WORKER_PID"
+```
+
+A successful attach returns the application ID. The worker checks the workspace
+inventory before thread creation and the loaded thread's inventory before
+each turn. A new thread holds its Task from `thread/start` until the first
+`turn/completed`. A thread parked before its first turn keeps disconnect busy.
+Complete a turn or close the worker to release it. Later turns open fresh Tasks.
+Start a new thread after an AW policy revision changes.
+
+The cooperative profile always installs tool-before and tool-after observation
+routes. Managed launch adds these observations when target evidence is enabled.
+Review both tool hooks for the worker even with a lifecycle-only policy.
+
+```sh
+aw disconnect --config aw.yaml --sdk-instance "$APPLICATION_ID"
+```
+
+The worker continues serving local IPC after disconnect. A protected request
+requires another successful attach. Close the client's stdin or await
+`worker.close()` to reap the owned app-server. The worker accepts integer
+request IDs and applies the same fixed-thread and model-egress constraints as
+the managed gateway. Rotate it after 1024 threads or 1024 configured native
+callback events.

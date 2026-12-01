@@ -110,13 +110,7 @@ fn app_server_options(mut args: &[&str]) -> Result<Entrypoint> {
     let provider = settings
         .remove("model_provider")
         .and_then(quoted)
-        .filter(|id| {
-            id.len() <= 64
-                && id.starts_with(|c: char| c.is_ascii_lowercase())
-                && id.bytes().all(|c| {
-                    c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'-')
-                })
-        })
+        .filter(|id| provider_id(id))
         .ok_or("invalid Codex local stdio gateway provider ID")?;
     let prefix = format!("model_providers.{provider}.");
     for (key, value) in settings {
@@ -139,6 +133,14 @@ fn app_server_options(mut args: &[&str]) -> Result<Entrypoint> {
         }
     }
     Ok(Entrypoint::Gateway(provider.into()))
+}
+
+pub(super) fn provider_id(id: &str) -> bool {
+    id.len() <= 64
+        && id.starts_with(|c: char| c.is_ascii_lowercase())
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'-'))
 }
 
 fn quoted(value: &str) -> Option<&str> {
@@ -197,11 +199,12 @@ pub(super) fn hooks(
     events: &[&str],
     bypass: bool,
     require_final_input: bool,
-    replacement: bool,
+    protects_results: bool,
+    version: &str,
     cancelled: &std::sync::atomic::AtomicBool,
-) -> Result<()> {
+) -> Result<Option<Vec<u8>>> {
     if events.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let executable = std::env::current_exe()?;
     let mut expected = BTreeMap::new();
@@ -216,6 +219,9 @@ pub(super) fn hooks(
         include_str!("../../../native/codex/probe.py").into(),
         command.program.clone().into_os_string(),
         serde_json::to_string(&expected)?.into(),
+        (protects_results && version == "0.166.0")
+            .to_string()
+            .into(),
     ];
     if command.args.first().is_some_and(|arg| arg == "app-server") {
         probe.args.extend_from_slice(&command.args);
@@ -244,7 +250,7 @@ pub(super) fn hooks(
     if require_final_input && result["other_pre_tool_hooks"].as_u64() != Some(0) {
         return Err("required Codex tool.before cannot share PreToolUse with native Hooks that may rewrite checked input".into());
     }
-    if replacement
+    if protects_results
         && (result["code_mode"] != false || result["other_post_tool_hooks"].as_u64() != Some(0))
     {
         return Err(
@@ -279,5 +285,34 @@ pub(super) fn hooks(
             return Err("Codex AW hook needs native trust review: open Codex /hooks and trust the exact AW definitions".into());
         }
     }
-    Ok(())
+    if protects_results && version == "0.166.0" {
+        use std::io::Read;
+        let path = result["model_catalog_json"]
+            .as_str()
+            .ok_or("Codex result governance requires a static direct-tool model_catalog_json")?;
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)?;
+        const LIMIT: u64 = 4 * 1024 * 1024;
+        if !file.metadata()?.is_file() {
+            return Err("invalid Codex model catalog".into());
+        }
+        let mut bytes = Vec::new();
+        file.take(LIMIT + 1).read_to_end(&mut bytes)?;
+        let catalog: Value = serde_json::from_slice(&bytes)?;
+        if bytes.len() as u64 > LIMIT
+            || !catalog["models"].as_array().is_some_and(|models| {
+                !models.is_empty()
+                    && models.iter().all(|m| {
+                        m.is_object() && (m["tool_mode"].is_null() || m["tool_mode"] == "direct")
+                    })
+            })
+        {
+            return Err("Codex model catalog cannot prove direct tool mode".into());
+        }
+        return Ok(Some(bytes));
+    }
+    Ok(None)
 }

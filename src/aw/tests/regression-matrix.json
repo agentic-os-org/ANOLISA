@@ -1274,7 +1274,7 @@
     },
     "shared-session-start-policy": {
       "target": "aw-cli/test/deployment_descriptor",
-      "test": "one_session_policy_admits_six_targets_and_builds_five_descriptors"
+      "test": "one_policy_builds_six_offline_descriptors"
     },
     "typescript-sdk-package": {
       "target": "aw-cli/test/sdk_protocol",

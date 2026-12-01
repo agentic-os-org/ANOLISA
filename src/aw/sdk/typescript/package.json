@@ -55,6 +55,11 @@
       "types": "./dist/qoder.d.ts",
       "import": "./dist/qoder.mjs",
       "default": "./dist/qoder.mjs"
+    },
+    "./codex-worker": {
+      "types": "./dist/codex-worker.d.ts",
+      "import": "./dist/codex-worker.mjs",
+      "default": "./dist/codex-worker.mjs"
     }
   },
   "files": [

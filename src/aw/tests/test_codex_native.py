@@ -49,6 +49,19 @@ def run(argv, cwd, environment, evidence, expected=0, timeout=40):
     return text
 
 
+def direct_catalog(home, slug="fixture-direct"):
+    """Provide pinned native ModelInfo with direct tools for the local model fixture."""
+    path = home / "models.json"
+    path.write_text(json.dumps({"models": [{
+        "slug": slug, "display_name": "Fixture", "tool_mode": "direct", "apply_patch_tool_type": "freeform",
+        "supported_reasoning_levels": [], "shell_type": "shell_command", "visibility": "list",
+        "supported_in_api": True, "priority": 1, "base_instructions": "Run the fixture tool.",
+        "support_verbosity": False, "truncation_policy": {"mode": "tokens", "limit": 10000},
+        "experimental_supported_tools": [],
+    }]}))
+    return f"model_catalog_json={json.dumps(str(path))}\n"
+
+
 def document(aw, codex, state, mode, evidence):
     policy = {"apiVersion": "aw/v1alpha1", "kind": "AWConfiguration", "metadata": {"name": "codex-native"},
         "spec": {"daemon": {"startup": "on_demand", "endpoint": "auto", "state_dir": str(state)},
@@ -162,6 +175,8 @@ def case(args, mode):
                        f'args={json.dumps(mcp_args)}\n')
         if mode == "disabled":
             native += 'hooks=false\n'
+        if args.expected_version == "0.166.0" and mode.startswith("replace"):
+            native = direct_catalog(home, model_name) + native
         (home / "config.toml").write_text(native)
         config = root / "aw.json"
         policy = document(args.aw, args.codex, state, mode, evidence)

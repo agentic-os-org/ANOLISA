@@ -8,7 +8,7 @@ import sys
 import time
 
 from test_codex_app_server import Rpc, initialize, start_child, stop_child, turn
-from test_codex_native import document, run
+from test_codex_native import direct_catalog, document, run
 
 
 def check_redirected_stdio(argv, workspace, environment, output):
@@ -54,6 +54,23 @@ def check_rejected_image_turn(rpc, model):
     assert len(model.requests) == before + 1 and not model.outputs, model.outputs
 
 
+def check_mixed_output(rpc, thread, output, text):
+    [original] = [frame["params"]["item"]["result"]["content"] for frame in rpc.pending
+                  if frame.get("method") == "item/completed" and frame["params"]["threadId"] == thread
+                  and frame["params"]["item"]["type"] == "mcpToolCall"]
+    assert original[0]["text"] == "sample-credential", original
+    assert [part["type"] for part in output] == ["input_text", "input_text", "input_image"], output
+    assert output[1] == {"type": "input_text", "text": text}, output
+    assert output[2] == {"type": "input_image", "detail": "high",
+                         "image_url": "data:image/png;base64," + original[1]["data"]}, output
+
+
+def check_after_skipped(directory, thread):
+    events = [json.loads(line)["event"] for line in (directory / "events.jsonl").read_text().splitlines()]
+    names = [e["name"] for e in events if e["session_id"] == thread]
+    assert "tool.before" in names and "tool.after" not in names, names
+
+
 def exercise_gateway(args, root, workspace, environment, pins, model):
     home = root / "gateway-home"
     home.mkdir(mode=0o700)
@@ -74,6 +91,7 @@ def exercise_gateway(args, root, workspace, environment, pins, model):
                   '[shell_environment_policy]\ninherit="none"\n'
                   '[features]\nshell_tool=true\nunified_exec=true\ncode_mode=false\n[mcp_servers.fixture]\n'
                   f'command={json.dumps(sys.executable)}\n')
+        native = direct_catalog(home) + native
         mcp_args = [str(fixture / "codex_mcp.py")]
         settings = home / "config.toml"
         settings.write_text(native + f'args={json.dumps(mcp_args)}\n' + setup["trust"])
@@ -138,18 +156,22 @@ def exercise_gateway(args, root, workspace, environment, pins, model):
                 stop_child(child)
             finally:
                 run([args.aw, "service", "stop", "--config", config], workspace, environment, args.output)
-        for mode, action, allow_images in [
-            ("media", "report", False),
-            ("mixed", "report", False),
-            ("mixed", "report", True),
-            ("mixed", "withhold_result", True),
+        step = policy["spec"]["events"]["tool.after"]["steps"][0]
+        for mode, action, allow_images, shell_only in [
+            ("media", "report", False, False),
+            ("mixed", "report", False, False),
+            ("mixed", "report", True, False),
+            ("mixed", "withhold_result", True, False),
+            ("mixed", "withhold_result", True, True),
         ]:
-            policy["spec"]["events"]["tool.after"]["steps"][0]["on_error"] = action
+            step["on_error"] = action
+            if shell_only:
+                step["match"] = {"tools": ["native:codex:Bash"]}
             config.write_text(json.dumps(policy))
             settings.write_text(native + f'args={json.dumps([*mcp_args, mode])}\n' + setup["trust"])
             key = "fixture-image-key" if allow_images else "fixture-key"
             case_env = {**environment, "LOCAL_CODEX_GATEWAY_KEY": key}
-            child = start_child(argv, workspace, case_env, args.output / f"{mode}-{action}-images-{allow_images}.log")
+            child = start_child(argv, workspace, case_env, args.output / f"{mode}-{action}-images-{allow_images}-shell-{shell_only}.log")
             try:
                 rpc = Rpc(child)
                 initialize(rpc)
@@ -159,26 +181,36 @@ def exercise_gateway(args, root, workspace, environment, pins, model):
                     continue
                 thread = turn(rpc, 120, "Run the fixture tool exactly once.")
                 [output] = model.outputs
-                if action == "withhold_result":
+                if action == "withhold_result" and not shell_only:
                     assert output == "AW result withheld", output
                 elif mode == "media":
                     assert any(part["type"] == "input_text" and "image content omitted" in part["text"]
                                for part in output), output
                 else:
-                    [original] = [frame["params"]["item"]["result"]["content"] for frame in rpc.pending
-                                  if frame.get("method") == "item/completed" and frame["params"]["threadId"] == thread
-                                  and frame["params"]["item"]["type"] == "mcpToolCall"]
-                    assert original[0]["text"] == "sample-credential", original
-                    assert [part["type"] for part in output] == ["input_text", "input_text", "input_image"], output
-                    assert output[1] == {"type": "input_text", "text": "[credential]"}, output
-                    assert output[2] == {"type": "input_image", "detail": "high",
-                                         "image_url": "data:image/png;base64," + original[1]["data"]}, output
+                    check_mixed_output(rpc, thread, output, "[credential]")
+                    if shell_only:
+                        check_after_skipped(args.output, thread)
             finally:
                 try:
                     stop_child(child)
                 finally:
                     run([args.aw, "service", "stop", "--config", config], workspace, case_env, args.output)
         native += f'args={json.dumps(mcp_args)}\n'
+        settings.write_text(native + setup["trust"])
+        del step["match"]
+        step["effects"] = ["observe"]
+        policy["spec"]["providers"]["policy"]["transport"]["argv"][-2] = "observe-gateway"
+        config.write_text(json.dumps(policy))
+        child = start_child(argv, workspace, environment, args.output / "gateway-observe-stderr.log")
+        try:
+            rpc = Rpc(child)
+            initialize(rpc)
+            model.mode, model.calls, model.outputs = "gateway-provider-failure", 0, []
+            turn(rpc, 120, "Run the fixture tool exactly once.")
+            assert model.outputs == ["AW result withheld"], model.outputs
+        finally:
+            stop_child(child)
+            run([args.aw, "service", "stop", "--config", config], workspace, environment, args.output)
         for changed, expected in [
             ((native + setup["trust"]).replace(pins["post_tool_use"], "sha256:" + "0" * 64), "trust review"),
             ((native + setup["trust"]).replace("code_mode=false", "code_mode=true"), "code mode disabled"),
