@@ -15,9 +15,14 @@ export function gatewayArgs(
   options: { provider: string; name: string; envKey: string },
 ): string[];
 
-/** Forward only requests with supported result shapes and completed credential checks. */
+/**
+ * Scan each string result and input_text block once. changed counts modified
+ * strings. Inline images require allowImageOutput: true, pass through with
+ * their original bytes and do not affect counts.
+ */
 export function forwardCodexResponses<T>(
   request: Record<string, unknown>,
   redactText: (text: string) => string,
   forward: (request: Record<string, unknown>, counts: { scanned: number; changed: number }) => T,
+  options?: { allowImageOutput?: boolean },
 ): T;

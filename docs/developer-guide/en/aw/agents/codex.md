@@ -184,9 +184,18 @@ return forwardCodexResponses(payload, text => redactor.text(text), (checked, cou
 });
 ```
 
-The callback receives only the checked request and counts of scanned and changed
-tool results. Unknown item types, structured tool outputs, indirect conversations
-and scrubber failures stop forwarding. Return an error to Codex on rejection.
+The gateway scrubs each string tool result and each `input_text` block in a
+result array. `scanned` counts those strings and `changed` counts the ones the
+scrubber modified. By default, an `input_image` block stops the entire send.
+To allow inline images, pass `{ allowImageOutput: true }` as the fourth
+argument. The gateway checks the fields, base64 encoding and PNG, JPEG or
+WebP signature, then forwards the image bytes and embedded metadata unchanged.
+Mixed arrays keep their order. For both result shapes, optional `id` and
+`call_id` must be strings, and `status` must be `in_progress`, `completed`
+or `incomplete` when present.
+Remote image URLs, file references, unknown parts or fields in a result block,
+indirect conversations and scrubber failures stop the entire send. Return an
+error to Codex on rejection.
 The AW Provider receives the original tool output before the gateway scrub.
 The optional credential PreToolUse can be installed and reviewed at startup only
 with a policy that permits native input rewriting. Required AW input checks reject

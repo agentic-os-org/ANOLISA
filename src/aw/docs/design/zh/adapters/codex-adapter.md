@@ -48,8 +48,9 @@ AW 只在关闭 Code Mode、没有其他 PostToolUse Hook 时准入这一 Hook �
 部分原结果，原生 Hook 命令失败时也可能交付原文；完整结果保护需要另行验证交付门禁。
 
 凭证协作模式下，控制器移除自己的 Bash PostToolUse，在带鉴权的 Responses 网关调用
-业务实时凭证脱敏器。AW PostToolUse 先处理原始结果并应用准入的 PII 策略；网关逐条检查
-请求中显式携带的文本工具结果，再将处理后的请求传给上游发送器或 Chat 转换器。
+业务实时凭证脱敏器。AW PostToolUse 先处理原始结果并应用准入的 PII 策略。网关逐一脱敏
+字符串工具结果及结果数组中的文本块。网关默认拒绝内联图片。显式启用图片转发后，
+网关校验图片的字段、编码和文件签名，再将处理后的请求传给上游发送器或 Chat 转换器。
 网关拒绝后停止转发。AW Hook 审计和网关的扫描数、变更数分别记录两个阶段。
 Shell 的 `aggregatedOutput` 和 MCP 的 `item/completed.result` 位于 Hook 前。
 [原生验收用例](../../../../tests/codex_gateway.py)检查这些通知、模型请求、错误的信任哈希和被拒绝的 RPC。
