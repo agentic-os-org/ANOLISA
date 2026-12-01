@@ -283,10 +283,15 @@ pub(super) fn restore_scratch(directory: &File, path: &Path, owner: &str) -> Res
         }
         match rename_noreplace(directory, &scratch.name, &scratch.original, path) {
             Ok(_) => {}
-            // The original name is taken again: keep the move-aside entry, and
-            // the caller reports it as a conflict instead of deleting either side.
+            // The original name is taken again. Record the occupying entry before
+            // leaving the move-aside in place: a later scan would otherwise take
+            // the occupant's current inode as the entry it is allowed to remove.
+            // A record that cannot be written aborts the pass before any removal.
             Err(Error::Filesystem { source, .. })
-                if source.raw_os_error() == Some(libc::EEXIST) => {}
+                if source.raw_os_error() == Some(libc::EEXIST) =>
+            {
+                record_conflict(directory, path, &scratch.original)?;
+            }
             Err(error) => return Err(error),
         }
     }

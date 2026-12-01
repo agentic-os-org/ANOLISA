@@ -105,16 +105,29 @@ pub(in crate::store::transaction) fn clear_workspace(
         return Ok(false);
     }
     let first = entries_in(directory, workspace)?;
-    let owned = first.is_empty()
-        || first.iter().any(|entry| {
-            entry.file_name().is_some_and(|name| {
-                workspace_marker_nonce(name)
-                    .is_some_and(|nonce| workspace_nonce_matches(recorded, &nonce))
-            })
-        });
-    if !owned {
-        // The marker is the ownership proof; without it the workspace stays.
-        return Ok(false);
+    if !first.is_empty() {
+        let mut owned = false;
+        for entry in &first {
+            let Some(name) = entry.file_name() else {
+                continue;
+            };
+            if !workspace_marker_nonce(name)
+                .is_some_and(|nonce| workspace_nonce_matches(recorded, &nonce))
+            {
+                continue;
+            }
+            // The type is part of the proof: rejecting a non-regular marker only
+            // after the restore would rename entries in a workspace we must not
+            // touch, so the check happens before any name moves.
+            if regular(directory, &cstring(name)?)? {
+                owned = true;
+                break;
+            }
+        }
+        if !owned {
+            // The marker is the ownership proof; without it the workspace stays.
+            return Ok(false);
+        }
     }
     // Ownership is established before any entry is renamed, so an interrupted
     // restore can only put back names this transaction generates.
@@ -258,5 +271,37 @@ mod tests {
         assert!(!clear_workspace(&directory, &workspace, "txn", &"1".repeat(64), None).unwrap());
         assert!(workspace.exists(), "an unowned workspace must stay");
         assert_eq!(std::fs::read_dir(&workspace).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn clear_workspace_rejects_a_non_regular_marker_before_restoring() {
+        use std::os::unix::fs::MetadataExt;
+
+        let (_root, workspace) = workspace_directory();
+        let nonce = vec![9u8; WORKSPACE_NONCE_BYTES];
+        std::fs::create_dir(workspace.join(marker_name(&nonce))).expect("marker directory");
+        let staged = workspace.join(format!("{STAGING_PREFIX}txn-1-0"));
+        std::fs::write(&staged, b"stage").expect("stage");
+        let metadata = std::fs::metadata(&staged).expect("stage metadata");
+        let scratch = workspace.join(format!(
+            ".aw-conflict-reclaim-{}-{}-{STAGING_PREFIX}txn-1-0",
+            metadata.dev(),
+            metadata.ino()
+        ));
+        std::fs::rename(&staged, &scratch).expect("interrupted move-aside");
+        let directory = std::fs::File::open(&workspace).expect("workspace");
+        assert!(!clear_workspace(
+            &directory,
+            &workspace,
+            "txn",
+            &workspace_nonce_hash(&nonce),
+            None
+        )
+        .unwrap());
+        assert!(
+            scratch.exists(),
+            "no name may move before the marker type is checked"
+        );
+        assert!(!staged.exists());
     }
 }

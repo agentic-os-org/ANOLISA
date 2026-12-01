@@ -376,3 +376,61 @@ fn recovery_uninstall_rollback_restores_verified_files_and_retains_user_edits() 
         2
     );
 }
+
+#[test]
+fn journal_directory_conflict_survives_two_recovery_passes() {
+    use std::os::unix::fs::MetadataExt;
+
+    let fixture = Fixture::new();
+    fixture.kill_with_env(
+        "staged-bytes-unpublished",
+        false,
+        &[("AW_PACKAGE_TEST_FORCE_FALLBACK", "yes")],
+    );
+    let entry = pending(&fixture);
+    let directory = entry.directory();
+    let workspace = entry.workspace();
+    let staged = std::fs::read_dir(&workspace)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| is_staging(path))
+        .expect("staging name in the transaction workspace");
+    let staged_bytes = std::fs::read(&staged).expect("staged bytes");
+    let name = directory.join(staged.file_name().unwrap());
+    std::fs::rename(&staged, &name).expect("journal-directory staging entry");
+    let scratch = directory.join(format!(
+        ".aw-conflict-reclaim-{}-{}-{}",
+        std::fs::metadata(&name).unwrap().dev(),
+        std::fs::metadata(&name).unwrap().ino(),
+        name.file_name().unwrap().to_string_lossy()
+    ));
+    std::fs::rename(&name, &scratch).expect("interrupted move-aside");
+    std::fs::write(&name, b"occupant bytes").expect("occupant");
+
+    let mut reported: Option<Vec<std::path::PathBuf>> = None;
+    for pass in 0..2 {
+        let report = fixture.recover();
+        assert_eq!(
+            report.conflicts,
+            vec![directory.clone()],
+            "pass {pass} must report the directory before touching either name"
+        );
+        if let Some(earlier) = &reported {
+            assert_eq!(
+                &report.conflicts, earlier,
+                "pass {pass} must repeat what the earlier pass reported"
+            );
+        }
+        reported = Some(report.conflicts.clone());
+        assert_eq!(
+            std::fs::read(&name).expect("occupant survives"),
+            b"occupant bytes",
+            "pass {pass} must keep the occupant"
+        );
+        assert_eq!(
+            std::fs::read(&scratch).expect("move-aside survives"),
+            staged_bytes,
+            "pass {pass} must keep the moved-aside bytes"
+        );
+    }
+}

@@ -66,7 +66,7 @@ fn a_failing_write_removes_the_named_staging_file() {
         Err(Error::Io(std::io::Error::from_raw_os_error(libc::ENOSPC)))
     })
     .expect_err("the staging write must fail");
-    assert!(matches!(error, Error::Io(error) if error.raw_os_error() == Some(libc::ENOSPC)));
+    assert!(matches!(error, Error::Io(ref error) if error.raw_os_error() == Some(libc::ENOSPC)));
     assert!(
         entries(&parent).is_empty(),
         "no named staging file may remain"
@@ -268,23 +268,88 @@ fn replacement_keeps_its_bytes_when_the_record_cannot_be_written() {
     let _fault = fail_tmpfile();
     let staged = write_bytes(&parent, "txn", b"staged bytes", 0o644).expect("staged");
     let name = entries(&parent).pop().expect("staging name");
+    let expected = (staged.identity.dev, staged.identity.ino);
+    let name = cstring(name.file_name().expect("staging file name")).expect("staging name");
     let intruder = parent.join("intruder");
     std::fs::write(&intruder, b"foreign bytes").expect("intruder");
-    std::fs::rename(&intruder, &name).expect("replace the staging name");
-    {
-        let _record = fail_conflict_record(&parent);
-        drop(staged);
-    }
+    std::fs::rename(&intruder, parent.join(name.to_string_lossy().as_ref()))
+        .expect("replace the staging name");
+    let directory = std::fs::File::open(&parent).expect("staging directory");
+
+    let _record = fail_conflict_record(&parent);
+    let error = reclaim(&directory, &parent, &name, expected)
+        .expect_err("the armed fault must fire on the reclaim path");
+    assert!(
+        matches!(error, Error::Io(ref error) if error.raw_os_error() == Some(libc::ENOSPC)),
+        "{error:?}"
+    );
+    drop(_record);
 
     // The record could not be written, so the entry stays under the move-aside
     // name whose encoded identity no longer matches the replacement.
-    let directory = std::fs::File::open(&parent).expect("staging directory");
+    let scratch = scratch_name(&name, expected).expect("move-aside name");
+    assert!(
+        parent.join(scratch.to_string_lossy().as_ref()).exists(),
+        "the replacement must stay under the move-aside name"
+    );
     let cleanup = remove_staging(&directory, &parent, "txn").expect("later pass");
-    assert_eq!(cleanup.conflicts, vec![name.clone()]);
     assert_eq!(
-        std::fs::read(&name).expect("replacement survives"),
+        cleanup.conflicts,
+        vec![parent.join(name.to_string_lossy().as_ref())]
+    );
+    assert_eq!(
+        std::fs::read(parent.join(name.to_string_lossy().as_ref())).expect("replacement survives"),
         b"foreign bytes"
     );
+}
+
+#[test]
+fn an_occupying_name_is_recorded_before_the_move_aside_stays() {
+    let (_root, parent) = staging_directory();
+    let _fault = fail_tmpfile();
+    let staged = write_bytes(&parent, "txn", b"staged bytes", 0o644).expect("staged");
+    let name = cstring(
+        entries(&parent)
+            .pop()
+            .expect("staging name")
+            .file_name()
+            .unwrap(),
+    )
+    .expect("staging name");
+    let expected = (staged.identity.dev, staged.identity.ino);
+    let scratch = scratch_name(&name, expected).expect("move-aside name");
+    std::fs::rename(
+        parent.join(name.to_string_lossy().as_ref()),
+        parent.join(scratch.to_string_lossy().as_ref()),
+    )
+    .expect("interrupted move-aside");
+    std::fs::write(
+        parent.join(name.to_string_lossy().as_ref()),
+        b"occupant bytes",
+    )
+    .expect("occupant");
+    drop(staged);
+
+    let directory = std::fs::File::open(&parent).expect("staging directory");
+    for pass in 0..2 {
+        let cleanup = remove_staging(&directory, &parent, "txn").expect("cleanup");
+        assert!(
+            cleanup
+                .conflicts
+                .contains(&parent.join(name.to_string_lossy().as_ref())),
+            "pass {pass} must report the occupying name"
+        );
+        assert_eq!(
+            std::fs::read(parent.join(name.to_string_lossy().as_ref())).expect("occupant"),
+            b"occupant bytes",
+            "pass {pass} must keep the occupant"
+        );
+        assert_eq!(
+            std::fs::read(parent.join(scratch.to_string_lossy().as_ref())).expect("move-aside"),
+            b"staged bytes",
+            "pass {pass} must keep the moved-aside file"
+        );
+    }
 }
 
 #[test]
