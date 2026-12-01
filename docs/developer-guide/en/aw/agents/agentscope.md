@@ -267,3 +267,70 @@ AW resolves the actual Toolkit selection, retains its native duplicate precedenc
 and pins the checked object until the invocation finishes. AgentScope 2.0.6
 skips BOM manifests. Direct file reads and automatic context injection require
 separate policy boundaries.
+
+## Single-use approvals in an application-owned factory
+
+For AgentScope 2.0.6, install the optional adapter and its matching AW Python SDK in
+the application's environment. Build the deployment descriptor against the configuration
+used by the running Service. From this source checkout:
+
+```sh
+python -m pip install ./src/aw/sdk/python ./src/aw/sdk/python-adapters/agentscope
+aw config descriptor --config /srv/app/aw.yaml --agent agentscope \
+  --profile agentscope-factory-approvals > /srv/app/agentscope.json
+chmod 600 /srv/app/agentscope.json
+```
+
+Enable `permission.request` with a tool selector for the native permission path.
+For policy-triggered approval, enable a `tool.before` Provider step with an
+admitted `ask` effect. The optional event field `approval_timeout_ms` limits the
+human decision time. Install the application's presenter before serving replies:
+
+```python
+from aw_sdk_agentscope import approval_agent
+
+def tool_directory(tool):
+    if tool is report_tool:
+        return report_tool.directory  # The absolute directory used by this tool.
+    if tool is echo_tool:
+        return None  # Echo is directory-independent.
+    raise ValueError("Unknown tool directory")
+
+async with approval_agent(
+    config_file="/srv/app/aw.yaml", descriptor_file="/srv/app/agentscope.json",
+    on_approval_requested=present, tool_cwd=tool_directory,
+    name="assistant", system_prompt=prompt, model=model, toolkit=toolkit,
+) as agent:
+    await agent.reply(message)
+```
+
+The application supplies `present(request, cancel_event)` and the native Agent
+arguments. Display `request["toolCall"]["rawInputJson"]` and `cwd`, and return
+`allow_once`, `reject_once`, or `cancelled`. Withdraw the UI when the SDK signals
+cancellation. Each selected call in `RequireUserConfirmEvent` gets its own decision.
+The factory resumes with individual `ConfirmResult` objects and no persistent
+permission rule. Unselected native confirmations stay on the application's ordinary
+event stream. Resume with a `UserConfirmResultEvent` for the same reply. The factory
+retains the original arguments for unfinished calls, including pending siblings.
+A native veto also applies on resumption.
+
+Use the built-in `OpenAIChatModel(stream=False)` for both the primary model and any
+fallback. Its Chat Completions parser passes the HTTP response's
+`function.arguments` string directly to `ToolCallBlock.input`. The factory records
+the call ID, name and argument text from the current model response and checks them
+before presenting or dispatching the call. Streaming models, custom model classes
+and object-based parsers such as non-streaming `AnthropicChatModel` fail at
+admission. The factory owns the model-call middleware for this profile.
+
+The verified dispatch path uses the stock Toolkit with a static local inventory.
+Active groups with MCP clients or skill loaders can suspend during tool lookup and
+are rejected for selected calls. Local tools must implement
+`ToolBase.call`. The adapter owns reply and acting middleware. It checks the tool
+object, raw JSON and effective directory again before dispatch. Unknown directories,
+repaired JSON, duplicate keys and decimals rounded by Python stop the call.
+Integers such as `9007199254740993`, fractions such as `1000.5`, and Unicode
+keys retain their values. The shared AW wire contract accepts integers from
+−2⁶³ to 2⁶⁴−1 inclusive. Larger magnitudes are rejected before presentation.
+State injection, tool middleware, MCP and external execution are outside this approval profile. It advertises `post_permission: false`.
+The ordinary managed factory keeps its default capabilities and rejects an approval
+policy at admission.

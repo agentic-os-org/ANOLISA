@@ -144,6 +144,10 @@ const PROFILES: &[ProfileDefinition] = &[
         build: openclaw_exec_approvals,
     },
     ProfileDefinition {
+        name: "agentscope-factory-approvals",
+        build: agentscope_approvals,
+    },
+    ProfileDefinition {
         name: "codex-gateway-hooks",
         build: || DeploymentProfile {
             capabilities: codex_gateway_sdk(),
@@ -292,6 +296,26 @@ fn pi_worker(interactive: bool) -> DeploymentProfile {
             .or_default()
             .push("ask".into());
     }
+    DeploymentProfile {
+        capabilities,
+        requires_service: true,
+        session_start_hint: false,
+    }
+}
+
+pub(crate) const AGENTSCOPE_APPROVAL_VERSION: &str = "factory-approvals/2.0.6";
+
+pub(crate) fn agentscope_approvals() -> DeploymentProfile {
+    let mut capabilities = catalog::AGENTSCOPE.capabilities(AGENTSCOPE_APPROVAL_VERSION, "factory");
+    capabilities.events = ["permission.request", "tool.before"]
+        .into_iter()
+        .map(|event| {
+            (
+                event.into(),
+                vec!["observe".into(), "block".into(), "ask".into()],
+            )
+        })
+        .collect();
     DeploymentProfile {
         capabilities,
         requires_service: true,
@@ -469,6 +493,9 @@ mod tests {
                 assert_eq!(enabled.events["tool.before"], ["observe", "block", "ask"]);
                 assert!(!enabled.post_permission);
                 assert!(profile(name, true).unwrap().requires_service);
+            } else if name == "agentscope-factory-approvals" {
+                assert_eq!(enabled.events.len(), 2);
+                assert!(!enabled.post_permission);
             } else {
                 assert_eq!(enabled.events["input.submit"], ["observe", "block"]);
             }
