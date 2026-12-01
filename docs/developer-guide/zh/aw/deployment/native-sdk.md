@@ -13,6 +13,10 @@ AW 与 Provider 分别安装。当前交付源码构建候选，registry 发布�
 AW 应与语言包采用同一候选源码版本构建。未提供 `aw-sdk/v1` 的既有发行版会拒绝
 连接；协作式控制还要求 `aw-sdk-control/v1`。安装语言包不会升级 AW。
 
+核心 npm 包还提供两个 CLI 网关子路径 `./codex-gateway` 和 `./codex-worker`。
+它们使用 Node 标准库和 Python 标准库的生命周期脚本与已安装的 Codex CLI 通信。
+应用显式导入对应子路径时才会加载网关代码，发行包总数仍为七个。
+
 ## 候选包结构与选型
 
 候选构建产出 2 个通用核心包与 5 个可选框架适配包（3 个 Python wheel 与 4 个 npm tarball）。
@@ -267,6 +271,7 @@ SDK 监听并确认 Ready，不启动 Agent，也不会向任意 PID 注入。
 | 目标框架 | `--profile` | SDK 入口 |
 | --- | --- | --- |
 | Qoder SDK | `qoder-public-hooks` | `createQoderBridge(..., descriptorFile)`（`@anolisa/aw-sdk-qoder`） |
+| Codex 0.166.0 网关 | `codex-gateway-hooks` | [协作 worker](../agents/codex.md#在-app-server-初始化后挂接)（`@anolisa/aw-sdk/codex-worker`） |
 | DeepSeek Harness | `deepseek-cordis-hooks` | `createDeepSeekBridge({ configFile, descriptorFile })` |
 | Pi SDK | `pi-worker-hooks` | `runPiWorker({ ..., descriptorFile })`（`@anolisa/aw-sdk-pi`） |
 | QwenPaw | `qwenpaw-installed-native-hooks` | `QwenPawPlugin.from_config(..., descriptor_file=...)`（`anolisa-aw-sdk-qwenpaw`） |

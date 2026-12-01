@@ -90,7 +90,12 @@ pub fn scope_routes(
     if document["spec"]["agents"][target]["adapter"] != capabilities.adapter {
         return Err("resident policy adapter differs from its target".into());
     }
-    crate::adapters::sdk_tools::compile_resident_routes(document, steps, capabilities)
+    let mut routes =
+        crate::adapters::sdk_tools::compile_resident_routes(document, steps, capabilities)?;
+    if capabilities.adapter == "codex" {
+        crate::adapters::codex::bind_worker(&mut routes, document, target, steps)?;
+    }
+    Ok(routes)
 }
 
 /// Project an immutable task's routes without exposing Provider configuration.

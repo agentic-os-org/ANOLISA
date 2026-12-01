@@ -48,8 +48,13 @@ if sys.argv[1:2] == ["app-server"] and "AW_CODEX_CONFIG" not in os.environ:
                  "trustStatus": os.environ.get("FAKE_CODEX_TRUST", "trusted")}
                 for event, groups in hooks.items() for group in groups for hook in group["hooks"]
             ]}]}
+        if method == "experimentalFeature/list":
+            result = {"data": [{"name": k, "enabled": False} for k in ("code_mode", "code_mode_only")]}
         if method == "config/read":
             result = {"config": {"features": {"hooks": os.environ.get("FAKE_CODEX_DISABLED") != "1"}}}
+            catalog = home / "model-catalog.json"
+            catalog.write_text(json.dumps({"models": [{"slug": "fixture", "tool_mode": "direct"}]}))
+            result["config"]["model_catalog_json"] = str(catalog)
         if method == "hooks/list" and os.environ.get("FAKE_CODEX_INVENTORY"):
             mode = os.environ["FAKE_CODEX_INVENTORY"]
             row = result["data"][0]

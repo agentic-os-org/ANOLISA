@@ -53,8 +53,28 @@ admitted fresh-thread operations, records thread IDs from the native replies,
 and rejects requests that can restore a different configuration or introduce
 another Hook. Unknown requests receive a protocol error. Server-initiated tool
 or approval requests receive an unsupported-method response. Native
-notifications are forwarded unchanged. Codex has no cooperative registration
-factory or late PID attach in this release.
+notifications are forwarded unchanged. The cooperative `gateway-worker` entrypoint binds the Node PID after native
+initialization. Its offline `codex-gateway-hooks` descriptor requires the
+service. Before confirming Ready, the worker matches the reviewed executable
+and provider selector and queries `hooks/list` and `config/read` on the live
+stdio child. The native initialize reply identifies version 0.166.0. Each fresh
+Task verifies its own routes before acknowledgement.
+
+Installed command definitions and native trust keys are shared with managed
+launch. The worker gives its child a private Unix socket and a per-worker
+credential. Lifecycle commands enter the same callback as prompt and tool
+commands. The worker selects the current thread's Task, invokes the admitted
+steps in order and returns the adapter's native exit code and decision. A
+Scope read checks service continuity before each protected turn. The worker
+releases that Scope on the native turn completion notification.
+
+Result replacement and failure withholding share a delivery check. On 0.166.0,
+AW pins a static direct-tool model catalog, checks both resolved Code Mode
+features and requires an exclusive PostToolUse handler. Before a worker turn,
+it queries `hooks/list` for the loaded thread ID and verifies the creation
+policy revision. The worker requires an isolated native shell environment.
+The callback client verifies the private socket inode and Linux peer UID before
+sending the credential or input.
 
 The Adapter normalizes each native event with session and tool-call identity.
 One AW command invokes its admitted steps in order through Service, Host and

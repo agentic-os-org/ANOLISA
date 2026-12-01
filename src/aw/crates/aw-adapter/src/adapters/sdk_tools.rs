@@ -185,10 +185,10 @@ const RESIDENT_DIALECTS: &[ResidentDialect] = &[
     },
     ResidentDialect {
         adapter: "codex",
-        entrypoint: None,
-        options: None,
+        entrypoint: Some("gateway-worker"),
+        options: Some(super::codex::sdk_routes),
         project_after_validation: false,
-        validate: None,
+        validate: Some(super::codex::validate_sdk),
         budget_errors: SDK_BUDGET_ERRORS,
     },
     ResidentDialect {

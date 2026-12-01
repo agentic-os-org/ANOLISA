@@ -57,6 +57,7 @@ time.sleep(30)
                 .arg(&script)
                 .arg(&fixture)
                 .arg("{}")
+                .arg("false")
                 .arg("app-server")
                 .arg(root.path().join("result.json"))
                 .current_dir(root.path())
@@ -355,4 +356,95 @@ fn gateway_requires_the_exact_local_responses_route() {
     let mut duplicate = base.to_vec();
     duplicate.extend_from_slice(&base[3..5]);
     assert!(!admitted(&duplicate));
+}
+
+#[test]
+fn cooperative_gateway_binds_only_the_reviewed_launch_and_effects() {
+    let mut caps = crate::deployment::codex_gateway_sdk();
+    validate_sdk(&caps).unwrap();
+    caps.events
+        .get_mut("tool.before")
+        .unwrap()
+        .push("replace_input".into());
+    assert!(validate_sdk(&caps).is_err());
+    let caps = crate::deployment::codex_gateway_sdk();
+    let mut doc = json!({"spec": {"agents": {"test": {"adapter": "codex"}}, "events": {},
+        "execution": {"default_event_budget_ms": 1000}}});
+    for (argv, valid) in [
+        (
+            json!([
+                "/bin/codex",
+                "app-server",
+                "-c",
+                "model_provider=\"gateway\""
+            ]),
+            true,
+        ),
+        (
+            json!([
+                "/bin/codex",
+                "app-server",
+                "--listen",
+                "tcp://localhost",
+                "-c",
+                "model_provider=\"gateway\""
+            ]),
+            false,
+        ),
+        (
+            json!(["/bin/codex", "app-server", "-c", "features.code_mode=true"]),
+            false,
+        ),
+    ] {
+        doc["spec"]["agents"]["test"]["argv"] = argv.clone();
+        let routes = crate::reload::scope_policy(&doc, "test", &[], &caps);
+        assert_eq!(routes.is_ok(), valid);
+        if valid {
+            assert_eq!(routes.unwrap()["native_argv"], argv);
+        }
+    }
+}
+
+#[test]
+fn strict_worker_result_checks_the_retained_whole_projection() {
+    let context = NativeContext {
+        target: "coding".into(),
+        instance_id: "instance".into(),
+        cwd: "/workspace".into(),
+    };
+    for (value, retained) in [
+        (json!("safe"), true),
+        (json!({"stdout":"partial"}), false),
+        (json!("a".repeat(450_000)), false),
+    ] {
+        let native = json!({"hook_event_name":"PostToolUse","cwd":"/workspace",
+            "session_id":"s","tool_use_id":"c","tool_name":"Bash","tool_input":{},"tool_response":value});
+        let (normalized, _, _) = crate::callback::normalize(
+            &Codex,
+            "codex",
+            &context,
+            "tool.after",
+            serde_json::to_vec(&native).unwrap(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            normalized["tool"].get("result_projection").is_some(),
+            retained
+        );
+        for (action, kind, should_withhold) in [
+            ("withhold_result", "provider", !retained),
+            ("withhold_result", "skipped", false),
+            ("report", "provider", false),
+        ] {
+            let reply = crate::callback::unprojected_result(
+                "codex",
+                action,
+                true,
+                retained,
+                &json!({"kind":kind}),
+            );
+            assert_eq!(reply.is_some(), should_withhold);
+        }
+    }
 }

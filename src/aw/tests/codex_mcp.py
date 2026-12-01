@@ -26,6 +26,9 @@ for line in sys.stdin:
             result = {"content": [{"type": "text", "text": "sample-credential"},
                                   {"type": "image", "data": png, "mimeType": "image/png"}],
                       "isError": False}
+        elif sys.argv[1:] == ["record-id"]:
+            result = {"content": [{"type": "text", "text": "Fixture record"}],
+                      "structuredContent": {"id": 9223372036854775807}, "isError": False}
         elif sys.argv[1:] == ["large"]:
             result = {"content": [{"type": "text", "text": "AW_MCP_ORIGINAL" * 150000}],
                       "isError": False}

@@ -6460,6 +6460,7 @@
               "values": {
                 "version": "codex-cli 0.166.0",
                 "gateway_checked": true,
+                "cooperative_checked": true,
                 "entrypoint": "app-server stdio",
                 "output_replaced": true,
                 "code_blocked": true,

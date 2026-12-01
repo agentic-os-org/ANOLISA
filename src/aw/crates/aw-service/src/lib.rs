@@ -17,6 +17,7 @@ pub mod launch_service;
 pub mod public_projection;
 
 pub use client::Client;
+pub use endpoint::connect_same_user;
 pub use runtime::process::Process as ProcessIdentity;
 pub use server::Server;
 pub use wire::{

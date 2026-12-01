@@ -21,7 +21,11 @@ pub(super) fn command(f: &Fixture, key: &str, mode: Availability) -> Registratio
 }
 
 pub(super) fn task(f: &Fixture, key: &str) -> (RegistrationHandle, String) {
-    let snapshot = f.call(command(f, key, Availability::Required)).unwrap();
+    registered_task(f, command(f, key, Availability::Required))
+}
+
+fn registered_task(f: &Fixture, registration: RegistrationCommand) -> (RegistrationHandle, String) {
+    let snapshot = f.call(registration).unwrap();
     let h = handle(&snapshot);
     code(f.open(&h.binding.instance_id), "registration_not_ready");
     f.call(RegistrationCommand::Ready {
@@ -50,6 +54,7 @@ fn callback(f: &Fixture, id: &str) -> Operation {
     }
 }
 
+mod codex;
 mod connections;
 
 #[test]

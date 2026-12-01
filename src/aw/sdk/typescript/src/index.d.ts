@@ -20,6 +20,8 @@ export interface Hook {
   skill_check?: boolean;
 }
 export interface Routes {
+  native_argv?: string[];
+  require_final_input?: boolean;
   events: Record<
     string,
     {

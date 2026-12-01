@@ -253,8 +253,11 @@ fn private_directory(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn same_user(stream: &UnixStream) -> io::Result<()> {
-    peer_credentials(stream).map(|_| ())
+/// Connect by the deadline and authenticate the peer's effective UID before any IO.
+pub fn connect_same_user(path: &Path, deadline: std::time::Instant) -> io::Result<UnixStream> {
+    let stream = crate::ipc::connect(path, deadline)?;
+    peer_credentials(&stream)?;
+    Ok(stream)
 }
 
 pub(crate) fn peer_credentials(stream: &UnixStream) -> io::Result<libc::ucred> {
@@ -442,8 +445,8 @@ mod tests {
         assert_eq!(fs::metadata(&socket).unwrap().mode() & 0o777, 0o600);
         let client = ipc::connect(&socket, Instant::now() + Duration::from_secs(1)).unwrap();
         let (server, _) = endpoint.listener().accept().unwrap();
-        same_user(&server).unwrap();
-        same_user(&client).unwrap();
+        peer_credentials(&server).unwrap();
+        peer_credentials(&client).unwrap();
         drop(endpoint);
         assert!(!socket.exists());
         assert!(state.join("service.lock").exists());
