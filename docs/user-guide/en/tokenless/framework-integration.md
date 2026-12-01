@@ -138,6 +138,8 @@ it does not enable Stash/retrieve recovery for these calls.
 
 Claude Code requires version 2.1.121 or later for `updatedToolOutput`. On older or unknown versions, response compression is disabled to avoid duplicating the original. Structured tool outputs preserve their host schema and do not switch to textual TOON; JSON carried as a string can use TOON when it is smaller.
 
+For an MCP `browser_snapshot` result with one text block, the Claude Code adapter sends its text to Core. When Core accepts compression, `updatedToolOutput` retains the MCP array and block metadata and replaces the text in that block.
+
 ### QwenWork (Windows x64 local mode)
 
 Tokenless automatically reduces supported command and tool output in QwenWork,

@@ -1053,6 +1053,79 @@ class TestReplacementProtocol(unittest.TestCase):
 
 
 @unittest.skipIf(_needs_py39, "hook_utils requires Python 3.9+")
+class TestClaudeMcpSnapshot(unittest.TestCase):
+    tool = "mcp__playwright__browser_snapshot"
+    snapshot = (
+        "### Page\n- Page URL: https://example.test/\n### Snapshot\n```yaml\n"
+        + "".join(f'- link "Link {i}" [ref=e{i}] [cursor=pointer]\n' for i in range(1, 41))
+        + "```\n"
+    )
+
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.directory = temp.name
+        _create_mock_claude(self.directory)
+
+    def run_snapshot(self, response: list, behavior: str, **event: object) -> tuple:
+        binary = _create_mock_tokenless(self.directory, behavior)
+        result = _run_hook(
+            {"tool_name": self.tool, "tool_response": response, **event},
+            agent_id="claude-code",
+            mock_tokenless_path=binary,
+            isolated_home=self.directory,
+        )
+        self.assertNotIn("_subprocess_error", result)
+        with open(os.path.join(self.directory, "request.json")) as captured:
+            return json.load(captured), result
+
+    def test_single_text_block_round_trips_its_mcp_envelope(self) -> None:
+        original = {"type": "text", "text": self.snapshot, "_meta": {"index": 0}}
+        request, result = self.run_snapshot([original], "compress-text")
+        self.assertEqual(request["content"], self.snapshot)
+        self.assertEqual(request["content_origin"], "api_response")
+        self.assertTrue(request["capabilities"]["replace_with_text"])
+        self.assertEqual(
+            result["hookSpecificOutput"]["updatedToolOutput"],
+            [{**original, "text": self.snapshot[:40]}],
+        )
+
+    def test_no_savings_keeps_the_original_output(self) -> None:
+        request, result = self.run_snapshot(
+            [{"type": "text", "text": self.snapshot}], "no-savings",
+        )
+        self.assertEqual(request["content"], self.snapshot)
+        self.assertEqual(result, {})
+
+    def test_multiple_blocks_remain_a_structured_result(self) -> None:
+        blocks = [
+            {"type": "text", "text": self.snapshot},
+            {"type": "image", "data": "abcd", "mimeType": "image/png"},
+        ]
+        request, result = self.run_snapshot(blocks, "no-savings")
+        self.assertEqual(json.loads(request["content"]), blocks)
+        self.assertFalse(request["capabilities"]["replace_with_text"])
+        self.assertEqual(result, {})
+
+    def test_error_keeps_original_result_and_disables_replacement(self) -> None:
+        blocks = [{"type": "text", "text": self.snapshot}]
+        request, result = self.run_snapshot(blocks, "no-savings", is_error=True)
+        self.assertEqual(json.loads(request["content"]), blocks)
+        self.assertEqual(request["status"], "error")
+        self.assertFalse(request["capabilities"]["replace_output"])
+        self.assertEqual(result, {})
+
+    def test_other_mcp_call_keeps_its_structured_slot(self) -> None:
+        blocks = [{"type": "text", "text": self.snapshot}]
+        request, result = self.run_snapshot(
+            blocks, "no-savings", tool_name="mcp__example__status",
+        )
+        self.assertEqual(json.loads(request["content"]), blocks)
+        self.assertFalse(request["capabilities"]["replace_with_text"])
+        self.assertEqual(result, {})
+
+
+@unittest.skipIf(_needs_py39, "hook_utils requires Python 3.9+")
 class TestClaudeVersionCacheHardening(unittest.TestCase):
     """The cached `claude --version` probe is private state under ~/.tokenless.
 

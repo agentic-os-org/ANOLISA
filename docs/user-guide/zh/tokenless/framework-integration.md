@@ -126,6 +126,8 @@ Wrapper（含可选的执行批次参数）。只有完整回执确认成功调�
 
 Claude Code 需要 2.1.121 或更高版本才能使用 `updatedToolOutput`。版本更旧或无法确定时，响应压缩会关闭，以免重复注入原文。结构化工具输出会保留宿主 Schema，不会转换成文本 TOON；以字符串承载的 JSON 在 TOON 更小时可以使用 TOON。
 
+对于只含一个文本块的 MCP `browser_snapshot` 结果，Claude Code 适配器会将文本交给 Core。Core 接受压缩后，`updatedToolOutput` 保留 MCP 数组和块元数据，并替换该块中的文本。
+
 ### 千问办公（Windows x64 本地模式）
 
 Tokenless 可在千问办公中自动精简受支持的命令和工具输出，保留文件读取原文。
