@@ -9,7 +9,7 @@ const plugin = { register: api => register(api, result => structuredClone(result
 
 const binary = fileURLToPath(new URL('./fixtures/openclaw/client.mjs', import.meta.url));
 
-function setup(t, before = [], after = [], middleware = true, final = []) {
+function setup(t, before = [], after = [], middleware = true, final = [], submissions = []) {
   globalThis[Symbol.for('aw.openclaw.streamPatched')] = true;
   const root = mkdtempSync(join(tmpdir(), 'aw-openclaw-plugin-'));
   t.after(() => rmSync(root, { recursive: true }));
@@ -21,7 +21,8 @@ function setup(t, before = [], after = [], middleware = true, final = []) {
   plugin.register({
     pluginConfig: {
       binary, binding: root, ready: { path: join(root, 'ready.json'), token: 'test-token' },
-      hooks: { before: before.map(entry), after: after.map(entry), final: final.map(entry) },
+      hooks: { before: before.map(entry), after: after.map(entry), final: final.map(entry),
+        'input.submit': submissions.map(entry) },
     },
     registerAgentToolResultMiddleware: middleware ? callback => middlewares.push(callback) : undefined,
     on: (name, callback, options) => callbacks.push({ name, callback, options }),
@@ -31,6 +32,31 @@ function setup(t, before = [], after = [], middleware = true, final = []) {
   return { root, warnings, callbacks, middlewares, rows: () => readFileSync(join(root, 'calls.jsonl'), 'utf8')
     .trim().split('\n').map(line => JSON.parse(line)) };
 }
+
+test('input decisions stop at the first block and forward only the prompt and its identities', async t => {
+  const f = setup(t, [], [], true, [], ['first', 'block', 'unreached']);
+  const hook = f.callbacks.find(row => row.name === 'before_agent_run');
+  const context = { sessionId: 'session', runId: 'turn', trigger: 'user' };
+  const input = { prompt: 'hello', messages: ['private history'] };
+  for (const trigger of ['cron', 'heartbeat', undefined]) {
+    assert.deepEqual(await hook.callback(input, { ...context, trigger }), { outcome: 'pass' });
+  }
+  for (const kind of ['inter_session', 'internal_system']) {
+    assert.deepEqual(await hook.callback(input, { ...context, inputProvenance: { kind } }), { outcome: 'pass' });
+  }
+  const [reply, retry] = await Promise.all([hook.callback(input, context), hook.callback(input, context)]);
+  assert.deepEqual(retry, reply);
+  const changed = await hook.callback({ prompt: 'different' }, context);
+  assert.equal(changed.outcome, 'block');
+  assert.deepEqual(reply, { outcome: 'block', reason: 'fixture policy' });
+  const invocations = f.rows().filter(row => row.phase === 'start');
+  assert.deepEqual(invocations.map(row => row.step), ['first', 'block']);
+  for (const row of invocations) {
+    assert.equal(row.event, 'input.submit');
+    assert.deepEqual(row.received,
+      { hook: 'before_agent_run', session_id: 'session', run_id: 'turn', trigger: 'user', prompt: 'hello' });
+  }
+});
 
 test('final gate binds repeated call IDs to sessions and rejects ambiguous generations',
   { timeout: 10000 }, async t => {

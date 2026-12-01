@@ -107,6 +107,7 @@ pub(crate) const OPENCLAW: Profile = Profile {
     adapter: &super::super::adapters::openclaw::OpenClaw,
     events: &[
         ("session.start", &["observe"]),
+        ("input.submit", &["observe", "block"]),
         ("tool.before", &["observe", "block"]),
         ("tool.after", &["observe", "replace_result"]),
         ("turn.stop", &["observe"]),

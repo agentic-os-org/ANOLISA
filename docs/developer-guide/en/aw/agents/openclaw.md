@@ -4,6 +4,10 @@
 
 Run source examples from `src/aw`; build AW with the [integration tutorial](../integration.md) first.
 
+## User submission
+
+On the verified OpenClaw 2026.9.6 foreground Gateway, configure `input.submit` with a boolean Hook or Provider to observe or block the text supplied to `before_agent_run`. AW checks the native user trigger and binds the prompt to its session and run before model dispatch. A fallback model reuses the decision for identical text, including the pinned runtime’s standard retry prefix. A change to that text blocks the retry. Scheduled and heartbeat runs bypass the input check. A blocked run returns the Gateway's native error. Only the AW plugin receives conversation access in the private overlay; it forwards the prompt and identities. History, system prompts, attachments and routes outside this callback are outside the check. Reloadable mode rejects this event.
+
 ## Start OpenClaw
 
 Install OpenClaw separately; 2026.9.6 is the verified baseline. AW records the
