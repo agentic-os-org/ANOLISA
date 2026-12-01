@@ -9,6 +9,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from agent_sec_cli.observability.correlation import (
+    ObservabilityRecordFields,
+    SecurityCorrelationService,
+)
 from agent_sec_cli.security_events.schema import SecurityEvent, extract_verdict
 from agent_sec_cli.security_events.sqlite_reader import SqliteEventReader
 from agent_sec_cli.security_events.sqlite_writer import SqliteEventWriter
@@ -921,6 +925,68 @@ class TestCorrelationCandidateQuery:
             )
             == []
         )
+
+    def test_full_page_with_undecodable_row_keeps_batch_parity(
+        self, db_path: str, writer: SqliteEventWriter, reader: SqliteEventReader
+    ) -> None:
+        # A full raw page that decodes to <1000 candidates must still read as
+        # saturated, or the batch path skips the retry and silently drops the
+        # tail record's match that find_correlated() returns.
+        for index in range(1000):
+            writer.write(
+                _make_correlated_event(
+                    event_id=f"early-{index:04d}",
+                    category="code_scan",
+                    timestamp_epoch=CORRELATION_BASE_EPOCH + index,
+                    session_id="session-1",
+                    run_id="run-1",
+                    tool_call_id="tool-early",
+                )
+            )
+        writer.write(
+            _make_correlated_event(
+                event_id="late",
+                category="skill_ledger",
+                timestamp_epoch=CORRELATION_BASE_EPOCH + 5000.0,
+                session_id="session-1",
+                run_id="run-1",
+                tool_call_id="tool-late",
+            )
+        )
+        writer.close()
+
+        # Corrupt one row inside the first raw page so it decodes away.
+        with sqlite3.connect(db_path) as conn:
+            conn.execute(
+                "UPDATE security_events SET details = ? WHERE event_id = ?",
+                ("not-json", "early-0500"),
+            )
+
+        records = [
+            ObservabilityRecordFields(
+                hook="before_tool_call",
+                session_id="session-1",
+                run_id="run-1",
+                tool_call_id="tool-early",
+                observed_at_epoch=CORRELATION_BASE_EPOCH,
+            ),
+            ObservabilityRecordFields(
+                hook="before_tool_call",
+                session_id="session-1",
+                run_id="run-1",
+                tool_call_id="tool-late",
+                observed_at_epoch=CORRELATION_BASE_EPOCH + 5000.0,
+            ),
+        ]
+        service = SecurityCorrelationService(reader)
+        single = [service.find_correlated(record) for record in records]
+        batch = service.find_correlated_many(records)
+
+        def _ids(result: list[Any]) -> list[str]:
+            return [item.event.event_id for item in result]
+
+        assert [_ids(result) for result in batch] == [_ids(result) for result in single]
+        assert _ids(batch[1]) == ["late"]
 
 
 def _make_session_event(
