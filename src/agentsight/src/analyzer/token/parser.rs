@@ -40,12 +40,14 @@ impl TokenParser {
     /// Returns `Some(TokenUsage)` if the event contains usage information,
     /// `None` otherwise.
     pub fn parse_event(&self, event: &ParsedSseEvent) -> Option<TokenUsage> {
-        // Get event data as string
+        // Get event data as string; use lossy decoding so a split multibyte
+        // UTF-8 sequence at a truncation boundary does not discard recoverable
+        // ASCII usage counters.
         let data = event.data();
-        let data_str = std::str::from_utf8(data).ok()?;
+        let data_str = String::from_utf8_lossy(data);
 
         // Parse as JSON
-        self.parse_data(data_str)
+        self.parse_data(&data_str)
     }
 
     /// Parse token usage from raw SSE data string
