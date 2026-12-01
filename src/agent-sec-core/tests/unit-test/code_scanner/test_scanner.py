@@ -271,3 +271,27 @@ def test_scan_rule_ref_resolve_error(mock_load: object) -> None:
     assert result.ok is False
     assert result.verdict == Verdict.ERROR
     assert "rule reference resolve failed" in result.summary
+
+
+def test_scan_near_miss_option_cluster_stays_linear() -> None:
+    """Overlapping option splits would backtrack quadratically on this input."""
+    code = f"bash -{'c' * 100_000} x\nrm -rf /tmp/fixture\n"
+    result = scan(
+        code,
+        Language.BASH,
+        rules=["shell-download-exec", "shell-recursive-delete"],
+    )
+    assert result.ok is True
+    assert result.elapsed_ms < 5_000
+    findings = {finding.rule_id for finding in result.findings}
+    assert "shell-download-exec" not in findings
+    assert "shell-recursive-delete" in findings
+
+
+def test_scan_python_wrapper_clean_source_passes() -> None:
+    """The wrapper is scanned as Python and leaves no finding behind."""
+    result = scan("python3 -c 'print(1)'", Language.BASH)
+    assert result.ok is True
+    assert result.language == Language.PYTHON
+    assert result.verdict == Verdict.PASS
+    assert result.findings == []
