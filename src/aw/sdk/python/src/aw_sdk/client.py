@@ -7,11 +7,10 @@ import inspect
 import os
 from pathlib import Path
 from typing import Any, Callable
-from uuid import uuid4
 
 from aw_sdk._source_helpers import is_plain_json, matches_tool, parse_sdk_directive, reply_directive
 from aw_sdk.approval import poll_approval, present_approvals, presenter_capabilities
-from aw_sdk.transport import AwError, SDK, rpc, same_identity
+from aw_sdk.transport import AwError, SDK, register_sdk_command, rpc, same_identity
 from aw_sdk.scope_watch import ScopeWatch
 
 _UNSET = object()
@@ -29,6 +28,7 @@ class Instance:
         availability: str,
         install: Callable,
         on_approval_requested: Callable | None = None,
+        callback_windows: dict | None = None,
         cwd: str | None = None,
         environment: dict[str, str] | None = None,
         config: str | None = None,
@@ -45,6 +45,7 @@ class Instance:
         self.capabilities = presenter_capabilities(capabilities, on_approval_requested)
         self.on_approval_requested = on_approval_requested
         self._presenter = None
+        self.callback_windows = deepcopy(callback_windows or {})
         self._availability, self.install = availability, install
         self.cwd = str(Path(cwd or os.getcwd()).resolve(strict=True))
         self.environment = dict(os.environ if environment is None else environment)
@@ -102,31 +103,11 @@ class Instance:
                 self.retired["released"] = True
             self.retired = None
             recovered = self.pending and same_identity(self.pending["identity"], identity)
-            if not recovered:
-                ticks = Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()[19]
-                self.pending = {
-                    "identity": identity,
-                    "key": {
-                        "request_id": str(uuid4()),
-                        "owner": {"pid": os.getpid(), "start_ticks": ticks},
-                    },
-                }
-            key = self.pending["key"]
-            command = (
-                {"action": "query", "key": key}
-                if recovered
-                else {
-                    "action": "register_sdk",
-                    "sdk_version": SDK,
-                    "availability": self.availability,
-                    "key": key,
-                    "target": self.target,
-                    "capabilities": self.capabilities,
-                    "cwd": self.cwd,
-                    "environment": self.environment,
-                    **({"config": self.config} if self.config is not None else {}),
-                }
-            )
+            if recovered:
+                command = {"action": "query", "key": self.pending["key"]}
+            else:
+                command = register_sdk_command(self)
+                self.pending = {"identity": identity, "key": command["key"]}
             try:
                 result = await self._registration(identity, command)
             except AwError as error:
@@ -179,6 +160,20 @@ class Instance:
             ):
                 return False
             raise
+
+    async def registration_routes(self) -> dict:
+        """Read the ready registration's active routes without opening a Task."""
+        connection = self.connection
+        if connection is None:
+            raise AwError("instance_not_ready")
+        handle = connection["handle"]
+        snapshot = await self._registration(
+            connection["identity"], {"action": "query", "key": handle["key"]}
+        )
+        if (self.connection is not connection or snapshot["state"] != "ready"
+                or snapshot["handle"] != handle):
+            raise AwError("instance_not_ready")
+        return snapshot["routes"]
 
     async def _registration(self, identity: dict, command: dict) -> dict:
         response = await rpc(

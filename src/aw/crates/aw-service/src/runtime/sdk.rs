@@ -1,7 +1,7 @@
 //! Direct SDK callbacks reuse Adapter normalization and the once-only Hook ledger.
 
 use super::Runtime;
-use crate::{rejected, Availability, EventHandle, Result};
+use crate::{rejected, Availability, CallbackWindow, EventHandle, Result};
 use aw_adapter::{NativeContext, NativeExit};
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Instant};
@@ -15,6 +15,34 @@ pub(super) fn validate_availability(
         && aw_config::requirements::requires_service(configuration, target)?
     {
         return Err(rejected("sdk_required_policy_conflict"));
+    }
+    Ok(())
+}
+
+pub(super) fn validate_callback_windows(
+    routes: &aw_core::routes::PreparedRoutes,
+    windows: &std::collections::BTreeMap<String, CallbackWindow>,
+) -> Result<()> {
+    for (event, window) in windows {
+        let mut hooks = routes.hooks().iter().filter(|hook| hook.event() == event);
+        let fits = match window {
+            CallbackWindow::PerHook { max_hook_budget_ms } => {
+                hooks.all(|hook| hook.budget_ms() <= *max_hook_budget_ms)
+            }
+            CallbackWindow::Shared {
+                available_ms,
+                per_hook_overhead_ms,
+            } => hooks
+                .try_fold(*available_ms, |remaining, hook| {
+                    remaining
+                        .checked_sub(hook.budget_ms())?
+                        .checked_sub(*per_hook_overhead_ms)
+                })
+                .is_some(),
+        };
+        if !fits {
+            return Err(rejected("sdk_callback_budget_exceeded"));
+        }
     }
     Ok(())
 }

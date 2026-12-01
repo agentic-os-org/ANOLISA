@@ -2,7 +2,7 @@
 
 import asyncio
 from contextlib import contextmanager, ExitStack
-import importlib.util
+import json
 import os
 from pathlib import Path
 import shutil
@@ -20,10 +20,8 @@ class GatewayAttachTests(NativeFixture):
         from hermes_logging import _reset_queued_handlers
 
         self.addCleanup(_reset_queued_handlers)
-        spec = importlib.util.spec_from_file_location(
-            "aw_hermes_attach_fixture", self.plugin_path / "aw_gateway_attach.py")
-        self.attach = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(self.attach)
+        from aw_hermes_plugin import aw_gateway_attach
+        self.attach = aw_gateway_attach
 
     def test_native_parser_and_bad_options_leave_tools_guarded(self):
         from gateway import run_runtime, session_finite, session_runtime_workers
@@ -56,6 +54,38 @@ class GatewayAttachTests(NativeFixture):
         self.assertFalse(gateway_run(["gateway", "--accept-hooks", "status"]))
         self.assertFalse(gateway_run(["chat", "--query", "gateway run"]))
 
+    def test_native_registration_reserves_the_lifecycle_budget_before_ready(self):
+        owner = self.attach.Attachment("/config", None, Mock(), Mock())
+        owner.wait_ms = 60000
+        owner.lifecycle, owner.release = Mock(), Mock()
+        launch = {"cwd": str(self.root), "profile": str(self.home), "binary": owner.binary,
+                  "binding": "/binding", "revision": "pinned", "submissions": []}
+        owner.load.return_value = launch
+        child = Mock(returncode=0)
+        child.communicate.return_value = (json.dumps({"binding": "/binding", "environment": {
+            "AW_HERMES_LAUNCH": "/launch"}}).encode(), b"")
+        with (patch.object(self.attach.subprocess, "Popen", return_value=child),
+              patch("aw_hermes_plugin.aw_identity.runtime_revision", return_value="pinned"),
+              patch("hermes_cli.plugins._resolve_hook_callback_timeout") as timeout):
+            for events, seconds, accepted in [
+                (["session.start"], 60, False), (["turn.stop"], 119.9, False),
+                (["session.start"], 120, True), (["turn.stop"], 0, True),
+                (["session.end"], 60, True), ([], 60, True),
+            ]:
+                with self.subTest(events=events, seconds=seconds):
+                    launch["workspace_lifecycle"] = events
+                    timeout.return_value = seconds
+                    owner.lifecycle.reset_mock()
+                    owner.release.reset_mock()
+                    if accepted:
+                        self.assertEqual(owner.register(self.root, 1), ("/launch", launch))
+                        owner.lifecycle.assert_called_once_with("/binding", "ready")
+                    else:
+                        with self.assertRaisesRegex(ValueError, "attach wait"):
+                            owner.register(self.root, 1)
+                        owner.lifecycle.assert_not_called()
+                        owner.release.assert_called_once_with("/binding")
+
     def test_first_tool_uses_workspace_binding_and_releases_it(self):
         workspace = self.root / "workspace"
         workspace.mkdir()
@@ -71,7 +101,7 @@ class GatewayAttachTests(NativeFixture):
         self.assertEqual(binding.path, "root-launch")
         self.assertEqual(binding.workspace, workspace)
         self.assertEqual(binding.scope.read_bytes(), b"receipt")
-        self.assertEqual(owner.workspace.call_args_list[0].args[3], workspace)
+        self.assertEqual(owner.workspace.call_args_list[0].args[3], str(workspace))
         turn.finish()
         self.assertFalse(binding.scope.exists())
         self.assertEqual([call.args[:2] for call in owner.workspace.call_args_list],

@@ -9,8 +9,8 @@ mod environment;
 mod registration;
 mod sdk_control;
 pub use registration::{
-    Availability, RegistrationCommand, RegistrationHandle, RegistrationKey, RegistrationOwner,
-    RegistrationRequest, REGISTRATION_VERSION, SDK_VERSION,
+    Availability, CallbackWindow, RegistrationCommand, RegistrationHandle, RegistrationKey,
+    RegistrationOwner, RegistrationRequest, REGISTRATION_VERSION, SDK_VERSION,
 };
 pub use sdk_control::{SdkControl, SdkIntent, SDK_CONTROL_VERSION};
 

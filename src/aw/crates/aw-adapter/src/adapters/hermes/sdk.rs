@@ -10,6 +10,8 @@ pub(crate) fn sdk_routes(source: &str) -> aw_core::routes::RouteOptions<'_> {
             "session.start",
             "tool.before",
             "tool.after",
+            "turn.stop",
+            "session.end",
             "permission.request",
         ],
         include_tool_selectors: true,
@@ -20,9 +22,11 @@ pub(crate) fn sdk_routes(source: &str) -> aw_core::routes::RouteOptions<'_> {
 
 pub(crate) fn validate_sdk(capabilities: &Capabilities) -> Result<()> {
     let mut allowed = crate::deployment::hermes_gateway_sdk(capabilities.version == "0.23.1");
-    // Workers without the startup observer retain first-tool admission.
-    if !capabilities.events.contains_key("session.start") {
-        allowed.events.remove("session.start");
+    // Older installed workers only register the lifecycle callbacks they implement.
+    for event in ["session.start", "turn.stop", "session.end"] {
+        if !capabilities.events.contains_key(event) {
+            allowed.events.remove(event);
+        }
     }
     if capabilities.post_permission
         || capabilities.version != allowed.version
