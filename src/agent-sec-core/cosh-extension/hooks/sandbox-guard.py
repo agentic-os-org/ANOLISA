@@ -540,10 +540,50 @@ _SHELL_LONG_FLAG_OPTS = frozenset(
         "--version",
     }
 )
+# Unmodeled script interpreters: their `-c`/`-e` code argument is executable
+# input too, so a quoted `rm` invocation must be recognized before the legacy
+# allow path is reached (see `_script_interpreter_payload_has_dangerous_rm`).
+# Each entry is (code flags, argument-taking short options, terminating
+# options); an example of a terminating option is `python -m module`.
+_SCRIPT_INTERPRETER_SPECS: dict[
+    str, tuple[frozenset[str], frozenset[str], frozenset[str]]
+] = {
+    "python": (frozenset("c"), frozenset("WXQ"), frozenset("m")),
+    "python2": (frozenset("c"), frozenset("WXQ"), frozenset("m")),
+    "python3": (frozenset("c"), frozenset("WXQ"), frozenset("m")),
+    "perl": (frozenset("eE"), frozenset("Imlx"), frozenset("M")),
+    "ruby": (frozenset("e"), frozenset("IrC"), frozenset()),
+    "node": (frozenset("ep"), frozenset("r"), frozenset()),
+    "nodejs": (frozenset("ep"), frozenset("r"), frozenset()),
+    "php": (frozenset("r"), frozenset("dz"), frozenset()),
+    "lua": (frozenset("e"), frozenset("l"), frozenset()),
+}
+_SCRIPT_INTERPRETERS = frozenset(_SCRIPT_INTERPRETER_SPECS)
+_SCRIPT_INTERPRETER_LONG_CODE_OPTS = frozenset(
+    {"--eval", "--print", "--execute", "--script"}
+)
+# The remote command string of `ssh` is executed by the remote shell, so it is
+# inspected as a code payload as well.
+_REMOTE_COMMAND_LAUNCHERS = frozenset({"ssh"})
 _SPECIAL_WRAPPERS = frozenset({"env", "su", "runuser", "eval", "find"})
 _ALL_KNOWN_WRAPPERS = (
-    frozenset(_WRAPPER_SPECS) | _SPECIAL_WRAPPERS | _SHELL_INTERPRETERS
+    frozenset(_WRAPPER_SPECS)
+    | _SPECIAL_WRAPPERS
+    | _SHELL_INTERPRETERS
+    | _SCRIPT_INTERPRETERS
+    | _REMOTE_COMMAND_LAUNCHERS
 )
+# Embedded `rm` scan of a code string: dynamic languages often write a whole
+# shell command as one string, e.g. `os.system('rm -rf /x')`, where shell
+# lexing cannot restore word boundaries, so the surrounding window is parsed.
+# The window stops only at real statement/pipe separators; quoting, bracket and
+# comma characters are then turned into spaces, which keeps list-style argv
+# (`subprocess.run(["rm", "-rf", "/x"])`) and string concatenation
+# (`os.system("rm" + " -rf /x")`) parseable as one command line.
+_EMBEDDED_RM_RE = re.compile(r"(?<![\w./-])rm(?![\w./-])")
+_EMBEDDED_RM_WINDOW = 240
+_EMBEDDED_RM_STOP_CHARS = ";|\n"
+_EMBEDDED_RM_SEPARATOR_TABLE = str.maketrans({char: " " for char in "'\"`()[]{}<>,"})
 _MAX_RM_PARSE_DEPTH = 8
 
 
@@ -1186,6 +1226,236 @@ def _parse_wrapper_options(
     return idx, unresolved
 
 
+def _next_payload_index(tokens: list[_ShellToken], start: int) -> int | None:
+    """Return the index of the next token that can carry a payload.
+
+    Redirection operators are skipped together with their target, matching the
+    token layout produced by `_tokenize_shell_segments`.
+    """
+    idx = start
+    while idx < len(tokens):
+        if tokens[idx].is_redirect:
+            idx += 2
+            continue
+        return idx
+    return None
+
+
+def _embedded_rm_invocation(text: str, depth: int) -> bool:
+    """Detect an `rm` invocation written inside a larger code text.
+
+    Dynamic languages routinely hand a whole shell command to a helper as one
+    string (`os.system('rm -rf /x')`, `system('rm -rf /x')`), so shell lexing
+    cannot restore word boundaries. Each embedded `rm` word is re-parsed from a
+    bounded window, and only real statement/pipe separators truncate it;
+    quoting, bracket and comma characters become spaces, so list-style argv
+    (`subprocess.run(["rm", "-rf", "/x"])`) and string concatenation
+    (`os.system("rm" + " -rf /x")`) are still recognized instead of being cut
+    short at the first quote.
+    """
+    if depth > _MAX_RM_PARSE_DEPTH:
+        return True
+    for match in _EMBEDDED_RM_RE.finditer(text):
+        window = text[match.start() : match.start() + _EMBEDDED_RM_WINDOW]
+        cut = len(window)
+        for stop_char in _EMBEDDED_RM_STOP_CHARS:
+            position = window.find(stop_char)
+            if position != -1 and position < cut:
+                cut = position
+        candidate = window[:cut].translate(_EMBEDDED_RM_SEPARATOR_TABLE)
+        if _is_dangerous_rm_command(candidate, _depth=depth + 1):
+            return True
+    return False
+
+
+def _code_text_is_dangerous(text: str, depth: int) -> bool:
+    """Judge whether a code or command payload contains a dangerous `rm`.
+
+    The payload is parsed as a command line first; when that cannot expose a
+    quoted command string, embedded `rm` words are re-checked with a bounded
+    window (see `_embedded_rm_invocation`). Exceeding `_MAX_RM_PARSE_DEPTH`
+    returns `True` so unresolved nesting fails closed into the sandbox.
+    """
+    if depth > _MAX_RM_PARSE_DEPTH:
+        return True
+    if not text.strip():
+        return False
+    if _is_dangerous_rm_command(text, _depth=depth + 1):
+        return True
+    return _embedded_rm_invocation(text, depth)
+
+
+def _unresolved_payload_has_dangerous_rm(
+    tokens: list[_ShellToken],
+    start: int,
+    depth: int,
+) -> bool:
+    """Conservatively scan every remaining token when an option is unknown.
+
+    Unknown options may consume or hide the operand that carries code, so the
+    whole tail is treated as potential payload before falling back to the
+    shared launcher scan.
+    """
+    if depth > _MAX_RM_PARSE_DEPTH:
+        return True
+    for idx in range(start, len(tokens)):
+        token = tokens[idx]
+        if token.is_redirect:
+            continue
+        if token.has_malformed_expansion:
+            return True
+        if _code_text_is_dangerous(token.text, depth):
+            return True
+    return _fallback_scan_remaining(tokens, start, depth + 1, include_wrappers=True)
+
+
+def _script_interpreter_payload_has_dangerous_rm(
+    tokens: list[_ShellToken],
+    start: int,
+    spec: tuple[frozenset[str], frozenset[str], frozenset[str]],
+    depth: int,
+) -> bool:
+    """Inspect the code payload of an unmodeled script interpreter.
+
+    `spec` is `(code_flags, arg_short_opts, terminating_opts)`: the short
+    options whose operand is executed code (`python -c`, `perl -e`,
+    `node -e`), the short options that consume an argument, and the options
+    that prove the following operand is not code (`python -m module`).
+
+    The first plain operand of the interpreter is a script file and its body is
+    not parsed here. Unknown options fall back to a conservative scan of every
+    remaining token, so an unmodeled option can never turn a quoted payload
+    into an unsandboxed allow path.
+    """
+    if depth > _MAX_RM_PARSE_DEPTH:
+        return True
+    code_flags, arg_short_opts, terminating_opts = spec
+    idx = start
+    saw_code = False
+    while idx < len(tokens):
+        token = tokens[idx]
+        if token.is_redirect:
+            idx += 2
+            continue
+        if token.has_malformed_expansion:
+            return True
+        text = token.text
+        if text == "--":
+            return False
+        if text.startswith("--") and len(text) > 2:
+            option, _, attached = text.partition("=")
+            if option not in _SCRIPT_INTERPRETER_LONG_CODE_OPTS:
+                return _unresolved_payload_has_dangerous_rm(tokens, idx + 1, depth)
+            if attached:
+                if _code_text_is_dangerous(attached, depth):
+                    return True
+                saw_code = True
+                idx += 1
+                continue
+            payload_index = _next_payload_index(tokens, idx + 1)
+            if payload_index is None:
+                return False
+            if _code_text_is_dangerous(tokens[payload_index].text, depth):
+                return True
+            saw_code = True
+            idx = payload_index + 1
+            continue
+        if text.startswith("-") and len(text) > 1:
+            take_code_operand = False
+            skip_argument = False
+            position = 1
+            while position < len(text):
+                flag = text[position]
+                if flag in terminating_opts:
+                    # The module/data argument of this option is not code, but
+                    # later options may still carry code (`perl -Mstrict -e`).
+                    skip_argument = position + 1 >= len(text)
+                    break
+                if flag in arg_short_opts:
+                    skip_argument = position + 1 >= len(text)
+                    break
+                if flag in code_flags:
+                    attached = text[position + 1 :]
+                    if attached:
+                        if _code_text_is_dangerous(attached, depth):
+                            return True
+                        saw_code = True
+                    take_code_operand = True
+                    break
+                position += 1
+            if take_code_operand:
+                payload_index = _next_payload_index(tokens, idx + 1)
+                if payload_index is None:
+                    return False
+                if _code_text_is_dangerous(tokens[payload_index].text, depth):
+                    return True
+                saw_code = True
+                idx = payload_index + 1
+                continue
+            if skip_argument:
+                argument_index = _next_payload_index(tokens, idx + 1)
+                if argument_index is None:
+                    return False
+                idx = argument_index + 1
+                continue
+            idx += 1
+            continue
+        if not saw_code:
+            # First plain operand: a script file, whose body is checked when it
+            # is executed through a shell, not from its command line.
+            return False
+        idx += 1
+    return False
+
+
+def _remote_command_has_dangerous_rm(
+    tokens: list[_ShellToken],
+    start: int,
+    depth: int,
+) -> bool:
+    """Inspect the remote command string of an `ssh` invocation.
+
+    `ssh host "rm -rf /x"` is executed by a shell on the remote side, so the
+    trailing arguments are equivalent to `bash -c` payloads. Options and the
+    first operand (the host) are skipped; every remaining token is checked as a
+    code payload, which over-checks an operand rather than missing a command.
+    """
+    if depth > _MAX_RM_PARSE_DEPTH:
+        return True
+    idx = start
+    while idx < len(tokens):
+        token = tokens[idx]
+        if token.is_redirect:
+            idx += 2
+            continue
+        if token.has_malformed_expansion:
+            return True
+        text = token.text
+        if text == "--":
+            idx += 1
+            break
+        if text.startswith("-") and len(text) > 1:
+            idx += 1
+            continue
+        break
+    if idx >= len(tokens):
+        return False
+    # An unquoted remote command (`ssh host rm -rf /x`) is re-joined by the
+    # remote shell, so the tail is also analysed as one command segment.
+    remaining = tokens[idx + 1 :]
+    if _segment_has_dangerous_rm(remaining, depth + 1):
+        return True
+    for position in range(idx + 1, len(tokens)):
+        token = tokens[position]
+        if token.is_redirect:
+            continue
+        if token.has_malformed_expansion:
+            return True
+        if _code_text_is_dangerous(token.text, depth):
+            return True
+    return False
+
+
 def _fallback_scan_remaining(
     tokens: list[_ShellToken],
     start: int,
@@ -1573,6 +1843,14 @@ def _segment_has_dangerous_rm(
                     tokens, idx + 1, depth + 1, include_wrappers=True
                 )
             return False
+
+        if cmd in _SCRIPT_INTERPRETER_SPECS:
+            return _script_interpreter_payload_has_dangerous_rm(
+                tokens, idx + 1, _SCRIPT_INTERPRETER_SPECS[cmd], depth + 1
+            )
+
+        if cmd in _REMOTE_COMMAND_LAUNCHERS:
+            return _remote_command_has_dangerous_rm(tokens, idx + 1, depth + 1)
 
         if cmd == "watch":
             next_idx, unresolved = _parse_wrapper_options(

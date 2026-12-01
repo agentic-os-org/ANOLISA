@@ -469,6 +469,116 @@ class TestDangerousPatterns:
 
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# 规则匹配测试 - 解释器与远端命令载荷（C1）
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+
+class TestInterpreterPayloadPatterns:
+    """C1: quoted payloads of unmodeled interpreters must not be an allow path."""
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "python -c \"import os; os.system('rm -rf /opt/review-example')\"",
+            "python3 -c 'rm -rf /opt/review-example'",
+            'ssh host "rm -rf /opt/review-example"',
+            "perl -e \"system('rm -rf /opt/review-example')\"",
+            "node -e \"child_process.execSync('rm -rf /opt/review-example')\"",
+        ],
+    )
+    def test_interpreter_payload_matches(self, command):
+        reasons = sandbox_guard.detect_patterns(
+            command, sandbox_guard.DANGEROUS_PATTERNS
+        )
+        assert "递归/强制删除" in reasons, f"Expected sandbox for payload: {command}"
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            # Option arguments and terminators must not hide the code payload
+            "python -W ignore -c 'rm -rf /opt/review-example'",
+            'node --eval \'require("child_process").execSync("rm -rf /opt/x")\'',
+            'node --eval=\'require("child_process").execSync("rm -rf /opt/x")\'',
+            "perl -Mstrict -e 'system(\"rm -rf /opt/x\")'",
+            "python --unknown-future-opt -c 'rm -rf /opt/x'",
+            # Attached payload and a cluster led by an unmodeled flag
+            "python -c'rm -rf /opt/review-example'",
+            "python -Bc 'rm -rf /opt/review-example'",
+            # Redirection, `--` and malformed quoting stay fail-closed
+            "python 2>/dev/null -c 'rm -rf /opt/review-example'",
+            "python -c 2>/dev/null 'rm -rf /opt/review-example'",
+            "python $'\\x' -c 'rm -rf /opt/review-example'",
+            "python --unknown-future-opt $'\\x'",
+            "ssh -p 22 host rm -rf /opt/review-example",
+            "ssh 2>/dev/null host 'rm -rf /opt/review-example'",
+            "ssh -- host 'rm -rf /opt/review-example'",
+            "ssh host 2>/dev/null 'rm -rf /opt/review-example'",
+            "ssh $'\\x' host 'rm -rf /opt/review-example'",
+        ],
+    )
+    def test_interpreter_option_shapes_match(self, command):
+        reasons = sandbox_guard.detect_patterns(
+            command, sandbox_guard.DANGEROUS_PATTERNS
+        )
+        assert "递归/强制删除" in reasons, f"Expected sandbox for payload: {command}"
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "python -m http.server 8080",
+            "python -- script.py",
+            "python script.py --flag",
+            "python --unknown-future-opt script.py",
+            "python -W",
+            "python -Bc",
+            "python -c ''",
+            "python -c 'print(1)'",
+            "python -c'print(1)'",
+            "node --eval",
+            "node --eval 'print(1)'",
+            "node --eval='print(1)' app.js",
+            "node app.js",
+            "ssh -v",
+            "ssh host uptime",
+        ],
+    )
+    def test_non_code_operands_stay_safe(self, command):
+        reasons = sandbox_guard.detect_patterns(
+            command, sandbox_guard.DANGEROUS_PATTERNS
+        )
+        assert reasons == [], f"Unexpected sandbox for safe command: {command}"
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            # argv-list call and string concatenation inside the code payload
+            'python3 -c \'import subprocess; subprocess.run(["rm","-rf","/opt/x"])\'',
+            'python3 -c \'import os; os.system("rm" + " -rf /opt/x")\'',
+            'perl -e \'system("rm","-rf","/opt/x")\'',
+            'ruby -e \'system("rm","-rf","/opt/x")\'',
+        ],
+    )
+    def test_separated_argv_payload_matches(self, command):
+        reasons = sandbox_guard.detect_patterns(
+            command, sandbox_guard.DANGEROUS_PATTERNS
+        )
+        assert "递归/强制删除" in reasons, f"Expected sandbox for payload: {command}"
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            'git commit -m "fix rm -rf false positive"',
+            'grep "rm -rf" notes.txt',
+        ],
+    )
+    def test_embedded_rm_text_no_false_positive(self, command):
+        reasons = sandbox_guard.detect_patterns(
+            command, sandbox_guard.DANGEROUS_PATTERNS
+        )
+        assert reasons == [], f"Unexpected sandbox for safe command: {command}"
+
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 # 规则匹配测试 - NETWORK_PATTERNS（网络类 - 沙箱+网络放行）
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
@@ -788,6 +898,61 @@ class TestMainDecision:
         sandboxed_cmd = result["hookSpecificOutput"]["tool_input"]["command"]
         assert "linux-sandbox" in sandboxed_cmd
         assert "--network-sandbox-policy '\"restricted\"'" in sandboxed_cmd
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "python -c \"import os; os.system('rm -rf /opt/review-example')\"",
+            "python3 -c 'rm -rf /opt/review-example'",
+            'ssh host "rm -rf /opt/review-example"',
+            "perl -e \"system('rm -rf /opt/review-example')\"",
+            "node -e \"child_process.execSync('rm -rf /opt/review-example')\"",
+        ],
+    )
+    def test_interpreter_payload_routed_to_restricted_sandbox(
+        self, command, monkeypatch
+    ):
+        """C1: quoted interpreter/remote payloads must reach the sandbox."""
+        result = self._run_main(command, monkeypatch)
+        assert result["decision"] == "allow"
+        assert "hookSpecificOutput" in result
+        sandboxed_cmd = result["hookSpecificOutput"]["tool_input"]["command"]
+        assert "linux-sandbox" in sandboxed_cmd
+        assert "--network-sandbox-policy '\"restricted\"'" in sandboxed_cmd
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            # QA Major-1: argv-list and concatenated payloads are real rm calls
+            'python3 -c \'import subprocess; subprocess.run(["rm","-rf","/opt/x"])\'',
+            'python3 -c \'import os; os.system("rm" + " -rf /opt/x")\'',
+            'perl -e \'system("rm","-rf","/opt/x")\'',
+            'ruby -e \'system("rm","-rf","/opt/x")\'',
+        ],
+    )
+    def test_separated_argv_payload_routed_to_restricted_sandbox(
+        self, command, monkeypatch
+    ):
+        """QA Major-1: separated argv/concat payloads must be sandboxed."""
+        result = self._run_main(command, monkeypatch)
+        assert result["decision"] == "allow"
+        assert "hookSpecificOutput" in result
+        sandboxed_cmd = result["hookSpecificOutput"]["tool_input"]["command"]
+        assert "linux-sandbox" in sandboxed_cmd
+        assert "--network-sandbox-policy '\"restricted\"'" in sandboxed_cmd
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            'git commit -m "fix rm -rf false positive"',
+            'grep "rm -rf" notes.txt',
+        ],
+    )
+    def test_embedded_rm_text_allowed_without_sandbox(self, command, monkeypatch):
+        """C1: an `rm -rf` text argument of a non-interpreter stays allowed."""
+        result = self._run_main(command, monkeypatch)
+        assert result["decision"] == "allow"
+        assert "hookSpecificOutput" not in result
 
     def test_network_policy_selection_pure_vs_mixed(self, monkeypatch):
         """Suggestion #1: 纯网络命令放开网络，混合危险 rm+网络命令强制网络隔离。"""
