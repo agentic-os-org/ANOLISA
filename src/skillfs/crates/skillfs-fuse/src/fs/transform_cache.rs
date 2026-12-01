@@ -1,10 +1,11 @@
 //! Mount-local, bounded reuse of exact transformed SKILL.md results.
 
+use skillfs_core::backing::BackingPath;
 use std::collections::VecDeque;
-use std::fs::{File, Metadata};
+use std::fs::Metadata;
 use std::io;
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
@@ -102,14 +103,15 @@ impl TransformCache {
     pub(super) fn load(
         &self,
         skill: &str,
-        path: &Path,
+        source: BackingPath<'_>,
         target: Option<&ActiveTarget>,
         pipeline: [u8; 32],
         max_skill_size: u64,
         transform: impl FnOnce(&str) -> String,
     ) -> io::Result<(Arc<str>, Metadata)> {
         // Open before checking the key: atomic replacement must select a new inode.
-        let file = File::open(path)?;
+        let path = source.path;
+        let file = source.open_regular_file()?;
         let metadata = file.metadata()?;
         // Timestamps can collide even at nanosecond API precision. Read and
         // hash the selected bytes before reuse, rather than trusting stat alone.
@@ -151,7 +153,10 @@ impl TransformCache {
         // No cache lock is held across file I/O or transformation.
         let content: Arc<str> = transform(&raw).into();
         let unchanged = SourceIdentity::from(&file.metadata()?) == key.source
-            && std::fs::metadata(path).is_ok_and(|meta| SourceIdentity::from(&meta) == key.source);
+            && source
+                .open(libc::O_PATH, 0)
+                .and_then(|f| f.metadata())
+                .is_ok_and(|meta| SourceIdentity::from(&meta) == key.source);
         let mut state = self.state.lock();
         if !unchanged {
             state.event(2);
@@ -182,6 +187,11 @@ impl TransformCache {
 mod tests {
     use super::*;
     use std::cell::Cell;
+    use std::path::Path;
+
+    fn source(path: &Path) -> BackingPath<'_> {
+        BackingPath::new(path.parent().unwrap(), path)
+    }
 
     const LIMIT: u64 = skillfs_core::DEFAULT_MAX_SKILL_SIZE as u64;
 
@@ -197,24 +207,26 @@ mod tests {
             raw.to_uppercase()
         };
         let original = cache
-            .load("web", &path, None, [1; 32], LIMIT, run)
+            .load("web", source(&path), None, [1; 32], LIMIT, run)
             .unwrap()
             .0;
         let again = cache
-            .load("web", &path, None, [1; 32], LIMIT, run)
+            .load("web", source(&path), None, [1; 32], LIMIT, run)
             .unwrap()
             .0;
         assert!(Arc::ptr_eq(&original, &again));
         assert_eq!(calls.get(), 1);
         cache
-            .load("other", &path, None, [1; 32], LIMIT, run)
+            .load("other", source(&path), None, [1; 32], LIMIT, run)
             .unwrap();
-        cache.load("web", &path, None, [2; 32], LIMIT, run).unwrap();
+        cache
+            .load("web", source(&path), None, [2; 32], LIMIT, run)
+            .unwrap();
         let current = ActiveTarget::Current {
             source_dir: tmp.path().into(),
         };
         cache
-            .load("web", &path, Some(&current), [1; 32], LIMIT, run)
+            .load("web", source(&path), Some(&current), [1; 32], LIMIT, run)
             .unwrap();
         for version in ["v1", "v2"] {
             let target = ActiveTarget::Snapshot {
@@ -222,13 +234,13 @@ mod tests {
                 version: version.into(),
             };
             cache
-                .load("web", &path, Some(&target), [1; 32], LIMIT, run)
+                .load("web", source(&path), Some(&target), [1; 32], LIMIT, run)
                 .unwrap();
         }
         let alias = tmp.path().join("alias");
         std::fs::hard_link(&path, &alias).unwrap();
         cache
-            .load("web", &alias, None, [1; 32], LIMIT, run)
+            .load("web", source(&alias), None, [1; 32], LIMIT, run)
             .unwrap();
         assert_eq!(calls.get(), 7);
         assert_eq!(&*original, "ORIGINAL");
@@ -250,7 +262,7 @@ mod tests {
             raw.to_uppercase()
         };
         let old = cache
-            .load("web", &path, None, [1; 32], LIMIT, run)
+            .load("web", source(&path), None, [1; 32], LIMIT, run)
             .unwrap()
             .0;
         std::fs::write(&path, "new").unwrap();
@@ -259,14 +271,14 @@ mod tests {
         cache.state.lock().entries[0].key.source =
             SourceIdentity::from(&std::fs::metadata(&path).unwrap());
         let new = cache
-            .load("web", &path, None, [1; 32], LIMIT, run)
+            .load("web", source(&path), None, [1; 32], LIMIT, run)
             .unwrap()
             .0;
         assert_eq!(&*old, "OLD");
         assert_eq!(&*new, "NEW");
         assert_eq!(calls.get(), 2);
         let again = cache
-            .load("web", &path, None, [1; 32], LIMIT, run)
+            .load("web", source(&path), None, [1; 32], LIMIT, run)
             .unwrap()
             .0;
         assert!(Arc::ptr_eq(&new, &again));
@@ -281,14 +293,14 @@ mod tests {
         let cache = TransformCache::default();
         let read = || {
             cache
-                .load("web", &path, None, [1; 32], LIMIT, str::to_owned)
+                .load("web", source(&path), None, [1; 32], LIMIT, str::to_owned)
                 .unwrap()
                 .0
         };
         let old = read();
         let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
         std::fs::write(&path, "new").unwrap();
-        File::options()
+        std::fs::File::options()
             .write(true)
             .open(&path)
             .unwrap()
@@ -307,7 +319,7 @@ mod tests {
         for atomic in [false, true] {
             let raced = TransformCache::default();
             let captured = raced
-                .load("web", &path, None, [1; 32], LIMIT, |raw| {
+                .load("web", source(&path), None, [1; 32], LIMIT, |raw| {
                     if atomic {
                         std::fs::write(&next, "atomic").unwrap();
                         std::fs::rename(&next, &path).unwrap();
@@ -321,7 +333,7 @@ mod tests {
             assert!(raced.state.lock().entries.is_empty());
             assert_eq!(raced.state.lock().events[2], 1);
             let fresh = raced
-                .load("web", &path, None, [1; 32], LIMIT, str::to_owned)
+                .load("web", source(&path), None, [1; 32], LIMIT, str::to_owned)
                 .unwrap()
                 .0;
             assert_ne!(captured, fresh);
@@ -329,7 +341,7 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         assert!(
             cache
-                .load("web", &path, None, [1; 32], LIMIT, str::to_owned)
+                .load("web", source(&path), None, [1; 32], LIMIT, str::to_owned)
                 .is_err()
         );
     }
@@ -343,7 +355,7 @@ mod tests {
             let cache = TransformCache::new(entries, bytes);
             let get = |id| {
                 cache
-                    .load(id, &path, None, [0; 32], LIMIT, str::to_owned)
+                    .load(id, source(&path), None, [0; 32], LIMIT, str::to_owned)
                     .unwrap()
                     .0
             };
@@ -373,7 +385,7 @@ mod tests {
         for (entries, bytes) in [(0, 8), (2, 0), (2, 3)] {
             let cache = TransformCache::new(entries, bytes);
             let result = cache
-                .load("a", &path, None, [0; 32], LIMIT, str::to_owned)
+                .load("a", source(&path), None, [0; 32], LIMIT, str::to_owned)
                 .unwrap()
                 .0;
             assert_eq!(&*result, "1234");
@@ -381,7 +393,7 @@ mod tests {
         }
         let cache = TransformCache::default();
         let content = cache
-            .load("a", &path, None, [0; 32], LIMIT, str::to_owned)
+            .load("a", source(&path), None, [0; 32], LIMIT, str::to_owned)
             .unwrap()
             .0;
         let weak = Arc::downgrade(&content);
@@ -403,7 +415,7 @@ mod tests {
             for _ in 0..8 {
                 workers.push(scope.spawn(|| {
                     cache
-                        .load("shared", &path, None, [0; 32], LIMIT, |raw| {
+                        .load("shared", source(&path), None, [0; 32], LIMIT, |raw| {
                             barrier.wait();
                             raw.to_owned()
                         })
@@ -423,7 +435,7 @@ mod tests {
                         cache
                             .load(
                                 &format!("{worker}/{i}"),
-                                path,
+                                source(path),
                                 None,
                                 [0; 32],
                                 LIMIT,

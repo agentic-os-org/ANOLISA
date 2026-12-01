@@ -145,6 +145,7 @@ pub(super) fn load_sources_observed(
 ) -> Result<SkillStore> {
     let mut merged = SkillStore::new();
     for root in roots {
+        merged.register_source_root(root);
         let mut store = SkillStore::new();
         let errors = store.load_from_directory(root, config);
         // Skills an earlier source already provides, sampled before this root
