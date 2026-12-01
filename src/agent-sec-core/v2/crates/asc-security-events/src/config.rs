@@ -295,22 +295,32 @@ fn non_empty_path(key: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// Lexically drops redundant separators and `.` components without resolving
+/// the link or collapsing `..`, so `dir`, `dir/` and `dir/.` share one
+/// spelling before the final component is inspected.
+fn normalized_spelling(path: &Path) -> PathBuf {
+    path.components().collect()
+}
+
 fn prepare_dir(path: &Path) -> io::Result<()> {
     fs::create_dir_all(path)?;
     // The final component must be a real directory: `create_dir_all` silently
     // accepts a symlink to a directory, and the chmod below would then follow
     // the link and retarget an arbitrary directory, with every later stream
-    // write going through it. Refuse the same shape the tmp tier
-    // (`safe_tmp_dir`) and the daemon resolver (`prepare_daemon_dir`) already
-    // reject.
-    let metadata = fs::symlink_metadata(path)?;
+    // write going through it. A trailing separator or `.` spelling (`link/`,
+    // `link/.`) lstat's the same target as `link`, so inspect the normalized
+    // spelling first; otherwise those spellings slip past the symlink check
+    // and still chmod the target. Refuse the same shape the tmp tier
+    // (`safe_tmp_dir`) and the daemon resolver (`prepare_daemon_dir`) reject.
+    let dir = normalized_spelling(path);
+    let metadata = fs::symlink_metadata(&dir)?;
     if metadata.file_type().is_symlink() {
         return Err(io::Error::other(format!(
             "{} is a symlink — refusing to use",
             path.display()
         )));
     }
-    fs::set_permissions(path, fs::Permissions::from_mode(DIR_MODE))
+    fs::set_permissions(&dir, fs::Permissions::from_mode(DIR_MODE))
 }
 
 fn daemon_data_dir_error(path: &Path, source: io::Error) -> ConfigError {
@@ -391,6 +401,14 @@ mod tests {
         fs::metadata(path).unwrap().permissions().mode() & 0o777
     }
 
+    /// Appends a raw separator/`.` suffix without letting `PathBuf` normalize
+    /// it, so the resolver sees the exact spelling a user could type.
+    fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+        let mut raw = path.as_os_str().to_os_string();
+        raw.push(suffix);
+        PathBuf::from(raw)
+    }
+
     #[test]
     fn stream_names_follow_v1_regex() {
         for good in ["security-events", "a", "A0", "obs_stream", "x-y_z9"] {
@@ -444,26 +462,53 @@ mod tests {
     }
 
     #[test]
-    fn override_pointing_at_a_symlink_is_refused_and_never_chmods_the_target() {
+    fn override_symlink_is_refused_in_every_terminal_spelling() {
         let temp = tempfile::tempdir().unwrap();
         let target = temp.path().join("shared-data");
         fs::create_dir(&target).unwrap();
         fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
         let link = temp.path().join("override-link");
         std::os::unix::fs::symlink(&target, &link).unwrap();
-        let mut env = env_under(temp.path());
-        env.override_dir = Some(link);
 
-        // A symlink override must be a hard error, not a silent write-through:
-        // resolving it would chmod and write into the linked directory, which
-        // belongs to some other consumer.
-        let err = resolve_data_dir_with(&env).expect_err("symlink override must be refused");
-        assert!(matches!(err, ConfigError::DataDirUnusable { .. }));
-        assert_eq!(
-            mode_of(&target),
-            0o755,
-            "the target of the refused symlink must keep its own mode"
-        );
+        // `link`, `link/` and `link/.` all resolve to the linked directory on
+        // Unix, so a bare `is_symlink()` on the spelling as typed misses the
+        // suffixed forms. Every spelling must be a hard error and must leave
+        // the target's mode untouched instead of chmodding through the link.
+        for suffix in ["", "/", "/.", "//"] {
+            let mut env = env_under(temp.path());
+            env.override_dir = Some(with_suffix(&link, suffix));
+            let err = resolve_data_dir_with(&env)
+                .expect_err("every terminal spelling of a symlink override must be refused");
+            assert!(
+                matches!(err, ConfigError::DataDirUnusable { .. }),
+                "suffix {suffix:?} must be a hard error"
+            );
+            assert_eq!(
+                mode_of(&target),
+                0o755,
+                "suffix {suffix:?} must not chmod the symlink target"
+            );
+        }
+    }
+
+    #[test]
+    fn override_real_directory_is_accepted_in_every_terminal_spelling() {
+        let temp = tempfile::tempdir().unwrap();
+        for suffix in ["", "/", "/."] {
+            let target = temp.path().join("real-data");
+            fs::create_dir_all(&target).unwrap();
+            let mut env = env_under(temp.path());
+            env.override_dir = Some(with_suffix(&target, suffix));
+
+            let resolved = resolve_data_dir_with(&env)
+                .unwrap_or_else(|err| panic!("real directory, suffix {suffix:?}: {err}"));
+            assert_eq!(
+                resolved, target,
+                "suffix {suffix:?} must keep the directory"
+            );
+            assert_eq!(mode_of(&target), DIR_MODE, "suffix {suffix:?}");
+            fs::remove_dir_all(&target).unwrap();
+        }
     }
 
     #[test]
@@ -479,6 +524,7 @@ mod tests {
         fs::create_dir_all(&home).unwrap();
         let outside = temp.path().join("outside");
         fs::create_dir(&outside).unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o755)).unwrap();
         std::os::unix::fs::symlink(&outside, home.join(FALLBACK_DIR_NAME)).unwrap();
 
         // The HOME tier is a soft fallback: an unusable (symlinked) entry must
@@ -490,6 +536,24 @@ mod tests {
             env.tmp_dir(),
             "a symlinked HOME fallback must fall through to the tmp tier"
         );
+        assert_eq!(
+            mode_of(&outside),
+            0o755,
+            "the refused HOME symlink target must keep its own mode"
+        );
+        // The fall-through must land on the validated tmp tier, not the
+        // identical-looking last-resort path, so check it was really created.
+        let meta = fs::symlink_metadata(&resolved).expect("tmp tier must be created");
+        assert!(
+            !meta.file_type().is_symlink(),
+            "tmp tier must be a real directory"
+        );
+        assert_eq!(
+            meta.uid(),
+            env.uid,
+            "tmp tier must be owned by the effective uid"
+        );
+        assert_eq!(mode_of(&resolved), DIR_MODE, "tmp tier must be 0700");
     }
 
     #[test]
