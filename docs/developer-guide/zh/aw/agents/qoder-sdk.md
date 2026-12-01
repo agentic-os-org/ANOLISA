@@ -222,7 +222,13 @@ export function nativeBashOptions(bridge, approveTool, acquireConsumer) {
 每个 wrapper Query 都需显式 `canUseTool` 回调，权限模式使用 `default` 或 `acceptEdits`。
 创建与模式切换拒绝 bypass/auto 等其他模式；每次 Bash Hook 还会在获取票据前核对
 Worker 上报的模式。PreTool 保持逻辑命令供原生规则检查，回调明确允许后才通过 SDK
-权限结果发布 wrapper。应用 Hook 不能改写获准输入。
+权限结果发布 wrapper。应用 Hook 不能改写获准输入。权限回调修改收到的参数或返回
+不同的 `updatedInput` 时，
+AW 拒绝本次 Bash 调用，并释放未使用的票据。
+
+在 SDK 1.0.56 / Worker 1.1.78 中，`PreToolUse` 和 `canUseTool` 收到的数字均已转为
+JavaScript 数值。例如，模型参数流中的数字 `9007199254740993` 到达这两个回调时已变为
+`9007199254740992`。仅凭公开回调无法为 AW 单次审批核实数字原文。
 
 工厂收到冻结的 `{invocationId, nativeToolUseId, sessionId, policyRevision, toolName, input}`
 与 `{signal}`。租约仅接受示例中的四个字段，`commandWrapper` 仅接受 `executable` 和 `ticket`。
