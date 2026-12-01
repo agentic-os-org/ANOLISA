@@ -67,8 +67,15 @@ pub(super) fn validate(document: &Value) -> Result<(), Error> {
             &format!("{path}/required"),
             "a disabled event cannot be required",
         )?;
-        let runtime_non_tool =
-            matches!(name.as_str(), "session.start" | "turn.stop" | "session.end");
+        let runtime_non_tool = matches!(
+            name.as_str(),
+            "session.start"
+                | "turn.stop"
+                | "session.end"
+                | "model.before_request"
+                | "compact.before"
+                | "compact.after"
+        );
         validate_match(
             event,
             &path,
@@ -152,7 +159,7 @@ pub(super) fn validate(document: &Value) -> Result<(), Error> {
                     }
                     "permission.request" => matches!(effect, "observe" | "block" | "ask"),
                     "tool.after" => matches!(effect, "observe" | "replace_result"),
-                    "input.submit" | "turn.stop" | "security.violation" => {
+                    name if decision_event(name) => {
                         matches!(effect, "observe" | "block")
                     }
                     _ => effect == "observe",
@@ -163,14 +170,7 @@ pub(super) fn validate(document: &Value) -> Result<(), Error> {
             require(
                 match on_error {
                     "report" => true,
-                    "block" => matches!(
-                        name.as_str(),
-                        "permission.request"
-                            | "input.submit"
-                            | "tool.before"
-                            | "turn.stop"
-                            | "security.violation"
-                    ),
+                    "block" => name == "tool.before" || decision_event(name),
                     "withhold_result" => name == "tool.after",
                     _ => false,
                 },
@@ -195,6 +195,18 @@ pub(super) fn validate(document: &Value) -> Result<(), Error> {
     Ok(())
 }
 
+fn decision_event(name: &str) -> bool {
+    matches!(
+        name,
+        "input.submit"
+            | "permission.request"
+            | "turn.stop"
+            | "security.violation"
+            | "model.before_request"
+            | "compact.before"
+    )
+}
+
 fn validate_step_mode(
     event: &str,
     step: &Value,
@@ -216,18 +228,12 @@ fn validate_step_mode(
     )?;
     if decision {
         require(
-            matches!(
-                event,
-                "permission.request"
-                    | "tool.before"
-                    | "input.submit"
-                    | "turn.stop"
-                    | "security.violation"
-            ) && step["effects"].as_array().is_some_and(|effects| {
-                effects
-                    .iter()
-                    .all(|effect| effect == "observe" || effect == "block" || effect == "ask")
-            }),
+            (event == "tool.before" || decision_event(event))
+                && step["effects"].as_array().is_some_and(|effects| {
+                    effects
+                        .iter()
+                        .all(|effect| effect == "observe" || effect == "block" || effect == "ask")
+                }),
             path,
             "Provider decisions require a blocking gate and observe or block effects",
         )?;

@@ -67,6 +67,18 @@ impl EventGate {
             allows_native_hook: true,
         },
         Self {
+            event: "compact.before",
+            kind: GateKind::Decision,
+            has_tool_payload: false,
+            allows_native_hook: false,
+        },
+        Self {
+            event: "compact.after",
+            kind: GateKind::Lifecycle,
+            has_tool_payload: false,
+            allows_native_hook: false,
+        },
+        Self {
             event: "turn.stop",
             kind: GateKind::Decision,
             has_tool_payload: false,
@@ -75,6 +87,12 @@ impl EventGate {
         Self {
             event: "session.end",
             kind: GateKind::Lifecycle,
+            has_tool_payload: false,
+            allows_native_hook: false,
+        },
+        Self {
+            event: "model.before_request",
+            kind: GateKind::Decision,
             has_tool_payload: false,
             allows_native_hook: false,
         },

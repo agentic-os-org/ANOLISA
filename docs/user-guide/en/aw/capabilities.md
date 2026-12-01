@@ -199,13 +199,13 @@ Public Provider Hook status; see the matrix above for effects supported by each 
 | `tool.before` | Implemented |
 | `tool.after` | Implemented |
 | `permission.request` | Available on the interactive profiles listed above |
-| `compact.before` | Planned |
-| `compact.after` | Planned |
+| `compact.before` | Metadata contract defined; awaiting native profile verification. |
+| `compact.after` | Metadata contract defined; awaiting native profile verification. |
 | `subagent.start` | Planned |
 | `subagent.stop` | Planned |
 | `turn.stop` | Observe in the lifecycle entries above. Block in Claude Python and explicit SDK integration |
 | `session.end` | Observe in the lifecycle entries above |
-| `model.before_request` | Planned |
+| `model.before_request` | Metadata contract defined; awaiting native profile verification. |
 | `runtime.observed` | Planned |
 | `runtime.exited` | Planned |
 | `security.violation` | Implemented for pinned DeepSeek Harness 0.2.1-rc.5; experimental for verified OpenClaw 2026.9.5–2026.9.7 Gateway builds with explicit OpenAI-completions; supports observe and block |

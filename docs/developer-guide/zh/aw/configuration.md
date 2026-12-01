@@ -177,10 +177,9 @@ Qoder、Qoder SDK、OpenClaw、QwenPaw、Hermes、Pi、Claude SDK、Codex CLI �
 
 ## 事件、效果与工具选择
 
-配置识别以下 16 个名称。内置 Agent profile 在所选 Adapter 支持时派发
-`input.submit`、`tool.before`、`tool.after` 和 `security.violation`；静态校验与库级
-`aw-host` 同时准入 `session.start`、`session.end` 和 `turn.stop`（待原生 Source
-接入），其余 9 个名称仍为预留词汇。实现状态见[16 Hook 概览](../../../user-guide/zh/aw/capabilities.md#16-个通用-hook)。
+所有目标共用 `spec.events` 下的 16 个事件名称。准入按选定入口核对事件、效果和失败动作。公共 Provider 合同同时定义模型发送与上下文压缩的元数据；原生 Profile 需验收对应边界后才能启用。[模型发送与上下文压缩](providers/protocol.md#模型发送与上下文压缩)
+
+实现状态见[16 Hook 概览](../../../user-guide/zh/aw/capabilities.md#16-个通用-hook)。
 各 Adapter 的效果支持见
 [能力矩阵](../../../user-guide/zh/aw/capabilities.md#hook-支持矩阵)。
 
@@ -216,7 +215,7 @@ before 链遇错阻断。装有审批回调的目标可在 `tool.before` 和 `pe
 准入显式 `ask`。原生权限请求通过已配置的检查后交给宿主审批。拒绝、取消或到期均阻断后续
 步骤。批准后，同一轮 `tool.before` 继续执行，可在末步通过 `replace_input` 交付执行输入。
 
-`on_error: block` 在 `input.submit`、`tool.before`、`turn.stop` 及经验证的
+`on_error: block` 在 `input.submit`、`tool.before`、`permission.request`、`turn.stop`、`compact.before`、`model.before_request` 及经验证的
 DeepSeek Harness `security.violation` 结果边界上可通过静态校验，运行期准入要求所选
 Adapter 支持对应事件的阻断能力（`session.start` 与 `session.end` 仅接受 `report`）；
 `withhold_result` 仅用于工具后；`report` 记录失败后继续。禁止原结果交付需要已验证的模型消费
@@ -228,7 +227,7 @@ Adapter 支持对应事件的阻断能力（`session.start` 与 `session.end` �
 事件仅对选中的目标生效。步骤还须满足自身的目标和工具选择条件。如果某个目标的所有启用步骤都被过滤，AW 会为该目标跳过整个事件。对于显式设置 `steps: []` 的启用事件，所选目标仍须支持该 Hook。
 
 工具事件及其步骤均可配置 `match.tools`；启用的 `input.submit`、`session.start`、
-`session.end` 和 `turn.stop` 事件及步骤拒绝该选择器。工具必须同时匹配事件和步骤的列表，
+`session.end`、`turn.stop`、`model.before_request` 和压缩事件及步骤拒绝该选择器。工具必须同时匹配事件和步骤的列表，
 才会执行该步骤；单个列表内任一条目匹配即可。任一层省略选择器或使用 `["*"]`
 时，该层选择全部工具。列表须非空且无重复，`*` 必须单独使用。
 结构化 Provider、布尔 Hook 和原生命令均遵循这一规则。
