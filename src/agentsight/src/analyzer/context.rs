@@ -87,7 +87,8 @@ impl Analyzer {
         retain_raw: bool,
         mut context: HttpContext,
     ) -> Vec<AnalysisResult> {
-        if context.http.status_code >= 400
+        if crate::parser::llm::is_non_inference_operation(&context.http.method, &context.http.path)
+            || context.http.status_code >= 400
             || (retain_raw && (context.request.is_none() || context.response.is_none()))
         {
             return self.analyze_aggregated(result);
