@@ -8,7 +8,7 @@ Both core packages provide connection transport, `Instance`, `Task`, `Admission`
 `TaskScope`, Deployment Descriptor loading, cooperative control, and the
 framework-free language-level Source Runtime (`@anolisa/aw-sdk/sources` and
 `aw_sdk.sources`). Framework-specific integrations ship as separate optional
-adapter packages (`@anolisa/aw-sdk-qoder`, `@anolisa/aw-sdk-pi`, `@anolisa/aw-sdk-deepseek-harness`,
+adapter packages (`@anolisa/aw-sdk-qoder`, `@anolisa/aw-sdk-pi`, `@anolisa/aw-sdk-deepseek-harness`, `@anolisa/aw-sdk-openclaw`,
 `anolisa-aw-sdk-qwenpaw`, and `anolisa-aw-sdk-claude`) rather than being bundled
 into the core packages. Linux is required; the Node packages need Node.js 22+.
 Install AW and Providers separately. These source-built candidate packages await
@@ -22,7 +22,7 @@ The core npm package also ships two explicit CLI-gateway subpaths,
 `./codex-gateway` and `./codex-worker`. They use the Node standard library and
 a Python standard-library lifecycle shim to communicate with the installed
 Codex CLI. Importing the SDK root loads neither subpath. Both fit in the
-existing seven-package distribution.
+eight-package distribution.
 
 ## Package layout (7 candidate packages)
 

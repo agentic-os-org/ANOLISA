@@ -2095,6 +2095,47 @@
           "tests": 9
         },
         {
+          "name": "exec-approvals",
+          "argv": [
+            "{python}",
+            "crates/aw-cli/tests/openclaw_approvals.py",
+            "--package",
+            "{npm}/node_modules/openclaw",
+            "--aw",
+            "{bin}/aw",
+            "--output",
+            "{output}/exec-approvals"
+          ],
+          "timeout_seconds": 600,
+          "report": "json",
+          "results": [
+            {
+              "file": "fixtures/exec-approvals/result.json",
+              "values": {
+                "version": "2026.9.6",
+                "calls/ALLOW/executions": 1,
+                "calls/REJECT/executions": 0,
+                "calls/CANCEL/executions": 0,
+                "calls/EXPIRE/executions": 0,
+                "calls/LOSSY/prompts": 0,
+                "calls/INTEGER/prompts": 0,
+                "calls/MISSING/prompts": 0,
+                "calls/VETO/executions": 0,
+                "calls/PROMPT/executions": 0,
+                "calls/CHANGED/executions": 0,
+                "calls/DRIFT/executions": 0,
+                "calls/HOSTDRIFT/executions": 0,
+                "calls/RELAY/executions": 0,
+                "calls/HOSTDENY/executions": 0,
+                "calls/HOSTPROMPT/executions": 0,
+                "duplicate_rejected": true,
+                "concurrent_sessions": 2,
+                "cleanup": true
+              }
+            }
+          ]
+        },
+        {
           "name": "native-reload",
           "argv": [
             "node",
