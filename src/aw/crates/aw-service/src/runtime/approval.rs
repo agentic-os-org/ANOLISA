@@ -171,7 +171,8 @@ impl Runtime {
         let cwd = tool
             .get("cwd")
             .ok_or_else(|| rejected("approval_cwd_missing"))?;
-        let mut call = json!({"toolCallId": tool["call_id"],"name":tool["name"],"rawInputJson":replacement.map_or(raw, |r| r.raw.as_str()),"cwd":cwd});
+        let call_id = aw_adapter::input::approval_call_id(original);
+        let mut call = json!({"toolCallId": call_id,"name":tool["name"],"rawInputJson":replacement.map_or(raw, |r| r.raw.as_str()),"cwd":cwd});
         if let Some(name) = tool.get("native_name") {
             call["nativeName"] = name.clone();
         }

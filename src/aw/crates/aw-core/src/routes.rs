@@ -197,11 +197,6 @@ impl EventRoute {
 
     /// Encodes this event route in the canonical `scope_policy` JSON shape.
     pub fn to_value(&self) -> Value {
-        let steps: Map<String, Value> = self
-            .steps
-            .iter()
-            .map(|(id, on_error)| (id.clone(), Value::String(on_error.clone())))
-            .collect();
         let mut object = Map::new();
         if let Some(ms) = self.approval_timeout_ms {
             object.insert("approval_timeout_ms".into(), json!(ms));
@@ -210,7 +205,7 @@ impl EventRoute {
         if let Some(replacement) = &self.replacement_step {
             object.insert("replacement_step".into(), json!(replacement));
         }
-        object.insert("steps".into(), Value::Object(steps));
+        object.insert("steps".into(), json!(self.steps));
         Value::Object(object)
     }
 }
@@ -226,6 +221,7 @@ pub struct HookRoute {
     replace_input: bool,
     post_permission: bool,
     skill_check: bool,
+    ask: bool,
     tool_selectors: Option<(Vec<String>, Vec<String>)>,
 }
 
@@ -270,6 +266,9 @@ impl HookRoute {
         if let Some((event_tools, step_tools)) = &self.tool_selectors {
             hook["event_tools"] = json!(event_tools);
             hook["step_tools"] = json!(step_tools);
+        }
+        if self.ask {
+            hook["ask"] = json!(true);
         }
         if self.skill_check {
             hook["skill_check"] = json!(true);
@@ -345,6 +344,7 @@ impl PreparedRoutes {
                     replace_input: false,
                     post_permission: false,
                     skill_check: false,
+                    ask: false,
                     tool_selectors: Some((req.event_tools, vec!["*".into()])),
                 });
             }
@@ -555,6 +555,7 @@ pub fn compile(
                     replace_input: false,
                     post_permission: false,
                     skill_check: false,
+                    ask: false,
                     tool_selectors: options
                         .include_tool_selectors
                         .then(|| (vec!["*".into()], vec!["*".into()])),
@@ -593,6 +594,7 @@ pub fn compile(
                 replace_input,
                 post_permission: replace_input && step.post_permission,
                 skill_check,
+                ask: !is_shadow(document, step) && matches!(&step.execution, StepExecution::Provider { effects, .. } if effects.iter().any(|effect| effect == "ask")),
                 tool_selectors: options.include_tool_selectors.then(|| {
                     if is_shadow(document, step) {
                         (vec!["*".into()], vec!["*".into()])

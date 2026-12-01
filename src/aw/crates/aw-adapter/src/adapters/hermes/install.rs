@@ -183,7 +183,7 @@ pub(super) fn installed(profile: &Path) -> Result<Value> {
     Ok(config)
 }
 
-fn files() -> [(&'static str, &'static [u8]); 10] {
+fn files() -> [(&'static str, &'static [u8]); 11] {
     [
         ("plugin.yaml", MANIFEST),
         ("__init__.py", CODE),
@@ -198,6 +198,10 @@ fn files() -> [(&'static str, &'static [u8]); 10] {
         (
             "aw_identity.py",
             include_bytes!("../../../native/hermes/aw_identity.py"),
+        ),
+        (
+            "aw_approval.py",
+            include_bytes!("../../../native/hermes/aw_approval.py"),
         ),
         ("aw_gateway.py", GATEWAY),
         ("aw_gateway_attach.py", GATEWAY_ATTACH),

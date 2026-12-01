@@ -9,7 +9,7 @@ import sys
 import uuid
 
 
-async def serve(root):
+async def serve(root, **options):
     from aw_sdk.hermes import listen
     from gateway.run import GatewayRunner
     from gateway.run_api import start_gateway_api, stop_gateway_api
@@ -21,7 +21,7 @@ async def serve(root):
     await initialize_session_authority(runner, profile_id=os.environ["HERMES_HOME"],
                                        instance_id="aw-sdk-fixture")
     control = listen(runner, config_file=str(root / "aw.json"),
-                     descriptor_file=str(root / "descriptor.json"), attach_timeout_ms=15000)
+                     descriptor_file=str(root / "descriptor.json"), attach_timeout_ms=15000, **options)
     api = await start_gateway_api(runner)
     try:
         web_server.app.state.auth_required = True

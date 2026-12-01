@@ -453,9 +453,9 @@ class Task:
         await self.watch.start()
         return self.watch
 
-    async def invoke_native(self, hook: dict, payload: dict) -> tuple[int, bytes, bytes]:
+    async def invoke_native(self, hook: dict, payload: dict, *, verify_native: Callable | None = None) -> tuple[int, bytes, bytes]:
         try:
-            return await self._invoke_step(hook, payload)
+            return await self._invoke_step(hook, payload, verify_native)
         except BaseException:
             await self.abort_event(hook, payload)
             raise
@@ -531,8 +531,8 @@ class Task:
             outputs.append(bytes(value))
         return result["code"], outputs[0], outputs[1], reply_directive(result)
 
-    async def _invoke_step(self, hook: dict, payload: dict) -> tuple[int, bytes, bytes]:
-        code, stdout, stderr, _ = await self._invoke_step_raw(hook, payload)
+    async def _invoke_step(self, hook: dict, payload: dict, check_snapshot: Callable | None = None) -> tuple[int, bytes, bytes]:
+        code, stdout, stderr, _ = await self._invoke_step_raw(hook, payload, check_snapshot)
         return code, stdout, stderr
 
     async def _invoke_semantic(

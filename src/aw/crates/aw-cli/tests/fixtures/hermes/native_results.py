@@ -290,7 +290,7 @@ class ResultTests(NativeFixture):
     def test_sdk_before_budget_must_fit_hermes_callback_timeout(self):
         from aw_hermes_plugin.aw_sdk_attach import SdkAttachment
 
-        owner = SimpleNamespace(verify_hooks=Mock(), turns_installed=lambda: True,
+        owner = SimpleNamespace(interactive=False, verify_hooks=Mock(), turns_installed=lambda: True,
                                 instance=SimpleNamespace(capabilities={"events": ["tool.before", "tool.after"]}))
         def installed(event, budget):
             return SdkAttachment.callbacks_installed(owner, {"hooks": [{"event": event, "budget_ms": budget}]})
@@ -302,6 +302,57 @@ class ResultTests(NativeFixture):
             self.assertTrue(installed("tool.after", 55000))
             timeout.return_value = 0
             self.assertTrue(installed("tool.before", 55000))
+
+    def test_sdk_before_budget_includes_each_approval_window(self):
+        from aw_hermes_plugin.aw_approval import valid_routes
+        hook = {"event": "tool.before", "ask": True, "event_tools": ["native:hermes:terminal"]}
+        routes = {"hooks": [hook, hook], "events": {"tool.before": {
+            "budget_ms": 1000, "approval_timeout_ms": 12000}}}
+        self.assertTrue(valid_routes(routes, 30))
+        self.assertFalse(valid_routes(routes, 29.9))
+        self.assertTrue(valid_routes(routes, 0))
+        hook["event_tools"] = ["*"]
+        self.assertFalse(valid_routes(routes, 0))
+
+    def test_sdk_native_approval_timeout_covers_permission_budget(self):
+        from aw_hermes_plugin.aw_approval import valid_routes
+        routes = {"hooks": [{"event": "permission.request", "event_tools": ["native:hermes:terminal"]}],
+                  "events": {"permission.request": {"budget_ms": 5000, "approval_timeout_ms": 60000}}}
+        with patch("tools.approval_context._get_approval_timeout", return_value=69):
+            self.assertFalse(valid_routes(routes, 0))
+        with patch("tools.approval_context._get_approval_timeout", return_value=70):
+            self.assertTrue(valid_routes(routes, 0))
+
+    def test_identical_native_waiters_reprompt_after_exact_once(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from queue import Queue
+        from threading import Event
+        from tools import approval, approval_gateway_wait as gateway
+
+        first_session = "native-overlap"
+        data = {"command": "printf approval", "description": "test", "pattern_keys": ["fixture"]}
+        deliveries, following = Queue(), Event()
+        original = gateway._await_coalesced_leader
+
+        def follow(*args):
+            following.set()
+            return original(*args)
+
+        with (patch.object(gateway, "_await_coalesced_leader", side_effect=follow),
+              patch.object(gateway._ctx, "_get_approval_timeout", return_value=5),
+              ThreadPoolExecutor(max_workers=2) as workers):
+            first = workers.submit(gateway._await_gateway_decision, first_session, deliveries.put, data)
+            first_id = deliveries.get(timeout=3)["request_id"]
+            second = workers.submit(gateway._await_gateway_decision, first_session, deliveries.put, data)
+            self.assertTrue(following.wait(3))
+            self.assertEqual(approval.resolve_gateway_approval("another", "once", request_id=first_id), 0)
+            self.assertEqual(approval.resolve_gateway_approval(first_session, "once", request_id=first_id), 1)
+            second_id = deliveries.get(timeout=3)["request_id"]
+            self.assertNotEqual(first_id, second_id)
+            self.assertEqual(approval.resolve_gateway_approval(first_session, "once", request_id=first_id), 0)
+            self.assertEqual(approval.resolve_gateway_approval(first_session, "deny", request_id=second_id), 1)
+            self.assertEqual([first.result(3)["choice"], second.result(3)["choice"]], ["once", "deny"])
+        self.assertIsNone(approval.get_pending_gateway_approval(first_session))
 
     def test_sdk_release_failure_preserves_turn_and_retries_at_close(self):
         from aw_hermes_plugin import aw_sdk_attach
