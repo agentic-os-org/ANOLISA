@@ -74,6 +74,23 @@ pub struct TrajectorySummary {
     pub collected_at_ns: i64,
 }
 
+impl TrajectorySummary {
+    /// Effective last-activity time in nanoseconds.
+    ///
+    /// Dashboard rows use the ATIF end time when it is valid and fall back to
+    /// collection time when a source has no usable timestamp. Keeping that
+    /// fallback here makes server-side activity windows agree with the rows
+    /// the dashboard actually displays.
+    #[must_use]
+    pub fn last_activity_ns(&self) -> i64 {
+        self.end_time
+            .as_deref()
+            .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+            .and_then(|time| time.timestamp_nanos_opt())
+            .unwrap_or(self.collected_at_ns)
+    }
+}
+
 /// Distinct filter values for the trajectory list UI dropdowns.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct TrajectoryFilters {
@@ -491,6 +508,61 @@ impl TrajectoryStore {
         agent_name: Option<&str>,
         limit: i64,
     ) -> Result<Vec<TrajectorySummary>> {
+        self.list_summaries_inner(project, source, agent_name, None, None, limit)
+    }
+
+    /// Lists trajectory summaries whose effective last activity falls inside
+    /// the inclusive nanosecond window, with the same optional equality
+    /// filters and collection-time ordering as [`Self::list_summaries`].
+    ///
+    /// The activity predicate is applied in SQL before `limit`, so historical
+    /// backfills cannot consume the display window with rows whose source
+    /// activity is outside it.
+    ///
+    /// # Errors
+    /// Returns an error on SQL failure or poisoned mutex.
+    pub fn list_summaries_in_activity_window(
+        &self,
+        project: Option<&str>,
+        source: Option<&str>,
+        agent_name: Option<&str>,
+        start_ns: Option<i64>,
+        end_ns: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<TrajectorySummary>> {
+        // SQLite parses RFC 3339 through a double. Widen that coarse predicate
+        // by one millisecond, retain with the same chrono parser used by the
+        // timestamp tests, and leave enough headroom for boundary candidates.
+        let sql_start_ns = start_ns.map(|value| value.saturating_sub(1_000_000));
+        let sql_end_ns = end_ns.map(|value| value.saturating_add(1_000_000));
+        let mut rows = self.list_summaries_inner(
+            project,
+            source,
+            agent_name,
+            sql_start_ns,
+            sql_end_ns,
+            limit.saturating_add(1_024),
+        )?;
+        rows.retain(|row| {
+            let activity_ns = row.last_activity_ns();
+            start_ns.is_none_or(|start| activity_ns >= start)
+                && end_ns.is_none_or(|end| activity_ns <= end)
+        });
+        if limit != i64::MAX {
+            rows.truncate(limit.max(0) as usize);
+        }
+        Ok(rows)
+    }
+
+    fn list_summaries_inner(
+        &self,
+        project: Option<&str>,
+        source: Option<&str>,
+        agent_name: Option<&str>,
+        start_ns: Option<i64>,
+        end_ns: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<TrajectorySummary>> {
         let conn = self.lock_conn()?;
         let mut sql = format!(
             "SELECT session_id, schema_version, agent_name, model_name, num_steps,
@@ -519,6 +591,19 @@ impl TrajectoryStore {
             // a `Qoder` row invisible to a `qoder` filter and vice versa.
             clauses.push("agent_name COLLATE NOCASE = ? COLLATE NOCASE".to_string());
             args.push(Box::new(a.to_string()));
+        }
+        // `unixepoch(..., 'subsec')` parses RFC 3339 values used by every
+        // converter, including offsets and fractional seconds. Invalid or
+        // missing end times fall back exactly as the dashboard does.
+        const EFFECTIVE_ACTIVITY_NS: &str =
+            "COALESCE(CAST(ROUND(unixepoch(end_time, 'subsec') * 1000000000.0) AS INTEGER), collected_at_ns)";
+        if let Some(start_ns) = start_ns {
+            clauses.push(format!("{EFFECTIVE_ACTIVITY_NS} >= ?"));
+            args.push(Box::new(start_ns));
+        }
+        if let Some(end_ns) = end_ns {
+            clauses.push(format!("{EFFECTIVE_ACTIVITY_NS} <= ?"));
+            args.push(Box::new(end_ns));
         }
         if !clauses.is_empty() {
             sql.push_str(" WHERE ");
@@ -1527,6 +1612,78 @@ mod tests {
         );
         // limit caps the result
         assert_eq!(store.list_summaries(None, None, None, 1).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_trajectory_summary_last_activity_falls_back_to_collection_time() {
+        let store = TrajectoryStore::new_with_path(&tmp_db("last-activity")).unwrap();
+        for (session_id, end_time) in [
+            ("dated", Some("2026-11-30T23:00:00Z")),
+            ("invalid", Some("not-a-timestamp")),
+            ("missing", None),
+        ] {
+            let mut record = sample_record();
+            record.session_id = session_id.into();
+            record.end_time = end_time.map(str::to_string);
+            store.upsert_trajectory(&record).unwrap();
+        }
+
+        let rows = store.list_summaries(None, None, None, 10).unwrap();
+        let by_id = |id: &str| rows.iter().find(|row| row.session_id == id).unwrap();
+        assert_eq!(
+            by_id("dated").last_activity_ns(),
+            chrono::DateTime::parse_from_rfc3339("2026-11-30T23:00:00Z")
+                .unwrap()
+                .timestamp_nanos_opt()
+                .unwrap()
+        );
+        assert_eq!(
+            by_id("invalid").last_activity_ns(),
+            by_id("invalid").collected_at_ns
+        );
+        assert_eq!(
+            by_id("missing").last_activity_ns(),
+            by_id("missing").collected_at_ns
+        );
+
+        let start_ns = chrono::DateTime::parse_from_rfc3339("2026-11-30T22:59:00Z")
+            .unwrap()
+            .timestamp_nanos_opt()
+            .unwrap();
+        let end_ns = chrono::DateTime::parse_from_rfc3339("2026-11-30T23:01:00Z")
+            .unwrap()
+            .timestamp_nanos_opt()
+            .unwrap();
+        let ranged = store
+            .list_summaries_in_activity_window(None, None, None, Some(start_ns), Some(end_ns), 1)
+            .unwrap();
+        assert_eq!(ranged.len(), 1);
+        assert_eq!(ranged[0].session_id, "dated");
+
+        let fallback_start = by_id("invalid")
+            .collected_at_ns
+            .min(by_id("missing").collected_at_ns)
+            .saturating_sub(1_000_000_000);
+        let fallback_end = by_id("invalid")
+            .collected_at_ns
+            .max(by_id("missing").collected_at_ns)
+            .saturating_add(1_000_000_000);
+        let fallback_rows = store
+            .list_summaries_in_activity_window(
+                None,
+                None,
+                None,
+                Some(fallback_start),
+                Some(fallback_end),
+                10,
+            )
+            .unwrap();
+        let mut fallback_ids: Vec<&str> = fallback_rows
+            .iter()
+            .map(|row| row.session_id.as_str())
+            .collect();
+        fallback_ids.sort_unstable();
+        assert_eq!(fallback_ids, vec!["invalid", "missing"]);
     }
 
     #[test]
