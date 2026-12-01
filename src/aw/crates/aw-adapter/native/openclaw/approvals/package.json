@@ -1,0 +1,7 @@
+{
+  "name": "aw-openclaw-exec-approvals",
+  "version": "0.2.2",
+  "private": true,
+  "type": "module",
+  "openclaw": { "extensions": ["./index.mjs"] }
+}

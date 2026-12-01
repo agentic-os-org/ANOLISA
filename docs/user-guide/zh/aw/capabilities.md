@@ -49,6 +49,8 @@ JSON 字符串编码。可写路径支持内置字典、列表和元组，只读
 
 > `hermes-gateway-approvals` (0.23.1) · `terminal` · `permission.request / ask`, `tool.before / ask`
 
+> `openclaw-exec-approvals` (2026.9.6) · `exec` · `tool.before / ask`
+
 > `qoder-bash-approvals` (SDK 1.0.56 / Worker 1.1.78) · `bash` · `permission.request / ask`, `tool.before / ask`
 
 > `deepseek-cordis-approvals` (0.2.1-rc.5) · `bash` · `permission.request / ask`, `tool.before / ask`

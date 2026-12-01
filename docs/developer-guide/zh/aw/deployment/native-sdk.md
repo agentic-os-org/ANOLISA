@@ -6,7 +6,7 @@
 `anolisa-aw-sdk` Python 核心包。两个核心包提供连接传输、`Instance`、`Task`、`Admission`、
 `TaskScope`、部署 Descriptor 加载、协作式控制与通用语言级 Source Runtime
 （`@anolisa/aw-sdk/sources` 与 `aw_sdk.sources`）。各框架专属集成作为独立可选适配包分发
-（`@anolisa/aw-sdk-qoder`、`@anolisa/aw-sdk-pi`、`@anolisa/aw-sdk-deepseek-harness`、`anolisa-aw-sdk-qwenpaw`、
+（`@anolisa/aw-sdk-qoder`、`@anolisa/aw-sdk-pi`、`@anolisa/aw-sdk-deepseek-harness`、`@anolisa/aw-sdk-openclaw`、`anolisa-aw-sdk-qwenpaw`、
 `anolisa-aw-sdk-claude`），不再物理捆绑在核心包内。要求 Linux，Node 包要求 Node.js 22+。
 AW 与 Provider 分别安装。当前交付源码构建候选，registry 发布沿 AW 发行流程。
 
@@ -15,7 +15,7 @@ AW 应与语言包采用同一候选源码版本构建。未提供 `aw-sdk/v1` �
 
 核心 npm 包还提供两个 CLI 网关子路径 `./codex-gateway` 和 `./codex-worker`。
 它们使用 Node 标准库和 Python 标准库的生命周期脚本与已安装的 Codex CLI 通信。
-应用显式导入对应子路径时才会加载网关代码，发行包总数仍为七个。
+应用显式导入对应子路径时才会加载网关代码，发行包共八个。
 
 ## 候选包结构与选型
 

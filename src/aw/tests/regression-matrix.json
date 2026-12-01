@@ -1196,6 +1196,10 @@
       "target": "aw-service/lib/aw_service",
       "test": "runtime::registration::tests::native::native_owner_exit_during_activation_audit_keeps_previous_policy"
     },
+    "openclaw-exec-approvals": {
+      "target": "aw-adapter/lib/aw_adapter",
+      "test": "adapters::openclaw::tests::approval_snapshot_binds_native_identity_exact_input_and_directory"
+    },
     "openclaw-native-startup-contract": {
       "target": "aw-cli/test/openclaw",
       "test": "native_update::native_gateway_checks_launch_identity_and_completed_run_replay"
@@ -1655,6 +1659,14 @@
       ]
     },
     "openclaw": {
+      "approval_profiles": {
+        "openclaw-exec-approvals": {
+          "version": "2026.9.6",
+          "tool": "exec",
+          "events": ["tool.before"],
+          "cases": ["openclaw-exec-approvals"]
+        }
+      },
       "events": {
         "tool.before": {
           "observe": [

@@ -140,6 +140,10 @@ const PROFILES: &[ProfileDefinition] = &[
         },
     },
     ProfileDefinition {
+        name: "openclaw-exec-approvals",
+        build: openclaw_exec_approvals,
+    },
+    ProfileDefinition {
         name: "codex-gateway-hooks",
         build: || DeploymentProfile {
             capabilities: codex_gateway_sdk(),
@@ -255,6 +259,21 @@ pub(crate) fn deepseek_cordis(interactive: bool) -> DeploymentProfile {
             vec!["observe".into(), "block".into(), "ask".into()],
         );
     }
+    DeploymentProfile {
+        capabilities,
+        requires_service: true,
+        session_start_hint: false,
+    }
+}
+
+pub(crate) fn openclaw_exec_approvals() -> DeploymentProfile {
+    let mut capabilities = catalog::OPENCLAW.capabilities("2026.9.6", "gateway-exec-approvals");
+    capabilities.events.retain(|name, _| name == "tool.before");
+    capabilities
+        .events
+        .entry("tool.before".into())
+        .or_default()
+        .push("ask".into());
     DeploymentProfile {
         capabilities,
         requires_service: true,
@@ -424,6 +443,11 @@ mod tests {
                 );
                 assert!(!enabled.post_permission);
                 assert_eq!(enabled.failure_actions["tool.after"], ["withhold_result"]);
+            } else if name == "openclaw-exec-approvals" {
+                assert_eq!(enabled.events.len(), 1);
+                assert_eq!(enabled.events["tool.before"], ["observe", "block", "ask"]);
+                assert!(!enabled.post_permission);
+                assert!(profile(name, true).unwrap().requires_service);
             } else {
                 assert_eq!(enabled.events["input.submit"], ["observe", "block"]);
             }

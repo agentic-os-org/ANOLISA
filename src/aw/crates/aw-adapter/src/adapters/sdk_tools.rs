@@ -165,10 +165,10 @@ const RESIDENT_DIALECTS: &[ResidentDialect] = &[
     },
     ResidentDialect {
         adapter: "openclaw",
-        entrypoint: None,
-        options: None,
+        entrypoint: Some("gateway-exec-approvals"),
+        options: Some(super::openclaw::approval_routes),
         project_after_validation: false,
-        validate: None,
+        validate: Some(super::openclaw::validate_approval_profile),
         budget_errors: SDK_BUDGET_ERRORS,
     },
     ResidentDialect {

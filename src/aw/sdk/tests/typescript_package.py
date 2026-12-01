@@ -57,7 +57,7 @@ def assert_core_tarball_boundary(artifact: Path) -> None:
     assert set(names) == expected, f"unexpected core package contents: {sorted(set(names) ^ expected)}"
 
 
-def main(binary: str, packages: tuple[Path, Path, Path, Path] | None = None) -> None:
+def main(binary: str, packages: tuple[Path, Path, Path, Path, Path] | None = None) -> None:
     sdk = Path(__file__).resolve().parents[1]
     core_package = sdk / "typescript"
     adapters = sdk / "typescript-adapters"
@@ -89,12 +89,14 @@ def main(binary: str, packages: tuple[Path, Path, Path, Path] | None = None) -> 
                 qoder_f = pool.submit(pack, adapters / "qoder", root / "pack-qoder", environment)
                 pi_f = pool.submit(pack, adapters / "pi", root / "pack-pi", environment)
                 dsh_f = pool.submit(pack, adapters / "deepseek-harness", root / "pack-dsh", environment)
+                openclaw_f = pool.submit(pack, adapters / "openclaw", root / "pack-openclaw", environment)
+                openclaw_artifact = openclaw_f.result()
                 dsh_artifact = dsh_f.result()
                 core_artifact = core_f.result()
                 qoder_artifact = qoder_f.result()
                 pi_artifact = pi_f.result()
         else:
-            core_artifact, qoder_artifact, pi_artifact, dsh_artifact = packages
+            core_artifact, qoder_artifact, pi_artifact, dsh_artifact, openclaw_artifact = packages
         assert_core_tarball_boundary(core_artifact)
         core_root = root / "core-app"
         core_root.mkdir(mode=0o700)
@@ -192,6 +194,7 @@ await assert.rejects(
                 str(qoder_artifact),
                 str(pi_artifact),
                 str(dsh_artifact),
+                str(openclaw_artifact),
             ],
             core_root,
             environment,
@@ -257,6 +260,8 @@ await assert.rejects(
 import { Instance } from '@anolisa/aw-sdk';
 import { runPiWorker } from '@anolisa/aw-sdk/pi';
 import { createDeepSeekBridge } from '@anolisa/aw-sdk-deepseek-harness';
+import { installOpenClawExecApprovals } from '@anolisa/aw-sdk-openclaw';
+assert.equal(typeof installOpenClawExecApprovals, 'function');
 import '@anolisa/aw-sdk-deepseek-harness/preload';
 assert.equal(typeof createDeepSeekBridge, 'function');
 import { runPiWorker as directPiWorker } from '@anolisa/aw-sdk-pi';
