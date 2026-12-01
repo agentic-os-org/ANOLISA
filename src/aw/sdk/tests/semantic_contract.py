@@ -44,7 +44,11 @@ if r['method'] == 'describe':
     out['operations'] = [{'name':'check','events':['input.submit','tool.before','turn.stop'],'effects':['observe','block']}, {'name':'record','events':['tool.after','session.start','session.end'],'effects':['observe']}]
 elif r['method'] == 'invoke':
     event = r['event']
-    with Path(r['config']['calls']).open('a') as f: f.write(event['name']+'\\n')
+    label = event['name']
+    if 'session_epoch' in event['native']:
+        label += '/' + event['session_id'] + '/' + event['native']['session_epoch']
+        if label.startswith('session.end/'): label += '/' + event['native']['reason']
+    with Path(r['config']['calls']).open('a') as f: f.write(label+'\\n')
     deny = event.get('input', {}).get('text') == 'deny' or event.get('tool', {}).get('input', {}).get('command') == 'deny'
     deny = deny or (event['name'] == 'turn.stop' and event['native']['reason'] == 'timeout')
     out['input_digest'] = r['input_digest']
@@ -128,6 +132,10 @@ print(json.dumps(out))
                 []
                 if empty
                 else [
+                    "session.start/restored/first-open",
+                    "session.end/restored/first-open/owner_closed",
+                    "session.start/restored/resumed",
+                    "session.end/restored/resumed/owner_closed",
                     "session.start",
                     "input.submit",
                     "tool.before",
@@ -142,7 +150,7 @@ print(json.dumps(out))
                 for journal in state.rglob("*.jsonl"):
                     first = journal.read_text().splitlines()[0]
                     event = json.loads(first)["record"].get("plan", {}).get("event", {})
-                    if event.get("name") in {"turn.stop", "session.end"}:
+                    if event.get("session_id") == "session" and event.get("name") in {"turn.stop", "session.end"}:
                         reasons[event["name"]] = event["reason"]
                 assert reasons == {"turn.stop": "timeout", "session.end": "cancelled"}, reasons
         finally:

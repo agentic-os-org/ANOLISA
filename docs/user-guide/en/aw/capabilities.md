@@ -143,6 +143,35 @@ records the outcome of the policy step separately from the native result.
 | Codex | Native `SessionStart` and initial `Stop` are observed through trusted commands. Run `aw connect` after enabling either lifecycle event and review the new native Hook definitions. |
 | DeepSeek Harness | The Cordis SDK Bridge observes the first admitted Task per session ID. In managed launches the Agent creation callback and committed `turn/end` record report native lifecycle with the committed turn reason. The pinned headless runtime provides no session-end receipt during shutdown. |
 
+### Observing a host-owned session close
+
+`session.end` reports that the owner successfully closed one active session.
+Configure `effects: [observe]` and `on_error: report`. The owner decides when
+the session is closed and may retain its history. Keep the known close reason,
+or use `unknown` when the owner supplies none. A failed observation is a
+reporting error after close. Retrying the close operation can affect a newly
+resumed session.
+
+| Coverage across the ten built-in frameworks | Verified scope |
+| --- | --- |
+| Default adapters | Six support `session.end / observe`: Claude SDK, Hermes, OpenClaw, Pi, Qoder CLI and Qoder SDK, on the entries described above. |
+| Including a verified host integration | Count each framework once. A host that owns an additional close boundary may report it through `sdk/application`; the generic SDK by itself adds no framework to this count. |
+
+Use the existing `SourceSession.sessionEnd` (TypeScript) or `session_end`
+(Python) after the owner's successful transition and before releasing its AW
+scope. A host that resumes a session ID assigns a fresh `sessionEpoch` /
+`session_epoch` at activation and retains it for that active session. Send the
+same value on start, close and redelivery within that scope. A repeated close
+cannot invoke the Provider twice; a direct duplicate callback can receive a
+terminal-receipt error. A later activation can close independently. Pair an
+SDK using the epoch field with an AW service that accepts it.
+
+For AgentScope and QwenPaw, the application must own an explicit close boundary;
+reply completion, object disposal and deletion of a chat mapping are insufficient.
+A deployment without such a transition has no close signal. Verify first close,
+duplicate delivery and a second close after resuming the same ID before counting
+an integration.
+
 ## 16 common Hooks
 
 Public Provider Hook status; see the matrix above for effects supported by each Adapter.

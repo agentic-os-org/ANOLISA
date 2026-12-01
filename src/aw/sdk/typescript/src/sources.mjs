@@ -138,8 +138,9 @@ export class SourceSession {
     signal?.throwIfAborted();
   }
 
-  async _lifecycle(event, fields, { sessionId = this.sessionId, signal }) {
+  async _lifecycle(event, fields, { sessionId = this.sessionId, sessionEpoch, signal }) {
     validateIdentity(sessionId);
+    if (sessionEpoch !== undefined) fields.session_epoch = validateIdentity(sessionEpoch);
     if (!this.events.includes(event))
       throw new AwError("semantic_event_unavailable");
     const combined = this._combineSignal(signal);

@@ -124,6 +124,27 @@ Qoder SDK 1.0.57 / Worker 1.1.81 在 Linux arm64/x64 上支持单次前台 Bash 
 | Codex | 经原生信任确认的命令观察 `SessionStart` 和首次 `Stop`。启用相应事件后用 `aw connect` 补装 Codex Hook，并在原生端确认信任。 |
 | DeepSeek Harness | Cordis SDK Bridge 在每个会话 ID 的首个 Task 准入时观察会话开始。受管启动观察 Agent 创建及已提交的 `turn/end`，保留原生轮次结束原因。固定版本的 headless 入口在退出时缺少可确认的会话结束回执。 |
 
+### 观察宿主关闭活跃会话
+
+`session.end` 表示会话管理方已成功关闭指定会话的本次活跃实例。配置使用
+`effects: [observe]` 和 `on_error: report`。关闭由管理方决定，历史可以保留。
+宿主传入已知的关闭原因，原因未知时使用 `unknown`。观察失败只记录报告错误。
+重试关闭操作可能误关已经恢复的会话。
+
+| 十个内置框架的覆盖口径 | 已验证范围 |
+| --- | --- |
+| 默认 Adapter | 六个框架在上表所列入口支持 `session.end / observe`，包括 Claude SDK、Hermes、OpenClaw、Pi、Qoder CLI 和 Qoder SDK。 |
+| 含已验证的宿主接入 | 按框架去重。管理方可通过 `sdk/application` 补充自己持有的关闭入口；通用 SDK 单独通过验收时，框架覆盖数保持原值。 |
+
+管理方成功关闭后、释放 AW Scope 前，调用现有 TypeScript `SourceSession.sessionEnd`
+或 Python `session_end`。同一会话 ID 可恢复时，宿主在每次激活时分配新的
+`sessionEpoch`／`session_epoch`，同一 Scope 内开始、关闭及重送沿用该值。
+重复关闭只调用一次 Provider；直接重送回调可能收到事件已结束的错误。新一代会话可以独立关闭。
+使用该字段时需搭配支持它的 AW Service。
+
+AgentScope 和 QwenPaw 需要应用持有明确的关闭动作。回复结束、对象销毁或删除聊天映射均无法确认该动作。
+未定义该动作的部署标为“无关闭信号”。宿主接入按正常关闭、重复送达、恢复同一 ID 后再次关闭三种情况验收。
+
 ## 16 个通用 Hook
 
 下表列出公共 Provider Hook 的实现状态，各 Adapter 的效果支持见上表。
