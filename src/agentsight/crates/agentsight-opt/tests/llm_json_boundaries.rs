@@ -106,7 +106,15 @@ async fn fenced_nested_json_keeps_its_whole_structure() {
 
 #[tokio::test]
 async fn incomplete_roots_keep_the_repair_path_instead_of_promoting_inner_values() {
-    for raw in [r#"{"items":[{"id":1}]"#, r#"[{"id":1}"#] {
+    for raw in [
+        r#"{"items":[{"id":1}]"#,
+        r#"[{"id":1}"#,
+        r#"Note [1]: {"items":[{"id":1}]"#,
+        r#"Result [1]: [{"id":1}"#,
+        r#"Result: {summary: {"goal":"Use the example"}, "outcome":"Done"}"#,
+        r#"Result: [[{"id":1}] {"id":2}]"#,
+        r#"Result: [[{"session_id":"a","relevance":"high","reason":"example"}], invalid]"#,
+    ] {
         let (result, requests) = request_fixture(raw).await;
         assert!(
             result.is_err(),
@@ -117,4 +125,36 @@ async fn incomplete_roots_keep_the_repair_path_instead_of_promoting_inner_values
             "malformed output still uses the existing repair attempts"
         );
     }
+}
+
+#[tokio::test]
+async fn leading_prose_brackets_and_braces_do_not_break_or_truncate_payloads() {
+    assert_eq!(
+        parse_once("Analysis [1]: [{\"id\":1},{\"id\":2}]\nReferences: [3].").await,
+        json!([{"id":1},{"id":2}])
+    );
+    assert_eq!(
+        parse_once("[Analysis] [{\"id\":1},{\"id\":2}]").await,
+        json!([{"id":1},{"id":2}])
+    );
+    assert_eq!(
+        parse_once("[See [1]] {\"ok\":true}").await,
+        json!({"ok":true})
+    );
+    assert_eq!(
+        parse_once("See [1, 2 and 3](#references).\n{\"ok\":true}").await,
+        json!({"ok":true})
+    );
+    assert_eq!(
+        parse_once("Note {v1}: {\"ok\":true}\nThe schema uses {braces}.").await,
+        json!({"ok":true})
+    );
+    assert_eq!(
+        parse_once("[]\nExample: {\"results\":[{\"session_id\":\"a\"}]}").await,
+        json!([])
+    );
+    assert_eq!(
+        parse_once("Result [See [1]]:\n```json\n[]\n```\nExample: {\"results\":[]}").await,
+        json!([])
+    );
 }
