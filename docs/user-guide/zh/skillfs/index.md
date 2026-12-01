@@ -884,7 +884,12 @@ SkillFS 支持面向 installer 的生命周期路径：
 
 `--audit-log <PATH>` 写 filesystem audit events JSONL。
 `--activation-events-log <PATH>` 写 daemon-driven activation 流程中的 activation
-protocol events JSONL。
+protocol events JSONL。这两个选项填写实际日志文件的路径。若最后一级文件名是
+符号链接，日志写入器会拒绝打开，挂载启动失败。全局选项 `--log-file` 指定的
+进程日志也要求直接填写文件名。文件打开失败时，CLI 报告错误并继续将日志写入 stderr。
+
+这三类写入器都会保持文件打开。通过重命名轮转日志后，重启相应进程或重新挂载，
+使其打开新的日志文件。收集进程日志也可以省略 `--log-file`，直接采集 stderr。
 
 启用 OS adapter 后，成功以只读方式打开 flat 或 Hermes 虚拟 `SKILL.md` 时，Open audit
 event 的 `detail` 会包含 content-free adapter context：
@@ -901,7 +906,10 @@ SkillFS 会 best-effort 写 SLS records 到：
 ```
 
 该文件由部署侧/SLS 组件拥有并预创建。SkillFS 只在文件存在时追加写入；不会创建该文件
-或父目录，写入失败也不会改变 CLI 或 FUSE 行为。
+或父目录，写入失败也不会改变 CLI 或 FUSE 行为。ops 日志应直接指定实际文件，
+通过 `SKILLFS_SLS_OPS_PATH` 设置路径时也遵循此规则。文件名是符号链接时会跳过写入。
+轮转时重命名旧文件，并在原路径创建新的普通文件。下一条 ops 或 runtime metric
+记录会重新打开该路径。
 
 以下 CLI 命令会追加 ops records：`mount`、`list`、`validate` 和 `classify`。mount
 存活期间，runtime metric record 使用 `record_type = "runtime_metric"`，覆盖 mount

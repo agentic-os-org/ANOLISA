@@ -1050,7 +1050,23 @@ fn explicit_log_file_keeps_json_stdout_clean_without_ops_telemetry() {
         &["--log-file", log.to_str().unwrap()],
         0,
     );
+    assert!(fs::metadata(&log).unwrap().len() > 0);
     assert!(!temp.path().join("ops.jsonl").exists());
+}
+
+#[test]
+fn symlink_process_log_falls_back_to_stderr() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source");
+    skill(&source, "demo", VALID);
+    let config = config(temp.path(), &[source]);
+    let log = temp.path().join("process.log");
+    symlink("new.log", &log).unwrap();
+
+    let output = invoke(temp.path(), &config, &["--log-file", log.to_str().unwrap()]);
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("falling back to stderr"));
+    assert!(!temp.path().join("new.log").exists());
 }
 
 #[test]
