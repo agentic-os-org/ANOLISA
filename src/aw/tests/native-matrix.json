@@ -2026,7 +2026,7 @@
           ],
           "timeout_seconds": 120,
           "report": "tap",
-          "tests": 8
+          "tests": 9
         },
         {
           "name": "native-reload",
