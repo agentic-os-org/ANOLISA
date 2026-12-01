@@ -1232,6 +1232,10 @@
       "target": "aw-adapter/lib/aw_adapter",
       "test": "adapters::deepseek::tests::submission_uses_the_shared_input_contract"
     },
+    "codex-gateway-approvals": {
+      "target": "aw-adapter/lib/aw_adapter",
+      "test": "adapters::codex::tests::single_use_approval_requires_the_pinned_gateway_worker"
+    },
     "codex-launch": {
       "target": "aw-cli/test/codex",
       "test": "native_launch_preserves_config_serializes_steps_and_cleans_instances"
@@ -2199,6 +2203,14 @@
       ]
     },
     "codex": {
+      "approval_profiles": {
+        "codex-gateway-approvals": {
+          "version": "0.166.0",
+          "tool": "exec_command, apply_patch",
+          "events": ["permission.request", "tool.before"],
+          "cases": ["codex-gateway-approvals"]
+        }
+      },
       "events": {
         "input.submit": {
           "observe": [

@@ -230,3 +230,48 @@ aw disconnect --config aw.yaml --sdk-instance "$APPLICATION_ID"
 等待 `worker.close()` 即可回收 app-server。worker 接受整数请求 ID，新线程和模型
 出口沿用上文的约束。累计创建 1024 个线程或处理 1024 个配置了路由的原生回调后，
 更换 worker。
+
+## 单次工具审批
+
+Codex 0.166.0 的 `codex-gateway-approvals` 支持协作式 stdio worker 的
+`exec_command` 和自由文本 `apply_patch`。应用在同一进程内运行已认证的
+Responses 网关与 worker，使用固定的绝对工作目录、私有 Codex home、已核对的
+Hook 和 direct 模型目录。TUI、exec 和独立 app-server 客户端沿用原生审批。
+
+用 `--profile codex-gateway-approvals` 生成描述符。单独启用
+`permission.request` 即可展示原生审批。网关先校验工具参数，随后由原生
+PreToolUse 回调记录观察事件。需要在网关询问用户时，添加声明
+`effects: [ask]` 的 `tool.before` Provider。分别用事件的 `approval_timeout_ms` 设置答复期限。同一调用先触发策略
+审批、随后触发原生审批时，用户需要分别确认。
+
+```js
+const worker = await startCodexWorker({
+  ...workerOptions,
+  onApprovalRequested: (request, signal) => displaySingleUsePrompt(request, signal),
+});
+
+// 在已认证的 Responses 处理函数中收齐工具调用，使用当前 Codex 请求的元数据。
+const { thread_id, turn_id } = request.client_metadata;
+const checked = await worker.gateToolCall(thread_id, turn_id, completeItem);
+await publishToolItem(checked);
+```
+
+网关在展示或发布调用前拒绝重复的参数键，包括通过 Unicode 转义写出的同名键。
+
+应用负责展示审批和发布工具调用。网关在放行前缓存完整调用及其参数增量，成功后只发送
+一次返回的对象。拒绝时丢弃该调用，结束响应或向模型反馈拒绝结果。重试和所有能返回
+工具调用的分支都经过同一检查；请求发往模型时继续使用已有的结果脱敏检查。
+
+审批展示调用 ID、实际工作目录和 `rawInputJson`。Bash 的输入保留 Responses
+`arguments` 原文及空白，当前配置的 Provider 从 `tool.input.cmd` 读取命令。
+支持 `cmd`、等于工作目录的可选 `workdir`、整数 `yield_time_ms` 和
+`max_output_tokens`、`justification`，以及值为 `use_default` 或
+`require_escalated` 的 `sandbox_permissions`。补丁使用 Codex 回调的 JSON
+表示 `{"command": patchText}`。唯一受信的 PreToolUse 复核命令或补丁文本、
+线程、轮次、调用 ID 和目录。文件审批沿用该回调的目录。命令审批另行核对原生
+shell 命令，并经 `toolCall.requestedPermissions.commandExecution` 展示。
+该权限条目最多容纳 512 个字符，按包含 shell 路径和参数的完整命令计算。
+
+应用返回 `allow_once`、`reject_once` 或 `cancelled`，分别对应原生
+`accept`、`decline`、`cancel`。审批到期、调用身份不匹配、权限超出支持范围或
+数字无法精确表示时均拒绝执行。原生拒绝继续生效，配置保持 `post_permission: false`。

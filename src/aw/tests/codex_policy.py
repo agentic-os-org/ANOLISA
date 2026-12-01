@@ -15,6 +15,8 @@ if request["method"] == "describe":
         {"name": "retry", "events": ["tool.before"], "effects": ["observe", "block"]},
         {"name": "record", "events": ["tool.after"], "effects": ["observe", "replace_result"]},
     ]
+    if mode == "approval":
+        reply["operations"].append({"name": "approval", "events": ["tool.before"], "effects": ["ask", "observe"]})
 elif request["method"] == "invoke":
     with Path(path).open("a") as stream:
         stream.write(json.dumps(request) + "\n")
@@ -24,6 +26,9 @@ elif request["method"] == "invoke":
         sys.exit(1)
     reply["input_digest"] = request["input_digest"]
     reply["effects"] = [{"type": "observe", "reason_code": "observed"}]
+    if op == "approval" and any(tag in request["event"]["tool"]["raw_input_json"]
+                                for tag in ("policy-", "native-deny")):
+        reply["effects"] = [{"type": "ask", "reason_code": "fixture_confirmation"}]
     if op == "scan_prompt" and (mode == "prompt-deny" or
                                 "BLOCK_ME" in request["event"]["input"]["text"]):
         reply["effects"] = [{"type": "block", "reason_code": "prompt_denied"}]

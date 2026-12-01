@@ -48,7 +48,7 @@ def assert_core_tarball_boundary(artifact: Path) -> None:
                  "profile-source", "qoder", "sources", "task-scope", "tid-carrier"):
         expected.update(f"package/dist/{stem}.{ext}" for ext in ("mjs", "d.ts"))
     expected.update("package/dist/" + filename for filename in """
-        admission.mjs approval.mjs client.mjs codex-worker-lifecycle.py codex-worker-rpc.mjs
+        admission.mjs approval.mjs client.mjs codex-worker-approval.mjs codex-worker-lifecycle.py codex-worker-rpc.mjs
         control.mjs deployment.mjs index.d.ts profile-call.mjs profile-callable.mjs
         profile-connection.mjs profile-eval.mjs profile-loader.mjs profile-patch.mjs
         profile-set.mjs profile-worker.mjs source-helpers.mjs source-mutation.mjs

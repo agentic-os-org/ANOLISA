@@ -290,3 +290,59 @@ requires another successful attach. Close the client's stdin or await
 request IDs and applies the same fixed-thread and model-egress constraints as
 the managed gateway. Rotate it after 1024 threads or 1024 configured native
 callback events.
+
+## Single-use tool approvals
+
+The `codex-gateway-approvals` descriptor supports `exec_command` and freeform
+`apply_patch` on the 0.166.0 cooperative stdio worker. Run the authenticated
+Responses gateway and worker in the same application, with a fixed absolute
+workspace, private Codex home, reviewed Hooks and a direct model catalog.
+The verified entrypoint is the application-owned worker. TUI, exec and
+standalone app-server clients retain their existing native approval handling.
+
+Generate the descriptor with `--profile codex-gateway-approvals`. Configure
+`permission.request` alone to present native prompts. The gateway validates the
+arguments, then the native PreToolUse callback records the observation. Add a
+`tool.before` Provider with `effects: [ask]` to prompt at the gateway as well. Set each event's `approval_timeout_ms`
+to the maximum time the user has to reply. A policy prompt and a later native
+prompt each require their own decision.
+
+```js
+const worker = await startCodexWorker({
+  ...workerOptions,
+  onApprovalRequested: (request, signal) => displaySingleUsePrompt(request, signal),
+});
+
+// In the authenticated Responses handler, buffer a complete model tool call.
+// Use the metadata from this incoming Codex request, including for retries.
+const { thread_id, turn_id } = request.client_metadata;
+const checked = await worker.gateToolCall(thread_id, turn_id, completeItem);
+await publishToolItem(checked);
+```
+
+The application supplies the presenter and the two gateway functions in this
+example. Hold all executable items and argument deltas until the gate
+returns. Publish only its returned item, once. On rejection, discard the
+call and end the response or report the denial to the model. Apply the same
+gate to every tool-bearing response path. Keep the existing result scrubber
+on outbound requests to the model.
+
+The presenter receives the call ID, effective cwd and `rawInputJson`.
+For Bash this string contains the original Responses `arguments`, including
+whitespace. The gateway rejects duplicate argument keys, including equivalent
+Unicode escapes, before presenting or publishing the call. In this profile a Provider reads the command from `tool.input.cmd`.
+The worker admits local `cmd`, optional `workdir` equal to the workspace,
+integer `yield_time_ms` and `max_output_tokens`, `justification`, and
+`sandbox_permissions` of `use_default` or `require_escalated`.
+For a freeform patch the JSON input is Codex's `{"command": patchText}`
+projection. A sole reviewed PreToolUse checks the command or patch text,
+thread, turn, call ID and cwd. A file approval takes its directory from this
+callback. A command approval also checks the native shell invocation and
+supplies it in `toolCall.requestedPermissions.commandExecution`. The complete
+rendered native invocation must fit the permission entry limit of 512 characters.
+
+Return `allow_once`, `reject_once`, or `cancelled` from the presenter.
+The corresponding native decisions are `accept`, `decline`, and `cancel`.
+Expiry, unknown calls, unsupported permission scopes, or an unrepresentable
+number close the gate. Native denials remain effective. The profile advertises
+`post_permission: false`.

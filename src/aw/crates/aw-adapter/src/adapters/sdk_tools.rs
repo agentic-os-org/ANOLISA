@@ -85,18 +85,6 @@ fn semantic_sdk(source_id: &str) -> RouteOptions<'_> {
     }
 }
 
-fn qwenpaw_resident(_: &str) -> RouteOptions<'_> {
-    super::qwenpaw::route_options(true)
-}
-
-fn agentscope_resident(_: &str) -> RouteOptions<'_> {
-    super::agentscope::route_options()
-}
-
-fn pi_resident(_: &str) -> RouteOptions<'_> {
-    super::pi::route_options()
-}
-
 const RESIDENT_DIALECTS: &[ResidentDialect] = &[
     ResidentDialect {
         adapter: "qoder-sdk",
@@ -125,7 +113,7 @@ const RESIDENT_DIALECTS: &[ResidentDialect] = &[
     ResidentDialect {
         adapter: "qwenpaw",
         entrypoint: Some("app"),
-        options: Some(qwenpaw_resident),
+        options: Some(|_| super::qwenpaw::route_options(true)),
         project_after_validation: false,
         validate: None,
         budget_errors: (
@@ -137,7 +125,7 @@ const RESIDENT_DIALECTS: &[ResidentDialect] = &[
     ResidentDialect {
         adapter: "agentscope",
         entrypoint: Some("factory"),
-        options: Some(agentscope_resident),
+        options: Some(|_| super::agentscope::route_options()),
         project_after_validation: false,
         validate: None,
         budget_errors: (
@@ -149,7 +137,7 @@ const RESIDENT_DIALECTS: &[ResidentDialect] = &[
     ResidentDialect {
         adapter: "pi",
         entrypoint: Some("sdk"),
-        options: Some(pi_resident),
+        options: Some(|_| super::pi::route_options()),
         project_after_validation: false,
         validate: None,
         budget_errors: (
@@ -192,6 +180,14 @@ const RESIDENT_DIALECTS: &[ResidentDialect] = &[
         budget_errors: SDK_BUDGET_ERRORS,
     },
     ResidentDialect {
+        adapter: "codex",
+        entrypoint: Some("gateway-approval-worker"),
+        options: Some(super::codex::approval_routes),
+        project_after_validation: false,
+        validate: Some(super::codex::validate_sdk),
+        budget_errors: SDK_BUDGET_ERRORS,
+    },
+    ResidentDialect {
         adapter: "deepseek-harness",
         entrypoint: Some("cordis"),
         options: Some(super::deepseek::route_options),
@@ -216,11 +212,14 @@ pub(crate) fn format_route_error(
 }
 
 pub(crate) fn resident_supported(capabilities: &AdapterCapabilities) -> Result<()> {
-    if let Some(dialect) = RESIDENT_DIALECTS
+    if RESIDENT_DIALECTS
         .iter()
-        .find(|dialect| dialect.adapter == capabilities.adapter)
+        .any(|dialect| dialect.adapter == capabilities.adapter)
     {
-        if dialect.entrypoint == Some(capabilities.entrypoint.as_str()) {
+        if RESIDENT_DIALECTS.iter().any(|dialect| {
+            dialect.adapter == capabilities.adapter
+                && dialect.entrypoint == Some(capabilities.entrypoint.as_str())
+        }) {
             return Ok(());
         }
         return Err("resident policy updates require a verified resident entrypoint".into());
@@ -267,10 +266,10 @@ pub(crate) fn compile_resident_routes(
     capabilities: &AdapterCapabilities,
 ) -> Result<PreparedRoutes> {
     resident_supported(capabilities)?;
-    if let Some(dialect) = RESIDENT_DIALECTS
-        .iter()
-        .find(|dialect| dialect.adapter == capabilities.adapter)
-    {
+    if let Some(dialect) = RESIDENT_DIALECTS.iter().find(|dialect| {
+        dialect.adapter == capabilities.adapter
+            && dialect.entrypoint == Some(capabilities.entrypoint.as_str())
+    }) {
         if let Some(validate) = dialect.validate {
             validate(capabilities)?;
         }
