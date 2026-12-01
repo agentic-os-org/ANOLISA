@@ -65,7 +65,7 @@ impl AuditAnalyzer {
         token_record: Option<&TokenRecord>,
         request_json: Option<&serde_json::Value>,
     ) -> Option<AuditRecord> {
-        if crate::parser::llm::is_responses_sub_endpoint(&http_record.path) {
+        if crate::parser::llm::is_non_inference_operation(&http_record.method, &http_record.path) {
             return None;
         }
 
