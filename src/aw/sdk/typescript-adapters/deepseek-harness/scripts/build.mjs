@@ -4,7 +4,7 @@ const dist = new URL("dist/", root);
 await rm(dist, { recursive: true, force: true });
 await mkdir(new URL("native/shared/js-runtime/", dist), { recursive: true });
 await mkdir(new URL("native/deepseek-harness/", dist), { recursive: true });
-for (const file of ["index.d.ts", "acp.d.ts", "acp.mjs"])
+for (const file of ["index.d.ts", "acp.d.ts", "acp.mjs", "native-turns.mjs"])
   await copyFile(new URL("src/" + file, root), new URL(file, dist));
 await copyFile(new URL("../../../../../LICENSE", root), new URL("LICENSE", dist));
 for (const file of ["index.mjs", "approvals.mjs"]) {

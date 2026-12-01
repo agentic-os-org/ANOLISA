@@ -2,10 +2,10 @@
 
 [中文版](../../../zh/aw/agents/deepseek-harness.md)
 
-DeepSeek Harness uses one AW configuration through `aw run`. The Adapter
+DeepSeek Harness uses the same AW policy under `aw run` and in a native ACP process with the AW Cordis plugin. The Adapter
 converts DSH input and tool callbacks into AW events; a Provider decides
 whether to observe, block, or replace a result. DSH retains its model,
-credentials, tool permissions, and profile configuration. Actual headless calls
+credentials, tool permissions, and profile configuration. Native headless and ACP tool calls
 have been verified on Linux with DSH 0.2.1-rc.5 and Node 24.15.0.
 
 ## Prepare and configure
@@ -95,6 +95,10 @@ adopts in DSH:
 | `tool.after` | Post-execute or verified rc.5 publication boundary | Observe the result, replace eligible text, or withhold it on a strict check failure |
 | `security.violation` | After finalization, before top-level Session commit | Check the final result; `block` withholds delivery |
 
+DSH 0.2.1-rc.5 supports `observe` and `block` on `tool.before`. It streams model argument fragments and records the assistant message and tool call before entering `tools/pre-execute`. The tool runtime freezes an argument snapshot. Native approval refers to the displayed call by its ID. For a valid call passing the remaining native guards, approval delivers the snapshot to the executor once and rejection prevents execution. A model-stream wrapper covers model output only. Cordis applications and nested tools can dispatch directly.
+
+Approval can show the original arguments. The missing interface for `replace_input` is at execution. The rc.5 pre-execute decision accepts allow, deny, cancel or ask, and the execution wrapper can change only the abort signal. Same-call replacement requires DSH to accept new arguments for that call and pass them to the native executor. [Call scheduling](https://github.com/deepseek-ai/deepseek-harness/blob/b830ec950faba0a46dda564be3e2d854afed94f1/packages/core/agent-loop/src/tool-calls.ts#L164-L170) · [Native decision](https://github.com/deepseek-ai/deepseek-harness/blob/b830ec950faba0a46dda564be3e2d854afed94f1/packages/core/tools/src/index.ts#L599-L612) · [Approval reference](https://github.com/deepseek-ai/deepseek-harness/blob/b830ec950faba0a46dda564be3e2d854afed94f1/packages/interaction/user-approval/src/index.ts#L117-L124)
+
 For final-result blocking, the Provider must inspect the complete
 `security.violation` result and return `block` on a violation;
 `on_error: block` also withholds the result on a check failure. `tool.after`
@@ -124,6 +128,55 @@ before-tool denial, post-tool replacement, and final-result denial. A denied
 tool must not execute. For a blocked headless top-level final result, the model
 and CLI receive only a withheld error result. To stop the on-demand AW service,
 run `target/debug/aw service stop --config ./aw.yaml`.
+
+## Connect to a native ACP process
+
+A DSH 0.2.1-rc.5 ACP client can launch its usual CLI with an AW Cordis plugin. Install matching builds of `@anolisa/aw-sdk` and `@anolisa/aw-sdk-deepseek-harness` in the Node project that launches DSH. For result compression, copy the [Tokenless post-tool configuration](../../../../../src/aw/crates/aw-service/examples/aw.deepseek-tokenless-post.yaml), set its binary and state paths, and keep the AW configuration and descriptor in a directory owned by the DSH user. Set `AW_CONFIG` and `AW_DESCRIPTOR` to their absolute paths and use mode 0600 for both files. Regenerate the descriptor after editing the policy.
+
+```bash
+umask 077
+aw config validate --config "$AW_CONFIG"
+aw config descriptor --config "$AW_CONFIG" --agent dsh \
+  --profile deepseek-cordis-hooks > "$AW_DESCRIPTOR"
+```
+
+Save this JSON as a Cordis patch and set `PATCH` to its absolute path. Replace both sample paths with the same absolute paths used above. Cordis loads the package root's named `name`, `inject` and `apply(ctx, options)` exports. The plugin reads `options.configFile` and `options.descriptorFile` literally. A value such as `$AW_CONFIG` in the JSON is not expanded.
+
+```json
+[
+  {"insert": [{
+    "id": "aw-deepseek",
+    "name": "@anolisa/aw-sdk-deepseek-harness",
+    "config": {
+      "configFile": "/srv/dsh/aw/aw.yaml",
+      "descriptorFile": "/srv/dsh/aw/descriptor.json"
+    }
+  }]},
+  {"id": "agent-loop", "inject": ["awDeepseek"]},
+  {"id": "acp", "inject": ["acpAppStartup", "agentLoop"]}
+]
+```
+
+The ACP transport keeps the profile’s `acpAppStartup` dependency and waits for `agentLoop` to register the agent factory. The client can then send `session/new` immediately after `initialize`, even before AW attaches. Configure the ACP client to launch this command from the Node project. This starts the installed DSH CLI with the result gate preloaded in its own Node process.
+
+```bash
+node --import @anolisa/aw-sdk-deepseek-harness/preload \
+  ./node_modules/.bin/dsh --profile acp --patch "$PATCH"
+```
+
+After ACP `initialize`, set `DSH_PID` to the PID of the running DSH child and attach from the same user account.
+
+```bash
+aw connect --config "$AW_CONFIG" --sdk-pid "$DSH_PID" --timeout-ms 5000
+```
+
+When `result.state` is `completed`, send `session/prompt` to the new session. Each native turn opens its AW Task at `agent/pre-step`, before the first model request, and releases it after the matching `turn/end`. A first prompt arriving before attachment waits for admission, up to five seconds by default. If configured, `session.start` runs once on the first admitted turn through `bridge/runTask`. Applications submit ordinary ACP prompts. A DSH process started without the plugin returns `sdk_control_application_not_found` on PID attachment. Restart it with this profile patch to register it.
+
+**Working directory.** At admission, the plugin passes the current DSH session directory to `runTask`. Providers use that directory for the entire turn. Bash can override it for one call with `workdir`. The native `working_directory` tool can also change the session directory for subsequent calls. AW reads the session directory again at the next turn.
+
+A relative path can therefore refer to different files in Bash and the Provider. Use absolute paths for path-based policies. If a Provider must resolve paths exactly as each tool does, this ACP profile does not support that requirement.
+
+The example runs Tokenless only on `tool.after`. For an eligible native bash result, the original command executes once and the first follow-up model request receives the compressed tool result for that call. The prompt needs no retry.
 
 ## Application-owned Cordis Bridge
 

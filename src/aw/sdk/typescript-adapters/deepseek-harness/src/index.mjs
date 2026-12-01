@@ -3,16 +3,29 @@ import { Admission, AwError, Instance } from "../../../typescript/src/client.mjs
 import { loadConfiguration } from "../../../typescript/src/configuration.mjs";
 import { identity, installTools, observeSessionStart, validatePolicy } from "../../../../crates/aw-adapter/native/deepseek-harness/hooks.mjs";
 import { parseDirective } from "../../../../crates/aw-adapter/native/deepseek-harness/callback.mjs";
+import { installNativeTurns } from "./native-turns.mjs";
 import { approvalBinding, createApprovals } from "./approvals.mjs";
 
 const baseProfile = Object.freeze({
   adapter: "deepseek-harness", version: "cordis-hooks/v1", entrypoint: "cordis",
 });
 
-export async function createDeepSeekBridge({
+export const name = "aw-deepseek-cordis";
+export const inject = ["tools", "workingDirectory"];
+
+export async function apply(ctx, options) {
+  const bridge = await createBridge(options, installNativeTurns);
+  bridge.plugin.apply(ctx);
+}
+
+export function createDeepSeekBridge(options) {
+  return createBridge(options);
+}
+
+async function createBridge({
   configFile, descriptorFile, target, executable, attachTimeoutMs = 5000,
   onApprovalRequested, acpClient,
-}) {
+}, installTurns) {
   if (!Number.isInteger(attachTimeoutMs) || attachTimeoutMs < 100 || attachTimeoutMs > 60000)
     throw new AwError("invalid_attach_timeout");
   if (acpClient && !onApprovalRequested)
@@ -58,9 +71,9 @@ export async function createDeepSeekBridge({
     started.clear();
     return closing ??= instance.close();
   };
-  return {
+  const bridge = {
     plugin: {
-      name: "aw-deepseek-cordis",
+      name,
       inject: approvals ? ["tools", "approval", "workingDirectory"] : ["tools"],
       apply(ctx) {
         if (installed || closed) throw new AwError("deepseek_bridge_unavailable");
@@ -70,11 +83,15 @@ export async function createDeepSeekBridge({
           if (!binding || closed || (binding.signal?.aborted && !forPublication)) throw new AwError("deepseek_task_required");
           return binding;
         }, { inputEnabled: configured.inputEnabled, resultGate: true, cooperative: true, approvals: interactive });
+        const drain = installTurns?.(ctx, bridge.runTask);
         ctx.effect(() => async () => {
           installed = false;
-          interactive?.dispose();
-          dispose();
-          await close();
+          try { await drain?.(); }
+          finally {
+            interactive?.dispose();
+            dispose();
+            await close();
+          }
         });
         installed = true;
         instance.listen();
@@ -141,4 +158,5 @@ export async function createDeepSeekBridge({
     },
     close,
   };
+  return bridge;
 }

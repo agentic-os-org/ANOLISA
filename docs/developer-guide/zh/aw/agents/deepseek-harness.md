@@ -2,10 +2,10 @@
 
 [English](../../../en/aw/agents/deepseek-harness.md)
 
-DeepSeek Harness 通过 `aw run` 使用一份 AW 配置接入 Provider。Adapter 把 DSH 的输入和
+DeepSeek Harness 由 `aw run` 启动或通过 Cordis 插件接入原生 ACP 进程时，都使用同一份 AW 配置。Adapter 把 DSH 的输入和
 工具回调转换为 AW 事件；Provider 根据事件内容返回观察、阻断或结果替换决定。
 模型、凭据、工具权限及 profile 仍由 DSH 配置。当前在 Linux、DSH 0.2.1-rc.5 和
-Node 24.15.0 上验证了 headless 的实际调用。
+Node 24.15.0 上验证了 headless 和 ACP 中原生工具的实际调用。
 
 ## 准备与配置
 
@@ -86,6 +86,10 @@ AW 启动时调用 Provider 的 `describe` 和 `validate_config`，核对操作�
 | `tool.after` | 执行后回调或经验证的 rc.5 结果发布点 | 观察结果、替换可采用的文本，或在严格检查失败时扣留结果 |
 | `security.violation` | 最终处理后、顶层 Session 提交前 | 检查最终结果；`block` 暂扣交付 |
 
+DSH 0.2.1-rc.5 的 `tool.before` 支持 `observe` 和 `block`。模型产生的参数片段已通过事件流对外发布，助手消息和工具调用也已写入会话，此后才进入 `tools/pre-execute`。工具运行时冻结实参快照，原生审批通过调用 ID 关联已展示的参数。合法调用获批并通过其余原生检查后，执行器用该快照执行一次，拒绝时执行零次。模型流包装只能处理模型输出，Cordis 应用和嵌套工具都可以直接调用执行器。
+
+审批可以展示原始参数。`replace_input` 缺少的是执行侧的接口。rc.5 的前置决策接受允许、拒绝、取消和询问，执行包装器只允许更换取消信号。同一次调用若要采用新参数，需要 DSH 接收替换值并把它传给原生执行器。[调用调度](https://github.com/deepseek-ai/deepseek-harness/blob/b830ec950faba0a46dda564be3e2d854afed94f1/packages/core/agent-loop/src/tool-calls.ts#L164-L170) · [原生决策类型](https://github.com/deepseek-ai/deepseek-harness/blob/b830ec950faba0a46dda564be3e2d854afed94f1/packages/core/tools/src/index.ts#L599-L612) · [审批关联](https://github.com/deepseek-ai/deepseek-harness/blob/b830ec950faba0a46dda564be3e2d854afed94f1/packages/interaction/user-approval/src/index.ts#L117-L124)
+
 需要最终结果阻断时，Provider 应检查 `security.violation` 收到的完整结果并在违规时
 返回 `block`；`on_error: block` 使检查故障也暂扣结果。`tool.after` 的替换只适用于
 成功的根调用单文本结果。rc.5 受管模式在 `finalizeContent` 后检查原生 bash 替换和
@@ -109,6 +113,55 @@ target/debug/aw service status --config ./aw.yaml
 验证策略时分别触发允许、工具前阻断、工具后替换和最终结果阻断：被拒绝的工具
 不应执行；headless 顶层最终结果被阻断时，模型和 CLI 只接收暂扣错误结果。
 需要停止按需启动的 AW 服务时运行 `target/debug/aw service stop --config ./aw.yaml`。
+
+## 连接原生 ACP 进程
+
+使用 DSH 0.2.1-rc.5 时，ACP 客户端可以通过 Cordis 插件将原生 CLI 接入 AW。在启动 DSH 的 Node 项目中安装匹配版本的 `@anolisa/aw-sdk` 和 `@anolisa/aw-sdk-deepseek-harness`。只需要压缩结果时，可复制 [Tokenless 工具后配置](../../../../../src/aw/crates/aw-service/examples/aw.deepseek-tokenless-post.yaml)，填入实际的程序路径和状态目录。将 AW 配置和描述文件放到 DSH 用户拥有的目录中，文件权限设为 0600。`AW_CONFIG` 和 `AW_DESCRIPTOR` 分别取两个文件的绝对路径。修改配置后重新生成描述文件。
+
+```bash
+umask 077
+aw config validate --config "$AW_CONFIG"
+aw config descriptor --config "$AW_CONFIG" --agent dsh \
+  --profile deepseek-cordis-hooks > "$AW_DESCRIPTOR"
+```
+
+将以下 JSON 保存为 Cordis patch，并将 `PATCH` 设为该文件的绝对路径。把示例中的两个文件路径换成上一步使用的绝对路径。Cordis 从包根读取命名导出 `name`、`inject` 和 `apply(ctx, options)`。插件按原值读取 `options.configFile` 和 `options.descriptorFile`。JSON 中的 `$AW_CONFIG` 不会展开为环境变量。
+
+```json
+[
+  {"insert": [{
+    "id": "aw-deepseek",
+    "name": "@anolisa/aw-sdk-deepseek-harness",
+    "config": {
+      "configFile": "/srv/dsh/aw/aw.yaml",
+      "descriptorFile": "/srv/dsh/aw/descriptor.json"
+    }
+  }]},
+  {"id": "agent-loop", "inject": ["awDeepseek"]},
+  {"id": "acp", "inject": ["acpAppStartup", "agentLoop"]}
+]
+```
+
+ACP 传输层保留原生 profile 的 `acpAppStartup` 依赖，并等待 `agentLoop` 注册 agent 工厂。这样，即使 AW 尚未连接，客户端也可以在 `initialize` 后立即调用 `session/new`。让客户端在该 Node 项目目录中使用以下命令启动子进程，确保 Node 在 DSH 导入工具模块前完成预加载。
+
+```bash
+node --import @anolisa/aw-sdk-deepseek-harness/preload \
+  ./node_modules/.bin/dsh --profile acp --patch "$PATCH"
+```
+
+ACP 的 `initialize` 成功后，将 `DSH_PID` 设为客户端启动的 DSH 子进程 PID，使用同一用户连接。
+
+```bash
+aw connect --config "$AW_CONFIG" --sdk-pid "$DSH_PID" --timeout-ms 5000
+```
+
+返回 `result.state: completed` 后，客户端即可向新会话发送 `session/prompt`。每轮由插件在首次模型请求前的 `agent/pre-step` 创建 AW Task，在匹配的 `turn/end` 后释放。提前到达的首个提示会等待准入，默认最多五秒。若配置了 `session.start`，插件在该会话首次准入时通过 `bridge/runTask` 触发一次观察。应用直接提交普通 ACP 提示。未加载插件的 DSH 进程按 PID 连接会返回 `sdk_control_application_not_found`，需要按上述配置重新启动。
+
+**工作目录。** 插件在准入时将 DSH 当前会话目录传给 `runTask`，Provider 整轮使用该目录。Bash 可通过 `workdir` 为单次调用指定其他目录，原生 `working_directory` 工具也可以切换后续调用使用的会话目录。AW 在下一轮开始时重新读取会话目录。
+
+因此，同一相对路径在 Bash 和 Provider 中可能指向不同文件。涉及路径的策略应使用绝对路径。若 Provider 必须按每次工具调用的实际目录解析相对路径，当前 ACP 接入方式无法满足该要求。
+
+示例只在 `tool.after` 调用 Tokenless。对于符合压缩条件的原生 bash 结果，原命令执行一次，下一次模型请求就收到同一工具调用的压缩结果，用户无需重试。
 
 ## 应用自主管理的 Cordis Bridge
 
