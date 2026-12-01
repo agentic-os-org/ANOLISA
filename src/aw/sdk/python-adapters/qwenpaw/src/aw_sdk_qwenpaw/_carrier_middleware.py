@@ -2,8 +2,10 @@
 
 from contextlib import contextmanager
 from contextvars import ContextVar
-from functools import wraps
-from types import MethodType
+from functools import cache, wraps
+from hashlib import sha256
+from inspect import getblock
+from types import CodeType, FunctionType, MethodType
 from weakref import WeakSet, WeakValueDictionary
 
 from agentscope.middleware import MiddlewareBase
@@ -17,6 +19,205 @@ def _bound_to(method, function, instance):
         and method.__func__ is function
         and method.__self__ is instance
     )
+
+
+# SHA-256 of the dispatcher source blocks in QwenPaw 2.1.0 and 2.2.2.post1.
+# Review new dispatch paths before updating these pins.
+_DISPATCH_SOURCES = {
+    "_policy_tool_call": {
+        "c11dc797694697a64cd68a816cd07deef4312fed51e3ca0bce4403f7d64db7f2",
+    },
+    "DriverCapabilityTool.__call__": {
+        "64bce264e4c2f249605c39fbc95fa7cbbb775460ae10b5443287a7c23d76e2cc",
+    },
+    "DriverManager.invoke_capability": {
+        "b3d908ecda80cd080a421197c4bd9d9a5a8fec8989651bcebed3b8e77f1c42b4",
+    },
+    "DriverManager._get_handler": {
+        "7f9d43f664b5befb05a1d0e2f3ae4ad86b9b51beab314513c20d54aa6edb6e45",
+    },
+    "parse_capability_id": {
+        "a0a43590e5ae09b9643b6852de06da01da1d0c59ddbc392883e0bcb296db272e",
+    },
+    "MCPDriverHandler.invoke_capability": {
+        "1e757c8dd9457a7d35479a7ac19a028878d2fd48d9cea6eae64a6efd1022a32f",
+        "b176788ecaf932862e400c40d9a2f55e5dce74452b74d35f47942a0540faa940",
+    },
+    "MCPDriverHandler._guarded_execute": {
+        "ec9e8267a417b04c5236711287638e5e15f857be18e97404ab889ae7556ab959",
+    },
+}
+
+
+@cache
+def _stock_dispatch(module, qualname):
+    # Compile and hash the same snapshot. A loader may trust unchecked bytecode.
+    try:
+        spec = module.__spec__
+        source = spec.loader.get_source(module.__name__)
+        code = compile(
+            source, spec.origin or module.__name__, "exec", dont_inherit=True
+        )
+        function = module
+        for name in qualname.split("."):
+            code = next(
+                c
+                for c in code.co_consts
+                if isinstance(c, CodeType) and c.co_name == name
+            )
+            function = getattr(function, name)
+        lines = source.splitlines(keepends=True)
+        block = "".join(getblock(lines[code.co_firstlineno - 1 :]))
+        digest = sha256(block.encode()).hexdigest()
+    except (
+        AttributeError,
+        ImportError,
+        OSError,
+        StopIteration,
+        SyntaxError,
+        TypeError,
+    ) as error:
+        raise AwError("tid_carrier_unsupported_tool") from error
+    if (
+        digest not in _DISPATCH_SOURCES[qualname]
+        or type(function) is not FunctionType
+        or function.__code__ != code
+        or function.__globals__ is not vars(module)
+        or function.__module__ != module.__name__
+        or function.__qualname__ != qualname
+        or hasattr(function, "__wrapped__")
+    ):
+        raise AwError("tid_carrier_unsupported_tool")
+    return function, function.__code__
+
+
+def _verify_dispatch(module, qualname, dispatch):
+    original, code = _stock_dispatch(module, qualname)
+    if (
+        dispatch is not original
+        or dispatch.__code__ is not code
+        or dispatch.__module__ != module.__name__
+        or dispatch.__qualname__ != qualname
+        or hasattr(dispatch, "__wrapped__")
+    ):
+        raise AwError("tid_carrier_unsupported_tool")
+
+
+def _driver_target(tool):
+    try:
+        from qwenpaw.drivers import capabilities, manager as driver_manager
+        from qwenpaw.drivers.handlers import mcp as mcp_handler
+    except ImportError as error:
+        raise AwError("tid_carrier_unsupported_tool") from error
+    for module, qualname, target in (
+        (
+            driver_manager,
+            "DriverManager.invoke_capability",
+            getattr(driver_manager.DriverManager, "invoke_capability", None),
+        ),
+        (
+            driver_manager,
+            "DriverManager._get_handler",
+            getattr(driver_manager.DriverManager, "_get_handler", None),
+        ),
+        (
+            capabilities,
+            "parse_capability_id",
+            getattr(capabilities, "parse_capability_id", None),
+        ),
+        (
+            mcp_handler,
+            "MCPDriverHandler.invoke_capability",
+            getattr(mcp_handler.MCPDriverHandler, "invoke_capability", None),
+        ),
+        (
+            mcp_handler,
+            "MCPDriverHandler._guarded_execute",
+            getattr(mcp_handler.MCPDriverHandler, "_guarded_execute", None),
+        ),
+    ):
+        _verify_dispatch(module, qualname, target)
+    invoker = getattr(tool, "_invoker", None)
+    manager = getattr(invoker, "__self__", None)
+    capability = getattr(tool, "_capability", None)
+    if (
+        type(manager) is not driver_manager.DriverManager
+        or not _bound_to(
+            invoker, driver_manager.DriverManager.invoke_capability, manager
+        )
+        or not _bound_to(
+            getattr(manager, "_get_handler", None),
+            driver_manager.DriverManager._get_handler,
+            manager,
+        )
+        or driver_manager.parse_capability_id is not capabilities.parse_capability_id
+        or mcp_handler.parse_capability_id is not capabilities.parse_capability_id
+        or type(capability) is not capabilities.DriverCapability
+        or type(capability.capability_id) is not str
+        or type(getattr(manager, "_handlers", None)) is not dict
+    ):
+        raise AwError("tid_carrier_unsupported_tool")
+    try:
+        _, name, _, _, _ = capabilities.parse_capability_id(capability.capability_id)
+    except ValueError as error:
+        raise AwError("tid_carrier_unsupported_tool") from error
+    handler = manager._handlers.get(name)
+    if (
+        type(handler) is not mcp_handler.MCPDriverHandler
+        or not _bound_to(
+            getattr(handler, "invoke_capability", None),
+            mcp_handler.MCPDriverHandler.invoke_capability,
+            handler,
+        )
+        or not _bound_to(
+            getattr(handler, "_guarded_execute", None),
+            mcp_handler.MCPDriverHandler._guarded_execute,
+            handler,
+        )
+    ):
+        raise AwError("tid_carrier_unsupported_tool")
+    return handler, "_execute"
+
+
+def _body_target(tool):
+    dispatch = type(tool).__call__
+    if not _bound_to(tool.__call__, dispatch, tool):
+        raise AwError("tid_carrier_unsupported_tool")
+    if isinstance(tool, FunctionTool):
+        if (
+            dispatch is not ToolBase.__call__
+            or type(tool).__init__ is not FunctionTool.__init__
+        ):
+            try:
+                from qwenpaw.governance import tool_adapter
+            except ImportError:
+                tool_adapter = None
+            # PolicyGuardedTool creates a fresh subclass for each wrapped function.
+            if dispatch is getattr(tool_adapter, "_policy_tool_call", None):
+                _verify_dispatch(tool_adapter, "_policy_tool_call", dispatch)
+            elif dispatch is not ToolBase.__call__ or type(tool).__init__ is getattr(
+                tool_adapter, "_policy_tool_init", None
+            ):
+                raise AwError("tid_carrier_unsupported_tool")
+        return (
+            tool,
+            "_func"
+            if _bound_to(getattr(tool, "call", None), FunctionTool.call, tool)
+            else "call",
+        )
+
+    try:
+        from qwenpaw.drivers.adapters import agentscope_tool
+    except ImportError:
+        agentscope_tool = None
+    if agentscope_tool and type(tool) is getattr(
+        agentscope_tool, "DriverCapabilityTool", None
+    ):
+        _verify_dispatch(agentscope_tool, "DriverCapabilityTool.__call__", dispatch)
+        return _driver_target(tool)
+    if dispatch is not ToolBase.__call__:
+        raise AwError("tid_carrier_unsupported_tool")
+    return tool, "call"
 
 
 async def _close_toolkit(stream):
@@ -103,23 +304,13 @@ class ToolBindings:
         self._install(toolkit, "call_tool", tracked)
 
     def _bind_tool(self, tool):
-        if type(tool).__call__ is not ToolBase.__call__ or not _bound_to(
-            tool.__call__, ToolBase.__call__, tool
-        ):
-            raise AwError("tid_carrier_unsupported_tool")
-        call = getattr(tool, "call", None)
-        field = (
-            "_func"
-            if isinstance(tool, FunctionTool)
-            and _bound_to(call, FunctionTool.call, tool)
-            else "call"
-        )
-        body = getattr(tool, field, None)
+        target, field = _body_target(tool)
+        body = getattr(target, field, None)
         if not callable(body):
             raise AwError("tid_carrier_unsupported_tool")
         wrapped = self.carrier.wrap(body)
         if wrapped is not body:
-            self._install(tool, field, wrapped)
+            self._install(target, field, wrapped)
             self.issued.add(wrapped)
 
     async def close(self):

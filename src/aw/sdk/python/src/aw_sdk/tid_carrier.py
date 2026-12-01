@@ -3,7 +3,7 @@
 import asyncio
 from collections.abc import AsyncGenerator, Generator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 import ctypes
 import errno
@@ -293,10 +293,10 @@ class TidCarrier:
         return slot
 
     def _await(self, slot, invoke, /, *args, **kwargs):
-        return self._await_in(slot, None, invoke, *args, **kwargs)
+        return self._await_in(slot, None, nullcontext, invoke, *args, **kwargs)
 
     @coroutine
-    def _await_in(self, slot, context, invoke, /, *args, **kwargs):
+    def _await_in(self, slot, context, enter, invoke, /, *args, **kwargs):
         # Python's await protocol also accepts a plain iterator from __await__.
         # Enter that method, including any synchronous setup, inside a tool step.
         def drive():
@@ -304,7 +304,11 @@ class TidCarrier:
             iterator = value if inspect.isgenerator(value) else value.__await__()
             return (yield from iterator)
 
-        return (yield from GeneratorSteps(drive(), self, slot, context=context))
+        return (
+            yield from GeneratorSteps(
+                drive(), self, slot, context=context, enter=enter
+            )
+        )
 
     def _async_generator(self, factory):
         async def stream_steps(*args, **kwargs):
@@ -414,11 +418,80 @@ class TidCarrier:
         """Propagate actual tool submissions on the current asyncio loop."""
         self._check()
         loop = asyncio.get_running_loop()
-        if loop in self._loops:
-            return
         original = loop.run_in_executor
-        if getattr(original, "_aw_tid_carrier", None) is not None:
-            raise AwError("tid_carrier_executor_in_use")
+        prior_factory = loop.get_task_factory()
+        for hook in (original, prior_factory):
+            owner = getattr(hook, "_aw_tid_carrier", None)
+            if owner is not None and owner is not self:
+                raise AwError("tid_carrier_executor_in_use")
+        if loop in self._loops:
+            _, submit, _, factory = self._loops[loop]
+            if original is not submit or prior_factory is not factory:
+                raise AwError("tid_carrier_executor_in_use")
+            return
+
+        @contextmanager
+        def bound(slot, owners):
+            token = self._request.set(slot)
+            try:
+                with self._streams.activate(owners):
+                    yield
+            finally:
+                self._request.reset(token)
+
+        def create(target_loop, coro, kwargs):
+            if prior_factory is not None:
+                return prior_factory(target_loop, coro, **kwargs)
+            return asyncio.Task(coro, loop=target_loop, **kwargs)
+
+        def task_factory(target_loop, coro, **kwargs):
+            slot = getattr(self._local, "slot", 0)
+            if not slot:
+                return create(target_loop, coro, kwargs)
+            if not asyncio.iscoroutine(coro):
+                with self._scope(0):
+                    return create(target_loop, coro, kwargs)
+
+            owners = self._streams.owners.get()
+            started = False
+
+            def step():
+                return bound(slot, owners)
+
+            async def child():
+                nonlocal started
+                started = True
+                result = await self._await_in(slot, None, step, lambda: coro)
+                # A Task returns its coroutine's value after exactly one await.
+                if inspect.isawaitable(result):
+                    return result
+                with step():
+                    return self._result(result, slot)
+
+            def close_unstarted(_task=None):
+                # Cancellation before the first step leaves the input untouched.
+                # Its close can run a finalizer if the caller primed it.
+                if not started:
+                    with step(), self._scope(slot):
+                        wrapped.close()
+                        close = getattr(coro, "close", None)
+                        if callable(close):
+                            close()
+
+            wrapped = child()
+            try:
+                self._streams.check()
+                with self._scope(0):
+                    task = create(target_loop, wrapped, kwargs)
+            except BaseException:
+                close_unstarted()
+                raise
+            if task.done():
+                close_unstarted()
+            else:
+                task.add_done_callback(close_unstarted)
+            self._streams.retain(task, consume_error=False)
+            return task
 
         def submit(executor, function, *args):
             slot = getattr(self._local, "slot", 0)
@@ -431,24 +504,21 @@ class TidCarrier:
             owners = self._streams.owners.get()
 
             def worker():
-                token = self._request.set(slot)
-                try:
-                    with self._streams.activate(owners), self._scope(slot):
-                        self._streams.check()
-                        return function(*args)
-                finally:
-                    self._request.reset(token)
+                with bound(slot, owners), self._scope(slot):
+                    self._streams.check()
+                    return function(*args)
 
             # Pool threads may be created lazily here. Start them as Harness;
             # only the submitted job belongs to this session.
             with self._scope(0):
                 return original(executor, worker)
 
-        submit._aw_tid_carrier = self
+        task_factory._aw_tid_carrier = submit._aw_tid_carrier = self
         with self._lock:
             self._check()
-            self._loops[loop] = (original, submit)
+            loop.set_task_factory(task_factory)
             loop.run_in_executor = submit
+            self._loops[loop] = (original, submit, prior_factory, task_factory)
 
     def close(self) -> None:
         if os.getpid() != self._tgid:
@@ -458,9 +528,11 @@ class TidCarrier:
                 return
             if self._active or self._streams.jobs or self._streams.stream_tasks:
                 raise AwError("tid_carrier_busy")
-            for loop, (original, installed) in self._loops.items():
-                if loop.run_in_executor is installed:
+            for loop, (original, submit, prior_factory, factory) in self._loops.items():
+                if loop.run_in_executor is submit:
                     loop.run_in_executor = original
+                if loop.get_task_factory() is factory:
+                    loop.set_task_factory(prior_factory)
             self._loops.clear()
             for index in self._threads:
                 store(self._base + index * STRIDE, 0, 3)

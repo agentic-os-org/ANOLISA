@@ -220,7 +220,7 @@ finally:
 
 The carrier requires lock-free 64-bit atomics from Linux `libatomic.so.1`.
 QwenPaw resolves the active slot before each tool dispatch and wraps the
-effective registered tool body, including instance overrides and later decorators. A tool can also return
+effective registered tool body or verified MCP Driver execution leaf, including instance overrides and later decorators, keeping native governance and Driver approval work at Harness identity. A tool can also return
 an awaitable that resolves to a generator. Each synchronous call, coroutine resume, generator pull
 and finalizer restores its previous thread state on return. Native framework
 work between pulls sees zero. Each async stream resumes and finalizes on one
@@ -236,13 +236,17 @@ loop. Live TID collisions also prevent tool entry. `translate_eperm=True` conver
 `AwError("tid_carrier_policy_denied")`. The environment-configured plugin
 enables this translation.
 
-The loop's default and explicit thread pools propagate attribution for
-`asyncio.to_thread` and `run_in_executor` jobs submitted by a running tool.
-Detached asyncio tasks and independently scheduled C-extension callbacks need
-their own execution boundary. Forked children use kernel task inheritance.
+When a running tool step creates a child asyncio Task, `install_executor()`
+captures its session slot. Each step of the child Task runs under that slot without retaining AW ContextVars across suspension points on a shared `contextvars.Context`.
+Jobs the tool or its children submit through `asyncio.to_thread` or
+`run_in_executor` inherit the same slot in the default or an explicit thread pool. Tasks created by
+the Harness keep Harness identity. Independently scheduled callbacks, including
+C-extension callbacks, need their own execution boundary. If the application
+replaces either loop hook, the next installation raises
+`tid_carrier_executor_in_use`. Forked children use kernel task inheritance.
 The Python mapping uses `MADV_DONTFORK` and rejects child-side access.
-The shared table assumes trusted in-process producers. Drain requests and
-workers before plugin shutdown. Explicitly close unfinished async tool streams with
+The shared table assumes trusted in-process producers. Drain requests, child Tasks and
+worker jobs before plugin shutdown. Explicitly close unfinished async tool streams with
 `aclose()` before event-loop async-generator shutdown. After a producer crash, drain inherited tasks
 and replace its table before starting a new producer.
 
