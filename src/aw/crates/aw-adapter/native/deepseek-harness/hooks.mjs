@@ -16,7 +16,7 @@ export function validatePolicy(config) {
     !Array.isArray(config.hooks) ||
     config.hooks.some(
       (hook) =>
-        !["session.start", "input.submit", "tool.before", "tool.after", "security.violation", "turn.stop"].includes(hook.event) ||
+        !["session.start", "input.submit", "tool.before", "permission.request", "tool.after", "security.violation", "turn.stop"].includes(hook.event) ||
         !hook.step ||
         !(["block", "report"].includes(hook.on_error) ||
           (hook.event === "tool.after" && hook.on_error === "withhold_result")) ||
@@ -45,7 +45,7 @@ export async function evaluate(binding, event, payload, signal) {
     } catch (error) {
       process.stderr.write(`AW ${event}/${hook.step}: ${error.message}; on_error=${hook.on_error}\n`);
       if (hook.on_error === "withhold_result") withhold = true;
-      if (event !== "tool.after" && hook.on_error === "block")
+      if (event !== "tool.after" && (hook.on_error === "block" || hook.ask && payload.raw_input_json !== undefined))
         return { block: true, reason: "AW hook failed; configured failure action blocked the event" };
     }
   }
@@ -63,10 +63,12 @@ function withheld() {
   return { isError: true, content: [{ type: "text", text: message }], error: { message } };
 }
 
-export function installTools(ctx, binding, { inputEnabled, resultGate, completed, cooperative = false }) {
+export function installTools(ctx, binding, { inputEnabled, resultGate, completed, approvals, cooperative = false }) {
   const slot = ctx.tools?.[Symbol.for("aw.deepseek.resultGate")];
   if (resultGate && slot?.current !== null)
     throw Error("AW requires one preloaded DeepSeek result gate per ToolRuntime");
+  if (approvals && !slot?.approvalDispatch)
+    throw Error("AW requires the verified DeepSeek Bash dispatch gate");
   const active = new Map();
   const disposers = [];
   if (inputEnabled)
@@ -130,17 +132,23 @@ export function installTools(ctx, binding, { inputEnabled, resultGate, completed
           denied: "AW preparation did not complete",
         };
         active.set(exec.token, record);
+        await approvals?.prepare(exec, record);
         const directive = await evaluate(
           record.binding, "tool.before",
           { ...record.payload, event: "tool.before" },
           exec.signal,
         );
-        record.denied = directive.block
-          ? (directive.reason ?? "Blocked by AW policy")
-          : undefined;
-        if (record.denied !== undefined)
+        if (directive.block) {
+          record.denied = directive.reason ?? "Blocked by AW policy";
           return { kind: "deny", reason: record.denied };
-        return await next();
+        }
+        if (!approvals) {
+          record.denied = undefined;
+          return next();
+        }
+        const decision = await approvals.decision(exec, await next());
+        record.denied = undefined;
+        return decision;
       },
       { prepend: true },
     ),
@@ -151,7 +159,7 @@ export function installTools(ctx, binding, { inputEnabled, resultGate, completed
     ctx.tools.guard(
       (exec) =>
         active.get(exec.token)?.denied ??
-        (active.has(exec.token) ? undefined : "AW preparation was bypassed"),
+        (active.has(exec.token) ? approvals?.guard(exec) : "AW preparation was bypassed"),
     ),
   );
   if (!cooperative) disposers.push(
@@ -207,6 +215,7 @@ export function installTools(ctx, binding, { inputEnabled, resultGate, completed
       }
     };
     slot.current = {
+      dispatch: approvals?.dispatch,
       async after(exec, result) {
         const record = active.get(exec.token);
         if (!record) return skipped(exec, result);

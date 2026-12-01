@@ -198,9 +198,9 @@ const RESIDENT_DIALECTS: &[ResidentDialect] = &[
     ResidentDialect {
         adapter: "deepseek-harness",
         entrypoint: Some("cordis"),
-        options: Some(super::deepseek::route_options),
+        options: Some(super::deepseek::cordis_routes),
         project_after_validation: false,
-        validate: None,
+        validate: Some(super::deepseek::validate_cordis),
         budget_errors: SDK_BUDGET_ERRORS,
     },
 ];

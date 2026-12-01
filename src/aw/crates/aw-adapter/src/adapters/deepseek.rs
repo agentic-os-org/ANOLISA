@@ -50,6 +50,13 @@ struct Prepared {
 }
 
 impl Adapter for DeepSeek {
+    fn validate_approval_scope(
+        &self,
+        requirements: &[aw_config::requirements::HookRequirement<'_>],
+    ) -> Result<()> {
+        crate::deployment::require_approval_tool("deepseek-harness", "bash", requirements)
+    }
+
     fn prepare(
         &self,
         input: LaunchInput,
@@ -153,7 +160,11 @@ impl Adapter for DeepSeek {
         }
         if !matches!(
             event,
-            "input.submit" | "tool.before" | "tool.after" | "security.violation"
+            "input.submit"
+                | "tool.before"
+                | "permission.request"
+                | "tool.after"
+                | "security.violation"
         ) || native["event"] != event
         {
             return Err("DeepSeek event does not match binding".into());
@@ -181,14 +192,24 @@ impl Adapter for DeepSeek {
         {
             return Err("DeepSeek requires object arguments and a typed result".into());
         }
-        Ok(json!({"name":event,
+        let mut normalized = json!({"name":event,
             "agent":{"adapter":"deepseek-harness", "binding_id":binding.target,
                 "instance_id":binding.instance_id},
             "session_id":native["session_id"],
             "tool":{"name":native["tool_call"]["name"], "native_name":native["tool_call"]["name"],
                 "call_id":native["invocation_id"], "input":native["tool_call"]["input"],
                 "result":native.get("tool_response").cloned().unwrap_or(Value::Null)},
-            "native":native}))
+            "native":native});
+        if let Some(raw) = native.get("raw_input_json") {
+            normalized["tool"]["raw_input_json"] = raw.clone();
+            normalized["tool"]["call_id"] = native["tool_call"]["id"].clone();
+            for field in ["cwd", "reason"] {
+                if let Some(value) = native.get(field) {
+                    normalized["tool"][field] = value.clone();
+                }
+            }
+        }
+        Ok(normalized)
     }
 
     fn reply(&self, blocked: bool) -> HookOutput {
@@ -335,6 +356,43 @@ pub(crate) fn route_options(_: &str) -> aw_core::routes::RouteOptions<'static> {
     }
 }
 
+pub(super) fn cordis_routes(adapter: &str) -> aw_core::routes::RouteOptions<'static> {
+    aw_core::routes::RouteOptions {
+        events: &[
+            "session.start",
+            "input.submit",
+            "tool.before",
+            "permission.request",
+            "tool.after",
+        ],
+        include_tool_selectors: true,
+        ..route_options(adapter)
+    }
+}
+
+pub(super) fn validate_cordis(caps: &Capabilities) -> Result<()> {
+    let expected =
+        crate::deployment::deepseek_cordis(caps.version == RESULT_GATE_RELEASE).capabilities;
+    if caps.post_permission
+        || caps.events.iter().any(|(event, effects)| {
+            expected
+                .events
+                .get(event)
+                .is_none_or(|allowed| effects.iter().any(|effect| !allowed.contains(effect)))
+        })
+        || caps.failure_actions.iter().any(|(event, actions)| {
+            !caps.events.contains_key(event)
+                || expected
+                    .failure_actions
+                    .get(event)
+                    .is_none_or(|allowed| actions.iter().any(|action| !allowed.contains(action)))
+        })
+    {
+        return Err("unsupported DeepSeek Cordis profile".into());
+    }
+    Ok(())
+}
+
 fn steps_need_result_gate(steps: &[AdmittedStep]) -> bool {
     steps.iter().any(|step| {
         step.event == "tool.after"
@@ -376,6 +434,31 @@ mod tests {
     use super::*;
     use aw_core::admission::StepExecution;
     use std::path::PathBuf;
+
+    #[test]
+    fn single_use_approval_requires_the_pinned_cordis_profile() {
+        let interactive = crate::deployment::profile("deepseek-cordis-approvals", false).unwrap();
+        assert!(interactive.requires_service);
+        let mut caps = interactive.capabilities;
+        assert!(validate_cordis(&caps).is_ok());
+        assert_eq!(caps.events["tool.before"], ["observe", "block", "ask"]);
+        assert_eq!(
+            caps.events["permission.request"],
+            ["observe", "block", "ask"]
+        );
+        assert!(!caps.post_permission);
+        caps.version = "unverified".into();
+        assert!(validate_cordis(&caps).is_err());
+        for caps in [
+            crate::deployment::deepseek_cordis(false).capabilities,
+            adapter::catalog::DEEPSEEK.capabilities(RESULT_GATE_RELEASE, "headless"),
+            adapter::catalog::DEEPSEEK.capabilities(RESULT_GATE_RELEASE, "acp"),
+        ] {
+            assert!(!caps.post_permission);
+            assert_eq!(caps.events["tool.before"], ["observe", "block"]);
+            assert!(!caps.events.contains_key("permission.request"));
+        }
+    }
 
     #[test]
     fn lifecycle_preserves_the_committed_turn_reason() {

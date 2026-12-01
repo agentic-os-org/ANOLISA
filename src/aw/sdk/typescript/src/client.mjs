@@ -535,12 +535,12 @@ export class Task {
     };
   }
   async invokeStep(hook, payload, signal) {
-    const { code, stdout, stderr } = await this.invokeStepRaw(
+    const { code, stdout, stderr, reasonCode, approvalDecision } = await this.invokeStepRaw(
       hook,
       payload,
       signal,
     );
-    return { code, stdout, stderr };
+    return { code, stdout, stderr, ...(reasonCode && { reasonCode }), ...(approvalDecision && { approvalDecision }) };
   }
   async invokeSemantic(hook, payload, signal = this.signal, checkSnapshot) {
     try {

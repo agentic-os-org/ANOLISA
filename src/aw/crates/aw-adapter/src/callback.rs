@@ -157,6 +157,18 @@ fn withheld_result() -> HookOutput {
     }
 }
 
+/// Identifies completed Provider faults eligible for the configured failure action.
+pub fn recoverable_provider_fault(output: &Value) -> bool {
+    output["status"] == "error"
+        && output["kind"] == "provider"
+        && output["effects"] == serde_json::json!([])
+        && (matches!(
+            output["failure"].as_str(),
+            Some("exit" | "incomplete_input" | "provider" | "protocol")
+        ) || (output["failure"] == "transport"
+            && output["failure_detail"] == "deadline_exceeded"))
+}
+
 /// Adopt a native or Provider response using the selected Agent dialect.
 pub fn response(
     adapter: &dyn Adapter,
@@ -192,14 +204,7 @@ pub fn response(
     if output["status"] != "ok" {
         // Recoverable native dispositions require a completed, audited Provider fault. Scope/RPC,
         // native directive, cancellation and cleanup errors remain failures.
-        let provider_fault = output["status"] == "error"
-            && output["kind"] == "provider"
-            && output["effects"] == serde_json::json!([])
-            && (matches!(
-                output["failure"].as_str(),
-                Some("exit" | "incomplete_input" | "provider" | "protocol")
-            ) || (output["failure"] == "transport"
-                && output["failure_detail"] == "deadline_exceeded"));
+        let provider_fault = recoverable_provider_fault(&output);
         if matches!(adapter_id, "pi" | "deepseek-harness" | "hermes" | "sdk")
             && provider_fault
             && event == "tool.after"

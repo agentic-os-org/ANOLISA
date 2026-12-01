@@ -58,7 +58,7 @@ impl Runtime {
         deadline: Instant,
         connection: Option<&super::limits::Connection>,
     ) -> Result<Value> {
-        let (adapter_id, context, environment, on_error, replacement_step) = {
+        let (adapter_id, context, environment, on_error, replacement_step, report_observer) = {
             let instances = self
                 .instances
                 .lock()
@@ -92,6 +92,14 @@ impl Runtime {
                 .step_on_error(step)
                 .ok_or_else(|| rejected("sdk_step_unavailable"))?
                 .to_owned();
+            let report_observer = on_error == "report"
+                && route.approval_timeout_ms().is_some()
+                && instance.host.steps().iter().any(|s| {
+                    s.event == event && s.step_id == step && matches!(
+                        &s.execution, aw_core::admission::StepExecution::Provider { effects, .. }
+                        if effects.iter().all(|effect| effect == "observe")
+                    )
+                });
             (
                 instance.host.capabilities().adapter.clone(),
                 NativeContext {
@@ -102,6 +110,7 @@ impl Runtime {
                 instance.context.environment.clone(),
                 on_error,
                 route.replacement_step().map(str::to_owned),
+                report_observer,
             )
         };
         let adapter = aw_adapter::select(&adapter_id).map_err(|_| rejected("sdk_adapter"))?;
@@ -174,6 +183,15 @@ impl Runtime {
                 value["kind"] == "native" && value.get("input_replacement").is_none()
             });
             let result = invoked.and_then(|value| {
+                // The step was consumed and audited. An RPC error would make
+                // the SDK close the event before the following approval.
+                if report_observer
+                    && value["failure_action"] == "report"
+                    && aw_adapter::callback::recoverable_provider_fault(&value)
+                {
+                    diagnostics.extend_from_slice(b"AW observer failed; see the instance audit\n");
+                    return Ok(adapter.reply(false));
+                }
                 let withheld = aw_adapter::callback::unprojected_result(
                     &adapter_id,
                     &on_error,

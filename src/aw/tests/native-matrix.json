@@ -6618,7 +6618,7 @@
       "mode": "automated",
       "versions": {},
       "npm_fixture": "crates/aw-cli/tests/fixtures/deepseek-harness",
-      "boundary": "Published DeepSeek Harness 0.2.1-rc.5 headless CLI, actual plugin loader and model/tool loop with real AW sec-core and Tokenless Providers/CLI. User text is scanned at agent/pre-step; prompt denial and scanner failure prevent model requests. Web, SDK and ACP startup confirm four-Hook readiness; their actual input/tool-call adoption remains unverified. Strict tool output requires the verified rc.5 tools registry. Model, tool bodies, scanner and RTK execution are deterministic fixtures; no hosted model acceptance. Tool input PII blocks execution; tool output PII can be replaced for successful single-text root results. A native foreground bash case verifies coordinated masking after Cordis re-renders a platform value replacement. Divergent text and scanner failure withhold the complete result under strict policy. A directly booted Cordis ToolRuntime attaches by SDK PID and delivers the same checked value to the caller and observer. An exact-build Node preload awaits security.violation after finalization and before Agent-loop Session commit; finalizer-added PII is withheld from the model and CLI output, and safe finalized text survives. Same-process tools/result observers receive the raw result before this gate; nested programmatic values and native value replacements retain native content. The Skill tool exposes only a name before execution, and direct /skill injection bypasses tool Hooks; resolved Skill checking is not claimed.",
+      "boundary": "Published DeepSeek Harness 0.2.1-rc.5 headless CLI, actual plugin loader and model/tool loop with real AW sec-core and Tokenless Providers/CLI. User text is scanned at agent/pre-step; prompt denial and scanner failure prevent model requests. Web, SDK and stock ACP startup confirm four-Hook readiness. The presenter-equipped Cordis profile and its application-owned ACP 1.4.0 client verify single-use permission.request and tool.before ask for top-level Bash, with lossless snapshots and native denial. Stock ACP and unattended headless do not advertise ask. Strict tool output requires the verified rc.5 tools registry. Model, tool bodies, scanner and RTK execution are deterministic fixtures; no hosted model acceptance. Tool input PII blocks execution; tool output PII can be replaced for successful single-text root results. A native foreground bash case verifies coordinated masking after Cordis re-renders a platform value replacement. Divergent text and scanner failure withhold the complete result under strict policy. A directly booted Cordis ToolRuntime attaches by SDK PID and delivers the same checked value to the caller and observer. An exact-build Node preload awaits security.violation after finalization and before Agent-loop Session commit; finalizer-added PII is withheld from the model and CLI output, and safe finalized text survives. Same-process tools/result observers receive the raw result before this gate; nested programmatic values and native value replacements retain native content. The Skill tool exposes only a name before execution, and direct /skill injection bypasses tool Hooks; resolved Skill checking is not claimed.",
       "cases": [
         {
           "name": "headless",
@@ -6671,6 +6671,85 @@
                   "submit-allow",
                   "submit-deny",
                   "submit-error"
+                ],
+                "values": {
+                  "passed": true
+                }
+              }
+            }
+          ]
+        },
+        {
+          "name": "approvals",
+          "argv": [
+            "{python}",
+            "crates/aw-cli/tests/fixtures/deepseek-harness/approvals.py",
+            "--bin",
+            "{bin}",
+            "--npm",
+            "{npm}",
+            "--output",
+            "{output}/approvals"
+          ],
+          "timeout_seconds": 180,
+          "report": "json",
+          "results": [
+            {
+              "file": "fixtures/approvals/results.json",
+              "cases": {
+                "at": "",
+                "key": "case",
+                "names": [
+                  "acp-allow",
+                  "acp-reject",
+                  "acp-cancel",
+                  "acp-before-reject",
+                  "acp-native-deny",
+                  "acp-policy-only",
+                  "acp-cwd-change",
+                  "acp-dispatch-change",
+                  "acp-observer-failure",
+                  "acp-rounded",
+                  "acp-duplicate-literal",
+                  "acp-duplicate-escaped",
+                  "acp-timeout",
+                  "acp-abort",
+                  "acp-disconnect",
+                  "acp-permission-only-allow",
+                  "acp-permission-only-reject",
+                  "acp-permission-only-native-deny",
+                  "acp-permission-only-duplicate-literal",
+                  "acp-permission-only-duplicate-escaped",
+                  "acp-before-only-policy-only",
+                  "acp-before-only-before-reject",
+                  "acp-before-only-native-deny",
+                  "acp-before-only-duplicate-literal",
+                  "acp-before-only-duplicate-escaped",
+                  "cordis-allow",
+                  "cordis-reject",
+                  "cordis-cancel",
+                  "cordis-before-reject",
+                  "cordis-native-deny",
+                  "cordis-policy-only",
+                  "cordis-cwd-change",
+                  "cordis-dispatch-change",
+                  "cordis-observer-failure",
+                  "cordis-rounded",
+                  "cordis-duplicate-literal",
+                  "cordis-duplicate-escaped",
+                  "cordis-timeout",
+                  "cordis-abort",
+                  "cordis-disconnect",
+                  "cordis-permission-only-allow",
+                  "cordis-permission-only-reject",
+                  "cordis-permission-only-native-deny",
+                  "cordis-permission-only-duplicate-literal",
+                  "cordis-permission-only-duplicate-escaped",
+                  "cordis-before-only-policy-only",
+                  "cordis-before-only-before-reject",
+                  "cordis-before-only-native-deny",
+                  "cordis-before-only-duplicate-literal",
+                  "cordis-before-only-duplicate-escaped"
                 ],
                 "values": {
                   "passed": true

@@ -13,13 +13,26 @@ if request["method"] == "describe":
         {"name": "scan", "events": ["tool.before"], "effects": ["observe", "block"]},
         {"name": "record", "events": ["tool.after"], "effects": ["observe", "replace_result"]},
     ]
+    if mode == "approval":
+        reply["operations"].append({
+            "name": "observe", "events": ["tool.before", "permission.request"], "effects": ["observe"],
+        })
+        reply["operations"].append({"name": "confirm", "events": ["tool.before"], "effects": ["ask"]})
 elif request["method"] == "invoke":
     event = request["event"]
     with (root / "policy.jsonl").open("a") as stream:
         stream.write(json.dumps(event) + "\n")
     reply.update(input_digest=request["input_digest"], effects=[])
-    if event["name"] == "tool.before":
-        if mode == "error":
+    if request.get("operation") == "observe":
+        if event["tool"]["input"]["command"].endswith("observer-failure"):
+            with (root / "faults.jsonl").open("a") as stream:
+                stream.write(json.dumps(event["name"]) + "\n")
+            reply = {"api_version": request["api_version"], "request_id": request["request_id"],
+                     "status": "error", "error_code": "observer_unavailable"}
+    elif event["name"] == "tool.before":
+        if mode == "approval":
+            reply["effects"] = [{"type": "ask", "reason_code": "confirm_tool", "text": "Review this call"}]
+        elif mode == "error":
             reply = {**reply, "status": "error", "error_code": "scanner_unavailable"}
             del reply["effects"]
             del reply["input_digest"]
