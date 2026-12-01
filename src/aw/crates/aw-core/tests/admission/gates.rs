@@ -114,7 +114,8 @@ fn gate_boundaries_reject_escalated_adapter_or_step_capabilities() {
         ("turn.stop", "replace_input"),
         ("turn.stop", "replace_result"),
         ("turn.stop", "ask"),
-        ("model.before_request", "observe"),
+        ("model.before_request", "replace_input"),
+        ("compact.after", "block"),
     ] {
         let mut cap = capabilities("qoder");
         cap.events.insert(event.into(), vec![effect.into()]);
@@ -176,14 +177,22 @@ fn gate_boundaries_reject_escalated_adapter_or_step_capabilities() {
         .insert("turn.stop".into(), vec!["observe".into(), "block".into()]);
     assert!(admit_policy(&stop_doc, "qoder", &observe_only, &stop_providers).is_ok());
 
+    // A valid wire contract still requires evidence from the selected entrypoint.
+    for event in ["model.before_request", "compact.before", "compact.after"] {
+        let mut candidate = document();
+        candidate["spec"]["events"][event] =
+            json!({"enabled": true, "required": false, "steps": []});
+        let mut cap = capabilities("qoder");
+        assert_eq!(
+            admit_policy(&candidate, "qoder", &cap, &providers).unwrap_err(),
+            "Adapter evidence lacks an enabled event"
+        );
+        cap.events.insert(event.into(), vec!["observe".into()]);
+        admit_policy(&candidate, "qoder", &cap, &providers).unwrap();
+    }
+
     // Unimplemented events remain rejected even when empty and optional.
-    for unimplemented in [
-        "model.before_request",
-        "compact.before",
-        "subagent.start",
-        "runtime.observed",
-        "coverage.changed",
-    ] {
+    for unimplemented in ["subagent.start", "runtime.observed", "coverage.changed"] {
         let mut rejected = document();
         rejected["spec"]["events"][unimplemented] =
             json!({"enabled": true, "required": false, "steps": []});

@@ -150,8 +150,11 @@
                 "input.submit",
                 "tool.before",
                 "tool.after",
+                "compact.before",
+                "compact.after",
                 "turn.stop",
                 "session.end",
+                "model.before_request",
                 "security.violation",
                 "permission.request"
               ]
@@ -365,98 +368,81 @@
             "input": {
               "type": "object",
               "additionalProperties": false,
-              "required": [
-                "text"
-              ],
+              "required": ["text"],
+              "properties": { "text": { "type": "string" } }
+            },
+            "model_request": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["request_id", "attempt", "model", "api", "body_sha256"],
               "properties": {
-                "text": {
-                  "type": "string"
-                }
+                "request_id": { "type": "string", "minLength": 1, "maxLength": 512 },
+                "attempt": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+                "model": { "type": "string", "minLength": 1, "maxLength": 512 },
+                "api": { "enum": ["responses", "chat-completions", "anthropic-messages"] },
+                "body_sha256": { "type": "string", "minLength": 64, "maxLength": 64, "not": { "pattern": "[^a-f0-9]" } }
+              }
+            },
+            "compaction": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["id", "trigger"],
+              "properties": {
+                "id": { "type": "string", "minLength": 1, "maxLength": 512 },
+                "trigger": { "enum": ["manual", "automatic", "unknown"] },
+                "context_revision": { "type": "string", "minLength": 1, "maxLength": 512 }
               }
             }
           },
-          "allOf": [
+          "oneOf": [
             {
-              "if": { "properties": { "name": { "enum": ["tool.before", "permission.request"] } } },
-              "then": {
-                "required": ["tool"],
-                "properties": { "tool": { "properties": { "result": { "type": "null" } } } }
-              }
+              "properties": {
+                "name": { "enum": ["tool.before", "permission.request"] },
+                "tool": { "properties": { "result": { "type": "null" } } }
+              },
+              "required": ["tool"]
             },
             {
-              "if": {
-                "properties": {
-                  "name": {
-                    "const": "input.submit"
-                  }
-                }
+              "properties": { "name": { "enum": ["tool.after", "security.violation"] } },
+              "required": ["tool"]
+            },
+            {
+              "properties": { "name": { "const": "input.submit" }, "session_id": { "type": "string" } },
+              "required": ["turn_id", "input"]
+            },
+            {
+              "properties": { "name": { "const": "turn.stop" }, "session_id": { "type": "string" } },
+              "required": ["turn_id"]
+            },
+            {
+              "properties": { "name": { "enum": ["session.start", "session.end"] }, "session_id": { "type": "string" } }
+            },
+            {
+              "properties": {
+                "name": { "const": "model.before_request" },
+                "session_id": { "type": "string" },
+                "agent": { "properties": { "instance_id": { "type": "string" } } },
+                "native": { "maxProperties": 0 }
               },
-              "then": {
-                "required": [
-                  "turn_id",
-                  "input"
-                ],
-                "properties": {
-                  "session_id": {
-                    "type": "string"
-                  },
-                  "tool": false
-                }
+              "required": ["model_request"]
+            },
+            {
+              "properties": {
+                "name": { "enum": ["compact.before", "compact.after"] },
+                "session_id": { "type": "string" },
+                "agent": { "properties": { "instance_id": { "type": "string" } } },
+                "native": { "maxProperties": 0 }
               },
-              "else": {
-                "if": {
-                  "properties": {
-                    "name": {
-                      "const": "turn.stop"
-                    }
-                  }
-                },
-                "then": {
-                  "required": [
-                    "turn_id"
-                  ],
-                  "properties": {
-                    "session_id": {
-                      "type": "string"
-                    },
-                    "tool": false,
-                    "input": false
-                  }
-                },
-                "else": {
-                  "if": {
-                    "properties": {
-                      "name": {
-                        "enum": [
-                          "session.start",
-                          "session.end"
-                        ]
-                      }
-                    }
-                  },
-                  "then": {
-                    "properties": {
-                      "session_id": {
-                        "type": "string"
-                      },
-                      "tool": false,
-                      "turn_id": false,
-                      "input": false
-                    }
-                  },
-                  "else": {
-                    "required": [
-                      "tool"
-                    ],
-                    "properties": {
-                      "turn_id": false,
-                      "input": false
-                    }
-                  }
-                }
-              }
+              "required": ["compaction"]
             }
-          ]
+          ],
+          "dependentSchemas": {
+            "turn_id": { "properties": { "name": { "enum": ["input.submit", "turn.stop", "model.before_request", "compact.before", "compact.after"] } } },
+            "input": { "properties": { "name": { "const": "input.submit" } } },
+            "tool": { "properties": { "name": { "enum": ["tool.before", "permission.request", "tool.after", "security.violation"] } } },
+            "model_request": { "properties": { "name": { "const": "model.before_request" } } },
+            "compaction": { "properties": { "name": { "enum": ["compact.before", "compact.after"] } } }
+          }
         },
         "binding": {
           "$ref": "#/$defs/binding"
@@ -536,8 +522,10 @@
             "input.submit",
             "tool.before",
             "tool.after",
+            "compact.before",
             "turn.stop",
             "session.end",
+            "model.before_request",
             "security.violation",
             "permission.request"
           ]

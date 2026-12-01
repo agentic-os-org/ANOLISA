@@ -68,8 +68,8 @@ cannot expand the Adapter's trusted capabilities or establish runtime identity.
 The vocabulary recognizes all 16 configuration events. Provider execution
 classifies runtime Hooks into three gate classes when the selected Adapter
 supports the event and effect: lifecycle events (`session.start`,
-`session.end`), decision gates (`input.submit`, `turn.stop`,
-`security.violation`) and slot-constrained mutation gates (`tool.before`,
+`session.end`, `compact.after`), decision gates (`input.submit`, `permission.request`, `turn.stop`,
+`model.before_request`, `compact.before`, `security.violation`) and slot-constrained mutation gates (`tool.before`,
 `tool.after`).
 Submission support requires a supported resident entrypoint such as Qoder SDK, QwenPaw or Pi; built-in Agent profiles declare `session.start`, `session.end` and `turn.stop` only after their native Sources are connected and verified.
 
@@ -118,7 +118,7 @@ returns that same digest and a list of candidate effects. An empty list imposes
 no additional restriction; `observe` requests observation. `block` rejects a
 pending submission, premature turn stop or tool call, or withholds a final tool
 result at an Adapter boundary that supports `security.violation`; lifecycle
-events (`session.start`, `session.end`) accept `observe` only. Candidate effects
+events (`session.start`, `session.end`, `compact.after`) accept `observe` only. Candidate effects
 write no audit record in this library and grant no native permission.
 `Outcome::requests_block()` reports only whether that candidate effect is present.
 
@@ -130,11 +130,11 @@ write no audit record in this library and grant no native permission.
 | `allowed_effects` | Effects admitted for this operation and event |
 | `event.cwd` | Optional Host-bound working directory. An absolute path starting with `/`, at most 4096 characters, with no control characters |
 | `event.agent` | Adapter, configured `binding_id` and nullable runtime `instance_id` |
-| `event.session_id`, `event.tool.call_id` | Native identifiers; non-empty string on `session.start`, `session.end`, `input.submit` and `turn.stop`, or null when unavailable on tool events |
-| `event.tool` | `name`, `native_name`, `call_id`, `input` and `result` on tool events (`tool.before`, `tool.after`, `security.violation`); before-tool `result` must be null |
-| `event.turn_id` | Non-empty turn identity required on `input.submit` and `turn.stop`; absent on tool and session lifecycle events |
+| `event.session_id`, `event.tool.call_id` | Native identifiers; non-empty string on session, turn, submission, model and compaction events, or null when unavailable on tool events |
+| `event.tool` | `name`, `native_name`, `call_id`, `input` and `result` on `tool.before`, `permission.request`, `tool.after` and `security.violation`. The first two require a null `result` |
+| `event.turn_id` | Required on `input.submit` and `turn.stop`. Model and compaction events carry the native turn ID when available and omit it for session-scoped work outside a turn. Tool and session lifecycle events omit it. |
 | `event.input.text` | Submission-only complete user text; `tool` is absent |
-| `event.native` | Adapter callback snapshot; submission snapshots include an Adapter-issued `aw_turn_id` |
+| `event.native` | Empty on model and compaction events. Other Adapter callback snapshots retain native data; submission snapshots include an Adapter-issued `aw_turn_id` |
 | `input_digest` | Opaque binding generated for the complete invocation |
 
 The event preserves the configured Adapter and binding, native session and call
@@ -166,6 +166,22 @@ converted into a successful `block` result by the Provider protocol checker.
 At most 64 effects may be returned. `reason_code` and `error_code` contain 1–128
 ASCII letters, digits, underscores, hyphens or periods. The library's error
 display omits untrusted codes and payloads; callers control any diagnostic use.
+
+### Model sends and context compaction
+
+The three events below use the existing `spec.events` policy, Provider envelope and task binding. Each requires a concrete instance and session. A native profile must independently demonstrate the event and each requested effect before admission. Current built-in profiles do not declare them.
+
+| Event | Private invocation metadata | Effects and adoption boundary |
+| --- | --- | --- |
+| `model.before_request` | `model_request` carries a session-unique logical `request_id`, one-based `attempt`, effective `model`, protocol family `api` (e.g. `responses`), and `body_sha256` (lowercase SHA-256 of the final encoded application body before transport compression). | `observe` inspects metadata. `block` stops this exact send before the transport receives it. The first send, retry and fallback each require their own decision; a changed body invalidates the previous one. |
+| `compact.before` | `compaction.id` identifies one session-local compaction attempt. `trigger` is `manual`, `automatic` or `unknown`. Optional `context_revision` names the active history before compaction. | `observe` records the start of actual compaction. A profile may declare `block` when native denial preserves the active history. |
+| `compact.after` | The same compaction identity and trigger, with the committed `context_revision` when available. Both phases may omit `turn_id` outside a turn. | `observe` only after the native runtime commits the new history. Cancellation, a failed summary or a no-op produces no committed event. A profile may expose either phase independently. |
+
+The Adapter maps native protocol identifiers to an AW API family before constructing the event. Use `responses` for OpenAI Responses, including Codex `wire_api="responses"` and Pi `api="openai-responses"`. Use `chat-completions` for OpenAI Chat Completions (Pi `openai-completions`) and `anthropic-messages` for the Anthropic Messages wire format (Pi `anthropic-messages`). A compatible custom endpoint uses the same family as its actual wire format. The shared request schema accepts only these three values. To introduce a wire protocol, add its public name to the schema before an Adapter advertises support.
+
+Background title generation and manual compaction summaries can issue model requests within a session outside a user turn. Their request ID, attempt, session ID and instance ID still bind each decision.
+
+A Provider can evaluate the target model, API family, send attempt and exact body fingerprint. This metadata profile exposes no headers, URL, message body or summary; its `native` object must be empty. Policies that inspect prompt text or tool schemas need a separately authorized content projection. A summarizer's model send and a history commit use their respective events. Acceptance for blocking must show zero matching sends at the model endpoint or an unchanged history on denied compaction. [Wire samples](../../../../../src/aw/crates/aw-provider/tests/fixtures/model-compaction.json)
 
 ## Offline admission
 
@@ -206,7 +222,7 @@ preserved; admission does not schedule distinct events or choose parallelism.
 | A guarantee beyond `native_hook` | Rejected |
 | A missing Provider, operation, capability or matching configuration validation | Rejected with an explicit reason |
 
-Lifecycle events (`session.start`, `session.end`) require `on_error: report`. Decision and pre-tool gates (`input.submit`, `turn.stop`, `tool.before`, `security.violation`) allow `report`, or `block` when the Adapter supports
+Lifecycle events (including `compact.after`) require `on_error: report`. Decision and pre-tool gates (including `model.before_request` and `compact.before`) allow `report`, or `block` when the Adapter supports
 blocking. After-tool failures support `report`, or `withhold_result` when the
 prepared Adapter explicitly declares that event-scoped failure action. Currently
 ordinary Qoder SDK and QwenPaw resident entrypoints declare it. Other actions are rejected.

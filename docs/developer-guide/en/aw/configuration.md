@@ -217,11 +217,8 @@ after-event coverage are listed in the [native Agent reference](native-agents.md
 
 ## Events, effects and tool selection
 
-The configuration recognizes these 16 names. Built-in Agent profiles currently
-dispatch `input.submit`, `tool.before`, `tool.after` and `security.violation` where
-the selected Adapter supports them; static validation and library-level `aw-host`
-also admit `session.start`, `session.end` and `turn.stop` pending native Source
-wiring, while the remaining nine names stay reserved.
+All targets share the same 16 event names under `spec.events`. Adapter admission checks each selected entrypoint for the requested event, effects and failure action. The common Provider contract also defines metadata for model sends and context compaction. Native profiles must verify these boundaries before enabling their events. [Model sends and context compaction](providers/protocol.md#model-sends-and-context-compaction)
+
 Implementation status is in the [16-Hook overview](../../../user-guide/en/aw/capabilities.md#16-common-hooks).
 See the [capability matrix](../../../user-guide/en/aw/capabilities.md#hook-support-matrix)
 for Adapter effect support.
@@ -263,10 +260,10 @@ the presenter after its configured checks pass. Rejection, cancellation or
 expiry blocks further steps. An allowed `tool.before` resumes the same event and
 can hand off a terminal `replace_input` to the caller.
 
-`on_error: block` passes static validation for `input.submit`, `tool.before`,
-`turn.stop`, and the verified DeepSeek Harness `security.violation` result
+`on_error: block` passes static validation for `input.submit`, `tool.before`, `permission.request`,
+`turn.stop`, `compact.before`, `model.before_request`, and the verified DeepSeek Harness `security.violation` result
 boundary; runtime admission requires Adapter support for blocking on that event
-(`session.start` and `session.end` accept `report` only).
+(`session.start`, `session.end` and `compact.after` accept `report` only).
 `withhold_result` is valid only after a tool. `report` records a failure and
 continues. Withholding requires a verified model-consumption boundary; replacing
 a history entry is insufficient. Required redaction must not use `report`.
@@ -280,7 +277,7 @@ AW omits the event for that target. An enabled event with `steps: []` still
 requires Hook support on its selected targets.
 
 Both tool events and their steps accept `match.tools`. Active `input.submit`,
-`session.start`, `session.end` and `turn.stop` events and steps reject it. A step runs only when
+`session.start`, `session.end`, `turn.stop`, `model.before_request` and compaction events and steps reject it. A step runs only when
 the tool matches both lists; entries within one list are alternatives. Omitting
 either selector, or using `["*"]`, selects all tools at that level. Lists must
 be nonempty and unique; `*` must stand alone. The rule applies to structured
