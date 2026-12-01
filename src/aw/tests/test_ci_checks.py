@@ -633,7 +633,10 @@ class GateTests(GateFixture):
         shutil.copyfile(AW / "tests/check_canonical.py", script)
         fixtures = self.root / "crates/aw-contracts/tests/fixtures"
         fixtures.mkdir(parents=True)
-        original = json.loads((AW / "crates/aw-contracts/tests/fixtures/canonical-vectors.json").read_text())
+        source = AW / "crates/aw-contracts/tests/fixtures"
+        for name in ("contracts.json", "approval-request.sha256", "approval-presentation.json"):
+            shutil.copyfile(source / name, fixtures / name)
+        original = json.loads((source / "canonical-vectors.json").read_text())
         damaged = json.loads(json.dumps(original))
         damaged[0]["digest"] = "0" * 64
         for vector, valid in ((original, True), ([], False), ({}, False), (damaged, False)):
