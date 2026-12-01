@@ -200,7 +200,7 @@ fn install_in(
         .or_insert_with(|| json!({}))
         .as_object_mut()
         .ok_or("invalid Codex hooks")?;
-    for &event in super::EVENTS {
+    for event in super::native_events() {
         if crate::callback::lifecycle(event)
             && !requirements
                 .iter()
@@ -209,10 +209,11 @@ fn install_in(
             continue;
         }
         let command = hook_command(&executable, event)?;
+        let timeout = super::hook_timeout(event);
         let expected = if matches!(event, "input.submit" | "turn.stop") {
-            json!({"hooks":[{"type":"command","command":command,"timeout":60}]})
+            json!({"hooks":[{"type":"command","command":command,"timeout":timeout}]})
         } else {
-            json!({"matcher":".*","hooks":[{"type":"command","command":command,"timeout":60}]})
+            json!({"matcher":".*","hooks":[{"type":"command","command":command,"timeout":timeout}]})
         };
         let groups = hooks
             .entry(native_event(event)?)

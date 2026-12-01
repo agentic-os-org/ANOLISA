@@ -104,7 +104,7 @@ def probe():
                         resolved = {row["name"]: row["enabled"] for row in replies[3]["data"]}
                         code_mode |= (replies[3].get("nextCursor") is not None or
                                       any(resolved.get(key) is not False for key in ("code_mode", "code_mode_only")))
-                    events = {"session.start": "sessionStart", "turn.stop": "stop",
+                    events = {"session.start": "sessionStart", "session.end": "sessionEnd", "turn.stop": "stop",
                               "input.submit": "userPromptSubmit",
                               "tool.before": "preToolUse", "tool.after": "postToolUse"}
                     hooks = {event: [h for h in rows[0]["hooks"]

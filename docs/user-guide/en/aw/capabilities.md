@@ -140,7 +140,7 @@ records the outcome of the policy step separately from the native result.
 | Hermes | Ordinary local chat uses `on_session_start`, the turn-aware form of `on_session_end`, and `on_session_finalize`. SDK Gateway workers require `plugins.hook_callback_timeout: 0` to observe `on_session_start` on protected turns. Managed Gateway attachment and reloadable mode retain their tool boundaries. |
 | Pi | Factory creation and disposal report the session. The native Agent's `turn_end` reports the model's stop reason, including errors and cancellation. |
 | OpenClaw | Verified bundle, ordinary Gateway. Native session hooks report start and end. The initial `before_agent_finalize` observes a stop request with a turn or run ID. |
-| Codex | Native `SessionStart` and initial `Stop` are observed through trusted commands. Run `aw connect` after enabling either lifecycle event and review the new native Hook definitions. |
+| Codex | Trusted commands observe `SessionStart` and the initial `Stop`. Codex 0.163.0 and 0.166.0 also report native `SessionEnd` for `exec --ephemeral`. Set `session.end.budget_ms` to 1–1000 ms to fit Codex’s three-second shutdown limit. Enable the desired events, run `aw connect` and review the new native Hook definitions. |
 | DeepSeek Harness | The Cordis SDK Bridge observes the first admitted Task per session ID. In managed launches the Agent creation callback and committed `turn/end` record report native lifecycle with the committed turn reason. The pinned headless runtime provides no session-end receipt during shutdown. |
 
 ### Observing a host-owned session close

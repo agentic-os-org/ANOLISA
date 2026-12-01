@@ -224,6 +224,24 @@ fn launch_entrypoints_cannot_dispatch_bare_prompts_as_hidden_commands() {
 }
 
 #[test]
+fn session_end_requires_an_admitted_ephemeral_exec() {
+    for (argv, expected) in [
+        (vec!["exec", "--ephemeral"], true),
+        (vec!["exec"], false),
+        (vec!["exec", "--model", "--ephemeral"], false),
+        (vec!["exec", "--", "--ephemeral"], false),
+        (vec!["app-server"], false),
+        (vec![], false),
+    ] {
+        let args = argv.into_iter().map(Into::into).collect::<Vec<_>>();
+        let invocation = preflight::arguments(&args).unwrap();
+        assert_eq!(invocation.session_end("0.163.0"), expected);
+        assert_eq!(invocation.session_end("0.166.0"), expected);
+        assert!(!invocation.session_end("0.165.0"));
+    }
+}
+
+#[test]
 fn native_lifecycle_uses_codex_session_and_turn_identity() {
     let context = crate::NativeContext {
         cwd: "/work".into(),
@@ -237,6 +255,16 @@ fn native_lifecycle_uses_codex_session_and_turn_identity() {
             .unwrap()["session_id"],
         "session"
     );
+    native["hook_event_name"] = json!("SessionEnd");
+    assert!(super::Codex
+        .normalize(&context, "session.end", &native)
+        .is_err());
+    native["reason"] = json!("other");
+    let end = super::Codex
+        .normalize(&context, "session.end", &native)
+        .unwrap();
+    assert_eq!(end["session_id"], "session");
+    assert_eq!(end["native"]["reason"], "other");
     native["hook_event_name"] = json!("Stop");
     native["turn_id"] = json!("turn");
     native["stop_hook_active"] = json!(false);

@@ -13,6 +13,13 @@ use std::{
 pub(super) struct Invocation {
     pub entrypoint: Entrypoint,
     pub bypass_hook_trust: bool,
+    ephemeral: bool,
+}
+
+impl Invocation {
+    pub(super) fn session_end(&self, version: &str) -> bool {
+        self.ephemeral && matches!(version, "0.163.0" | "0.166.0")
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -43,11 +50,13 @@ pub(super) fn arguments(args: &[OsString]) -> Result<Invocation> {
         return Ok(Invocation {
             entrypoint: app_server_options(options)?,
             bypass_hook_trust: false,
+            ephemeral: false,
         });
     }
     let exec = args.first() == Some(&"exec");
     let mut index = usize::from(exec);
     let mut bypass_hook_trust = false;
+    let mut ephemeral = false;
     while index < args.len() {
         let arg = args[index];
         if arg == "--" {
@@ -66,7 +75,8 @@ pub(super) fn arguments(args: &[OsString]) -> Result<Invocation> {
                 "-m" | "--model" | "-s" | "--sandbox" | "-a" | "--ask-for-approval" | "--color" => {
                     if !inline { index += 1; if index >= args.len() { return Err("Codex option requires a value".into()); } }
                 }
-                "--ephemeral" | "--json" | "--skip-git-repo-check" if exec && !inline => {}
+                "--ephemeral" if exec && !inline => { ephemeral = true; }
+                "--json" | "--skip-git-repo-check" if exec && !inline => {}
                 "--no-alt-screen" if !exec && !inline => {}
                 "--dangerously-bypass-hook-trust" if !inline => { bypass_hook_trust = true; }
                 "--dangerously-bypass-approvals-and-sandbox" if !inline => {}
@@ -82,6 +92,7 @@ pub(super) fn arguments(args: &[OsString]) -> Result<Invocation> {
             Entrypoint::Tui
         },
         bypass_hook_trust,
+        ephemeral,
     })
 }
 
@@ -277,9 +288,9 @@ pub(super) fn hooks(
                 } else {
                     json!(".*")
                 }
-            || hook["timeoutSec"] != json!(60)
+            || hook["timeoutSec"] != json!(super::hook_timeout(event))
         {
-            return Err(format!("Codex {event} AW hook must be enabled, synchronous, match all tools and use timeout 60").into());
+            return Err(format!("Codex {event} AW hook must be enabled, synchronous, match all tools and use the installed timeout").into());
         }
         if !bypass && !matches!(hook["trustStatus"].as_str(), Some("trusted" | "managed")) {
             return Err("Codex AW hook needs native trust review: open Codex /hooks and trust the exact AW definitions".into());
