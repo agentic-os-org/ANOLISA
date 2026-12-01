@@ -16,6 +16,7 @@
 //! (`repair`/`forget`) — `status` is the only command that shows them
 //! unprompted. Nothing here ever writes state.
 
+use std::cell::OnceCell;
 use std::path::PathBuf;
 
 use chrono::{SecondsFormat, Utc};
@@ -220,6 +221,31 @@ enum AdapterScanEvidence<'a> {
     Unavailable(String),
 }
 
+struct StatusRepoContext {
+    repo_config: Option<crate::repo_config::RepoConfig>,
+    component_index: Option<ComponentIndex>,
+}
+
+impl StatusRepoContext {
+    fn load(ctx: &CliContext, layout: &FsLayout, env: &anolisa_env::EnvFacts) -> Self {
+        let repo_config =
+            common::load_repo_config(ctx, layout, COMMAND, RepoPersistPolicy::BestEffort).ok();
+        let component_index = repo_config
+            .as_ref()
+            .and_then(|cfg| load_optional_component_index(layout, env, cfg));
+        Self {
+            repo_config,
+            component_index,
+        }
+    }
+
+    fn rpm_backend(&self) -> Option<&BackendConfig> {
+        self.repo_config
+            .as_ref()
+            .and_then(|cfg| cfg.backends.get("rpm"))
+    }
+}
+
 pub fn handle(args: StatusArgs, ctx: &CliContext) -> Result<(), CliError> {
     let mut view = StateView::load(ctx, COMMAND, StateVisibility::UserPlusSystem)?;
     component_observation::normalize_view_states(&mut view);
@@ -227,25 +253,20 @@ pub fn handle(args: StatusArgs, ctx: &CliContext) -> Result<(), CliError> {
     let adapter_scan = common::build_adapter_manager(ctx).scan();
 
     let query = RpmPackageQuery::system();
-    // A named query uses the component index both to validate/resolve its
-    // identity and, in system mode, to map the observed RPM probe below.
-    // Loading remains best-effort so installed state is inspectable offline.
-    let repo_config = args
-        .component
-        .is_some()
-        .then(|| {
-            common::load_repo_config(ctx, &layout, COMMAND, RepoPersistPolicy::BestEffort).ok()
-        })
-        .flatten();
-    let rpm_backend = repo_config.as_ref().and_then(|c| c.backends.get("rpm"));
     let env = EnvService::detect();
-    let component_index = repo_config
-        .as_ref()
-        .and_then(|cfg| load_optional_component_index(&layout, &env, cfg));
+    // Exact local identities must stay offline and avoid provisioning repo.toml
+    // during read-only status.
+    let repo_context = OnceCell::new();
+    let load_repo_context =
+        || repo_context.get_or_init(|| StatusRepoContext::load(ctx, &layout, &env));
     let selected_component = args
         .component
         .as_deref()
-        .map(|target| resolve_component_target(target, &view, component_index.as_ref()))
+        .map(|target| {
+            resolve_component_target(target, &view, || {
+                load_repo_context().component_index.as_ref()
+            })
+        })
         .transpose()?;
 
     let system_scope_service = service_factory(InstallMode::System.as_str(), &env);
@@ -279,8 +300,16 @@ pub fn handle(args: StatusArgs, ctx: &CliContext) -> Result<(), CliError> {
         && ctx.install_mode == InstallMode::System
         && records.len() == 1
         && records[0].status == "not_installed"
-        && let Some(observed) =
-            observed_record(target, rpm_backend, component_index.as_ref(), &query)
+        && !view.has_exact_component(target)
+        && let Some(observed) = {
+            let repo_ctx = load_repo_context();
+            observed_record(
+                target,
+                repo_ctx.rpm_backend(),
+                repo_ctx.component_index.as_ref(),
+                &query,
+            )
+        }
     {
         records = vec![observed];
     }
@@ -316,10 +345,10 @@ fn status_snapshot_cli_error(error: StatusSnapshotError) -> CliError {
     }
 }
 
-fn resolve_component_target(
+fn resolve_component_target<'a>(
     input: &str,
     view: &StateView,
-    component_index: Option<&ComponentIndex>,
+    component_index: impl FnOnce() -> Option<&'a ComponentIndex>,
 ) -> Result<String, CliError> {
     if view.has_exact_component(input) {
         return Ok(input.to_string());
@@ -327,7 +356,7 @@ fn resolve_component_target(
 
     // Exhaustive on the verdict so a future `IndexIdentity` variant is a
     // compile error here instead of silently collapsing into one refusal.
-    match resolve_index_identity(input, component_index) {
+    match resolve_index_identity(input, component_index()) {
         IndexIdentity::Resolved(component) => Ok(component),
         IndexIdentity::Unsupported => {
             reject_telemetry_service_target(input)?;
@@ -1361,9 +1390,41 @@ mod tests {
     }
 
     #[test]
+    fn resolve_component_target_skips_index_for_exact_local_component() {
+        let mut state = InstalledState::default();
+        state.objects.push(component_object(
+            "tokenless",
+            "1.0.0",
+            ObjectStatus::Installed,
+        ));
+        let view = scoped_status_view(state, InstalledState::default());
+
+        let component = resolve_component_target("tokenless", &view, || {
+            panic!("exact local component must not load the index")
+        })
+        .expect("exact local component");
+        assert_eq!(component, "tokenless");
+    }
+
+    #[test]
+    fn resolve_component_target_loads_index_for_non_local_alias() {
+        let view = scoped_status_view(InstalledState::default(), InstalledState::default());
+        let index = status_component_index();
+        let mut loads = 0;
+
+        let component = resolve_component_target("copilot-shell", &view, || {
+            loads += 1;
+            Some(&index)
+        })
+        .expect("non-local alias");
+        assert_eq!(component, "cosh");
+        assert_eq!(loads, 1);
+    }
+
+    #[test]
     fn telemetry_service_target_redirects_when_component_index_is_unavailable() {
         let view = scoped_status_view(InstalledState::default(), InstalledState::default());
-        let error = resolve_component_target("anolisa-telemetry", &view, None)
+        let error = resolve_component_target("anolisa-telemetry", &view, || None)
             .expect_err("a telemetry service is not a component target");
 
         assert_eq!(error.code(), "INVALID_ARGUMENT");
@@ -1386,12 +1447,12 @@ mod tests {
         let index = status_component_index();
 
         assert_eq!(
-            resolve_component_target("anolisa-telemetry", &view, Some(&index))
+            resolve_component_target("anolisa-telemetry", &view, || Some(&index))
                 .expect("exact component identity must win"),
             "anolisa-telemetry",
         );
         assert_eq!(
-            resolve_component_target("anolisa-telemetry", &view, None)
+            resolve_component_target("anolisa-telemetry", &view, || None)
                 .expect("exact component identity remains inspectable offline"),
             "anolisa-telemetry",
         );
@@ -1401,7 +1462,7 @@ mod tests {
     fn component_index_rejects_unsupported_target_with_discovery_help() {
         let index = status_component_index();
         let view = scoped_status_view(InstalledState::default(), InstalledState::default());
-        let error = resolve_component_target("unknown-component", &view, Some(&index))
+        let error = resolve_component_target("unknown-component", &view, || Some(&index))
             .expect_err("an authoritative index can reject unknown names");
 
         assert_eq!(error.code(), "INVALID_ARGUMENT");
@@ -1417,11 +1478,12 @@ mod tests {
         let view = scoped_status_view(InstalledState::default(), InstalledState::default());
 
         assert_eq!(
-            resolve_component_target("cosh", &view, Some(&index)).expect("canonical component"),
+            resolve_component_target("cosh", &view, || Some(&index)).expect("canonical component"),
             "cosh",
         );
         assert_eq!(
-            resolve_component_target("copilot-shell", &view, Some(&index)).expect("package alias"),
+            resolve_component_target("copilot-shell", &view, || Some(&index))
+                .expect("package alias"),
             "cosh",
         );
     }
@@ -1429,7 +1491,7 @@ mod tests {
     #[test]
     fn unknown_target_fails_when_component_index_is_unavailable() {
         let view = scoped_status_view(InstalledState::default(), InstalledState::default());
-        let error = resolve_component_target("unknown-component", &view, None)
+        let error = resolve_component_target("unknown-component", &view, || None)
             .expect_err("new component identities require the component index");
 
         assert_eq!(error.code(), "EXECUTION_FAILED");
