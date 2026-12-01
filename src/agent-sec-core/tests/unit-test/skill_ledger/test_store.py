@@ -10,10 +10,6 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
-
 from agent_sec_cli.skill_ledger.config import (
     LEDGER_STORE_CENTRAL,
     LEDGER_STORE_EMBEDDED,
@@ -47,6 +43,9 @@ from agent_sec_cli.skill_ledger.store import (
     migrate_skill_to_central,
     verify_central_skill,
 )
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 
 class InMemoryEd25519Backend(SigningBackend):

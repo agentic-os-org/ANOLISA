@@ -27,10 +27,8 @@ import types
 from dataclasses import dataclass
 from pathlib import Path
 
-import pytest
-from typer.testing import CliRunner
-
 import agent_sec_cli.security_events as security_events
+import pytest
 from agent_sec_cli.cli import app as cli_app
 from agent_sec_cli.daemon.handlers.security_query import (
     security_events_list_handler,
@@ -56,6 +54,7 @@ from agent_sec_cli.skill_ledger.core.resolver import resolve_activation
 from agent_sec_cli.skill_ledger.errors import KeyNotFoundError
 from agent_sec_cli.skill_ledger.signing.base import SigningBackend
 from agent_sec_cli.skill_ledger.signing.ed25519 import NativeEd25519Backend
+from typer.testing import CliRunner
 
 # ── Helpers ────────────────────────────────────────────────────────────────
 

@@ -10,8 +10,6 @@ Implements ``agent-sec-cli skill-ledger audit <skill_dir> [--verify-snapshots]``
 
 from typing import Any
 
-from pydantic import ValidationError
-
 from agent_sec_cli.skill_ledger.core.file_hasher import (
     compute_snapshot_file_hashes,
     diff_file_hashes,
@@ -31,6 +29,7 @@ from agent_sec_cli.skill_ledger.errors import KeyNotFoundError
 from agent_sec_cli.skill_ledger.models.manifest import SignedManifest
 from agent_sec_cli.skill_ledger.signing.base import SigningBackend
 from agent_sec_cli.skill_ledger.store import LedgerLayout
+from pydantic import ValidationError
 
 
 def _public_manifest_error(error: ValueError) -> str:

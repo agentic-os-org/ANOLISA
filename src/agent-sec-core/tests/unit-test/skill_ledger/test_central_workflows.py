@@ -9,10 +9,6 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
-
 from agent_sec_cli.skill_ledger.core.auditor import audit
 from agent_sec_cli.skill_ledger.core.certifier import scan_batch, scan_skill
 from agent_sec_cli.skill_ledger.core.checker import check, manifest_only_status
@@ -28,6 +24,9 @@ from agent_sec_cli.skill_ledger.models.manifest import (
 )
 from agent_sec_cli.skill_ledger.signing.base import SigningBackend
 from agent_sec_cli.skill_ledger.store import CentralStore, derive_skill_id
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 
 class InMemoryEd25519Backend(SigningBackend):

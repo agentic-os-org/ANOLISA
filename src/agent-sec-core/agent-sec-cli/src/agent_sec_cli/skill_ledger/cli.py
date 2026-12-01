@@ -11,7 +11,6 @@ import os
 from typing import Optional
 
 import typer
-
 from agent_sec_cli import __version__ as AGENT_SEC_VERSION
 from agent_sec_cli.security_middleware import invoke
 from agent_sec_cli.security_middleware.result import ActionResult
