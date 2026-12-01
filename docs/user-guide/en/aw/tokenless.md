@@ -65,6 +65,10 @@ for Qoder and block-and-retry for OpenClaw. With security, use
 Providers already installed by RPM or another owner may instead be configured
 through absolute `transport.argv` in YAML.
 
+## Compress DeepSeek Harness results
+
+Copy the [DeepSeek Harness post-tool example](../../../../src/aw/crates/aw-service/examples/aw.deepseek-tokenless-post.yaml) into your AW configuration directory and set the paths to DSH, the installed Provider, the Tokenless CLI and both state directories. The example runs the original command once and compresses eligible text before the next model request. You can use it with `aw run --config "$AW_CONFIG" --agent dsh -- "Review this repository"` or attach to a DSH ACP process that loads the AW plugin at startup. Follow the [native ACP setup](../../../developer-guide/en/aw/agents/deepseek-harness.md#connect-to-a-native-acp-process) for the descriptor, profile patch and PID connection.
+
 ## Runtime behavior
 
 - With input replacement enabled, Tokenless rewrites supported commands within the same tool call. Later safety checks inspect the candidate before native permission checks and execution.

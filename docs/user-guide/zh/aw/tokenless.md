@@ -61,6 +61,10 @@ Shell 工具。其他运行时见
 由 RPM 或其他管理者安装的 Provider 也可直接在 YAML 中通过绝对 `transport.argv`
 配置。
 
+## 压缩 DeepSeek Harness 的工具结果
+
+将 [DeepSeek Harness 工具后配置](../../../../src/aw/crates/aw-service/examples/aw.deepseek-tokenless-post.yaml)复制到 AW 配置目录，填入 DSH、已安装的 Provider、Tokenless CLI 和两个状态目录的路径。使用这份配置时，原命令执行一次，下一次模型请求收到符合条件的压缩文本。可用 `aw run --config "$AW_CONFIG" --agent dsh -- "检查这个仓库"` 启动，也可以连接到启动时已加载 AW 插件的 DSH ACP 进程。描述文件、Cordis patch 和 PID 连接步骤见[原生 ACP 接入](../../../developer-guide/zh/aw/agents/deepseek-harness.md#连接原生-acp-进程)。
+
 ## 运行时会发生什么
 
 - 启用输入替换后，Tokenless 在同次工具调用内改写受支持的命令，后续安全步骤检查候选参数，再交给原生权限流程与执行器。

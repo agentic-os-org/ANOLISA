@@ -16,6 +16,8 @@ CASES = [
     "security-deny",
     "security-error",
     "native-deny",
+    "input-approval-allow",
+    "input-approval-reject",
     "native-bypass",
     "native-override",
     "compress",
@@ -230,7 +232,7 @@ raise SystemExit(result.returncode)
             "id": "prompt", "provider": "security", "operation": "scan_prompt",
             "effects": ["observe", "block"], "on_error": "block",
         }]}
-    return {
+    document = {
         "apiVersion": "aw/v1alpha1",
         "kind": "AWConfiguration",
         "metadata": {"name": "deepseek-native"},
@@ -286,12 +288,45 @@ raise SystemExit(result.returncode)
         },
     }
 
+    if case == "compress":
+        del document["spec"]["providers"]["security"]
+        del events["tool.before"]
+        events["tool.after"]["required"] = True
+    return document
+
+
+def verify_native_bash_compression(state: Path, results: list, tokenless: list) -> None:
+    assert (state / "bash-executed").read_bytes() == b"x"
+    assert len(results) == len(tokenless) == 1
+    result = results[0]
+    assert result["name"] == "bash" and result["id"] == "call-0"
+    assert not result["nested"] and not result["result"]["isError"]
+    request, response = tokenless[0]["request"], tokenless[0]["response"]["result"]
+    raw = (state / "sample.json").read_text()
+    assert tokenless[0]["code"] == 0 and request["operation"] == "post_tool"
+    assert request["input"]["tool_name"] == "bash" and request["input"]["content"] == raw
+    text = response["output"]
+    assert response["disposition"] == "applied" and len(text) < len(raw)
+    assert json.loads(text) == json.loads(raw)
+    assert result["result"]["content"] == [{"type": "text", "text": text}]
+    assert result["result"]["value"]["stdout"]["text"] == text
+    models = rows(state / "model.jsonl")
+    assert len(models) == 2
+    calls = [block for msg in models[1] if msg["role"] == "assistant"
+             for block in msg["content"] if block["type"] == "tool-call"]
+    assert [(call["id"], call["name"]) for call in calls] == [("call-0", "bash")]
+    assert json.loads(calls[0]["arguments"]) == result["args"]
+    delivered = [msg for msg in models[1] if msg["role"] == "tool"]
+    assert len(delivered) == 1 and delivered[0]["toolCallId"] == "call-0"
+    assert not delivered[0]["isError"] and delivered[0]["content"] == result["result"]["content"]
+
 
 def verify(state: Path, case: str, stdout: str) -> None:
     results = rows(state / "results.jsonl")
     executed = rows(state / "executed.jsonl")
     scanned = rows(state / "scanned.jsonl")
-    requests = [entry["request"] for entry in rows(state / "tokenless.jsonl")]
+    tokenless = rows(state / "tokenless.jsonl")
+    requests = [entry["request"] for entry in tokenless]
     if case.startswith("submit-"):
         assert rows(state / "prompt-scanned.jsonl") == ["AW native acceptance"]
         if case in {"submit-deny", "submit-error"}:
@@ -327,6 +362,33 @@ def verify(state: Path, case: str, stdout: str) -> None:
         assert (state / "disposed").exists(), "cancelled plugin did not dispose"
         return
     assert "AW_NATIVE_DONE" in stdout and results, (case, stdout)
+    if case == "compress":
+        verify_native_bash_compression(state, results, tokenless)
+        assert (state / "disposed").exists()
+        return
+    if case.startswith("input-approval-"):
+        args = {"command": "printf json"}
+        assert scanned == [args["command"]]
+        sent = json.dumps(args, separators=(",", ":"))
+        expected = [
+            {"stage": "delta", "id": "call-0", "args": part}
+            for part in (sent[:10], sent[10:])
+        ] + [
+            {"stage": stage, "id": "call-0", "args": args}
+            for stage in ("stream", "assistant", "call")
+        ]
+        expected.extend([
+            {"stage": "pre", "id": "call-0", "args": {**args, "frozen": True}},
+            {"stage": "approval", "id": "call-0", "args": None},
+        ])
+        observed = rows(state / "call-input.jsonl")
+        assert observed == expected, observed
+        assert executed == (
+            [{"id": "call-0", **args}] if case.endswith("allow") else []
+        )
+        assert results[0]["result"]["isError"] == case.endswith("reject")
+        assert (state / "disposed").exists()
+        return
     denied = case in {
         "security-deny",
         "security-error",
@@ -429,6 +491,20 @@ def verify(state: Path, case: str, stdout: str) -> None:
     assert (state / "disposed").exists(), "native plugin teardown did not run"
 
 
+def verify_input_rewrite_admission(binary: Path, config: Path, state: Path, env: dict) -> None:
+    document = json.loads(config.read_text())
+    document["spec"]["events"] = {"tool.before": {"enabled": True, "required": True, "steps": [{
+        "id": "rewrite", "provider": "tokenless", "operation": "pre_tool",
+        "effects": ["replace_input"], "on_error": "block",
+    }]}}
+    policy = state / "rewrite.json"
+    policy.write_text(json.dumps(document))
+    policy.chmod(0o600)
+    for args in (["run"], ["config", "descriptor", "--profile", "deepseek-cordis-hooks"]):
+        code, _, err = call([str(binary), *args, "--config", str(policy), "--agent", "dsh"], state, env)
+        assert code != 0 and "requested effect is not supported by the implementation and Adapter" in err, (args, code, err)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin", type=Path, required=True)
@@ -486,6 +562,8 @@ def main() -> None:
                     assert code in expected_codes, (case, code, err, out)
                     if case != "pii-cordis-sdk":
                         verify(state, case, out)
+                    if case == "input-approval-allow":
+                        verify_input_rewrite_admission(args.bin / "aw", config, state, env)
                     code, out, err = call(
                         [str(args.bin / "aw"), "service", "status", "--config", str(config)], state, env
                     )
