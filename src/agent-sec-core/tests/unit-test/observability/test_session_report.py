@@ -1,6 +1,7 @@
 """Tests for the session-report module."""
 
 import json
+from pathlib import Path
 from unittest.mock import MagicMock
 
 from agent_sec_cli.observability.session_report import (
@@ -8,6 +9,9 @@ from agent_sec_cli.observability.session_report import (
     build_session_report,
     format_text,
 )
+from agent_sec_cli.security_events.schema import SecurityEvent
+from agent_sec_cli.security_events.sqlite_reader import SqliteEventReader
+from agent_sec_cli.security_events.sqlite_writer import SqliteEventWriter
 
 
 def _fake_session(sid="sess-1", first=1000.0, last=1060.0, turns=3, events=9):
@@ -34,13 +38,6 @@ def _fake_event(hook, metrics=None):
     e = MagicMock()
     e.hook = hook
     e.metrics_json = json.dumps(metrics or {})
-    return e
-
-
-def _fake_sec_event(category, result="succeeded"):
-    e = MagicMock()
-    e.category = category
-    e.result = result
     return e
 
 
@@ -78,18 +75,11 @@ class TestBuildSessionReport:
         reader.list_runs.return_value = [_fake_run()]
         reader.list_events.return_value = []
 
-        def _fake_candidate(category, result="succeeded"):
-            c = MagicMock()
-            c.event = _fake_sec_event(category, result)
-            return c
-
         sec_reader = MagicMock()
-        sec_reader.query_correlation_candidates.return_value = [
-            _fake_candidate("code_scan", "succeeded"),
-            _fake_candidate("code_scan", "succeeded"),
-            _fake_candidate("code_scan", "failed"),
-            _fake_candidate("prompt_scan", "succeeded"),
-        ]
+        sec_reader.count_by_category_and_result.return_value = {
+            "code_scan": {"failed": 1, "succeeded": 2},
+            "prompt_scan": {"succeeded": 1},
+        }
         rpt = build_session_report("sess-1", reader, sec_reader)
         assert rpt.security_verdicts["code_scan"] == {
             "succeeded": 2,
@@ -105,10 +95,88 @@ class TestBuildSessionReport:
         reader.list_events.return_value = []
 
         sec_reader = MagicMock()
-        sec_reader.query_correlation_candidates.return_value = []
+        sec_reader.count_by_category_and_result.return_value = {}
         rpt = build_session_report("sess-1", reader, sec_reader)
         assert rpt.security_verdicts == {}
         assert "session_id" in rpt.security_hint
+
+    def test_security_query_failure_returns_hint(self):
+        reader = MagicMock()
+        reader.list_sessions.return_value = [_fake_session()]
+        reader.list_runs.return_value = [_fake_run()]
+        reader.list_events.return_value = []
+
+        sec_reader = MagicMock()
+        sec_reader.count_by_category_and_result.return_value = None
+        rpt = build_session_report("sess-1", reader, sec_reader)
+        assert rpt.security_verdicts == {}
+        assert rpt.security_hint == "failed to query security events"
+
+    def test_security_query_exception_returns_hint(self):
+        reader = MagicMock()
+        reader.list_sessions.return_value = [_fake_session()]
+        reader.list_runs.return_value = [_fake_run()]
+        reader.list_events.return_value = []
+
+        sec_reader = MagicMock()
+        sec_reader.count_by_category_and_result.side_effect = RuntimeError("db locked")
+        rpt = build_session_report("sess-1", reader, sec_reader)
+        assert rpt.security_verdicts == {}
+        assert rpt.security_hint == "failed to query security events"
+
+
+class TestSessionReportAggregation:
+    """Regression coverage for session-wide security totals in real SQLite."""
+
+    def test_counts_security_events_beyond_candidate_cap(self, tmp_path: Path) -> None:
+        db_path = str(tmp_path / "security-events.db")
+        writer = SqliteEventWriter(path=db_path, max_age_days=None)
+        try:
+            for _ in range(1000):
+                writer.write(
+                    SecurityEvent(
+                        event_type="code_scan",
+                        category="code_scan",
+                        result="succeeded",
+                        session_id="sess-big",
+                        details={},
+                    )
+                )
+            writer.write(
+                SecurityEvent(
+                    event_type="code_scan",
+                    category="code_scan",
+                    result="failed",
+                    session_id="sess-big",
+                    details={},
+                )
+            )
+            writer.write(
+                SecurityEvent(
+                    event_type="code_scan",
+                    category="code_scan",
+                    result="failed",
+                    session_id="other-session",
+                    details={},
+                )
+            )
+        finally:
+            writer.close()
+
+        obs_reader = MagicMock()
+        obs_reader.list_sessions.return_value = [_fake_session(sid="sess-big")]
+        obs_reader.list_runs.return_value = [_fake_run()]
+        obs_reader.list_events.return_value = []
+
+        sec_reader = SqliteEventReader(path=db_path)
+        try:
+            rpt = build_session_report("sess-big", obs_reader, sec_reader)
+        finally:
+            sec_reader.close()
+
+        assert rpt is not None
+        assert rpt.security_verdicts == {"code_scan": {"failed": 1, "succeeded": 1000}}
+        assert rpt.security_hint == ""
 
 
 class TestFormatText:

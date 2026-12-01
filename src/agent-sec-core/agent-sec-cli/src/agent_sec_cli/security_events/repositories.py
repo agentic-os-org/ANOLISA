@@ -391,6 +391,54 @@ class SecurityEventRepository:
             self._store.dispose()
             return {}
 
+    def count_by_category_and_result(
+        self,
+        *,
+        session_id: str,
+        categories: Sequence[str],
+    ) -> dict[str, dict[str, int]] | None:
+        """Count one session's events grouped by category and result.
+
+        Aggregates the whole session in SQLite, unlike the bounded
+        correlation-candidate read, so events after the candidate cap are still
+        counted. Returns ``None`` only when the query itself fails, letting
+        callers distinguish a failed read from an empty result set.
+        """
+        if not categories:
+            return {}
+
+        session_factory = self._store.session_factory()
+        if session_factory is None:
+            return {}
+
+        stmt = (
+            select(
+                SecurityEventRecord.category,
+                SecurityEventRecord.result,
+                func.count(),
+            )
+            .where(
+                SecurityEventRecord.session_id == session_id,
+                SecurityEventRecord.category.in_(tuple(categories)),
+            )
+            .group_by(SecurityEventRecord.category, SecurityEventRecord.result)
+        )
+
+        try:
+            with session_factory() as session:
+                rows = session.execute(stmt).all()
+        except SQLAlchemyError:
+            self._store.dispose()
+            return None
+
+        verdicts: dict[str, dict[str, int]] = {}
+        for category, result, count in rows:
+            verdicts.setdefault(category, {})[result] = int(count)
+        return {
+            category: dict(sorted(results.items()))
+            for category, results in sorted(verdicts.items())
+        }
+
     def summary(
         self,
         event_type: str | None = None,
