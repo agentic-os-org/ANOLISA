@@ -174,3 +174,22 @@ rc.5 受管启动中匹配的原生 bash 结果替换也采用这个顺序。
 直接调用 `ToolRuntime.execute` 的消费者不经过该提交点；同进程的 `tools/result`
 观察插件会在该终检前收到 tool.after 的处理结果。DSH 的 `skill` 工具只向 Hook 提供名称，无法提供
 解析后的 Skill 对象，`check_skill` 步骤会在准入时被拒绝。
+
+## 观察应用自持的 ACP 会话关闭
+
+使用 DeepSeek Harness 0.2.1-rc.5 和 ACP SDK 1.4.0 时，持有 ACP 客户端的应用可在原生确认关闭后观察 `session.end`。AW CLI／Service、`@anolisa/aw-sdk` 与 DeepSeek SDK 请使用同一次包含会话活跃期标识（`sessionEpoch`）的构建，或使用统一发布且已包含该能力的版本。早期 0.2.2 核心 SDK 会静默忽略此参数。为 AW 的 `sdk` 目标配置 `observe` 和 `on_error: report`，连接 TypeScript `LanguageSource`，并保持其 `SourceSession` 开启至原生关闭返回。
+
+```js
+import { openDeepSeekAcpSession } from "@anolisa/aw-sdk-deepseek-harness/acp";
+
+await source.withSession({ sessionId: "acp-owner" }, async observer => {
+  const params = { cwd: process.cwd(), mcpServers: [] };
+  const active = await openDeepSeekAcpSession(connection.agent, observer, params);
+  await active.close();
+
+  const resumed = await openDeepSeekAcpSession(connection.agent, observer, { ...params, sessionId: active.sessionId });
+  await resumed.close();
+});
+```
+
+由同一 ACP 连接负责该原生会话。每次打开或恢复后，使用返回的句柄关闭本次活跃会话。锁版服务拒绝恢复仍然活跃的 ID。关闭后，同一连接上的两个恢复请求并发竞争时，一个获得本次活跃会话，另一个收到 ACP 错误。同一句柄的并发及后续关闭共享原生结果。恢复成功会沿用原生会话 ID，并分配新的 AW epoch。关闭失败会向调用方返回 ACP 错误；关闭成功后若观察失败，帮助函数记录诊断。受管 headless、ACP 启动和 Cordis 工具入口各自沿用现有 Hook 集。
