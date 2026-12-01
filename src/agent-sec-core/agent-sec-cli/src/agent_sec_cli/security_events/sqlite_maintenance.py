@@ -1,6 +1,7 @@
 """Cross-process gate for low-frequency SQLite maintenance."""
 
 import fcntl
+import math
 import os
 import time
 from collections.abc import Callable
@@ -76,9 +77,10 @@ def _maintenance_due(marker_path: Path, interval_seconds: float, now: float) -> 
 
 def _read_last_maintenance(marker_path: Path) -> float | None:
     try:
-        return float(marker_path.read_text(encoding="utf-8").strip())
+        last_run = float(marker_path.read_text(encoding="utf-8").strip())
     except (OSError, ValueError):
         return None
+    return last_run if math.isfinite(last_run) else None
 
 
 def _mark_maintenance_complete(marker_path: Path, now: float) -> None:
