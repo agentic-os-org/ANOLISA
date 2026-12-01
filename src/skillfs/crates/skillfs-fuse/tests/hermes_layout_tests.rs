@@ -2395,3 +2395,58 @@ fn hermes_plain_nested_dir_rename_spares_same_leaf_real_skill() {
         .args(["-u", &mp.to_string_lossy()])
         .output();
 }
+
+#[test]
+fn hermes_root_listing_filters_unreachable_plain_files() {
+    skip_if_no_fuse!();
+
+    let fix = MountFixture::normal_hermes(|dir| {
+        seed_hermes_workspace(dir);
+        std::fs::write(dir.join("README.md"), "workspace notes").unwrap();
+        std::fs::write(dir.join("LICENSE"), "license").unwrap();
+    });
+
+    let root = fix.mountpoint().join("skills");
+    let entries = list_dir_names(&root);
+    for name in ["README.md", "LICENSE"] {
+        assert_eq!(
+            root.join(name).metadata().unwrap_err().kind(),
+            std::io::ErrorKind::NotFound,
+            "a normal Hermes mount should not resolve {name}",
+        );
+        assert!(
+            !entries.iter().any(|entry| entry == name),
+            "unreachable entry {name} was listed: {entries:?}",
+        );
+    }
+    for name in entries {
+        assert!(
+            root.join(&name).exists(),
+            "listed entry {name} must resolve"
+        );
+    }
+}
+
+#[test]
+fn hermes_root_listing_preserves_reachable_entries() {
+    skip_if_no_fuse!();
+
+    let normal = MountFixture::normal_hermes(seed_hermes_workspace);
+    let root = normal.mountpoint().join("skills");
+    let entries = list_dir_names(&root);
+    for name in ["apple", ".hub", ".bundled_manifest"] {
+        assert!(entries.iter().any(|entry| entry == name), "missing {name}");
+    }
+    assert!(root.join("apple/apple-notes/SKILL.md").is_file());
+
+    let in_place = MountFixture::in_place_hermes(|dir| {
+        seed_hermes_workspace(dir);
+        std::fs::write(dir.join("README.md"), "workspace notes").unwrap();
+    });
+    let root = in_place.mountpoint();
+    assert!(list_dir_names(root).iter().any(|name| name == "README.md"));
+    assert_eq!(
+        std::fs::read_to_string(root.join("README.md")).unwrap(),
+        "workspace notes"
+    );
+}
