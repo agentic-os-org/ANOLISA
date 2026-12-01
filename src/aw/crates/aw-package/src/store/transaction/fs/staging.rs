@@ -109,25 +109,56 @@ fn names_identity(directory: &File, name: &CString, identity: (u64, u64)) -> boo
 /// conflict instead of reclaiming it.
 const CONFLICT_PREFIX: &str = ".aw-conflict-";
 
-/// Prefix of the transient name a reclaim moves an entry to. The original name
-/// follows it, so a crash between the move and the check is undone by the next
-/// pass instead of stranding the entry under a name nobody recognises.
+/// Prefix of the transient name a reclaim moves an entry to. The identity the
+/// entry was expected to have and its original name follow, so a later pass can
+/// tell an interrupted reclaim of our own file from a replacement that took the
+/// name even when no record could be written.
 const SCRATCH_PREFIX: &str = ".aw-conflict-reclaim-";
 
 fn conflict_name(name: &CString) -> String {
     format!("{CONFLICT_PREFIX}{}", name.to_string_lossy())
 }
 
-fn scratch_name(name: &CString) -> Result<CString> {
+/// Move-aside name that carries the expected identity and the original name.
+fn scratch_name(name: &CString, expected: (u64, u64)) -> Result<CString> {
     cstring(OsStr::new(&format!(
-        "{SCRATCH_PREFIX}{}",
+        "{SCRATCH_PREFIX}{}-{}-{}",
+        expected.0,
+        expected.1,
         name.to_string_lossy()
     )))
+}
+
+/// One interrupted move-aside: the name as it is now, the name it came from and
+/// the identity the moved entry was expected to have.
+struct Scratch {
+    name: CString,
+    original: CString,
+    expected: (u64, u64),
+}
+
+/// Parse a move-aside name, but only when the original name is one `owner`
+/// generates: anything else stays where it is for the conflict report.
+fn parse_scratch(name: &OsStr, owner: &str) -> Option<Scratch> {
+    let rest = name.to_str()?.strip_prefix(SCRATCH_PREFIX)?;
+    let (device, rest) = rest.split_once('-')?;
+    let (inode, original) = rest.split_once('-')?;
+    let (device, inode): (u64, u64) = (device.parse().ok()?, inode.parse().ok()?);
+    if !staging_name(OsStr::new(original), owner) {
+        return None;
+    }
+    Some(Scratch {
+        name: cstring(name).ok()?,
+        original: cstring(OsStr::new(original)).ok()?,
+        expected: (device, inode),
+    })
 }
 
 /// Record that `name` changed hands. A record that already exists means the
 /// conflict was reported before, so recording twice is not an error.
 fn record_conflict(directory: &File, _path: &Path, name: &CString) -> Result<()> {
+    #[cfg(test)]
+    super::faults::check_conflict_record(_path)?;
     let record = conflict_name(name);
     let mut file = match opened(
         directory,
@@ -146,18 +177,34 @@ fn record_conflict(directory: &File, _path: &Path, name: &CString) -> Result<()>
 }
 
 /// True when a conflict was recorded for `name`, so it is not ours to reclaim.
-pub(super) fn conflicted(directory: &File, name: &CString) -> Result<bool> {
+/// Only a missing record counts as absence: an unreadable one leaves the entry
+/// alone, because deleting on a failed lookup is how a replacement is lost.
+pub(super) fn conflicted(directory: &File, path: &Path, name: &CString) -> Result<bool> {
+    #[cfg(test)]
+    super::faults::check_marker_lookup(path)?;
     let record = cstring(OsStr::new(&conflict_name(name)))?;
     let mut status: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: record is one child of a live directory and status is writable.
-    Ok(unsafe {
+    if unsafe {
         libc::fstatat(
             directory.as_raw_fd(),
             record.as_ptr(),
             &mut status,
             libc::AT_SYMLINK_NOFOLLOW,
         )
-    } == 0)
+    } == 0
+    {
+        return Ok(true);
+    }
+    let error = std::io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::ENOENT) => Ok(false),
+        _ => Err(Error::Filesystem {
+            operation: "look up a recorded staging conflict",
+            path: path.to_owned(),
+            source: error,
+        }),
+    }
 }
 
 /// Move `from` to `to` without replacing anything; `Ok(false)` when `from` is gone.
@@ -212,25 +259,32 @@ pub(super) fn identity_at(directory: &File, name: &CString) -> Result<Option<(u6
     Ok(Some((status.st_dev as u64, status.st_ino as u64)))
 }
 
-/// Undo a move-aside that a crash interrupted: a scratch entry whose original
-/// name is free is put back, so the next pass sees the entry it can verify.
-pub(super) fn restore_scratch(directory: &File, path: &Path) -> Result<()> {
+/// Undo a move-aside that a crash interrupted. The encoded identity decides:
+/// a move-aside that still holds our file is put back, and one that holds a
+/// replacement is recorded first and then put back, so every later pass keeps
+/// the entry instead of reclaiming it.
+pub(super) fn restore_scratch(directory: &File, path: &Path, owner: &str) -> Result<()> {
     for entry in super::entries_in(directory, path)? {
         let Some(name) = entry.file_name() else {
             continue;
         };
-        let Some(original) = name
-            .to_str()
-            .and_then(|name| name.strip_prefix(SCRATCH_PREFIX))
-        else {
+        let Some(scratch) = parse_scratch(name, owner) else {
             continue;
         };
-        let original = cstring(OsStr::new(original))?;
-        let name = cstring(name)?;
-        match rename_noreplace(directory, &name, &original, path) {
+        let Some(actual) = identity_at(directory, &scratch.name)? else {
+            // Not a regular file any more: leave it for the conflict report.
+            continue;
+        };
+        if actual != scratch.expected {
+            // The name changed hands before the move-aside. Record it before the
+            // entry gets its name back; a record that cannot be written leaves
+            // the name here, where the encoded identity keeps it foreign.
+            record_conflict(directory, path, &scratch.original)?;
+        }
+        match rename_noreplace(directory, &scratch.name, &scratch.original, path) {
             Ok(_) => {}
-            // The original name is taken again: keep the scratch entry, and the
-            // caller reports it as a conflict instead of deleting either side.
+            // The original name is taken again: keep the move-aside entry, and
+            // the caller reports it as a conflict instead of deleting either side.
             Err(Error::Filesystem { source, .. })
                 if source.raw_os_error() == Some(libc::EEXIST) => {}
             Err(error) => return Err(error),
@@ -249,7 +303,7 @@ pub(super) fn reclaim(
     name: &CString,
     expected: (u64, u64),
 ) -> Result<bool> {
-    let scratch = scratch_name(name)?;
+    let scratch = scratch_name(name, expected)?;
     if !rename_noreplace(directory, name, &scratch, path)? {
         return Ok(true);
     }
@@ -267,6 +321,11 @@ pub(super) fn reclaim(
         }
         return Ok(true);
     }
+    // The name changed hands: record it before the entry goes back under its own
+    // name, so a later pass still knows the entry is not ours even though this
+    // pass only reports it in memory. A record that cannot be written leaves the
+    // entry under the move-aside name, which the encoded identity keeps foreign.
+    record_conflict(directory, path, name)?;
     if !rename_noreplace(directory, &scratch, name, path)? {
         return Err(Error::Filesystem {
             operation: "put a replaced staging entry back",
@@ -278,6 +337,7 @@ pub(super) fn reclaim(
 }
 
 /// Outcome of reclaiming the staging entries of one transaction.
+#[derive(Debug)]
 pub(in crate::store::transaction) struct Cleanup {
     pub(in crate::store::transaction) removed: Vec<PathBuf>,
     pub(in crate::store::transaction) conflicts: Vec<PathBuf>,
@@ -442,9 +502,8 @@ pub(in crate::store::transaction) fn publish(mut staged: Staged, destination: &P
                 &source_name,
                 staging.identity,
             )? {
-                // Record the conflict so cleanup and recovery keep the replacement
-                // instead of reclaiming the name it took over.
-                record_conflict(&staging.directory, destination, &source_name)?;
+                // `reclaim` recorded the conflict before putting the entry back,
+                // so cleanup and recovery keep the replacement.
                 return Err(Error::Invalid(format!(
                     "staging name {} no longer refers to the staged file; the conflict is recorded and the entry stays",
                     source_name.to_string_lossy()
@@ -480,7 +539,7 @@ pub(in crate::store::transaction) fn remove_staging(
     path: &Path,
     owner: &str,
 ) -> Result<Cleanup> {
-    restore_scratch(directory, path)?;
+    restore_scratch(directory, path, owner)?;
     let mut cleanup = Cleanup {
         removed: Vec::new(),
         conflicts: Vec::new(),
@@ -498,7 +557,7 @@ pub(in crate::store::transaction) fn remove_staging(
         let Some(identity) = identity_at(directory, &name)? else {
             continue;
         };
-        if conflicted(directory, &name)? || !reclaim(directory, path, &name, identity)? {
+        if conflicted(directory, path, &name)? || !reclaim(directory, path, &name, identity)? {
             // The name was taken over; keep the entry and report it.
             cleanup.conflicts.push(entry);
             continue;
@@ -560,6 +619,5 @@ fn check_staging_write(parent: &Path) -> Result<()> {
 fn check_staging_sync(parent: &Path) -> Result<()> {
     super::faults::check_staging_sync(parent)
 }
-#[cfg(test)]
 #[cfg(test)]
 mod tests;

@@ -293,3 +293,92 @@ pub(super) fn check_publish_link() {
         action();
     }
 }
+
+thread_local! {
+    static CONFLICT_RECORD_FAILURE: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    static MARKER_LOOKUP_FAILURE: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+}
+
+/// Restore the previous fault when the isolated test scope exits, including unwinding.
+pub(crate) struct ConflictRecordFailure {
+    previous: Option<PathBuf>,
+    _same_thread: PhantomData<Rc<()>>,
+}
+
+impl Drop for ConflictRecordFailure {
+    fn drop(&mut self) {
+        CONFLICT_RECORD_FAILURE.with(|failure| {
+            let _ = failure.replace(self.previous.take());
+        });
+    }
+}
+
+/// Fail the next conflict record written under `root` with ENOSPC, so the test
+/// can show that an unwritable record never turns into a deletion.
+pub(crate) fn fail_conflict_record(root: impl AsRef<Path>) -> ConflictRecordFailure {
+    let previous =
+        CONFLICT_RECORD_FAILURE.with(|failure| failure.replace(Some(root.as_ref().into())));
+    ConflictRecordFailure {
+        previous,
+        _same_thread: PhantomData,
+    }
+}
+
+pub(super) fn check_conflict_record(parent: &Path) -> crate::store::Result<()> {
+    let armed = CONFLICT_RECORD_FAILURE.with(|failure| {
+        let mut slot = failure.borrow_mut();
+        let matches = slot.as_deref().is_some_and(|root| parent.starts_with(root));
+        if matches {
+            *slot = None;
+        }
+        matches
+    });
+    if armed {
+        return Err(crate::store::Error::Io(io::Error::from_raw_os_error(
+            libc::ENOSPC,
+        )));
+    }
+    Ok(())
+}
+
+/// Restore the previous fault when the isolated test scope exits, including unwinding.
+pub(crate) struct MarkerLookupFailure {
+    previous: Option<PathBuf>,
+    _same_thread: PhantomData<Rc<()>>,
+}
+
+impl Drop for MarkerLookupFailure {
+    fn drop(&mut self) {
+        MARKER_LOOKUP_FAILURE.with(|failure| {
+            let _ = failure.replace(self.previous.take());
+        });
+    }
+}
+
+/// Fail the next conflict-record lookup under `root` with EIO, so the test can
+/// show that an unreadable record keeps the entry instead of reclaiming it.
+pub(crate) fn fail_marker_lookup(root: impl AsRef<Path>) -> MarkerLookupFailure {
+    let previous =
+        MARKER_LOOKUP_FAILURE.with(|failure| failure.replace(Some(root.as_ref().into())));
+    MarkerLookupFailure {
+        previous,
+        _same_thread: PhantomData,
+    }
+}
+
+pub(super) fn check_marker_lookup(parent: &Path) -> crate::store::Result<()> {
+    let armed = MARKER_LOOKUP_FAILURE.with(|failure| {
+        let mut slot = failure.borrow_mut();
+        let matches = slot.as_deref().is_some_and(|root| parent.starts_with(root));
+        if matches {
+            *slot = None;
+        }
+        matches
+    });
+    if armed {
+        return Err(crate::store::Error::Io(io::Error::from_raw_os_error(
+            libc::EIO,
+        )));
+    }
+    Ok(())
+}

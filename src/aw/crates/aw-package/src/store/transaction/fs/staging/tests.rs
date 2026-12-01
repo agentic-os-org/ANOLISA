@@ -1,4 +1,7 @@
-use super::super::{after_publishing_link, fail_staging_sync, fail_staging_write, fail_tmpfile};
+use super::super::{
+    after_publishing_link, fail_conflict_record, fail_marker_lookup, fail_staging_sync,
+    fail_staging_write, fail_tmpfile,
+};
 use super::*;
 use std::os::fd::AsRawFd;
 
@@ -226,5 +229,95 @@ fn publish_retains_a_staging_name_that_changed_hands_after_linking() {
     assert_eq!(
         std::fs::read(&name).expect("retained name"),
         b"foreign bytes"
+    );
+}
+
+#[test]
+fn reclaim_records_a_replacement_before_a_later_pass() {
+    let (_root, parent) = staging_directory();
+    let _fault = fail_tmpfile();
+    let staged = write_bytes(&parent, "txn", b"staged bytes", 0o644).expect("staged");
+    let name = entries(&parent).pop().expect("staging name");
+    let intruder = parent.join("intruder");
+    std::fs::write(&intruder, b"foreign bytes").expect("intruder");
+    std::fs::rename(&intruder, &name).expect("replace the staging name");
+    drop(staged);
+
+    let directory = std::fs::File::open(&parent).expect("staging directory");
+    let first = remove_staging(&directory, &parent, "txn").expect("first pass");
+    assert_eq!(first.conflicts, vec![name.clone()]);
+    assert_eq!(
+        std::fs::read(&name).expect("replacement survives"),
+        b"foreign bytes"
+    );
+    let second = remove_staging(&directory, &parent, "txn").expect("second pass");
+    assert_eq!(
+        second.conflicts,
+        vec![name.clone()],
+        "a later pass must keep what an earlier one reported"
+    );
+    assert_eq!(
+        std::fs::read(&name).expect("replacement survives"),
+        b"foreign bytes"
+    );
+}
+
+#[test]
+fn replacement_keeps_its_bytes_when_the_record_cannot_be_written() {
+    let (_root, parent) = staging_directory();
+    let _fault = fail_tmpfile();
+    let staged = write_bytes(&parent, "txn", b"staged bytes", 0o644).expect("staged");
+    let name = entries(&parent).pop().expect("staging name");
+    let intruder = parent.join("intruder");
+    std::fs::write(&intruder, b"foreign bytes").expect("intruder");
+    std::fs::rename(&intruder, &name).expect("replace the staging name");
+    {
+        let _record = fail_conflict_record(&parent);
+        drop(staged);
+    }
+
+    // The record could not be written, so the entry stays under the move-aside
+    // name whose encoded identity no longer matches the replacement.
+    let directory = std::fs::File::open(&parent).expect("staging directory");
+    let cleanup = remove_staging(&directory, &parent, "txn").expect("later pass");
+    assert_eq!(cleanup.conflicts, vec![name.clone()]);
+    assert_eq!(
+        std::fs::read(&name).expect("replacement survives"),
+        b"foreign bytes"
+    );
+}
+
+#[test]
+fn restore_scratch_ignores_names_this_transaction_cannot_generate() {
+    let (_root, parent) = staging_directory();
+    let foreign = [
+        ".aw-conflict-reclaim-junk",
+        ".aw-conflict-reclaim-1-2-foreign",
+        ".aw-conflict-reclaim-1-2-.aw-staging-other-1-0",
+    ];
+    for name in foreign {
+        std::fs::write(parent.join(name), b"kept").expect("foreign name");
+    }
+    let directory = std::fs::File::open(&parent).expect("staging directory");
+    restore_scratch(&directory, &parent, "txn").expect("restore");
+    for name in foreign {
+        assert!(parent.join(name).exists(), "{name} must stay as it is");
+    }
+}
+
+#[test]
+fn marker_lookup_error_preserves_the_entry() {
+    let (_root, parent) = staging_directory();
+    let name = format!("{STAGING_PREFIX}txn-1-0");
+    std::fs::write(parent.join(&name), b"kept").expect("staging file");
+    std::fs::write(parent.join(format!(".aw-conflict-{name}")), b"").expect("record");
+    let directory = std::fs::File::open(&parent).expect("staging directory");
+    let _lookup = fail_marker_lookup(&parent);
+    let error = remove_staging(&directory, &parent, "txn")
+        .expect_err("an unreadable record must surface instead of deleting");
+    assert!(matches!(error, Error::Io(error) if error.raw_os_error() == Some(libc::EIO)));
+    assert_eq!(
+        std::fs::read(parent.join(&name)).expect("entry survives"),
+        b"kept"
     );
 }

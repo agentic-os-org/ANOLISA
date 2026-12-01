@@ -510,7 +510,7 @@ fn recorded_publication_conflict_survives_two_recovery_passes() {
         std::fs::write(&intruder, b"foreign bytes\n").expect("intruder");
         std::fs::rename(&intruder, &hook_name).expect("replace staging name");
     });
-    fs::publish(staged, &workspace.join("published"))
+    fs::publish(staged, &fixture.paths.root.join("published"))
         .expect_err("publication must report the swap");
     let record = workspace.join(format!(
         ".aw-conflict-{}",
@@ -545,7 +545,12 @@ fn interrupted_reclaim_is_finished_by_the_next_recovery() {
         .find(|path| is_staging(path))
         .expect("a named staging file");
     let original = staged.file_name().unwrap().to_string_lossy().into_owned();
-    let scratch = workspace.join(format!(".aw-conflict-reclaim-{original}"));
+    let identity = std::fs::metadata(&staged).unwrap();
+    let scratch = workspace.join(format!(
+        ".aw-conflict-reclaim-{}-{}-{original}",
+        std::os::unix::fs::MetadataExt::dev(&identity),
+        std::os::unix::fs::MetadataExt::ino(&identity),
+    ));
     std::fs::rename(&staged, &scratch).unwrap();
 
     let report = fixture.recover();
@@ -572,7 +577,12 @@ fn reclaim_scratch_keeps_both_sides_when_the_original_name_is_taken() {
         .find(|path| is_staging(path))
         .expect("a named staging file");
     let original = staged.file_name().unwrap().to_string_lossy().into_owned();
-    let scratch = workspace.join(format!(".aw-conflict-reclaim-{original}"));
+    let identity = std::fs::metadata(&staged).unwrap();
+    let scratch = workspace.join(format!(
+        ".aw-conflict-reclaim-{}-{}-{original}",
+        std::os::unix::fs::MetadataExt::dev(&identity),
+        std::os::unix::fs::MetadataExt::ino(&identity),
+    ));
     std::fs::rename(&staged, &scratch).unwrap();
     std::fs::write(&staged, b"foreign bytes\n").unwrap();
 

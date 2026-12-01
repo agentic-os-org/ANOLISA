@@ -99,12 +99,26 @@ pub(in crate::store::transaction) fn clear_workspace(
     recorded: &str,
     expected: Option<(u64, u64)>,
 ) -> Result<bool> {
-    restore_scratch(directory, workspace)?;
     let actual = identity_of(directory)?;
     if expected.is_some_and(|(dev, ino)| (actual.dev, actual.ino) != (dev, ino)) {
-        // A different directory sits at the path now; keep it.
+        // A different directory sits at the path now; keep it and its entries.
         return Ok(false);
     }
+    let first = entries_in(directory, workspace)?;
+    let owned = first.is_empty()
+        || first.iter().any(|entry| {
+            entry.file_name().is_some_and(|name| {
+                workspace_marker_nonce(name)
+                    .is_some_and(|nonce| workspace_nonce_matches(recorded, &nonce))
+            })
+        });
+    if !owned {
+        // The marker is the ownership proof; without it the workspace stays.
+        return Ok(false);
+    }
+    // Ownership is established before any entry is renamed, so an interrupted
+    // restore can only put back names this transaction generates.
+    restore_scratch(directory, workspace, owner)?;
     let entries = entries_in(directory, workspace)?;
     if entries.is_empty() {
         // A crash may interrupt cleanup after the marker is retired; an empty
@@ -122,7 +136,7 @@ pub(in crate::store::transaction) fn clear_workspace(
             let Some(identity) = identity_at(directory, &name)? else {
                 return Ok(false);
             };
-            if conflicted(directory, &name)? {
+            if conflicted(directory, workspace, &name)? {
                 // A recorded conflict means the name belongs to a replacement;
                 // the workspace keeps its evidence and recovery reports it.
                 return Ok(false);
@@ -219,6 +233,20 @@ mod tests {
         )
         .unwrap());
         assert!(!workspace.exists());
+    }
+
+    #[test]
+    fn clear_workspace_does_not_restore_scratch_in_an_unowned_workspace() {
+        let (_root, workspace) = workspace_directory();
+        let scratch = workspace.join(".aw-conflict-reclaim-1-2-.aw-staging-txn-1-0");
+        std::fs::write(&scratch, b"foreign").expect("scratch");
+        let directory = std::fs::File::open(&workspace).expect("workspace");
+        assert!(!clear_workspace(&directory, &workspace, "txn", &"2".repeat(64), None).unwrap());
+        assert!(
+            scratch.exists(),
+            "an unowned workspace must keep every name"
+        );
+        assert!(!workspace.join(".aw-staging-txn-1-0").exists());
     }
 
     #[test]
