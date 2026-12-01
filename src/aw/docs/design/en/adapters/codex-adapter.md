@@ -72,8 +72,10 @@ needs an independently verified result-delivery boundary.
 In the cooperative credential configuration the controller removes its native
 Bash PostToolUse and runs its live secret scrubber at its authenticated Responses
 gateway. AW's PostToolUse sees the original and applies its admitted PII policy
-first. The gateway checks each explicit textual tool result in the outgoing
-request and gives the redacted request to the upstream sender or Chat translator.
+first. The gateway scrubs each string result and each text block in a tool
+output array. Inline images require explicit gateway opt-in. When enabled, the
+gateway validates their fields, encoding and file signatures before passing
+the checked request to the upstream sender or Chat translator.
 A rejected gateway check prevents that upstream send. AW Hook audit and the
 gateway's scanned/changed counts cover different stages. Shell
 `aggregatedOutput` and MCP `item/completed.result` are captured before the Hook.

@@ -144,8 +144,14 @@ return forwardCodexResponses(payload, text => redactor.text(text), (checked, cou
 });
 ```
 
-回调取得已检查的请求及工具结果扫描数、变更数。遇到未知输入项、结构化工具输出、
-间接引用的会话或脱敏器故障时，网关停止转发并向 Codex 返回错误。AW Provider 在网关脱敏前接收原始工具结果。凭证 PreToolUse
+网关逐一脱敏字符串工具结果及结果数组中的每个 `input_text` 块。`scanned` 统计扫描的
+字符串数，`changed` 统计发生改写的字符串数。默认情况下，遇到 `input_image` 块会终止
+整次转发。需要放行内联图片时，将 `{ allowImageOutput: true }` 作为第四个参数传入。
+网关校验字段、base64 编码和 PNG、JPEG 或 WebP 文件签名，随后原样转发图像字节及其
+内嵌元数据。混合数组保留原顺序。两种结果的可选字段 `id` 和 `call_id` 都须为字符串，
+`status` 如有提供，取值须为 `in_progress`、`completed` 或 `incomplete`。遇到远程图片 URL、文件引用、
+未知结果块类型或字段、间接会话引用或脱敏器故障时，网关应终止整次转发并向 Codex 返回错误。
+AW Provider 在网关脱敏前接收原始工具结果。凭证 PreToolUse
 只能按允许原生改写输入的策略预装并完成信任，必需的 AW 输入检查会拒绝这个并行 Hook。
 Shell 的 `aggregatedOutput`、MCP 的 `item/completed.result`、转录和通知消费者均可能在
 模型出口前获得原文，需要在各自存储或导出的位置处理。
