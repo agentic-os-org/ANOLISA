@@ -4295,11 +4295,13 @@
             "-m",
             "unittest",
             "-v",
-            "sdk/python-adapters/qwenpaw/tests/test_qwenpaw_tid_carrier.py"
+            "sdk/python-adapters/qwenpaw/tests/test_qwenpaw_tid_carrier.py",
+            "sdk/python-adapters/qwenpaw/tests/test_qwenpaw_tid_streams.py",
+            "sdk/python-adapters/qwenpaw/tests/test_qwenpaw_tid_dispatch.py"
           ],
           "timeout_seconds": 180,
           "report": "unittest",
-          "tests": 2
+          "tests": 4
         },
         {
           "name": "middleware",
