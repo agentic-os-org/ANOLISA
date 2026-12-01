@@ -824,6 +824,7 @@ async fn command_proposals_send_only_command_and_cwd() {
     assert_eq!(candidate["outcome"], "candidate");
     assert_eq!(candidate["policy"], COMMAND_POLICY);
     assert_eq!(candidate["caveats"], json!([COMMAND_CAVEAT]));
+    assert!(candidate.get("summary").is_none());
     assert_eq!(provider.calls.load(Ordering::Relaxed), 1);
     {
         let requests = server.requests.lock().unwrap();
@@ -841,6 +842,18 @@ async fn command_proposals_send_only_command_and_cwd() {
         assert_eq!(params["command"], COMMAND);
         assert_eq!(params["cwd"], cwd.to_str().unwrap());
     }
+    let mut with_summary = output_json(
+        &cli_command(&socket, &directory.0, COMMAND)
+            .arg("--include-summary")
+            .output()
+            .unwrap(),
+        0,
+    );
+    assert_eq!(
+        with_summary.as_object_mut().unwrap().remove("summary"),
+        Some(json!(["file.read /work/report.csv"]))
+    );
+    assert_eq!(with_summary, candidate);
     let text = String::from_utf8(
         cli_command(&socket, &directory.0, COMMAND)
             .args(["--format", "text"])

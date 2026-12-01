@@ -598,7 +598,7 @@ constrain execution.
 
 The Hook checks JSON `outcome`, independently of the exit code:
 
-- `candidate`: show `caveats` and combine Cedar with the launch baseline and
+- `candidate`: combine Cedar with the launch baseline and
   any supplied preset before conversion, invocation validation and path binding.
   Explicit forbids remain effective.
 - An empty candidate requests the baseline plus any explicitly configured preset.
@@ -607,9 +607,16 @@ The Hook checks JSON `outcome`, independently of the exit code:
   block execution without a fixed-permission or unsandboxed fallback. Unknown
   script internals remain caveats and never automatically increase permissions.
 
-Caveats remain complete in the Hook response. The current Cosh native approval
-panel can truncate long caveat lines; this integration does not guarantee that
-their full text is readable in that panel.
+Cosh shows a `Requested permissions` summary with the governance notification
+when the sandbox does not ask for native approval. The summary shows paths,
+programs, explicit forbids, and supported write-operation and working-directory
+conditions from the candidate. Paths under the command's working directory
+appear relative to it. If the summary cannot represent the candidate, the
+notification reports that the summary is unavailable. The sandbox approval
+prompt shows the final command and the PDP confirmation requirements. For a
+separate diagnostic invocation, use `--format cedar` with
+[`agent-sec-cli intent propose-command`](policy-cli.md) to inspect its Cedar and
+caveats.
 
 Candidates are requests, never PAP writes. PDP determines `effective_permissions`
 from the active policy set, bounded by the requested permissions. The Cedar mapping
