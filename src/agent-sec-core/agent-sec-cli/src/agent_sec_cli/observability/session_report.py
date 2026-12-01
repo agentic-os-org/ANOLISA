@@ -95,21 +95,18 @@ def build_session_report(
         security_hint = "security-events DB not found"
     else:
         try:
-            candidates = sec_reader.query_correlation_candidates(
+            verdicts = sec_reader.count_by_category_and_result(
                 session_id=session_id,
                 categories=_ALL_CATEGORIES,
             )
-            for c in candidates:
-                ev = c.event
-                cat = ev.category
-                result = ev.result
-                if cat not in security:
-                    security[cat] = {}
-                security[cat][result] = security[cat].get(result, 0) + 1
+        except Exception:
+            verdicts = None
+        if verdicts is None:
+            security_hint = "failed to query security events"
+        else:
+            security = verdicts
             if not security:
                 security_hint = "security hooks may not pass session_id yet"
-        except Exception:
-            security_hint = "failed to query security events"
 
     return SessionReport(
         session_id=session_id,

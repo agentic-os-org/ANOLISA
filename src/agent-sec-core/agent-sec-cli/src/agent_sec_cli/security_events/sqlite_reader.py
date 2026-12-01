@@ -100,6 +100,18 @@ class SqliteEventReader:
             until_epoch=until_epoch,
         )
 
+    def count_by_category_and_result(
+        self,
+        *,
+        session_id: str,
+        categories: tuple[str, ...] | list[str],
+    ) -> dict[str, dict[str, int]] | None:
+        """Count one session's security events grouped by category and result."""
+        return self._repository.count_by_category_and_result(
+            session_id=session_id,
+            categories=categories,
+        )
+
     def count(
         self,
         event_type: str | None = None,

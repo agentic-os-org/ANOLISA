@@ -923,6 +923,113 @@ class TestCorrelationCandidateQuery:
         )
 
 
+def _make_session_event(
+    *,
+    event_id: str,
+    category: str,
+    result: str,
+    session_id: str,
+) -> SecurityEvent:
+    return SecurityEvent(
+        event_id=event_id,
+        event_type=f"{category}_event",
+        category=category,
+        result=result,
+        session_id=session_id,
+        details={"event_id": event_id},
+    )
+
+
+class TestCountByCategoryAndResult:
+    """Tests for the session-wide category/result aggregation."""
+
+    def test_groups_and_scopes_to_session_and_categories(
+        self, writer: SqliteEventWriter, reader: SqliteEventReader
+    ) -> None:
+        for event in (
+            _make_session_event(
+                event_id="cs-ok-1",
+                category="code_scan",
+                result="succeeded",
+                session_id="session-1",
+            ),
+            _make_session_event(
+                event_id="cs-ok-2",
+                category="code_scan",
+                result="succeeded",
+                session_id="session-1",
+            ),
+            _make_session_event(
+                event_id="cs-fail",
+                category="code_scan",
+                result="failed",
+                session_id="session-1",
+            ),
+            _make_session_event(
+                event_id="ps-ok",
+                category="prompt_scan",
+                result="succeeded",
+                session_id="session-1",
+            ),
+            _make_session_event(
+                event_id="sandbox-ok",
+                category="sandbox",
+                result="succeeded",
+                session_id="session-1",
+            ),
+            _make_session_event(
+                event_id="other-session",
+                category="code_scan",
+                result="failed",
+                session_id="session-2",
+            ),
+        ):
+            writer.write(event)
+        writer.close()
+
+        verdicts = reader.count_by_category_and_result(
+            session_id="session-1",
+            categories=("code_scan", "prompt_scan"),
+        )
+
+        assert verdicts == {
+            "code_scan": {"failed": 1, "succeeded": 2},
+            "prompt_scan": {"succeeded": 1},
+        }
+
+    def test_returns_empty_for_no_categories(
+        self, writer: SqliteEventWriter, reader: SqliteEventReader
+    ) -> None:
+        writer.write(
+            _make_session_event(
+                event_id="cs-ok",
+                category="code_scan",
+                result="succeeded",
+                session_id="session-1",
+            )
+        )
+        writer.close()
+
+        assert (
+            reader.count_by_category_and_result(
+                session_id="session-1",
+                categories=(),
+            )
+            == {}
+        )
+
+    def test_returns_empty_when_schema_unavailable(self, tmp_path: Path) -> None:
+        reader = SqliteEventReader(path=str(tmp_path / "missing.db"))
+
+        assert (
+            reader.count_by_category_and_result(
+                session_id="session-1",
+                categories=("code_scan",),
+            )
+            == {}
+        )
+
+
 class TestVerdictSqlFilter:
     """Tests for SQL-backed verdict filtering."""
 
