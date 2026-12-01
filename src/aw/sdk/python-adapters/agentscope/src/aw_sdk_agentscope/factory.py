@@ -23,6 +23,7 @@ from aw_sdk._agentscope_reply import (
     model_calls,
     owned_reply_stream,
     park_calls,
+    require_open_reply,
     resume_calls,
     tool_arguments,
 )
@@ -55,7 +56,7 @@ class _Approvals(MiddlewareBase):
         self.tool_cwd = tool_cwd
         self.instance = None
         self.task = None
-        self.busy = False
+        self.reply_task = None
         self.allowed = {}
         self.dispatched = set()
         self.model_calls = {}
@@ -69,6 +70,7 @@ class _Approvals(MiddlewareBase):
         return any(_selected(hook, name) for hook in self.hooks(event))
 
     async def on_model_call(self, agent, input_kwargs, next_handler):
+        await require_open_reply(self.reply_task)
         self.model_calls.clear()
         _require_raw_model(input_kwargs["current_model"])
         response = await next_handler()
@@ -168,12 +170,12 @@ class _Approvals(MiddlewareBase):
         return []
 
     async def on_reply(self, agent, input_kwargs, next_handler):
-        if self.busy:
+        if self.reply_task is not None:
             raise AwError("agentscope_reply_in_progress")
         inputs = input_kwargs["inputs"]
         self.model_calls = resume_calls(agent, inputs, self.parked)
         self.parked = None
-        self.busy = True
+        self.reply_task = asyncio.current_task()
         try:
             self.task = await self.instance.task()
             await self.task.watch_scope()
@@ -239,7 +241,7 @@ class _Approvals(MiddlewareBase):
                 self.allowed.clear()
                 self.dispatched.clear()
                 self.model_calls.clear()
-                self.busy = False
+                self.reply_task = None
 
     async def on_check_permission(self, agent, input_kwargs, next_handler):
         decision = await next_handler()
@@ -265,6 +267,7 @@ class _Approvals(MiddlewareBase):
         return decision
 
     async def on_acting(self, agent, input_kwargs, next_handler):
+        await require_open_reply(self.reply_task)
         call = input_kwargs["tool_call"]
         expected = self.confirmed.get()
         self.confirmed.set(None)

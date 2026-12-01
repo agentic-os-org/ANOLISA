@@ -85,6 +85,19 @@ fn semantic_sdk(source_id: &str) -> RouteOptions<'_> {
     }
 }
 
+const QWENPAW_APP: ResidentDialect = ResidentDialect {
+    adapter: "qwenpaw",
+    entrypoint: Some("app"),
+    options: Some(|_| super::qwenpaw::route_options(true)),
+    project_after_validation: false,
+    validate: Some(super::qwenpaw::validate_approvals),
+    budget_errors: (
+        "invalid native event budget",
+        "QwenPaw native event budgets must be 1..55000 ms",
+        "QwenPaw native event budgets must be integer milliseconds in 1..55000 ms",
+    ),
+};
+
 const RESIDENT_DIALECTS: &[ResidentDialect] = &[
     ResidentDialect {
         adapter: "qoder-sdk",
@@ -118,17 +131,11 @@ const RESIDENT_DIALECTS: &[ResidentDialect] = &[
         validate: Some(super::sdk::validate_capabilities),
         budget_errors: SDK_BUDGET_ERRORS,
     },
+    QWENPAW_APP,
     ResidentDialect {
-        adapter: "qwenpaw",
-        entrypoint: Some("app"),
-        options: Some(|_| super::qwenpaw::route_options(true)),
-        project_after_validation: false,
-        validate: None,
-        budget_errors: (
-            "invalid native event budget",
-            "QwenPaw native event budgets must be 1..55000 ms",
-            "QwenPaw native event budgets must be integer milliseconds in 1..55000 ms",
-        ),
+        entrypoint: Some("app-tool-approvals"),
+        options: Some(super::qwenpaw::approval_routes),
+        ..QWENPAW_APP
     },
     ResidentDialect {
         adapter: "agentscope",

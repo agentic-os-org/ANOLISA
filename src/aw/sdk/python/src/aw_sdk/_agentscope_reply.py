@@ -30,34 +30,44 @@ def model_calls(blocks):
     return calls
 
 
-_unfinished_drivers = set()
+_closing_drivers = set()
+
+
+async def require_open_reply(driver):
+    """A native tool may consume cancellation while its reply is draining."""
+    if driver in _closing_drivers:
+        # Deliver any pending Task.cancel() here. Otherwise a second cancellation
+        # could interrupt Scope release after the native loop handles this one.
+        await asyncio.sleep(0)
+        raise asyncio.CancelledError
 
 
 async def owned_reply_stream(stream, agent):
     """Keep the native reply in one task through its cancellation and finalizers."""
     demand = asyncio.Event()
     output = asyncio.Queue(maxsize=1)
-    closing = advancing = interrupt = False
+    advancing = interrupt = False
 
     async def drive():
         nonlocal advancing, interrupt
+        owner = asyncio.current_task()
         try:
             while True:
-                if not closing:
+                if owner not in _closing_drivers:
                     await demand.wait()
                     demand.clear()
                 if interrupt:
-                    asyncio.current_task().cancel()
+                    owner.cancel()
                     interrupt = False
                 advancing = True
                 try:
                     item = await anext(stream)
                 finally:
                     advancing = False
-                if not closing:
+                if owner not in _closing_drivers:
                     output.put_nowait((item, None))
         except BaseException as error:
-            if not closing:
+            if owner not in _closing_drivers:
                 output.put_nowait((None, error))
             elif not isinstance(error, (asyncio.CancelledError, StopAsyncIteration)):
                 raise
@@ -75,8 +85,9 @@ async def owned_reply_stream(stream, agent):
                 raise error
             yield item
     finally:
-        closing = True
         if not driver.done():
+            _closing_drivers.add(driver)
+            driver.add_done_callback(_closing_drivers.discard)
             if advancing:
                 driver.cancel()
             elif not agent.state.has_awaiting_tool_calls(agent.name) or any(
@@ -100,8 +111,6 @@ async def owned_reply_stream(stream, agent):
                 interrupted = error
                 continue
             if pending:
-                _unfinished_drivers.add(driver)
-                driver.add_done_callback(_unfinished_drivers.discard)
                 raise AwError("agentscope_stream_cleanup_timeout")
         if not driver.cancelled():
             driver.result()

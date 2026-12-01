@@ -1344,6 +1344,10 @@
       "target": "aw-adapter/lib/aw_adapter",
       "test": "adapters::deepseek::tests::single_use_approval_requires_the_pinned_cordis_profile"
     },
+    "qwenpaw-tool-approvals": {
+      "target": "aw-adapter/lib/aw_adapter",
+      "test": "adapters::qwenpaw::approvals::tests::ask_requires_the_pinned_application_presenter_profile"
+    },
     "deepseek-harness-lifecycle-hooks": {
       "target": "aw-adapter/lib/aw_adapter",
       "test": "adapters::deepseek::tests::lifecycle_preserves_the_committed_turn_reason"
@@ -1964,6 +1968,14 @@
       ]
     },
     "qwenpaw": {
+      "approval_profiles": {
+        "qwenpaw-tool-approvals": {
+          "version": "2.2.2.post1 / AgentScope 2.0.10",
+          "tool": "Toolkit / MCP Driver",
+          "events": ["permission.request", "tool.before"],
+          "cases": ["qwenpaw-tool-approvals"]
+        }
+      },
       "events": {
         "session.start": {
           "observe": [
