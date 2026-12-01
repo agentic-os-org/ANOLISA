@@ -517,21 +517,24 @@ impl Analyzer {
             return results;
         }
 
-        let is_responses_sub_endpoint = match result {
+        let is_non_inference_operation = match result {
             AggregatedResult::HttpComplete(pair) | AggregatedResult::SseComplete(pair) => {
-                crate::parser::llm::is_responses_sub_endpoint(&pair.request.path)
+                crate::parser::llm::is_non_inference_operation(
+                    &pair.request.method,
+                    &pair.request.path,
+                )
             }
             AggregatedResult::RequestOnly { request, .. } => {
-                crate::parser::llm::is_responses_sub_endpoint(&request.path)
+                crate::parser::llm::is_non_inference_operation(&request.method, &request.path)
             }
             AggregatedResult::Http2StreamComplete(stream) => {
-                crate::parser::llm::is_responses_sub_endpoint(&stream.path())
+                crate::parser::llm::is_non_inference_operation(&stream.method(), &stream.path())
             }
             _ => false,
         };
 
         // 2. Token analysis - extract from SSE events or non-streaming JSON body
-        let mut token_result = if is_responses_sub_endpoint {
+        let mut token_result = if is_non_inference_operation {
             None
         } else {
             match result {
@@ -586,13 +589,15 @@ impl Analyzer {
         // }
 
         // 3. Message analysis - parse LLM API request/response bodies
-        if let Some(msg_result) = self.extract_message_from_http(result) {
-            results.push(msg_result);
+        if !is_non_inference_operation {
+            if let Some(msg_result) = self.extract_message_from_http(result) {
+                results.push(msg_result);
+            }
         }
 
         // 4. HTTP data export - extract raw HTTP request/response data
         if let Some(http_record) = self.extract_http_record(result) {
-            if !is_responses_sub_endpoint && token_result.is_none() && http_record.is_sse {
+            if !is_non_inference_operation && token_result.is_none() && http_record.is_sse {
                 if let Some(body) = &http_record.response_body {
                     // An HTTP/2 SSE body has no `ParsedSseEvent`s, so the h2
                     // path never reaches `extract_token_from_sse`; this array is
@@ -670,7 +675,7 @@ impl Analyzer {
 
         if let Some(record) = token_result {
             results.push(AnalysisResult::Token(record));
-        } else if !is_responses_sub_endpoint {
+        } else if !is_non_inference_operation {
             // Fallback: manually compute tokens using get_global_tokenizer
             if let Some(record) = self.compute_tokens_manually(result) {
                 results.push(AnalysisResult::Token(record));
