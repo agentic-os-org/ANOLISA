@@ -40,6 +40,9 @@ impl GenAIBuilder {
 
         // Need at least the HTTP context to build LLMCall
         let http = http_record?;
+        if crate::parser::llm::is_non_inference_operation(&http.method, &http.path) {
+            return None;
+        }
         let context = results.iter().find_map(|result| match result {
             AnalysisResult::HttpContext(context) => Some(context),
             _ => None,
