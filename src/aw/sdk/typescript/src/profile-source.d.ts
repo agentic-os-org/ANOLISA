@@ -23,7 +23,7 @@ export interface ProfileTarget {
   call: ProfileCallShape;
   hooks: Readonly<Record<string, ProfileHook>>;
   fields: Readonly<Record<string, ProfileFieldBinding>>;
-  code_sha256?: string;
+  code_sha256?: string | Readonly<Record<string, string>>;
   stream?: { buffer: boolean; max_items: number; max_bytes: number };
 }
 export interface InstrumentationProfile {

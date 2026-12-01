@@ -5,7 +5,7 @@
   "runtime": "python",
   "package": {
     "name": "mcp",
-    "versions": "==2.3.0"
+    "versions": ">=1.26.0,<=2.3.0"
   },
   "targets": [
     {
@@ -13,7 +13,12 @@
       "module": "mcp.client.session",
       "qualname": "ClientSession.call_tool",
       "call": "async",
-      "code_sha256": "64b64918a788c0382ea1d8519e9c809b1f7d53507f6f5ca26887cd48a745b3f1",
+      "code_sha256": {
+        "1.26.0": "a004e165cbf1639c79cc0e449d19ad1865fc1aba04148b65993e697b821a9649",
+        "1.29.1": "a004e165cbf1639c79cc0e449d19ad1865fc1aba04148b65993e697b821a9649",
+        "1.30.0": "a004e165cbf1639c79cc0e449d19ad1865fc1aba04148b65993e697b821a9649",
+        "2.3.0": "64b64918a788c0382ea1d8519e9c809b1f7d53507f6f5ca26887cd48a745b3f1"
+      },
       "hooks": {
         "tool.before": {
           "mode": "control",

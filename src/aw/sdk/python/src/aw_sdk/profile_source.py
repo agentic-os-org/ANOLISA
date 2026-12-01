@@ -17,9 +17,9 @@ from typing import Any, Callable, TypeVar
 from aw_sdk._profile_call import Invocation, SessionIdentity, build_wrapper
 from aw_sdk._profile_eval import (
     CallFields,
+    bind_release,
     compile_hooks,
     parse_profile,
-    version_matches,
 )
 from aw_sdk._profile_patch import (
     Patch,
@@ -87,8 +87,7 @@ class ProfileSource:
                 installed = version(package["name"])
             except PackageNotFoundError as error:
                 raise AwError("source_probe_package_missing") from error
-            if not version_matches(installed, package["versions"]):
-                raise AwError("source_probe_package_mismatch")
+            bind_release(document, installed)
         if availability not in ("required", "native_fallback"):
             raise AwError("availability_required")
         self._availability = availability

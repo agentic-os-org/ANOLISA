@@ -90,6 +90,21 @@ class ProfileContractTests(unittest.TestCase):
             ):
                 parse_profile(vector["document"])
 
+    def test_invalid_release_fingerprints(self) -> None:
+        digest = "a" * 64
+        for pins in (
+            {},
+            {"1.*": digest},
+            {"1.0": "short"},
+            {"1.0\n": digest},
+            {"1" * 129: digest},
+            {str(i): digest for i in range(33)},
+        ):
+            with self.subTest(pins=pins), self.assertRaisesRegex(
+                AwError, "source_profile_invalid"
+            ):
+                parse_profile(document(target(code_sha256=pins)))
+
     def test_json_limits_and_unknown_fields(self) -> None:
         data = document(target())
         encoded = json.dumps(data).encode()

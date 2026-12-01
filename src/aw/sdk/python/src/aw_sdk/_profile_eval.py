@@ -256,8 +256,21 @@ def _validate_target(target: Any, custom: bool) -> None:
             "stream requires buffering",
         )
     if custom or "code_sha256" in target:
+        fingerprint = target.get("code_sha256")
+        if isinstance(fingerprint, dict):
+            require(1 <= len(fingerprint) <= 32, "invalid release fingerprint count")
+            require(
+                all(
+                    _matches(key, r"[0-9]+(?:\.[0-9]+){0,3}", 128)
+                    for key in fingerprint
+                ),
+                "invalid fingerprint release",
+            )
+            digests = fingerprint.values()
+        else:
+            digests = [fingerprint]
         require(
-            _matches(target.get("code_sha256"), r"[0-9a-f]{64}", 64),
+            all(_matches(digest, r"[0-9a-f]{64}", 64) for digest in digests),
             "invalid code fingerprint",
         )
 
@@ -402,6 +415,18 @@ def version_matches(installed: str, versions: str) -> bool:
     except ValueError:
         return False
     return True
+
+
+def bind_release(document: dict, installed: str) -> None:
+    """Resolve the private parsed targets before probing loaded or deferred seams."""
+    if not version_matches(installed, document["package"]["versions"]):
+        raise AwError("source_probe_package_mismatch")
+    for target in document["targets"]:
+        pins = target.get("code_sha256")
+        if isinstance(pins, dict):
+            if installed not in pins:
+                raise AwError("source_probe_package_mismatch")
+            target["code_sha256"] = pins[installed]
 
 
 def _read(value: Any, segment: str) -> Any:
