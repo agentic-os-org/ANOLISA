@@ -1172,9 +1172,13 @@ impl GenAIBuilder {
     /// `candidates[].content.parts[].text`, calls as whole
     /// `parts[].functionCall` objects (not deltas), thinking as parts marked
     /// `thought: true`, and only the terminal chunk carries a non-empty
-    /// `candidates[].finishReason`. `usageMetadata` rides the terminal chunk
-    /// but is a token concern, not a message part. Returns `None` when no
-    /// chunk is Gemini-shaped so the remaining mergers still run.
+    /// `candidates[].finishReason`. When a prompt is rejected by a safety
+    /// policy before generation, Gemini omits `candidates` and reports
+    /// `promptFeedback.blockReason`; safety-class block reasons are surfaced
+    /// as `finish_reason` just like `GeminiParser::aggregate_sse_chunks`.
+    /// `usageMetadata` rides the terminal chunk but is a token concern, not a
+    /// message part. Returns `None` when no chunk is Gemini-shaped so the
+    /// remaining mergers still run.
     pub(super) fn merge_gemini_sse_chunks(
         chunks: &[serde_json::Value],
     ) -> Option<(Vec<MessagePart>, Option<String>)> {
@@ -1182,6 +1186,7 @@ impl GenAIBuilder {
         let mut reasoning_buf = String::new();
         let mut tool_calls: Vec<MessagePart> = Vec::new();
         let mut finish_reason: Option<String> = None;
+        let mut prompt_block: Option<String> = None;
         let mut saw_gemini = false;
         // Gemini repeats a candidate's parts, calls included, as whole objects
         // in every chunk. A call is identified by its candidate and part
@@ -1190,6 +1195,12 @@ impl GenAIBuilder {
         let mut call_slots: HashMap<(usize, usize), usize> = HashMap::new();
 
         for chunk in chunks {
+            if let Some(reason) =
+                crate::analyzer::message::gemini::safety_prompt_block_reason(chunk)
+            {
+                saw_gemini = true;
+                prompt_block = Some(reason.to_string());
+            }
             let Some(candidates) = chunk
                 .get("candidates")
                 .and_then(serde_json::Value::as_array)
@@ -1257,6 +1268,9 @@ impl GenAIBuilder {
             parts.push(MessagePart::Text { content: text_buf });
         }
         parts.extend(tool_calls);
+        if parts.is_empty() && finish_reason.is_none() {
+            finish_reason = prompt_block;
+        }
         Some((parts, finish_reason))
     }
 
@@ -2949,6 +2963,47 @@ mod tests {
     fn test_merge_gemini_sse_chunks_ignores_foreign_shapes() {
         let chunks = vec![serde_json::json!({"output": {"text": "dashscope"}})];
         assert!(GenAIBuilder::merge_gemini_sse_chunks(&chunks).is_none());
+    }
+
+    /// A Gemini prompt blocked by a safety filter carries no candidates and
+    /// reports `promptFeedback.blockReason`. The SSE fallback merger must
+    /// surface safety-class block reasons just like `GeminiParser`, ignore
+    /// non-safety reasons, and never let `promptFeedback` override a real
+    /// candidate answer or candidate `finishReason`.
+    #[test]
+    fn test_merge_gemini_sse_chunks_surfaces_safety_prompt_block_reason() {
+        let body = r#"[{"promptFeedback":{"blockReason":"SAFETY"}}]"#;
+        let (parts, finish) = GenAIBuilder::extract_parts_from_sse_body(body)
+            .expect("safety prompt block must be preserved");
+        assert!(parts.is_empty());
+        assert_eq!(finish.as_deref(), Some("SAFETY"));
+
+        // Empty `candidates` array alongside `promptFeedback` must also surface
+        // the safety block reason.
+        let with_empty_candidates =
+            r#"[{"candidates":[],"promptFeedback":{"blockReason":"PROHIBITED_CONTENT"}}]"#;
+        let (parts, finish) = GenAIBuilder::extract_parts_from_sse_body(with_empty_candidates)
+            .expect("empty candidates with safety block must preserve block reason");
+        assert!(parts.is_empty());
+        assert_eq!(finish.as_deref(), Some("PROHIBITED_CONTENT"));
+
+        // Non-safety block reasons (`OTHER`, `BLOCK_REASON_UNSPECIFIED`) must
+        // not fabricate a finish reason.
+        let other = vec![serde_json::json!({"promptFeedback": {"blockReason": "OTHER"}})];
+        assert!(GenAIBuilder::merge_gemini_sse_chunks(&other).is_none());
+        let unspecified = vec![
+            serde_json::json!({"promptFeedback": {"blockReason": "BLOCK_REASON_UNSPECIFIED"}}),
+        ];
+        assert!(GenAIBuilder::merge_gemini_sse_chunks(&unspecified).is_none());
+
+        // Candidate content and candidate `finishReason` win over `promptFeedback`.
+        let with_candidate = r#"[
+            {"promptFeedback":{"blockReason":"SAFETY"}},
+            {"candidates":[{"content":{"role":"model","parts":[{"text":"allowed"}]},"finishReason":"STOP","index":0}]}
+        ]"#;
+        let (parts, finish) = GenAIBuilder::extract_parts_from_sse_body(with_candidate).unwrap();
+        assert!(matches!(&parts[0], MessagePart::Text { content } if content == "allowed"));
+        assert_eq!(finish.as_deref(), Some("STOP"));
     }
 
     /// Mixed protocol bodies cannot happen (one stream is one protocol), but a

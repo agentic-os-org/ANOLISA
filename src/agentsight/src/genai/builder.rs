@@ -458,11 +458,14 @@ impl GenAIBuilder {
             .and_then(|params| serde_json::from_str::<serde_json::Value>(params).ok());
         let llm_body = decoded_llm_body.as_ref().or(body_for_fields);
 
-        // Determine if streaming
+        // Determine if streaming. Gemini declares streaming in the URL action
+        // (`:streamGenerateContent`) rather than a body `stream` flag, so check
+        // the path when the body leaves streaming unset or false.
         let is_sse = llm_body
             .and_then(|v| v.get("stream"))
             .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+            .unwrap_or(false)
+            || crate::analyzer::message::MessageParser::is_gemini_streaming_path(&request.path);
 
         // Parse messages from body to extract user_query / input_messages /
         // system_instructions / first_user_text / last_user_text。session_id 与
@@ -548,12 +551,13 @@ impl GenAIBuilder {
         let call_kind =
             super::helpers::classify_call_kind_from_raw(&system_instructions, &first_user_text);
 
-        // Extract model from the request body. A Qoder gateway request has no
-        // top-level `model`: it names the model under `model_config`, the same
-        // two fields `QoderCliParser::parse_request` reads. Filter each
-        // candidate for empty text before falling back, so a Qoder body with
-        // `model: ""` and a real `key` still resolves to `key` like the live
-        // parser does.
+        // Extract model from the request body, falling back to the URL path for
+        // Gemini (`POST /v1beta/models/{model}:generateContent` /
+        // `:streamGenerateContent`). A Qoder gateway request has no top-level
+        // `model`: it names the model under `model_config`, the same two fields
+        // `QoderCliParser::parse_request` reads. Filter each candidate for empty
+        // text before falling back, so a Qoder body with `model: ""` and a real
+        // `key` still resolves to `key` like the live parser does.
         let model = llm_body
             .and_then(|v| {
                 v.get("model")
@@ -574,10 +578,16 @@ impl GenAIBuilder {
                         })
                     })
             })
+            .or_else(|| {
+                crate::analyzer::message::MessageParser::gemini_model_from_path(&request.path)
+            })
             .map(|s| s.to_string());
 
-        // Extract provider from request path
-        let provider = self.extract_provider_from_path(&request.path);
+        // Extract provider from request path, falling back to body inspection
+        // for SysOM POP requests routed through `"/"`.
+        let provider = self
+            .extract_provider_from_path(&request.path)
+            .or_else(|| Self::extract_provider_from_body(&body_str));
 
         // Resolve agent_name: cache → cmdline rule → *process* comm
         // (`<procfs root>/<pid>/comm`). Only if the entry is unreadable do we
@@ -1576,6 +1586,39 @@ mod tests {
     }
 
     #[test]
+    fn test_extract_sse_enrichment_keeps_gemini_prompt_block_reason() {
+        for reason in ["SAFETY", "BLOCKLIST", "PROHIBITED_CONTENT", "IMAGE_SAFETY"] {
+            let events = vec![make_sse_event(&format!(
+                r#"{{"promptFeedback":{{"blockReason":"{reason}"}}}}"#
+            ))];
+            let enrichment = GenAIBuilder::extract_sse_enrichment(&events).expect("enrichment");
+            let messages: Vec<OutputMessage> = serde_json::from_str(
+                enrichment
+                    .output_messages
+                    .as_deref()
+                    .expect("prompt block produces an output message"),
+            )
+            .expect("parsed output messages");
+            assert_eq!(messages.len(), 1);
+            assert!(messages[0].parts.is_empty());
+            assert_eq!(messages[0].finish_reason.as_deref(), Some(reason));
+        }
+
+        // Non-safety block reasons (`OTHER`, `BLOCK_REASON_UNSPECIFIED`) keep
+        // the empty-response behaviour instead of masquerading as a normal stop.
+        for ignored in ["OTHER", "BLOCK_REASON_UNSPECIFIED"] {
+            let events = vec![make_sse_event(&format!(
+                r#"{{"promptFeedback":{{"blockReason":"{ignored}"}}}}"#
+            ))];
+            let enrichment = GenAIBuilder::extract_sse_enrichment(&events).expect("enrichment");
+            assert!(
+                enrichment.output_messages.is_none(),
+                "non-safety block reason {ignored} must not produce an output message"
+            );
+        }
+    }
+
+    #[test]
     fn test_extract_sse_enrichment_extracts_gemini_model_version_and_response_id() {
         let events = vec![make_sse_event(
             r#"{"candidates":[{"content":{"parts":[{"text":"partial answer"}]}}],"modelVersion":"gemini-2.5-flash","responseId":"resp_gemini_123"}"#,
@@ -2114,6 +2157,79 @@ mod tests {
         assert_eq!(messages[3]["content"], r#"{"content":"a body"}"#);
         assert!(messages[2].get("tool_call_id").is_none());
         assert!(messages[3].get("tool_call_id").is_none());
+    }
+
+    #[test]
+    fn test_build_pending_from_request_gemini_extracts_model_and_streaming_from_path() {
+        let builder = GenAIBuilder::new();
+        let body = r#"{
+            "systemInstruction": {"parts": [{"text": "Be concise"}]},
+            "contents": [{"role": "user", "parts": [{"text": "check status"}]}]
+        }"#;
+        let mapper = ResponseSessionMapper::new();
+        let cache = std::collections::HashMap::from([(1_u32, "gemini-cli".to_string())]);
+
+        let stream_req = make_request(
+            "/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
+            body,
+        );
+        let stream_pending = builder
+            .build_pending_from_request(
+                &stream_req,
+                &ConnectionId { pid: 1, ssl_ptr: 2 },
+                &mapper,
+                &cache,
+            )
+            .expect("Gemini streaming request creates a pending row");
+        assert_eq!(stream_pending.model.as_deref(), Some("gemini-2.5-pro"));
+        assert_eq!(stream_pending.provider.as_deref(), Some("gemini"));
+        assert!(
+            stream_pending.is_sse,
+            ":streamGenerateContent must set is_sse even without a body stream flag"
+        );
+        assert_eq!(stream_pending.user_query.as_deref(), Some("check status"));
+        assert!(stream_pending.system_instructions.is_some());
+
+        let non_stream_req = make_request(
+            "/v1/projects/p/locations/us-central1/publishers/google/models/gemini-2.5-flash:generateContent",
+            body,
+        );
+        let non_stream_pending = builder
+            .build_pending_from_request(
+                &non_stream_req,
+                &ConnectionId { pid: 1, ssl_ptr: 3 },
+                &mapper,
+                &cache,
+            )
+            .expect("Vertex Gemini request creates a pending row");
+        assert_eq!(
+            non_stream_pending.model.as_deref(),
+            Some("gemini-2.5-flash")
+        );
+        assert_eq!(non_stream_pending.provider.as_deref(), Some("gemini"));
+        assert!(!non_stream_pending.is_sse);
+    }
+
+    /// SysOM POP requests are routed through `"/"` (identified by
+    /// `llmParamString` in the body rather than the URL path). The pending
+    /// builder must fall back to body-based provider detection so drained
+    /// records persist `provider = "sysom"` instead of NULL.
+    #[test]
+    fn test_build_pending_from_request_sysom_pop_root_path_sets_provider() {
+        let builder = GenAIBuilder::new();
+        let body = r#"{"llmParamString":"{\"model\":\"qwen3-coder-plus\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"diagnose cpu\"}]}"}"#;
+        let req = make_request("/", body);
+        let mapper = ResponseSessionMapper::new();
+        let cache = std::collections::HashMap::new();
+
+        let pending = builder
+            .build_pending_from_request(&req, &ConnectionId { pid: 7, ssl_ptr: 9 }, &mapper, &cache)
+            .expect("SysOM POP request on / creates a pending row");
+
+        assert_eq!(pending.provider.as_deref(), Some("sysom"));
+        assert_eq!(pending.model.as_deref(), Some("qwen3-coder-plus"));
+        assert!(pending.is_sse);
+        assert_eq!(pending.user_query.as_deref(), Some("diagnose cpu"));
     }
 
     /// A SysOM POP request keeps its LLM parameters inside `llmParamString`.
