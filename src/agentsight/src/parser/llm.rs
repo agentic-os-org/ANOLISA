@@ -53,12 +53,24 @@ pub fn is_responses_sub_endpoint(path: &str) -> bool {
     path.contains("/v1/responses/")
 }
 
+/// Stored completion reads, metadata updates and deletion reuse original usage.
+/// An empty method leaves collection classification to the path-only callers.
+pub(crate) fn is_non_inference_operation(method: &str, path: &str) -> bool {
+    let endpoint = path.split('?').next().unwrap_or(path).trim_end_matches('/');
+    is_responses_sub_endpoint(path)
+        || endpoint.contains("/chat/completions/")
+        || (endpoint.ends_with("/chat/completions") && !method.is_empty() && method != "POST")
+}
+
 /// Check if the path indicates an LLM API call.
 ///
 /// Shared by the genai row-creation gate and the analyzer audit gate so the
 /// set of paths that create a row and the set that is audited cannot drift
 /// apart again.
 pub fn is_llm_api_path(path: &str) -> bool {
+    if is_non_inference_operation("", path) {
+        return false;
+    }
     path.contains("/v1/chat/completions")
         || path.contains("/v1/completions")
         // Anthropic's /v1/messages/count_tokens (token counting) and
