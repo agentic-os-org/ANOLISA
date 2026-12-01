@@ -15,11 +15,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(super) struct Qoder;
+pub(super) struct Qoder {
+    pub(super) startup: bool,
+}
 pub(crate) mod reload;
 
 struct Prepared {
     input: LaunchInput,
+    startup: bool,
     settings: Value,
     native: Vec<String>,
     version: String,
@@ -64,6 +67,7 @@ impl Adapter for Qoder {
             format!("could not parse Qoder CLI --version output; expected a bare SemVer such as 1.1.64, got {version:?}: {error}")
         })?;
         Ok(Box::new(Prepared {
+            startup: self.startup,
             input,
             settings,
             native,
@@ -91,7 +95,7 @@ impl Adapter for Qoder {
 impl PreparedLaunch for Prepared {
     fn capabilities(&self) -> Capabilities {
         let mut capabilities = capabilities(&self.native, &self.version);
-        if self.input.options.reloadable {
+        if self.input.options.reloadable && !self.startup {
             capabilities.events.remove("session.start");
             capabilities.events.remove("session.end");
         }

@@ -61,6 +61,11 @@ struct Instance {
     observation: Option<Arc<evidence::Observation>>,
 }
 
+enum EventInput<'a> {
+    Reported(Option<crate::ResultStatus>),
+    Native(Vec<u8>, Option<&'a process::Process>),
+}
+
 struct EventEntry {
     instance_id: String,
     sender: SyncSender<Job>,
@@ -244,8 +249,7 @@ impl Runtime {
         self: &Arc<Self>,
         instance_id: String,
         value: Value,
-        native_input: Option<Vec<u8>>,
-        declared_status: Option<crate::ResultStatus>,
+        input: EventInput,
         deadline: Instant,
         cancelled: Arc<AtomicBool>,
     ) -> Result<Value> {
@@ -258,6 +262,10 @@ impl Runtime {
             .and_then(Option::as_ref)
             .filter(|instance| !instance.closing)
             .ok_or_else(|| rejected("unknown_or_draining_instance"))?;
+        let (native_input, declared_status, peer) = match input {
+            EventInput::Reported(status) => (None, status, None),
+            EventInput::Native(bytes, peer) => (Some(bytes), None, peer),
+        };
         let result_status = if native_input.is_none() {
             facts::reported_result_status(
                 &instance.host.capabilities().adapter,
@@ -267,7 +275,7 @@ impl Runtime {
         } else {
             None
         };
-        let execution = self.event_execution(instance, &instance_id, &value)?;
+        let execution = self.event_execution(instance, &instance_id, &value, peer)?;
         let lifecycle = value["name"]
             .as_str()
             .is_some_and(aw_adapter::callback::lifecycle);
@@ -365,11 +373,15 @@ impl Runtime {
                 state.legacy_used = true;
             }
         }
+        let session_worker = execution
+            .as_ref()
+            .and_then(|claim| claim.session_worker(instance));
         drop(invocation_protocol);
         drop(instances);
         let runtime = Arc::clone(self);
         let thread_key = key.clone();
         let worker = thread::Builder::new().name("aw-event".into()).spawn(move || {
+            let _session_worker = session_worker;
             let automatic = native_input.is_some();
             let association = evidence::association(&host.capabilities().adapter, &value, native_input.as_deref());
             let candidate = value.clone();

@@ -54,6 +54,7 @@ impl Runtime {
             | Operation::FreezeContext { instance_id, .. } => instance_id,
             Operation::ApprovalNext { .. }
             | Operation::ApprovalReply { .. }
+            | Operation::SessionHook { .. }
             | Operation::SdkControl { .. }
             | Operation::Registration { .. }
             | Operation::Status
