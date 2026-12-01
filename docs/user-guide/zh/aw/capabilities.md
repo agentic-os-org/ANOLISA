@@ -51,6 +51,8 @@ JSON 字符串编码。可写路径支持内置字典、列表和元组，只读
 
 > `openclaw-exec-approvals` (2026.9.6) · `exec` · `tool.before / ask`
 
+> `pi-worker-approvals` (0.84.2, 1.3.0, 1.5.2) · `bash` · `tool.before / ask`
+
 > `qoder-bash-approvals` (SDK 1.0.56 / Worker 1.1.78) · `bash` · `permission.request / ask`, `tool.before / ask`
 
 > `deepseek-cordis-approvals` (0.2.1-rc.5) · `bash` · `permission.request / ask`, `tool.before / ask`

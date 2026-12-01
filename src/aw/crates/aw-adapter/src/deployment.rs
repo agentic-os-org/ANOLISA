@@ -203,19 +203,11 @@ const PROFILES: &[ProfileDefinition] = &[
     },
     ProfileDefinition {
         name: "pi-worker-hooks",
-        build: || {
-            // The ceiling includes strict output; an installed release outside the
-            // verified range registers without it and the Service rejects that policy.
-            let mut capabilities = catalog::PI.capabilities("worker-hooks/v1", "sdk");
-            capabilities
-                .failure_actions
-                .insert("tool.after".into(), vec!["withhold_result".into()]);
-            DeploymentProfile {
-                capabilities,
-                requires_service: true,
-                session_start_hint: false,
-            }
-        },
+        build: || pi_worker(false),
+    },
+    ProfileDefinition {
+        name: "pi-worker-approvals",
+        build: || pi_worker(true),
     },
 ];
 
@@ -274,6 +266,32 @@ pub(crate) fn openclaw_exec_approvals() -> DeploymentProfile {
         .entry("tool.before".into())
         .or_default()
         .push("ask".into());
+    DeploymentProfile {
+        capabilities,
+        requires_service: true,
+        session_start_hint: false,
+    }
+}
+
+pub(crate) const PI_APPROVAL_VERSION: &str = "worker-approvals/v1";
+
+fn pi_worker(interactive: bool) -> DeploymentProfile {
+    let version = if interactive {
+        PI_APPROVAL_VERSION
+    } else {
+        "worker-hooks/v1"
+    };
+    let mut capabilities = catalog::PI.capabilities(version, "sdk");
+    capabilities
+        .failure_actions
+        .insert("tool.after".into(), vec!["withhold_result".into()]);
+    if interactive {
+        capabilities
+            .events
+            .entry("tool.before".into())
+            .or_default()
+            .push("ask".into());
+    }
     DeploymentProfile {
         capabilities,
         requires_service: true,

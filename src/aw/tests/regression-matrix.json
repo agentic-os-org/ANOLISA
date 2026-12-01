@@ -56,6 +56,10 @@
     "aw-cli/test/deployment_descriptor"
   ],
   "cases": {
+    "pi-worker-approvals": {
+      "target": "aw-adapter/lib/aw_adapter",
+      "test": "adapters::pi::tests::approval_binds_the_opt_in_profile_and_original_bash_call"
+    },
     "package-doctor-files": {
       "target": "aw-cli/test/inventory",
       "test": "list_keeps_recorded_packages_while_doctor_reports_missing_files"
@@ -1740,6 +1744,14 @@
       ]
     },
     "pi": {
+      "approval_profiles": {
+        "pi-worker-approvals": {
+          "version": "0.84.2, 1.3.0, 1.5.2",
+          "tool": "bash",
+          "events": ["tool.before"],
+          "cases": ["pi-worker-approvals"]
+        }
+      },
       "events": {
         "tool.before": {
           "observe": [

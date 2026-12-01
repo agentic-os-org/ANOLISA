@@ -14,6 +14,12 @@ strict output acceptance covered all 24 published matching SDK pairs from
 Other releases must retain the Agent/AgentSession and tool lifecycle interfaces.
 The native Pi CLI is outside this contract.
 
+The cooperative `pi-worker-approvals` profile verifies streamed and final Responses argument text
+against the model call and Pi's validated arguments. The existing built-in tool
+identity and native permission checks precede the shared Service approval wait.
+The execution Scope checks the call during polling and again before adopting
+a terminal launcher rewrite. See [single-use Bash approvals](../../../../../../docs/developer-guide/en/aw/agents/pi.md#single-use-bash-approvals).
+
 ## Factory and lifecycle
 
 `spec.agents.<target>.argv` is `[node, /absolute/application.mjs, ...arguments]`.
