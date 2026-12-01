@@ -38,12 +38,14 @@ const MAX_RESPONSE_MAP_ENTRIES: usize = 10_000;
 
 /// Regex to match `responseId":"<value>"` or `response_id":"<value>"` in raw text.
 /// Supports both camelCase (used by some agents) and snake_case (used by cosh).
-static RESPONSE_ID_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r#"(?:responseId|response_id)":"([^"]+)"#).unwrap());
+static RESPONSE_ID_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r#"(?:responseId|response_id)"[ \t\r\n]*:[ \t\r\n]*"([^"]+)"#).unwrap()
+});
 
 /// Regex to match Anthropic/Claude Code message id format: `"id":"msg_<uuid>"`.
 /// Only matches values starting with `msg_` to avoid false positives from other "id" fields.
-static ANTHROPIC_MSG_ID_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r#""id":"(msg_[^"]+)"#).unwrap());
+static ANTHROPIC_MSG_ID_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r#""id"[ \t\r\n]*:[ \t\r\n]*"(msg_[^"]+)"#).unwrap());
 
 /// Regex to extract a trailing 36-char UUID from filenames like
 /// `rollout-2026-06-24T20-08-10-019ef987-dbc1-7663-81b0-589cbe5e47e8.jsonl`
@@ -262,6 +264,47 @@ impl ResponseSessionMapper {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_whitespace_preserves_response_session_mapping() {
+        let session = "550e8400-e29b-41d4-a716-446655440000";
+        for (key, response) in [
+            ("responseId", "chatcmpl-camel"),
+            ("response_id", "chatcmpl-snake"),
+            ("id", "msg_anthropic"),
+        ] {
+            for separator in [":", ": ", " \t: \t"] {
+                let mut mapper = ResponseSessionMapper::new();
+                let bytes = format!("{{\"{key}\"{separator}\"{response}\"}}\n").into_bytes();
+                let event = FileWriteEvent {
+                    pid: 4242,
+                    tid: 4242,
+                    uid: 1000,
+                    timestamp_ns: 1,
+                    write_size: bytes.len() as u32,
+                    comm: "fixture".into(),
+                    filename: format!("{session}.jsonl"),
+                    cgroup_id: 0,
+                    buf: bytes,
+                };
+                mapper.process_filewrite(&event);
+                assert_eq!(mapper.get_session_by_pid(4242), Some(session));
+                let later_session = "550e8400-e29b-41d4-a716-446655440001";
+                mapper.process_filewrite(&FileWriteEvent {
+                    filename: format!("{later_session}.jsonl"),
+                    write_size: 3,
+                    buf: b"{}\n".to_vec(),
+                    ..event
+                });
+                assert_eq!(mapper.get_session_by_pid(4242), Some(later_session));
+                assert_eq!(
+                    mapper.get_session_by_response_id(response),
+                    Some(session),
+                    "key={key}, separator={separator:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn test_extract_session_id_simple() {
