@@ -421,7 +421,18 @@ impl GenAIBuilder {
 
         let call_id = self.generate_id();
         let body = request.json_body();
-        let match_body = Self::parsed_request_match_body(request, body.as_ref());
+        // Qoder CLI gateway encodes its request body with a substituted Base64
+        // alphabet, so `json_body` cannot read it. The live analysis path
+        // decodes the wire body through `MessageParser` and hashes that decoded
+        // JSON into the completion's match key. Decode before hashing here too,
+        // otherwise an idle snapshot can never reconcile with the same call's
+        // later completion and both rows remain in SQLite.
+        let decoded_wire_body = crate::analyzer::message::MessageParser::decode_request_body(
+            &request.path,
+            request.body(),
+        );
+        let match_body =
+            Self::parsed_request_match_body(request, body.as_ref().or(decoded_wire_body.as_ref()));
         let pending_match_key = Self::pending_match_key(
             conn_id.pid,
             request.source_event.timestamp_ns,
@@ -430,20 +441,8 @@ impl GenAIBuilder {
             match_body.as_deref(),
         );
 
-        // The Qoder CLI gateway encodes its request body with a substituted
-        // Base64 alphabet, so `json_body` cannot read it. The live analysis
-        // path decodes the wire body through `MessageParser`; the pending
-        // record has to read the same fields or a drained Qoder call loses
-        // its query, model, streaming flag and body session id. The match key
-        // above keeps the raw wire body. For Qoder the completing call hashes
-        // the decoded JSON (`context.request` via `pending_match_key_json`),
-        // so the two keys differ and an idle-drain row is not reconciled with
-        // a later normal completion. This gap predates this change and is left
-        // untouched here.
-        let decoded_wire_body = crate::analyzer::message::MessageParser::decode_request_body(
-            &request.path,
-            request.body(),
-        );
+        // The pending record has to read the same fields or a drained Qoder
+        // call loses its query, model, streaming flag and body session id.
         let body_for_fields = body.as_ref().or(decoded_wire_body.as_ref());
 
         // A SysOM POP request wraps the LLM parameters in a JSON string
@@ -2217,6 +2216,112 @@ mod tests {
         );
         assert!(pending.input_messages.is_some());
         assert!(pending.system_instructions.is_some());
+    }
+
+    #[test]
+    fn qoder_idle_snapshot_is_reconciled_with_its_completion() {
+        let path = "/algo/api/v2/service/pro/sse/agent_chat_generation?Encode=1";
+        let session_id = "00000000-0000-0000-0000-000000000003";
+        let decoded = serde_json::json!({
+            "session_id": session_id,
+            "messages": [{"role": "user", "content": "Find the fixture"}],
+            "model_config": {"model": "fixture-model"},
+            "stream": true
+        });
+        let encoded = qoder_encode(&decoded);
+        let request = make_request(path, &encoded);
+        let builder = GenAIBuilder::new();
+        let mapper = ResponseSessionMapper::new();
+        let cache = std::collections::HashMap::new();
+        let mut idle = builder
+            .build_pending_from_request(
+                &request,
+                &ConnectionId {
+                    pid: 1234,
+                    ssl_ptr: 1,
+                },
+                &mapper,
+                &cache,
+            )
+            .expect("the encoded Qoder request is an LLM call");
+        idle.pending_origin = PendingOrigin::IdleDrain;
+
+        let db_path = std::env::temp_dir().join(format!(
+            "agentsight-qoder-pending-match-{}-{}.db",
+            std::process::id(),
+            idle.start_timestamp_ns
+        ));
+        let _ = std::fs::remove_file(&db_path);
+        let store = crate::storage::sqlite::genai::GenAISqliteStore::new_with_path(
+            &db_path,
+            crate::config::PeriodicStoragePolicy::default(),
+        )
+        .expect("create GenAI store");
+        store.insert_pending(&idle).expect("insert idle snapshot");
+
+        let http = crate::analyzer::HttpRecord {
+            timestamp_ns: request.source_event.timestamp_ns,
+            pid: request.source_event.pid,
+            comm: request.source_event.comm.clone(),
+            method: request.method.clone(),
+            path: request.path.clone(),
+            status_code: 200,
+            request_headers: "{}".to_string(),
+            request_body: Some(encoded),
+            response_headers: "{}".to_string(),
+            response_body: Some(
+                serde_json::json!({
+                    "id": "chatcmpl-qoder-fixture",
+                    "object": "chat.completion",
+                    "model": "fixture-model",
+                    "choices": [{
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "done"},
+                        "finish_reason": "stop"
+                    }],
+                    "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4}
+                })
+                .to_string(),
+            ),
+            duration_ns: 10,
+            first_output_timestamp_ns: None,
+            is_sse: false,
+            sse_event_count: 0,
+        };
+        let context = crate::analyzer::HttpContext::new(true, http, Some(decoded), None);
+        let (output, completion) = builder.build_with_pending(
+            &[crate::analyzer::AnalysisResult::HttpContext(context)],
+            &mapper,
+            &cache,
+        );
+        let completion = completion.expect("build the completing request");
+        let event = output
+            .events
+            .into_iter()
+            .next()
+            .expect("build the completed event");
+        store
+            .insert_pending(&completion)
+            .expect("adopt the idle snapshot");
+        store
+            .complete_pending(&event)
+            .expect("complete the adopted row");
+
+        let rows = store
+            .get_events_by_session(session_id)
+            .expect("query completed session");
+        assert_eq!(
+            rows.len(),
+            1,
+            "one Qoder request must not leave an orphan idle snapshot: {:?}",
+            rows.iter().map(|row| &row.call_id).collect::<Vec<_>>()
+        );
+        assert_eq!(rows[0].status.as_deref(), Some("complete"));
+
+        drop(store);
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
     }
 
     /// Qoder gateway bodies carry `model_config: {"model": "", "key": ...}`
