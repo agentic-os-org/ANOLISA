@@ -39,7 +39,7 @@ remain available for read-only mappings.
 <!-- aw-regression-matrix:start -->
 | Agent | `tool.before` / `observe` | `tool.before` / `block` | `tool.before` / `replace_input` | `tool.after` / `observe` | `tool.after` / `replace_result` | `input.submit` / `observe` | `input.submit` / `block` | `security.violation` / `observe` | `security.violation` / `block` | `session.end` / `observe` | `session.start` / `observe` | `turn.stop` / `observe` | `turn.stop` / `block` |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `agentscope` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | × | × | ✓ | × |
+| `agentscope` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | × | ✓ | ✓ | × |
 | `claude-sdk` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | ✓ | ✓ | ✓ | ✓ |
 | `codex` | ✓ | ✓ | × | ✓ | ✓ | ✓ | ✓ | × | × | × | ✓ | ✓ | × |
 | `deepseek-harness` | ✓ | ✓ | × | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | ✓ | ✓ | × |
@@ -110,7 +110,7 @@ Generated from [tests/regression-matrix.json](../../../../src/aw/tests/regressio
 <!-- aw-hook-coverage:start -->
 | Agent | `session.start` | `input.submit` | `tool.before` | `tool.after` | `permission.request` | `compact.before` | `compact.after` | `subagent.start` | `subagent.stop` | `turn.stop` | `session.end` | `model.before_request` | `security.violation` |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `agentscope` | × | o b | o b ri | o rr | × | × | × | × | × | o | × | × | × |
+| `agentscope` | o | o b | o b ri | o rr | × | × | × | × | × | o | × | × | × |
 | `claude-sdk` | o | o b | o b ri | o rr | × | × | × | × | × | o b | o | × | × |
 | `codex` | o | o b | o b | o rr | × | × | × | × | × | o | × | × | × |
 | `deepseek-harness` | o | o b | o b | o rr | × | × | × | × | × | o | × | × | o b |
@@ -136,7 +136,7 @@ records the outcome of the policy step separately from the native result.
 | Qoder CLI | Ordinary managed launches use native `SessionStart` and `SessionEnd`. The pinned Stop payload lacks a turn ID. Startup attachment and reloadable mode use their existing readiness and drain protocol. |
 | Qoder SDK | Ordinary managed Queries observe native session start and end. The application-owned public-Hook bridge observes session starts. The restricted reloadable and final-result profiles exclude these routes. |
 | Claude SDK | Python foreground and resident factories check the native `Stop` callback for an active SDK turn. A block asks Claude to continue with the Provider's reason. The SDK `init` message and confirmed disconnect supply session boundaries when the consumer receives the native session ID. These entries cover the Python SDK profile. Repeated Stop deliveries with the same native control request ID share the turn’s decision. A new request ID, including a follow-up after a veto, runs the policy again. |
-| QwenPaw and AgentScope | Ordinary replies observe the native `ReplyEndEvent`, including interruption and iteration limits. A resumed reply uses the native reply ID. QwenPaw also observes the first admitted `on_reply` for each distinct native session ID. |
+| QwenPaw and AgentScope | Ordinary replies observe the native `ReplyEndEvent`, including interruption and iteration limits. A resumed reply uses the native reply ID. Both adapters also observe the first admitted `on_reply` for each distinct native session ID. |
 | Hermes | Ordinary local chat uses `on_session_start`, the turn-aware form of `on_session_end`, and `on_session_finalize`. SDK Gateway workers require `plugins.hook_callback_timeout: 0` to observe `on_session_start` on protected turns. Managed Gateway attachment and reloadable mode retain their tool boundaries. |
 | Pi | Factory creation and disposal report the session. The native Agent's `turn_end` reports the model's stop reason, including errors and cancellation. |
 | OpenClaw | Verified bundle, ordinary Gateway. Native session hooks report start and end. The initial `before_agent_finalize` observes a stop request with a turn or run ID. |

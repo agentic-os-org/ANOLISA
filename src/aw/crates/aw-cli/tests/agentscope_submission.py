@@ -85,6 +85,8 @@ def run(aw, output, report, security=None):
                 {"id": name, "provider": "scan", "operation": name, "effects": ["observe", "block"],
                  "on_error": "report" if report else "block"} for name in ["scan_prompt", "scan_user_input"]
             ]}}}}
+        config["spec"]["events"]["session.start"] = {"enabled": True, "steps": [{
+            "id": "start", "provider": "scan", "operation": "start", "effects": ["observe"], "on_error": "report"}]}
         for event, policy in [("tool.before", "block"), ("tool.after", "withhold_result")]:
             config["spec"]["events"][event] = {"enabled": True, "steps": [{
                 "id": "tool", "provider": "scan", "operation": "tool", "effects": ["observe"], "on_error": policy}]}
