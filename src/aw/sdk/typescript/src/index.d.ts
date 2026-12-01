@@ -51,6 +51,8 @@ export interface ApprovalRequest {
 export interface ApprovalResponse { version: "aw-approval/v1alpha1"; requestId: string; decision: ApprovalDecision }
 export interface AcpPermissionOption { optionId: string; kind: "allow_once" | "reject_once" | "allow_always" | "reject_always"; name: string }
 export type AcpPermissionResponse = { outcome: { outcome: "cancelled" } | { outcome: "selected"; optionId: string } };
+/** Enable nativeNumbers only when Service checks the held integers and binary64 fractions. */
+export function checkNativeApprovalInput(raw: string, input: unknown, nativeNumbers?: boolean): void;
 export function toAcpPermissionRequest(request: ApprovalRequest): { sessionId: string; toolCall: {
   toolCallId: string; title: string; rawInput: unknown; locations?: { path: string }[];
   content: { type: "content"; content: { type: "text"; text: string } }[] }; options: AcpPermissionOption[] };

@@ -1367,6 +1367,10 @@
     "qoder-cli-approval-admission": {
       "target": "aw-cli/test/launcher",
       "test": "qoder_bootstrap::single_use_approval_requires_a_supported_native_source"
+    },
+    "qoder-bash-approval": {
+      "target": "aw-adapter/lib/aw_adapter",
+      "test": "adapters::qoder_sdk::tests::single_use_approval_requires_the_pinned_bash_entrypoint"
     }
   },
   "agents": {
@@ -2170,7 +2174,15 @@
         "security-retry",
         "final-replacement",
         "input-rewrite"
-      ]
+      ],
+      "approval_profiles": {
+        "qoder-bash-approvals": {
+          "version": "SDK 1.0.56 / Worker 1.1.78",
+          "tool": "bash",
+          "events": ["permission.request", "tool.before"],
+          "cases": ["qoder-bash-approval", "typescript-sdk-package"]
+        }
+      }
     },
     "deepseek-harness": {
       "events": {

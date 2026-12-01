@@ -1,11 +1,17 @@
 /** Single-use ACP v1 presentation and Service-owner callback delivery. */
 import { setTimeout as delay } from "node:timers/promises";
+import { checkedReplacement } from "./source-helpers.mjs";
 import { AwError, rpc, parseExactJson } from "./transport.mjs";
 
 const version = "aw-approval/v1alpha1";
 const invalid = () => new AwError("invalid_acp_permission");
 
 export { parseExactJson as parseApprovalInput } from "./transport.mjs";
+
+/** A frozen native execution must still represent every original JSON value. */
+export function checkNativeApprovalInput(raw, input, nativeNumbers = false) {
+  checkedReplacement(raw, input, false, nativeNumbers);
+}
 
 export function encodeApprovalInput(input) {
   return JSON.stringify(input, (_key, value) => {

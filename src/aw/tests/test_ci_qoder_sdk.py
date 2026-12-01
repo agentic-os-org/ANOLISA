@@ -81,6 +81,7 @@ class QoderSdkNativeTests(GateFixture):
                     "crates/aw-cli/tests/fixtures/qoder_sdk/release_lifecycle.py",
                     "sdk/tests/native_qoder_bridge.py",
                     "sdk/tests/native_qoder_types.py",
+                    "sdk/tests/native-qoder-approval.mjs",
                 )):
                     self.assertEqual(
                         commands.environment["QODER_PERSONAL_ACCESS_TOKEN"], credential
@@ -118,7 +119,7 @@ class QoderSdkNativeTests(GateFixture):
             ) as reports:
                 if credential:
                     native_acceptance.main()
-                    case_count = 34
+                    case_count = 35
                     self.assertEqual(observed, ["setup"] + ["native"] * case_count)
                     self.assertEqual(reports.call_count, case_count)
                 else:

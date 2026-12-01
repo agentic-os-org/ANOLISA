@@ -91,7 +91,15 @@ const RESIDENT_DIALECTS: &[ResidentDialect] = &[
         entrypoint: Some("sdk-worker"),
         options: Some(sdk_worker_observed),
         project_after_validation: false,
-        validate: None,
+        validate: Some(super::qoder_sdk::approval::ordinary),
+        budget_errors: SDK_BUDGET_ERRORS,
+    },
+    ResidentDialect {
+        adapter: "qoder-sdk",
+        entrypoint: Some(super::qoder_sdk::approval::ENTRY),
+        options: Some(semantic_sdk),
+        project_after_validation: true,
+        validate: Some(super::qoder_sdk::approval::validate),
         budget_errors: SDK_BUDGET_ERRORS,
     },
     ResidentDialect {
