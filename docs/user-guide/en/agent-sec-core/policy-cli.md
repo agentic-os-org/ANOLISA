@@ -349,6 +349,10 @@ or an ancestor, the request covers only the archive file. For tar, the local rul
 `-C DIR` or `--directory DIR`. Named inputs such as `README.md` go to the model, since
 the command alone does not establish their file type. PDP evaluates the request against PAP.
 
+For simple `rm`, `rmdir`, and `unlink` commands with literal targets, Intent
+uses local parsing to request write access to each target's parent directory.
+PDP evaluates the requested scope against PAP.
+
 For cosh-ng, these are the fields this hook point carries today, and only `command` and
 `cwd` reach the candidate:
 
