@@ -225,6 +225,36 @@ function truncateToByteLimit(text: string, maxBytes: number): string {
 }
 
 /**
+ * Fit space-separated keyword tokens within `maxBytes` UTF-8 bytes without
+ * letting a single oversized token (e.g. a pasted base64/JWT blob) cause the
+ * entire keyword candidate to be dropped by the byte-limit filter.
+ */
+function fitKeywordsToByteLimit(query: string, maxBytes: number): string {
+  if (!query) return "";
+  const encoder = new TextEncoder();
+  if (encoder.encode(query).byteLength <= maxBytes) return query;
+
+  const words = query.split(" ").filter(Boolean);
+  const kept: string[] = [];
+  let usedBytes = 0;
+
+  // Prefer normal-sized salient tokens first so one >1KB blob cannot evict
+  // real trailing keywords from the recall candidate.
+  for (const w of words) {
+    const wBytes = encoder.encode(w).byteLength;
+    if (wBytes > maxBytes) continue;
+    const sepBytes = kept.length > 0 ? 1 : 0;
+    if (usedBytes + sepBytes + wBytes <= maxBytes) {
+      kept.push(w);
+      usedBytes += sepBytes + wBytes;
+    }
+  }
+
+  if (kept.length > 0) return kept.join(" ");
+  return truncateToByteLimit(query, maxBytes);
+}
+
+/**
  * Build deduplicated query candidates for BM25 auto-recall.
  *
  * Candidates:
@@ -250,9 +280,12 @@ export function buildRecallQueries(text: string): string[] {
   const fullText = truncateToByteLimit(text, MAX_QUERY_BYTES);
 
   const candidates: string[] = [];
-  if (keywords) candidates.push(keywords);
+  const boundedKeywords = fitKeywordsToByteLimit(keywords, MAX_QUERY_BYTES);
+  if (boundedKeywords) candidates.push(boundedKeywords);
 
-  const top3 = keywords ? keywords.split(" ").slice(0, 3).join(" ") : "";
+  const top3 = boundedKeywords
+    ? fitKeywordsToByteLimit(boundedKeywords.split(" ").slice(0, 3).join(" "), MAX_QUERY_BYTES)
+    : "";
   if (top3) candidates.push(top3);
 
   // CJK trigram candidates: stride-sample up to MAX_KEYWORDS trigrams,
