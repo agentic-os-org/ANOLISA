@@ -236,6 +236,87 @@ _VALUE_FLAGS: Dict[str, frozenset] = {
     ),
 }
 
+# sed short options that consume an argument (-e SCRIPT, -f FILE, -l N).
+_SED_SHORT_VALUE_OPTS = frozenset("efl")
+# sed long options that consume a value (either after ``=`` or as the next token).
+_SED_LONG_VALUE_OPTS = frozenset(("expression", "file", "line-length"))
+_IN_PLACE = "in-place"
+
+
+def _sed_option_tokens(args: List[str]) -> List[str]:
+    """Return the sed option tokens, skipping option values.
+
+    sed uses getopt, so an argument that follows a value-bearing option
+    (``-e``/``-f``/``-l``, ``--expression``/``--file``/``--line-length``) is
+    that option's value, not a new option. ``--`` ends option parsing only
+    when it appears in an option position, never when it fills a value slot.
+    """
+    tokens: List[str] = []
+    i = 0
+    n = len(args)
+    while i < n:
+        arg = args[i]
+        i += 1
+        if arg == "--":
+            break
+        if not arg.startswith("-") or arg == "-":
+            # First positional (script or file) ends option parsing.
+            break
+        tokens.append(arg)
+        if arg.startswith("--"):
+            name, sep, _ = arg[2:].partition("=")
+            if not sep and name in _SED_LONG_VALUE_OPTS:
+                i += 1  # the following token is this option's value
+            continue
+        # Short-option cluster, e.g. ``-ni`` or ``-ni.bak``.
+        cluster = arg[1:]
+        for idx, ch in enumerate(cluster):
+            if ch == "i":
+                break  # -i takes an attached optional suffix and ends the cluster
+            if ch in _SED_SHORT_VALUE_OPTS:
+                if idx == len(cluster) - 1:
+                    i += 1  # the following token is this option's value
+                break
+    return tokens
+
+
+def _sed_token_in_place_kind(token: str) -> Optional[str]:
+    """Classify a single sed option token as ``'exact'``, ``'other'`` or None.
+
+    GNU sed parses ``--in-place`` with getopt_long, which accepts any
+    unambiguous prefix (``--i``, ``--in``, ``--in-pl``, ...). Only the
+    unsuffixed spelling is 'exact'; abbreviations, ``=SUFFIX`` and clustered
+    forms are 'other'.
+    """
+    if token.startswith("--"):
+        name, sep, _ = token[2:].partition("=")
+        if name and _IN_PLACE.startswith(name):
+            return "exact" if name == _IN_PLACE and not sep else "other"
+        return None
+    cluster = token[1:]
+    for idx, ch in enumerate(cluster):
+        if ch == "i":
+            return "exact" if cluster[idx + 1 :] == "" else "other"
+        if ch in _SED_SHORT_VALUE_OPTS:
+            return None  # the rest of this token is the option's value
+    return None
+
+
+def _sed_in_place_kind(args: List[str]) -> Optional[str]:
+    """In-place editing kind requested by a sed invocation, else None.
+
+    Evaluation is over parsed options, so a script or filename that merely
+    looks like ``--in-place`` is not mistaken for the flag.
+    """
+    kind: Optional[str] = None
+    for token in _sed_option_tokens(args):
+        this = _sed_token_in_place_kind(token)
+        if this == "exact":
+            return "exact"
+        if this == "other":
+            kind = "other"
+    return kind
+
 
 def _extract_subcommand(cmd: str, args: List[str]) -> Optional[str]:
     """返回第一个子命令参数，跳过取值 flag 的值。"""
@@ -250,25 +331,6 @@ def _extract_subcommand(cmd: str, args: List[str]) -> Optional[str]:
             continue
         return arg
     return None
-
-
-def _sed_edits_in_place(args: List[str]) -> bool:
-    """True when sed in-place editing is requested.
-
-    GNU sed parses ``--in-place`` with getopt_long, which accepts any
-    unambiguous prefix (``--i``, ``--in``, ``--in-pl``, ...), so an
-    abbreviated long option must not be treated as a read-only invocation.
-    """
-    for arg in args:
-        if arg == "--":
-            break
-        if arg.startswith("--"):
-            name = arg[2:].split("=", 1)[0]
-            if name and "in-place".startswith(name):
-                return True
-        elif arg.startswith("-i"):
-            return True
-    return False
 
 
 class RuleEngine:
@@ -437,7 +499,31 @@ class CommandClassifier:
         # sudo 递归：所有 sudo 子命令视为 dangerous（destructive 层已优先检查）
         if parts and PurePath(parts[0]).name == "sudo" and len(parts) > 1:
             return True, f"sudo 提权执行: {' '.join(parts[1:])}"
-        return self._check_with_shell_wrapper(DANGEROUS_RULES, parts, full_cmd)
+        matched, reason = self._check_with_shell_wrapper(
+            DANGEROUS_RULES, parts, full_cmd
+        )
+        if matched:
+            return True, reason
+        return self._sed_in_place_is_dangerous(parts)
+
+    @staticmethod
+    def _sed_in_place_is_dangerous(parts: List[str]) -> Tuple[bool, str]:
+        """Exact ``sed -i``/``--in-place`` (at option boundaries) is dangerous.
+
+        Option values are skipped, so ``sed -e --in-place`` (where the token is
+        a script, not a flag) stays out of this tier; suffixes and abbreviated
+        spellings fall through to ``default`` via the read-only check.
+        """
+        candidates = [parts]
+        shell_commands = CommandClassifier._extract_shell_commands(parts)
+        if shell_commands:
+            candidates.extend(shell_commands)
+        for cmd_parts in candidates:
+            if not cmd_parts or PurePath(cmd_parts[0]).name != "sed":
+                continue
+            if _sed_in_place_kind(cmd_parts[1:]) == "exact":
+                return True, "sed 原地修改文件"
+        return False, ""
 
     @staticmethod
     def _is_safe_command(parts: List[str]) -> Tuple[bool, str]:
@@ -484,7 +570,7 @@ class CommandClassifier:
 
         # 4. sed 特殊处理：无 -i/--in-place 时为只读
         if cmd == "sed":
-            if not _sed_edits_in_place(args):
+            if _sed_in_place_kind(args) is None:
                 return True, "sed 只读模式"
             return False, ""
 
