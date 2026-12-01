@@ -142,6 +142,14 @@ const PROFILES: &[ProfileDefinition] = &[
     // Cooperative resident workers reuse the managed bridges and their fail-closed
     // cleanup, so AW must be available for every admitted Task.
     ProfileDefinition {
+        name: "claude-resident-approvals",
+        build: || DeploymentProfile {
+            capabilities: claude_approvals(),
+            requires_service: true,
+            session_start_hint: false,
+        },
+    },
+    ProfileDefinition {
         name: "claude-resident-hooks",
         build: || DeploymentProfile {
             capabilities: catalog::CLAUDE_SDK.capabilities("resident-hooks/v1", "sdk-worker"),
@@ -166,6 +174,19 @@ const PROFILES: &[ProfileDefinition] = &[
         },
     },
 ];
+
+pub(crate) const CLAUDE_APPROVALS: &str = "resident-approvals/0.2.88-2.1.161";
+
+pub(crate) fn claude_approvals() -> AdapterCapabilities {
+    let mut caps = catalog::CLAUDE_SDK.capabilities(CLAUDE_APPROVALS, "sdk-worker");
+    for event in ["permission.request", "tool.before"] {
+        caps.events.insert(
+            event.into(),
+            ["observe".into(), "block".into(), "ask".into()].into(),
+        );
+    }
+    caps
+}
 
 pub(crate) fn codex_gateway_sdk() -> AdapterCapabilities {
     let mut capabilities = catalog::CODEX.capabilities("0.166.0", "gateway-worker");

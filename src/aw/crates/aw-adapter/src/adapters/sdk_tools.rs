@@ -1,9 +1,6 @@
 //! Shared tool callback payloads and bounded routes for explicit SDK factories.
 
-use crate::{
-    adapter::{HookEvent, NativeContext},
-    Result,
-};
+use crate::{adapter::HookEvent, Result};
 use aw_core::{
     admission::{AdapterCapabilities, AdmittedStep},
     routes::{
@@ -11,8 +8,11 @@ use aw_core::{
         DEFAULT_MAX_BUDGET_MS, OBSERVED_TOOL_EVENTS,
     },
 };
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::collections::BTreeMap;
+
+mod native;
+pub(super) use native::normalize_tools;
 
 const fn eq_bytes(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
@@ -99,7 +99,7 @@ const RESIDENT_DIALECTS: &[ResidentDialect] = &[
         entrypoint: Some("sdk-worker"),
         options: Some(sdk_worker_explicit),
         project_after_validation: false,
-        validate: None,
+        validate: Some(super::claude_sdk::validate_approvals),
         budget_errors: SDK_BUDGET_ERRORS,
     },
     ResidentDialect {
@@ -329,59 +329,6 @@ pub(crate) fn routes(
     Ok(convert_routes(&prepared))
 }
 
-// SDK dialects share tool payload fields and preserve native session/call identities.
-pub(super) fn normalize_tools(
-    binding: &NativeContext,
-    event: &str,
-    native: &Value,
-    adapter: &str,
-) -> Result<Value> {
-    let name = native["hook_event_name"].as_str();
-    if !matches!(
-        (event, name),
-        ("tool.before", Some("PreToolUse"))
-            | ("tool.after", Some("PostToolUse" | "PostToolUseFailure"))
-    ) {
-        return Err("SDK event differs from its callback route".into());
-    }
-    let id = |value: &Value| -> Result<String> {
-        value
-            .as_str()
-            .filter(|s| !s.trim().is_empty() && s.len() <= 512)
-            .map(str::to_owned)
-            .ok_or_else(|| "SDK requires bounded native identities".into())
-    };
-    let session = id(&native["session_id"])?;
-    let call = id(&native["tool_use_id"])?;
-    let tool = id(&native["tool_name"])?;
-    if native["cwd"].as_str() != binding.cwd.to_str() || !native["tool_input"].is_object() {
-        return Err("SDK callback requires bound cwd and object tool_input".into());
-    }
-    let result = match name {
-        Some("PostToolUse") => native
-            .get("tool_response")
-            .ok_or("SDK success callback requires tool_response")?
-            .clone(),
-        Some("PostToolUseFailure") => {
-            if !native["error"].is_string() {
-                return Err("SDK failure callback requires error".into());
-            }
-            json!({"is_error": true, "error": native["error"], "is_interrupt": native["is_interrupt"]})
-        }
-        _ => Value::Null,
-    };
-    let standard = match tool.as_str() {
-        "Bash" => "bash",
-        "Read" => "file_read",
-        "Write" | "Edit" => "file_write",
-        _ => &tool,
-    };
-    Ok(
-        json!({"name": event, "agent": {"adapter": adapter, "binding_id": binding.target, "instance_id": binding.instance_id}, "session_id": session,
-            "tool": {"name": standard, "native_name": tool, "call_id": call, "input": native["tool_input"], "result": result}, "native": native}),
-    )
-}
-
 pub(super) fn invocation_uuid(value: &str) -> bool {
     value.len() == 36
         && value.bytes().enumerate().all(|(i, byte)| match i {
@@ -405,6 +352,7 @@ pub(crate) fn checks_skill_tool(step: &AdmittedStep, adapter: &str, tool: &str) 
 mod tests {
     use super::*;
     use aw_core::admission::StepExecution;
+    use serde_json::json;
 
     #[test]
     fn skill_resolution_is_selected_only_for_its_operation_and_native_tool() {
