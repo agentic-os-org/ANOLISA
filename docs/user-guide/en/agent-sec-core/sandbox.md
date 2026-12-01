@@ -581,8 +581,11 @@ variable has no effect in either mode.
 
 For a Cedar candidate, Hook prepare requests the initial Bash invocation, read
 access to the system binary and library directories and loader cache, and the cwd
-entry. The baseline adds zero write or network rights. Workspace files and output
-paths require their own grants. For additional dependencies, set
+entry. When the combined Cedar request asks for network access, Hook prepare
+also requests read access to existing resolver and NSS files at `/etc/hosts`,
+`/etc/host.conf`, `/etc/nsswitch.conf`, and `/etc/resolv.conf`. The baseline
+contains read and launch permissions only. Workspace files and output paths
+require their own grants. For additional dependencies, set
 `AGENT_SEC_COSH_SANDBOX_RUNTIME_PERMISSIONS` to an absolute path to raw Cedar or
 a Cedar source envelope with the candidate's schema. Explicit directory grants
 cover descendants. Every requested permission is subject to PDP evaluation.

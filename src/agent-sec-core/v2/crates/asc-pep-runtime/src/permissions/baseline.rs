@@ -16,12 +16,21 @@ const SYSTEM_DIRS: &[&str] = &[
     "/lib64",
     "/usr/lib64",
 ];
+const RESOLVER_FILES: &[&str] = &[
+    "/etc/hosts",
+    "/etc/host.conf",
+    "/etc/nsswitch.conf",
+    "/etc/resolv.conf",
+];
 
 fn inspect(path: &str, error: impl std::fmt::Display) -> PermissionInputError {
     PermissionInputError::Unsupported(format!("cannot bind launch dependency {path}: {error}"))
 }
 
-pub(super) fn input(launch: &LaunchSpec) -> Result<PermissionInput, PermissionInputError> {
+pub(super) fn input(
+    launch: &LaunchSpec,
+    network: bool,
+) -> Result<PermissionInput, PermissionInputError> {
     let mut points = BTreeSet::from([launch.cwd.clone(), launch.resolved_program.clone()]);
     let mut trees = BTreeSet::new();
     for path in SYSTEM_DIRS.iter().copied().chain(["/etc/ld.so.cache"]) {
@@ -51,6 +60,20 @@ pub(super) fn input(launch: &LaunchSpec) -> Result<PermissionInput, PermissionIn
         // The loader and shebangs use the original link name inside the namespace.
         points.insert(path.to_owned());
         points.insert(canonical.to_owned());
+    }
+    if network {
+        for &path in RESOLVER_FILES {
+            match fs::metadata(path) {
+                Ok(metadata) if metadata.is_file() => {
+                    // Cedar binding records the resolved object and recreates the
+                    // original name for libc when the configuration is a symlink.
+                    points.insert(path.to_owned());
+                }
+                Ok(_) => return Err(inspect(path, "expected a resolver configuration file")),
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(inspect(path, error)),
+            }
+        }
     }
     let mut predicates = Vec::new();
     for path in points {

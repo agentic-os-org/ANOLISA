@@ -428,7 +428,9 @@ cosh
 `AGENT_SEC_COSH_SANDBOX_PERMISSIONS` 在两种模式下均无效。
 
 Hook prepare 为 Cedar 候选申请本次 Bash 启动、系统程序目录和运行库目录及加载器缓存的
-读取，以及进入 cwd。基线的写权限和网络权限均为零。工作区文件和输出路径需要单独申请。
+读取，以及进入 cwd。合并后的 Cedar 请求需要联网时，Hook prepare 还会申请读取已存在的
+`/etc/hosts`、`/etc/host.conf`、`/etc/nsswitch.conf` 和 `/etc/resolv.conf`。
+基线只包含读取和启动权限。工作区文件和输出路径需要单独申请。
 如有其他依赖，可将 `AGENT_SEC_COSH_SANDBOX_RUNTIME_PERMISSIONS` 设为同 schema 的原始
 Cedar 或 Cedar 源码信封的绝对路径。显式目录授权覆盖其后代，所有申请都经过 PDP。
 
