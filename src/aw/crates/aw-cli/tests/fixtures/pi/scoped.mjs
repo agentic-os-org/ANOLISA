@@ -4,6 +4,7 @@ import { join } from "node:path";
 
 const nativeResult = {
   content: [{ type: "text", text: "native result", metadata: { retained: true } }],
+  ...(process.env.PI_PAIRED ? { structuredContent: { output: "native result", lines: 1 } } : {}),
   details: { exitCode: 17, source: "native" },
   usage: { units: 3 },
   terminate: false,

@@ -99,16 +99,28 @@ For strict output inspection, set the sec-core `scan_tool_output` step to
 `on_error: withhold_result`. Both Pi packages must have the same stable version
 from 0.84.2 through 1.5.2, inclusive. Later releases require a new AW
 acceptance check before strict admission. Configuring any strict
-after route suppresses intermediate tool updates across the target; subscribers
-and the model receive only the adopted final result. AW scans a detached snapshot
-of the effective result and delivers that snapshot, including native after-callback
-overrides and metadata. Later mutations of retained result objects do not change
-the delivered result. Native after callbacks can replace `structuredContent`;
-replacing text without a matching structured value drops the stale field.
-PII risk replaces text;
-scanner faults discard the full result and return a fixed placeholder. The same
-session can continue after a scanner fault. Targets without strict routes retain
-native streaming and report-mode Tokenless.
+after route suppresses intermediate tool updates across the target. Subscribers
+and the model receive the detached JSON result the Provider inspected,
+including effective native after-callback overrides and metadata. For example,
+a native `Map` with entries serializes to `{}` and reaches subscribers as an
+empty object. Tools that need to expose named metadata fields should return a
+plain JSON object. A native after callback that overrides only content drops
+the previous structured output. After a scanner fault, the session can continue
+with its next prompt.
+
+When a successful tool returns one text block and the same string in
+`structuredContent.output`, AW applies the replacement to both fields and
+preserves the other fields from the checked JSON snapshot. A successful
+replacement under `report` also uses this snapshot, so later changes to
+tool-owned metadata cannot affect final subscribers. For example, sec-core
+`output_mode: mask` can redact a sensitive substring and keep the rest of a
+command's output.
+A tool with only a text block keeps its single-field replacement. If the
+structured output differs, AW projects only the text block. When sec-core
+finds sensitive data outside that block, `withhold_result` discards the full
+result, including its details and structured output, and Pi delivers an error
+message. Under `report`, the original result reaches the caller. Targets
+without strict routes retain native streaming.
 
 ## Native startup and idle policy updates
 
