@@ -176,6 +176,7 @@ Coding Agent and Agent Core release is accepted. The worker declares
 releases keep the tool Hooks, and a configuration that needs strict result
 protection is rejected at registration rather than silently degraded. The SDK
 input and strict-output suites run on the pinned 0.84.2, 1.3.0 and 1.5.2 releases.
+For the result shapes that support partial PII masking, see the [Pi tool output guide](../agents/pi.md).
 
 AW is required for session creation. `attachTimeoutMs` bounds the wait for Ready
 and defaults to 5000 ms. Each session uses one acknowledged Scope. The worker

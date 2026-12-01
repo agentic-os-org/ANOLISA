@@ -3689,6 +3689,234 @@
           ]
         },
         {
+          "name": "result-shapes",
+          "argv": [
+            "{python}",
+            "crates/aw-cli/tests/fixtures/pi/strict-smoke.py",
+            "--aw",
+            "{bin}/aw",
+            "--root",
+            "{npm}",
+            "--sec-core-provider",
+            "{bin}/aw-provider-sec-core",
+            "--output",
+            "{output}/pi-result-shapes",
+            "--result-shapes"
+          ],
+          "timeout_seconds": 180,
+          "report": "json",
+          "results": [
+            {
+              "file": "fixtures/pi-result-shapes/results.json",
+              "cases": {
+                "at": "",
+                "key": "scenario",
+                "names": [
+                  "paired-strict",
+                  "paired-report",
+                  "single-strict",
+                  "divergent-strict",
+                  "divergent-report"
+                ],
+                "values": {
+                  "status": "passed"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "name": "sdk-attach-pi-result-shapes",
+          "argv": [
+            "{python}",
+            "crates/aw-cli/tests/fixtures/pi/strict-smoke.py",
+            "--aw",
+            "{bin}/aw",
+            "--root",
+            "{npm}",
+            "--sec-core-provider",
+            "{bin}/aw-provider-sec-core",
+            "--output",
+            "{output}/sdk-attach-pi-result-shapes",
+            "--sdk-bridge",
+            "sdk/typescript/src/pi.mjs",
+            "--result-shapes"
+          ],
+          "timeout_seconds": 180,
+          "report": "json",
+          "results": [
+            {
+              "file": "fixtures/sdk-attach-pi-result-shapes/results.json",
+              "cases": {
+                "at": "",
+                "key": "scenario",
+                "names": [
+                  "paired-strict",
+                  "paired-report",
+                  "single-strict",
+                  "divergent-strict",
+                  "divergent-report"
+                ],
+                "values": {
+                  "status": "passed"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "name": "result-shapes-legacy",
+          "argv": [
+            "{python}",
+            "crates/aw-cli/tests/fixtures/pi/strict-smoke.py",
+            "--aw",
+            "{bin}/aw",
+            "--root",
+            "{npm_legacy}",
+            "--sec-core-provider",
+            "{bin}/aw-provider-sec-core",
+            "--output",
+            "{output}/pi-result-shapes-legacy",
+            "--result-shapes"
+          ],
+          "timeout_seconds": 180,
+          "report": "json",
+          "results": [
+            {
+              "file": "fixtures/pi-result-shapes-legacy/results.json",
+              "cases": {
+                "at": "",
+                "key": "scenario",
+                "names": [
+                  "paired-strict",
+                  "paired-report",
+                  "single-strict",
+                  "divergent-strict",
+                  "divergent-report"
+                ],
+                "values": {
+                  "status": "passed"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "name": "sdk-attach-pi-result-shapes-legacy",
+          "argv": [
+            "{python}",
+            "crates/aw-cli/tests/fixtures/pi/strict-smoke.py",
+            "--aw",
+            "{bin}/aw",
+            "--root",
+            "{npm_legacy}",
+            "--sec-core-provider",
+            "{bin}/aw-provider-sec-core",
+            "--output",
+            "{output}/sdk-attach-pi-result-shapes-legacy",
+            "--sdk-bridge",
+            "sdk/typescript/src/pi.mjs",
+            "--result-shapes"
+          ],
+          "timeout_seconds": 180,
+          "report": "json",
+          "results": [
+            {
+              "file": "fixtures/sdk-attach-pi-result-shapes-legacy/results.json",
+              "cases": {
+                "at": "",
+                "key": "scenario",
+                "names": [
+                  "paired-strict",
+                  "paired-report",
+                  "single-strict",
+                  "divergent-strict",
+                  "divergent-report"
+                ],
+                "values": {
+                  "status": "passed"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "name": "result-shapes-latest",
+          "argv": [
+            "{python}",
+            "crates/aw-cli/tests/fixtures/pi/strict-smoke.py",
+            "--aw",
+            "{bin}/aw",
+            "--root",
+            "{npm_latest}",
+            "--sec-core-provider",
+            "{bin}/aw-provider-sec-core",
+            "--output",
+            "{output}/pi-result-shapes-latest",
+            "--result-shapes"
+          ],
+          "timeout_seconds": 180,
+          "report": "json",
+          "results": [
+            {
+              "file": "fixtures/pi-result-shapes-latest/results.json",
+              "cases": {
+                "at": "",
+                "key": "scenario",
+                "names": [
+                  "paired-strict",
+                  "paired-report",
+                  "single-strict",
+                  "divergent-strict",
+                  "divergent-report"
+                ],
+                "values": {
+                  "status": "passed"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "name": "sdk-attach-pi-result-shapes-latest",
+          "argv": [
+            "{python}",
+            "crates/aw-cli/tests/fixtures/pi/strict-smoke.py",
+            "--aw",
+            "{bin}/aw",
+            "--root",
+            "{npm_latest}",
+            "--sec-core-provider",
+            "{bin}/aw-provider-sec-core",
+            "--output",
+            "{output}/sdk-attach-pi-result-shapes-latest",
+            "--sdk-bridge",
+            "sdk/typescript/src/pi.mjs",
+            "--result-shapes"
+          ],
+          "timeout_seconds": 180,
+          "report": "json",
+          "results": [
+            {
+              "file": "fixtures/sdk-attach-pi-result-shapes-latest/results.json",
+              "cases": {
+                "at": "",
+                "key": "scenario",
+                "names": [
+                  "paired-strict",
+                  "paired-report",
+                  "single-strict",
+                  "divergent-strict",
+                  "divergent-report"
+                ],
+                "values": {
+                  "status": "passed"
+                }
+              }
+            }
+          ]
+        },
+        {
           "name": "skill-objects",
           "argv": [
             "node",

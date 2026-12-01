@@ -139,6 +139,18 @@ impl Adapter for Pi {
     }
 }
 
+pub(crate) const TEXT_PATHS: [&str; 2] = ["/content/0/text", "/structuredContent/output"];
+
+pub(crate) fn paired_output(result: &Value) -> bool {
+    let Some([block]) = result["content"].as_array().map(Vec::as_slice) else {
+        return false;
+    };
+    result["isError"] == false
+        && block["type"] == "text"
+        && block["text"].is_string()
+        && block["text"] == result["structuredContent"]["output"]
+}
+
 fn strict_output_release(sdk: &str, core: &str) -> bool {
     if sdk != core {
         return false;
@@ -308,6 +320,51 @@ mod tests {
             let value = Pi.normalize(&binding, event, &native).unwrap();
             assert_eq!(value["native"]["reason"], reason);
             assert!(value.get("tool").is_none());
+        }
+    }
+
+    #[test]
+    fn replacement_tracks_matching_text_in_successful_structured_output() {
+        use crate::projection::{project, reply};
+
+        let result = json!({"content":[{"type":"text","text":"hello"}], "details":{},
+            "structuredContent":{"output":"hello","count":1}, "isError":false});
+        let native = json!({"tool_call":{"name":"bash", "input":{"command":"echo hello"}},
+            "tool_response":result});
+        assert_eq!(
+            project("pi", &native).unwrap(),
+            json!({"text":"hello", "status":"success",
+            "content_origin":"command_output", "command":"echo hello",
+            "text_paths":["/content/0/text","/structuredContent/output"]})
+        );
+        let decoded: Value =
+            serde_json::from_slice(&reply("pi", &native, "masked").unwrap().stdout).unwrap();
+        let mut expected = result.clone();
+        expected["content"][0]["text"] = json!("masked");
+        expected["structuredContent"]["output"] = json!("masked");
+        assert_eq!(decoded["aw_replacement"], expected);
+
+        for (field, value) in [
+            ("structuredContent", json!(null)),
+            ("structuredContent", json!({"output":"other"})),
+            ("structuredContent", json!({"output":1})),
+            ("isError", json!(true)),
+            ("content", json!([{"type":"image","text":"hello"}])),
+            (
+                "content",
+                json!([{"type":"text","text":"hello"}, {"type":"text","text":"more"}]),
+            ),
+        ] {
+            let mut native = native.clone();
+            native["tool_response"][field] = value;
+            let projection = project("pi", &native);
+            if field == "content" {
+                assert!(projection.is_none());
+            } else {
+                let projection = projection.unwrap();
+                assert_eq!(projection["text"], "hello");
+                assert!(projection.get("text_paths").is_none());
+            }
         }
     }
 

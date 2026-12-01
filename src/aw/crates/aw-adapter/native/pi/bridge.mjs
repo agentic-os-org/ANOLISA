@@ -69,6 +69,10 @@ async function invoke(config, hook, payload, signal) {
   const input = Buffer.from(JSON.stringify(payload));
   if (input.length > 1024 * 1024) throw new Error("native_input_limit");
   if (signal?.aborted) throw new Error("callback_aborted");
+  // A scoped invoke can await before encoding. Bind replacement validation and
+  // adoption to the same wire snapshot even if the tool retains its result.
+  if (hook.event === "tool.after" && hook.step === config.replacement_step)
+    payload = JSON.parse(input);
   const response = config.scope
     ? (hook.event === "session.end"
         ? await config.scope.command("invoke", {
@@ -113,12 +117,12 @@ async function invoke(config, hook, payload, signal) {
     ) {
       throw new Error("unauthorized_pi_replacement");
     }
-    validateReplacement(payload.tool_response, directive.aw_replacement);
+    directive.paired = validateReplacement(payload.tool_response, directive.aw_replacement);
   }
   return directive;
 }
 
-// A projection may change one model-visible text slot, never the native result envelope.
+// Only projected text fields may change in the returned envelope.
 function validateReplacement(result, replacement) {
   if (
     !result ||
@@ -142,10 +146,14 @@ function validateReplacement(result, replacement) {
   ) {
     throw new Error("invalid_pi_replacement_text");
   }
-  const expected = JSON.parse(JSON.stringify(result));
-  expected.content[0].text = text;
+  const paired = result.isError === false && typeof result.content[0].text === "string" &&
+    Object.hasOwn(result.structuredContent ?? {}, "output") &&
+    result.structuredContent.output === result.content[0].text;
+  const expected = { ...result, content: [{ ...result.content[0], text }] };
+  if (paired) expected.structuredContent = { ...result.structuredContent, output: text };
   if (!isDeepStrictEqual(expected, replacement))
     throw new Error("pi_replacement_changed_native_metadata");
+  return paired;
 }
 
 function isBoundBuiltin(session, context, name) {
@@ -198,7 +206,7 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
         }
         if (directive.aw_withheld) { withhold = true; continue; }
         if (Object.hasOwn(directive, "aw_replacement"))
-          return withhold ? { withhold: true } : { replacement: directive.aw_replacement };
+          return withhold ? { withhold: true } : { replacement: directive.aw_replacement, paired: directive.paired };
         if (directive.block)
           return {
             block: true,
@@ -329,7 +337,7 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
       if (strict) throw new Error("AW native after callback failed; result withheld by policy");
       throw error;
     }
-    let result = { ...context.result };
+    const result = { ...context.result };
     for (const key of ["content", "details", "usage", "terminate"]) {
       result[key] = original?.[key] ?? result[key];
     }
@@ -339,50 +347,39 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
     if (structuredContent === undefined) delete result.structuredContent;
     else result.structuredContent = structuredContent;
     const isError = original?.isError ?? context.isError;
+    const response = { ...result, isError };
+    let checked;
     try {
       if (strict) {
-        // Tools and native callbacks may retain and mutate their result objects
-        // while the Provider or invocation cleanup is awaiting I/O.
-        try { result = structuredClone(result); }
+        // Reject uncloneable native results and deliver only the JSON fields
+        // visible to the Provider, including when the check returns no override.
+        try { checked = JSON.parse(JSON.stringify(structuredClone(response))); }
         catch { throw new Error("AW could not snapshot tool result; result withheld by policy"); }
       }
       const directive = await evaluate(
         afterRoutes,
-        {
-          ...identity,
-          event: "tool.after",
-          tool_response: { ...result, isError },
-        },
+        { ...identity, event: "tool.after", tool_response: checked ?? response },
         signal,
       );
       // Pi's native error path discards the entire unchecked result envelope.
       if (directive?.withhold) throw new WithheldResult();
-      if (strict) {
-        if (directive?.replacement) {
-          result.content[0].text = directive.replacement.content[0].text;
-          delete result.structuredContent;
-        }
-      } else if (directive?.replacement) {
-        const replacement = {
-          ...(original ?? {}),
-          content: [
-            {
-              ...result.content[0],
-              text: directive.replacement.content[0].text,
-            },
-          ],
-        };
-        delete replacement.structuredContent;
-        return replacement;
+      if (directive?.replacement) {
+        checked = directive.replacement;
+        if (!directive.paired) delete checked.structuredContent;
       }
     } finally {
       if (config.scope) await config.scope.finish(identity.invocation_id);
       active.delete(context.toolCall.id);
     }
-    if (strict) {
-      checkedResults.set(context.toolCall.id, result);
+    if (checked) {
+      if (events) {
+        const finalResult = { ...checked };
+        // The callback carries isError separately from the native result.
+        if (!Object.hasOwn(result, "isError")) delete finalResult.isError;
+        checkedResults.set(context.toolCall.id, finalResult);
+      }
       // A truthy override makes Pi allocate a fresh final result envelope.
-      return { ...result, isError };
+      return checked;
     }
     return original;
   };
@@ -398,8 +395,9 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
     after = guarded(after);
   }
   let managed = true;
-  const events = strict ? async function (event) {
-    if (managed && event.type === "tool_execution_update") return;
+  const gateResults = strict || (config.replacement_step != null && typeof previousEvents === "function");
+  const events = gateResults ? async function (event) {
+    if (managed && strict && event.type === "tool_execution_update") return;
     if (managed && event.type === "tool_execution_end") {
       const result = checkedResults.get(event.toolCallId);
       checkedResults.delete(event.toolCallId);
@@ -417,7 +415,7 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
   for (const [key, callback] of [
     ["beforeToolCall", before],
     ["afterToolCall", after],
-    ...(strict ? [["processEvents", events]] : []),
+    ...(events ? [["processEvents", events]] : []),
   ]) {
     let current = callback;
     Object.defineProperty(agent, key, {
@@ -539,7 +537,7 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
       if (agent.beforeToolCall === before)
         agent.beforeToolCall = previousBefore;
       if (agent.afterToolCall === after) agent.afterToolCall = previousAfter;
-      if (strict && agent.processEvents === events) agent.processEvents = previousEvents;
+      if (events && agent.processEvents === events) agent.processEvents = previousEvents;
       delete agent[installed];
       active.clear();
       checkedResults.clear();
