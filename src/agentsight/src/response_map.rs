@@ -39,7 +39,7 @@ const MAX_RESPONSE_MAP_ENTRIES: usize = 10_000;
 /// Regex to match `responseId":"<value>"` or `response_id":"<value>"` in raw text.
 /// Supports both camelCase (used by some agents) and snake_case (used by cosh).
 static RESPONSE_ID_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r#"(?:responseId|response_id)"[ \t\r\n]*:[ \t\r\n]*"([^"]+)"#).unwrap()
+    Regex::new(r#""(?:responseId|response_id)"[ \t\r\n]*:[ \t\r\n]*"([^"]+)"#).unwrap()
 });
 
 /// Regex to match Anthropic/Claude Code message id format: `"id":"msg_<uuid>"`.
@@ -264,6 +264,56 @@ impl ResponseSessionMapper {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn session_write(session: &str, content: &str) -> FileWriteEvent {
+        FileWriteEvent {
+            pid: 4242,
+            tid: 4242,
+            uid: 1000,
+            timestamp_ns: 1,
+            write_size: content.len() as u32,
+            comm: "fixture".into(),
+            filename: format!("{session}.jsonl"),
+            cgroup_id: 0,
+            buf: content.as_bytes().to_vec(),
+        }
+    }
+
+    #[test]
+    fn previous_response_key_does_not_overwrite_current_response_mapping() {
+        let original = "550e8400-e29b-41d4-a716-446655440000";
+        let later = "550e8400-e29b-41d4-a716-446655440001";
+        let mut mapper = ResponseSessionMapper::new();
+        mapper.process_filewrite(&session_write(
+            original,
+            r#"{"response_id":"resp-original"}"#,
+        ));
+        mapper.process_filewrite(&session_write(
+            later,
+            r#"{"previous_response_id":"resp-original"}"#,
+        ));
+        assert_eq!(mapper.get_session_by_pid(4242), Some(later));
+        assert_eq!(
+            mapper.get_session_by_response_id("resp-original"),
+            Some(original)
+        );
+    }
+
+    #[test]
+    fn exact_response_key_after_a_suffix_key_still_resolves() {
+        let session = "550e8400-e29b-41d4-a716-446655440000";
+        for key in ["response_id", "responseId"] {
+            let mut mapper = ResponseSessionMapper::new();
+            let content =
+                format!("{{\"previous_{key}\":\"resp-previous\",\"{key}\":\"resp-current\"}}");
+            mapper.process_filewrite(&session_write(session, &content));
+            assert_eq!(
+                mapper.get_session_by_response_id("resp-current"),
+                Some(session)
+            );
+            assert_eq!(mapper.get_session_by_response_id("resp-previous"), None);
+        }
+    }
 
     #[test]
     fn json_whitespace_preserves_response_session_mapping() {
