@@ -404,6 +404,9 @@ impl GenAIBuilder {
         response_mapper: &ResponseSessionMapper,
         pid_agent_name_cache: &impl PidAgentNameCache,
     ) -> Option<PendingCallInfo> {
+        if crate::parser::llm::is_non_inference_operation(&request.method, &request.path) {
+            return None;
+        }
         // Only process known LLM API paths
         let path_match = crate::parser::llm::is_llm_api_path(&request.path);
         let body_str = if request.body_len > 0 {
