@@ -551,6 +551,53 @@ class TestInterpreterPayloadPatterns:
     @pytest.mark.parametrize(
         "command",
         [
+            "python3.11 -c 'import os; os.system(\"rm -rf /opt/review-example\")'",
+            "/usr/bin/python3.12 -c 'import os; os.system(\"rm -rf /opt/review-example\")'",
+        ],
+    )
+    def test_versioned_interpreter_payload_matches(self, command):
+        """M-1: versioned interpreter names must reach the payload parser."""
+        reasons = sandbox_guard.detect_patterns(
+            command, sandbox_guard.DANGEROUS_PATTERNS
+        )
+        assert "递归/强制删除" in reasons, f"Expected sandbox for payload: {command}"
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "python <<'PY'\nimport os\nos.system('rm -rf /opt/review-example')\nPY",
+            "python - <<< 'import os; os.system(\"rm -rf /opt/review-example\")'",
+            "perl <<'PL'\nsystem('rm -rf /opt/review-example');\nPL",
+            'echo \'require("child_process").execSync("rm -rf /opt/review-example")\' | node',
+        ],
+    )
+    def test_stdin_interpreter_payload_matches(self, command):
+        """M-2: heredoc, here-string and pipe input are interpreter payloads."""
+        reasons = sandbox_guard.detect_patterns(
+            command, sandbox_guard.DANGEROUS_PATTERNS
+        )
+        assert "递归/强制删除" in reasons, f"Expected sandbox for payload: {command}"
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "python3.11 script.py",
+            "/usr/bin/python3.12 -m http.server 8080",
+            "python <<'PY'\nprint('hello')\nPY",
+            "perl <<'PL'\nprint 'hello';\nPL",
+            "echo 'console.log(1)' | node",
+        ],
+    )
+    def test_versioned_and_stdin_interpreter_benign_stays_safe(self, command):
+        """M-1/M-2: ordinary scripts and literal stdin stay allowed."""
+        reasons = sandbox_guard.detect_patterns(
+            command, sandbox_guard.DANGEROUS_PATTERNS
+        )
+        assert reasons == [], f"Unexpected sandbox for safe command: {command}"
+
+    @pytest.mark.parametrize(
+        "command",
+        [
             # argv-list call and string concatenation inside the code payload
             'python3 -c \'import subprocess; subprocess.run(["rm","-rf","/opt/x"])\'',
             'python3 -c \'import os; os.system("rm" + " -rf /opt/x")\'',
@@ -995,6 +1042,60 @@ class TestMainDecision:
         sandboxed_cmd = result["hookSpecificOutput"]["tool_input"]["command"]
         assert "linux-sandbox" in sandboxed_cmd
         assert "--network-sandbox-policy '\"restricted\"'" in sandboxed_cmd
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "python3.11 -c 'import os; os.system(\"rm -rf /opt/review-example\")'",
+            "/usr/bin/python3.12 -c 'import os; os.system(\"rm -rf /opt/review-example\")'",
+        ],
+    )
+    def test_versioned_interpreter_payload_routed_to_restricted_sandbox(
+        self, command, monkeypatch
+    ):
+        """M-1: versioned interpreter payloads must be sandbox-routed."""
+        result = self._run_main(command, monkeypatch)
+        assert result["decision"] == "allow"
+        assert "hookSpecificOutput" in result
+        sandboxed_cmd = result["hookSpecificOutput"]["tool_input"]["command"]
+        assert "linux-sandbox" in sandboxed_cmd
+        assert "--network-sandbox-policy '\"restricted\"'" in sandboxed_cmd
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "python <<'PY'\nimport os\nos.system('rm -rf /opt/review-example')\nPY",
+            "python - <<< 'import os; os.system(\"rm -rf /opt/review-example\")'",
+            "perl <<'PL'\nsystem('rm -rf /opt/review-example');\nPL",
+            'echo \'require("child_process").execSync("rm -rf /opt/review-example")\' | node',
+        ],
+    )
+    def test_stdin_interpreter_payload_routed_to_restricted_sandbox(
+        self, command, monkeypatch
+    ):
+        """M-2: heredoc, here-string and pipe payloads must be sandbox-routed."""
+        result = self._run_main(command, monkeypatch)
+        assert result["decision"] == "allow"
+        assert "hookSpecificOutput" in result
+        sandboxed_cmd = result["hookSpecificOutput"]["tool_input"]["command"]
+        assert "linux-sandbox" in sandboxed_cmd
+        assert "--network-sandbox-policy '\"restricted\"'" in sandboxed_cmd
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "python3.11 script.py",
+            "/usr/bin/python3.12 -m http.server 8080",
+            "python <<'PY'\nprint('hello')\nPY",
+            "perl <<'PL'\nprint 'hello';\nPL",
+            "echo 'console.log(1)' | node",
+        ],
+    )
+    def test_versioned_and_stdin_interpreter_benign_allowed(self, command, monkeypatch):
+        """M-1/M-2: ordinary scripts and literal stdin must stay unsandboxed."""
+        result = self._run_main(command, monkeypatch)
+        assert result["decision"] == "allow"
+        assert "hookSpecificOutput" not in result
 
     @pytest.mark.parametrize(
         "command",

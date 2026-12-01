@@ -142,6 +142,8 @@ class _ShellSegment:
 
     tokens: list[_ShellToken]
     substitutions: list[str]
+    stdin_payloads: tuple[str, ...] = ()
+    separator_after: str = ""
 
 
 @dataclass(frozen=True)
@@ -559,6 +561,45 @@ _SCRIPT_INTERPRETER_SPECS: dict[
     "lua": (frozenset("e"), frozenset("l"), frozenset()),
 }
 _SCRIPT_INTERPRETERS = frozenset(_SCRIPT_INTERPRETER_SPECS)
+# Versioned interpreter names (`python3.11`, `perl5`, `ruby3.2`, `php8`, ...)
+# must resolve to the same option semantics as their unversioned family.
+# Names with suffixes beyond these patterns are treated as interpreter-like and
+# scanned conservatively by `_looks_like_script_interpreter`.
+_SCRIPT_INTERPRETER_FAMILY_PATTERNS: tuple[
+    tuple[re.Pattern[str], tuple[frozenset[str], frozenset[str], frozenset[str]]],
+    ...,
+] = (
+    (
+        re.compile(r"python(?:2|3)?(?:\.\d+)?"),
+        _SCRIPT_INTERPRETER_SPECS["python"],
+    ),
+    (re.compile(r"perl\d*"), _SCRIPT_INTERPRETER_SPECS["perl"]),
+    (re.compile(r"ruby\d*"), _SCRIPT_INTERPRETER_SPECS["ruby"]),
+    (re.compile(r"node(?:js)?"), _SCRIPT_INTERPRETER_SPECS["node"]),
+    (re.compile(r"php\d*"), _SCRIPT_INTERPRETER_SPECS["php"]),
+    (re.compile(r"lua\d*"), _SCRIPT_INTERPRETER_SPECS["lua"]),
+)
+_SCRIPT_INTERPRETER_LIKE_RE = re.compile(r"^(?:python|perl|ruby|node|php|lua)")
+
+
+def _script_interpreter_spec(
+    command_name: str,
+) -> tuple[frozenset[str], frozenset[str], frozenset[str]] | None:
+    """Return the option spec for an interpreter name, including versioned forms."""
+    spec = _SCRIPT_INTERPRETER_SPECS.get(command_name)
+    if spec is not None:
+        return spec
+    for pattern, family_spec in _SCRIPT_INTERPRETER_FAMILY_PATTERNS:
+        if pattern.fullmatch(command_name):
+            return family_spec
+    return None
+
+
+def _looks_like_script_interpreter(command_name: str) -> bool:
+    """Identify interpreter-like names that have no registered family spec."""
+    return bool(_SCRIPT_INTERPRETER_LIKE_RE.match(command_name))
+
+
 _SCRIPT_INTERPRETER_LONG_CODE_OPTS = frozenset(
     {"--eval", "--print", "--execute", "--script"}
 )
@@ -869,6 +910,43 @@ def _read_double_quoted(
     return length
 
 
+def _read_heredoc_bodies(
+    command: str,
+    start: int,
+    specs: list[tuple[str, bool]],
+) -> list[str]:
+    """Extract queued heredoc bodies beginning at `start`.
+
+    `specs` holds `(delimiter, strip_tabs)` pairs for each `<<`/`<<-` operator
+    on the command line, in declaration order. The returned payloads keep the
+    body text verbatim so it can be judged as interpreter input. An unterminated
+    heredoc consumes the rest of the command, which keeps the caller
+    fail-closed instead of silently dropping the payload.
+    """
+    payloads: list[str] = []
+    position = start
+    length = len(command)
+    for delimiter, strip_tabs in specs:
+        lines: list[str] = []
+        while position <= length:
+            newline = command.find("\n", position)
+            if newline == -1:
+                line = command[position:]
+                position = length
+                candidate = line.lstrip("\t") if strip_tabs else line
+                if candidate != delimiter:
+                    lines.append(line)
+                break
+            line = command[position:newline]
+            position = newline + 1
+            candidate = line.lstrip("\t") if strip_tabs else line
+            if candidate == delimiter:
+                break
+            lines.append(line)
+        payloads.append("\n".join(lines))
+    return payloads
+
+
 def _tokenize_shell_segments(command: str) -> list[_ShellSegment]:
     """按 Bash 词法拆分命令为独立子命令片段，保留引号/转义与重定向操作符来源。"""
     segments: list[_ShellSegment] = []
@@ -878,30 +956,47 @@ def _tokenize_shell_segments(command: str) -> list[_ShellSegment]:
     word_active = False
     word_quoted = False
     word_malformed = False
+    pending_heredocs: list[tuple[str, bool]] = []
+    pending_payloads: list[str] = []
+    expect_heredoc_delimiter = False
+    heredoc_strip_tabs = False
 
     def flush_word() -> None:
         nonlocal word_buf, word_active, word_quoted, word_malformed
+        nonlocal expect_heredoc_delimiter
         if word_active:
+            text = "".join(word_buf)
             cur_tokens.append(
                 _ShellToken(
-                    text="".join(word_buf),
+                    text=text,
                     is_redirect=False,
                     quoted=word_quoted,
                     has_malformed_expansion=word_malformed,
                 )
             )
+            if expect_heredoc_delimiter:
+                pending_heredocs.append((text, heredoc_strip_tabs))
+                expect_heredoc_delimiter = False
             word_buf = []
             word_active = False
             word_quoted = False
             word_malformed = False
 
-    def flush_segment() -> None:
+    def flush_segment(separator: str = "") -> None:
         nonlocal cur_tokens, cur_subs
         flush_word()
-        if cur_tokens or cur_subs:
-            segments.append(_ShellSegment(tokens=cur_tokens, substitutions=cur_subs))
+        if cur_tokens or cur_subs or pending_payloads:
+            segments.append(
+                _ShellSegment(
+                    tokens=cur_tokens,
+                    substitutions=cur_subs,
+                    stdin_payloads=tuple(pending_payloads),
+                    separator_after=separator,
+                )
+            )
             cur_tokens = []
             cur_subs = []
+            pending_payloads.clear()
 
     idx = 0
     length = len(command)
@@ -913,7 +1008,13 @@ def _tokenize_shell_segments(command: str) -> list[_ShellSegment]:
             idx += 1
             continue
         if ch == "\n":
-            flush_segment()
+            flush_word()
+            if pending_heredocs:
+                pending_payloads.extend(
+                    _read_heredoc_bodies(command, idx + 1, pending_heredocs)
+                )
+                pending_heredocs.clear()
+            flush_segment("\n")
             idx += 1
             continue
         if ch == "#" and not word_active:
@@ -1006,22 +1107,27 @@ def _tokenize_shell_segments(command: str) -> list[_ShellSegment]:
                 word_quoted = False
                 word_malformed = False
                 cur_tokens.append(_ShellToken(text=fd_op, is_redirect=True))
+                operator = fd_op
             else:
                 flush_word()
                 cur_tokens.append(_ShellToken(text=redir_op, is_redirect=True))
+                operator = redir_op
+            if operator.lstrip("0123456789") in ("<<", "<<-"):
+                expect_heredoc_delimiter = True
+                heredoc_strip_tabs = operator.endswith("<<-")
             idx += len(redir_op)
             continue
 
         if command[idx : idx + 3] == ";;&":
-            flush_segment()
+            flush_segment(";;&")
             idx += 3
             continue
         if command[idx : idx + 2] in _CONTROL_OPS_2:
-            flush_segment()
+            flush_segment(command[idx : idx + 2])
             idx += 2
             continue
         if ch in _CONTROL_OPS_1:
-            flush_segment()
+            flush_segment(ch)
             idx += 1
             continue
 
@@ -1323,12 +1429,24 @@ def _script_interpreter_payload_has_dangerous_rm(
     that prove the following operand is not code (`python -m module`).
 
     The first plain operand of the interpreter is a script file and its body is
-    not parsed here. Unknown options fall back to a conservative scan of every
-    remaining token, so an unmodeled option can never turn a quoted payload
-    into an unsandboxed allow path.
+    not parsed here. A `<<<` here-string operand is code input and is judged as
+    a payload before the argv scan. Unknown options fall back to a conservative
+    scan of every remaining token, so an unmodeled option can never turn a
+    quoted payload into an unsandboxed allow path.
     """
     if depth > _MAX_RM_PARSE_DEPTH:
         return True
+    for position in range(start, len(tokens)):
+        token = tokens[position]
+        if not token.is_redirect:
+            continue
+        if token.text.lstrip("0123456789") != "<<<":
+            continue
+        operand_index = _next_payload_index(tokens, position + 1)
+        if operand_index is None:
+            continue
+        if _code_text_is_dangerous(tokens[operand_index].text, depth):
+            return True
     code_flags, arg_short_opts, terminating_opts = spec
     idx = start
     saw_code = False
@@ -1340,6 +1458,10 @@ def _script_interpreter_payload_has_dangerous_rm(
         if token.has_malformed_expansion:
             return True
         text = token.text
+        if text == "-":
+            # A lone `-` asks the interpreter to read its program from stdin.
+            idx += 1
+            continue
         if text == "--":
             return False
         if text.startswith("--") and len(text) > 2:
@@ -1477,8 +1599,11 @@ def _fallback_scan_remaining(
         if candidate == "rm":
             if _rm_args_have_dangerous_flag(tokens[pos + 1 :]):
                 return True
-        elif candidate in _SHELL_INTERPRETERS or (
-            include_wrappers and candidate in _ALL_KNOWN_WRAPPERS
+        elif (
+            candidate in _SHELL_INTERPRETERS
+            or _script_interpreter_spec(candidate) is not None
+            or _looks_like_script_interpreter(candidate)
+            or (include_wrappers and candidate in _ALL_KNOWN_WRAPPERS)
         ):
             if _segment_has_dangerous_rm(tokens[pos:], depth + 1):
                 return True
@@ -1490,6 +1615,7 @@ def _segment_has_dangerous_rm(
     tokens: list[_ShellToken],
     depth: int,
     substitutions: list[str] | None = None,
+    stdin_payloads: tuple[str, ...] = (),
 ) -> bool:
     """分析单个子命令 token 列表，识别直接、嵌套或经包装器调用的危险 rm。
 
@@ -1529,6 +1655,14 @@ def _segment_has_dangerous_rm(
         if cmd_token.has_malformed_expansion:
             return True
         cmd = cmd_token.text.rsplit("/", 1)[-1]
+        if stdin_payloads and (
+            cmd in _SHELL_INTERPRETERS
+            or _script_interpreter_spec(cmd) is not None
+            or _looks_like_script_interpreter(cmd)
+        ):
+            for payload in stdin_payloads:
+                if _code_text_is_dangerous(payload, depth):
+                    return True
         if cmd == "rm":
             return _rm_args_have_dangerous_flag(tokens[idx + 1 :])
 
@@ -1844,10 +1978,14 @@ def _segment_has_dangerous_rm(
                 )
             return False
 
-        if cmd in _SCRIPT_INTERPRETER_SPECS:
+        interpreter_spec = _script_interpreter_spec(cmd)
+        if interpreter_spec is not None:
             return _script_interpreter_payload_has_dangerous_rm(
-                tokens, idx + 1, _SCRIPT_INTERPRETER_SPECS[cmd], depth + 1
+                tokens, idx + 1, interpreter_spec, depth + 1
             )
+
+        if _looks_like_script_interpreter(cmd):
+            return _unresolved_payload_has_dangerous_rm(tokens, idx + 1, depth + 1)
 
         if cmd in _REMOTE_COMMAND_LAUNCHERS:
             return _remote_command_has_dangerous_rm(tokens, idx + 1, depth + 1)
@@ -1932,6 +2070,93 @@ def _segment_has_dangerous_rm(
     return False
 
 
+def _first_command_index(tokens: list[_ShellToken]) -> int | None:
+    """Return the index of the first command after leading shell syntax."""
+    idx = 0
+    while idx < len(tokens):
+        token = tokens[idx]
+        if token.is_redirect:
+            idx += 2
+            continue
+        if token.has_malformed_expansion:
+            return None
+        if (
+            not token.quoted and token.text in _SHELL_LEADING_KEYWORDS
+        ) or _ENV_ASSIGN_RE.match(token.text):
+            idx += 1
+            continue
+        return idx
+    return None
+
+
+def _segment_reads_program_from_stdin(tokens: list[_ShellToken]) -> bool:
+    """Whether an interpreter segment takes its program from piped stdin."""
+    command_index = _first_command_index(tokens)
+    if command_index is None:
+        return False
+    command_name = tokens[command_index].text.rsplit("/", 1)[-1]
+    if command_name in _SHELL_INTERPRETERS:
+        code_flags = frozenset("c")
+        arg_options: frozenset[str] = frozenset("oO")
+        terminating_options: frozenset[str] = frozenset()
+    else:
+        spec = _script_interpreter_spec(command_name)
+        if spec is None:
+            return _looks_like_script_interpreter(command_name)
+        code_flags, arg_options, terminating_options = spec
+    idx = command_index + 1
+    while idx < len(tokens):
+        token = tokens[idx]
+        if token.is_redirect:
+            idx += 2
+            continue
+        text = token.text
+        if text == "-":
+            return True
+        if text == "--":
+            idx += 1
+            continue
+        if text.startswith("--") and len(text) > 2:
+            if text.partition("=")[0] in _SCRIPT_INTERPRETER_LONG_CODE_OPTS:
+                return False
+            idx += 1
+            continue
+        if text.startswith("-") and len(text) > 1:
+            for flag in text[1:]:
+                if flag in code_flags:
+                    return False
+                if flag in arg_options or flag in terminating_options:
+                    break
+            idx += 1
+            continue
+        # A plain operand is a script/module argument, not stdin code.
+        return False
+    return True
+
+
+def _pipe_source_has_dangerous_rm(segment: _ShellSegment, depth: int) -> bool:
+    """Judge the producer side of a `... | interpreter` pipeline."""
+    for payload in segment.stdin_payloads:
+        if _code_text_is_dangerous(payload, depth):
+            return True
+    tokens = segment.tokens
+    payload_text = " ".join(token.text for token in tokens if not token.is_redirect)
+    if _code_text_is_dangerous(payload_text, depth):
+        return True
+    command_index = _first_command_index(tokens)
+    if command_index is None:
+        return False
+    command_name = tokens[command_index].text.rsplit("/", 1)[-1]
+    if command_name in ("cat", "tac"):
+        # File contents cannot be inspected from the command line, so a
+        # pipeline into an interpreter fails closed.
+        return any(
+            not token.is_redirect and not token.text.startswith("-")
+            for token in tokens[command_index + 1 :]
+        )
+    return False
+
+
 def _is_dangerous_rm_command(command: str, _depth: int = 0) -> bool:
     """检测命令中是否包含带递归/强制标志的 rm 调用。
 
@@ -1943,8 +2168,21 @@ def _is_dangerous_rm_command(command: str, _depth: int = 0) -> bool:
         return True
     if not command.strip():
         return False
-    for segment in _tokenize_shell_segments(command):
-        if _segment_has_dangerous_rm(segment.tokens, _depth, segment.substitutions):
+    segments = _tokenize_shell_segments(command)
+    for index, segment in enumerate(segments):
+        if _segment_has_dangerous_rm(
+            segment.tokens,
+            _depth,
+            segment.substitutions,
+            segment.stdin_payloads,
+        ):
+            return True
+        if (
+            index > 0
+            and segments[index - 1].separator_after in ("|", "|&")
+            and _segment_reads_program_from_stdin(segment.tokens)
+            and _pipe_source_has_dangerous_rm(segments[index - 1], _depth)
+        ):
             return True
     return False
 
