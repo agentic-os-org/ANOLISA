@@ -106,7 +106,7 @@ The OpenClaw plugin requires OpenClaw >= 2026.2.13, the first release whose conf
 | `ws-ckpt config [-g \| -w <workspace>] [--enable-auto-cleanup] [--auto-cleanup-keep <N\|Nd>]` | View/edit configuration |
 | `ws-ckpt plugin install --runtime openclaw\|hermes` | Install runtime plugin |
 | `ws-ckpt plugin uninstall --runtime openclaw\|hermes` | Uninstall runtime plugin |
-| `ws-ckpt recover [-w <workspace> \| --all] [--force]` | Restore a plain directory or an interrupted initialization backup |
+| `ws-ckpt recover (-w <workspace> \| --all) [--force]` | Restore a plain directory or an interrupted initialization backup |
 | `ws-ckpt unregister -w <workspace> [--force]` | Remove a registration only when its live subvolume is missing; restore no data |
 | `ws-ckpt reload` | Reload daemon configuration |
 | `ws-ckpt daemon [--mount-path ...] [--socket ...] [--log-level ...]` | Start the daemon process |
