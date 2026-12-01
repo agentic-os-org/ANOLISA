@@ -160,8 +160,8 @@ class SessionUsage:
         }
 
 
-def _read_turns(connection: sqlite3.Connection) -> tuple[str, list[TurnUsage]]:
-    session_id = ""
+def _read_turns(connection: sqlite3.Connection, store_path: Path) -> tuple[str, list[TurnUsage]]:
+    session_id: object = None
     turns: list[TurnUsage] = []
     query = f"SELECT session_id, seq, event_json FROM {_TURN_TABLE} ORDER BY seq"  # noqa: S608
     for raw_session_id, seq, event_json in connection.execute(query):
@@ -173,8 +173,10 @@ def _read_turns(connection: sqlite3.Connection) -> tuple[str, list[TurnUsage]]:
         usage = message.get("usage") if isinstance(message, dict) else None
         if not isinstance(usage, dict):
             continue
-        if isinstance(raw_session_id, str) and raw_session_id:
+        if not turns:
             session_id = raw_session_id
+        elif session_id != raw_session_id:
+            raise SqliteUsageError(f"multiple billed sessions in OpenClaw agent store {store_path}")
         model = message.get("model")
         turns.append(
             TurnUsage(
@@ -186,7 +188,7 @@ def _read_turns(connection: sqlite3.Connection) -> tuple[str, list[TurnUsage]]:
                 cache_write_tokens=_as_int(usage.get("cacheWrite")),
             )
         )
-    return session_id, turns
+    return session_id if isinstance(session_id, str) else "", turns
 
 
 def _read_aggregate(connection: sqlite3.Connection, expected: dict[str, int]) -> dict[str, int] | None:
@@ -224,12 +226,13 @@ def read_store_usage(store_path: Path) -> SessionUsage:
 
     Raises:
         SqliteUsageError: The file is not readable as an OpenClaw agent store,
-            for instance because the transcript table is absent.
+            for instance because the transcript table is absent, or contains
+            billed turns from multiple sessions that cannot be attributed to one.
     """
     uri = f"file:{store_path}?mode=ro"
     try:
         with sqlite3.connect(uri, uri=True) as connection:
-            session_id, turns = _read_turns(connection)
+            session_id, turns = _read_turns(connection, store_path)
             usage = SessionUsage(store_path=str(store_path), session_id=session_id, turns=turns)
             usage.reported = _read_aggregate(connection, usage.billing_totals)
     except sqlite3.Error as exc:
@@ -274,8 +277,7 @@ def read_profiles_usage(profiles_root: Path) -> dict[str, SessionUsage]:
             raise SqliteUsageError(f"no agent SQLite store under profile {profile_dir}")
         if len(stores) > 1:
             raise SqliteUsageError(
-                f"profile {profile_dir} holds {len(stores)} agent stores; per-instance "
-                "attribution needs exactly one"
+                f"profile {profile_dir} holds {len(stores)} agent stores; per-instance attribution needs exactly one"
             )
         usages[profile_dir.name] = read_store_usage(stores[0])
     return usages
