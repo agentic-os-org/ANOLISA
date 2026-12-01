@@ -90,7 +90,7 @@ fn fields_exact(value: &Value, names: &[&str]) -> bool {
     })
 }
 
-fn cedar_text(candidate: &Value) -> Result<&str, IntentFailure> {
+pub(super) fn cedar_text(candidate: &Value) -> Result<&str, IntentFailure> {
     if candidate["artifact"]["language"] != "cedar" {
         return Err(IntentFailure::Response);
     }
@@ -111,6 +111,7 @@ pub(super) fn render(
     result: &IntentProposeResult,
     task: &str,
     format: Format,
+    combined_cedar: Option<&str>,
 ) -> Result<(), IntentFailure> {
     let mut out = io::stdout().lock();
     match (format, result) {
@@ -124,7 +125,7 @@ pub(super) fn render(
                 "// CANDIDATE: not approved; not effective.\n// unresolved: {}",
                 terminal_json(&candidate["draft"]["unresolved"])?
             )?;
-            let policy = cedar_text(candidate)?;
+            let policy = combined_cedar.unwrap_or(cedar_text(candidate)?);
             if !policy.is_empty() {
                 // Cedar comments may carry terminal control sequences. Files keep the artifact
                 // byte-for-byte, and a terminal receives the escaped display.
