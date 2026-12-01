@@ -246,6 +246,61 @@ AW 等待消费者确认完成后才结束有限输入、关闭原生传输，
 settle 或清理失败会保留所有权并封锁 worker；排查原因后重启。
 顺序不变量见[执行设计](../../../../../src/aw/docs/design/zh/adapters/private-execution.md#原生-bash-消费者)。
 
+## Bash 单次审批
+
+`createQoderBashBridge` 使用 global SDK 1.0.56 和 Worker 1.1.78 创建直接运行的前台
+Bash Query，加载前核对两个 JavaScript 产物的指纹。目标配置使用 `qoder-sdk`，
+生成离线描述文件时选择 `qoder-bash-approvals`。AW Service 必须可用，宿主必须提供
+`onApprovalRequested(request, signal)`。示例中的配置绝对路径、工作目录、提示词、
+消息消费者和原生权限回调由应用提供。
+
+```javascript
+import { createQoderBashBridge } from "@anolisa/aw-sdk-qoder";
+
+const bridge = await createQoderBashBridge({
+  configFile, target: "app", cwd, onApprovalRequested,
+});
+try {
+  const query = await bridge.query({ prompt, options: {
+    auth: { type: "accessToken", accessToken: { envVar: "QODER_PERSONAL_ACCESS_TOKEN" } },
+    canUseTool: authorizeNativeBash,
+  } });
+  for await (const message of query) consume(message);
+} finally {
+  await bridge.close();
+}
+```
+
+Worker 通过 `canUseTool` 发起的权限请求进入已启用的 `permission.request`。
+Provider 在 `tool.before` 返回 `ask` 时，AW 按该事件的审批期限等待。
+两个入口共用宿主回调。界面展示 `request.toolCall.rawInputJson` 原文和实际目录，
+返回 `allow_once`、`reject_once` 或 `cancelled`。回调的 signal 取消时撤回提示。
+Query 可传入自己的 `abortController`，每个 Query 各自持有一个 AW Task，只接纳首个 Bash 调用。
+后续 Shell 操作须新建 Query。命令切换目录后，Worker 可以沿用新目录，而下次
+Hook 仍报告原 Query 目录。桥接层在提交提示词前核对 Hook 可用性，在审批等待前后
+核对目录身份，并拒绝 `dir_path`、PTY 和显式后台调用。Bash 超时转入后台时，
+桥接层调用 `stopTask`，提前退出迭代时也会等待确认，再关闭 Query 并释放 Task。
+停止失败时，Query 和桥接层的关闭操作报错，宿主保留 Scope 至应用退出。
+重启应用前先确认是否仍有 Bash 任务在运行。
+
+末步 Provider 可以改写命令。AW 保留改写结果，Worker 先按原命令检查权限，
+原生允许后才通过权限答复交付启动器。命中原生 deny 规则时结束调用。
+应用可传入既有的 `canUseTool` 保留原生否决权。为 Bash 启用 `permission.request`
+时，Worker 权限回调也进入该 AW 路由。仅启用 `tool.before` 策略时，启动器交接
+需要应用原生权限回调。原生询问既无适用审批路由也无权限回调时，调用被拒绝。
+原生规则可通过 `permissionRules: { allow, deny, ask }`、`allowedTools` 和
+`disallowedTools` 传入。
+
+`post_permission` 只在这个直接入口声明。Query 仅启用 Bash，使用 default 原生权限模式
+和空 settings sources。Daemon、预热 Query、应用 Hook、后台请求和自定义传输各有独立边界。
+桥接层核对模型参数原文和 Worker 控制帧，匹配后才展示完整 JSON。数值须与有限 binary64
+数值完全相等，支持 `1000.5` 等可精确表示的小数。`9007199254740993` 和
+`1234.5678901234567890123` 在 Worker 中发生舍入，这类调用在展示和执行前终止。
+命令字符串中的数字文本保持原样。
+桥接层调用 SDK 的 `checkNativeApprovalInput(raw, input, true)` 比较模型 JSON
+与原生参数，接纳精确表示的大整数，再将实际持有的数值交给 Service 精确核对。
+SDK 默认的双参数调用要求整数落在安全范围内。
+
 ## 最终工具结果检查
 
 Linux arm64、x64 上的 SDK 1.0.57 / Worker 1.1.81 支持单次前台 Bash Query 的

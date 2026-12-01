@@ -72,6 +72,14 @@ const PROFILES: &[ProfileDefinition] = &[
         },
     },
     ProfileDefinition {
+        name: "qoder-bash-approvals",
+        build: || DeploymentProfile {
+            capabilities: crate::adapters::qoder_sdk::approval::capabilities(),
+            requires_service: true,
+            session_start_hint: false,
+        },
+    },
+    ProfileDefinition {
         name: "qwenpaw-installed-native-hooks",
         build: || {
             let mut capabilities =
@@ -314,7 +322,14 @@ mod tests {
         }
         for name in profile_names() {
             let enabled = profile(name, true).unwrap().capabilities;
-            if enabled.adapter == "hermes" {
+            if name == "qoder-bash-approvals" {
+                assert!(enabled.post_permission);
+                assert_eq!(enabled.events.len(), 2);
+                assert_eq!(
+                    enabled.events["permission.request"],
+                    ["observe", "block", "ask"]
+                );
+            } else if enabled.adapter == "hermes" {
                 assert!(!enabled.events.contains_key("input.submit"));
                 assert_eq!(enabled.events["session.start"], ["observe"]);
                 let interactive = name == "hermes-gateway-approvals";

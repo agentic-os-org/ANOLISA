@@ -1,4 +1,5 @@
 /** Configuration-driven public Hooks with task admission at the first protected boundary. */
+export { createQoderBashBridge } from "./bash.mjs";
 import { loadConfiguration } from "../../../typescript/src/configuration.mjs";
 import { Instance, AwError } from "../../../typescript/src/client.mjs";
 import { Admission } from "../../../typescript/src/admission.mjs";
@@ -10,11 +11,7 @@ import {
 } from "../../../../crates/aw-adapter/native/qoder-sdk/sdk.mjs";
 export { qoderOptions, qoderProfile, qoderCapabilities, qoderInstallRoutes };
 
-const hookEnvironment = (environment) => {
-  const copy = { ...environment };
-  delete copy.QODER_PERSONAL_ACCESS_TOKEN;
-  return copy;
-};
+import { hookEnvironment, queryIterator, closeQueries } from "./query.mjs";
 
 /** Select wiring from a trusted descriptor or AW's offline configuration parser. */
 export async function createQoderBridge({
@@ -121,36 +118,7 @@ export async function createQoderBridge({
         get(object, key) {
           if (key === "close") return close;
           if (key === Symbol.asyncIterator)
-            return () => {
-              const iterator = (async function* () {
-                try {
-                  for await (const message of object) yield message;
-                  if (integration.failure) throw integration.failure;
-                } finally {
-                  await close();
-                }
-              })();
-              return {
-                next: (...args) => iterator.next(...args),
-                async return(value) {
-                  try {
-                    return await iterator.return(value);
-                  } finally {
-                    await close();
-                  }
-                },
-                async throw(error) {
-                  try {
-                    return await iterator.throw(error);
-                  } finally {
-                    await close();
-                  }
-                },
-                [Symbol.asyncIterator]() {
-                  return this;
-                },
-              };
-            };
+            return () => queryIterator(object, close, integration);
           const value = Reflect.get(object, key, object);
           return typeof value === "function" ? value.bind(object) : value;
         },
@@ -158,15 +126,7 @@ export async function createQoderBridge({
     },
     async close() {
       closed = true;
-      try {
-        const results = await Promise.allSettled(
-          [...pending].map((close) => close()),
-        );
-        const failure = results.find((result) => result.status === "rejected");
-        if (failure) throw failure.reason;
-      } finally {
-        await instance.close();
-      }
+      await closeQueries(pending, instance);
     },
   };
 }

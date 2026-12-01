@@ -1,7 +1,7 @@
 /** Application-owned instances and immutable per-task availability. */
 import { setTimeout as approvalDelay } from "node:timers/promises";
 import { encodeApprovalInput, parseApprovalInput, presentApprovals } from "./approval.mjs";
-export { presentApprovals, toAcpPermissionRequest, resolveAcpPermissionResponse, SingleUseAcpOptions } from "./approval.mjs";
+export { checkNativeApprovalInput, presentApprovals, toAcpPermissionRequest, resolveAcpPermissionResponse, SingleUseAcpOptions } from "./approval.mjs";
 import { readFile, realpath } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { checkedReplacement, cloneStrictPlainJson, jsonEqual, matchesTool, UNCLONEABLE } from "./source-helpers.mjs";
