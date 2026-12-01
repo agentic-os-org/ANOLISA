@@ -2160,6 +2160,107 @@ mod tests {
         assert_eq!(arr[0]["session_id"], "s-1");
     }
 
+    /// Collection time controls which summaries SQLite returns for an
+    /// unbounded request, but it is not the activity time shown by the
+    /// dashboard. A historical backfill collected after a recent session must
+    /// therefore not consume the 1,000-row activity window and hide that
+    /// recent session.
+    #[actix_web::test]
+    async fn trajectory_activity_window_is_applied_before_collection_order_limit() {
+        let db = unique_handler_db("trajectory-activity-window");
+        let tstore = TrajectoryStore::new_with_path(&db).unwrap();
+        let recent_end = "2026-11-30T23:00:00Z";
+        let old_end = "2026-11-20T12:00:00Z";
+
+        let mut recent = trajectory_record("recent", "proj-a", "codex");
+        recent.start_time = Some("2026-11-30T22:59:00Z".into());
+        recent.end_time = Some(recent_end.into());
+        tstore.upsert_trajectory(&recent).unwrap();
+
+        // Backfills land later in collection order even though their source
+        // activity is ten days older.
+        for i in 0..1_000 {
+            let mut old = trajectory_record(&format!("backfill-{i}"), "proj-a", "codex");
+            old.start_time = Some("2026-11-20T11:59:00Z".into());
+            old.end_time = Some(old_end.into());
+            tstore.upsert_trajectory(&old).unwrap();
+        }
+
+        let data = test_app_state_with_trajectory_store(Some(Arc::new(tstore)));
+        let app = awtest::init_service(
+            App::new()
+                .app_data(data)
+                .configure(crate::server::configure_routes),
+        )
+        .await;
+
+        let limited_resp = awtest::call_service(
+            &app,
+            awtest::TestRequest::get()
+                .uri("/api/trajectories?limit=1000")
+                .to_request(),
+        )
+        .await;
+        let limited: serde_json::Value = awtest::read_body_json(limited_resp).await;
+        let limited_ids: Vec<&str> = limited
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["session_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(limited_ids.len(), 1_000);
+        assert!(
+            !limited_ids.contains(&"recent"),
+            "control: collection-time limit alone hides the recent row"
+        );
+
+        let range_start = chrono::DateTime::parse_from_rfc3339("2026-11-29T00:00:00Z")
+            .unwrap()
+            .timestamp_nanos_opt()
+            .unwrap();
+        let range_end = chrono::DateTime::parse_from_rfc3339("2026-12-01T00:00:00Z")
+            .unwrap()
+            .timestamp_nanos_opt()
+            .unwrap();
+        let uri = format!("/api/trajectories?limit=1000&start_ns={range_start}&end_ns={range_end}");
+        let ranged_resp =
+            awtest::call_service(&app, awtest::TestRequest::get().uri(&uri).to_request()).await;
+        let ranged: serde_json::Value = awtest::read_body_json(ranged_resp).await;
+        let ranged_ids: Vec<&str> = ranged
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["session_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ranged_ids,
+            vec!["recent"],
+            "activity filtering must happen before the limit is applied"
+        );
+    }
+
+    #[actix_web::test]
+    async fn trajectory_activity_window_rejects_an_inverted_range() {
+        let data = test_app_state_with_trajectory_store(None);
+        let app = awtest::init_service(
+            App::new()
+                .app_data(data)
+                .configure(crate::server::configure_routes),
+        )
+        .await;
+
+        let resp = awtest::call_service(
+            &app,
+            awtest::TestRequest::get()
+                .uri("/api/trajectories?start_ns=2000&end_ns=1000")
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body: serde_json::Value = awtest::read_body_json(resp).await;
+        assert_eq!(body["error"], "start_ns must not exceed end_ns");
+    }
+
     fn test_app_state_with_trajectory_and_reuse(
         trajectory_store: Option<Arc<TrajectoryStore>>,
         reuse_store: Option<Arc<crate::reuse::ReuseStore>>,
@@ -5877,6 +5978,12 @@ pub struct TrajectoryQuery {
     pub agent_name: Option<String>,
     /// Max rows returned (default 200).
     pub limit: Option<i64>,
+    /// Inclusive effective-activity window in nanoseconds.
+    ///
+    /// Either bound may be supplied alone. When present, the window is
+    /// applied before `limit`; collection-time ordering is otherwise kept.
+    pub start_ns: Option<i64>,
+    pub end_ns: Option<i64>,
     /// Keep only trajectories whose effective reuse label is one of these
     /// (comma-separated: `good,bad`). Sessions never triaged match nothing —
     /// an agent asking for `good` history must not be served unassessed work.
@@ -5904,6 +6011,9 @@ pub async fn list_trajectories(
     if let Err(response) = validate_reuse_label_filters(&query) {
         return response;
     }
+    if let Some(response) = reject_inverted_window(query.start_ns, query.end_ns) {
+        return response;
+    }
     let Some(tstore) = data.trajectory_store() else {
         return HttpResponse::Ok().json(Vec::<serde_json::Value>::new());
     };
@@ -5924,12 +6034,24 @@ pub async fn list_trajectories(
     } else {
         limit
     };
-    match tstore.list_summaries(
-        query.project.as_deref(),
-        query.source.as_deref(),
-        query.agent_name.as_deref(),
-        fetch_limit,
-    ) {
+    let rows = if activity_window_requested(&query) {
+        tstore.list_summaries_in_activity_window(
+            query.project.as_deref(),
+            query.source.as_deref(),
+            query.agent_name.as_deref(),
+            query.start_ns,
+            query.end_ns,
+            fetch_limit,
+        )
+    } else {
+        tstore.list_summaries(
+            query.project.as_deref(),
+            query.source.as_deref(),
+            query.agent_name.as_deref(),
+            fetch_limit,
+        )
+    };
+    match rows {
         Ok(mut rows) => {
             if let Err(response) = filter_rows_by_reuse_labels(&data, &query, &mut rows) {
                 return response;
@@ -5941,6 +6063,11 @@ pub async fn list_trajectories(
             HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}))
         }
     }
+}
+
+/// Whether the query asks for an effective-activity window.
+fn activity_window_requested(query: &TrajectoryQuery) -> bool {
+    query.start_ns.is_some() || query.end_ns.is_some()
 }
 
 /// Whether the query asks for any `reuse.db`-backed filtering.
