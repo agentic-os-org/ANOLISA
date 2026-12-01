@@ -498,6 +498,127 @@ async fn task_cedar_export_formats_and_numbers_rules_in_source_order() {
     server.stop().await;
 }
 
+const CREDENTIAL_POLICY: &str = include_str!("fixtures/intent-credential.cedar");
+
+fn credential_rejected(output: Output, hint: &str) {
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains(hint), "{error}");
+    assert!(!error.contains("FIXTURE_REAL_FILE") && !error.contains("FIXTURE_FAKE_FILE"));
+}
+
+#[test]
+fn include_policy_requires_cedar_output_and_agent_type() {
+    let directory = common::Directory::new();
+    let socket = directory.0.join("missing.sock");
+    let proposal = || {
+        let mut command = cli(&socket, &directory.0, "Read report.csv");
+        command.args(["--include-policy", "/root/missing.cedar"]);
+        command
+    };
+    credential_rejected(
+        proposal().args(["--format", "cedar"]).output().unwrap(),
+        "--agent",
+    );
+    credential_rejected(
+        proposal()
+            .args(["--agent", "cosh", "--format", "json"])
+            .output()
+            .unwrap(),
+        "--format cedar",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_credential_export_uses_only_the_explicit_local_rule() {
+    let directory = common::Directory::new();
+    let socket = directory.0.join("daemon.sock");
+    let server = Server::start(&socket, Arc::new(Replay::default()), None).await;
+    let root = rustix::process::geteuid().is_root();
+    let profile_dir = tempfile::tempdir_in(if root {
+        Path::new("/root")
+    } else {
+        Path::new("/tmp")
+    })
+    .unwrap();
+    let profile = profile_dir.path().join("github.cedar");
+    fs::write(&profile, CREDENTIAL_POLICY).unwrap();
+    let task = "Build and review reports";
+    let proposal = |task: &str, agent: &str| {
+        let mut command = cli(&socket, &directory.0, task);
+        command
+            .args(["--agent", agent, "--format", "cedar", "--include-policy"])
+            .arg(&profile);
+        command
+    };
+    if !root {
+        credential_rejected(proposal(task, "cosh").output().unwrap(), "requires root");
+        server.stop().await;
+        return;
+    }
+    let mut unprivileged = proposal(task, "cosh");
+    unprivileged.current_dir("/").uid(65534).gid(65534);
+    credential_rejected(unprivileged.output().unwrap(), "requires root");
+    credential_rejected(
+        proposal(task, "other").output().unwrap(),
+        "selected agent type",
+    );
+
+    fs::set_permissions(&profile, fs::Permissions::from_mode(0o666)).unwrap();
+    credential_rejected(
+        proposal(task, "cosh").output().unwrap(),
+        "trusted credential policy file",
+    );
+    fs::set_permissions(&profile, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&profile, [0xff]).unwrap();
+    credential_rejected(proposal(task, "cosh").output().unwrap(), "UTF-8 Cedar");
+    fs::write(&profile, CREDENTIAL_POLICY).unwrap();
+    assert!(server.requests.lock().unwrap().is_empty());
+
+    credential_rejected(
+        proposal("Run tests", "cosh").output().unwrap(),
+        "outstanding task requirements",
+    );
+    let complete = proposal(task, "cosh").output().unwrap();
+    assert!(
+        complete.status.success(),
+        "{}",
+        String::from_utf8_lossy(&complete.stderr)
+    );
+    let cedar = String::from_utf8(complete.stdout).unwrap();
+    assert!(cedar.contains("@id(\"5\")\n@advice"), "{cedar}");
+    assert!(
+        cedar.contains("// Gateway credential rule selected by the administrator.\n@id(\"6\")"),
+        "{cedar}"
+    );
+    let source = asc_policy_types::cedar::CedarPolicySource {
+        schema: asc_policy_cedar::schema::embedded_reference(),
+        text: cedar,
+    };
+    let rules = asc_policy_cedar::http::compile(&source).unwrap();
+    let [rule] = rules.as_slice() else {
+        panic!("expected one exported Gateway rule");
+    };
+    assert_eq!(rule.rule_id, "6");
+    assert_eq!(rule.path.as_ref().unwrap().value, "/user");
+    assert_eq!(rule.host, "api.github.com");
+    assert!(asc_policy_cedar::request_authorization_eligible(&source).unwrap());
+    {
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].1["params"]["task"], "Run tests");
+        assert_eq!(requests[1].1["params"]["task"], task);
+        assert!(!requests.iter().any(|(_, request)| {
+            let request = request.to_string();
+            request.contains("FIXTURE_REAL_FILE")
+                || request.contains("api.github.com")
+                || request.contains("github.cedar")
+        }));
+    }
+    server.stop().await;
+}
+
 /// Inspection formats retain clarification details while Cedar export reports that it wrote no artifact.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unsupported_task_reports_no_cedar_export() {

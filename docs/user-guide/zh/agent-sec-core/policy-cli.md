@@ -175,7 +175,7 @@ export ASC_INTENT_THINKING=provider
 自动选择模型和本地模型回退尚未实现；后续计划评估本地小模型以降低云端调用费用。
 
 此功能只把任务正文发送给云模型，可能产生费用。
-生成候选时不访问宿主机路径、符号链接目标、文件正文、目录列表或 Git 变更。
+生成候选时不访问任务中提到的路径，也不读取这些文件。
 任务中的绝对路径和敏感文本会发送，请先检查任务内容。
 
 ### 按明确的操作编写任务
@@ -218,6 +218,11 @@ agent-sec-cli intent propose \
 `intent propose --task` 生成 `principal is SecCore::Subject` 规则。要自动下发受支持的文件保护规则，
 必须传入已配置的 Agent 类别，例如 `--agent-type cosh`（别名 `--agent cosh`），CLI 会为每条任务规则添加对应的 `principal.agentType` 条件。
 只生成候选或供 Sandbox 按请求求值时，可以省略该参数。省略后生成的 Subject 规则没有自动下发目标。
+
+要一并导出 Gateway 凭据替换规则，以 root 运行 `intent propose`，同时传入
+`--include-policy FILE`、`--agent-type` 和 `--format cedar`。
+`FILE` 是管理员事先准备的本地 Cedar 文件，须由 root 所有、位于受信目录，且只包含一条与所选 Agent 类型匹配的规则。
+业务需求和命令级联网审批继续写在 `task.txt`。
 
 模型按任务中声明的基准解析相对路径，并用规范绝对路径表达目标。目标可以是稍后才创建的文件。
 缺少相对路径基准或无法确定目标的要求写入 `unresolved`。请把路径和保护要求写在任务正文里。

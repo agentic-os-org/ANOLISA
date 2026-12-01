@@ -218,8 +218,8 @@ other daemon features. Automatic model selection and local-model fallback are no
 implemented; a local small model is planned to reduce cloud costs.
 
 This feature sends only the task text to a cloud model and may incur charges.
-Proposal generation does not inspect host paths, link targets, file contents, directory listings or Git changes. Review the task text
-before sending it, including any absolute paths.
+Proposal generation does not inspect paths or read files referenced in the task.
+Review the task text before sending it, including any absolute paths.
 
 ### Write the task with explicit operations
 
@@ -269,6 +269,12 @@ deployment of supported file protection rules, pass a configured agent type, suc
 `--agent-type cosh` (alias `--agent cosh`). The CLI adds the corresponding `principal.agentType`
 guard to every task rule. For candidate review or Sandbox request evaluation, the option is
 optional. Omitting it leaves the generated Subject rules without an automatic deployment target.
+
+To include a Gateway credential replacement rule, run `intent propose` as root
+with `--include-policy FILE`, `--agent-type`, and `--format cedar`. Provide an
+existing root-owned Cedar file in a trusted directory with one rule for the
+selected agent type. Keep the business task and command-level network approval
+in `task.txt`.
 
 The model resolves relative paths against the base directory stated in the task and
 expresses targets as canonical absolute paths. A target can name a file that will
