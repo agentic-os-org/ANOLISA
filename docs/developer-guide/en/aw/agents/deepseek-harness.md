@@ -189,6 +189,79 @@ cannot finish. The error contains no original value, metadata or contexts.
 With `on_error: report`, a Provider fault can deliver the original result.
 The tool may already have performed its external action.
 
+## Single-use Bash approvals
+
+The `deepseek-cordis-approvals` profile covers top-level agent-loop `bash`
+on DSH 0.2.1-rc.5. The application installs the Bridge alongside the native
+`approval`, `workingDirectory` and preloaded `tools` services. Compile the
+descriptor with this profile and use the same AW build for the Service and
+SDK packages.
+
+```bash
+aw config descriptor --config "$AW_CONFIG" --agent dsh \
+  --profile deepseek-cordis-approvals > "$AW_DESCRIPTOR"
+```
+
+Enable the native permission route and scope it to Bash. To let a Provider
+pause a call independently, declare `ask` on its `tool.before` step, select
+the same tool and use an operation that advertises that effect.
+
+```yaml
+permission.request:
+  enabled: true
+  required: true
+  match: {tools: ["native:deepseek-harness:bash"]}
+  approval_timeout_ms: 30000
+  steps: []
+```
+
+Pass `onApprovalRequested` to `createDeepSeekBridge`. The callback receives
+both event types and returns `allow_once`, `reject_once` or `cancelled`.
+Display the tool, effective cwd, reason, any requested permissions and the
+complete `toolCall.rawInputJson` to the authorized user. Dismiss the prompt
+when the callback signal aborts. A native denial still vetoes an AW grant.
+
+For direct Cordis presentation, install the plugin and wrap the turn with
+`runTask` as above. The verified headless host disables the one-shot
+`headless-runner` and lets the application drive its sessions.
+For ACP presentation, pass a dedicated, unconnected
+`@agentclientprotocol/sdk` 1.4.0 `ClientApp` as well. Install the companion
+in the **same process** as this client and the DSH ACP plugin, then connect
+the client to that plugin before attaching AW. The Bridge installs the
+client's `session/request_permission` handler and maps the reply to the
+original single-use option ID. An uncorrelated request receives cancellation.
+
+```js
+const acpClient = client({ name: "business-host" });
+const bridge = await createDeepSeekBridge({
+  configFile, descriptorFile, acpClient, onApprovalRequested: present,
+});
+await ctx.plugin(bridge.plugin);
+const connection = acpClient.connect(clientStream);
+// After AW attaches and ACP creates the session:
+await bridge.runTask(sessionId, () => connection.agent.request(
+  methods.agent.session.prompt, { sessionId, prompt }, { cancellationSignal: signal },
+), { cwd, signal });
+```
+
+The companion reads the original JSON string from the committed `tool/call`
+event. It checks every value against the frozen execution, obtains the
+native working directory, and carries the native approval reason when DSH
+asks. The presenter receives the original whitespace, Unicode keys and
+fractional `timeoutMs` such as `1000.5`. DSH rounds `9007199254740993` to
+`9007199254740992` before pre-execute. The companion refuses that call before
+presentation or execution. It also refuses any JSON object with repeated keys,
+including names that match after decoding Unicode escapes. Missing call evidence or an unverified directory
+also blocks the selected call. The preload checks the resolved shell directory
+again before Bash launches or starts a job. Descriptor compilation and live
+admission require the permission event and each approval step to select only Bash.
+
+Stock ACP sends only the call ID in the permission request and a parsed
+input in the preceding tool update. It lacks the original argument text.
+Unattended managed headless and the ordinary Cordis descriptor reject required
+approval policies at admission. DSH freezes the proposed arguments and retains
+its native execution path throughout approval.
+
 ## Coverage
 
 With `security.violation` enabled, the Adapter checks the published DSH

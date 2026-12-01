@@ -1332,6 +1332,10 @@
       "target": "aw-adapter/lib/aw_adapter",
       "test": "adapters::agentscope::tests::turn_stop_retains_native_reply_identity_and_reason"
     },
+    "deepseek-cordis-approvals": {
+      "target": "aw-adapter/lib/aw_adapter",
+      "test": "adapters::deepseek::tests::single_use_approval_requires_the_pinned_cordis_profile"
+    },
     "deepseek-harness-lifecycle-hooks": {
       "target": "aw-adapter/lib/aw_adapter",
       "test": "adapters::deepseek::tests::lifecycle_preserves_the_committed_turn_reason"
@@ -2185,6 +2189,14 @@
       }
     },
     "deepseek-harness": {
+      "approval_profiles": {
+        "deepseek-cordis-approvals": {
+          "version": "0.2.1-rc.5",
+          "tool": "bash",
+          "events": ["permission.request", "tool.before"],
+          "cases": ["deepseek-cordis-approvals"]
+        }
+      },
       "events": {
         "input.submit": {
           "observe": [

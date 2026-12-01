@@ -90,6 +90,11 @@ pub fn scope_routes(
     if document["spec"]["agents"][target]["adapter"] != capabilities.adapter {
         return Err("resident policy adapter differs from its target".into());
     }
+    if capabilities.events.values().flatten().any(|e| e == "ask") {
+        let requirements = aw_config::requirements::project_document(document, target)
+            .map_err(|error| error.to_string())?;
+        adapter::select(&capabilities.adapter)?.validate_approval_scope(&requirements)?;
+    }
     let mut routes =
         crate::adapters::sdk_tools::compile_resident_routes(document, steps, capabilities)?;
     routes

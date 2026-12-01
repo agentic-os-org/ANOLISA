@@ -10,6 +10,50 @@ use aw_core::{admission::AdapterCapabilities, instrumentation};
 /// Python startup shim installed in a private profile bootstrap directory.
 pub const PYTHON_PROFILE_STARTUP: &[u8] = include_bytes!("../native/sdk/profile_sitecustomize.py");
 
+/// Enumerates prompt counts for adapters whose native and normalized names coincide.
+pub(crate) fn prompt_counts(
+    adapter: &str,
+    requirements: &[aw_config::requirements::HookRequirement<'_>],
+) -> std::collections::BTreeMap<String, usize> {
+    let wildcard = [String::from("*")];
+    let mut prompts = Vec::new();
+    for req in requirements {
+        if req.event == "permission.request" {
+            // Policy checks feed one synthetic native prompt.
+            prompts.push((req.event_tools.as_slice(), wildcard.as_slice()));
+        } else if req.event == "tool.before" {
+            for step in req.steps.iter().filter(|s| s.effects.contains(&"ask")) {
+                prompts.push((req.event_tools.as_slice(), step.step_tools.as_slice()));
+            }
+        }
+    }
+    // Exact names on either side and "*" for all other names exhaust the
+    // possible intersections. The runtime matcher excludes foreign selectors.
+    let prefix = format!("native:{adapter}:");
+    let mut counts = std::collections::BTreeMap::new();
+    for (event, step) in &prompts {
+        for selector in event.iter().chain(*step) {
+            let name = selector.strip_prefix(&prefix).unwrap_or(selector);
+            counts.entry(name.to_owned()).or_insert_with(|| {
+                prompts
+                    .iter()
+                    .filter(|(event, step)| {
+                        aw_core::admission::matches_tool_selectors(
+                            event,
+                            step,
+                            Some(adapter),
+                            Some(name),
+                            Some(name),
+                        )
+                    })
+                    .count()
+            });
+        }
+    }
+    counts.retain(|_, count| *count > 0);
+    counts
+}
+
 /// Builds the SDK registration ceiling for a configured builtin profile set.
 ///
 /// # Errors
@@ -113,23 +157,11 @@ const PROFILES: &[ProfileDefinition] = &[
     },
     ProfileDefinition {
         name: "deepseek-cordis-hooks",
-        build: || {
-            let mut capabilities = catalog::DEEPSEEK.capabilities("cordis-hooks/v1", "cordis");
-            capabilities.events.retain(|event, _| {
-                matches!(
-                    event.as_str(),
-                    "session.start" | "input.submit" | "tool.before" | "tool.after"
-                )
-            });
-            capabilities
-                .failure_actions
-                .insert("tool.after".into(), vec!["withhold_result".into()]);
-            DeploymentProfile {
-                capabilities,
-                requires_service: true,
-                session_start_hint: false,
-            }
-        },
+        build: || deepseek_cordis(false),
+    },
+    ProfileDefinition {
+        name: "deepseek-cordis-approvals",
+        build: || deepseek_cordis(true),
     },
     ProfileDefinition {
         name: "hermes-installed-native-hooks",
@@ -196,6 +228,40 @@ pub(crate) fn claude_approvals() -> AdapterCapabilities {
     caps
 }
 
+pub(crate) fn deepseek_cordis(interactive: bool) -> DeploymentProfile {
+    let version = if interactive {
+        "0.2.1-rc.5"
+    } else {
+        "cordis-hooks/v1"
+    };
+    let mut capabilities = catalog::DEEPSEEK.capabilities(version, "cordis");
+    capabilities.events.retain(|event, _| {
+        matches!(
+            event.as_str(),
+            "session.start" | "input.submit" | "tool.before" | "tool.after"
+        )
+    });
+    capabilities
+        .failure_actions
+        .insert("tool.after".into(), vec!["withhold_result".into()]);
+    if interactive {
+        capabilities
+            .events
+            .entry("tool.before".into())
+            .or_default()
+            .push("ask".into());
+        capabilities.events.insert(
+            "permission.request".into(),
+            vec!["observe".into(), "block".into(), "ask".into()],
+        );
+    }
+    DeploymentProfile {
+        capabilities,
+        requires_service: true,
+        session_start_hint: false,
+    }
+}
+
 pub(crate) fn codex_gateway_sdk() -> AdapterCapabilities {
     let mut capabilities = catalog::CODEX.capabilities("0.166.0", "gateway-worker");
     capabilities
@@ -253,6 +319,21 @@ pub fn emits_session_start_hint(adapter: &str) -> bool {
         let profile = (definition.build)();
         profile.session_start_hint && profile.capabilities.adapter == adapter
     })
+}
+
+/// Restricts each approval route to one supported native tool.
+pub(crate) fn require_approval_tool(
+    adapter: &str,
+    tool: &str,
+    requirements: &[aw_config::requirements::HookRequirement<'_>],
+) -> Result<()> {
+    if prompt_counts(adapter, requirements)
+        .keys()
+        .any(|name| name != tool)
+    {
+        return Err(format!("{adapter} approval must select only {tool}").into());
+    }
+    Ok(())
 }
 
 /// These SDK bindings capture the public before boundary without input rewriting.

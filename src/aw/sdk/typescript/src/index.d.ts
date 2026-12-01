@@ -12,6 +12,7 @@ export interface Hook {
   step: string;
   on_error: string;
   budget_ms: number;
+  ask?: boolean;
   replace_input?: boolean;
   post_permission?: boolean;
   event_tools?: string[];
@@ -139,6 +140,8 @@ export class Task {
     code: number;
     stdout: Uint8Array;
     stderr: Uint8Array;
+    reasonCode?: string;
+    approvalDecision?: "allow_once";
   }>;
   /** Drain an interrupted native event; does not inherit an aborted task signal. */
   closeEvent(hook: Hook, payload: unknown): Promise<void>;
