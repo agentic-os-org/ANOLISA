@@ -572,6 +572,8 @@ export interface TrajectorySummary {
   project: string;
   source: string;
   is_subagent: boolean;
+  /** Collected parent for sources whose child IDs do not encode ownership. */
+  parent_session_id?: string | null;
   collected_at_ns: number;
 }
 
