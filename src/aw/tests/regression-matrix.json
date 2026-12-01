@@ -1339,6 +1339,10 @@
     "claude-sdk-session-hooks": {
       "target": "aw-adapter/lib/aw_adapter",
       "test": "adapters::claude_sdk::tests::sdk_session_reports_require_initialized_session_and_disconnect_reason"
+    },
+    "agentscope-session-start": {
+      "target": "aw-adapter/lib/aw_adapter",
+      "test": "adapters::agentscope::tests::session_start_uses_first_native_reply_identity"
     }
   },
   "agents": {
@@ -1380,6 +1384,12 @@
         "turn.stop": {
           "observe": [
             "agentscope-lifecycle-hooks"
+          ]
+        },
+        "session.start": {
+          "observe": [
+            "agentscope-session-start",
+            "submit-agentscope"
           ]
         }
       },

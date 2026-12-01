@@ -201,7 +201,13 @@ impl PreparedLaunch for Prepared {
 pub(crate) const fn route_options() -> aw_core::routes::RouteOptions<'static> {
     // After wrappers are outermost, so they also observe an inner before denial.
     aw_core::routes::RouteOptions {
-        events: &["input.submit", "tool.after", "tool.before", "turn.stop"],
+        events: &[
+            "session.start",
+            "input.submit",
+            "tool.after",
+            "tool.before",
+            "turn.stop",
+        ],
         observe_events: &[],
         event_filter: aw_core::routes::EventFilter::All,
         max_budget_ms: aw_core::routes::DEFAULT_MAX_BUDGET_MS,
@@ -240,7 +246,9 @@ fn identifier<'a>(value: &'a Value, label: &str) -> Result<&'a str> {
 }
 
 fn normalize(binding: &NativeContext, event: &str, native: &Value) -> Result<Value> {
-    if event == "turn.stop" && native["event"] == event {
+    if native["event"] == event
+        && (event == "turn.stop" || (event == "session.start" && native["seam"] == "on_reply"))
+    {
         return super::lifecycle::normalize(binding, "agentscope", event, native);
     }
     if event == "input.submit" && native["event"] == event {
@@ -278,6 +286,21 @@ mod tests {
     use super::*;
     use aw_core::admission::StepExecution;
     use std::path::PathBuf;
+
+    #[test]
+    fn session_start_uses_first_native_reply_identity() {
+        let native = json!({"event":"session.start","seam":"on_reply","session_id":"native"});
+        let event = normalize(&binding(), "session.start", &native).unwrap();
+        assert_eq!(event["session_id"], "native");
+        assert!(event.get("turn_id").is_none());
+        assert!(normalize(
+            &binding(),
+            "session.start",
+            &json!({"event":"session.start","session_id":"native"})
+        )
+        .is_err());
+        assert!(normalize(&binding(), "session.end", &native).is_err());
+    }
 
     #[test]
     fn turn_stop_retains_native_reply_identity_and_reason() {
