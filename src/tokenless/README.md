@@ -906,7 +906,7 @@ AgentScope middleware through `api.register_middleware` and a
 |---|---|---|---|
 | Schema compression | `on_model_call` | Compresses tool schemas and appends the retrieve tool | ✅ Active |
 | Command rewriting | `on_acting` | Rewrites `execute_shell_command` input via RTK after QwenPaw's approval step | ✅ Active |
-| Response + TOON compression | `on_acting` | Replaces text blocks of the tool result for QwenPaw's built-in tools; file readers and tools outside the built-in table pass through untouched | ✅ Active |
+| Response + TOON compression | `on_acting` | Replaces text blocks of tool results as `api_response` by default (including built-ins, MCP tools, skills, and custom plugins); explicit file-reading, media-viewing, and recall built-ins pass through untouched | ✅ Active |
 | Recovery | `tokenless_retrieve` tool | Restores omitted content from the hash in a visible recovery instruction | ✅ Active |
 
 ```bash

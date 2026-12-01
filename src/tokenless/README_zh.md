@@ -425,7 +425,7 @@ CLI 管理的副本使用 `anolisa adapter disable tokenless qwenwork` 卸载。
 QwenPaw 适配器是一个原生 QwenPaw 插件：`plugin.py` 通过 `api.register_middleware` 注册
 AgentScope 中间件，通过 `api.register_tool` 注册 `tokenless_retrieve` 工具，并直接调用进程内的
 `anolisa_tokenless.TokenlessSdk`。`on_model_call` 压缩工具 Schema，`on_acting` 在 QwenPaw 审批之后
-用 RTK 改写 `execute_shell_command` 的输入，并替换 QwenPaw 内置工具结果中的文本块（文件读取类工具和内置表之外的工具原样透传）。
+用 RTK 改写 `execute_shell_command` 的输入，并默认按 `api_response` 替换工具结果中的文本块（覆盖其余内置工具、MCP 工具、Skill 与自定义插件工具；显式的文件读取、媒体查看与上下文回溯内置工具原样透传）。
 
 ```bash
 make qwenpaw-install
