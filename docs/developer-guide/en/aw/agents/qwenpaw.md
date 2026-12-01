@@ -194,3 +194,61 @@ persisted configuration, then restart.
 `aw update` changes AW policy at the reply idle boundary. AW
 `tool.before` denial protects subsequent calls that pass through its Hooks;
 the QwenPaw fix supplies native driver concurrency control.
+
+## Present single-use tool approvals
+
+An application that builds its own QwenPaw 2.2.2.post1 agents with AgentScope
+2.0.10 can install `QwenPawApprovalPlugin` from the Python adapter wheel.
+Select `qwenpaw-tool-approvals` when generating the deployment descriptor.
+Enable `permission.request` for MCP Driver tools that require native approval,
+or configure a `tool.before` Provider step with the `ask` effect. The event's
+`approval_timeout_ms` sets the deadline for the human decision.
+Give each prompt a disjoint set of tools. For example, select
+`native:qwenpaw:fixture__record` for the Driver permission event and `native:qwenpaw:record`
+for the Toolkit approval step. An omitted selector matches every tool. Descriptor
+generation, Service registration and policy updates reject overlapping prompt
+selectors after applying the event and step filters.
+
+```python
+from aw_sdk_qwenpaw import QwenPawApprovalPlugin
+
+plugin = QwenPawApprovalPlugin.from_config(
+    config_file, descriptor_file=descriptor_file,
+    on_approval_requested=present, tool_cwd=effective_tool_directory,
+)
+plugin.register(api)
+```
+
+Register once per App before constructing agents. The host supplies
+`effective_tool_directory(tool, arguments)` from the concrete tool's execution
+configuration. Return its absolute directory, return `None` for a
+directory-independent tool, or raise when the directory cannot be determined.
+The host's `present(request, cancel_event)` must route the request to the
+authorized user for `sessionId`. Display `toolCall.rawInputJson`, the call ID,
+tool name, directory and reason, then return `allow_once`, `reject_once` or
+`cancelled`. Withdraw the prompt when the cancellation event fires.
+
+Use the built-in `OpenAIChatModel` for both the primary model and any fallback.
+The plugin must be the only model-call middleware. It checks the model on each
+attempt and records its original argument strings, including streamed calls.
+
+Use a static Toolkit for foreground calls. An ordinary tool matched by an
+enforcing `ask` step implements `ToolBase.call` and uses the standard
+`ToolBase.__call__` with an empty tool middleware chain. Other tools keep
+their native dispatch chain.
+If a native confirmation parks the reply, resume it in the same session to
+check the remaining Toolkit calls against their original model arguments.
+Registered MCP `DriverCapabilityTool` objects use their native gate. Only the
+AW presenter can grant a participating Driver request. Console lists and
+push messages continue to show ordinary native requests. A native denial,
+session stop or timeout still cancels a managed request.
+Install a single AW dispatcher. The native ToolCoordinator may wrap
+the approval middleware. For a matching enforcing Toolkit `ask` or an actual
+Driver approval request, the plugin checks the original model argument text against
+the final call and the Toolkit parser. A rounded decimal, a changed
+tool or an unverified directory stops the call. Driver records bind the
+session, root session, agent, channel and user before the host resolves them.
+Shadow and ordinary policy steps keep Service filtering and native tool dispatch.
+External execution, state injection,
+dynamic MCP discovery, skill loaders and post-permission input replacement
+fall outside this profile.

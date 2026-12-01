@@ -148,6 +148,14 @@ const PROFILES: &[ProfileDefinition] = &[
         build: agentscope_approvals,
     },
     ProfileDefinition {
+        name: "qwenpaw-tool-approvals",
+        build: || DeploymentProfile {
+            capabilities: super::adapters::qwenpaw::approval_capabilities(),
+            requires_service: true,
+            session_start_hint: false,
+        },
+    },
+    ProfileDefinition {
         name: "codex-gateway-hooks",
         build: || DeploymentProfile {
             capabilities: codex_gateway_sdk(),
@@ -493,7 +501,10 @@ mod tests {
                 assert_eq!(enabled.events["tool.before"], ["observe", "block", "ask"]);
                 assert!(!enabled.post_permission);
                 assert!(profile(name, true).unwrap().requires_service);
-            } else if name == "agentscope-factory-approvals" {
+            } else if matches!(
+                name,
+                "agentscope-factory-approvals" | "qwenpaw-tool-approvals"
+            ) {
                 assert_eq!(enabled.events.len(), 2);
                 assert!(!enabled.post_permission);
             } else {

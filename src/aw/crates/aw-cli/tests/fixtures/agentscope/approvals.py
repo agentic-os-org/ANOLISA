@@ -56,11 +56,12 @@ from aw_sdk.transport import AwError, rpc
 
 
 @asynccontextmanager
-async def local_model(calls):
+async def local_model(calls, requests):
     """Send actual Chat Completions HTTP responses with the original argument strings."""
 
     async def complete(request):
         body = await request.json()
+        requests.append(body["model"])
         assert body["stream"] is False
         tool_turn = body["messages"][-1]["role"] == "user" and calls
         message = {"role": "assistant", "content": "done"}
@@ -215,7 +216,7 @@ def configuration(root):
 
 
 async def scenario(root, session, tool, samples, actions, *, veto_resume=False, unknown_cwd=False):
-    prompts, executed = [], []
+    prompts, executed, requests = [], [], []
     directory = None
     if tool != "native":
         workdir = root / session
@@ -309,7 +310,7 @@ async def scenario(root, session, tool, samples, actions, *, veto_resume=False, 
         tool_cwd=lambda tool: "relative" if unknown_cwd else tool.directory,
     )
     async with (
-        local_model(calls) as model,
+        local_model(calls, requests) as model,
         approval_agent(on_approval_requested=present, model=model, **options) as agent,
     ):
         if blocking:
@@ -332,6 +333,7 @@ async def scenario(root, session, tool, samples, actions, *, veto_resume=False, 
                 await closing
             assert closing.cancelled() == (session == "cancel-close")
             assert teardown == [True] and task.closed
+            assert len(requests) == 1, requests
         elif session in ("stream-resume", "mixed-resume"):
             for stop in (ReplyStartEvent, RequireUserConfirmEvent):
                 stream = agent.reply_stream(UserMsg("user", "run"))
@@ -343,6 +345,7 @@ async def scenario(root, session, tool, samples, actions, *, veto_resume=False, 
                 task = agent._reply_middlewares[0].task
                 await stream.aclose()
                 assert task.closed, stop
+                assert len(requests) == (0 if stop is ReplyStartEvent else 1), requests
         else:
             await agent.reply(UserMsg("user", "run"))
         if application:
@@ -358,6 +361,7 @@ async def scenario(root, session, tool, samples, actions, *, veto_resume=False, 
                     confirm_results=[ConfirmResult(tool_call=first, confirmed=True)],
                 )
             )
+            assert len(requests) == 2, requests
         native_calls = [
             (block.id, block.name, block.input)
             for message in agent.state.context
@@ -433,7 +437,7 @@ async def exercise(root):
             assert error.code == expected, error
 
     admissions = []
-    async with local_model([]) as model:
+    async with local_model([], []) as model:
         await reject(model, "approval_presenter_required", on_approval_requested=None)
         anthropic = AnthropicChatModel(
             AnthropicCredential(api_key="fixture"),
