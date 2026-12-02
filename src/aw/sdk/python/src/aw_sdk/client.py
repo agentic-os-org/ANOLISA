@@ -2,7 +2,6 @@
 
 import asyncio
 from copy import deepcopy
-from aw_sdk.approval import present_approvals, presenter_capabilities
 import json
 import inspect
 import os
@@ -11,6 +10,7 @@ from typing import Any, Callable
 from uuid import uuid4
 
 from aw_sdk._source_helpers import is_plain_json, matches_tool, parse_sdk_directive, reply_directive
+from aw_sdk.approval import poll_approval, present_approvals, presenter_capabilities
 from aw_sdk.transport import AwError, SDK, rpc, same_identity
 from aw_sdk.scope_watch import ScopeWatch
 
@@ -512,28 +512,9 @@ class Task:
             max(self.instance.timeout_ms, hook.get("budget_ms", 0) + 1000),
         )
         if result and "approval_pending" in result:
-            op = {
-                "method": "approval_poll",
-                "instance_id": self.binding["instance_id"],
-                "request_id": result["approval_pending"],
-                "event_id": result["event_id"],
-                "raw_input_json": payload["raw_input_json"],
-                "cwd": payload["cwd"],
-            }
-            while True:
-                await asyncio.sleep(0.04)
-                if check_snapshot:
-                    check_snapshot()
-                result = await self.call(op, 2000)
-                if not result or result.get("approval_pending") != op["request_id"]:
-                    break
-            if result and result.get("decision") == "allow_once":
-                if check_snapshot:
-                    check_snapshot()
-                return 0, b"", b"", reply_directive(result)
-            if result and result.get("decision") == "block":
-                return 2, b"", b"", {"reason_code": result["reason_code"]}
-            raise AwError("approval_closed")
+            return await poll_approval(
+                self.call, self.binding["instance_id"], result, payload, check_snapshot
+            )
         if result is None:
             return 0, b"", b"", None
         if type(result.get("code")) is not int or result["code"] not in (0, 2):
