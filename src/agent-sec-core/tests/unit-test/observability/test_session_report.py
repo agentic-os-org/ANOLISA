@@ -69,6 +69,25 @@ class TestBuildSessionReport:
         assert rpt.turn_count == 3
         assert rpt.security_hint == "security-events DB not found"
 
+    def test_non_numeric_metric_values_ignored(self):
+        reader = MagicMock()
+        reader.list_sessions.return_value = [_fake_session()]
+        reader.list_runs.return_value = [_fake_run()]
+        reader.list_events.return_value = [
+            _fake_event(
+                "after_llm_call",
+                {"request_payload_bytes": "12.5", "response_stream_bytes": None},
+            ),
+            _fake_event(
+                "after_llm_call",
+                {"request_payload_bytes": 1000, "response_stream_bytes": 200},
+            ),
+        ]
+        rpt = build_session_report("sess-1", reader)
+        assert rpt.llm_calls == 2
+        assert rpt.request_bytes == 1000
+        assert rpt.response_bytes == 200
+
     def test_security_verdicts(self):
         reader = MagicMock()
         reader.list_sessions.return_value = [_fake_session()]
