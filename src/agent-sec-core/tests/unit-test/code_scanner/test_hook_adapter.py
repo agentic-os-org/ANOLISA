@@ -511,9 +511,43 @@ class TestExtractInlineCode:
         """N2: mybash is not a valid interpreter."""
         assert extract_inline_code('mybash -c "code"') is None
 
-    def test_interpreter_in_path_no_match(self) -> None:
-        """N3: /usr/bin/python3 — path prefix should not match."""
-        assert extract_inline_code('/usr/bin/python3 -c "code"') is None
+    def test_interpreter_absolute_path_matches(self) -> None:
+        """N3: /usr/bin/python3 is the same interpreter, not a different token.
+
+        Rejecting the path spelling would let a payload escape its language
+        rule pack just by prefixing the interpreter with a directory.
+        """
+        result = extract_inline_code('/usr/bin/python3 -c "code"')
+        assert result is not None
+        code, lang = result
+        assert code == "code"
+        assert lang == Language.PYTHON
+
+    def test_shell_interpreter_absolute_path_matches(self) -> None:
+        """N3a: absolute-path shell interpreters are recognised too."""
+        result = extract_inline_code("/bin/bash -c 'echo hi'")
+        assert result is not None
+        code, lang = result
+        assert code == "echo hi"
+        assert lang == Language.BASH
+
+    def test_uv_run_with_interpreter_path_matches(self) -> None:
+        """N3b: path prefix also applies after a uv run prefix."""
+        result = extract_inline_code(
+            'uv run --with pkg /usr/local/bin/python3 -c "import os"'
+        )
+        assert result is not None
+        code, lang = result
+        assert code == "import os"
+        assert lang == Language.PYTHON
+
+    def test_quoted_interpreter_path_no_match(self) -> None:
+        """N3c: a quoted path is not an unambiguous interpreter invocation."""
+        assert extract_inline_code("'/usr/bin/python3' -c 'code'") is None
+
+    def test_interpreter_path_without_quoted_payload_no_match(self) -> None:
+        """N3d: a path-qualified interpreter still needs the quoted payload."""
+        assert extract_inline_code("/usr/bin/python3 -c code") is None
 
     # --- O. Escaped quote as sole content ---
 

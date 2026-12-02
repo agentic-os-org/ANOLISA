@@ -68,12 +68,16 @@ const SHELL_INTERPRETERS: &[&str] = &["bash", "sh", "zsh"];
 /// Interpreters whose inline code is Python.
 const PYTHON_INTERPRETERS: &[&str] = &["python", "python3"];
 
-/// Matches `[uv run [options]] <interpreter> -c '<code>'`.
+/// Matches `[uv run [options]] [<path>/]<interpreter> -c '<code>'`.
 ///
 /// Group 1 is the interpreter name, group 2 the opening quote, group 3 the
 /// escape-aware quoted code. The `(?s)` prefix is V1's `re.DOTALL`, letting the
 /// snippet span newlines. The pattern is a fixed literal, so compilation cannot
 /// fail.
+///
+/// The optional `(?:[^\s'"]*/)?` is a path prefix such as `/usr/bin/`. Without
+/// it, writing the interpreter as a path would escape the interpreter's rule
+/// pack while still executing the same payload.
 fn inline_regex() -> &'static Regex {
     static INLINE: OnceLock<Regex> = OnceLock::new();
     INLINE.get_or_init(|| {
@@ -81,6 +85,7 @@ fn inline_regex() -> &'static Regex {
             r"(?s)",
             r"(?:^|\s)",
             r"(?:uv\s+run\s+(?:--\w[\w-]*(?:\s+\S+)?\s+)*)?",
+            r#"(?:[^\s'"]*/)?"#,
             r"(bash|sh|zsh|python3?)\s+",
             r"-c\s+",
             r#"(["'])((?:\\.|(?!\2).)*)\2"#,
@@ -256,5 +261,30 @@ mod tests {
         // The leading `(?:^|\s)` anchor keeps `notpython` from matching as
         // `python`, so a longer command name is not mistaken for an interpreter.
         assert_eq!(extract_inline_code(r#"notpython -c "x""#), None);
+    }
+
+    #[test]
+    fn absolute_path_interpreter_is_recognized() {
+        // Rejecting a path spelling would let a payload escape its rule pack.
+        assert_eq!(
+            extract_inline_code(r#"/usr/bin/python3 -c "import os""#),
+            Some(("import os".to_owned(), Language::Python))
+        );
+        assert_eq!(
+            extract_inline_code(r#"/bin/bash -c "rm -rf /""#),
+            Some(("rm -rf /".to_owned(), Language::Bash))
+        );
+        assert_eq!(
+            extract_inline_code(r#"uv run --with pkg /usr/local/bin/python3 -c "print(1)""#),
+            Some(("print(1)".to_owned(), Language::Python))
+        );
+    }
+
+    #[test]
+    fn quoted_path_or_unquoted_payload_is_not_a_match() {
+        // A quoted path is not an unambiguous interpreter token, and the
+        // payload still has to be quoted.
+        assert_eq!(extract_inline_code(r#"'/usr/bin/python3' -c "x""#), None);
+        assert_eq!(extract_inline_code(r#"/usr/bin/python3 -c x"#), None);
     }
 }
