@@ -11,19 +11,23 @@
 //!   reference a recycled inode.
 //! * A failure to take the lock does **not** fail the write: v1 falls through
 //!   and writes unlocked, accepting a small race.
-//! * The append open never follows a final-component symlink and never blocks
-//!   on a FIFO: a legitimate stream or lock file is always a regular file, so
-//!   any other entry at that path is refused rather than used.
+//! * The append open never follows a symlink and never blocks on a FIFO: a
+//!   legitimate stream or lock file is always a regular file, so any other
+//!   entry at that path is refused rather than used. Parent directories are
+//!   traversed one component at a time through `openat` with `O_NOFOLLOW`, so a
+//!   link planted above the log refuses the write instead of redirecting it.
 
-use std::fs::{self, File};
+use std::ffi::{OsStr, OsString};
+use std::fs::File;
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt};
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
-use rustix::fs::{FlockOperation, Mode, OFlags, flock};
+use rustix::fs::{AtFlags, Dir, FlockOperation, Mode, OFlags, flock, openat};
+use rustix::io::Errno;
 use serde::Serialize;
 
 use crate::error::EventLogError;
@@ -52,8 +56,8 @@ const PERMISSION_BITS: Mode = Mode::RWXU
     .union(Mode::SGID)
     .union(Mode::SVTX);
 
-/// Mode used when creating the parent directory.
-const PRIVATE_DIR_MODE: u32 = 0o700;
+/// Mode used when creating a parent directory.
+const PRIVATE_DIR_MODE: Mode = Mode::RUSR.union(Mode::WUSR).union(Mode::XUSR);
 
 /// Upper bound on the rotation collision counter, matching v1 `range(1, 1000)`.
 const MAX_COLLISION_SEQ: u32 = 1000;
@@ -99,7 +103,9 @@ fn is_digits(value: &str, expected_len: usize) -> bool {
 
 #[derive(Debug, Default)]
 struct WriterState {
-    dir_created: bool,
+    /// Verified parent directory, kept so later opens stay anchored to the
+    /// directory that was validated rather than re-resolving the pathname.
+    parent_dir: Option<Arc<File>>,
     retained_backups_secured: bool,
 }
 
@@ -256,8 +262,9 @@ impl JsonlEventWriter {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.ensure_parent_dir(&mut state)?;
-        drop(open_private_append(&self.path)?);
+        let parent = self.verified_parent(&mut state)?;
+        let name = self.log_file_name()?;
+        drop(open_private_append(&parent, name, &self.path)?);
         Ok(())
     }
 
@@ -276,21 +283,25 @@ impl JsonlEventWriter {
         line: &str,
         line_bytes: u64,
     ) -> Result<(), EventLogError> {
+        // Resolving and creating the parent is a hard requirement: a symlinked
+        // ancestor must fail the write, not silently fall back to another path.
+        let parent = self.verified_parent(state)?;
+        let name = self.log_file_name()?;
+
         // Taking the lock is best effort: v1 falls through to an unlocked write
         // when the lock file cannot be opened or locked.
-        let lock = self.acquire_lock(state);
+        let lock = self.acquire_lock(&parent, name);
 
-        self.secure_retained_backups_once(state);
+        self.secure_retained_backups_once(state, &parent);
 
-        self.ensure_parent_dir(state)?;
-        let mut file = open_private_append(&self.path)?;
+        let mut file = open_private_append(&parent, name, &self.path)?;
 
-        let mut needs_separator = self.needs_line_separator(&file)?;
+        let mut needs_separator = self.needs_line_separator(&file, &parent, name)?;
         if self.needs_rotation(&file, line_bytes + u64::from(needs_separator))? {
             drop(file);
-            self.rotate();
-            file = open_private_append(&self.path)?;
-            needs_separator = self.needs_line_separator(&file)?;
+            self.rotate(&parent, name);
+            file = open_private_append(&parent, name, &self.path)?;
+            needs_separator = self.needs_line_separator(&file, &parent, name)?;
         }
 
         let result = (if needs_separator {
@@ -312,7 +323,12 @@ impl JsonlEventWriter {
     }
 
     // Checks the append target without changing its write-only descriptor.
-    fn needs_line_separator(&self, file: &File) -> Result<bool, EventLogError> {
+    fn needs_line_separator(
+        &self,
+        file: &File,
+        parent: &File,
+        name: &OsStr,
+    ) -> Result<bool, EventLogError> {
         let metadata = file
             .metadata()
             .map_err(|err| EventLogError::io("stat", &self.path, err))?;
@@ -327,12 +343,13 @@ impl JsonlEventWriter {
             return Ok(false);
         }
         // open_private_append has already restored owner read permission. Do
-        // not block on a replacement FIFO; verify identity before reading.
-        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK;
-        let reader = File::from(
-            rustix::fs::open(&self.path, flags, Mode::empty())
-                .map_err(|err| EventLogError::io("open record boundary", &self.path, err.into()))?,
-        );
+        // not block on a replacement FIFO or follow a replacement link; verify
+        // identity before reading.
+        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+        let reader =
+            File::from(openat(parent, name, flags, Mode::empty()).map_err(|err| {
+                EventLogError::io("open record boundary", &self.path, err.into())
+            })?);
         let read_metadata = reader
             .metadata()
             .map_err(|err| EventLogError::io("stat record boundary", &self.path, err))?;
@@ -353,39 +370,49 @@ impl JsonlEventWriter {
         Ok(last_byte[0] != b'\n')
     }
 
-    fn acquire_lock(&self, state: &mut WriterState) -> Option<File> {
-        if self.ensure_parent_dir(state).is_err() {
-            return None;
-        }
-        let lock_file = open_private_append(&self.lock_path()).ok()?;
+    fn acquire_lock(&self, parent: &File, name: &OsStr) -> Option<File> {
+        let lock_name = lock_file_name(name);
+        let lock_file = open_private_append(parent, &lock_name, &self.lock_path()).ok()?;
         flock(&lock_file, FlockOperation::LockExclusive).ok()?;
         Some(lock_file)
     }
 
-    fn ensure_parent_dir(&self, state: &mut WriterState) -> Result<(), EventLogError> {
-        if state.dir_created {
-            return Ok(());
+    fn log_file_name(&self) -> Result<&OsStr, EventLogError> {
+        self.path.file_name().ok_or_else(|| {
+            EventLogError::io(
+                "open",
+                &self.path,
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "log path has no file name",
+                ),
+            )
+        })
+    }
+
+    /// Returns the verified parent directory, creating it component by
+    /// component without following symlinks.
+    ///
+    /// The handle is cached so later opens and rotation stay on the directory
+    /// that passed the check even if a path component is replaced.
+    fn verified_parent(&self, state: &mut WriterState) -> Result<Arc<File>, EventLogError> {
+        if let Some(parent) = &state.parent_dir {
+            return Ok(Arc::clone(parent));
         }
-        if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(PRIVATE_DIR_MODE)
-                .create(parent)
-                .map_err(|err| EventLogError::io("create directory", parent, err))?;
-        }
-        state.dir_created = true;
-        Ok(())
+        let parent = Arc::new(open_parent_dir(&self.path)?);
+        state.parent_dir = Some(Arc::clone(&parent));
+        Ok(parent)
     }
 
     /// Tightens backups left behind by older releases, once per writer.
-    fn secure_retained_backups_once(&self, state: &mut WriterState) {
+    fn secure_retained_backups_once(&self, state: &mut WriterState, parent: &File) {
         if state.retained_backups_secured {
             return;
         }
         state.retained_backups_secured = true;
 
-        for entry in self.backup_entries() {
-            tighten_retained_backup(&entry);
+        for name in self.backup_names(parent) {
+            tighten_retained_backup(parent, &name);
         }
     }
 
@@ -400,75 +427,89 @@ impl JsonlEventWriter {
         Ok(size + additional_bytes >= self.max_bytes)
     }
 
-    /// Returns the paths that match this writer's rotation suffix pattern.
-    fn backup_entries(&self) -> Vec<PathBuf> {
-        let Some(parent) = self.path.parent() else {
-            return Vec::new();
-        };
-        let Some(base_name) = self.path.file_name().and_then(std::ffi::OsStr::to_str) else {
+    /// Returns the names that match this writer's rotation suffix pattern.
+    fn backup_names(&self, parent: &File) -> Vec<OsString> {
+        let Some(base_name) = self.log_file_name().ok().and_then(OsStr::to_str) else {
             return Vec::new();
         };
         let prefix = format!("{base_name}.");
 
-        let Ok(entries) = fs::read_dir(parent) else {
+        let Some(mut entries) = readable_dir(parent).and_then(|dir| Dir::read_from(&dir).ok())
+        else {
             return Vec::new();
         };
-        entries
-            .filter_map(Result::ok)
-            .filter_map(|entry| {
-                let name = entry.file_name().into_string().ok()?;
-                let suffix = name.strip_prefix(&prefix)?;
-                is_backup_suffix(suffix).then(|| entry.path())
-            })
-            .collect()
+        let mut names = Vec::new();
+        while let Some(entry) = entries.read() {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            let Ok(name) = entry.file_name().to_str() else {
+                continue;
+            };
+            if name.strip_prefix(&prefix).is_some_and(is_backup_suffix) {
+                names.push(OsString::from(name));
+            }
+        }
+        names
     }
 
     /// Renames the log aside with a millisecond-precision UTC suffix.
-    fn rotate(&self) {
-        let Some(parent) = self.path.parent() else {
-            return;
-        };
-        let Some(base_name) = self.path.file_name().and_then(std::ffi::OsStr::to_str) else {
+    fn rotate(&self, parent: &File, name: &OsStr) {
+        let Some(base_name) = name.to_str() else {
             return;
         };
 
         let timestamp = Utc::now().format("%Y%m%d-%H%M%S%.3f").to_string();
-        let mut backup_path = parent.join(format!("{base_name}.{timestamp}"));
+        let mut backup_name = OsString::from(format!("{base_name}.{timestamp}"));
 
         // Guard against timestamp collisions. v1 keeps the colliding path when
         // all 999 counters are taken, so the rename overwrites; preserved here.
-        if backup_path.exists() {
+        if entry_exists(parent, &backup_name) {
             for seq in 1..MAX_COLLISION_SEQ {
-                let candidate = parent.join(format!("{base_name}.{timestamp}.{seq}"));
-                if !candidate.exists() {
-                    backup_path = candidate;
+                let candidate = OsString::from(format!("{base_name}.{timestamp}.{seq}"));
+                if !entry_exists(parent, &candidate) {
+                    backup_name = candidate;
                     break;
                 }
             }
         }
 
-        if let Err(err) = fs::rename(&self.path, &backup_path) {
+        if let Err(err) = rustix::fs::renameat(parent, name, parent, &backup_name) {
             // v1 reports the failed rotation and keeps writing to the current
             // file; dropping the diagnostic would hide a log that stopped
             // rotating and is now growing without bound.
-            self.notify_error(&EventLogError::io("rotate", &self.path, err));
+            self.notify_error(&EventLogError::io("rotate", &self.path, err.into()));
             return;
         }
 
-        self.cleanup_old_backups();
+        self.cleanup_old_backups(parent);
     }
 
     /// Removes the oldest backups once the retained count is exceeded.
     ///
     /// Ordering is by mtime, matching v1 `_cleanup_old_backups`.
-    fn cleanup_old_backups(&self) {
-        let mut backups: Vec<(PathBuf, std::time::SystemTime)> = self
-            .backup_entries()
+    fn cleanup_old_backups(&self, parent: &File) {
+        // Classify by metadata only: a regular backup the writer cannot read is
+        // still a retained file it can unlink, and skipping it would silently
+        // exceed the configured count. `SYMLINK_NOFOLLOW` keeps the type policy.
+        let mut backups: Vec<(OsString, std::time::SystemTime)> = self
+            .backup_names(parent)
             .into_iter()
-            .filter_map(|path| {
-                let metadata = fs::metadata(&path).ok()?;
-                metadata.is_file().then_some(())?;
-                Some((path, metadata.modified().ok()?))
+            .filter_map(|name| {
+                let stat = rustix::fs::statat(parent, &name, AtFlags::SYMLINK_NOFOLLOW).ok()?;
+                if rustix::fs::FileType::from_raw_mode(stat.st_mode)
+                    != rustix::fs::FileType::RegularFile
+                {
+                    return None;
+                }
+                let secs = u64::try_from(stat.st_mtime).unwrap_or(0);
+                let nanos = u32::try_from(stat.st_mtime_nsec)
+                    .unwrap_or(0)
+                    .min(999_999_999);
+                Some((
+                    name,
+                    std::time::UNIX_EPOCH + std::time::Duration::new(secs, nanos),
+                ))
             })
             .collect();
 
@@ -476,27 +517,29 @@ impl JsonlEventWriter {
 
         while backups.len() > self.backup_count {
             let (oldest, _) = backups.remove(0);
-            if let Err(err) = fs::remove_file(&oldest) {
+            if let Err(err) = rustix::fs::unlinkat(parent, &oldest, AtFlags::empty()) {
                 // Same reason as the failed rename: v1 reports it, and a
                 // backup that cannot be removed means retention silently
                 // stopped bounding the directory.
-                self.notify_error(&EventLogError::io("remove backup", &oldest, err));
+                self.notify_error(&EventLogError::io(
+                    "remove backup",
+                    &self.path.with_file_name(&oldest),
+                    err.into(),
+                ));
             }
         }
     }
 }
 
-/// Best-effort tighten of one recognized backup, without following links.
-fn tighten_retained_backup(path: &Path) {
-    let Ok(metadata) = fs::symlink_metadata(path) else {
-        return;
-    };
-    if !metadata.is_file() {
-        return;
-    }
+/// Returns whether `name` exists in `parent`, without following a link.
+fn entry_exists(parent: &File, name: &OsStr) -> bool {
+    rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW).is_ok()
+}
 
+/// Best-effort tighten of one recognized backup, without following links.
+fn tighten_retained_backup(parent: &File, name: &OsStr) {
     let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
-    let Ok(file) = rustix::fs::open(path, flags, Mode::empty()) else {
+    let Ok(file) = openat(parent, name, flags, Mode::empty()) else {
         return;
     };
     let Ok(stat) = rustix::fs::fstat(&file) else {
@@ -510,37 +553,28 @@ fn tighten_retained_backup(path: &Path) {
     }
 }
 
-/// Opens a file for append, enforcing mode `0o600` and refusing unsafe paths.
+/// Opens a file in `parent` for append, enforcing mode `0o600`.
 ///
 /// The creation mode prevents a new file from starting with broader
 /// permissions; the follow-up `fchmod` tightens files created by older
 /// releases and restores owner access under an unusually strict umask.
 ///
-/// The open rejects a symlink (`ELOOP`) instead of following it, so a planted
-/// stream or lock link cannot redirect the append or the mode tightening onto
-/// its target. `NONBLOCK` makes a reader-less FIFO fail at open with `ENXIO`
-/// instead of blocking the writer forever, and the `fstat` check refuses any
-/// remaining non-regular entry. A legitimate stream file is always a regular
-/// file, so nothing supported loses access.
-fn open_private_append(path: &Path) -> Result<File, EventLogError> {
+/// The open is relative to the already verified directory handle, so it cannot
+/// be redirected by replacing a path component. It also rejects a symlink
+/// (`ELOOP`) instead of following it. `NONBLOCK` makes a reader-less FIFO fail
+/// at open with `ENXIO` instead of blocking the writer forever, and the `fstat`
+/// check refuses any remaining non-regular entry. A legitimate stream file is
+/// always a regular file, so nothing supported loses access.
+fn open_private_append(parent: &File, name: &OsStr, path: &Path) -> Result<File, EventLogError> {
     let flags = OFlags::WRONLY
         | OFlags::APPEND
         | OFlags::CREATE
         | OFlags::CLOEXEC
         | OFlags::NOFOLLOW
         | OFlags::NONBLOCK;
-    let fd = match rustix::fs::open(path, flags, PRIVATE_MODE) {
+    let fd = match openat(parent, name, flags, PRIVATE_MODE) {
         Ok(fd) => fd,
-        Err(errno) if errno == rustix::io::Errno::LOOP => {
-            return Err(EventLogError::io(
-                "open",
-                path,
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("{} is a symlink — refusing to use", path.display()),
-                ),
-            ));
-        }
+        Err(errno) if errno == Errno::LOOP => return Err(symlink_refusal(path)),
         Err(errno) => return Err(EventLogError::io("open", path, errno.into())),
     };
     let file = File::from(fd);
@@ -564,6 +598,162 @@ fn open_private_append(path: &Path) -> Result<File, EventLogError> {
     Ok(file)
 }
 
+/// Opens the log's parent directory, creating missing components.
+///
+/// Every component is opened relative to its parent descriptor with
+/// `O_NOFOLLOW | O_DIRECTORY`, so a symlinked ancestor — not just a symlinked
+/// final component — refuses the operation instead of redirecting it. The
+/// returned handle anchors all later opens, renames and unlinks to the
+/// directory that was verified.
+///
+/// Traversal only needs search permission on each ancestor. On Linux the
+/// descriptors use `O_PATH`, so a path under a search-only directory stays
+/// writable instead of failing the open with `EACCES`.
+fn open_parent_dir(path: &Path) -> Result<File, EventLogError> {
+    let absolute;
+    let resolved = if path.is_absolute() {
+        path
+    } else {
+        absolute = std::env::current_dir()
+            .map_err(|err| EventLogError::io("resolve", path, err))?
+            .join(path);
+        &absolute
+    };
+    let parent = resolved.parent().unwrap_or_else(|| Path::new("/"));
+
+    let root_flags = search_dir_flags();
+    let mut dir = File::from(
+        rustix::fs::open("/", root_flags, Mode::empty())
+            .map_err(|err| EventLogError::io("open directory", path, err.into()))?,
+    );
+
+    for component in parent.components() {
+        dir = match component {
+            Component::RootDir | Component::CurDir | Component::Prefix(_) => dir,
+            Component::ParentDir => open_subdir(&dir, OsStr::new(".."), path, false)?,
+            Component::Normal(name) => open_subdir(&dir, name, path, true)?,
+        };
+    }
+    Ok(dir)
+}
+
+/// Opens one directory component relative to `parent`, creating it when asked.
+fn open_subdir(
+    parent: &File,
+    name: &OsStr,
+    path: &Path,
+    create: bool,
+) -> Result<File, EventLogError> {
+    let flags = search_dir_flags();
+    match openat(parent, name, flags, Mode::empty()) {
+        Ok(fd) => Ok(File::from(fd)),
+        Err(errno) if errno == Errno::NOENT && create => {
+            match rustix::fs::mkdirat(parent, name, PRIVATE_DIR_MODE) {
+                Ok(()) => {}
+                // A dangling symlink reports `ENOENT` above and `EEXIST` here;
+                // refuse it instead of retrying the open.
+                Err(errno) if errno == Errno::EXIST => {
+                    if entry_is_symlink(parent, name) {
+                        return Err(parent_symlink_refusal(path));
+                    }
+                }
+                Err(errno) => return Err(parent_dir_error(parent, name, path, errno)),
+            }
+            openat(parent, name, flags, Mode::empty())
+                .map(File::from)
+                .map_err(|errno| parent_dir_error(parent, name, path, errno))
+        }
+        Err(errno) => Err(parent_dir_error(parent, name, path, errno)),
+    }
+}
+
+fn entry_is_symlink(parent: &File, name: &OsStr) -> bool {
+    rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)
+        .is_ok_and(|stat| rustix::fs::FileType::from_raw_mode(stat.st_mode).is_symlink())
+}
+
+/// Flags for a verified directory descriptor that only needs search access.
+///
+/// Linux `O_PATH` lets a descriptor act as the base of
+/// `openat`/`renameat`/`unlinkat` without read permission on the directory
+/// itself. Platforms without it fall back to `O_RDONLY`, which is why the
+/// search-only regression is Linux-gated. A directory listing still needs
+/// `R_OK`, so `backup_names` opens the directory separately instead of
+/// widening the traversal requirement.
+fn search_dir_flags() -> OFlags {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let flags = OFlags::PATH;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let flags = OFlags::RDONLY;
+    flags | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW
+}
+
+/// Reopens the verified parent for a directory listing.
+///
+/// The verified handle may have been opened search-only, and reading a
+/// directory listing additionally needs read permission on that directory.
+/// Failing to get it is not an append error: only backup retention and
+/// tightening are affected, and both are best effort.
+fn readable_dir(parent: &File) -> Option<File> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+    openat(parent, OsStr::new("."), flags, Mode::empty())
+        .ok()
+        .map(File::from)
+}
+
+fn parent_symlink_refusal(path: &Path) -> EventLogError {
+    EventLogError::io(
+        "open directory",
+        path,
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "{} has a symlinked parent — refusing to use",
+                path.display()
+            ),
+        ),
+    )
+}
+
+fn parent_dir_error(parent: &File, name: &OsStr, path: &Path, errno: Errno) -> EventLogError {
+    // Linux reports `ELOOP` for an `O_NOFOLLOW` symlink; some libc platforms
+    // report `ENOTDIR` when `O_DIRECTORY` is combined with it.
+    if errno == Errno::LOOP || (errno == Errno::NOTDIR && entry_is_symlink(parent, name)) {
+        return parent_symlink_refusal(path);
+    }
+    if errno == Errno::NOTDIR {
+        return EventLogError::io(
+            "open directory",
+            path,
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "{} has a non-directory parent — refusing to use",
+                    path.display()
+                ),
+            ),
+        );
+    }
+    EventLogError::io("open directory", path, errno.into())
+}
+
+fn symlink_refusal(path: &Path) -> EventLogError {
+    EventLogError::io(
+        "open",
+        path,
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is a symlink — refusing to use", path.display()),
+        ),
+    )
+}
+
+fn lock_file_name(name: &OsStr) -> OsString {
+    let mut lock_name = name.to_os_string();
+    lock_name.push(".lock");
+    lock_name
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -578,6 +768,18 @@ mod tests {
 
     fn writer_in(dir: &TempDir) -> JsonlEventWriter {
         JsonlEventWriter::new(dir.path().join("stream.jsonl"))
+    }
+
+    fn open_log(writer: &JsonlEventWriter) -> File {
+        let parent = open_parent_dir(writer.path()).expect("verified parent");
+        let name = writer.path().file_name().expect("file name");
+        open_private_append(&parent, name, writer.path()).expect("open")
+    }
+
+    fn boundary_check(writer: &JsonlEventWriter, file: &File) -> Result<bool, EventLogError> {
+        let parent = open_parent_dir(writer.path()).expect("verified parent");
+        let name = writer.path().file_name().expect("file name");
+        writer.needs_line_separator(file, &parent, name)
     }
 
     fn read_lines(path: &Path) -> Vec<String> {
@@ -612,10 +814,10 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         let writer = writer_in(&dir);
         fs::write(writer.path(), b"broken").expect("seed");
-        let file = open_private_append(writer.path()).expect("open");
+        let file = open_log(&writer);
         fs::rename(writer.path(), dir.path().join("old")).expect("rename");
         fs::write(writer.path(), b"replacement").expect("replace");
-        assert!(writer.needs_line_separator(&file).is_err());
+        assert!(boundary_check(&writer, &file).is_err());
         assert_eq!(fs::read(writer.path()).expect("read"), b"replacement");
     }
 
@@ -624,13 +826,13 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         let writer = writer_in(&dir);
         fs::write(writer.path(), b"broken").expect("seed");
-        let file = open_private_append(writer.path()).expect("open");
+        let file = open_log(&writer);
         let original = dir.path().join("old");
         fs::rename(writer.path(), &original).expect("rename");
         let other = dir.path().join("other");
         fs::write(&other, b"other").expect("other file");
         std::os::unix::fs::symlink(&other, writer.path()).expect("symlink");
-        assert!(writer.needs_line_separator(&file).is_err());
+        assert!(boundary_check(&writer, &file).is_err());
     }
 
     #[cfg(target_os = "linux")]
@@ -639,7 +841,7 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         let writer = writer_in(&dir);
         fs::write(writer.path(), b"broken").expect("seed");
-        let file = open_private_append(writer.path()).expect("open");
+        let file = open_log(&writer);
         fs::remove_file(writer.path()).expect("remove");
         rustix::fs::mknodat(
             rustix::fs::CWD,
@@ -649,7 +851,7 @@ mod tests {
             0,
         )
         .expect("fifo");
-        assert!(writer.needs_line_separator(&file).is_err());
+        assert!(boundary_check(&writer, &file).is_err());
     }
 
     #[test]
@@ -657,9 +859,9 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         let writer = writer_in(&dir);
         fs::write(writer.path(), b"broken").expect("seed");
-        let file = open_private_append(writer.path()).expect("open");
+        let file = open_log(&writer);
         fs::set_permissions(writer.path(), fs::Permissions::from_mode(0o200)).expect("revoke read");
-        let result = writer.needs_line_separator(&file);
+        let result = boundary_check(&writer, &file);
         fs::set_permissions(writer.path(), fs::Permissions::from_mode(0o600))
             .expect("restore read");
         assert!(result.is_err());
@@ -671,9 +873,9 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         let writer = writer_in(&dir);
         fs::write(writer.path(), b"broken").expect("seed");
-        let file = open_private_append(writer.path()).expect("open");
+        let file = open_log(&writer);
         fs::remove_file(writer.path()).expect("remove");
-        assert!(writer.needs_line_separator(&file).is_err());
+        assert!(boundary_check(&writer, &file).is_err());
     }
 
     #[test]
@@ -1004,6 +1206,102 @@ mod tests {
         assert!(outcome.is_err(), "a FIFO stream path must be refused");
     }
 
+    /// A symlinked parent directory is refused before anything is opened.
+    ///
+    /// `O_NOFOLLOW` on the final component does not protect ancestors: the
+    /// pathname walk itself used to follow `alias`, append into `actual`, and
+    /// tighten the target to `0600`.
+    #[test]
+    fn a_symlinked_parent_is_refused_without_touching_the_target() {
+        let root = TempDir::new().expect("temp dir");
+        let actual = root.path().join("actual");
+        let logs = actual.join("logs");
+        fs::create_dir_all(&logs).expect("actual logs");
+        let target = logs.join("stream.jsonl");
+        fs::write(&target, b"seed\n").expect("seed");
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).expect("chmod");
+        std::os::unix::fs::symlink(&actual, root.path().join("alias")).expect("parent symlink");
+
+        let writer = JsonlEventWriter::new(root.path().join("alias/logs/stream.jsonl"));
+        let err = writer
+            .write_or_raise(&json!({"k": "v"}))
+            .expect_err("a symlinked parent must be refused");
+        assert!(err.to_string().contains("symlinked parent"), "{err}");
+
+        assert_eq!(fs::read(&target).expect("read target"), b"seed\n");
+        assert_eq!(mode_of(&target), 0o644);
+        assert!(
+            !logs.join("stream.jsonl.lock").exists(),
+            "the lock must not be created through the refused parent"
+        );
+    }
+
+    /// A dangling parent link must not have its target created.
+    #[test]
+    fn a_dangling_symlinked_parent_is_refused_without_creating_the_target() {
+        let root = TempDir::new().expect("temp dir");
+        let nowhere = root.path().join("nowhere");
+        let alias = root.path().join("alias");
+        std::os::unix::fs::symlink(&nowhere, &alias).expect("parent symlink");
+
+        let writer = JsonlEventWriter::new(alias.join("stream.jsonl"));
+        assert!(writer.write_or_raise(&json!({"k": "v"})).is_err());
+        assert!(!nowhere.exists(), "the link target must not be created");
+        assert!(
+            fs::symlink_metadata(&alias)
+                .expect("link metadata")
+                .file_type()
+                .is_symlink(),
+            "the planted link must survive untouched"
+        );
+    }
+
+    /// A more distant link is refused before any missing directory is created.
+    #[test]
+    fn a_distant_symlinked_ancestor_is_refused_without_creating_directories() {
+        let root = TempDir::new().expect("temp dir");
+        let real = root.path().join("real");
+        fs::create_dir(&real).expect("real directory");
+        std::os::unix::fs::symlink(&real, root.path().join("linked")).expect("ancestor symlink");
+
+        let writer = JsonlEventWriter::new(root.path().join("linked/sub/stream.jsonl"));
+        let err = writer
+            .write_or_raise(&json!({"k": "v"}))
+            .expect_err("a distant symlinked ancestor must be refused");
+        assert!(err.to_string().contains("symlinked parent"), "{err}");
+        assert!(!real.join("sub").exists());
+        assert!(!real.join("sub/stream.jsonl").exists());
+    }
+
+    /// Replacing a parent after a successful write must not redirect later
+    /// writes: the writer keeps using the directory handle it verified.
+    #[test]
+    fn replacing_a_parent_after_a_write_does_not_redirect_the_next_line() {
+        let root = TempDir::new().expect("temp dir");
+        let actual = root.path().join("actual");
+        let elsewhere = root.path().join("elsewhere");
+        fs::create_dir(&actual).expect("actual directory");
+        fs::create_dir(&elsewhere).expect("elsewhere directory");
+        let writer = JsonlEventWriter::new(actual.join("stream.jsonl"));
+        writer
+            .write_or_raise(&json!({"a": 1}))
+            .expect("first write");
+
+        let moved = root.path().join("moved");
+        fs::rename(&actual, &moved).expect("move verified parent");
+        std::os::unix::fs::symlink(&elsewhere, &actual).expect("replace parent with symlink");
+
+        writer
+            .write_or_raise(&json!({"a": 2}))
+            .expect("second write");
+        assert_eq!(
+            read_lines(&moved.join("stream.jsonl")),
+            vec![r#"{"a":1}"#, r#"{"a":2}"#]
+        );
+        assert!(!elsewhere.join("stream.jsonl").exists());
+        assert!(!elsewhere.join("stream.jsonl.lock").exists());
+    }
+
     /// A rotation that cannot rename reports, and the write still lands.
     ///
     /// This is the one failure v1 forwards to `on_error` without failing the
@@ -1170,5 +1468,59 @@ mod tests {
         assert_eq!(writer.backup_count(), 2);
         assert_eq!(writer.error_prefix(), "[x]");
         assert!(format!("{writer:?}").contains("has_error_handler: false"));
+    }
+
+    /// Traversal needs search permission on an ancestor, not read permission.
+    ///
+    /// Opening every ancestor `O_RDONLY` fails with `EACCES` under a
+    /// search-only directory even though a known child path is writable. Root
+    /// bypasses the permission check, so this regression only runs non-root.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_search_only_ancestor_still_appends() {
+        if rustix::process::geteuid().as_raw() == 0 {
+            return;
+        }
+        let dir = TempDir::new().expect("temp dir");
+        let ancestor = dir.path().join("ancestor");
+        let logs = ancestor.join("logs");
+        fs::create_dir_all(&logs).expect("directories");
+        fs::set_permissions(&logs, fs::Permissions::from_mode(0o700)).expect("logs mode");
+        fs::set_permissions(&ancestor, fs::Permissions::from_mode(0o300))
+            .expect("search-only ancestor");
+
+        let path = logs.join("stream.jsonl");
+        let result = JsonlEventWriter::new(&path).write_or_raise(&json!({"new": 1}));
+        fs::set_permissions(&ancestor, fs::Permissions::from_mode(0o700)).expect("restore");
+
+        result.expect("append through a search-only ancestor");
+        assert_eq!(read_lines(&path), ["{\"new\":1}"]);
+        assert_eq!(mode_of(&path), 0o600);
+    }
+
+    /// Retention counts backups by metadata, not by whether they can be read.
+    ///
+    /// Skipping an unreadable regular backup silently exceeds `backup_count`;
+    /// the writer can still unlink it through the verified directory.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unreadable_regular_backups_still_count_toward_retention() {
+        let dir = TempDir::new().expect("temp dir");
+        let writer = writer_in(&dir);
+        let backup = dir.path().join("stream.jsonl.20240102-030405.678");
+        fs::write(&backup, b"old\n").expect("seed backup");
+        fs::set_permissions(&backup, fs::Permissions::from_mode(0o000)).expect("unreadable backup");
+
+        let result = writer
+            .with_max_bytes(1)
+            .with_backup_count(0)
+            .write_or_raise(&json!({"new": 1}));
+
+        result.expect("append with rotation");
+        assert!(
+            !backup.exists(),
+            "an unreadable backup must still be pruned"
+        );
+        assert!(backup_names(&dir).is_empty(), "retention keeps no backups");
     }
 }
