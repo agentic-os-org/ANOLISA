@@ -70,15 +70,24 @@ fn insert_source_row(conn: &Connection, id: &str, epoch: f64, recorded_uid: i64)
     .unwrap();
 }
 
-/// Ages a file beyond the writer grace window using `touch`.
+/// Ages a file beyond the writer grace window.
+///
+/// This uses the syscall directly instead of spawning `touch`: a forked child
+/// inherits the process's flock descriptors, so parallel tests that spawn
+/// helpers can transiently keep another test's journal lock alive.
 fn make_old(path: &Path) {
-    let status = std::process::Command::new("touch")
-        .arg("-d")
-        .arg("@1700000000")
-        .arg(path)
-        .status()
-        .expect("touch runs");
-    assert!(status.success(), "touch {} failed", path.display());
+    let times = rustix::fs::Timestamps {
+        last_access: rustix::fs::Timespec {
+            tv_sec: 1_700_000_000,
+            tv_nsec: 0,
+        },
+        last_modification: rustix::fs::Timespec {
+            tv_sec: 1_700_000_000,
+            tv_nsec: 0,
+        },
+    };
+    rustix::fs::utimensat(rustix::fs::CWD, path, &times, rustix::fs::AtFlags::empty())
+        .unwrap_or_else(|err| panic!("utimensat {} failed: {err}", path.display()));
 }
 
 /// Seeds one v1 source directory owned by `uid`.
@@ -1622,11 +1631,12 @@ fn a_root_owned_source_is_accepted_with_an_explicit_owner_map() {
 }
 
 fn make_fifo(path: &Path) {
-    let status = std::process::Command::new("mkfifo")
-        .arg(path)
-        .status()
-        .expect("mkfifo runs");
-    assert!(status.success(), "mkfifo {} failed", path.display());
+    rustix::fs::mkfifoat(
+        rustix::fs::CWD,
+        path,
+        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+    )
+    .unwrap_or_else(|err| panic!("mkfifo {} failed: {err}", path.display()));
 }
 
 /// A planted FIFO must fail its type check immediately: opening it

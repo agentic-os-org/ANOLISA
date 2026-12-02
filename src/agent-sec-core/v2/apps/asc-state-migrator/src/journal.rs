@@ -26,7 +26,7 @@ use std::io::{Read as _, Write as _};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use rustix::fs::{Mode, OFlags};
+use rustix::fs::{FlockOperation, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 
 use crate::source::{FileIdentity, ObservabilitySourceRow};
@@ -467,7 +467,7 @@ impl RunJournal {
             file.set_permissions(fs::Permissions::from_mode(0o600))?;
             sync_parent_dir(path);
         }
-        lock_exclusive(&file, path)?;
+        lock(&file, path, FlockOperation::NonBlockingLockExclusive)?;
         let mut journal = Self {
             path: path.to_path_buf(),
             file,
@@ -547,11 +547,12 @@ impl RunJournal {
     }
 }
 
-/// An exclusive journal lock held by `verify` or `rollback`.
+/// A journal lock held by `verify` or `rollback`.
 ///
-/// `apply` holds its lock through [`RunJournal`]; the other commands take one
-/// of these so no two migration operations interleave their destination
-/// writes and journal evidence.
+/// `apply` holds the exclusive lock through [`RunJournal`], and `rollback`
+/// takes it exclusively too because it appends evidence. `verify` only reads,
+/// so it takes a shared lock: it still excludes writers, but concurrent
+/// readers do not exclude each other.
 pub struct JournalLock {
     path: PathBuf,
     file: fs::File,
@@ -560,11 +561,14 @@ pub struct JournalLock {
 impl JournalLock {
     /// Locks an existing journal for reading; `None` when it does not exist.
     ///
+    /// The lock is shared, so a second reader proceeds while writers stay
+    /// excluded.
+    ///
     /// # Errors
     ///
-    /// Fails when the journal cannot be opened or is locked.
+    /// Fails when the journal cannot be opened or is locked for writing.
     pub fn acquire_read(path: &Path) -> Result<Option<Self>, crate::MigratorError> {
-        Self::acquire(path, OFlags::RDONLY)
+        Self::acquire(path, OFlags::RDONLY, FlockOperation::NonBlockingLockShared)
     }
 
     /// Locks an existing journal for appending; `None` when it does not
@@ -574,14 +578,22 @@ impl JournalLock {
     ///
     /// Fails when the journal cannot be opened or is locked.
     pub fn acquire_write(path: &Path) -> Result<Option<Self>, crate::MigratorError> {
-        Self::acquire(path, OFlags::RDWR | OFlags::APPEND)
+        Self::acquire(
+            path,
+            OFlags::RDWR | OFlags::APPEND,
+            FlockOperation::NonBlockingLockExclusive,
+        )
     }
 
-    fn acquire(path: &Path, flags: OFlags) -> Result<Option<Self>, crate::MigratorError> {
+    fn acquire(
+        path: &Path,
+        flags: OFlags,
+        operation: FlockOperation,
+    ) -> Result<Option<Self>, crate::MigratorError> {
         match open_no_follow(path, flags)? {
             Opened::Missing => Ok(None),
             Opened::File(file) => {
-                lock_exclusive(&file, path)?;
+                lock(&file, path, operation)?;
                 Ok(Some(Self {
                     path: path.to_path_buf(),
                     file,
@@ -658,17 +670,19 @@ fn open_no_follow(path: &Path, flags: OFlags) -> Result<Opened, crate::MigratorE
     Ok(Opened::File(file))
 }
 
-/// Takes the journal's exclusive lock without waiting.
-fn lock_exclusive(file: &fs::File, path: &Path) -> Result<(), crate::MigratorError> {
-    rustix::fs::flock(file, rustix::fs::FlockOperation::NonBlockingLockExclusive).map_err(|err| {
-        crate::MigratorError::Journal {
-            path: path.display().to_string(),
-            reason: if err == rustix::io::Errno::WOULDBLOCK || err == rustix::io::Errno::AGAIN {
-                LOCKED.to_owned()
-            } else {
-                err.to_string()
-            },
-        }
+/// Takes the journal lock without waiting.
+fn lock(
+    file: &fs::File,
+    path: &Path,
+    operation: FlockOperation,
+) -> Result<(), crate::MigratorError> {
+    rustix::fs::flock(file, operation).map_err(|err| crate::MigratorError::Journal {
+        path: path.display().to_string(),
+        reason: if err == rustix::io::Errno::WOULDBLOCK || err == rustix::io::Errno::AGAIN {
+            LOCKED.to_owned()
+        } else {
+            err.to_string()
+        },
     })
 }
 
@@ -820,17 +834,31 @@ mod tests {
         assert!(JournalLock::acquire_read(&path).unwrap().is_some());
     }
 
+    #[test]
+    fn readers_do_not_exclude_each_other_and_writers_still_do() {
+        let (_temp, path) = temp_journal();
+        drop(begin(&path, "r1"));
+        let first = JournalLock::acquire_read(&path).unwrap().unwrap();
+        let second = JournalLock::acquire_read(&path).unwrap();
+        assert!(
+            second.is_some(),
+            "two read-only verifies may inspect the journal together"
+        );
+        assert!(JournalLock::acquire_write(&path).is_err());
+        drop((first, second));
+        assert!(JournalLock::acquire_write(&path).unwrap().is_some());
+    }
+
     /// A planted FIFO must be rejected without blocking the run.
     #[test]
     fn a_fifo_journal_is_rejected_without_blocking() {
         let (temp, path) = temp_journal();
-        assert!(
-            std::process::Command::new("mkfifo")
-                .arg(&path)
-                .status()
-                .expect("mkfifo runs")
-                .success()
-        );
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            &path,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        )
+        .expect("fifo");
         let err = RunJournal::begin(
             &path,
             "r1",
