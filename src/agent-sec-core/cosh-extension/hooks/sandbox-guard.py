@@ -1733,15 +1733,11 @@ def _segment_has_dangerous_rm(
                     if scan + 1 >= len(tokens):
                         return False
                     split_tokens = _split_env_string(tokens[scan + 1].text)
-                    combined = (
-                        [_ShellToken("env")] + split_tokens + tokens[scan + 2 :]
-                    )
+                    combined = [_ShellToken("env")] + split_tokens + tokens[scan + 2 :]
                     return _segment_has_dangerous_rm(combined, depth + 1)
                 if text.startswith("--split-string="):
                     split_tokens = _split_env_string(text.split("=", 1)[1])
-                    combined = (
-                        [_ShellToken("env")] + split_tokens + tokens[scan + 1 :]
-                    )
+                    combined = [_ShellToken("env")] + split_tokens + tokens[scan + 1 :]
                     return _segment_has_dangerous_rm(combined, depth + 1)
                 if text.startswith("--") and len(text) > 2:
                     if "=" in text:
@@ -1980,9 +1976,7 @@ def _segment_has_dangerous_rm(
                 while scan < len(tokens) and tokens[scan].is_redirect:
                     scan += 2
                 if scan < len(tokens):
-                    return _is_dangerous_rm_command(
-                        tokens[scan].text, _depth=depth + 1
-                    )
+                    return _is_dangerous_rm_command(tokens[scan].text, _depth=depth + 1)
                 return False
             if unresolved:
                 for pos in range(idx + 1, len(tokens)):
@@ -2031,9 +2025,7 @@ def _segment_has_dangerous_rm(
                     if tokens[rem_idx].is_redirect:
                         rem_idx += 2
                         continue
-                    if _is_dangerous_rm_command(
-                        tokens[rem_idx].text, _depth=depth + 1
-                    ):
+                    if _is_dangerous_rm_command(tokens[rem_idx].text, _depth=depth + 1):
                         return True
                     rem_idx += 1
                 return False
@@ -2597,9 +2589,7 @@ def main() -> None:
     sandbox_reasons = _detect_command_patterns(
         command, eval_command, DANGEROUS_PATTERNS
     )
-    network_reasons = _detect_command_patterns(
-        command, eval_command, NETWORK_PATTERNS
-    )
+    network_reasons = _detect_command_patterns(command, eval_command, NETWORK_PATTERNS)
 
     if not sandbox_reasons and not network_reasons:
         # 底层命令安全，根据 sudo + 身份决策：
