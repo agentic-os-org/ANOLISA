@@ -3153,7 +3153,6 @@ fn record_agent_crash_interruptions(
                 is_oom,
             );
         }
-        crate::genai::logtail::export_interruption_events(std::slice::from_ref(&event));
     }
 
     // Mark all pending calls for this PID as interrupted
