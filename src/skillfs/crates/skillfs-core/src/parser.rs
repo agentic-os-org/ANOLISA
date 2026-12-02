@@ -90,7 +90,27 @@ pub fn parse_skill_file(path: &Path) -> Result<SkillEntry, ParseError> {
 
 /// Parse from file with explicit size limit.
 pub fn parse_skill_file_with_limit(path: &Path, max_size: usize) -> Result<SkillEntry, ParseError> {
-    let file = std::fs::File::open(path)?;
+    parse_open_skill_file(path, std::fs::File::open(path)?, max_size)
+}
+
+/// Parse a managed manifest from its selected source or snapshot.
+pub fn parse_managed_manifest(
+    root: &Path,
+    path: &Path,
+    max_size: usize,
+) -> Result<SkillEntry, ParseError> {
+    parse_open_skill_file(
+        path,
+        crate::backing::BackingPath::new(root, path).open_regular_file()?,
+        max_size,
+    )
+}
+
+fn parse_open_skill_file(
+    path: &Path,
+    file: std::fs::File,
+    max_size: usize,
+) -> Result<SkillEntry, ParseError> {
     let file_meta = file.metadata()?;
     let size = file_meta.len() as usize;
     if size > max_size {

@@ -492,13 +492,16 @@ to persist assignments and remount to apply changed view configuration.
 | Operation | Behavior |
 | --- | --- |
 | `readdir` | Controlled by views and runtime activation state |
-| Read `SKILL.md` | Compiled content by default; the selected target's raw content when the directive stage is disabled with no other transform |
+| Read `SKILL.md` | Serves compiled content by default and raw content when no transform is enabled. The daemon reads regular manifests below the selected source or snapshot, including when refreshing discovery after writes or renames. |
 | Read ordinary files | Passes through to the physical source tree |
 | Write `SKILL.md` | Writes through and reparses the store |
 | Write ordinary files | Writes through without changing skill metadata |
 | Rename skill directory | Uses the directory name as the authoritative key |
-| Symlink or hardlink | Restricted to safe same-skill relative targets |
+| Read or create a symlink | The target must be relative. Leading `..` steps may ascend within the skill. A `..` after a named component is rejected because that component can itself be a symlink. This applies to pre-existing links too. |
+| Create a hardlink | Restricted to ordinary files within the same skill |
 | `user.*` xattr | Conservative passthrough on ordinary paths |
+
+Installer staging and pending-install roots must be directories. When reading mounted files or listing a staging directory, the daemon follows no directory links beneath the configured source. Discovery also requires `_category.yaml` to be a regular file and uses the directory name if the metadata is unavailable.
 
 In-place authoring supports newly created skill directories. A fresh directory
 does not expose a phantom `SKILL.md` before the manifest exists; once
@@ -1009,7 +1012,15 @@ notify source such as `--notify-socket` or `--activation-events-log`.
 
 `--audit-log <PATH>` writes filesystem audit events as JSONL.
 `--activation-events-log <PATH>` writes activation protocol events as JSONL for
-daemon-driven activation flows.
+daemon-driven activation flows. Give these options the path to the actual log
+file. If the final name is a symbolic link, the writer refuses to open it and
+mount startup fails. The global `--log-file` option applies the same filename
+rule to process logs. If opening that file fails, the CLI reports the error
+and continues logging to stderr.
+
+These three writers keep their files open. After rename-based rotation, restart
+the logging process or remount so it opens the replacement file. For process
+logs, you can also omit `--log-file` and collect stderr.
 
 When the OS adapter is enabled, a successful read-only Open of a virtual flat
 or Hermes `SKILL.md` includes content-free adapter context in `detail`:
@@ -1028,7 +1039,11 @@ SkillFS writes best-effort SLS records to:
 
 The file is owned and pre-created by the deployment/SLS component. SkillFS only
 appends when the file exists; it never creates the file or parent directory, and
-write failures do not change CLI or FUSE behavior.
+write failures do not change CLI or FUSE behavior. Use a direct filename for
+the ops log, including when setting `SKILLFS_SLS_OPS_PATH`. A symlink at that
+name receives no records. For rotation, rename the old file and create a new
+regular file at the configured path. The next ops or runtime metric record
+opens that path again.
 
 The following CLI commands append ops records: `mount`, `list`, `validate`, and
 `classify`. While a mount is alive, runtime metric records use

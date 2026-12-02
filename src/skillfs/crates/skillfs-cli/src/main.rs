@@ -1,6 +1,7 @@
 //! SkillFS CLI — AI agent skill management via virtual filesystem.
 
 use std::ffi::OsString;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -549,6 +550,7 @@ async fn main() {
         match std::fs::OpenOptions::new()
             .create(true)
             .append(true)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(&log_path)
         {
             Ok(file) => {

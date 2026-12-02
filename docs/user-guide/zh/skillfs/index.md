@@ -441,13 +441,16 @@ default view 会直接出现在挂载后的 skill 视图中。Secondary views �
 | 操作 | 行为 |
 | --- | --- |
 | `readdir` | 由 views 和 runtime activation state 控制 |
-| 读取 `SKILL.md` | 默认返回编译后内容；directive stage 关闭且无其他 stage 时返回选定目标的 raw 内容 |
+| 读取 `SKILL.md` | 默认返回编译后的内容，所有转换均关闭时返回原文。daemon 只读取所选 source 或快照下的普通 manifest，写入或重命名后刷新发现信息时也遵循这一规则。 |
 | 读取普通文件 | 透传到底层物理 source 树 |
 | 写入 `SKILL.md` | 写透传，并重新解析 store |
 | 写入普通文件 | 写透传，不改变 skill 元数据 |
 | rename skill 目录 | 目录名是权威 key |
-| symlink 或 hardlink | 限制为安全的同 skill 相对目标 |
+| 读取或创建符号链接 | 目标必须是相对路径。开头的 `..` 可以回到同一 skill 的上级目录。具名路径分量也可能是链接，因此后续出现 `..` 时会被拒绝。已有符号链接同样适用。 |
+| 创建硬链接 | 仅限同一 skill 中的普通文件 |
 | `user.*` xattr | 普通路径上保守透传 |
+
+安装器的暂存目录和待安装目录都必须是真实目录。通过挂载点读取文件或列出暂存目录时，daemon 从配置的 source 逐级打开目录，途中不跟随符号链接。发现分类时，`_category.yaml` 必须是普通文件，元数据不可用则沿用目录名。
 
 In-place authoring 支持新建 skill 目录。刚创建但尚未写入 manifest 的目录不会暴露
 phantom `SKILL.md`；写入 `SKILL.md` 后，SkillFS 会重新解析并暴露编译后的视图。
@@ -884,7 +887,12 @@ SkillFS 支持面向 installer 的生命周期路径：
 
 `--audit-log <PATH>` 写 filesystem audit events JSONL。
 `--activation-events-log <PATH>` 写 daemon-driven activation 流程中的 activation
-protocol events JSONL。
+protocol events JSONL。这两个选项填写实际日志文件的路径。若最后一级文件名是
+符号链接，日志写入器会拒绝打开，挂载启动失败。全局选项 `--log-file` 指定的
+进程日志也要求直接填写文件名。文件打开失败时，CLI 报告错误并继续将日志写入 stderr。
+
+这三类写入器都会保持文件打开。通过重命名轮转日志后，重启相应进程或重新挂载，
+使其打开新的日志文件。收集进程日志也可以省略 `--log-file`，直接采集 stderr。
 
 启用 OS adapter 后，成功以只读方式打开 flat 或 Hermes 虚拟 `SKILL.md` 时，Open audit
 event 的 `detail` 会包含 content-free adapter context：
@@ -901,7 +909,10 @@ SkillFS 会 best-effort 写 SLS records 到：
 ```
 
 该文件由部署侧/SLS 组件拥有并预创建。SkillFS 只在文件存在时追加写入；不会创建该文件
-或父目录，写入失败也不会改变 CLI 或 FUSE 行为。
+或父目录，写入失败也不会改变 CLI 或 FUSE 行为。ops 日志应直接指定实际文件，
+通过 `SKILLFS_SLS_OPS_PATH` 设置路径时也遵循此规则。文件名是符号链接时会跳过写入。
+轮转时重命名旧文件，并在原路径创建新的普通文件。下一条 ops 或 runtime metric
+记录会重新打开该路径。
 
 以下 CLI 命令会追加 ops records：`mount`、`list`、`validate` 和 `classify`。mount
 存活期间，runtime metric record 使用 `record_type = "runtime_metric"`，覆盖 mount

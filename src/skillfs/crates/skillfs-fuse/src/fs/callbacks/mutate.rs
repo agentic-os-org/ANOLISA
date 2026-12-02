@@ -20,27 +20,6 @@ use crate::sys::{
     unlinkat_leaf,
 };
 
-/// Which source directory a skill-dir rename addresses, and therefore
-/// how strictly the backing store entry must be identified below the
-/// source root. See [`SkillFs::rename_source_backs_store_entry`].
-enum RenameSourceIdentity<'a> {
-    /// A flat `/skills/<name>` slot. The virtual path resolves THROUGH
-    /// the store entry (`skill_physical_dir` reads the recorded
-    /// `source_path`), so the entry itself defines the backing
-    /// directory: a categorized source viewed through a flat mount
-    /// records a deeper origin (`catalog/demo`), and renaming the slot
-    /// legitimately migrates that entry. Any depth below the source
-    /// root is accepted.
-    FlatSlot,
-    /// The exact component chain below the source root. An inbox
-    /// candidate is always `source/<name>` (bare leaf); a Hermes
-    /// nested skill is `<category>/<leaf>`. A same-leaf entry with a
-    /// different chain — a real `beta/docs` skill while a plain
-    /// `source/docs` candidate is renamed through the inbox — does not
-    /// back the renamed directory and must be left alone.
-    ExactChain(&'a [String]),
-}
-
 impl SkillFs {
     pub(in crate::fs) fn mkdir_impl(
         &mut self,
@@ -1436,38 +1415,10 @@ impl SkillFs {
                             ..
                         },
                     ) => {
-                        // Identity migration needs proof that the source
-                        // directory actually backs the managed skill keyed
-                        // by `old_name`. Lexical path classification is not
-                        // identity: path.rs deliberately classifies a plain
-                        // category child with no SKILL.md (e.g. `apple/docs`)
-                        // as NestedSkillDir for traversal, and the store keys
-                        // skills by bare leaf name, so a different category
-                        // may already own a real skill with the same leaf —
-                        // and the inbox chain is a single component, so even
-                        // a plain `source/docs` candidate rename could
-                        // collide with a real `beta/docs` skill. An ungated
-                        // remove+upsert would delete that unrelated entry
-                        // and/or fabricate a placeholder for a plain
-                        // directory. A flat `/skills` slot resolves through
-                        // the store entry itself and accepts any depth
-                        // below the source root (categorized source behind
-                        // a flat mount); inbox and Hermes nested renames
-                        // must match the entry's FULL relative chain below
-                        // the source root (category component included for
-                        // nested skills).
-                        let exact_chain: Vec<String> = match &old_type {
-                            PathType::NestedSkillDir {
-                                category,
-                                skill_name,
-                            } => vec![category.clone(), skill_name.clone()],
-                            _ => vec![old_name.clone()],
-                        };
-                        let identity = match &old_type {
-                            PathType::SkillDir { .. } => RenameSourceIdentity::FlatSlot,
-                            _ => RenameSourceIdentity::ExactChain(&exact_chain),
-                        };
-                        if !self.rename_source_backs_store_entry(old_name, identity) {
+                        // A same-leaf skill in another directory keeps its store key.
+                        if !self
+                            .store_entry_backs_manifest(old_name, &old_physical.join("SKILL.md"))
+                        {
                             // Plain (never-activated) directory rename: the
                             // store holds no entry originating here, so
                             // leave it untouched — same stance as the
@@ -1501,10 +1452,12 @@ impl SkillFs {
                         {
                             // Discovery stops at a skill's own marker; a
                             // directory moved inside it leaves the loadable set.
-                            if skillfs_core::store::is_loadable_categorized_skill(
-                                &self.source_base(),
-                                &new_physical,
-                            ) {
+                            if self.source_root_for(&new_physical).is_some_and(|root| {
+                                skillfs_core::store::is_loadable_categorized_skill(
+                                    &root,
+                                    &new_physical,
+                                )
+                            }) {
                                 self.update_store_after_skill_rename(
                                     skill_name,
                                     newname.to_str().expect("validated destination name"),
@@ -1608,16 +1561,8 @@ impl SkillFs {
                                 );
                             }
                         }
-                        if let PathType::NestedSkillMd {
-                            category,
-                            skill_name,
-                        } = &old_type
-                        {
-                            let chain = vec![category.clone(), skill_name.clone()];
-                            if self.rename_source_backs_store_entry(
-                                skill_name,
-                                RenameSourceIdentity::ExactChain(&chain),
-                            ) {
+                        if let PathType::NestedSkillMd { skill_name, .. } = &old_type {
+                            if self.store_entry_backs_manifest(skill_name, &old_physical) {
                                 self.store.write().remove(skill_name);
                             }
                         }
@@ -1919,13 +1864,14 @@ impl SkillFs {
         new_name: &str,
         new_physical: &Path,
     ) -> Option<skillfs_core::store::LoadError> {
-        self.store.write().remove(old_name);
         let md_path = new_physical.join("SKILL.md");
+        let root = self.source_root_for(&md_path)?;
+        self.store.write().remove(old_name);
         // The mount's ceiling, not the default: reads, listings and the
         // sync-worker reparses all refuse over-limit manifests, so the
         // rename refresh must refuse exactly the same files.
         let new_entry =
-            match parser::parse_skill_file_with_limit(&md_path, self.max_skill_size as usize) {
+            match parser::parse_managed_manifest(&root, &md_path, self.max_skill_size as usize) {
                 Ok(entry) => entry,
                 Err(_) => {
                     // SKILL.md not readable yet — insert a placeholder so the
@@ -1956,7 +1902,9 @@ impl SkillFs {
         let Some(new_name) = new_physical.file_name().and_then(|name| name.to_str()) else {
             return;
         };
-        let source = self.source_base();
+        let Some(source) = self.source_root_for(new_physical) else {
+            return;
+        };
         // Non-dot staging names retain their store identity for completion
         // renames, as in discovery. Listings keep those entries private.
         let loadable = if new_physical.parent() == Some(source.as_path()) {
@@ -1968,7 +1916,7 @@ impl SkillFs {
             return;
         }
         let md_path = new_physical.join("SKILL.md");
-        match parser::parse_skill_file_with_limit(&md_path, self.max_skill_size as usize) {
+        match parser::parse_managed_manifest(&source, &md_path, self.max_skill_size as usize) {
             Ok(entry) => {
                 self.insert_renamed_skill(entry, new_name);
             }
@@ -2012,17 +1960,7 @@ impl SkillFs {
     }
 
     /// Whether the store entry keyed by `skill_name` is backed by the
-    /// manifest at `manifest_physical` — the removal-side twin of
-    /// [`Self::rename_source_backs_store_entry`].
-    ///
-    /// The store keys skills by their directory leaf name, so a removal
-    /// through a slot the entry does not own (an inbox candidate, or a
-    /// flat in-place slot shadowed by a categorized same-leaf owner
-    /// retained by the duplicate-name rule) must not drop the entry: the
-    /// manifest backing the live entry is untouched, and a fresh scan
-    /// would re-discover it. Both spellings of the source root (the real
-    /// path and the in-place fd alias) are accepted, the same alias pair
-    /// `rename_source_backs_store_entry` reconciles.
+    /// manifest at `manifest_physical`, accounting for the in-place fd alias.
     fn store_entry_backs_manifest(&self, skill_name: &str, manifest_physical: &Path) -> bool {
         let store = self.store.read();
         let Some(entry) = store.get(skill_name) else {
@@ -2032,69 +1970,6 @@ impl SkillFs {
             == self.canonical_source_spelling(manifest_physical)
     }
 
-    /// Whether the store entry keyed by `skill_name` demonstrably
-    /// originates from the source directory addressed by `identity`.
-    ///
-    /// For [`RenameSourceIdentity::ExactChain`] the entry's recorded
-    /// source must be the `SKILL.md` living under exactly that chain
-    /// below the source root — the FULL relative path, never a
-    /// trailing-segment match. The store keys skills by bare leaf
-    /// name, so the entry held under the old name may belong to a
-    /// different directory that merely shares the leaf: a real
-    /// `beta/docs` skill owns the key "docs" while a plain `source/docs`
-    /// inbox candidate (no SKILL.md, one-component chain) is being
-    /// renamed — `beta/docs` does not strip to `docs`, so that pair is
-    /// rejected instead of the rename deleting the real skill's entry
-    /// and fabricating a placeholder. Hermes nested renames likewise
-    /// must match the whole category chain.
-    ///
-    /// For [`RenameSourceIdentity::FlatSlot`] any origin below the
-    /// source root is accepted, because the flat slot resolves through
-    /// the store entry itself (see the enum).
-    ///
-    /// In either mode an entry whose origin does not strip below this
-    /// source root at all (a different root entirely) never backs the
-    /// renamed directory. Whole-path equality is unusable verbatim —
-    /// in-place mounts address the source through `/proc/self/fd/<n>`
-    /// while an initial scan records the real source prefix (and the
-    /// mkdir placeholder / the rename re-parse record the fd alias) —
-    /// so both spellings of the source root are accepted when
-    /// stripping, the same alias pair `snapshot_read_dir` reconciles.
-    fn rename_source_backs_store_entry(
-        &self,
-        skill_name: &str,
-        identity: RenameSourceIdentity<'_>,
-    ) -> bool {
-        let store = self.store.read();
-        let Some(entry) = store.get(skill_name) else {
-            return false;
-        };
-        if entry.source_path.file_name() != Some(std::ffi::OsStr::new("SKILL.md")) {
-            return false;
-        }
-        let Some(origin) = entry.source_path.parent() else {
-            return false;
-        };
-        // Accept both spellings of the source root: the real source
-        // path (initial scan) and the in-place `/proc/self/fd/<n>`
-        // alias (mkdir placeholder / post-mount re-parse).
-        let mut source_roots = vec![self.source.clone()];
-        if let Some(fd) = &self.source_dirfd {
-            use std::os::unix::io::AsRawFd;
-            source_roots.push(PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd())));
-        }
-        source_roots.iter().any(|root| {
-            origin
-                .strip_prefix(root)
-                .map(|relative| match identity {
-                    RenameSourceIdentity::FlatSlot => !relative.as_os_str().is_empty(),
-                    RenameSourceIdentity::ExactChain(chain) => {
-                        !chain.is_empty() && relative == chain.iter().collect::<PathBuf>()
-                    }
-                })
-                .unwrap_or(false)
-        })
-    }
     /// `EROFS` gate for the always-read-only `skill-discover` virtual
     /// namespace on the namespace-mutation callbacks, mirroring the guard
     /// `write.rs` already applies to `write`/`create`/`setattr` and
@@ -2205,7 +2080,7 @@ mod tests {
         // Pins the refresh helper's own parse ceiling in isolation: whatever
         // triggers update_store_after_skill_rename, the refresh must refuse
         // exactly what the reads and the sync-worker reparses refuse. The
-        // full rename chain — rename_impl's rename_source_backs_store_entry
+        // full rename chain — rename_impl's store_entry_backs_manifest
         // guard included — is covered by the real-FUSE-mount tests in
         // tests/rename_ceiling_tests.rs; that guard means a manifest the
         // loader refused (no store entry) never reaches this refresh
