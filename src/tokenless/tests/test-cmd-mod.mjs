@@ -188,7 +188,7 @@ export async function load(url, context, next) {
   if (url === synthetic) {
     // The identity handed out here is what becomes the module's
     // \`import.meta.url\`, so record it: the assertions below need proof the
-    // bytes really ran under a filename that does not exist.
+    // bytes really ran under the name the caller asked for.
     appendFileSync(process.env.TOKENLESS_TEST_LOADER_LOG, \`\${url}\\n\`);
     return { format: "module", source: readFileSync(source, "utf8"), shortCircuit: true };
   }
@@ -213,15 +213,19 @@ export async function load(url, context, next) {
         : [`--experimental-loader=${pathToFileURL(syntheticLoader).href}`];
 
     /**
-     * Evaluate the installed mod under a filename that does not exist and report
-     * the runner it discovers, plus the module identity it was given.
+     * Evaluate the installed mod under a caller-chosen filename and report the
+     * runner it discovers, plus the module identity it was actually given.
+     *
+     * The filename is the host's synthetic name in one case and the
+     * registration's own path in the other; neither goes through node's
+     * extension check, which rejects `.ts` outright before 22.6 (CI runs 20).
      *
      * @param {string} link the registered mod the host would read bytes from
-     * @param {string} syntheticPath the identity the host evaluates them under
+     * @param {string} evaluatedPath the identity the host evaluates them under
      * @param {Record<string, string>} env HOME and friends for the child
      * @returns {{ runner: string | null, servedUrl: string }}
      */
-    function discoverSynthetic(link, syntheticPath, env) {
+    function discoverEvaluatedAs(link, evaluatedPath, env) {
       writeFileSync(loaderLog, "");
       const child = spawnSync(
         process.execPath,
@@ -236,7 +240,7 @@ export async function load(url, context, next) {
             TOKENLESS_TEST_LOADER: syntheticLoader,
             TOKENLESS_TEST_LOADER_LOG: loaderLog,
             TOKENLESS_TEST_MOD_SOURCE: link,
-            TOKENLESS_TEST_SYNTHETIC_PATH: syntheticPath,
+            TOKENLESS_TEST_SYNTHETIC_PATH: evaluatedPath,
           },
         },
       );
@@ -253,7 +257,7 @@ export async function load(url, context, next) {
     const prefixLink = join(prefixMods, "tokenless.ts");
     symlinkSync(join(prefixRoot, "cmd", "tokenless.ts"), prefixLink);
 
-    const syntheticLoad = discoverSynthetic(prefixLink, join(prefixMods, "tokenless.load-1.ts"), {
+    const syntheticLoad = discoverEvaluatedAs(prefixLink, join(prefixMods, "tokenless.load-1.ts"), {
       HOME: prefixHome,
     });
     assert.equal(
@@ -267,29 +271,24 @@ export async function load(url, context, next) {
       "a custom-PREFIX install keeps its own runner when the host evaluates the mod under a synthetic filename",
     );
 
-    // The same registration read the way the earlier suites read it: importing
-    // the link itself. Both shapes have to agree, or the fix only moved the bug.
-    const literal = spawnSync(
-      process.execPath,
-      ["--input-type=module", "--eval", `
-        const placed = await import(${JSON.stringify(pathToFileURL(prefixLink).href)});
-        console.log(placed.findHookRunner() ?? "null");
-      `],
-      {
-        encoding: "utf8",
-        env: {
-          ...process.env,
-          TOKENLESS_HOOK_RUNNER: "",
-          ANOLISA_ADAPTER_DIR: "",
-          HOME: prefixHome,
-        },
-      },
-    );
-    assert.equal(literal.status, 0, literal.stderr);
+    // The same registration read under its own path, which is the identity a
+    // host gives the bytes when it evaluates the link in place instead of
+    // renaming it. `import.meta.url` then names a file that exists, so
+    // moduleDir() follows the symlink back into the adapter tree — the
+    // discovery route the synthetic name above cannot take. Both shapes have to
+    // agree, or the fix only moved the bug. The loader serves these bytes too:
+    // cmd evaluates a mod's bytes rather than import()ing the link, and a bare
+    // import of a `.ts` path is a node-22.6-only privilege CI does not have.
+    const literal = discoverEvaluatedAs(prefixLink, prefixLink, { HOME: prefixHome });
     assert.equal(
-      literal.stdout.trim(),
+      literal.servedUrl,
+      pathToFileURL(prefixLink).href,
+      "the probe really evaluated the mod under the registration's own path",
+    );
+    assert.equal(
+      literal.runner,
       prefixRunner,
-      "importing the registered link resolves the same custom-PREFIX runner",
+      "the registered link read under its own path resolves the same custom-PREFIX runner",
     );
 
     // A host that names the evaluated module after somewhere other than the
@@ -311,7 +310,7 @@ export async function load(url, context, next) {
     const hostCache = join(sandbox, "host cache");
     mkdirSync(hostCache, { recursive: true });
 
-    const listedLoad = discoverSynthetic(
+    const listedLoad = discoverEvaluatedAs(
       join(listedMods, "tokenless.ts"),
       join(hostCache, "tokenless.load-1.ts"),
       { HOME: listedHome },
