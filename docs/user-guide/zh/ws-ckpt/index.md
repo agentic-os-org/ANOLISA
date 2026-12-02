@@ -420,6 +420,8 @@ CLI 与 daemon 应使用同一构建版本一同升级；reload 回复包含扩�
 }
 ```
 
+OpenClaw 和 Hermes 同步 `cronSchedules` 时，会管理使用插件生成的快照 ID、消息和 cron 元数据的条目。给手动设置的夜间任务指定自己的快照 ID 或消息，就可以在同一工作区保留独立的快照计划。
+
 ### Hermes 插件配置
 
 Hermes 同步计划时，从 Agent 的 `PATH` 查找 `ws-ckpt`，并将可执行文件的绝对路径

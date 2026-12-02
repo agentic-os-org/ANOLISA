@@ -11,9 +11,9 @@ export function validateCronExpr(expr: string): boolean {
   return CRON_RE.test(expr.trim());
 }
 
-// Match: ws-ckpt checkpoint ... -w '<path>' or -w <path>
-const MARKER_RE_QUOTED = /ws-ckpt['"]?\s+checkpoint\s+.*?-w\s+'((?:[^']|'\\'')*)'(?=\s|$)/;
-const MARKER_RE_UNQUOTED = /ws-ckpt['"]?\s+checkpoint\s+.*?-w\s+(\S+)/;
+// Read the five schedule fields and the single launcher word emitted by either plugin.
+// A quoted launcher can contain an apostrophe escaped by shellQuote or Python's shlex.quote.
+const CRON_JOB = /^[ \t]*(?:[^\s#=]+[ \t]+){5}('(?:[^']|'\\''|'"'"')*'|[\w@%+=:,./-]+) /;
 
 function shellQuote(s: string): string {
   return "'" + s.replace(/'/g, "'\\''") + "'";
@@ -38,14 +38,17 @@ function resolveCronBinary(): string | null {
   return null;
 }
 
-function buildCronLine(workspace: string, schedule: string, binary: string): string {
+function snapshotArgs(workspace: string, idFlag: "-s" | "-i"): string {
   return (
-    `${schedule} ${shellQuote(binary)} checkpoint -w ${shellQuote(workspace)}` +
-    ` -s "cron-$(date +\\%s)"` +
+    `checkpoint -w ${shellQuote(workspace)} ${idFlag} "cron-$(date +\\%s)"` +
     ` -m "scheduled snapshot"` +
     ` --metadata '{"auto":true,"type":"cron"}'` +
     ` >/dev/null 2>&1`
   );
+}
+
+function buildCronLine(workspace: string, schedule: string, binary: string): string {
+  return `${schedule} ${shellQuote(binary)} ${snapshotArgs(workspace, "-s")}`;
 }
 
 async function withLock(fn: () => Promise<boolean>): Promise<boolean> {
@@ -101,16 +104,16 @@ async function writeCrontab(lines: string[]): Promise<boolean> {
   return result.exitCode === 0;
 }
 
-function extractWorkspace(line: string): string | null {
-  let m = MARKER_RE_QUOTED.exec(line);
-  if (m) return m[1].replace(/'\\''/g, "'");
-  m = MARKER_RE_UNQUOTED.exec(line);
-  if (m) return m[1];
-  return null;
-}
-
 function matchesWorkspace(line: string, workspace: string): boolean {
-  return extractWorkspace(line) === workspace;
+  const job = CRON_JOB.exec(line);
+  if (!job) return false;
+  const launcher = job[1].replace(/^'|'$/g, "");
+  if (launcher !== "ws-ckpt" && !(launcher.startsWith("/") && launcher.endsWith("/ws-ckpt"))) {
+    return false;
+  }
+  // The original plugin used -i for the generated snapshot ID.
+  const args = line.slice(job[0].length);
+  return args === snapshotArgs(workspace, "-s") || args === snapshotArgs(workspace, "-i");
 }
 
 export type ParseResult = { schedules: string[] } | { error: string };

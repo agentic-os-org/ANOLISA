@@ -7,7 +7,6 @@ from hermes.cron import (
     validate_cron_expr,
     parse_schedules_update,
     _build_cron_line,
-    _extract_workspace,
     _match_workspace,
     _read_crontab,
     _write_crontab,
@@ -119,39 +118,45 @@ class TestBuildCronLine:
         assert _match_workspace(line, "/my/ws") is True
 
 
-class TestExtractWorkspace:
-    def test_quoted(self):
-        line = "0 * * * * ws-ckpt checkpoint -w '/my/ws' -i x"
-        assert _extract_workspace(line) == "/my/ws"
-
-    def test_unquoted(self):
-        line = "0 * * * * ws-ckpt checkpoint -w /my/ws -i x"
-        assert _extract_workspace(line) == "/my/ws"
-
-    def test_non_ws_ckpt(self):
-        assert _extract_workspace("0 * * * * echo hello") is None
-
-    def test_single_quoted_workspace_unescapes_and_does_not_match_prefix(self):
-        ws = "/tmp/alice's-project"
-        line = _build_cron_line(ws, "0 * * * *", "/usr/bin/ws-ckpt")
-        assert _extract_workspace(line) == ws
-        assert _match_workspace(line, ws) is True
-        assert _match_workspace(line, "/tmp/alice") is False
-
-        ws_tricky = "/tmp/a''b -w 'nested'"
-        tricky_line = _build_cron_line(ws_tricky, "0 * * * *", "/usr/bin/ws-ckpt")
-        assert _extract_workspace(tricky_line) == ws_tricky
-        assert _match_workspace(tricky_line, ws_tricky) is True
-
-
 class TestMatchWorkspace:
-    def test_match(self):
-        line = "0 * * * * ws-ckpt checkpoint -w '/ws' -i x"
-        assert _match_workspace(line, "/ws") is True
+    def test_apostrophes_in_workspace_do_not_match_a_prefix(self):
+        for workspace in ("/tmp/alice's-project", "/tmp/a''b -w 'nested'"):
+            line = _build_cron_line(workspace, "0 * * * *", "/usr/bin/ws-ckpt")
+            assert _match_workspace(line, workspace)
+            assert not _match_workspace(line, workspace.split("'")[0])
 
-    def test_no_match(self):
-        line = "0 * * * * ws-ckpt checkpoint -w '/other' -i x"
-        assert _match_workspace(line, "/ws") is False
+    @pytest.mark.parametrize("launcher", [r"'/opt/alice'\''s bin/ws-ckpt'", "'/opt/alice'\"'\"'s bin/ws-ckpt'"])
+    def test_recognizes_launchers_quoted_by_either_plugin(self, launcher):
+        generated = _build_cron_line("/ws", "0 * * * *", "/usr/bin/ws-ckpt")
+        assert _match_workspace(generated.replace("/usr/bin/ws-ckpt", launcher), "/ws")
+
+    def test_custom_jobs_survive_list_sync_and_remove(self):
+        legacy = (
+            r'''checkpoint -w '/ws' -i "cron-$(date +\%s)" -m "scheduled snapshot" '''
+            "--metadata '{\"auto\":true,\"type\":\"cron\"}' >/dev/null 2>&1"
+        )
+        custom = [
+            "15 2 * * * /usr/bin/ws-ckpt checkpoint -w '/ws' -s nightly",
+            f"# 0 * * * * ws-ckpt {legacy}",
+            f"0 * * * * /usr/bin/flock /tmp/nightly ws-ckpt {legacy}",
+            f"0 * * * * /opt/my-ws-ckpt {legacy}",
+        ]
+        installed = [*custom, f"0 * * * * ws-ckpt {legacy}"]
+
+        def write(lines):
+            installed[:] = lines
+            return True
+
+        with (
+            patch.object(CrontabManager, "_with_lock", side_effect=lambda fn: fn()),
+            patch("hermes.cron._read_crontab", return_value=installed),
+            patch("hermes.cron._write_crontab", side_effect=write),
+        ):
+            assert CrontabManager.list_installed("/ws") == ["0 * * * *"]
+            assert CrontabManager.sync("/ws", ["30 1 * * *"])
+            assert CrontabManager.list_installed("/ws") == ["30 1 * * *"]
+            assert CrontabManager.remove("/ws")
+        assert installed == custom
 
 
 class TestReadCrontab:

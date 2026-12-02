@@ -487,6 +487,8 @@ removing the manifest starts a fresh selection and is not a recovery procedure.
 }
 ```
 
+When OpenClaw or Hermes synchronizes the `cronSchedules` setting, it manages entries that use the generated snapshot ID, message, and cron metadata. You can keep a separate nightly checkpoint for the same workspace by giving that job its own snapshot ID or message.
+
 ### Hermes Plugin Configuration
 
 Hermes resolves `ws-ckpt` from the Agent's `PATH` when synchronizing
