@@ -177,8 +177,8 @@ fn structured_error_value_text(value: &serde_json::Value) -> Option<String> {
                 kind == "error" || kind.ends_with(".failed") || kind.ends_with(".error")
             });
 
-            if let Some(error) = map.get("error") {
-                return summarize_error_value(error);
+            if let Some(error) = map.get("error").and_then(summarize_error_value) {
+                return Some(error);
             }
 
             let response_error = map
@@ -210,11 +210,18 @@ fn summarize_error_value(value: &serde_json::Value) -> Option<String> {
             }
         }
         serde_json::Value::Object(map) => {
-            let text = ["type", "code", "message"]
+            let text = ["type", "code", "status", "message"]
                 .iter()
-                .filter_map(|key| map.get(*key).and_then(|value| value.as_str()))
-                .filter(|text| !text.trim().is_empty())
-                .map(str::trim)
+                .filter_map(|key| match map.get(*key) {
+                    Some(serde_json::Value::String(s)) => {
+                        let trimmed = s.trim();
+                        (!trimmed.is_empty()).then(|| trimmed.to_string())
+                    }
+                    Some(serde_json::Value::Number(n)) if *key == "code" || *key == "status" => {
+                        Some(n.to_string())
+                    }
+                    _ => None,
+                })
                 .collect::<Vec<_>>()
                 .join(" ");
             if text.is_empty() { None } else { Some(text) }
@@ -2294,6 +2301,58 @@ mod tests {
 
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].interruption_type, InterruptionType::LlmError);
+    }
+
+    #[test]
+    fn test_detects_sse_error_with_numeric_code_status_and_null_top_level_error() {
+        let detector = InterruptionDetector::default();
+
+        // Gemini-style error object with numeric HTTP/gRPC code + status string and no `message`.
+        let mut gemini_call = make_base_call();
+        gemini_call
+            .metadata
+            .insert("is_sse".to_string(), "true".to_string());
+        gemini_call.duration_ns = 100_000_000;
+        gemini_call.response.raw_body = Some(
+            "data: {\"error\":{\"code\":429,\"status\":\"RESOURCE_EXHAUSTED\"}}\n\n".to_string(),
+        );
+        let gemini_events = detector.detect(&gemini_call);
+        assert_eq!(gemini_events.len(), 1);
+        assert_eq!(
+            gemini_events[0].interruption_type,
+            InterruptionType::ResourceExhaustion
+        );
+
+        // Numeric code alone still surfaces as an LLM error rather than disappearing.
+        let mut numeric_call = make_base_call();
+        numeric_call
+            .metadata
+            .insert("is_sse".to_string(), "true".to_string());
+        numeric_call.duration_ns = 100_000_000;
+        numeric_call.response.raw_body = Some("data: {\"error\":{\"code\":503}}\n\n".to_string());
+        let numeric_events = detector.detect(&numeric_call);
+        assert_eq!(numeric_events.len(), 1);
+        assert_eq!(
+            numeric_events[0].interruption_type,
+            InterruptionType::LlmError
+        );
+
+        // Null top-level `"error": null` must not short-circuit nested `response.error`.
+        let mut null_err_call = make_base_call();
+        null_err_call
+            .metadata
+            .insert("is_sse".to_string(), "true".to_string());
+        null_err_call.duration_ns = 100_000_000;
+        null_err_call.response.raw_body = Some(
+            "data: {\"type\":\"response.failed\",\"error\":null,\"response\":{\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"Rate limit exceeded\"}}}\n\n"
+                .to_string(),
+        );
+        let null_err_events = detector.detect(&null_err_call);
+        assert_eq!(null_err_events.len(), 1);
+        assert_eq!(
+            null_err_events[0].interruption_type,
+            InterruptionType::RateLimit
+        );
     }
 
     #[test]
