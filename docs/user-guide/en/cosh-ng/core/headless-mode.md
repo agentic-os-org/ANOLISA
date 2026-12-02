@@ -8,8 +8,8 @@ existing clients and frontend adapters.
 
 ## Public one-shot task
 
-`cosh --headless` has two common modes: text-only or file-based work, or
-host command execution. The full option list is available offline with
+`cosh --headless` can answer questions and can use workspace files,
+host commands, or MCP tools when granted. The full option list is available offline with
 `cosh --headless --help`.
 `--file-tools` and `--exec=host` are independent grants: enable either one,
 or both.
@@ -24,6 +24,28 @@ configured and automatic access is enabled. A provider configured with
 `auth_source = "ecs_identity"` follows the same eligibility and preference checks.
 See [Automatic model access on ECS](providers.md#automatic-model-access-on-ecs).
 
+### With MCP tools
+
+Use `--mcp SERVER` once per server to make its tools available to the task.
+
+```bash
+cosh --headless --mcp inventory --mcp metrics --output json \
+  'Check the instance status using the inventory and metrics tools'
+```
+
+Define servers in the system or user [MCP configuration](../mcp.md). Cosh
+connects only to the named servers and applies their tool allowlists and the
+task's audit policy. A local stdio server also requires existing startup trust
+and permission under the deployment's host execution policy. `--mcp` grants
+the selected MCP tools independently of `--exec=host` and `--file-tools`.
+MCP servers use their own resource permissions. The task timeout includes
+server startup and tool calls. Cosh allows up to 500 ms of additional time to
+close HTTP sessions on exit. An MCP server may continue work it has already
+accepted after Cosh cancels the local task. Conflicting tool names across the
+selected servers cause startup to fail.
+An unavailable or unauthorized server returns `mcp_unavailable`. A deployment
+policy that blocks a stdio server returns `execution_forbidden`.
+
 ### With Skills
 
 Pass `--skill NAME` once per installed [Skill](skills.md). Cosh loads the named
@@ -34,7 +56,7 @@ and extension Skills are excluded.
 
 ```bash
 cosh --headless --skill service-health --skill incident-summary \
-  --output json - < prompt.txt
+  --mcp inventory --output json - < prompt.txt
 ```
 
 Skills supply instructions. Grant any MCP, file, or host command tools with
@@ -67,8 +89,11 @@ cosh --headless --workspace "$PWD" --file-tools=write 'Fix the typo in the works
 File tools default to `none`; `read` enables read, grep, glob, and directory
 listing, while `write` also enables edit and write. Either grant requires an
 existing `--workspace`. Core file operations are confined to that pinned
-workspace, including protection against path and symlink escapes. Public mode
-does not implicitly load global or project `.copilot-shell/CONTEXT.md` files.
+workspace, including protection against path and symlink escapes. On Linux,
+both file grants require `openat2`, introduced in Linux 5.6. If the syscall is
+unavailable, the task returns `workspace_unavailable` before contacting the
+model. This kernel requirement applies to the built-in workspace file tools.
+Public mode does not implicitly load global or project `.copilot-shell/CONTEXT.md` files.
 
 ### With command execution
 
@@ -160,15 +185,16 @@ cancel the task and clean up the supervised command group; JSON reports
 deliberately leave the supervised group are not covered. `--max-turns` accepts
 1–50 and defaults to 12. A task also has a fixed 30-call cumulative tool budget.
 
-Public mode does not discover or start project runtime configuration,
-Hooks, MCP, or Extensions, and does not write a resumable transcript. It uses
-the trusted user/system Provider configuration without interactive login;
-credentials come from configuration or environment variables, and
-non-interactive scripts do not load shell startup files such as `.zshrc`.
+Public mode does not load project runtime configuration, Hooks, or Extensions,
+and does not write a resumable transcript. It uses
+trusted user or system configuration without interactive login. Configured
+providers can receive credentials from configuration or environment variables.
+Non-interactive scripts do not load shell startup files such as `.zshrc`.
 An administrator can set `[headless] allow_host_exec = false` in the protected
 `/etc/copilot-shell/config.toml`. Setting `AGENT_SEC_COSH_SANDBOX_ALL_SHELL=1`
-or `true` also rejects `--exec=host` before Provider contact. Unreadable,
-malformed, or untrusted mandatory system policy fails as `policy_unavailable`.
+or `true` also rejects `--exec=host` before Provider contact. Existing system
+and user configuration files must be readable regular files of at most 1 MiB.
+Invalid configuration or untrusted system policy returns `policy_unavailable`.
 Applicable system, user, and explicitly selected audit policies are enforced
 together; an additional policy can only narrow the grants above. A nonempty
 `COSH_AUDIT_POLICY` must name a readable regular policy file; missing or dangling
