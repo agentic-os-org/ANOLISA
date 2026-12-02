@@ -8,10 +8,15 @@ import pytest
 from tests.v2.crash_consistency.conftest import until
 
 
-def deleting_with_unknown(recovery, scope):
-    result = recovery.daemon.request("scope", "delete", "--scope-id", scope["scopeId"])
-    assert result["completed"] is False
-    scopes, bindings = recovery.saved()
+def deleting_with_unknown(recovery, policy):
+    recovery.withdraw(policy)
+    scopes, bindings = until(
+        lambda _remaining: recovery.saved(),
+        lambda saved: saved[0]
+        and saved[0][0][1] == "DELETING"
+        and len(saved[1]) == 1
+        and saved[1][0][1] == "PENDING_DELETE",
+    )
     assert scopes[0][1] == "DELETING"
     assert len(bindings) == 1 and bindings[0][1] == "PENDING_DELETE"
     assert json.loads(bindings[0][2])["targets"][0]["presence"] == "UNKNOWN"
@@ -20,9 +25,10 @@ def deleting_with_unknown(recovery, scope):
 def test_delete_then_crash_cleans_apply_committed_before_its_reply(recovery):
     gate = recovery.remote.pause("after_apply")
     recovery.restart()
-    scope = recovery.scope(recovery.policy(), recovery.spawn())
+    recovery.spawn()
+    policy = recovery.policy()
     target_id = gate.wait()
-    deleting_with_unknown(recovery, scope)
+    deleting_with_unknown(recovery, policy)
     recovery.crash()
     recovery.restart()
     # Apply committed remotely, but its reply was lost when the daemon crashed.
@@ -35,9 +41,10 @@ def test_delete_during_apply_then_crash_cleans_committed_target(recovery):
     before = recovery.remote.pause("before_apply")
     committed = recovery.remote.pause("after_apply")
     recovery.restart()
-    scope = recovery.scope(recovery.policy(), recovery.spawn())
+    recovery.spawn()
+    policy = recovery.policy()
     target_id = before.wait()
-    deleting_with_unknown(recovery, scope)
+    deleting_with_unknown(recovery, policy)
     # Commit the older Apply after deletion intent, while its reply remains blocked.
     before.release.set()
     assert committed.wait() == target_id
@@ -62,9 +69,10 @@ def test_late_apply_cannot_outlive_confirmed_scope_cleanup(recovery):
     # A received POST may still be queued before AgentSight's coordinator lock.
     gate = recovery.remote.pause("before_apply")
     recovery.restart()
-    scope = recovery.scope(recovery.policy(), recovery.spawn())
+    recovery.spawn()
+    policy = recovery.policy()
     target_id = gate.wait()
-    deleting_with_unknown(recovery, scope)
+    deleting_with_unknown(recovery, policy)
     recovery.crash()
     recovery.restart()
     recovery.clean()
@@ -86,14 +94,14 @@ def test_partial_scope_cleanup_survives_two_crashes_without_reapplying(recovery)
     recovery.restart()
     recovery.spawn()
     recovery.spawn()
-    scope = recovery.scope(recovery.policy())
+    policy = recovery.policy()
     recovery.ready(2)
     assert len(recovery.remote.present()) == 2
     # Arm both gates before deletion; either target's response can finish first.
     # Hold duplicate DELETE replies too, including those sent after a restart.
     first = recovery.remote.pause("after_delete", repeat=True)
     second = recovery.remote.pause("after_delete", repeat=True)
-    recovery.daemon.request("scope", "delete", "--scope-id", scope["scopeId"])
+    recovery.withdraw(policy)
     first_id = first.wait()
     assert second.wait() != first_id
     assert recovery.saved()[0][0][1] == "DELETING"

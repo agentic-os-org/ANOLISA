@@ -69,7 +69,7 @@ Back up the SQLite policy database before upgrading. On first startup the reposi
 | Work being retried | Version source | Example |
 |---|---|---|
 | Installation for an already published Binding | Use its pinned execution snapshot and verify that the work still targets the current Binding revision. The reconciler discards superseded work. | After an ActPlane installation failure, retry the original two branches if the assignment remains valid. Replacement or revocation prevents the old work from reinstalling them. |
-| Automatic `scope retry` by an operator, or a worker retry of an unpublished candidate | Check the **current** PAP policy set, reuse that generation’s selection, assemble the candidate and run admission again. An initial failure can leave only a candidate ID. | Gateway serves v1 (GET). Version 2 adds POST but fails admission. Retry v2 after fixing the fault. If PAP now holds v3, attempt v3. If the source was deleted, follow withdrawal. |
+| Automatic retry of an unpublished candidate | Check the **current** PAP policy set, reuse that generation’s selection, assemble the candidate and run admission again. An initial failure can leave only a candidate ID. | Gateway serves v1 (GET). Version 2 adds POST but fails admission. Retry v2 after fixing the fault. If PAP now holds v3, attempt v3. If the source was deleted, follow withdrawal. |
 
 [Automatic Scope retry](../../v2/crates/asc-pap/src/service.rs) · [Retry after a rejected first publication](../../v2/crates/asc-pap/tests/automatic_scopes.rs)
 

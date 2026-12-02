@@ -24,7 +24,8 @@ def test_unusable_policy_database_rejects_startup_without_losing_responsibility(
 ):
     gate = recovery.remote.pause("after_apply")
     recovery.restart()
-    recovery.scope(recovery.policy(), recovery.spawn())
+    recovery.spawn()
+    recovery.policy()
     gate.wait()
     recovery.crash()
     # Compare logical state: a normal WAL checkpoint may change main-file bytes.
@@ -88,7 +89,6 @@ def test_shared_sqlite_write_lock_retains_both_results_and_recovers_without_http
     second = recovery.remote.pause("after_apply")
     recovery.restart()
     policy = recovery.policy()
-    scope = recovery.scope(policy)
     recovery.spawn()
     recovery.spawn()
     targets = {first.wait(), second.wait()}
@@ -112,10 +112,8 @@ def test_shared_sqlite_write_lock_retains_both_results_and_recovers_without_http
             "create",
             "--name",
             "blocked",
-            "--language",
-            "json",
             "--file",
-            str(recovery.directory / "policy.json"),
+            str(recovery.directory / "policy.cedar"),
         )
         assert rejected.returncode == 1
         assert json.loads(rejected.stderr)["error"]["code"] == "unavailable"
@@ -139,14 +137,15 @@ def test_shared_sqlite_write_lock_retains_both_results_and_recovers_without_http
     assert (
         len(recovery.remote.posts()) == 2
     ), "storage recovery repeated completed HTTP Apply"
-    recovery.daemon.request("scope", "delete", "--scope-id", scope["scopeId"])
+    recovery.withdraw(policy)
     recovery.clean()
 
 
 def test_pending_retry_budget_resets_in_a_new_daemon_process(recovery):
     recovery.remote.apply_failures = [503, 503]
     recovery.restart()
-    scope = recovery.scope(recovery.policy(), recovery.spawn())
+    recovery.spawn()
+    policy = recovery.policy()
     before = until(
         lambda remaining: recovery.daemon.request("binding", "list", timeout=remaining)[
             "items"
@@ -164,15 +163,30 @@ def test_pending_retry_budget_resets_in_a_new_daemon_process(recovery):
     restored = recovery.ready(1)[0]
     assert restored["spec"] == before["spec"]
     assert len(recovery.remote.posts()) == 7
-    recovery.daemon.request("scope", "delete", "--scope-id", scope["scopeId"])
+    recovery.withdraw(policy)
     recovery.clean()
 
 
-def test_failed_binding_survives_restart_until_explicit_scope_retry(recovery):
+def test_exhausted_transient_apply_recovers_from_discovery(recovery):
+    recovery.remote.apply_failures = [503] * 5
+    recovery.restart()
+    worker = recovery.spawn()
+    policy = recovery.policy()
+    binding = recovery.ready(1)[0]
+    assert binding["spec"]["scope"]["process"]["pid"] == worker.pid
+    assert binding["spec"]["policy"]["revision"] == policy["revision"]
+    assert len(recovery.remote.posts()) == 6
+    recovery.withdraw(policy)
+    recovery.clean()
+
+
+def test_rejected_binding_survives_restart_and_recovers_with_new_policy_revision(
+    recovery,
+):
     recovery.remote.apply_failures = [403]
     recovery.restart()
+    first = recovery.spawn()
     policy = recovery.policy()
-    scope = recovery.scope(policy, recovery.spawn())
     failed = until(
         lambda remaining: recovery.daemon.request("binding", "list", timeout=remaining)[
             "items"
@@ -181,27 +195,46 @@ def test_failed_binding_survives_restart_until_explicit_scope_retry(recovery):
     )[0]
     recovery.crash()
     recovery.restart()
-    other = recovery.scope(policy, recovery.spawn())
-    # Completing independent work proves that recovery is running while Failed stays terminal.
-    items = until(
+    second = recovery.spawn()
+    bindings = until(
         lambda remaining: recovery.daemon.request("binding", "list", timeout=remaining)[
             "items"
         ],
         lambda items: len(items) == 2
         and any(item["status"]["phase"] == "READY" for item in items),
     )
-    assert next(item for item in items if item["spec"] == failed["spec"]) == failed
     assert (
-        len(recovery.remote.posts()) == 2
-    ), "restart automatically retried a terminal failure"
-    recovery.daemon.request("scope", "retry", "--scope-id", scope["scopeId"])
-    assert (
-        next(item for item in recovery.ready(2) if item["spec"] == failed["spec"])[
-            "status"
-        ]["phase"]
-        == "READY"
+        next(b for b in bindings if b["spec"]["scope"]["process"]["pid"] == first.pid)
+        == failed
     )
-    assert len(recovery.remote.posts()) == 3
-    for assignment in [scope, other]:
-        recovery.daemon.request("scope", "delete", "--scope-id", assignment["scopeId"])
+    assert len(recovery.remote.posts()) == 2
+    source = recovery.directory / "policy.cedar"
+    source.write_text(source.read_text().replace("/tmp/crash-target", "/tmp/revised"))
+    updated = recovery.daemon.request(
+        "policy",
+        "update",
+        "--policy-id",
+        policy["policyId"],
+        "--name",
+        "revised",
+        "--file",
+        str(source),
+    )
+    bindings = until(
+        lambda remaining: recovery.daemon.request("binding", "list", timeout=remaining)[
+            "items"
+        ],
+        lambda items: len(items) == 2
+        and all(
+            item["status"]["phase"] == "READY"
+            and item["spec"]["policy"]["revision"] == updated["revision"]
+            for item in items
+        ),
+    )
+    assert {b["spec"]["scope"]["process"]["pid"] for b in bindings} == {
+        first.pid,
+        second.pid,
+    }
+    assert updated["revision"] == 2
+    recovery.withdraw(updated)
     recovery.clean()

@@ -500,6 +500,67 @@ fn running_instance_follows_current_revision_and_new_policy_waits_for_fresh_uid(
 }
 
 #[test]
+fn discovery_requeues_transient_apply_failures_and_keeps_a_rejected_revision_failed() {
+    use asc_policy_repository::{BindingStateRepository, BindingStateWrite, WriteResult};
+    use asc_policy_types::target::{Failure, FailureKind};
+
+    let (pap, repo) = automatic_file_service();
+    pap.create_policy("file", &file("/work/A")).unwrap();
+    pap.recover_scopes().unwrap();
+    let id = pap.list_scopes(1, 0).unwrap().items.remove(0).scope_id;
+    let process = ProcessIdentity {
+        boot_id: "boot".into(),
+        pid_namespace: "pid:[1]".into(),
+        pid: 31,
+        start_time: 42,
+    };
+    let generation = repo.automatic_scope_generation(&id).unwrap();
+    let uids = BTreeMap::from([(process.clone(), 1000)]);
+    let scan = || {
+        repo.sync_observed_scope_instances(&id, std::slice::from_ref(&process), &uids, generation)
+            .unwrap()
+    };
+    let spec = scan().remove(0).binding.spec;
+    for (kind, code, recoverable) in [
+        (FailureKind::Retryable, "TRANSPORT_UNAVAILABLE", true),
+        (FailureKind::Rejected, "RECONCILE_QUEUE_FULL", true),
+        (FailureKind::Rejected, "AGENTSIGHT_BINDING_CONFLICT", true),
+        (FailureKind::Rejected, "INVALID_CEDAR_POLICY", false),
+    ] {
+        let before = repo.get_binding_state(&spec.binding_id).unwrap().unwrap();
+        let mut failed = before.clone();
+        failed.binding.status.phase = BindingStatus::ApplyFailed;
+        failed.binding.status.error = Some(Failure::new(kind, code));
+        assert!(matches!(
+            repo.compare_exchange_binding_state(&before, &BindingStateWrite::new(failed)),
+            Ok(WriteResult::Applied(_))
+        ));
+        assert!(
+            repo.sync_observed_scope_instances(
+                &id,
+                std::slice::from_ref(&process),
+                &BTreeMap::new(),
+                generation,
+            )
+            .unwrap()
+            .is_empty()
+        );
+        let changed = scan();
+        assert_eq!(changed.len(), usize::from(recoverable));
+        if recoverable {
+            assert_eq!(changed[0].binding.spec, spec);
+            assert_eq!(changed[0].binding.status.phase, BindingStatus::PendingApply);
+        } else {
+            assert_eq!(
+                pap.get_binding(&spec.binding_id).unwrap().status.phase,
+                BindingStatus::ApplyFailed
+            );
+        }
+        assert!(scan().is_empty());
+    }
+}
+
+#[test]
 fn broken_mappings_keep_admitted_scopes_pending_without_starting_discovery() {
     let repo = Arc::new(SqlitePolicyRepository::temporary().unwrap());
     let ready = PapService::new(repo.clone())

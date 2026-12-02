@@ -90,6 +90,25 @@ pub struct Failure {
 }
 
 impl Failure {
+    /// Whether a new reconciliation budget can succeed without changing the Policy.
+    #[must_use]
+    pub fn is_recoverable(&self) -> bool {
+        let code = self.code.as_str();
+        self.kind == FailureKind::Retryable
+            || matches!(
+                code,
+                "RECONCILE_QUEUE_FULL"
+                    | "RECONCILE_QUEUE_STOPPED"
+                    | "RECONCILE_RETRY_EXHAUSTED"
+                    // The same persisted target can succeed after the operator repairs the host.
+                    | "AGENTSIGHT_AUTHENTICATION_FAILED"
+                    | "AGENTSIGHT_ENDPOINT_MISMATCH"
+                    | "AGENTSIGHT_INVALID_BASE_URL"
+            )
+            // The kernel interface or local state directory can become writable again.
+            || (code.starts_with("LUA_LSM_") && code.ends_with("_PERMISSION_DENIED"))
+    }
+
     pub fn new(kind: FailureKind, code: &str) -> Self {
         Self {
             kind,

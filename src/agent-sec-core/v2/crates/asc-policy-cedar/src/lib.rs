@@ -16,7 +16,7 @@ pub mod schema;
 pub mod selection;
 mod validation;
 
-pub use rewrite::rewrite_token_files;
+pub use rewrite::{render_credential_grants, rewrite_token_files};
 pub use validation::check_source_budget;
 
 use asc_policy_types::cedar::CedarPolicySource;

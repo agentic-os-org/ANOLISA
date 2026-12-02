@@ -143,7 +143,7 @@ impl Daemon {
 }
 
 fn command() -> InjectCredentialCommand {
-    parse(&["--owner-uid", "1000", "--process-name", "agent"]).unwrap()
+    parse(&["--owner-uid", "1000", "--agent-type", "agent"]).unwrap()
 }
 
 fn root_directory() -> tempfile::TempDir {
@@ -167,15 +167,16 @@ fn plan(directory: &Path) -> Plan {
             gid: 1000,
             home: Some(directory.into()),
         },
-        selector: command().selector.value(),
         id: "test-run".into(),
-        policy_name: "inject-credential/github/1000/test-run".into(),
+        policy_name: "inject-credential/github/1000/agent/test-run".into(),
         staging: directory.join("staged"),
         delivered: directory.join("delivered"),
         rendered: render(
             &source(),
             &directory.join("staged/real"),
             &directory.join("staged/fake"),
+            "agent",
+            1000,
         )
         .unwrap(),
     }
@@ -203,7 +204,6 @@ fn list_pagination_advances_by_received_items_and_stops_on_empty_page() {
             json!({"items": [{"n": 1}, {"n": 2}], "total": 20}),
             json!({"items": [], "total": 20}),
         ],
-        vec![json!({"total": 20})],
     ] {
         let expected: Vec<Value> = pages
             .iter()
@@ -212,11 +212,11 @@ fn list_pagination_advances_by_received_items_and_stops_on_empty_page() {
         let daemon = Daemon::new(
             pages
                 .into_iter()
-                .map(|page| (POLICY_SCOPES_LIST, Some(success(page))))
+                .map(|page| (POLICY_TEMPLATES_LIST, Some(success(page))))
                 .collect(),
         );
         assert_eq!(
-            list_all(&daemon.socket, TIMEOUT, POLICY_SCOPES_LIST).unwrap(),
+            list_all(&daemon.socket, TIMEOUT, POLICY_TEMPLATES_LIST).unwrap(),
             expected
         );
         for (index, request) in daemon.finish().iter().enumerate() {
@@ -226,144 +226,206 @@ fn list_pagination_advances_by_received_items_and_stops_on_empty_page() {
             );
         }
     }
-    let daemon = Daemon::new(vec![(POLICY_SCOPES_LIST, Some(rejected()))]);
-    let error = list_all(&daemon.socket, TIMEOUT, POLICY_SCOPES_LIST).unwrap_err();
+    let malformed = Daemon::new(vec![(
+        POLICY_TEMPLATES_LIST,
+        Some(success(json!({"total": 20}))),
+    )]);
+    assert!(list_all(&malformed.socket, TIMEOUT, POLICY_TEMPLATES_LIST).is_err());
+    malformed.finish();
+    let daemon = Daemon::new(vec![(POLICY_TEMPLATES_LIST, Some(rejected()))]);
+    let error = list_all(&daemon.socket, TIMEOUT, POLICY_TEMPLATES_LIST).unwrap_err();
     assert!(error.to_string().contains("test admission rejected"));
     assert_eq!(daemon.finish().len(), 1);
 }
 
 #[test]
-fn duplicates_require_active_matching_owner_selector_and_builtin() {
+fn duplicates_match_pending_policies_by_owner_agent_and_builtin() {
     if !boundary_available() {
         return;
     }
-    let command = command();
-    let selector = command.selector.value();
-    let matching = json!({"scopeId": "existing-scope", "status": "ACTIVE", "ownerUid": 1000,
-    "selector": selector, "policySnapshots": [
-        {"policyName": "ordinary-policy"},
-        {"policyName": "inject-credential/github/1000/old"}
-    ]});
-    let mut unrelated = Vec::new();
-    for (key, value) in [
-        ("status", json!("DELETED")),
-        ("ownerUid", json!(1001)),
+    let name = "inject-credential/github/1000/agent/old";
+    for (name, agent, uid, bound, duplicate) in [
+        (name, "agent", 1000, true, true),
+        (name, "agent", 1000, false, false),
+        (name, "other", 1000, true, false),
+        (name, "agent", 1001, true, false),
         (
-            "selector",
-            serde_json::to_value(ScopeSelector::Process {
-                matcher: ProcessMatcher::Name {
-                    process_name: "other".into(),
-                },
-            })
-            .unwrap(),
+            "inject-credential/github/1001/agent/old",
+            "agent",
+            1000,
+            true,
+            false,
         ),
         (
-            "policySnapshots",
-            json!([{"policyName": "inject-credential/gitlab/1000/old"}]),
+            "inject-credential/github/1000/agent/other/old",
+            "agent",
+            1000,
+            true,
+            false,
         ),
         (
-            "policySnapshots",
-            json!([{"policyName": "inject-credential/githubish/1000/old"}]),
+            "inject-credential/gitlab/1000/agent/old",
+            "agent",
+            1000,
+            true,
+            false,
         ),
-        ("policySnapshots", Value::Null),
     ] {
-        let mut scope = matching.clone();
-        scope[key] = value;
-        unrelated.push(scope);
-    }
-    let daemon = Daemon::new(vec![(
-        POLICY_SCOPES_LIST,
-        Some(success(json!({"items": unrelated, "total": 6}))),
-    )]);
-    command
-        .reject_duplicate(&daemon.socket, TIMEOUT, 1000, &selector)
+        let source = render(
+            &source(),
+            Path::new("/test/real"),
+            Path::new("/test/fake"),
+            agent,
+            uid,
+        )
         .unwrap();
-    daemon.finish();
-    let daemon = Daemon::new(vec![(
-        POLICY_SCOPES_LIST,
-        Some(success(json!({"items": [matching], "total": 1}))),
-    )]);
-    let error = command
-        .reject_duplicate(&daemon.socket, TIMEOUT, 1000, &selector)
-        .unwrap_err();
-    assert!(error.to_string().contains("existing-scope"));
-    assert!(error.to_string().contains("delete it first"));
-    daemon.finish();
+        let mut policy = json!({"policyId":"existing","policyName":name,"revision":1,
+            "template": PolicySource::Cedar(source)});
+        if bound {
+            policy["credentialBindings"] = json!([{"ruleId":"github-rest-auto","pairId":"pair"}]);
+        } else {
+            policy["template"]["content"]["text"] = json!(
+                "forbid(principal,action == SecCore::Action::\"file.read\",resource is SecCore::File);"
+            );
+        }
+        let daemon = Daemon::new(vec![(
+            POLICY_TEMPLATES_LIST,
+            Some(success(json!({"items": [policy], "total":1}))),
+        )]);
+        assert_eq!(
+            command()
+                .reject_duplicate(&daemon.socket, TIMEOUT, 1000)
+                .is_err(),
+            duplicate
+        );
+        daemon.finish();
+    }
 }
 
-fn binding(id: &str, scope: &str, phase: &str) -> Value {
-    json!({"bindingId": id, "spec": {"scope": {"scopeId": scope, "process": {"pid": 123}}},
-        "status": {"phase": phase}, "secret": REAL})
+fn created() -> Created {
+    Created {
+        policy: policy(),
+        policy_id: ResourceId::new("test-policy").unwrap(),
+        revision: Revision::new(2).unwrap(),
+        teardown: "delete policy".into(),
+    }
+}
+
+fn binding(id: &str, phase: &str) -> Value {
+    json!({"spec": {"bindingId": id, "scope": {"scopeId": "shared", "process": {"pid": 123}},
+        "policy": {"policyId":"test-policy", "revision":2, "deployment":{"backend":"gateway"}}},
+        "status": {"phase": phase, "deployments":[{"route":"gateway","deploy":{"state":"SUCCEEDED"}}]}, "secret": REAL})
+}
+
+fn gateway() -> Value {
+    json!({"enabled":true, "ready":true, "scopes":[{"scopeId":"shared","bindings":["ours","sibling"],
+        "automatic":{"state":"serving","canInject":true,"routedBindings":["ours"],
+        "policies":[{"policyId":"test-policy","policyRevision":2}]}}]})
 }
 
 #[test]
-fn binding_wait_filters_scope_polls_and_reports_ready_failure_or_timeout() {
+fn waiting_checks_the_policy_revision_gateway_route_and_serving_publication() {
     if !boundary_available() {
         return;
     }
-    let scope = ResourceId::new("new-scope").unwrap();
-    for (phase, expected_error) in [
-        ("READY", None),
-        ("APPLY_FAILED", Some("failed")),
-        ("PENDING", Some("timed out")),
+    let mut sibling = binding("sibling", "APPLY_FAILED");
+    sibling["spec"]["policy"]["policyId"] = json!("sibling");
+    let mut stale = binding("stale", "APPLY_FAILED");
+    stale["spec"]["policy"]["revision"] = json!(1);
+    let mut file = binding("file", "APPLY_FAILED");
+    file["spec"]["policy"]["deployment"]["backend"] = json!("actPlane");
+    for (phase, route, serving_revision, routed, ready) in [
+        ("READY", "SUCCEEDED", 2, json!(["ours"]), true),
+        ("READY", "SUCCEEDED", 2, json!([]), false),
+        ("READY", "SUCCEEDED", 2, json!(["sibling"]), false),
+        ("READY", "UNKNOWN", 2, json!(["ours"]), false),
+        ("READY", "SUCCEEDED", 1, json!(["ours"]), false),
+        ("APPLY_FAILED", "FAILED", 2, json!(["ours"]), false),
     ] {
-        let daemon = Daemon::new(vec![(
-            POLICY_BINDINGS_LIST,
-            Some(success(json!({"items": [
-            binding("ours", "new-scope", phase), binding("other", "old-scope", "APPLY_FAILED")
-        ], "total": 2}))),
-        )]);
-        let (actual, result) = wait_bindings(&daemon.socket, TIMEOUT, &scope, Duration::ZERO);
-        assert_eq!(
-            actual,
-            json!([{"bindingId": "ours", "pid": 123, "phase": phase}])
-        );
-        match expected_error {
-            Some(message) => assert!(result.unwrap_err().to_string().contains(message)),
-            None => result.unwrap(),
-        }
+        let mut ours = binding("ours", phase);
+        ours["status"]["deployments"][0]["deploy"]["state"] = json!(route);
+        let mut status = gateway();
+        status["scopes"][0]["automatic"]["policies"][0]["policyRevision"] = json!(serving_revision);
+        status["scopes"][0]["automatic"]["routedBindings"] = routed;
+        let daemon = Daemon::new(vec![
+            (GATEWAY_STATUS, Some(success(status))),
+            (
+                POLICY_BINDINGS_LIST,
+                Some(success(
+                    json!({"items":[ours, sibling, stale, file], "total":4}),
+                )),
+            ),
+        ]);
+        let (observed, result) =
+            observe_deployment(&daemon.socket, TIMEOUT, &created(), Duration::from_nanos(1));
+        assert_eq!(result.is_ok(), ready);
+        let bindings = observed.bindings.unwrap();
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0]["bindingId"], "ours");
+        assert!(!bindings[0].to_string().contains(REAL));
         daemon.finish();
     }
-    let daemon = Daemon::new(vec![(
-        POLICY_BINDINGS_LIST,
-        Some(success(json!({"items": [], "total": 0}))),
-    )]);
-    let (actual, result) = wait_bindings(&daemon.socket, TIMEOUT, &scope, Duration::ZERO);
-    assert_eq!(actual, json!([]));
-    assert!(result.unwrap_err().to_string().contains("timed out"));
-    daemon.finish();
+}
 
+#[test]
+fn waiting_observes_a_policy_created_before_its_agent_starts() {
+    if !boundary_available() {
+        return;
+    }
     let daemon = Daemon::new(vec![
+        (GATEWAY_STATUS, Some(success(json!({"scopes":[]})))),
         (
             POLICY_BINDINGS_LIST,
-            Some(success(
-                json!({"items": [binding("one", "new-scope", "READY"), binding("two", "new-scope", "PENDING")], "total": 2}),
-            )),
+            Some(success(json!({"items":[],"total":0}))),
         ),
+        (GATEWAY_STATUS, Some(success(gateway()))),
         (
             POLICY_BINDINGS_LIST,
             Some(success(
-                json!({"items": [binding("one", "new-scope", "READY"), binding("two", "new-scope", "READY")], "total": 2}),
+                json!({"items":[binding("ours","READY")],"total":1}),
             )),
         ),
     ]);
-    let (actual, result) = wait_bindings(&daemon.socket, TIMEOUT, &scope, TIMEOUT);
+    let (observed, result) = observe_deployment(&daemon.socket, TIMEOUT, &created(), TIMEOUT);
     result.unwrap();
-    assert_eq!(
-        actual,
-        json!([
-            {"bindingId": "one", "pid": 123, "phase": "READY"},
-            {"bindingId": "two", "pid": 123, "phase": "READY"}
-        ])
-    );
-    assert_eq!(daemon.finish().len(), 2);
+    assert_eq!(observed.bindings.unwrap()[0]["gatewayServing"], true);
+    daemon.finish();
+}
 
-    for response in [Some(rejected()), None] {
-        let daemon = Daemon::new(vec![(POLICY_BINDINGS_LIST, response)]);
-        let (actual, result) = wait_bindings(&daemon.socket, TIMEOUT, &scope, TIMEOUT);
-        assert_eq!(actual, Value::Null);
-        assert!(result.is_err());
-        assert_eq!(daemon.finish().len(), 1);
+#[test]
+fn waiting_allows_automatic_recovery_but_reports_a_permanent_rejection() {
+    let mut deployment = Deployment {
+        gateway: gateway(),
+        ..Deployment::default()
+    };
+    let mut item = binding("ours", "APPLY_FAILED");
+    for (kind, code) in [
+        ("RETRYABLE", "GATEWAY_NOT_READY"),
+        ("REJECTED", "RECONCILE_RETRY_EXHAUSTED"),
+    ] {
+        item["status"]["error"] = json!({"kind":kind, "code":code});
+        assert!(
+            !deployment
+                .check_bindings(std::slice::from_ref(&item), &created())
+                .unwrap()
+        );
+    }
+    item["status"]["error"] =
+        json!({"kind":"REJECTED", "code":"GATEWAY_CANONICAL_BINDING_CONFLICT"});
+    assert!(deployment.check_bindings(&[item], &created()).is_err());
+    for phase in ["PENDING_DELETE", "DELETING", "DELETE_FAILED", "DELETED"] {
+        let old = binding("old", phase);
+        assert!(
+            !deployment
+                .check_bindings(std::slice::from_ref(&old), &created())
+                .unwrap()
+        );
+        assert!(
+            deployment
+                .check_bindings(&[old, binding("ours", "READY")], &created())
+                .unwrap()
+        );
+        assert_eq!(deployment.bindings.as_ref().unwrap().len(), 1);
     }
 }
 
@@ -374,23 +436,13 @@ fn reports_gateway_guidance_and_unique_pair_ids_without_token_values() {
     }
     let directory = tempfile::tempdir().unwrap();
     let plan = plan(directory.path());
-    let created = Created {
-        policy: policy(),
-        policy_id: ResourceId::new("test-policy").unwrap(),
-        revision: Revision::new(2).unwrap(),
-        scope_id: ResourceId::new("test-scope").unwrap(),
-        teardown: ["delete scope".into(), "delete policy".into()],
-    };
     for (enabled, ready, ca) in [
         (false, false, None),
         (true, false, None),
         (true, true, Some("/run/test-ca.pem")),
         (true, true, None),
     ] {
-        let mut steps = vec![(
-            GATEWAY_STATUS,
-            Some(success(json!({"enabled": enabled, "ready": ready}))),
-        )];
+        let mut steps = vec![];
         if ready {
             steps.push((
                 GATEWAY_CA,
@@ -398,30 +450,24 @@ fn reports_gateway_guidance_and_unique_pair_ids_without_token_values() {
             ));
         }
         let daemon = Daemon::new(steps);
-        let report = command().report(&daemon.socket, TIMEOUT, &plan, &created, &json!([]));
+        let deployment = Deployment {
+            gateway: json!({"enabled":enabled,"ready":ready}),
+            ..Deployment::default()
+        };
+        let report = command().report(&daemon.socket, TIMEOUT, &plan, &created(), &deployment);
         assert_eq!(
             report["gateway"],
             json!({"enabled": enabled, "ready": ready, "caBundlePath": ca})
         );
         assert_eq!(report["pairIds"], json!(["pair-a", "pair-z"]));
-        assert_eq!(report["teardown"], json!(["delete scope", "delete policy"]));
+        assert_eq!(report["teardown"], json!(["delete policy"]));
         let text = report.to_string();
         assert!(!text.contains(REAL) && !text.contains(FAKE));
         assert_eq!(text.contains("gateway enable"), !enabled && ca.is_none());
-        if !enabled {
-            assert!(text.contains(&format!("`{} gateway enable`", cli(&daemon.socket))));
-        }
         assert_eq!(text.contains("SSL_CERT_FILE"), ca.is_some());
         assert!(text.contains("GH_TOKEN/GITHUB_TOKEN"));
-        assert_eq!(daemon.finish().len(), if ready { 2 } else { 1 });
+        daemon.finish();
     }
-    let daemon = Daemon::new(vec![(GATEWAY_STATUS, Some(rejected()))]);
-    let report = command().report(&daemon.socket, TIMEOUT, &plan, &created, &Value::Null);
-    assert_eq!(
-        report["gateway"],
-        json!({"enabled": false, "ready": false, "caBundlePath": null})
-    );
-    daemon.finish();
 }
 
 struct InstalledFixture {
@@ -588,27 +634,21 @@ fn existing_fake_run_and_dry_run_preserve_packaged_asset_and_never_enable_gatewa
         command.wait_seconds = u32::from(phase.is_some());
         let mut steps = vec![
             (
-                POLICY_SCOPES_LIST,
+                POLICY_TEMPLATES_LIST,
                 Some(success(json!({"items": [], "total": 0}))),
             ),
             (POLICY_TEMPLATES_CREATE, Some(success(policy()))),
-            (
-                POLICY_SCOPES_CREATE,
-                Some(success(json!({"scopeId": "test-scope"}))),
-            ),
+            (GATEWAY_STATUS, Some(success(gateway()))),
         ];
         if let Some(phase) = phase {
             steps.push((
                 POLICY_BINDINGS_LIST,
                 Some(success(
-                    json!({"items": [binding("test-binding", "test-scope", phase)], "total": 1}),
+                    json!({"items": [binding("ours", phase)], "total": 1}),
                 )),
             ));
         }
-        steps.push((
-            GATEWAY_STATUS,
-            Some(success(json!({"enabled": false, "ready": false}))),
-        ));
+        steps.push((GATEWAY_CA, Some(success(json!({"caBundlePath":"/tmp/ca"})))));
         let daemon = Daemon::with_inspector(steps, |request| {
             if request.method == POLICY_TEMPLATES_CREATE {
                 let params: CreatePolicyParams =
@@ -641,7 +681,7 @@ fn existing_fake_run_and_dry_run_preserve_packaged_asset_and_never_enable_gatewa
         assert_eq!(stderr.is_empty(), phase != Some("APPLY_FAILED"));
         let report: Value = serde_json::from_slice(&stdout).unwrap();
         assert_eq!(report["pairIds"], json!(["pair-a", "pair-z"]));
-        assert_eq!(report["gateway"]["enabled"], false);
+        assert_eq!(report["gateway"]["enabled"], true);
         assert_eq!(report["bindings"].is_null(), phase.is_none());
         let output = String::from_utf8(stdout.clone()).unwrap();
         assert!(!output.contains(REAL) && !output.contains(FAKE));
@@ -685,7 +725,7 @@ fn owner_resolution_and_output_directory_follow_passwd_not_caller_identity() {
         ["--owner", user.name.as_str()],
         ["--owner-uid", uid.as_str()],
     ] {
-        let command = parse(&[owner_args[0], owner_args[1], "--process-name", "agent"]).unwrap();
+        let command = parse(&[owner_args[0], owner_args[1], "--agent-type", "agent"]).unwrap();
         let owner = command.resolve_owner().unwrap();
         assert_eq!(
             (owner.uid, owner.gid, owner.home.clone()),
@@ -704,7 +744,7 @@ fn owner_resolution_and_output_directory_follow_passwd_not_caller_identity() {
             "must have a passwd entry",
         ),
     ] {
-        let command = parse(&[args[0], args[1], "--process-name", "agent"]).unwrap();
+        let command = parse(&[args[0], args[1], "--agent-type", "agent"]).unwrap();
         assert!(
             command
                 .resolve_owner()
@@ -734,7 +774,7 @@ fn rendering_preserves_rules_and_rejects_non_utf8_paths() {
     let template = source();
     let real = Path::new("/run/test/real");
     let fake = Path::new("/run/test/fake");
-    let rendered = render(&template, real, fake).unwrap();
+    let rendered = render(&template, real, fake, "agent", 1000).unwrap();
     let before = asc_policy_cedar::http::compile(&template).unwrap();
     let after = asc_policy_cedar::http::compile(&rendered).unwrap();
     assert_eq!(rule_count(&rendered), before.len());
@@ -747,7 +787,7 @@ fn rendering_preserves_rules_and_rejects_non_utf8_paths() {
     let non_utf8 = PathBuf::from(std::ffi::OsString::from_vec(b"/run/invalid-\xff".to_vec()));
     for (real, fake) in [(&non_utf8 as &Path, fake), (real, &non_utf8 as &Path)] {
         assert!(
-            render(&template, real, fake)
+            render(&template, real, fake, "agent", 1000)
                 .unwrap_err()
                 .to_string()
                 .contains("UTF-8")
@@ -763,7 +803,7 @@ fn rendering_preserves_rules_and_rejects_non_utf8_paths() {
 }
 
 #[test]
-fn policy_then_scope_creation_reads_private_staging_and_removes_it() {
+fn policy_creation_reads_private_staging_and_removes_it() {
     if !root_child() {
         return;
     }
@@ -772,13 +812,7 @@ fn policy_then_scope_creation_reads_private_staging_and_removes_it() {
     let expected_source = serde_json::to_value(PolicySource::Cedar(plan.rendered.clone())).unwrap();
     let staging = plan.staging.clone();
     let daemon = Daemon::with_inspector(
-        vec![
-            (POLICY_TEMPLATES_CREATE, Some(success(policy()))),
-            (
-                POLICY_SCOPES_CREATE,
-                Some(success(json!({"scopeId": "test-scope"}))),
-            ),
-        ],
+        vec![(POLICY_TEMPLATES_CREATE, Some(success(policy())))],
         move |request| {
             if request.method == POLICY_TEMPLATES_CREATE {
                 assert_eq!(request.params["template"], expected_source);
@@ -790,8 +824,6 @@ fn policy_then_scope_creation_reads_private_staging_and_removes_it() {
                     read_token_file(&staging.join("fake"), 0).unwrap().expose(),
                     FAKE
                 );
-            } else {
-                assert!(!staging.exists(), "copies survive policy admission");
             }
         },
     );
@@ -804,29 +836,15 @@ fn policy_then_scope_creation_reads_private_staging_and_removes_it() {
     )
     .unwrap();
     assert_eq!(created.policy, policy());
-    assert_eq!(created.scope_id.as_str(), "test-scope");
     let cli = cli(&daemon.socket);
     assert!(cli.starts_with("agent-sec-cli --socket '"));
     assert_eq!(
         created.teardown,
-        [
-            format!("{cli} scope delete --scope-id test-scope"),
-            format!("{cli} policy delete --policy-id test-policy --revision 2"),
-        ]
+        format!("{cli} policy delete --policy-id test-policy --revision 2")
     );
     assert!(!plan.staging.exists());
     assert!(!plan.delivered.exists());
-    let requests = daemon.finish();
-    let scope: CreateScopeParams = serde_json::from_value(requests[1].params.clone()).unwrap();
-    assert_eq!(scope.owner_uid, Some(1000));
-    assert_eq!(scope.selector, plan.selector);
-    assert_eq!(
-        scope.policy_templates,
-        vec![PolicyReference {
-            policy_id: created.policy_id,
-            policy_revision: created.revision
-        }]
-    );
+    assert_eq!(daemon.finish().len(), 1);
 }
 
 #[test]
@@ -877,27 +895,20 @@ fn failed_policy_admission_preserves_exact_registration_recovery() {
 }
 
 #[test]
-fn malformed_created_identifiers_do_not_admit_a_scope_or_leave_secret_copies() {
+fn malformed_created_identifiers_do_not_leave_secret_copies() {
     if !root_child() {
         return;
     }
-    for (policy, scope, missing) in [
-        (json!({"revision": 2}), None, "policyId"),
+    for (policy, missing) in [
+        (json!({"revision": 2}), "policyId"),
         (
             json!({"policyId": "test-policy", "revision": 0}),
-            None,
             "revision",
         ),
-        (policy(), Some(json!({})), "scopeId"),
     ] {
         let directory = root_directory();
         let plan = plan(directory.path());
-        let mut steps = vec![(POLICY_TEMPLATES_CREATE, Some(success(policy)))];
-        if let Some(scope) = scope {
-            steps.push((POLICY_SCOPES_CREATE, Some(success(scope))));
-        }
-        let expected_requests = steps.len();
-        let daemon = Daemon::new(steps);
+        let daemon = Daemon::new(vec![(POLICY_TEMPLATES_CREATE, Some(success(policy)))]);
         let error = create(
             &daemon.socket,
             TIMEOUT,
@@ -911,7 +922,7 @@ fn malformed_created_identifiers_do_not_admit_a_scope_or_leave_secret_copies() {
         assert_eq!(error, format!("daemon result has no valid {missing}"));
         assert!(!plan.staging.exists());
         assert!(!plan.delivered.exists());
-        assert_eq!(daemon.finish().len(), expected_requests);
+        assert_eq!(daemon.finish().len(), 1);
     }
 }
 
@@ -935,43 +946,6 @@ fn private_input_rejects_wrong_owner_permissions_and_links() {
     assert!(error.contains("must be owned by root or the Agent owner"));
     assert!(!error.contains(REAL));
     assert!(read_private(&directory.path().join("missing"), 1000).is_err());
-}
-
-#[test]
-fn scope_rejection_or_unknown_outcome_warns_about_committed_admission_without_retry() {
-    if !root_child() {
-        return;
-    }
-    for response in [Some(rejected()), None] {
-        let directory = root_directory();
-        let plan = plan(directory.path());
-        let daemon = Daemon::new(vec![
-            (POLICY_TEMPLATES_CREATE, Some(success(policy()))),
-            (POLICY_SCOPES_CREATE, response),
-        ]);
-        let error = create(
-            &daemon.socket,
-            TIMEOUT,
-            &plan,
-            &Secret::new(REAL.into()).unwrap(),
-            FAKE,
-        )
-        .err()
-        .unwrap()
-        .to_string();
-        assert!(error.contains("Scope admission may have committed"));
-        let cli = cli(&daemon.socket);
-        assert!(error.contains(&format!("`{cli} policy delete --policy-id test-policy")));
-        assert!(error.contains(&format!("`{cli} gateway key remove PAIR_ID`")));
-        assert!(error.contains("scope") || error.contains("Scopes"));
-        assert!(
-            error.contains("test-policy") && error.contains("pair-a") && error.contains("pair-z")
-        );
-        assert!(!error.contains(REAL) && !error.contains(FAKE));
-        assert!(!plan.staging.exists());
-        assert!(!plan.delivered.exists());
-        assert_eq!(daemon.finish().len(), 2);
-    }
 }
 
 #[test]
@@ -1003,7 +977,7 @@ fn generated_fake_delivery_drops_to_the_owner_and_never_replaces() {
             "fake",
             FAKE,
             &owner,
-            &["teardown-scope".into(), "teardown-policy".into()],
+            "teardown-policy",
         );
         assert_eq!(rustix::process::geteuid().as_raw(), owner.uid);
         assert_eq!(rustix::process::getegid().as_raw(), owner.gid);
@@ -1046,10 +1020,11 @@ fn generated_fake_delivery_drops_to_the_owner_and_never_replaces() {
     }
     assert_eq!(std::fs::read_to_string(&path).unwrap(), FAKE);
     let replaced = deliver();
-    assert!(replaced.contains(
-        "DELIVERY failed: Policy and Scope were created but the fake file was not delivered"
-    ));
-    assert!(replaced.contains("tear down with: teardown-scope && teardown-policy"));
+    assert!(
+        replaced
+            .contains("DELIVERY failed: Policy was created but the fake file was not delivered")
+    );
+    assert!(replaced.contains("tear down with: teardown-policy"));
     assert!(!replaced.contains(FAKE));
     assert_eq!(std::fs::read_to_string(&path).unwrap(), FAKE);
 }

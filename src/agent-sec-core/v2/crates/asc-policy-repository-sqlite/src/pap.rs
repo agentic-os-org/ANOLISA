@@ -438,7 +438,8 @@ impl PapRepository for SqlitePolicyRepository {
                     binding.binding.spec.policy.policy_id.clone(),
                     binding.binding.spec.scope.process.clone(),
                 ));
-                let changed_binding = reconcile_existing(&mut binding, &scope.scope, instances)?;
+                let changed_binding =
+                    reconcile_existing(&mut binding, &scope.scope, instances, uids)?;
                 if changed_binding {
                     save_binding(tx, &binding)?;
                     changed.push(receipt(&binding));
@@ -798,6 +799,7 @@ fn reconcile_existing(
     binding: &mut BindingStateSnapshot,
     scope: &PreparedScope,
     instances: &[ProcessIdentity],
+    uids: &std::collections::BTreeMap<ProcessIdentity, u32>,
 ) -> Result<bool, RepositoryError> {
     let Some(policy) = scope
         .policy_snapshots
@@ -828,14 +830,20 @@ fn reconcile_existing(
             .map_err(|_| PapError::RevisionExhausted)?;
         binding.binding.spec.policy = policy.clone();
         binding.binding.status.deployments.clear();
-    } else if !(backend == asc_policy_types::policy::DeploymentBackend::ActPlane
-        && binding.binding.status.phase == BindingStatus::ApplyFailed
-        && binding
+    } else if binding.binding.status.phase != BindingStatus::ApplyFailed
+        || scope
+            .owner_uid
+            .is_some_and(|uid| uids.get(&binding.binding.spec.scope.process) != Some(&uid))
+        || !binding
             .binding
             .status
             .error
             .as_ref()
-            .is_some_and(|failure| failure.code == "AGENTSIGHT_BINDING_CONFLICT"))
+            .is_some_and(|failure| {
+                failure.is_recoverable()
+                    || (backend == DeploymentBackend::ActPlane
+                        && failure.code == "AGENTSIGHT_BINDING_CONFLICT")
+            })
     {
         return Ok(false);
     }

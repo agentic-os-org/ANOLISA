@@ -176,15 +176,7 @@ Apply 期间须保持目标访问及进程树稳定；并发下发、io_uring/AI
 5. Preflight 检查 ready/ActPlane、静态拓扑及所需的精确文件删除、目录树删除、普通写和对应目标的禁读能力。缺少字段视为无能力，在清理旧目标和 POST 前拒绝。POST 前再次检查身份，回执必须匹配请求且为带 domain 的 enforced 状态，才确认 Present。
 6. Sight 校验目标存在性、类型、拓扑及实际容量并安装保护；删除 Scope 时使用已保存的目标引用撤销。
 
-V2 daemon 与 Sight 已配置时，在 `src/agent-sec-core/v2` 下运行：
-
-```sh
-agent-sec-cli policy create --name prevent-delete --language json --file fixtures/adapters/agentsight/cedar-file-protection/prevent-delete.json
-agent-sec-cli policy create --name prevent-write --language json --file fixtures/adapters/agentsight/cedar-file-protection/prevent-write.json
-agent-sec-cli scope create --pid <PID> --policy-id <POLICY_ID> --policy-revision <REVISION>
-agent-sec-cli binding list
-agent-sec-cli scope delete --scope-id <SCOPE_ID>
-```
+发布含已配置 Agent 类别的文件策略，通过 Binding 查询实际下发状态，撤回来源 Policy 即可解除对应保护。详见[Policy CLI 指南](../../../../docs/user-guide/zh/agent-sec-core/policy-cli.md#指定下发目标并发布候选)。
 
 每个 Scope 使用选定的 Policy；同一进程需要两种保护时将条件合入一个 Policy。
 创建 Policy 成功仅表示准入成功，应检查生成的 Binding 状态。部署前路径必须存在于目标进程的文件系统视图。

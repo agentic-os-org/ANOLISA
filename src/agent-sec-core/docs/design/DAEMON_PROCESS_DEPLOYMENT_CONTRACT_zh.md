@@ -767,21 +767,7 @@ DPROC-022 的 executable fixture 为
 
 ## 13. [TARGET V2][IMPLEMENTED] 通过 Scope 启动 discovery
 
-对象语义见 [生命周期契约](POLICY_SCOPE_BINDING_CONTRACT_zh.md)（SCOPE-CR-002）：Policy
-保留 revision；Scope 无 revision，保存所选版本完整快照；系统自动创建并清理子 Binding。
-删除模板不撤销分配。Policy Administrator、可信 peer、UID/socket 和进程部署边界不变。
-
-```bash
-agent-sec-cli --socket "$SOCKET" scope create --process-name openclaw --policy-id "$POLICY_ID" --policy-revision 1
-agent-sec-cli --socket "$SOCKET" scope create --executable /opt/agent/bin/agent --policy-id "$POLICY_ID" --policy-revision 1
-agent-sec-cli --socket "$SOCKET" scope delete --scope-id "$SCOPE_ID"
-agent-sec-cli --socket "$SOCKET" scope retry --scope-id "$SCOPE_ID"
-```
-
-RPC 支持多策略，CLI 当前创建单策略 assignment。PID 也要求策略引用；cgroup 当前拒绝。
-Scope update、Scope revision 参数及手动 Binding mutation 已移除，应成套升级 CLI/daemon。
-新 Scope 要求 Reconciler readiness；Policy 操作、查询和 Scope 删除仍可受理。删除会关闭
-准入、join worker 并异步清理全部部署；响应 completed 为 true 才表示回收完成。
+daemon 按来源 Policy 派生 Scope、保存已准入的修订，并为匹配进程建立 Binding。用户通过 `policy create/update/delete` 管理下发和撤回，通过 `scope get/list` 与 `binding get/list` 查看部署状态。来源 Policy 删除后，daemon 继续清理所有尚未撤回的后端部署。详见[生命周期契约](POLICY_SCOPE_BINDING_CONTRACT_zh.md)。
 
 单进程 Scope/Binding 快照不构成 daemon 重启恢复证据。procfs/runtime/Adapter 的 scripted
 Client 组合验证自动 Binding 和清理；bootstrap SIGTERM 验证任务停止，CLI/UDS 验证权限与
@@ -969,7 +955,7 @@ Binding worker 前恢复 file Scope 删除屏障并同步执行
 该默认值变更不迁移或清除已有职责。启用管理时，Gateway 恢复仍在 RPC ready 前同步完成；
 此处不实现异步或运行时惰性初始化。
 file Scope 恢复或 PAP 存储扫描失败仍阻止启动。
-管理员排除故障后可用 `scope retry --scope-id <scopeId>` 重新 validate/prepare 并启动 discovery。
+修复可恢复故障后由后台协调器继续下发和清理。
 generation 在每次尝试前持久化且不复用；网关恢复、撤销或首次 enable 失败时停止 unit、
 撤流并删除运行目录，保留 canonical intent。systemd `active` 不代表网关已加载，发布流程等待
 `status/health.json` 的 loadedGeneration 等于当前 generation 后才更新引流。

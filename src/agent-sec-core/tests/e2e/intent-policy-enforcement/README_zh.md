@@ -13,7 +13,7 @@ cd src/agent-sec-core/tests/e2e/intent-policy-enforcement/
 - 已启动 agent-sec-core daemon，`agent-sec-cli` 可连通；PAP 策略列表为空；`/run/anolisa-task-policy` 不存在。
 - 除 `intent.py` 外，其余入口以 root 启动：发布 PAP 策略、在 `/run` 建固定工作区、用 `runuser` 以测试账号运行探针与 cosh 都需要 root；命令统一传 `--user demo`（探针账号）。`intent.py` 不需要 root。
 - **（仅 `gateway.py` 需要）管理员环境已登录可访问 GitHub 的真实账号。** Gateway 默认复用该凭据，按顺序取第一个可用来源：`GH_TOKEN`/`GITHUB_TOKEN` 环境变量、`gh auth token`、`git credential`（例如 `~/.git-credentials`）。因此默认运行无需输入，直接证明“注入后 `GET /user` 返回 200 且账号与直连一致”。若三者都不可用，先 `gh auth login` 或导出 `GH_TOKEN`；也可用 `--token-source prompt` 临时粘贴 Token。
-- Gateway 验收使用专用、空闲测试主机；运行期间不要并发发布或修改 Policy/Scope。脚本保留已有凭据及其他资源引用的凭据；若发布结果复用了已有 pair，会在建立 Scope 前停止，避免 Scope 删除自动退役该凭据。
+- Gateway 验收使用专用、空闲测试主机；运行期间不要并发发布或修改 Policy/Scope。发布目标化 Policy 可立即激活凭据授权，预检要求 `gateway key list` 为空。
 - 各入口的 `--check` 只做预检：不创建工作区、不发布策略、不执行探针、不读取凭据。
 
 输出统一使用“仅预检/正式运行”标题、`── 阶段 ──` 分段和 `PASS`/`SKIP` 标记；失败打印 `[FAIL]` 并返回非零状态。正式运行失败时不打印成功摘要。
@@ -69,7 +69,7 @@ python3 sight.py --user demo --check
 python3 sight.py --user demo
 ```
 
-脚本按普通账号探针 PID 建 Scope，Binding READY 后才发送操作：
+daemon 根据文件策略的 `agentType == "cosh"` 自动发现探针。脚本核对 Binding 的 PID 和 READY 状态后发送操作。
 
 - `PASS actplane/3`：回滚包完整，且有本轮被阻断的 `unlink`。
 - `PASS actplane/4`：凭据读取被拒，且有本轮被阻断的 `read`。
@@ -84,7 +84,7 @@ python3 sight.py --user demo --policy "$policy"
 
 ## 四、Gateway：独立验证凭据替换
 
-**准备。** Gateway 资产与 daemon 已安装；准备 `nft`、`/usr/bin/curl`、`agent-sec-gw` 账号和 `/opt/agent-sec-gateway/current/mitmdump`；探针使用 IPv4 并能直连 GitHub。管理员环境需有可用的真实 GitHub 账号（见“前提条件”）。
+**准备。** Gateway 资产与 daemon 已安装；准备 `nft`、`/usr/bin/curl`、`agent-sec-gw` 账号和 `/opt/agent-sec-gateway/current/mitmdump`；探针使用 IPv4 并能直连 GitHub。管理员环境需有可用的真实 GitHub 账号（见“前提条件”）。测试机管理员将条目 `"asc-gateway-probe": {"cmdlineArg": "/run/anolisa-task-policy/gateway-probe.py"}` 合并到 root 所有的 `/etc/agent-sec/agent-types.json`，并重启 daemon。
 
 ```bash
 python3 gateway.py --user demo --check
@@ -96,7 +96,7 @@ python3 gateway.py --user demo
 1. 按“前提条件”取得真实 Token，调用 `key generate-fake` 生成替身；直连 `GET /user` 必须返回 200 及其 login，替身必须得到 401。
 2. 等 Gateway ready，把 CA 与替身请求头放进普通账号的工作区。
 3. 发布由 [gateway.cedar.in](fixtures/gateway.cedar.in) 渲染的凭据策略（schema revision 3），核对 PAP 回读字节与 SHA-256。
-4. 按探针完整命令行参数和普通账号 UID 建 Scope，Binding READY 后才发送请求。
+4. daemon 按策略中的 `asc-gateway-probe` 和普通账号 UID 自动分配，脚本核对实际探针的 Binding 达到 READY 后发送请求。
 5. 普通账号只持有替身，经 Gateway 请求 GitHub，验收注入结果。
 
 | 输出 | 依据 |
@@ -109,7 +109,7 @@ python3 gateway.py --user demo
 
 发布前会在本轮报告目录写入 `gateway-recovery.json`，保存 Cedar 文件名、schema、来源登记摘要和运行前已有的 ID。若创建响应丢失，脚本按原始 Cedar 内容、schema、名称、revision 和运行前的 Policy 列表核对归属。找到唯一匹配项后继续清理。若只有凭据已登记，则用来源摘要在 daemon 的 `credentials/store.json` 中查找 pair；自定义数据目录的主机需让脚本的 `AGENT_SEC_DATA_DIR` 与 daemon 一致。
 
-脚本会保留运行前已有或其他 Policy、Scope 引用的 pair。Scope 创建响应丢失时按本轮 Policy、UID 和脚本参数查找；最多查询 30 轮，等 Scope 从列表消失后才退役凭据。清理完成后删除恢复记录。若无法确认 Policy 最终是否提交、登记信息不唯一或服务不可达，终端报告 `Gateway cleanup incomplete`，并给出恢复记录路径。用记录里的来源与 ID 核对 `policy list`、`scope list`、`gateway key list`，再处理残留。恢复记录和报告均不含 Token；临时 Token 文件在退出时清除。
+脚本会保留其他 Policy、Scope 引用的 pair。撤回本轮 Policy 后最多查询 30 轮，确认其 revision 已从 Scope 快照移除后才回收凭据。清理完成后删除恢复记录。若无法确认 Policy 最终是否提交、登记信息不唯一或服务不可达，终端报告 `Gateway cleanup incomplete`，并给出恢复记录路径。用记录里的来源与 ID 核对 `policy list`、`scope list`、`gateway key list`，再处理残留。恢复记录和报告均不含 Token；临时 Token 文件在退出时清除。
 
 ## 五、全流程：通过 cosh 验证意图、Policy、Sandbox 与 Sight
 
@@ -148,7 +148,7 @@ python3 full.py --user demo
 - 诊断：`journalctl -u agent-sec-core -u agentsight-enforcer -u agent-sec-gateway`。Ctrl-C 会清理本轮资源并保留报告。
 - 验证本地源码修改时，先用 `scripts/rpm-build.sh` 为相应组件编包并安装到测试机。
 
-仅检查脚本自身断言（不启动服务、不请求 GitHub；凭据使用合成值，覆盖降权环境、策略登记后创建失败、创建或 Scope 响应丢失、启动失败清理、已有/共享 pair 保护、预设缺失和无效的启动失败路径）：
+仅检查脚本自身断言（不启动服务、不请求 GitHub；凭据使用合成值，覆盖降权环境、策略登记后创建失败、Policy 创建或 Scope 查询失败、启动失败清理、已有/共享 pair 保护、预设缺失和无效的启动失败路径）：
 
 ```bash
 python3 -m unittest discover -s . -p check_assertions.py

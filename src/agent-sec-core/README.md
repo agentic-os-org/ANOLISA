@@ -109,7 +109,7 @@ Cosh-NG reserves 10 seconds for SkillSec initialization and querying in one Hook
 
 Rust V2 clients verify the connected daemon's kernel peer UID is 0 before sending requests.
 
-The source-built Rust `agent-sec-cli` provides 12 Policy, Scope and Binding administration
+The source-built Rust `agent-sec-cli` provides nine Policy, Scope and Binding administration
 commands through `asc-daemon`. See the [command reference](../../docs/user-guide/en/agent-sec-core/policy-cli.md)
 and [V2 workspace](v2/README.md). PAP state persists in SQLite; Binding acceptance does not imply enforcement.
 The default Policy database can fall back to `/var/lib/agent-sec/policy` when its
@@ -127,10 +127,9 @@ Scopes save immutable Policy snapshots and
 own automatic Binding creation, reconciliation and cleanup. To authorize non-root Policy CLI
 callers, configure the daemon with `--policy-admin-uid <UID>`; default authorization remains root-only.
 
-**Breaking change:** `scope create --cgroup-id` has been removed because cgroup
-assignments were not supported. Update scripts to select the intended processes
-with `--pid`, `--process-name`, `--executable`, or `--cmdline-arg`.
-The last selector matches a complete command-line argument for interpreter-hosted processes.
+Publish a Cedar Policy with an exact Agent type to deploy process protection.
+Scope and Binding commands are read-only. Before upgrading a V2 installation
+with manual assignments, follow the [retirement procedure](../../docs/user-guide/en/agent-sec-core/policy-cli.md#manage-scopes).
 
 V2 uses native OTel for local log correlation only; it exposes no OTLP exporter.
 Pass Agent attribution through the existing `--trace-context` JSON option, or an

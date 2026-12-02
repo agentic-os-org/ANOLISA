@@ -5,7 +5,7 @@ use std::str::FromStr as _;
 
 use asc_policy_types::cedar::CedarPolicySource;
 use cedar_policy::{Policy, PolicySet};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::CedarError;
 use crate::http::{CredentialRule, is_token_file};
@@ -27,6 +27,41 @@ pub fn rewrite_token_files(
     source: &CedarPolicySource,
     real_token_file: &str,
     fake_token_file: &str,
+) -> Result<CedarPolicySource, CedarError> {
+    rewrite(source, real_token_file, fake_token_file, None)
+}
+
+/// Instantiates a packaged credential template for one Agent type and non-root process owner.
+///
+/// # Errors
+/// Rejects invalid token files, empty or control-bearing Agent names, and templates
+/// containing a pre-existing subject constraint or a non-credential statement.
+pub fn render_credential_grants(
+    source: &CedarPolicySource,
+    real_token_file: &str,
+    fake_token_file: &str,
+    agent_type: &str,
+    owner_uid: u32,
+) -> Result<CedarPolicySource, CedarError> {
+    if agent_type.trim().is_empty() || agent_type.chars().any(char::is_control) || owner_uid == 0 {
+        return Err(CedarError::Unsupported {
+            policy_id: "policy-set".into(),
+            reason: "credential grants require an Agent type and a non-root owner UID",
+        });
+    }
+    rewrite(
+        source,
+        real_token_file,
+        fake_token_file,
+        Some((agent_type, owner_uid)),
+    )
+}
+
+fn rewrite(
+    source: &CedarPolicySource,
+    real_token_file: &str,
+    fake_token_file: &str,
+    subject: Option<(&str, u32)>,
 ) -> Result<CedarPolicySource, CedarError> {
     let reject = |reason| CedarError::Unsupported {
         policy_id: "policy-set".into(),
@@ -51,6 +86,24 @@ pub fn rewrite_token_files(
         let mut json = policy
             .to_json()
             .map_err(|_| reject("policy cannot be represented as JSON"))?;
+        if let Some((agent, uid)) = subject {
+            if !crate::deployment::StatementTarget::from_policy(&policy)?.bare_principal() {
+                return Err(reject(
+                    "packaged credential grants must have a bare subject",
+                ));
+            }
+            json["principal"] = json!({"op": "is", "entity_type": "SecCore::Subject"});
+            let clauses = json["conditions"]
+                .as_array_mut()
+                .ok_or_else(|| reject("missing Cedar conditions"))?;
+            for (attr, value) in [("agentType", json!(agent)), ("ownerUid", json!(uid))] {
+                let left = json!({"Var": "principal"});
+                clauses.push(json!({"kind": "when", "body": {"&&": {
+                    "left": {"has": {"left": left, "attr": attr}},
+                    "right": {"==": {"left": {".": {"left": left, "attr": attr}}, "right": {"Value": value}}}
+                }}}));
+            }
+        }
         set_annotation(&mut json, REAL, real_token_file)?;
         set_annotation(&mut json, FAKE, fake_token_file)?;
         let rebuilt = Policy::from_json(Some(policy.id().clone()), json.clone())
@@ -73,7 +126,9 @@ pub fn rewrite_token_files(
             .to_json()
             .map_err(|_| reject("policy cannot be represented as JSON"))?;
         if order != expected_order || id != expected_id || rebuilt != json {
-            return Err(reject("rewritten policy differs beyond token-file paths"));
+            return Err(reject(
+                "rewritten policy differs from the intended credential grants",
+            ));
         }
     }
     let rules = crate::http::compile(&rewritten)?;
@@ -181,6 +236,27 @@ mod tests {
             );
         }
         assert!(!rewritten.text.contains("/secure/github-"));
+    }
+
+    #[test]
+    fn packaged_grants_preserve_http_rules_and_bind_the_requested_subject() {
+        let original = source(GITHUB);
+        let agent = r#"agent "quoted""#;
+        let targeted =
+            render_credential_grants(&original, REAL_PATH, FAKE_PATH, agent, 1000).unwrap();
+        let grants = crate::deployment::statements(&targeted).unwrap();
+        assert_eq!(grants.len(), 8);
+        for grant in grants {
+            let subject = grant.subject.unwrap().unwrap();
+            assert_eq!(subject.agent_type, agent);
+            assert_eq!(subject.owner_uid, Some(1000));
+        }
+        assert!(render_credential_grants(&targeted, REAL_PATH, FAKE_PATH, "other", 1001).is_err());
+        for (invalid, uid) in [(" ", 1000), ("agent\n", 1000), ("agent", 0)] {
+            assert!(
+                render_credential_grants(&original, REAL_PATH, FAKE_PATH, invalid, uid).is_err()
+            );
+        }
     }
 
     #[test]

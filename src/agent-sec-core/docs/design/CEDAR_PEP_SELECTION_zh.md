@@ -69,7 +69,7 @@ struct Selection {
 | 重试的工作 | 版本来源 | 例子 |
 |---|---|---|
 | 执行某个已发布 Binding 的安装 | 取该 Binding 固定的执行快照，确认任务仍属于当前 Binding 修订；过期任务交由协调器淘汰。 | ActPlane 安装失败且分配仍有效时，重试原来的两个分支。若其间已撤销或替换该 Binding，旧任务不能重新安装。 |
-| 管理员执行自动 `scope retry`，或 worker 重试尚未发布的候选 | 核对 PAP **当前**策略集，复用该版本的选择，再组装候选并重新准入。首次失败可以只有候选 ID。 | Gateway 正在服务 v1（GET），v2 增加 POST 但准入失败。故障修复后重试 v2；如果 PAP 已改成 v3，就尝试 v3；来源已删除则走撤销流程。 |
+| daemon 重试尚未发布的候选 | 核对 PAP **当前**策略集，复用该版本的选择，再组装候选并重新准入。首次失败可以只有候选 ID。 | Gateway 正在服务 v1（GET），v2 增加 POST 但准入失败。故障修复后重试 v2；如果 PAP 已改成 v3，就尝试 v3；来源已删除则走撤销流程。 |
 
 [自动 Scope 重试](../../v2/crates/asc-pap/src/service.rs) · [首次发布失败后的重试回归](../../v2/crates/asc-pap/tests/automatic_scopes.rs)
 
