@@ -278,7 +278,12 @@ class TestExtractVerdict:
 
     def test_outer_verdict_wins_over_nested_fragment(self) -> None:
         content = '{"verdict": "DENY", "reason": "x", "details": {"verdict": "PASS"}}'
-        verdict, reason = _extract_verdict(content)
+        verdict, _ = _extract_verdict(content)
+        assert verdict == "DENY"
+
+    def test_malformed_object_falls_back_to_token(self) -> None:
+        content = '{ "verdict": "DENY", "reason": broken'
+        verdict, _ = _extract_verdict(content)
         assert verdict == "DENY"
 
     def test_empty_string(self) -> None:
