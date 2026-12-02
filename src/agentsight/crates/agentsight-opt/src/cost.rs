@@ -1360,13 +1360,15 @@ pub(crate) fn extract_waste_candidates_from(
                     // sent. turn_idx is -1 before the first agent step, hence
                     // the +1: a leading message is replayed by every turn.
                     let first_replay_turn = (turn_idx + 1) as usize;
-                    let replays = total_steps.saturating_sub(first_replay_turn);
-                    user_inputs.push((
-                        first_replay_turn,
-                        replays,
-                        toks,
-                        trunc(text, SNIPPET_CHARS),
-                    ));
+                    if first_replay_turn < total_steps {
+                        let replays = total_steps - first_replay_turn;
+                        user_inputs.push((
+                            first_replay_turn,
+                            replays,
+                            toks,
+                            trunc(text, SNIPPET_CHARS),
+                        ));
+                    }
                 }
             }
             _ => {}
@@ -2458,6 +2460,40 @@ mod tests {
         // 2k tok x 0.6 x (6 + 3) = 10800; counting the finished turn too
         // would report 12000.
         assert_eq!(up.potential_save_tokens, 10_800);
+    }
+
+    #[test]
+    fn trailing_unreplayed_user_prompt_is_not_emitted_as_waste_candidate() {
+        let big = "x ".repeat(4000); // ~2k tokens, over USER_LARGE_MIN
+        let t = traj(&format!(
+            r#"[
+            {{"step_id":1,"source":"user","timestamp":"2026-07-02T06:30:00.000Z","message":"hi"}},
+            {{"step_id":2,"source":"agent","timestamp":"2026-07-02T06:30:01.000Z","message":"hello"}},
+            {{"step_id":3,"source":"user","timestamp":"2026-07-02T06:30:02.000Z","message":"{big}"}}
+        ]"#
+        ));
+        let set = extract_waste_candidates(&t).unwrap();
+        assert!(
+            set.candidates.iter().all(|c| c.id != "user_prompt"),
+            "trailing unreplayed user prompt must not emit a 0-token candidate: {:?}",
+            set.candidates
+        );
+
+        let mixed = traj(&format!(
+            r#"[
+            {{"step_id":1,"source":"user","timestamp":"2026-07-02T06:30:00.000Z","message":"{big}"}},
+            {{"step_id":2,"source":"agent","timestamp":"2026-07-02T06:30:01.000Z","message":"a1"}},
+            {{"step_id":3,"source":"user","timestamp":"2026-07-02T06:30:02.000Z","message":"{big}"}}
+        ]"#
+        ));
+        let mixed_set = extract_waste_candidates(&mixed).unwrap();
+        let up = mixed_set
+            .candidates
+            .iter()
+            .find(|c| c.id == "user_prompt")
+            .expect("earlier replayed user prompt should still emit candidate");
+        assert_eq!(up.steps, vec![0]);
+        assert!(up.facts.starts_with("1 段超长用户输入"), "{}", up.facts);
     }
 
     /// `git checkout -b/-B` creates a branch: nothing is discarded, so it is
