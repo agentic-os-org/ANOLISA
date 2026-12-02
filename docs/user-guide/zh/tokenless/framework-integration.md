@@ -616,10 +616,21 @@ bash ~/.local/share/anolisa/adapters/tokenless/cmd/scripts/install.sh
 的机器上 `make setup` 仍能正常完成。
 
 这两个覆盖变量都只作用于安装脚本自身。Command Code 只扫描 `~/.commandcode/mods` 以及它自己的
-`mods.paths` 设置中列出的目录，并不读取这两个变量，因此覆盖变量只会改变链接的落点，不会让 Mod
-生效。当解析出的目录不是 `~/.commandcode/mods` 时，`install.sh` 与 `scripts/detect.sh` 都会打印
-告警。若确实需要使用覆盖变量，请同时把该目录加入 `~/.commandcode/settings.json` 的 `mods.paths`，
-或用 `cmd --mod <mods 目录>/tokenless.ts` 按会话加载；路径含空格时要加引号，否则会被 shell
+`mods.paths` 设置中列出的 Mod 文件，并不读取这两个变量，因此覆盖变量只会改变链接的落点，不会让
+Mod 生效。当解析出的目录不是 `~/.commandcode/mods` 时，`install.sh` 与 `scripts/detect.sh`
+都会打印告警。若确实需要使用覆盖变量，请同时把 Mod 文件本身加入
+`~/.commandcode/settings.json` 的 `mods.paths`。该设置接受的是 Mod 文件，而不是它们所在的目录：
+写成目录会被宿主以 `configured mod path not found` 拒绝，`cmd mods list` 仍然显示 `Mods (0)`。
+
+```json
+{
+  "mods": {
+    "paths": ["/path/to/override/mods/tokenless.ts"]
+  }
+}
+```
+
+也可以用 `cmd --mod <mods 目录>/tokenless.ts` 按会话加载；路径含空格时要加引号，否则会被 shell
 拆成多个参数。
 
 该 Mod 把 `beforeToolCall` 与 `afterToolCall` 映射到共享 Tokenless Hook。`beforeToolCall`
@@ -629,7 +640,8 @@ Command Code 会整体替换输入，再把它串联给下一个 Mod。`afterToo
 整个结果保持原样不改写——把这些文本块折叠成一个字符串会让每段说明与它所描述的图片脱钩。
 这类结果根本不会进入 Hook，因此也不会为模型仍然完整读到的文本记录任何节省。每次 Hook 调用
 都失败即放行：运行器缺失、Hook 超时或返回内容无法解析时，工具调用都会保持 Command Code
-原本的行为。
+原本的行为。运行器始终取自该 Mod 注册时所属的那份安装，因此当宿主同时注册了多份 Tokenless、
+而被加载的那一份缺失 Hook 时，该 Mod 会放行工具调用，而不会去执行另一份安装的 Hook。
 
 Mod 在每个进程中只加载一次，因此安装或移除后需要开启新会话或执行 `/reload`。随后执行一次
 工具调用并运行 `tokenless stats list`，统计记录会归属到 `agent=cmd`。两个 Hook 使用相同的

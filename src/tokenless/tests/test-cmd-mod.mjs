@@ -16,6 +16,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -205,6 +206,22 @@ export async function load(url, context, next) {
       const placed = await import("tokenless-synthetic");
       console.log(placed.findHookRunner() ?? "null");
     `;
+    // Appended to the probe by the cases that also need to see what the hooks
+    // do with the runner discovery returned. Line two of stdout, so the
+    // runner-only cases above keep reading line one.
+    const hookReplayTrailer = `
+      const replayed = placed.createTokenlessHooks();
+      const before = await replayed.beforeToolCall({
+        toolCallId: "call-replay", toolName: "shell_command",
+        input: { command: "git status" }, state: { sessionId: "s-replay" },
+      });
+      const after = await replayed.afterToolCall({
+        toolCallId: "call-replay", toolName: "shell_command",
+        input: { command: "git status" }, result: "uncompressed result text",
+        state: { sessionId: "s-replay" },
+      });
+      console.log(JSON.stringify({ before: before ?? null, after: after ?? null }));
+    `;
     // `module.register` is the supported seam; the flag is only for a node old
     // enough to lack it, so one code path covers every version CI runs.
     const loaderArgs =
@@ -223,13 +240,14 @@ export async function load(url, context, next) {
      * @param {string} link the registered mod the host would read bytes from
      * @param {string} evaluatedPath the identity the host evaluates them under
      * @param {Record<string, string>} env HOME and friends for the child
-     * @returns {{ runner: string | null, servedUrl: string }}
+     * @param {string} [trailer] extra probe lines, e.g. a hook replay
+     * @returns {{ runner: string, servedUrl: string, extra: string }}
      */
-    function discoverEvaluatedAs(link, evaluatedPath, env) {
+    function discoverEvaluatedAs(link, evaluatedPath, env, trailer = "") {
       writeFileSync(loaderLog, "");
       const child = spawnSync(
         process.execPath,
-        [...loaderArgs, "--input-type=module", "--eval", syntheticProbe],
+        [...loaderArgs, "--input-type=module", "--eval", syntheticProbe + trailer],
         {
           encoding: "utf8",
           env: {
@@ -245,7 +263,8 @@ export async function load(url, context, next) {
         },
       );
       assert.equal(child.status, 0, child.stderr);
-      return { runner: child.stdout.trim(), servedUrl: readFileSync(loaderLog, "utf8").trim() };
+      const [runner = "", ...rest] = child.stdout.trim().split("\n");
+      return { runner, servedUrl: readFileSync(loaderLog, "utf8").trim(), extra: rest.join("\n") };
     }
 
     // A custom PREFIX install, registered the way install.sh registers it.
@@ -292,33 +311,89 @@ export async function load(url, context, next) {
     );
 
     // A host that names the evaluated module after somewhere other than the
-    // registration leaves no usable location in `import.meta.url` at all. The
-    // directories cmd scans are what still tie those bytes to an install, so a
-    // second prefix registered only through `mods.paths` — the documented way to
+    // registration leaves no usable location in `import.meta.url` at all. What
+    // cmd scans is what still ties those bytes to an install, so a second
+    // prefix registered only through `mods.paths` — the documented way to
     // activate an installer override — must resolve to its own runner too.
+    // `mods.paths` lists mod files: the host rejects a directory entry with
+    // "configured mod path not found" and loads nothing, so the fixture writes
+    // the file form and would not pass against a mod that expects directories.
     const listedRoot = join(sandbox, "listed prefix", "share", "anolisa", "adapters", "tokenless");
     const listedRunner = stageAdapterTree(listedRoot);
     const listedMods = join(sandbox, "listed mods");
     mkdirSync(listedMods, { recursive: true });
-    symlinkSync(join(listedRoot, "cmd", "tokenless.ts"), join(listedMods, "tokenless.ts"));
+    const listedLink = join(listedMods, "tokenless.ts");
+    symlinkSync(join(listedRoot, "cmd", "tokenless.ts"), listedLink);
     const listedHome = join(sandbox, "listed home");
     mkdirSync(join(listedHome, ".commandcode"), { recursive: true });
     writeFileSync(
       join(listedHome, ".commandcode", "settings.json"),
-      `${JSON.stringify({ "mods.paths": [listedMods] })}\n`,
+      `${JSON.stringify({ mods: { paths: [listedLink] } })}\n`,
     );
     const hostCache = join(sandbox, "host cache");
     mkdirSync(hostCache, { recursive: true });
 
-    const listedLoad = discoverEvaluatedAs(
-      join(listedMods, "tokenless.ts"),
-      join(hostCache, "tokenless.load-1.ts"),
-      { HOME: listedHome },
-    );
+    const listedLoad = discoverEvaluatedAs(listedLink, join(hostCache, "tokenless.load-1.ts"), {
+      HOME: listedHome,
+    });
     assert.equal(
       listedLoad.runner,
       listedRunner,
       "a mod registered through mods.paths resolves its own runner with no load-time path to follow",
+    );
+
+    // -- the runner stays bound to the install the host loaded ---------------
+    // Two installs are registered at once and the loaded one has lost its
+    // dispatcher. Borrowing the other tree's runner is not a harmless
+    // fallback: that runner executes, and its replacement reaches the model.
+    // The only correct outcomes are the loaded install's own runner or none.
+    const ownedRoot = join(sandbox, "owned prefix", "share", "anolisa", "adapters", "tokenless");
+    const ownedRunner = stageAdapterTree(ownedRoot);
+    const otherRoot = join(sandbox, "other prefix", "share", "anolisa", "adapters", "tokenless");
+    const otherRunner = stageAdapterTree(otherRoot);
+    const splitHome = join(sandbox, "split home");
+    const splitMods = join(splitHome, ".commandcode", "mods");
+    mkdirSync(splitMods, { recursive: true });
+    symlinkSync(join(ownedRoot, "cmd", "tokenless.ts"), join(splitMods, "tokenless.ts"));
+    const looseMods = join(sandbox, "loose mods");
+    mkdirSync(looseMods, { recursive: true });
+    const looseLink = join(looseMods, "tokenless.ts");
+    symlinkSync(join(otherRoot, "cmd", "tokenless.ts"), looseLink);
+    writeFileSync(
+      join(splitHome, ".commandcode", "settings.json"),
+      `${JSON.stringify({ mods: { paths: [looseLink] } })}\n`,
+    );
+    renameSync(ownedRunner, `${ownedRunner}.aside`);
+
+    const splitLoad = discoverEvaluatedAs(
+      join(splitMods, "tokenless.ts"),
+      join(splitMods, "tokenless.load-1.ts"),
+      { HOME: splitHome },
+      hookReplayTrailer,
+    );
+    assert.equal(
+      splitLoad.runner,
+      "null",
+      `a registration whose own dispatcher is missing must not borrow another install's runner (got ${splitLoad.runner}, the other tree is ${otherRunner})`,
+    );
+    assert.deepEqual(
+      JSON.parse(splitLoad.extra),
+      { before: null, after: null },
+      "with no dispatcher of its own both hooks leave the tool call and its result untouched",
+    );
+    renameSync(`${ownedRunner}.aside`, ownedRunner);
+
+    // Restoring the dispatcher binds the same registration back to its own
+    // tree, so the null above was the missing runner and not a broken lookup.
+    const restoredLoad = discoverEvaluatedAs(
+      join(splitMods, "tokenless.ts"),
+      join(splitMods, "tokenless.load-1.ts"),
+      { HOME: splitHome },
+    );
+    assert.equal(
+      restoredLoad.runner,
+      ownedRunner,
+      "the loaded install's own dispatcher wins over the one mods.paths adds",
     );
   }
 

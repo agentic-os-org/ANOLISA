@@ -153,10 +153,12 @@ else
 fi
 
 # TOKENLESS_CMD_MODS_DIR and COMMANDCODE_HOME are installer-side overrides:
-# Command Code scans ~/.commandcode/mods plus the directories listed in its own
+# Command Code scans ~/.commandcode/mods plus the mod files listed in its own
 # "mods.paths" setting and reads neither variable, so a link placed anywhere
 # else is created but never loaded. The scripts must say so instead of
-# reporting a plain success the host cannot honour.
+# reporting a plain success the host cannot honour -- and the remediation they
+# print has to be the shape the host accepts, which is the mod file, not the
+# directory holding it.
 OVERRIDE_DIR="$SANDBOX/override root/mods"
 export TOKENLESS_CMD_MODS_DIR="$OVERRIDE_DIR"
 override_out="$(bash "$INSTALL_SH" 2>&1)" && override_rc=0 || override_rc=$?
@@ -176,6 +178,22 @@ case "$override_out" in
         pass "installer warning names the setting that activates an override" ;;
     *)
         fail "installer warning did not explain how to activate the override" ;;
+esac
+# Command Code 1.93.6 rejects a directory entry in "mods.paths" with
+# "configured mod path not found" and reports Mods (0), so the remediation is
+# only usable if it is a mod file path the user can paste into settings.json.
+expected_settings='{"mods": {"paths": ["'"$OVERRIDE_DIR"'/tokenless.ts"]}}'
+case "$override_out" in
+    *"$expected_settings"*)
+        pass "installer prints a paste-ready mods.paths entry naming the mod file" ;;
+    *)
+        fail "installer printed no paste-ready mods.paths entry for $OVERRIDE_DIR/tokenless.ts" ;;
+esac
+case "$override_out" in
+    *"configured mod path not found"*)
+        pass "installer says a mods.paths directory entry is rejected by the host" ;;
+    *)
+        fail "installer did not warn that mods.paths takes files, not directories" ;;
 esac
 if [ ! -e "$MOD_LINK" ] && [ ! -L "$MOD_LINK" ]; then
     pass "an override leaves the host-scanned mods directory untouched"
@@ -240,8 +258,8 @@ case "$cmd_home_out" in
         pass "installer does not promise a plain session reload for an unregistered override" ;;
 esac
 case "$cmd_home_out" in
-    *'"mods.paths", start a new Command Code session'*)
-        pass "installer ties the session reload to registering mods.paths first" ;;
+    *"lists $COMMANDCODE_HOME_DIR/mods/tokenless.ts, start a new Command Code session"*)
+        pass "installer ties the session reload to registering the mod file first" ;;
     *)
         fail "installer gave no conditional session-reload instruction for the override" ;;
 esac

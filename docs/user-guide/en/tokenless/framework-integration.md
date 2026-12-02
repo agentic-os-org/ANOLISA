@@ -690,12 +690,23 @@ to replace a file or link it does not own. `scripts/detect.sh` reports `ready` f
 and exits 0, so `make setup` still completes on hosts without Command Code.
 
 Both override variables are installer-side only. Command Code discovers user mods in
-`~/.commandcode/mods` plus the directories its own `mods.paths` setting lists, and it reads neither
+`~/.commandcode/mods` plus the mod files its own `mods.paths` setting lists, and it reads neither
 variable, so an override moves the link without activating the mod. `install.sh` and
 `scripts/detect.sh` therefore warn whenever the resolved directory is not `~/.commandcode/mods`. To
-use an override, also list that directory under `mods.paths` in `~/.commandcode/settings.json`, or
-load the mod for a single session with `cmd --mod <mods-dir>/tokenless.ts`; quote that path when it
-contains spaces, or the shell splits it into several arguments.
+use an override, also list the mod file itself under `mods.paths` in `~/.commandcode/settings.json`.
+That setting takes mod files, not the directories holding them: a directory entry is rejected with
+`configured mod path not found` and `cmd mods list` still reports `Mods (0)`.
+
+```json
+{
+  "mods": {
+    "paths": ["/path/to/override/mods/tokenless.ts"]
+  }
+}
+```
+
+Alternatively load the mod for a single session with `cmd --mod <mods-dir>/tokenless.ts`; quote that
+path when it contains spaces, or the shell splits it into several arguments.
 
 The mod maps `beforeToolCall` and `afterToolCall` onto the shared Tokenless hooks. `beforeToolCall`
 replaces the `command` of the `shell_command` and `powershell` tools and carries every other input
@@ -706,7 +717,9 @@ same result, the whole result is left unchanged instead, because folding those b
 string would detach each caption from the image it describes. Such a result never reaches the hook,
 so no saving is recorded for text the model still reads in full. Every hook call fails open: a
 missing runner, a hook timeout, or an undecodable reply leaves the tool call exactly as Command Code
-would have run it.
+would have run it. The runner always comes from the installation the mod was registered from, so
+when several Tokenless installations are registered at once and the loaded one has lost its hooks,
+the mod passes tool calls through rather than running another installation's hooks.
 
 Mods load once per process, so start a new session or run `/reload` after installing or removing
 the mod. Then run a tool call and inspect `tokenless stats list`, which attributes the records to

@@ -31,6 +31,7 @@ fi
 # dedicated config-home variable, so TOKENLESS_CMD_MODS_DIR and COMMANDCODE_HOME
 # are installer-side overrides the host never sees: a link outside the scanned
 # directory is installed, but only "mods.paths" (or `cmd --mod`) makes it load.
+# That setting lists mod files, not the directories holding them.
 HOST_MODS_DIR="$HOME/.commandcode/mods"
 MODS_DIR="${TOKENLESS_CMD_MODS_DIR:-${COMMANDCODE_HOME:-$HOME/.commandcode}/mods}"
 MOD_LINK="$MODS_DIR/tokenless.ts"
@@ -38,7 +39,7 @@ if [ -L "$MOD_LINK" ] && [ "$MOD_LINK" -ef "$MOD_SOURCE" ]; then
     NOTE=""
     if [ "$MODS_DIR" != "$HOST_MODS_DIR" ]; then
         echo "[${COMPONENT}] WARNING: Command Code scans ${HOST_MODS_DIR}, not ${MODS_DIR}." >&2
-        echo "[${COMPONENT}] WARNING: the ${AGENT} mod stays inactive until that directory is listed under \"mods.paths\" in $HOME/.commandcode/settings.json." >&2
+        echo "[${COMPONENT}] WARNING: the ${AGENT} mod stays inactive until \"mods.paths\" in $HOME/.commandcode/settings.json lists the mod file ${MOD_LINK}, not its directory." >&2
         NOTE=", outside the directory Command Code scans"
     fi
     echo "[${COMPONENT}] ${AGENT}: ready (${VERSION}${NOTE})"

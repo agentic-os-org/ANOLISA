@@ -917,12 +917,14 @@ installer prints a hint and exits 0, so `make setup` still completes on hosts
 without Command Code.
 
 Both overrides are installer-side only: Command Code scans
-`~/.commandcode/mods` plus the directories listed in its own `mods.paths`
+`~/.commandcode/mods` plus the mod files listed in its own `mods.paths`
 setting, and reads neither variable, so the installer and `detect.sh` warn when
-the resolved directory is not `~/.commandcode/mods`. List such a directory under
-`mods.paths` in `~/.commandcode/settings.json`, or load the mod for a single
-session with `cmd --mod <mods-dir>/tokenless.ts`; quote a path that contains
-spaces so the shell does not split it.
+the resolved directory is not `~/.commandcode/mods`. List the mod file itself
+under `mods.paths` in `~/.commandcode/settings.json` — the setting takes files,
+not the directories holding them, and a directory entry is rejected with
+`configured mod path not found` — or load the mod for a single session with
+`cmd --mod <mods-dir>/tokenless.ts`; quote a path that contains spaces so the
+shell does not split it.
 
 Mods load once per process, so start a new session or run `/reload` after
 installing or removing the mod. See

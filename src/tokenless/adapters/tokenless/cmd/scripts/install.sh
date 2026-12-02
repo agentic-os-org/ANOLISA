@@ -23,11 +23,13 @@ fi
 MODS_DIR="${TOKENLESS_CMD_MODS_DIR:-${COMMANDCODE_HOME:-$HOME/.commandcode}/mods}"
 MOD_LINK="$MODS_DIR/tokenless.ts"
 
-# Command Code discovers user mods in ~/.commandcode/mods plus the directories
+# Command Code discovers user mods in ~/.commandcode/mods plus the mod files
 # its own "mods.paths" setting lists; it reads neither TOKENLESS_CMD_MODS_DIR
 # nor COMMANDCODE_HOME. Both variables only move this installer's link, so a
-# link placed anywhere else is created but never loaded. Report that instead of
-# a bare success the host cannot honour.
+# link placed anywhere else is created but never loaded. "mods.paths" lists the
+# mod files themselves, not the directories holding them: a directory entry
+# makes the host report "configured mod path not found" and load nothing. Report
+# all of that instead of a bare success the host cannot honour.
 HOST_MODS_DIR="$HOME/.commandcode/mods"
 
 # The remediation below is meant to be copied into a shell, so its path argument
@@ -42,7 +44,9 @@ warn_when_not_host_scanned() {
         return 0
     fi
     echo "[${COMPONENT}] WARNING: Command Code scans ${HOST_MODS_DIR}, not ${MODS_DIR}." >&2
-    echo "[${COMPONENT}] WARNING: TOKENLESS_CMD_MODS_DIR and COMMANDCODE_HOME only move this link; the ${AGENT} mod stays inactive until ${MODS_DIR} is listed under \"mods.paths\" in $HOME/.commandcode/settings.json, or is loaded per session with: cmd --mod $(shell_quote "$MOD_LINK")" >&2
+    echo "[${COMPONENT}] WARNING: TOKENLESS_CMD_MODS_DIR and COMMANDCODE_HOME only move this link; the ${AGENT} mod stays inactive until \"mods.paths\" in $HOME/.commandcode/settings.json lists the mod file itself, or it is loaded per session with: cmd --mod $(shell_quote "$MOD_LINK")" >&2
+    echo "[${COMPONENT}] WARNING: add the file, not ${MODS_DIR} — a directory entry is rejected with \"configured mod path not found\":" >&2
+    echo "[${COMPONENT}] WARNING:   {\"mods\": {\"paths\": [\"${MOD_LINK}\"]}}" >&2
 }
 
 is_managed_link() {
@@ -79,7 +83,7 @@ warn_when_not_host_scanned
 if [ "$MODS_DIR" = "$HOST_MODS_DIR" ]; then
     echo "[${COMPONENT}] Start a new Command Code session (or run /reload) to load the mod."
 else
-    # A new session only loads mods from a directory Command Code scans, so do
-    # not promise one while this override is missing from "mods.paths".
-    echo "[${COMPONENT}] After ${MODS_DIR} is listed under \"mods.paths\", start a new Command Code session (or run /reload) to load the mod."
+    # A new session only loads mods from a location Command Code scans, so do
+    # not promise one while this mod file is missing from "mods.paths".
+    echo "[${COMPONENT}] After \"mods.paths\" in $HOME/.commandcode/settings.json lists ${MOD_LINK}, start a new Command Code session (or run /reload) to load the mod."
 fi
