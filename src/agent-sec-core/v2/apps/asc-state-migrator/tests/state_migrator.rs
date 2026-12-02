@@ -154,6 +154,23 @@ fn discovery_for(destination: &Path, sources: &[PathBuf]) -> DiscoveryOptions {
     }
 }
 
+/// Discovery with explicit owners, mirroring production `--map-owner`: the
+/// mapped uid becomes the verified owner, so a same-id/different-owner
+/// scenario stays testable at an unprivileged uid.
+fn discovery_for_owners(
+    destination: &Path,
+    sources: &[PathBuf],
+    owners: &[(&Path, u32)],
+) -> DiscoveryOptions {
+    let specs: Vec<String> = owners
+        .iter()
+        .map(|(dir, uid)| format!("{}={}", dir.display(), uid))
+        .collect();
+    let mut options = discovery_for(destination, sources);
+    options.owner_map = OwnerMap::parse(&specs).expect("owner map");
+    options
+}
+
 fn scan_all(options: &DiscoveryOptions) -> Vec<asc_state_migrator::source::SourceScan> {
     let (scans, rejected, _) = import::scan_sources(options, true, 300, current_epoch(), true);
     assert!(
@@ -228,7 +245,7 @@ fn apply_imports_under_the_verified_owner_and_journals_the_run() {
     let records = journal::load(&journal::journal_path(&destination)).unwrap();
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].run_id, report.run_id);
-    assert_eq!(records[0].imported_event_ids.len(), 3);
+    assert_eq!(records[0].event_inserts.len(), 3);
     let verification = import::verify(&destination, None).unwrap();
     assert!(
         verification.runs.iter().all(|run| run.ok),
@@ -1347,5 +1364,318 @@ fn a_wal_only_append_after_the_run_reports_drift() {
         json["runs"][0]["sources"][0]["sqlite_wal_unchanged"].as_bool(),
         Some(false),
         "a WAL-only append after the run must report drift: {json}"
+    );
+}
+
+// --- Review 6145216378: provenance, crash, and descriptor-bound reads ---
+
+/// Rollback is bound to what a run proved it inserted, never to the id alone.
+/// A rerun that imported nothing owns nothing, and a row whose id was first
+/// inserted by an earlier run (under another owner) survives that rerun's
+/// rollback.
+#[test]
+fn rollback_only_removes_rows_the_run_inserted() {
+    let home = tempfile::tempdir().unwrap();
+    let destination = home.path().join("dest/security-events.db");
+    fs::create_dir_all(destination.parent().unwrap()).unwrap();
+
+    let now = current_epoch();
+    let source_a = home.path().join("a/.agent-sec-core");
+    seed_source(&source_a, 1001, &[("shared", now, 1001)], &[], false);
+    let source_b = home.path().join("b/.agent-sec-core");
+    seed_source(
+        &source_b,
+        1002,
+        &[("shared", now, 1002), ("b-only", now, 1002)],
+        &[],
+        false,
+    );
+    let owners_a = discovery_for_owners(
+        &destination,
+        std::slice::from_ref(&source_a),
+        &[(&source_a, 1001)],
+    );
+    let owners_b = discovery_for_owners(
+        &destination,
+        std::slice::from_ref(&source_b),
+        &[(&source_b, 1002)],
+    );
+
+    let first = import::apply(
+        &scan_all(&owners_a),
+        &[],
+        &destination,
+        &apply_options(Some(30)),
+    )
+    .unwrap();
+    assert_eq!(first.totals.imported, 1);
+
+    // Same event id, different verified owner: the id is already taken, so
+    // this run imports only its own new row.
+    let second = import::apply(
+        &scan_all(&owners_b),
+        &[],
+        &destination,
+        &apply_options(Some(30)),
+    )
+    .unwrap();
+    assert_eq!(second.totals.imported, 1, "only b-only is new");
+    assert_eq!(second.totals.duplicates_existing, 1);
+    assert_eq!(
+        destination_row_uids(&destination),
+        vec![("b-only".to_owned(), 1002), ("shared".to_owned(), 1001),]
+    );
+
+    // A third run finds everything already present and imports nothing.
+    let third = import::apply(
+        &scan_all(&owners_a),
+        &[],
+        &destination,
+        &apply_options(Some(30)),
+    )
+    .unwrap();
+    assert_eq!(third.totals.imported, 0);
+    let records = journal::load(&journal::journal_path(&destination)).unwrap();
+    assert!(records[2].event_inserts.is_empty());
+
+    let rollback = import::rollback(&destination, Some(&third.run_id), false).unwrap();
+    assert_eq!(
+        rollback.runs[0].removed, 0,
+        "nothing was owned by run three"
+    );
+    assert_eq!(
+        destination_row_uids(&destination).len(),
+        2,
+        "pre-existing rows survive a zero-import rollback"
+    );
+
+    let rollback = import::rollback(&destination, Some(&second.run_id), false).unwrap();
+    assert_eq!(rollback.runs[0].removed, 1);
+    assert_eq!(
+        destination_row_uids(&destination),
+        vec![("shared".to_owned(), 1001)],
+        "the shared id belongs to the run that inserted it"
+    );
+
+    let rollback = import::rollback(&destination, Some(&first.run_id), false).unwrap();
+    assert_eq!(rollback.runs[0].removed, 1);
+    assert!(destination_row_uids(&destination).is_empty());
+}
+
+/// A run interrupted after a committed batch (no `end` line) still owns the
+/// rows its batch evidence names: verify finds them and rollback removes
+/// exactly them.
+#[test]
+fn an_interrupted_run_keeps_and_rolls_back_its_journaled_batches() {
+    let home = tempfile::tempdir().unwrap();
+    let destination = home.path().join("dest/security-events.db");
+    fs::create_dir_all(destination.parent().unwrap()).unwrap();
+
+    let now = current_epoch();
+    let source = home.path().join("a/.agent-sec-core");
+    seed_source(&source, 1001, &[("kept", now, 1001)], &[], false);
+    let options = discovery_for(&destination, std::slice::from_ref(&source));
+    import::apply(
+        &scan_all(&options),
+        &[],
+        &destination,
+        &apply_options(Some(30)),
+    )
+    .unwrap();
+    let owner = u32::try_from(destination_row_uids(&destination)[0].1).unwrap();
+
+    // Simulate the crash window: one destination transaction commits with
+    // its `security_batch` line written and fsynced inside that transaction,
+    // then the process dies before the `end` line.
+    let journal_path = journal::journal_path(&destination);
+    let aborted = "aborted-run";
+    {
+        let mut run = journal::RunJournal::begin(
+            &journal_path,
+            aborted,
+            &iso_of(now),
+            &destination.display().to_string(),
+            None,
+            vec![],
+        )
+        .unwrap();
+        let conn = Connection::open(&destination).unwrap();
+        conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        insert_source_row(&conn, "crash-row", now, i64::from(owner));
+        run.security_batch(&[journal::EventInsert {
+            event_id: "crash-row".to_owned(),
+            owner_uid: owner,
+        }])
+        .unwrap();
+        conn.execute_batch("COMMIT").unwrap();
+    }
+
+    let records = journal::load(&journal_path).unwrap();
+    assert_eq!(records.len(), 2);
+    assert!(!records[1].complete, "the run never reached its end line");
+    assert_eq!(records[1].event_inserts.len(), 1);
+
+    let verification = import::verify(&destination, Some(aborted)).unwrap();
+    assert!(verification.runs[0].ok, "{verification:?}");
+    assert_eq!(verification.runs[0].present, 1);
+
+    let rollback = import::rollback(&destination, Some(aborted), false).unwrap();
+    assert_eq!(rollback.runs[0].removed, 1);
+    let ids: Vec<String> = destination_row_uids(&destination)
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(ids, ["kept"], "only the interrupted run's row was removed");
+}
+
+/// The directory validated must be the one discovery saw: swapping it for a
+/// symlink between discovery and validation is refused by the descriptor
+/// open, not silently followed.
+#[test]
+fn a_source_replaced_after_discovery_is_rejected() {
+    let home = tempfile::tempdir().unwrap();
+    let destination = home.path().join("dest/security-events.db");
+    fs::create_dir_all(destination.parent().unwrap()).unwrap();
+
+    let now = current_epoch();
+    let source = home.path().join("a/.agent-sec-core");
+    seed_source(&source, 1001, &[("e1", now, 1001)], &[], false);
+
+    let options = discovery_for(&destination, std::slice::from_ref(&source));
+    let discovery = asc_state_migrator::discovery::discover(&options);
+    assert_eq!(discovery.sources.len(), 1);
+    let found = discovery.sources.into_iter().next().unwrap();
+
+    let moved = home.path().join("moved-source");
+    fs::rename(&source, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &source).unwrap();
+
+    let rejected =
+        asc_state_migrator::source::validate_and_scan(&found, true, 300, current_epoch(), true)
+            .expect_err("a substituted directory must be rejected");
+    assert!(
+        rejected.reason.contains("symlink"),
+        "the rejection must name the substitution: {rejected:?}"
+    );
+}
+
+/// The owner check is re-evaluated on the opened directory: if the directory
+/// changed hands after discovery, its files can no longer be trusted as the
+/// discovered user's state.
+#[test]
+fn a_directory_whose_owner_changed_after_discovery_is_rejected() {
+    if !is_root() {
+        eprintln!("skipped: needs CAP_CHOWN to change the directory owner");
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let destination = home.path().join("dest/security-events.db");
+    fs::create_dir_all(destination.parent().unwrap()).unwrap();
+
+    let now = current_epoch();
+    let source = home.path().join("a/.agent-sec-core");
+    seed_source(&source, 1001, &[("e1", now, 1001)], &[], false);
+    let options = discovery_for(&destination, std::slice::from_ref(&source));
+    let discovery = asc_state_migrator::discovery::discover(&options);
+    let found = discovery.sources.into_iter().next().unwrap();
+
+    chown(&source, Some(0), None).unwrap();
+    let rejected =
+        asc_state_migrator::source::validate_and_scan(&found, true, 300, current_epoch(), true)
+            .expect_err("a re-owned directory must be rejected");
+    assert!(
+        rejected.reason.contains("owner changed since discovery"),
+        "the rejection must name the ownership change: {rejected:?}"
+    );
+}
+
+/// A root-owned source directory with an explicit user mapping is a
+/// supported v1 layout (files owned by root, rows attributed by operator
+/// decision). It must scan and import under the mapped owner.
+#[test]
+fn a_root_owned_source_is_accepted_with_an_explicit_owner_map() {
+    if !is_root() {
+        eprintln!("skipped: needs root to create root-owned fixtures");
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let destination = home.path().join("dest/security-events.db");
+    fs::create_dir_all(destination.parent().unwrap()).unwrap();
+
+    let now = current_epoch();
+    let source = home.path().join("root/.agent-sec-core");
+    seed_source(&source, 0, &[("r1", now, 0)], &[], false);
+    let options = discovery_for_owners(
+        &destination,
+        std::slice::from_ref(&source),
+        &[(&source, 2000)],
+    );
+    let scans = scan_all(&options);
+    assert_eq!(scans[0].owner_uid, 2000);
+    assert!(scans[0].admin_mapped);
+
+    import::apply(&scans, &[], &destination, &apply_options(Some(30))).unwrap();
+    assert_eq!(
+        destination_row_uids(&destination),
+        vec![("r1".to_owned(), 2000)]
+    );
+}
+
+fn make_fifo(path: &Path) {
+    let status = std::process::Command::new("mkfifo")
+        .arg(path)
+        .status()
+        .expect("mkfifo runs");
+    assert!(status.success(), "mkfifo {} failed", path.display());
+}
+
+/// A planted FIFO must fail its type check immediately: opening it
+/// `O_NONBLOCK` means the scan neither follows it nor hangs waiting for a
+/// writer.
+#[test]
+fn a_fifo_database_stream_is_rejected_without_blocking() {
+    let home = tempfile::tempdir().unwrap();
+    let destination = home.path().join("dest/security-events.db");
+
+    let now = current_epoch();
+    let source = home.path().join("a/.agent-sec-core");
+    seed_source(&source, 1001, &[("e1", now, 1001)], &[], false);
+    let db = source.join("security-events.db");
+    fs::remove_file(&db).unwrap();
+    make_fifo(&db);
+    chown(&db, Some(fixture_uid(1001)), None).unwrap();
+    make_old(&db);
+
+    let options = discovery_for(&destination, &[source]);
+    let (scans, rejected, _) = import::scan_sources(&options, true, 300, current_epoch(), true);
+    assert!(scans.is_empty());
+    assert!(
+        rejected[0].reason.contains("regular file"),
+        "the rejection must name the type: {rejected:?}"
+    );
+}
+
+/// The same non-blocking contract for the recovery stream.
+#[test]
+fn a_fifo_jsonl_stream_is_rejected_without_blocking() {
+    let home = tempfile::tempdir().unwrap();
+    let destination = home.path().join("dest/security-events.db");
+
+    let now = current_epoch();
+    let source = home.path().join("a/.agent-sec-core");
+    seed_source(&source, 1001, &[("e1", now, 1001)], &[], false);
+    let jsonl = source.join("security-events.jsonl");
+    fs::write(&jsonl, "{}\n").unwrap();
+    fs::remove_file(&jsonl).unwrap();
+    make_fifo(&jsonl);
+    chown(&jsonl, Some(fixture_uid(1001)), None).unwrap();
+    make_old(&jsonl);
+
+    let options = discovery_for(&destination, &[source]);
+    let (scans, rejected, _) = import::scan_sources(&options, true, 300, current_epoch(), true);
+    assert!(scans.is_empty());
+    assert!(
+        rejected[0].reason.contains("regular file"),
+        "the rejection must name the type: {rejected:?}"
     );
 }

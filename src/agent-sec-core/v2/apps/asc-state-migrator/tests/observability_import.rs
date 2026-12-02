@@ -338,7 +338,7 @@ fn apply_imports_observability_under_the_verified_owner() {
     // The journal carries destination row ids and the run verifies.
     let records = journal::load(&journal::journal_path(&destination)).unwrap();
     assert_eq!(records.len(), 1);
-    assert_eq!(records[0].imported_observability_rowids.len(), 3);
+    assert_eq!(records[0].observability_inserts.len(), 3);
     assert_eq!(
         records[0].sources[0]
             .observability
@@ -1399,5 +1399,213 @@ fn an_observability_wal_only_append_after_the_run_reports_drift() {
         Some(false),
         "a WAL-only append after the run must report drift: {:?}",
         verification.runs[0].sources
+    );
+}
+
+// --- Review 6145216378: recycled ids and JSON semantic identity ---
+
+/// The destination `id` is a plain rowid alias, so a pruned row's id can be
+/// handed to unrelated content. Verify must report the original row as gone,
+/// and rollback must leave the recycled row alone.
+#[test]
+fn a_recycled_observability_id_does_not_own_other_content() {
+    let home = tempfile::tempdir().unwrap();
+    let destination = home.path().join("dest/security-events.db");
+    fs::create_dir_all(destination.parent().unwrap()).unwrap();
+    let observability_destination = home.path().join("dest/observability.db");
+
+    let now = current_epoch();
+    let source = home.path().join("a/.agent-sec-core");
+    seed_observability_source(
+        &source,
+        1001,
+        &[(
+            "before_agent_run",
+            now,
+            "s-1",
+            "r-1",
+            "{\"user_input\":\"x\"}",
+            None,
+        )],
+        "",
+        false,
+    );
+
+    let options = discovery_for(&destination, std::slice::from_ref(&source));
+    let first = import::apply(
+        &scan_all(&options),
+        &[],
+        &destination,
+        &apply_options(Some(30), Some(7), false),
+    )
+    .unwrap();
+    assert_eq!(first.totals.observability.imported, 1);
+    let records = journal::load(&journal::journal_path(&destination)).unwrap();
+    let insert = records[0].observability_inserts[0].clone();
+
+    // Retention-style prune, then an unrelated commit reusing the freed id.
+    let conn = Connection::open(&observability_destination).unwrap();
+    conn.execute(
+        "DELETE FROM observability_events WHERE id = ?1",
+        rusqlite::params![insert.id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO observability_events (hook, observed_at, observed_at_epoch, session_id, \
+         run_id, metrics_json, metadata_json, call_id, tool_call_id, uid) VALUES \
+         ('after_agent_run', '2026-01-01T00:00:00Z', 1.0, 's-other', 'r-other', \
+         '{\"user_input\":\"recycled\"}', '{\"sessionId\":\"s-other\",\"runId\":\"r-other\"}', \
+         NULL, NULL, 999)",
+        [],
+    )
+    .unwrap();
+    let recycled_id = conn.last_insert_rowid();
+    assert_eq!(
+        recycled_id, insert.id,
+        "SQLite reuses the freed maximum rowid"
+    );
+    drop(conn);
+
+    let verification = import::verify(&destination, Some(&first.run_id)).unwrap();
+    assert_eq!(verification.runs[0].observability_present, 0);
+    assert!(!verification.runs[0].ok, "{verification:?}");
+
+    let rollback = import::rollback(&destination, Some(&first.run_id), false).unwrap();
+    assert_eq!(rollback.runs[0].observability_removed, 0);
+    assert_eq!(
+        observability_rows(&observability_destination).len(),
+        1,
+        "the recycled row is not the run's row"
+    );
+
+    let verification = import::verify(&destination, Some(&first.run_id)).unwrap();
+    assert!(verification.runs[0].rolled_back);
+    assert!(verification.runs[0].ok, "{verification:?}");
+}
+
+/// v1 rendered `SQLite` JSON with `json.dumps` spacing while the `JSONL`
+/// dual write is compact. Both spell the same event, so recovery must not
+/// insert a second row from the compact copy — in the same run or on a
+/// rerun.
+#[test]
+fn spaced_sqlite_metrics_and_compact_jsonl_are_one_event() {
+    let home = tempfile::tempdir().unwrap();
+    let destination = home.path().join("dest/security-events.db");
+    fs::create_dir_all(destination.parent().unwrap()).unwrap();
+    let observability_destination = home.path().join("dest/observability.db");
+
+    let now = current_epoch();
+    let source = home.path().join("a/.agent-sec-core");
+    let db_row = "{\"user_input\": \"db row\"}";
+    let jsonl = format!(
+        "{{\"hook\":\"before_agent_run\",\"observedAt\":\"{}\",\"metadata\":\
+         {{\"sessionId\":\"s-1\",\"runId\":\"r-1\"}},\"metrics\":{{\"user_input\":\"db row\"}}}}\n\
+         {{\"hook\":\"before_agent_run\",\"observedAt\":\"{}\",\"metadata\":\
+         {{\"sessionId\":\"s-1\",\"runId\":\"r-1\"}},\"metrics\":{{\"user_input\":\"gap\"}}}}\n",
+        iso_of(now),
+        iso_of(now + 10.0),
+    );
+    seed_observability_source(
+        &source,
+        1001,
+        &[("before_agent_run", now, "s-1", "r-1", db_row, None)],
+        &jsonl,
+        false,
+    );
+
+    let options = discovery_for(&destination, std::slice::from_ref(&source));
+
+    // The SQLite stream (spaced v1 JSON) lands first.
+    let first = import::apply(
+        &scan_all(&options),
+        &[],
+        &destination,
+        &apply_options(Some(30), Some(7), false),
+    )
+    .unwrap();
+    assert_eq!(first.totals.observability.imported, 1);
+    assert_eq!(observability_rows(&observability_destination).len(), 1);
+
+    // Recovery's compact copy of the same event must match the stored spaced
+    // JSON semantically, so only the gap row is inserted.
+    let second = import::apply(
+        &scan_all(&options),
+        &[],
+        &destination,
+        &apply_options(Some(30), Some(7), true),
+    )
+    .unwrap();
+    assert_eq!(second.totals.observability.imported, 1, "the gap row");
+    assert_eq!(
+        second.totals.observability.duplicates_existing, 1,
+        "the compact JSONL copy of the spaced SQLite row is the same event"
+    );
+    assert_eq!(observability_rows(&observability_destination).len(), 2);
+
+    let third = import::apply(
+        &scan_all(&options),
+        &[],
+        &destination,
+        &apply_options(Some(30), Some(7), true),
+    )
+    .unwrap();
+    assert_eq!(third.totals.observability.imported, 0);
+    assert_eq!(third.totals.observability.duplicates_existing, 2);
+    assert_eq!(observability_rows(&observability_destination).len(), 2);
+
+    let records = journal::load(&journal::journal_path(&destination)).unwrap();
+    assert_eq!(records[0].observability_inserts.len(), 1);
+    assert_eq!(records[1].observability_inserts.len(), 1);
+    let conn = Connection::open(&observability_destination).unwrap();
+    let stored: String = conn
+        .query_row(
+            "SELECT metrics_json FROM observability_events WHERE session_id = 's-1' \
+             ORDER BY id LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, db_row, "the source spelling is preserved verbatim");
+}
+
+/// A planted observability FIFO must be rejected by its type check, not
+/// followed or waited on.
+#[test]
+fn a_fifo_observability_stream_is_rejected_without_blocking() {
+    let home = tempfile::tempdir().unwrap();
+    let destination = home.path().join("dest/security-events.db");
+
+    let now = current_epoch();
+    let source = home.path().join("a/.agent-sec-core");
+    seed_observability_source(
+        &source,
+        1001,
+        &[(
+            "before_agent_run",
+            now,
+            "s-1",
+            "r-1",
+            "{\"user_input\":\"x\"}",
+            None,
+        )],
+        "",
+        false,
+    );
+    let db = source.join("observability.db");
+    fs::remove_file(&db).unwrap();
+    let status = std::process::Command::new("mkfifo")
+        .arg(&db)
+        .status()
+        .expect("mkfifo runs");
+    assert!(status.success());
+    chown(&db, Some(fixture_uid(1001)), None).unwrap();
+    make_old(&db);
+
+    let options = discovery_for(&destination, &[source]);
+    let (scans, rejected, _) = import::scan_sources(&options, true, 300, current_epoch(), true);
+    assert!(scans.is_empty());
+    assert!(
+        rejected[0].reason.contains("regular file"),
+        "the rejection must name the type: {rejected:?}"
     );
 }

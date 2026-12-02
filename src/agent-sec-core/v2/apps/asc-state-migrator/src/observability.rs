@@ -7,12 +7,16 @@
 //!   converged `uid` column — so imported rows carry the **verified** source
 //!   owner and nothing else decides who can see them later;
 //! * idempotency cannot ride an `event_id` conflict clause. A row is matched
-//!   by its full content **including the owner**: a re-run, a crashed attempt
-//!   being completed, or a second source with the same content all find the
-//!   row already present instead of duplicating it;
-//! * rollback needs a handle the destination owns, so the journal records the
-//!   destination row ids this run inserted (or verified already present).
+//!   by its owner, its scalar columns and the **semantic** content of its two
+//!   JSON blobs: v1 wrote them through `json.dumps` (default `", "` /
+//!   `": "` separators) while recovery lines are compact, so byte equality
+//!   would duplicate the same event whenever the two streams encode it
+//!   differently;
+//! * rollback and verification must bind to the **inserted** row, not to a
+//!   bare id: the destination's `id` is a rowid alias, so pruning and reuse
+//!   can point the same id at unrelated content.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -21,9 +25,9 @@ use std::path::{Path, PathBuf};
 use asc_observability::{OBSERVABILITY_SQLITE_SCHEMA_VERSION, ObservabilityRecord};
 use asc_persistence_sqlite::observability::OBSERVABILITY_TABLES;
 use asc_sqlite_kernel::{KernelError, SqliteStore};
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::Connection;
 
-use crate::journal::ObservabilitySourceStats;
+use crate::journal::{ObservabilityInsert, ObservabilitySourceStats, RunJournal};
 use crate::source::{
     self, FileIdentity, JsonlScan, ObservabilitySourceRow, ObservabilitySqliteScan,
 };
@@ -33,17 +37,28 @@ const INSERT_SQL: &str = "INSERT INTO observability_events (hook, observed_at, \
      observed_at_epoch, session_id, run_id, metrics_json, metadata_json, call_id, tool_call_id, \
      uid) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)";
 
-/// Finds one row by full content, owner included.
+/// Candidate lookup: everything except the JSON blobs, which are compared
+/// semantically in Rust after the fetch.
 ///
 /// `observed_at` (the wire text) pins the instant exactly as the source wrote
 /// it; two rows that spell the same instant differently are different content.
 /// `call_id` / `tool_call_id` compare with `IS` so `NULL` matches `NULL`.
-const FIND_SQL: &str = "SELECT id FROM observability_events WHERE uid = ?1 AND hook = ?2 AND \
-     observed_at = ?3 AND session_id = ?4 AND run_id = ?5 AND metrics_json = ?6 AND \
-     metadata_json = ?7 AND call_id IS ?8 AND tool_call_id IS ?9 LIMIT 1";
+const FIND_CANDIDATES_SQL: &str = "SELECT id, metrics_json, metadata_json FROM \
+     observability_events WHERE uid = ?1 AND hook = ?2 AND observed_at = ?3 AND \
+     session_id = ?4 AND run_id = ?5 AND call_id IS ?6 AND tool_call_id IS ?7";
 
-/// Row ids per verification/rollback lookup batch.
-const ID_CHUNK: usize = 500;
+/// Finds one exact inserted row by id, owner and full content.
+///
+/// This is the binding verification and rollback use: a recycled id pointing
+/// at different content does not match.
+const FIND_INSERT_SQL: &str = "SELECT COUNT(*) FROM observability_events WHERE id = ?1 AND \
+     uid = ?2 AND hook = ?3 AND observed_at = ?4 AND session_id = ?5 AND run_id = ?6 AND \
+     metrics_json = ?7 AND metadata_json = ?8 AND call_id IS ?9 AND tool_call_id IS ?10";
+
+/// Deletes one exact inserted row; the `WHERE` clause is `FIND_INSERT_SQL`'s.
+const DELETE_INSERT_SQL: &str = "DELETE FROM observability_events WHERE id = ?1 AND \
+     uid = ?2 AND hook = ?3 AND observed_at = ?4 AND session_id = ?5 AND run_id = ?6 AND \
+     metrics_json = ?7 AND metadata_json = ?8 AND call_id IS ?9 AND tool_call_id IS ?10";
 
 /// Returns the observability destination that pairs with a security-events
 /// destination.
@@ -114,8 +129,9 @@ pub fn open_destination_readonly(path: &Path) -> Result<SqliteStore, crate::Migr
 
 /// The content identity of one observability row under one owner.
 ///
-/// Every field is compared byte for byte; the epoch column is derived from the
-/// wire text, so the text alone decides identity.
+/// The JSON blobs are compared semantically: the same object re-serialized
+/// with different spacing (v1's `json.dumps` versus compact JSON) is the same
+/// content.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RowKey {
     /// Verified owner the row carries.
@@ -128,9 +144,9 @@ pub struct RowKey {
     pub session_id: String,
     /// Run correlation.
     pub run_id: String,
-    /// Serialized metrics object.
+    /// Metrics object, normalized.
     pub metrics_json: String,
-    /// Serialized metadata object.
+    /// Metadata object, normalized.
     pub metadata_json: String,
     /// Optional LLM call correlation.
     pub call_id: Option<String>,
@@ -146,11 +162,24 @@ impl RowKey {
             observed_at: row.observed_at.clone(),
             session_id: row.session_id.clone(),
             run_id: row.run_id.clone(),
-            metrics_json: row.metrics_json.clone(),
-            metadata_json: row.metadata_json.clone(),
+            metrics_json: normalize_json(&row.metrics_json).into_owned(),
+            metadata_json: normalize_json(&row.metadata_json).into_owned(),
             call_id: row.call_id.clone(),
             tool_call_id: row.tool_call_id.clone(),
         }
+    }
+}
+
+/// Re-serializes a JSON object compactly so two spellings of the same object
+/// compare equal.
+///
+/// `serde_json` is built with `preserve_order`, so key order survives and the
+/// two encodings of one record normalize identically. Text that is not JSON
+/// compares by its original bytes rather than disappearing.
+fn normalize_json(text: &str) -> Cow<'_, str> {
+    match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(value) => Cow::Owned(value.to_string()),
+        Err(_) => Cow::Borrowed(text),
     }
 }
 
@@ -186,33 +215,17 @@ fn row_of_record(record: &ObservabilityRecord) -> Result<ObservabilitySourceRow,
     })
 }
 
-/// Finds a row by content, or inserts it. Returns `(inserted, destination id)`.
+/// Finds a row by semantic content, or inserts it. Returns
+/// `(inserted, destination id)`.
 ///
-/// The id of an already-present row is returned too: the journal's
-/// responsibility set must cover rows a crashed earlier attempt imported, so
-/// a completing run can still roll them back.
+/// The id of an already-present row is returned for counting only; the
+/// caller does not claim it, because this run did not insert it.
 fn find_or_insert(
     conn: &Connection,
     owner_uid: u32,
     row: &ObservabilitySourceRow,
 ) -> Result<(bool, i64), KernelError> {
-    let found = conn
-        .query_row(
-            FIND_SQL,
-            rusqlite::params![
-                i64::from(owner_uid),
-                row.hook,
-                row.observed_at,
-                row.session_id,
-                row.run_id,
-                row.metrics_json,
-                row.metadata_json,
-                row.call_id,
-                row.tool_call_id,
-            ],
-            |row| row.get(0),
-        )
-        .optional()?;
+    let found = find_existing(conn, owner_uid, row)?;
     if let Some(id) = found {
         return Ok((false, id));
     }
@@ -234,6 +247,36 @@ fn find_or_insert(
     Ok((true, conn.last_insert_rowid()))
 }
 
+fn find_existing(
+    conn: &Connection,
+    owner_uid: u32,
+    row: &ObservabilitySourceRow,
+) -> Result<Option<i64>, KernelError> {
+    let wanted_metrics = normalize_json(&row.metrics_json);
+    let wanted_metadata = normalize_json(&row.metadata_json);
+    let mut statement = conn.prepare(FIND_CANDIDATES_SQL)?;
+    let mut candidates = statement.query(rusqlite::params![
+        i64::from(owner_uid),
+        row.hook,
+        row.observed_at,
+        row.session_id,
+        row.run_id,
+        row.call_id,
+        row.tool_call_id,
+    ])?;
+    while let Some(candidate) = candidates.next()? {
+        let id: i64 = candidate.get(0)?;
+        let metrics: String = candidate.get(1)?;
+        let metadata: String = candidate.get(2)?;
+        if normalize_json(&metrics) == wanted_metrics
+            && normalize_json(&metadata) == wanted_metadata
+        {
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
+}
+
 /// Import state shared by one apply run's observability passes.
 pub struct ObservabilityImport<'a> {
     /// The observability system store.
@@ -242,8 +285,8 @@ pub struct ObservabilityImport<'a> {
     cutoff: Option<f64>,
     /// Content keys this run already handled, for cross-source counting.
     seen: &'a mut HashSet<RowKey>,
-    /// Destination row ids this run is responsible for.
-    rowids: &'a mut Vec<i64>,
+    /// The run journal; provenance is written before each batch commits.
+    journal: &'a mut RunJournal,
 }
 
 impl<'a> ObservabilityImport<'a> {
@@ -252,24 +295,25 @@ impl<'a> ObservabilityImport<'a> {
         store: &'a SqliteStore,
         cutoff: Option<f64>,
         seen: &'a mut HashSet<RowKey>,
-        rowids: &'a mut Vec<i64>,
+        journal: &'a mut RunJournal,
     ) -> Self {
         Self {
             store,
             cutoff,
             seen,
-            rowids,
+            journal,
         }
     }
 
     /// Reads the source's observability `SQLite` stream in batches and inserts
     /// every row that survives the retention cutoff and the run-wide dedup.
     ///
-    /// Each batch is one transaction, mirroring the security-events pass.
+    /// Each batch is one destination transaction whose provenance line is
+    /// fsynced before the commit, mirroring the security-events pass.
     ///
     /// # Errors
     ///
-    /// Propagates source read and destination insert failures.
+    /// Propagates source read, destination insert and journal failures.
     pub fn sqlite_pass(
         &mut self,
         scan: &ObservabilitySqliteScan,
@@ -286,8 +330,8 @@ impl<'a> ObservabilityImport<'a> {
             last_rowid = batch.last().map_or(last_rowid, |(rowid, _)| *rowid);
             stats.sqlite_rows_read += batch.len() as u64;
 
-            let mut survivors: Vec<(i64, &ObservabilitySourceRow)> = Vec::new();
-            for (rowid, row) in &batch {
+            let mut survivors: Vec<&ObservabilitySourceRow> = Vec::new();
+            for (_, row) in &batch {
                 if let Some(cutoff) = self.cutoff
                     && row.observed_at_epoch < cutoff
                 {
@@ -298,38 +342,25 @@ impl<'a> ObservabilityImport<'a> {
                     stats.duplicates_cross_source += 1;
                     continue;
                 }
-                survivors.push((*rowid, row));
+                survivors.push(row);
             }
 
-            let results = self.store.with_connection(true, |conn| {
-                conn.execute_batch("BEGIN IMMEDIATE")?;
-                let mut inserted = Vec::with_capacity(survivors.len());
-                let outcome = (|| -> Result<(), KernelError> {
-                    for (_, row) in &survivors {
-                        inserted.push(find_or_insert(conn, owner_uid, row)?);
-                    }
-                    Ok(())
-                })();
-                match outcome {
-                    Ok(()) => conn.execute_batch("COMMIT")?,
-                    Err(err) => {
-                        let _ = conn.execute_batch("ROLLBACK");
-                        return Err(err);
-                    }
-                }
-                Ok(inserted)
+            let store = self.store;
+            let journal = &mut *self.journal;
+            let mut journal_error: Option<crate::MigratorError> = None;
+            let results = store.with_connection(true, |conn| {
+                insert_batch(conn, owner_uid, &survivors, journal, &mut journal_error)
             })?;
-            let results = results.ok_or_else(|| crate::MigratorError::DestinationUnusable {
-                path: String::new(),
-                reason: "the observability destination store went away mid-operation".to_owned(),
-            })?;
-            for (inserted, id) in results {
+            let results = crate::import::required(results)?;
+            if let Some(err) = journal_error {
+                return Err(err);
+            }
+            for inserted in results {
                 if inserted {
                     stats.imported += 1;
                 } else {
                     stats.duplicates_existing += 1;
                 }
-                self.rowids.push(id);
             }
         }
         Ok(())
@@ -339,13 +370,13 @@ impl<'a> ObservabilityImport<'a> {
     /// stream.
     ///
     /// This pass is explicit (`--recover-observability-jsonl`): the stream has
-    /// no stable id, so recovery matches rows by content and stays an operator
-    /// decision. Malformed recovery lines are counted, not fatal; a
-    /// destination failure is.
+    /// no stable id, so recovery matches rows by semantic content and stays an
+    /// operator decision. Malformed recovery lines are counted, not fatal; a
+    /// destination or journal failure is.
     ///
     /// # Errors
     ///
-    /// Propagates destination failures and stream-open failures.
+    /// Propagates destination and journal failures and stream-open failures.
     pub fn jsonl_pass(
         &mut self,
         scan: &JsonlScan,
@@ -353,6 +384,9 @@ impl<'a> ObservabilityImport<'a> {
         stats: &mut ObservabilitySourceStats,
     ) -> Result<(), crate::MigratorError> {
         let mut fatal: Option<crate::MigratorError> = None;
+        let mut journal_error: Option<crate::MigratorError> = None;
+        let store = self.store;
+        let journal = &mut *self.journal;
         source::for_each_observability_jsonl_record(scan, |record| {
             let Ok(record) = record else {
                 stats.malformed_jsonl += 1;
@@ -373,23 +407,24 @@ impl<'a> ObservabilityImport<'a> {
                 stats.duplicates_cross_source += 1;
                 return;
             }
-            match self
-                .store
-                .with_connection(true, |conn| find_or_insert(conn, owner_uid, &row))
-            {
-                Ok(Some((inserted, id))) => {
+            match store.with_connection(true, |conn| {
+                insert_one(conn, owner_uid, &row, journal, &mut journal_error)
+            }) {
+                Ok(Some(inserted)) => {
                     if inserted {
                         stats.imported += 1;
                     } else {
                         stats.duplicates_existing += 1;
                     }
-                    self.rowids.push(id);
                 }
                 Ok(None) => stats.malformed_jsonl += 1,
                 Err(err) => fatal = Some(err.into()),
             }
         })
         .map_err(crate::MigratorError::Jsonl)?;
+        if let Some(err) = journal_error {
+            return Err(err);
+        }
         if let Some(err) = fatal {
             return Err(err);
         }
@@ -397,7 +432,140 @@ impl<'a> ObservabilityImport<'a> {
     }
 }
 
+/// Inserts one batch transactionally and journals the inserted rows before
+/// committing.
+///
+/// A journal failure rolls the destination transaction back: a committed
+/// batch is never allowed to lack provenance.
+fn insert_batch(
+    conn: &Connection,
+    owner_uid: u32,
+    rows: &[&ObservabilitySourceRow],
+    journal: &mut RunJournal,
+    journal_error: &mut Option<crate::MigratorError>,
+) -> Result<Vec<bool>, KernelError> {
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    let mut inserted_flags = Vec::with_capacity(rows.len());
+    let mut inserts: Vec<ObservabilityInsert> = Vec::new();
+    let outcome = (|| -> Result<(), KernelError> {
+        for row in rows {
+            let (inserted, id) = find_or_insert(conn, owner_uid, row)?;
+            inserted_flags.push(inserted);
+            if inserted {
+                inserts.push(ObservabilityInsert::of(owner_uid, id, row));
+            }
+        }
+        Ok(())
+    })();
+    match outcome {
+        Ok(()) => {
+            if let Err(err) = journal.observability_batch(&inserts) {
+                let _ = conn.execute_batch("ROLLBACK");
+                *journal_error = Some(err);
+                // The real error travels through `journal_error`; this only
+                // aborts the store operation.
+                return Err(KernelError::Sqlite(rusqlite::Error::InvalidQuery));
+            }
+            conn.execute_batch("COMMIT")?;
+            Ok(inserted_flags)
+        }
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(err)
+        }
+    }
+}
+
+/// Inserts one recovery row transactionally and journals it before the
+/// commit.
+fn insert_one(
+    conn: &Connection,
+    owner_uid: u32,
+    row: &ObservabilitySourceRow,
+    journal: &mut RunJournal,
+    journal_error: &mut Option<crate::MigratorError>,
+) -> Result<bool, KernelError> {
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    let (inserted, id) = match find_or_insert(conn, owner_uid, row) {
+        Ok(result) => result,
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            return Err(err);
+        }
+    };
+    if inserted {
+        let evidence = ObservabilityInsert::of(owner_uid, id, row);
+        if let Err(err) = journal.observability_batch(&[evidence]) {
+            let _ = conn.execute_batch("ROLLBACK");
+            *journal_error = Some(err);
+            return Err(KernelError::Sqlite(rusqlite::Error::InvalidQuery));
+        }
+    }
+    conn.execute_batch("COMMIT")?;
+    Ok(inserted)
+}
+
+/// Returns whether one journaled observability row is still present exactly
+/// as inserted.
+///
+/// # Errors
+///
+/// Propagates `rusqlite` failures.
+pub fn count_insert_present(
+    conn: &Connection,
+    insert: &ObservabilityInsert,
+) -> Result<u64, rusqlite::Error> {
+    conn.query_row(
+        FIND_INSERT_SQL,
+        rusqlite::params![
+            insert.id,
+            i64::from(insert.owner_uid),
+            insert.hook,
+            insert.observed_at,
+            insert.session_id,
+            insert.run_id,
+            insert.metrics_json,
+            insert.metadata_json,
+            insert.call_id,
+            insert.tool_call_id,
+        ],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|count| u64::try_from(count).expect("COUNT(*) is never negative"))
+}
+
+/// Deletes one journaled observability row if it is still exactly as
+/// inserted; a recycled id pointing elsewhere is left alone.
+///
+/// # Errors
+///
+/// Propagates `rusqlite` failures.
+pub fn delete_insert(
+    conn: &Connection,
+    insert: &ObservabilityInsert,
+) -> Result<u64, rusqlite::Error> {
+    conn.execute(
+        DELETE_INSERT_SQL,
+        rusqlite::params![
+            insert.id,
+            i64::from(insert.owner_uid),
+            insert.hook,
+            insert.observed_at,
+            insert.session_id,
+            insert.run_id,
+            insert.metrics_json,
+            insert.metadata_json,
+            insert.call_id,
+            insert.tool_call_id,
+        ],
+    )
+    .map(|removed| removed as u64)
+}
+
 /// Returns how many of `ids` are still present in the observability store.
+///
+/// Legacy entries only: journals written before per-row evidence existed
+/// recorded bare row ids.
 ///
 /// # Errors
 ///
@@ -414,6 +582,9 @@ pub fn count_rowids_present(conn: &Connection, ids: &[i64]) -> Result<u64, rusql
 }
 
 /// Deletes the observability rows `ids` names.
+///
+/// Legacy entries only; journals written before per-row evidence existed
+/// recorded bare row ids.
 ///
 /// # Errors
 ///
@@ -438,7 +609,7 @@ pub fn chunked_rowids(
     operation: fn(&Connection, &[i64]) -> Result<u64, rusqlite::Error>,
 ) -> Result<u64, KernelError> {
     let mut total = 0;
-    for chunk in ids.chunks(ID_CHUNK) {
+    for chunk in ids.chunks(crate::import::ID_CHUNK) {
         total += operation(conn, chunk)?;
     }
     Ok(total)

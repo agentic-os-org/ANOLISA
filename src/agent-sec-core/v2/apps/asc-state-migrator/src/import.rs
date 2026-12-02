@@ -21,7 +21,7 @@ use asc_sqlite_kernel::{KernelError, SqliteStore, current_epoch};
 use rusqlite::Connection;
 
 use crate::discovery::{DiscoveryOptions, RejectedSource};
-use crate::journal::{self, RunRecord, RunSource, RunTotals};
+use crate::journal::{self, EventInsert, RunJournal, RunRecord, RunSource, RunTotals};
 use crate::report::{
     ApplyReport, PlanReport, RollbackReport, RolledBackRun, RunVerification, SourcePlanEntry,
     SourceVerification, VerifyReport,
@@ -34,8 +34,8 @@ pub const INSERT_SQL: &str = "INSERT INTO security_events (event_id, event_type,
      tool_call_id, verdict, details) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, \
      ?12, ?13, ?14, ?15) ON CONFLICT(event_id) DO NOTHING";
 
-/// Event ids per verification/rollback lookup batch.
-const ID_CHUNK: usize = 500;
+/// Row ids per verification/rollback lookup batch.
+pub(crate) const ID_CHUNK: usize = 500;
 
 /// Options of one `apply`.
 pub struct ApplyOptions {
@@ -54,7 +54,7 @@ pub struct ApplyOptions {
 }
 
 /// Unwraps a kernel `Option` that `raise_on_error` guarantees to be `Some`.
-fn required<T>(value: Option<T>) -> Result<T, crate::MigratorError> {
+pub(crate) fn required<T>(value: Option<T>) -> Result<T, crate::MigratorError> {
     value.ok_or_else(|| crate::MigratorError::DestinationUnusable {
         path: String::new(),
         reason: "the destination store went away mid-operation".to_owned(),
@@ -259,15 +259,21 @@ pub fn apply(
     let store = open_destination(destination)?;
     let observability_destination = crate::observability::destination_for(destination);
     let observability_store = crate::observability::open_destination(&observability_destination)?;
-    let cutoff = options
-        .retention_days
-        .map(|days| options.now_epoch - f64::from(days) * 86_400.0);
-    let observability_cutoff = options
-        .observability_retention_days
-        .map(|days| options.now_epoch - f64::from(days) * 86_400.0);
 
     let started_at = asc_security_events::timestamp::now_iso();
     let run_id = uuid::Uuid::new_v4().to_string();
+    let journal_path = journal::journal_path(destination);
+    // The `begin` line is durable before the first destination write, so a
+    // crash from here on leaves a run whose committed batches can be rolled
+    // back precisely.
+    let mut run_journal = RunJournal::begin(
+        &journal_path,
+        &run_id,
+        &started_at,
+        &destination.display().to_string(),
+        options.retention_days,
+        scans.iter().map(source_evidence).collect(),
+    )?;
     let mut state = RunState::default();
     let mut run_sources = Vec::with_capacity(scans.len());
     for scan in scans {
@@ -275,10 +281,9 @@ pub fn apply(
             scan,
             &store,
             &observability_store,
-            cutoff,
-            observability_cutoff,
             options,
             &mut state,
+            &mut run_journal,
         )?);
     }
 
@@ -302,30 +307,17 @@ pub fn apply(
         });
 
     let finished_at = asc_security_events::timestamp::now_iso();
-    let record = RunRecord {
-        run_id: run_id.clone(),
-        started_at,
-        finished_at,
-        destination: destination.display().to_string(),
-        retention_days: options.retention_days,
-        sources: run_sources,
-        totals,
-        imported_event_ids: state.imported_event_ids,
-        imported_observability_rowids: state.imported_observability_rowids,
-        rolled_back: false,
-        rolled_back_at: None,
-    };
-    journal::append(&journal::journal_path(destination), &record)?;
+    run_journal.finish(&finished_at, run_sources.clone(), &totals)?;
 
     Ok(ApplyReport {
         run_id,
         destination: destination.display().to_string(),
-        journal: journal::journal_path(destination).display().to_string(),
-        started_at: record.started_at.clone(),
-        finished_at: record.finished_at.clone(),
+        journal: journal_path.display().to_string(),
+        started_at,
+        finished_at,
         retention_days: options.retention_days,
-        sources: record.sources.clone(),
-        totals: record.totals.clone(),
+        sources: run_sources,
+        totals,
         rejected: rejected
             .iter()
             .map(|item| (item.dir.display().to_string(), item.reason.clone()))
@@ -333,17 +325,54 @@ pub fn apply(
     })
 }
 
+/// The static per-source evidence written into the journal's `begin` line.
+fn source_evidence(scan: &SourceScan) -> RunSource {
+    RunSource {
+        dir: scan.dir.display().to_string(),
+        owner_uid: scan.owner_uid,
+        admin_mapped: scan.admin_mapped,
+        dir_uid: scan.dir_uid,
+        sqlite_identity: scan.sqlite.as_ref().map(|sqlite| sqlite.identity.clone()),
+        sqlite_wal_identity: scan
+            .sqlite
+            .as_ref()
+            .and_then(|sqlite| sqlite.wal_identity.clone()),
+        jsonl_identity: scan.jsonl.as_ref().map(|jsonl| jsonl.identity.clone()),
+        sqlite_rows_read: 0,
+        jsonl_records_read: 0,
+        imported: 0,
+        duplicates_existing: 0,
+        duplicates_cross_source: 0,
+        retention_skipped: 0,
+        uid_conflicts: 0,
+        malformed_jsonl: 0,
+        observability: scan.observability.as_ref().map(|observability| {
+            crate::journal::ObservabilitySourceStats {
+                sqlite_identity: observability
+                    .sqlite
+                    .as_ref()
+                    .map(|sqlite| sqlite.identity.clone()),
+                sqlite_wal_identity: observability
+                    .sqlite
+                    .as_ref()
+                    .and_then(|sqlite| sqlite.wal_identity.clone()),
+                jsonl_identity: observability
+                    .jsonl
+                    .as_ref()
+                    .map(|jsonl| jsonl.identity.clone()),
+                ..crate::journal::ObservabilitySourceStats::default()
+            }
+        }),
+    }
+}
+
 /// Mutable state one apply run accumulates across its sources.
 #[derive(Default)]
 struct RunState {
     /// Security-event ids handled this run.
     seen: HashSet<String>,
-    /// Security-event ids the run is responsible for.
-    imported_event_ids: Vec<String>,
     /// Observability content keys handled this run.
     observability_seen: HashSet<crate::observability::RowKey>,
-    /// Observability destination row ids the run is responsible for.
-    imported_observability_rowids: Vec<i64>,
 }
 
 /// Imports one source's security-events and observability streams.
@@ -355,11 +384,16 @@ fn import_source(
     scan: &SourceScan,
     store: &SqliteStore,
     observability_store: &SqliteStore,
-    cutoff: Option<f64>,
-    observability_cutoff: Option<f64>,
     options: &ApplyOptions,
     run_state: &mut RunState,
+    run_journal: &mut RunJournal,
 ) -> Result<RunSource, crate::MigratorError> {
+    let cutoff = options
+        .retention_days
+        .map(|days| options.now_epoch - f64::from(days) * 86_400.0);
+    let observability_cutoff = options
+        .observability_retention_days
+        .map(|days| options.now_epoch - f64::from(days) * 86_400.0);
     let mut stats = RunSource {
         dir: scan.dir.display().to_string(),
         owner_uid: scan.owner_uid,
@@ -405,7 +439,7 @@ fn import_source(
         owner_uid: scan.owner_uid,
         cutoff,
         seen: &mut run_state.seen,
-        imported_event_ids: &mut run_state.imported_event_ids,
+        journal: run_journal,
     };
     if let Some(sqlite_scan) = &scan.sqlite {
         import.sqlite_pass(sqlite_scan, &mut stats)?;
@@ -421,7 +455,7 @@ fn import_source(
             observability_store,
             observability_cutoff,
             &mut run_state.observability_seen,
-            &mut run_state.imported_observability_rowids,
+            &mut *import.journal,
         );
         let stats_ref = observability_stats
             .get_or_insert_with(crate::journal::ObservabilitySourceStats::default);
@@ -444,13 +478,10 @@ struct SourceImport<'a> {
     owner_uid: u32,
     cutoff: Option<f64>,
     seen: &'a mut HashSet<String>,
-    imported_event_ids: &'a mut Vec<String>,
+    journal: &'a mut RunJournal,
 }
 
 impl SourceImport<'_> {
-    /// Reads the source's `SQLite` stream in batches and inserts every row
-    /// that survives the retention cutoff and the run-wide dedup.
-    ///
     /// Reads the source's `SQLite` stream in batches and inserts every row
     /// that survives the retention cutoff and the run-wide dedup.
     ///
@@ -458,9 +489,13 @@ impl SourceImport<'_> {
     /// passed validation, so a source directory swapped after the scan
     /// cannot redirect the import.
     ///
+    /// Each batch is one destination transaction whose provenance line is
+    /// fsynced before the commit; only rows the transaction actually inserted
+    /// are journaled as owned.
+    ///
     /// # Errors
     ///
-    /// Propagates source read and destination insert failures.
+    /// Propagates source read, destination insert and journal failures.
     fn sqlite_pass(
         &mut self,
         scan: &crate::source::SqliteScan,
@@ -494,20 +529,28 @@ impl SourceImport<'_> {
                 rows_to_insert.push(row);
             }
 
-            let results = required(self.store.with_connection(true, |conn| {
-                insert_rows_transactional(conn, &rows_to_insert, self.owner_uid)
+            let store = self.store;
+            let owner_uid = self.owner_uid;
+            let journal = &mut *self.journal;
+            let mut journal_error: Option<crate::MigratorError> = None;
+            let results = required(store.with_connection(true, |conn| {
+                insert_rows_transactional(
+                    conn,
+                    &rows_to_insert,
+                    owner_uid,
+                    journal,
+                    &mut journal_error,
+                )
             })?)?;
-            for (inserted, row) in results.into_iter().zip(rows_to_insert) {
+            if let Some(err) = journal_error {
+                return Err(err);
+            }
+            for inserted in results {
                 if inserted {
                     stats.imported += 1;
                 } else {
                     stats.duplicates_existing += 1;
                 }
-                // The responsibility set covers every source id the run
-                // verified in the destination, not only fresh inserts: a
-                // re-run completing a crashed attempt must be able to roll
-                // back rows the crashed attempt imported.
-                self.imported_event_ids.push(row.event_id.clone());
             }
         }
         Ok(())
@@ -515,18 +558,24 @@ impl SourceImport<'_> {
 
     /// Fills gaps the `SQLite` stream is missing from the `JSONL` stream.
     ///
-    /// Malformed recovery lines are counted, not fatal; a destination failure
-    /// is.
+    /// Malformed recovery lines are counted, not fatal; a destination or
+    /// journal failure is.
     ///
     /// # Errors
     ///
-    /// Propagates destination failures and stream-open failures.
+    /// Propagates destination and journal failures and stream-open failures.
     fn jsonl_pass(
         &mut self,
         scan: &crate::source::JsonlScan,
         stats: &mut RunSource,
     ) -> Result<(), crate::MigratorError> {
         let mut fatal: Option<crate::MigratorError> = None;
+        let mut journal_error: Option<crate::MigratorError> = None;
+        let store = self.store;
+        let owner_uid = self.owner_uid;
+        let cutoff = self.cutoff;
+        let seen = &mut *self.seen;
+        let journal = &mut *self.journal;
         source::for_each_jsonl_record(scan, |record| {
             let Ok(event) = record else {
                 stats.malformed_jsonl += 1;
@@ -543,35 +592,40 @@ impl SourceImport<'_> {
                 stats.malformed_jsonl += 1;
                 return;
             };
-            if let Some(cutoff) = self.cutoff
+            if let Some(cutoff) = cutoff
                 && epoch < cutoff
             {
                 stats.retention_skipped += 1;
                 return;
             }
-            if !self.seen.insert(event.event_id.clone()) {
+            if !seen.insert(event.event_id.clone()) {
                 stats.duplicates_cross_source += 1;
                 return;
             }
-            if u64::from(event.uid) != u64::from(self.owner_uid) {
+            if u64::from(event.uid) != u64::from(owner_uid) {
                 stats.uid_conflicts += 1;
             }
-            match self.store.with_connection(true, |conn| {
-                insert_event_row(conn, &event, self.owner_uid, epoch, &details)
+            match store.with_connection(true, |conn| {
+                insert_event_row(
+                    conn,
+                    journal,
+                    &event,
+                    owner_uid,
+                    epoch,
+                    &details,
+                    &mut journal_error,
+                )
             }) {
-                Ok(Some(true)) => {
-                    stats.imported += 1;
-                    self.imported_event_ids.push(event.event_id.clone());
-                }
-                Ok(Some(false)) => {
-                    stats.duplicates_existing += 1;
-                    self.imported_event_ids.push(event.event_id.clone());
-                }
+                Ok(Some(true)) => stats.imported += 1,
+                Ok(Some(false)) => stats.duplicates_existing += 1,
                 Ok(None) => stats.malformed_jsonl += 1,
                 Err(err) => fatal = Some(err.into()),
             }
         })
         .map_err(crate::MigratorError::Jsonl)?;
+        if let Some(err) = journal_error {
+            return Err(err);
+        }
         if let Some(err) = fatal {
             return Err(err);
         }
@@ -579,10 +633,17 @@ impl SourceImport<'_> {
     }
 }
 
+/// Inserts one batch transactionally and journals the inserted ids before
+/// committing.
+///
+/// A journal failure rolls the destination transaction back: a committed
+/// batch is never allowed to lack provenance.
 fn insert_rows_transactional(
     conn: &Connection,
     rows: &[&SourceRow],
     owner_uid: u32,
+    journal: &mut RunJournal,
+    journal_error: &mut Option<crate::MigratorError>,
 ) -> Result<Vec<bool>, KernelError> {
     conn.execute_batch("BEGIN IMMEDIATE")?;
     let mut results = Vec::with_capacity(rows.len());
@@ -614,6 +675,22 @@ fn insert_rows_transactional(
     })();
     match outcome {
         Ok(()) => {
+            let inserted: Vec<EventInsert> = rows
+                .iter()
+                .zip(&results)
+                .filter(|(_, inserted)| **inserted)
+                .map(|(row, _)| EventInsert {
+                    event_id: row.event_id.clone(),
+                    owner_uid,
+                })
+                .collect();
+            if let Err(err) = journal.security_batch(&inserted) {
+                let _ = conn.execute_batch("ROLLBACK");
+                *journal_error = Some(err);
+                // The real error travels through `journal_error`; this only
+                // aborts the store operation.
+                return Err(KernelError::Sqlite(rusqlite::Error::InvalidQuery));
+            }
             conn.execute_batch("COMMIT")?;
             Ok(results)
         }
@@ -624,18 +701,23 @@ fn insert_rows_transactional(
     }
 }
 
+/// Inserts one recovery row transactionally and journals it before the
+/// commit.
 fn insert_event_row(
     conn: &Connection,
+    journal: &mut RunJournal,
     event: &SecurityEvent,
     owner_uid: u32,
     epoch: f64,
     details: &str,
+    journal_error: &mut Option<crate::MigratorError>,
 ) -> Result<bool, KernelError> {
     let result = match event.result {
         asc_security_events::EventResult::Succeeded => "succeeded",
         asc_security_events::EventResult::Failed => "failed",
     };
-    let changed = conn.execute(
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    let changed = match conn.execute(
         INSERT_SQL,
         rusqlite::params![
             event.event_id,
@@ -654,8 +736,27 @@ fn insert_event_row(
             asc_security_events::extract_verdict(&event.details),
             details,
         ],
-    )?;
-    Ok(changed > 0)
+    ) {
+        Ok(changed) => changed,
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            return Err(err.into());
+        }
+    };
+    let inserted = changed > 0;
+    if inserted {
+        let evidence = EventInsert {
+            event_id: event.event_id.clone(),
+            owner_uid,
+        };
+        if let Err(err) = journal.security_batch(&[evidence]) {
+            let _ = conn.execute_batch("ROLLBACK");
+            *journal_error = Some(err);
+            return Err(KernelError::Sqlite(rusqlite::Error::InvalidQuery));
+        }
+    }
+    conn.execute_batch("COMMIT")?;
+    Ok(inserted)
 }
 
 /// Re-checks journaled runs against the destination.
@@ -668,7 +769,11 @@ pub fn verify(
     destination: &Path,
     run_id: Option<&str>,
 ) -> Result<VerifyReport, crate::MigratorError> {
-    let records = journal::load(&journal::journal_path(destination))?;
+    let journal_path = journal::journal_path(destination);
+    // Serialize against an in-flight apply: reading the journal while a batch
+    // line is being appended would otherwise see a half-told provenance story.
+    let _lock = journal::JournalLock::acquire_read(&journal_path)?;
+    let records = journal::load(&journal_path)?;
     let selected: Vec<&RunRecord> = match run_id {
         Some(id) => {
             let record = records
@@ -745,25 +850,42 @@ fn verify_run(
     store: &SqliteStore,
     observability_store: &SqliteStore,
 ) -> Result<RunVerification, crate::MigratorError> {
-    let present = required(store.with_connection(true, |conn| {
-        chunked_ids(conn, &record.imported_event_ids, count_ids_present)
-    })?)?;
+    let (present, security_expected) = if record.event_inserts.is_empty() {
+        let present = required(store.with_connection(true, |conn| {
+            chunked_ids(conn, &record.imported_event_ids, count_ids_present)
+        })?)?;
+        (present, record.imported_event_ids.len())
+    } else {
+        let present = required(store.with_connection(true, |conn| {
+            count_event_inserts(conn, &record.event_inserts)
+        })?)?;
+        (present, record.event_inserts.len())
+    };
     let expected = if record.rolled_back {
         0
     } else {
-        record.imported_event_ids.len()
+        security_expected
     };
-    let observability_present = required(observability_store.with_connection(true, |conn| {
-        crate::observability::chunked_rowids(
-            conn,
-            &record.imported_observability_rowids,
-            crate::observability::count_rowids_present,
-        )
-    })?)?;
+    let (observability_present, observability_expected_len) =
+        if record.observability_inserts.is_empty() {
+            let present = required(observability_store.with_connection(true, |conn| {
+                crate::observability::chunked_rowids(
+                    conn,
+                    &record.imported_observability_rowids,
+                    crate::observability::count_rowids_present,
+                )
+            })?)?;
+            (present, record.imported_observability_rowids.len())
+        } else {
+            let present = required(observability_store.with_connection(true, |conn| {
+                count_observability_inserts(conn, &record.observability_inserts)
+            })?)?;
+            (present, record.observability_inserts.len())
+        };
     let observability_expected = if record.rolled_back {
         0
     } else {
-        record.imported_observability_rowids.len()
+        observability_expected_len
     };
     let sources = record
         .sources
@@ -850,7 +972,14 @@ pub fn rollback(
         });
     }
     let journal_path = journal::journal_path(destination);
-    let mut records = journal::load(&journal_path)?;
+    // The write lock covers the whole delete-and-mark sequence: a concurrent
+    // apply cannot journal new batches while their rows are being removed.
+    let Some(mut lock) = journal::JournalLock::acquire_write(&journal_path)? else {
+        return Err(crate::MigratorError::RunNotFound(
+            run_id.unwrap_or("<any>").to_owned(),
+        ));
+    };
+    let records = journal::load(&journal_path)?;
     if records.is_empty() {
         return Err(crate::MigratorError::RunNotFound(
             run_id.unwrap_or("<any>").to_owned(),
@@ -881,34 +1010,146 @@ pub fn rollback(
     let mut runs = Vec::new();
     let now = asc_security_events::timestamp::now_iso();
     for index in targets {
-        let ids = records[index].imported_event_ids.clone();
-        let removed =
-            required(store.with_connection(true, |conn| chunked_ids(conn, &ids, delete_ids))?)?;
-        let rowids = records[index].imported_observability_rowids.clone();
-        let observability_removed =
+        let record = &records[index];
+        let removed = if record.event_inserts.is_empty() {
+            required(store.with_connection(true, |conn| {
+                chunked_ids(conn, &record.imported_event_ids, delete_ids)
+            })?)?
+        } else {
+            required(store.with_connection(true, |conn| {
+                delete_event_inserts(conn, &record.event_inserts)
+            })?)?
+        };
+        let observability_removed = if record.observability_inserts.is_empty() {
             required(observability_store.with_connection(true, |conn| {
                 crate::observability::chunked_rowids(
                     conn,
-                    &rowids,
+                    &record.imported_observability_rowids,
                     crate::observability::delete_rowids,
                 )
-            })?)?;
-        records[index].rolled_back = true;
-        records[index].rolled_back_at = Some(now.clone());
+            })?)?
+        } else {
+            required(observability_store.with_connection(true, |conn| {
+                delete_observability_inserts(conn, &record.observability_inserts)
+            })?)?
+        };
+        // Deletes are idempotent and evidence-bound, so a crash between them
+        // and this marker is repaired by re-running rollback; the marker is
+        // appended, never rewritten over other evidence.
+        lock.append_rollback(&record.run_id, &now)?;
         runs.push(RolledBackRun {
-            run_id: records[index].run_id.clone(),
-            requested: ids.len() as u64,
+            run_id: record.run_id.clone(),
+            requested: if record.event_inserts.is_empty() {
+                record.imported_event_ids.len() as u64
+            } else {
+                record.event_inserts.len() as u64
+            },
             removed,
-            observability_requested: rowids.len() as u64,
+            observability_requested: if record.observability_inserts.is_empty() {
+                record.imported_observability_rowids.len() as u64
+            } else {
+                record.observability_inserts.len() as u64
+            },
             observability_removed,
         });
     }
-    journal::rewrite(&journal_path, &records)?;
 
     Ok(RollbackReport {
         destination: destination.display().to_string(),
         runs,
     })
+}
+
+/// Counts how many journaled event rows are still present exactly as
+/// inserted (same id and same verified owner).
+fn count_event_inserts(conn: &Connection, inserts: &[EventInsert]) -> Result<u64, KernelError> {
+    let mut total = 0u64;
+    for chunk in inserts.chunks(ID_CHUNK) {
+        for insert in chunk {
+            let present: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM security_events WHERE event_id = ?1 AND uid = ?2",
+                rusqlite::params![insert.event_id, i64::from(insert.owner_uid)],
+                |row| row.get(0),
+            )?;
+            total += u64::try_from(present).expect("COUNT(*) is never negative");
+        }
+    }
+    Ok(total)
+}
+
+/// Deletes journaled event rows, binding each delete to the verified owner so
+/// a pre-existing row that merely shares the id is never removed.
+fn delete_event_inserts(conn: &Connection, inserts: &[EventInsert]) -> Result<u64, KernelError> {
+    let mut total = 0u64;
+    for chunk in inserts.chunks(ID_CHUNK) {
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let outcome = (|| -> Result<u64, rusqlite::Error> {
+            let mut removed = 0u64;
+            for insert in chunk {
+                removed += conn.execute(
+                    "DELETE FROM security_events WHERE event_id = ?1 AND uid = ?2",
+                    rusqlite::params![insert.event_id, i64::from(insert.owner_uid)],
+                )? as u64;
+            }
+            Ok(removed)
+        })();
+        match outcome {
+            Ok(removed) => {
+                conn.execute_batch("COMMIT")?;
+                total += removed;
+            }
+            Err(err) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                return Err(err.into());
+            }
+        }
+    }
+    Ok(total)
+}
+
+/// Counts how many journaled observability rows are still present exactly as
+/// inserted; a recycled id pointing at other content does not count.
+fn count_observability_inserts(
+    conn: &Connection,
+    inserts: &[crate::journal::ObservabilityInsert],
+) -> Result<u64, KernelError> {
+    let mut total = 0u64;
+    for chunk in inserts.chunks(ID_CHUNK) {
+        for insert in chunk {
+            total += crate::observability::count_insert_present(conn, insert)?;
+        }
+    }
+    Ok(total)
+}
+
+/// Deletes journaled observability rows, binding each delete to the inserted
+/// content so a recycled id pointing at other content is left alone.
+fn delete_observability_inserts(
+    conn: &Connection,
+    inserts: &[crate::journal::ObservabilityInsert],
+) -> Result<u64, KernelError> {
+    let mut total = 0u64;
+    for chunk in inserts.chunks(ID_CHUNK) {
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let outcome = (|| -> Result<u64, rusqlite::Error> {
+            let mut removed = 0u64;
+            for insert in chunk {
+                removed += crate::observability::delete_insert(conn, insert)?;
+            }
+            Ok(removed)
+        })();
+        match outcome {
+            Ok(removed) => {
+                conn.execute_batch("COMMIT")?;
+                total += removed;
+            }
+            Err(err) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                return Err(err.into());
+            }
+        }
+    }
+    Ok(total)
 }
 
 fn chunked_ids(

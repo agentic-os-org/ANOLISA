@@ -15,8 +15,10 @@
 //! whatever the (user-controlled) source directory holds by then; the
 //! snapshot is the exact object that passed validation.
 
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Seek as _, SeekFrom};
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -27,6 +29,7 @@ use asc_security_events::{
     config::{DEFAULT_SECURITY_STREAM, FALLBACK_DIR_NAME, stream_db_path_in, stream_log_path_in},
 };
 use rusqlite::{Connection, OpenFlags};
+use rustix::fs::AtFlags;
 
 use crate::discovery::{DiscoveredSource, RejectedSource};
 
@@ -61,7 +64,7 @@ const OBSERVABILITY_REQUIRED_COLUMNS: &[&str] = &[
 ];
 
 /// Identity of one stream file, captured for journal evidence.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FileIdentity {
     /// `st_dev` of the file.
     pub dev: u64,
@@ -201,6 +204,141 @@ pub struct JsonlScan {
     streams: Vec<ValidatedFile>,
 }
 
+/// A source directory opened once and every stream opened relative to it.
+///
+/// Discovery decides *which* directory is the source; this descriptor is the
+/// object the import actually reads. Opening stream names with `openat`
+/// against it means a directory swapped between discovery and validation
+/// cannot redirect a read, and the `O_NOFOLLOW` open plus owner check reject
+/// a substituted directory outright.
+#[derive(Debug)]
+struct SourceDir {
+    /// The path as discovered, for messages and for opening relative names.
+    path: PathBuf,
+    /// Held descriptor; `openat`/`statat` are relative to this object.
+    file: File,
+}
+
+impl SourceDir {
+    /// Opens and validates the directory itself.
+    fn open(path: &Path) -> Result<Self, String> {
+        let fd = rustix::fs::open(
+            path,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .map_err(|err| {
+            // `O_NOFOLLOW|O_DIRECTORY` reports a symlink as ENOTDIR on Linux,
+            // so name the substitution instead of a bare errno.
+            if err == rustix::io::Errno::NOTDIR {
+                format!(
+                    "{}: is not a directory (or is a symlink) — refusing to use",
+                    path.display()
+                )
+            } else {
+                open_error(path, err)
+            }
+        })?;
+        let file = File::from(fd);
+        let meta = file
+            .metadata()
+            .map_err(|err| format!("{}: cannot stat: {err}", path.display()))?;
+        if !meta.is_dir() {
+            return Err(format!("{}: is not a directory", path.display()));
+        }
+        Ok(Self {
+            path: path.to_path_buf(),
+            file,
+        })
+    }
+
+    /// The discovery-time owner of the directory this descriptor names.
+    fn owner_uid(&self) -> Result<u32, String> {
+        self.file
+            .metadata()
+            .map(|meta| meta.uid())
+            .map_err(|err| format!("{}: cannot stat: {err}", self.path.display()))
+    }
+
+    fn display(&self, name: &OsStr) -> PathBuf {
+        self.path.join(name)
+    }
+
+    /// Whether `name` exists (a symlink or FIFO counts and is rejected by the
+    /// open that follows).
+    fn exists(&self, name: &OsStr) -> bool {
+        rustix::fs::statat(&self.file, name, AtFlags::SYMLINK_NOFOLLOW).is_ok()
+    }
+
+    /// The `(dev, ino, size, mtime)` of `name` right now, without following a
+    /// symlink.
+    fn identity_now(&self, name: &OsStr) -> Option<FileIdentity> {
+        rustix::fs::statat(&self.file, name, AtFlags::SYMLINK_NOFOLLOW)
+            .ok()
+            .map(|stat| FileIdentity {
+                dev: stat.st_dev,
+                ino: stat.st_ino,
+                size: stat.st_size.max(0).cast_unsigned(),
+                mtime: stat.st_mtime.max(0),
+            })
+    }
+
+    /// Opens one stream name relative to this directory, without following
+    /// symlinks and without blocking on a FIFO.
+    fn open_stream(&self, name: &OsStr, dir_uid: u32) -> Result<ValidatedFile, String> {
+        ValidatedFile::open_at(self, name, dir_uid)
+    }
+
+    /// Opens one stream name, treating a missing entry as absent.
+    fn open_optional_stream(
+        &self,
+        name: &OsStr,
+        dir_uid: u32,
+    ) -> Result<Option<ValidatedFile>, String> {
+        let fd = rustix::fs::openat(
+            &self.file,
+            name,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::NONBLOCK
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        );
+        let fd = match fd {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(err) => return Err(open_error(&self.display(name), err)),
+        };
+        ValidatedFile::from_fd(self.display(name), fd, dir_uid).map(Some)
+    }
+
+    /// The names of rotated backups of `stem`, sorted.
+    fn backup_names(&self, stem: &OsStr) -> Vec<OsString> {
+        let Ok(dir) = rustix::fs::Dir::read_from(&self.file) else {
+            return Vec::new();
+        };
+        let stem = stem.as_bytes();
+        let mut names: Vec<OsString> = dir
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().to_bytes().to_vec();
+                let suffix = name.strip_prefix(stem)?;
+                let suffix = suffix.strip_prefix(b".")?;
+                if is_backup_suffix(std::str::from_utf8(suffix).ok()?) {
+                    Some(OsString::from(OsStr::from_bytes(&name)))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        names.sort();
+        names
+    }
+}
+
 /// A stream file opened with `O_NOFOLLOW` and checked through `fstat`.
 #[derive(Debug)]
 struct ValidatedFile {
@@ -213,22 +351,34 @@ struct ValidatedFile {
 }
 
 impl ValidatedFile {
-    /// Opens one stream file without following symlinks and applies the
+    /// Opens one stream file relative to its validated directory, without
+    /// following symlinks, without blocking on a FIFO, and applies the
     /// per-file trust checks to the descriptor itself.
-    fn open(path: &Path, dir_uid: u32) -> Result<Self, String> {
-        let fd = rustix::fs::open(
-            path,
-            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
+    fn open_at(dir: &SourceDir, name: &OsStr, dir_uid: u32) -> Result<Self, String> {
+        let display = dir.display(name);
+        let fd = rustix::fs::openat(
+            &dir.file,
+            name,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::NOFOLLOW
+                // A planted FIFO then fails its type check instead of hanging
+                // the migrator waiting for a writer.
+                | rustix::fs::OFlags::NONBLOCK
+                | rustix::fs::OFlags::CLOEXEC,
             rustix::fs::Mode::empty(),
         )
-        .map_err(|err| open_error(path, err))?;
+        .map_err(|err| open_error(&display, err))?;
+        Self::from_fd(display, fd, dir_uid)
+    }
+
+    fn from_fd(path: PathBuf, fd: rustix::fd::OwnedFd, dir_uid: u32) -> Result<Self, String> {
         let file = File::from(fd);
         let meta = file
             .metadata()
             .map_err(|err| format!("{}: cannot stat: {err}", path.display()))?;
-        check_stream_metadata(path, &meta, dir_uid)?;
+        check_stream_metadata(&path, &meta, dir_uid)?;
         Ok(Self {
-            path: path.to_path_buf(),
+            path,
             file,
             identity: FileIdentity {
                 dev: meta.dev(),
@@ -280,51 +430,114 @@ fn check_stream_metadata(path: &Path, meta: &fs::Metadata, dir_uid: u32) -> Resu
 }
 
 /// Copies the validated database (and a frame-bearing `WAL` sidecar) into a
-/// private directory through the held descriptor.
+/// private directory through the held descriptors.
 ///
 /// The sidecar is held to the same trust contract: its frames become import
-/// input, so it is opened with `O_NOFOLLOW` and checked before it is read.
-/// An empty sidecar carries no frames and is treated as absent.
+/// input, so it is opened relative to the validated directory with
+/// `O_NOFOLLOW` and checked before it is read. An empty sidecar carries no
+/// frames and is treated as absent.
+///
+/// `SQLite` can checkpoint and truncate the sidecar, or rewrite the main
+/// database, at any moment while the copy runs; a copy taken then would miss
+/// committed rows. Both files' identities are therefore captured before the
+/// copy and re-checked after it, and any change rejects the source even under
+/// `--force`.
 fn snapshot_sqlite(
     stream: &ValidatedFile,
+    dir: &SourceDir,
     dir_uid: u32,
     file_name: &str,
 ) -> Result<SqliteSnapshot, String> {
-    let path = &stream.path;
-    let dir =
+    snapshot_sqlite_with(stream, dir, dir_uid, file_name, &mut || {})
+}
+
+#[allow(clippy::too_many_lines)]
+fn snapshot_sqlite_with(
+    stream: &ValidatedFile,
+    dir: &SourceDir,
+    dir_uid: u32,
+    file_name: &str,
+    between_copies: &mut dyn FnMut(),
+) -> Result<SqliteSnapshot, String> {
+    let path = stream.path.clone();
+    let temp =
         tempfile::tempdir().map_err(|err| format!("{}: cannot snapshot: {err}", path.display()))?;
-    let db = dir.path().join(file_name);
-    copy_through(&stream.file, &db, path)?;
+    let db = temp.path().join(file_name);
+    let wal_name = OsString::from(format!("{file_name}-wal"));
+    let wal_identity_before = dir
+        .identity_now(&wal_name)
+        .filter(|identity| identity.size > 0);
+
+    copy_through(&stream.file, &db, &path)?;
+    between_copies();
     let mut wal_identity = None;
-    if let Some(wal_path) = wal_sidecar_of(path)? {
-        let wal = ValidatedFile::open(&wal_path, dir_uid)?;
+    if let Some(wal) = dir.open_optional_stream(&wal_name, dir_uid)?
+        && wal.identity.size > 0
+    {
         wal_identity = Some(wal.identity.clone());
-        let wal_name = format!("{file_name}-wal");
-        copy_through(&wal.file, &dir.path().join(wal_name), path)?;
+        copy_through(
+            &wal.file,
+            &temp.path().join(format!("{file_name}-wal")),
+            &path,
+        )?;
     }
+
+    // The sidecar must be the same object it was when the capture started,
+    // and must not move while its frames are copied. An absent sidecar that
+    // grew during the capture means committed frames were missed.
+    let main_now = dir.identity_now(OsStr::new(file_name));
+    let wal_now = dir.identity_now(&wal_name);
+    reject_capture_drift(
+        &path,
+        &format!("{file_name} main database"),
+        Some(&stream.identity),
+        main_now.as_ref(),
+    )?;
+    reject_capture_drift(
+        &path,
+        &format!("{file_name} WAL sidecar"),
+        wal_identity_before.as_ref(),
+        wal_identity.as_ref(),
+    )?;
+    reject_capture_drift(
+        &path,
+        &format!("{file_name} WAL sidecar"),
+        wal_identity.as_ref(),
+        wal_now.as_ref(),
+    )?;
+
     Ok(SqliteSnapshot {
-        _dir: dir,
+        _dir: temp,
         db,
         wal_identity,
     })
 }
 
-/// The `WAL` sidecar of a source database, when it exists and carries frames.
-fn wal_sidecar_of(path: &Path) -> Result<Option<PathBuf>, String> {
-    let wal = sidecar_of(path, "-wal");
-    let Ok(meta) = fs::symlink_metadata(&wal) else {
-        return Ok(None);
+/// Rejects a source whose file changed between the start and the end of the
+/// capture.
+///
+/// An expected `None` (an absent or empty sidecar) accepts only an absent or
+/// zero-length entry afterwards: a sidecar that grew means frames committed
+/// during the copy were missed.
+fn reject_capture_drift(
+    path: &Path,
+    label: &str,
+    expected: Option<&FileIdentity>,
+    now: Option<&FileIdentity>,
+) -> Result<(), String> {
+    let unchanged = match (expected, now) {
+        (None, None) => true,
+        (None, Some(identity)) => identity.size == 0,
+        (Some(expected), Some(now)) => expected == now,
+        (Some(_), None) => false,
     };
-    if meta.file_type().is_symlink() {
-        return Err(format!("{}: is a symlink — refusing to use", wal.display()));
+    if unchanged {
+        return Ok(());
     }
-    if !meta.is_file() {
-        return Err(format!("{}: is not a regular file", wal.display()));
-    }
-    if meta.len() == 0 {
-        return Ok(None);
-    }
-    Ok(Some(wal))
+    Err(format!(
+        "{}: {label} changed while it was being snapshotted; stop all v1 writers and retry",
+        path.display()
+    ))
 }
 
 /// Copies a descriptor's bytes into a fresh private file.
@@ -424,6 +637,7 @@ pub struct SourceRow {
 /// `open_jsonl` is false for a `--sqlite-only` run: the `JSONL` streams are
 /// then neither discovered nor opened, so a damaged log cannot reject a
 /// source whose `SQLite` stream is the only intended input.
+#[allow(clippy::too_many_lines)]
 pub fn validate_and_scan(
     source: &DiscoveredSource,
     force: bool,
@@ -436,25 +650,46 @@ pub fn validate_and_scan(
         reason,
     };
 
-    let db_path = stream_db_path_in(&source.dir, DEFAULT_SECURITY_STREAM)
-        .map_err(|err| reject(format!("stream name: {err}")))?;
-    let jsonl_path = stream_log_path_in(&source.dir, DEFAULT_SECURITY_STREAM)
-        .map_err(|err| reject(format!("stream name: {err}")))?;
+    // The directory is opened once, without following symlinks, and every
+    // stream below is opened relative to this descriptor. A directory
+    // substituted between discovery and this point is either a symlink
+    // (rejected by the open) or a different owner (rejected here).
+    let dir = SourceDir::open(&source.dir).map_err(reject)?;
+    let current_uid = dir.owner_uid().map_err(reject)?;
+    if current_uid != source.dir_uid {
+        return Err(reject(format!(
+            "directory owner changed since discovery (uid {current_uid}, expected {})",
+            source.dir_uid
+        )));
+    }
+
+    let db_name = stream_file_name(
+        &stream_db_path_in(&source.dir, DEFAULT_SECURITY_STREAM)
+            .map_err(|err| reject(format!("stream name: {err}")))?,
+        &source.dir,
+    )
+    .map_err(reject)?;
+    let jsonl_name = stream_file_name(
+        &stream_log_path_in(&source.dir, DEFAULT_SECURITY_STREAM)
+            .map_err(|err| reject(format!("stream name: {err}")))?,
+        &source.dir,
+    )
+    .map_err(reject)?;
 
     let mut newest_mtime: Option<i64> = None;
     let mut sqlite: Option<SqliteScan> = None;
     let mut jsonl: Option<JsonlScan> = None;
     let mut db_stream: Option<ValidatedFile> = None;
 
-    if path_exists(&db_path) {
-        let stream = ValidatedFile::open(&db_path, source.dir_uid).map_err(reject)?;
+    if dir.exists(&db_name) {
+        let stream = dir.open_stream(&db_name, source.dir_uid).map_err(reject)?;
         newest_mtime = Some(newest_mtime.unwrap_or(i64::MIN).max(stream.identity.mtime));
         // v1 runs its store in WAL mode: a live writer commits to
         // `security-events.db-wal` while the main database's mtime only
         // moves at checkpoint, so the sidecar is often the only fresh write
         // evidence. The link itself is stat'ed, never followed.
-        if let Ok(meta) = fs::symlink_metadata(sidecar_of(&db_path, "-wal")) {
-            newest_mtime = Some(newest_mtime.unwrap_or(i64::MIN).max(meta.mtime()));
+        if let Some(wal) = dir.identity_now(&with_suffix(&db_name, "-wal")) {
+            newest_mtime = Some(newest_mtime.unwrap_or(i64::MIN).max(wal.mtime));
         }
         db_stream = Some(stream);
     }
@@ -464,12 +699,14 @@ pub fn validate_and_scan(
     // log (a symlink, a world-writable file, an unreadable backup) must not
     // reject the source: the advertised recovery mode has to keep working
     // precisely when the fail-open stream is damaged.
-    if open_jsonl && path_exists(&jsonl_path) {
-        let main = ValidatedFile::open(&jsonl_path, source.dir_uid).map_err(reject)?;
+    if open_jsonl && dir.exists(&jsonl_name) {
+        let main = dir
+            .open_stream(&jsonl_name, source.dir_uid)
+            .map_err(reject)?;
         newest_mtime = Some(newest_mtime.unwrap_or(i64::MIN).max(main.identity.mtime));
         let mut streams = vec![main];
-        for backup in rotated_backups(&jsonl_path) {
-            let stream = ValidatedFile::open(&backup, source.dir_uid).map_err(reject)?;
+        for backup in dir.backup_names(&jsonl_name) {
+            let stream = dir.open_stream(&backup, source.dir_uid).map_err(reject)?;
             newest_mtime = Some(newest_mtime.unwrap_or(i64::MIN).max(stream.identity.mtime));
             streams.push(stream);
         }
@@ -477,7 +714,7 @@ pub fn validate_and_scan(
     }
 
     let observability =
-        scan_observability(source, &mut newest_mtime, open_jsonl).map_err(reject)?;
+        scan_observability(source, &dir, &mut newest_mtime, open_jsonl).map_err(reject)?;
 
     if !force && let Some(mtime) = newest_mtime {
         // File mtimes in epoch seconds fit f64 exactly for any date this
@@ -495,8 +732,9 @@ pub fn validate_and_scan(
     if let Some(stream) = db_stream {
         let identity = stream.identity.clone();
         let path = stream.path.clone();
+        let file_name = db_name.to_string_lossy().into_owned();
         let snapshot =
-            snapshot_sqlite(&stream, source.dir_uid, "security-events.db").map_err(reject)?;
+            snapshot_sqlite(&stream, &dir, source.dir_uid, &file_name).map_err(reject)?;
         let (user_version, rows) = scan_sqlite(&snapshot.db, &path).map_err(reject)?;
         sqlite = Some(SqliteScan {
             path,
@@ -534,6 +772,23 @@ pub fn validate_and_scan(
     })
 }
 
+/// The single path component a stream helper produced inside the source
+/// directory.
+fn stream_file_name(path: &Path, dir: &Path) -> Result<OsString, String> {
+    if path.parent() != Some(dir) {
+        return Err("stream path escapes the source directory".to_owned());
+    }
+    path.file_name()
+        .map(OsStr::to_os_string)
+        .ok_or_else(|| "stream path has no file name".to_owned())
+}
+
+fn with_suffix(name: &OsStr, suffix: &str) -> OsString {
+    let mut out = name.to_os_string();
+    out.push(suffix);
+    out
+}
+
 /// Validates and scans the observability streams of one source.
 ///
 /// The same per-file trust checks and descriptor binding apply as to the
@@ -544,39 +799,46 @@ pub fn validate_and_scan(
 #[allow(clippy::too_many_lines)]
 fn scan_observability(
     source: &DiscoveredSource,
+    dir: &SourceDir,
     newest_mtime: &mut Option<i64>,
     open_jsonl: bool,
 ) -> Result<Option<ObservabilityScan>, String> {
-    let db_path = stream_db_path_in(&source.dir, "observability")
-        .map_err(|err| format!("stream name: {err}"))?;
-    let jsonl_path = stream_log_path_in(&source.dir, "observability")
-        .map_err(|err| format!("stream name: {err}"))?;
+    let db_name = stream_file_name(
+        &stream_db_path_in(&source.dir, "observability")
+            .map_err(|err| format!("stream name: {err}"))?,
+        &source.dir,
+    )?;
+    let jsonl_name = stream_file_name(
+        &stream_log_path_in(&source.dir, "observability")
+            .map_err(|err| format!("stream name: {err}"))?,
+        &source.dir,
+    )?;
 
     let mut sqlite = None;
     let mut jsonl = None;
     let mut db_stream: Option<ValidatedFile> = None;
     let mut jsonl_streams: Option<Vec<ValidatedFile>> = None;
 
-    if path_exists(&db_path) {
-        let stream = ValidatedFile::open(&db_path, source.dir_uid)?;
+    if dir.exists(&db_name) {
+        let stream = dir.open_stream(&db_name, source.dir_uid)?;
         *newest_mtime = Some(newest_mtime.unwrap_or(i64::MIN).max(stream.identity.mtime));
         // The v1 observability writer shares the security store's WAL-mode
         // `SqliteStore`, so active commits land in `observability.db-wal`
         // while the main database's mtime only moves at checkpoint: fold the
         // sidecar into the writer-grace window the same way as the security
         // stream.
-        if let Ok(meta) = fs::symlink_metadata(sidecar_of(&db_path, "-wal")) {
-            *newest_mtime = Some(newest_mtime.unwrap_or(i64::MIN).max(meta.mtime()));
+        if let Some(wal) = dir.identity_now(&with_suffix(&db_name, "-wal")) {
+            *newest_mtime = Some(newest_mtime.unwrap_or(i64::MIN).max(wal.mtime));
         }
         db_stream = Some(stream);
     }
 
-    if open_jsonl && path_exists(&jsonl_path) {
-        let main = ValidatedFile::open(&jsonl_path, source.dir_uid)?;
+    if open_jsonl && dir.exists(&jsonl_name) {
+        let main = dir.open_stream(&jsonl_name, source.dir_uid)?;
         *newest_mtime = Some(newest_mtime.unwrap_or(i64::MIN).max(main.identity.mtime));
         let mut streams = vec![main];
-        for backup in rotated_backups(&jsonl_path) {
-            let stream = ValidatedFile::open(&backup, source.dir_uid)?;
+        for backup in dir.backup_names(&jsonl_name) {
+            let stream = dir.open_stream(&backup, source.dir_uid)?;
             *newest_mtime = Some(newest_mtime.unwrap_or(i64::MIN).max(stream.identity.mtime));
             streams.push(stream);
         }
@@ -586,7 +848,8 @@ fn scan_observability(
     if let Some(stream) = db_stream {
         let identity = stream.identity.clone();
         let path = stream.path.clone();
-        let snapshot = snapshot_sqlite(&stream, source.dir_uid, "observability.db")?;
+        let file_name = db_name.to_string_lossy().into_owned();
+        let snapshot = snapshot_sqlite(&stream, dir, source.dir_uid, &file_name)?;
         let (user_version, rows) = scan_observability_sqlite(&snapshot.db, &path)?;
         sqlite = Some(ObservabilitySqliteScan {
             path,
@@ -934,30 +1197,6 @@ where
     Ok(())
 }
 
-fn rotated_backups(main: &Path) -> Vec<PathBuf> {
-    let Some(parent) = main.parent() else {
-        return Vec::new();
-    };
-    let Some(stem) = main.file_name().and_then(|name| name.to_str()) else {
-        return Vec::new();
-    };
-    let Ok(entries) = fs::read_dir(parent) else {
-        return Vec::new();
-    };
-    let mut backups: Vec<PathBuf> = entries
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .and_then(|name| name.strip_prefix(stem))
-                .is_some_and(|suffix| suffix.starts_with('.') && is_backup_suffix(&suffix[1..]))
-        })
-        .collect();
-    backups.sort();
-    backups
-}
-
 fn count_jsonl_records(streams: &mut [ValidatedFile]) -> u64 {
     let mut records = 0u64;
     for stream in streams {
@@ -974,19 +1213,6 @@ fn count_jsonl_records(streams: &mut [ValidatedFile]) -> u64 {
         }
     }
     records
-}
-
-fn path_exists(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok()
-}
-
-// Sibling of a stream file with a raw suffix appended, e.g. `<db>-wal`.
-fn sidecar_of(path: &Path, suffix: &str) -> PathBuf {
-    let mut name = path
-        .file_name()
-        .map_or_else(|| std::ffi::OsString::from("stream"), ToOwned::to_owned);
-    name.push(suffix);
-    path.with_file_name(name)
 }
 
 /// The v1 fallback directory name, re-exported for operators.
@@ -1085,10 +1311,9 @@ mod tests {
     }
 
     #[test]
-    fn rotated_backups_are_sorted_and_suffix_checked() {
+    fn backup_names_are_sorted_and_suffix_checked() {
         let temp = tempfile::tempdir().unwrap();
-        let main = temp.path().join("security-events.jsonl");
-        fs::write(&main, "{}\n").unwrap();
+        fs::write(temp.path().join("security-events.jsonl"), "{}\n").unwrap();
         fs::write(
             temp.path()
                 .join("security-events.jsonl.20260101-000000.000"),
@@ -1107,8 +1332,38 @@ mod tests {
         )
         .unwrap();
 
-        let backups = rotated_backups(&main);
+        let dir = SourceDir::open(temp.path()).unwrap();
+        let backups = dir.backup_names(OsStr::new("security-events.jsonl"));
         assert_eq!(backups.len(), 2, "only rotation-stamped files count");
         assert!(backups[0].to_string_lossy().contains("20260101-000000.000"));
+    }
+
+    #[test]
+    fn a_source_that_grows_mid_capture_is_rejected() {
+        use std::io::Write as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("security-events.db");
+        {
+            let connection = Connection::open(&path).unwrap();
+            full_schema(&connection);
+            write_event_row(&connection, "e0", 1.0);
+        }
+        let uid = fs::metadata(temp.path()).unwrap().uid();
+        let dir = SourceDir::open(temp.path()).unwrap();
+        let stream = dir
+            .open_stream(OsStr::new("security-events.db"), uid)
+            .unwrap();
+
+        let err = snapshot_sqlite_with(&stream, &dir, uid, "security-events.db", &mut || {
+            let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+            file.write_all(b"a committed frame the copy missed")
+                .unwrap();
+        })
+        .expect_err("a database that changes mid-capture must be rejected");
+        assert!(
+            err.contains("changed while it was being snapshotted"),
+            "unexpected rejection: {err}"
+        );
     }
 }
