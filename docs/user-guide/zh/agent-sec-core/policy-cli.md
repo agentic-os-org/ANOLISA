@@ -108,6 +108,8 @@ A 为 `/var/log/agent-sec/policy-state.db`，B 为
 不参与默认 A/B 发现或回退。数据目录必须由 daemon UID 拥有且为 `0700`，
 数据库及辅助文件为 `0600`。祖先必须归 root 或 daemon UID 所有且不可组写或其他用户写，
 root 所有的 sticky 目录除外。路径中的目录不能是 symlink。
+显式路径没有回退候选，但主库缺失而 `-wal`/`-shm` 存在时同样在初始化前拒绝启动，
+不会用新库覆盖中断写入仅存的 sidecar。
 
 ## 关联本地日志
 
