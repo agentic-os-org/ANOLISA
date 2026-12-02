@@ -198,7 +198,11 @@ def main() -> None:
         return
 
     # 6. Mode-based output
-    verdict = scan_result.get("verdict", "pass")
+    # A present but non-string verdict is a malformed response; fail open like
+    # every other malformed-input path instead of letting it reach the block arm.
+    verdict = scan_result.get("verdict")
+    if not isinstance(verdict, str):
+        verdict = "pass"
 
     if verdict in ("pass", "error"):
         print(_noop())
