@@ -614,6 +614,109 @@ describe("observability", () => {
     assertMetricsAllowedByAgentSecSchema(payload);
   });
 
+  it("dedupes OpenAI-shaped tool calls repeated across event and lastAssistant", () => {
+    const toolCall = {
+      id: "call_1",
+      type: "function",
+      function: { name: "exec", arguments: "{}" },
+    };
+    const payload = buildOpenClawObservabilityRecord(
+      "llm_output",
+      {
+        sessionId: "session-dup",
+        runId: "run-dup",
+        tool_calls: [toolCall],
+        lastAssistant: {
+          role: "assistant",
+          stopReason: "toolUse",
+          tool_calls: [toolCall],
+        },
+      },
+      {},
+    );
+
+    assert.ok(payload);
+    assert.equal(payload.metrics.tool_calls_count, 1);
+    assert.deepEqual(payload.metrics.tool_calls, [
+      { toolCallId: "call_1", toolName: "exec", parameters: {} },
+    ]);
+    assertMetricsAllowedByAgentSecSchema(payload);
+  });
+
+  it("dedupes Anthropic-shaped tool use blocks repeated across event and content", () => {
+    const payload = buildOpenClawObservabilityRecord(
+      "llm_output",
+      {
+        sessionId: "session-dup",
+        runId: "run-dup",
+        tool_calls: [{ toolCallId: "tu_1", toolName: "exec", parameters: {} }],
+        lastAssistant: {
+          role: "assistant",
+          stopReason: "toolUse",
+          content: [{ type: "toolUse", id: "tu_1", name: "exec", input: {} }],
+        },
+      },
+      {},
+    );
+
+    assert.ok(payload);
+    assert.equal(payload.metrics.tool_calls_count, 1);
+    assert.deepEqual(payload.metrics.tool_calls, [
+      { toolCallId: "tu_1", toolName: "exec", parameters: {} },
+    ]);
+    assertMetricsAllowedByAgentSecSchema(payload);
+  });
+
+  it("keeps distinct tool call ids counted separately", () => {
+    const payload = buildOpenClawObservabilityRecord(
+      "llm_output",
+      {
+        sessionId: "session-dup",
+        runId: "run-dup",
+        tool_calls: [{ id: "call_1", type: "function", function: { name: "exec", arguments: "{}" } }],
+        lastAssistant: {
+          role: "assistant",
+          stopReason: "toolUse",
+          tool_calls: [{ id: "call_2", type: "function", function: { name: "exec", arguments: "{}" } }],
+        },
+      },
+      {},
+    );
+
+    assert.ok(payload);
+    assert.equal(payload.metrics.tool_calls_count, 2);
+    assert.deepEqual(payload.metrics.tool_calls, [
+      { toolCallId: "call_1", toolName: "exec", parameters: {} },
+      { toolCallId: "call_2", toolName: "exec", parameters: {} },
+    ]);
+    assertMetricsAllowedByAgentSecSchema(payload);
+  });
+
+  it("keeps id-less tool calls without dedup", () => {
+    const payload = buildOpenClawObservabilityRecord(
+      "llm_output",
+      {
+        sessionId: "session-dup",
+        runId: "run-dup",
+        tool_calls: [{ name: "exec", parameters: { a: 1 } }],
+        lastAssistant: {
+          role: "assistant",
+          stopReason: "toolUse",
+          tool_calls: [{ name: "exec", parameters: { a: 1 } }],
+        },
+      },
+      {},
+    );
+
+    assert.ok(payload);
+    assert.equal(payload.metrics.tool_calls_count, 2);
+    assert.deepEqual(payload.metrics.tool_calls, [
+      { toolName: "exec", parameters: { a: 1 } },
+      { toolName: "exec", parameters: { a: 1 } },
+    ]);
+    assertMetricsAllowedByAgentSecSchema(payload);
+  });
+
   it("builds after_tool_call metrics accepted by agent-sec-cli", () => {
     const payload = buildOpenClawObservabilityRecord(
       "after_tool_call",
