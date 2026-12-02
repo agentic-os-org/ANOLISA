@@ -8,7 +8,6 @@ ends option parsing only in an option position (GH-3740 review 6111051051).
 """
 
 import pytest
-
 from agent_sec_cli.sandbox.classify_command import CommandClassifier
 from agent_sec_cli.sandbox.sandbox_policy import SandboxPolicyBuilder
 
