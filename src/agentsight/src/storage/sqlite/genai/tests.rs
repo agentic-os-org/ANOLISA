@@ -1374,6 +1374,19 @@ fn get_tool_call_turn_indices_skips_empty_ids() {
     let (store, path) = create_populated_store("tc_empty_id");
     {
         let conn = store.conn.lock().unwrap();
+        // Leading row with empty call_id and only empty tool_call_ids must neither enter
+        // the map nor shift subsequent turn indices.
+        conn.execute(
+            "INSERT INTO genai_events (\
+             call_id, event_type, start_timestamp_ns, end_timestamp_ns, duration_ns,\
+             provider, model, input_tokens, output_tokens, total_tokens,\
+             session_id, trace_id, conversation_id, agent_name, pid,\
+             status, tool_call_ids, event_json, process_name, user_query\
+             ) VALUES ('','llm_call',?1,?2,?3,'openai','gpt-4',1,1,2,\
+             'sess-1','trace-1','conv-1','agent-a',100,'completed','[\"\"]','{}','proc-a',NULL)",
+            params![BASE_NS - STEP_NS, BASE_NS, STEP_NS],
+        )
+        .unwrap();
         conn.execute(
             "INSERT INTO genai_events (\
              call_id, event_type, start_timestamp_ns, end_timestamp_ns, duration_ns,\
