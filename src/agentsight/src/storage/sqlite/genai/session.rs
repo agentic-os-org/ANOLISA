@@ -420,20 +420,26 @@ impl GenAISqliteStore {
                 let session_id = sid.to_string();
 
                 // Also map the call_id itself (for backward compat with
-                // stats.db that may still store call_id as tool_use_id)
-                result.insert(
-                    call_id.clone(),
-                    ToolCallTurnInfo {
-                        turn_index: turn,
-                        session_id: session_id.clone(),
-                        start_timestamp_ns,
-                    },
-                );
+                // stats.db that may still store call_id as tool_use_id),
+                // skipping empty call_id values from malformed rows.
+                if !call_id.is_empty() {
+                    result.insert(
+                        call_id,
+                        ToolCallTurnInfo {
+                            turn_index: turn,
+                            session_id: session_id.clone(),
+                            start_timestamp_ns,
+                        },
+                    );
+                }
 
                 // Expand each tool_call_id in the JSON array
                 if let Some(json_str) = tool_call_ids_json {
                     if let Ok(ids) = serde_json::from_str::<Vec<String>>(&json_str) {
                         for tc_id in ids {
+                            if tc_id.is_empty() {
+                                continue;
+                            }
                             result.insert(
                                 tc_id,
                                 ToolCallTurnInfo {
