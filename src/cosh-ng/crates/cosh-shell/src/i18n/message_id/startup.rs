@@ -49,3 +49,9 @@ macro_rules! startup_welcome_ids {
             StartupEcsAuthHintLine, StartupConfigureAuthHintLine,);
     };
 }
+
+macro_rules! startup_legacy_bash_ids {
+    ($next:ident, $remaining:tt, $($ids:ident,)*) => {
+        $next!($remaining, $($ids,)* StartupLegacyBashNotice,);
+    };
+}

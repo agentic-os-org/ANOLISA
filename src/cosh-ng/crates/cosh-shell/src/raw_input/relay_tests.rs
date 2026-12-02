@@ -4252,6 +4252,70 @@ fn recoverable_history_submission_uses_distinct_guard() {
 }
 
 #[test]
+fn legacy_bash_uses_short_guards_without_changing_modern_transport() {
+    let state = crate::input::BashReadlineState::default();
+    state.set_legacy_available(true);
+    let classifier = InputClassifier::default().with_bash_readline_state(state);
+    let line_submits = LineSubmitCounter::default();
+    for (private, recoverable, expected) in [
+        (false, false, b"/help\x18\x1d\n".as_slice()),
+        (true, false, b"/help\x18\x1e\n".as_slice()),
+        (true, true, b"/help\x18\x1f\n".as_slice()),
+    ] {
+        assert_eq!(
+            guarded_bash_submission(
+                true,
+                private,
+                recoverable,
+                &classifier,
+                &line_submits,
+                b"/help\n"
+            ),
+            Some(expected.to_vec())
+        );
+    }
+    let modern = InputClassifier::default();
+    assert_eq!(
+        guarded_bash_submission(true, false, false, &modern, &line_submits, b"/help\n"),
+        Some(b"/help\x1b[99~\n".to_vec())
+    );
+}
+
+#[test]
+fn legacy_bash_requires_a_readline_proof_for_clean_natural_language() {
+    let modern = InputClassifier::default().with_bash_slash_submission_guard(true);
+    let readline = crate::input::BashReadlineState::default();
+    readline.set_legacy_available(true);
+    let legacy = modern.clone().with_bash_readline_state(readline);
+    let state = NativeLineState::default();
+    let counter = LineSubmitCounter::default();
+    assert!(bash_submission_needs_guard(
+        false,
+        true,
+        &legacy,
+        &state,
+        &counter,
+        b"Explain the new task\n"
+    ));
+    assert!(!bash_submission_needs_guard(
+        false,
+        true,
+        &modern,
+        &state,
+        &counter,
+        b"Explain the new task\n"
+    ));
+    assert!(!bash_submission_needs_guard(
+        false,
+        false,
+        &legacy,
+        &state,
+        &counter,
+        b"Explain the new task\n"
+    ));
+}
+
+#[test]
 fn slash_guard_precedes_ctrl_o_submission() {
     let classifier = InputClassifier::default();
     let line_submits = LineSubmitCounter::default();
@@ -4444,7 +4508,7 @@ fn bash_pressure_guard_is_independent_of_history_privacy() {
     assert_eq!(calls.len(), 2);
     for call in calls {
         let capability_args = call
-            .split("relay.main_prompt_gate.is_at_prompt()")
+            .split("at_prompt,")
             .next()
             .expect("prompt gate argument");
         assert!(

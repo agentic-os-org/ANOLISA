@@ -1,7 +1,9 @@
 pub(crate) mod assistance_control;
+mod bash_readline;
 pub(crate) mod composer;
 pub(crate) mod path_prompt;
 pub(crate) use assistance_control::AssistanceControl;
+pub(crate) use bash_readline::BashReadlineState;
 pub(crate) use path_prompt::{PathPromptIntercept, ShellPathCommandNames, ShellPromptCwd};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -14,6 +16,7 @@ pub struct InputClassifier {
     bash_slash_submission_guard: bool,
     bash_pressure_guard: bool,
     bash_pressure_recovery_file: Option<std::path::PathBuf>,
+    bash_readline_state: BashReadlineState,
     assistance_control: Option<AssistanceControl>,
     shell_prompt_cwd: ShellPromptCwd,
     shell_path_command_names: ShellPathCommandNames,
@@ -78,6 +81,7 @@ impl Default for InputClassifier {
             bash_slash_submission_guard: false,
             bash_pressure_guard: false,
             bash_pressure_recovery_file: None,
+            bash_readline_state: BashReadlineState::default(),
             assistance_control: None,
             shell_prompt_cwd: ShellPromptCwd::default(),
             shell_path_command_names: ShellPathCommandNames::default(),
@@ -93,17 +97,17 @@ impl InputClassifier {
     pub(crate) fn shell_owns_input(&self) -> bool {
         self.shell_passthrough
     }
-
     pub(crate) fn bash_readline_history_privacy_enabled(&self) -> bool {
-        self.bash_readline_history_privacy
+        self.bash_readline_history_privacy && self.bash_readline_available()
     }
 
     pub(crate) fn bash_slash_submission_guard_enabled(&self) -> bool {
-        self.bash_slash_submission_guard
+        (self.bash_slash_submission_guard || self.bash_legacy_readline())
+            && self.bash_readline_available()
     }
 
     pub(crate) fn bash_pressure_guard_enabled(&self) -> bool {
-        self.bash_pressure_guard
+        self.bash_pressure_guard && self.bash_readline_available()
     }
 
     pub(crate) fn bash_pressure_recovery_pending(&self) -> bool {
