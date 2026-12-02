@@ -51,6 +51,11 @@ cat response.json | tokenless compress-response
   `after_text`. A dry-run record's `after_chars` and `after_tokens` therefore describe a predicted
   saving, not the bytes emitted (see [Minimum useful payload](#minimum-useful-payload)).
 
+If Stash cannot open or save a removed payload, `compress-schema` and
+`compress-response` report the error on stderr and keep the complete JSON data.
+They emit lossless compaction when it saves tokens and otherwise return the
+original input. Pass `--no-stash` to allow truncation without retrieval.
+
 ### Minimum useful payload
 
 `compress-schema` and `compress-response` have no fixed minimum input size. For
@@ -641,6 +646,9 @@ tokenless stats compact --json
 - CLI errors are written to stderr and return a non-zero exit status.
 - Hooks and plugins normally catch errors and pass through the original response.
 - No compression savings is not an error; the CLI returns the original.
-- Compression may continue after a Stash write failure, but the related truncated content cannot be retrieved.
+- If the Stash database cannot open or save a removed payload, `compress-schema`
+  and `compress-response` report the error and keep the complete JSON data.
+- With `--no-stash`, either command may truncate without retrieval. See
+  [Common input rules](#common-input-rules).
 
 See [Troubleshooting](troubleshooting.md) for input, database, and adapter errors.
