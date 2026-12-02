@@ -285,6 +285,6 @@ mod tests {
         // A quoted path is not an unambiguous interpreter token, and the
         // payload still has to be quoted.
         assert_eq!(extract_inline_code(r#"'/usr/bin/python3' -c "x""#), None);
-        assert_eq!(extract_inline_code(r#"/usr/bin/python3 -c x"#), None);
+        assert_eq!(extract_inline_code("/usr/bin/python3 -c x"), None);
     }
 }
