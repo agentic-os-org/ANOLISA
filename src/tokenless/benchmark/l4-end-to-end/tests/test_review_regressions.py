@@ -8,6 +8,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import ModuleType
 
@@ -1405,6 +1406,49 @@ def test_report_shared_config_matches_the_snapshot_and_rejects_drift(
     baseline.write_text(json.dumps(config))
     with pytest.raises(SystemExit, match="disagree"):
         analysis.shared_configuration(str(tmp_path))
+
+
+@pytest.mark.parametrize(
+    ("gap_seconds", "displayed_gaps", "contiguous"),
+    [
+        pytest.param(-2700, [-2700], False, id="overlap"),
+        pytest.param(-0.1, [0], False, id="subsecond-overlap"),
+        pytest.param(0, [0], True, id="touching"),
+        pytest.param(1800, [1800], True, id="thirty-minute-gap"),
+        pytest.param(1800.25, [1800], True, id="rounded-thirty-minute-gap"),
+        pytest.param(1801, [1801], False, id="long-gap"),
+        pytest.param(None, [], None, id="single-arm"),
+    ],
+)
+def test_run_integrity_contiguity(
+    tmp_path: Path,
+    gap_seconds: float | None,
+    displayed_gaps: list[int],
+    contiguous: bool | None,
+) -> None:
+    analysis = load_analysis()
+    first_start = datetime.fromisoformat("2026-11-15T09:00:00+00:00")
+    duration = timedelta(hours=1)
+    starts = {"a": first_start}
+    if gap_seconds is not None:
+        starts["b"] = first_start + duration + timedelta(seconds=gap_seconds)
+
+    for arm, started_at in starts.items():
+        run_dir = tmp_path / "host1" / "out" / "repeat-1" / f"arm-{arm}" / "run"
+        run_dir.mkdir(parents=True)
+        (run_dir / "run_metadata.json").write_text(
+            json.dumps(
+                {
+                    "started_at": started_at.isoformat(),
+                    "ended_at": (started_at + duration).isoformat(),
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    host = analysis.run_integrity(str(tmp_path), {"host1": "host1"})["by_host"]["host1"]
+    assert host["inter_arm_gap_seconds"] == displayed_gaps
+    assert host["contiguous"] is contiguous
 
 
 def test_report_runtime_facts_do_not_inherit_authored_defaults(tmp_path: Path) -> None:

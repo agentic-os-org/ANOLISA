@@ -565,21 +565,23 @@ def run_integrity(runs, hosts_map):
             }
             durations.append(rows[arm]["duration_minutes"])
         seq = sorted(rows.items(), key=lambda kv: ts(kv[1]["started_at"]))
-        # Gap from one arm's end to the next arm's start. A large gap means the
-        # arm came from an earlier sweep; an hour-boundary crossing does not.
-        gaps = [
-            round(ts(b["started_at"]) - ts(a["ended_at"]))
+        # Check for overlap before rounding so that a negative fraction of a
+        # second cannot be mistaken for a gap of zero.
+        raw_gaps = [
+            ts(b["started_at"]) - ts(a["ended_at"])
             for (_, a), (_, b) in zip(seq, seq[1:])
         ]
+        gaps = [round(gap) for gap in raw_gaps]
+        max_gap = max(gaps) if gaps else None
         out[host] = {
             "arms": rows,
             "arm_order": [a for a, _ in seq],
             "inter_arm_gap_seconds": gaps,
-            "max_gap_seconds": max(gaps) if gaps else None,
-            # With fewer than two arms there is no gap to judge, so contiguity is
-            # undefined (null), not vacuously True: all([]) would otherwise
-            # certify a single-arm host as one contiguous sweep.
-            "contiguous": all(g <= 1800 for g in gaps) if gaps else None,
+            "max_gap_seconds": max_gap,
+            # With fewer than two arms, there is no gap to judge.
+            "contiguous": min(raw_gaps) >= 0 and max_gap <= 1800
+            if max_gap is not None
+            else None,
         }
     return {
         "by_host": out,
