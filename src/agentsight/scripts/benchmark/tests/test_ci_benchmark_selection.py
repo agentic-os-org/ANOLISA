@@ -77,9 +77,7 @@ def selected(
         env=dict(
             os.environ,
             BASE_REF=base,
-            BASE=os.environ.get("PUSH_BASE", "HEAD^1") if event == "push" else "HEAD^1",
             EVENT_NAME=event,
-            FORCE="false",
             GITHUB_OUTPUT=str(output),
             GITHUB_STEP_SUMMARY=str(repo / "github-summary"),
         ),
@@ -115,8 +113,7 @@ def test_changed_path_selects_both_layers(repo: Path, path: str, outer: bool, in
     benchmark = selected(repo, "Decide whether the benchmark Python suite applies")
     assert component["agentsight"] == str(outer).lower()
     assert benchmark["run"] == str(inner).lower()
-    resource = selected(repo, "Select AgentSight resource test")
-    assert resource["run"] == str(path.startswith("src/agentsight/")).lower()
+    assert component["run_resources"] == str(path.startswith("src/agentsight/")).lower()
 
 
 @pytest.mark.parametrize("destination", ["src/agentsight/src/abi.rs", "moved/abi.rs"])
@@ -131,8 +128,8 @@ def test_moved_ffi_keeps_original_path_in_both_layers(repo: Path, destination: s
     paths = git(repo, "diff", "--name-only", "--find-renames", "origin/main...HEAD").splitlines()
     assert "src/agentsight/src/ffi.rs" not in paths
     assert destination in paths
-    assert selected(repo, "Check which components changed")["agentsight"] == "true"
-    assert selected(repo, "Select AgentSight resource test")["run"] == "true"
+    component = selected(repo, "Check which components changed")
+    assert component["agentsight"] == component["run_resources"] == "true"
     assert selected(repo, "Decide whether the benchmark Python suite applies")["run"] == "true"
 
 
@@ -156,15 +153,13 @@ def test_unreadable_diff_does_not_skip_benchmark(repo: Path) -> None:
         (".cargo/config.toml", {"agentsight"}, "true"),
     ],
 )
-def test_component_workflow_routing(repo: Path, monkeypatch, path, selected_keys, resource_expected) -> None:
+def test_component_workflow_routing(repo: Path, path, selected_keys, resource_expected) -> None:
     target = repo / path
     target.parent.mkdir(parents=True)
     target.write_text("changed fixture\n")
     commit(repo)
-    resource = selected(repo, "Select AgentSight resource test")["run"]
-    assert resource == resource_expected
-    monkeypatch.setenv("SIGHT_RESOURCE", resource)
     flags = selected(repo, "Check which components changed")
+    assert flags.pop("run_resources") == resource_expected
     assert {key for key, value in flags.items() if value == "true"} == selected_keys
 
 
@@ -176,5 +171,33 @@ def test_push_includes_earlier_component_changes(repo: Path, monkeypatch) -> Non
     commit(repo)
     (repo / "README.md").write_text("docs only in the last commit\n")
     commit(repo)
-    assert selected(repo, "Check which components changed", event="push")["agent_sec_core"] == "true"
-    assert selected(repo, "Select AgentSight resource test", event="push")["run"] == "false"
+    flags = selected(repo, "Check which components changed", event="push")
+    assert flags["agent_sec_core"] == "true"
+    assert flags["run_resources"] == "false"
+
+
+@pytest.mark.parametrize(
+    "pr_workflow, base_workflow, expected",
+    [
+        ("ci-sec-core.yaml", "ci-agentsight.yaml", {"agent_sec_core"}),
+        ("ci-agentsight.yaml", "ci-sec-core.yaml", {"agentsight", "run_resources"}),
+    ],
+)
+def test_pr_update_uses_merge_parent(repo: Path, monkeypatch, pr_workflow, base_workflow, expected) -> None:
+    workflows = repo / ".github/workflows"
+    git(repo, "checkout", "-qb", "feature")
+    workflows.mkdir(parents=True)
+    (workflows / pr_workflow).write_text("PR change\n")
+    commit(repo)
+    monkeypatch.setenv("PUSH_BASE", git(repo, "rev-parse", "HEAD").strip())
+    (repo / "README.md").write_text("PR follow-up\n")
+    commit(repo)
+
+    git(repo, "checkout", "-q", "--detach", "origin/main")
+    workflows.mkdir(parents=True, exist_ok=True)
+    (workflows / base_workflow).write_text("upstream change\n")
+    commit(repo)
+    git(repo, "merge", "--no-ff", "--no-edit", "feature")
+
+    flags = selected(repo, "Check which components changed")
+    assert {key for key, value in flags.items() if value == "true"} == expected
