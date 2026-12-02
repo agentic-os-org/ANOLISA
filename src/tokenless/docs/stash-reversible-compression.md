@@ -12,7 +12,9 @@ called **stash** to avoid the proprietary abbreviation.
 ## How it works
 
 1. **Compress**: `JsonCompressor` first prefers a complete-data representation
-   when it saves at least 15% of estimated tokens. Otherwise, a record array
+   when it saves at least 15% of estimated tokens and stays within
+   `lossless_early_return_max_tokens` (6,000 by default; 3,000 for shell output
+   and 6,000 for API responses in PostTool). Otherwise, a record array
    (at least 33 JSON objects) may be reduced to a 32-record base budget while
    preserving boundary, error, structural-anomaly, and numeric-outlier
    records. The complete pre-transform array is serialized once and

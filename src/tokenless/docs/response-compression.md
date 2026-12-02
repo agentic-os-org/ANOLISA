@@ -2,7 +2,7 @@
 
 ## 一、功能概述
 
-PostTool 压缩由 Runtime 内部的 `PostToolPipeline` 编排，并按内容类型与内容来源静态派发给七个领域之一：JSON、Build Log、Tabular、Search Results 路径共享、HTML 页面转写与 Browser Snapshot 重编码默认启用；Diff 上下文裁剪也默认启用，可通过 `TOKENLESS_DIFF_COMPRESSION_ENABLED=0` 关闭。JSON 压缩器只解析一次输入，先生成保留全部字段、空值和数组元素的 Compact JSON/TOON 候选。HTML 转写开启、来源不是 `file_read` 且 Stash 与恢复路径可用时，再生成把字符串值中的 HTML 就地转写为 Markdown 的嵌入内容候选（见下文“JSON 值中的嵌入内容”），整体更小时取代前者。两者中较优的无损候选同时减少字符与估算 Token 且 Token 节省率达到 15% 时直接采用。否则再生成包含 Record Reduction 或既有截断规则的 Bounded 候选，并选择更小的合法表示。Build Log 压缩器处理成功及带 `exit_code` 的失败 `command_output` 或 `file_read`（失败路径启用 `BuildLogMode::DiagnosticFailure`），沿用 SGR 颜色清理，对已识别 pnpm 日志进行无需恢复的布局压紧，并对构建、测试和包安装日志中的常规进度进行可恢复缩减。Tabular 压缩器生成保留单元格或可恢复选取整行的 CSV/TSV 视图；Search Results 压缩器在连续行之间共享重复路径，不丢弃任何命中；Diff 裁剪只删减未修改的上下文行，元信息与改动行原样保留；HTML 转写选取 `<main>`、`role=main` 或唯一的最外层 `<article>` 作为主内容根（都不存在时为 `<body>`），只渲染该根并移除其中可枚举的非内容元素，根外节点计数后省略；Browser Snapshot 重编码把 Playwright MCP 的无障碍快照无损重写为 TSV 记录表，去除交互角色的冗余 cursor 标注并按净收益共享 URL 前缀，解析失败时整体透传；chrome-devtools-mcp 快照仅识别、原文直通（上游裸引号无显式记录边界，无损不可分解）。这三个领域都把原文写入 Stash，只有恢复路径可用时才会执行，结果可通过 Retrieve 找回。Tool Error 按 `exit_code` 分级处理：未携带 `exit_code` 或属于硬执行失败/短错误（Level E1）时保留原始输出；携带正常退出码且长度达到门槛的失败进入 Level E2 安全压缩并由 `FactInvariantGuard` 守卫事实（环境错误归因已下线，`additional_context` 恒为 `None`）；`file_content` 来源与其他内容类型透传。此外还有一个默认关闭的 Mixed Content 领域：整内容
+PostTool 压缩由 Runtime 内部的 `PostToolPipeline` 编排，并按内容类型与内容来源静态派发给七个领域之一：JSON、Build Log、Tabular、Search Results 路径共享、HTML 页面转写与 Browser Snapshot 重编码默认启用；Diff 上下文裁剪也默认启用，可通过 `TOKENLESS_DIFF_COMPRESSION_ENABLED=0` 关闭。JSON 压缩器只解析一次输入，先生成保留全部字段、空值和数组元素的 Compact JSON/TOON 候选。HTML 转写开启、来源不是 `file_read` 且 Stash 与恢复路径可用时，再生成把字符串值中的 HTML 就地转写为 Markdown 的嵌入内容候选（见下文“JSON 值中的嵌入内容”），整体更小时取代前者。两者中较优的无损候选同时减少字符与估算 Token、Token 节省率达到 15% 且估算 Token 数不超过 `lossless_early_return_max_tokens`（默认 `6000`；PostTool 按来源设为 Shell `3000` / API `6000`）时直接采用。否则再生成包含 Record Reduction 或既有截断规则的 Bounded 候选，并选择更小的合法表示。Build Log 压缩器处理成功及带 `exit_code` 的失败 `command_output` 或 `file_read`（失败路径启用 `BuildLogMode::DiagnosticFailure`），沿用 SGR 颜色清理，对已识别 pnpm 日志进行无需恢复的布局压紧，并对构建、测试和包安装日志中的常规进度进行可恢复缩减。Tabular 压缩器生成保留单元格或可恢复选取整行的 CSV/TSV 视图；Search Results 压缩器在连续行之间共享重复路径，不丢弃任何命中；Diff 裁剪只删减未修改的上下文行，元信息与改动行原样保留；HTML 转写选取 `<main>`、`role=main` 或唯一的最外层 `<article>` 作为主内容根（都不存在时为 `<body>`），只渲染该根并移除其中可枚举的非内容元素，根外节点计数后省略；Browser Snapshot 重编码把 Playwright MCP 的无障碍快照无损重写为 TSV 记录表，去除交互角色的冗余 cursor 标注并按净收益共享 URL 前缀，解析失败时整体透传；chrome-devtools-mcp 快照仅识别、原文直通（上游裸引号无显式记录边界，无损不可分解）。这三个领域都把原文写入 Stash，只有恢复路径可用时才会执行，结果可通过 Retrieve 找回。Tool Error 按 `exit_code` 分级处理：未携带 `exit_code` 或属于硬执行失败/短错误（Level E1）时保留原始输出；携带正常退出码且长度达到门槛的失败进入 Level E2 安全压缩并由 `FactInvariantGuard` 守卫事实（环境错误归因已下线，`additional_context` 恒为 `None`）；`file_content` 来源与其他内容类型透传。此外还有一个默认关闭的 Mixed Content 领域：整内容
 候选全部未命中时，按显式定界的 typed region 逐段压缩混合输出（见「三、递归处理顺序」
 之后的「Mixed Content 领域」一节）。
 
@@ -606,6 +606,7 @@ Schema、字符串、深度、普通数组和 BuildLog 的省略提示使用同�
 | `array_tail_preserve` | 8 | 保留的 tail 元素数；0 表示仅保留 head |
 | `max_depth` | 8 | 最大递归深度 |
 | `add_truncation_marker` | true | 为截断内容生成有界标记 |
+| `lossless_early_return_max_tokens` | 6000 | 无损候选触发 15% 早退的最大估算 Token 数（PostTool 按来源覆盖为 Shell 3000 / API 6000） |
 
 Rust 调用方应移除 `JsonCompressionConfig.drop_nulls`、`drop_empty_fields` 和
 `JsonCompressionContext.preserve_top_level_shape` 的初始化项；这些字段已删除。
@@ -732,8 +733,8 @@ tokenless stats summary
 
 | 数据类型 | 响应压缩 | 响应压缩+TOON | 说明 |
 |---------|---------|--------------|------|
-| 完整 JSON | 取决于格式空白 | 取决于所选表示 | 保留全部字段和空值；完整候选节省达到 15% 时直接采用 |
-| 可恢复的 Record Array | 取决于记录数和重复度 | 取决于所选表示 | 未达到无损门槛时才缩减；关键记录可突破 32 条基础预算 |
+| 完整 JSON | 取决于格式空白 | 取决于所选表示 | 保留全部字段和空值；完整候选节省达到 15% 且不超过早退 Token 上限时直接采用 |
+| 可恢复的 Record Array | 取决于记录数和重复度 | 取决于所选表示 | 未达到无损早退条件（节省不足 15% 或超过早退 Token 上限）时缩减；关键记录可突破 32 条基础预算 |
 | 简单扁平对象 | 可能无收益 | 取决于字段和值长度 | 两种表示都没有同时减少字符和估算 Token 时透传 |
 
 Schema 压缩不经过本表的响应压缩或 TOON 流程。当前仓库参考 fixture 上的独立 Schema

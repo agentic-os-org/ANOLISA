@@ -3234,3 +3234,170 @@ fn exclude_commands_and_rollout_cover_npx_inner_runners_and_windows_cmd_bat_ps1(
         );
     }
 }
+
+#[test]
+fn post_tool_origin_caps_lossless_early_return_for_shell_and_api() {
+    // Medium pretty-printed record array: compact JSON sits between Shell's
+    // 3,000-token cap and API's 6,000-token cap while saving >= 15% over the
+    // pretty-printed input.
+    let medium_records = (0..130)
+        .map(|index| {
+            json!({
+                "id": index,
+                "service": "worker",
+                "message": format!("entry-{index:04}-{}", "x".repeat(80)),
+                "status": "ok"
+            })
+        })
+        .collect::<Vec<_>>();
+    let medium_compact = serde_json::to_string(&medium_records).unwrap();
+    let medium_pretty = serde_json::to_string_pretty(&medium_records).unwrap();
+    let medium_compact_tokens = tokenless_protocol::estimate_tokens(&medium_compact);
+    assert!(
+        (3_001..=6_000).contains(&medium_compact_tokens),
+        "medium_compact_tokens={medium_compact_tokens}"
+    );
+
+    // CommandOutput (Shell cap 3,000) exits lossless early return and runs
+    // record reduction in structured JSON slots.
+    let shell_store: Arc<dyn StashStore> = Arc::new(InMemoryStore::new());
+    let mut shell_req = post_tool_request(&medium_pretty);
+    shell_req.content_origin = ContentOrigin::CommandOutput;
+    shell_req.capabilities.recovery = tokenless_protocol::RecoveryMethod::Shell;
+    shell_req.capabilities.replace_with_text = false;
+    let shell_out = post_tool_with_store(&shell_req, &options(), Some(&shell_store)).unwrap();
+    assert_eq!(shell_out.response.disposition, Disposition::Applied);
+    assert_eq!(
+        shell_out.response.recoverability,
+        Recoverability::Retrievable
+    );
+    assert_eq!(
+        shell_out.response.applied_operations,
+        [AppliedOperation::JsonRecordReduction]
+    );
+    assert_eq!(shell_out.response.stash_keys.len(), 1);
+    assert_eq!(
+        shell_store
+            .retrieve(&shell_out.response.stash_keys[0])
+            .unwrap()
+            .as_deref(),
+        Some(medium_compact.as_str())
+    );
+
+    // ApiResponse (API cap 6,000) keeps the same payload lossless.
+    let api_store = Arc::new(ReadCountingStore::default());
+    let api_store_dyn: Arc<dyn StashStore> = api_store.clone();
+    let mut api_req = post_tool_request(&medium_pretty);
+    api_req.content_origin = ContentOrigin::ApiResponse;
+    api_req.capabilities.recovery = tokenless_protocol::RecoveryMethod::Shell;
+    api_req.capabilities.replace_with_text = false;
+    let api_out = post_tool_with_store(&api_req, &options(), Some(&api_store_dyn)).unwrap();
+    assert_eq!(api_out.response.disposition, Disposition::Applied);
+    assert_eq!(api_out.response.recoverability, Recoverability::Lossless);
+    assert_eq!(
+        api_out.response.applied_operations,
+        [AppliedOperation::JsonCleanup]
+    );
+    assert!(api_out.response.stash_keys.is_empty());
+    assert_eq!(api_store.writes.load(Ordering::Relaxed), 0);
+
+    // Oversized (>= 500 KiB) pretty-printed API payload exceeds the 6,000-token
+    // cap and converges to <= 6,000 estimated tokens via record reduction.
+    let large_records = (0..3_200)
+        .map(|index| {
+            json!({
+                "id": index,
+                "service": "catalog-api",
+                "region": "us-west-2",
+                "message": format!("catalog item {index:04} synchronized successfully"),
+                "status": "ok"
+            })
+        })
+        .collect::<Vec<_>>();
+    let large_compact = serde_json::to_string(&large_records).unwrap();
+    let large_pretty = serde_json::to_string_pretty(&large_records).unwrap();
+    assert!(
+        large_pretty.len() >= 500_000,
+        "bytes={}",
+        large_pretty.len()
+    );
+
+    let large_store: Arc<dyn StashStore> = Arc::new(InMemoryStore::new());
+    let mut large_api_req = post_tool_request(&large_pretty);
+    large_api_req.content_origin = ContentOrigin::ApiResponse;
+    large_api_req.capabilities.recovery = tokenless_protocol::RecoveryMethod::Shell;
+    large_api_req.capabilities.replace_with_text = true;
+    let large_out = post_tool_with_store(&large_api_req, &options(), Some(&large_store)).unwrap();
+    assert_eq!(large_out.response.disposition, Disposition::Applied);
+    assert_eq!(
+        large_out.response.recoverability,
+        Recoverability::Retrievable
+    );
+    assert!(
+        large_out
+            .response
+            .applied_operations
+            .contains(&AppliedOperation::JsonRecordReduction)
+    );
+    assert!(
+        large_out.response.after_tokens <= 6_000,
+        "after_tokens={}",
+        large_out.response.after_tokens
+    );
+    assert_eq!(large_out.response.stash_keys.len(), 1);
+    assert_eq!(
+        large_store
+            .retrieve(&large_out.response.stash_keys[0])
+            .unwrap()
+            .as_deref(),
+        Some(large_compact.as_str())
+    );
+
+    // Without recovery (LosslessOnly / AW Provider / H3), the same 500 KiB
+    // payload falls back cleanly to lossless compression with strict UTF-8
+    // byte reduction and zero Stash writes.
+    let no_recovery_store = Arc::new(ReadCountingStore::default());
+    let no_recovery_dyn: Arc<dyn StashStore> = no_recovery_store.clone();
+    let mut lossless_only_req = post_tool_request(&large_pretty);
+    lossless_only_req.content_origin = ContentOrigin::ApiResponse;
+    lossless_only_req.capabilities.recovery = tokenless_protocol::RecoveryMethod::None;
+    lossless_only_req.capabilities.replace_with_text = false;
+    let lossless_only_out =
+        post_tool_with_store(&lossless_only_req, &options(), Some(&no_recovery_dyn)).unwrap();
+    assert_eq!(lossless_only_out.response.disposition, Disposition::Applied);
+    assert_eq!(
+        lossless_only_out.response.recoverability,
+        Recoverability::Lossless
+    );
+    assert_eq!(
+        lossless_only_out.response.applied_operations,
+        [AppliedOperation::JsonCleanup]
+    );
+    assert!(lossless_only_out.response.output.len() < large_pretty.len());
+    assert!(lossless_only_out.response.stash_keys.is_empty());
+    assert_eq!(no_recovery_store.writes.load(Ordering::Relaxed), 0);
+
+    // Error status with an unmarked middle diagnostic fact still fails safe
+    // via FactInvariantGuard and rolls back Stash cleanly when the cap lets
+    // record reduction run.
+    let mut error_records = medium_records.clone();
+    error_records[65] = json!({
+        "id": 65,
+        "service": "worker",
+        "message": "AssertionError: expected status 200, received 500",
+        "status": "ok"
+    });
+    let error_pretty = serde_json::to_string_pretty(&error_records).unwrap();
+    let err_store: Arc<dyn StashStore> = Arc::new(InMemoryStore::new());
+    let mut err_req = post_tool_request(&error_pretty);
+    err_req.content_origin = ContentOrigin::CommandOutput;
+    err_req.status = ToolResultStatus::Error;
+    err_req.exit_code = Some(1);
+    err_req.capabilities.recovery = tokenless_protocol::RecoveryMethod::Shell;
+    err_req.capabilities.replace_with_text = false;
+    let err_out = post_tool_with_store(&err_req, &options(), Some(&err_store)).unwrap();
+    assert_eq!(err_out.response.disposition, Disposition::ToolError);
+    assert_eq!(err_out.response.output, error_pretty);
+    assert!(err_out.response.stash_keys.is_empty());
+    assert_eq!(err_store.len(), 0);
+}

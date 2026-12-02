@@ -1522,3 +1522,150 @@ fn toon_falls_back_to_json_when_a_number_leaves_the_toon_domain() {
     assert_eq!(outcome.output, input);
     assert!(outcome.output.contains("-0.0"));
 }
+
+#[test]
+fn lossless_early_return_cap_is_inclusive_at_token_boundary() {
+    let values = records(60);
+    let compact = serde_json::to_string(&values).unwrap();
+    let pretty = serde_json::to_string_pretty(&values).unwrap();
+    assert!(saves_at_least_percent(
+        &compact,
+        &pretty,
+        LOSSLESS_MIN_SAVINGS_PERCENT
+    ));
+    let lossless_tokens = estimate_tokens(&compact);
+
+    let at_cap_store = InMemoryStore::new();
+    let at_cap = JsonCompressor::new(JsonCompressionConfig {
+        lossless_early_return_max_tokens: lossless_tokens,
+        ..JsonCompressionConfig::default()
+    })
+    .compress(&pretty, &context(Some(&at_cap_store)))
+    .unwrap();
+    assert_eq!(at_cap.operations, [JsonOperation::Cleanup]);
+    assert_eq!(at_cap.recoverability, Recoverability::Lossless);
+    assert!(at_cap.stash_writes.is_empty());
+    assert_eq!(at_cap_store.len(), 0);
+    assert_eq!(output_value(&at_cap), Value::Array(values.clone()));
+
+    let over_cap_store = InMemoryStore::new();
+    let over_cap = JsonCompressor::new(JsonCompressionConfig {
+        lossless_early_return_max_tokens: lossless_tokens - 1,
+        ..JsonCompressionConfig::default()
+    })
+    .compress(&pretty, &context(Some(&over_cap_store)))
+    .unwrap();
+    assert_eq!(over_cap.operations, [JsonOperation::RecordReduction]);
+    assert_eq!(over_cap.recoverability, Recoverability::Retrievable);
+    assert!(over_cap.metrics.records_omitted > 0);
+    assert_eq!(over_cap.stash_writes.len(), 1);
+    let hash = extract_hash(&over_cap.output).unwrap();
+    assert_eq!(
+        over_cap_store.retrieve(hash).unwrap().as_deref(),
+        Some(compact.as_str())
+    );
+}
+
+#[test]
+fn large_pretty_printed_record_array_reduces_under_default_cap() {
+    let mut values = (0..3_200)
+        .map(|index| {
+            serde_json::json!({
+                "id": index,
+                "service": "billing-api",
+                "region": "us-east-1",
+                "message": format!("processed invoice batch item {index:04} with normal latency"),
+                "status": "ok"
+            })
+        })
+        .collect::<Vec<_>>();
+    values[1_600]["status"] = Value::String("failed".to_owned());
+    values[1_600]["error"] = Value::String("upstream gateway timeout".to_owned());
+
+    let compact = serde_json::to_string(&values).unwrap();
+    let pretty = serde_json::to_string_pretty(&values).unwrap();
+    assert!(pretty.len() >= 500_000, "pretty bytes={}", pretty.len());
+    assert!(saves_at_least_percent(
+        &compact,
+        &pretty,
+        LOSSLESS_MIN_SAVINGS_PERCENT
+    ));
+    assert!(estimate_tokens(&compact) > DEFAULT_LOSSLESS_EARLY_RETURN_MAX_TOKENS);
+
+    for allow_toon in [false, true] {
+        let store = InMemoryStore::new();
+        let outcome = JsonCompressor::default()
+            .compress(
+                &pretty,
+                &JsonCompressionContext {
+                    allow_toon,
+                    min_toon_chars: 0,
+                    ..context(Some(&store))
+                },
+            )
+            .unwrap();
+        assert!(
+            outcome.operations.contains(&JsonOperation::RecordReduction),
+            "allow_toon={allow_toon}: ops={:?}",
+            outcome.operations
+        );
+        assert_eq!(outcome.recoverability, Recoverability::Retrievable);
+        assert!(
+            estimate_tokens(&outcome.output) <= DEFAULT_LOSSLESS_EARLY_RETURN_MAX_TOKENS,
+            "allow_toon={allow_toon}: output_tokens={}",
+            estimate_tokens(&outcome.output)
+        );
+        assert!(outcome.output.contains("upstream gateway timeout"));
+        assert_eq!(outcome.stash_writes.len(), 1);
+        let hash = extract_hash(&outcome.output).unwrap();
+        assert_eq!(
+            store.retrieve(hash).unwrap().as_deref(),
+            Some(compact.as_str())
+        );
+    }
+}
+
+#[test]
+fn oversized_pretty_json_without_recovery_keeps_lossless_savings() {
+    // Both a large record array (no stash -> reduction skipped) and a large
+    // non-record array (no stash + allow_unrecoverable=false -> truncation
+    // disallowed) must preserve the lossless compaction instead of degrading
+    // to unrecoverable truncation or losing compaction savings.
+    let record_value = Value::Array(records(400));
+    // Nested 2-space pretty-printed non-record array (arrays of short tags) so
+    // indentation exceeds 15% and compact size exceeds the 6,000-token cap.
+    let non_record_value = serde_json::json!({
+        "entries": (0..2_000)
+            .map(|index| serde_json::json!([format!("k{index:04}"), "ok"]))
+            .collect::<Vec<_>>()
+    });
+
+    for value in [record_value, non_record_value] {
+        let compact = serde_json::to_string(&value).unwrap();
+        let pretty = serde_json::to_string_pretty(&value).unwrap();
+        assert!(saves_at_least_percent(
+            &compact,
+            &pretty,
+            LOSSLESS_MIN_SAVINGS_PERCENT
+        ));
+        assert!(estimate_tokens(&compact) > DEFAULT_LOSSLESS_EARLY_RETURN_MAX_TOKENS);
+
+        let restricted = JsonCompressionContext {
+            recovery: &tokenless_protocol::RecoveryMethod::None,
+            stash: None,
+            allow_toon: false,
+            min_toon_chars: usize::MAX,
+            allow_unrecoverable: false,
+            embedded_html: false,
+        };
+        let outcome = JsonCompressor::default()
+            .compress(&pretty, &restricted)
+            .unwrap();
+        assert_eq!(outcome.operations, [JsonOperation::Cleanup]);
+        assert_eq!(outcome.recoverability, Recoverability::Lossless);
+        assert_eq!(outcome.metrics, JsonMetrics::default());
+        assert!(outcome.stash_writes.is_empty());
+        assert_eq!(outcome.output, compact);
+        assert!(outcome.output.len() < pretty.len());
+    }
+}

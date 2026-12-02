@@ -424,3 +424,45 @@ fn embedded_html_starting_with_image_before_text_compresses() {
         assert!(text.contains("![Icon](/icon.png)Venue"), "{text}");
     }
 }
+
+#[test]
+fn pretty_embedded_html_over_lossless_cap_reduces_and_cleans_orphans() {
+    let records = (0..40)
+        .map(|index| {
+            serde_json::json!({
+                "id": index,
+                "body": rich_text(&format!("pretty-{index}")),
+            })
+        })
+        .collect::<Vec<_>>();
+    let compact = serde_json::to_string(&records).unwrap();
+    let pretty = serde_json::to_string_pretty(&records).unwrap();
+
+    let concrete = Arc::new(CountingStore::default());
+    let store: Arc<dyn StashStore> = concrete.clone();
+    let mut config = embedded_config();
+    config.json.lossless_early_return_max_tokens = 100;
+    let run = PostToolPipeline::run(&api_request(&pretty), &config, Some(&store));
+
+    assert_eq!(run.response.disposition, Disposition::Applied);
+    assert_eq!(
+        run.response.applied_operations,
+        [
+            AppliedOperation::JsonRecordReduction,
+            AppliedOperation::HtmlExtraction,
+        ]
+    );
+    let output: Vec<serde_json::Value> = serde_json::from_str(&run.response.output).unwrap();
+    let kept = output.iter().filter(|item| item.is_object()).count();
+    assert_eq!(kept, 32);
+    // 1 collection row + 32 kept HTML rewrites; the 8 omitted records' HTML
+    // rewrites from the lossless pass are cleaned up as orphans at commit.
+    assert_eq!(run.response.stash_keys.len(), kept + 1);
+    assert_eq!(concrete.len(), kept + 1);
+    assert_eq!(concrete.stash_calls.load(Ordering::Relaxed), 41);
+    assert_eq!(concrete.delete_calls.load(Ordering::Relaxed), 40 - kept);
+    let marker = output.last().unwrap().as_str().unwrap();
+    let collection =
+        tokenless_ccr::recovery_hashes(marker, &tokenless_protocol::RecoveryMethod::Shell)[0];
+    assert_eq!(concrete.retrieve(collection).unwrap(), Some(compact));
+}

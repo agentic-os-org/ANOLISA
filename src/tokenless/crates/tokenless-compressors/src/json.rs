@@ -31,6 +31,10 @@ use tokenless_ccr::{
 use tokenless_protocol::estimate_tokens;
 
 const LOSSLESS_MIN_SAVINGS_PERCENT: usize = 15;
+/// Default estimated-token cap for the 15% lossless early-return gate.
+/// Matches the API threshold so direct callers do not let oversized
+/// pretty-printed payloads bypass record reduction or bounded truncation.
+const DEFAULT_LOSSLESS_EARLY_RETURN_MAX_TOKENS: usize = 6_000;
 const RECORD_MIN_ITEMS: usize = 33;
 const RECORD_MAX_ITEMS: usize = 32;
 const RECORD_HEAD_ITEMS: usize = 4;
@@ -51,6 +55,9 @@ pub struct JsonCompressionConfig {
     pub max_depth: usize,
     /// Emits a bounded marker when truncating content.
     pub add_truncation_marker: bool,
+    /// Maximum estimated tokens allowed for a lossless candidate to return
+    /// early instead of evaluating record reduction and bounded truncation.
+    pub lossless_early_return_max_tokens: usize,
 }
 
 impl Default for JsonCompressionConfig {
@@ -61,6 +68,7 @@ impl Default for JsonCompressionConfig {
             array_tail_preserve: 8,
             max_depth: 8,
             add_truncation_marker: true,
+            lossless_early_return_max_tokens: DEFAULT_LOSSLESS_EARLY_RETURN_MAX_TOKENS,
         }
     }
 }
@@ -251,7 +259,14 @@ impl JsonCompressor {
             stash_writes = session.stash_writes;
             stash_errors = session.stash_errors;
         }
-        if saves_at_least_percent(&lossless.output, source, LOSSLESS_MIN_SAVINGS_PERCENT) {
+        if !lossless.operations.is_empty()
+            && saves_at_least_percent_within_budget(
+                &lossless.output,
+                source,
+                LOSSLESS_MIN_SAVINGS_PERCENT,
+                self.config.lossless_early_return_max_tokens,
+            )
+        {
             return Ok(lossless.into_outcome(stash_writes, stash_errors));
         }
 
@@ -485,13 +500,28 @@ fn strictly_smaller(candidate: &str, baseline: &str) -> bool {
         && estimate_tokens(candidate) < estimate_tokens(baseline)
 }
 
-fn saves_at_least_percent(candidate: &str, baseline: &str, percent: usize) -> bool {
-    if !strictly_smaller(candidate, baseline) {
+fn saves_at_least_percent_within_budget(
+    candidate: &str,
+    baseline: &str,
+    percent: usize,
+    max_tokens: usize,
+) -> bool {
+    let candidate_tokens = estimate_tokens(candidate);
+    if candidate_tokens > max_tokens {
+        return false;
+    }
+    if candidate.chars().count() >= baseline.chars().count() {
         return false;
     }
     let baseline_tokens = estimate_tokens(baseline);
-    let saved_tokens = baseline_tokens - estimate_tokens(candidate);
-    saved_tokens.saturating_mul(100) >= baseline_tokens.saturating_mul(percent)
+    candidate_tokens < baseline_tokens
+        && (baseline_tokens - candidate_tokens).saturating_mul(100)
+            >= baseline_tokens.saturating_mul(percent)
+}
+
+#[cfg(test)]
+fn saves_at_least_percent(candidate: &str, baseline: &str, percent: usize) -> bool {
+    saves_at_least_percent_within_budget(candidate, baseline, percent, usize::MAX)
 }
 
 fn is_record_array(values: &[ExactValue<'_>]) -> bool {
