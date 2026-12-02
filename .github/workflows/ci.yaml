@@ -1144,6 +1144,42 @@ jobs:
           test "$(locale charmap)" = UTF-8
           scripts/run-test-gates.sh "${{ matrix.gate }}"
 
+      - name: Check out GNU Bash 4.2 sources
+        if: matrix.gate == 'integration-shell-host'
+        uses: actions/checkout@v4
+        with:
+          repository: mirror/bash
+          ref: 495aee441b75276e38c75694ccb455bb6463fdb9 # bash-4.2
+          path: .cosh-ci/bash-4.2
+          persist-credentials: false
+
+      - name: Check out GNU Bash 4.3 sources
+        if: matrix.gate == 'integration-shell-host'
+        uses: actions/checkout@v4
+        with:
+          repository: mirror/bash
+          ref: ac50fbac377e32b98d2de396f016ea81e8ee9961 # bash-4.3
+          path: .cosh-ci/bash-4.3
+          persist-credentials: false
+
+      - name: Run Bash 4.2 and 4.3 compatibility tests
+        if: matrix.gate == 'integration-shell-host'
+        env:
+          LANG: C.UTF-8
+          LC_ALL: C.UTF-8
+        run: |
+          set -euo pipefail
+          cd src/cosh-ng
+          for version in 4.2 4.3; do
+            source_dir="$GITHUB_WORKSPACE/.cosh-ci/bash-$version"
+            (cd "$source_dir" && ./configure --build="$(uname -m)-unknown-linux-gnu" --without-bash-malloc --disable-nls && make -j4 bash) \
+              >"$RUNNER_TEMP/cosh-bash-build.log" 2>&1 || { cat "$RUNNER_TEMP/cosh-bash-build.log"; exit 1; }
+            actual=$("$source_dir/bash" --version | sed -n '1p')
+            printf '%s\n' "$actual"
+            [[ "$actual" == "GNU bash, version $version."* ]]
+            COSH_TEST_BASH="$source_dir/bash" scripts/run-test-gates.sh integration-legacy-bash
+          done
+
   test-cosh-ng:
     name: Test cosh-ng
     needs: [detect-changes, test-cosh-ng-integration]

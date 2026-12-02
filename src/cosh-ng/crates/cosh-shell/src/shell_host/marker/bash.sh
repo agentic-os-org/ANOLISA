@@ -90,6 +90,7 @@ _COSH_USER_HISTORY_ENABLED=0
 [[ -o history ]] && _COSH_USER_HISTORY_ENABLED=1
 set +o history
 _COSH_AT_PROMPT=0
+_COSH_LEGACY_BASH_READLINE=$(( BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 2 && BASH_VERSINFO[1] < 4 ))
 _COSH_ATTEMPT_GENERATION=0
 _COSH_ATTEMPT_ACTIVE=0
 _COSH_ATTEMPT_INPUT=
@@ -181,8 +182,8 @@ _cosh_emit_throttled_precmd() {
   local token="$_COSH_JSON_ESCAPE_RESULT"
   _cosh_json_escape_var "$PWD"
   local cwd="$_COSH_JSON_ESCAPE_RESULT"
-  printf '\033]1337;COSH;{"e":"p","t":"%s","c":"%s","pc":"%s","s":%s}\a' \
-    "$token" "$cwd" "$cwd" "$exit_status"
+  printf '\033]1337;COSH;{"e":"p","t":"%s","c":"%s","pc":"%s","s":%s%s}\a' \
+    "$token" "$cwd" "$cwd" "$exit_status" "${2-}"
 }
 _cosh_native_history_file_path() {
   if [[ -n "${COSH_SHELL_ISOLATED:-}" || -z "${HISTFILE:-}" ]]; then
@@ -545,13 +546,14 @@ _cosh_emit_boundary_marker() {
   # The authenticated compact event is equivalent to precmd + prompt_ready;
   # omitted time and generation default in the parser. It is written directly
   # to the controlling terminal and never participates in Readline's PS1 width.
-  printf '\033]1337;COSH;{"e":"p","t":"%s","c":"%s","pc":"%s","s":%s%s%s}\a' \
+  printf '\033]1337;COSH;{"e":"p","t":"%s","c":"%s","pc":"%s","s":%s%s%s%s}\a' \
     "$(_cosh_json_escape "$_COSH_MARKER_TOKEN")" \
     "$(_cosh_json_escape "$PWD")" \
     "$(_cosh_json_escape "$physical_cwd")" \
     "$exit_status" \
     "$history_fragment" \
-    "$handoff_fragment"
+    "$handoff_fragment" \
+    "${2-}"
   local marker_status=$?
   (( restore_xtrace == 1 )) && set -x
   return "$marker_status"
@@ -560,6 +562,9 @@ _cosh_emit_intercept_marker() {
   local input="$1"
   local reason="$2"
   local top_level_missing="${3:-false}"
+  if [[ "$_COSH_LEGACY_BASH_READLINE" == 1 ]]; then
+    top_level_missing=false
+  fi
   local sensitive="${4:-false}"
   local restore_xtrace=0
   if [[ $- == *x* ]]; then
@@ -696,6 +701,11 @@ _cosh_guard_slash_submission() {
     "$_COSH_MARKER_TOKEN" > /dev/tty || true
   # The static no-op makes one replaceable native-history entry.
   READLINE_LINE='case $- in *x*) builtin set +x; builtin true __cosh_slash_guard__; builtin set -x ;; *) : ;; esac'
+  if [[ "$_COSH_LEGACY_BASH_READLINE" == 1 ]]; then
+    # A blank line leaves Bash's last-history-entry flag set. An ignorespace
+    # no-op clears it without displacing history before history -s.
+    READLINE_LINE=" $READLINE_LINE"
+  fi
   READLINE_POINT=${#READLINE_LINE}
   (( restore_xtrace == 1 )) && set -x
   return 0
@@ -714,6 +724,14 @@ _cosh_commit_pending_slash() {
   local sensitive="${_COSH_PENDING_SLASH_SENSITIVE:-false}"
   local history_entry history_no history_command
   unset _COSH_PENDING_SLASH_INPUT _COSH_PENDING_SLASH_SENSITIVE
+  if [[ "$_COSH_LEGACY_BASH_READLINE" == 1 ]]; then
+    if [[ "$sensitive" != true && -o history ]]; then
+      builtin history -s "$input" 2>/dev/null || true
+    fi
+    _COSH_ATTEMPT_GENERATION=$((_COSH_ATTEMPT_GENERATION + 1))
+    _cosh_emit_intercept_marker "$input" "slash" false "$sensitive" > /dev/tty
+    return $?
+  fi
   history_entry="$(_cosh_history_entry)"
   history_no="$(_cosh_history_no "$history_entry")"
   history_command="$(_cosh_history_command_from_entry "$history_entry")"

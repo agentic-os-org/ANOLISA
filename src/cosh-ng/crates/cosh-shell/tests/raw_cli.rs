@@ -27,6 +27,9 @@ mod auth;
 mod auth_ecs;
 #[path = "raw_cli/auth_oauth.rs"]
 mod auth_oauth;
+#[cfg(target_os = "linux")]
+#[path = "raw_cli/bash_legacy.rs"]
+mod bash_legacy;
 #[path = "raw_cli/cancellation.rs"]
 mod cancellation;
 #[path = "raw_cli/compaction.rs"]
