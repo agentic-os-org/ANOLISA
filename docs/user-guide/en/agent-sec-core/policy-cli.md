@@ -136,6 +136,9 @@ directory, without default A/B discovery or fallback. Keep it private (`0700`,
 owned by the daemon UID); database and auxiliary files must be `0600`. Ancestors
 must be owned by root or the daemon UID and must not be group/other writable,
 except for root-owned sticky directories. No path component may be a symlink.
+Without a second candidate, an orphaned SQLite sidecar is still rejected before
+initialization, so an interrupted database is never rebuilt over the only
+remaining copy of its state.
 
 ## Correlate local logs
 

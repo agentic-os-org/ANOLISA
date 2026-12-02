@@ -278,6 +278,65 @@ async fn dproc_023_unsafe_policy_directory_reports_metadata_before_socket_admiss
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicit_data_dir_refuses_orphaned_policy_sidecars() {
+    for sidecars in [
+        &["policy-state.db-wal"][..],
+        &["policy-state.db-shm"][..],
+        &["policy-state.db-wal", "policy-state.db-shm"][..],
+    ] {
+        let directory = create_runtime_directory();
+        let socket_path = directory.join("daemon.sock");
+        let data = directory.join("data");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&data)
+            .unwrap();
+        for name in sidecars {
+            let sidecar = data.join(name);
+            std::fs::write(&sidecar, format!("retained {name}")).unwrap();
+            std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let snapshot = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| {
+                    let sidecar = data.join(name);
+                    let metadata = std::fs::metadata(&sidecar).unwrap();
+                    (metadata.ino(), std::fs::read(&sidecar).unwrap())
+                })
+                .collect::<Vec<_>>()
+        };
+        let before = snapshot(sidecars);
+        let child = configured_command(&directory)
+            .env("AGENT_SEC_DATA_DIR", &data)
+            .args(["serve", "--socket"])
+            .arg(&socket_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(stderr_log(&directory))
+            .spawn()
+            .unwrap();
+        let mut running = RunningBinary {
+            child,
+            directory,
+            socket_path,
+        };
+        assert!(!wait_for_exit(&mut running).await.success());
+        let stderr = read_stderr(&running.directory);
+        let expected = data.join("policy-state.db").display().to_string();
+        assert!(
+            stderr.contains("SQLite sidecar exists without policy-state.db"),
+            "{stderr}"
+        );
+        assert!(stderr.contains(&expected), "{stderr}");
+        assert!(!data.join("policy-state.db").exists());
+        assert!(!data.join("policy-state.lock").exists());
+        assert!(!running.socket_path.exists());
+        assert_eq!(snapshot(sidecars), before);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn daemon_refuses_to_bind_when_sqlite_event_storage_is_unusable() {
     let directory = create_runtime_directory();
     let socket_path = directory.join("daemon.sock");

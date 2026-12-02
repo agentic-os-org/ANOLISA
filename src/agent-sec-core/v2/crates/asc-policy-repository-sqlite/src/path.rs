@@ -16,6 +16,9 @@ mod tests;
 ///
 /// Validates ancestors before setting an owned leaf to 0700. Only unsafe primary
 /// ancestors permit fallback; an existing database must agree with the selection.
+/// An explicit path without a fallback still rejects an orphaned sidecar before
+/// any directory preparation, so interrupted database evidence is never
+/// reclaimed as a fresh database.
 /// # Errors
 /// Rejects conflicting databases, a selection that would bypass an existing
 /// database, unsafe directories, orphaned sidecars and ambiguous I/O failures.
@@ -26,6 +29,10 @@ pub fn select_policy_database_path(
     validate_database_path(primary)?;
     let primary_directory = primary.parent().ok_or_else(|| invalid_path(primary))?;
     let Some(fallback) = fallback.filter(|path| *path != primary) else {
+        // With no second candidate the orphan guard must still run: sidecars
+        // left by an interrupted write prove the primary was present, so a new
+        // database here would overwrite the only remaining copy of that state.
+        database_exists(primary)?;
         directory(primary_directory, Access::Prepare)?;
         return Ok(primary.into());
     };
