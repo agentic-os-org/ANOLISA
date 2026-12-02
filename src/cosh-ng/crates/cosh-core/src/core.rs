@@ -430,6 +430,14 @@ impl CoshCore {
             return match tool.kind() {
                 ToolKind::ReadOnly | ToolKind::FileEdit => Outcome::Allow,
                 ToolKind::ShellExec if tool_name == "run_command" => Outcome::Allow,
+                ToolKind::Mcp
+                    if self
+                        .public
+                        .as_ref()
+                        .is_some_and(|public| public.mcp_enabled) =>
+                {
+                    Outcome::Allow
+                }
                 _ => Outcome::RequireApproval,
             };
         }

@@ -81,6 +81,7 @@ impl CoshCore {
             execution_profile
                 .is_public_headless()
                 .then(|| PublicHeadlessRuntime::new(vec![loaded_policy])),
+            None,
         )
     }
 
@@ -93,6 +94,7 @@ impl CoshCore {
         project_root: PathBuf,
         workspace: SessionWorkspace,
         public_runtime: PublicHeadlessRuntime,
+        audit_settings: cosh_types::audit::AuditSettings,
     ) -> Self {
         Self::new_with_snapshot_and_public_runtime(
             config,
@@ -103,6 +105,7 @@ impl CoshCore {
             workspace,
             ExecutionProfile::PublicHeadlessV1,
             Some(public_runtime),
+            Some(audit_settings),
         )
     }
 
@@ -116,6 +119,7 @@ impl CoshCore {
         workspace: SessionWorkspace,
         execution_profile: ExecutionProfile,
         public_runtime: Option<PublicHeadlessRuntime>,
+        audit_settings: Option<cosh_types::audit::AuditSettings>,
     ) -> Self {
         let model = config.resolve_provider().model;
         let mut hook_system = HookSystem::from_config(&config.hooks);
@@ -129,7 +133,10 @@ impl CoshCore {
         } else {
             std::env::current_dir().ok()
         };
-        let audit = CoreAuditRecorder::initialize(&session_id, audit_workspace.as_deref());
+        let audit = match audit_settings {
+            Some(settings) => CoreAuditRecorder::initialize_with_settings(&session_id, settings),
+            None => CoreAuditRecorder::initialize(&session_id, audit_workspace.as_deref()),
+        };
         let mut core = Self {
             config,
             provider,

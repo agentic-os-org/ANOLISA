@@ -7,8 +7,8 @@
 
 ## 公开单次任务
 
-`cosh --headless` 有两类用法：只让模型生成文本或按需读写文件，或进一步
-授权它执行宿主命令。完整参数可用 `cosh --headless --help` 离线查看。
+`cosh --headless` 可以只做问答，也可以按需授权工作区文件、宿主命令或 MCP 工具。
+完整参数可用 `cosh --headless --help` 离线查看。
 `--file-tools` 和 `--exec=host` 是两项独立授权：可以只开文件、只开命令，
 也可以两者都开。
 
@@ -19,6 +19,24 @@
 Cosh 可以用实例身份调用模型。配置了 `auth_source = "ecs_identity"` 的 Provider
 也会检查实例资格和自动接入偏好。参见 [ECS 免配置接入](providers.md#ecs-免配置接入)。
 
+### 使用 MCP 工具
+
+用 `--mcp SERVER` 指定本次任务可用的服务。每个服务传一次参数。
+
+```bash
+cosh --headless --mcp inventory --mcp metrics --output json \
+  '用 inventory 和 metrics 工具检查实例状态'
+```
+
+服务定义来自系统或用户的 [MCP 配置](../mcp.md)。Cosh 只连接点名的服务，
+并应用各服务的工具白名单和任务审计策略。本地 stdio 服务还须提前建立
+启动信任，并符合部署的宿主执行策略。`--mcp` 与 `--exec=host` 和
+`--file-tools` 各自授权。MCP 服务按自己的权限访问资源。任务超时包含
+服务启动和工具调用。任务退出前最多额外用 500 毫秒关闭 HTTP 会话。
+本地任务取消后，MCP 服务仍可能继续执行它已接收的工作。
+选中的服务之间如果有工具名冲突，任务会在启动阶段失败。服务不可用或未授权时返回 `mcp_unavailable`，
+部署策略禁止启动 stdio 服务时返回 `execution_forbidden`。
+
 ### 使用 Skills
 
 用 `--skill NAME` 指定已安装的 [Skill](skills.md)，每个 Skill 传一次参数。
@@ -28,7 +46,7 @@ Cosh 在首次模型请求前加载点名的说明。用户安装的同名 Skill
 
 ```bash
 cosh --headless --skill service-health --skill incident-summary \
-  --output json - < prompt.txt
+  --mcp inventory --output json - < prompt.txt
 ```
 
 Skill 提供工作流说明。MCP、文件和宿主命令工具仍由各自的参数授权。
@@ -58,8 +76,10 @@ cosh --headless --workspace "$PWD" --file-tools=write '修正工作区配置里�
 
 文件工具默认 `none`。`read` 开启读取、grep、glob 和目录列表，`write`
 额外开启编辑和写入。两种授权都要求已存在的 `--workspace`；Core 文件
-操作固定在该工作区内，并拒绝路径和符号链接逃逸。公开模式不会隐式加载
-全局或项目的 `.copilot-shell/CONTEXT.md`。
+操作固定在该工作区内，并拒绝路径和符号链接逃逸。在 Linux 上，这两种文件授权
+都需要内核提供 `openat2`，该系统调用由上游 Linux 5.6 引入。缺少它时，任务在联系
+模型前返回 `workspace_unavailable`。这项内核要求适用于内置工作区文件工具。
+公开模式不会隐式加载全局或项目的 `.copilot-shell/CONTEXT.md`。
 
 ### 需要执行命令
 
@@ -140,14 +160,14 @@ CI 应独立运行该检查。
 SIGKILL 和主动脱离受监督组的进程不在此保证内。
 `--max-turns` 接受 1–50，默认 12。每次任务另有固定的累计 30 次工具调用预算。
 
-公开模式不发现或启动项目运行配置、Hooks、MCP 和 Extensions，
-也不写可恢复 transcript。它使用受信用户／系统 Provider 配置，不进入
-交互登录；凭据来自配置或环境变量，非交互脚本不会自动加载 `.zshrc`
+公开模式不加载项目运行配置、Hooks 和 Extensions，
+也不写可恢复 transcript。它使用受信用户／系统配置，无需进入交互登录。
+已配置的 Provider 可从配置或环境变量获取凭据。非交互脚本不会自动加载 `.zshrc`
 等 shell 启动文件。管理员可在受保护的 `/etc/copilot-shell/config.toml` 设置
 `[headless] allow_host_exec = false`。环境声明
 `AGENT_SEC_COSH_SANDBOX_ALL_SHELL=1` 或 `true` 也会在联系 Provider 前
-拒绝 `--exec=host`。强制系统配置不可读、非法或来源不可信时返回
-`policy_unavailable`。
+拒绝 `--exec=host`。已有的系统和用户配置必须是可读的普通文件，且每份最多 1 MiB。
+配置无效或系统策略来源不可信时返回 `policy_unavailable`。
 公开任务会同时落实适用的系统、用户和显式选择的审计策略；新增策略
 只能收窄上述授权。非空 `COSH_AUDIT_POLICY` 必须指向可读的普通策略文件，
 缺失或悬空链接返回 `policy_unavailable`。宿主命令同时按 `cosh/run_command`

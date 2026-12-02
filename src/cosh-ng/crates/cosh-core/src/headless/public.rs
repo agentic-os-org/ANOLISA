@@ -1,4 +1,5 @@
 use std::io::IsTerminal;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,12 +13,14 @@ use crate::core::{AgentTurnOutcome, CoshCore};
 use crate::extension::{RuntimeGeneration, RuntimeSnapshot};
 use crate::protocol::{ecs_trial::TrialIntent, EcsTrialContext};
 use crate::provider::{DispatchState, ProviderFailure, ProviderFailureKind};
+use crate::tool::mcp::SelectedMcpSessions;
 use crate::tool::{SessionWorkspace, ToolRegistry, WorkspaceStartupPolicy};
 
 use super::trial;
 
 const MAX_INPUT_BYTES: usize = 1024 * 1024;
 const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+const MCP_CLEANUP_TIMEOUT: Duration = Duration::from_millis(500);
 mod mock;
 mod output;
 
@@ -81,26 +84,39 @@ pub(crate) async fn run(args: &CliArgs) -> i32 {
         }
     };
     let deadline = started + timeout;
+    let mut mcp_sessions = SelectedMcpSessions::default();
     let result = match Cancellation::register() {
         Ok(registered) => {
             cancellation = registered;
-            run_task(args, deadline, &mut cancellation).await
+            run_task(args, deadline, &mut cancellation, &mut mcp_sessions).await
         }
         Err(error) => Err(cancellation_registration_failure(error)),
     };
-    match result {
-        Ok(answer) => emit_success(output, answer, deadline, &mut cancellation).await,
-        Err(failure) => {
-            emit_failure(
-                output,
-                failure.code,
-                &failure.message,
-                failure.exit_code,
-                &mut cancellation,
-            )
-            .await
+    let emit = async {
+        match result {
+            Ok(answer) => emit_success(output, answer, deadline, &mut cancellation).await,
+            Err(failure) => {
+                emit_failure(
+                    output,
+                    failure.code,
+                    &failure.message,
+                    failure.exit_code,
+                    &mut cancellation,
+                )
+                .await
+            }
         }
-    }
+    };
+    let cleanup = async {
+        if tokio::time::timeout(MCP_CLEANUP_TIMEOUT, mcp_sessions.close())
+            .await
+            .is_err()
+        {
+            tracing::warn!("timed out closing MCP sessions");
+        }
+    };
+    let (exit_code, ()) = tokio::join!(emit, cleanup);
+    exit_code
 }
 
 fn cancellation_registration_failure(error: std::io::Error) -> Failure {
@@ -115,27 +131,37 @@ async fn run_task(
     args: &CliArgs,
     deadline: tokio::time::Instant,
     cancellation: &mut Cancellation,
+    mcp_sessions: &mut SelectedMcpSessions,
 ) -> Result<String, Failure> {
     let file_tools = args.file_tools.unwrap_or_default();
     let prompt = tokio::select! {
         result = read_prompt(args, deadline) => result,
         _ = cancellation.wait() => Err(Failure::new("cancelled", "task cancelled", 1)),
     }?;
-    let loaded = CoreConfig::load_public_headless()
-        .map_err(|error| Failure::new("policy_unavailable", error, 1))?;
-    if args.exec == Some(PublicExec::Host)
-        && (!loaded.allow_host_exec || sandbox_all_shell_requested())
-    {
-        return Err(Failure::new(
-            "execution_forbidden",
-            "host execution is forbidden by deployment policy",
-            1,
-        ));
-    }
-    cosh_platform::audit::config::load_audit_settings(None)
-        .map_err(|error| Failure::new("policy_unavailable", error.to_string(), 1))?;
-    let public_policies = cosh_platform::audit::policy::LoadedPolicy::load_public_headless()
-        .map_err(|error| Failure::new("policy_unavailable", error.to_string(), 1))?;
+    let host_requested = args.exec == Some(PublicExec::Host);
+    let load = tokio::task::spawn_blocking(move || {
+        let loaded = CoreConfig::load_public_headless()
+            .map_err(|error| Failure::new("policy_unavailable", error, 1))?;
+        let allow_host_exec = loaded.allow_host_exec && !sandbox_all_shell_requested();
+        if host_requested && !allow_host_exec {
+            return Err(Failure::new(
+                "execution_forbidden",
+                "host execution is forbidden by deployment policy",
+                1,
+            ));
+        }
+        let audit = cosh_platform::audit::config::load_audit_settings(None)
+            .map_err(|error| Failure::new("policy_unavailable", error.to_string(), 1))?;
+        let policies = cosh_platform::audit::policy::LoadedPolicy::load_public_headless()
+            .map_err(|error| Failure::new("policy_unavailable", error.to_string(), 1))?;
+        Ok((loaded, allow_host_exec, audit.settings, policies))
+    });
+    let (loaded, allow_host_exec, audit_settings, public_policies) = tokio::select! {
+        biased;
+        _ = cancellation.wait() => return Err(Failure::new("cancelled", "task cancelled", 1)),
+        _ = tokio::time::sleep_until(deadline) => return Err(timeout_failure(false)),
+        result = load => result.map_err(|_| Failure::new("policy_unavailable", "cannot load Headless startup policy", 1))??,
+    };
     let mut config = loaded.config;
     crate::logging::init_logging(&config.logging.effective_level(false));
     config.agent.max_turns = args.max_turns.unwrap_or(12);
@@ -161,11 +187,6 @@ async fn run_task(
     if args.exec == Some(PublicExec::Host) {
         tools.register(Box::new(crate::tool::shell::RunCommandTool));
     }
-    let snapshot = RuntimeSnapshot::bootstrap(
-        RuntimeGeneration::healthy(0, "public-headless-v1"),
-        Arc::new(tools),
-    );
-    let session_id = uuid::Uuid::new_v4().to_string();
     let mut public_runtime = PublicHeadlessRuntime::new(public_policies);
     if !args.skill.is_empty() {
         let names = args.skill.clone();
@@ -185,6 +206,38 @@ async fn run_task(
         };
         public_runtime = public_runtime.with_skill_context(context);
     }
+    let cleanup = public_runtime.cleanup_status();
+    if !args.mcp.is_empty() {
+        let startup = crate::tool::mcp::register_selected_tools(
+            &mut tools,
+            &loaded.mcp.servers,
+            &args.mcp,
+            &project_root,
+            allow_host_exec,
+            &cleanup,
+            mcp_sessions,
+        );
+        let result = tokio::select! {
+            biased;
+            _ = cancellation.wait() => Err(Failure::new("cancelled", "task cancelled", 1)),
+            _ = tokio::time::sleep_until(deadline) => Err(timeout_failure(false)),
+            result = startup => result.map_err(|(code, message)| Failure::new(code, message, 1)),
+        };
+        if let Err(failure) = result {
+            drop(tools);
+            return Err(if cleanup.load(Ordering::SeqCst) {
+                Failure::new("cleanup_failed", "MCP process group cleanup failed", 1)
+            } else {
+                failure
+            });
+        }
+        public_runtime.enable_mcp();
+    }
+    let snapshot = RuntimeSnapshot::bootstrap(
+        RuntimeGeneration::healthy(0, "public-headless-v1"),
+        Arc::new(tools),
+    );
+    let session_id = uuid::Uuid::new_v4().to_string();
     let extra_params = config.resolve_provider().extra_params;
     let mut engine = CoshCore::new_public_headless(
         config,
@@ -194,6 +247,7 @@ async fn run_task(
         project_root,
         workspace,
         public_runtime,
+        audit_settings,
     );
     engine.extra_params = extra_params;
     let mut reader = BufReader::new(&b""[..]).lines();
@@ -234,48 +288,48 @@ async fn run_task(
         result = tokio::time::timeout_at(deadline, task) => Some(result),
         _ = cancellation.wait() => None,
     };
-    let failure = match turn {
+    let result = match turn {
         Some(Ok(Ok(AgentTurnOutcome::Completed))) => {
             if let Some(code) = engine.public_failure_code() {
-                engine.shutdown_extension_runtime().await;
-                return Err(Failure::new(code, "public headless task failed", 1));
+                Err(Failure::new(code, "public headless task failed", 1))
+            } else {
+                Ok(engine
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|message| message.role == "assistant")
+                    .map(|message| message.content.as_text())
+                    .unwrap_or_default())
             }
-            let answer = engine
-                .messages
-                .iter()
-                .rev()
-                .find(|message| message.role == "assistant")
-                .map(|message| message.content.as_text())
-                .unwrap_or_default();
-            engine.shutdown_extension_runtime().await;
-            return Ok(answer);
         }
-        Some(Ok(Ok(AgentTurnOutcome::Cancelled))) => Failure::new("cancelled", "task cancelled", 1),
-        Some(Ok(Ok(AgentTurnOutcome::MaxTurns { limit }))) => Failure::new(
+        Some(Ok(Ok(AgentTurnOutcome::Cancelled))) => {
+            Err(Failure::new("cancelled", "task cancelled", 1))
+        }
+        Some(Ok(Ok(AgentTurnOutcome::MaxTurns { limit }))) => Err(Failure::new(
             "max_turns",
             format!("agent exceeded max turns ({limit})"),
             1,
-        ),
-        Some(Ok(Err(failure))) => failure,
+        )),
+        Some(Ok(Err(failure))) => Err(failure),
         Some(Err(_)) => {
             engine.provider.cancel();
-            timeout_failure(engine.public_cleanup_failed())
+            Err(timeout_failure(engine.public_cleanup_failed()))
         }
         None => {
             engine.provider.cancel();
-            Failure::new(
-                if engine.public_cleanup_failed() {
-                    "cleanup_failed"
-                } else {
-                    "cancelled"
-                },
-                "task cancelled",
-                1,
-            )
+            Err(Failure::new("cancelled", "task cancelled", 1))
         }
     };
     engine.shutdown_extension_runtime().await;
-    Err(failure)
+    drop(engine);
+    if cleanup.load(Ordering::SeqCst) {
+        return Err(Failure::new(
+            "cleanup_failed",
+            "process group cleanup failed",
+            1,
+        ));
+    }
+    result
 }
 
 fn turn_failure(

@@ -39,6 +39,7 @@ pub(crate) struct PublicHeadlessRuntime {
     pub(super) tool_calls: u32,
     pub(super) terminal: Option<PublicTerminalReason>,
     pub(super) cleanup_failure: Arc<AtomicBool>,
+    pub(super) mcp_enabled: bool,
     skill_context: String,
     policies: Vec<LoadedPolicy>,
 }
@@ -49,6 +50,7 @@ impl PublicHeadlessRuntime {
             tool_calls: 0,
             terminal: None,
             cleanup_failure: Arc::new(AtomicBool::new(false)),
+            mcp_enabled: false,
             skill_context: String::new(),
             policies,
         }
@@ -62,6 +64,10 @@ impl PublicHeadlessRuntime {
         self.cleanup_failure.load(Ordering::SeqCst)
     }
 
+    pub(crate) fn enable_mcp(&mut self) {
+        self.mcp_enabled = true;
+    }
+
     pub(crate) fn with_skill_context(mut self, context: String) -> Self {
         self.skill_context = context;
         self
@@ -71,7 +77,7 @@ impl PublicHeadlessRuntime {
         prompt.push_str(&self.skill_context);
     }
 
-    pub(super) fn cleanup_status(&self) -> Arc<AtomicBool> {
+    pub(crate) fn cleanup_status(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.cleanup_failure)
     }
 

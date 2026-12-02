@@ -286,6 +286,34 @@ fn public_headless_rejects_invalid_skill_state_without_using_the_skill() {
 }
 
 #[test]
+fn public_headless_rejects_non_regular_user_config_within_the_task_budget() {
+    let home = tempfile::tempdir().unwrap();
+    let mut command = public_command(home.path());
+    let path = home.path().join(".copilot-shell/config.toml");
+    nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRUSR).unwrap();
+    let mut child = command
+        .args(["--output=json", "--timeout=1s", "hello"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    if child
+        .wait_timeout(Duration::from_secs(3))
+        .unwrap()
+        .is_none()
+    {
+        child.kill().unwrap();
+        child.wait().unwrap();
+        panic!("public Headless blocked past the task timeout while reading config");
+    }
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["error_code"], "policy_unavailable", "{result:?}");
+}
+
+#[test]
 fn public_preserves_configured_provider_parameters_like_legacy() {
     for configured in [false, true] {
         for mode in ["none", "read", "write"] {
@@ -520,6 +548,7 @@ fn public_policy_tracks_existing_shell_argv_and_audit_provenance() {
     configure_mock(home.path());
     let workspace = tempfile::tempdir().expect("workspace");
     let policy = home.path().join("argument-policy.toml");
+    let audit = home.path().canonicalize().unwrap().join("audit");
     std::fs::write(&policy, "version='argv-fixture'\ndefault='Allow'\n[[rules]]\nname='argument-rule'\noutcome='Deny'\nmatches.subsystem='shell'\nmatches.operation='git'\nmatches.target='push'\n[[rules.matches.arg]]\nkey='--force'\n").expect("argument policy");
     let tool_reply = serde_json::json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"argv-policy-call","type":"function","function":{"name":"run_command","arguments":"{\"program\":\"git\",\"args\":[\"push\",\"--force\",\"literal with whitespace\"]}"}}]},"finish_reason":"tool_calls"}]});
     let (requests, worker) = provider_fixture(home.path(), vec![tool_reply, text_reply()]);
@@ -533,7 +562,10 @@ fn public_policy_tracks_existing_shell_argv_and_audit_provenance() {
             "run",
         ],
         None,
-        &[("COSH_AUDIT_POLICY", policy.to_str().expect("policy"))],
+        &[
+            ("COSH_AUDIT_POLICY", policy.to_str().expect("policy")),
+            ("COSH_AUDIT_DIR", audit.to_str().expect("audit root")),
+        ],
     );
     worker.join().expect("worker");
     assert_eq!(output.status.code(), Some(0), "{output:?}");
@@ -547,9 +579,8 @@ fn public_policy_tracks_existing_shell_argv_and_audit_provenance() {
             && message["content"]
                 .as_str()
                 .is_some_and(|text| text.contains("denied"))));
-    let audit = home.path().join(".local/state/cosh/audit/v1/segments");
     let mut decisions = Vec::new();
-    for date in std::fs::read_dir(audit).expect("audit dates") {
+    for date in std::fs::read_dir(audit.join("v1/segments")).expect("audit dates") {
         for file in std::fs::read_dir(date.expect("date").path()).expect("segments") {
             for line in std::fs::read_to_string(file.expect("segment").path())
                 .expect("audit bytes")
