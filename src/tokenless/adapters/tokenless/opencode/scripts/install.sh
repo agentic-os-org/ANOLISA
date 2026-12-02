@@ -20,13 +20,31 @@ if [ ! -f "$PLUGIN_SOURCE" ]; then
     exit 1
 fi
 
-if [ -z "${HOME:-}" ] && [ -z "${TOKENLESS_OPENCODE_CONFIG_DIR:-}" ] &&
-        [ -z "${OPENCODE_CONFIG_DIR:-}" ] && [ -z "${XDG_CONFIG_HOME:-}" ]; then
-    echo "[${COMPONENT}] ERROR: cannot resolve the OpenCode config directory: HOME and all overrides are unset" >&2
+resolve_config_home() {
+    if [ -n "${TOKENLESS_OPENCODE_CONFIG_DIR:-}" ]; then
+        printf '%s' "$TOKENLESS_OPENCODE_CONFIG_DIR"
+    elif [ -n "${OPENCODE_CONFIG_DIR:-}" ]; then
+        printf '%s' "$OPENCODE_CONFIG_DIR"
+    elif [ -n "${XDG_CONFIG_HOME:-}" ]; then
+        printf '%s/opencode' "$XDG_CONFIG_HOME"
+    elif [ -n "${HOME:-}" ]; then
+        printf '%s/.config/opencode' "$HOME"
+    else
+        return 1
+    fi
+}
+
+if ! CONFIG_HOME="$(resolve_config_home)"; then
+    echo "[${COMPONENT}] ERROR: cannot resolve the OpenCode config directory: set HOME, or an absolute TOKENLESS_OPENCODE_CONFIG_DIR / OPENCODE_CONFIG_DIR / XDG_CONFIG_HOME" >&2
     exit 1
 fi
-
-CONFIG_HOME="${TOKENLESS_OPENCODE_CONFIG_DIR:-${OPENCODE_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/opencode}}"
+case "$CONFIG_HOME" in
+    /*) ;;
+    *)
+        echo "[${COMPONENT}] ERROR: cannot resolve the OpenCode config directory: expected an absolute path, got ${CONFIG_HOME}. Set HOME, or an absolute TOKENLESS_OPENCODE_CONFIG_DIR / OPENCODE_CONFIG_DIR / XDG_CONFIG_HOME" >&2
+        exit 1
+        ;;
+esac
 PLUGIN_DIR="$CONFIG_HOME/plugins"
 PLUGIN_LINK="$PLUGIN_DIR/tokenless.js"
 
