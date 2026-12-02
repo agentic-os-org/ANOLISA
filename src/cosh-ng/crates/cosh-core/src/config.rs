@@ -104,6 +104,7 @@ pub struct CoreConfig {
 pub(crate) struct PublicHeadlessConfig {
     pub config: CoreConfig,
     pub allow_host_exec: bool,
+    pub skill_system_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -1011,12 +1012,14 @@ impl CoreConfig {
         }
         config.session.compaction.sanitize_ratios();
         config.apply_env_overrides();
+        let skill_system_paths = std::mem::take(&mut config.skills.system_paths);
         config.apply_bare_isolation();
         config.mcp = McpConfig::default();
         config.agent.allowed_tools.clear();
         Ok(PublicHeadlessConfig {
             config,
             allow_host_exec,
+            skill_system_paths,
         })
     }
 

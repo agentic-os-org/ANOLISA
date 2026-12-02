@@ -39,6 +39,7 @@ pub(crate) struct PublicHeadlessRuntime {
     pub(super) tool_calls: u32,
     pub(super) terminal: Option<PublicTerminalReason>,
     pub(super) cleanup_failure: Arc<AtomicBool>,
+    skill_context: String,
     policies: Vec<LoadedPolicy>,
 }
 
@@ -48,6 +49,7 @@ impl PublicHeadlessRuntime {
             tool_calls: 0,
             terminal: None,
             cleanup_failure: Arc::new(AtomicBool::new(false)),
+            skill_context: String::new(),
             policies,
         }
     }
@@ -58,6 +60,15 @@ impl PublicHeadlessRuntime {
 
     pub(super) fn cleanup_failed(&self) -> bool {
         self.cleanup_failure.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn with_skill_context(mut self, context: String) -> Self {
+        self.skill_context = context;
+        self
+    }
+
+    pub(super) fn append_skill_context(&self, prompt: &mut String) {
+        prompt.push_str(&self.skill_context);
     }
 
     pub(super) fn cleanup_status(&self) -> Arc<AtomicBool> {

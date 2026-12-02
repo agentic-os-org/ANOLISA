@@ -24,6 +24,26 @@ configured and automatic access is enabled. A provider configured with
 `auth_source = "ecs_identity"` follows the same eligibility and preference checks.
 See [Automatic model access on ECS](providers.md#automatic-model-access-on-ecs).
 
+### With Skills
+
+Pass `--skill NAME` once per installed [Skill](skills.md). Cosh loads the named
+instructions before sending the first model request. User installations take
+precedence over system installations. The configured `skills.system_paths`
+are searched after the standard system roots. Project Skills, custom roots,
+and extension Skills are excluded.
+
+```bash
+cosh --headless --skill service-health --skill incident-summary \
+  --output json - < prompt.txt
+```
+
+Skills supply instructions. Grant any MCP, file, or host command tools with
+the corresponding options. A missing or disabled Skill, or an unreadable or
+invalid Skill state file, returns `skill_unavailable` before the task contacts a
+provider or MCP server.
+The manifest must stay within its installed Skill root and be at most 1 MiB.
+The combined rendered Skill context is limited to 100,000 bytes.
+
 ### Without command execution
 
 No tools are granted by default; this suits Q&A, summaries, and design work:
@@ -140,7 +160,7 @@ cancel the task and clean up the supervised command group; JSON reports
 deliberately leave the supervised group are not covered. `--max-turns` accepts
 1–50 and defaults to 12. A task also has a fixed 30-call cumulative tool budget.
 
-Public mode does not discover or start project runtime configuration, Skills,
+Public mode does not discover or start project runtime configuration,
 Hooks, MCP, or Extensions, and does not write a resumable transcript. It uses
 the trusted user/system Provider configuration without interactive login;
 credentials come from configuration or environment variables, and

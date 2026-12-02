@@ -166,7 +166,25 @@ async fn run_task(
         Arc::new(tools),
     );
     let session_id = uuid::Uuid::new_v4().to_string();
-    let public_runtime = PublicHeadlessRuntime::new(public_policies);
+    let mut public_runtime = PublicHeadlessRuntime::new(public_policies);
+    if !args.skill.is_empty() {
+        let names = args.skill.clone();
+        let system_paths = loaded.skill_system_paths;
+        let load = tokio::task::spawn_blocking(move || {
+            crate::skill::public::load_context(&names, &system_paths)
+        });
+        let context = tokio::select! {
+            biased;
+            _ = cancellation.wait() => return Err(Failure::new("cancelled", "task cancelled", 1)),
+            result = tokio::time::timeout_at(deadline, load) => match result {
+                Ok(Ok(Ok(context))) => context,
+                Ok(Ok(Err(message))) => return Err(Failure::new("skill_unavailable", message, 1)),
+                Ok(Err(_)) => return Err(Failure::new("skill_unavailable", "cannot load selected Skills", 1)),
+                Err(_) => return Err(timeout_failure(false)),
+            },
+        };
+        public_runtime = public_runtime.with_skill_context(context);
+    }
     let extra_params = config.resolve_provider().extra_params;
     let mut engine = CoshCore::new_public_headless(
         config,

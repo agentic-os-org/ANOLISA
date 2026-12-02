@@ -122,6 +122,7 @@ const PUBLIC_HEADLESS_HELP: &str = concat!(
     "  --file-tools MODE        none, read, or write (default: none)\n",
     "  --exec=host              Allow model-selected commands as the calling user\n",
     "                           (not a Cosh sandbox; host permissions still apply)\n",
+    "  --skill NAME             Load an installed Skill (repeatable)\n",
     "  --max-turns N            Provider generations, 1-50 (default: 12)\n",
     "  --timeout DURATION       Seconds or minutes, up to 30m\n",
     "  --help                   Show this help without contacting a provider\n",

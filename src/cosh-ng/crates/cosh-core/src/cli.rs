@@ -172,6 +172,10 @@ pub struct CliArgs {
     #[arg(long, value_enum)]
     pub exec: Option<PublicExec>,
 
+    /// Load a named Skill for this public headless task. Repeat to load more.
+    #[arg(long, value_name = "NAME", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    pub skill: Vec<String>,
+
     /// Public headless provider-generation limit.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..=50))]
     pub max_turns: Option<u32>,
@@ -299,6 +303,7 @@ impl CliArgs {
         self.output.is_some()
             || self.file_tools.is_some()
             || self.exec.is_some()
+            || !self.skill.is_empty()
             || self.max_turns.is_some()
             || self.timeout.is_some()
     }
