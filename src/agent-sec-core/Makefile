@@ -166,6 +166,7 @@ test-python-coverage: ## Run Python tests with coverage report
 		--ignore=tests/e2e/skill-ledger \
 		--ignore=tests/e2e/skill-signing \
 		--ignore=tests/v2 \
+		-n auto --dist loadgroup \
 		-v --cov --cov-config=agent-sec-cli/pyproject.toml --cov-report=xml --cov-report=term-missing
 
 .PHONY: test-gateway-addon
@@ -204,16 +205,9 @@ endif
 .PHONY: test-rust-v2-coverage
 test-rust-v2-coverage: ## Cover every V2 crate; VM-only cases run in the Linux E2E job
 	cd v2 && cargo llvm-cov clean --workspace
-	cd v2 && AGENT_SEC_TEST_SKIP_SERVER_UID_CHECK=1 cargo llvm-cov --workspace --locked --no-fail-fast \
+	cd v2 && AGENT_SEC_TEST_SKIP_SERVER_UID_CHECK=1 cargo llvm-cov nextest --workspace --locked --no-fail-fast \
 		--no-report --features asc-daemon-client/testing \
-		-- --skip untrusted_server_is_rejected_before_request_bytes_are_sent \
-		--skip sandbox_terminal_and_nonterminal_lifecycle \
-		--skip cedar_permissions_are_enforced_by_the_real_linux_helper \
-		--skip hook_rereads_cedar_for_each_authorization_request \
-		--skip scope_snapshot_survives_members_exiting_mid_enumeration \
-		--skip token_file_reads_private_bounded_values_trims_one_line_ending_and_never_echoes_errors \
-		--skip token_helpers_refuse_untrusted_paths_permissions_links_and_nonregular_files \
-		--skip fake_file_is_create_new_private_and_validation_or_generation_failure_creates_nothing
+		-E 'not test(/untrusted_server_is_rejected_before_request_bytes_are_sent|sandbox_terminal_and_nonterminal_lifecycle|cedar_permissions_are_enforced_by_the_real_linux_helper|hook_rereads_cedar_for_each_authorization_request|scope_snapshot_survives_members_exiting_mid_enumeration|token_file_reads_private_bounded_values_trims_one_line_ending_and_never_echoes_errors|token_helpers_refuse_untrusted_paths_permissions_links_and_nonregular_files|fake_file_is_create_new_private_and_validation_or_generation_failure_creates_nothing/)'
 
 .PHONY: test-sandbox-cli-coverage
 test-sandbox-cli-coverage: ## Run the VM-only CLI cases, including the root Hook case

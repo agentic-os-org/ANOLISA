@@ -97,6 +97,8 @@ jobs:
         with:
           # PR routing compares the synthetic merge commit to its first parent.
           fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 0 }}
+          # Routing only diffs trees, so historical blobs are unnecessary.
+          filter: blob:none
 
       - name: Check which components changed
         id: changes
