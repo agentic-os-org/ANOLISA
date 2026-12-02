@@ -385,6 +385,45 @@ class TestSqliteEventReader:
         assert summary.by_run == {"run-1": 1, "run-2": 1}
         assert [event.event_id for event in summary.latest_events] == ["newer-deny"]
 
+    def test_equal_timestamps_use_event_id_for_stable_order(
+        self, writer: SqliteEventWriter, reader: SqliteEventReader
+    ) -> None:
+        # Insert in an order where the incidental storage order (rowid) is the
+        # reverse of event_id, so a timestamp-only ORDER BY would page through
+        # equal-timestamp rows differently from an event_id tie-break.
+        for event_id, event_type in (
+            ("event-z", "type-z"),
+            ("event-m", "type-m"),
+            ("event-a", "type-a"),
+        ):
+            writer.write(
+                SecurityEvent(
+                    event_id=event_id,
+                    event_type=event_type,
+                    category="code_scan",
+                    timestamp="2026-05-19T00:00:00+00:00",
+                    details={},
+                )
+            )
+
+        assert [event.event_id for event in reader.query()] == [
+            "event-z",
+            "event-m",
+            "event-a",
+        ]
+        assert [event.event_id for event in reader.query(offset=1)] == [
+            "event-m",
+            "event-a",
+        ]
+        assert reader.count(offset=1) == 2
+        assert reader.count_by("event_type", offset=1) == {"type-a": 1, "type-m": 1}
+        summary = reader.summary(latest_limit=3)
+        assert [event.event_id for event in summary.latest_events] == [
+            "event-z",
+            "event-m",
+            "event-a",
+        ]
+
     def test_query_rejects_naive_time_range_at_repository_boundary(
         self, writer: SqliteEventWriter, reader: SqliteEventReader
     ) -> None:
