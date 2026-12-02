@@ -85,6 +85,12 @@ export PATH="$HOME/.local/bin:$PATH"
 sudo yum install cosh-ng
 ```
 
+可通过[便携 RPM 构建](../../contribute/zh/cosh-ng/getting-started.md#构建便携-rpm)
+为旧版 RPM 系统生成 `cosh-ng-portable`。该包含交互式 Cosh、无头 Cosh 和
+`cosh-cli`。标准 `cosh-ng` 包提供 Gateway 服务与托管登录接入。便携 RPM
+与 `cosh-ng`、`copilot-shell` 冲突。卸载前，请先为登录 Shell 指向包内 Cosh
+路径的账号恢复原登录 Shell。
+
 当前发布的 Linux raw 契约无法覆盖所有已路由的发行版，因此不作为推荐的
 Linux 安装路径。raw 包支持 macOS 11+ (arm64 / x86_64)，但依赖 Linux 的软件包和服务操作
 不可用。源码构建仅供贡献者使用，请参阅
