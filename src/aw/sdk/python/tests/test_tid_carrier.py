@@ -35,6 +35,18 @@ class CarrierTests(CarrierCase):
             self.assertEqual(wrapper(), 1)
         self.check(0)
 
+    def test_revocation_with_reused_inode_and_ctime(self):
+        data = json.loads(self.registry.read_bytes())
+        with patch("os.fstat", return_value=self.registry.stat()):
+            self.assertEqual(self.resolver.resolve("a"), 1)
+            data["sessions"]["a"]["active"] = False
+            replacement = self.registry.with_suffix(".new")
+            replacement.write_text(json.dumps(data))
+            replacement.chmod(0o600)
+            replacement.replace(self.registry)
+            with self.assertRaisesRegex(AwError, "tid_carrier_session_unbound"):
+                self.resolver.resolve("a")
+
     def test_cold_import(self):
         subprocess.run(
             [

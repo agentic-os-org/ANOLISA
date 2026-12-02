@@ -58,11 +58,11 @@ class SessionSlotResolver:
         with self._lock, os.fdopen(
             open_private(self.path, os.O_RDONLY), "rb"
         ) as source:
-            info = os.fstat(source.fileno())
-            stamp = (info.st_dev, info.st_ino, info.st_ctime_ns)
-            if stamp != self._snapshot or session_id not in self._rows:
+            # Rapid atomic replacements can reuse both an inode and its ctime.
+            snapshot = source.read()
+            if snapshot != self._snapshot:
                 try:
-                    registry = json.load(source)
+                    registry = json.loads(snapshot)
                     if registry["version"] != "aw-sec-session-registry/v1alpha1":
                         raise ValueError()
                     rows = {}
@@ -83,7 +83,7 @@ class SessionSlotResolver:
                         rows[key] = row
                 except (KeyError, AttributeError, TypeError, ValueError) as error:
                     raise AwError("invalid_session_registry") from error
-                self._rows, self._snapshot = rows, stamp
+                self._rows, self._snapshot = rows, snapshot
             return self._rows.get(session_id)
 
     def has_binding(
