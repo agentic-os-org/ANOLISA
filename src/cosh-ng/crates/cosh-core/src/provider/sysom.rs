@@ -24,6 +24,8 @@ use super::{DispatchState, GenerateEvent, ProviderFailure, ProviderFailureKind};
 pub use self::ecs_metadata::{probe_ecs_ram_role, CredentialStatus, NotReadyReason, ProbeError};
 
 pub(super) mod credential_manager;
+#[doc(hidden)]
+pub mod credential_process;
 pub(super) mod ecs_identity;
 mod ecs_metadata;
 pub mod endpoint;
