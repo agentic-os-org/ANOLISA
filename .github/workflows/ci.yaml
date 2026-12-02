@@ -87,7 +87,7 @@ jobs:
       copilot_shell: ${{ steps.changes.outputs.copilot_shell }}
       agent_sec_core: ${{ steps.changes.outputs.agent_sec_core }}
       agentsight: ${{ steps.changes.outputs.agentsight }}
-      agentsight_resource: ${{ steps.sight_resource.outputs.run }}
+      agentsight_resource: ${{ steps.changes.outputs.run_resources }}
       tokenless: ${{ steps.changes.outputs.tokenless }}
       ws_ckpt: ${{ steps.changes.outputs.ws_ckpt }}
       agent_memory: ${{ steps.changes.outputs.agent_memory }}
@@ -105,28 +105,9 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Select AgentSight resource test
-        id: sight_resource
-        env:
-          BASE: ${{ github.event.merge_group.base_sha || github.event.before || 'HEAD^1' }}
-          FORCE: ${{ inputs.run_agentsight }}
-        run: |
-          run=false
-          if [[ "$FORCE" == true ]] || ! git rev-parse --verify --quiet "$BASE^{commit}" >/dev/null; then
-            run=true
-          else
-            changed=$(git diff --name-only --no-renames "$BASE" HEAD -- src/agentsight/ \
-              .cargo/config .cargo/config.toml .github/workflows/ci-agentsight.yaml \
-              .github/workflows/agentsight-runner-test.yml)
-            [[ -z "$changed" ]] || run=true
-          fi
-          echo "run=$run" >> "$GITHUB_OUTPUT"
-          echo "AgentSight resource test selected: $run" >> "$GITHUB_STEP_SUMMARY"
-
       - name: Check which components changed
         id: changes
         env:
-          SIGHT_RESOURCE: ${{ steps.sight_resource.outputs.run }}
           EVENT_NAME: ${{ github.event_name }}
           MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
           MERGE_GROUP_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
@@ -146,25 +127,26 @@ jobs:
               echo "Merge-group head SHA does not match the checked out commit" >&2
               exit 1
             fi
-            CHANGED=$(git diff --name-only --no-renames "$MERGE_GROUP_BASE_SHA..$MERGE_GROUP_HEAD_SHA")
+            base=$MERGE_GROUP_BASE_SHA
           elif [[ "$EVENT_NAME" == "push" ]]; then
-            # A new branch or force push may have no reachable previous tip.
-            if ! git rev-parse --verify --quiet "$PUSH_BASE^{commit}" >/dev/null; then
-              PUSH_BASE=$(git hash-object -w -t tree /dev/null)
-            fi
-            CHANGED=$(git diff --name-only --no-renames "$PUSH_BASE" HEAD)
-          elif git rev-parse HEAD~1 >/dev/null 2>&1; then
-            CHANGED=$(git diff --name-only --no-renames HEAD~1 HEAD || true)
+            base=$PUSH_BASE
           else
-            CHANGED=$(git diff --name-only --no-renames --diff-filter=ACDMRT HEAD || true)
+            # On PR updates, 'before' is the old PR head. The first parent of
+            # the checked-out merge commit is the base for the entire PR.
+            base=HEAD^1
           fi
+          if [[ "$EVENT_NAME" != "merge_group" ]] && ! git rev-parse --verify --quiet "$base^{commit}" >/dev/null; then
+            # Without a previous tip, conservatively select the whole tree.
+            base=$(git hash-object -w -t tree /dev/null)
+          fi
+          echo "Comparing $(git rev-parse "$base") to $(git rev-parse HEAD)"
+          CHANGED=$(git diff --name-only --no-renames "$base" HEAD)
           echo "Changed files:"
           echo "$CHANGED"
 
           COPILOT_SHELL=false
           AGENT_SEC=false
-          # The resource benchmark requires the functional job to pass first.
-          AGENTSIGHT=${SIGHT_RESOURCE:-false}
+          AGENTSIGHT=false
           TOKENLESS=false
           WS_CKPT=false
           AGENT_MEMORY=false
@@ -184,6 +166,13 @@ jobs:
           if echo "$CHANGED" | grep -q "^src/agentsight/"; then
             AGENTSIGHT=true
           fi
+          # Git quotes paths containing special characters. Include those
+          # Sight paths and the workflows/configuration used by the benchmark.
+          if grep -Eq '^"src/agentsight/|^\.cargo/config(\.toml)?$|^\.github/workflows/(ci-agentsight\.yaml|agentsight-runner-test\.yml)$' <<< "$CHANGED"; then
+            AGENTSIGHT=true
+          fi
+          # The shared packaging and cache triggers below select functional checks only.
+          run_resources=$AGENTSIGHT
           # 保留组件的独立路径声明；共享源码打包入口作为额外触发条件。
           if echo "$CHANGED" | grep -Eq '^\.github/actions/package-source/'; then
             AGENTSIGHT=true
@@ -240,6 +229,7 @@ jobs:
           fi
           if [[ "${{ inputs.run_agentsight }}" == "true" ]]; then
             AGENTSIGHT=true
+            run_resources=true
           fi
           if [[ "${{ inputs.run_tokenless }}" == "true" ]]; then
             TOKENLESS=true
@@ -266,6 +256,7 @@ jobs:
           echo "copilot_shell=$COPILOT_SHELL" >> $GITHUB_OUTPUT
           echo "agent_sec_core=$AGENT_SEC" >> $GITHUB_OUTPUT
           echo "agentsight=$AGENTSIGHT" >> $GITHUB_OUTPUT
+          echo "run_resources=$run_resources" >> "$GITHUB_OUTPUT"
           echo "tokenless=$TOKENLESS" >> $GITHUB_OUTPUT
           echo "ws_ckpt=$WS_CKPT" >> $GITHUB_OUTPUT
           echo "agent_memory=$AGENT_MEMORY" >> $GITHUB_OUTPUT
@@ -284,6 +275,7 @@ jobs:
           echo "| copilot-shell | $COPILOT_SHELL |" >> $GITHUB_STEP_SUMMARY
           echo "| agent-sec-core | $AGENT_SEC |" >> $GITHUB_STEP_SUMMARY
           echo "| agentsight | $AGENTSIGHT |" >> $GITHUB_STEP_SUMMARY
+          echo "| agentsight resources | $run_resources |" >> "$GITHUB_STEP_SUMMARY"
           echo "| tokenless | $TOKENLESS |" >> $GITHUB_STEP_SUMMARY
           echo "| ws-ckpt | $WS_CKPT |" >> $GITHUB_STEP_SUMMARY
           echo "| agent-memory | $AGENT_MEMORY |" >> $GITHUB_STEP_SUMMARY
