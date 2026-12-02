@@ -1048,6 +1048,73 @@ describe("observability", () => {
     assert.strictEqual(typedPayload.metrics.result, 123);
   });
 
+  it("drops an unstringifiable sensitive metric and still records sibling metrics", async () => {
+    let scanCalls = 0;
+    let recordCalls = 0;
+    let lastRecordStdin: string | undefined;
+    _setCliMock(async (args, opts) => {
+      const offset = args[0] === "--trace-context" ? 2 : 0;
+      if (args[offset] === "scan-pii") {
+        scanCalls++;
+        if (opts.stdin === undefined) {
+          return { exitCode: 124, stdout: "", stderr: "timed out" };
+        }
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ redacted_text: opts.stdin }),
+          stderr: "",
+        };
+      }
+      if (args[offset] === "observability" && args[offset + 1] === "record") {
+        recordCalls++;
+        lastRecordStdin = opts.stdin;
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    });
+
+    const nullProtoUndefinedJson = Object.assign(Object.create(null), {
+      toJSON: () => undefined,
+    });
+    const res1 = await recordOpenClawObservability({
+      hook: "after_tool_call",
+      observedAt: "2026-05-18T00:00:00Z",
+      metadata: { sessionId: "session-unstr-1", runId: "run-unstr-1", toolCallId: "tool-unstr-1" },
+      metrics: {
+        result: nullProtoUndefinedJson,
+        duration_ms: 12,
+      },
+    });
+
+    assert.equal(res1.exitCode, 0);
+    assert.equal(scanCalls, 0);
+    assert.equal(recordCalls, 1);
+    assert.ok(lastRecordStdin);
+    const payload1 = JSON.parse(lastRecordStdin);
+    assert.equal("result" in payload1.metrics, false);
+    assert.equal(payload1.metrics.duration_ms, 12);
+
+    const circularNullProto: Record<string, unknown> = Object.create(null);
+    circularNullProto.self = circularNullProto;
+    lastRecordStdin = undefined;
+    const res2 = await recordOpenClawObservability({
+      hook: "after_tool_call",
+      observedAt: "2026-05-18T00:00:01Z",
+      metadata: { sessionId: "session-unstr-2", runId: "run-unstr-2", toolCallId: "tool-unstr-2" },
+      metrics: {
+        result: circularNullProto,
+        duration_ms: 25,
+      },
+    });
+
+    assert.equal(res2.exitCode, 0);
+    assert.equal(scanCalls, 0);
+    assert.equal(recordCalls, 2);
+    assert.ok(lastRecordStdin);
+    const payload2 = JSON.parse(lastRecordStdin);
+    assert.equal("result" in payload2.metrics, false);
+    assert.equal(payload2.metrics.duration_ms, 25);
+  });
+
 });
 
 function findCapturedPayload(hook: string): { hook: string; metrics: Record<string, unknown> } {

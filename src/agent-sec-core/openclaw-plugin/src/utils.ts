@@ -319,12 +319,21 @@ async function redactSensitiveValue(
     return redacted === undefined ? DROP : redacted;
   }
 
-  let serialized: string;
+  let encoded: string | undefined;
   try {
-    const encoded = JSON.stringify(value);
-    serialized = typeof encoded === "string" ? encoded : String(value);
+    encoded = JSON.stringify(value);
   } catch {
-    serialized = String(value);
+    encoded = undefined;
+  }
+  let serialized: string;
+  if (typeof encoded === "string") {
+    serialized = encoded;
+  } else {
+    try {
+      serialized = String(value);
+    } catch {
+      return DROP;
+    }
   }
   const redacted = await redactTextForObservability(serialized, timeout, cache);
   if (redacted === undefined) {
