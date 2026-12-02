@@ -23,6 +23,7 @@ const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 const MCP_CLEANUP_TIMEOUT: Duration = Duration::from_millis(500);
 mod mock;
 mod output;
+pub(crate) mod stream;
 
 #[derive(Default)]
 struct Cancellation {
@@ -71,6 +72,7 @@ pub(crate) async fn run(args: &CliArgs) -> i32 {
     let output = args.output.unwrap_or_default();
     let started = tokio::time::Instant::now();
     let mut cancellation = Cancellation::default();
+    let mut stream_writable = true;
     let timeout = validate_args(args).and_then(|()| {
         parse_timeout(
             args.timeout.as_deref(),
@@ -88,11 +90,21 @@ pub(crate) async fn run(args: &CliArgs) -> i32 {
     let result = match Cancellation::register() {
         Ok(registered) => {
             cancellation = registered;
-            run_task(args, deadline, &mut cancellation, &mut mcp_sessions).await
+            run_task(
+                args,
+                deadline,
+                &mut cancellation,
+                &mut mcp_sessions,
+                &mut stream_writable,
+            )
+            .await
         }
         Err(error) => Err(cancellation_registration_failure(error)),
     };
     let emit = async {
+        if output == PublicOutput::Jsonl && !stream_writable {
+            return 1;
+        }
         match result {
             Ok(answer) => emit_success(output, answer, deadline, &mut cancellation).await,
             Err(failure) => {
@@ -119,6 +131,17 @@ pub(crate) async fn run(args: &CliArgs) -> i32 {
     exit_code
 }
 
+pub(crate) async fn invalid_stream_input() -> i32 {
+    emit_failure(
+        PublicOutput::Jsonl,
+        "invalid_input",
+        "invalid arguments",
+        2,
+        &mut Cancellation::default(),
+    )
+    .await
+}
+
 fn cancellation_registration_failure(error: std::io::Error) -> Failure {
     Failure::new(
         "runtime_unavailable",
@@ -132,6 +155,7 @@ async fn run_task(
     deadline: tokio::time::Instant,
     cancellation: &mut Cancellation,
     mcp_sessions: &mut SelectedMcpSessions,
+    stream_writable: &mut bool,
 ) -> Result<String, Failure> {
     let file_tools = args.file_tools.unwrap_or_default();
     let prompt = tokio::select! {
@@ -188,6 +212,9 @@ async fn run_task(
         tools.register(Box::new(crate::tool::shell::RunCommandTool));
     }
     let mut public_runtime = PublicHeadlessRuntime::new(public_policies);
+    if args.output == Some(PublicOutput::Jsonl) {
+        public_runtime = public_runtime.with_progress(stream::Progress::new(deadline));
+    }
     if !args.skill.is_empty() {
         let names = args.skill.clone();
         let system_paths = loaded.skill_system_paths;
@@ -285,8 +312,9 @@ async fn run_task(
             })
     };
     let turn = tokio::select! {
-        result = tokio::time::timeout_at(deadline, task) => Some(result),
+        biased;
         _ = cancellation.wait() => None,
+        result = tokio::time::timeout_at(deadline, task) => Some(result),
     };
     let result = match turn {
         Some(Ok(Ok(AgentTurnOutcome::Completed))) => {
@@ -320,6 +348,7 @@ async fn run_task(
             Err(Failure::new("cancelled", "task cancelled", 1))
         }
     };
+    *stream_writable = engine.public_progress_writable();
     engine.shutdown_extension_runtime().await;
     drop(engine);
     if cleanup.load(Ordering::SeqCst) {
@@ -534,6 +563,9 @@ async fn emit_success(
         )
         .await;
     }
+    if output == PublicOutput::Jsonl {
+        return stream::emit_result(None, 0, deadline, cancellation).await;
+    }
     emit_result(
         output,
         PublicResult {
@@ -556,6 +588,9 @@ async fn emit_failure(
     cancellation: &mut Cancellation,
 ) -> i32 {
     let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+    if output == PublicOutput::Jsonl {
+        return stream::emit_result(Some(code), exit_code, deadline, cancellation).await;
+    }
     if output == PublicOutput::Text {
         let bytes = format!("cosh: {code}: {message}\n");
         let _ = output::write(std::io::stderr(), bytes.as_bytes(), deadline, cancellation).await;

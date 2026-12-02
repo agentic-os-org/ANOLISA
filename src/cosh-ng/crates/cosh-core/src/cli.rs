@@ -1,3 +1,5 @@
+use std::ffi::OsString;
+
 use clap::{Parser, Subcommand};
 
 use crate::config::ApprovalMode;
@@ -60,6 +62,7 @@ pub(crate) enum PublicOutput {
     #[default]
     Text,
     Json,
+    Jsonl,
 }
 
 #[derive(clap::ValueEnum, Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -160,7 +163,7 @@ pub struct CliArgs {
     #[arg(long)]
     pub headless: bool,
 
-    /// Public headless result format.
+    /// Public headless output format.
     #[arg(long, value_enum)]
     pub output: Option<PublicOutput>,
 
@@ -300,6 +303,25 @@ pub struct CliArgs {
 
     /// Single-shot prompt (headless mode: send one user message then exit)
     pub prompt: Option<String>,
+}
+
+pub(crate) fn requests_public_jsonl(mut args: impl Iterator<Item = OsString>) -> bool {
+    if args.next().is_none_or(|arg| arg != "--headless")
+        || args
+            .next()
+            .is_none_or(|arg| arg != "--execution-profile=public-headless-v1")
+    {
+        return false;
+    }
+    let mut args = args.take_while(|arg| arg != "--").peekable();
+    while let Some(arg) = args.next() {
+        if arg == "--output=jsonl"
+            || (arg == "--output" && args.peek().is_some_and(|value| value == "jsonl"))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 impl CliArgs {

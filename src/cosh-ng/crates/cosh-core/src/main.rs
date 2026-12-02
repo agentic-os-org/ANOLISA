@@ -189,7 +189,15 @@ async fn main() {
 }
 
 async fn run_selected_profile() {
-    let args = cli::CliArgs::parse();
+    let args = match cli::CliArgs::try_parse() {
+        Ok(args) => args,
+        Err(error) => {
+            if error.use_stderr() && cli::requests_public_jsonl(std::env::args_os().skip(1)) {
+                std::process::exit(headless::public::invalid_stream_input().await);
+            }
+            error.exit();
+        }
+    };
     if args.execution_profile.is_public_headless() {
         std::process::exit(headless::public::run(&args).await);
     }

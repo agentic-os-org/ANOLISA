@@ -139,8 +139,6 @@ stdout 默认只写最终文本。`--output json` 输出一个含 `schema_versio
 `1` 覆盖 Provider、授权、策略、预算、超时和清理失败；`2` 表示输入错误。
 最终答案最多 1 MiB。
 部署策略禁止宿主执行时，任务以 `execution_forbidden` 失败。
-公开模式只输出最终结果；需要逐事件流式输出时，使用下面的
-`cosh-core --headless`。
 缺少凭据且无法使用 ECS 自动接入，或 ECS 接入需要在操作系统控制台开通时，
 Cosh 返回 `auth_required`。必须补充输入时返回 `user_input_required`，
 需要人审的工具返回 `approval_required` 并停止派发同批后续调用。
@@ -150,6 +148,30 @@ Cosh 返回 `auth_required`。必须补充输入时返回 `user_input_required`�
 
 `cosh` 的终态描述整次 Agent 运行，不证明调用方自己的验收命令已通过；
 CI 应独立运行该检查。
+
+### 以 JSONL 流式输出进度
+
+```bash
+cosh --headless --output jsonl --mcp inventory 'Check the instance status'
+```
+
+stdout 每行是一个 JSON 对象，包含 `schema_version: 1` 和 `type`。
+调用方可逐行读取，并用最后的 `result` 判断任务结果。只需要一个最终答案时，
+使用 `--output json`。
+
+| `type` | 字段 |
+|---|---|
+| `assistant_delta` | `text` 是一段可见的模型输出。按接收顺序拼接可得到实时正文，其中可能包含工具调用前的说明。 |
+| `tool_started` | `call_id` 标识本次任务中的这次调用，`name` 是注册后的工具名。MCP 调用还包含 `mcp_server`，其值为配置中的服务器名称。 |
+| `tool_finished` | 包含相同的 `call_id`、`name`、可选的 `mcp_server`，以及 `is_error`。调用中断或超时时，任务可能在发出 `tool_finished` 前直接输出 `result`。 |
+| `result` | `status` 为 `completed` 或 `failed`。成功时 `error_code` 为 `null`，失败时为稳定错误码。此事件没有答案或诊断文本字段。 |
+
+事件字段包括可见的模型正文和工具元数据。原始提示词、工具参数和结果、模型的
+内部推理均无对应字段。模型仍可能在可见正文中引用数据。工具授权、审批规则和
+进程退出码沿用公开模式。序列化后的进度事件共用 1 MiB 的预算。达到上限后，
+Cosh 结束任务并发出 `output_limit` 结果。工具事件超过当前平台管道的原子写入大小时，
+也会返回 `output_limit`。stdout 阻塞或断开时，Cosh 非零退出，最终结果可能无法送达。
+通过其他传输方式读取时，丢弃末尾没有换行的片段。
 
 ### 超时、预算和部署限制
 

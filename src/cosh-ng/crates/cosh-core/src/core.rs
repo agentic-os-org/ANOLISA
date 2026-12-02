@@ -40,7 +40,7 @@ use crate::truncator::OutputTruncator;
 use self::tool_execution::{
     hash_bytes, hash_json, invalid_arguments_exhausted_error, invalid_arguments_message,
     json_shape, parse_in_band_question, parse_tool_arguments, InBandQuestion,
-    InvalidArgumentStreak, MAX_INVALID_ARGUMENT_ATTEMPTS,
+    InvalidArgumentStreak, IN_BAND_MARKER, MAX_INVALID_ARGUMENT_ATTEMPTS,
 };
 
 mod extensions;
@@ -901,6 +901,7 @@ impl CoshCore {
             };
 
             let mut text_buf = String::new();
+            let mut streamed_text_bytes = 0;
             let mut tool_calls: Vec<PendingToolCall> = Vec::new();
             let mut usage_info: Option<(u32, u32, u32)> = None;
             let mut block_index: u32 = 0;
@@ -916,6 +917,7 @@ impl CoshCore {
                 self.tools.supports_ask_user_question() && !self.execution_profile.is_brokered();
 
             let mut stream_started = false;
+            let mut progress_error = None;
 
             while let Some(event) =
                 provider_access::drive(trial_access.as_ref(), stream.next(), reader, writer).await
@@ -965,8 +967,20 @@ impl CoshCore {
                             text_block_started = true;
                         }
                         text_buf.push_str(&delta);
+                        if let Err(code) = self
+                            .emit_public_text(
+                                &text_buf,
+                                &mut streamed_text_bytes,
+                                false,
+                                tool_calls.is_empty(),
+                            )
+                            .await
+                        {
+                            progress_error = Some(code);
+                            break;
+                        }
                         if !suppress_stream_text && !tool_call_seen {
-                            if in_band_questions_enabled && text_buf.contains("COSH_QUESTION:") {
+                            if in_band_questions_enabled && text_buf.contains(IN_BAND_MARKER) {
                                 suppress_stream_text = true;
                             } else {
                                 self.emit(
@@ -1046,6 +1060,18 @@ impl CoshCore {
                         self.metrics.tokens_cached += cached_tokens as u64;
                     }
                     GenerateEvent::MessageEnd => {
+                        if let Err(code) = self
+                            .emit_public_text(
+                                &text_buf,
+                                &mut streamed_text_bytes,
+                                true,
+                                tool_calls.is_empty(),
+                            )
+                            .await
+                        {
+                            progress_error = Some(code);
+                            break;
+                        }
                         self.metrics.api_latency_ms += api_start.elapsed().as_millis() as u64;
                         message_end_seen = true;
                         break;
@@ -1105,6 +1131,19 @@ impl CoshCore {
                 }
             }
             drop(stream);
+            if let Some(code) = progress_error {
+                self.audit.record_provider_terminal(
+                    provider_scope,
+                    &resolved_provider.provider_type,
+                    &provider_data,
+                    AuditOutcomeStatus::Failed,
+                    code,
+                    api_start.elapsed().as_millis() as u64,
+                );
+                self.audit
+                    .record_turn_terminal(turn_scope, AuditOutcomeStatus::Failed, Some(code));
+                return Err(code.to_string());
+            }
             if !message_end_seen {
                 self.audit.record_provider_terminal(
                     provider_scope,
@@ -1186,7 +1225,7 @@ impl CoshCore {
             }
             let emit_visible_text = tool_calls.is_empty()
                 && !text_buf.is_empty()
-                && !(in_band_questions_enabled && text_buf.contains("COSH_QUESTION:"));
+                && !(in_band_questions_enabled && text_buf.contains(IN_BAND_MARKER));
             let _ = block_index;
             self.emit(writer, &OutputMessage::stream_message_stop());
 
@@ -1670,10 +1709,18 @@ impl CoshCore {
                     Outcome::Allow => {
                         self.audit
                             .record_tool_execution_started(tool_scope, &tc.name, &tool_data)?;
-                        let result = self.execute_tool(&tc.name, params, &ctx).await;
-                        self.emit_provider_native_tool_result(writer, &tc.id, &result);
-                        tool_result_already_emitted = true;
-                        result
+                        match self.emit_public_tool(&tc.name, None).await {
+                            Ok(()) => {
+                                let result = self.execute_tool(&tc.name, params, &ctx).await;
+                                self.emit_provider_native_tool_result(writer, &tc.id, &result);
+                                tool_result_already_emitted = true;
+                                result
+                            }
+                            Err(code) => {
+                                fatal_turn = Some(FatalTurn::new(code.to_string(), code));
+                                ToolResult::error("public progress could not be delivered")
+                            }
+                        }
                     }
                     Outcome::RequireApproval => {
                         let hook_requires_approval =
@@ -2085,6 +2132,12 @@ impl CoshCore {
                     &result.output,
                     result.is_error,
                 ));
+                if outcome == Outcome::Allow && fatal_turn.is_none() {
+                    if let Err(code) = self.emit_public_tool(&tc.name, Some(result.is_error)).await
+                    {
+                        fatal_turn = Some(FatalTurn::new(code.to_string(), code));
+                    }
+                }
 
                 if self.loop_detector.record_action(&tc.name, &tc.arguments) {
                     loop_warnings += 1;

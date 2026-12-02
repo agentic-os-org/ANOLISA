@@ -161,8 +161,7 @@ Text is the default stdout format. `--output json` emits one object with
 and cleanup failures; exit `2` is invalid input. The final answer is capped at
 1 MiB. A deployment policy that blocks host execution fails the task with
 `execution_forbidden`.
-Public mode emits only the final result; use `cosh-core --headless` below
-when you need streaming events. Cosh returns `auth_required` when credentials
+Cosh returns `auth_required` when credentials
 are missing and automatic ECS access is unavailable. It also returns
 `auth_required` when ECS access requires activation in OS Console.
 Required user input returns `user_input_required` without sending a control
@@ -173,6 +172,33 @@ policy-loading error, and exits with code `1` before Provider contact.
 
 The `cosh` status describes the overall Agent run, not proof that a caller's
 own acceptance check passed. Run that check separately in CI.
+
+### Stream progress as JSONL
+
+```bash
+cosh --headless --output jsonl --mcp inventory 'Check the instance status'
+```
+
+Each stdout line is one JSON object with `schema_version: 1` and a `type`.
+Read the lines as they arrive and use the terminal `result` to determine the
+outcome. `--output json` remains available when you need one final answer.
+
+| `type` | Fields |
+|---|---|
+| `assistant_delta` | `text` contains a fragment of visible model output. Join fragments in arrival order for the live transcript, which can include narration before a tool call. |
+| `tool_started` | `call_id` identifies the invocation within the task. `name` is the registered tool name. MCP calls also carry `mcp_server`, the configured server name. |
+| `tool_finished` | The same `call_id`, `name`, and optional `mcp_server`, plus `is_error`. An interrupted or timed-out call can end with a `result` before a `tool_finished` event. |
+| `result` | `status` is `completed` or `failed`. `error_code` is `null` on success and a stable code on failure. This record carries no answer or diagnostic text. |
+
+The stream exposes visible model text and tool metadata. Raw prompts, tool
+arguments and results, and private model reasoning have no event fields.
+The model can still quote data in its visible text. Tool grants, approval
+rules, and exit codes are the same as in the other public output formats.
+Progress records share a 1 MiB serialized budget. If the budget is exceeded,
+Cosh ends the task with an `output_limit` result. A tool event that exceeds the
+platform's atomic pipe record size also returns `output_limit`. If stdout is
+blocked or closed, Cosh exits nonzero and the final result may be unavailable.
+When reading from another transport, skip an unterminated trailing fragment.
 
 ### Timeouts, budgets, and deployment limits
 
