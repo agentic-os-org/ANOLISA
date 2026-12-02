@@ -11,10 +11,13 @@
 //!   reference a recycled inode.
 //! * A failure to take the lock does **not** fail the write: v1 falls through
 //!   and writes unlocked, accepting a small race.
+//! * The append open never follows a final-component symlink and never blocks
+//!   on a FIFO: a legitimate stream or lock file is always a regular file, so
+//!   any other entry at that path is refused rather than used.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -37,11 +40,8 @@ pub const DEFAULT_ERROR_PREFIX: &str = "[security_events]";
 /// Owner-only mode enforced on data files and their lock files.
 ///
 /// Local streams can contain request/result evidence, so the mode is applied
-/// independently of the caller's umask.
-const PRIVATE_FILE_MODE: u32 = 0o600;
-
-/// [`PRIVATE_FILE_MODE`] expressed with `rustix` flags, so no numeric cast is
-/// needed on platforms where the raw mode type is not `u32`.
+/// independently of the caller's umask. Expressed with `rustix` flags, so no
+/// numeric cast is needed on platforms where the raw mode type is not `u32`.
 const PRIVATE_MODE: Mode = Mode::RUSR.union(Mode::WUSR);
 
 /// Mask covering the permission and set-id bits, i.e. `0o7777`.
@@ -510,23 +510,54 @@ fn tighten_retained_backup(path: &Path) {
     }
 }
 
-/// Opens a file for append, enforcing mode `0o600`.
+/// Opens a file for append, enforcing mode `0o600` and refusing unsafe paths.
 ///
 /// The creation mode prevents a new file from starting with broader
 /// permissions; the follow-up `fchmod` tightens files created by older
 /// releases and restores owner access under an unusually strict umask.
+///
+/// The open rejects a symlink (`ELOOP`) instead of following it, so a planted
+/// stream or lock link cannot redirect the append or the mode tightening onto
+/// its target. `NONBLOCK` makes a reader-less FIFO fail at open with `ENXIO`
+/// instead of blocking the writer forever, and the `fstat` check refuses any
+/// remaining non-regular entry. A legitimate stream file is always a regular
+/// file, so nothing supported loses access.
 fn open_private_append(path: &Path) -> Result<File, EventLogError> {
-    let file = OpenOptions::new()
-        .append(true)
-        .create(true)
-        .mode(PRIVATE_FILE_MODE)
-        .open(path)
-        .map_err(|err| EventLogError::io("open", path, err))?;
+    let flags = OFlags::WRONLY
+        | OFlags::APPEND
+        | OFlags::CREATE
+        | OFlags::CLOEXEC
+        | OFlags::NOFOLLOW
+        | OFlags::NONBLOCK;
+    let fd = match rustix::fs::open(path, flags, PRIVATE_MODE) {
+        Ok(fd) => fd,
+        Err(errno) if errno == rustix::io::Errno::LOOP => {
+            return Err(EventLogError::io(
+                "open",
+                path,
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("{} is a symlink — refusing to use", path.display()),
+                ),
+            ));
+        }
+        Err(errno) => return Err(EventLogError::io("open", path, errno.into())),
+    };
+    let file = File::from(fd);
 
-    let metadata = file
-        .metadata()
-        .map_err(|err| EventLogError::io("stat", path, err))?;
-    if metadata.mode() & 0o7777 != PRIVATE_FILE_MODE {
+    let stat =
+        rustix::fs::fstat(&file).map_err(|err| EventLogError::io("stat", path, err.into()))?;
+    if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::RegularFile {
+        return Err(EventLogError::io(
+            "open",
+            path,
+            std::io::Error::other(format!(
+                "{} is not a regular file — refusing to append",
+                path.display()
+            )),
+        ));
+    }
+    if Mode::from_raw_mode(stat.st_mode).intersection(PERMISSION_BITS) != PRIVATE_MODE {
         rustix::fs::fchmod(&file, PRIVATE_MODE)
             .map_err(|err| EventLogError::io("chmod", path, err.into()))?;
     }
@@ -661,7 +692,7 @@ mod tests {
 
         assert!(writer.path().exists());
         assert_eq!(fs::metadata(writer.path()).expect("metadata").len(), 0);
-        assert_eq!(mode_of(writer.path()), PRIVATE_FILE_MODE);
+        assert_eq!(mode_of(writer.path()), 0o600);
     }
 
     #[test]
@@ -880,6 +911,97 @@ mod tests {
             "the link itself must survive untouched"
         );
         assert_eq!(mode_of(&target), 0o644);
+    }
+
+    /// A symlinked stream path is refused instead of redirecting the append.
+    ///
+    /// The open used to follow the link, so a planted `stream.jsonl` symlink
+    /// wrote the daemon's lines into an arbitrary target and tightened that
+    /// target to `0600`. A legitimate stream file is never a symlink.
+    #[test]
+    fn a_symlinked_log_path_is_refused_without_touching_the_target() {
+        let dir = TempDir::new().expect("temp dir");
+        let target = dir.path().join("elsewhere.log");
+        fs::write(&target, b"seed\n").expect("seed");
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).expect("chmod");
+        let writer = writer_in(&dir);
+        std::os::unix::fs::symlink(&target, writer.path()).expect("symlink");
+
+        let err = writer
+            .write_or_raise(&json!({"k": "v"}))
+            .expect_err("a symlinked stream path must be refused");
+        assert!(err.to_string().contains("is a symlink"), "{err}");
+
+        assert_eq!(fs::read(&target).expect("read target"), b"seed\n");
+        assert_eq!(mode_of(&target), 0o644);
+    }
+
+    /// A dangling stream link must not create its target as a side effect.
+    ///
+    /// `O_CREAT` used to materialize the link target as this process's user.
+    #[test]
+    fn a_dangling_symlinked_log_path_is_refused_without_creating_the_target() {
+        let dir = TempDir::new().expect("temp dir");
+        let writer = writer_in(&dir);
+        let target = dir.path().join("nowhere.log");
+        std::os::unix::fs::symlink(&target, writer.path()).expect("symlink");
+
+        assert!(writer.write_or_raise(&json!({"k": "v"})).is_err());
+        assert!(!target.exists(), "the link target must not be created");
+        assert!(
+            fs::symlink_metadata(writer.path())
+                .expect("link metadata")
+                .file_type()
+                .is_symlink(),
+            "the planted link must survive untouched"
+        );
+    }
+
+    /// A symlinked lock path falls through to an unlocked write.
+    ///
+    /// v1 treats the lock as best effort, so the line still lands; the link
+    /// target must not be followed or created through the lock open.
+    #[test]
+    fn a_symlinked_lock_path_falls_through_to_an_unlocked_write() {
+        let dir = TempDir::new().expect("temp dir");
+        let writer = writer_in(&dir);
+        let lock_target = dir.path().join("elsewhere.lock");
+        std::os::unix::fs::symlink(&lock_target, writer.lock_path()).expect("lock symlink");
+
+        writer.write_or_raise(&json!({"k": "v"})).expect("write");
+        assert_eq!(read_lines(writer.path()), vec![r#"{"k":"v"}"#]);
+        assert!(
+            !lock_target.exists(),
+            "the lock link target must not be created"
+        );
+    }
+
+    /// A FIFO stream path fails closed instead of blocking the writer.
+    ///
+    /// `O_WRONLY|O_APPEND` on a reader-less FIFO blocks in `open(2)` forever,
+    /// which would wedge the writer thread and its state mutex.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_fifo_log_path_fails_closed_instead_of_blocking_the_writer() {
+        let dir = TempDir::new().expect("temp dir");
+        let writer = writer_in(&dir);
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            writer.path(),
+            rustix::fs::FileType::Fifo,
+            Mode::RUSR | Mode::WUSR,
+            0,
+        )
+        .expect("fifo");
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(writer.write_or_raise(&json!({"k": "v"})));
+        });
+        let outcome = receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("a FIFO must not block the append");
+        assert!(outcome.is_err(), "a FIFO stream path must be refused");
     }
 
     /// A rotation that cannot rename reports, and the write still lands.
