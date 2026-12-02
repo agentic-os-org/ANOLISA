@@ -1495,7 +1495,8 @@ async fn cmd_mount(
         // `<skill_dir>/.skill-meta/activation.json` for every loaded
         // skill at startup and populates the resolver. Invalid or
         // missing activation files map to hidden (fail-safe).
-        let resolver = ActiveSkillResolver::new(runtime_roots.physical_source_root().to_path_buf());
+        // Bootstrap and reload both build snapshot paths under the daemon root.
+        let resolver = ActiveSkillResolver::new(daemon_root.clone());
         let skill_names: Vec<String> = if skill_layout == Some(skillfs_fuse::SkillLayout::Hermes) {
             skillfs_fuse::security::enumerate_hermes_skill_ids(&daemon_root)
         } else {
