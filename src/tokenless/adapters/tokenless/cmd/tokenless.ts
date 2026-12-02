@@ -23,7 +23,7 @@
  */
 
 import { spawn } from "node:child_process";
-import { existsSync, realpathSync, statSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -45,13 +45,29 @@ const SHELL_TOOLS = new Set(["shell_command", "powershell"]);
 // than an empty string when a host build omits it: the two hooks must agree.
 const PROCESS_SESSION_ID = `cmd-${process.pid}`;
 
+/** The file name every registration of this mod uses, and the name cmd derives. */
+const MOD_FILE_NAME = "tokenless.ts";
+
+/** The dispatcher's location below an `adapters/tokenless` directory. */
+const HOOK_RUNNER_RELPATH = join("common", "hooks", "run-hook.sh");
+
+/**
+ * The shared dispatcher belonging to an adapter tree's `cmd` directory.
+ *
+ * @param {string} cmdDir absolute `.../adapters/tokenless/cmd`
+ * @returns {string} absolute `.../adapters/tokenless/common/hooks/run-hook.sh`
+ */
+function runnerBeside(cmdDir) {
+  return join(cmdDir, "..", HOOK_RUNNER_RELPATH);
+}
+
 /**
  * The adapter directory this mod was loaded from.
  *
- * cmd hands jiti the symlink path it discovered under ~/.commandcode/mods, so
- * `import.meta.url` is only a starting point: realpathSync walks back to the
+ * When cmd hands jiti the symlink path it discovered under ~/.commandcode/mods,
+ * `import.meta.url` names a real file and realpathSync walks back to the
  * installed adapter tree, where the shared hooks live beside it. Any failure
- * degrades to "" and the FHS candidates below take over.
+ * degrades to "" and the registered-location candidates below take over.
  *
  * @returns {string} absolute directory, or "" when it cannot be determined
  */
@@ -64,6 +80,129 @@ function moduleDir() {
 }
 
 const MODULE_DIR = moduleDir();
+
+/**
+ * The directory `import.meta.url` names, whether or not that file exists.
+ *
+ * cmd 1.93.6 does not hand jiti the link it found. It reads the mod's bytes and
+ * evaluates them under a synthetic filename derived from that link, so
+ * `tokenless.ts` is loaded as `tokenless.load-1.ts` — a path nothing ever
+ * creates. realpathSync therefore throws and MODULE_DIR stays "", but the
+ * synthetic name still sits in the directory the mod was registered in, which
+ * is the one half of the load-time location that survives.
+ *
+ * @returns {string} absolute directory, or "" when it cannot be determined
+ */
+function moduleNameDir() {
+  try {
+    return dirname(fileURLToPath(import.meta.url));
+  } catch {
+    return "";
+  }
+}
+
+const MODULE_NAME_DIR = moduleNameDir();
+
+/**
+ * @returns {string} the home directory cmd resolves `~/.commandcode` from
+ */
+function userHomeDir() {
+  return process.env.HOME && isAbsolute(process.env.HOME) ? process.env.HOME : homedir();
+}
+
+/**
+ * @param {string} entry a configured directory, possibly `~`-relative
+ * @param {string} home absolute home directory
+ * @returns {string} absolute directory, or "" when the entry cannot be resolved
+ */
+function absoluteModsDir(entry, home) {
+  if (isAbsolute(entry)) return entry;
+  if (entry === "~") return home;
+  if (entry.startsWith("~/")) return join(home, entry.slice(2));
+  // A bare relative entry has no defined base in cmd's settings: guess none.
+  return "";
+}
+
+/**
+ * The extra mod directories cmd's own `mods.paths` setting registers.
+ *
+ * Neither TOKENLESS_CMD_MODS_DIR nor COMMANDCODE_HOME reaches the host, so a
+ * link the installer placed outside `~/.commandcode/mods` is only loaded — and
+ * only findable from here — once that directory is listed in the settings file.
+ *
+ * @param {string} cmdHome absolute `~/.commandcode`
+ * @param {string} home absolute home directory
+ * @returns {string[]} absolute directories, empty when unset or unreadable
+ */
+function configuredModsDirs(cmdHome, home) {
+  let settings;
+  try {
+    settings = JSON.parse(readFileSync(join(cmdHome, "settings.json"), "utf8"));
+  } catch {
+    // No settings file, or one this mod may not read: the default mods
+    // directory is still consulted by the caller.
+    return [];
+  }
+  const listed = settings?.["mods.paths"] ?? settings?.mods?.paths;
+  if (!Array.isArray(listed)) return [];
+  const dirs = [];
+  for (const entry of listed) {
+    if (typeof entry !== "string" || !entry) continue;
+    const dir = absoluteModsDir(entry, home);
+    if (dir) dirs.push(dir);
+  }
+  return dirs;
+}
+
+/**
+ * Every directory cmd could have registered this mod in.
+ *
+ * MODULE_NAME_DIR covers a per-session `cmd --mod <dir>/tokenless.ts` too,
+ * because the synthetic name the host evaluates is derived from that very
+ * path. The scanned directories are the fallback for a host that names the
+ * evaluated module after somewhere else entirely.
+ *
+ * @returns {string[]} absolute directories, most specific first, deduplicated
+ */
+function registeredModsDirs() {
+  const dirs = [];
+  const push = (dir) => {
+    if (dir && !dirs.includes(dir)) dirs.push(dir);
+  };
+  push(MODULE_NAME_DIR);
+  const home = userHomeDir();
+  const cmdHome = join(home, ".commandcode");
+  push(join(cmdHome, "mods"));
+  for (const dir of configuredModsDirs(cmdHome, home)) push(dir);
+  return dirs;
+}
+
+/**
+ * The dispatchers reachable from the locations this mod is registered in.
+ *
+ * Each registered `tokenless.ts` links into one installed adapter tree, so
+ * following it finds the hooks that belong to *that* install. Resolving the
+ * runner from the registration rather than from `import.meta.url` is what keeps
+ * a custom `PREFIX` install working: the FHS defaults below know nothing about
+ * it, and silently binding to a second, unrelated Tokenless install — or to no
+ * runner at all — would drop RTK rewriting, compression and every stats record.
+ *
+ * @returns {string[]} candidate run-hook.sh paths, not yet validated
+ */
+function registeredRunnerCandidates() {
+  const candidates = [];
+  for (const dir of registeredModsDirs()) {
+    let installed;
+    try {
+      installed = realpathSync(join(dir, MOD_FILE_NAME));
+    } catch {
+      // Nothing registered here, or the link dangles after a package erase.
+      continue;
+    }
+    candidates.push(runnerBeside(dirname(installed)));
+  }
+  return candidates;
+}
 
 /**
  * @param {string} path
@@ -81,25 +220,28 @@ function isFile(path) {
 /**
  * Locate the shared hook dispatcher.
  *
+ * Explicit overrides come first, then the tree this module resolved from, then
+ * every tree this mod is registered in, then the FHS defaults. The first
+ * candidate that is a readable file wins, so an unresolvable location is
+ * skipped rather than reported.
+ *
  * @returns {string | null} run-hook.sh path, or null when Tokenless is absent
  */
 export function findHookRunner() {
   const adapterDir = process.env.ANOLISA_ADAPTER_DIR;
-  const userHome = process.env.HOME && isAbsolute(process.env.HOME) ? process.env.HOME : homedir();
   const candidates = [
     process.env.TOKENLESS_HOOK_RUNNER,
-    adapterDir ? join(adapterDir, "common", "hooks", "run-hook.sh") : "",
-    MODULE_DIR ? join(MODULE_DIR, "..", "common", "hooks", "run-hook.sh") : "",
+    adapterDir ? join(adapterDir, HOOK_RUNNER_RELPATH) : "",
+    MODULE_DIR ? runnerBeside(MODULE_DIR) : "",
+    ...registeredRunnerCandidates(),
     join(
-      userHome,
+      userHomeDir(),
       ".local",
       "share",
       "anolisa",
       "adapters",
       "tokenless",
-      "common",
-      "hooks",
-      "run-hook.sh",
+      HOOK_RUNNER_RELPATH,
     ),
     "/usr/local/share/anolisa/adapters/tokenless/common/hooks/run-hook.sh",
     "/usr/share/anolisa/adapters/tokenless/common/hooks/run-hook.sh",

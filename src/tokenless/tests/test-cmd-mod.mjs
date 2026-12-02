@@ -11,7 +11,16 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import nodeModule from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -21,11 +30,27 @@ const adapterRoot = join(sandbox, "adapters", "tokenless");
 const runner = join(sandbox, "hook runner.sh");
 const log = join(sandbox, "hooks.log");
 
+const modSource = new URL("../adapters/tokenless/cmd/tokenless.ts", import.meta.url);
+
 /** Load the shipped mod bytes as an ES module and return its namespace. */
 async function loadMod() {
   const staged = join(sandbox, `tokenless-${Date.now()}-${Math.random().toString(36).slice(2)}.mjs`);
-  copyFileSync(new URL("../adapters/tokenless/cmd/tokenless.ts", import.meta.url), staged);
+  copyFileSync(modSource, staged);
   return import(pathToFileURL(staged).href);
+}
+
+/**
+ * Lay out an installed adapter tree, as a custom `PREFIX` install would.
+ *
+ * @param {string} treeRoot the prefix's `adapters/tokenless` directory
+ * @returns {string} the shared run-hook.sh that belongs to it
+ */
+function stageAdapterTree(treeRoot) {
+  mkdirSync(join(treeRoot, "cmd"), { recursive: true });
+  mkdirSync(join(treeRoot, "common", "hooks"), { recursive: true });
+  copyFileSync(modSource, join(treeRoot, "cmd", "tokenless.ts"));
+  copyFileSync(runner, join(treeRoot, "common", "hooks", "run-hook.sh"));
+  return join(treeRoot, "common", "hooks", "run-hook.sh");
 }
 
 writeFileSync(
@@ -129,6 +154,174 @@ try {
     join(adapterRoot, "common", "hooks", "run-hook.sh"),
     "the mod finds the shared runner beside it in the adapter tree",
   );
+
+  // Registering a mod means symlinking it, and creating a symlink needs a
+  // privilege Windows does not grant an unprivileged user, so this block sits
+  // behind the same platform guard as the hook-timeout test below.
+  if (process.platform !== "win32") {
+    // -- hook runner discovery under the host's own load shape -----------------
+    // cmd 1.93.6 does not import the link it discovered. It reads the mod's
+    // bytes and evaluates them with jiti under a synthetic filename derived from
+    // that link, so `tokenless.ts` runs as `tokenless.load-1.ts` — a path nothing
+    // ever creates, which is why `import.meta.url` cannot be realpath'd. The
+    // loader below reproduces exactly that split: source from the installed
+    // link, module identity from a file that does not exist.
+    const syntheticLoader = join(sandbox, "synthetic-mod-loader.mjs");
+    const loaderLog = join(sandbox, "synthetic-load.log");
+    writeFileSync(loaderLog, "");
+    writeFileSync(
+      syntheticLoader,
+      `import { appendFileSync, readFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+
+const source = process.env.TOKENLESS_TEST_MOD_SOURCE;
+const synthetic = pathToFileURL(process.env.TOKENLESS_TEST_SYNTHETIC_PATH).href;
+
+export async function resolve(specifier, context, next) {
+  if (specifier === "tokenless-synthetic") {
+    return { url: synthetic, format: "module", shortCircuit: true };
+  }
+  return next(specifier, context);
+}
+
+export async function load(url, context, next) {
+  if (url === synthetic) {
+    // The identity handed out here is what becomes the module's
+    // \`import.meta.url\`, so record it: the assertions below need proof the
+    // bytes really ran under a filename that does not exist.
+    appendFileSync(process.env.TOKENLESS_TEST_LOADER_LOG, \`\${url}\\n\`);
+    return { format: "module", source: readFileSync(source, "utf8"), shortCircuit: true };
+  }
+  return next(url, context);
+}
+  `,
+    );
+    const syntheticProbe = `
+      import nodeModule from "node:module";
+      import { pathToFileURL } from "node:url";
+      if (typeof nodeModule.register === "function") {
+        nodeModule.register(pathToFileURL(process.env.TOKENLESS_TEST_LOADER));
+      }
+      const placed = await import("tokenless-synthetic");
+      console.log(placed.findHookRunner() ?? "null");
+    `;
+    // `module.register` is the supported seam; the flag is only for a node old
+    // enough to lack it, so one code path covers every version CI runs.
+    const loaderArgs =
+      typeof nodeModule.register === "function"
+        ? []
+        : [`--experimental-loader=${pathToFileURL(syntheticLoader).href}`];
+
+    /**
+     * Evaluate the installed mod under a filename that does not exist and report
+     * the runner it discovers, plus the module identity it was given.
+     *
+     * @param {string} link the registered mod the host would read bytes from
+     * @param {string} syntheticPath the identity the host evaluates them under
+     * @param {Record<string, string>} env HOME and friends for the child
+     * @returns {{ runner: string | null, servedUrl: string }}
+     */
+    function discoverSynthetic(link, syntheticPath, env) {
+      writeFileSync(loaderLog, "");
+      const child = spawnSync(
+        process.execPath,
+        [...loaderArgs, "--input-type=module", "--eval", syntheticProbe],
+        {
+          encoding: "utf8",
+          env: {
+            ...process.env,
+            ...env,
+            TOKENLESS_HOOK_RUNNER: "",
+            ANOLISA_ADAPTER_DIR: "",
+            TOKENLESS_TEST_LOADER: syntheticLoader,
+            TOKENLESS_TEST_LOADER_LOG: loaderLog,
+            TOKENLESS_TEST_MOD_SOURCE: link,
+            TOKENLESS_TEST_SYNTHETIC_PATH: syntheticPath,
+          },
+        },
+      );
+      assert.equal(child.status, 0, child.stderr);
+      return { runner: child.stdout.trim(), servedUrl: readFileSync(loaderLog, "utf8").trim() };
+    }
+
+    // A custom PREFIX install, registered the way install.sh registers it.
+    const prefixRoot = join(sandbox, "custom prefix", "share", "anolisa", "adapters", "tokenless");
+    const prefixRunner = stageAdapterTree(prefixRoot);
+    const prefixHome = join(sandbox, "prefix home");
+    const prefixMods = join(prefixHome, ".commandcode", "mods");
+    mkdirSync(prefixMods, { recursive: true });
+    const prefixLink = join(prefixMods, "tokenless.ts");
+    symlinkSync(join(prefixRoot, "cmd", "tokenless.ts"), prefixLink);
+
+    const syntheticLoad = discoverSynthetic(prefixLink, join(prefixMods, "tokenless.load-1.ts"), {
+      HOME: prefixHome,
+    });
+    assert.equal(
+      syntheticLoad.servedUrl,
+      pathToFileURL(join(prefixMods, "tokenless.load-1.ts")).href,
+      "the probe really evaluated the mod under the host's synthetic filename",
+    );
+    assert.equal(
+      syntheticLoad.runner,
+      prefixRunner,
+      "a custom-PREFIX install keeps its own runner when the host evaluates the mod under a synthetic filename",
+    );
+
+    // The same registration read the way the earlier suites read it: importing
+    // the link itself. Both shapes have to agree, or the fix only moved the bug.
+    const literal = spawnSync(
+      process.execPath,
+      ["--input-type=module", "--eval", `
+        const placed = await import(${JSON.stringify(pathToFileURL(prefixLink).href)});
+        console.log(placed.findHookRunner() ?? "null");
+      `],
+      {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          TOKENLESS_HOOK_RUNNER: "",
+          ANOLISA_ADAPTER_DIR: "",
+          HOME: prefixHome,
+        },
+      },
+    );
+    assert.equal(literal.status, 0, literal.stderr);
+    assert.equal(
+      literal.stdout.trim(),
+      prefixRunner,
+      "importing the registered link resolves the same custom-PREFIX runner",
+    );
+
+    // A host that names the evaluated module after somewhere other than the
+    // registration leaves no usable location in `import.meta.url` at all. The
+    // directories cmd scans are what still tie those bytes to an install, so a
+    // second prefix registered only through `mods.paths` — the documented way to
+    // activate an installer override — must resolve to its own runner too.
+    const listedRoot = join(sandbox, "listed prefix", "share", "anolisa", "adapters", "tokenless");
+    const listedRunner = stageAdapterTree(listedRoot);
+    const listedMods = join(sandbox, "listed mods");
+    mkdirSync(listedMods, { recursive: true });
+    symlinkSync(join(listedRoot, "cmd", "tokenless.ts"), join(listedMods, "tokenless.ts"));
+    const listedHome = join(sandbox, "listed home");
+    mkdirSync(join(listedHome, ".commandcode"), { recursive: true });
+    writeFileSync(
+      join(listedHome, ".commandcode", "settings.json"),
+      `${JSON.stringify({ "mods.paths": [listedMods] })}\n`,
+    );
+    const hostCache = join(sandbox, "host cache");
+    mkdirSync(hostCache, { recursive: true });
+
+    const listedLoad = discoverSynthetic(
+      join(listedMods, "tokenless.ts"),
+      join(hostCache, "tokenless.load-1.ts"),
+      { HOME: listedHome },
+    );
+    assert.equal(
+      listedLoad.runner,
+      listedRunner,
+      "a mod registered through mods.paths resolves its own runner with no load-time path to follow",
+    );
+  }
 
   // -- beforeToolCall: RTK rewrite ------------------------------------------
   process.env.TOKENLESS_TEST_LOG = log;
