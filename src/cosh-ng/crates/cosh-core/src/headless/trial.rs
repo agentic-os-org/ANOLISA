@@ -107,6 +107,7 @@ fn apply_policy(
         engine.trial_access.take().is_some() || engine.trial_identity_provider.is_some();
     let context = context.filter(|context| capable && context.valid());
     let resolved = engine.config.resolve_provider();
+    let control_input = !engine.is_public_headless();
     let oauth = crate::auth::oauth::effective(&engine.config);
     if let crate::auth::oauth::SourceState::Unavailable(error) = oauth {
         engine.oauth_provider = None;
@@ -132,7 +133,7 @@ fn apply_policy(
                 },
             );
         }
-        if let Some(context) = context {
+        if context.is_some() {
             let (generation, domain) = crate::auth::oauth::current_binding(&engine.config)
                 .map_err(|error| error.code())?
                 .ok_or("OAuthLoginRequired")?;
@@ -150,7 +151,7 @@ fn apply_policy(
                 return Err("Cosh.OAuth.GenerationChanged");
             }
             engine.oauth_provider = Some((generation, domain, Arc::clone(&provider)));
-            let (provider, access) = provider_access::wrap(provider, context);
+            let (provider, access) = provider_access::wrap(provider, control_input);
             engine.provider = provider;
             engine.trial_access = Some(access);
             return Ok(Prepared::Trial);
@@ -228,8 +229,7 @@ fn apply_policy(
                 })
             });
             engine.trial_identity_provider = Some((endpoint, Arc::clone(&provider)));
-            let (provider, access) =
-                provider_access::wrap(provider, context.ok_or("ModelNotConfigured")?);
+            let (provider, access) = provider_access::wrap(provider, control_input);
             engine.provider = provider;
             engine.trial_access = Some(access);
             Ok(Prepared::Trial)

@@ -18,6 +18,12 @@ The prompt is one non-empty UTF-8 argument, or `-` to read non-terminal stdin
 through EOF. Input is limited to 1 MiB. A prompt argument does not consume
 stdin.
 
+On eligible Alibaba Cloud ECS instances, Cosh can use the instance identity
+for automatic model access when no provider, endpoint, or credentials are
+configured and automatic access is enabled. A provider configured with
+`auth_source = "ecs_identity"` follows the same eligibility and preference checks.
+See [Automatic model access on ECS](providers.md#automatic-model-access-on-ecs).
+
 ### Without command execution
 
 No tools are granted by default; this suits Q&A, summaries, and design work:
@@ -111,7 +117,9 @@ and cleanup failures; exit `2` is invalid input. The final answer is capped at
 1 MiB. A deployment policy that blocks host execution fails the task with
 `execution_forbidden`.
 Public mode emits only the final result; use `cosh-core --headless` below
-when you need streaming events. Missing credentials return `auth_required`.
+when you need streaming events. Cosh returns `auth_required` when credentials
+are missing and automatic ECS access is unavailable. It also returns
+`auth_required` when ECS access requires activation in OS Console.
 Required user input returns `user_input_required` without sending a control
 request. A tool requiring human approval returns `approval_required` without
 sending a control request or starting later calls in that batch. Failure to

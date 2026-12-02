@@ -9,8 +9,32 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncWriteExt, BufReader, DuplexStream};
 use tokio::sync::mpsc;
 
-use crate::protocol::ecs_trial::TrialIntent;
 use crate::provider::{DispatchState, GenerateEvent, ProviderFailureKind};
+
+#[tokio::test]
+async fn only_control_transport_eof_stops_automatic_access() {
+    for control_input in [true, false] {
+        let (provider, access, inner) =
+            fixture_with_control(vec![events()], Arc::new(|| true), control_input);
+        let mut reader = BufReader::new(&b""[..]).lines();
+        let result = drive(
+            Some(&access),
+            collect(&*provider),
+            &mut reader,
+            &mut std::io::sink(),
+        )
+        .await;
+        if control_input {
+            assert_eq!(result.unwrap_err(), "trial_cancelled");
+            assert_eq!(inner.calls.load(Ordering::SeqCst), 0);
+        } else {
+            assert!(
+                matches!(&result.unwrap()[0], GenerateEvent::TextDelta(text) if text == "answer")
+            );
+            assert_eq!(inner.calls.load(Ordering::SeqCst), 1);
+        }
+    }
+}
 
 enum Reply {
     Events(Vec<GenerateEvent>),
@@ -94,6 +118,39 @@ fn activation() -> ProviderFailure {
         kind: ProviderFailureKind::ActivationRequired,
         dispatch: DispatchState::NotDispatched,
         request_id: None,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn automatic_access_without_control_returns_the_activation_failure() {
+    for code in [
+        "Sysom.ServiceNotActivated",
+        "Sysom.Identity.SysomNotActivated",
+    ] {
+        let failure = ProviderFailure {
+            code: code.into(),
+            ..activation()
+        };
+        let (provider, access, inner) = fixture_with_control(
+            vec![
+                Reply::Events(vec![GenerateEvent::ProviderFailure(failure.clone())]),
+                events(),
+            ],
+            Arc::new(|| true),
+            false,
+        );
+        let mut reader = BufReader::new(&b""[..]).lines();
+        let result = drive(
+            Some(&access),
+            collect(&*provider),
+            &mut reader,
+            &mut std::io::sink(),
+        )
+        .await;
+
+        assert_eq!(result.unwrap_err(), failure.code);
+        assert_eq!(access.failure().as_ref(), Some(&failure));
+        assert_eq!(inner.calls.load(Ordering::SeqCst), 1);
     }
 }
 
@@ -199,24 +256,24 @@ fn events() -> Reply {
         GenerateEvent::MessageEnd,
     ])
 }
-fn context() -> EcsTrialContext {
-    EcsTrialContext {
-        schema_version: 1,
-        shell_session_id: "session".into(),
-        intent: TrialIntent::UserInitiated,
-        auto_use_allowed: true,
-    }
-}
 fn fixture(
     replies: Vec<Reply>,
     preference: Arc<dyn Fn() -> bool + Send + Sync>,
+) -> (Box<dyn ContentGenerator>, Arc<TrialAccess>, Arc<Fixture>) {
+    fixture_with_control(replies, preference, true)
+}
+
+fn fixture_with_control(
+    replies: Vec<Reply>,
+    preference: Arc<dyn Fn() -> bool + Send + Sync>,
+    control_input: bool,
 ) -> (Box<dyn ContentGenerator>, Arc<TrialAccess>, Arc<Fixture>) {
     let inner = Arc::new(Fixture {
         replies: Mutex::new(replies.into()),
         calls: AtomicUsize::new(0),
         dropped: Arc::new(AtomicUsize::new(0)),
     });
-    let (provider, access) = wrap_with_check(inner.clone(), context(), preference);
+    let (provider, access) = wrap_with_check(inner.clone(), control_input, preference);
     (provider, access, inner)
 }
 

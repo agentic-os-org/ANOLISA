@@ -3,14 +3,6 @@ use crate::provider::{DispatchState, ProviderFailure, ProviderFailureKind};
 use std::sync::atomic::AtomicUsize;
 use tokio::io::AsyncWriteExt;
 
-fn context() -> crate::protocol::EcsTrialContext {
-    serde_json::from_value(serde_json::json!({
-        "schema_version":1,"shell_session_id":"core-integration",
-        "intent":"user_initiated","auto_use_allowed":true
-    }))
-    .unwrap()
-}
-
 struct GenerationCapture {
     generation: u64,
     calls: Arc<AtomicUsize>,
@@ -249,7 +241,7 @@ async fn summary_access_failure_stops_before_the_main_question_and_preserves_pro
     let inner: Arc<dyn ContentGenerator> = Arc::new(SummaryRejection {
         calls: calls.clone(),
     });
-    let (provider, access) = provider_access::wrap_with_check(inner, context(), Arc::new(|| true));
+    let (provider, access) = provider_access::wrap_with_check(inner, true, Arc::new(|| true));
     let mut core = CoshCore::new_legacy(config, provider, ToolRegistry::new());
     core.trial_access = Some(access.clone());
     for label in ["first", "second", "third"] {
@@ -346,7 +338,7 @@ async fn interrupt_queued_at_message_end_prevents_the_next_tool_dispatch() {
     let inner: Arc<dyn ContentGenerator> = Arc::new(EndWithInterrupt {
         input: Arc::new(tokio::sync::Mutex::new(client)),
     });
-    let (provider, access) = provider_access::wrap_with_check(inner, context(), Arc::new(|| true));
+    let (provider, access) = provider_access::wrap_with_check(inner, true, Arc::new(|| true));
     let calls = Arc::new(AtomicUsize::new(0));
     let mut tools = ToolRegistry::new();
     tools.register(Box::new(QueuedTool {
@@ -397,7 +389,7 @@ async fn cancelling_summary_uses_the_same_reader_without_a_context_limit_error()
     let inner: Arc<dyn ContentGenerator> = Arc::new(PendingSummary {
         started: started.clone(),
     });
-    let (provider, access) = provider_access::wrap_with_check(inner, context(), Arc::new(|| true));
+    let (provider, access) = provider_access::wrap_with_check(inner, true, Arc::new(|| true));
     let mut core = CoshCore::new_legacy(config, provider, ToolRegistry::new());
     core.trial_access = Some(access);
     for _ in 0..3 {
@@ -481,7 +473,7 @@ async fn cancelling_a_tool_batch_preserves_paired_history_after_session_reload()
     ];
     let inner: Arc<dyn ContentGenerator> =
         Arc::new(crate::provider::mock::MockProvider::new(vec![events]));
-    let (provider, access) = provider_access::wrap_with_check(inner, context(), Arc::new(|| true));
+    let (provider, access) = provider_access::wrap_with_check(inner, true, Arc::new(|| true));
     let first = Arc::new(AtomicUsize::new(0));
     let second = Arc::new(AtomicUsize::new(0));
     let mut tools = ToolRegistry::new();

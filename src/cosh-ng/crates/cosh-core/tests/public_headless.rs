@@ -32,7 +32,19 @@ model = "{model}"
 fn public_command(home: &std::path::Path) -> Command {
     let mut command = common::cosh_core_command(home);
     command.args(["--headless", "--execution-profile=public-headless-v1"]);
-    command.env_remove("COSH_AI_PROVIDER");
+    for variable in [
+        "COSH_AI_PROVIDER",
+        "COSH_SYSOM_ENDPOINT",
+        "COSH_SYSOM_VPC_PROXY_HOST",
+        "OPENAI_BASE_URL",
+        "DASHSCOPE_API_KEY",
+        "OPENAI_API_KEY",
+        "ALIBABA_CLOUD_ACCESS_KEY_ID",
+        "ALIBABA_CLOUD_ACCESS_KEY_SECRET",
+        "ALIBABA_CLOUD_SECURITY_TOKEN",
+    ] {
+        command.env_remove(variable);
+    }
     command.env_remove("COSH_MODEL");
     command.env_remove("COSH_APPROVAL_MODE");
     command.env_remove("COSH_MAX_TURNS");
@@ -114,17 +126,56 @@ fn public_stdin_dash_reads_the_complete_prompt() {
 }
 
 #[test]
-fn public_missing_credentials_return_auth_required() {
+fn public_explicit_provider_intent_with_missing_credentials_returns_auth_required() {
+    for variable in [
+        ("OPENAI_BASE_URL", "http://127.0.0.1:1/v1"),
+        ("OPENAI_API_KEY", ""),
+        ("ALIBABA_CLOUD_ACCESS_KEY_ID", "incomplete-fixture"),
+    ] {
+        let home = tempfile::tempdir().expect("temp home");
+        let output = run_with_env(home.path(), &["--output=json", "hello"], None, &[variable]);
+
+        assert_eq!(output.status.code(), Some(1), "{variable:?}: {output:?}");
+        let result: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("single JSON result");
+        assert_eq!(result["status"], "failed");
+        assert_eq!(result["error_code"], "auth_required");
+        assert_eq!(
+            result["answer"],
+            "the selected provider needs non-interactive credentials"
+        );
+    }
+}
+
+#[test]
+fn public_first_use_respects_disabled_ecs_auto_access() {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
     let home = tempfile::tempdir().expect("temp home");
-    common::cosh_core_command(home.path());
+    let preference_dir = home.path().join(".copilot-shell/cosh");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&preference_dir)
+        .expect("create private preferences directory");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(preference_dir.join("preferences.toml"))
+        .expect("create private preferences file")
+        .write_all(b"version = 1\n[ecs_trial]\nauto_use = false\n")
+        .expect("write preferences");
 
     let output = run(home.path(), &["--output=json", "hello"], None);
-
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     let result: serde_json::Value =
         serde_json::from_slice(&output.stdout).expect("single JSON result");
-    assert_eq!(result["status"], "failed");
     assert_eq!(result["error_code"], "auth_required");
+    assert!(result["answer"]
+        .as_str()
+        .unwrap()
+        .contains("EcsTrialDisabled"));
 }
 
 #[test]
