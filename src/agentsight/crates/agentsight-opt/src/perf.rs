@@ -195,7 +195,7 @@ fn detect_idle_gaps(traj: &AtifTrajectory, threshold: f64) -> Vec<IdleGap> {
                 if crate::trace::strip_system_context(next.message.as_deref().unwrap_or(""))
                     .is_empty()
                 {
-                    break;
+                    continue;
                 }
                 // Next-turn user step: gap measured to its timestamp when
                 // recorded, else to the following agent step's request start.
@@ -442,6 +442,48 @@ mod tests {
 
         assert_eq!(stats.idle_gaps.len(), 1);
         assert!(stats.idle_gaps[0].dur > 100.0);
+    }
+
+    #[test]
+    fn injected_context_user_step_before_human_reply_does_not_drop_idle_gap() {
+        let stats = compute_stats(&traj(
+            r#"[
+            {"step_id":1,"source":"user","timestamp":"2026-07-02T06:30:00.000Z","message":"do something"},
+            {"step_id":2,"source":"agent","timestamp":"2026-07-02T06:30:01.000Z","message":"done"},
+            {"step_id":3,"source":"user","timestamp":"2026-07-02T06:30:02.000Z","message":"<system-reminder>hook context</system-reminder>"},
+            {"step_id":4,"source":"user","timestamp":"2026-07-02T06:32:01.000Z","message":"next task"},
+            {"step_id":5,"source":"agent","timestamp":"2026-07-02T06:32:02.000Z","message":"ok"}
+        ]"#,
+        ))
+        .unwrap();
+
+        assert_eq!(stats.idle_gaps.len(), 1);
+        assert!((stats.idle_gaps[0].dur - 120.0).abs() < 0.01);
+
+        let frag_stats = compute_stats(&traj(
+            r#"[
+            {"step_id":1,"source":"user","timestamp":"2026-07-02T06:30:00.000Z","message":"do something"},
+            {"step_id":2,"source":"agent","timestamp":"2026-07-02T06:30:01.000Z","message":"done"},
+            {"step_id":3,"source":"user","timestamp":"2026-07-02T06:30:02.000Z","message":"<system-reminder>hook context</system-reminder>"},
+            {"step_id":4,"source":"user","timestamp":"2026-07-02T06:30:21.000Z","message":"next task"},
+            {"step_id":5,"source":"agent","timestamp":"2026-07-02T06:30:22.000Z","message":"ok"}
+        ]"#,
+        ))
+        .unwrap();
+        assert!(frag_stats.idle_gaps.is_empty());
+        assert!((frag_stats.frag_idle_secs - 20.0).abs() < 0.01);
+
+        // If only injected context appears before the agent continues, still no idle gap.
+        let no_human = compute_stats(&traj(
+            r#"[
+            {"step_id":1,"source":"user","timestamp":"2026-07-02T06:30:00.000Z","message":"do something"},
+            {"step_id":2,"source":"agent","timestamp":"2026-07-02T06:30:01.000Z","message":"done"},
+            {"step_id":3,"source":"user","timestamp":"2026-07-02T06:32:00.000Z","message":"<system-reminder>hook context</system-reminder>"},
+            {"step_id":4,"source":"agent","timestamp":"2026-07-02T06:32:01.000Z","message":"ok"}
+        ]"#,
+        ))
+        .unwrap();
+        assert!(no_human.idle_gaps.is_empty());
     }
 
     #[test]
