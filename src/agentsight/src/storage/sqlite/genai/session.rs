@@ -416,6 +416,14 @@ impl GenAISqliteStore {
                 // A malformed row with a NULL call_id has no key to map, so
                 // skip it instead of failing every session's turn lookup.
                 let Some(call_id) = call_id else { continue };
+                let tc_ids: Vec<String> = tool_call_ids_json
+                    .as_deref()
+                    .and_then(|json_str| serde_json::from_str::<Vec<String>>(json_str).ok())
+                    .map(|ids| ids.into_iter().filter(|id| !id.is_empty()).collect())
+                    .unwrap_or_default();
+                if call_id.is_empty() && tc_ids.is_empty() {
+                    continue;
+                }
                 turn += 1; // 1-based, and only mapped rows advance it
                 let session_id = sid.to_string();
 
@@ -433,23 +441,16 @@ impl GenAISqliteStore {
                     );
                 }
 
-                // Expand each tool_call_id in the JSON array
-                if let Some(json_str) = tool_call_ids_json {
-                    if let Ok(ids) = serde_json::from_str::<Vec<String>>(&json_str) {
-                        for tc_id in ids {
-                            if tc_id.is_empty() {
-                                continue;
-                            }
-                            result.insert(
-                                tc_id,
-                                ToolCallTurnInfo {
-                                    turn_index: turn,
-                                    session_id: session_id.clone(),
-                                    start_timestamp_ns,
-                                },
-                            );
-                        }
-                    }
+                // Expand each non-empty tool_call_id in the JSON array
+                for tc_id in tc_ids {
+                    result.insert(
+                        tc_id,
+                        ToolCallTurnInfo {
+                            turn_index: turn,
+                            session_id: session_id.clone(),
+                            start_timestamp_ns,
+                        },
+                    );
                 }
             }
         }
