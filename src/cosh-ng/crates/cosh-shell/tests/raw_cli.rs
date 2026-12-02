@@ -71,6 +71,9 @@ mod log_budget;
 #[cfg(target_os = "linux")]
 #[path = "raw_cli/login_probe_containment.rs"]
 mod login_probe_containment;
+#[cfg(target_os = "linux")]
+#[path = "raw_cli/memfd.rs"]
+mod memfd;
 #[path = "raw_cli/memory_hook.rs"]
 mod memory_hook;
 #[path = "raw_cli/mode.rs"]
