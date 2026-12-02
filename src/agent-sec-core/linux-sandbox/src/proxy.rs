@@ -68,7 +68,7 @@ struct ProxyRoutePlan {
 }
 
 pub(crate) fn prepare_host_proxy_route_spec() -> io::Result<String> {
-    let env: HashMap<String, String> = std::env::vars().collect();
+    let env = collect_utf8_environment();
     let plan = plan_proxy_routes(&env);
 
     if plan.routes.is_empty() {
@@ -195,6 +195,14 @@ fn plan_proxy_routes(env: &HashMap<String, String>) -> ProxyRoutePlan {
         routes,
         has_proxy_config,
     }
+}
+
+// `vars()` panics on non-Unicode entries; snapshot through `vars_os()` and skip
+// unreadable ones so an unrelated inherited variable cannot abort planning.
+fn collect_utf8_environment() -> HashMap<String, String> {
+    std::env::vars_os()
+        .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
+        .collect()
 }
 
 fn is_proxy_env_key(key: &str) -> bool {
@@ -656,6 +664,7 @@ mod tests {
     use super::parse_loopback_proxy_endpoint;
     use super::parse_proxy_socket_dir_owner_pid;
     use super::plan_proxy_routes;
+    use super::prepare_host_proxy_route_spec;
     use super::rewrite_proxy_env_value;
     use pretty_assertions::assert_eq;
     use std::collections::HashMap;
@@ -792,5 +801,46 @@ mod tests {
         assert_eq!(dead_dir.exists(), false);
         assert_eq!(alive_dir.exists(), true);
         assert_eq!(unrelated_dir.exists(), true);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn non_utf8_environment_variable_does_not_abort_route_preparation() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        // Clear proxy keys first so planning reaches the fail-closed early
+        // return instead of spawning bridge processes.
+        let saved: Vec<(OsString, OsString)> = std::env::vars_os()
+            .filter(|(key, _)| key.to_str().is_some_and(is_proxy_env_key))
+            .collect();
+        for (key, _) in &saved {
+            // SAFETY: no test in this crate reads these keys concurrently.
+            unsafe { std::env::remove_var(key) };
+        }
+
+        let poison_key = OsString::from("ANOLISA_TEST_NON_UTF8_ENV");
+        let poison_value = OsString::from_vec(vec![0xff, 0xfe, 0x80]);
+        // SAFETY: unique test-only key, restored below.
+        unsafe { std::env::set_var(&poison_key, &poison_value) };
+
+        let result = std::panic::catch_unwind(prepare_host_proxy_route_spec);
+
+        // SAFETY: restoring the test-only mutation.
+        unsafe { std::env::remove_var(&poison_key) };
+        for (key, value) in &saved {
+            unsafe { std::env::set_var(key, value) };
+        }
+
+        let error = result
+            .expect("route preparation must not panic on a non-UTF-8 environment variable")
+            .expect_err("no proxy variables remain, so planning must fail closed");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(
+            error
+                .to_string()
+                .contains("managed proxy mode requires proxy environment variables"),
+            "unexpected error: {error}"
+        );
     }
 }
