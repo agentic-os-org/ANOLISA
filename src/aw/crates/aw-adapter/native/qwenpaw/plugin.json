@@ -1,7 +1,7 @@
 {
   "id": "aw-native",
   "name": "AW tool middleware",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "type": "general",
   "description": "Connect QwenPaw App tool boundaries to AW.",
   "entry": {"backend": "plugin.py"},
