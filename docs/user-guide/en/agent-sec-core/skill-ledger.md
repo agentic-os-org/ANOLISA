@@ -567,6 +567,19 @@ agent-sec-cli skill-ledger decide /path/to/skill --action rollback --version v00
 agent-sec-cli skill-ledger decide /path/to/skill --clear
 ```
 
+Each successful rollback keeps a full copy of the pre-rollback tree under
+`<skill>/.skill-meta/backups/rollback-<64 hex>/` as recovery insurance. List the
+retained copies and remove only the ones you name:
+
+```bash
+agent-sec-cli skill-ledger backups /path/to/skill
+agent-sec-cli skill-ledger backups /path/to/skill --remove rollback-<64 hex>
+```
+
+`--remove` accepts only exact `rollback-<64 hex>` names printed by the listing;
+the copy referenced by a live rollback intent is refused, and removal is
+irreversible.
+
 Note: a hook's `ask` confirmation only lets the current host operation continue — it is not equivalent to a Skill Ledger `allow`. Only `decide` changes the subsequent activation target.
 
 ### Agent-Driven Deep Scan
@@ -771,6 +784,7 @@ contract.
 | `agent-sec-cli skill-ledger status` | Overall security posture (keys, config, Skill health) |
 | `agent-sec-cli skill-ledger status --verbose` | Overall posture including per-Skill detailed results |
 | `agent-sec-cli skill-ledger audit <dir>` | Deep-verify the version chain |
+| `agent-sec-cli skill-ledger backups <dir> [--remove <rollback-name>...]` | List retained rollback backups and delete only the exact names you pass |
 | `agent-sec-cli skill-ledger list-scanners` | List registered scanners |
 | `agent-sec-cli skill-ledger store-status` | Show central store state |
 | `agent-sec-cli skill-ledger store-verify <dir>` | Verify the Skill's ledger chain in the central store |

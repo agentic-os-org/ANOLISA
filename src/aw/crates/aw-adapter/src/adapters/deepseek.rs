@@ -142,12 +142,11 @@ impl Adapter for DeepSeek {
 
     fn normalize(&self, binding: &NativeContext, event: &str, native: &Value) -> Result<Value> {
         if matches!(event, "session.start" | "turn.stop") && native["event"] == event {
-            let seam = if event == "session.start" {
-                "agent/created"
-            } else {
-                "turn/end"
-            };
-            if native["seam"] != seam {
+            if !matches!(
+                (event, native["seam"].as_str()),
+                ("session.start", Some("agent/created" | "bridge/runTask"))
+                    | ("turn.stop", Some("turn/end"))
+            ) {
                 return Err("DeepSeek lifecycle event comes from a different native seam".into());
             }
             return super::lifecycle::normalize(binding, "deepseek-harness", event, native);

@@ -1,4 +1,52 @@
 use super::*;
+
+#[test]
+fn shared_activation_guidance_describes_both_account_sources() {
+    let mut state = InlineState::default();
+    let mut progress = EcsTrialProgress {
+        run_id: "run".into(),
+        flow_id: "flow".into(),
+        revision: 1,
+        phase: "waiting_activation".into(),
+        code: Some("Sysom.Identity.SysomNotActivated".into()),
+        dispatch_state: "not_dispatched".into(),
+        local_terminated: false,
+        resume_allowed: false,
+    };
+    state.auth.ecs_trial.flow = Some(TrialFlow::new(progress.clone()));
+    let mut output = Vec::new();
+    super::super::trial_terminal::redraw(&mut state, &mut output).unwrap();
+    let output = String::from_utf8(output).unwrap();
+    assert!(output.contains("ECS"), "{output}");
+    assert!(
+        output.contains("browser") || output.contains("浏览器"),
+        "{output}"
+    );
+    assert!(output.contains("console.aliyun.com"), "{output}");
+    progress.code = None;
+    state.auth.ecs_trial.flow = Some(TrialFlow::new(progress));
+    state.auth.ecs_trial.signature.clear();
+    let mut output = Vec::new();
+    super::super::trial_terminal::redraw(&mut state, &mut output).unwrap();
+    assert!(String::from_utf8(output).unwrap().contains("ECS"));
+}
+
+#[test]
+fn ecs_shared_activation_error_keeps_the_instance_owner_instruction() {
+    let mut state = InlineState::default();
+    let mut event = progress(1, "waiting_activation");
+    event.code = Some("Sysom.Identity.SysomNotActivated".into());
+    state.auth.ecs_trial.flow = Some(TrialFlow::new(event));
+    let mut output = Vec::new();
+    super::super::trial_terminal::redraw(&mut state, &mut output).unwrap();
+    let output = String::from_utf8(output).unwrap();
+    assert!(output.contains("ECS"), "{output}");
+    assert!(
+        output.contains("owns") || output.contains("所属"),
+        "{output}"
+    );
+    assert!(output.contains("console.aliyun.com"), "{output}");
+}
 use crate::agent::run::test_support::test_active_run_with_id;
 
 #[test]

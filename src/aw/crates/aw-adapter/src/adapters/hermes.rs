@@ -26,16 +26,20 @@ pub(crate) struct Hermes;
 const VERIFIED_GATEWAY: &str = "3b421578588243f920886e6fe79a6faa87ea026e";
 
 pub(super) fn sdk_routes(source: &str) -> aw_core::routes::RouteOptions<'_> {
-    use aw_core::routes::{RouteOptions, SkillCheck, OBSERVED_TOOL_EVENTS};
+    use aw_core::routes::{RouteOptions, SkillCheck};
     RouteOptions {
-        events: OBSERVED_TOOL_EVENTS,
+        events: &["session.start", "tool.before", "tool.after"],
         skill_check: SkillCheck::Unsupported,
         ..super::sdk_tools::sdk_worker_observed(source)
     }
 }
 
 pub(super) fn validate_sdk(capabilities: &Capabilities) -> Result<()> {
-    let allowed = crate::deployment::hermes_gateway_sdk();
+    let mut allowed = crate::deployment::hermes_gateway_sdk();
+    // Workers without the startup observer retain first-tool admission.
+    if !capabilities.events.contains_key("session.start") {
+        allowed.events.remove("session.start");
+    }
     if capabilities.version != allowed.version
         || capabilities.events != allowed.events
         || capabilities.failure_actions != allowed.failure_actions

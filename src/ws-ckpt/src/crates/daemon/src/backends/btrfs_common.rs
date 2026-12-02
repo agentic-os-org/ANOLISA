@@ -11,7 +11,7 @@ use tracing::{debug, error, info, warn};
 use ws_ckpt_common::backend::{CreateAdmissionRefused, DiffError, SnapshotDeleteOutcome};
 use ws_ckpt_common::{ChangeType, DiffEntry};
 
-use crate::util::{proc_mounts_in, unescape_proc_mount};
+use crate::util::proc_mounts_in;
 
 /// init_workspace backup path (#673).
 pub fn backup_path_for(original_path: &str) -> String {
@@ -719,11 +719,11 @@ pub async fn sync_subvolume_deletes(fs_root: &Path, ids: &[u64], timeout: Durati
     }
 }
 
-/// Parse `/proc/mounts` content and return EVERY mount point of the
-/// filesystem containing `path`: longest-prefix match locates the mount
-/// holding `path`, then all mounts sharing that line's device field are
-/// collected (octal escapes decoded, result sorted for deterministic
-/// messages).
+/// Parse `/proc/mounts` content and return EVERY active mount point of the
+/// filesystem containing `path`: longest-prefix match against effective mounts
+/// (last stacked entry per mount point) locates the mount holding `path`, then
+/// all active mounts sharing that entry's device are collected (octal escapes
+/// decoded, result sorted for deterministic messages).
 ///
 /// Collecting the whole device matters because the btrfs cleaner only resets
 /// when the LAST mount of the filesystem goes away: umounting one of
@@ -733,37 +733,20 @@ pub async fn sync_subvolume_deletes(fs_root: &Path, ids: &[u64], timeout: Durati
 /// review P2). Mounts in other namespaces are invisible from here; this is
 /// best-effort by nature.
 fn mount_points_for_device_in(content: &str, path: &Path) -> Vec<PathBuf> {
-    let mut best: Option<(String, PathBuf)> = None;
-    for line in content.lines() {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() < 2 {
-            continue;
-        }
-        let mp = PathBuf::from(unescape_proc_mount(parts[1]));
-        if path == mp || path.starts_with(&mp) {
-            let better = match &best {
-                Some((_, b)) => mp.as_os_str().len() > b.as_os_str().len(),
-                None => true,
-            };
-            if better {
-                best = Some((parts[0].to_string(), mp));
-            }
-        }
-    }
-    let Some((device, _)) = best else {
+    let mounts = proc_mounts_in(content);
+    let Some(device) = mounts
+        .iter()
+        .filter(|m| path == m.mount_point || path.starts_with(&m.mount_point))
+        .max_by_key(|m| m.mount_point.as_os_str().len())
+        .map(|m| m.device.clone())
+    else {
         return Vec::new();
     };
-    let mut all: Vec<PathBuf> = Vec::new();
-    for line in content.lines() {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() < 2 || parts[0] != device {
-            continue;
-        }
-        let mp = PathBuf::from(unescape_proc_mount(parts[1]));
-        if !all.contains(&mp) {
-            all.push(mp);
-        }
-    }
+    let mut all: Vec<PathBuf> = mounts
+        .into_iter()
+        .filter(|m| m.device == device)
+        .map(|m| m.mount_point)
+        .collect();
     all.sort();
     all
 }
@@ -1756,7 +1739,7 @@ pub async fn diff_against_live(
 fn diff_between_snapshots_blocking(snap_from: &Path, snap_to: &Path) -> Result<Vec<DiffEntry>> {
     use std::process::{Command as StdCommand, Stdio};
 
-    let mut sender = StdCommand::new("btrfs")
+    let sender = StdCommand::new("btrfs")
         .args(["send", "--no-data", "-p"])
         .arg(snap_from)
         .arg(snap_to)
@@ -1765,44 +1748,113 @@ fn diff_between_snapshots_blocking(snap_from: &Path, snap_to: &Path) -> Result<V
         .spawn()
         .context("failed to spawn btrfs send")?;
 
-    let sender_stdout = sender
-        .stdout
-        .take()
-        .ok_or_else(|| anyhow::anyhow!("Failed to capture btrfs send stdout"))?;
+    let mut receiver = StdCommand::new("btrfs");
+    receiver.args(["receive", "--dump"]);
+    run_btrfs_diff_pipeline(sender, receiver)
+}
 
-    // Take sender's stderr before passing stdout to receiver, so we can
-    // read the correct error stream when btrfs send fails.
-    let sender_stderr = sender
-        .stderr
-        .take()
-        .ok_or_else(|| anyhow::anyhow!("Failed to capture btrfs send stderr"))?;
+fn run_btrfs_diff_pipeline(
+    mut sender: std::process::Child,
+    mut receiver: std::process::Command,
+) -> Result<Vec<DiffEntry>> {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    let Some(sender_stdout) = sender.stdout.take() else {
+        terminate_and_reap(&mut sender);
+        bail!("Failed to capture btrfs send stdout");
+    };
+    let Some(mut sender_stderr) = sender.stderr.take() else {
+        terminate_and_reap(&mut sender);
+        bail!("Failed to capture btrfs send stderr");
+    };
+
+    // Drain diagnostics concurrently: a full stderr pipe otherwise prevents
+    // send from closing its stdout, so receive can never reach EOF.
+    const MAX_SEND_DIAGNOSTIC_BYTES: u64 = 64 * 1024;
+    let diagnostic_reader = std::thread::Builder::new().spawn(move || {
+        let mut bytes = Vec::new();
+        sender_stderr
+            .by_ref()
+            .take(MAX_SEND_DIAGNOSTIC_BYTES)
+            .read_to_end(&mut bytes)?;
+        let discarded = std::io::copy(&mut sender_stderr, &mut std::io::sink())?;
+        Ok::<_, std::io::Error>((bytes, discarded > 0))
+    });
+    let diagnostic_reader = match diagnostic_reader {
+        Ok(reader) => reader,
+        Err(err) => {
+            terminate_and_reap(&mut sender);
+            return Err(err).context("failed to start btrfs send diagnostic reader");
+        }
+    };
 
     // std::process::ChildStdout implements Into<Stdio>, keeping the fd in blocking mode
-    let receiver_output = StdCommand::new("btrfs")
-        .args(["receive", "--dump"])
+    let receiver_output = receiver
         .stdin(sender_stdout)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
-        .context("failed to run btrfs receive --dump")?;
+        .output();
 
-    let sender_status = sender.wait().context("failed to wait for btrfs send")?;
+    let receiver_output = match receiver_output {
+        Ok(output) => output,
+        Err(err) => {
+            terminate_and_reap(&mut sender);
+            let _ = diagnostic_reader.join();
+            return Err(err).context("failed to run btrfs receive --dump");
+        }
+    };
 
-    if !sender_status.success() {
-        let mut err_msg = String::new();
-        use std::io::Read;
-        let _ = std::io::BufReader::new(sender_stderr).read_to_string(&mut err_msg);
-        error!("btrfs send failed (exit={}): {}", sender_status, err_msg);
-        bail!("btrfs send failed: {}", err_msg.trim());
+    // A failing receiver will no longer consume the stream. Do not wait for
+    // a sender that may still be running or blocked on that stream.
+    if !receiver_output.status.success() {
+        let _ = sender.kill();
     }
+
+    let sender_status = match sender.wait() {
+        Ok(status) => status,
+        Err(err) => {
+            terminate_and_reap(&mut sender);
+            let _ = diagnostic_reader.join();
+            return Err(err).context("failed to wait for btrfs send");
+        }
+    };
+    let (sender_stderr, truncated) = diagnostic_reader
+        .join()
+        .map_err(|_| anyhow::anyhow!("btrfs send diagnostic reader panicked"))?
+        .context("failed to read btrfs send diagnostics")?;
+    let sender_stderr = String::from_utf8_lossy(&sender_stderr);
+    let sender_message = sender_stderr.trim();
+    let truncation_note = if truncated { " [truncated]" } else { "" };
 
     if !receiver_output.status.success() {
         let stderr = String::from_utf8_lossy(&receiver_output.stderr);
         error!("btrfs receive --dump failed: {}", stderr);
+        if !sender_message.is_empty() {
+            bail!(
+                "btrfs receive --dump failed: {}; btrfs send diagnostics: {}{}",
+                stderr.trim(),
+                sender_message,
+                truncation_note
+            );
+        }
         bail!("btrfs receive --dump failed: {}", stderr.trim());
     }
 
+    if !sender_status.success() {
+        error!(
+            "btrfs send failed (exit={}): {}",
+            sender_status, sender_stderr
+        );
+        bail!("btrfs send failed: {}{}", sender_message, truncation_note);
+    }
+
     parse_btrfs_diff_bytes(&receiver_output.stdout)
+}
+
+fn terminate_and_reap(child: &mut std::process::Child) {
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn parse_btrfs_diff_bytes(output: &[u8]) -> Result<Vec<DiffEntry>> {
@@ -2494,6 +2546,29 @@ pub async fn warmup_snapshot_metadata(snap_path: &Path) {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn diff_pipeline_reaps_sender_when_receiver_cannot_start() {
+        use std::process::{Command, Stdio};
+
+        let mut command = Command::new("/bin/sleep");
+        let sender = command
+            .arg("20")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start fake sender");
+        let pid = sender.id();
+        let dir = tempfile::tempdir().expect("create temporary directory");
+        let receiver = Command::new(dir.path().join("missing-receiver"));
+        let error =
+            run_btrfs_diff_pipeline(sender, receiver).expect_err("receiver spawn must fail");
+        assert!(error.to_string().contains("failed to run btrfs receive"));
+        assert!(
+            !Path::new("/proc").join(pid.to_string()).exists(),
+            "sender must be reaped before returning"
+        );
+    }
 
     #[tokio::test]
     async fn auto_selection_skips_live_invalid_candidates_and_stops_at_first_valid() {
@@ -4529,6 +4604,62 @@ proc /proc proc rw 0 0
     fn mount_points_garbage_lines_skipped() {
         assert!(mount_points_for_device_in("", Path::new("/a")).is_empty());
         assert!(mount_points_for_device_in("oneword\n", Path::new("/a")).is_empty());
+    }
+
+    #[test]
+    fn mount_points_stacked_root_prefers_effective_mount() {
+        let mounts = "\
+rootfs / rootfs rw 0 0
+/dev/vda1 / btrfs rw,relatime 0 0
+/dev/vda1 /var/lib/ws-ckpt btrfs rw,relatime 0 0
+";
+        assert_eq!(
+            mount_points_for_device_in(mounts, Path::new("/etc/hosts")),
+            vec![PathBuf::from("/"), PathBuf::from("/var/lib/ws-ckpt")]
+        );
+    }
+
+    #[test]
+    fn mount_points_stacked_mount_ignores_obscured_device() {
+        let mounts = "\
+/dev/loop0 /mnt/btrfs btrfs rw,relatime 0 0
+/dev/loop0 /mnt/btrfs-alt btrfs rw,subvol=other 0 0
+/dev/loop1 /mnt/btrfs btrfs rw,relatime 0 0
+";
+        // Topmost mount at /mnt/btrfs is /dev/loop1, not buried /dev/loop0.
+        assert_eq!(
+            mount_points_for_device_in(mounts, Path::new("/mnt/btrfs/ws-ckpt-data")),
+            vec![PathBuf::from("/mnt/btrfs")]
+        );
+        // Active mount of /dev/loop0 is only /mnt/btrfs-alt; obscured /mnt/btrfs is excluded.
+        assert_eq!(
+            mount_points_for_device_in(mounts, Path::new("/mnt/btrfs-alt/ws-ckpt-data")),
+            vec![PathBuf::from("/mnt/btrfs-alt")]
+        );
+    }
+
+    #[test]
+    fn mount_points_root_and_prefix_edge_cases() {
+        let mounts = "\
+/dev/sda1 / ext4 rw 0 0
+/dev/loop0 /mnt/ws btrfs rw 0 0
+";
+        assert_eq!(
+            mount_points_for_device_in(mounts, Path::new("/mnt/ws2/data")),
+            vec![PathBuf::from("/")]
+        );
+        assert_eq!(
+            mount_points_for_device_in(mounts, Path::new("/a")),
+            vec![PathBuf::from("/")]
+        );
+        assert_eq!(
+            mount_points_for_device_in(mounts, Path::new("/")),
+            vec![PathBuf::from("/")]
+        );
+        assert_eq!(
+            mount_points_for_device_in(mounts, Path::new("/mnt/ws/")),
+            vec![PathBuf::from("/mnt/ws")]
+        );
     }
 
     // ── Recovery guidance phrasing (#3053 review P1-a / P2) ──

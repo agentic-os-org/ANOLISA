@@ -1,4 +1,7 @@
+import pytest
+from agent_sec_cli.code_scanner.errors import ErrRuleValidation
 from agent_sec_cli.code_scanner.models import Language, Severity
+from agent_sec_cli.code_scanner.rules import rule_loader
 from agent_sec_cli.code_scanner.rules.rule_loader import load_rules
 
 
@@ -43,3 +46,36 @@ def test_shell_recursive_delete_rule_exists() -> None:
     rules = load_rules(Language.BASH)
     rule_ids = {r.rule_id for r in rules}
     assert "shell-recursive-delete" in rule_ids
+
+
+def _write_bash_rule(tmp_path, name: str, text: str) -> None:
+    lang_dir = tmp_path / "bash"
+    lang_dir.mkdir(exist_ok=True)
+    (lang_dir / name).write_text(text, encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("name", "content"),
+    [
+        ("missing-regex.yaml", "rule_id: x\n"),
+        ("list-rule.yaml", "- rule_id: x\n"),
+        ("scalar-rule.yaml", "just-a-string\n"),
+        ("null-regex.yaml", "rule_id: x\nregex: ~\n"),
+        ("numeric-regex.yaml", "rule_id: x\nregex: 42\n"),
+    ],
+)
+def test_malformed_rule_raises_typed_error(
+    tmp_path, monkeypatch, name, content
+) -> None:
+    """Malformed shapes must surface ErrRuleValidation, not raw interpreter errors."""
+    _write_bash_rule(tmp_path, name, content)
+    monkeypatch.setattr(rule_loader, "_RULES_DIR", tmp_path)
+    with pytest.raises(ErrRuleValidation, match=name.removesuffix(".yaml")):
+        rule_loader.load_rules(Language.BASH)
+
+
+def test_empty_rule_file_is_skipped(tmp_path, monkeypatch) -> None:
+    """An empty file still yields no rule instead of a validation error."""
+    _write_bash_rule(tmp_path, "empty.yaml", "")
+    monkeypatch.setattr(rule_loader, "_RULES_DIR", tmp_path)
+    assert rule_loader.load_rules(Language.BASH) == []

@@ -162,11 +162,11 @@ Provider 的精确私有配置一致。成功返回已检查的步骤；不返�
 | `session.start`、`session.end`：`observe` | Provider 与 Adapter 均支持时通过；拒绝阻断、改写、启用态工具选择器和原始 native-hook 步骤 |
 | `input.submit`：`observe`、`block` | Provider 与 Adapter 均支持时通过；拒绝工具选择器和原始 native-hook 步骤 |
 | `turn.stop`：`observe`、`block` | Provider 与 Adapter 均支持时通过；拒绝改写、启用态工具选择器和原始 native-hook 步骤 |
-| `tool.before`：`observe`、`block`、`replace_input` | 所选操作和 Adapter 均支持全部请求效果时通过 |
+| `tool.before`：`observe`、`block`、`ask`、`replace_input` | 所选操作和 Adapter 均支持全部请求效果时通过 |
 | `tool.after`：`observe` | 双方均支持时通过 |
 | `tool.after`：`replace_result` | 单个结构化步骤与可信文本替换能力 |
 | `security.violation`：`observe`、`block` | Provider 与 Adapter 均支持时用于 DeepSeek Harness 最终结果边界 |
-| `ask`、生命周期阻断、`tool.after` 阻断 | 拒绝 |
+| 生命周期阻断、`tool.after` 阻断 | 拒绝 |
 | 启用 Adapter 不支持的事件 | 拒绝，`required: false` 也不例外 |
 | `events.tool.before.guard` 配置字段 | 运行时准入拒绝；工具执行前的检查配置在 `tool.before` 步骤中 |
 | 事件与步骤的 `match.tools` | 工具事件（`tool.before`、`tool.after`、`security.violation`）接受；Host 仅调用同时匹配两层选择器的工具 |
@@ -190,8 +190,11 @@ Provider 仍须在运行时选择工具之前提供发现证据和精确的配�
 Provider 只接收选中的调用，负责私有的输入提取和后端策略。
 
 原生拒绝和待确认权限请求优先于中立或跳过结果；不受支持的参数改写仍被拒绝。
-Provider 结果不授予原生权限。`permission.request` 保留为词汇，AW 尚未实现
-对应的交互审批。
+Provider 结果不授予原生权限。`permission.request` 携带逻辑工具及值为 null 的 `result`，
+可声明 `observe`、`block` 或 `ask`。准入的 `ask` 效果可携带 `reason_code`、
+`text` 与 `requested_permissions`（最多 16 类，每类最多 32 个互异字符串，每项不超过
+512 个字符）。决策操作也可返回 `decision: "ask"`，说明字段名为 `reason`。
+未准入 `ask` 时，该决定以 `provider_decision_approval_required` 阻断调用。
 
 `aw-host` 在本地执行时落实超时、事件预算和输出限制。离线准入本身无法落实耗时
 限制、进程回收、原生调度或失败处理。因此，准入通过只是建立可运行原生绑定的

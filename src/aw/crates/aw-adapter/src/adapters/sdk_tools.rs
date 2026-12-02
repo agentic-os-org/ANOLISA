@@ -79,6 +79,7 @@ fn sdk_worker_explicit(source_id: &str) -> RouteOptions<'_> {
 fn semantic_sdk(source_id: &str) -> RouteOptions<'_> {
     RouteOptions {
         events: super::lifecycle::SEMANTIC_SDK,
+        include_tool_selectors: true,
         include_replace_input: true,
         ..sdk_worker_observed(source_id)
     }
@@ -184,10 +185,10 @@ const RESIDENT_DIALECTS: &[ResidentDialect] = &[
     },
     ResidentDialect {
         adapter: "codex",
-        entrypoint: None,
-        options: None,
+        entrypoint: Some("gateway-worker"),
+        options: Some(super::codex::sdk_routes),
         project_after_validation: false,
-        validate: None,
+        validate: Some(super::codex::validate_sdk),
         budget_errors: SDK_BUDGET_ERRORS,
     },
     ResidentDialect {

@@ -1,12 +1,16 @@
+use std::collections::BTreeSet;
+use std::ffi::{CStr, CString, OsStr};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path};
 
 use nix::dir::Dir;
 use nix::fcntl::{openat, AtFlags, Flock, FlockArg, OFlag};
 use nix::sys::stat::{fstat, fstatat, FileStat, Mode, SFlag};
+use nix::unistd::{unlinkat, UnlinkatFlags};
 
 fn directory_flags() -> OFlag {
     OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC
@@ -88,7 +92,8 @@ pub(super) fn admit(
     if total > cap {
         return Err(full());
     }
-    let root = open_root(root)?;
+    let root_path = root;
+    let root = open_root(root_path)?;
     let v1 = child_directory(&root, c"v1")?;
     let lock_stat = fstatat(
         Some(v1.as_raw_fd()),
@@ -115,7 +120,11 @@ pub(super) fn admit(
         inspect(&mut inspected)?;
         let mut directory = Dir::openat(Some(segments_fd), name, directory_flags(), Mode::empty())?;
         validate(&fstat(directory.as_raw_fd())?, SFlag::S_IFDIR)?;
+        let directory_path = root_path
+            .join("v1/segments")
+            .join(OsStr::from_bytes(name.to_bytes()));
         let directory_fd = directory.as_raw_fd();
+        let mut recovered_aliases = BTreeSet::new();
         for entry in directory.iter() {
             let entry = entry?;
             let name = entry.file_name();
@@ -127,8 +136,17 @@ pub(super) fn admit(
             if !bytes.ends_with(b".jsonl") && !bytes.ends_with(b".jsonl.active") {
                 continue;
             }
-            let stat = fstatat(Some(directory_fd), name, AtFlags::AT_SYMLINK_NOFOLLOW)?;
-            validate(&stat, SFlag::S_IFREG)?;
+            let stat = match fstatat(Some(directory_fd), name, AtFlags::AT_SYMLINK_NOFOLLOW) {
+                Err(nix::errno::Errno::ENOENT) if recovered_aliases.remove(bytes) => continue,
+                result => result?,
+            };
+            let recovered_closed = stat.st_nlink == 2 && bytes.ends_with(b".jsonl");
+            let Some(stat) = recover_close_alias(directory_fd, &directory_path, name, stat)? else {
+                continue;
+            };
+            if recovered_closed {
+                recovered_aliases.insert([bytes, b".active"].concat());
+            }
             counted_active |= same_file(&stat, &active_stat);
             total = total.checked_add(stat.st_size as u64).ok_or_else(full)?;
             if total > cap {
@@ -140,6 +158,57 @@ pub(super) fn admit(
         return Err(unsafe_entry());
     }
     Ok(())
+}
+
+fn recover_close_alias(
+    directory_fd: std::os::fd::RawFd,
+    path: &Path,
+    name: &CStr,
+    stat: FileStat,
+) -> io::Result<Option<FileStat>> {
+    if stat.st_nlink == 1 {
+        validate(&stat, SFlag::S_IFREG)?;
+        return Ok(Some(stat));
+    }
+    validate_private(&stat, SFlag::S_IFREG)?;
+    if stat.st_nlink != 2 {
+        return Err(unsafe_entry());
+    }
+    let closed_bytes = name
+        .to_bytes()
+        .strip_suffix(b".active")
+        .unwrap_or(name.to_bytes());
+    let closed = CString::new(closed_bytes).map_err(|_| unsafe_entry())?;
+    let active = CString::new([closed_bytes, b".active"].concat()).map_err(|_| unsafe_entry())?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK | nix::libc::O_CLOEXEC)
+        .open(path.join(OsStr::from_bytes(closed_bytes)))?;
+    let locked = Flock::lock(file, FlockArg::LockExclusiveNonblock)
+        .map_err(|(_, error)| io::Error::from_raw_os_error(error as i32))?;
+    let held = fstat(locked.as_raw_fd())?;
+    validate_private(&held, SFlag::S_IFREG)?;
+    if !same_file(&stat, &held) || held.st_nlink != 2 {
+        return Err(unsafe_entry());
+    }
+    for alias in [&closed, &active] {
+        let current = fstatat(
+            Some(directory_fd),
+            alias.as_c_str(),
+            AtFlags::AT_SYMLINK_NOFOLLOW,
+        )?;
+        if !same_file(&held, &current) || current.st_nlink != 2 {
+            return Err(unsafe_entry());
+        }
+    }
+    unlinkat(
+        Some(directory_fd),
+        active.as_c_str(),
+        UnlinkatFlags::NoRemoveDir,
+    )?;
+    let closed_stat = fstat(locked.as_raw_fd())?;
+    validate(&closed_stat, SFlag::S_IFREG)?;
+    Ok((name == closed.as_c_str()).then_some(closed_stat))
 }
 
 fn inspect(count: &mut usize) -> io::Result<()> {
@@ -155,10 +224,17 @@ fn same_file(left: &FileStat, right: &FileStat) -> bool {
 }
 
 fn validate(stat: &FileStat, kind: SFlag) -> io::Result<()> {
+    validate_private(stat, kind)?;
+    if kind == SFlag::S_IFREG && stat.st_nlink != 1 {
+        return Err(unsafe_entry());
+    }
+    Ok(())
+}
+
+fn validate_private(stat: &FileStat, kind: SFlag) -> io::Result<()> {
     if SFlag::from_bits_truncate(stat.st_mode) != kind
         || stat.st_uid != nix::unistd::Uid::effective().as_raw()
         || stat.st_mode & 0o077 != 0
-        || (kind == SFlag::S_IFREG && stat.st_nlink != 1)
         || stat.st_size < 0
     {
         return Err(unsafe_entry());

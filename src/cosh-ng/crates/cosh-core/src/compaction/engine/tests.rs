@@ -34,6 +34,111 @@ fn summary_provider() -> MockProvider {
 }
 
 #[tokio::test]
+async fn persisted_oauth_history_never_compacts_under_a_different_source() {
+    struct Capture(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+    #[async_trait::async_trait]
+    impl crate::provider::ContentGenerator for Capture {
+        async fn generate(
+            &self,
+            _: &[Message],
+            _: &[crate::provider::ToolDeclaration],
+            _: &crate::provider::GenerateConfig,
+        ) -> Result<crate::provider::GenerateStream, String> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Box::pin(futures::stream::iter([
+                crate::provider::GenerateEvent::TextDelta("summary".into()),
+                crate::provider::GenerateEvent::MessageEnd,
+            ])))
+        }
+        fn cancel(&self) {}
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let oauth_directory = tempfile::tempdir().unwrap();
+    let store = store(&directory);
+    let mut session = persisted(&store, 4);
+    session.auth_generation = Some(1);
+    store.persist(&mut session).unwrap();
+    let before = std::fs::read(store.session_file(&session.session_id)).unwrap();
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let provider = Capture(calls.clone());
+    crate::auth::oauth::TEST_CONFIG_DIR.scope(oauth_directory.path().to_path_buf(), async {
+        let result = compact(&store, &session, &provider, &CoreConfig::default()).await;
+        assert!(matches!(result, Err(CompactionError::Access(failure)) if failure.code == "Cosh.OAuth.GenerationChanged"));
+    }).await;
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(
+        std::fs::read(store.session_file(&session.session_id)).unwrap(),
+        before
+    );
+}
+
+#[tokio::test]
+async fn same_generation_history_from_another_domain_never_starts_summary() {
+    use crate::provider::sysom::oauth::contract::OAuthError;
+    use crate::provider::sysom::oauth::store::{OAuthSecretBackend, OAuthStore};
+    use std::sync::Arc;
+    struct MemoryBackend;
+    impl OAuthSecretBackend for MemoryBackend {
+        fn set(&self, _: &str, _: &str) -> Result<(), OAuthError> {
+            Ok(())
+        }
+        fn get(&self, _: &str) -> Result<Option<String>, OAuthError> {
+            Ok(Some("synthetic-refresh".into()))
+        }
+        fn delete(&self, _: &str) -> Result<(), OAuthError> {
+            Ok(())
+        }
+    }
+    struct Capture(Arc<std::sync::atomic::AtomicUsize>);
+    #[async_trait::async_trait]
+    impl crate::provider::ContentGenerator for Capture {
+        async fn generate(
+            &self,
+            _: &[Message],
+            _: &[crate::provider::ToolDeclaration],
+            _: &crate::provider::GenerateConfig,
+        ) -> Result<crate::provider::GenerateStream, String> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err("unexpected summary send".into())
+        }
+        fn cancel(&self) {}
+        fn auth_generation(&self) -> Option<u64> {
+            Some(1)
+        }
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let oauth_directory = tempfile::tempdir().unwrap();
+    let backend = Arc::new(MemoryBackend);
+    let oauth = OAuthStore::new(oauth_directory.path(), backend.clone());
+    let client_id =
+        crate::provider::sysom::oauth::contract::expected_client_id().unwrap_or("fixture-app");
+    oauth
+        .commit_login(
+            &oauth.read_state().unwrap(),
+            client_id,
+            "synthetic-refresh",
+            None,
+        )
+        .unwrap();
+    let store = store(&directory);
+    let mut session = persisted(&store, 4);
+    session.auth_generation = Some(1);
+    session.auth_domain = Some("other-domain".into());
+    store.persist(&mut session).unwrap();
+    let before = std::fs::read(store.session_file(&session.session_id)).unwrap();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    crate::auth::oauth::TEST_CONFIG_DIR.scope(oauth_directory.path().to_path_buf(), crate::auth::oauth::TEST_BACKEND.scope(backend, async {
+        let result = compact(&store, &session, &Capture(calls.clone()), &CoreConfig::default()).await;
+        assert!(matches!(result, Err(CompactionError::Access(failure)) if failure.code == "Cosh.OAuth.GenerationChanged"));
+    })).await;
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(
+        std::fs::read(store.session_file(&session.session_id)).unwrap(),
+        before
+    );
+}
+
+#[tokio::test]
 async fn standalone_compaction_cannot_start_ecs_identity_access() {
     use crate::provider::DispatchState;
     use clap::Parser;

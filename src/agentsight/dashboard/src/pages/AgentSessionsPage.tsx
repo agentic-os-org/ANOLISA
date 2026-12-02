@@ -104,7 +104,7 @@ export const AgentSessionsPage: React.FC = () => {
       // Collected logs remain usable when the independent GenAI store fails.
       const [ebpf, logs] = await Promise.allSettled([
         fetchSessions(startNs, endNs),
-        fetchTrajectories(),
+        fetchTrajectories(1000, startNs, endNs),
       ]);
       if (requestId !== loadRequestIdRef.current) return;
       setMerged(mergeSessions(
@@ -144,9 +144,9 @@ export const AgentSessionsPage: React.FC = () => {
 
   // Candidate pool shared by the debounce effect and the `filtered` memo:
   // sessions within the selected time range, source, and agent filters.
-  // /api/trajectories has no time-range support, so log-collected sessions
-  // must be pruned client-side to honour the selected range; otherwise the
-  // list appears unchanged when switching presets.
+  // The API filters log collection by effective activity before its row cap.
+  // Keep the client-side check as the final guard for merged live rows and a
+  // clock moving between request construction and filtering.
   const base = useMemo(() => {
     const rangeStartMs = Date.now() - rangeMs;
     return merged.filter((s) => {

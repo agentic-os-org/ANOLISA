@@ -9,6 +9,7 @@ mode, path = sys.argv[1:]
 reply = {"api_version": request["api_version"], "request_id": request["request_id"], "status": "ok"}
 if request["method"] == "describe":
     reply["operations"] = [
+        {"name": "lifecycle", "events": ["session.start", "turn.stop", "session.end"], "effects": ["observe"]},
         {"name": "scan_prompt", "events": ["input.submit"], "effects": ["observe", "block"]},
         {"name": "scan", "events": ["tool.before"], "effects": ["observe", "block"]},
         {"name": "retry", "events": ["tool.before"], "effects": ["observe", "block"]},
@@ -18,7 +19,7 @@ elif request["method"] == "invoke":
     with Path(path).open("a") as stream:
         stream.write(json.dumps(request) + "\n")
     op = request["operation"]
-    command = request["event"]["tool"]["input"].get("command", "") if op != "scan_prompt" else ""
+    command = request["event"]["tool"]["input"].get("command", "") if op in ("scan", "retry", "record") else ""
     if mode == "offline" or (mode in ("after-failure", "replace-failure") and op == "record"):
         sys.exit(1)
     reply["input_digest"] = request["input_digest"]
@@ -38,6 +39,8 @@ elif request["method"] == "invoke":
         if mode == "replace-parallel":
             text = "AW_REDACTED_" + request["event"]["tool"]["call_id"][-1].upper()
         reply["effects"] = [{"type": "replace_result", "text": text}]
+    if op == "record" and mode == "observe-gateway" and "AW_SCAN_UNAVAILABLE" in str(request["event"]["tool"]["result"]):
+        sys.exit(1)
     if op == "record" and mode == "replace-gateway":
         text = request["event"]["tool"]["result_projection"]["text"]
         if "AW_SCAN_UNAVAILABLE" in text:

@@ -520,6 +520,62 @@ fn malformed_unreadable_and_dangling_views_preserve_source_evidence() {
 }
 
 #[test]
+fn parent_traversal_requires_directory_search_permission() {
+    use std::os::unix::process::CommandExt;
+
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let root = temp.path();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o755)).unwrap();
+    let source = root.join("source");
+    skill(&source, "demo", VALID);
+    let directory = root.join("directory");
+    fs::create_dir(&directory).unwrap();
+    let direct = directory.join("../new-mount");
+    let alias = root.join("alias");
+    symlink("directory/../new-mount", &alias).unwrap();
+
+    for (mode, expected_exit) in [(0o000, 1), (0o111, 0)] {
+        fs::set_permissions(&directory, fs::Permissions::from_mode(mode)).unwrap();
+        for mountpoint in [&direct, &alias] {
+            let config = config_at(root, mountpoint, std::slice::from_ref(&source));
+            let mut explain = command(root);
+            // SAFETY: geteuid reads the effective uid without taking pointers.
+            if unsafe { libc::geteuid() } == 0 {
+                explain.uid(65534).gid(65534);
+            }
+            let output = explain
+                .arg("explain")
+                .arg("--config")
+                .arg(config)
+                .args(["--format", "json"])
+                .output()
+                .unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(expected_exit),
+                "mode={mode:o}, path={}: stdout={} stderr={}",
+                mountpoint.display(),
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+            if expected_exit == 1 {
+                let blocker = result["blocker"].as_str().expect("validation error");
+                assert!(blocker.contains("cannot resolve mountpoint"), "{blocker}");
+                assert!(blocker.contains("Permission denied"), "{blocker}");
+            } else {
+                let resolved = root.canonicalize().unwrap().join("new-mount");
+                assert_eq!(result["mountpoint"], json!(resolved));
+            }
+        }
+    }
+    // Restore search+read permission so TempDir's cleanup (remove_dir_all,
+    // which opens dirs O_RDONLY) can delete `directory` on non-root runs.
+    // Otherwise the final 0o111 mode makes cleanup fail silently and leaks /tmp.
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
 fn permission_denied_views_are_not_absent() {
     use std::os::unix::process::CommandExt;
 
@@ -1050,7 +1106,23 @@ fn explicit_log_file_keeps_json_stdout_clean_without_ops_telemetry() {
         &["--log-file", log.to_str().unwrap()],
         0,
     );
+    assert!(fs::metadata(&log).unwrap().len() > 0);
     assert!(!temp.path().join("ops.jsonl").exists());
+}
+
+#[test]
+fn symlink_process_log_falls_back_to_stderr() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source");
+    skill(&source, "demo", VALID);
+    let config = config(temp.path(), &[source]);
+    let log = temp.path().join("process.log");
+    symlink("new.log", &log).unwrap();
+
+    let output = invoke(temp.path(), &config, &["--log-file", log.to_str().unwrap()]);
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("falling back to stderr"));
+    assert!(!temp.path().join("new.log").exists());
 }
 
 #[test]

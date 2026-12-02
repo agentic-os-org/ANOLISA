@@ -9,7 +9,20 @@ AW 在每个事件的单个命令 Hook 内依次执行已配置的 Provider 步�
 将 [sec-core 示例](../../../../../src/aw/crates/aw-service/examples/aw.codex-security.yaml)
 作为一份 `aw.yaml`，覆盖提示词、工具输入和工具输出检查。填写 Codex、sec-core Provider、
 CLI 和正在运行的 sec-core socket 的绝对路径。
-先单独安装并登录 Codex。从 `aw.yaml` 所在目录运行：
+先安装并登录 Codex。示例中的输出策略在 Codex 0.166.0 上需要固定的直接工具模式模型目录。
+安装 `jq`，使用与 `aw.yaml` 中相同的 Codex 可执行文件运行以下命令。
+
+```bash
+catalog="${CODEX_HOME:-$HOME/.codex}/aw-direct-models.json"
+codex debug models --bundled |
+  jq -e '.models |= map(select((.tool_mode // "direct") == "direct")) | select(.models | length > 0)' > "$catalog" &&
+  jq -nr --arg path "$(realpath "$catalog")" '"model_catalog_json = " + ($path | @json)'
+```
+
+将命令输出的 `model_catalog_json` 配置写入 `$CODEX_HOME/config.toml`（默认
+`~/.codex/config.toml`）的顶层，放在第一个 TOML 表之前。如果已有此项，更新其值。
+在 `[features]` 表中将 `code_mode` 和 `code_mode_only` 均设为 `false`。
+然后从 `aw.yaml` 所在目录运行以下命令。
 
 ```bash
 aw config validate --config aw.yaml
@@ -64,6 +77,7 @@ PostToolUse 记录完成事件。Codex 0.163.0 和 0.166.0 已验收示例中最
 `scan_tool_output` 步骤：检测到输出 PII 时返回 `replace_result`，替换普通模型请求中的文本。
 该步骤默认示例配置 `on_error: withhold_result`，在 Provider 失败或 Hook 结果缺少受支持的
 文本投影时返回固定 withheld 文本；也可按需配置 `on_error: report`，仅记录失败审计并放行原结果。
+工具未命中该步骤的 `match.tools` 时，AW 跳过此步骤，原样放行结果，也不调用该 Provider。
 已绑定的 PostToolUse Hook 在回调准备失败时仍会交付 withheld；超过 1 MiB 的 Hook 输入会在进入
 Provider 扫描前触发这一处理。
 启用替换时，启动准入拒绝 Code Mode 和其他 PostToolUse Hook。示例已设置
@@ -100,7 +114,7 @@ argv: [/absolute/path/to/codex, app-server, --listen, "stdio://", -c, 'model_pro
    部署时隔离工具对 HOME、工作目录内生效的配置层和网关的写权限。
 2. 在部署镜像上审查三个 AW 命令 Hook 的可执行路径、匹配器、同步模式和超时。
    按 `user_prompt_submit`、`pre_tool_use`、`post_tool_use` 保存对应原生
-   `hooks/list.currentHash`，作为受信部署输入。若新 HOME 中每个 AW Handler 均位于
+   `hooks/list.currentHash`，作为受信部署输入。启用 `SessionStart` 或 `Stop` 时，在同一组 pins 中按 `session_start` 或 `stop` 传入相应 Hook 的审查哈希。若新 HOME 中每个 AW Handler 均位于
    第 0 组第 0 项，向 `reviewedHookTrust(home, pins)` 传入经 `realpath` 解析后的物理规范路径
    （Codex 按 `hooks.json` 的物理路径查找信任键），将其结果追加到生成的 TOML，
    在该 HOME 下执行 `aw connect --config aw.yaml --agent codex`。这可省去每个 HOME
@@ -131,7 +145,7 @@ RPC 入口接受 `initialize`、`initialized`、`thread/start`、纯文本 `turn
 模型、固定 Provider、临时线程标记、开发者指令、上下文窗口和推理强度。
 恢复、分叉、动态工具、远端执行环境、注入 Hook、配置写入和其他覆盖会被拒绝。
 工作目录变化时新建 worker。`aw instance prepare` 依赖原生注册或 SDK 工厂入口，
-Codex 0.166.0 仅支持启动期绑定，已有 PID 无法补挂。
+使用下述协作 worker 时，控制器可在原生初始化后挂接。
 
 从控制器的线程配置中移除 Bash MCP PostToolUse 声明，由 AW 处理原生结果替换。
 在带鉴权的模型网关中，逐次将解析后的 Responses 请求交给业务凭证解析所用的同一份
@@ -144,8 +158,75 @@ return forwardCodexResponses(payload, text => redactor.text(text), (checked, cou
 });
 ```
 
-回调取得已检查的请求及工具结果扫描数、变更数。遇到未知输入项、结构化工具输出、
-间接引用的会话或脱敏器故障时，网关停止转发并向 Codex 返回错误。AW Provider 在网关脱敏前接收原始工具结果。凭证 PreToolUse
+网关逐一脱敏字符串工具结果及结果数组中的每个 `input_text` 块。`scanned` 统计扫描的
+字符串数，`changed` 统计发生改写的字符串数。默认情况下，遇到 `input_image` 块会终止
+整次转发。需要放行内联图片时，将 `{ allowImageOutput: true }` 作为第四个参数传入。
+网关校验字段、base64 编码和 PNG、JPEG 或 WebP 文件签名，随后原样转发图像字节及其
+内嵌元数据。混合数组保留原顺序。两种结果的可选字段 `id` 和 `call_id` 都须为字符串，
+`status` 如有提供，取值须为 `in_progress`、`completed` 或 `incomplete`。遇到远程图片 URL、文件引用、
+未知结果块类型或字段、间接会话引用或脱敏器故障时，网关应终止整次转发并向 Codex 返回错误。
+AW Provider 在网关脱敏前接收原始工具结果。凭证 PreToolUse
 只能按允许原生改写输入的策略预装并完成信任，必需的 AW 输入检查会拒绝这个并行 Hook。
 Shell 的 `aggregatedOutput`、MCP 的 `item/completed.result`、转录和通知消费者均可能在
 模型出口前获得原文，需要在各自存储或导出的位置处理。
+
+## 在 app-server 初始化后挂接
+
+使用独立 Node 进程，沿用上文的私有 `CODEX_HOME`、已审查的 Hook 定义、固定的目标
+argv 和带鉴权的 Responses 网关。在应用拥有的目录中编译描述符。按策略安装并审查
+全部原生命令 Hook，启用生命周期事件时也须审查 SessionStart 和 Stop。
+
+```sh
+umask 077
+aw config descriptor --config aw.yaml --agent codex --profile codex-gateway-hooks > deployment.json
+```
+
+在 `CODEX_HOME/config.toml` 的 `[shell_environment_policy]` 中设置
+`inherit = "none"`，关闭 shell profile 加载，并在 `set` 表中排除
+`AW_CODEX_*` 变量。原生 shell 命令由此无法继承 Hook 使用的回调凭据。
+
+Codex 0.166.0 的结果替换和失败扣留都需要静态原生模型目录。向 worker 传入
+`modelCatalogFile`；使用托管启动时，在 Codex 配置中指定 `model_catalog_json`。
+目录内每个模型的 `tool_mode` 可取 `"direct"` 或省略，两个 Code Mode 特性均须关闭。
+AW 为子进程固定一份私有副本，目录中的模型和回退模型都走直接工具调用。
+只观察且设置 `on_error: report` 时可以省略模型目录。
+
+应用的 worker 入口接收配置、描述符及两个可执行文件的绝对路径，以及网关的监听端口。
+
+```js
+import { startCodexWorker } from "@anolisa/aw-sdk/codex-worker";
+
+const worker = await startCodexWorker({
+  configFile, descriptorFile, executable: codexPath, awExecutable: awPath,
+  modelCatalogFile: directModelCatalogPath,
+  port, gateway: { provider: "gateway", name: "Local Gateway", envKey: "LOCAL_GATEWAY_KEY" },
+  attachTimeoutMs: 5000,
+});
+process.once("SIGTERM", () => { void worker.close(); });
+await worker.done;
+```
+
+客户端连接此进程的标准输入和输出，发送 `initialize` 和 `initialized`。
+AW 服务尚未启动时，初始化即可返回原生版本。控制器使用 **Node 进程的 PID** 挂接。
+按需启动配置下，控制器启动或复用 AW 服务。使用外部服务时，先启动服务再挂接。
+
+```sh
+aw connect --config aw.yaml --sdk-pid "$WORKER_PID"
+```
+
+挂接成功后命令返回应用 ID。worker 在创建线程前核对工作目录的 Hook 清单，并在每轮开始前
+核对已加载线程的实际清单。新线程从 `thread/start` 到首次 `turn/completed` 期间占用 Task。
+停在首轮之前会使断开操作返回忙碌；完成一轮或关闭 worker 即可释放。后续轮次另开 Task。
+AW 策略修订变化后需要新建线程。
+
+协作模式总是安装工具调用前后的观察路由，托管启动则在目标启用证据采集时补充这些观察。
+即使只配置生命周期步骤，使用 worker 也要审查两个工具 Hook。
+
+```sh
+aw disconnect --config aw.yaml --sdk-instance "$APPLICATION_ID"
+```
+
+断开后 worker 继续提供本地 IPC，后续受保护请求需要重新挂接。关闭客户端标准输入或
+等待 `worker.close()` 即可回收 app-server。worker 接受整数请求 ID，新线程和模型
+出口沿用上文的约束。累计创建 1024 个线程或处理 1024 个配置了路由的原生回调后，
+更换 worker。

@@ -73,7 +73,7 @@ class Deployment(unittest.TestCase):
     def test_optional_session_start_hint_keeps_the_deployment_shape_strict(self) -> None:
         self.value["observe_session_start"] = True
         self.descriptor.write_text(json.dumps(self.value))
-        self.assertEqual(self.load()["target"], "app")
+        self.assertTrue(self.load()["session_start_enabled"])
         self.value["observe_session_start"] = "true"
         self.descriptor.write_text(json.dumps(self.value))
         with self.assertRaisesRegex(AwError, "sdk_descriptor_invalid"):

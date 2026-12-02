@@ -136,6 +136,7 @@ impl Message {
 }
 
 #[cfg(test)]
+library_tests! {
 mod message_tests {
     use super::{Message, ToolCallFunction, ToolCallInfo};
 
@@ -169,6 +170,7 @@ mod message_tests {
             .arguments
             .contains(secret));
     }
+}
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -367,4 +369,14 @@ pub trait ContentGenerator: Send + Sync {
     ) -> Result<GenerateStream, String>;
 
     fn cancel(&self);
+
+    /// Login generation this provider's credential source is bound to, if any.
+    fn auth_generation(&self) -> Option<u64> {
+        None
+    }
+
+    /// Local history domain of this provider's OAuth login, if any.
+    fn auth_domain(&self) -> Option<&str> {
+        None
+    }
 }

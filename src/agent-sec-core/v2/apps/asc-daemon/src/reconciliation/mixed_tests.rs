@@ -23,6 +23,13 @@ fn source() -> String {
         .into()
 }
 
+fn source_with_file_permit() -> String {
+    format!(
+        r#"{} permit(principal, action == SecCore::Action::"file.read", resource is SecCore::File) when {{ resource.path == "/work/data" }};"#,
+        source()
+    )
+}
+
 #[derive(Default)]
 struct TestClock(AtomicU64);
 impl Clock for TestClock {
@@ -110,21 +117,12 @@ impl TargetDeploymentClient for Client {
             .unwrap()
             .unwrap();
         assert_eq!(state.binding.status.phase, BindingStatus::Applying);
-        assert_eq!(state.deployments.len(), 2);
         assert!(
             state
                 .deployments
                 .iter()
-                .all(|d| d.presence == Presence::Unknown)
+                .any(|d| d.target == prepared.target && d.presence == Presence::Unknown)
         );
-        if self.route == "gateway" {
-            assert!(
-                self.calls
-                    .lock()
-                    .unwrap()
-                    .contains(&"agentsight:create".to_owned())
-            );
-        }
         self.record("create");
         Self::report(
             std::slice::from_ref(&prepared.target),
@@ -288,18 +286,28 @@ fn manual_file_rejection_names_the_authored_statement_after_policy_deletion() {
             .unwrap();
         assert_eq!(state.binding.status.phase, BindingStatus::ApplyFailed);
         assert_eq!(
-            state.binding.status.error.unwrap().code,
+            state.binding.status.error.as_ref().unwrap().code,
             format!("CEDAR_RULE_{preceding}_UNSUPPORTED_CONDITION")
         );
+        let [route] = state.binding.status.deployments.as_slice() else {
+            panic!("expected the AgentSight route");
+        };
+        assert_eq!(route.route, "agentsight");
+        assert!(matches!(
+            &route.translate,
+            Some(asc_policy_types::binding::TranslateStatus::Failed { error })
+                if Some(error) == state.binding.status.error.as_ref()
+        ));
         assert!(calls.lock().unwrap().is_empty());
     }
 }
 
-#[test]
-fn automatic_file_admission_uses_the_configured_backend_for_path_patterns() {
+fn automatic_file_service(
+    repo: Arc<SqlitePolicyRepository>,
+    backend: FilePolicyBackend,
+) -> asc_pap::PapService<SqlitePolicyRepository> {
     use asc_foundation_types::ResourceId;
     use asc_pap::{PapError, PapService, ScopeDiscovery, ScopeDiscoverySeed};
-    use asc_policy_types::{authoring::PolicySource, cedar::CedarPolicySource};
     struct Discovery;
     impl ScopeDiscovery for Discovery {
         fn start(&self, _: &ScopeDiscoverySeed) -> Result<(), PapError> {
@@ -310,6 +318,86 @@ fn automatic_file_admission_uses_the_configured_backend_for_path_patterns() {
         }
     }
 
+    PapService::new(repo)
+        .with_scope_discovery(Arc::new(Discovery))
+        .with_automatic_scopes(
+            Ok(BTreeMap::from([(
+                "qoder".into(),
+                ProcessMatcher::Name {
+                    process_name: "qoder".into(),
+                },
+            )])),
+            backend.deployment_selectors(),
+            || {},
+        )
+}
+
+#[test]
+fn lua_rejects_a_retained_agentsight_selection_for_a_new_binding() {
+    use asc_policy_types::{authoring::PolicySource, cedar::CedarPolicySource};
+
+    let repo = Arc::new(SqlitePolicyRepository::temporary().unwrap());
+    let pap = automatic_file_service(repo.clone(), FilePolicyBackend::AgentSight);
+    let file = r#"(principal, action == SecCore::Action::"file.read", resource is SecCore::File)
+        when { principal has agentType && principal.agentType == "qoder" }
+        when { resource.path == "/work/data" };"#;
+    let policy = pap
+        .create_policy(
+            "mixed file effects",
+            &PolicySource::Cedar(CedarPolicySource {
+                schema: asc_policy_cedar::schema::embedded_reference(),
+                text: format!("forbid{file}\npermit{file}"),
+            }),
+        )
+        .unwrap();
+    pap.recover_scopes().unwrap();
+    let saved = pap.list_scopes(10, 0).unwrap().items.pop().unwrap();
+    drop(pap);
+
+    let pap = automatic_file_service(repo.clone(), FilePolicyBackend::LuaLsm);
+    pap.recover_scopes().unwrap();
+    let diagnostics = pap
+        .policy_details(&policy.policy_id, policy.revision)
+        .unwrap()
+        .automatic_diagnostics;
+    assert!(diagnostics.iter().any(|row| {
+        row.state == "failed"
+            && row
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("UNSUPPORTED_EFFECT"))
+    }));
+    assert_eq!(pap.get_scope(&saved.scope_id).unwrap(), saved);
+
+    let seed: PreparedBinding = serde_json::from_value(fixture()["binding"].clone()).unwrap();
+    let bindings = repo
+        .sync_observed_scope_instances(
+            &saved.scope_id,
+            &[seed.scope.process],
+            &BTreeMap::new(),
+            repo.automatic_scope_generation(&saved.scope_id).unwrap(),
+        )
+        .unwrap();
+    let [record] = bindings.as_slice() else {
+        panic!("expected one new binding")
+    };
+    let binding = &record.binding.spec;
+    let agentsight = route_plans(binding, FilePolicyBackend::AgentSight).unwrap();
+    assert_eq!(
+        agentsight[0].1.as_ref().unwrap().1[0].statement_id,
+        "policy1"
+    );
+    assert_eq!(
+        target_plans(binding, FilePolicyBackend::LuaLsm)
+            .unwrap_err()
+            .code,
+        "LUA_LSM_INCOMPATIBLE_SELECTION"
+    );
+}
+
+#[test]
+fn automatic_file_admission_uses_the_configured_backend_for_path_patterns() {
+    use asc_policy_types::{authoring::PolicySource, cedar::CedarPolicySource};
     for (backend, with_rename) in [
         (FilePolicyBackend::AgentSight, false),
         (FilePolicyBackend::LuaLsm, false),
@@ -330,18 +418,7 @@ fn automatic_file_admission_uses_the_configured_backend_for_path_patterns() {
             ),
         });
         let repo = Arc::new(SqlitePolicyRepository::temporary().unwrap());
-        let pap = PapService::new(repo)
-            .with_scope_discovery(Arc::new(Discovery))
-            .with_automatic_scopes(
-                Ok(BTreeMap::from([(
-                    "qoder".into(),
-                    ProcessMatcher::Name {
-                        process_name: "qoder".into(),
-                    },
-                )])),
-                backend.deployment_selectors(),
-                || {},
-            );
+        let pap = automatic_file_service(repo, backend);
         let saved = pap.create_policy("file patterns", &source).unwrap();
         pap.recover_scopes().unwrap();
         let diagnostics = pap
@@ -543,7 +620,7 @@ fn network_without_credentials_is_routed_and_rejected_before_target_mutation() {
 
 #[test]
 fn mixed_binding_requires_both_backends_and_retains_partial_cleanup_across_retry() {
-    let (repository, binding) = setup(&source());
+    let (repository, binding) = setup(&source_with_file_permit());
     let calls = Arc::new(Mutex::new(Vec::new()));
     let file = client("agentsight", &repository, &binding, &calls);
     let gateway = client("gateway", &repository, &binding, &calls);
@@ -559,9 +636,9 @@ fn mixed_binding_requires_both_backends_and_retains_partial_cleanup_across_retry
         FilePolicyBackend::AgentSight,
     )
     .unwrap()
-    .with_plan_builder(move |binding| {
+    .with_route_planner(move |binding| {
         count.fetch_add(1, Ordering::SeqCst);
-        target_plans(binding, FilePolicyBackend::AgentSight)
+        route_plans(binding, FilePolicyBackend::AgentSight)
     });
     let mut schedule = AttemptSchedule::default();
     assert!(matches!(
@@ -591,6 +668,14 @@ fn mixed_binding_requires_both_backends_and_retains_partial_cleanup_across_retry
         .unwrap();
     assert_eq!(ready.binding.status.phase, BindingStatus::Ready);
     assert_eq!(ready.binding.spec, binding);
+    let public = repository.get_binding(&binding.binding_id).unwrap();
+    assert!(
+        matches!(&public.status.deployments[0].translate, Some(asc_policy_types::binding::TranslateStatus::Partial {skipped}) if skipped.len() == 1 && skipped[0].statement_id == "policy2")
+    );
+    assert!(public.status.deployments.iter().all(|r| matches!(
+        r.deploy,
+        Some(asc_policy_types::binding::DeployStatus::Succeeded)
+    )));
     assert_eq!(
         planning_calls.load(Ordering::SeqCst),
         2,
@@ -638,8 +723,11 @@ fn mixed_binding_requires_both_backends_and_retains_partial_cleanup_across_retry
 }
 
 #[test]
-fn failed_file_protection_does_not_enable_gateway_routing() {
-    let (repository, binding) = setup(&source());
+fn failed_file_deployment_still_attempts_gateway() {
+    // The manual snapshot omits this automatic rule before numbering its skipped permit.
+    let automatic = r#"forbid(principal, action == SecCore::Action::"file.read", resource is SecCore::File)
+        when { principal has agentType && principal.agentType == "qoder" && resource.path == "/auto" };"#;
+    let (repository, binding) = setup(&format!("{automatic}{}", source_with_file_permit()));
     let calls = Arc::new(Mutex::new(Vec::new()));
     let file = client("agentsight", &repository, &binding, &calls);
     let gateway = client("gateway", &repository, &binding, &calls);
@@ -663,17 +751,67 @@ fn failed_file_protection_does_not_enable_gateway_routing() {
         .unwrap();
     assert_eq!(state.binding.status.phase, BindingStatus::PendingApply);
     assert_eq!(state.deployments.len(), 2);
-    assert!(
-        state
-            .deployments
-            .iter()
-            .all(|d| d.presence == Presence::Unknown)
-    );
-    assert!(!calls.lock().unwrap().contains(&"gateway:create".to_owned()));
+    assert_eq!(state.deployments[0].presence, Presence::Unknown);
+    assert_eq!(state.deployments[1].presence, Presence::Present);
+    assert!(calls.lock().unwrap().contains(&"gateway:create".to_owned()));
+    let status = &state.binding.status.deployments;
+    let Some(asc_policy_types::binding::TranslateStatus::Partial { skipped }) =
+        &status[0].translate
+    else {
+        panic!("expected partial translation")
+    };
+    assert_eq!(skipped[0].statement_id, "policy2");
+    assert!(matches!(
+        status[0].deploy,
+        Some(asc_policy_types::binding::DeployStatus::Unknown { error: Some(_) })
+    ));
+    assert!(matches!(
+        status[1].deploy,
+        Some(asc_policy_types::binding::DeployStatus::Succeeded)
+    ));
 }
 
 #[test]
-fn mixed_binding_preflights_both_targets_before_modifying_either() {
+fn planner_error_is_normalized_before_the_route_status_is_saved() {
+    let (repository, binding) = setup(&source());
+    let core = build_reconciler(
+        repository.clone(),
+        factory(client("agentsight", &repository, &binding, &Arc::default())),
+        None,
+        Arc::new(TestClock::default()),
+        FilePolicyBackend::AgentSight,
+    )
+    .unwrap()
+    .with_route_planner(|_| {
+        SqlitePolicyRepository::before_next_commit_for_test(|tx| {
+            let code: String = tx
+                .query_row(
+                    "SELECT json_extract(deployments_json, '$.results[0].translate.error.code')
+                     FROM bindings",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(code, "RECONCILE_INTERNAL_ERROR");
+        });
+        let error = Failure {
+            kind: FailureKind::Rejected,
+            code: "unstructured planner diagnostic".into(),
+        };
+        Ok(vec![("agentsight".into(), Err(error))])
+    });
+
+    assert_eq!(
+        core.reconcile(&binding.binding_id, &mut AttemptSchedule::default())
+            .unwrap(),
+        Disposition::Failed {
+            error: Failure::new(FailureKind::Rejected, "RECONCILE_INTERNAL_ERROR")
+        }
+    );
+}
+
+#[test]
+fn mixed_binding_isolates_translation_and_preparation_errors() {
     for unsupported_file in [false, true] {
         let source = if unsupported_file {
             source().replace(
@@ -687,7 +825,9 @@ fn mixed_binding_preflights_both_targets_before_modifying_either() {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let file = client("agentsight", &repository, &binding, &calls);
         let gateway = client("gateway", &repository, &binding, &calls);
-        gateway.fail_prepare.store(true, Ordering::SeqCst);
+        gateway
+            .fail_prepare
+            .store(!unsupported_file, Ordering::SeqCst);
         let core = build_reconciler(
             repository.clone(),
             factory(file),
@@ -709,14 +849,28 @@ fn mixed_binding_preflights_both_targets_before_modifying_either() {
                 "CEDAR_RULE_1_UNSUPPORTED_CONDITION"
             );
         }
-        assert!(state.deployments.is_empty());
-        assert!(
-            calls
-                .lock()
-                .unwrap()
-                .iter()
-                .all(|call| call.ends_with(":prepare"))
-        );
+        assert_eq!(state.deployments.len(), 1);
+        let applied = if unsupported_file {
+            "gateway"
+        } else {
+            "agentsight"
+        };
+        assert_eq!(state.deployments[0].target.route, applied);
+        let public = repository.get_binding(&binding.binding_id).unwrap();
+        let details = &public.status.deployments;
+        assert_eq!(details.len(), 2);
+        if unsupported_file {
+            assert!(matches!(
+                details[0].translate,
+                Some(asc_policy_types::binding::TranslateStatus::Failed { .. })
+            ));
+            assert!(details[0].deploy.is_none());
+        } else {
+            assert!(matches!(
+                details[1].deploy,
+                Some(asc_policy_types::binding::DeployStatus::Failed { .. })
+            ));
+        }
     }
 }
 
@@ -742,6 +896,7 @@ fn automatic_file_and_gateway_plans_use_only_their_selected_source_statements() 
     );
     let selection = |backend, ids: &[&str]| {
         Some(DeploymentSelection {
+            skipped: Vec::new(),
             fragments: std::collections::BTreeMap::new(),
             backend,
             statement_ids: ids.iter().map(|id| (*id).to_owned()).collect(),
@@ -770,4 +925,25 @@ fn automatic_file_and_gateway_plans_use_only_their_selected_source_statements() 
 
     binding.policy.deployment = selection(DeploymentBackend::Gateway, &["policy0", "policy2"]);
     assert!(target_plans(&binding, FilePolicyBackend::AgentSight).is_err());
+
+    let asc_policy_types::authoring::PolicySource::Cedar(cedar) = &mut binding.policy.template
+    else {
+        unreachable!()
+    };
+    cedar.text.push_str(r#"permit(principal, action == SecCore::Action::"file.read", resource is SecCore::File)
+        when { principal has agentType && principal.agentType == "qoder" && resource.path == "/work/data" };"#);
+    binding.policy.deployment = selection(DeploymentBackend::ActPlane, &["policy1", "policy3"]);
+    let routes = route_plans(&binding, FilePolicyBackend::AgentSight).unwrap();
+    let (_, skipped) = routes[0].1.as_ref().unwrap();
+    assert_eq!(skipped[0].statement_id, "policy3");
+}
+
+fn target_plans(
+    binding: &PreparedBinding,
+    backend: FilePolicyBackend,
+) -> Result<Vec<(String, TargetBindingPlan)>, Failure> {
+    route_plans(binding, backend)?
+        .into_iter()
+        .map(|(route, result)| result.map(|(plan, _)| (route, plan)))
+        .collect()
 }

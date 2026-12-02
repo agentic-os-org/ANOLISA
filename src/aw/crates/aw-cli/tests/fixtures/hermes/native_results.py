@@ -2,12 +2,14 @@
 
 import asyncio
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import json
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+from threading import Barrier
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -189,6 +191,101 @@ class ResultTests(NativeFixture):
                 owner.call.return_value = (2, stdout, b"")
                 directive, _ = binding.invoke(hook, None, "pre_tool_call", values)
                 self.assertEqual(directive, {"action": "block", "message": reason})
+
+    def test_sdk_session_start_requires_inline_dispatch(self):
+        from aw_hermes_plugin.aw_sdk_attach import create_attachment
+
+        ctx = self.context(self.manager())
+        ctx.register_hook = Mock()
+        wiring = {"endpoint": "/unused", "target": "hermes", "session_start_enabled": True}
+
+        async def attach():
+            return create_attachment(ctx, Mock(), [], "", "", "hermes", 1000)
+
+        with patch("aw_hermes_plugin.aw_sdk_attach.load_descriptor", return_value=wiring):
+            with self.assertRaisesRegex(ValueError, "plugins.hook_callback_timeout"):
+                asyncio.run(attach())
+            ctx.register_hook.assert_not_called()
+            (self.home / "config.yaml").write_text("plugins:\n  hook_callback_timeout: 0\n")
+            owner = asyncio.run(attach())
+            owner.turns_installed = lambda: True
+            routes = {"hooks": [{"event": "session.start", "budget_ms": 1000}]}
+            self.assertTrue(owner.callbacks_installed(routes))
+            (self.home / "config.yaml").write_text("plugins:\n  hook_callback_timeout: 60\n")
+            self.assertFalse(owner.callbacks_installed(routes))
+
+    def test_concurrent_session_starts_reach_both_protected_sdk_turns(self):
+        from aw_hermes_plugin import aw_gateway, aw_sdk_attach
+
+        manager = self.manager()
+        ctx = self.context(manager)
+        ctx._manager, ctx.register_rpc, ctx.on_unload = manager, Mock(), self.addCleanup
+        ctx.session_cwd = lambda: str(Path.cwd())
+        self.plugin.register(ctx)
+        owner = Mock(ctx=ctx)
+        owner.instance.capabilities = {"events": {"session.start": ["observe"]}}
+        owner.call = lambda fn, *args, timeout: fn(*args)
+        hook = {"event": "session.start", "step": "start", "budget_ms": 1000}
+        (self.home / "config.yaml").write_text("plugins:\n  hook_callback_timeout: 0\n")
+        overlap = Barrier(2, timeout=5)
+        observed = []
+
+        def invoke(step, payload):
+            overlap.wait()
+            observed.append((step, payload))
+            return 0, b"{}", b""
+
+        task = SimpleNamespace(routes={"hooks": [hook]}, cwd=ctx.session_cwd(), invoke_native=invoke)
+        turns = {session: Mock() for session in ("one", "two")}
+        for session, turn in turns.items():
+            turn.resolve.return_value = aw_sdk_attach.SdkBinding(owner, task, session)
+        with (patch.object(aw_sdk_attach, "SdkAttachment", return_value=owner),
+              patch.object(aw_gateway, "_attachment", None),
+              patch.object(aw_gateway, "_guard_manager"),
+              patch.dict(aw_gateway._deferred, turns)):
+            self.plugin.start_sdk(SimpleNamespace(config=SimpleNamespace(multiplex_profiles=False)),
+                                  "/config", "/descriptor", "hermes", 1000)
+            manager.invoke_hook("on_session_start", session_id="unowned")
+            for turn in turns.values():
+                turn.resolve.assert_not_called()
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                calls = [pool.submit(manager.invoke_hook, "on_session_start", session_id=session)
+                         for session in turns]
+                for call in calls:
+                    call.result(timeout=10)
+            self.assertCountEqual(observed, [
+                (hook, {"hook_event_name": "on_session_start", "session_id": session, "cwd": task.cwd})
+                for session in turns
+            ])
+
+    def test_sdk_model_switch_rebuild_reports_one_session_start(self):
+        from agent.conversation_loop import _restore_or_build_system_prompt
+        from aw_hermes_plugin import aw_gateway, aw_sdk_attach
+
+        (self.home / "config.yaml").write_text("plugins:\n  hook_callback_timeout: 0\n")
+        manager = self.manager()
+        ctx = self.context(manager)
+        owner = Mock()
+        owner.instance.capabilities = {"events": {"session.start": ["observe"]}}
+        with patch.object(aw_sdk_attach, "SdkAttachment", return_value=owner):
+            aw_sdk_attach.create_attachment(ctx, Mock(), [], "", "", "hermes", 1000)
+
+        first, resumed = Mock(), Mock()
+        agent = SimpleNamespace(session_id="same", model="model-a", platform="cli",
+                                tools=[], _session_db=Mock())
+        agent._build_system_prompt = lambda _: f"Hermes\n\nModel: {agent.model}"
+        with (patch.dict(aw_gateway._deferred, {agent.session_id: first}),
+              patch("hermes_cli.lifecycle.invoke_hook", wraps=manager.invoke_hook) as dispatch):
+            _restore_or_build_system_prompt(agent, None, [])
+            agent._session_db.get_session.return_value = {"system_prompt": agent._cached_system_prompt}
+            agent.model = "model-b"
+            aw_gateway._deferred[agent.session_id] = resumed
+            _restore_or_build_system_prompt(agent, None, [{"role": "user", "content": "continue"}])
+
+        self.assertEqual([c.kwargs["model"] for c in dispatch.call_args_list
+                          if c.args == ("on_session_start",)], ["model-a", "model-b"])
+        first.resolve.return_value.observe_start.assert_called_once_with(agent.session_id)
+        resumed.resolve.assert_not_called()
 
     def test_sdk_before_budget_must_fit_hermes_callback_timeout(self):
         from aw_hermes_plugin.aw_sdk_attach import SdkAttachment

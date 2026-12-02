@@ -7,6 +7,7 @@ import shlex
 import shutil
 import subprocess
 import tempfile
+import textwrap
 import time
 import unicodedata
 from typing import Any
@@ -18,6 +19,8 @@ RUNTIME_ENV = "AGENT_SEC_COSH_SANDBOX_RUNTIME_PERMISSIONS"
 PREPARE_TIMEOUT = 55
 INTENT_TIMEOUT = 40
 FINISH_TIMEOUT = 10
+MAX_POLICY_WIDTH = 72
+POLICY_INDENT = "  "
 
 
 def all_shell_enabled() -> bool:
@@ -37,6 +40,35 @@ def _display(value: str) -> str:
     return "".join(
         f"\\u{ord(char):04x}" if unicodedata.category(char).startswith("C") else char
         for char in value
+    )
+
+
+def _candidate_lines(summary: object) -> list[str] | None:
+    try:
+        targets = _notes(summary)
+    except ValueError:
+        return None
+    rows: list[str] = []
+    for target in targets:
+        rows.extend(
+            textwrap.wrap(
+                _display(target),
+                width=MAX_POLICY_WIDTH,
+                initial_indent=POLICY_INDENT if rows else "Requested permissions: ",
+                subsequent_indent=POLICY_INDENT,
+                break_long_words=False,
+                break_on_hyphens=False,
+            )
+        )
+    return rows if rows and all(len(row) <= MAX_POLICY_WIDTH for row in rows) else None
+
+
+def _candidate_notice(policy: str, summary: object) -> str:
+    """Show the candidate's scope in the governance notification."""
+    if not policy.strip():
+        return "Requested permissions: no command-specific permissions."
+    return "\n".join(
+        _candidate_lines(summary) or ["Requested permissions: summary unavailable."]
     )
 
 
@@ -75,6 +107,7 @@ def _propose(
             cwd,
             "--format",
             "json",
+            "--include-summary",
         ],
         capture_output=True,
         text=True,
@@ -97,7 +130,7 @@ def _propose(
         raise ValueError(
             "command needs clarification: " + "; ".join(map(_display, reasons))
         )
-    if proposal.get("outcome") != "candidate" or set(proposal) != {
+    if proposal.get("outcome") != "candidate" or set(proposal) - {"summary"} != {
         "outcome",
         "policy",
         "caveats",
@@ -122,7 +155,6 @@ def prepare_authorized(input_data: dict[str, Any], command: str) -> dict[str, An
     """Fail closed once the operator has enabled policy authorization."""
     deadline = time.monotonic() + PREPARE_TIMEOUT
     temporary = None
-    caveats = []
     try:
         if os.environ.get("COSH_HOOK_EMPTY_OUTPUT_POLICY") != "block":
             raise ValueError(
@@ -165,7 +197,6 @@ def prepare_authorized(input_data: dict[str, Any], command: str) -> dict[str, An
             }
             payload.update(cwd=cwd, tool_input={"command": command})
             proposal = _propose(executable, command, cwd, deadline)
-            caveats = proposal["caveats"]
             temporary = tempfile.NamedTemporaryFile(
                 mode="w", encoding="utf-8", suffix=".cedar"
             )
@@ -224,14 +255,10 @@ def prepare_authorized(input_data: dict[str, Any], command: str) -> dict[str, An
         projected = {
             key: output[key] for key in ("decision", "reason", "systemMessage")
         }
-        if source == "command":
-            notice = "Command permission candidate (not approval)."
-            if not proposal["policy"].strip():
-                notice += " Empty candidate: no business permissions requested."
-            for caveat in caveats:
-                notice += "\nCandidate caveat: " + _display(caveat)
-            for key in ("reason", "systemMessage"):
-                projected[key] += "\n" + notice
+        if source == "command" and output["decision"] != "ask":
+            projected["systemMessage"] += "\n" + _candidate_notice(
+                proposal["policy"], proposal.get("summary")
+            )
         if output["decision"] != "block":
             specific = output.get("hookSpecificOutput")
             tool_input = (
@@ -270,10 +297,7 @@ def prepare_authorized(input_data: dict[str, Any], command: str) -> dict[str, An
         KeyError,
         subprocess.SubprocessError,
     ) as error:
-        message = _display(str(error))
-        for caveat in caveats:
-            message += "\nCandidate caveat: " + _display(caveat)
-        return authorization_error(message)
+        return authorization_error(_display(str(error)))
     finally:
         if temporary is not None:
             temporary.close()

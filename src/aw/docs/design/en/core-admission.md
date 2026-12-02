@@ -189,9 +189,14 @@ offline resolver can reason about candidate language-instrumentation Sources:
   downgrades to `HookAuthority::Observe` and drops control effects and control
   failure actions. A Source claims an effect only when every wrapped path for
   that event can enforce it.
-- **Custom seam fingerprint requirement**: builtin profiles may omit
-  `code_sha256`, whereas `origin: "custom"` profiles must carry a 64-character
-  lowercase SHA-256 `code_sha256` fingerprint on every target.
+- Custom profiles require `code_sha256` on every target. Builtin targets can omit it.
+  Supply one lowercase
+  64-character SHA-256 digest for the package range, or an object mapping 1–32
+  exact package versions to digests. Each key has one to four dot-separated
+  numeric segments and at most 128 characters. Every target must match both
+  `package.versions` and its own table by exact installed version string.
+  An unlisted version fails with `source_probe_package_mismatch`. A different
+  method digest fails with `source_probe_fingerprint_mismatch`.
 - **Versioned JS package binding**: a JS target's `module` must equal the
   declared `package.name` or a subpath within that package, so the version range
   describes the target's package.
@@ -216,9 +221,26 @@ for documents that omit it.
 
 Managed startup and cooperative setup use the public SDK admission and Scope
 protocol. The language adapters support `session.start`, `session.end`,
-`input.submit`, `turn.stop`, `tool.before`, and `tool.after`. The production
-builtin catalogue is empty at this stage. Compiled test profiles exercise both
-runtimes. M3 tracks custom profiles in deployment configuration and the seven
+`input.submit`, `turn.stop`, `tool.before`, and `tool.after`. The production catalogue ships
+`mcp.client.python` and `mcp.client.ts`. Only the generic SDK application target
+installs these wrappers. The adapter catalog declares the owner of each target's tool boundary and the
+client profiles that cover it. Binding selection and offline candidate assembly
+read that declaration. Native owners skip the corresponding wrappers and explicit
+language candidates before descriptor compilation, launch or resolution.
+Admission uses the native entrypoint's actual effects and failure actions, so a
+missing native capability remains a coverage gap.
+
+The MCP profiles declare `optional: true` on the JSON input binding. It maps a
+Python keyword parameter (also callable positionally) or an own data property of
+a Node request object. Omission projects to `{}` for policy checks. Only an input
+rewrite materializes the argument.
+
+Both profiles also mark their first-item result text binding as optional. Missing
+text produces a null observation. The SDK evaluates the event and step tool
+selectors in its Scope to determine whether the current call requires filtering
+or withholding. Profiles without an optional result retain their field semantics.
+Python rebuilds each container and declared Pydantic v2 field along the replacement path, retaining the native
+result type and the original object. M3 tracks custom profiles in deployment configuration and the seven
 remaining instrumentable events. See [SDK deployment](../../../../../docs/developer-guide/en/aw/deployment/native-sdk.md#builtin-instrumentation-profiles).
 
 ## Immutable Scope route compilation

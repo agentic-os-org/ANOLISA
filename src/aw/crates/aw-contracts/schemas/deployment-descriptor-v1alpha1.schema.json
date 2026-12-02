@@ -91,13 +91,13 @@
         "events": {
           "type": "object",
           "propertyNames": {
-            "enum": ["session.start", "turn.stop", "session.end", "input.submit", "tool.before", "tool.after"]
+            "enum": ["session.start", "turn.stop", "session.end", "input.submit", "tool.before", "tool.after", "permission.request"]
           },
           "additionalProperties": {
             "type": "array",
             "minItems": 1,
             "uniqueItems": true,
-            "items": { "enum": ["observe", "block", "replace_input", "replace_result"] }
+            "items": { "enum": ["observe", "block", "ask", "replace_input", "replace_result"] }
           }
         },
         "failure_actions": {

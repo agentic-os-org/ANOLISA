@@ -13,6 +13,10 @@ AW 与 Provider 分别安装。当前交付源码构建候选，registry 发布�
 AW 应与语言包采用同一候选源码版本构建。未提供 `aw-sdk/v1` 的既有发行版会拒绝
 连接；协作式控制还要求 `aw-sdk-control/v1`。安装语言包不会升级 AW。
 
+核心 npm 包还提供两个 CLI 网关子路径 `./codex-gateway` 和 `./codex-worker`。
+它们使用 Node 标准库和 Python 标准库的生命周期脚本与已安装的 Codex CLI 通信。
+应用显式导入对应子路径时才会加载网关代码，发行包总数仍为七个。
+
 ## 候选包结构与选型
 
 候选构建产出 2 个通用核心包与 5 个可选框架适配包（3 个 Python wheel 与 4 个 npm tarball）。
@@ -137,6 +141,7 @@ Coding Agent 与 Agent Core 的已安装版本均被接受；仅当两者为相�
 0.84.2–1.5.2 区间、并具备原生事件派发接点时，Worker 才声明 `withhold_result`。
 区间外的版本照常提供工具 Hook，但需要严格结果保护的配置会在注册时被拒绝，不会静默降级。
 本次 SDK 接入的输入检查和严格结果套件在 0.84.2、1.3.0、1.5.2 三个固定版本上验收。
+支持局部 PII 脱敏的工具结果格式见 [Pi 工具输出说明](../agents/pi.md)。
 
 创建会话须等待 AW Ready，`attachTimeoutMs` 默认 5000 毫秒。每个会话使用一个确认后的
 Scope，Worker 验证并安装原生 Hook 后确认，关闭会话时排空工作并释放该策略快照。
@@ -165,11 +170,41 @@ Qoder bridge 和[配置式 QwenPaw 插件](python-sdk.md#安装与接入)复用�
 
 ## 内置插桩 Profile
 
-使用包含目标包与运行时所需 Profile 的 AW 构建。将
-`spec.agents.<target>.adapter` 设为 `sdk`，在 `spec.agents.<target>.sdk.profiles`
-列出内置 ID。应用的 Python 或 Node.js 环境须安装与 AW 构建匹配的核心 SDK，
-并使用会执行预加载入口的常规启动方式。当前生产构建的内置目录为空，仓库测试构建提供
-Python 和 Node.js 两套测试 Profile。
+已有 MCP 客户端可通过内置 Profile 接入工具策略，无需修改应用调用点。在应用环境中安装
+AW 核心 SDK，保留解释器的常规启动方式。在现有 AW 配置的 `spec.agents` 中选择对应目标。
+
+```yaml
+spec:
+  agents:
+    reports-py:
+      adapter: sdk
+      argv: [python3, reports.py]
+      sdk: {profiles: [mcp.client.python]}
+    reports-js:
+      adapter: sdk
+      argv: [node, reports.mjs]
+      sdk: {profiles: [mcp.client.ts]}
+```
+
+| Profile | 已验证客户端 | 受保护方法 |
+| --- | --- | --- |
+| `mcp.client.python` | CPython 3.11 上的 `mcp` 1.26.0、1.29.1、1.30.0 和 2.3.0 | `mcp.client.session.ClientSession.call_tool` |
+| `mcp.client.ts` | Node.js ESM 加载的 `@modelcontextprotocol/sdk` 1.32.2 | `@modelcontextprotocol/sdk/client/index.js` 导出的 `Client.prototype.callTool` |
+
+准入调用前会核对包版本和方法指纹。Python 指纹取决于解释器字节码。Node.js Profile 固定了 ESM 导出方法的指纹，
+CommonJS 加载的实现会在指纹校验时被拒绝。
+
+两端 SDK 均可省略 `arguments`。AW 将省略的参数按 `{}` 提交策略检查，仅在 `tool.before` 返回改写时补入参数。
+Python 支持位置参数和关键字参数。策略也可以在请求发往服务器前阻断调用。
+
+在 `tool.after` 配置结果过滤器，可以替换 MCP 返回对象中第一项内容的 `text`。
+缺少该字段时，配置 `on_error: report` 的观察和替换步骤仍会处理 `tool.after`，调用方收到原结果。
+配置 `withhold_result` 的路由会扣留结果。
+多个工具共用 Scope 时，SDK 按与本次调用匹配的事件和步骤选择器处理。旧服务省略选择器时，
+SDK 按该 Scope 中最严格的结果要求处理。
+其他内容项、结构化数据和元数据在此过滤范围之外。设置 `on_error: withhold_result` 后，
+工具已执行但过滤失败时，调用方会收到扣留错误。标准输出保留给 MCP 协议通信。
+[工具策略配置](../../../../user-guide/zh/aw/configuration.md)
 
 将 `config` 设为配置绝对路径，`target` 设为 SDK 目标。
 运行 `aw run --config "$config" --agent "$target"`，应用通过 `required`
@@ -237,6 +272,7 @@ SDK 监听并确认 Ready，不启动 Agent，也不会向任意 PID 注入。
 | 目标框架 | `--profile` | SDK 入口 |
 | --- | --- | --- |
 | Qoder SDK | `qoder-public-hooks` | `createQoderBridge(..., descriptorFile)`（`@anolisa/aw-sdk-qoder`） |
+| Codex 0.166.0 网关 | `codex-gateway-hooks` | [协作 worker](../agents/codex.md#在-app-server-初始化后挂接)（`@anolisa/aw-sdk/codex-worker`） |
 | DeepSeek Harness | `deepseek-cordis-hooks` | `createDeepSeekBridge({ configFile, descriptorFile })` |
 | Pi SDK | `pi-worker-hooks` | `runPiWorker({ ..., descriptorFile })`（`@anolisa/aw-sdk-pi`） |
 | QwenPaw | `qwenpaw-installed-native-hooks` | `QwenPawPlugin.from_config(..., descriptor_file=...)`（`anolisa-aw-sdk-qwenpaw`） |
@@ -268,6 +304,8 @@ Descriptor、配置及其父目录须由可信部署方控制。摘要用于发�
 `descriptorFile`／`descriptor_file`，确保对应 AW 可执行文件可用后重启。
 
 ## 通用应用接入
+
+Linux 文件工具和子进程创建的接入方式见[自定义 SDK 工具的线程归属](../providers/sec-core.md#自定义-sdk-工具的线程归属)。
 
 在 `aw.yaml` 中配置名为 `app`、`adapter: sdk` 的目标并保留应用普通 `argv`（应用自行启动，`aw run` 不启动 `adapter: sdk`）：
 
@@ -473,10 +511,11 @@ Service 在有序步骤间持续使用同一事件截止时间。
 在应用目录安装核心候选 tarball，并按需仅安装实际使用的可选框架适配包：
 
 ```bash
-npm install /absolute/artifacts/anolisa-aw-sdk-0.2.2.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-0.2.3.tgz
 # 可选框架适配包（按需安装）：
-npm install /absolute/artifacts/anolisa-aw-sdk-qoder-0.2.2.tgz
-npm install /absolute/artifacts/anolisa-aw-sdk-pi-0.2.2.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-qoder-0.2.3.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-pi-0.2.3.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-deepseek-harness-0.2.3.tgz
 ```
 
 使用应用用户持有的私有目录中的绝对 socket 路径。同用户运行 AW，完整配置中设置

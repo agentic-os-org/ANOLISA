@@ -156,6 +156,7 @@ pub struct ControlProtocolCapabilities {
     /// its last-resort approval guard armed (the designed degradation).
     pub can_handle_approval_receipt: bool,
     pub can_handle_ecs_trial_v1: bool,
+    pub oauth_login_task_v1: bool,
 }
 
 /// Shared writer-thread check for the #1940 receipt gate: a poisoned or
@@ -654,6 +655,7 @@ pub(crate) fn parse_initialize_response_value(
         ),
         can_handle_approval_receipt: bool_capability(capabilities, "can_handle_approval_receipt"),
         can_handle_ecs_trial_v1: bool_capability(capabilities, "can_handle_ecs_trial_v1"),
+        oauth_login_task_v1: bool_capability(capabilities, "oauth_login_task_v1"),
     }))
 }
 

@@ -107,7 +107,7 @@ pub enum DaemonResponse {
 fn is_supported_action_method(method: &str) -> bool {
     matches!(
         method,
-        "action.code_scan" | "action.prompt_scan" | "action.pii_scan"
+        "action.code_scan" | "action.prompt_scan" | "action.pii_scan" | "session.bind"
     )
 }
 

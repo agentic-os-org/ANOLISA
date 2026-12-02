@@ -108,6 +108,11 @@ def build(
     ) as directory:
         root = Path(directory)
         archive = root / "source.tar"
+        # Older SDK candidates predate the shared Linux TID ABI.
+        header = "providers/agent-sec-core/include/tid_session_abi.h"
+        headers = run(
+            ["git", "ls-tree", "--name-only", candidate, "--", header], repo, cancel, 30
+        ).decode().splitlines()
         run(
             [
                 "git",
@@ -117,6 +122,7 @@ def build(
                 candidate,
                 "LICENSE",
                 "src/aw",
+                *headers,
             ],
             repo,
             cancel,

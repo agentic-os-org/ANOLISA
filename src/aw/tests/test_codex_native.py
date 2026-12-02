@@ -49,6 +49,19 @@ def run(argv, cwd, environment, evidence, expected=0, timeout=40):
     return text
 
 
+def direct_catalog(home, slug="fixture-direct"):
+    """Provide pinned native ModelInfo with direct tools for the local model fixture."""
+    path = home / "models.json"
+    path.write_text(json.dumps({"models": [{
+        "slug": slug, "display_name": "Fixture", "tool_mode": "direct", "apply_patch_tool_type": "freeform",
+        "supported_reasoning_levels": [], "shell_type": "shell_command", "visibility": "list",
+        "supported_in_api": True, "priority": 1, "base_instructions": "Run the fixture tool.",
+        "support_verbosity": False, "truncation_policy": {"mode": "tokens", "limit": 10000},
+        "experimental_supported_tools": [],
+    }]}))
+    return f"model_catalog_json={json.dumps(str(path))}\n"
+
+
 def document(aw, codex, state, mode, evidence):
     policy = {"apiVersion": "aw/v1alpha1", "kind": "AWConfiguration", "metadata": {"name": "codex-native"},
         "spec": {"daemon": {"startup": "on_demand", "endpoint": "auto", "state_dir": str(state)},
@@ -68,6 +81,10 @@ def document(aw, codex, state, mode, evidence):
                     {"id": "retry", "provider": "policy", "operation": "retry", "effects": ["observe", "block"], "on_error": "report"}]},
                 "tool.after": {"enabled": True, "steps": [
                     {"id": "record", "provider": "policy", "operation": "record", "effects": ["observe"], "on_error": "report"}]}}}}
+    if mode in ("session-end", "session-end-persistent"):
+        policy["spec"]["events"]["session.end"] = {"enabled": True, "required": True,
+            "budget_ms": 1000, "steps": [{"id": "close", "provider": "policy",
+            "operation": "lifecycle", "effects": ["observe"], "on_error": "report"}]}
     if mode.startswith("replace"):
         policy["spec"]["events"]["tool.after"]["steps"][0]["effects"] = ["observe", "replace_result"]
         policy["spec"]["events"]["tool.after"]["steps"][0]["on_error"] = "withhold_result"
@@ -162,6 +179,8 @@ def case(args, mode):
                        f'args={json.dumps(mcp_args)}\n')
         if mode == "disabled":
             native += 'hooks=false\n'
+        if args.expected_version == "0.166.0" and mode.startswith("replace"):
+            native = direct_catalog(home, model_name) + native
         (home / "config.toml").write_text(native)
         config = root / "aw.json"
         policy = document(args.aw, args.codex, state, mode, evidence)
@@ -170,6 +189,8 @@ def case(args, mode):
         config.write_text(json.dumps(policy))
         base = [str(args.aw), "run", "--config", str(config), "--agent", "codex", "--",
                 "--ephemeral", "--json", "--skip-git-repo-check"]
+        if mode == "session-end-persistent":
+            base.remove("--ephemeral")
         try:
             run([str(args.aw), "connect", "--config", str(config), "--agent", "codex"], workspace, environment, evidence)
             hooks = home / "hooks.json"
@@ -204,17 +225,19 @@ def case(args, mode):
                 base.append("--dangerously-bypass-hook-trust")
             output = run(base + ["--", "Run the fixture tool exactly once."], workspace, environment, evidence,
                          expected=1 if mode in ("untrusted", "disabled", "native-rewrite-required",
-                                                "replace-peer", "replace-code-mode") else 0)
+                                                "replace-peer", "replace-code-mode", "session-end-persistent") else 0)
             assert hooks.read_bytes() == installed
             assert (home / "config.toml").read_text() == native
             assert not (workspace / "AW_MUST_NOT_EXIST").exists()
-            if mode in ("untrusted", "disabled", "native-rewrite-required", "replace-peer", "replace-code-mode"):
+            if mode in ("untrusted", "disabled", "native-rewrite-required", "replace-peer", "replace-code-mode", "session-end-persistent"):
                 assert not model.requests
                 assert not state.exists()
                 if mode == "untrusted":
                     assert "trust" in output
                 elif mode == "disabled":
                     assert "disabled" in output
+                elif mode == "session-end-persistent":
+                    assert "session.end" in output, output
                 elif mode == "native-rewrite-required":
                     assert "cannot share PreToolUse" in output
                 else:
@@ -227,6 +250,10 @@ def case(args, mode):
                     assert "AW_CODEX_DONE" in output
                 outputs = json.dumps(model.outputs)
                 events = [json.loads(line) for line in (evidence / "events.jsonl").read_text().splitlines()]
+                if mode == "session-end":
+                    close, = [r["event"] for r in events if r["operation"] == "lifecycle"]
+                    assert close["name"] == "session.end" and close["native"]["reason"] == "other", close
+                    assert {r["event"]["session_id"] for r in events} == {close["session_id"]}, events
                 after = [r for r in events if r["operation"] == "record"]
                 if mode in ("allow", "after-failure"):
                     assert "AW_NATIVE_OUTPUT" in outputs and "AW_NATIVE_ERROR" in outputs, outputs
@@ -324,7 +351,7 @@ def main():
     version = subprocess.check_output([args.codex, "--version"], text=True, timeout=5).strip()
     assert version == f"codex-cli {args.expected_version}", version
     results = []
-    for mode in ("untrusted", "disabled", "prompt-deny", "allow", "deny", "offline", "retry", "native-deny", "native-rewrite", "native-rewrite-deny", "native-rewrite-required", "after-failure", "long", "replace", "replace-failure", "replace-peer", "replace-code-mode", "replace-apply", "replace-mcp", "replace-mcp-default", "replace-mcp-large", "replace-media", "replace-long", "replace-parallel"):
+    for mode in ("untrusted", "disabled", "prompt-deny", "allow", "session-end", "session-end-persistent", "deny", "offline", "retry", "native-deny", "native-rewrite", "native-rewrite-deny", "native-rewrite-required", "after-failure", "long", "replace", "replace-failure", "replace-peer", "replace-code-mode", "replace-apply", "replace-mcp", "replace-mcp-default", "replace-mcp-large", "replace-media", "replace-long", "replace-parallel"):
         results.append(case(args, mode))
         print(f"Codex native {mode}: passed", flush=True)
     (args.output / "result.json").write_text(json.dumps({"version": version, "results": results}, indent=2))

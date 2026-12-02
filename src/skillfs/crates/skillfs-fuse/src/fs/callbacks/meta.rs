@@ -9,10 +9,10 @@ use tracing::debug;
 use super::super::SkillFs;
 use super::super::paths::FlatLiveDirKind;
 use super::super::read_resolution::ReadResolution;
-use crate::attr::{file_attr_from_metadata, file_attr_from_stat};
+use crate::attr::file_attr_from_metadata;
 use crate::path::{PathType, is_skill_discover_path};
 use crate::security::{SkillEventKind, lifecycle::is_reserved_lifecycle_name};
-use crate::sys::{errno, fstatat_leaf};
+use crate::sys::errno;
 
 impl SkillFs {
     pub(in crate::fs) fn lookup_impl(
@@ -58,26 +58,12 @@ impl SkillFs {
                 // accessible for lookup so installers can write inside
                 // them through the FUSE mount. Check the physical dir
                 // directly instead of the store.
-                if let Some(ref matcher) = self.staging_matcher {
-                    if matcher.is_staging_root(&skill_name) {
-                        let physical = self.source_base().join(&skill_name);
-                        if physical.is_dir() {
-                            let ino = self.inodes.allocate(&path_str, FileType::Directory, parent);
-                            self.inodes.remember(ino);
-                            let mut attr = self.dir_attr();
-                            attr.ino = ino;
-                            reply.entry(&Duration::from_secs(1), &attr, 0);
-                        } else {
-                            reply.error(libc::ENOENT);
-                        }
-                        return;
-                    }
-                }
-                // Pending installs bypass the active resolver so
-                // installers can continue writing via exact path.
-                if self.is_pending_install(&skill_name) {
+                if self.is_staging_skill_root(&skill_name) || self.is_pending_install(&skill_name) {
                     let physical = self.source_base().join(&skill_name);
-                    if physical.is_dir() {
+                    if self
+                        .backing_metadata(&physical)
+                        .is_ok_and(|meta| meta.is_dir())
+                    {
                         let ino = self.inodes.allocate(&path_str, FileType::Directory, parent);
                         self.inodes.remember(ino);
                         let mut attr = self.dir_attr();
@@ -132,7 +118,7 @@ impl SkillFs {
                 // Pending installs use the same raw physical path.
                 if self.is_staging_skill_root(&skill_name) || self.is_pending_install(&skill_name) {
                     let physical = self.source_base().join(&skill_name).join("SKILL.md");
-                    match std::fs::symlink_metadata(&physical) {
+                    match self.backing_metadata(&physical) {
                         Ok(meta) => {
                             let ino =
                                 self.inodes
@@ -181,7 +167,7 @@ impl SkillFs {
                     Some(true) => {
                         let physical_path =
                             self.skill_physical_dir(&skill_name).join(&relative_path);
-                        match std::fs::symlink_metadata(&physical_path) {
+                        match self.backing_metadata(&physical_path) {
                             Ok(meta) => {
                                 let mut attr = file_attr_from_metadata(&meta);
                                 let ino = self.inodes.allocate(&path_str, attr.kind, parent);
@@ -244,33 +230,13 @@ impl SkillFs {
                 // with FileType::Symlink rather than collapsed onto its
                 // target. The kernel issues readlink() afterwards if it
                 // wants to follow the link.
-                match std::fs::symlink_metadata(&physical_path) {
+                match self.backing_metadata(&physical_path) {
                     Ok(meta) => {
                         let mut attr = file_attr_from_metadata(&meta);
                         let ino = self.inodes.allocate(&path_str, attr.kind, parent);
                         self.inodes.remember(ino);
                         attr.ino = ino;
                         reply.entry(&Duration::from_secs(1), &attr, 0);
-                    }
-                    Err(e) if e.raw_os_error() == Some(libc::ENAMETOOLONG) => {
-                        // Long-path fallback: the leaf's absolute path
-                        // exceeds PATH_MAX so `symlink_metadata` can't
-                        // resolve it, but the parent fits and `fstatat`
-                        // with just the leaf component succeeds (or
-                        // returns the real errno such as ENOENT/ENOTDIR).
-                        match self.open_parent_dir_for(&path_str) {
-                            Ok((parent_fd, leaf)) => match fstatat_leaf(&parent_fd, &leaf, false) {
-                                Ok(st) => {
-                                    let mut attr = file_attr_from_stat(&st);
-                                    let ino = self.inodes.allocate(&path_str, attr.kind, parent);
-                                    self.inodes.remember(ino);
-                                    attr.ino = ino;
-                                    reply.entry(&Duration::from_secs(1), &attr, 0);
-                                }
-                                Err(e2) => reply.error(errno(&e2)),
-                            },
-                            Err(_) => reply.error(errno(&e)),
-                        }
                     }
                     Err(e) => reply.error(errno(&e)),
                 }
@@ -294,7 +260,7 @@ impl SkillFs {
                     return;
                 }
                 let physical = self.inbox_skill_dir(&skill_name);
-                match std::fs::symlink_metadata(&physical) {
+                match self.backing_metadata(&physical) {
                     Ok(meta) if meta.is_dir() => {
                         let ino = self.inodes.allocate(&path_str, FileType::Directory, parent);
                         self.inodes.remember(ino);
@@ -315,7 +281,7 @@ impl SkillFs {
                     return;
                 }
                 let physical = self.inbox_skill_dir(&skill_name).join(&relative_path);
-                match std::fs::symlink_metadata(&physical) {
+                match self.backing_metadata(&physical) {
                     Ok(meta) => {
                         let mut attr = file_attr_from_metadata(&meta);
                         let ino = self.inodes.allocate(&path_str, attr.kind, parent);
@@ -328,7 +294,7 @@ impl SkillFs {
             }
             PathType::HermesMeta { name } => {
                 let physical = self.source_base().join(&name);
-                match std::fs::symlink_metadata(&physical) {
+                match self.backing_metadata(&physical) {
                     Ok(meta) => {
                         let mut attr = file_attr_from_metadata(&meta);
                         let ino = self.inodes.allocate(&path_str, attr.kind, parent);
@@ -348,7 +314,7 @@ impl SkillFs {
                 relative_path,
             } => {
                 let physical = self.source_base().join(&name).join(&relative_path);
-                match std::fs::symlink_metadata(&physical) {
+                match self.backing_metadata(&physical) {
                     Ok(meta) => {
                         let mut attr = file_attr_from_metadata(&meta);
                         let ino = self.inodes.allocate(&path_str, attr.kind, parent);
@@ -361,7 +327,7 @@ impl SkillFs {
             }
             PathType::CategoryDir { category } => {
                 let physical = self.source_base().join(&category);
-                if physical.is_dir() {
+                if self.backing_metadata(&physical).is_ok_and(|m| m.is_dir()) {
                     let ino = self.inodes.allocate(&path_str, FileType::Directory, parent);
                     self.inodes.remember(ino);
                     let mut attr = self.dir_attr();
@@ -392,7 +358,7 @@ impl SkillFs {
                 let physical = self
                     .hermes_nested_skill_read_dir(category, skill_name)
                     .unwrap_or_else(|| self.source_base().join(category).join(skill_name));
-                if physical.is_dir() {
+                if self.backing_metadata(&physical).is_ok_and(|m| m.is_dir()) {
                     let ino = self.inodes.allocate(&path_str, FileType::Directory, parent);
                     self.inodes.remember(ino);
                     let mut attr = self.dir_attr();
@@ -414,7 +380,7 @@ impl SkillFs {
                         .join(category)
                         .join(skill_name)
                         .join("SKILL.md");
-                    match std::fs::symlink_metadata(&physical) {
+                    match self.backing_metadata(&physical) {
                         Ok(meta) => {
                             let ino =
                                 self.inodes
@@ -459,7 +425,7 @@ impl SkillFs {
                         let physical_path = self
                             .hermes_skill_physical_dir(category, skill_name)
                             .join(relative_path);
-                        match std::fs::symlink_metadata(&physical_path) {
+                        match self.backing_metadata(&physical_path) {
                             Ok(meta) => {
                                 let mut attr = file_attr_from_metadata(&meta);
                                 let ino = self.inodes.allocate(&path_str, attr.kind, parent);
@@ -488,7 +454,7 @@ impl SkillFs {
                         return;
                     }
                 };
-                match std::fs::symlink_metadata(&physical) {
+                match self.backing_metadata(&physical) {
                     Ok(meta) => {
                         let mut attr = file_attr_from_metadata(&meta);
                         let ino = self.inodes.allocate(&path_str, attr.kind, parent);
@@ -564,19 +530,18 @@ impl SkillFs {
                 // I2: staging roots are accessible for getattr so
                 // installers can stat the directory during writes.
                 // Pending installs use the same bypass.
-                if let Some(ref matcher) = self.staging_matcher {
-                    if matcher.is_staging_root(&skill_name) {
+                if self.is_staging_skill_root(&skill_name) || self.is_pending_install(&skill_name) {
+                    let physical = self.source_base().join(&skill_name);
+                    if self
+                        .backing_metadata(&physical)
+                        .is_ok_and(|meta| meta.is_dir())
+                    {
                         reply.attr(&Duration::from_secs(1), &self.dir_attr());
-                        return;
+                    } else {
+                        reply.error(libc::ENOENT);
                     }
-                }
-                if self.is_pending_install(&skill_name) {
-                    reply.attr(&Duration::from_secs(1), &self.dir_attr());
                     return;
                 }
-                // I4: grace bypass for getattr on skill dir.
-                // Trusted writers can stat hidden skill dirs for
-                // `.skill-meta` exact-path traversal.
                 if matches!(self.resolve_skill_read(&skill_name), ReadResolution::Hidden)
                     && !self.is_post_publish_grace_allowed(&skill_name, None)
                     && !self.evaluate_trusted_writer(_req).is_allowed()
@@ -591,7 +556,7 @@ impl SkillFs {
                 // Pending installs use the same bypass.
                 if self.is_staging_skill_root(&skill_name) || self.is_pending_install(&skill_name) {
                     let physical = self.source_base().join(&skill_name).join("SKILL.md");
-                    match std::fs::metadata(&physical) {
+                    match self.backing_metadata(&physical) {
                         Ok(meta) => {
                             let mut attr = file_attr_from_metadata(&meta);
                             attr.ino = ino;
@@ -625,7 +590,7 @@ impl SkillFs {
                     Some(true) => {
                         let physical_path =
                             self.skill_physical_dir(&skill_name).join(&relative_path);
-                        match std::fs::symlink_metadata(&physical_path) {
+                        match self.backing_metadata(&physical_path) {
                             Ok(meta) => {
                                 let mut attr = file_attr_from_metadata(&meta);
                                 attr.ino = ino;
@@ -673,7 +638,7 @@ impl SkillFs {
                 let physical_path = read_dir.join(&relative_path);
                 // symlink_metadata preserves FileType::Symlink for passthrough
                 // links; regular file/directory attrs remain unchanged.
-                match std::fs::symlink_metadata(&physical_path) {
+                match self.backing_metadata(&physical_path) {
                     Ok(meta) => {
                         // file_attr_from_metadata sets ino=0; the kernel
                         // matches getattr to the inode it cached from
@@ -684,23 +649,6 @@ impl SkillFs {
                         let mut attr = file_attr_from_metadata(&meta);
                         attr.ino = ino;
                         reply.attr(&Duration::from_secs(1), &attr);
-                    }
-                    Err(e) if e.raw_os_error() == Some(libc::ENAMETOOLONG) => {
-                        // Long-path fallback: see `lookup` for the same
-                        // pattern. We fstatat against the parent dir fd
-                        // so the leaf is the only string the syscall
-                        // sees.
-                        match self.open_parent_dir_for(&path) {
-                            Ok((parent_fd, leaf)) => match fstatat_leaf(&parent_fd, &leaf, false) {
-                                Ok(st) => {
-                                    let mut attr = file_attr_from_stat(&st);
-                                    attr.ino = ino;
-                                    reply.attr(&Duration::from_secs(1), &attr);
-                                }
-                                Err(e2) => reply.error(errno(&e2)),
-                            },
-                            Err(_) => reply.error(errno(&e)),
-                        }
                     }
                     Err(e) => reply.error(errno(&e)),
                 }
@@ -714,7 +662,7 @@ impl SkillFs {
                     return;
                 }
                 let physical = self.inbox_skill_dir(&skill_name);
-                match std::fs::symlink_metadata(&physical) {
+                match self.backing_metadata(&physical) {
                     Ok(meta) => {
                         let mut attr = file_attr_from_metadata(&meta);
                         attr.ino = ino;
@@ -732,7 +680,7 @@ impl SkillFs {
                     return;
                 }
                 let physical = self.inbox_skill_dir(&skill_name).join(&relative_path);
-                match std::fs::symlink_metadata(&physical) {
+                match self.backing_metadata(&physical) {
                     Ok(meta) => {
                         let mut attr = file_attr_from_metadata(&meta);
                         attr.ino = ino;
@@ -743,7 +691,7 @@ impl SkillFs {
             }
             PathType::HermesMeta { name } => {
                 let physical = self.source_base().join(&name);
-                match std::fs::symlink_metadata(&physical) {
+                match self.backing_metadata(&physical) {
                     Ok(meta) => {
                         let mut attr = file_attr_from_metadata(&meta);
                         attr.ino = ino;
@@ -761,7 +709,7 @@ impl SkillFs {
                 relative_path,
             } => {
                 let physical = self.source_base().join(&name).join(&relative_path);
-                match std::fs::symlink_metadata(&physical) {
+                match self.backing_metadata(&physical) {
                     Ok(meta) => {
                         let mut attr = file_attr_from_metadata(&meta);
                         attr.ino = ino;
@@ -772,7 +720,7 @@ impl SkillFs {
             }
             PathType::CategoryDir { category } => {
                 let physical = self.source_base().join(&category);
-                match std::fs::symlink_metadata(&physical) {
+                match self.backing_metadata(&physical) {
                     Ok(meta) => {
                         let mut attr = file_attr_from_metadata(&meta);
                         attr.ino = ino;
@@ -799,7 +747,7 @@ impl SkillFs {
                 let physical = self
                     .hermes_nested_skill_read_dir(category, skill_name)
                     .unwrap_or_else(|| self.source_base().join(category).join(skill_name));
-                match std::fs::symlink_metadata(&physical) {
+                match self.backing_metadata(&physical) {
                     Ok(meta) => {
                         let mut attr = file_attr_from_metadata(&meta);
                         attr.ino = ino;
@@ -820,7 +768,7 @@ impl SkillFs {
                         .join(category)
                         .join(skill_name)
                         .join("SKILL.md");
-                    match std::fs::metadata(&physical) {
+                    match self.backing_metadata(&physical) {
                         Ok(meta) => {
                             let mut attr = file_attr_from_metadata(&meta);
                             attr.ino = ino;
@@ -857,7 +805,7 @@ impl SkillFs {
                         let physical_path = self
                             .hermes_skill_physical_dir(category, skill_name)
                             .join(relative_path);
-                        match std::fs::symlink_metadata(&physical_path) {
+                        match self.backing_metadata(&physical_path) {
                             Ok(meta) => {
                                 let mut attr = file_attr_from_metadata(&meta);
                                 attr.ino = ino;
@@ -884,7 +832,7 @@ impl SkillFs {
                         return;
                     }
                 };
-                match std::fs::symlink_metadata(&physical) {
+                match self.backing_metadata(&physical) {
                     Ok(meta) => {
                         let mut attr = file_attr_from_metadata(&meta);
                         attr.ino = ino;

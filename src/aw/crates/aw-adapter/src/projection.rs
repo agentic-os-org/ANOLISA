@@ -285,6 +285,9 @@ pub fn project(adapter: &str, native: &Value) -> Option<Value> {
     if adapter == "deepseek-harness" && crate::adapters::deepseek::mirrored_stdout(native) {
         projection["text_paths"] = json!(crate::adapters::deepseek::BASH_TEXT_PATHS);
     }
+    if adapter == "pi" && crate::adapters::pi::paired_output(&value) {
+        projection["text_paths"] = json!(crate::adapters::pi::TEXT_PATHS);
+    }
     if let Some(command) = command {
         projection["command"] = json!(command);
     }
@@ -314,6 +317,9 @@ pub fn reply(adapter: &str, native: &Value, text: &str) -> Result<HookOutput> {
         .ok_or("native result slot disappeared")? = json!(text);
     if adapter == "deepseek-harness" && crate::adapters::deepseek::mirrored_stdout(native) {
         value["value"]["stdout"]["text"] = json!(text);
+    }
+    if adapter == "pi" && crate::adapters::pi::paired_output(&native["tool_response"]) {
+        value["structuredContent"]["output"] = json!(text);
     }
     let response = match adapter {
         "codex" => json!({"continue":false,"reason":text}),

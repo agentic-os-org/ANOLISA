@@ -22,6 +22,7 @@ from aw_sdk.sources import (
     source_capabilities,
 )
 from aw_sdk.transport import AwError
+from source_fixture import configure_approval_policy, read_provider_log
 
 PROVIDER_SCRIPT = r"""import json, sys
 from pathlib import Path
@@ -30,6 +31,7 @@ r = json.load(sys.stdin)
 out = {'api_version': r['api_version'], 'request_id': r['request_id'], 'status': 'ok'}
 if r['method'] == 'describe':
     out['operations'] = [
+        {'name':'approval','events':['tool.before'],'effects':['ask']},
         {'name': 'rewrite', 'events': ['tool.before'], 'effects': ['replace_input']},
         {'name': 'guard', 'events': ['input.submit', 'tool.before'], 'effects': ['observe', 'block']},
         {'name': 'filter', 'events': ['tool.after'], 'effects': ['observe', 'replace_result']},
@@ -40,7 +42,9 @@ elif r['method'] == 'invoke':
     out['input_digest'] = r['input_digest']
     with LOG.open('a', encoding='utf-8') as fh:
         fh.write(json.dumps({'event': ev['name'], 'op': op, 'tool': ev.get('tool', {}).get('name')}) + '\n')
-    if op == 'rewrite':
+    if op == 'approval':
+        out['effects'] = [{'type':'ask','reason_code':'confirm_tool','text':'Review this call'}]
+    elif op == 'rewrite':
         inp = dict(ev['tool']['input'])
         cmd = inp.get('command', '')
         if isinstance(cmd, str) and cmd.startswith('raw:'):
@@ -71,7 +75,9 @@ print(json.dumps(out))
 """
 
 
-def start_aw_service(root: Path) -> tuple[subprocess.Popen[bytes], Path, Path]:
+def start_aw_service(
+    root: Path, *, approvals: bool = False, logical_rewrite: bool = False
+) -> tuple[subprocess.Popen[bytes], Path, Path]:
     binary = os.environ["AW_TEST_BINARY"]
     state = root / "s"
     state.mkdir(mode=0o700)
@@ -122,6 +128,10 @@ def start_aw_service(root: Path) -> tuple[subprocess.Popen[bytes], Path, Path]:
             },
         },
     }
+    if approvals:
+        configure_approval_policy(config)
+        if logical_rewrite:
+            config["spec"]["events"]["tool.before"]["steps"].reverse()
     cfg_path = root / "aw.json"
     cfg_path.write_text(json.dumps(config), encoding="utf-8")
     endpoint = state / "aw.sock"
@@ -148,12 +158,6 @@ def stop_service(proc: subprocess.Popen[bytes]) -> None:
     except subprocess.TimeoutExpired:
         proc.kill()
         proc.wait(timeout=5)
-
-
-def read_provider_log(path: Path) -> list[dict[str, object]]:
-    if not path.exists():
-        return []
-    return [json.loads(line) for line in path.read_text("utf-8").splitlines() if line.strip()]
 
 
 class CapabilityTests(unittest.TestCase):

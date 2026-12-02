@@ -48,6 +48,7 @@ fn original_branch_path_and_combined_guards_survive_deployment() {
     assert_eq!(branches[0].path, [true, false]);
     assert_eq!(branches[0].operation, "delete");
     let persisted = DeploymentSelection {
+        skipped: Vec::new(),
         backend: DeploymentBackend::ActPlane,
         statement_ids: ["policy0".into()].into(),
         fragments: [("policy0".into(), cedar)].into(),

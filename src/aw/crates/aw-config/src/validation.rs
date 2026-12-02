@@ -150,6 +150,7 @@ pub(super) fn validate(document: &Value) -> Result<(), Error> {
                     "tool.before" => {
                         matches!(effect, "observe" | "block" | "replace_input" | "ask")
                     }
+                    "permission.request" => matches!(effect, "observe" | "block" | "ask"),
                     "tool.after" => matches!(effect, "observe" | "replace_result"),
                     "input.submit" | "turn.stop" | "security.violation" => {
                         matches!(effect, "observe" | "block")
@@ -157,11 +158,6 @@ pub(super) fn validate(document: &Value) -> Result<(), Error> {
                     _ => effect == "observe",
                 };
                 require(allowed, &path, "effect is not defined for this event")?;
-                require(
-                    !(active && effect == "ask"),
-                    &path,
-                    "ask is reserved; active approval steps are not supported in this revision",
-                )?;
             }
             let on_error = step["on_error"].as_str().ok_or(Error::InvalidSchema)?;
             require(
@@ -169,7 +165,11 @@ pub(super) fn validate(document: &Value) -> Result<(), Error> {
                     "report" => true,
                     "block" => matches!(
                         name.as_str(),
-                        "input.submit" | "tool.before" | "turn.stop" | "security.violation"
+                        "permission.request"
+                            | "input.submit"
+                            | "tool.before"
+                            | "turn.stop"
+                            | "security.violation"
                     ),
                     "withhold_result" => name == "tool.after",
                     _ => false,
@@ -218,11 +218,15 @@ fn validate_step_mode(
         require(
             matches!(
                 event,
-                "tool.before" | "input.submit" | "turn.stop" | "security.violation"
+                "permission.request"
+                    | "tool.before"
+                    | "input.submit"
+                    | "turn.stop"
+                    | "security.violation"
             ) && step["effects"].as_array().is_some_and(|effects| {
                 effects
                     .iter()
-                    .all(|effect| effect == "observe" || effect == "block")
+                    .all(|effect| effect == "observe" || effect == "block" || effect == "ask")
             }),
             path,
             "Provider decisions require a blocking gate and observe or block effects",

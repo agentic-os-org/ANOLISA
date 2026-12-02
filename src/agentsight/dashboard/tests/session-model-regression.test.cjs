@@ -99,6 +99,25 @@ test('log parents hide children regardless of arrival order and orphan children 
   assert.equal(merge([captured('parent')], [child]).length, 1);
 });
 
+test('explicit collected parent IDs fold Hermes children into the parent', () => {
+  const parent = logged('hermes:parent', { source: 'hermes' });
+  const child = logged('hermes:child', {
+    source: 'hermes',
+    is_subagent: true,
+    parent_session_id: parent.session_id,
+  });
+  for (const logs of [[child, parent], [parent, child]]) {
+    const result = merge([], logs);
+    assert.equal(result.length, 1);
+    assert.equal(result[0].session_id, parent.session_id);
+    assert.equal(result[0].subagent_count, 1);
+  }
+
+  const orphan = merge([], [child]);
+  assert.equal(orphan.length, 1, 'a Hermes child without its parent stays reachable');
+  assert.equal(orphan[0].session_id, child.session_id);
+});
+
 test('last activity precedence, invalid timestamp fallback and stable ties are unchanged', () => {
   const result = merge([captured('older'), captured('tie')], [
     logged('fallback', { end_time: 'invalid', collected_at_ns: 4_000_000 }),

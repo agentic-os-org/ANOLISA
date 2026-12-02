@@ -37,8 +37,11 @@ pub(super) fn parse_and_validate(
     ))
 }
 
-// Bound recursive CST forms before SDK conversion, without counting flat binary operators.
-pub(crate) fn check_source_budget(text: &str) -> Result<(), CedarError> {
+/// Bounds source size, token count, and recursive forms before parsing Cedar.
+///
+/// # Errors
+/// Rejects source exceeding any of the shared frontend limits.
+pub fn check_source_budget(text: &str) -> Result<(), CedarError> {
     let reject = || {
         unsupported(
             "policy-set",

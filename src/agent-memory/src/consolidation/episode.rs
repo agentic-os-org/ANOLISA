@@ -314,13 +314,13 @@ fn extract_edit_cycle(entries: &[OwnedAuditEntry], session_id: &str) -> Vec<Span
             make_step(4, &entries[l]),
         ];
 
-        let outcome = if entries[l].ok {
+        let error_count = entries[i..=l].iter().filter(|e| !e.ok).count();
+        let outcome = if error_count == 0 {
             EpisodeOutcome::Success
         } else {
             EpisodeOutcome::Partial
         };
 
-        let error_count = entries[i..=l].iter().filter(|e| !e.ok).count();
         let trigger = format!("{} {}", entries[i].tool, entries[i].path);
         let duration = duration_between(&entries[i].ts, &entries[l].ts);
 
@@ -625,6 +625,29 @@ mod tests {
             vec![0, 1, 2, 3],
             "the episode must retain exactly the cycle's four entries"
         );
+    }
+
+    #[test]
+    fn edit_verify_cycle_with_any_failed_step_is_partial() {
+        for failed_step in 0..4 {
+            let mut entries = vec![
+                make_entry("mem_grep", "config", true, None, Some(1)),
+                make_entry("mem_read", "notes/config.md", true, None, Some(200)),
+                make_entry("mem_edit", "notes/config.md", true, None, Some(1)),
+                make_entry("mem_read", "notes/config.md", true, None, Some(200)),
+            ];
+            entries[failed_step].ok = false;
+            entries[failed_step].error = Some("operation failed".into());
+            let episodes = extract_edit_cycle(&entries, "test-sid");
+            assert_eq!(episodes.len(), 1);
+            assert_eq!(
+                episodes[0].episode.outcome,
+                EpisodeOutcome::Partial,
+                "step {failed_step}"
+            );
+            assert_eq!(episodes[0].episode.error_count, 1);
+            assert_eq!(episodes[0].episode.to_fact().confidence, 0.7);
+        }
     }
 
     #[test]

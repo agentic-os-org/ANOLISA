@@ -442,12 +442,19 @@ pub struct PostToolRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
     /// Separate stderr stream when the host keeps stdout and stderr split.
+    ///
+    /// Reserved for forward compatibility; currently unconsumed by Core.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stderr: Option<String>,
     /// Original pre-rewrite command line, when retained by the host.
+    ///
+    /// Checked alongside `command` against `exclude_commands` so rewritten
+    /// shell calls still honor command exclusions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub original_command: Option<String>,
     /// Working directory where the command ran, when provided by the host.
+    ///
+    /// Reserved for forward compatibility; currently unconsumed by Core.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
 }

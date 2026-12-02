@@ -57,6 +57,12 @@
       "exitCode": 0, "stderrContains": ""
     },
     {
+      "name": "backups-explicit-cleanup",
+      "request": {"method": "action.skill_sec", "params": {"command": "backups", "skillDir": "/srv/skills/example", "remove": ["rollback-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"]}},
+      "response": {"requestId": "fixture", "result": {"success": true, "exitCode": 0, "error": null, "errorType": "", "data": {"command": "backups", "canonicalSkillDir": "/srv/skills/example", "skillName": "example", "backups": [], "removed": ["rollback-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"], "liveBackup": null}}},
+      "exitCode": 0, "stderrContains": ""
+    },
+    {
       "name": "transport-dispatch-timeout",
       "request": {"method": "action.skill_sec", "params": {"command": "scan", "skillDir": "/srv/skills/example"}},
       "response": {"requestId": "fixture", "error": {"code": "deadline_exceeded", "message": "request dispatch deadline expired"}},

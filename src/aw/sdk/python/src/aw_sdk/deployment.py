@@ -192,7 +192,8 @@ SDK_EVENTS = {
     "turn.stop": {"observe", "block"},
     "session.end": {"observe"},
     "input.submit": {"observe", "block"},
-    "tool.before": {"observe", "block", "replace_input"},
+    "tool.before": {"observe", "block", "ask", "replace_input"},
+    "permission.request": {"observe", "block", "ask"},
     "tool.after": {"observe", "replace_result"},
 }
 
@@ -316,6 +317,7 @@ def load_descriptor(
         raise AwError("sdk_descriptor_stale")
     return {
         **hints,
+        **({"session_start_enabled": True} if value.get("observe_session_start") else {}),
         "target": value["target"],
         "endpoint": value["endpoint"],
         "input_enabled": value["wait_for_input_submit"],

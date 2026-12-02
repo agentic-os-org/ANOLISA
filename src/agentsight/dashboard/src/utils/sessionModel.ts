@@ -37,6 +37,14 @@ function codexRolloutUuid(stem: string): string | undefined {
   return uuid && uuid !== stem ? uuid : undefined;
 }
 
+/** Parent of a child trajectory, whether encoded in its ID or stored by its converter. */
+function collectedParentId(t: TrajectorySummary): string | null {
+  const idx = t.session_id.lastIndexOf(':subagent:');
+  if (idx > 0) return t.session_id.slice(0, idx);
+  const parent = t.parent_session_id?.trim();
+  return parent ? parent : null;
+}
+
 /**
  * Merge eBPF-captured sessions with log-collected trajectories by session_id.
  * Qoder sessions share the same UUID across both sources; on overlap, tokens /
@@ -56,12 +64,7 @@ export function mergeSessions(
   // take precedence, non-Codex rows are never rollout aliases, and multiple
   // distinct Codex rollout stems for the same UUID are ambiguous and stay separate.
   for (const t of logRows) {
-    const stem = t.is_subagent
-      ? (() => {
-          const idx = t.session_id.lastIndexOf(':subagent:');
-          return idx > 0 ? t.session_id.slice(0, idx) : null;
-        })()
-      : t.session_id;
+    const stem = t.is_subagent ? collectedParentId(t) : t.session_id;
     if (!stem) continue;
     exactParentIds.add(stem);
     if (!isCodexTrajectory(t)) continue;
@@ -94,9 +97,8 @@ export function mergeSessions(
   const subagentCount = new Map<string, number>();
   for (const t of logRows) {
     if (!t.is_subagent) continue;
-    const idx = t.session_id.lastIndexOf(':subagent:');
-    if (idx > 0) {
-      const parent = t.session_id.slice(0, idx);
+    const parent = collectedParentId(t);
+    if (parent) {
       subagentCount.set(parent, (subagentCount.get(parent) ?? 0) + 1);
       const parentUuid = aliasUuidForStem(parent, t);
       if (parentUuid) {
@@ -130,8 +132,7 @@ export function mergeSessions(
     // (breadcrumb navigation). Only keep orphaned subagents whose parent is
     // absent from both sources (e.g. parent outside the selected time range).
     if (t.is_subagent) {
-      const idx = t.session_id.lastIndexOf(':subagent:');
-      const parentId = idx > 0 ? t.session_id.slice(0, idx) : null;
+      const parentId = collectedParentId(t);
       // Resolve the parent through the unique Codex rollout UUID alias as well:
       // a Codex parent captured only by eBPF sits in `byId` under the bare UUID
       // while the child's composite id carries the full rollout stem.

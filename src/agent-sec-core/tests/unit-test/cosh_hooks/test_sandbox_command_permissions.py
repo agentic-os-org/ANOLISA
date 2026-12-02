@@ -76,6 +76,81 @@ def authorized(decision: str = "allow") -> dict[str, Any]:
     return result
 
 
+def prepared(
+    dynamic: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    summary: object,
+    decision: str = "allow",
+) -> dict[str, Any]:
+    """Returns the projection for a proposal with the CLI's display summary."""
+    policy = 'permit(principal, action == SecCore::Action::"file.read", resource);'
+
+    def run(args: list[str], **kwargs: Any) -> SimpleNamespace:
+        if "propose-command" in args:
+            assert "--include-summary" in args
+            return response(CANDIDATE | {"policy": policy, "summary": summary})
+        path = Path(args[args.index("--permissions") + 1])
+        assert path.read_text() == policy
+        return response(authorized(decision))
+
+    monkeypatch.setattr(bridge.subprocess, "run", run)
+    return bridge.prepare_authorized(dynamic, "bash scripts/build-with-setup.sh")
+
+
+@pytest.mark.parametrize("decision", ["allow", "block"])
+def test_candidate_summary_is_shown_in_governance(
+    dynamic: dict[str, str], monkeypatch: pytest.MonkeyPatch, decision: str
+) -> None:
+    summary = [
+        "file.write out/build.log (operation create)",
+        "forbid file.write out/private/*",
+        "file.exec scripts/build.sh",
+        "process.spawn bash",
+    ]
+    result = prepared(dynamic, monkeypatch, summary, decision)
+    assert result["reason"] == "PDP decision"
+    notice = result["systemMessage"]
+    expected = "Requested permissions: file.write out/build.log (operation create)"
+    assert f"\n{expected}" in notice
+    assert "\n  forbid file.write out/private/*" in notice
+    assert "\n  file.exec scripts/build.sh" in notice
+    assert "\n  process.spawn bash" in notice
+    assert CANDIDATE["caveats"][0] not in notice
+
+
+def test_approval_shows_the_pdp_message(
+    dynamic: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result = prepared(dynamic, monkeypatch, ["file.read src/*"], "ask")
+    assert result["reason"] == result["systemMessage"] == "PDP decision"
+    assert result["hookSpecificOutput"]["tool_input"]["command"] == HANDOFF
+
+
+def test_candidate_summary_wraps_inside_the_card_width(
+    dynamic: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    targets = ", ".join(
+        f"out/very-long-artifact-name-{index}.log" for index in range(6)
+    )
+    notice = prepared(dynamic, monkeypatch, [f"file.write {targets}"])["systemMessage"]
+    block = notice.splitlines()[1:]
+    assert block[0].startswith("Requested permissions: file.write ")
+    assert len(block) > 1
+    assert all(line.startswith("  ") for line in block[1:])
+    assert all(len(line) <= bridge.MAX_POLICY_WIDTH for line in block)
+
+
+@pytest.mark.parametrize("summary", [None, [], ["file.read bad\nline"], ["x" * 90]])
+def test_unavailable_candidate_summary_keeps_the_plain_notice(
+    dynamic: dict[str, str], monkeypatch: pytest.MonkeyPatch, summary: object
+) -> None:
+    result = prepared(dynamic, monkeypatch, summary)
+    assert result["reason"] == "PDP decision"
+    assert result["systemMessage"] == (
+        "PDP decision\nRequested permissions: summary unavailable."
+    )
+
+
 @pytest.mark.parametrize("decision", ["allow", "ask", "block"])
 @pytest.mark.parametrize("configured", [False, True])
 @pytest.mark.parametrize("preset", [False, True])
@@ -121,10 +196,13 @@ def test_candidate_uses_same_command_cwd_and_private_cleaned_file(
     monkeypatch.setattr(bridge.subprocess, "run", run)
     result = bridge.prepare_authorized(dynamic, command)
     assert result["decision"] == decision
-    assert (
-        "Empty candidate: no business permissions requested" in result["systemMessage"]
-    )
-    assert CANDIDATE["caveats"][0] in result["reason"]
+    assert result["reason"] == "PDP decision"
+    notice = result["systemMessage"]
+    if decision == "ask":
+        assert notice == "PDP decision"
+    else:
+        assert "Requested permissions: no command-specific permissions." in notice
+    assert CANDIDATE["caveats"][0] not in notice
     assert len(calls) == 2
     assert all(not path.exists() for path in paths)
 
@@ -195,8 +273,7 @@ def test_failures_never_fallback_and_clean_candidates(
     assert "hookSpecificOutput" not in result
     assert len(calls) == (1 if stage == "intent" else 2)
     assert all(not path.exists() for path in paths)
-    if stage == "prepare":
-        assert CANDIDATE["caveats"][0] in result["systemMessage"]
+    assert CANDIDATE["caveats"][0] not in result["systemMessage"]
 
 
 def test_generation_and_authorization_share_total_budget(

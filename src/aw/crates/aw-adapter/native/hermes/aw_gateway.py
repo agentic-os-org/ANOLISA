@@ -338,8 +338,8 @@ def register(ctx: Any, load: Any, *, gateway_config: str | None = None) -> Calla
                     with _lock:
                         _checked.pop(key, None)
 
-    bridge_hooks = (("pre_tool_call", pre), ("post_tool_call", post),
-                    ("transform_tool_result", transform), ("post_compaction", compact))
+    bridge_hooks = [("pre_tool_call", pre), ("post_tool_call", post),
+                    ("transform_tool_result", transform), ("post_compaction", compact)]
     for name, callback in bridge_hooks:
         ctx.register_hook(name, callback)
     ctx.register_rpc("prime", prime)
@@ -355,11 +355,11 @@ def register(ctx: Any, load: Any, *, gateway_config: str | None = None) -> Calla
                 raise RuntimeError("AW Hermes Gateway callbacks are not active")
 
     def start_sdk(runner, config_file, descriptor_file, target, timeout_ms):
-        from .aw_sdk_attach import SdkAttachment
+        from .aw_sdk_attach import create_attachment
         if runner.config.multiplex_profiles or _attachment is not None or _known:
             raise RuntimeError("AW requires an unattached dedicated Hermes Gateway")
         verify_hooks()
-        attachment = SdkAttachment(ctx, verify_hooks, config_file, descriptor_file, target, timeout_ms)
+        attachment = create_attachment(ctx, verify_hooks, bridge_hooks, config_file, descriptor_file, target, timeout_ms)
         activate(attachment)
         return attachment
 

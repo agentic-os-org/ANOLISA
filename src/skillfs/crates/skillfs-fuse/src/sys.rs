@@ -101,27 +101,7 @@ pub(crate) fn cstring_from_os_str(s: &std::ffi::OsStr) -> std::io::Result<std::f
     CString::new(s.as_bytes()).map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))
 }
 
-pub(crate) fn openat_leaf(
-    dir: &std::fs::File,
-    leaf: &std::ffi::OsStr,
-    flags: i32,
-    mode: u32,
-) -> std::io::Result<std::fs::File> {
-    use std::os::unix::io::{AsRawFd, FromRawFd};
-    let c = cstring_from_os_str(leaf)?;
-    let fd = unsafe {
-        libc::openat(
-            dir.as_raw_fd(),
-            c.as_ptr(),
-            flags | libc::O_CLOEXEC,
-            mode as libc::c_uint,
-        )
-    };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
-}
+pub(crate) use skillfs_core::backing::openat_leaf;
 
 pub(crate) fn mkdirat_leaf(
     dir: &std::fs::File,

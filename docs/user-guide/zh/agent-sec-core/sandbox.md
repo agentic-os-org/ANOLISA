@@ -428,7 +428,9 @@ cosh
 `AGENT_SEC_COSH_SANDBOX_PERMISSIONS` 在两种模式下均无效。
 
 Hook prepare 为 Cedar 候选申请本次 Bash 启动、系统程序目录和运行库目录及加载器缓存的
-读取，以及进入 cwd。基线的写权限和网络权限均为零。工作区文件和输出路径需要单独申请。
+读取，以及进入 cwd。合并后的 Cedar 请求需要联网时，Hook prepare 还会申请读取已存在的
+`/etc/hosts`、`/etc/host.conf`、`/etc/nsswitch.conf` 和 `/etc/resolv.conf`。
+基线只包含读取和启动权限。工作区文件和输出路径需要单独申请。
 如有其他依赖，可将 `AGENT_SEC_COSH_SANDBOX_RUNTIME_PERMISSIONS` 设为同 schema 的原始
 Cedar 或 Cedar 源码信封的绝对路径。显式目录授权覆盖其后代，所有申请都经过 PDP。
 
@@ -440,14 +442,18 @@ Hook 在 sandbox 包装之前，将包含 `sudo` 的原始命令及规范化 cwd
 
 Hook 按 JSON 的 `outcome` 分支，不能仅凭退出码放行：
 
-- `candidate`：展示 `caveats`，将 Cedar 与启动基线和可选预设合并，再转换、校验初始调用和绑定路径。显式 forbid 仍生效。
+- `candidate`：将 Cedar 与启动基线和可选预设合并，再转换、校验初始调用和绑定路径。显式 forbid 仍生效。
 - 空候选只申请启动基线和显式配置的追加项。
 - `needs_clarification`：说明缺失信息，并在授权前停止。
 - 接口不可用、异常响应、转换失败及超时均阻断，不回退固定权限或无隔离执行。
   脚本内部行为未知只作为 caveat，不自动扩大权限。
 
-Hook 响应完整保留 caveats；当前 Cosh 原生审批面板可能截短较长的 caveat 行，
-本接入不保证在该面板内可以读到完整文本。
+沙箱无需发起原生审批时，Cosh 在治理通知中显示 `Requested permissions` 摘要，
+列出候选的路径、程序、显式拒绝，以及支持的写入操作和工作目录条件。
+命令工作目录下的路径以相对路径显示。候选无法完整摘要时，治理通知会说明摘要不可用。
+沙箱审批提示展示最终命令和 PDP 要求确认的事项。需要另外诊断时，可运行
+[`agent-sec-cli intent propose-command`](policy-cli.md) 并指定 `--format cedar`，
+查看该次调用的 Cedar 和 caveats。
 
 候选只是申请，不写入 PAP。PDP 根据当前策略集决定 `effective_permissions`，结果受申请权限约束。
 仍受上述 Cedar 映射限制约束：候选与运行预设合并后，已有目录 write 覆盖缺失后代；没有覆盖时，

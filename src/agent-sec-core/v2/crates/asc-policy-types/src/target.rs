@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 pub enum TranslationOutcome {
     /// The Adapter produced a target plan that passed its static translation checks.
     Translated(TargetBindingPlan),
+    /// A usable plan with source-level omissions for this target.
+    Partial(TargetBindingPlan, Vec<crate::binding::SkippedStatement>),
     /// The target deterministically cannot express the Binding safely.
     Rejected(TranslationRejection),
 }
@@ -83,26 +85,37 @@ pub enum FailureKind {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Failure {
     pub kind: FailureKind,
+    #[serde(deserialize_with = "deserialize_failure_code")]
     pub code: String,
 }
 
 impl Failure {
     pub fn new(kind: FailureKind, code: &str) -> Self {
-        let safe = !code.is_empty()
-            && code.len() <= 96
-            && code
-                .bytes()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
         Self {
             kind,
-            code: if safe {
-                code
-            } else {
-                "RECONCILE_INTERNAL_ERROR"
-            }
-            .to_owned(),
+            code: failure_code(code).to_owned(),
         }
     }
+}
+
+fn failure_code(code: &str) -> &str {
+    if (1..=96).contains(&code.len())
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+    {
+        code
+    } else {
+        "RECONCILE_INTERNAL_ERROR"
+    }
+}
+
+// Stored failures can predate normalization at the producer.
+fn deserialize_failure_code<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    let code = String::deserialize(deserializer)?;
+    Ok(failure_code(&code).to_owned())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

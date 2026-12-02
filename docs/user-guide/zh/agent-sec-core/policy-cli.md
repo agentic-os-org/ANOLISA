@@ -137,14 +137,21 @@ CLI 要求支持 carrier 的新 daemon，应先升级 daemon。
 
 LLM 只接收任务文本和统一 `seccore.cedarschema`，直接返回
 `{"policy":"...","unresolved":[]}`。Rust 检查草稿的绝对路径表达式，并执行官方 Cedar Strict 校验。
-模型返回的 JSON 格式或字段无效，或 Cedar 存在可修正的校验错误时，在原截止时间内重试一次。混用两类 principal 头部时要求模型修正。按整份策略检查 PDP 文件权限投影和 AgentSight 文件保护转换。校验通过后保留原始规则，执行端的兼容性问题随候选报告；会扩大权限的确认规则保留原始草稿并返回待澄清。
+模型返回的 JSON 格式或字段无效，或 Cedar 存在可修正的校验错误时，在原截止时间内重试一次。混用两类 principal 头部时要求模型修正。按整份策略检查 PDP 文件权限投影和 AgentSight 文件保护转换。执行端的兼容性问题随候选报告；会扩大权限的确认规则保留原始草稿并返回待澄清。
 命令启动前由 PDP 处理联网确认，sandbox 将普通网络许可投影为进程级网络模式。逐连接审批要求记入 `unresolved`。
 `asc.intent.draft.v1` 草稿保存原始响应及任务来源。校验通过或 `unresolved` 为空均不证明
-理解正确或完整；未解决要求由模型自报。CLI 使用内嵌 schema 从草稿重建预期产物，
+理解正确或完整；未解决要求由模型自报。任务候选会格式化 Cedar，并按语句顺序分配
+`@id("1")`、`@id("2")` 等编号。JSON 输出中的模型草稿保留原文。
+CLI 使用内嵌 schema 从草稿重建预期产物，
 同时复核版本、来源、TTL 和哈希。CLI 与 daemon 须同步升级。
-生成规范位于
+意图生成提示词位于
 [`policy-generation.md`](../../../../src/agent-sec-core/v2/crates/asc-intent/prompts/policy-generation.md)，
-随二进制编译嵌入，标记为 `cedar-policy@1`；候选仍须人工核对。
+随二进制嵌入，版本为 `cedar-policy@3`。生成的策略使用 `seccore.system` schema revision `3`。
+带任务行引用的规则在数字 ID 前引用原文，发布候选前仍须人工核对。
+
+任务启动许可通过 `resource.program` 匹配调用路径，可以再用解析后的路径缩小范围。
+意图模块会拆分合并的写入和删除禁令，并去掉已有同范围禁令覆盖的读权限排除条件。
+草稿有待澄清项时，在原截止时间内再检查一次。仍有歧义时，发布候选策略前需要人工核对。
 
 管理员须在 daemon 启动环境中设置 `ASC_INTENT_ENABLED=true` 与 `DASHSCOPE_API_KEY`，
 配置变更重启后生效。保留 `deepseek-v4.1-flash` 为默认模型，它响应较快，无需显式设置
@@ -168,19 +175,58 @@ export ASC_INTENT_THINKING=provider
 自动选择模型和本地模型回退尚未实现；后续计划评估本地小模型以降低云端调用费用。
 
 此功能只把任务正文发送给云模型，可能产生费用。
-生成候选时不访问宿主机路径、符号链接目标、文件正文、目录列表或 Git 变更。
+生成候选时不访问任务中提到的路径，也不读取这些文件。
 任务中的绝对路径和敏感文本会发送，请先检查任务内容。
+
+### 按明确的操作编写任务
+
+1. **一行一个保护对象。** 每个文件或目录树各写一行。
+2. **禁令点名操作。** 按需写「读取文件内容（`file.read`）」「修改文件内容（`write`）」或「删除（`delete`）」。
+3. **写清目录的写入范围。** 写入许可覆盖整个目录树时，注明「目录本身及各层后代」。
+4. **逐条命令审批。** 写「每条申请该权限的命令，在启动前确认一次」。
+5. **路径采用统一基准。** 使用绝对路径，或为所有相对路径声明同一个基准目录。
+
+以下几行供编写 `task.txt` 时参考，可按实际任务取用。
+
+```text
+基准：相对路径均以 /srv/work 为准。
+启动：允许用 /bin/bash 启动命令。
+允许读：允许读取 /usr/bin/ 和 /srv/work/ 两个目录本身及各层后代的文件内容。
+允许写：允许写入 out/ 目录本身及各层后代。
+保护：out/baseline.txt 只禁止修改文件内容（write）和删除（delete）。
+审批：每条申请写入 out/release/ 目录本身或其后代的命令，在启动前确认一次。
+```
 
 ```bash
 agent-sec-cli intent propose \
-  --task "Allow writes only under /srv/reports. Ask before launching a command that requests writes to /srv/reports/final." \
+  --task "$(cat task.txt)" \
+  --agent-type cosh \
   --format cedar > task.cedar
 ```
 
-只需要 `--task`：连接默认 daemon 端点并输出 text。
-模型须把任务目标表达为规范绝对路径，可引用尚未创建的文件；相对路径或无法确定的
-目标写入 `unresolved`，不接受用户另外补充路径或保护规则。
-`--socket` 或 `AGENT_SEC_DAEMON_SOCKET` 可覆盖端点，连接失败不回退本地模型。
+发布前查看 `unresolved` 和执行端兼容性提示，并对照任务核对路径、操作和审批目标。
+
+### 指定下发目标并发布候选
+
+意图生成以自动下发为默认用法。文件保护有两种发布流程。
+
+| 下发方式 | Cedar 主体 | 发布步骤 |
+| --- | --- | --- |
+| 自动下发 | `principal is SecCore::Subject`，并带精确的 `agentType` 条件 | `policy create`，由 daemon 根据已配置的 Agent 类别匹配目标进程 |
+| 手动下发 | 裸 `principal`，条件中不含主体谓词 | `policy create`，再用 `scope create` 指定目标进程 |
+
+`intent propose --task` 生成 `principal is SecCore::Subject` 规则。要自动下发受支持的文件保护规则，
+必须传入已配置的 Agent 类别，例如 `--agent-type cosh`（别名 `--agent cosh`），CLI 会为每条任务规则添加对应的 `principal.agentType` 条件。
+只生成候选或供 Sandbox 按请求求值时，可以省略该参数。省略后生成的 Subject 规则没有自动下发目标。
+
+要一并导出 Gateway 凭据替换规则，以 root 运行 `intent propose`，同时传入
+`--include-policy FILE`、`--agent-type` 和 `--format cedar`。
+`FILE` 是管理员事先准备的本地 Cedar 文件，须由 root 所有、位于受信目录，且只包含一条与所选 Agent 类型匹配的规则。
+业务需求和命令级联网审批继续写在 `task.txt`。
+
+模型按任务中声明的基准解析相对路径，并用规范绝对路径表达目标。目标可以是稍后才创建的文件。
+缺少相对路径基准或无法确定目标的要求写入 `unresolved`。请把路径和保护要求写在任务正文里。
+用 `--socket` 或 `AGENT_SEC_DAEMON_SOCKET` 可覆盖 daemon 端点。
 
 ### Policy 和安全边界
 
@@ -199,9 +245,9 @@ agent-sec-cli intent propose \
   这是模型指令，不是确定性的完整性或冲突检查。
 - 条件可直接使用 schema 的 `program`、`cwd`、带索引的 `args` 与 `arg_count`，以及可选
   `mode/ownerUid/ownerGid`；可选字段须先用 `has` 判断。参数 index 0 对应 `argv[1]`，不含 `argv[0]`。
-- Cedar 无匹配 permit 默认 Deny，forbid 优先。“允许写某目录”时，核对范围内的 permit。
-  “**只允许**写某目录”时，还须核对范围外的写入 forbid，否则其他生效策略仍可授权。
-  要求若只针对某种操作或条件，禁令也须限定在同一操作或条件下。范围内可另行禁止特定文件或操作。
+- Cedar 无匹配 permit 默认 Deny，forbid 优先。要为目录新增写入权限，请明确许可范围。
+  如果希望即使其他策略授权也拦截范围外写入，请明确要求对应路径的 forbid。
+  同时写明该禁令适用的操作和条件。
 - 模型不为纯禁止要求补充 permit；程序不自动添加敏感路径黑名单、程序或网络禁令。
   请结合任务核对实际 Cedar；Strict 和模型自报 `unresolved` 均不证明每项要求已经落实。
 
@@ -210,8 +256,8 @@ agent-sec-cli intent propose \
 默认的 `--format text` 展示原任务和 `unresolved`，再按最终 Cedar 的语句逐条列出动作、
 适用条件和确认提示。遇到无法准确转述的条件，直接显示该条 Cedar 原文。
 核对文字之后列出完整 Cedar 和有效期；同一份核对文字也包含在 JSON 的 `candidate.notes` 中。`--format cedar` 输出待审 Cedar，注释中附未解决要求、逐项覆盖情况，以及适用的审批条件和兼容性提示；
-仅当 stdout 是终端时转义 Cedar 中的控制字符，重定向或管道输出保留模型原文；
-`--format json` 输出完整结果。
+仅当 stdout 是终端时转义 Cedar 中的控制字符。重定向或管道输出包含应用主体条件后的 Cedar。
+`--format json` 输出完整结果，原始模型文本保留在草稿中。
 空草稿不授予任何权限。可在 `HUMAN GATE` 中核对要求审批的路径及整网访问，在 `COVERAGE` 中核对哪些执行端可以承接每项规则。任何模式都不会读取键盘输入，也不发起审批。
 默认通信预算为 45 秒；模型调用最多 30 秒，调大 `--timeout-ms` 不会延长模型预算。
 `--ttl` 为 `1..=1800` 秒，默认 `1800`，从 daemon 收到请求时计时，不自动续期。
@@ -221,9 +267,8 @@ agent-sec-cli intent propose \
 最多 512 KiB。任一预算超限均整项失败，不截断输出。
 
 `unresolved` 非空时随候选一并展示，没有可继续确认的动作。
-任务被模型或 schema 判定无法表达属于正常结果，不是失败：CLI 打印模型草稿和每一条
-`reasons`，不输出 Cedar，退出码为 `0`。Ctrl-C 退出 `130`。任何一次运行都不会安装、
-记录或请求审批。
+任务需要澄清时，text 和 JSON 格式输出草稿和原因，退出码为 `0`。
+Cedar 格式将原因写入 stderr，stdout 为空，退出码为 `2`。Ctrl-C 退出 `130`。
 
 请求使用 `asc.intent.request.v1`，候选使用 `asc.intent.candidate.v1`，恒为
 `status: "CANDIDATE"` / `authorization_required: true`。候选保留 `draft`（原始 `policy`、
@@ -272,6 +317,9 @@ Bash 在执行时展开通配符。候选申请读取源目录，以及写入 ca
 如果归档输出目录是工作目录或其上级目录，只申请写入归档文件。
 tar 的本地规则识别 `-C DIR` 或 `--directory DIR` 之后的 `.`。对于 `README.md` 等具名输入，
 单凭命令无法确定文件类型，交由模型生成候选。PDP 按已发布的 PAP 策略核准申请。
+
+对于使用字面目标路径的简单 `rm`、`rmdir` 和 `unlink` 命令，Intent 在本地解析命令，
+申请每个目标父目录的写权限。PDP 按已发布的 PAP 策略核准申请范围。
 
 以 cosh-ng 为例，该 hook 点目前能拿到的字段里，只有 `command` 与 `cwd` 会进入候选：
 
@@ -492,6 +540,8 @@ PAP 按每条语句的主体条件决定部署位置。
 如果一条裸主体语句既能匹配文件动作，又能匹配 `process.spawn` 或 `network.use`，请限定主体，
 或拆成动作明确的多条语句。PAP 在创建和更新 Policy 时逐条检查，单独保存的语句也适用。
 
+文件 `forbid` 语句可以带非空的 `@id("label")`。标签保留在源策略中，不影响文件保护。
+
 一份混合策略可以产生自动 Scope，也可以将其中的裸规则手工绑定。
 即使 `action` 使用通配，限定到 `SecCore::HttpEndpoint` 的 HTTP 规则也归入 Gateway 视图。
 手工文件 Binding 可以独立下发文件规则。Scope 包含凭据授权时，Gateway 会检查完整的网络视图，
@@ -519,7 +569,24 @@ Sandbox 请求通过 `context.agent.agentType` 提供已知的 Agent 类别，�
 超过 4096 条或合计超过 16 MiB 时，daemon 启动失败，升级事务回滚。
 用旧版本打开原数据库。条数超限时删除策略，大小超限时删除策略或缩短策略内容，再重试升级。
 
-daemon 内置的 `cosh` 对应进程名 `cosh-core`。要自动下发到 Qoder，由管理员在 root 拥有的 `/etc/agent-sec/agent-types.json` 中配置本机实际安装的入口，并重启 daemon。例如，Qoder 的可执行文件安装在 `/opt/qoder/bin/qoder` 时，可以这样配置。
+**Cosh-NG 升级。** 内置的 `cosh` 映射现在匹配 RPM 安装的交互入口进程 `cosh`。
+自动文件策略和符合条件的已有 Gateway 凭据授权都覆盖该进程树，包括交互 Shell。
+Linux raw 安装的交互前端进程名为 `cosh-shell`，`cosh --headless` 运行时的进程名为 `cosh-core`。
+这两种入口都需要显式配置选择器才能自动下发。
+
+如果要为两个后端保留原先仅覆盖 Agent 后端的范围，请在升级 daemon 前，将以下条目合并到
+root 拥有的 `/etc/agent-sec/agent-types.json` 中。
+
+```json
+{"cosh": {"processName": "cosh-core"}}
+```
+
+如果要覆盖整个 Linux raw 交互会话，将 `processName` 设为 `cosh-shell`。
+`cosh` 条目中的一个选择器同时用于 ActPlane 和 Gateway。重启 daemon 后，用 `binding list`
+和 `binding get` 核对实际根 PID 和 `READY` 状态。对于文件策略，在测试文件上验证预期行为。
+如果使用 Gateway 凭据授权，用 `gateway status` 确认正在服务的 Scope。
+
+要自动下发到 Qoder，由管理员在 root 拥有的 `/etc/agent-sec/agent-types.json` 中配置本机实际安装的入口，并重启 daemon。例如，Qoder 的可执行文件安装在 `/opt/qoder/bin/qoder` 时，可以这样配置。
 
 ```json
 {"qoder": {"executable": "/opt/qoder/bin/qoder"}}
@@ -567,10 +634,17 @@ root。降级到不支持混合策略的版本前，先删除混合 Scope 并确
 策略创建成功不代表目标 PEP 支持该策略。当前 PEP Translator 支持限制删除、普通写入和文件禁读的
 Cedar `forbid` 子集。`file.read` 的精确文件目标要求 AgentSight 报告 `file_read_protection`，
 目录树目标要求 `directory_tree_read_protection`。参见 [AgentSight 禁读边界](../agentsight/integrations.md#禁止读取目录树)。
-不支持的语义使整个翻译失败。
+使用 AgentSight 文件后端时，`policy get` 的 `automaticDiagnostics` 会列出自动部署中跳过的每条文件 `permit`，
+包括源语句 ID 和原因 `UNSUPPORTED_EFFECT`。如果一份策略的文件规则全是 `permit`，
+它不会创建自动 ActPlane Scope 或 Binding。混合策略中受支持的文件 `forbid` 仍可部署。
+如果被跳过的 `permit` 适用于 Binding 的整个进程范围，`binding get` 会在
+`status.deployments[].translate.state` 显示 `PARTIAL`，并在 `translate.skipped` 列出这些语句。
+Scope 覆盖所有 UID 时，可在 `policy get` 中查询限定了 UID 的跳过项。
+手工 Binding 的文件视图只有 `permit` 时，AgentSight 会拒绝该计划。选中的文件视图包含不支持的禁令时，计划也会被拒绝。
+
 Policy 更新或删除后，已有手工 Scope/Binding 快照仍保留原
 Policy revision 和 schema。源码可重新加载为内存 PST，SQLite 不保存 AST/PST。
-旧二进制不能读取新增 Cedar 记录，需要回滚时应保留升级前的数据库备份。
+升级前请备份数据库。回滚到无法读取已保存的 Cedar 修订或自动快照中 `skipped` 字段的旧版 daemon 时，恢复与该版本匹配的备份。
 深层嵌套源码导致 SDK 栈溢出的已知限制仍未解决，应使用管理员审阅的策略，避免不可信生成输入。
 
 Sandbox 运行时授权复用同一组 Cedar Policy。OS 授权 PDP 支持 Agent 主体、`process.spawn` 及 permit 上约定的 advice。
@@ -637,8 +711,16 @@ agent-sec-cli --socket "$SOCKET" binding list --limit 100 --offset 0
 agent-sec-cli --socket "$SOCKET" binding get --binding-id "$BINDING_ID"
 ```
 
+用 `binding get` 查看 `status.deployments[]`，每一项按 `route` 给出当前修订最近一次 Apply 的结果。部分翻译的 `translate` 列出 Binding 策略快照中跳过的语句 ID 和原因码。翻译失败时省略 `deploy`；部署失败单独记录，`UNKNOWN` 表示远端结果尚未确认。单个 PEP 失败时，其他已选路由仍可继续执行。当前修订的所有已选路由均部署成功后，Binding 才进入 `READY`。部分翻译可以产生可部署的计划。重试由 worker 领取后，这些明细才被替换。旧记录没有阶段历史。
+
+Binding 和各路由的 `error.code` 由 1 至 96 个 ASCII 大写字母、数字或下划线组成。
+格式不符的错误码显示为 `RECONCILE_INTERNAL_ERROR`，`error.kind` 保留原值。
+
+升级 daemon 时，请同步升级使用旧版 `BindingView` 严格解码响应的客户端。这类客户端遇到含部署明细的 `binding get` 响应会解码失败，`binding list` 一页中只要有一项含明细，整页就会解码失败。首次启动会将策略数据库升到版本 3，需要回退时请保留升级前的一致备份。
+
 应用从 `PENDING_APPLY` 经 `APPLYING` 到 `READY`。永久或预算耗尽的失败显示为
 `APPLY_FAILED`/`DELETE_FAILED`，原因在 `status.error`；查询命令仍成功退出。
+Binding 进入 `APPLY_FAILED` 前已下发的策略可能继续生效，直到删除该 Binding 时清理。
 进程退出或 selector 失配与 Scope 删除使用同一清理路径。部署结果不确定时，责任保留到
 确认目标不存在。自动重试有界，`scope retry` 重试所属失败工作。目前没有 `--wait`。
 

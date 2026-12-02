@@ -61,6 +61,8 @@ def load_configuration(
         for key in ("input_enabled", "target_requires_service")
     ):
         raise AwError("sdk_configuration_invalid")
+    if type(projection.get("observe_session_start", False)) is not bool:
+        raise AwError("sdk_configuration_invalid")
     try:
         hints = claude_transport_hints(projection, profile)
     except ValueError:
@@ -73,6 +75,7 @@ def load_configuration(
         raise AwError("sdk_explicit_service_path_required")
     return {
         **hints,
+        **({"session_start_enabled": True} if projection.get("observe_session_start") else {}),
         "target": selected,
         "endpoint": endpoint,
         "input_enabled": projection["input_enabled"],

@@ -204,6 +204,10 @@
       "target": "aw-cli/test/launcher",
       "test": "runtime_policy::prewarmed_qoder_and_qwenpaw_switch_before_dispatch_without_restarting"
     },
+    "reload-pid-selector": {
+      "target": "aw-cli/test/launcher",
+      "test": "runtime_policy::pid::update_by_pid_selects_one_live_process_and_preserves_idle_gate"
+    },
     "reload-busy": {
       "target": "aw-cli/test/service",
       "test": "policy::whole_request_and_unfinished_tools_return_busy_without_deferred_activation"
@@ -1272,6 +1276,10 @@
       "target": "aw-cli/test/deployment_descriptor",
       "test": "qoder_public_descriptor_admits_replacement_with_report_in_both_availability_modes"
     },
+    "shared-session-start-policy": {
+      "target": "aw-cli/test/deployment_descriptor",
+      "test": "one_policy_builds_six_offline_descriptors"
+    },
     "typescript-sdk-package": {
       "target": "aw-cli/test/sdk_protocol",
       "test": "typescript_sdk_contracts_and_out_of_tree_package"
@@ -1300,6 +1308,10 @@
       "target": "aw-adapter/lib/aw_adapter",
       "test": "adapters::claude_sdk::tests::stop_uses_native_session_and_the_active_sdk_turn"
     },
+    "qwenpaw-session-start": {
+      "target": "aw-cli/test/qwenpaw",
+      "test": "resident::first_reply_observes_session_before_any_tool"
+    },
     "qwenpaw-lifecycle-hooks": {
       "target": "aw-adapter/lib/aw_adapter",
       "test": "adapters::qwenpaw::tests::turn_stop_retains_native_reply_identity_and_reason"
@@ -1320,6 +1332,10 @@
       "target": "aw-adapter/lib/aw_adapter",
       "test": "adapters::pi::tests::lifecycle_observes_the_native_turn_reason_without_a_tool"
     },
+    "openclaw-input-submit": {
+      "target": "aw-cli/test/openclaw",
+      "test": "plugin_node_contract_tests_pass"
+    },
     "openclaw-lifecycle-hooks": {
       "target": "aw-adapter/lib/aw_adapter",
       "test": "adapters::openclaw::tests::lifecycle_callbacks_keep_session_and_end_reason"
@@ -1331,6 +1347,10 @@
     "claude-sdk-session-hooks": {
       "target": "aw-adapter/lib/aw_adapter",
       "test": "adapters::claude_sdk::tests::sdk_session_reports_require_initialized_session_and_disconnect_reason"
+    },
+    "agentscope-session-start": {
+      "target": "aw-adapter/lib/aw_adapter",
+      "test": "adapters::agentscope::tests::session_start_uses_first_native_reply_identity"
     }
   },
   "agents": {
@@ -1372,6 +1392,12 @@
         "turn.stop": {
           "observe": [
             "agentscope-lifecycle-hooks"
+          ]
+        },
+        "session.start": {
+          "observe": [
+            "agentscope-session-start",
+            "submit-agentscope"
           ]
         }
       },
@@ -1542,7 +1568,8 @@
         },
         "session.start": {
           "observe": [
-            "hermes-lifecycle-hooks"
+            "hermes-lifecycle-hooks",
+            "shared-session-start-policy"
           ]
         },
         "turn.stop": {
@@ -1619,6 +1646,14 @@
           "observe": [
             "openclaw-lifecycle-hooks"
           ]
+        },
+        "input.submit": {
+          "observe": [
+            "openclaw-input-submit"
+          ],
+          "block": [
+            "openclaw-input-submit"
+          ]
         }
       },
       "lifecycle": [
@@ -1688,7 +1723,8 @@
         },
         "session.start": {
           "observe": [
-            "pi-lifecycle-hooks"
+            "pi-lifecycle-hooks",
+            "shared-session-start-policy"
           ]
         },
         "turn.stop": {
@@ -1805,6 +1841,7 @@
         "qoder-lifecycle",
         "cancel-initialization",
         "runtime-reload",
+        "reload-pid-selector",
         "reload-busy",
         "reload-race",
         "reload-rollback",
@@ -1851,6 +1888,12 @@
     },
     "qwenpaw": {
       "events": {
+        "session.start": {
+          "observe": [
+            "qwenpaw-session-start",
+            "shared-session-start-policy"
+          ]
+        },
         "tool.before": {
           "observe": [
             "security-retry"
@@ -1896,6 +1939,7 @@
         "qwenpaw-lifecycle",
         "cancel-initialization",
         "runtime-reload",
+        "reload-pid-selector",
         "reload-busy",
         "reload-race",
         "reload-rollback",
@@ -2029,7 +2073,8 @@
         },
         "session.start": {
           "observe": [
-            "qoder-sdk-lifecycle-hooks"
+            "qoder-sdk-lifecycle-hooks",
+            "shared-session-start-policy"
           ]
         },
         "session.end": {
@@ -2130,7 +2175,8 @@
         },
         "session.start": {
           "observe": [
-            "deepseek-harness-lifecycle-hooks"
+            "deepseek-harness-lifecycle-hooks",
+            "shared-session-start-policy"
           ]
         },
         "turn.stop": {
@@ -2183,7 +2229,8 @@
         },
         "session.start": {
           "observe": [
-            "codex-lifecycle-hooks"
+            "codex-lifecycle-hooks",
+            "shared-session-start-policy"
           ]
         },
         "turn.stop": {

@@ -1106,6 +1106,7 @@ fn parse_sse_chunk_with_state(
 }
 
 #[cfg(test)]
+library_tests! {
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
@@ -2987,4 +2988,5 @@ mod tests {
             "GBK error body must be decoded using the declared charset: {err}"
         );
     }
+}
 }

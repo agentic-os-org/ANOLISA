@@ -665,12 +665,14 @@ AgentSight 翻译 file 视图，Gateway 通过 `http::lower` 降低 network 视�
 凭据集合中的无注解 HTTP 规则、未限定或跨域
 action，以及其他非文件语句不能被静默忽略。各 Translator 仍检查自己的支持子集。
 
-一个 Binding 保留完整 Policy 快照，拥有两端必要部署。所有目标在修改前完成翻译和
-prepare，并在 I/O 前保存清理责任；先实施文件防护，再允许 Gateway 开启路由。
-全部必要目标均确认在当前 Binding revision 存在，才进入 `READY`；部分失败保留观察
-结果和清理责任。重试可能重新应用已成功目标；Delete 按目标原 Client 清理，保留未确认
+手工混合 Binding 保留该手工 Scope 的 Policy 快照，负责两端部署。每个 PEP 准备自己的计划，
+Reconciler 在修改该目标前保存其清理责任。文件翻译失败或文件部署返回 `UNKNOWN` 时，
+只要凭据校验通过，Gateway 仍可为该进程启用路由。`status.deployments[]` 分别报告两端结果。
+两端部署均在当前 Binding revision 成功后，Binding 才进入 `READY`。
+重试可能重新应用已成功目标；Delete 按目标原 Client 清理，保留未确认
 移除的目标。这不是分布式原子事务，也不构成运行时防护证据。已支持的纯文件和纯凭据源码保持原行为，
-Sandbox 请求授权不变，无需 SQL schema 迁移。回滚到不支持混合部署的版本前，先删除
+Sandbox 请求授权不变。混合 Binding 复用已有 SQL 表。策略数据库的升级和备份要求见
+[Policy CLI 指南](../../../../docs/user-guide/zh/agent-sec-core/policy-cli.md)。回滚到不支持混合部署的版本前，先删除
 混合 Scope 并确认清理完成，再删除对应混合 Policy 记录，恢复所需旧策略及分配。
 
 每条注入 permit 必须含六个注解：

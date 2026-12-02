@@ -115,8 +115,10 @@ test("authorized text replacement calls native callbacks once and preserves over
   await f.agent.beforeToolCall(f.context);
   const result = await f.agent.afterToolCall(f.context);
   assert.equal(result.content[0].text, "compact");
-  assert.strictEqual(result.details, f.original.details);
-  assert.strictEqual(result.usage, f.original.usage);
+  assert.deepEqual(result.details, f.original.details);
+  assert.deepEqual(result.usage, f.original.usage);
+  assert.notStrictEqual(result.details, f.original.details);
+  assert.notStrictEqual(result.usage, f.original.usage);
   assert.equal(result.isError, true);
   assert.equal(result.terminate, false);
   assert.deepEqual(f.counts(), { beforeCalls: 1, afterCalls: 1 });
@@ -182,6 +184,27 @@ test("report-mode text replacement drops native structured output", async (t) =>
   const override = await f.agent.afterToolCall(f.context);
   assert.equal(override.content[0].text, "compact");
   assert.equal(Object.hasOwn(override, "structuredContent"), false);
+});
+
+test("a replacement that changes only one of two matching fields is rejected", async (t) => {
+  const f = fixture(t);
+  f.original.isError = false;
+  f.original.structuredContent = { output: f.original.content[0].text };
+  await f.agent.beforeToolCall(f.context);
+  assert.strictEqual(await f.agent.afterToolCall(f.context), f.original);
+  assert.equal(f.original.structuredContent.output, "native");
+});
+
+test("strict subscribers see the inspected JSON representation of native metadata", async (t) => {
+  const f = fixture(t, { strict: true, mode: "clean" });
+  f.original.details = { source: { format: "plain" }, lookup: new Map([["key", "private"]]) };
+  await f.agent.beforeToolCall(f.context);
+  const override = await f.agent.afterToolCall(f.context);
+  const delivered = { ...f.context.result, ...override, details: f.original.details };
+  await f.agent.processEvents({ type: "tool_execution_end", toolCallId: f.context.toolCall.id,
+    result: delivered });
+  assert.deepEqual(f.events[0].result.details, { source: { format: "plain" }, lookup: {} });
+  assert.equal(f.original.details.lookup.get("key"), "private");
 });
 
 test("strict snapshot errors do not expose the uncloneable value", async (t) => {

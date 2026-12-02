@@ -30,8 +30,8 @@ Client 对精确文件检查 `file_read_protection`，对目录树检查
 `directory_tree_read_protection`。能力缺失时在清理旧目标前拒绝下发。
 
 此目标接收**附加 forbid 限制**：命中时阻止对应操作，未命中时本策略不增加限制。
-这里不执行 Cedar Authorizer 的默认拒绝算法。Translator 拒绝文件视图中的 permit。
-revision 2 源码还可包含 HTTP 凭据 permit；`project_pst(&syntax, PolicyDomain::File)`
+这里不执行 Cedar Authorizer 的默认拒绝算法。Translator 记录跳过的已校验文件 permit，计划至少需要一条有效禁令。
+revision 3 源码还可包含 HTTP 凭据 permit；`project_pst(&syntax, PolicyDomain::File)`
 保留独立文件 forbid 的完整条件，network PST 交给 Gateway lowering。
 组合层只调用一次 `pst(source)?`，将 file 视图传给 `AgentSightTranslator::translate_cedar_pst`，
 保留规范 Binding 的元数据。
@@ -42,7 +42,8 @@ revision 2 源码还可包含 HTTP 凭据 permit；`project_pst(&syntax, PolicyD
 
 | 输入 | 映射 |
 |---|---|
-| 无约束 principal | Scope/Binding 选择进程实例及进程树 |
+| 无约束 `principal` 或 `principal is SecCore::Subject` | Scope/Binding 选择进程实例及进程树。内置 schema 的文件动作适用于 `Subject`。 |
+| 非空 `@id("label")` | 在策略快照中保留为源数据，不影响文件保护。 |
 | `action == SecCore::Action::"file.write"` | 支持；`action in [...]` 必须非空且只包含该 action |
 | `action == SecCore::Action::"file.read"` | 精确文件或目录树的 `read: true`。`action in [...]` 只能包含该 action。读写限制通过独立语句组合。 |
 | 无约束 resource 或 `resource is SecCore::File` | 支持 |
@@ -54,6 +55,9 @@ revision 2 源码还可包含 HTTP 凭据 permit；`project_pst(&syntax, PolicyD
 | 路径字面集合 contains、路径 OR | 展开为多个目标 |
 | 有界范围内的 `!=`、`!`、`unless` | 能表达时转为条目或子目录树排除项 |
 | `&&`、`||`、布尔常量 | 有界布尔转换，保留交集、并集及操作与路径关系 |
+
+手工 Scope 只选择使用裸 `principal` 且没有主体谓词的文件语句。自动部署需要可核验的进程
+匹配条件，例如精确的 `agentType`。单独声明 `Subject` 类型无法确定目标进程。
 
 等号两侧、目录树表达式的两个分支可以交换。根路径相等与子路径 like 必须组成一个 OR
 子树；本实现只识别这个明确子集，不承诺识别所有逻辑等价写法。根目录使用
@@ -75,11 +79,13 @@ revision 2 源码还可包含 HTTP 凭据 permit；`project_pst(&syntax, PolicyD
 
 ## 3. 拒绝规则与允许的语义降低
 
-以下输入被拒绝：permit；未限制 action 或混合读写 action；exec/network；未限制 operation 的 file.write；
+以下 forbid 被拒绝：未限制 action 或混合读写 action；exec/network；未限制 operation 的 file.write；
 create/rename/setattr；`context.input` 下的 `program`、`mode`、`ownerUid`、`ownerGid`、
 `cwd`、`arg_count`、`args` 条件；resource 身份或层级条件；
 任意 like 模式；无界补集；未支持的函数或表达式。常量 false 分支中的不支持条件也拒绝。
-AgentSight 拒绝带主体约束、主体引用或注解的策略。共享前端校验 schema 版本，拒绝模板槽位，并校验支持的注解。
+AgentSight 拒绝主体身份、层级约束以及仍引用主体的条件。自动部署先通过进程发现核验受支持的
+`agentType` 和 `ownerUid` 条件，再转换剩余的文件规则。共享前端校验 schema 版本，拒绝模板槽位，
+并校验支持的注解。转换文件 `forbid` 时将 `@id` 视为元数据。
 
 本目标只接受以下固定的后端语义差异：
 

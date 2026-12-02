@@ -199,9 +199,10 @@ restarts:
 - Only `skillfs stop <MOUNTPOINT>` clears desired mounted state, terminates the
   supervisor/worker, and unmounts. `stop` is idempotent and can be run safely on
   an already-unmounted path. Successful cleanup removes runtime state and the
-  frozen mount configuration. For configuration-based mounts, a busy mount or
-  an unconfirmed unmount returns an error and retains the `stopped` state and
-  frozen configuration; resolve the cause and run `stop` again to retry cleanup.
+  frozen mount configuration. A busy mount keeps its worker and control socket.
+  Release the holder and run `stop` again. If the worker exited, stop can
+  finish cleanup of its recorded backing resources. Mount and stop
+  reject endpoints occupied by another filesystem.
 - If the supervisor is killed with `kill -9`, an orphan worker may continue to
   serve the mount without monitoring. Run `skillfs stop <MOUNTPOINT>` to clean
   residual state, processes, and mounts before starting `mount --managed` again.

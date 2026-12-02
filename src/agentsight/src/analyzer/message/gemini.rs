@@ -31,6 +31,100 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Deserialize an optional JSON array without rejecting the enclosing request
+/// if an unexpected non-array wire value appears.
+fn deserialize_optional_array<'de, D>(
+    deserializer: D,
+) -> Result<Option<Vec<serde_json::Value>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(
+        match Option::<serde_json::Value>::deserialize(deserializer)? {
+            Some(serde_json::Value::Array(items)) => Some(items),
+            _ => None,
+        },
+    )
+}
+
+/// Parse an exact finite `f64` integer within `int32` range as `i64`.
+fn exact_f64_in_i32_range(v: f64) -> Option<i64> {
+    (v.is_finite() && v.fract() == 0.0 && v >= f64::from(i32::MIN) && v <= f64::from(i32::MAX))
+        .then_some(v as i64)
+}
+
+/// Deserialize an optional ProtoJSON integer field (`null`, integer, exact
+/// integral float/exponent within `int32` such as `42.0` / `"4.2e1"`, or
+/// decimal string such as `"42"`), falling back to `None` on unrecognized
+/// shapes so an optional sampling hint never drops the typed request.
+fn deserialize_optional_proto_i64<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(
+        match Option::<serde_json::Value>::deserialize(deserializer)? {
+            Some(serde_json::Value::Number(num)) => num
+                .as_i64()
+                .or_else(|| num.as_f64().and_then(exact_f64_in_i32_range)),
+            Some(serde_json::Value::String(text)) => {
+                let trimmed = text.trim();
+                trimmed
+                    .parse::<i64>()
+                    .ok()
+                    .or_else(|| trimmed.parse::<f64>().ok().and_then(exact_f64_in_i32_range))
+            }
+            _ => None,
+        },
+    )
+}
+
+/// Deserialize an optional ProtoJSON non-negative `u32` field (`null`,
+/// integer, exact integral float/exponent in `0..=u32::MAX`, or decimal string
+/// such as `"256"`), falling back to `None` on unrecognized shapes.
+fn deserialize_optional_proto_u32<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let exact_u32 = |v: f64| -> Option<u32> {
+        (v.is_finite() && v.fract() == 0.0 && v >= 0.0 && v <= f64::from(u32::MAX))
+            .then_some(v as u32)
+    };
+    Ok(
+        match Option::<serde_json::Value>::deserialize(deserializer)? {
+            Some(serde_json::Value::Number(num)) => num
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok())
+                .or_else(|| num.as_f64().and_then(exact_u32)),
+            Some(serde_json::Value::String(text)) => {
+                let trimmed = text.trim();
+                trimmed
+                    .parse::<u32>()
+                    .ok()
+                    .or_else(|| trimmed.parse::<f64>().ok().and_then(exact_u32))
+            }
+            _ => None,
+        },
+    )
+}
+
+/// Deserialize an optional ProtoJSON floating-point field (`null`, finite
+/// number, or finite decimal string such as `"0.25"`), falling back to `None`
+/// on non-finite or unrecognized values.
+fn deserialize_optional_proto_f64<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(
+        match Option::<serde_json::Value>::deserialize(deserializer)? {
+            Some(serde_json::Value::Number(num)) => num.as_f64().filter(|v| v.is_finite()),
+            Some(serde_json::Value::String(text)) => {
+                text.trim().parse::<f64>().ok().filter(|v| v.is_finite())
+            }
+            _ => None,
+        },
+    )
+}
+
 // ============================================================================
 // Gemini-specific request / response types
 // ============================================================================
@@ -40,7 +134,7 @@ use serde::{Deserialize, Serialize};
 /// `model` and `stream` are not on the wire: both are derived from the request
 /// path (`/models/{model}:streamGenerateContent`), which is the only place
 /// Gemini names them.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GeminiRequest {
     /// Model name read from the request path (e.g. "gemini-2.5-pro").
     /// Not on the wire: filled in by [`GeminiParser::parse_request`].
@@ -55,14 +149,25 @@ pub struct GeminiRequest {
     #[serde(
         default,
         rename = "systemInstruction",
+        alias = "system_instruction",
         skip_serializing_if = "Option::is_none"
     )]
     pub system_instruction: Option<GeminiContent>,
+
+    /// Tool declarations available to the model (`functionDeclarations`,
+    /// `googleSearch`, `codeExecution`, ...)
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_array",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tools: Option<Vec<serde_json::Value>>,
 
     /// Sampling and output controls
     #[serde(
         default,
         rename = "generationConfig",
+        alias = "generation_config",
         skip_serializing_if = "Option::is_none"
     )]
     pub generation_config: Option<GeminiGenerationConfig>,
@@ -168,29 +273,77 @@ pub struct GeminiFunctionResponse {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GeminiGenerationConfig {
     /// Sampling temperature
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_proto_f64",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub temperature: Option<f64>,
 
     /// Output token cap
     #[serde(
         default,
         rename = "maxOutputTokens",
+        alias = "max_output_tokens",
+        deserialize_with = "deserialize_optional_proto_u32",
         skip_serializing_if = "Option::is_none"
     )]
     pub max_output_tokens: Option<u32>,
 
     /// Nucleus sampling
-    #[serde(default, rename = "topP", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        rename = "topP",
+        alias = "top_p",
+        deserialize_with = "deserialize_optional_proto_f64",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub top_p: Option<f64>,
 
     /// Top-k sampling
-    #[serde(default, rename = "topK", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        rename = "topK",
+        alias = "top_k",
+        deserialize_with = "deserialize_optional_proto_u32",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub top_k: Option<u32>,
+
+    /// Frequency penalty
+    #[serde(
+        default,
+        rename = "frequencyPenalty",
+        alias = "frequency_penalty",
+        deserialize_with = "deserialize_optional_proto_f64",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub frequency_penalty: Option<f64>,
+
+    /// Presence penalty
+    #[serde(
+        default,
+        rename = "presencePenalty",
+        alias = "presence_penalty",
+        deserialize_with = "deserialize_optional_proto_f64",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub presence_penalty: Option<f64>,
+
+    /// Deterministic sampling seed
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_proto_i64",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub seed: Option<i64>,
 
     /// Number of candidates to return
     #[serde(
         default,
         rename = "candidateCount",
+        alias = "candidate_count",
+        deserialize_with = "deserialize_optional_proto_u32",
         skip_serializing_if = "Option::is_none"
     )]
     pub candidate_count: Option<u32>,
@@ -199,6 +352,7 @@ pub struct GeminiGenerationConfig {
     #[serde(
         default,
         rename = "stopSequences",
+        alias = "stop_sequences",
         skip_serializing_if = "Option::is_none"
     )]
     pub stop_sequences: Option<Vec<String>>,
@@ -308,7 +462,7 @@ pub struct GeminiUsageMetadata {
 /// carrying either as a finish reason would make the detector read the call as
 /// a normal stop (`other`) or a truncated stream. They keep the pre-existing
 /// empty-response behaviour instead of being recorded as a success.
-fn safety_prompt_block_reason(body: &serde_json::Value) -> Option<&str> {
+pub(crate) fn safety_prompt_block_reason(body: &serde_json::Value) -> Option<&str> {
     /// Gemini's `BlockReason` values that name a safety policy.
     const SAFETY_BLOCK_REASONS: &[&str] =
         &["SAFETY", "BLOCKLIST", "PROHIBITED_CONTENT", "IMAGE_SAFETY"];
@@ -638,6 +792,151 @@ mod tests {
             config.stop_sequences.as_deref(),
             Some(&["END".to_string()][..])
         );
+    }
+
+    #[test]
+    fn parses_request_tool_declarations_and_penalties_and_seed() {
+        let body = serde_json::json!({
+            "contents": [{"role": "user", "parts": [{"text": "search logs"}]}],
+            "tools": [
+                {
+                    "functionDeclarations": [{
+                        "name": "grep_logs",
+                        "description": "Search application logs",
+                        "parameters": {
+                            "type": "OBJECT",
+                            "properties": {"pattern": {"type": "STRING"}}
+                        }
+                    }]
+                },
+                {"googleSearch": {}}
+            ],
+            "generationConfig": {
+                "temperature": 0.4,
+                "maxOutputTokens": 256,
+                "topP": 0.85,
+                "topK": 32,
+                "frequencyPenalty": 0.15,
+                "presencePenalty": 0.25,
+                "seed": 42,
+                "stopSequences": ["DONE"]
+            }
+        });
+
+        let request = GeminiParser::parse_request(&body, "gemini-2.5-pro", true)
+            .expect("Gemini request with tools and penalties parses");
+
+        assert!(request.stream);
+        let tools = request.tools.as_ref().expect("tools array is kept");
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0]["functionDeclarations"][0]["name"], "grep_logs");
+        assert_eq!(tools[1], serde_json::json!({"googleSearch": {}}));
+
+        let config = request
+            .generation_config
+            .as_ref()
+            .expect("generationConfig is kept");
+        assert_eq!(config.frequency_penalty, Some(0.15));
+        assert_eq!(config.presence_penalty, Some(0.25));
+        assert_eq!(config.seed, Some(42));
+
+        // Round-trip serialization keeps the camelCase wire field names.
+        let round_trip = serde_json::to_value(&request).expect("serializes");
+        assert_eq!(round_trip["tools"].as_array().map(Vec::len), Some(2));
+        assert_eq!(round_trip["generationConfig"]["frequencyPenalty"], 0.15);
+        assert_eq!(round_trip["generationConfig"]["presencePenalty"], 0.25);
+        assert_eq!(round_trip["generationConfig"]["seed"], 42);
+
+        // Explicit null fields remain None instead of failing request parsing.
+        let nullable = serde_json::json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "tools": null,
+            "generationConfig": {
+                "frequencyPenalty": null,
+                "presencePenalty": null,
+                "seed": null
+            }
+        });
+        let parsed_nullable = GeminiParser::parse_request(&nullable, "gemini-2.5-flash", false)
+            .expect("explicit nulls parse cleanly");
+        assert!(parsed_nullable.tools.is_none());
+        let nullable_cfg = parsed_nullable.generation_config.as_ref().unwrap();
+        assert_eq!(nullable_cfg.frequency_penalty, None);
+        assert_eq!(nullable_cfg.presence_penalty, None);
+        assert_eq!(nullable_cfg.seed, None);
+
+        // ProtoJSON allows decimal strings and integral float/exponent forms
+        // (e.g. `"maxOutputTokens": "256"`, `"seed": "4.2e1"`, `"seed": 42.0`),
+        // as well as original snake_case protobuf field names.
+        let quoted = serde_json::json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "tools": [{"googleSearch": {}}],
+            "generationConfig": {
+                "temperature": "0.3",
+                "maxOutputTokens": "256",
+                "topK": "40",
+                "frequencyPenalty": "0.15",
+                "presencePenalty": "-0.25",
+                "seed": "4.2e1"
+            }
+        });
+        let parsed_quoted = GeminiParser::parse_request(&quoted, "gemini-2.5-pro", true)
+            .expect("ProtoJSON string-encoded config fields must parse");
+        assert!(parsed_quoted.stream);
+        assert_eq!(parsed_quoted.tools.as_ref().map(Vec::len), Some(1));
+        let quoted_cfg = parsed_quoted.generation_config.as_ref().unwrap();
+        assert_eq!(quoted_cfg.temperature, Some(0.3));
+        assert_eq!(quoted_cfg.max_output_tokens, Some(256));
+        assert_eq!(quoted_cfg.top_k, Some(40));
+        assert_eq!(quoted_cfg.frequency_penalty, Some(0.15));
+        assert_eq!(quoted_cfg.presence_penalty, Some(-0.25));
+        assert_eq!(quoted_cfg.seed, Some(42));
+
+        let snake_case = serde_json::json!({
+            "system_instruction": {"parts": [{"text": "Be concise"}]},
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "generation_config": {
+                "max_output_tokens": 128.0,
+                "frequency_penalty": "0.2",
+                "presence_penalty": "0.4",
+                "seed": 42.0
+            }
+        });
+        let parsed_snake = GeminiParser::parse_request(&snake_case, "gemini-2.5-pro", true)
+            .expect("snake_case protobuf aliases must parse");
+        assert_eq!(
+            parsed_snake
+                .system_instruction
+                .as_ref()
+                .and_then(|s| s.parts[0].text.as_deref()),
+            Some("Be concise")
+        );
+        let snake_cfg = parsed_snake.generation_config.as_ref().unwrap();
+        assert_eq!(snake_cfg.max_output_tokens, Some(128));
+        assert_eq!(snake_cfg.frequency_penalty, Some(0.2));
+        assert_eq!(snake_cfg.presence_penalty, Some(0.4));
+        assert_eq!(snake_cfg.seed, Some(42));
+
+        let malformed_optional = serde_json::json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "tools": {"unexpected": true},
+            "generationConfig": {
+                "temperature": 0.5,
+                "maxOutputTokens": "not-a-cap",
+                "frequencyPenalty": "NaN",
+                "seed": "42.5"
+            }
+        });
+        let parsed_degraded =
+            GeminiParser::parse_request(&malformed_optional, "gemini-2.5-pro", true)
+                .expect("malformed optional hints must not discard the typed request");
+        assert!(parsed_degraded.stream);
+        assert!(parsed_degraded.tools.is_none());
+        let degraded_cfg = parsed_degraded.generation_config.as_ref().unwrap();
+        assert_eq!(degraded_cfg.temperature, Some(0.5));
+        assert_eq!(degraded_cfg.max_output_tokens, None);
+        assert_eq!(degraded_cfg.frequency_penalty, None);
+        assert_eq!(degraded_cfg.seed, None);
     }
 
     #[test]

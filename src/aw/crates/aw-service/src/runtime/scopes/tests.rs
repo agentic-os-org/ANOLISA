@@ -282,6 +282,8 @@ fn owner_death_before_dispatch(during_audit: bool) {
                     receiver,
                     false,
                     true,
+                    None,
+                    false,
                 )
             });
             let result = if during_audit {

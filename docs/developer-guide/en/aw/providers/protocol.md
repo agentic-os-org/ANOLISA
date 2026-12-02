@@ -195,11 +195,11 @@ preserved; admission does not schedule distinct events or choose parallelism.
 | `session.start`, `session.end`: `observe` | Accepted with Provider and Adapter support; blocking, mutations, active tool selectors and raw native-hook steps are rejected |
 | `input.submit`: `observe`, `block` | Accepted with Provider and Adapter support; tool selectors and raw native-hook steps are rejected |
 | `turn.stop`: `observe`, `block` | Accepted with Provider and Adapter support; mutations, active tool selectors and raw native-hook steps are rejected |
-| `tool.before`: `observe`, `block`, `replace_input` | Accepted when the selected operation and Adapter both support every requested effect |
+| `tool.before`: `observe`, `block`, `ask`, `replace_input` | Accepted when the selected operation and Adapter both support every requested effect |
 | `tool.after`: `observe` | Accepted when both sides support it |
 | `tool.after`: `replace_result` | One structured step with trusted text-replacement capability |
 | `security.violation`: `observe`, `block` | Accepted for the DeepSeek Harness final-result boundary when both sides support it |
-| `ask`, lifecycle blocking or `tool.after` block | Rejected |
+| Lifecycle blocking or `tool.after` block | Rejected |
 | An enabled event without Adapter support | Rejected, including when `required: false` |
 | `events.tool.before.guard` configuration field | Rejected by runtime admission; configure pre-execution checks as `tool.before` steps |
 | Event and step `match.tools` | Accepted on tool events (`tool.before`, `tool.after`, `security.violation`); the Host invokes only tools matching both selectors |
@@ -229,8 +229,12 @@ private tool extraction and backend policy.
 
 Native denial and pending permission requests retain precedence over neutral
 or skipped steps. Unsupported argument rewrites remain rejected; a Provider
-result grants no native permission. `permission.request` remains vocabulary
-without an AW interactive approval implementation.
+result grants no native permission. For `permission.request`, supply the logical tool with a null `result`.
+Its gates admit `observe`, `block` and `ask`. An admitted `ask` effect can
+carry `reason_code`, `text` and `requested_permissions` (up to 16 categories,
+32 distinct strings of up to 512 characters per category). A decision operation
+can return `decision: "ask"` with `reason` in place of `text`. Without an
+admitted `ask`, the latter blocks with `provider_decision_approval_required`.
 
 `aw-host` enforces timeout, event budget and output-limit fields during local
 execution. Offline admission itself cannot enforce elapsed time, process cleanup,

@@ -8,7 +8,7 @@ use asc_agentsight_client::{
 use asc_pcp::{AttemptSchedule, BindingReconciler, Clock, Disposition, RetryPolicy};
 use asc_policy_target_contracts::TargetDeploymentClientFactory;
 use asc_policy_translator_agentsight::AgentSightTranslator;
-use asc_policy_types::target::TranslationOutcome;
+use asc_policy_types::binding::{DeployStatus, TranslateStatus};
 use serde_json::{Value, json};
 
 fn fixture() -> Value {
@@ -34,6 +34,7 @@ impl ProcessIdentityResolver for Identity {
 }
 
 struct Transport {
+    post_unavailable: bool,
     requests: Arc<Mutex<Vec<AgentSightHttpRequest>>>,
     host: FakeHost,
 }
@@ -50,6 +51,9 @@ impl AgentSightTransport for Transport {
                     "file_delete_guard":false,"static_mount_topology":true,"file_entry_delete_protection":true
                 }}),
             ),
+            AgentSightHttpMethod::Post if self.post_unavailable => {
+                return Err(AgentSightTransportError::Unavailable);
+            }
             AgentSightHttpMethod::Post => {
                 assert!(
                     self.host.log().moves.is_empty(),
@@ -92,11 +96,23 @@ fn factory(client: Arc<dyn TargetDeploymentClient>) -> Arc<dyn TargetDeploymentC
     Arc::new(move || Ok(client.clone()))
 }
 
-fn prepare(fixture: &Fixture) -> (Arc<GatewayService>, PreparedScope, PreparedBinding) {
+fn prepare(
+    fixture: &Fixture,
+    reject_file: bool,
+) -> (Arc<GatewayService>, PreparedScope, PreparedBinding) {
     fixture.key(REAL);
     let mut seed: PreparedBinding =
         serde_json::from_value(self::fixture()["binding"].clone()).unwrap();
     seed.policy.credential_bindings[0].pair_id = fixture.pair_id().as_str().into();
+    if reject_file {
+        let PolicySource::Cedar(source) = &mut seed.policy.template else {
+            unreachable!()
+        };
+        source.text = source.text.replace(
+            "resource.path ==",
+            r#"context.input.program == "/bin/cat" && resource.path =="#,
+        );
+    }
     fixture.repository.put_policy(&seed.policy).unwrap();
     let scope = fixture
         .repository
@@ -137,9 +153,11 @@ fn reconciler(
     service: Arc<GatewayService>,
     binding: &PreparedBinding,
     requests: Arc<Mutex<Vec<AgentSightHttpRequest>>>,
+    post_unavailable: bool,
 ) -> (BindingReconciler, Value) {
     let file = Arc::new(AgentSightClient::with_dependencies(
         Transport {
+            post_unavailable,
             requests,
             host: fixture.host.clone(),
         },
@@ -166,21 +184,15 @@ fn reconciler(
     assert_eq!(serde_json::to_value(&network.network).unwrap(), expected);
     let files =
         asc_policy_cedar::project_pst(&syntax, asc_policy_cedar::PolicyDomain::File).unwrap();
-    let TranslationOutcome::Translated(file_plan) = AgentSightTranslator
-        .translate_cedar_pst(binding, &files)
-        .unwrap()
-    else {
-        panic!("file view must translate")
+    let file_plan =
+        asc_pcp::route_translation(AgentSightTranslator.translate_cedar_pst(binding, &files));
+    let gateway_plan = TargetBindingPlan {
+        format: GATEWAY_BINDING_FORMAT.into(),
+        content: serde_json::to_vec(&network).unwrap(),
     };
     let plans = vec![
         ("agentsight".into(), file_plan),
-        (
-            "gateway".into(),
-            TargetBindingPlan {
-                format: GATEWAY_BINDING_FORMAT.into(),
-                content: serde_json::to_vec(&network).unwrap(),
-            },
-        ),
+        ("gateway".into(), Ok((gateway_plan, Vec::new()))),
     ];
     let core = BindingReconciler::new(
         fixture.repository.clone(),
@@ -192,22 +204,22 @@ fn reconciler(
         "agentsight".into(),
         Arc::new(TestClock),
         RetryPolicy {
-            max_attempts: 1,
+            max_attempts: 2,
             base_delay_ms: 1,
             max_delay_ms: 1,
         },
     )
     .unwrap()
-    .with_plan_builder(move |_| Ok(plans.clone()));
+    .with_route_planner(move |_| Ok(plans.clone()));
     (core, expected)
 }
 
 #[test]
 fn mixed_fixture_delivers_both_clients_and_cleans_both_deployments() {
     let fixture = Fixture::new();
-    let (service, scope, binding) = prepare(&fixture);
+    let (service, scope, binding) = prepare(&fixture, false);
     let requests = Arc::new(Mutex::new(Vec::new()));
-    let (core, expected) = reconciler(&fixture, service, &binding, requests.clone());
+    let (core, expected) = reconciler(&fixture, service, &binding, requests.clone(), false);
     let mut schedule = AttemptSchedule::default();
     assert_eq!(
         core.reconcile(&binding.binding_id, &mut schedule).unwrap(),
@@ -276,4 +288,113 @@ fn mixed_fixture_delivers_both_clients_and_cleans_both_deployments() {
             .count(),
         1
     );
+}
+
+#[test]
+fn confirmed_gateway_route_survives_sibling_failure_until_delete() {
+    for phase in [BindingStatus::ApplyFailed, BindingStatus::PendingApply] {
+        let fixture = Fixture::new();
+        let reject_file = phase == BindingStatus::ApplyFailed;
+        let (service, scope, binding) = prepare(&fixture, reject_file);
+        let (core, _) = reconciler(
+            &fixture,
+            service.clone(),
+            &binding,
+            Arc::default(),
+            !reject_file,
+        );
+        let id = &binding.binding_id;
+        core.reconcile(id, &mut AttemptSchedule::default()).unwrap();
+        let status = fixture.repository.get_binding(id).unwrap().status;
+        assert_eq!(status.phase, phase);
+        let file = status
+            .deployments
+            .iter()
+            .find(|d| d.route == "agentsight")
+            .unwrap();
+        if reject_file {
+            assert!(matches!(
+                file.translate,
+                Some(TranslateStatus::Failed { .. })
+            ));
+            assert!(file.deploy.is_none());
+        } else {
+            assert!(matches!(file.deploy, Some(DeployStatus::Unknown { .. })));
+        }
+        let gateway = status
+            .deployments
+            .iter()
+            .find(|d| d.route == "gateway")
+            .unwrap();
+        assert_eq!(gateway.deploy, Some(DeployStatus::Succeeded));
+        assert!(fixture.rules().contains("counter redirect"));
+
+        service.prepare_scope(&scope).unwrap();
+        assert!(
+            fixture.rules().contains("counter redirect"),
+            "Scope refresh after {phase:?}"
+        );
+        assert!(service.lock().pins.contains_key(id));
+        drop(core);
+        drop(service);
+
+        let restarted = fixture.service();
+        restarted.recover().unwrap();
+        assert!(
+            fixture.rules().contains("counter redirect"),
+            "recovery after {phase:?}"
+        );
+        assert!(restarted.lock().pins.contains_key(id));
+        assert_eq!(fixture.repository.get_binding(id).unwrap().status, status);
+
+        fixture
+            .repository
+            .sync_scope_instances(&scope.scope_id, &[])
+            .unwrap();
+        restarted.prepare_scope(&scope).unwrap();
+        assert!(
+            !fixture.rules().contains("counter redirect"),
+            "pending Delete"
+        );
+        let (core, _) = reconciler(&fixture, restarted.clone(), &binding, Arc::default(), false);
+        assert_eq!(
+            core.reconcile(id, &mut AttemptSchedule::default()).unwrap(),
+            Disposition::Completed
+        );
+        assert!(!fixture.rules().contains("counter redirect"));
+        assert!(!restarted.lock().pins.contains_key(id));
+        assert!(fixture.repository.get_binding_state(id).unwrap().is_none());
+    }
+}
+
+#[test]
+fn retaining_a_route_requires_its_exact_confirmed_target() {
+    let fixture = Fixture::new();
+    let (service, scope, binding) = prepare(&fixture, true);
+    let (core, _) = reconciler(&fixture, service.clone(), &binding, Arc::default(), false);
+    let id = &binding.binding_id;
+    core.reconcile(id, &mut AttemptSchedule::default()).unwrap();
+    let mut snapshot = fixture.repository.get_binding_snapshot(id).unwrap();
+    let inner = service.lock();
+    let scope_id = ScopeId::new(scope.scope_id.as_str()).unwrap();
+    let attachment = &inner.state.scopes[&scope_id].bindings[id];
+    let eligible =
+        |snapshot: &_| GatewayService::attachment_eligible(snapshot, &scope, attachment).unwrap();
+
+    // An interrupted retry may have cleared its public results before it reached Gateway.
+    snapshot.binding.status.deployments.clear();
+    assert!(eligible(&snapshot));
+    assert_eq!(snapshot.deployments.len(), 1);
+    snapshot.binding.spec.binding_revision = binding.binding_revision.checked_next().unwrap();
+    assert!(!eligible(&snapshot));
+    snapshot.binding.spec.binding_revision = binding.binding_revision;
+    snapshot.deployments[0].presence = asc_pcp::Presence::Unknown;
+    assert_eq!(
+        snapshot.deployments[0].last_confirmed,
+        Some(asc_pcp::Presence::Present)
+    );
+    assert!(!eligible(&snapshot));
+    snapshot.deployments[0].presence = asc_pcp::Presence::Present;
+    snapshot.deployments[0].target.cleanup.clear();
+    assert!(!eligible(&snapshot));
 }

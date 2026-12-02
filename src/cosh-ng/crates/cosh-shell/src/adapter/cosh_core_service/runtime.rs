@@ -549,6 +549,27 @@ mod provider_activation_tests {
     }
 
     #[test]
+    fn live_oauth_logout_keeps_its_registry_action() {
+        let adapter = crate::adapter::CoshCoreAdapter::new("unused", false);
+        adapter.runtime.live.store(true, Ordering::SeqCst);
+        let (sender, receiver) = mpsc::channel();
+        *adapter.runtime.command_tx.lock().unwrap() = Some(sender);
+        let worker =
+            std::thread::spawn(move || adapter.registry_query("auth", "oauth_logout", Value::Null));
+        let ServiceCommand::Registry(command) =
+            receiver.recv_timeout(Duration::from_secs(2)).unwrap()
+        else {
+            panic!("logout must enqueue a registry command");
+        };
+        let action = command.action.clone();
+        std::thread::sleep(Duration::from_secs(6));
+        let report = serde_json::json!({"removed_generation":1,"remote_revoked":true});
+        command.response_tx.send(Ok(report.clone())).unwrap();
+        assert_eq!(worker.join().unwrap().unwrap(), report);
+        assert_eq!(action, "oauth_logout");
+    }
+
+    #[test]
     fn failed_live_registry_enqueue_restores_admission_without_short_fallback() {
         let runtime = PersistentCoshCoreRuntime::default();
         runtime.live.store(true, Ordering::SeqCst);

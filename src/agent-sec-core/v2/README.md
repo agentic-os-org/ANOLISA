@@ -118,6 +118,12 @@ The current crates are:
 - `asc-pep-runtime`: command and path preparation, strict sandbox execution and
   installation-handshake supervision, plus upper-PEP authorization, approval and
   receipt handling for embedding applications.
+- `asc-landlock`: compile Cedar file rules and enforce them with Landlock
+  before the Linux `agent-sec-cli landlock` command starts the target.
+  Explicit grants describe trusted file hierarchies. Landlock rejects scoped
+  exclusions that coexist with grants for the same access and write restrictions
+  that include metadata changes. POSIX permissions and other LSMs retain control
+  over operations such as `chmod` and `chown`.
 - `asc-pdp-runtime`: OS request evaluation over a combined Cedar policy set, advice
   handling and five-state decisions within the requested permissions.
   PAP supplies revision-pinned Sandbox statement selections to the daemon.

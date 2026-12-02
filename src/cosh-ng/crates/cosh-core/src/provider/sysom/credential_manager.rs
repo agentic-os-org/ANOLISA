@@ -226,6 +226,7 @@ fn fallback(
 }
 
 #[cfg(test)]
+library_tests! {
 mod tests {
     use super::*;
     fn lease(generation: u64, ttl: u64) -> CredentialLease {
@@ -662,4 +663,5 @@ mod tests {
             }
         }
     }
+}
 }

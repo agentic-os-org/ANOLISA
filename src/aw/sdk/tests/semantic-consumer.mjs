@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { Instance } from "@anolisa/aw-sdk";
+import { LanguageSource } from "@anolisa/aw-sdk/sources";
 const capabilities = {
   adapter: "sdk",
   version: "aw-hook-source/v1",
@@ -55,6 +56,16 @@ async function main() {
   let task;
   try {
     assert.equal(await instance.connect(), true);
+    const source = new LanguageSource(instance);
+    await source.withSession({ sessionId: "restored" }, async (session) => {
+      for (const sessionEpoch of ["first-open", "resumed"]) {
+        await session.sessionStart({ sessionEpoch });
+        await session.sessionEnd("owner_closed", { sessionEpoch });
+        await assert.rejects(session.sessionEnd("owner_closed", { sessionEpoch }),
+          error => ["native_event_closed", "step_unknown_or_claimed"].includes(error.code));
+      }
+    });
+    await source.close();
     task = await instance.task();
     assert.deepEqual(await task.emit("session.start", { session_id: "session" }),
       { decision: "continue", coverage: "checked" });

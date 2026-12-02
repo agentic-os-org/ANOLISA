@@ -13,6 +13,9 @@ fn app_server_uses_local_stdio_and_the_same_hook_chain() {
         let mut doc = setup(&f);
         let cli = doc["spec"]["agents"]["codex"]["argv"][0].clone();
         doc["spec"]["agents"]["codex"]["argv"] = json!([cli, "app-server"]);
+        doc["spec"]["events"]["session.start"] = json!({"enabled":true, "steps":[{
+            "id":"start","provider":"policy","operation":"start","effects":["observe"],"on_error":"report"
+        }]});
         f.save(&doc);
         let service = Service::start(&f, &doc);
         install(&f);
@@ -27,7 +30,7 @@ fn app_server_uses_local_stdio_and_the_same_hook_chain() {
         );
         assert_eq!(
             fs::read_to_string(f.root.join("policy-calls")).unwrap(),
-            "scan_prompt\nscan\nretry\nrecord\n"
+            "start\nscan_prompt\nscan\nretry\nrecord\n"
         );
         let mut expected = vec!["app-server"];
         expected.extend(args);

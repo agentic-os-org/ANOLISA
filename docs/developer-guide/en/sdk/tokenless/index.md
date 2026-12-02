@@ -273,9 +273,9 @@ result = await sdk.post_tool(
         attribution=attribution,
         command=None,  # the executed command line for a shell tool
         exit_code=None,  # process exit status; opts ERROR results into Level E1/E2 error pipeline
-        stderr=None,  # separate stderr text captured by the host (optional)
-        original_command=None,  # pre-rewrite command, when tracked by the host
-        cwd=None,  # working directory, when tracked by the host
+        stderr=None,  # reserved Protocol v2 field; currently unconsumed by Core
+        original_command=None,  # pre-rewrite command, if tracked; checked alongside command against exclude_commands
+        cwd=None,  # reserved Protocol v2 field; currently unconsumed by Core
     )
 )
 ```
@@ -284,16 +284,18 @@ Set `content_origin` from the tool's registered contract; do not infer it from r
 shell tool, pass the command line that actually ran (the PreTool result when RTK rewrote it) as
 `command`: Core reports a plain print of local files as `file_read`, so a printed HTML page, and
 HTML inside printed JSON values, stays verbatim while data in that output still compresses. Leave
-`command` unset for other tools. Optional error metadata (`exit_code`, `stderr`, `original_command`,
-`cwd`) are omitted on the wire when `None`; passing `exit_code` on `ToolResultStatus.ERROR` opts
-the call into Level E1/E2 error-log handling (with fact-guard verification) instead of unconditional
-`tool_error` passthrough. Because Protocol v2 denies unknown fields, upgrade Core before or
-together with callers that populate these fields. Core routes Retrieve output, errors, interrupted
-or denied calls,
-RTK-optimized output, and ordinary successful output. It returns the final output plus
-disposition, operations, recoverability, token counts, Stash keys, and optional diagnostic
-context. Adapters should pass intermediate streaming chunks through and call PostTool only for
-final model-visible text.
+`command` unset for other tools. Optional v2 error metadata (`exit_code`, `stderr`,
+`original_command`, `cwd`) are omitted on the wire when `None`. Passing `exit_code` on
+`ToolResultStatus.ERROR` opts the call into Level E1/E2 error-log handling (with fact-guard
+verification) instead of unconditional `tool_error` passthrough, and `original_command` is checked
+alongside `command` against `exclude_commands` so rewritten calls still honor exclusions. `stderr`
+and `cwd` are reserved Protocol v2 fields accepted by Core for forward compatibility and are
+currently unconsumed; leave them `None` to avoid serializing no-op fields. Because Protocol v2
+denies unknown fields, upgrade Core before or together with callers that populate these fields. Core routes
+Retrieve output, errors, interrupted or denied calls, RTK-optimized output, and ordinary successful
+output. It returns the final output plus disposition, operations, recoverability, token counts,
+Stash keys, and the reserved `additional_context` field (currently `None`). Adapters should pass
+intermediate streaming chunks through and call PostTool only for final model-visible text.
 
 #### Marker-scoped retrieval
 
@@ -455,10 +457,30 @@ summary = stats.summary()
 recent = stats.list(limit=20)
 
 print(status.database_path, summary.total.tokens_saved)
+scope = summary.summary_scope
+if scope is not None:
+    print(scope.records_selected, scope.records_total, scope.complete)
 if recent:
     record = stats.show(recent[0].id)
     change = stats.diff(record_id=record.id)
 ```
+
+`stats.summary()` reads at most the newest 10,000 records by default.
+Pass `limit` to choose a different window. The `summary_scope` object reports
+coverage before dry-run rows are excluded from savings.
+
+- `records_selected` counts the decoded rows in the window.
+- `records_total` counts all stored compression rows in the same snapshot.
+- `complete` is true when the window includes every retained compression row.
+
+The coverage fields describe the compression rows retained in the database.
+During automatic pruning, compression rows and retrieval events can be
+removed at different rates.
+
+When coverage is incomplete, `summary.attribution.retrieved_tokens` and
+`summary.attribution.net_savings_tokens` are `None`. Gross savings still cover
+the selected active records. Retrieval totals can also be unavailable when the
+retrieval query fails. Older native backends may return `summary_scope=None`.
 
 Use `stats.diff(session_id="...")` for a session overview,
 `stats.diff(session_id="...", tool_use_id="...")` for one tool lifecycle, and

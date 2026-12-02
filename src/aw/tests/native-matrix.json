@@ -215,7 +215,7 @@
                 "sdk_version": "2.0.6",
                 "bindings": 0,
                 "events": 0,
-                "case_count": 33
+                "case_count": 34
               }
             },
             {
@@ -224,7 +224,7 @@
                 "sdk_version": "2.0.6",
                 "bindings": 0,
                 "events": 0,
-                "case_count": 33
+                "case_count": 34
               }
             },
             {
@@ -233,7 +233,7 @@
                 "sdk_version": "2.0.6",
                 "bindings": 0,
                 "events": 0,
-                "case_count": 33
+                "case_count": 34
               }
             },
             {
@@ -242,7 +242,7 @@
                 "sdk_version": "2.0.6",
                 "bindings": 0,
                 "events": 0,
-                "case_count": 33
+                "case_count": 34
               }
             }
           ]
@@ -1935,7 +1935,7 @@
           ],
           "timeout_seconds": 180,
           "report": "unittest",
-          "tests": 90
+          "tests": 93
         },
         {
           "name": "gateway-live",
@@ -2014,7 +2014,7 @@
       "npm_packages": [
         "openclaw@2026.9.6"
       ],
-      "boundary": "Official plugin loader, runtime-scoped result middleware, native policy aliases and Hook adoption. Native Gateway startup uses explicit private preload setup, real local-model tool turns, same-process idle policy updates and confirmed shutdown; no hosted model or messaging consumer. OpenClaw retains block-and-retry PreTool because earlier approval hooks can freeze arguments; the other Adapters cover same-call replace_input in the shared service regression.",
+      "boundary": "Official plugin loader, runtime-scoped result middleware, native policy aliases and Hook adoption. User input is checked once across a real model fallback. Isolated cron executes without invoking the input Provider. Native Gateway startup uses explicit private preload setup, real local-model tool turns, same-process idle policy updates and confirmed shutdown; no hosted model or messaging consumer. OpenClaw retains block-and-retry PreTool because earlier approval hooks can freeze arguments; the other Adapters cover same-call replace_input in the shared service regression.",
       "cases": [
         {
           "name": "hooks",
@@ -2026,7 +2026,7 @@
           ],
           "timeout_seconds": 120,
           "report": "tap",
-          "tests": 8
+          "tests": 9
         },
         {
           "name": "native-reload",
@@ -2086,7 +2086,8 @@
             "--output",
             "{output}/final-result-order-baseline",
             "--model-turn",
-            "--final-gate-order-probe"
+            "--final-gate-order-probe",
+            "--input-submit"
           ],
           "timeout_seconds": 600,
           "report": "json",
@@ -2096,7 +2097,10 @@
               "values": {
                 "status": "passed",
                 "proof/final_gate_order_probe": "baseline_red",
-                "model_calls": 4,
+                "model_calls": 7,
+                "fallback_input_checks": 1,
+                "cron_input_checks": 0,
+                "blocked_input_model_calls": 0,
                 "bindings_after_exit": 0,
                 "port_closed": true
               }
@@ -3689,6 +3693,234 @@
           ]
         },
         {
+          "name": "result-shapes",
+          "argv": [
+            "{python}",
+            "crates/aw-cli/tests/fixtures/pi/strict-smoke.py",
+            "--aw",
+            "{bin}/aw",
+            "--root",
+            "{npm}",
+            "--sec-core-provider",
+            "{bin}/aw-provider-sec-core",
+            "--output",
+            "{output}/pi-result-shapes",
+            "--result-shapes"
+          ],
+          "timeout_seconds": 180,
+          "report": "json",
+          "results": [
+            {
+              "file": "fixtures/pi-result-shapes/results.json",
+              "cases": {
+                "at": "",
+                "key": "scenario",
+                "names": [
+                  "paired-strict",
+                  "paired-report",
+                  "single-strict",
+                  "divergent-strict",
+                  "divergent-report"
+                ],
+                "values": {
+                  "status": "passed"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "name": "sdk-attach-pi-result-shapes",
+          "argv": [
+            "{python}",
+            "crates/aw-cli/tests/fixtures/pi/strict-smoke.py",
+            "--aw",
+            "{bin}/aw",
+            "--root",
+            "{npm}",
+            "--sec-core-provider",
+            "{bin}/aw-provider-sec-core",
+            "--output",
+            "{output}/sdk-attach-pi-result-shapes",
+            "--sdk-bridge",
+            "sdk/typescript/src/pi.mjs",
+            "--result-shapes"
+          ],
+          "timeout_seconds": 180,
+          "report": "json",
+          "results": [
+            {
+              "file": "fixtures/sdk-attach-pi-result-shapes/results.json",
+              "cases": {
+                "at": "",
+                "key": "scenario",
+                "names": [
+                  "paired-strict",
+                  "paired-report",
+                  "single-strict",
+                  "divergent-strict",
+                  "divergent-report"
+                ],
+                "values": {
+                  "status": "passed"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "name": "result-shapes-legacy",
+          "argv": [
+            "{python}",
+            "crates/aw-cli/tests/fixtures/pi/strict-smoke.py",
+            "--aw",
+            "{bin}/aw",
+            "--root",
+            "{npm_legacy}",
+            "--sec-core-provider",
+            "{bin}/aw-provider-sec-core",
+            "--output",
+            "{output}/pi-result-shapes-legacy",
+            "--result-shapes"
+          ],
+          "timeout_seconds": 180,
+          "report": "json",
+          "results": [
+            {
+              "file": "fixtures/pi-result-shapes-legacy/results.json",
+              "cases": {
+                "at": "",
+                "key": "scenario",
+                "names": [
+                  "paired-strict",
+                  "paired-report",
+                  "single-strict",
+                  "divergent-strict",
+                  "divergent-report"
+                ],
+                "values": {
+                  "status": "passed"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "name": "sdk-attach-pi-result-shapes-legacy",
+          "argv": [
+            "{python}",
+            "crates/aw-cli/tests/fixtures/pi/strict-smoke.py",
+            "--aw",
+            "{bin}/aw",
+            "--root",
+            "{npm_legacy}",
+            "--sec-core-provider",
+            "{bin}/aw-provider-sec-core",
+            "--output",
+            "{output}/sdk-attach-pi-result-shapes-legacy",
+            "--sdk-bridge",
+            "sdk/typescript/src/pi.mjs",
+            "--result-shapes"
+          ],
+          "timeout_seconds": 180,
+          "report": "json",
+          "results": [
+            {
+              "file": "fixtures/sdk-attach-pi-result-shapes-legacy/results.json",
+              "cases": {
+                "at": "",
+                "key": "scenario",
+                "names": [
+                  "paired-strict",
+                  "paired-report",
+                  "single-strict",
+                  "divergent-strict",
+                  "divergent-report"
+                ],
+                "values": {
+                  "status": "passed"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "name": "result-shapes-latest",
+          "argv": [
+            "{python}",
+            "crates/aw-cli/tests/fixtures/pi/strict-smoke.py",
+            "--aw",
+            "{bin}/aw",
+            "--root",
+            "{npm_latest}",
+            "--sec-core-provider",
+            "{bin}/aw-provider-sec-core",
+            "--output",
+            "{output}/pi-result-shapes-latest",
+            "--result-shapes"
+          ],
+          "timeout_seconds": 180,
+          "report": "json",
+          "results": [
+            {
+              "file": "fixtures/pi-result-shapes-latest/results.json",
+              "cases": {
+                "at": "",
+                "key": "scenario",
+                "names": [
+                  "paired-strict",
+                  "paired-report",
+                  "single-strict",
+                  "divergent-strict",
+                  "divergent-report"
+                ],
+                "values": {
+                  "status": "passed"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "name": "sdk-attach-pi-result-shapes-latest",
+          "argv": [
+            "{python}",
+            "crates/aw-cli/tests/fixtures/pi/strict-smoke.py",
+            "--aw",
+            "{bin}/aw",
+            "--root",
+            "{npm_latest}",
+            "--sec-core-provider",
+            "{bin}/aw-provider-sec-core",
+            "--output",
+            "{output}/sdk-attach-pi-result-shapes-latest",
+            "--sdk-bridge",
+            "sdk/typescript/src/pi.mjs",
+            "--result-shapes"
+          ],
+          "timeout_seconds": 180,
+          "report": "json",
+          "results": [
+            {
+              "file": "fixtures/sdk-attach-pi-result-shapes-latest/results.json",
+              "cases": {
+                "at": "",
+                "key": "scenario",
+                "names": [
+                  "paired-strict",
+                  "paired-report",
+                  "single-strict",
+                  "divergent-strict",
+                  "divergent-report"
+                ],
+                "values": {
+                  "status": "passed"
+                }
+              }
+            }
+          ]
+        },
+        {
           "name": "skill-objects",
           "argv": [
             "node",
@@ -4056,6 +4288,25 @@
       ],
       "boundary": "Pinned stock QwenPaw App/API and AgentScope middleware, with a deterministic local model; native shell allow, scan denial (after exact native approval), backend error and timeout blocking through the candidate sec-core daemon container. No cloud model key. Middleware and real AW RPC suites cover request/tool reload lifetimes, Coordinator consumption, early closure and blocked native cleanup. The App reload suite verifies add/remove/re-add policy switching across real HTTP shell and read_file success/error turns in one process; ERROR and INTERRUPTED chunks remain withheld until native cleanup completes. Native attach starts two stock Apps independently and verifies pre-request registration, first-tool denial, profile isolation, busy detach, cleanup, existing-Session reuse and reattachment without changing PID/start ticks. Ordinary App replies use child scopes through pinned Agent and Coordinator seams; resident tests cover 1025 calls with bounded active capacity, cancellation and original finalizers, private execution environments, exact dispatch input and strict PostTool output withholding. Pinned HTTP output and next-Agent hints are checked across processor, completion and offload barriers, cleanup failures and one shutdown deadline. A real scope CLI/service fixture checks denial text, Tokenless retry instructions and completion. Ordinary resident App startup confirms readiness before its first reply; the native startup seam and real service tests verify pre-first-task updates. Ordinary resident replies support explicit idle policy updates with immutable task snapshots, same-Agent reuse, strict Post and MCP route changes; private lease cleanup retains busy after child closure. Acknowledged reply scopes retain bounded observation and release source claims on close. The separate reloadable path retains its prior idle-update contract. Managed MCP tool resolution adds a real ClientSession tools/call boundary with native-parent identity, full schema/annotations, exact approved arguments and complete structured/multimodal error envelopes; real protocol and AW Provider suites verify denial causes zero server calls and phases execute once. Resident App acceptance compares native and AW startup in one user profile, preserves existing plugin names and configuration, and exercises native MCP create/update/deny/delete while AW covers shell only. Tool PII acceptance uses the real sec-core CLI/daemon: input denial has no tool side effect, output replacement is checked in adopted SDK results or subsequent App model requests, safe errors and native configuration are retained, and backend loss, timeout and cancellation withhold original output. Multi-block/media, managed MCP and background PII replacement remain outside this acceptance. Fresh text input is checked before native reply admission; pinned native types distinguish confirmation, interruption and external tool-result resumes. Submission tests cover denial, recovery on the next fresh input, failure policy, turn identity and cancellation. Input-submission acceptance uses the real V2 daemon in fast mode and verifies clean input, prompt-injection and user-PII refusal before model dispatch, post-denial recovery, backend loss/timeout and preserved native configuration. Qoder also retains native submit vetoes; restricted reloadable and non-text modes are excluded. Skill Ledger acceptance uses the real daemon and stock Skill tools, covering signed/unsigned, drift, damaged signatures, source conflicts, directory authorization failure, unavailable backend and timeout; refusal excludes Skill instructions from native/model delivery. Same-call replace_input is covered by the shared service regression; native adopter cases verify revised arguments without granting approval. The installed after-only SDK starts the native App without AW, admits an already-running model reply before its first tool, and retains checked events/model bodies, bounded no-attach refusal and detached text-only replies.",
       "cases": [
+        {
+          "name": "tid-carrier",
+          "argv": [
+            "env",
+            "AW_TID_NATIVE_TEST=1",
+            "AW_TEST_BINARY={bin}/aw",
+            "AW_TID_TEST_PROVIDER={bin}/aw-provider-sec-core",
+            "{python}",
+            "-m",
+            "unittest",
+            "-v",
+            "sdk/python-adapters/qwenpaw/tests/test_qwenpaw_tid_carrier.py",
+            "sdk/python-adapters/qwenpaw/tests/test_qwenpaw_tid_streams.py",
+            "sdk/python-adapters/qwenpaw/tests/test_qwenpaw_tid_dispatch.py"
+          ],
+          "timeout_seconds": 180,
+          "report": "unittest",
+          "tests": 4
+        },
         {
           "name": "middleware",
           "argv": [
@@ -6368,6 +6619,25 @@
               }
             }
           ]
+        },
+        {
+          "name": "acp-owner-close",
+          "argv": [
+            "{python}",
+            "crates/aw-cli/tests/fixtures/deepseek-harness/acp_owner.py",
+            "--bin", "{bin}", "--npm", "{npm}", "--output", "{output}/acp-owner-close"
+          ],
+          "timeout_seconds": 90,
+          "report": "json",
+          "results": [
+            {
+              "file": "fixtures/acp-owner-close/result.json",
+              "cases": {
+                "at": "", "key": "case", "names": ["acp-owner-close"],
+                "values": {"passed": true}
+              }
+            }
+          ]
         }
       ]
     },
@@ -6380,7 +6650,7 @@
         "@openai/codex@0.166.0",
         "codex163@npm:@openai/codex@0.163.0"
       ],
-      "boundary": "Codex 0.163.0 and 0.166.0 native exec and local app-server stdio with UserPromptSubmit/PreToolUse/PostToolUse Hooks and a local Responses fixture. Exec covers ordinary model-side PostToolUse text replacement and withheld Provider failure, input and tool denial, native denial and input rewrite, peer-Hook and Code Mode rejection, MCP text replacement and media withholding, trust refusal and cleanup. App-server covers same-cwd/default-config output replacement and code/prompt denial. The 0.166.0 gateway fixture checks reviewed trust reuse in a fresh home, refused peer/Code Mode/RPC overrides, sequential PII and credential replacement in a model request, and the original Shell/MCP native notifications. Client-controlled thread/turn cwd and config overrides, Code Mode, pre-Hook capture/telemetry, failed tools, hosted models, TUI trust UI, and sandbox enforcement are not certified as protected output.",
+      "boundary": "Codex 0.163.0 and 0.166.0 native exec and local app-server stdio with UserPromptSubmit/PreToolUse/PostToolUse Hooks and a local Responses fixture. Ephemeral exec reports the native SessionEnd to the Provider. Persistent exec refuses this route before model traffic. Exec covers ordinary model-side PostToolUse text replacement and withheld Provider failure, input and tool denial, native denial and input rewrite, peer-Hook and Code Mode rejection, MCP text replacement and media withholding, trust refusal and cleanup. App-server covers same-cwd/default-config output replacement and code/prompt denial. The 0.166.0 gateway fixture checks reviewed trust reuse in a fresh home, refused peer/Code Mode/RPC overrides, sequential PII and credential replacement in a model request, and the original Shell/MCP native notifications. Client-controlled thread/turn cwd and config overrides, Code Mode, pre-Hook capture/telemetry, failed tools, hosted models, TUI trust UI, and sandbox enforcement are not certified as protected output.",
       "cases": [
         {
           "name": "native-cli",
@@ -6409,6 +6679,8 @@
                   "disabled",
                   "prompt-deny",
                   "allow",
+                  "session-end",
+                  "session-end-persistent",
                   "deny",
                   "offline",
                   "retry",
@@ -6460,6 +6732,7 @@
               "values": {
                 "version": "codex-cli 0.166.0",
                 "gateway_checked": true,
+                "cooperative_checked": true,
                 "entrypoint": "app-server stdio",
                 "output_replaced": true,
                 "code_blocked": true,
@@ -6496,6 +6769,8 @@
                   "disabled",
                   "prompt-deny",
                   "allow",
+                  "session-end",
+                  "session-end-persistent",
                   "deny",
                   "offline",
                   "retry",

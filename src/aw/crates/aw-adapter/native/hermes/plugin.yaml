@@ -1,7 +1,8 @@
 name: aw-native-hooks
-version: 0.2.2
+version: 0.2.3
 description: Connect an AW launch to Hermes native tool hooks
 provides_hooks:
+  - on_session_start
   - pre_tool_call
   - post_tool_call
   - transform_tool_result

@@ -113,6 +113,11 @@ jq -n \
 | `post_tool` | Result Kind、工具名、内容、状态、明确 Content Origin、上游输出优化状态和输出能力 | Output、Disposition、检测类型、实际操作、Recoverability、Token 计数和 Stash Keys |
 | `retrieve` | Hash 或 Marker，以及模型当前可见的 Marker 集合 | 授权后的规范化 Hash 和字节级一致 Payload |
 
+当已采纳的 `before_model` 压缩复用已有 Schema 恢复数据时，统计仍记录本次输出的
+恢复关联，并标记为 `retrievable`。刷新数据不会把截断变成无损操作，也不会转移
+回滚删除权限。未采纳的候选不记录已输出恢复关联；已有数据仍可供先前调用者恢复。
+本次修正不重写历史统计记录。
+
 只有 `post_tool` 会进入 `PostToolPipeline`。当前生产路由为：
 
 - Retrieve Result 和 Interrupted/Denied 调用绕过压缩。
@@ -139,7 +144,7 @@ Compressor 列表。
 `before_model` 和 `post_tool` 必须提供 `capabilities.recovery`：`{"kind":"none"}`、
 `{"kind":"shell"}` 或 `{"kind":"tool","name":"tokenless_retrieve"}`。Tool 名称限 1–64 个
 ASCII 字母、数字、下划线或连字符。未知字段、缺失 recovery 和旧的 `retrieval_available`
-布尔字段均会被拒绝。Wire 版本保持 2；BuildLog 沿用现有操作标签，不新增 SDK 枚举。可选的 v2 字段（`PreToolCapabilities.post_tool_replacement` 以及 `PostToolRequest.exit_code`、`stderr`、`original_command`、`cwd`）在省略时保持向后兼容默认语义；由于 Protocol v2 请求结构体启用 `#[serde(deny_unknown_fields)]`，发送这些字段的调用方必须配合或晚于新版 Core 升级。
+布尔字段均会被拒绝。Wire 版本保持 2；BuildLog 沿用现有操作标签，不新增 SDK 枚举。可选的 v2 字段（`PreToolCapabilities.post_tool_replacement` 以及 `PostToolRequest.exit_code`、`stderr`、`original_command`、`cwd`）在省略时保持向后兼容默认语义；其中 `post_tool_replacement`、`exit_code` 与 `original_command`（与 `command` 一同参与 `exclude_commands` 匹配）会由 Core 实际消费，`stderr` 和 `cwd` 当前为协议保留字段，仅接收以维持 Wire 兼容而尚未被 Core 读取（调用方可省略）。由于 Protocol v2 请求结构体启用 `#[serde(deny_unknown_fields)]`，发送这些字段的调用方必须配合或晚于新版 Core 升级。
 只有静态 Tool 能启用 BeforeModel Schema 的可恢复截断；Shell 恢复用于 PostTool，
 不新增或改变 Agent 工具。
 
@@ -521,6 +526,15 @@ tokenless stats clear --yes
 ```
 
 未指定 `--yes` 时，`stats clear` 需要在终端中显示提示并读取确认。自动化脚本须显式传入 `--yes`。
+
+摘要中的压缩节省量只覆盖选中的最新记录（默认最多 10,000 条），并排除 dry-run。
+如果窗口未覆盖全部存储记录，则省略取回成本和净节省量，避免把全历史取回成本
+错误归入有限窗口。文本输出会说明原因；JSON 新增 `summary_scope`，包含
+`records_selected`、`records_total` 和 `complete`，这些条数在排除 dry-run 前统计。
+完整窗口仍提供取回成本和净节省量。记录、条数与成本来自同一 SQLite 读取快照，
+无需迁移已存储的数据。
+覆盖字段描述数据库仍保留的压缩记录。自动清理积压时，压缩记录与取回事件的删除进度可能不同。
+
 
 双跑对比：
 

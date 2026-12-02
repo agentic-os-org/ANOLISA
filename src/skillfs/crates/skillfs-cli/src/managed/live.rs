@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -213,15 +213,11 @@ fn current_snapshot(mountpoint: &Path, instance: &str, root: &fs::File) -> Resul
     let snapshot: Snapshot = serde_json::from_reader(io::BufReader::new(file))?;
     let worker = &snapshot.worker;
     let pid = i32::try_from(worker.pid)?;
-    let fdinfo = fs::read_to_string(format!("/proc/self/fdinfo/{}", root.as_raw_fd()))?;
-    let reached_id = fdinfo
-        .lines()
-        .find_map(|line| line.strip_prefix("mnt_id:"))
-        .and_then(|value| value.trim().parse::<u64>().ok());
+    let reached_id = skillfs_fuse::proc_mounts::fd_mount_id(root.as_fd())?;
     let mountinfo = fs::read("/proc/self/mountinfo")?;
     if snapshot.schema_version != VERSION
         || snapshot.mount_namespace != mount_namespace()?
-        || reached_id != Some(worker.mount_id)
+        || reached_id != worker.mount_id
         || mountinfo_id_for_target(&mountinfo, mountpoint.as_os_str().as_bytes())
             != Some(worker.mount_id)
         || super::read_pid(&paths.worker_pid) != Some(pid)

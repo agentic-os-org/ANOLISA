@@ -2,9 +2,10 @@
 
 [中文版](../../../zh/cosh-ng/core/providers.md)
 
-Use `/auth` to configure a model in the interactive terminal. For a managed or headless setup,
-define the provider in the system or user config file; project config cannot
-add credentials or provider definitions.
+Use `/auth` to configure a model in the interactive terminal. For a managed or
+headless setup, define the provider in system/user configuration or through
+environment variables; project config cannot add credentials or provider
+definitions.
 
 ## Automatic model access on ECS
 
@@ -159,8 +160,9 @@ model; use `COSH_AI_PROVIDER` or `active_provider` to switch providers.
 | `ALIBABA_CLOUD_ACCESS_KEY_ID`, `ALIBABA_CLOUD_ACCESS_KEY_SECRET`, `ALIBABA_CLOUD_SECURITY_TOKEN` | Aliyun credentials |
 
 If a key is missing, interactive Core asks for authentication. A standalone
-headless client must answer that control request or configure credentials before
-startup. See [Configuration](../configuration.md) for file-layer rules and
+`cosh-core` headless client must answer that control request or provide
+credentials through configuration or environment variables before startup. See
+[Configuration](../configuration.md) for file-layer rules and
 [Headless mode](headless-mode.md) for the control protocol.
 
 If a configured OpenAI-compatible provider returns HTTP 401 or 403 when

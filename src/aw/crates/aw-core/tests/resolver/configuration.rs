@@ -102,3 +102,94 @@ fn mode_off_step_with_tool_selector_on_non_tool_event_matches_preflight() {
         }
     }
 }
+
+#[test]
+fn native_tool_boundaries_skip_mcp_profiles_in_plans_and_admission() {
+    use aw_contracts::instrumentation::builtin;
+    for (adapter, caps) in super::matrix_capabilities() {
+        if adapter == "sdk" {
+            continue;
+        }
+        let native = source_from_adapter(&caps).unwrap();
+        let mut doc = base_document();
+        let ids = ["mcp.client.python", "mcp.client.ts"];
+        doc["spec"]["agents"][&adapter]["sdk"] = json!({"profiles": ids});
+        enable_event(&mut doc, "tool.before", true, json!([]));
+        let config = parse_config(&doc);
+        for id in ids {
+            let language = builtin::select([id]).unwrap()[0]
+                .source_capability(&adapter, "application")
+                .unwrap();
+            let sources = [native.clone(), language.clone()];
+            let plan = resolve_configuration(&config, &adapter, &sources).unwrap();
+            let (shadow, _) = resolve_shadow_preflight(&config, &adapter, &caps).unwrap();
+            assert_eq!(plan, shadow);
+            let hook = plan.hook("tool.before").unwrap();
+            assert_eq!(hook.control_owner.as_ref().unwrap().source_id, adapter);
+            assert!(hook.observation_sources.is_empty());
+            // The raw solver accepts the capability it is given. Only configured
+            // candidate assembly knows that this client duplicates a native boundary.
+            let explicit = std::slice::from_ref(&language);
+            let requirements = aw_config::requirements::project(&config, &adapter).unwrap();
+            assert!(
+                aw_core::resolver::resolve(&adapter, &adapter, &requirements, explicit).is_ok()
+            );
+            assert!(resolve_configuration(&config, &adapter, explicit).is_err());
+            assert!(matches!(
+                resolve_configuration(&config, &adapter, &[language.clone(), language]),
+                Err(ResolveError::SourceSet(
+                    "duplicate candidate source identifier"
+                ))
+            ));
+        }
+    }
+}
+
+#[test]
+fn sdk_application_admits_the_selected_mcp_tool_policy() {
+    use aw_core::instrumentation;
+    for id in ["mcp.client.python", "mcp.client.ts"] {
+        let mut doc = base_document();
+        let agent = &mut doc["spec"]["agents"]["sdk"];
+        agent["sdk"] = json!({"profiles": [id]});
+        let profiles = aw_config::instrumentation::profiles("sdk", agent).unwrap();
+        let source = instrumentation::source(&profiles, "sdk").unwrap().unwrap();
+        let caps = instrumentation::capabilities(&source);
+        let mut offered = serde_json::to_value(&source).unwrap();
+        offered["hooks"]["tool.before"]["effects"] =
+            json!(["observe", "block", "ask", "replace_input"]);
+        let interactive = super::SourceCapability::from_value(offered).unwrap();
+        assert!(!instrumentation::capabilities(&interactive).post_permission);
+        enable_event(
+            &mut doc,
+            "tool.before",
+            true,
+            json!([super::step(
+                "rewrite",
+                "policy",
+                &["replace_input"],
+                "block"
+            )]),
+        );
+        enable_event(
+            &mut doc,
+            "tool.after",
+            true,
+            json!([super::step(
+                "mask",
+                "policy",
+                &["replace_result"],
+                "withhold_result"
+            )]),
+        );
+        let config = parse_config(&doc);
+        let plan = resolve_configuration(&config, "sdk", &[]).unwrap();
+        let (shadow, _) = resolve_shadow_preflight(&config, "sdk", &caps).unwrap();
+        assert_eq!(plan, shadow);
+        for event in ["tool.before", "tool.after"] {
+            let owner = plan.hook(event).unwrap().control_owner.as_ref().unwrap();
+            assert_eq!(owner.source_id, id);
+            assert_eq!(owner.kind, source.kind());
+        }
+    }
+}

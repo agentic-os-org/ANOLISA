@@ -119,6 +119,13 @@ Operations:
 | `post_tool` | Result kind, tool name, content, status, explicit content origin, carried output optimization, and output capabilities | Output, disposition, detected type, applied operations, recoverability, token counts, and Stash keys |
 | `retrieve` | Hash or Marker plus the Marker set currently visible to the model | Normalized hash and byte-identical payload after authorization |
 
+When an accepted `before_model` compression reuses an existing schema recovery
+payload, its statistics still record the emitted artifact and classify it as
+`retrievable`. Refreshing a payload does not make truncation lossless or transfer
+rollback ownership. Rejected candidates do not acquire emitted-artifact records;
+existing payloads remain available to earlier callers. Historical statistics are
+not rewritten by this correction.
+
 `post_tool` is the only operation that enters `PostToolPipeline`. Current production routing is:
 
 - Retrieve results and interrupted or denied calls bypass compression.
@@ -150,7 +157,7 @@ transformations instead of a configured compressor list.
 `{"kind":"shell"}`, or `{"kind":"tool","name":"tokenless_retrieve"}`. Tool names contain
 1–64 ASCII letters, digits, underscores, or hyphens. Unknown fields, missing recovery, and the former
 `retrieval_available` boolean are rejected. The wire version remains 2; BuildLog uses
-existing operation labels and adds no SDK enum. Optional v2 fields (`PreToolCapabilities.post_tool_replacement` and `PostToolRequest.exit_code`, `stderr`, `original_command`, `cwd`) default to backward-compatible behavior when omitted; because Protocol v2 request payloads enforce `#[serde(deny_unknown_fields)]`, Core must be upgraded before or alongside callers that send them. Only a static Tool enables recoverable
+existing operation labels and adds no SDK enum. Optional v2 fields (`PreToolCapabilities.post_tool_replacement` and `PostToolRequest.exit_code`, `stderr`, `original_command`, `cwd`) default to backward-compatible behavior when omitted; Core actively consumes `post_tool_replacement`, `exit_code`, and `original_command` (checked alongside `command` against `exclude_commands`), while `stderr` and `cwd` are currently reserved fields accepted for wire compatibility and not yet read by Core (callers can omit them). Because Protocol v2 request payloads enforce `#[serde(deny_unknown_fields)]`, Core must be upgraded before or alongside callers that send any of these fields. Only a static Tool enables recoverable
 BeforeModel schema truncation; shell recovery applies to PostTool and does not add
 or change Agent tools.
 
@@ -561,6 +568,18 @@ tokenless stats clear --yes
 ```
 
 Without `--yes`, `stats clear` requires terminal input and output for the confirmation. Automation must pass `--yes` explicitly.
+
+Summary gross savings cover the newest selected records (10,000 by default),
+excluding dry runs. If that window omits stored rows, retrieval costs and net
+savings are omitted because whole-history costs cannot be assigned to the
+window reliably. Text output explains the omission; JSON adds `summary_scope`
+with `records_selected`, `records_total` and `complete`, counted before dry-run
+exclusion. Complete windows retain retrieval and net totals. Counts, records
+and costs are read from one SQLite snapshot; no stored data is migrated.
+The coverage fields describe the compression rows retained in the database.
+During automatic pruning, compression rows and retrieval events can be
+removed at different rates.
+
 
 Dual-run comparison:
 

@@ -508,6 +508,13 @@ fn skillsec_and_legacy_alias_share_requests_and_deadlines() {
         &["show", "/skill"],
         &["export", "/skill", "--output", export.to_str().unwrap()],
         &["activate", "/skill"],
+        &["backups", "/skill"],
+        &[
+            "backups",
+            "/skill",
+            "--remove",
+            "rollback-0000000000000000000000000000000000000000000000000000000000000000",
+        ],
     ];
     for arguments in cases {
         let parse = |name| {

@@ -3,7 +3,10 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
 
 use asc_foundation_types::ResourceId;
-use asc_policy_types::binding::{BindingStatus, PreparedBinding};
+use asc_policy_types::binding::{
+    BindingStatus, DeployStatus, DeploymentStatus, PreparedBinding, SkippedStatement,
+    TranslateStatus,
+};
 use asc_policy_types::target::{TargetBindingPlan, TranslationOutcome};
 
 use crate::{
@@ -14,8 +17,12 @@ use crate::{
 };
 
 type RouteSelector = dyn Fn(&PreparedBinding) -> String + Send + Sync;
-type PlanBuilder =
-    dyn Fn(&PreparedBinding) -> Result<Vec<(String, TargetBindingPlan)>, Failure> + Send + Sync;
+/// Independent translation result for one selected route.
+pub type RoutePlan = (
+    String,
+    Result<(TargetBindingPlan, Vec<SkippedStatement>), Failure>,
+);
+type PlanBuilder = dyn Fn(&PreparedBinding) -> Result<Vec<RoutePlan>, Failure> + Send + Sync;
 type PreparedTarget = (PreparedAttempt, Arc<dyn TargetDeploymentClient>);
 
 /// Pure orchestration over repository, Adapter and Client ports. The caller
@@ -72,15 +79,29 @@ impl BindingReconciler {
     }
 
     /// Builds ordered target plans together so translation can share parsed input.
-    /// Replaces single-route Adapter dispatch; every plan must prepare before mutation.
+    /// Adapts builders that produce complete plans without per-route diagnostics.
     /// The builder must perform no target I/O.
     #[must_use]
     pub fn with_plan_builder(
-        mut self,
+        self,
         builder: impl Fn(&PreparedBinding) -> Result<Vec<(String, TargetBindingPlan)>, Failure>
         + Send
         + Sync
         + 'static,
+    ) -> Self {
+        self.with_route_planner(move |binding| {
+            Ok(builder(binding)?
+                .into_iter()
+                .map(|(route, plan)| (route, Ok((plan, Vec::new()))))
+                .collect())
+        })
+    }
+
+    /// Shares source validation while retaining each route's translation result.
+    #[must_use]
+    pub fn with_route_planner(
+        mut self,
+        builder: impl Fn(&PreparedBinding) -> Result<Vec<RoutePlan>, Failure> + Send + Sync + 'static,
     ) -> Self {
         self.plan_builder = Some(Arc::new(builder));
         self
@@ -214,6 +235,7 @@ impl BindingReconciler {
         // Install before claim: a repository wrapper may panic after committing
         // the claim but before returning it. CAS prevents failing unclaimed work.
         slot.pending = Some(AttemptOutcome {
+            final_route: None,
             next_status: expected
                 .status
                 .fail_reconcile()
@@ -241,11 +263,12 @@ impl BindingReconciler {
                 return other.map(|_| Disposition::Superseded);
             }
         };
-        let Some(report) = self.execute(&claimed, slot)? else {
+        let mut final_route = None;
+        let Some(report) = self.execute(&claimed, slot, &mut final_route)? else {
             slot.pending = None;
             return Ok(Disposition::Superseded);
         };
-        slot.pending = Some(self.outcome(&claimed, report, schedule)?);
+        slot.pending = Some(self.outcome(&claimed, report, schedule, final_route)?);
         slot.actual_outcome = true;
         schedule.next_attempt_at = slot.pending.as_ref().and_then(|o| o.next_attempt_at);
         let disposition = self.commit(
@@ -261,12 +284,14 @@ impl BindingReconciler {
         &self,
         record: &ReconcileRecord,
         slot: &mut ExecutionSlot,
+        final_route: &mut Option<DeploymentStatus>,
     ) -> Result<Option<DeploymentReport>, StoreError> {
         if record.binding.status.phase == BindingStatus::Deleting {
             return self.delete(record, slot);
         }
-        let prepared = match self.prepare(record) {
-            Ok(saved) => saved,
+        let expected = ExpectedBinding::from_snapshot(record);
+        let plans = match self.plans(record) {
+            Ok(plans) => plans,
             Err(error) => {
                 return Ok(Some(DeploymentReport {
                     observations: vec![],
@@ -274,13 +299,11 @@ impl BindingReconciler {
                 }));
             }
         };
-        // A route omitted from this revision requires an explicit retirement plan.
-        // Never pass its cleanup bytes to a different Client or forget its ownership.
-        if record.deployments.iter().any(|old| {
-            !prepared
-                .iter()
-                .any(|(saved, _)| saved.prepared.target.route == old.target.route)
-        }) {
+        if record
+            .deployments
+            .iter()
+            .any(|old| !plans.iter().any(|(route, _)| route == &old.target.route))
+        {
             return Ok(Some(DeploymentReport {
                 observations: vec![],
                 error: Some(Failure::new(
@@ -289,71 +312,132 @@ impl BindingReconciler {
                 )),
             }));
         }
-        // Record every potentially present target before the first remote call.
-        // A crash or a later route failure must retain all cleanup responsibilities.
-        for (saved, _) in &prepared {
-            let mut touched = previous_targets(record, &saved.prepared.target);
-            touched.push(saved.prepared.target.clone());
-            if !self.state.register(
-                &ExpectedBinding::from_snapshot(record),
-                Some(saved),
-                &touched,
+        let mut aggregate = DeploymentReport {
+            observations: Vec::new(),
+            error: None,
+        };
+        let count = plans.len();
+        for (index, (route, translation)) in plans.into_iter().enumerate() {
+            let (plan, translate) = match translation {
+                Ok((plan, skipped)) => (
+                    Some(plan),
+                    if skipped.is_empty() {
+                        TranslateStatus::Succeeded
+                    } else {
+                        TranslateStatus::Partial { skipped }
+                    },
+                ),
+                Err(error) => {
+                    merge_error(&mut aggregate, &error);
+                    (None, TranslateStatus::Failed { error })
+                }
+            };
+            let mut status = DeploymentStatus {
+                route,
+                translate: Some(translate),
+                deploy: None,
+            };
+            if !self
+                .state
+                .save_route(&expected, &status, &[], &mut slot.unconfirmed)?
+            {
+                return Ok(None);
+            }
+            let Some(plan) = plan else { continue };
+            let (saved, client) = match self.prepare_target(record, &status.route, &plan) {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    merge_error(&mut aggregate, &error);
+                    status.deploy = Some(DeployStatus::Failed { error });
+                    if !self
+                        .state
+                        .save_route(&expected, &status, &[], &mut slot.unconfirmed)?
+                    {
+                        return Ok(None);
+                    }
+                    continue;
+                }
+            };
+            let target = &saved.prepared.target;
+            let previous = previous_targets(record, target);
+            let mut touched = previous.clone();
+            touched.push(target.clone());
+            if !self
+                .state
+                .register(&expected, Some(&saved), &touched, &mut slot.unconfirmed)?
+            {
+                return Ok(None);
+            }
+            let report = self.dispatch(&saved, client.as_ref(), &previous, slot)?;
+            if let Some(error) = &report.error {
+                merge_error(&mut aggregate, error);
+            }
+            status.deploy = Some(deploy_status(&report, target));
+            if index + 1 == count {
+                // Retain the last remote result with completion so a failed commit
+                // can replay the receipt without repeating the remote request.
+                aggregate.observations = report.observations;
+                *final_route = Some(status);
+            } else if !self.state.save_route(
+                &expected,
+                &status,
+                &report.observations,
                 &mut slot.unconfirmed,
             )? {
                 return Ok(None);
             }
         }
-        let mut aggregate = DeploymentReport {
-            observations: vec![],
-            error: None,
-        };
-        for (saved, client) in prepared {
-            let target = &saved.prepared.target;
-            let previous = previous_targets(record, target);
-            let mut required: Vec<_> = previous
-                .iter()
-                .map(|target| Observation {
-                    target: target.clone(),
-                    presence: Presence::Absent,
-                })
-                .collect();
-            required.push(Observation {
-                target: target.clone(),
-                presence: Presence::Present,
-            });
-            self.state.repository.check_writable()?;
-            slot.remote_started = true;
-            let report = if saved.is_update {
-                client.update(&previous, &saved.prepared)
-            } else {
-                client.create(&saved.prepared)
-            };
-            let report = validate_report(report, &required);
-            aggregate.observations.extend(report.observations);
-            if report.error.is_some() {
-                aggregate.error = report.error;
-                break;
-            }
-        }
         Ok(Some(aggregate))
     }
 
-    fn prepare(&self, record: &ReconcileRecord) -> Result<Vec<PreparedTarget>, Failure> {
-        let plans = if let Some(build) = &self.plan_builder {
-            build(&record.binding.spec)?
+    fn dispatch(
+        &self,
+        saved: &PreparedAttempt,
+        client: &dyn TargetDeploymentClient,
+        previous: &[TargetRef],
+        slot: &mut ExecutionSlot,
+    ) -> Result<DeploymentReport, StoreError> {
+        let target = &saved.prepared.target;
+        let mut required: Vec<_> = previous
+            .iter()
+            .map(|target| Observation {
+                target: target.clone(),
+                presence: Presence::Absent,
+            })
+            .collect();
+        required.push(Observation {
+            target: target.clone(),
+            presence: Presence::Present,
+        });
+        self.state.repository.check_writable()?;
+        slot.remote_started = true;
+        let report = if saved.is_update {
+            client.update(previous, &saved.prepared)
         } else {
-            let plan = match self.adapter.translate(&record.binding.spec) {
-                Ok(TranslationOutcome::Translated(plan)) => plan,
-                Ok(TranslationOutcome::Rejected(rejection)) => {
-                    return Err(Failure::new(FailureKind::Rejected, &rejection.code));
+            client.create(&saved.prepared)
+        };
+        Ok(validate_report(report, &required))
+    }
+
+    fn plans(&self, record: &ReconcileRecord) -> Result<Vec<RoutePlan>, Failure> {
+        let plans = if let Some(build) = &self.plan_builder {
+            let mut plans = build(&record.binding.spec)
+                .map_err(|error| Failure::new(error.kind, &error.code))?;
+            for (_, translation) in &mut plans {
+                if let Err(error) = translation {
+                    *error = Failure::new(error.kind, &error.code);
                 }
-                Err(fault) => return Err(retryable(&fault.code)),
-            };
+            }
+            plans
+        } else {
             let route = self.route_selector.as_ref().map_or_else(
                 || self.apply_route.clone(),
                 |select| select(&record.binding.spec),
             );
-            vec![(route, plan)]
+            vec![(
+                route,
+                route_translation(self.adapter.translate(&record.binding.spec)),
+            )]
         };
         if plans.is_empty()
             || plans
@@ -368,10 +452,7 @@ impl BindingReconciler {
                 "RECONCILE_INVALID_ROUTES",
             ));
         }
-        plans
-            .iter()
-            .map(|(route, plan)| self.prepare_target(record, route, plan))
-            .collect()
+        Ok(plans)
     }
 
     fn prepare_target(
@@ -483,6 +564,7 @@ impl BindingReconciler {
         record: &ReconcileRecord,
         report: DeploymentReport,
         schedule: &crate::AttemptSchedule,
+        final_route: Option<DeploymentStatus>,
     ) -> Result<AttemptOutcome, StoreError> {
         let status = record.binding.status.phase;
         let policy = self.retry;
@@ -505,6 +587,7 @@ impl BindingReconciler {
         };
         let next_status = next_status.map_err(|_| StoreError::Invalid)?;
         Ok(AttemptOutcome {
+            final_route,
             expected: ExpectedBinding::from_snapshot(record),
             observations: report.observations,
             next_status,
@@ -534,6 +617,57 @@ impl BindingReconciler {
         } else {
             Ok(Disposition::Completed)
         }
+    }
+}
+
+/// Converts Adapter diagnostics into route-local reconciliation results.
+///
+/// # Errors
+/// Preserves deterministic rejection and retryable Adapter fault codes.
+pub fn route_translation(
+    result: Result<TranslationOutcome, asc_policy_types::target::AdapterFault>,
+) -> Result<(TargetBindingPlan, Vec<SkippedStatement>), Failure> {
+    match result {
+        Ok(TranslationOutcome::Translated(plan)) => Ok((plan, Vec::new())),
+        Ok(TranslationOutcome::Partial(plan, skipped)) => Ok((plan, skipped)),
+        Ok(TranslationOutcome::Rejected(reason)) => {
+            Err(Failure::new(FailureKind::Rejected, &reason.code))
+        }
+        Err(fault) => Err(retryable(&fault.code)),
+    }
+}
+
+fn deploy_status(report: &DeploymentReport, target: &TargetRef) -> DeployStatus {
+    match &report.error {
+        None => DeployStatus::Succeeded,
+        Some(error) => {
+            if error.kind == FailureKind::Retryable
+                && !report
+                    .observations
+                    .iter()
+                    .any(|o| o.target == *target && o.presence != Presence::Unknown)
+            {
+                DeployStatus::Unknown {
+                    error: Some(error.clone()),
+                }
+            } else {
+                DeployStatus::Failed {
+                    error: error.clone(),
+                }
+            }
+        }
+    }
+}
+
+fn merge_error(report: &mut DeploymentReport, error: &Failure) {
+    if report.error.is_none()
+        || (error.kind == FailureKind::Rejected
+            && report
+                .error
+                .as_ref()
+                .is_some_and(|old| old.kind == FailureKind::Retryable))
+    {
+        report.error = Some(error.clone());
     }
 }
 

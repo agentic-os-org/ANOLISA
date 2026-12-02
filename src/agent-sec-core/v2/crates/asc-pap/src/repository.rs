@@ -275,7 +275,17 @@ pub trait PapRepository: Send + Sync {
     ///
     /// # Errors
     /// Returns not-found or persistence failures.
-    fn get_binding(&self, id: &ResourceId) -> Result<BindingView, PapError>;
+    fn get_binding(&self, id: &ResourceId) -> Result<BindingView, PapError> {
+        Ok(self.get_binding_snapshot(id)?.binding)
+    }
+
+    /// Reads the Binding and its target observations from the same storage snapshot.
+    /// # Errors
+    /// Returns not-found or persistence failures.
+    fn get_binding_snapshot(
+        &self,
+        id: &ResourceId,
+    ) -> Result<asc_policy_repository::BindingStateSnapshot, PapError>;
 
     /// Lists current Binding specs and status ordered by Binding identity
     /// ascending.

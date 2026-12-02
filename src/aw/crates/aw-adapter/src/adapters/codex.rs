@@ -25,11 +25,74 @@ const EVENTS: &[&str] = &[
     "turn.stop",
 ];
 
+fn native_events() -> impl Iterator<Item = &'static str> {
+    EVENTS.iter().copied().chain(["session.end"])
+}
+
 pub(crate) struct Codex;
+pub(super) fn sdk_routes(source: &str) -> aw_core::routes::RouteOptions<'_> {
+    aw_core::routes::RouteOptions {
+        events: EVENTS,
+        skill_check: aw_core::routes::SkillCheck::Unsupported,
+        ..super::sdk_tools::sdk_worker_observed(source)
+    }
+}
+
+pub(crate) fn bind_worker(
+    routes: &mut aw_core::routes::PreparedRoutes,
+    document: &Value,
+    target: &str,
+    steps: &[AdmittedStep],
+) -> Result<()> {
+    if steps
+        .iter()
+        .any(|step| matches!(step.execution, StepExecution::Native))
+    {
+        return Err("Codex AW chains accept boolean Hooks or Providers".into());
+    }
+    let argv: Vec<String> =
+        serde_json::from_value(document["spec"]["agents"][target]["argv"].clone())?;
+    let args: Vec<_> = argv.iter().map(String::as_str).collect();
+    let (exe, setting) = match args.as_slice() {
+        [exe, "app-server", "-c", setting]
+        | [exe, "app-server", "--listen", "stdio://", "-c", setting]
+        | [exe, "app-server", "--listen=stdio://", "-c", setting] => (*exe, *setting),
+        _ => return Err("Codex gateway target requires a fixed local stdio provider".into()),
+    };
+    if !Path::new(exe).is_absolute()
+        || !setting
+            .strip_prefix("model_provider=\"")
+            .and_then(|s| s.strip_suffix('"'))
+            .is_some_and(preflight::provider_id)
+    {
+        return Err("invalid Codex gateway target executable or provider selector".into());
+    }
+    let required = document["spec"]["events"]["tool.before"]["required"] == true
+        && steps.iter().any(|step| step.event == "tool.before");
+    routes.bind_native_launch(argv, required);
+    Ok(())
+}
+
+pub(super) fn validate_sdk(capabilities: &Capabilities) -> Result<()> {
+    let mut allowed = crate::deployment::codex_gateway_sdk();
+    if !capabilities.events.contains_key("input.submit") {
+        allowed.events.remove("input.submit");
+    }
+    if capabilities.version != allowed.version
+        || capabilities.post_permission
+        || capabilities.events != allowed.events
+        || capabilities.failure_actions != allowed.failure_actions
+    {
+        return Err("unsupported Codex gateway worker capabilities".into());
+    }
+    Ok(())
+}
+
 struct Prepared {
     input: LaunchInput,
     invocation: preflight::Invocation,
     version: String,
+    direct_catalog: Option<Vec<u8>>,
 }
 
 impl Adapter for Codex {
@@ -72,32 +135,36 @@ impl Adapter for Codex {
             aw_config::requirements::project_document(&input.document, &input.target)
                 .map_err(|_| "could not project native Hook requirements")?;
         let selected = |event: &str| requirements.iter().find(|route| route.event == event);
+        if selected("session.end").is_some() && !invocation.session_end(&version) {
+            return Err(
+                "Codex session.end requires exec --ephemeral on CLI 0.163.0 or 0.166.0".into(),
+            );
+        }
         let observe = adapter::observation_enabled(&input.document, &input.target);
-        let events: Vec<_> = EVENTS
-            .iter()
-            .copied()
+        let events: Vec<_> = native_events()
             .filter(|event| {
                 (observe && !crate::callback::lifecycle(event))
                     || selected(event).is_some_and(|route| !route.steps.is_empty())
             })
             .collect();
-        let replacement = selected("tool.after").is_some_and(|route| {
-            route
-                .steps
-                .iter()
-                .any(|step| step.effects.contains(&"replace_result"))
+        let protects_results = selected("tool.after").is_some_and(|route| {
+            route.steps.iter().any(|step| {
+                step.effects.contains(&"replace_result") || step.on_error == "withhold_result"
+            })
         });
-        preflight::hooks(
+        let direct_catalog = preflight::hooks(
             &input.command,
             &events,
             invocation.bypass_hook_trust,
             selected("tool.before").is_some_and(|route| route.required && !route.steps.is_empty()),
-            replacement,
+            protects_results,
+            &version,
             cancelled,
         )?;
         Ok(Box::new(Prepared {
             input,
             invocation,
+            direct_catalog,
             version,
         }))
     }
@@ -176,6 +243,11 @@ impl PreparedLaunch for Prepared {
     fn capabilities(&self) -> Capabilities {
         let mut capabilities = adapter::catalog::CODEX
             .capabilities(&self.version, self.invocation.entrypoint.as_str());
+        if self.invocation.session_end(&self.version) {
+            capabilities
+                .events
+                .insert("session.end".into(), vec!["observe".into()]);
+        }
         capabilities
             .failure_actions
             .insert("tool.after".into(), vec!["withhold_result".into()]);
@@ -202,6 +274,23 @@ impl PreparedLaunch for Prepared {
             }))?,
         )?;
         let mut command = self.input.command.clone();
+        if let Some(bytes) = &self.direct_catalog {
+            let catalog = context.files.write("codex-models.json", bytes)?;
+            // Codex resolves model metadata before a turn. Pin the inspected catalog
+            // and both fallback feature flags across native configuration reloads.
+            let index = usize::from(self.invocation.entrypoint != preflight::Entrypoint::Tui);
+            command.args.splice(
+                index..index,
+                [
+                    "-c".into(),
+                    format!("model_catalog_json={}", serde_json::to_string(&catalog)?).into(),
+                    "-c".into(),
+                    "features.code_mode=false".into(),
+                    "-c".into(),
+                    "features.code_mode_only=false".into(),
+                ],
+            );
+        }
         if self.invocation.entrypoint == preflight::Entrypoint::Tui {
             command.args.insert(0, "--no-daemon".into());
         }
@@ -249,6 +338,7 @@ impl PreparedLaunch for Prepared {
 pub(super) fn native_event(event: &str) -> Result<&'static str> {
     match event {
         "session.start" => Ok("SessionStart"),
+        "session.end" => Ok("SessionEnd"),
         "turn.stop" => Ok("Stop"),
         "input.submit" => Ok("UserPromptSubmit"),
         "tool.before" => Ok("PreToolUse"),
@@ -271,13 +361,21 @@ pub(super) fn hook_command(executable: &Path, event: &str) -> Result<String> {
     ))
 }
 
+fn hook_timeout(event: &str) -> u64 {
+    if event == "session.end" {
+        3
+    } else {
+        60
+    }
+}
+
 fn routes(
     input: &LaunchInput,
     steps: &[AdmittedStep],
 ) -> Result<(BTreeMap<String, HookEvent>, Value)> {
     let mut events = BTreeMap::new();
     let mut chains = json!({});
-    for &event in EVENTS {
+    for event in native_events() {
         let selected = adapter::native_steps(
             &input.document,
             steps,
@@ -298,6 +396,9 @@ fn routes(
             })
             .ok_or("Codex event budget must be an integer in 1..55000 ms")?
             as u64;
+        if event == "session.end" && budget > 1000 {
+            return Err("Codex SessionEnd requires an event budget of at most 1000 ms".into());
+        }
         chains[event] = json!({"budget_ms":budget,"steps":selected.iter()
             .map(|s| json!({"id":s.step_id,"on_error":s.on_error})).collect::<Vec<_>>()});
         events.insert(

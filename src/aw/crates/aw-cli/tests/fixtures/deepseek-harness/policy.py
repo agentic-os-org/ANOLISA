@@ -9,6 +9,7 @@ request = json.load(sys.stdin)
 reply = {"api_version": request["api_version"], "request_id": request["request_id"], "status": "ok"}
 if request["method"] == "describe":
     reply["operations"] = [
+        {"name": "start", "events": ["session.start"], "effects": ["observe"]},
         {"name": "scan", "events": ["tool.before"], "effects": ["observe", "block"]},
         {"name": "record", "events": ["tool.after"], "effects": ["observe", "replace_result"]},
     ]
@@ -24,10 +25,10 @@ elif request["method"] == "invoke":
             del reply["input_digest"]
         elif event["tool"]["input"].get("command") == "forbidden":
             reply["effects"] = [{"type": "block", "reason_code": "security_denied"}]
-    elif mode == "error-after":
+    elif event["name"] == "tool.after" and mode == "error-after":
         reply = {"api_version": request["api_version"], "request_id": request["request_id"],
                  "status": "error", "error_code": "scanner_unavailable"}
-    elif mode == "replace":
+    elif event["name"] == "tool.after" and mode == "replace":
         projection = event["tool"].get("result_projection", {})
         if projection.get("status") == "success":
             reply["effects"] = [{"type": "replace_result", "text": "compact"}]

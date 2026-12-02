@@ -22,7 +22,8 @@ fn qoder_fragment_compiles_with_operation_specific_deviations() {
     let source = CedarPolicySource {
         schema: embedded_reference(),
         text:
-            r#"forbid(principal,action == SecCore::Action::"file.write",resource is SecCore::File)
+            r#"@id("reports")
+            forbid(principal is SecCore::Subject,action == SecCore::Action::"file.write",resource is SecCore::File)
             when { principal has agentType && principal.agentType == "qoder" }
             when { resource.path == "/work/reports" || resource.path like "/work/reports/*" }
             when { context.input.operation == SecCore::WriteOperation::"write" ||
@@ -43,6 +44,7 @@ fn qoder_fragment_compiles_with_operation_specific_deviations() {
     let operations: Vec<_> = branches.iter().map(|b| b.operation.as_str()).collect();
     assert_eq!(operations, ["write", "delete"]);
     assert!(cedar.contains("qoder") && !cedar.contains("rename"));
+    assert!(cedar.contains(r#"@id("reports")"#));
     assert_eq!(selected.deviations.len(), 2);
     assert!(
         selected
@@ -57,6 +59,7 @@ fn qoder_fragment_compiles_with_operation_specific_deviations() {
             .any(|d| d.direction == Direction::Stricter && d.branch == branches[1])
     );
     let scope = DeploymentSelection {
+        skipped: Vec::new(),
         backend: DeploymentBackend::ActPlane,
         statement_ids: [selected.source.statement_id.clone()].into(),
         fragments: [(selected.source.statement_id, cedar)].into(),
@@ -156,6 +159,7 @@ fn deviations_follow_each_operation_to_its_surviving_target() {
         let plan = binding_plan(
             source,
             DeploymentSelection {
+                skipped: Vec::new(),
                 backend: DeploymentBackend::ActPlane,
                 statement_ids: [statement_id].into(),
                 fragments,
@@ -198,6 +202,7 @@ fn unlowerable_file_restriction_keeps_the_candidate_in_admission() {
     };
     let validated = ValidatedPolicy::parse(&source).unwrap();
     let mut scope = DeploymentSelection {
+        skipped: Vec::new(),
         backend: DeploymentBackend::ActPlane,
         statement_ids: std::collections::BTreeSet::new(),
         fragments: std::collections::BTreeMap::new(),

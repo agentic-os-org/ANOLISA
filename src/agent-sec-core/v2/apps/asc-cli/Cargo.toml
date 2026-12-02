@@ -50,6 +50,13 @@ thiserror = { workspace = true }
 unicode-properties = { workspace = true }
 uuid = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+asc-landlock = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc = { workspace = true }
+seccompiler = { workspace = true }
+
 [dev-dependencies]
 tempfile = { workspace = true }
 asc-persistence-sqlite = { workspace = true }

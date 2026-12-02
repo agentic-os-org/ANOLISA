@@ -13,6 +13,8 @@ App startup 回执确认插件加载。在 `AgentBuilder.build` 返回 Agent 前
 Coordinator。QwenPaw 会记录并跳过普通插件工厂异常；AW 必需工厂异常、中间件缺失或
 Coordinator 缺失均使 Agent 构造失败。Resident middleware 位于 Coordinator 之前。
 
+QwenPaw 2.1.0 通过 `agent.state.session_id` 提供会话标识。插件在该 ID 的首次已准入 `on_reply` 观察 `session.start`。同一插件实例下的各 Agent 中间件共享已观察的 ID，纯文本回复也能触发会话开始。
+
 每个请求通过与 Claude SDK 共用的 CLI 传输和服务调用账本取得已确认的子作用域。
 原生派发取得新的 `aw_invocation_id` UUID，`tool_call.id` 保留 QwenPaw 原始 ID。
 服务按 UUID 关联事件，适配器只保留活跃原生调用的所有权记录。原生执行前精确比较

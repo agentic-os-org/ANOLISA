@@ -234,6 +234,15 @@ test-sandbox-cli-coverage: ## Run the VM-only CLI cases, including the root Hook
 		sudo chown "$$(id -u):$$(id -g)" "$$CARGO_LLVM_COV_TARGET_DIR"/*.profraw; \
 		cp "$(abspath $(ASC_SANDBOX_HELPER))" "$$CARGO_LLVM_COV_TARGET_DIR/debug/linux-sandbox"; \
 		python3 ../tests/e2e/linux-sandbox/strict_cli.py "$$CARGO_LLVM_COV_TARGET_DIR/debug/agent-sec-cli"
+	$(MAKE) test-landlock-coverage
+
+.PHONY: test-landlock-coverage
+test-landlock-coverage: ## Add standalone Landlock kernel samples to the V2 profiles
+	@if [ "$(ASC_TASK_LANDLOCK_INTEGRATION)" = 1 ] || sudo -n grep -qw landlock /sys/kernel/security/lsm; then \
+		cd v2 && export ASC_TASK_LANDLOCK_INTEGRATION=1 && \
+		cargo llvm-cov --locked --no-report -p asc-landlock --lib && \
+		cargo llvm-cov --locked --no-report -p asc-cli --test landlock_task; \
+	fi
 
 .PHONY: test-authorized-sandbox-coverage
 test-authorized-sandbox-coverage: ## Add real authorization and Cosh samples to the V2 profiles

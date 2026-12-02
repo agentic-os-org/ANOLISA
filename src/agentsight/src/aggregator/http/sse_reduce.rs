@@ -21,14 +21,13 @@ enum Entry {
 enum DeltaKey {
     Chat(u64),
     Native,
-    Anthropic(u64, std::borrow::Cow<'static, str>),
+    Anthropic(u64, &'static str),
     Responses(&'static str, Box<str>, [u64; 3]),
 }
 
 impl DeltaKey {
     fn allocated_bytes(&self) -> usize {
         match self {
-            Self::Anthropic(_, std::borrow::Cow::Owned(kind)) => kind.capacity(),
             Self::Responses(_, item, _) => item.len(),
             _ => 0,
         }
@@ -50,7 +49,22 @@ pub(super) struct SseReducer {
 impl SseReducer {
     pub(super) fn push(&mut self, frame: SseFrame<'_>, capture: &SslEvent) -> bool {
         self.count += 1;
-        let mut value = (!self.retain_raw && needs_json(&frame.data))
+        if self.retain_raw {
+            // Raw retention preserves every original frame unmodified, but still
+            // needs JSON terminator detection so keep-alive streams can complete.
+            let done = frame.event.as_deref() == Some("message_stop")
+                || text_is_done(&frame.data)
+                || (needs_done_json(&frame.data)
+                    && serde_json::from_slice::<Value>(&frame.data)
+                        .ok()
+                        .map(|value| {
+                            crate::parser::llm::unwrap_qoder_envelope(&value).unwrap_or(value)
+                        })
+                        .is_some_and(|value| ParsedSseEvent::json_is_done(Some(&value))));
+            self.push_passthrough(frame, capture, None);
+            return done;
+        }
+        let mut value = needs_json(&frame.data)
             .then(|| serde_json::from_slice::<Value>(&frame.data).ok())
             .flatten()
             .map(|value| crate::parser::llm::unwrap_qoder_envelope(&value).unwrap_or(value));
@@ -97,13 +111,12 @@ impl SseReducer {
                                 + updated.comm.capacity();
                         *source = updated;
                     }
-                    let delta = merge(
-                        previous,
-                        value,
-                        "",
-                        key == DeltaKey::Native,
-                        self.native_incremental,
-                    );
+                    let mode = match key {
+                        DeltaKey::Native => MergeMode::Native,
+                        DeltaKey::Anthropic(_, "signature_delta") => MergeMode::AnthropicSignature,
+                        _ => MergeMode::Default,
+                    };
+                    let delta = merge(previous, value, "", mode, self.native_incremental);
                     adjust_bytes(&mut self.payload_bytes, delta);
                     return done;
                 }
@@ -123,20 +136,24 @@ impl SseReducer {
                 event: frame.event.map(std::borrow::Cow::into_owned),
             });
         } else {
-            // Lifecycle events delimit delta groups: an unkeyed Responses tool
-            // delta must never move across the next output_item.added event.
-            self.slots.clear();
-            self.slot_bytes = 0;
-            let event = frame.into_event(capture, value);
-            self.payload_bytes += event.source_event().buf.capacity()
-                + event.parsed_retained_bytes()
-                + std::mem::size_of::<SslEvent>()
-                + event.source_event().comm.capacity()
-                + event.event.as_ref().map_or(0, String::capacity)
-                + event.id.as_ref().map_or(0, String::capacity);
-            self.entries.push(Entry::Event(event));
+            self.push_passthrough(frame, capture, value);
         }
         done
+    }
+
+    fn push_passthrough(&mut self, frame: SseFrame<'_>, capture: &SslEvent, value: Option<Value>) {
+        // Lifecycle events delimit delta groups: an unkeyed Responses tool
+        // delta must never move across the next output_item.added event.
+        self.slots.clear();
+        self.slot_bytes = 0;
+        let event = frame.into_event(capture, value);
+        self.payload_bytes += event.source_event().buf.capacity()
+            + event.parsed_retained_bytes()
+            + std::mem::size_of::<SslEvent>()
+            + event.source_event().comm.capacity()
+            + event.event.as_ref().map_or(0, String::capacity)
+            + event.id.as_ref().map_or(0, String::capacity);
+        self.entries.push(Entry::Event(event));
     }
 
     pub(super) fn retained_bytes(&self) -> usize {
@@ -172,26 +189,29 @@ fn text_is_done(data: &[u8]) -> bool {
 
 // Escaped field names can encode every interesting key; conservatively parse
 // those frames rather than treating a literal-key miss as evidence of absence.
-fn needs_json(mut data: &[u8]) -> bool {
+fn has_any_json_key(mut data: &[u8], keys: &[&[u8]]) -> bool {
     while let Some(offset) = memchr::memchr2(b'"', b'\\', data) {
         data = &data[offset..];
         if data[0] == b'\\' {
             return true;
         }
         data = &data[1..];
-        if [
-            b"delta\"".as_slice(),
-            b"type\"",
-            b"output\"",
-            b"finishReason\"",
-        ]
-        .iter()
-        .any(|key| data.starts_with(key))
-        {
+        if keys.iter().any(|key| data.starts_with(key)) {
             return true;
         }
     }
     false
+}
+
+fn needs_json(data: &[u8]) -> bool {
+    has_any_json_key(
+        data,
+        &[b"delta\"", b"type\"", b"output\"", b"finishReason\""],
+    )
+}
+
+fn needs_done_json(data: &[u8]) -> bool {
+    has_any_json_key(data, &[b"type\"", b"output\"", b"finishReason\""])
 }
 
 fn prune_response_echo(value: &mut Value) -> bool {
@@ -257,13 +277,14 @@ fn key(value: &Value) -> Option<DeltaKey> {
     }
     let kind = value.get("type")?.as_str()?;
     if kind == "content_block_delta" {
-        let kind = value.get("delta")?.get("type")?.as_str()?;
-        let kind = match kind {
-            "text_delta" => std::borrow::Cow::Borrowed("text_delta"),
-            "thinking_delta" => std::borrow::Cow::Borrowed("thinking_delta"),
-            "input_json_delta" => std::borrow::Cow::Borrowed("input_json_delta"),
-            "signature_delta" => std::borrow::Cow::Borrowed("signature_delta"),
-            other => std::borrow::Cow::Owned(other.to_owned()),
+        let kind = match value.get("delta")?.get("type")?.as_str()? {
+            "text_delta" => "text_delta",
+            "thinking_delta" => "thinking_delta",
+            "input_json_delta" => "input_json_delta",
+            "signature_delta" => "signature_delta",
+            // Keep unknown delta shapes (e.g. `citations_delta`) unmerged so
+            // generic object replacement does not overwrite earlier deltas.
+            _ => return None,
         };
         return Some(DeltaKey::Anthropic(value.get("index")?.as_u64()?, kind));
     }
@@ -308,19 +329,27 @@ fn adjust_bytes(bytes: &mut usize, delta: isize) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MergeMode {
+    Default,
+    Native,
+    AnthropicSignature,
+}
+
 fn merge(
     previous: &mut Value,
     incoming: Value,
     field: &str,
-    native: bool,
+    mode: MergeMode,
     native_incremental: Option<bool>,
 ) -> isize {
+    let native = mode == MergeMode::Native;
     match (previous, incoming) {
         (Value::Object(previous), Value::Object(incoming)) => {
             let mut delta = 0;
             for (key, value) in incoming {
                 if let Some(old) = previous.get_mut(&key) {
-                    delta += merge(old, value, &key, native, native_incremental);
+                    delta += merge(old, value, &key, mode, native_incremental);
                 } else {
                     delta += (std::mem::size_of::<(String, Value)>()
                         + key.capacity()
@@ -351,7 +380,7 @@ fn merge(
                     .iter_mut()
                     .find(|old| old.get("index").and_then(Value::as_u64).unwrap_or(0) == index)
                 {
-                    delta += merge(old, value, "", native, native_incremental);
+                    delta += merge(old, value, "", mode, native_incremental);
                 } else {
                     delta += json_bytes(&value) as isize;
                     previous.push(value);
@@ -370,7 +399,7 @@ fn merge(
                     | "thinking"
                     | "partial_json"
                     | "delta"
-            ) =>
+            ) || (mode == MergeMode::AnthropicSignature && field == "signature") =>
         {
             let capacity = previous.capacity();
             if native
@@ -571,6 +600,140 @@ mod tests {
             assert_eq!(value["output"]["text"], expected);
         }
     }
+
+    #[test]
+    fn signature_delta_merge_keeps_payload_byte_accounting_exact() {
+        let mut reducer = SseReducer::default();
+        for chunk in [
+            "aaa",
+            "bbbbbbbbbbbbbbbb",
+            "cccccccccccccccccccccccccccccccc",
+        ] {
+            assert!(!push(
+                &mut reducer,
+                json!({
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {"type": "signature_delta", "signature": chunk}
+                }),
+            ));
+            let expected = reducer
+                .entries
+                .iter()
+                .map(|entry| match entry {
+                    Entry::Delta {
+                        value,
+                        source,
+                        event,
+                    } => {
+                        json_bytes(value)
+                            + source.comm.capacity()
+                            + event.as_ref().map_or(0, String::capacity)
+                    }
+                    Entry::Event(event) => {
+                        std::mem::size_of::<SslEvent>()
+                            + event.source_event().buf.capacity()
+                            + event.source_event().comm.capacity()
+                            + event.parsed_retained_bytes()
+                            + event_metadata(event)
+                    }
+                })
+                .sum::<usize>();
+            assert_eq!(reducer.payload_bytes, expected);
+        }
+        let events = reducer.into_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].json_body().unwrap()["delta"]["signature"],
+            "aaabbbbbbbbbbbbbbbbcccccccccccccccccccccccccccccccc"
+        );
+    }
+
+    #[test]
+    fn non_anthropic_signature_field_keeps_last_value_replacement() {
+        let mut reducer = SseReducer::default();
+        push(
+            &mut reducer,
+            json!({"choices":[{"index":0,"delta":{"content":"a","signature":"abc"}}]}),
+        );
+        push(
+            &mut reducer,
+            json!({"choices":[{"index":0,"delta":{"content":"b","signature":"def"}}]}),
+        );
+        let events = reducer.into_events();
+        assert_eq!(events.len(), 1);
+        let delta = &events[0].json_body().unwrap()["choices"][0]["delta"];
+        assert_eq!(delta["content"], "ab");
+        assert_eq!(delta["signature"], "def");
+    }
+
+    #[test]
+    fn retain_raw_detects_json_terminators_while_preserving_original_frames() {
+        let mut reducer = SseReducer {
+            retain_raw: true,
+            ..Default::default()
+        };
+        let delta_one = br#"{"choices":[{"index":0,"delta":{"content":"hel"}}]}"#;
+        let delta_two = br#"{"choices":[{"index":0,"delta":{"content":"lo"}}]}"#;
+        let completed = br#"{"type":"response.completed","response":{"status":"completed","instructions":"keep-raw"}}"#;
+
+        assert!(!push_bytes(&mut reducer, delta_one));
+        assert!(!push_bytes(&mut reducer, delta_two));
+        assert!(push_bytes(&mut reducer, completed));
+
+        let expected_bytes: usize = reducer
+            .entries
+            .iter()
+            .map(|entry| match entry {
+                Entry::Event(event) => {
+                    std::mem::size_of::<SslEvent>()
+                        + event.source_event().buf.capacity()
+                        + event.source_event().comm.capacity()
+                        + event.parsed_retained_bytes()
+                        + event_metadata(event)
+                }
+                Entry::Delta { .. } => panic!("retain_raw must not coalesce into Entry::Delta"),
+            })
+            .sum();
+        assert_eq!(reducer.payload_bytes, expected_bytes);
+
+        let events = reducer.into_events();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].data(), delta_one);
+        assert_eq!(events[1].data(), delta_two);
+        assert_eq!(events[2].data(), completed);
+        assert!(
+            events
+                .iter()
+                .all(|event| event.parsed_retained_bytes() == 0)
+        );
+
+        // Cover every JSON terminator shape (including escaped keys and Qoder envelopes).
+        let qoder_done = br#"{"statusCode":200,"body":"{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}"}"#;
+        for terminal in [
+            br#"{"type":"message_stop"}"#.as_slice(),
+            br#"{"\u0074ype":"message_stop"}"#.as_slice(),
+            br#"{"type":"response.failed","response":{"status":"failed"}}"#.as_slice(),
+            br#"{"output":{"finish_reason":"stop"}}"#.as_slice(),
+            br#"{"output":{"choices":[{"finish_reason":"tool_calls"}]}}"#.as_slice(),
+            br#"{"candidates":[{"finishReason":"STOP"}]}"#.as_slice(),
+            qoder_done.as_slice(),
+        ] {
+            let mut raw = SseReducer {
+                retain_raw: true,
+                ..Default::default()
+            };
+            assert!(
+                push_bytes(&mut raw, terminal),
+                "retain_raw must detect JSON terminator: {:?}",
+                String::from_utf8_lossy(terminal)
+            );
+            let retained = raw.into_events();
+            assert_eq!(retained.len(), 1);
+            assert_eq!(retained[0].data(), terminal);
+            assert_eq!(retained[0].parsed_retained_bytes(), 0);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -676,5 +839,60 @@ mod provider_compatibility_tests {
         assert_eq!(calls[0]["id"], "call_1");
         assert_eq!(calls[0]["function"]["name"], "get_weather");
         assert_eq!(reduced_events[0]["usage"]["output_tokens"], 5);
+    }
+
+    #[test]
+    fn anthropic_signature_deltas_concatenate_instead_of_overwriting() {
+        let reduced_events = reduced(concat!(
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"step 1 \"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"step 2\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig-part-1.\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig-part-2.\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig-part-3\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        ));
+
+        assert_eq!(reduced_events.len(), 4);
+        assert_eq!(reduced_events[1]["delta"]["thinking"], "step 1 step 2");
+        assert_eq!(
+            reduced_events[2]["delta"]["signature"],
+            "sig-part-1.sig-part-2.sig-part-3"
+        );
+    }
+
+    #[test]
+    fn unknown_anthropic_deltas_preserve_every_event_without_overwriting() {
+        let reduced_events = reduced(concat!(
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello \"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"citations_delta\",\"citation\":{\"cited_text\":\"doc-a\",\"document_index\":0}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"citations_delta\",\"citation\":{\"cited_text\":\"doc-b\",\"document_index\":1}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"world\"}}\n\n",
+        ));
+
+        assert_eq!(reduced_events.len(), 4);
+        assert_eq!(reduced_events[0]["delta"]["text"], "hello ");
+        assert_eq!(
+            reduced_events[1]["delta"]["citation"]["cited_text"],
+            "doc-a"
+        );
+        assert_eq!(reduced_events[1]["delta"]["citation"]["document_index"], 0);
+        assert_eq!(
+            reduced_events[2]["delta"]["citation"]["cited_text"],
+            "doc-b"
+        );
+        assert_eq!(reduced_events[2]["delta"]["citation"]["document_index"], 1);
+        assert_eq!(reduced_events[3]["delta"]["text"], "world");
     }
 }

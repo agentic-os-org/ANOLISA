@@ -16,7 +16,7 @@ See the [user guide](../../../../user-guide/en/aw/security.md) for installation 
 ## Prerequisites and build
 
 Install sec-core using the [sec-core guide](../../../../user-guide/en/agent-sec-core/index.md).
-Both transports require an accessible, running Rust V2 sec-core daemon (`--socket`).
+Scans on either transport require an accessible, running Rust V2 sec-core daemon (`--socket`).
 `--transport daemon` connects directly over its Unix socket without `agent-sec-cli`,
 except for `check_skill`. `--transport cli` (default) and `check_skill` also require
 the Rust V2 CLI (`--cli`) supporting `--socket`, `--timeout-ms` and
@@ -44,6 +44,133 @@ and optional for `--transport daemon` unless the policy calls `check_skill`.
 `--help` prints usage.
 The process reads one EOF-terminated AW Provider JSON request on stdin and writes
 one response on stdout. It is normally launched by the Host, not interactively.
+
+## Bind Linux tool sessions
+
+A resident agent can share a process across sessions. The `bind_session`
+operation publishes a stable nonzero u32 slot for each admitted session. The
+Python or Node.js tool carrier publishes that slot on the native thread executing the tool.
+Create an owner-controlled directory (mode `0700`) under trusted ancestors and
+use its canonical absolute path. The Provider and SDK must run as its owner.
+
+In the security Provider's private configuration, set:
+
+```yaml
+version: 1
+mode: observe
+session:
+  registry_path: /run/aw-agent/sessions.json
+  notify_daemon: false
+```
+
+Configure the following step on each supported lifecycle event under
+`spec.events`. For QwenPaw use the native `session.start` route. A lifecycle
+owner with `session.end` coverage can also publish retirement.
+
+```yaml
+session.start:
+  enabled: true
+  required: true
+  steps:
+    - {id: bind, provider: security, operation: bind_session, effects: [observe], on_error: report}
+```
+
+The registry has version `aw-sec-session-registry/v1alpha1`, a `next_slot`
+counter starting at 1 and a `sessions` object keyed by canonical session ID.
+An entry contains `slot`, Host-bound `cwd`, `adapter`, `binding_id`,
+`instance_id` and `active`. Starts return `session_bound`. Repeating the
+same active binding returns the same slot. Conflicting metadata or re-opening a
+retired ID yields `session_binding_conflict`. An end returns `session_ended`
+and retains the inactive entry. End and start must match the same workspace,
+adapter, target, instance and binding epoch. The Provider stores native
+`session_binding_epoch` in the registry’s `session_epoch` field, falling back
+to native `session_epoch` when the binding field is absent. QwenPaw keeps
+`session_binding_epoch` fixed across retries and sends a fresh native
+`session_epoch` for each AW callback delivery. A matching pending or active reservation
+is the Provider’s receipt for a binding attempt. The adapter keeps acknowledgements
+for the other start steps when reconciling a lost binding reply. Exhausting u32 slots fails admission.
+
+Writers serialize on the adjacent `.lock` file and publish a synced replacement
+by rename. Registry and lock must be regular owner-only files (mode `0600`).
+Keep the registry and all session IDs unique within the consumer's deployment.
+Retain the allocation history until all producers, inherited tasks and kernel
+policies using this registry have drained, including across restarts.
+
+Local binding works with `--transport daemon --socket /run/agent-sec-core/daemon.sock`
+even before daemon startup. Setting `notify_daemon: true` requires a backend
+implementing the V2 method `session.bind`. Its parameters contain `version`
+(the registry version), `session_id` and the full `binding` with desired
+`active` state. The daemon must acknowledge durable application with a V2
+success envelope and accept identical retries. A new slot stays reserved with
+`pending: true, active: false` until acknowledgement. Retirement makes the
+entry inactive before notification. RPC failures follow AW's reporting policy.
+The Provider checks the remaining budget after the RPC and immediately before
+renaming each synced snapshot. Expiry before activation leaves a new session
+absent or pending. If the caller loses the reply after rename, replay the same
+event with the original ownership fields and epoch to reconcile the slot.
+A new application registration must use a fresh session ID if the original
+ownership cannot be re-established. The SDK requires an active slot for entry.
+
+The native layout and fork/inheritance responsibilities are defined in the
+[ABI header](../../../../../providers/agent-sec-core/include/tid_session_abi.h).
+See the [Python carrier setup](../deployment/python-sdk.md#attribute-native-tool-threads).
+
+### Attribute custom SDK tools
+
+Use an acknowledged SDK Task with `availability: required`. On that Task, emit
+`session.start` with `session_id` and a fresh `session_epoch`. Retain both values
+through `session.end`. Invoke the carrier inside the tool body after adopting
+`tool.before`, using the approved absolute file path. Keep the usual
+`tool.after` handling. The carrier checks local Task validity and the active
+registry row against the workspace, adapter, target, instance and epoch before
+calling the function. A missing or conflicting binding stops entry.
+
+Use trusted application code in the host PID namespace. Set `pin` to the absolute
+path of the writable ABI map and `registry_path` or `registryPath` to the configured
+registry. An active row and a writable map establish identity only. Before
+allowing protected work, the operator must ensure that the matching kernel
+consumer and session policies are active. Keep the Task, session and map alive
+until all tool work and attributed children finish.
+
+```python
+from pathlib import Path
+from aw_sdk.tid_carrier import SessionSlotResolver, TidCarrier
+
+carrier = TidCarrier.from_bpf_pin(pin, SessionSlotResolver(registry_path))
+# Inside an admitted tool
+text = carrier.run_tool(task, session_id, epoch, Path(path).read_text)
+```
+
+For an `async def` tool, await `carrier.run_tool(...)`. Admission occurs on first
+execution. Coroutine steps and the event loop's thread executor reuse the
+Python carrier. This entry point requires an eager result. Close the carrier
+after draining work.
+
+For Node.js, compile the optional addon once from the application directory
+after installing the core npm package. Use a Linux C compiler and matching Node
+headers. Set `NODE_INCLUDE` to the directory containing `node_api.h` if needed.
+
+```bash
+sdk="$(npm root)/@anolisa/aw-sdk/dist"
+cc -shared -fPIC -O2 -I"${NODE_INCLUDE:-/usr/include/node}" \
+  "$sdk/tid-carrier.c" -o "$sdk/tid-carrier.node"
+```
+
+```js
+import { readFileSync } from "node:fs";
+import { TidCarrier } from "@anolisa/aw-sdk/tid-carrier";
+
+const carrier = TidCarrier.fromBpfPin(pin, registryPath);
+// Inside an admitted tool
+const text = carrier.runToolSync(task, sessionId, epoch, () => readFileSync(path, "utf8"));
+```
+
+Use a synchronous leaf function. For `spawn()`, return the child from the
+callback and wait for completion outside it. Child attribution requires kernel
+inheritance. Async functions and generators are rejected. Returning a Promise
+is an error, but work already scheduled cannot be recalled. Do not dispatch
+`fs.promises`, other pool work or remote tools inside this callback. Synchronous
+file operations block the calling event loop.
 
 ## Overlap backend and Agent startup
 

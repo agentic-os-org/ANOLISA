@@ -154,11 +154,16 @@ pub struct ShellContext {
 #[derive(Debug, Clone, Copy, Default, Deserialize)]
 pub struct ClientControlCapabilities {
     #[serde(default)]
+    pub can_handle_oauth_first_use_v1: bool,
+    #[serde(default)]
     pub can_handle_can_use_tool: bool,
     #[serde(default)]
     pub can_handle_host_executed_shell: bool,
     #[serde(default)]
     pub can_handle_ecs_trial_v1: bool,
+    /// Accepts a request-level `turn_cancelled` result.
+    #[serde(default)]
+    pub can_handle_turn_cancelled: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -394,6 +399,8 @@ pub struct CoreControlResponseBody {
 pub struct CoreControlCapabilities {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub can_handle_ecs_trial_v1: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub oauth_login_task_v1: bool,
     pub can_handle_can_use_tool: bool,
     pub can_handle_host_executed_shell_tool_result: bool,
     pub can_handle_shell_evidence_tool: bool,
@@ -651,6 +658,8 @@ impl OutputMessage {
                     runtime_tools,
                     capabilities: Some(CoreControlCapabilities {
                         can_handle_ecs_trial_v1: execution_profile.is_none(),
+                        oauth_login_task_v1: execution_profile.is_none()
+                            && crate::oauth_login::LIVE_ADMITTED,
                         can_handle_can_use_tool: true,
                         can_handle_host_executed_shell_tool_result: execution_profile.is_none(),
                         can_handle_shell_evidence_tool,
@@ -1079,6 +1088,22 @@ impl OutputMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_oauth_login_capability_does_not_authorize_first_use_picker() {
+        let old: ClientControlCapabilities = serde_json::from_value(serde_json::json!({
+            "can_handle_ecs_trial_v1": true,
+            "can_handle_oauth_login_v1": true,
+        }))
+        .unwrap();
+        assert!(old.can_handle_ecs_trial_v1);
+        assert!(!old.can_handle_oauth_first_use_v1);
+        let current: ClientControlCapabilities = serde_json::from_value(serde_json::json!({
+            "can_handle_oauth_first_use_v1": true,
+        }))
+        .unwrap();
+        assert!(current.can_handle_oauth_first_use_v1);
+    }
 
     #[test]
     fn parse_user_message() {

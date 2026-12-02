@@ -300,6 +300,9 @@ impl TrialAccess {
     }
 
     async fn permitted(&self) -> bool {
+        if self.inner.auth_generation().is_some() {
+            return true;
+        }
         #[cfg(test)]
         if let Some(check) = &self.preference_check {
             return check();
@@ -392,6 +395,14 @@ fn admission_error(access: &TrialAccess, error: AdmissionError) -> String {
 
 #[async_trait]
 impl ContentGenerator for TrialProvider {
+    fn auth_generation(&self) -> Option<u64> {
+        self.inner.auth_generation()
+    }
+
+    fn auth_domain(&self) -> Option<&str> {
+        self.inner.auth_domain()
+    }
+
     async fn generate(
         &self,
         messages: &[Message],

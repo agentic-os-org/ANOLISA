@@ -290,7 +290,7 @@ class MatrixTests(GateFixture):
         self.assertEqual(rows_by_agent["qoder"]["tool.after"], "o rr")
         self.assertEqual(rows_by_agent["qoder"]["permission.request"], "×")
         self.assertEqual(rows_by_agent["deepseek-harness"]["security.violation"], "o b")
-        self.assertEqual(rows_by_agent["openclaw"]["input.submit"], "×")
+        self.assertEqual(rows_by_agent["openclaw"]["input.submit"], "o b")
 
         stdout = io.StringIO()
         with patch("sys.argv", ["check_matrix.py", "--coverage"]), patch("sys.stdout", stdout):

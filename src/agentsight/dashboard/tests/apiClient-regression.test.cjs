@@ -15,6 +15,7 @@ const {
   fetchSecurityCase,
   fetchSecurityStatus,
   fetchStorageStatus,
+  fetchTrajectories,
   reviewSecurityCase,
   semanticSearchSessions,
 } = require(process.env.AGENTSIGHT_API_CLIENT_BUILD);
@@ -238,6 +239,31 @@ test('fetchStorageStatus preserves schema 2 maintenance and partial inventory fi
   assert.equal(response.stores[2].coverage, 'partial');
   assert.deepEqual(response.stores[0].maintenance, maintenance);
   assert.equal(response.stores[1].maintenance.next_run_unix_ms, null);
+});
+
+test('fetchTrajectories forwards the selected activity window', async () => {
+  const requested = [];
+  global.fetch = async (url) => {
+    requested.push(String(url));
+    return new Response('[]', {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  };
+
+  await fetchTrajectories(1000, 1_000_000, 2_000_000);
+  await fetchTrajectories();
+
+  const ranged = new URL(requested[0]);
+  assert.equal(ranged.pathname, '/api/trajectories');
+  assert.equal(ranged.searchParams.get('limit'), '1000');
+  assert.equal(ranged.searchParams.get('start_ns'), '1000000');
+  assert.equal(ranged.searchParams.get('end_ns'), '2000000');
+
+  const unbounded = new URL(requested[1]);
+  assert.equal(unbounded.searchParams.get('limit'), '1000');
+  assert.equal(unbounded.searchParams.has('start_ns'), false);
+  assert.equal(unbounded.searchParams.has('end_ns'), false);
 });
 
 test('fetchInterruptionStats forwards the agent filter alongside the range', async () => {

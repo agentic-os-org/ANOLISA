@@ -408,13 +408,12 @@ fn finish_failed(
             let _ = queue.enqueue(&id);
             return Ok(false);
         }
-        let mut status: asc_policy_types::binding::BindingLifecycle =
-            if deleting(current.binding.status.phase) {
-                BindingStatus::DeleteFailed
-            } else {
-                BindingStatus::ApplyFailed
-            }
-            .into();
+        let mut status = current.binding.status.clone();
+        status.phase = if deleting(current.binding.status.phase) {
+            BindingStatus::DeleteFailed
+        } else {
+            BindingStatus::ApplyFailed
+        };
         // No spec/deployment patch: all target cleanup responsibility survives.
         status.error = Some(Failure::new(FailureKind::Rejected, code));
         let write = BindingStateWrite::patch(ReconciliationPatch {

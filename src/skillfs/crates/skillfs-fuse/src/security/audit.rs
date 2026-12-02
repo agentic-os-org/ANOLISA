@@ -21,6 +21,7 @@
 //! the field names; downstream consumers may rely on them.
 
 use std::io::{BufWriter, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -385,6 +386,7 @@ impl JsonlFileAuditSink {
         let file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(&config.path)?;
 
         let (tx, rx) = sync_channel::<SkillEvent>(capacity);
@@ -643,6 +645,20 @@ mod tests {
         assert_eq!(first["path"], "scripts/run.sh");
         assert_eq!(second["kind"], "policy_denied");
         assert_eq!(second["errno"].as_i64().unwrap(), libc::EACCES as i64);
+    }
+
+    #[test]
+    fn writer_rejects_symlink_log_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.jsonl");
+        std::os::unix::fs::symlink("new.jsonl", &path).unwrap();
+
+        let err = AuditRuntimeConfig::enabled(&path)
+            .build_sink()
+            .err()
+            .expect("refuse symlink");
+        assert_eq!(err.raw_os_error(), Some(libc::ELOOP));
+        assert!(!dir.path().join("new.jsonl").exists());
     }
 
     #[test]

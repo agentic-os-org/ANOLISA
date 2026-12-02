@@ -20,10 +20,13 @@ UNAVAILABLE = {errno.ENOENT, errno.ECONNREFUSED, errno.ECONNRESET, errno.EPIPE, 
 class AwError(RuntimeError):
     """A protocol/policy error, distinct from locally observed transport loss."""
 
-    def __init__(self, code: str, *, unavailable: bool = False) -> None:
+    def __init__(
+        self, code: str, *, unavailable: bool = False, request_sent: bool = False
+    ) -> None:
         super().__init__(code)
         self.code = code
         self.unavailable = unavailable
+        self.request_sent = request_sent
 
 
 def same_identity(left: dict | None, right: dict | None) -> bool:
@@ -38,6 +41,7 @@ async def rpc(
     path = Path(endpoint)
     if not path.is_absolute():
         raise AwError("endpoint_must_be_absolute")
+    request_sent = False
     writer = None
     deadline = time.monotonic_ns() + timeout_ms * 1_000_000
     try:
@@ -71,6 +75,7 @@ async def rpc(
             if len(request) > MAX_FRAME:
                 raise AwError("frame_limit")
             writer.write(struct.pack("!I", len(request)) + request)
+            request_sent = True
             await writer.drain()
             (length,) = struct.unpack("!I", await reader.readexactly(4))
             if not 0 < length <= MAX_FRAME:
@@ -87,6 +92,8 @@ async def rpc(
             ):
                 raise AwError("invalid_response")
             if identity is not None and not same_identity(identity, received):
+                if operation.get("method") in ("release_instance", "approval_next"):
+                    raise AwError("stale_service")
                 raise AwError("ECONNRESET", unavailable=True)
             remote_error = response.get("error")
             if remote_error is not None:
@@ -95,7 +102,7 @@ async def rpc(
             elif not isinstance(response.get("result"), dict):
                 raise AwError("invalid_response")
             elif time.monotonic_ns() >= deadline:
-                raise AwError("ETIMEDOUT", unavailable=True)
+                raise TimeoutError
         # The peer releases its connection slot before closing its end.
         try:
             async with asyncio.timeout_at(budget.when()):
@@ -109,13 +116,14 @@ async def rpc(
             raise AwError(remote_error)
         return response
     except TimeoutError as error:
-        raise AwError("ETIMEDOUT", unavailable=True) from error
+        raise AwError("ETIMEDOUT", unavailable=True, request_sent=request_sent) from error
     except asyncio.IncompleteReadError as error:
-        raise AwError("ECONNRESET", unavailable=True) from error
+        raise AwError("ECONNRESET", unavailable=True, request_sent=request_sent) from error
     except OSError as error:
         raise AwError(
             errno.errorcode.get(error.errno, "transport_error"),
             unavailable=error.errno in UNAVAILABLE,
+            request_sent=request_sent,
         ) from error
     finally:
         if writer is not None:

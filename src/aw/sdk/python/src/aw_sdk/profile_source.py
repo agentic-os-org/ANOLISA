@@ -12,14 +12,14 @@ from copy import deepcopy
 from importlib.metadata import PackageNotFoundError, version
 from time import monotonic
 from types import ModuleType
-from typing import Any, TypeVar
+from typing import Any, Callable, TypeVar
 
 from aw_sdk._profile_call import Invocation, SessionIdentity, build_wrapper
 from aw_sdk._profile_eval import (
     CallFields,
+    bind_release,
     compile_hooks,
     parse_profile,
-    version_matches,
 )
 from aw_sdk._profile_patch import (
     Patch,
@@ -29,10 +29,9 @@ from aw_sdk._profile_patch import (
 )
 from aw_sdk._profile_stream import _Request, _SyncStream
 from aw_sdk._source_helpers import validate_identity
-from aw_sdk._source_profile import SUPPORTED_EVENTS
+from aw_sdk._source_profile import SUPPORTED_EVENTS, profile_capabilities
 from aw_sdk.client import Instance
 from aw_sdk.sources import (
-    SOURCE_PROTOCOL,
     LanguageSource,
     SourceSession,
     confirm_source_routes,
@@ -74,6 +73,7 @@ class ProfileSource:
         availability: str = "required",
         session_id: str | None = None,
         session_id_context: SessionIdentity | None = None,
+        on_approval_requested: Callable | None = None,
         _additional_profiles: tuple[str, ...] = (),
     ) -> None:
         documents = [parse_profile(item) for item in (profile, *_additional_profiles)]
@@ -87,8 +87,7 @@ class ProfileSource:
                 installed = version(package["name"])
             except PackageNotFoundError as error:
                 raise AwError("source_probe_package_missing") from error
-            if not version_matches(installed, package["versions"]):
-                raise AwError("source_probe_package_mismatch")
+            bind_release(document, installed)
         if availability not in ("required", "native_fallback"):
             raise AwError("availability_required")
         self._availability = availability
@@ -97,6 +96,8 @@ class ProfileSource:
         self._targets: dict[str, list[dict[str, Any]]] = {}
         for target in targets:
             fields = target["fields"]
+            if "permission.request" in target["hooks"] and "input" not in fields:
+                raise AwError("source_probe_field_unsupported")
             if ("input" in fields and fields["input"]["codec"] == "text") or (
                 "turn.stop" in target["hooks"] and "output" in fields
             ):
@@ -108,21 +109,9 @@ class ProfileSource:
                     raise AwError("source_probe_target_unavailable")
                 Seam.resolve(module, target)
 
-        # The SDK wire carries block/report through event effects and has no
-        # interactive ask route. Preserve the full intersection in `hooks`.
-        self._capabilities: dict[str, Any] = {
-            "adapter": "sdk",
-            "version": SOURCE_PROTOCOL,
-            "entrypoint": "application",
-            "events": {
-                event: [effect for effect in cap["effects"] if effect != "ask"]
-                for event, cap in self._hooks.items()
-            },
-        }
-        if "withhold_result" in self._hooks.get("tool.after", {}).get(
-            "failure_actions", ()
-        ):
-            self._capabilities["failure_actions"] = {"tool.after": ["withhold_result"]}
+        self._capabilities = profile_capabilities(self._hooks, on_approval_requested)
+        interactive = any("ask" in effects for effects in self._capabilities["events"].values())
+        self._presenter = on_approval_requested if interactive else None
         self._lock = threading.RLock()
         self._sync_closer = None
         self._state = "probed"
@@ -152,6 +141,7 @@ class ProfileSource:
         availability: str = "required",
         session_id: str | None = None,
         session_id_context: SessionIdentity | None = None,
+        on_approval_requested: Callable | None = None,
     ) -> ProfileSource:
         """Validate without importing the declared target modules or patching them."""
         return cls(
@@ -159,6 +149,7 @@ class ProfileSource:
             availability=availability,
             session_id=session_id,
             session_id_context=session_id_context,
+            on_approval_requested=on_approval_requested,
         )
 
     @property
@@ -329,7 +320,13 @@ class ProfileSource:
                 raise
         # The reserved observation step has no configured provider failure action.
         return confirm_source_routes(self._capabilities, routes) and all(
-            (route.get("step") == "$aw.observe" and route.get("on_error") == "report")
+            (
+                route.get("step") == "$aw.permission"
+                and "ask" in self._capabilities["events"].get("permission.request", ())
+            )
+            or (
+                route.get("step") == "$aw.observe" and route.get("on_error") == "report"
+            )
             or route.get("on_error", "report")
             in self._hooks[route["event"]]["failure_actions"]
             for route in routes["hooks"]
@@ -386,6 +383,7 @@ class ProfileSource:
                     raise AwError("source_endpoint_and_target_required")
                 source = LanguageSource(
                     Instance(
+                        on_approval_requested=self._presenter,
                         endpoint=endpoint,
                         target=target,
                         capabilities=self._capabilities,

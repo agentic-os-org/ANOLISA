@@ -1,5 +1,6 @@
 import type {
   Admission,
+  ApprovalPresenter,
   Availability,
   Capabilities,
   Instance,
@@ -12,6 +13,7 @@ import { AwError } from "./index.js";
 export type SourceEvent =
   | "session.start"
   | "input.submit"
+  | "permission.request"
   | "tool.before"
   | "tool.after"
   | "turn.stop"
@@ -55,6 +57,7 @@ export class SourceResultWithheld extends AwError {
 }
 
 export interface SourceCapabilityOptions {
+  onApprovalRequested?: ApprovalPresenter;
   replaceInput?: boolean;
   replaceResult?: boolean;
   withholdResult?: boolean;
@@ -350,7 +353,7 @@ export class SourceSession {
   /** Aborts on session close. Pass to cancellable native stream reads. */
   readonly signal: AbortSignal;
   prepare(signal?: AbortSignal): Promise<void>;
-  sessionStart(options?: { sessionId?: string; signal?: AbortSignal }): Promise<SemanticDecision>;
+  sessionStart(options?: { sessionId?: string; sessionEpoch?: string; signal?: AbortSignal }): Promise<SemanticDecision>;
   /** Return the stop decision for adoption at the app's native boundary. */
   turnStop(
     turnId: string,
@@ -358,11 +361,12 @@ export class SourceSession {
     options?: { attemptId?: string; sessionId?: string; signal?: AbortSignal },
   ): Promise<SemanticDecision>;
   /** Report actual native termination before releasing the Scope. */
-  sessionEnd(reason: string, options?: { sessionId?: string; signal?: AbortSignal }): Promise<SemanticDecision>;
+  sessionEnd(reason: string, options?: { sessionId?: string; sessionEpoch?: string; signal?: AbortSignal }): Promise<SemanticDecision>;
   submit(
     text: string,
     options?: { turnId?: string; sessionId?: string; signal?: AbortSignal },
   ): Promise<SemanticDecision>;
+  permissionRequest: SourceSession["beforeTool"];
   beforeTool(
     name: string,
     input: Record<string, unknown>,

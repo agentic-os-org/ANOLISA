@@ -129,11 +129,7 @@ impl MessageParser {
         // Try Gemini. The model and the streaming action live in the URL, not
         // the body, so the path has to hand them to the parser.
         if let Some(model) = Self::gemini_model_from_path(path) {
-            let streaming = path
-                .split('?')
-                .next()
-                .unwrap_or(path)
-                .ends_with(":streamGenerateContent");
+            let streaming = Self::is_gemini_streaming_path(path);
             let request =
                 request_body.and_then(|body| GeminiParser::parse_request(body, model, streaming));
             let response = response_body.and_then(GeminiParser::parse_response);
@@ -302,6 +298,18 @@ impl MessageParser {
             return None;
         }
         Some(model)
+    }
+
+    /// Whether `path` targets Gemini's streaming inference action
+    /// (`:streamGenerateContent`, with or without query parameters such as
+    /// `?alt=sse`) for a valid model segment.
+    pub fn is_gemini_streaming_path(path: &str) -> bool {
+        Self::gemini_model_from_path(path).is_some()
+            && path
+                .split('?')
+                .next()
+                .unwrap_or(path)
+                .ends_with(":streamGenerateContent")
     }
 
     /// Check if a path matches any known LLM API endpoint.
@@ -550,6 +558,28 @@ mod tests {
             MessageParser::gemini_model_from_path("/v1beta/models/gemini-2.5-pro:countTokens"),
             None
         );
+    }
+
+    #[test]
+    fn test_is_gemini_streaming_path() {
+        assert!(MessageParser::is_gemini_streaming_path(
+            "/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+        ));
+        assert!(MessageParser::is_gemini_streaming_path(
+            "/v1/projects/p/locations/us-central1/publishers/google/models/gemini-2.5-pro:streamGenerateContent"
+        ));
+        assert!(!MessageParser::is_gemini_streaming_path(
+            "/v1beta/models/gemini-2.5-pro:generateContent"
+        ));
+        assert!(!MessageParser::is_gemini_streaming_path(
+            "/v1beta/models/:streamGenerateContent"
+        ));
+        assert!(!MessageParser::is_gemini_streaming_path(
+            "/v1beta/models/gemini-2.5-pro:countTokens"
+        ));
+        assert!(!MessageParser::is_gemini_streaming_path(
+            "/v1/chat/completions"
+        ));
     }
 
     #[test]

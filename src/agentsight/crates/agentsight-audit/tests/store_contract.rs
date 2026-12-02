@@ -1815,3 +1815,229 @@ fn mark_containment_blocked_does_not_steal_reconciliation_claim() {
     assert_eq!(stored.lifecycle_state, ContainmentLifecycle::Expired);
     assert_eq!(stored.blocked_at_ns, Some(2_000));
 }
+
+#[test]
+fn retention_preserves_latest_unexpired_and_referenced_policy_revisions() {
+    let store = SecurityStore::open_in_memory().expect("fixture store should open");
+
+    // Superseded and older than cutoff (10): eligible for age purge.
+    store
+        .register_policy_revision("credential-exfiltration", 1, r#"{"rev":1}"#, 5)
+        .expect("rev 1 should persist");
+    // Superseded but created at or after cutoff (10): must survive purge_before(10).
+    store
+        .register_policy_revision("credential-exfiltration", 2, r#"{"rev":2}"#, 15)
+        .expect("rev 2 should persist");
+    // Latest revision for its policy even though created_at_ns < 10: must survive.
+    store
+        .register_policy_revision("credential-exfiltration", 3, r#"{"rev":3}"#, 5)
+        .expect("rev 3 should persist");
+
+    // Brand-new active policy with zero events or cases: must survive.
+    store
+        .register_policy_revision("file-deletion", 1, r#"{"mode":"enforce"}"#, 20)
+        .expect("active policy should persist");
+
+    // Superseded expired revision still referenced by an open risk case: must survive.
+    store
+        .register_policy_revision("case-referenced", 1, r#"{"rev":1}"#, 1)
+        .expect("case-referenced rev 1 should persist");
+    store
+        .register_policy_revision("case-referenced", 2, r#"{"rev":2}"#, 2)
+        .expect("case-referenced rev 2 should persist");
+    let mut open_case = fixture_case(Uuid::new_v4(), RiskCaseStatus::Open);
+    open_case.policy_id = "case-referenced".into();
+    open_case.policy_revision = 1;
+    open_case.updated_at_ns = 1;
+    store
+        .upsert_case(&open_case, &[])
+        .expect("open case should persist");
+
+    // Superseded expired revision still referenced by a retained security event: must survive
+    // until that event itself expires.
+    store
+        .register_policy_revision("event-referenced", 1, r#"{"rev":1}"#, 1)
+        .expect("event-referenced rev 1 should persist");
+    store
+        .register_policy_revision("event-referenced", 2, r#"{"rev":2}"#, 2)
+        .expect("event-referenced rev 2 should persist");
+    let mut retained_event = fixture_file_action("~/.ssh/id_rsa", 25);
+    let SecurityEventKind::FileAction(action) = &mut retained_event.kind else {
+        panic!("fixture must be a file action");
+    };
+    action.policy_id = "event-referenced".into();
+    action.policy_revision = 1;
+    store
+        .insert_event(&retained_event)
+        .expect("retained event should insert");
+
+    let deleted_first = store.purge_before(10).expect("first purge should succeed");
+    assert_eq!(
+        deleted_first, 1,
+        "only expired, superseded, unreferenced revision should be deleted"
+    );
+
+    // Every preserved revision must still enforce immutability against conflicting contents.
+    for (policy_id, revision) in [
+        ("credential-exfiltration", 2),
+        ("credential-exfiltration", 3),
+        ("file-deletion", 1),
+        ("case-referenced", 1),
+        ("case-referenced", 2),
+        ("event-referenced", 1),
+        ("event-referenced", 2),
+    ] {
+        let err = store
+            .register_policy_revision(policy_id, revision, r#"{"tampered":true}"#, 50)
+            .expect_err("preserved revision must still reject conflicting contents");
+        assert!(
+            matches!(
+                err,
+                SecurityStoreError::PolicyRevisionConflict {
+                    policy_id: ref id,
+                    revision: rev,
+                } if id == policy_id && rev == revision
+            ),
+            "unexpected error for {policy_id}@{revision}: {err:?}"
+        );
+    }
+
+    // The expired superseded revision was removed, so its slot is no longer retained.
+    store
+        .register_policy_revision("credential-exfiltration", 1, r#"{"reused":true}"#, 50)
+        .expect("purged superseded revision should no longer block registration");
+
+    // Once cutoff advances past 25, the referencing event and rev 2 both become eligible,
+    // while latest revisions and case-referenced rev 1 remain protected.
+    let deleted_second = store.purge_before(30).expect("second purge should succeed");
+    assert_eq!(
+        deleted_second, 3,
+        "expected expired event + event-referenced@1 + credential-exfiltration@2"
+    );
+    for (policy_id, revision) in [
+        ("credential-exfiltration", 3),
+        ("file-deletion", 1),
+        ("case-referenced", 1),
+        ("case-referenced", 2),
+        ("event-referenced", 2),
+    ] {
+        let err = store
+            .register_policy_revision(policy_id, revision, r#"{"tampered":true}"#, 60)
+            .expect_err("active or referenced revision must survive second purge");
+        assert!(matches!(
+            err,
+            SecurityStoreError::PolicyRevisionConflict { .. }
+        ));
+    }
+}
+
+#[test]
+fn maintenance_retention_keeps_newly_registered_unreferenced_policy_revision() {
+    let path = security_db_path("maintenance-policy-revision-age");
+    let store = SecurityStore::open(&path).expect("fixture store should open");
+    let now_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("wall clock after epoch")
+        .as_nanos()
+        .min(u128::from(u64::MAX)) as u64;
+
+    store
+        .register_policy_revision("credential-egress", 1, r#"{"mode":"enforce"}"#, now_ns)
+        .expect("fresh policy revision should persist");
+    store
+        .insert_event(&fixture_file_action("~/.ssh/id_rsa", 1))
+        .expect("old event should insert");
+
+    let report = store
+        .maintain(AuditMaintenancePolicy {
+            retention_days: 1,
+            max_db_size_mb: 0,
+        })
+        .expect("maintenance should succeed");
+    assert_eq!(
+        report.expired_rows, 1,
+        "only the expired event should be purged"
+    );
+
+    let err = store
+        .register_policy_revision("credential-egress", 1, r#"{"mode":"observe"}"#, now_ns + 1)
+        .expect_err("newly registered policy revision must remain protected after maintenance");
+    assert!(matches!(
+        err,
+        SecurityStoreError::PolicyRevisionConflict { revision: 1, .. }
+    ));
+
+    drop(store);
+    fs::remove_file(path).expect("fixture database should be removed");
+}
+
+#[test]
+fn maintenance_size_pruning_keeps_latest_revisions_and_prunes_superseded_oldest_first() {
+    let path = security_db_path("maintenance-policy-revision-size");
+    let store = SecurityStore::open(&path).expect("fixture store should open");
+
+    // Brand-new active policy with zero events must survive size enforcement.
+    store
+        .register_policy_revision(
+            "active-policy",
+            1,
+            r#"{"mode":"enforce"}"#,
+            1_800_000_000_000_000_000,
+        )
+        .expect("active policy should persist");
+
+    // Large superseded revisions push the database past the 1 MiB limit.
+    let payload = format!(r#"{{"padding":"{}"}}"#, "p".repeat(160 * 1024));
+    for revision in 1..=20_u64 {
+        store
+            .register_policy_revision("bulk-policy", revision, &payload, revision * 100)
+            .expect("superseded revision should persist");
+    }
+    // Latest revision carries an older timestamp than the superseded revisions to verify
+    // latest-revision protection keys off revision order rather than created_at_ns.
+    store
+        .register_policy_revision("bulk-policy", 21, r#"{"mode":"enforce"}"#, 1)
+        .expect("latest revision should persist");
+
+    let report = store
+        .maintain(AuditMaintenancePolicy {
+            retention_days: 0,
+            max_db_size_mb: 1,
+        })
+        .expect("size maintenance should succeed");
+    assert!(
+        report.size.deleted_rows > 0,
+        "size maintenance must reclaim superseded policy revisions"
+    );
+    assert!(matches!(
+        report.size.status,
+        MaintenanceStatus::TargetReached | MaintenanceStatus::MaxRounds
+    ));
+
+    // Latest revisions for both policies must still be intact.
+    for (policy_id, revision) in [("active-policy", 1), ("bulk-policy", 21)] {
+        let err = store
+            .register_policy_revision(policy_id, revision, r#"{"tampered":true}"#, 9_999)
+            .expect_err("latest policy revision must survive size maintenance");
+        assert!(matches!(
+            err,
+            SecurityStoreError::PolicyRevisionConflict { .. }
+        ));
+    }
+
+    // Oldest superseded revision was pruned first, while newest superseded revision survives
+    // once the target database size is reached.
+    store
+        .register_policy_revision("bulk-policy", 1, r#"{"reused":true}"#, 9_999)
+        .expect("oldest superseded revision should have been pruned");
+    let newest_superseded_err = store
+        .register_policy_revision("bulk-policy", 20, r#"{"tampered":true}"#, 9_999)
+        .expect_err("newest superseded revision should be pruned last");
+    assert!(matches!(
+        newest_superseded_err,
+        SecurityStoreError::PolicyRevisionConflict { revision: 20, .. }
+    ));
+
+    drop(store);
+    fs::remove_file(path).expect("fixture database should be removed");
+}

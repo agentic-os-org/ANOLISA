@@ -520,12 +520,22 @@ DELETING）。daemon handler 不等待 Reconciler，不把 acceptance 表述为�
 [TARGET V2] Binding 入队被拒且条件失败写入成功时，命令返回错误：队列满为
 `resource_exhausted`，提交后队列停止为 `unavailable`。message 包含已保存的 Binding
 ID/revision 及具体原因。Failed 写入未确认时返回 `internal`，明确后台仍可能执行；
-worker 已抢先认领则返回当前状态，不覆盖为 Failed。BindingView 的 status 从字符串改为
-`{phase, error?: {kind, code}}`；无错误时省略 error，显式重试及 worker 认领时清除旧错误。
+worker 已抢先认领则返回当前状态，不覆盖为 Failed。`BindingView.status` 包含 `phase`、可选的
+`error: {kind, code}` 和可选的 `deployments` 数组。无错误时省略 error，显式重试及 worker 认领时清除旧错误。
 Repository 不保存尝试次数、重试时间或策略；它们仅为进程内调度信息，重启不继承。调度原因码为
 `RECONCILE_QUEUE_FULL`/`RECONCILE_QUEUE_STOPPED`，kind 为 `REJECTED`。
 这是未发布 V2 契约修订，不改 V1；详见
 [调度拒绝验收及并发边界](BINDING_QUEUE_ADMISSION_ACCEPTANCE_zh.md)。
+
+使用旧版 `BindingView` 严格解码 V2 Binding 查询响应的客户端须与 daemon 配套升级。`status.deployments` 有明细时才返回。
+新版 `BindingView` 读取旧响应时将缺失字段视为空数组。旧版严格解码器遇到该字段会拒绝
+`policy.bindings.get` 的响应。`policy.bindings.list` 的一页中只要有一项含明细，该页就会解码失败。
+
+Binding 的 `status.error.code` 和各路由的 `translate.error.code`、`deploy.error.code`
+使用 1 至 96 个 ASCII 大写字母、数字或下划线（`[A-Z0-9_]{1,96}`）。Translator、路由规划器和部署 Client
+自行定义稳定的机器码，无需集中登记。收到包含路径、凭据或远端响应正文的诊断时，生成方应将其映射为对应的机器码。
+Reconciler 在写入 Binding 前将格式不符的错误码替换为 `RECONCILE_INTERNAL_ERROR`，保留原有 `error.kind`。
+读取已有记录时沿用相同规则。
 
 [TARGET V2] `bindingRevision` 仅在 spec 改变时递增；同 spec 的 ApplyFailed 重试、
 Delete 和 DeleteFailed 重试均保留 revision。Delete 保留完整 spec 与既有部署记录，
@@ -535,8 +545,8 @@ GET/UPDATE/DELETE 返回 not_found，LIST 不包含该 ID。重新部署须 CREA
 `Deleted` 只作内部完成标记，不作为持久化 current record。现有 daemon 已接入后台
 reconcile Runtime。当前 Scope 自动管理 Binding，生产使用 SQLite，最后一条 Binding 与
 已停止 discovery 的 Deleting Scope 同事务删除；恢复证据见
-[Policy SQLite 持久化设计](POLICY_SQLITE_PERSISTENCE_DESIGN_zh.md)。内部 status_version、
-deployments 与写回执不进入公共响应。历史内存组合测试不作为真实 PEP 或物理断电验收。
+[Policy SQLite 持久化设计](POLICY_SQLITE_PERSISTENCE_DESIGN_zh.md)。公开的 `status.deployments` 只含各 PEP
+的阶段结果。内部 status_version、目标清理记录与写回执不进入公共响应。历史内存组合测试不作为真实 PEP 或物理断电验收。
 
 Policy CREATE/UPDATE 在 PAP 内校验 `PolicyTemplate` 并保存完整模板。
 PolicyTemplate 是可被多个 Scope 复用的策略；内容使用 `specVersion`、可选 description 和
@@ -957,7 +967,9 @@ V2 顶层 OTel 信封及第 13 节独立预算（请求业务 4 MiB + 传播 32 
 HMAC/notify 单独在适配层保留，不扩大通用解析器接受字段。
 
 `params.command` 为封闭枚举：init/check/analyze/scan/certify/status/audit/list-scanners/
-decide/show/export/activate/rotate-keys。未知 command、未知字段和伪造 uid/ioDir 拒绝解析。
+decide/show/export/activate/backups/rotate-keys。未知 command、未知字段和伪造 uid/ioDir 拒绝解析。
+`backups` 列出保留的回滚备份，仅删除 `remove` 中逐个给出的 `rollback-<64 hex>` 名称，
+拒绝活跃恢复意图引用的副本；不提供按数量或时间的自动清理。
 每个方法按内核 peer credentials 鉴别本地用户；换钥和 forceKeys 进一步要求 UID 0，PAP 的
 policy-admin-uid 不赋予换钥权限。正常用户可操作全部受管 Skill，用户隔离留在领域配置 TODO。
 

@@ -39,6 +39,36 @@ impl Runtime {
             Operation::Registration { .. } | Operation::SdkControl { .. } => {
                 Err(rejected("registration_requires_peer"))
             }
+            Operation::ApprovalNext {
+                instance_id,
+                active,
+            } => self.approval_next(&instance_id, &active),
+            Operation::ApprovalReply {
+                instance_id,
+                response,
+            } => self.approval_reply(&instance_id, &response),
+            Operation::ApprovalPoll {
+                instance_id,
+                event_id,
+                request_id,
+                raw_input_json,
+                cwd,
+            } => {
+                self.check_scope_owner(&instance_id)?;
+                let (sender, _) = self.event_sender(&event_id, &instance_id)?;
+                let (reply, result) = std::sync::mpsc::sync_channel(1);
+                sender
+                    .try_send(super::Job::Resume {
+                        request_id,
+                        raw: raw_input_json,
+                        cwd,
+                        reply,
+                    })
+                    .map_err(|_| rejected("approval_closed"))?;
+                result
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .map_err(|_| rejected("approval_closed"))?
+            }
             Operation::SdkCallback {
                 instance_id,
                 event,
@@ -172,7 +202,7 @@ impl Runtime {
             } => {
                 if !matches!(
                     event.as_str(),
-                    "tool.before" | "tool.after" | "security.violation"
+                    "permission.request" | "tool.before" | "tool.after" | "security.violation"
                 ) {
                     return Err(rejected("native_tool_event_required"));
                 }

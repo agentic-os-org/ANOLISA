@@ -20,6 +20,7 @@ if "method" in request:
     reply = {"api_version": "aw-provider/v1alpha1", "request_id": request["request_id"], "status": "ok"}
     if request["method"] == "describe":
         reply["operations"] = [{"name": "check", "events": ["tool.before"], "effects": ["observe", "block"]},
+                               {"name": "scan-input", "events": ["input.submit"], "effects": ["observe", "block"]},
                                {"name": "record", "events": ["tool.after"], "effects": ["observe"]},
                                {"name": "check-final", "events": ["security.violation"], "effects": ["observe", "block"]}]
     elif request["method"] == "invoke":
@@ -28,8 +29,11 @@ if "method" in request:
         if args.behavior == "final-timeout" and request["operation"] == "check-final":
             time.sleep(2)
         reply["input_digest"] = request["input_digest"]
-        command = request["event"]["tool"]["input"].get("command", "")
-        if request["operation"] == "check-final":
+        command = request["event"].get("tool", {}).get("input", {}).get("command", "")
+        if request["operation"] == "scan-input":
+            blocked = "AW_REJECT_SUBMISSION" in request["event"]["input"]["text"]
+            reply["effects"] = [{"type": "block" if blocked else "observe", "reason_code": "fixture"}]
+        elif request["operation"] == "check-final":
             blocked = "AW_FINAL_GATE_SECRET_MARKER" in json.dumps(request["event"]["tool"]["result"])
             reply["effects"] = [{"type": "block" if blocked else "observe", "reason_code": "fixture"}]
         else:

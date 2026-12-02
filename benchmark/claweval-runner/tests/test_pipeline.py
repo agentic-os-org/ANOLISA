@@ -293,3 +293,53 @@ class TestErrLogCleanup:
         
         # Should not remove on failure
         assert len(removed) == 0
+
+
+@pytest.mark.parametrize("unwritable", [True, False])
+def test_archive_outcome_controls_cleanup(
+    tmp_path: Path, unwritable: bool, monkeypatch
+) -> None:
+    from types import SimpleNamespace
+
+    from ce_runner import run_task
+
+    config = tmp_path / "openclaw.json"
+    config.write_text('{"agents":{"list":[{"id":"claweval-t001"}]}}', encoding="utf-8")
+    agent_dir = tmp_path / "agents" / "claweval-t001"
+    agent_dir.mkdir(parents=True)
+    workspace = tmp_path / "workspace-claweval-t001"
+    workspace.mkdir()
+    source = agent_dir / "original.jsonl"
+    source.write_text('{"type":"session","version":3}\n', encoding="utf-8")
+    original = source.read_bytes()
+    task = tmp_path / "task.yaml"
+    task.write_text("task_id: T001\n", encoding="utf-8")
+    traces = tmp_path / "traces"
+    traces.mkdir()
+    if unwritable:
+        (traces / "sessions").write_text("occupied", encoding="utf-8")
+
+    monkeypatch.setattr(run_task, "require_valid_config", lambda *args: None)
+    monkeypatch.setattr(run_task, "resolve_task", lambda _: (str(task), str(tmp_path)))
+    monkeypatch.setattr(run_task, "make_trace_dir", lambda _: str(traces))
+    monkeypatch.setattr(run_task, "check_gateway", lambda _: 1)
+    monkeypatch.setattr(
+        run_task,
+        "execute_task_sandbox",
+        lambda *args, **kwargs: {"session_file": str(source)},
+    )
+    monkeypatch.setattr("ce_runner.infra.OPENCLAW_CONFIG", str(config))
+    monkeypatch.setattr("ce_runner.infra.cleanup_task_skill", lambda _: None)
+    args = SimpleNamespace(task=str(task), timeout=5, trace_prefix="test")
+    with patch("ce_runner.pipeline.phase_grade", return_value={"passed": True}):
+        run_task.run_single(args)
+
+    (entry,) = json.loads((traces / "session_map.json").read_text())["entries"]
+    assert (traces / entry["trace_file"]).is_file()
+    assert not workspace.exists()
+    if unwritable:
+        assert entry["session_file"] == ""
+        assert source.read_bytes() == original
+    else:
+        assert (traces / entry["session_file"]).read_bytes() == original
+        assert not source.exists()

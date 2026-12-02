@@ -83,8 +83,16 @@ const PROFILES: &[ProfileDefinition] = &[
             DeploymentProfile {
                 capabilities,
                 requires_service: true,
-                session_start_hint: false,
+                session_start_hint: true,
             }
+        },
+    },
+    ProfileDefinition {
+        name: "codex-gateway-hooks",
+        build: || DeploymentProfile {
+            capabilities: codex_gateway_sdk(),
+            requires_service: true,
+            session_start_hint: false,
         },
     },
     ProfileDefinition {
@@ -94,7 +102,7 @@ const PROFILES: &[ProfileDefinition] = &[
             capabilities.events.retain(|event, _| {
                 matches!(
                     event.as_str(),
-                    "input.submit" | "tool.before" | "tool.after"
+                    "session.start" | "input.submit" | "tool.before" | "tool.after"
                 )
             });
             capabilities
@@ -112,7 +120,7 @@ const PROFILES: &[ProfileDefinition] = &[
         build: || DeploymentProfile {
             capabilities: hermes_gateway_sdk(),
             requires_service: true,
-            session_start_hint: false,
+            session_start_hint: true,
         },
     },
     // Cooperative resident workers reuse the managed bridges and their fail-closed
@@ -143,11 +151,22 @@ const PROFILES: &[ProfileDefinition] = &[
     },
 ];
 
+pub(crate) fn codex_gateway_sdk() -> AdapterCapabilities {
+    let mut capabilities = catalog::CODEX.capabilities("0.166.0", "gateway-worker");
+    capabilities
+        .failure_actions
+        .insert("tool.after".into(), vec!["withhold_result".into()]);
+    capabilities
+}
+
 pub(crate) fn hermes_gateway_sdk() -> AdapterCapabilities {
     let mut capabilities = catalog::HERMES.capabilities("installed-native-hooks/v1", "sdk-worker");
-    capabilities
-        .events
-        .retain(|event, _| matches!(event.as_str(), "tool.before" | "tool.after"));
+    capabilities.events.retain(|event, _| {
+        matches!(
+            event.as_str(),
+            "session.start" | "tool.before" | "tool.after"
+        )
+    });
     observe_or_block_before(&mut capabilities);
     capabilities
         .failure_actions
@@ -213,8 +232,8 @@ mod tests {
         assert!(qoder.capabilities.failure_actions.is_empty());
         let qwenpaw = profile("qwenpaw-installed-native-hooks", true).unwrap();
         assert!(qwenpaw.requires_service);
-        assert!(!qwenpaw.session_start_hint);
-        assert!(!emits_session_start_hint("qwenpaw"));
+        assert!(qwenpaw.session_start_hint);
+        assert!(emits_session_start_hint("qwenpaw"));
         assert_eq!(qwenpaw.capabilities.version, "installed-native-hooks/v1");
         assert_eq!(
             qwenpaw.capabilities.events["tool.after"],
@@ -232,7 +251,8 @@ mod tests {
             let enabled = profile(name, true).unwrap().capabilities;
             if enabled.adapter == "hermes" {
                 assert!(!enabled.events.contains_key("input.submit"));
-                assert_eq!(enabled.events.len(), 2);
+                assert_eq!(enabled.events["session.start"], ["observe"]);
+                assert_eq!(enabled.events.len(), 3);
                 assert_eq!(enabled.failure_actions["tool.after"], ["withhold_result"]);
             } else {
                 assert_eq!(enabled.events["input.submit"], ["observe", "block"]);

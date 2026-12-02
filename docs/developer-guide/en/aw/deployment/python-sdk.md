@@ -83,10 +83,10 @@ Install the core wheel (and only the optional framework adapter wheel your
 application uses) in the application's environment:
 
 ```bash
-python3 -m pip install /absolute/artifacts/anolisa_aw_sdk-0.2.2-py3-none-any.whl
+python3 -m pip install /absolute/artifacts/anolisa_aw_sdk-0.2.3-py3-none-any.whl
 # Optional framework adapters (install only when needed):
-python3 -m pip install /absolute/artifacts/anolisa_aw_sdk_qwenpaw-0.2.2-py3-none-any.whl
-python3 -m pip install /absolute/artifacts/anolisa_aw_sdk_claude-0.2.2-py3-none-any.whl
+python3 -m pip install /absolute/artifacts/anolisa_aw_sdk_qwenpaw-0.2.3-py3-none-any.whl
+python3 -m pip install /absolute/artifacts/anolisa_aw_sdk_claude-0.2.3-py3-none-any.whl
 ```
 
 The top-level `aw_sdk` import loads no Agent framework and the core wheel ships
@@ -147,7 +147,7 @@ explicit preparation call, then restart the App to restore the original resolver
 
 A single `qwenpaw` target is selected automatically; pass `target` for multiple
 targets. Set an explicit private `daemon.endpoint` or `daemon.state_dir`.
-The configuration selects the earliest protected boundary. With `input.submit`
+With a `session.start` observer, the first native `on_reply` for each `agent.state.session_id` opens a Scope and reports the start before model dispatch, including for a tool-free reply. With `input.submit`
 enabled, each reply waits for Ready and its Scope before model dispatch. With only
 `tool.before` and/or `tool.after`, model calls can overlap deployment preparation;
 the first tool waits for Ready and fixes the Scope before native execution.
@@ -170,6 +170,85 @@ existing `Instance` API, optional availability and per-reply Task ownership. Its
 `ready` callback confirms installed routes for the registration and each Scope.
 The configured factory above additionally uses the resident result guard;
 select the integration according to the required native effects.
+
+### Attribute native tool threads
+
+Enable the [sec-core session registry](../providers/sec-core.md#bind-linux-tool-sessions)
+and provision a trusted Linux process in the host PID namespace. The shipped
+QwenPaw examples read these variables at plugin construction:
+
+```bash
+export AW_TID_CARRIER_MAP=/sys/fs/bpf/aw/tid_sessions
+export AW_TID_SESSION_REGISTRY=/run/aw-agent/sessions.json
+```
+
+The pin must refer to a writable, initially zeroed `BPF_F_MMAPABLE` array with
+1024 entries, 4-byte keys and 16-byte values. For userspace inspection, set
+`AW_TID_CARRIER_MAP=file:/run/aw-agent/threads.bin` and provision a new
+zero-filled 16384-byte, mode-`0600` file owned by the application. File
+backing lets two userspace mappings observe the same ABI. Kernel enforcement
+requires a BPF consumer with session policies and fork inheritance.
+
+Alternatively pass `tid_carrier=carrier` to `QwenPawPlugin(instance)`,
+`QwenPawPlugin.from_config(...)` or `AfterOnlyPlugin(...)`. After-only
+deployments need an external lifecycle owner to publish the session before
+tool dispatch. With the lifecycle-owning plugin, concurrent replies for a session
+wait for one start on the current SDK registration. Each dispatch checks the active
+row against the lifecycle Scope's instance ID, binding epoch, target and workspace.
+The plugin records each acknowledged step. After an uncertain callback it checks
+whether that step created a pending or active reservation for this exact Scope and
+binding epoch. A later reply can retry that binding on the same registration.
+With no such receipt the session stays fenced with `tid_carrier_session_step_uncertain`.
+After verification, concurrent replies join the same Scope release. Cancelling one
+waiter preserves the receipt and release operation. A new registration cannot adopt
+the earlier binding.
+
+Direct SDK callers can borrow a writable descriptor:
+
+```python
+from aw_sdk.tid_carrier import SessionSlotResolver, TidCarrier
+
+carrier = TidCarrier.from_fd(fd, SessionSlotResolver(registry_path), translate_eperm=True)
+tool = carrier.wrap(tool_function)
+try:
+    carrier.install_executor()  # Call on the application's asyncio loop.
+    with carrier.request(session_id):
+        result = await tool(**arguments)  # An async tool in this example.
+finally:
+    carrier.close()  # After all tool streams and submitted work have drained.
+```
+
+The carrier requires lock-free 64-bit atomics from Linux `libatomic.so.1`.
+QwenPaw resolves the active slot before each tool dispatch and wraps the
+effective registered tool body or verified MCP Driver execution leaf, including instance overrides and later decorators, keeping native governance and Driver approval work at Harness identity. A tool can also return
+an awaitable that resolves to a generator. Each synchronous call, coroutine resume, generator pull
+and finalizer restores its previous thread state on return. Native framework
+work between pulls sees zero. Each async stream resumes and finalizes on one
+asyncio Task, so a timeout opened inside the stream can span a yield.
+Closing the public Toolkit iterator or leaving a
+tool or reply closes any remaining inner streams under their captured slots.
+Asynchronous stream cleanup has a 60-second event-loop deadline. If a finalizer
+is still pending, the caller receives `tid_carrier_cleanup_timeout`, subsequent
+dispatch fails with `tid_carrier_cleanup_fenced`, and the mapping and its thread
+rows stay owned until cleanup finishes. Drain the retained work before closing
+the carrier and restarting the worker. The deadline requires a responsive event
+loop. Live TID collisions also prevent tool entry. `translate_eperm=True` converts a tool's `EPERM` into
+`AwError("tid_carrier_policy_denied")`. The environment-configured plugin
+enables this translation.
+
+When a running tool step creates a child asyncio Task, `install_executor()`
+captures its session slot. Each step of the child Task runs under that slot without retaining AW ContextVars across suspension points on a shared `contextvars.Context`.
+Jobs the tool or its children submit through `asyncio.to_thread` or
+`run_in_executor` inherit the same slot in the default or an explicit thread pool. Tasks created by
+the Harness keep Harness identity. Independently scheduled callbacks, including
+C-extension callbacks, need their own execution boundary. If the application
+replaces either loop hook, the next installation raises
+`tid_carrier_executor_in_use`. Forked children use kernel task inheritance.
+The Python mapping uses `MADV_DONTFORK` and rejects child-side access.
+The shared table assumes trusted in-process producers. Drain requests, child Tasks and
+worker jobs before plugin shutdown. Explicitly close unfinished async tool streams with
+`aclose()` before event-loop async-generator shutdown. After a producer crash, drain inherited tasks
+and replace its table before starting a new producer.
 
 ## Async lifecycle and availability
 
@@ -345,9 +424,9 @@ From the same OS user, select the PID of the Python process that owns the Gatewa
 aw connect --config /srv/hermes/aw.yaml --sdk-pid "$WORKER_PID" --timeout-ms 30000
 ```
 
-The first tool in each turn waits for verified callback installation and opens an
-AW Task in the session workspace. A missed attach deadline blocks tool dispatch.
-For `tool.before`, set Hermes' `plugins.hook_callback_timeout` to at least the
+To enable `session.start`, set `plugins.hook_callback_timeout: 0` in the Hermes profile before attaching the SDK worker. Hermes 0.23.1 then runs each callback on its calling thread, so overlapping session starts can both reach AW.
+The first protected `on_session_start` for each session ID opens the turn’s AW Task in the session workspace and invokes the observer, including on tool-free turns. The SDK worker remembers the ID for the lifetime of the attachment, so rebuilding the prompt after a model switch keeps the original start. With `session.start` disabled, the first tool opens the Task. A missed attach deadline blocks tool dispatch.
+For tool-only configurations with `tool.before`, set Hermes' `plugins.hook_callback_timeout` to at least the
 AW event budget plus five seconds for cleanup, or to zero for unlimited time.
 This profile supports `observe` and `block` before a tool, and `observe` and
 `replace_result` after it. With `on_error: withhold_result`, a failed result

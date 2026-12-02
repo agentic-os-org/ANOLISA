@@ -19,11 +19,11 @@ def __getattr__(name: str):
     if name in ("AfterOnlyPlugin", "QwenPawPlugin"):
         prepare_runtime()
     if name == "AfterOnlyPlugin":
-        from aw_sdk_qwenpaw._native.after_only import AfterOnlyPlugin
+        from aw_sdk_qwenpaw._after import AfterOnlyPlugin
 
         return AfterOnlyPlugin
     if name == "QwenPawPlugin":
-        from aw_sdk_qwenpaw._native.sdk import QwenPawPlugin
+        from aw_sdk_qwenpaw._sdk import QwenPawPlugin
 
         return QwenPawPlugin
     raise AttributeError(name)

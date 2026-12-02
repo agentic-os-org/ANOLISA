@@ -1,5 +1,5 @@
 /** Native tool policy; framework permissions and structured values stay native. */
-import { evaluate, identity, installTools, validatePolicy } from "./hooks.mjs";
+import { evaluate, identity, installTools, observeSessionStart, validatePolicy } from "./hooks.mjs";
 import { readFileSync, writeFileSync, renameSync, unlinkSync } from "node:fs";
 import { transport } from "./callback.mjs";
 
@@ -38,10 +38,7 @@ export function apply(ctx) {
   if (sessionStart.length)
     disposers.push(ctx.on("agent/created", async ({ agent, source, signal }) => {
       if (source === "compact") return;
-      await evaluate(binding, "session.start", {
-        event: "session.start", seam: "agent/created", session_id: identity(agent.session.id, "session id"),
-        source,
-      }, signal);
+      await observeSessionStart(binding, agent.session.id, { seam: "agent/created", source }, signal);
     }));
   if (turnStop.length)
     disposers.push(ctx.on("session/event", (session, event) => {

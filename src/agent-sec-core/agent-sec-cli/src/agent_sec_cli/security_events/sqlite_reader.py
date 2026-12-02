@@ -100,6 +100,40 @@ class SqliteEventReader:
             until_epoch=until_epoch,
         )
 
+    def count_by_category_and_result(
+        self,
+        *,
+        session_id: str,
+        categories: tuple[str, ...] | list[str],
+    ) -> dict[str, dict[str, int]] | None:
+        """Count one session's security events grouped by category and result."""
+        return self._repository.count_by_category_and_result(
+            session_id=session_id,
+            categories=categories,
+        )
+
+    def query_correlation_candidates_page(
+        self,
+        *,
+        session_id: str,
+        categories: tuple[str, ...] | list[str],
+        run_id: str | None = None,
+        tool_call_id: str | None = None,
+        tool_call_ids: tuple[str, ...] | list[str] | None = None,
+        since_epoch: float | None = None,
+        until_epoch: float | None = None,
+    ) -> tuple[list[CorrelationCandidate], bool]:
+        """Query a candidate page and report whether the raw SQL page filled."""
+        return self._repository.query_correlation_candidates_page(
+            session_id=session_id,
+            categories=categories,
+            run_id=run_id,
+            tool_call_id=tool_call_id,
+            tool_call_ids=tool_call_ids,
+            since_epoch=since_epoch,
+            until_epoch=until_epoch,
+        )
+
     def count(
         self,
         event_type: str | None = None,

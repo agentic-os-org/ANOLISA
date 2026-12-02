@@ -1,8 +1,12 @@
 //! Validate protocol-specific requirements while the configured Providers are available.
 
-use super::{resolve, ResolveError, ResolvedHookPlan, SourceCapability};
+use super::{
+    resolve_candidates, BadSrc, ResolveError, ResolvedHookPlan, SourceCapability, SourceKind,
+    ERR_SRC_ADAPTER, MAX_CANDIDATE_SOURCES,
+};
 use aw_config::{requirements::StepRequirement, Configuration};
 use serde_json::Value;
+use std::collections::BTreeSet;
 use ResolveError::Target as BadTarget;
 
 /// Projects desired requirements from `config` for `target` and resolves them against `sources`.
@@ -30,13 +34,40 @@ pub fn resolve_configuration(
         }
     }
     let configured = aw_config::instrumentation::profiles(target, agent)?;
-    if let Some(source) = crate::instrumentation::source(&configured, adapter)? {
-        let mut candidates = sources.to_vec();
-        candidates.push(source);
-        resolve(target, adapter, &reqs, &candidates)
-    } else {
-        resolve(target, adapter, &reqs, sources)
+    let configured = crate::instrumentation::source(&configured, adapter)?;
+    validate_candidates(adapter, sources, configured.as_ref())?;
+    let boundary = aw_config::instrumentation::ToolBoundary::for_adapter(adapter)?;
+    let candidates: Vec<_> = sources
+        .iter()
+        .filter(|source| {
+            !matches!(source.kind(), SourceKind::Python | SourceKind::Js)
+                || !boundary.owns_client(source.source_id())
+        })
+        .cloned()
+        .chain(configured)
+        .collect();
+    resolve_candidates(target, adapter, &reqs, &candidates)
+}
+
+pub(super) fn validate_candidates(
+    adapter: &str,
+    sources: &[SourceCapability],
+    configured: Option<&SourceCapability>,
+) -> Result<(), ResolveError> {
+    if sources.len() + usize::from(configured.is_some()) > MAX_CANDIDATE_SOURCES {
+        return Err(BadSrc("candidate source set exceeds maximum capacity"));
     }
+    let mut seen_sources = BTreeSet::new();
+    for source in sources.iter().chain(configured) {
+        source.validate()?;
+        if source.adapter() != adapter {
+            return Err(BadSrc(ERR_SRC_ADAPTER));
+        }
+        if !seen_sources.insert(source.source_id()) {
+            return Err(BadSrc("duplicate candidate source identifier"));
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn provider_protocol(provider: &Value) -> &str {

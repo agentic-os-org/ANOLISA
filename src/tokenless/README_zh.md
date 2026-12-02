@@ -253,6 +253,11 @@ PostTool 请求才启用恢复能力。压缩 Marker 会提示模型通过已有
 请求/响应契约和可执行示例见
 [CLI 参考](../../docs/user-guide/zh/tokenless/cli-reference.md#compress)。
 
+当已采纳的 `before_model` 压缩复用已有 Schema 恢复数据时，统计仍记录本次输出的
+恢复关联，并标记为 `retrievable`。刷新数据不会把截断变成无损操作，也不会转移
+回滚删除权限。未采纳的候选不记录已输出恢复关联；已有数据仍可供先前调用者恢复。
+本次修正不重写历史统计记录。
+
 ### Schema 压缩 CLI
 
 `compress-schema` 支持单个工具定义、工具定义 JSON 数组，以及包含顶层
@@ -420,7 +425,7 @@ CLI 管理的副本使用 `anolisa adapter disable tokenless qwenwork` 卸载。
 QwenPaw 适配器是一个原生 QwenPaw 插件：`plugin.py` 通过 `api.register_middleware` 注册
 AgentScope 中间件，通过 `api.register_tool` 注册 `tokenless_retrieve` 工具，并直接调用进程内的
 `anolisa_tokenless.TokenlessSdk`。`on_model_call` 压缩工具 Schema，`on_acting` 在 QwenPaw 审批之后
-用 RTK 改写 `execute_shell_command` 的输入，并替换 QwenPaw 内置工具结果中的文本块（文件读取类工具和内置表之外的工具原样透传）。
+用 RTK 改写 `execute_shell_command` 的输入，并默认按 `api_response` 替换工具结果中的文本块（覆盖其余内置工具、MCP 工具、Skill 与自定义插件工具；显式的文件读取、媒体查看与上下文回溯内置工具原样透传）。
 
 ```bash
 make qwenpaw-install
@@ -625,6 +630,14 @@ tokenless stats diff --session <session-id>
 tokenless stats diff --session <session-id> --tool-use-id <tool-use-id>
 tokenless stats diff 42 --json
 ```
+
+摘要中的压缩节省量只覆盖选中的最新记录（默认最多 10,000 条），并排除 dry-run。
+如果窗口未覆盖全部存储记录，则省略取回成本和净节省量，避免把全历史取回成本
+错误归入有限窗口。文本输出会说明原因；JSON 新增 `summary_scope`，包含
+`records_selected`、`records_total` 和 `complete`，这些条数在排除 dry-run 前统计。
+完整窗口仍提供取回成本和净节省量。记录、条数与成本来自同一 SQLite 读取快照，
+无需迁移已存储的数据。
+
 
 `stats summary --limit` 必须为正整数；`--limit 0` 会在解析阶段被拒绝。
 `--compare` 在任一 Session 没有记录时失败，而不是报告 0% 节省。Session

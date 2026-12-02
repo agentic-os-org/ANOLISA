@@ -1,5 +1,6 @@
 //! FUSE link callbacks: `readlink`, `symlink`, `link`.
 
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -23,238 +24,109 @@ impl SkillFs {
             None => return reply.error(libc::ENOENT),
         };
 
-        match self.parse_fuse_path(Path::new(&path)) {
-            // Virtual directories are never symlinks; readlink on a
-            // non-symlink returns EINVAL on Linux.
-            PathType::Root
-            | PathType::SkillsDir
-            | PathType::SkillDir { .. }
-            | PathType::InboxDir
-            | PathType::InboxSkillDir { .. } => {
-                self.emit_event(
-                    SkillEvent::new(SkillEventKind::Readlink)
-                        .with_action(SkillEventAction::Failed)
-                        .with_errno(libc::EINVAL)
-                        .with_caller(req.uid(), req.gid()),
+        let path_type = self.parse_fuse_path(Path::new(&path));
+        match self.readlink_target(req, &path, &path_type) {
+            Ok((target, relative_path))
+                if symlink_policy::target_stays_in_view(relative_path, &target) =>
+            {
+                let bytes = target.as_os_str().as_bytes();
+                self.emit_op_event(
+                    req,
+                    &path_type,
+                    SkillEventKind::Readlink,
+                    SkillEventAction::Allowed,
+                    None,
+                    Some(bytes.len() as u64),
                 );
-                reply.error(libc::EINVAL);
+                reply.data(bytes);
             }
-            // Compiled SKILL.md is a virtual regular file, not a symlink.
-            PathType::SkillMd { skill_name } => {
-                self.emit_event(
-                    SkillEvent::new(SkillEventKind::Readlink)
-                        .with_skill_name(skill_name)
-                        .with_relative_path("SKILL.md")
-                        .with_action(SkillEventAction::Failed)
-                        .with_errno(libc::EINVAL)
-                        .with_caller(req.uid(), req.gid()),
+            Ok(_) => {
+                self.emit_op_event(
+                    req,
+                    &path_type,
+                    SkillEventKind::Readlink,
+                    SkillEventAction::Rejected,
+                    Some(libc::EACCES),
+                    None,
                 );
-                reply.error(libc::EINVAL);
+                reply.error(libc::EACCES);
             }
+            Err(err) => {
+                self.emit_op_event(
+                    req,
+                    &path_type,
+                    SkillEventKind::Readlink,
+                    SkillEventAction::Failed,
+                    Some(err),
+                    None,
+                );
+                reply.error(err);
+            }
+        }
+    }
+
+    fn readlink_target<'a>(
+        &self,
+        req: &Request,
+        path: &str,
+        path_type: &'a PathType,
+    ) -> Result<(PathBuf, &'a Path), i32> {
+        let (physical, relative_path) = match path_type {
             PathType::Passthrough {
                 skill_name,
                 relative_path,
             } => {
-                if is_skill_discover_path(&skill_name) {
-                    // skill-discover virtual namespace contains no symlinks.
-                    self.emit_event(
-                        SkillEvent::new(SkillEventKind::Readlink)
-                            .with_skill_name(&skill_name)
-                            .with_relative_path(&relative_path)
-                            .with_action(SkillEventAction::Failed)
-                            .with_errno(libc::EINVAL)
-                            .with_caller(req.uid(), req.gid()),
-                    );
-                    reply.error(libc::EINVAL);
-                    return;
+                if is_skill_discover_path(skill_name) {
+                    return Err(libc::EINVAL);
                 }
-                // Trusted `.skill-meta` access keeps the live-source
-                // management view, exactly like lookup/getattr/open/access:
-                // a trusted caller must be able to read the metadata
-                // namespace even when the regular skill view is a fallback
-                // snapshot or hidden. Untrusted callers stay hidden.
-                let pt = PathType::Passthrough {
-                    skill_name: skill_name.clone(),
-                    relative_path: relative_path.clone(),
+                // Trusted metadata reads the live source. Ordinary content uses the
+                // same activation mapping as lookup, including fallback snapshots.
+                let physical = match self.is_trusted_skill_meta_access(path_type, req) {
+                    Some(false) => None,
+                    Some(true) => Some(self.skill_physical_dir(skill_name).join(relative_path)),
+                    None => self.flat_access_read_path(skill_name, Some(relative_path)),
                 };
-                let physical = match self.is_trusted_skill_meta_access(&pt, req) {
-                    Some(false) => {
-                        self.emit_event(
-                            SkillEvent::new(SkillEventKind::Readlink)
-                                .with_skill_name(&skill_name)
-                                .with_relative_path(&relative_path)
-                                .with_action(SkillEventAction::Failed)
-                                .with_errno(libc::ENOENT)
-                                .with_caller(req.uid(), req.gid()),
-                        );
-                        reply.error(libc::ENOENT);
-                        return;
-                    }
-                    Some(true) => self.skill_physical_dir(&skill_name).join(&relative_path),
-                    // Serve ordinary skill content from the same directory
-                    // the rest of the read path resolves to: staging/pending/
-                    // grace paths read the live source, a ledger fallback
-                    // reads the trusted snapshot, and a hidden skill is not
-                    // readable at all. Reading the live source unconditionally
-                    // mixed a live target with the snapshot's symlink type for
-                    // fallback skills.
-                    None => match self.flat_access_read_path(&skill_name, Some(&relative_path)) {
-                        Some(p) => p,
-                        None => {
-                            self.emit_event(
-                                SkillEvent::new(SkillEventKind::Readlink)
-                                    .with_skill_name(&skill_name)
-                                    .with_relative_path(&relative_path)
-                                    .with_action(SkillEventAction::Failed)
-                                    .with_errno(libc::ENOENT)
-                                    .with_caller(req.uid(), req.gid()),
-                            );
-                            reply.error(libc::ENOENT);
-                            return;
-                        }
-                    },
-                };
-                match std::fs::read_link(&physical) {
-                    Ok(target) => {
-                        use std::os::unix::ffi::OsStrExt;
-                        let bytes = target.as_os_str().as_bytes();
-                        self.emit_event(
-                            SkillEvent::new(SkillEventKind::Readlink)
-                                .with_skill_name(&skill_name)
-                                .with_relative_path(&relative_path)
-                                .with_action(SkillEventAction::Allowed)
-                                .with_bytes(bytes.len() as u64)
-                                .with_caller(req.uid(), req.gid()),
-                        );
-                        reply.data(bytes);
-                    }
-                    Err(e) => {
-                        let err = errno(&e);
-                        self.emit_event(
-                            SkillEvent::new(SkillEventKind::Readlink)
-                                .with_skill_name(&skill_name)
-                                .with_relative_path(&relative_path)
-                                .with_action(SkillEventAction::Failed)
-                                .with_errno(err)
-                                .with_caller(req.uid(), req.gid()),
-                        );
-                        reply.error(err);
-                    }
-                }
+                (physical.ok_or(libc::ENOENT)?, relative_path)
             }
             PathType::InboxPassthrough {
                 skill_name,
                 relative_path,
             } => {
-                if !Self::is_inbox_skill_name_allowed(&skill_name) {
-                    self.emit_event(
-                        SkillEvent::new(SkillEventKind::Readlink)
-                            .with_action(SkillEventAction::Failed)
-                            .with_errno(libc::ENOENT)
-                            .with_caller(req.uid(), req.gid()),
-                    );
-                    reply.error(libc::ENOENT);
-                    return;
+                if !Self::is_inbox_skill_name_allowed(skill_name) {
+                    return Err(libc::ENOENT);
                 }
-                let physical = self.inbox_skill_dir(&skill_name).join(&relative_path);
-                match std::fs::read_link(&physical) {
-                    Ok(target) => {
-                        use std::os::unix::ffi::OsStrExt;
-                        let bytes = target.as_os_str().as_bytes();
-                        self.emit_event(
-                            SkillEvent::new(SkillEventKind::Readlink)
-                                .with_skill_name(&skill_name)
-                                .with_relative_path(&relative_path)
-                                .with_action(SkillEventAction::Allowed)
-                                .with_bytes(bytes.len() as u64)
-                                .with_caller(req.uid(), req.gid()),
-                        );
-                        reply.data(bytes);
-                    }
-                    Err(e) => {
-                        let err = errno(&e);
-                        self.emit_event(
-                            SkillEvent::new(SkillEventKind::Readlink)
-                                .with_skill_name(&skill_name)
-                                .with_relative_path(&relative_path)
-                                .with_action(SkillEventAction::Failed)
-                                .with_errno(err)
-                                .with_caller(req.uid(), req.gid()),
-                        );
-                        reply.error(err);
-                    }
-                }
+                (
+                    self.inbox_skill_dir(skill_name).join(relative_path),
+                    relative_path,
+                )
             }
-            PathType::HermesMeta { .. }
-            | PathType::CategoryDir { .. }
-            | PathType::NestedSkillDir { .. } => {
-                reply.error(libc::EINVAL);
-            }
-            PathType::HermesMetaChild { .. } | PathType::CategoryPassthrough { .. } => {
-                // Not a skill leaf: plain passthrough, no activation mapping.
-                let physical = match self.resolve_physical_path(&path) {
-                    Some(p) => p,
-                    None => return reply.error(libc::ENOENT),
-                };
-                match std::fs::read_link(&physical) {
-                    Ok(target) => {
-                        use std::os::unix::ffi::OsStrExt;
-                        reply.data(target.as_os_str().as_bytes());
-                    }
-                    Err(e) => reply.error(errno(&e)),
-                }
-            }
+            PathType::HermesMetaChild { relative_path, .. }
+            | PathType::CategoryPassthrough { relative_path, .. } => (
+                self.resolve_physical_path(path).ok_or(libc::ENOENT)?,
+                relative_path,
+            ),
             PathType::NestedPassthrough {
                 category,
                 skill_name,
                 relative_path,
             } => {
-                // Mirror the flat branch: trusted `.skill-meta` access reads
-                // the live nested source (matching lookup/getattr/open/
-                // access), while ordinary skill content follows the nested
-                // read directory (live source, staging/pending candidate, or
-                // trusted snapshot).
-                let npt = PathType::NestedPassthrough {
-                    category: category.clone(),
-                    skill_name: skill_name.clone(),
-                    relative_path: relative_path.clone(),
+                let physical = match self.is_trusted_skill_meta_access(path_type, req) {
+                    Some(false) => None,
+                    Some(true) => Some(
+                        self.hermes_skill_physical_dir(category, skill_name)
+                            .join(relative_path),
+                    ),
+                    None => self.nested_access_read_path(category, skill_name, Some(relative_path)),
                 };
-                let physical = match self.is_trusted_skill_meta_access(&npt, req) {
-                    Some(false) => return reply.error(libc::ENOENT),
-                    Some(true) => self
-                        .hermes_skill_physical_dir(&category, &skill_name)
-                        .join(&relative_path),
-                    None => match self.nested_access_read_path(
-                        &category,
-                        &skill_name,
-                        Some(&relative_path),
-                    ) {
-                        Some(p) => p,
-                        None => return reply.error(libc::ENOENT),
-                    },
-                };
-                match std::fs::read_link(&physical) {
-                    Ok(target) => {
-                        use std::os::unix::ffi::OsStrExt;
-                        reply.data(target.as_os_str().as_bytes());
-                    }
-                    Err(e) => reply.error(errno(&e)),
-                }
+                (physical.ok_or(libc::ENOENT)?, relative_path)
             }
-            PathType::NestedSkillMd { .. } => {
-                reply.error(libc::EINVAL);
-            }
-            PathType::Invalid => {
-                self.emit_event(
-                    SkillEvent::new(SkillEventKind::Readlink)
-                        .with_action(SkillEventAction::Failed)
-                        .with_errno(libc::ENOENT)
-                        .with_caller(req.uid(), req.gid()),
-                );
-                reply.error(libc::ENOENT);
-            }
-        }
+            PathType::Invalid => return Err(libc::ENOENT),
+            _ => return Err(libc::EINVAL),
+        };
+        let target = self.read_backing_link(&physical).map_err(|e| errno(&e))?;
+        Ok((target, relative_path))
     }
+
     pub(in crate::fs) fn symlink_impl(
         &mut self,
         req: &Request,
@@ -413,12 +285,21 @@ impl SkillFs {
         drop(store_guard);
 
         let class_label = symlink_policy::symlink_class_label(&class);
-        if !matches!(class, symlink_policy::SymlinkTargetClass::SameSkill) {
+        let rejected_class = match class {
+            symlink_policy::SymlinkTargetClass::SameSkill
+                if symlink_policy::target_stays_in_view(&relative_path, target) =>
+            {
+                None
+            }
+            symlink_policy::SymlinkTargetClass::SameSkill => Some("unconfined_traversal"),
+            _ => Some(class_label),
+        };
+        if let Some(reason) = rejected_class {
             warn!(
                 op = "symlink",
                 link = %path_str,
                 target = %target_str,
-                class = class_label,
+                class = reason,
                 "symlink target boundary check rejected"
             );
             self.emit_event(
@@ -428,7 +309,7 @@ impl SkillFs {
                     .with_action(SkillEventAction::Rejected)
                     .with_errno(libc::EACCES)
                     .with_caller(req.uid(), req.gid())
-                    .with_detail(format!("class={} target={}", class_label, target_str)),
+                    .with_detail(format!("class={} target={}", reason, target_str)),
             );
             reply.error(libc::EACCES);
             return;

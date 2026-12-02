@@ -31,6 +31,81 @@ fn invoke(root: &std::path::Path, document: &Value, profile: &str) -> std::proce
 }
 
 #[test]
+fn one_policy_builds_six_offline_descriptors() {
+    use sha2::{Digest, Sha256};
+
+    let targets = [
+        ("qwenpaw", "qwenpaw", Some("qwenpaw-installed-native-hooks")),
+        ("qoder", "qoder-sdk", Some("qoder-public-hooks")),
+        ("pi", "pi", Some("pi-worker-hooks")),
+        (
+            "deepseek-harness",
+            "deepseek-harness",
+            Some("deepseek-cordis-hooks"),
+        ),
+        ("codex", "codex", Some("codex-gateway-hooks")),
+        ("hermes", "hermes", Some("hermes-installed-native-hooks")),
+    ];
+    let directory = tempfile::tempdir().unwrap();
+    let mut document = configuration(directory.path(), "qwenpaw");
+    document["spec"]["agents"] = json!({});
+    for (target, adapter, _) in targets {
+        document["spec"]["agents"][target] = json!({"adapter":adapter, "argv":["/absent/agent"]});
+    }
+    document["spec"]["providers"]["audit"] = json!({
+        "protocol":"aw-provider/v1alpha1", "config":{},
+        "transport":{"type":"stdio","location":"agent","argv":["/absent/provider"]},
+        "timeout_ms":1000,"max_output_bytes":4096
+    });
+    for event in ["session.start", "tool.before", "tool.after"] {
+        document["spec"]["events"][event] = json!({"enabled":true, "required":true, "steps":[{
+            "id":"record","provider":"audit","operation":"record","effects":["observe"],"on_error":"report"
+        }]});
+    }
+    let path = directory.path().join("aw.yaml");
+    let bytes = serde_yaml_ng::to_string(&document).unwrap();
+    fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(&path, &bytes).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let run = |command, args: &[&str]| -> Value {
+        let output = Command::new(env!("CARGO_BIN_EXE_aw"))
+            .args(["config", command, "--config"])
+            .arg(&path)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let validated = run("validate", &["--json"]);
+    assert!(validated["result"].get("projected_out_steps").is_none());
+    let digest = format!("{:x}", Sha256::digest(bytes.as_bytes()));
+    let coverage = aw_adapter::coverage_cells().unwrap();
+    for (target, adapter, profile) in targets {
+        for event in ["session.start", "tool.before", "tool.after"] {
+            assert!(
+                coverage[adapter][event]
+                    .effects
+                    .iter()
+                    .any(|effect| effect.as_str() == "observe"),
+                "{target}: {event}"
+            );
+        }
+        if let Some(profile) = profile {
+            let descriptor = run("descriptor", &["--agent", target, "--profile", profile]);
+            assert_eq!(descriptor["target"], target);
+            assert_eq!(descriptor["profile"]["adapter"], adapter);
+            assert_eq!(descriptor["configuration_sha256"], digest);
+        }
+    }
+    assert!(!directory.path().join("state").exists());
+}
+
+#[test]
 fn descriptor_cli_uses_adapter_profile_choices() {
     let help = Command::new(env!("CARGO_BIN_EXE_aw"))
         .args(["config", "descriptor", "--help"])
@@ -77,6 +152,7 @@ fn descriptor_binds_exact_configuration_and_selects_native_waiting() {
         ("qoder-sdk", "qoder-public-hooks", "native_fallback"),
         ("qwenpaw", "qwenpaw-installed-native-hooks", "required"),
         ("deepseek-harness", "deepseek-cordis-hooks", "required"),
+        ("codex", "codex-gateway-hooks", "required"),
     ] {
         let mut document = configuration(directory.path(), adapter);
         for input in [false, true] {
@@ -417,7 +493,7 @@ fn shared_configuration_scopes_descriptor_and_sdk_hints_to_the_selected_target()
 }
 
 #[test]
-fn session_start_hint_is_scoped_to_qoder_public_hooks() {
+fn session_start_hint_is_scoped_to_profiles_with_a_startup_boundary() {
     let directory = tempfile::tempdir().unwrap();
     fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let base_fields = [
@@ -431,6 +507,8 @@ fn session_start_hint_is_scoped_to_qoder_public_hooks() {
     ];
     for (adapter, profile, expects_hint) in [
         ("qoder-sdk", "qoder-public-hooks", true),
+        ("hermes", "hermes-installed-native-hooks", true),
+        ("qwenpaw", "qwenpaw-installed-native-hooks", true),
         ("claude-sdk", "claude-resident-hooks", false),
         ("pi", "pi-worker-hooks", false),
     ] {

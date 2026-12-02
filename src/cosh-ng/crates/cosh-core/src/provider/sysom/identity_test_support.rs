@@ -23,7 +23,9 @@ impl Fixture {
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
         let exchange_gate = Arc::new(Semaphore::new(if gated { 0 } else { 100 }));
-        let model_response=Arc::new(Mutex::<String>::new("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()));
+        let model_body =
+            "event: OK\ndata: {\"choices\":[{\"message\":{\"content\":\"answer\"}}]}\n\n";
+        let model_response=Arc::new(Mutex::<String>::new(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{model_body}", model_body.len())));
         let model_reply = model_response.clone();
         let metadata_response = Arc::new(Mutex::new(None::<String>));
         let metadata_reply = metadata_response.clone();

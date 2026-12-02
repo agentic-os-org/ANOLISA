@@ -11,10 +11,15 @@ for (const file of [
   "vendor/es-module-lexer/lexer.mjs",
   "vendor/es-module-lexer/LICENSE",
   "client.mjs",
+  "approval.mjs",
   "admission.mjs",
   "configuration.mjs",
   "codex-gateway.mjs",
   "codex-gateway.d.ts",
+  "codex-worker.mjs",
+  "codex-worker.d.ts",
+  "codex-worker-rpc.mjs",
+  "codex-worker-lifecycle.py",
   "deployment.mjs",
   "transport.mjs",
   "control.mjs",
@@ -38,6 +43,9 @@ for (const file of [
   "sources.d.ts",
   "configuration.d.ts",
   "task-scope.d.ts",
+  "tid-carrier.mjs",
+  "tid-carrier.d.ts",
+  "tid-carrier.c",
   "qoder.d.ts",
   "pi.d.ts",
 ])
@@ -73,3 +81,8 @@ for (const file of ["scope.mjs", "transport.mjs"])
     new URL(`../../crates/aw-adapter/native/shared/${file}`, root),
     new URL(`native/shared/${file}`, output),
   );
+
+await copyFile(
+  new URL("../../../../providers/agent-sec-core/include/tid_session_abi.h", root),
+  new URL("tid_session_abi.h", output),
+);

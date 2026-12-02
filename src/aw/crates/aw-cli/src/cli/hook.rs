@@ -211,6 +211,7 @@ pub(super) fn invoke_bound(
         }
         return emit(output);
     }
+    let has_projection = normalized["tool"].get("result_projection").is_some();
     let handle: EventHandle = serde_json::from_value(client.call(
         Operation::OpenHookEvent {
             instance_id: binding.binding.instance_id.clone(),
@@ -234,6 +235,13 @@ pub(super) fn invoke_bound(
     let mut complete =
         invoked.is_ok() && (replayed || handle.steps.last().map(String::as_str) == Some(step));
     let result: Result<HookOutput> = invoked.map_err(Into::into).and_then(|output| {
+        let withheld = aw_adapter::callback::unprojected_result(
+            &binding.adapter,
+            on_error,
+            route.replacement_step.as_deref() == Some(step),
+            has_projection,
+            &output,
+        );
         aw_adapter::callback::response(
             adapter,
             event,
@@ -243,6 +251,7 @@ pub(super) fn invoke_bound(
             &value,
             &mut std::io::stderr(),
         )
+        .map(|reply| withheld.unwrap_or(reply))
         .map_err(Into::into)
     });
     // SDK loops stop on vetoes or fail-closed errors; unvisited steps cannot complete the event.

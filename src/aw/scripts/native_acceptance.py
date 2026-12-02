@@ -184,6 +184,12 @@ def setup(row: dict, work: Path, commands: Commands) -> dict[str, str]:
                 ["uv", "pip", "install", "--python", str(python), *row["requirements"]],
                 AW,
             )
+    if "qwenpaw" in row.get("versions", {}):
+        commands.run(
+            [str(python), "-m", "pip", "install", "--no-index", "--no-deps",
+             "--no-build-isolation", "./sdk/python", "./sdk/python-adapters/qwenpaw"],
+            AW,
+        )
     versions = commands.run(
         [
             str(python),

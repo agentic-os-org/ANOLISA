@@ -2,10 +2,11 @@
 
 #![cfg(target_os = "linux")]
 
-use std::ffi::CString;
+use std::collections::BTreeSet;
+use std::ffi::{CString, OsString};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -111,10 +112,42 @@ fn assert_metadata(path: &Path) {
         std::fs::metadata(&file).unwrap().ino(),
         std::fs::metadata(&alias).unwrap().ino()
     );
-    std::fs::write(&file, b"updated through original name").unwrap();
-    assert_eq!(
-        std::fs::read(&alias).unwrap(),
-        b"updated through original name"
+    assert_eq!(std::fs::read(&alias).unwrap(), PAYLOAD);
+}
+
+fn entries(path: &Path) -> BTreeSet<OsString> {
+    std::fs::read_dir(path)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect()
+}
+
+const IMAGE_SIZE: u64 = 16 * 1024 * 1024;
+
+fn prepare_sparse_image(path: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(path)?;
+    let image = std::fs::File::create(path.join("disk.img"))?;
+    image.set_len(IMAGE_SIZE)?;
+    image.write_all_at(PAYLOAD, IMAGE_SIZE / 2)?;
+    // Only exercise allocation when this filesystem can actually store holes.
+    if image.metadata()?.blocks() * 512 >= IMAGE_SIZE / 2 {
+        return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
+    }
+    Ok(())
+}
+
+fn assert_sparse_image(path: &Path) {
+    let image = std::fs::File::open(path.join("disk.img")).unwrap();
+    let metadata = image.metadata().unwrap();
+    assert_eq!(metadata.len(), IMAGE_SIZE);
+    let mut data = vec![0; PAYLOAD.len()];
+    image.read_exact_at(&mut data, IMAGE_SIZE / 2).unwrap();
+    assert_eq!(data, PAYLOAD);
+    // Allow filesystem allocation granularity without accepting a dense copy.
+    let allocated = metadata.blocks() * 512;
+    assert!(
+        allocated < IMAGE_SIZE / 2,
+        "disk.img occupies {allocated} bytes"
     );
 }
 
@@ -123,11 +156,19 @@ fn executable(path: &Path, contents: &str) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-fn run_cases(test_name: &str, fail_copy: bool) {
+fn run_cases(
+    test_name: &str,
+    fail_copy: bool,
+    prepare: fn(&Path) -> io::Result<()>,
+    verify: fn(&Path),
+) {
     if let Some(root) = std::env::var_os(CASE_ROOT) {
-        tokio::runtime::Runtime::new()
-            .unwrap()
-            .block_on(run_case(PathBuf::from(root), fail_copy));
+        tokio::runtime::Runtime::new().unwrap().block_on(run_case(
+            PathBuf::from(root),
+            fail_copy,
+            prepare,
+            verify,
+        ));
         return;
     }
 
@@ -140,9 +181,9 @@ fn run_cases(test_name: &str, fail_copy: bool) {
         return;
     }
     let probe = tempfile::tempdir().unwrap();
-    if let Err(error) = prepare_workspace(&probe.path().join("probe")) {
+    if let Err(error) = prepare(&probe.path().join("probe")) {
         if matches!(error.raw_os_error(), Some(libc::EOPNOTSUPP | libc::ENOSYS)) {
-            eprintln!("SKIP {test_name}: filesystem lacks xattr/ACL support: {error}");
+            eprintln!("SKIP {test_name}: filesystem cannot represent the fixture: {error}");
             return;
         }
         panic!("metadata fixture failed: {error}");
@@ -152,7 +193,15 @@ fn run_cases(test_name: &str, fail_copy: bool) {
         let operations: &[&str] = if fail_copy {
             &["init", "recover"]
         } else {
-            &["init", "recover", "roundtrip"]
+            &[
+                "init",
+                "recover",
+                "roundtrip",
+                "absent",
+                "occupied",
+                "foreign-link",
+                "concurrent",
+            ]
         };
         for operation in operations {
             let root = tempfile::tempdir().unwrap();
@@ -174,7 +223,25 @@ esac
 "#,
             );
             if fail_copy {
-                executable(&bin.join("rsync"), "#!/bin/sh\nexit 23\n");
+                executable(
+                    &bin.join("rsync"),
+                    r#"#!/bin/sh
+set -eu
+for dest do :; done
+mkdir -p -- "$dest"
+echo partial > "$dest/partial"
+exit 23
+"#,
+                );
+            } else if *operation == "concurrent" {
+                executable(
+                    &bin.join("rsync"),
+                    r#"#!/bin/sh
+set -eu
+mkdir -- "$WS_CKPT_METADATA_TEST_ROOT/workspace"
+echo concurrent > "$WS_CKPT_METADATA_TEST_ROOT/workspace/user-file"
+"#,
+                );
             }
             let mut paths = vec![bin];
             paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
@@ -197,7 +264,12 @@ esac
     }
 }
 
-async fn run_case(root: PathBuf, fail_copy: bool) {
+async fn run_case(
+    root: PathBuf,
+    fail_copy: bool,
+    prepare: fn(&Path) -> io::Result<()>,
+    verify: fn(&Path),
+) {
     let backend: Box<dyn StorageBackend> =
         if std::env::var("WS_CKPT_METADATA_TEST_BACKEND").unwrap() == "loop" {
             Box::new(BtrfsLoopBackend::new(
@@ -215,19 +287,24 @@ async fn run_case(root: PathBuf, fail_copy: bool) {
     let live = backend.data_root().join("ws-metadata");
     let snapshots = backend.snapshots_root().join("ws-metadata");
     let operation = std::env::var("WS_CKPT_METADATA_TEST_OPERATION").unwrap();
-    if operation == "recover" {
-        prepare_workspace(&live).unwrap();
+    if !matches!(operation.as_str(), "init" | "roundtrip") {
+        prepare(&live).unwrap();
         std::fs::create_dir_all(snapshots.join("retained-snapshot")).unwrap();
         std::fs::write(snapshots.join("retained-snapshot/data"), PAYLOAD).unwrap();
-        std::os::unix::fs::symlink(&live, &workspace).unwrap();
+        match operation.as_str() {
+            "absent" | "concurrent" => {}
+            "occupied" => std::fs::create_dir(&workspace).unwrap(),
+            "foreign-link" => std::os::unix::fs::symlink(&snapshots, &workspace).unwrap(),
+            _ => std::os::unix::fs::symlink(&live, &workspace).unwrap(),
+        }
     } else {
-        prepare_workspace(&workspace).unwrap();
+        prepare(&workspace).unwrap();
         let result = backend
             .init_workspace(workspace.to_str().unwrap(), "ws-metadata")
             .await;
         if fail_copy {
             assert!(result.is_err());
-            assert_metadata(&workspace);
+            verify(&workspace);
             assert!(!live.exists());
             return;
         }
@@ -236,12 +313,50 @@ async fn run_case(root: PathBuf, fail_copy: bool) {
     }
 
     if operation != "init" {
-        let result = backend
+        let before = entries(&root);
+        let original_meta = live.metadata().unwrap();
+        let mut result = backend
             .recover_workspace("ws-metadata", workspace.to_str().unwrap())
             .await;
         if fail_copy {
-            assert!(result.is_err());
-            assert_metadata(&live);
+            assert!(result.unwrap_err().to_string().contains("23"));
+            assert_eq!(entries(&root), before);
+            assert_eq!(std::fs::read_link(&workspace).unwrap(), live);
+            verify(&workspace);
+            assert!(!workspace.join("partial").exists());
+            assert_eq!(
+                std::fs::read(snapshots.join("retained-snapshot/data")).unwrap(),
+                PAYLOAD
+            );
+            std::fs::remove_file(root.join("bin/rsync")).unwrap();
+            result = backend
+                .recover_workspace("ws-metadata", workspace.to_str().unwrap())
+                .await;
+        }
+        if matches!(
+            operation.as_str(),
+            "occupied" | "foreign-link" | "concurrent"
+        ) {
+            let error = result.unwrap_err().to_string();
+            let mut expected = before;
+            if operation == "foreign-link" {
+                assert!(error.contains("different workspace"), "{error}");
+                assert_eq!(std::fs::read_link(&workspace).unwrap(), snapshots);
+            } else {
+                assert!(
+                    error.contains("regular directory, not a workspace symlink"),
+                    "{error}"
+                );
+                if operation == "concurrent" {
+                    expected.insert("workspace".into());
+                    assert_eq!(
+                        std::fs::read(workspace.join("user-file")).unwrap(),
+                        b"concurrent\n"
+                    );
+                }
+            }
+            assert_eq!(entries(&root), expected);
+            verify(&live);
             assert_eq!(
                 std::fs::read(snapshots.join("retained-snapshot/data")).unwrap(),
                 PAYLOAD
@@ -249,18 +364,52 @@ async fn run_case(root: PathBuf, fail_copy: bool) {
             return;
         }
         result.unwrap();
+        let restored = workspace.symlink_metadata().unwrap();
+        assert!(restored.is_dir());
+        assert_eq!(
+            (restored.uid(), restored.gid(), restored.mode()),
+            (
+                original_meta.uid(),
+                original_meta.gid(),
+                original_meta.mode()
+            )
+        );
+        assert!(!workspace.join("partial").exists());
+        let mut expected = before;
+        expected.insert("workspace".into());
+        assert_eq!(entries(&root), expected);
         assert!(!live.exists());
         assert!(!snapshots.exists());
     }
-    assert_metadata(&workspace);
+    verify(&workspace);
 }
 
 #[test]
 fn rsync_workspace_copies_preserve_metadata() {
-    run_cases("rsync_workspace_copies_preserve_metadata", false);
+    run_cases(
+        "rsync_workspace_copies_preserve_metadata",
+        false,
+        prepare_workspace,
+        assert_metadata,
+    );
 }
 
 #[test]
 fn failed_rsync_preserves_source_metadata() {
-    run_cases("failed_rsync_preserves_source_metadata", true);
+    run_cases(
+        "failed_rsync_preserves_source_metadata",
+        true,
+        prepare_workspace,
+        assert_metadata,
+    );
+}
+
+#[test]
+fn rsync_workspace_copies_keep_images_sparse() {
+    run_cases(
+        "rsync_workspace_copies_keep_images_sparse",
+        false,
+        prepare_sparse_image,
+        assert_sparse_image,
+    );
 }

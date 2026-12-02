@@ -107,6 +107,7 @@ pub(crate) const OPENCLAW: Profile = Profile {
     adapter: &super::super::adapters::openclaw::OpenClaw,
     events: &[
         ("session.start", &["observe"]),
+        ("input.submit", &["observe", "block"]),
         ("tool.before", &["observe", "block"]),
         ("tool.after", &["observe", "replace_result"]),
         ("turn.stop", &["observe"]),
@@ -144,6 +145,7 @@ pub(crate) const QWENPAW: Profile = Profile {
     name: "qwenpaw",
     adapter: &super::super::adapters::qwenpaw::QwenPaw,
     events: &[
+        ("session.start", &["observe"]),
         ("turn.stop", &["observe"]),
         ("input.submit", &["observe", "block"]),
         ("tool.before", &["observe", "block", "replace_input"]),
@@ -181,6 +183,7 @@ pub(crate) const AGENTSCOPE: Profile = Profile {
     name: "agentscope",
     adapter: &super::super::adapters::agentscope::AgentScope,
     events: &[
+        ("session.start", &["observe"]),
         ("turn.stop", &["observe"]),
         ("input.submit", &["observe", "block"]),
         ("tool.before", &["observe", "block", "replace_input"]),
@@ -278,6 +281,15 @@ mod tests {
             .map(|v| v.as_str().unwrap())
             .collect();
         assert_eq!(names, actual.keys().copied().collect());
+        let boundaries: Value =
+            serde_json::from_str(include_str!("../../native/tool-boundaries.json")).unwrap();
+        let owners: BTreeSet<_> = boundaries["adapters"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(names, owners, "declare tool ownership for every adapter");
     }
 
     #[test]

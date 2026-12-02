@@ -161,11 +161,11 @@ fn hook_permissions(
     } else {
         read_permissions(path)?
     };
-    let permissions = candidate.with_launch_baseline(launch)?;
-    Ok(match runtime_permissions {
-        Some(preset) => permissions.with_runtime(read_permissions(preset)?)?,
-        None => permissions,
-    })
+    let candidate = match runtime_permissions {
+        Some(preset) => candidate.with_runtime(read_permissions(preset)?)?,
+        None => candidate,
+    };
+    Ok(candidate.with_launch_baseline(launch)?)
 }
 
 fn prepare(

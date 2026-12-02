@@ -4,6 +4,8 @@
 
 通过公共 sec-core CLI 提供代码、PII 安全检查与 Skill 校验。本目录维护桥接实现，后端由对应组件提供。
 
+可选的 **bind_session** 操作为 Linux 工具线程归属分配持久会话槽号。 [会话注册表约定](../../docs/developer-guide/zh/aw/providers/sec-core.md#绑定-linux-工具会话)。
+
 通过 Hook 步骤的 `match.tools` 选择代码工具，使用 `bash` 等标准名称或精确的
 `native:<adapter>:<name>` 选择器。Provider `config.tools` 按规范化的
 `event.tool.name` 映射输入。

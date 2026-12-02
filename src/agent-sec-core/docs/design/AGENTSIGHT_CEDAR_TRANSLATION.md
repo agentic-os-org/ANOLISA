@@ -38,8 +38,7 @@ rejects missing capabilities before update cleanup.
 
 This target consumes **additional forbid constraints**. A matching rule blocks
 the covered operation; otherwise this policy adds no restriction. It does not
-execute Cedar Authorizer's default-deny algorithm. `permit` is rejected by this
-Translator in its file view. A revision 2 source may also contain validated HTTP
+execute Cedar Authorizer's default-deny algorithm. The Translator records each validated file-view `permit` as skipped. A plan requires at least one effective denial. A revision 3 source may also contain validated HTTP
 credential permits: `project_pst(&syntax, PolicyDomain::File)` preserves complete
 independent file forbids, while the network PST is consumed by Gateway lowering.
 The composition calls `pst(source)?` once and passes the file view to
@@ -52,7 +51,8 @@ or general Cedar authorization service in this path.
 
 | Input | Translation |
 |---|---|
-| Unconstrained `principal` | Scope/Binding selects the process instance and process tree |
+| Unconstrained `principal` or `principal is SecCore::Subject` | Scope/Binding selects the process instance and process tree. File actions in the embedded schema apply to `Subject`. |
+| Nonempty `@id("label")` | Source metadata retained in the policy snapshot. It has no effect on file protection. |
 | `action == SecCore::Action::"file.write"` | Accepted; `action in [...]` must be a nonempty list containing only that action |
 | `action == SecCore::Action::"file.read"` | `read: true` on exact files or directory trees. `action in [...]` may contain only this action. Combine read and write restrictions in separate statements. |
 | Unconstrained resource or `resource is SecCore::File` | Accepted |
@@ -64,6 +64,10 @@ or general Cedar authorization service in this path.
 | Literal path-set `contains`, path OR | Multiple targets |
 | `!=`, `!`, `unless` within a bounded path range | Exact-entry or directory-subtree exclusions where representable |
 | `&&`, `||`, Boolean constants | Bounded Boolean lowering, preserving intersections, unions and operation/path association |
+
+Manual Scopes select file statements with a bare `principal` and no principal
+predicate. Automatic placement uses a verifiable process match, such as an exact
+`agentType`. A `Subject` type header alone supplies no process selector.
 
 Equality operands and the two arms of the directory-tree expression may be
 reversed. The root-equality/descendant-pattern pair must be an OR subtree; this is
@@ -94,15 +98,18 @@ removal. These limits apply after SDK parsing, not to Cedar parser complexity.
 
 ## 3. Rejections and permitted semantic lowering
 
-The following are rejected: permit; unconstrained or mixed read/write actions;
+The following forbids are rejected: unconstrained or mixed read/write actions;
 exec/network actions; unrestricted file.write;
 create/rename/setattr; `context.input.program`,
 `mode`, `ownerUid`, `ownerGid`, `cwd`, `arg_count` and `args` conditions;
 resource identity/hierarchy conditions; arbitrary
 `like` patterns; unbounded complements; unsupported functions and expressions.
-Even an unsupported condition in a constant-false branch is rejected. AgentSight rejects
-principal constraints and references, and annotated policies. The shared frontend
-checks the schema revision, rejects templates and validates supported annotations.
+Even an unsupported condition in a constant-false branch is rejected. AgentSight
+rejects principal identity and hierarchy constraints and clauses that still reference
+the principal. Automatic deployment resolves supported `agentType` and `ownerUid`
+conditions through process discovery before translating the residual file rule.
+The shared frontend checks the schema revision, rejects templates and validates
+supported annotations. File forbid lowering accepts `@id` as metadata.
 
 Only these fixed target semantics are accepted:
 

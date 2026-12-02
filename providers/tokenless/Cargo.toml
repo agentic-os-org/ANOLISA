@@ -1,6 +1,6 @@
 [package]
 name = "aw-provider-tokenless"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2021"
 license = "Apache-2.0"
 description = "AW tool lifecycle Provider bridge to the Tokenless Protocol v2 CLI"
@@ -14,9 +14,9 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 shlex = { workspace = true }
 libc = { workspace = true }
+tempfile = { workspace = true }
 
 [dev-dependencies]
-tempfile = { workspace = true }
 aw-provider-sec-core = { workspace = true }
 
 [workspace]

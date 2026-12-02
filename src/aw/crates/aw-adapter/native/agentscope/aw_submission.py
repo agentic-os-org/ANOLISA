@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
+from concurrent.futures import Future
 from contextlib import aclosing, asynccontextmanager
 from contextvars import ContextVar
 from typing import Any, AsyncGenerator, Callable
+from threading import Lock
 from uuid import uuid4
 
 from agentscope.agent import Agent
@@ -25,6 +27,30 @@ class SubmissionDenied(RuntimeError):
 
 
 _turn: ContextVar[dict | None] = ContextVar("aw_agentscope_turn", default=None)
+
+
+# Multiple factory objects can restore the same native session in a worker.
+_started_sessions: dict[tuple[int, str, str], Future | None] = {}
+_sessions_lock = Lock()
+
+
+async def _observe(scope, hooks: list, payload: dict) -> None:
+    from aw_agentscope import AwToolMiddleware
+
+    clock = asyncio.get_running_loop().time
+    deadline = clock() + (hooks[0]["budget_ms"] + 3000) / 1000
+    for hook in hooks:
+        remaining = deadline - clock()
+        if remaining <= 0:
+            AwToolMiddleware(scope.config, hook)._log_failure("TimeoutError")
+            return
+        try:
+            code, stdout, stderr = await scope.invoke(hook, payload, remaining)
+            AwToolMiddleware._diagnostic(stderr)
+            if code != 0 or stdout.strip():
+                raise CallbackFailure("invalid_lifecycle_response")
+        except (OSError, TimeoutError, CallbackFailure) as error:
+            AwToolMiddleware(scope.config, hook)._log_failure(type(error).__name__)
 
 
 def submission_text(inputs: Any) -> str | None:
@@ -63,6 +89,26 @@ class AwSubmissionMiddleware(MiddlewareBase):
         if owner is None or owner["agent"] is not agent:
             raise CallbackFailure("aw_reply_requires_factory_entrypoint")
         config = owner["scope"].config
+        starts = [hook for hook in config["hooks"] if hook["event"] == "session.start"]
+        if starts:
+            key = (os.getpid(), config["binding"], owner["session"])
+            with _sessions_lock:
+                first = key not in _started_sessions
+                if first:
+                    _started_sessions[key] = Future()
+                pending = _started_sessions[key]
+            if first:
+                try:
+                    await _observe(owner["scope"], starts, {
+                        "event": "session.start", "seam": "on_reply", "session_id": owner["session"],
+                    })
+                finally:
+                    pending.set_result(None)
+                    with _sessions_lock:
+                        _started_sessions[key] = None
+            elif pending is not None:
+                # Another factory may resume the session on a different event loop.
+                await asyncio.shield(asyncio.wrap_future(pending))
         hooks = [hook for hook in config["hooks"] if hook["event"] == "input.submit"]
         # Unsupported native shapes are rejected even for report-only scans.
         text = submission_text(input_kwargs["inputs"]) if hooks else None
@@ -96,16 +142,7 @@ class AwSubmissionMiddleware(MiddlewareBase):
                 if stops and isinstance(item, ReplyEndEvent) and item.session_id == owner["session"]:
                     payload = {"event": "turn.stop", "session_id": item.session_id,
                                "turn_id": item.reply_id, "reason": str(item.finished_reason)}
-                    for hook in stops:
-                        try:
-                            code, stdout, stderr = await owner["scope"].invoke(
-                                hook, payload, (hook["budget_ms"] + 3000) / 1000
-                            )
-                            AwToolMiddleware._diagnostic(stderr)
-                            if code != 0 or stdout.strip():
-                                raise CallbackFailure("invalid_turn_stop_response")
-                        except (OSError, TimeoutError, CallbackFailure) as error:
-                            AwToolMiddleware(config, hook)._log_failure(type(error).__name__)
+                    await _observe(owner["scope"], stops, payload)
                 yield item
 
 

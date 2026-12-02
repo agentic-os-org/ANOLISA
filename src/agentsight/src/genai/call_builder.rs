@@ -40,6 +40,9 @@ impl GenAIBuilder {
 
         // Need at least the HTTP context to build LLMCall
         let http = http_record?;
+        if crate::parser::llm::is_non_inference_operation(&http.method, &http.path) {
+            return None;
+        }
         let context = results.iter().find_map(|result| match result {
             AnalysisResult::HttpContext(context) => Some(context),
             _ => None,
@@ -779,14 +782,14 @@ impl GenAIBuilder {
                         messages: msgs,
                         temperature: generation.and_then(|config| config.temperature),
                         max_tokens: generation.and_then(|config| config.max_output_tokens),
-                        frequency_penalty: None,
-                        presence_penalty: None,
+                        frequency_penalty: generation.and_then(|config| config.frequency_penalty),
+                        presence_penalty: generation.and_then(|config| config.presence_penalty),
                         top_p: generation.and_then(|config| config.top_p),
                         top_k: generation.and_then(|config| config.top_k.map(f64::from)),
-                        seed: None,
+                        seed: generation.and_then(|config| config.seed),
                         stop_sequences: generation.and_then(|config| config.stop_sequences.clone()),
                         stream: req.stream,
-                        tools: None,
+                        tools: req.tools.clone(),
                         raw_body: raw_body(),
                     };
                 }
@@ -1906,6 +1909,7 @@ mod tests {
                         ..Default::default()
                     }],
                 }),
+                tools: None,
                 generation_config: Some(GeminiGenerationConfig {
                     temperature: Some(0.2),
                     max_output_tokens: Some(64),
@@ -1999,6 +2003,7 @@ mod tests {
                     }],
                 }],
                 system_instruction: None,
+                tools: None,
                 generation_config: None,
                 stream: false,
             }),
@@ -2043,6 +2048,7 @@ mod tests {
                     }],
                 }],
                 system_instruction: None,
+                tools: None,
                 generation_config: None,
                 stream: false,
             }),
@@ -2156,6 +2162,7 @@ mod tests {
                 },
             ],
             system_instruction: None,
+            tools: None,
             generation_config: None,
             stream: false,
         };
@@ -2191,6 +2198,146 @@ mod tests {
 
         let response = builder.build_response(&parsed, &http, &None, true, false);
         assert!(response.messages.is_empty());
+    }
+
+    /// The live typed Gemini path (`ParsedApiMessage::GeminiMessage`) returns
+    /// before the fallback JSON parser runs, so it must carry `tools`,
+    /// `frequency_penalty`, `presence_penalty`, and `seed` straight onto
+    /// `LLMRequest` even on compact captures that discard raw HTTP bodies.
+    #[test]
+    fn typed_gemini_request_preserves_tools_penalties_and_seed() {
+        use crate::analyzer::HttpContext;
+        use crate::analyzer::message::MessageParser;
+
+        let path = "/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse";
+        let request_body = serde_json::json!({
+            "systemInstruction": {"parts": [{"text": "Be concise."}]},
+            "contents": [{"role": "user", "parts": [{"text": "List open files"}]}],
+            "tools": [
+                {
+                    "functionDeclarations": [{
+                        "name": "list_dir",
+                        "description": "List directory entries",
+                        "parameters": {
+                            "type": "OBJECT",
+                            "properties": {"path": {"type": "STRING"}}
+                        }
+                    }]
+                },
+                {"googleSearch": {}}
+            ],
+            "generationConfig": {
+                "temperature": 0.3,
+                "maxOutputTokens": 512,
+                "topP": 0.9,
+                "topK": 40,
+                "frequencyPenalty": 0.2,
+                "presencePenalty": 0.4,
+                "seed": 1337,
+                "stopSequences": ["STOP"]
+            }
+        });
+        let response_body = serde_json::json!([
+            {
+                "candidates": [{
+                    "content": {
+                        "role": "model",
+                        "parts": [{"functionCall": {"name": "list_dir", "args": {"path": "/tmp"}}}]
+                    },
+                    "finishReason": "STOP",
+                    "index": 0
+                }],
+                "usageMetadata": {
+                    "promptTokenCount": 42,
+                    "candidatesTokenCount": 12,
+                    "totalTokenCount": 54
+                }
+            }
+        ]);
+
+        let parser = MessageParser::new();
+        let message = parser
+            .parse_by_path(path, Some(&request_body), Some(&response_body))
+            .expect("MessageParser parses Gemini exchange");
+
+        // Compact delivery: raw bodies are omitted so only the typed
+        // ParsedApiMessage can supply request metadata.
+        let context = HttpContext {
+            retain_raw: false,
+            http: make_http(path, None, None),
+            request: None,
+            response: None,
+        };
+        let call = build_call(
+            &GenAIBuilder::new(),
+            &[
+                AnalysisResult::HttpContext(context),
+                AnalysisResult::Message(message),
+            ],
+        )
+        .expect("typed Gemini call builds");
+
+        assert!(call.request.stream);
+        assert_eq!(call.request.temperature, Some(0.3));
+        assert_eq!(call.request.max_tokens, Some(512));
+        assert_eq!(call.request.top_p, Some(0.9));
+        assert_eq!(call.request.top_k, Some(40.0));
+        assert_eq!(call.request.frequency_penalty, Some(0.2));
+        assert_eq!(call.request.presence_penalty, Some(0.4));
+        assert_eq!(call.request.seed, Some(1337));
+        assert_eq!(call.request.stop_sequences, Some(vec!["STOP".to_string()]));
+
+        let tools = call
+            .request
+            .tools
+            .as_ref()
+            .expect("Gemini tools must survive onto LLMRequest");
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0]["functionDeclarations"][0]["name"], "list_dir");
+        assert_eq!(tools[1], serde_json::json!({"googleSearch": {}}));
+
+        // ProtoJSON string-encoded token caps / seed / penalties and snake_case
+        // protobuf aliases on `:streamGenerateContent` must keep the typed
+        // streaming request (`stream: true`) rather than dropping to the
+        // generic fallback (`stream: false`).
+        let quoted_body = serde_json::json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "tools": [{"googleSearch": {}}],
+            "generation_config": {
+                "temperature": 0.3,
+                "max_output_tokens": "256",
+                "frequency_penalty": "0.2",
+                "presence_penalty": "0.4",
+                "seed": "4.2e1"
+            }
+        });
+        let quoted_message = parser
+            .parse_by_path(path, Some(&quoted_body), Some(&response_body))
+            .expect("quoted ProtoJSON config parses on streaming path");
+        let quoted_context = HttpContext {
+            retain_raw: false,
+            http: make_http(path, None, None),
+            request: None,
+            response: None,
+        };
+        let quoted_call = build_call(
+            &GenAIBuilder::new(),
+            &[
+                AnalysisResult::HttpContext(quoted_context),
+                AnalysisResult::Message(quoted_message),
+            ],
+        )
+        .expect("quoted ProtoJSON streaming call builds");
+        assert!(quoted_call.request.stream);
+        assert_eq!(quoted_call.request.temperature, Some(0.3));
+        assert_eq!(quoted_call.request.max_tokens, Some(256));
+        assert_eq!(quoted_call.request.frequency_penalty, Some(0.2));
+        assert_eq!(quoted_call.request.presence_penalty, Some(0.4));
+        assert_eq!(quoted_call.request.seed, Some(42));
+        assert_eq!(
+            quoted_call.request.tools,
+            Some(vec![serde_json::json!({"googleSearch": {}})])
+        );
     }
 
     #[test]
