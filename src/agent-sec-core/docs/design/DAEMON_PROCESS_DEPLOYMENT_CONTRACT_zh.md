@@ -243,7 +243,11 @@ security-event 存储使用 system-owned 目录：daemon 只接受 systemd/Daemo
 目录必须由 daemon 有效用户拥有且为 `0700`，主 JSONL/SQLite 文件为 `0600`；SQLite
 WAL/SHM sidecar 受私有目录保护。绑定 UDS 前必须实际打开 JSONL、打开并初始化 SQLite：SQLite
 失败即非零退出；JSONL 失败只输出告警，daemon 仍启动并对该副本保持 best-effort 写入。成功
-启动后单侧瞬时写失败仍保持独立 fail-open，不改变 capability 的业务结果。
+启动后单侧瞬时写失败仍保持独立 fail-open，不改变 capability 的业务结果。JSONL 追加按
+`O_NOFOLLOW | O_NONBLOCK` 打开，并从根目录用目录描述符逐段校验父路径：首次解析时最终
+组件或任一祖先为符号链接即拒绝，无读端 FIFO 在 open 阶段快速失败；解析只要求中间目录
+可搜索（Linux 用 `O_PATH` 描述符），不要求可读。解析成功后缓存已验证目录，之后路径被
+替换不会把追加引向别处；备份枚举在目录不可读时只影响 best-effort 的保留与权限收紧。
 
 Policy 存储独立执行 DPROC-023 路径选择：显式非空 `AGENT_SEC_DATA_DIR` 为固定路径，
 否则候选 A 为 `/var/log/agent-sec/policy-state.db`，B 为
