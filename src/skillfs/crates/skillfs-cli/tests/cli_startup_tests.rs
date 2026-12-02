@@ -4999,13 +4999,6 @@ fn mount_file_aggregates_whole_skills_read_only() {
         ),
     )
     .unwrap();
-    struct RunningMount(Child, std::path::PathBuf);
-    impl Drop for RunningMount {
-        fn drop(&mut self) {
-            stop_mount_child(&mut self.0, &self.1);
-            let _ = self.0.wait();
-        }
-    }
     let log = std::fs::File::create(temp.path().join("mount.log")).unwrap();
     let mut child = RunningMount(
         Command::new(bin_path())
@@ -5018,19 +5011,8 @@ fn mount_file_aggregates_whole_skills_read_only() {
             .unwrap(),
         mount.clone(),
     );
-    // 30 s readiness budget (50 ms x 600), the same cap the in-process
-    // polling fixtures use: the spawned CLI runs the environment-profile
-    // probe loop before its FUSE session comes up, which alone can take
-    // seconds on a loaded host - the previous 5 s budget raced it and the
-    // assertion reported the startup log instead of the aggregated view.
-    for _ in 0..600 {
-        if is_mounted(&mount) || child.0.try_wait().unwrap().is_some() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
     assert!(
-        is_mounted(&mount),
+        child.wait_until_mounted(),
         "{}",
         std::fs::read_to_string(temp.path().join("mount.log")).unwrap()
     );
@@ -5079,6 +5061,96 @@ fn mount_file_aggregates_whole_skills_read_only() {
     );
     drop(child);
     assert!(!is_mounted(&mount));
+}
+
+struct RunningMount(Child, std::path::PathBuf);
+impl RunningMount {
+    fn wait_until_mounted(&mut self) -> bool {
+        // Allow 30 seconds for the CLI's environment probe on loaded hosts.
+        for _ in 0..600 {
+            if is_mounted(&self.1) || self.0.try_wait().unwrap().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        is_mounted(&self.1)
+    }
+}
+
+impl Drop for RunningMount {
+    fn drop(&mut self) {
+        stop_mount_child(&mut self.0, &self.1);
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+#[ignore = "requires CAP_SYS_ADMIN and FUSE; run in a disposable Linux container"]
+fn ledger_backed_file_activation_serves_snapshots() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    for (layout, id) in [("flat", "notes"), ("hermes", "apple/notes")] {
+        let root = non_tmp_socket_dir();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let source = root.path().join("source");
+        let backing = root.path().join("backing");
+        let skill = source.join(id);
+        let target = ".skill-meta/versions/v000001.snapshot";
+        let snapshot = "---\nname: notes\ndescription: frozen\n---\nsnapshot body\n";
+        fs::create_dir_all(skill.join(target)).unwrap();
+        fs::write(skill.join(target).join("SKILL.md"), snapshot).unwrap();
+        fs::write(skill.join("SKILL.md"), "---\nname: notes\n---\nlive\n").unwrap();
+        fs::write(
+            skill.join(".skill-meta/activation.json"),
+            format!(r#"{{"schemaVersion":1,"target":"{target}"}}"#),
+        )
+        .unwrap();
+
+        let mut child = RunningMount(
+            Command::new(bin_path())
+                .arg("mount")
+                .arg(&source)
+                .arg(&source)
+                .args([
+                    "--foreground",
+                    "--security",
+                    "--activation-mode",
+                    "file",
+                    "--skill-layout",
+                    layout,
+                    "--ledger-backing-root",
+                ])
+                .arg(&backing)
+                .arg("--activation-events-log")
+                .arg(root.path().join("events.jsonl"))
+                .spawn()
+                .unwrap(),
+            source.clone(),
+        );
+        assert!(child.wait_until_mounted());
+        assert!(
+            fs::read_dir(skill.parent().unwrap())
+                .unwrap()
+                .any(|entry| entry.unwrap().file_name() == "notes")
+        );
+        assert!(fs::metadata(&skill).unwrap().is_dir());
+        assert!(
+            fs::read_to_string(skill.join("SKILL.md"))
+                .unwrap()
+                .contains("snapshot body")
+        );
+        let updated = "---\nname: notes\ndescription: updated\n---\nnew body\n";
+        fs::write(skill.join("SKILL.md"), updated).unwrap();
+        let live = backing.join(id);
+        assert_eq!(fs::read_to_string(live.join("SKILL.md")).unwrap(), updated);
+        assert_eq!(
+            fs::read_to_string(live.join(target).join("SKILL.md")).unwrap(),
+            snapshot
+        );
+        drop(child);
+        assert!(!is_mounted(&source) && !is_mounted(&backing));
+    }
 }
 
 #[test]
