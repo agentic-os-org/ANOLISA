@@ -405,6 +405,7 @@ export class Task {
     }
   }
   async open(deferAcknowledgement) {
+    this.acknowledged = false;
     if (this.fallback) return;
     this.cwd = await realpath(this.cwd);
     const binding = await this.call({
@@ -436,6 +437,18 @@ export class Task {
       instance_id: this.binding.instance_id,
     });
     this.acknowledgementDeferred = false;
+    this.acknowledged = !this.fallback;
+  }
+  // Check local Scope validity before admitting work without an RPC.
+  _activeScope() {
+    const instance = this.instance;
+    return Boolean(
+      this.acknowledged && !this.acknowledgementDeferred && this.binding &&
+      !this.closed && !this.closing && !this.fallback && !this.connectionError &&
+      instance.state === "ready" && !instance.closed && !instance.detaching &&
+      instance.tasks.has(this) && this.connection &&
+      this.connection === instance.connection && !this.connection.released
+    );
   }
   async invoke(hook, payload, signal = this.signal) {
     try {
@@ -619,6 +632,8 @@ export class Task {
   async close() {
     if (this.closing) return this.closing;
     if (this.closed) return;
+    // A failed release leaves the Scope uncertain. Stop local tool entry too.
+    this.acknowledged = false;
     this.closing = this.release();
     try {
       await this.closing;

@@ -49,7 +49,7 @@ one response on stdout. It is normally launched by the Host, not interactively.
 
 A resident agent can share a process across sessions. The `bind_session`
 operation publishes a stable nonzero u32 slot for each admitted session. The
-Python tool carrier publishes that slot on the native thread executing the tool.
+Python or Node.js tool carrier publishes that slot on the native thread executing the tool.
 Create an owner-controlled directory (mode `0700`) under trusted ancestors and
 use its canonical absolute path. The Provider and SDK must run as its owner.
 
@@ -114,6 +114,63 @@ ownership cannot be re-established. The SDK requires an active slot for entry.
 The native layout and fork/inheritance responsibilities are defined in the
 [ABI header](../../../../../providers/agent-sec-core/include/tid_session_abi.h).
 See the [Python carrier setup](../deployment/python-sdk.md#attribute-native-tool-threads).
+
+### Attribute custom SDK tools
+
+Use an acknowledged SDK Task with `availability: required`. On that Task, emit
+`session.start` with `session_id` and a fresh `session_epoch`. Retain both values
+through `session.end`. Invoke the carrier inside the tool body after adopting
+`tool.before`, using the approved absolute file path. Keep the usual
+`tool.after` handling. The carrier checks local Task validity and the active
+registry row against the workspace, adapter, target, instance and epoch before
+calling the function. A missing or conflicting binding stops entry.
+
+Use trusted application code in the host PID namespace. Set `pin` to the absolute
+path of the writable ABI map and `registry_path` or `registryPath` to the configured
+registry. An active row and a writable map establish identity only. Before
+allowing protected work, the operator must ensure that the matching kernel
+consumer and session policies are active. Keep the Task, session and map alive
+until all tool work and attributed children finish.
+
+```python
+from pathlib import Path
+from aw_sdk.tid_carrier import SessionSlotResolver, TidCarrier
+
+carrier = TidCarrier.from_bpf_pin(pin, SessionSlotResolver(registry_path))
+# Inside an admitted tool
+text = carrier.run_tool(task, session_id, epoch, Path(path).read_text)
+```
+
+For an `async def` tool, await `carrier.run_tool(...)`. Admission occurs on first
+execution. Coroutine steps and the event loop's thread executor reuse the
+Python carrier. This entry point requires an eager result. Close the carrier
+after draining work.
+
+For Node.js, compile the optional addon once from the application directory
+after installing the core npm package. Use a Linux C compiler and matching Node
+headers. Set `NODE_INCLUDE` to the directory containing `node_api.h` if needed.
+
+```bash
+sdk="$(npm root)/@anolisa/aw-sdk/dist"
+cc -shared -fPIC -O2 -I"${NODE_INCLUDE:-/usr/include/node}" \
+  "$sdk/tid-carrier.c" -o "$sdk/tid-carrier.node"
+```
+
+```js
+import { readFileSync } from "node:fs";
+import { TidCarrier } from "@anolisa/aw-sdk/tid-carrier";
+
+const carrier = TidCarrier.fromBpfPin(pin, registryPath);
+// Inside an admitted tool
+const text = carrier.runToolSync(task, sessionId, epoch, () => readFileSync(path, "utf8"));
+```
+
+Use a synchronous leaf function. For `spawn()`, return the child from the
+callback and wait for completion outside it. Child attribution requires kernel
+inheritance. Async functions and generators are rejected. Returning a Promise
+is an error, but work already scheduled cannot be recalled. Do not dispatch
+`fs.promises`, other pool work or remote tools inside this callback. Synchronous
+file operations block the calling event loop.
 
 ## Overlap backend and Agent startup
 

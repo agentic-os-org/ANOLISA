@@ -305,6 +305,8 @@ Descriptor、配置及其父目录须由可信部署方控制。摘要用于发�
 
 ## 通用应用接入
 
+Linux 文件工具和子进程创建的接入方式见[自定义 SDK 工具的线程归属](../providers/sec-core.md#自定义-sdk-工具的线程归属)。
+
 在 `aw.yaml` 中配置名为 `app`、`adapter: sdk` 的目标并保留应用普通 `argv`（应用自行启动，`aw run` 不启动 `adapter: sdk`）：
 
 ```yaml

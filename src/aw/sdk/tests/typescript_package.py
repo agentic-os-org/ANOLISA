@@ -45,14 +45,14 @@ def assert_core_tarball_boundary(artifact: Path) -> None:
         dist/vendor/es-module-lexer/LICENSE dist/vendor/es-module-lexer/lexer.mjs
     """.split()}
     for stem in ("codex-gateway", "codex-worker", "configuration", "pi", "profile-preload",
-                 "profile-source", "qoder", "sources", "task-scope"):
+                 "profile-source", "qoder", "sources", "task-scope", "tid-carrier"):
         expected.update(f"package/dist/{stem}.{ext}" for ext in ("mjs", "d.ts"))
     expected.update("package/dist/" + filename for filename in """
         admission.mjs approval.mjs client.mjs codex-worker-lifecycle.py codex-worker-rpc.mjs
         control.mjs deployment.mjs index.d.ts profile-call.mjs profile-callable.mjs
         profile-connection.mjs profile-eval.mjs profile-loader.mjs profile-patch.mjs
         profile-set.mjs profile-worker.mjs source-helpers.mjs source-mutation.mjs
-        source-profile.mjs transport.mjs
+        source-profile.mjs transport.mjs tid-carrier.c tid_session_abi.h
     """.split())
     assert set(names) == expected, f"unexpected core package contents: {sorted(set(names) ^ expected)}"
 
@@ -136,6 +136,9 @@ def main(binary: str, packages: tuple[Path, Path, Path, Path] | None = None) -> 
         missing_check.write_text(
             """import assert from 'node:assert/strict';
 import { Instance } from '@anolisa/aw-sdk';
+import { TidCarrier } from '@anolisa/aw-sdk/tid-carrier';
+assert.throws(() => TidCarrier.fromBpfPin('/map', '/registry'),
+              { code: 'tid_carrier_native_unavailable' });
 import { startCodexWorker } from '@anolisa/aw-sdk/codex-worker';
 assert.equal(typeof startCodexWorker, 'function');
 import { LanguageSource } from '@anolisa/aw-sdk/sources';

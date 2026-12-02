@@ -365,6 +365,7 @@ class Task:
         self.fallback = connection is None
         self.routes: dict = {"events": {}, "hooks": []}
         self.binding: dict | None = None
+        self._acknowledged = False
         self.closed = False
         self._closing: asyncio.Task | None = None
         self._uncertain_release: tuple[dict, str] | None = None
@@ -396,6 +397,7 @@ class Task:
             raise
 
     async def open(self, *, install: Callable | None = None) -> None:
+        self._acknowledged = False
         if self.fallback:
             return
         self.binding = await self.call(
@@ -416,6 +418,22 @@ class Task:
         if not self.fallback:
             await self.instance.installed(self.routes, install=install)
             await self.call({"method": "acknowledge_scope", "instance_id": instance_id})
+            self._acknowledged = not self.fallback
+
+    def _active_scope(self) -> bool:
+        """Check local Scope validity before admitting work without an RPC."""
+        return bool(
+            self._acknowledged
+            and self.binding
+            and not (self.closed or self._closing or self.fallback or self.connection_error)
+            and not (self.watch and (self.watch.error or self.watch.closed))
+            and self.instance.state == "ready"
+            and not (self.instance.closed or self.instance.detaching)
+            and self in self.instance.tasks
+            and self.connection is not None
+            and self.connection is self.instance.connection
+            and not self.connection.get("released")
+        )
 
     async def watch_scope(
         self,
@@ -635,6 +653,7 @@ class Task:
     async def close(self) -> None:
         if self.closed:
             return
+        self._acknowledged = False
         if self._closing is None:
             self._closing = asyncio.create_task(self._release())
         closing = self._closing

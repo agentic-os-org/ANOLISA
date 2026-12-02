@@ -30,6 +30,9 @@ if name in ('node', 'npm') and sys.argv[1:] == ['--version']:
 elif name == 'npm':
     assert pathlib.Path('candidate-input').read_text() == 'archived'
     pkg = pathlib.Path.cwd().name
+    if pkg == 'typescript':
+        abi = pathlib.Path('../../../../providers/agent-sec-core/include/tid_session_abi.h')
+        assert abi.read_text() == 'archived ABI'
     output = pathlib.Path(sys.argv[sys.argv.index('--pack-destination') + 1])
     tar_name = (
         'anolisa-aw-sdk-0.1.1.tgz'
@@ -331,6 +334,9 @@ class BuildTests(unittest.TestCase):
         self.repo = self.root / "repo"
         self.repo.mkdir()
         (self.repo / "LICENSE").write_text("fixture")
+        header = self.repo / "providers/agent-sec-core/include/tid_session_abi.h"
+        header.parent.mkdir(parents=True)
+        header.write_text("archived ABI")
         for _, _, rel_dir in candidate.SDK_PACKAGES:
             directory = self.repo / rel_dir
             directory.mkdir(parents=True)
@@ -366,6 +372,7 @@ class BuildTests(unittest.TestCase):
             .decode()
             .strip()
         )
+        header.write_text("dirty ABI")
         # Dirty inputs must never reach the fake builders.
         for _, _, rel_dir in candidate.SDK_PACKAGES:
             (self.repo / rel_dir / "candidate-input").write_text("dirty")
