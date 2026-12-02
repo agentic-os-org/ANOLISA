@@ -569,6 +569,10 @@ fn parent_traversal_requires_directory_search_permission() {
             }
         }
     }
+    // Restore search+read permission so TempDir's cleanup (remove_dir_all,
+    // which opens dirs O_RDONLY) can delete `directory` on non-root runs.
+    // Otherwise the final 0o111 mode makes cleanup fail silently and leaks /tmp.
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 #[test]
