@@ -111,6 +111,12 @@ The OpenClaw plugin requires OpenClaw >= 2026.2.13, the first release whose conf
 | `ws-ckpt reload` | Reload daemon configuration |
 | `ws-ckpt daemon [--mount-path ...] [--socket ...] [--log-level ...]` | Start the daemon process |
 
+From the workspace root, `ws-ckpt diff -w . -f snap-001` compares the snapshot
+with the current files. From an immediate child directory, use `-w ..` for the
+same workspace. Both selectors use the CLI process's physical working directory.
+For a guarded check, pass the exact registered path, including any final workspace
+symlink, to `ws-ckpt rollback --guarded --json --check -w <registered_path>`.
+
 New checkpoint IDs must not contain control characters (such as newline or tab).
 Existing snapshots with those IDs remain available for deletion, rollback and diff.
 `list` table output escapes control characters and backslashes in snapshot IDs,

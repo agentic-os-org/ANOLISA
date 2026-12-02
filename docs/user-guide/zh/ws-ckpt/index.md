@@ -110,6 +110,11 @@ OpenClaw 插件要求 OpenClaw >= 2026.2.13；这是 config 写入路径首次�
 | `ws-ckpt reload` | 重载 daemon 配置 |
 | `ws-ckpt daemon [--mount-path ...] [--socket ...] [--log-level ...]` | 启动 daemon 进程 |
 
+在工作区根目录运行 `ws-ckpt diff -w . -f snap-001`，可以比较该快照与当前文件。
+在工作区的直接子目录中，使用 `-w ..` 可指定同一个工作区。两种写法都以 CLI 进程的
+实际工作目录为准。运行 `ws-ckpt rollback --guarded --json --check -w <registered_path>`
+时，请使用完整的注册路径，包括路径末尾用于注册工作区的符号链接。
+
 新建 checkpoint 的 ID 不得包含控制字符（例如换行或制表符）。已有此类 ID 的快照
 仍可删除、回滚或 diff。`list` 表格会转义快照 ID、工作区路径和备注中的控制字符及
 反斜杠；JSON 保留原始字段值，使用 JSON 转义。`status` 表格和命令回执也会转义
