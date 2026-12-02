@@ -133,6 +133,41 @@ fn recursive_predicates_have_a_depth_and_total_node_budget() {
     assert!(policy(&value).validate().is_err());
 }
 
+#[test]
+fn operand_arrays_share_the_total_node_budget() {
+    let mut value = rule();
+    let programs: Vec<Json> = (0..4096)
+        .map(|index| json!(format!("/opt/tool-{index}")))
+        .collect();
+    value["where"] = json!({"program":{"in":programs}});
+    assert!(policy(&value).validate().is_err());
+
+    let mut value = rule();
+    value["action"] = json!("exec");
+    let tokens: Vec<Json> = (0..4096).map(|_| json!("")).collect();
+    value["where"] = json!({"argsPrefix":{"eq":tokens}});
+    assert!(policy(&value).validate().is_err());
+
+    let mut value = rule();
+    let programs: Vec<Json> = (0..4095)
+        .map(|index| json!(format!("/opt/tool-{index}")))
+        .collect();
+    value["where"] = json!({"program":{"in":programs}});
+    policy(&value).validate().unwrap();
+
+    let mut value = rule();
+    value["action"] = json!("exec");
+    value["where"] = json!({"and":[
+        {"argsPrefix":{"eq":["push","--force"]}},
+        {"not":{"cwd":{"in":["/tmp","/workspace"]}}},
+    ]});
+    policy(&value).validate().unwrap();
+
+    let mut value = rule();
+    value["where"] = json!({"or":vec![json!({"operation":{"eq":"delete"}});4000]});
+    policy(&value).validate().unwrap();
+}
+
 fn credential_rule() -> Json {
     json!({"effect":"allow","category":"network","action":"use_credential","target":{
         "type":"http_request","credentialId":"github","scheme":"https",
