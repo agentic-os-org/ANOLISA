@@ -80,7 +80,10 @@ class TestBuildSessionReport:
             _fake_event("after_llm_call", []),
             _fake_event(
                 "after_llm_call",
-                {"request_payload_bytes": "not-a-number", "response_stream_bytes": None},
+                {
+                    "request_payload_bytes": "not-a-number",
+                    "response_stream_bytes": None,
+                },
             ),
             _fake_event(
                 "after_llm_call",
