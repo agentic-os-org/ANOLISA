@@ -736,6 +736,10 @@ impl Tool for McpTool {
         ToolKind::Mcp
     }
 
+    fn mcp_server_name(&self) -> Option<&str> {
+        Some(&self.client.server_name)
+    }
+
     async fn invoke(&self, params: Value, _ctx: &ToolContext) -> Result<ToolResult, String> {
         if self.task_required {
             self.client.call_task_tool(&self.remote_name, params).await

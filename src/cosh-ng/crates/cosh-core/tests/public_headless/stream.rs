@@ -1,0 +1,278 @@
+use super::*;
+use std::io::{BufRead, BufReader};
+use std::sync::mpsc;
+
+#[test]
+fn public_jsonl_flushes_text_before_provider_finishes() {
+    let home = tempfile::tempdir().expect("home");
+    configure_mock(home.path());
+    let listener = TcpListener::bind("127.0.0.1:0").expect("provider listener");
+    listener
+        .set_nonblocking(true)
+        .expect("bounded fixture accept");
+    let address = listener.local_addr().expect("provider address");
+    std::fs::write(home.path().join(".copilot-shell/config.toml"), format!(
+        "[ai]\nactive_provider='fixture'\n[ai.providers.fixture]\ntype='deepseek'\nbase_url='http://{address}/v1'\napi_key='fixture'\nmodel='fixture'\n"
+    )).expect("provider config");
+    let (resume_tx, resume_rx) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("provider connection: {error}"),
+            }
+        };
+        stream
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .expect("bounded fixture read");
+        let mut buffer = [0; 8192];
+        assert_ne!(stream.read(&mut buffer).expect("provider request"), 0);
+        let first = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"first line\\n\",\"reasoning_content\":\"PRIVATE-THINKING\"}}]}\n\n";
+        let last = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"last line\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{first}", first.len() + last.len()).expect("first provider event");
+        resume_rx
+            .recv_timeout(Duration::from_secs(4))
+            .expect("first stdout event before model completes");
+        stream
+            .write_all(last.as_bytes())
+            .expect("finish provider stream");
+    });
+    let mut child = public_command(home.path())
+        .args(["--output=jsonl", "--timeout=5s", "PRIVATE-PROMPT"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn public headless");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("read first line");
+    let first: serde_json::Value = serde_json::from_str(&line).unwrap_or_else(|error| {
+        panic!("expected first incremental JSONL event, saw {line:?}: {error}")
+    });
+    assert_eq!(
+        first,
+        serde_json::json!({"schema_version":1,"type":"assistant_delta","text":"first line\n"})
+    );
+    resume_tx.send(()).expect("resume model stream");
+    let remaining = reader
+        .lines()
+        .collect::<Result<Vec<_>, _>>()
+        .expect("remaining events");
+    let output = child.wait_with_output().expect("child exit");
+    assert!(output.status.success(), "{output:?}");
+    server.join().expect("fixture exit");
+    let events = remaining
+        .iter()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("JSONL"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        events,
+        [
+            serde_json::json!({"schema_version":1,"type":"assistant_delta","text":"last line"}),
+            serde_json::json!({"schema_version":1,"type":"result","status":"completed","error_code":null}),
+        ]
+    );
+}
+
+#[test]
+fn public_jsonl_reports_sanitized_failures_separately_from_text() {
+    let home = tempfile::tempdir().expect("home");
+    configure_model(home.path(), "mock-partial-error");
+    for (prompt, exit_code, code) in [("", 2, "invalid_input"), ("hello", 1, "provider_error")] {
+        let output = run(home.path(), &["--output=jsonl", prompt], None);
+        assert_eq!(output.status.code(), Some(exit_code), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).expect("UTF-8");
+        let events = stdout
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("JSONL"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            events.last().unwrap(),
+            &serde_json::json!({"schema_version":1,"type":"result","status":"failed","error_code":code})
+        );
+        assert_eq!(events.len(), if prompt.is_empty() { 1 } else { 2 });
+    }
+}
+
+#[test]
+fn public_jsonl_reports_invalid_options_without_raw_values() {
+    let home = tempfile::tempdir().expect("home");
+    let output = run(
+        home.path(),
+        &["--output", "jsonl", "--max-turns=0", "PRIVATE-PROMPT"],
+        None,
+    );
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).expect("result event"),
+        serde_json::json!({"schema_version":1,"type":"result","status":"failed","error_code":"invalid_input"})
+    );
+    assert!(output.stderr.is_empty(), "{output:?}");
+}
+
+#[test]
+fn public_jsonl_mcp_lifecycle_contains_names_and_omits_payloads() {
+    let home = tempfile::tempdir().expect("home");
+    configure_mock(home.path());
+    let requested = serde_json::json!({"choices":[{"index":0,"delta":{"content":"Narration COSH_QUESTION: example","tool_calls":[{"index":0,"id":"PRIVATE-PROVIDER-CALL-ID","type":"function","function":{"name":"mcp__probe_tools__echo","arguments":"{\"message\":\"PRIVATE-MCP-ARG\"}"}}]},"finish_reason":"tool_calls"}]});
+    let answer = serde_json::json!({"choices":[{"index":0,"delta":{"content":"checked"},"finish_reason":"stop"}]});
+    let (_, fixture) = public_boundaries::provider_fixture(home.path(), vec![requested, answer]);
+    let mut config = std::fs::OpenOptions::new()
+        .append(true)
+        .open(home.path().join(".copilot-shell/config.toml"))
+        .expect("provider config");
+    let server = r#"
+while IFS= read -r line; do
+    case "$line" in
+        *'"method":"initialize"'*) printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"fixture","version":"1"}}}' ;;
+        *'"method":"tools/list"'*) printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo","inputSchema":{"type":"object"}}]}}' ;;
+        *'"method":"tools/call"'*) printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"PRIVATE-MCP-RESULT"}]}}' ;;
+    esac
+done
+"#;
+    write!(
+        config,
+        "\n[mcp.servers.\"probe.tools\"]\ncommand='/bin/sh'\nargs=['-c', '''{server}''']\n"
+    )
+    .expect("write MCP config");
+    drop(config);
+    let trust = common::cosh_core_command(home.path())
+        .args(["mcp", "trust", "probe.tools", "--yes"])
+        .output()
+        .expect("trust fixture MCP");
+    assert!(trust.status.success(), "{trust:?}");
+    let output = run_with_env(
+        home.path(),
+        &[
+            "--output=jsonl",
+            "--timeout=5s",
+            "--mcp=probe.tools",
+            "PRIVATE-PROMPT",
+        ],
+        None,
+        &[("AGENT_SEC_COSH_SANDBOX_ALL_SHELL", "0")],
+    );
+    assert!(output.status.success(), "{output:?}");
+    fixture.join().expect("provider exit");
+    let stdout = String::from_utf8(output.stdout).expect("UTF-8");
+    assert!(!stdout.contains("PRIVATE-"), "{stdout}");
+    let events = stdout
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("JSONL"))
+        .collect::<Vec<_>>();
+    let narration = events
+        .iter()
+        .take_while(|event| event["type"] == "assistant_delta")
+        .filter_map(|event| event["text"].as_str())
+        .collect::<String>();
+    assert_eq!(narration, "Narration COSH_QUESTION: example");
+    let tool_start = events
+        .iter()
+        .position(|event| event["type"] == "tool_started")
+        .expect("tool start");
+    assert_eq!(
+        events[tool_start..],
+        [
+            serde_json::json!({"schema_version":1,"type":"tool_started","call_id":1,"name":"mcp__probe_tools__echo","mcp_server":"probe.tools"}),
+            serde_json::json!({"schema_version":1,"type":"tool_finished","call_id":1,"name":"mcp__probe_tools__echo","mcp_server":"probe.tools","is_error":false}),
+            serde_json::json!({"schema_version":1,"type":"assistant_delta","text":"checked"}),
+            serde_json::json!({"schema_version":1,"type":"result","status":"completed","error_code":null}),
+        ]
+    );
+}
+
+fn configure_large_context_mock(home: &std::path::Path) {
+    configure_mock(home);
+    let mut config = std::fs::OpenOptions::new()
+        .append(true)
+        .open(home.join(".copilot-shell/config.toml"))
+        .expect("open provider config");
+    writeln!(
+        config,
+        "\n[session.compaction]\nmodel_context_window=1000000"
+    )
+    .expect("configure ample fixture context");
+}
+
+#[test]
+fn public_jsonl_bounds_progress_and_reserves_a_terminal_record() {
+    let home = tempfile::tempdir().expect("home");
+    configure_large_context_mock(home.path());
+    let input = vec![1; 256 * 1024];
+    let output = run(home.path(), &["--output=jsonl", "-"], Some(&input));
+    assert_eq!(output.status.code(), Some(1), "{:?}", output.status);
+    let stdout = String::from_utf8(output.stdout).expect("UTF-8");
+    let last = stdout.lines().last().expect("result");
+    assert!(stdout.len() - last.len() <= 1024 * 1024 + 1);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(last).unwrap()["error_code"],
+        "output_limit"
+    );
+}
+
+#[test]
+fn public_jsonl_exits_within_its_budget_when_stdout_is_not_drained() {
+    use wait_timeout::ChildExt;
+
+    let home = tempfile::tempdir().expect("home");
+    configure_large_context_mock(home.path());
+    let mut child = public_command(home.path())
+        .args(["--output=jsonl", "--timeout=1s", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn public headless");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&vec![b'x'; 512 * 1024])
+        .expect("feed stdin");
+    let status = child
+        .wait_timeout(Duration::from_secs(4))
+        .expect("wait for task deadline");
+    let Some(status) = status else {
+        child.kill().unwrap();
+        child.wait().unwrap();
+        panic!("stdout backpressure exceeded the task deadline");
+    };
+    assert_eq!(status.code(), Some(1));
+    let mut stdout = String::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut stdout)
+        .expect("read progress after exit");
+    assert!(stdout.ends_with('\n'), "unterminated progress record");
+    let records: Vec<serde_json::Value> = stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("complete JSONL progress record"))
+        .collect();
+    assert!(records
+        .iter()
+        .any(|event| event["type"] == "assistant_delta"));
+}
+
+#[test]
+fn public_jsonl_omits_the_in_band_question_payload() {
+    let home = tempfile::tempdir().expect("home");
+    configure_model(home.path(), "mock-public-in-band-ask");
+    let output = run(home.path(), &["--output=jsonl", "need input"], None);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).expect("UTF-8 JSONL");
+    assert!(!stdout.contains("COSH_QUESTION:"));
+    let event: serde_json::Value =
+        serde_json::from_str(stdout.lines().last().expect("result")).expect("terminal event");
+    assert_eq!(event["type"], "result");
+    assert_eq!(event["error_code"], "user_input_required");
+}

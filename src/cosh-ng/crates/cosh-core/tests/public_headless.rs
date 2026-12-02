@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 mod common;
 #[path = "public_headless/boundaries.rs"]
 mod public_boundaries;
+#[path = "public_headless/stream.rs"]
+mod stream;
 
 fn configure_mock(home: &std::path::Path) {
     configure_model(home, "mock-history");
@@ -323,11 +325,25 @@ fn public_prompt_does_not_wait_for_stdin_eof() {
 
 #[test]
 fn public_sigint_does_not_return_success() {
+    let output = interrupt_slow_public_headless("text");
+    assert_ne!(output.status.code(), Some(0), "{output:?}");
+}
+
+#[test]
+fn public_jsonl_sigint_returns_terminal_status_on_a_healthy_pipe() {
+    let output = interrupt_slow_public_headless("jsonl");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let event: serde_json::Value = serde_json::from_slice(&output.stdout).expect("terminal event");
+    assert_eq!(event["type"], "result");
+    assert_eq!(event["error_code"], "cancelled");
+}
+
+fn interrupt_slow_public_headless(format: &str) -> Output {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind slow provider");
     let address = listener.local_addr().expect("provider address");
     let (connected_tx, connected_rx) = std::sync::mpsc::channel();
     let server = std::thread::spawn(move || {
-        let _ = listener.accept();
+        let (_connection, _) = listener.accept().expect("accept slow provider request");
         connected_tx.send(()).expect("report provider connection");
         std::thread::sleep(Duration::from_secs(2));
     });
@@ -341,7 +357,7 @@ fn public_sigint_does_not_return_success() {
     )
     .expect("write slow provider config");
     let child = public_command(home.path())
-        .args(["--timeout=20s", "hello"])
+        .args(["--output", format, "--timeout=20s", "hello"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -357,8 +373,8 @@ fn public_sigint_does_not_return_success() {
     .expect("send SIGINT");
     let output = child.wait_with_output().expect("collect interrupted run");
 
-    assert_ne!(output.status.code(), Some(0), "{output:?}");
     server.join().expect("slow provider thread");
+    output
 }
 
 #[test]

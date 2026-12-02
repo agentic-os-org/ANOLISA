@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use wait_timeout::ChildExt;
 
-fn provider_fixture(
+pub(super) fn provider_fixture(
     home: &Path,
     replies: Vec<serde_json::Value>,
 ) -> (
@@ -662,7 +662,7 @@ fn legacy_mock_models_do_not_activate_public_tool_fixtures() {
 
 #[test]
 fn public_slow_reader_and_broken_pipe_preserve_transport_contract() {
-    for format in ["text", "json"] {
+    for format in ["text", "json", "jsonl"] {
         let home = tempfile::tempdir().expect("home");
         configure_mock(home.path());
         let (requests, worker) = provider_fixture(
@@ -709,6 +709,22 @@ fn public_slow_reader_and_broken_pipe_preserve_transport_contract() {
                     .as_str()
                     .expect("answer")
                     .len(),
+                128 * 1024
+            );
+        } else if format == "jsonl" {
+            let stdout = std::str::from_utf8(&bytes).expect("UTF-8 JSONL");
+            assert!(stdout.ends_with('\n'));
+            let records: Vec<serde_json::Value> = stdout
+                .lines()
+                .map(|line| serde_json::from_str(line).expect("complete progress record"))
+                .collect();
+            assert_eq!(records.last().expect("result")["status"], "completed");
+            assert_eq!(
+                records
+                    .iter()
+                    .filter_map(|record| record["text"].as_str())
+                    .map(str::len)
+                    .sum::<usize>(),
                 128 * 1024
             );
         } else {

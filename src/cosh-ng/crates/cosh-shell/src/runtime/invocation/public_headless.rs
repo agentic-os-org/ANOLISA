@@ -117,7 +117,7 @@ const PUBLIC_HEADLESS_HELP: &str = concat!(
     "Usage: cosh --headless [OPTIONS] PROMPT\n",
     "       cosh --headless [OPTIONS] -\n\n",
     "Options:\n",
-    "  --output text|json       Final result format (default: text)\n",
+    "  --output text|json|jsonl  Output format, jsonl streams events (default: text)\n",
     "  --workspace PATH         Existing workspace for authorized tools\n",
     "  --file-tools MODE        none, read, or write (default: none)\n",
     "  --exec=host              Allow model-selected commands as the calling user\n",
