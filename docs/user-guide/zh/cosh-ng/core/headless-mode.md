@@ -19,6 +19,23 @@
 Cosh 可以用实例身份调用模型。配置了 `auth_source = "ecs_identity"` 的 Provider
 也会检查实例资格和自动接入偏好。参见 [ECS 免配置接入](providers.md#ecs-免配置接入)。
 
+### 使用 Skills
+
+用 `--skill NAME` 指定已安装的 [Skill](skills.md)，每个 Skill 传一次参数。
+Cosh 在首次模型请求前加载点名的说明。用户安装的同名 Skill 优先于系统安装的
+版本，`skills.system_paths` 排在标准系统目录之后。公开模式跳过项目 Skill、
+自定义搜索目录和 Extension 提供的 Skill。
+
+```bash
+cosh --headless --skill service-health --skill incident-summary \
+  --output json - < prompt.txt
+```
+
+Skill 提供工作流说明。MCP、文件和宿主命令工具仍由各自的参数授权。
+Skill 缺失、已禁用，或 Skill 状态文件不可读、无效时，任务在联系模型或 MCP
+服务前返回 `skill_unavailable`。
+Skill 文件须位于安装根目录内且最多 1 MiB。选中的 Skill 渲染后合计最多 100,000 字节。
+
 ### 不需要执行命令
 
 默认不授予任何工具，适合问答、总结和方案设计：
@@ -123,7 +140,7 @@ CI 应独立运行该检查。
 SIGKILL 和主动脱离受监督组的进程不在此保证内。
 `--max-turns` 接受 1–50，默认 12。每次任务另有固定的累计 30 次工具调用预算。
 
-公开模式不发现或启动项目运行配置、Skills、Hooks、MCP 和 Extensions，
+公开模式不发现或启动项目运行配置、Hooks、MCP 和 Extensions，
 也不写可恢复 transcript。它使用受信用户／系统 Provider 配置，不进入
 交互登录；凭据来自配置或环境变量，非交互脚本不会自动加载 `.zshrc`
 等 shell 启动文件。管理员可在受保护的 `/etc/copilot-shell/config.toml` 设置

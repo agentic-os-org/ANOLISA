@@ -369,12 +369,16 @@ impl CoshCore {
 
     fn build_system_prompt(&self, skill_summaries: &[(String, String)]) -> String {
         if self.execution_profile.is_public_headless() {
-            ContextBuilder::build_system_prompt_without_context(
+            let mut prompt = ContextBuilder::build_system_prompt_without_context(
                 &self.cwd(),
                 &self.tool_names(),
                 self.config.agent.approval_mode.label(),
                 self.config.ai.output_language.as_deref(),
-            )
+            );
+            if let Some(public) = &self.public {
+                public.append_skill_context(&mut prompt);
+            }
+            prompt
         } else {
             ContextBuilder::build_system_prompt_with_extensions(
                 &self.cwd(),
