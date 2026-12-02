@@ -249,6 +249,38 @@ class TestExtractVerdict:
         assert verdict == "DENY"
         assert reason == "malicious"
 
+    def test_markdown_wrapped_nested_deny(self) -> None:
+        content = (
+            '```json\n{"verdict": "DENY", "reason": "blocked spoof",'
+            ' "details": {"rule": "C"}}\n```'
+        )
+        verdict, reason = _extract_verdict(content)
+        assert verdict == "DENY"
+        assert reason == "blocked spoof"
+
+    def test_markdown_wrapped_nested_pass(self) -> None:
+        content = (
+            '```json\n{"verdict": "PASS", "reason": "no rule matched",'
+            ' "counts": {"a": 1}}\n```'
+        )
+        verdict, reason = _extract_verdict(content)
+        assert verdict == "PASS"
+        assert reason == "no rule matched"
+
+    def test_markdown_wrapped_nested_pass_reason_mentions_deny(self) -> None:
+        content = (
+            '```json\n{"verdict": "PASS", "reason": "not a DENY case",'
+            ' "counts": {"a": 1}}\n```'
+        )
+        verdict, reason = _extract_verdict(content)
+        assert verdict == "PASS"
+        assert reason == "not a DENY case"
+
+    def test_outer_verdict_wins_over_nested_fragment(self) -> None:
+        content = '{"verdict": "DENY", "reason": "x", "details": {"verdict": "PASS"}}'
+        verdict, reason = _extract_verdict(content)
+        assert verdict == "DENY"
+
     def test_empty_string(self) -> None:
         verdict, reason = _extract_verdict("")
         assert verdict is None
