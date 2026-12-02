@@ -967,7 +967,9 @@ V2 顶层 OTel 信封及第 13 节独立预算（请求业务 4 MiB + 传播 32 
 HMAC/notify 单独在适配层保留，不扩大通用解析器接受字段。
 
 `params.command` 为封闭枚举：init/check/analyze/scan/certify/status/audit/list-scanners/
-decide/show/export/activate/rotate-keys。未知 command、未知字段和伪造 uid/ioDir 拒绝解析。
+decide/show/export/activate/backups/rotate-keys。未知 command、未知字段和伪造 uid/ioDir 拒绝解析。
+`backups` 列出保留的回滚备份，仅删除 `remove` 中逐个给出的 `rollback-<64 hex>` 名称，
+拒绝活跃恢复意图引用的副本；不提供按数量或时间的自动清理。
 每个方法按内核 peer credentials 鉴别本地用户；换钥和 forceKeys 进一步要求 UID 0，PAP 的
 policy-admin-uid 不赋予换钥权限。正常用户可操作全部受管 Skill，用户隔离留在领域配置 TODO。
 

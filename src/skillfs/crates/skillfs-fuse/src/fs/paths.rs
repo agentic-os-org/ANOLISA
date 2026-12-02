@@ -449,8 +449,8 @@ impl SkillFs {
     /// lifecycle roots (S3), installer staging roots (I2),
     /// activation-hidden skills (D1.1), and dot-prefixed directories the
     /// store loader skips (they are never managed Skills). Only skill-shaped
-    /// leaves are gated by activation — plain files and category directories
-    /// are passthrough content and stay visible.
+    /// leaves are gated by activation. The directory callbacks separately
+    /// filter entries that are unreachable in the current mount mode.
     pub(super) fn hermes_root_entry_is_hidden(
         &self,
         name: &str,

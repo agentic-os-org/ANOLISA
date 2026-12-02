@@ -1332,6 +1332,10 @@
       "target": "aw-adapter/lib/aw_adapter",
       "test": "adapters::pi::tests::lifecycle_observes_the_native_turn_reason_without_a_tool"
     },
+    "openclaw-input-submit": {
+      "target": "aw-cli/test/openclaw",
+      "test": "plugin_node_contract_tests_pass"
+    },
     "openclaw-lifecycle-hooks": {
       "target": "aw-adapter/lib/aw_adapter",
       "test": "adapters::openclaw::tests::lifecycle_callbacks_keep_session_and_end_reason"
@@ -1641,6 +1645,14 @@
         "session.end": {
           "observe": [
             "openclaw-lifecycle-hooks"
+          ]
+        },
+        "input.submit": {
+          "observe": [
+            "openclaw-input-submit"
+          ],
+          "block": [
+            "openclaw-input-submit"
           ]
         }
       },

@@ -10,7 +10,7 @@ use super::super::SkillFs;
 use super::super::paths::FlatLiveDirKind;
 use super::super::read_resolution::ReadResolution;
 use crate::attr::{dir_entry_file_type, filetype_from_mode};
-use crate::path::{PathType, is_skill_discover_path};
+use crate::path::{PathType, is_hermes_management_path, is_skill_discover_path};
 use crate::security::{
     SKILL_META_DIR, inbox::INBOX_DIR_NAME, lifecycle::is_reserved_lifecycle_name,
 };
@@ -23,6 +23,29 @@ fn named_entry(entry: std::fs::DirEntry) -> Option<(std::fs::DirEntry, String)> 
 }
 
 impl SkillFs {
+    fn hermes_root_entry(
+        &self,
+        entry: std::fs::DirEntry,
+        name: String,
+    ) -> Option<(u64, FileType, String)> {
+        if entry.file_type().is_ok_and(|kind| kind.is_symlink())
+            || self.hermes_root_entry_is_hidden(&name, &entry.path())
+            || self.is_staging_skill_root(&name)
+        {
+            return None;
+        }
+
+        let kind = dir_entry_file_type(&entry);
+        // Normal mounts resolve ordinary root names as directories. The
+        // management paths retain passthrough in both mount modes.
+        if !self.in_place && kind != FileType::Directory && !is_hermes_management_path(&name) {
+            return None;
+        }
+
+        let entry_ino = self.inodes.readdir_ino(&self.skill_inode_path(&name));
+        Some((entry_ino, kind, name))
+    }
+
     /// Names actually enumerated under the flat /skills directory. A secondary
     /// skill can still be addressed directly even when absent from this list.
     pub(in crate::fs) fn listed_skill_names(&self, sorted: bool) -> Vec<String> {
@@ -96,32 +119,12 @@ impl SkillFs {
                     (FUSE_ROOT_ID, FileType::Directory, "..".to_string()),
                 ];
                 if let Ok(dir_iter) = std::fs::read_dir(self.source_base()) {
-                    for (entry, name) in dir_iter.flatten().filter_map(named_entry) {
-                        if entry
-                            .file_type()
-                            .is_ok_and(|file_type| file_type.is_symlink())
-                        {
-                            continue;
-                        }
-                        // The ordinary view hides the same top-level entries
-                        // the flat `/skills` listing hides (S3 reserved roots,
-                        // I2 staging roots, D1.1 hidden skills).
-                        if self.hermes_root_entry_is_hidden(&name, &entry.path()) {
-                            continue;
-                        }
-                        // I2/H3: top-level staging roots are installer-private
-                        // workspaces; hide them from the root listing exactly
-                        // as the flat layout hides them from /skills and the
-                        // Hermes CategoryDir branch hides them inside a
-                        // category.
-                        if self.is_staging_skill_root(&name) {
-                            continue;
-                        }
-                        let kind = dir_entry_file_type(&entry);
-                        let entry_path = self.skill_inode_path(&name);
-                        let entry_ino = self.inodes.readdir_ino(&entry_path);
-                        entries.push((entry_ino, kind, name));
-                    }
+                    entries.extend(
+                        dir_iter
+                            .flatten()
+                            .filter_map(named_entry)
+                            .filter_map(|(entry, name)| self.hermes_root_entry(entry, name)),
+                    );
                 }
                 if self.in_place {
                     let inbox_ino = self
@@ -782,32 +785,12 @@ impl SkillFs {
                     Ok(dir_iter) => {
                         let mut phys_entries: Vec<_> = dir_iter.flatten().collect();
                         phys_entries.sort_by_key(|e| e.file_name());
-                        for (entry, name) in phys_entries.into_iter().filter_map(named_entry) {
-                            if entry
-                                .file_type()
-                                .is_ok_and(|file_type| file_type.is_symlink())
-                            {
-                                continue;
-                            }
-                            // The ordinary view hides the same top-level
-                            // entries the flat `/skills` listing hides (S3
-                            // reserved roots, I2 staging roots, D1.1 hidden
-                            // skills).
-                            if self.hermes_root_entry_is_hidden(&name, &entry.path()) {
-                                continue;
-                            }
-                            // I2/H3: top-level staging roots are hidden from
-                            // the opendir snapshot too (the readdir branch
-                            // filters them; a snapshot taken at opendir must
-                            // not leak them either).
-                            if self.is_staging_skill_root(&name) {
-                                continue;
-                            }
-                            let kind = dir_entry_file_type(&entry);
-                            let entry_path = self.skill_inode_path(&name);
-                            let entry_ino = self.inodes.readdir_ino(&entry_path);
-                            entries.push((entry_ino, kind, name));
-                        }
+                        entries.extend(
+                            phys_entries
+                                .into_iter()
+                                .filter_map(named_entry)
+                                .filter_map(|(entry, name)| self.hermes_root_entry(entry, name)),
+                        );
                         std::fs::File::open(self.source_base()).ok()
                     }
                     Err(e) => return reply.error(errno(&e)),

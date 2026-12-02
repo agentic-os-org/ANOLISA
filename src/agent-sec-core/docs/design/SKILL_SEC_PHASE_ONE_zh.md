@@ -364,7 +364,7 @@ root 创建任意目标父目录，不跟随符号链接，也不截断已有目
 
 ## 第四批 Activation 边界
 
-Service 已提供 `decide`、`clear_decision`、`show`、`activate` 和 `rollback`；scan/certify
+Service 已提供 `decide`、`clear_decision`、`show`、`activate`、`rollback` 和 `backups`；scan/certify
 在释放同一 Skill 写锁前发布激活。`allow`、`always_allow`、`block`、`rollback` 保留 V1
 选择规则，只有 `always_allow` 继承到新的内容版本。`active` 导出已选择的可信快照。
 `show` 只读，分别呈现 latest/active、源目录一致性、findings 和有长度限制的审核说明。
@@ -379,7 +379,9 @@ Service 已提供 `decide`、`clear_decision`、`show`、`activate` 和 `rollbac
 备份保留嵌套 metadata 目录及符号链接文本而不跟随目标；特殊文件或超限目录在替换前报错。签名快照仍排除符号链接
 和特权执行位。仅准备完成的意图不会覆盖后来的用户修改；开始替换后，匹配的签名版本提交前
 失败会恢复备份，提交后则由 reconcile 修复 latest，不撤销已提交版本。恢复校验备份摘要和链接
-文本，拒绝损坏备份；备份保留供显式检查。启动 reconcile 也会在快照有效时修复已认证版本与
+文本，拒绝损坏备份。备份保留到操作者显式清理：`backups` 列出保留副本，仅删除 `--remove`
+指定的确切 `rollback-<64 hex>` 名称，并拒绝删除活跃恢复意图引用的副本；不存在按数量或
+时间自动删除的策略。启动 reconcile 也会在快照有效时修复已认证版本与
 latest 的分裂，清理遗留内部临时项并重新发布。不引入自动历史清理策略或通用事务引擎。
 
 `tests/reference_activation.py` 冻结十二组带源码哈希的 V1 流程。Rust 对照选择结果、人工决策、
@@ -396,7 +398,7 @@ latest 的分裂，清理遗留内部临时项并重新发布。不引入自动�
 CLI 调用者自身权限执行。
 
 支持 `init`、`check`、`analyze`、`scan`、`certify`、`status`、`audit`、`list-scanners`、`decide`、
-`show`、`export`，以及发布重试命令 `activate`。`init --no-baseline` 只建密钥；
+`show`、`export`、发布重试命令 `activate`，以及显式回滚备份清理命令 `backups`。`init --no-baseline` 只建密钥；
 `init --force-keys` 与 `rotate-keys` 在 CLI 发现和服务端根目录解析前返回不支持错误，RPC 返回
 `NotImplementedError`、退出码 1。旧 `init-keys` 和用户口令 `--passphrase`
 不属于系统密钥接口。`scan/certify` 可首次创建缺失密钥，但不会替换损坏密钥。`check` 的

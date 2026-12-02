@@ -335,4 +335,60 @@ mod tests {
         };
         assert!(pair.response.body_string().contains("ok"));
     }
+
+    #[test]
+    fn raw_retention_keepalive_stacked_stream_completes_on_json_terminator() {
+        use std::io::Write;
+
+        let mut http = HttpConnectionAggregator::new();
+        http.set_compact_sse(false);
+        let mut req = post_request(10, 1);
+        req.path = "/v1/responses".into();
+        http.process_request(req);
+
+        // Stacked content-encoding routes through `SseStream` with `retain_raw_events()`
+        // even when `compact_sse` is false; omitting chunked framing and Content-Length
+        // simulates a keep-alive stream whose completion depends on JSON terminator detection.
+        let resp = ParsedResponse {
+            version: 11,
+            status_code: 200,
+            reason: "OK".into(),
+            headers: HashMap::from([
+                ("content-type".into(), "text/event-stream".into()),
+                ("content-encoding".into(), "gzip, identity".into()),
+            ]),
+            body_offset: 0,
+            body_len: 0,
+            source_event: ssl_event(10, 0, 1_500, b""),
+        };
+        assert!(http.process_response(resp).is_none());
+
+        let gzip_member = |bytes: &[u8]| {
+            let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            enc.write_all(bytes).unwrap();
+            enc.finish().unwrap()
+        };
+
+        let delta = gzip_member(
+            b"data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"item_id\":\"msg_1\",\"delta\":\"hello\"}\n\n",
+        );
+        let delta_ev = ssl_event(10, 0, 2_000, &delta);
+        assert!(http.accepts_compact_sse_bytes(&delta_ev));
+        assert!(http.process_raw_body_data(&delta_ev).is_none());
+
+        let completed = gzip_member(
+            b"data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"instructions\":\"keep-raw\"}}\n\n",
+        );
+        let done_ev = ssl_event(10, 0, 2_500, &completed);
+        let Some(AggregatedResult::SseComplete(pair)) = http.process_raw_body_data(&done_ev) else {
+            panic!("raw-retention keep-alive stream must complete on response.completed");
+        };
+        assert_eq!(pair.response.captured_sse_event_count, Some(2));
+        let body = pair.response.body_string();
+        assert!(body.contains("hello"), "body should retain delta: {body}");
+        assert!(
+            body.contains("\"instructions\":\"keep-raw\""),
+            "raw retention must preserve response echo fields unpruned: {body}"
+        );
+    }
 }
