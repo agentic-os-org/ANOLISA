@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.v2.automatic import file_rule, wait_scope, wait_withdrawn, withdraw
 from tests.v2.e2e.conftest import (
     _POLL_INTERVAL,
     _SOCKET_WAIT_SECONDS,
@@ -26,37 +27,15 @@ def test_gateway_opt_out_keeps_file_policy_and_refuses_credential_work(
     assert json.loads(unavailable.stderr)["error"]["code"] == "unavailable"
 
     template = tmp_path / "file.cedar"
-    template.write_text(
-        'forbid(principal, action == SecCore::Action::"file.write", resource)\n'
-        'when { context.input.operation == SecCore::WriteOperation::"delete"\n'
-        '  && resource.path == "/workspace/important" };\n'
-    )
+    template.write_text(file_rule("/workspace/important"))
     policy = daemon.request(
         "policy", "create", "--name", "without-gateway", "--file", str(template)
     )
-    scope = daemon.request(
-        "scope",
-        "create",
-        "--executable",
-        str(tmp_path / "never-executed"),
-        "--policy-id",
-        policy["policyId"],
-        "--policy-revision",
-        str(policy["revision"]),
-    )
+    scope = wait_scope(daemon.request, policy)
     assert daemon.request("scope", "get", "--scope-id", scope["scopeId"]) == scope
-    assert scope["policySnapshots"] == [policy]
-    assert daemon.request("scope", "delete", "--scope-id", scope["scopeId"])[
-        "completed"
-    ]
-    daemon.request(
-        "policy",
-        "delete",
-        "--policy-id",
-        policy["policyId"],
-        "--revision",
-        str(policy["revision"]),
-    )
+    assert scope["policySnapshots"][0]["template"] == policy["template"]
+    withdraw(daemon.request, policy)
+    wait_withdrawn(daemon.request, scope["scopeId"])
 
     credential_template = (
         Path(__file__).resolve().parents[3]

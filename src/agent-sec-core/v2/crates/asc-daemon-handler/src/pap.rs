@@ -5,9 +5,8 @@ use std::sync::Arc;
 use asc_daemon_core::{PolicyAdministration, PolicyAdministrationError, Principal, ResourcePage};
 use asc_daemon_protocol::method::{BindingMethod, PapMethod, PolicyMethod, ScopeMethod};
 use asc_daemon_protocol::{
-    CreatePolicyParams, CreateScopeParams, DaemonResponse, ListParams, ListResult,
-    MAX_DAEMON_ERROR_MESSAGE_BYTES, RequestId, ResourceParams, RevisionParams, UpdatePolicyParams,
-    error_code,
+    CreatePolicyParams, DaemonResponse, ListParams, ListResult, MAX_DAEMON_ERROR_MESSAGE_BYTES,
+    RequestId, ResourceParams, RevisionParams, UpdatePolicyParams, error_code,
 };
 
 const INVALID_PARAMETER_MESSAGE: &str = "request parameters are invalid";
@@ -108,19 +107,6 @@ fn dispatch_scope(
     principal: &Principal,
 ) -> Result<serde_json::Value, PapDispatchError> {
     match method {
-        ScopeMethod::Create => {
-            let input: CreateScopeParams = decode(params)?;
-            encode(application.create_scope_assignment(
-                principal,
-                &input.selector,
-                &input.policy_templates,
-                input.owner_uid,
-            )?)
-        }
-        ScopeMethod::Retry => {
-            let input: ResourceParams = decode(params)?;
-            encode(application.retry_scope(principal, &input.id)?)
-        }
         ScopeMethod::Get => {
             let input: ResourceParams = decode(params)?;
             encode(application.get_scope(principal, &input.id)?)
@@ -128,10 +114,6 @@ fn dispatch_scope(
         ScopeMethod::List => {
             let input: ListParams = decode(params)?;
             encode_page(application.list_scopes(principal, input.limit, input.offset)?)
-        }
-        ScopeMethod::Delete => {
-            let input: ResourceParams = decode(params)?;
-            encode(application.delete_scope(principal, &input.id)?)
         }
     }
 }

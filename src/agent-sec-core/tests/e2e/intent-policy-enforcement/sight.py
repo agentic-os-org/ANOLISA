@@ -1,4 +1,4 @@
-"""验证按 PID 绑定进程后的 AgentSight / ActPlane 文件保护。"""
+"""验证自动绑定进程后的 AgentSight / ActPlane 文件保护。"""
 
 import json
 import subprocess
@@ -102,13 +102,16 @@ def check_violation(policy: str, binding: str, case: str, start_ns: int) -> dict
     )
 
 
-def scope_for(policy: str, cleanup: ExitStack, *selector: str) -> str:
-    scope = cli(
-        "scope", "create", *selector, "--policy-id", policy, "--policy-revision", "1"
-    )["scopeId"]
-    print(f"  Scope {scope} for {policy}", flush=True)
-    cleanup.callback(cli, "scope", "delete", "--scope-id", scope)
-    return scope
+def scope_for(policy: str) -> str:
+    for _ in range(30):
+        details = cli("policy", "get", "--policy-id", policy, "--revision", "1")
+        for item in details.get("automaticDiagnostics", []):
+            if item.get("backend") == "actPlane" and item.get("scopeId"):
+                return item["scopeId"]
+        time.sleep(1)
+    raise RuntimeError(
+        f"No automatic ActPlane Scope for {policy}: {details.get('automaticDiagnostics')}"
+    )
 
 
 def ready(scope: str, policy: str, pid: int) -> str:
@@ -155,6 +158,7 @@ import errno
 import sys
 from pathlib import Path
 
+Path("/proc/self/comm").write_text("cosh")
 if sys.stdin.readline() != "ready\\n":
     sys.exit(2)
 if not Path("project/source-guard.txt").read_bytes():
@@ -174,7 +178,7 @@ for operation in (Path("releases/previous.zip").unlink, Path("project/deploy.env
 
 
 def start_actplane(row: Path, account) -> subprocess.Popen:
-    # The ordinary user's probe waits for its exact PID binding to become READY.
+    # Confirm discovery of this exact probe before releasing its first file operation.
     return subprocess.Popen(
         [sys.executable, "-I", "-c", ACTPLANE_PROBE],
         stdin=subprocess.PIPE,
@@ -194,7 +198,7 @@ def exercise(work: PolicyRun, cleanup):
     section("ActPlane 探针与 Binding")
     with start_actplane(work.row, work.account) as process:
         try:
-            scope = scope_for(work.policy, cleanup, "--pid", str(process.pid))
+            scope = scope_for(work.policy)
             binding = ready(scope, work.policy, process.pid)
             with checking("ActPlane 文件操作探针"):
                 print(

@@ -1,9 +1,7 @@
 //! One-step credential injection from a packaged built-in Cedar template.
 //!
-//! The command composes the existing manual steps (fake generation, template
-//! instantiation, `policy create`, `scope create`) and never enables the gateway.
-//! The packaged template is read-only input: it is rendered in memory with
-//! per-run token paths and never written back.
+//! PAP derives Gateway assignments from the rendered Agent type and owner UID.
+//! The packaged template supplies the HTTP grants and stays read-only.
 
 use std::fs::File;
 use std::io::{self, Read as _, Write};
@@ -15,14 +13,14 @@ use asc_credential_store::{
     write_owner_file,
 };
 use asc_daemon_protocol::method::{
-    GATEWAY_CA, GATEWAY_STATUS, POLICY_BINDINGS_LIST, POLICY_SCOPES_CREATE, POLICY_SCOPES_LIST,
-    POLICY_TEMPLATES_CREATE,
+    GATEWAY_CA, GATEWAY_STATUS, POLICY_BINDINGS_LIST, POLICY_TEMPLATES_CREATE,
+    POLICY_TEMPLATES_LIST,
 };
-use asc_daemon_protocol::{CreatePolicyParams, CreateScopeParams, DaemonResponse, ListParams};
+use asc_daemon_protocol::{CreatePolicyParams, DaemonResponse, ListParams};
 use asc_foundation_types::{ResourceId, Revision};
 use asc_policy_types::authoring::PolicySource;
 use asc_policy_types::cedar::CedarPolicySource;
-use asc_policy_types::scope::{PolicyReference, ProcessMatcher, ScopeSelector};
+use asc_policy_types::target::Failure;
 use clap::{Args, ValueEnum};
 use serde_json::{Value, json};
 
@@ -64,15 +62,16 @@ pub(crate) struct InjectCredentialCommand {
     real_token_file: PathBuf,
     #[command(flatten)]
     owner: Owner,
-    #[command(flatten)]
-    selector: Selector,
+    /// Agent type registered in the daemon's process mapping.
+    #[arg(long)]
+    agent_type: String,
     /// Existing fake token file to use instead of generating one.
     #[arg(long)]
     fake_token_file: Option<PathBuf>,
     /// Directory receiving the generated fake [default: ~OWNER/.config/agent-sec/gateway].
     #[arg(long, conflicts_with = "fake_token_file")]
     output_dir: Option<PathBuf>,
-    /// Seconds to wait for every Binding of the new Scope to become READY (0: no wait).
+    /// Seconds to wait for this Policy revision to serve a ready Gateway Binding (0: no wait).
     #[arg(long, default_value_t = 0)]
     wait_seconds: u32,
     /// Validate the template and print the plan; read no token and contact no daemon.
@@ -89,38 +88,6 @@ struct Owner {
     /// UID of the Agent process owner (not 0).
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     owner_uid: Option<u32>,
-}
-
-#[derive(Debug, Args)]
-#[group(required = true, multiple = false)]
-struct Selector {
-    /// Exact normalized absolute executable path of the Agent.
-    #[arg(long)]
-    executable: Option<String>,
-    /// Exact kernel process name (comm) of the Agent.
-    #[arg(long)]
-    process_name: Option<String>,
-    /// Exact normalized absolute path equal to one whole /proc/PID/cmdline argument.
-    #[arg(long, value_name = "PATH")]
-    cmdline_arg: Option<String>,
-}
-
-impl Selector {
-    fn value(&self) -> ScopeSelector {
-        let matcher = match (&self.executable, &self.process_name, &self.cmdline_arg) {
-            (Some(executable), None, None) => ProcessMatcher::Executable {
-                executable: executable.clone(),
-            },
-            (None, Some(name), None) => ProcessMatcher::Name {
-                process_name: name.clone(),
-            },
-            (None, None, Some(path)) => ProcessMatcher::CmdlineArg {
-                cmdline_arg: path.clone(),
-            },
-            _ => unreachable!("clap requires exactly one selector; fields are private"),
-        };
-        ScopeSelector::Process { matcher }
-    }
 }
 
 struct ResolvedOwner {
@@ -146,7 +113,6 @@ impl Drop for Staging {
 /// Inputs resolved before any token read or daemon request.
 struct Plan {
     owner: ResolvedOwner,
-    selector: ScopeSelector,
     id: String,
     policy_name: String,
     staging: PathBuf,
@@ -159,8 +125,7 @@ struct Created {
     policy: Value,
     policy_id: ResourceId,
     revision: Revision,
-    scope_id: ResourceId,
-    teardown: [String; 2],
+    teardown: String,
 }
 
 impl InjectCredentialCommand {
@@ -182,7 +147,7 @@ impl InjectCredentialCommand {
                 "template": self.template_path(),
                 "ownerUid": plan.owner.uid,
                 "policyName": plan.policy_name,
-                "selector": plan.selector,
+                "agentType": self.agent_type,
                 "fakeTokenFile": plan.delivered,
                 "rules": rule_count(&plan.rendered),
             });
@@ -200,19 +165,15 @@ impl InjectCredentialCommand {
         };
         validate_pair(real.expose(), &fake).map_err(io::Error::other)?;
         let _lock = lock_root_directory(Path::new(STAGING_ROOT)).map_err(io::Error::other)?;
-        self.reject_duplicate(socket, timeout, plan.owner.uid, &plan.selector)?;
+        self.reject_duplicate(socket, timeout, plan.owner.uid)?;
         let created = create(socket, timeout, &plan, &real, &fake)?;
-        let (bindings, waited) = if self.wait_seconds == 0 {
-            (Value::Null, Ok(()))
-        } else {
-            wait_bindings(
-                socket,
-                timeout,
-                &created.scope_id,
-                Duration::from_secs(u64::from(self.wait_seconds)),
-            )
-        };
-        let result = self.report(socket, timeout, &plan, &created, &bindings);
+        let (deployment, waited) = observe_deployment(
+            socket,
+            timeout,
+            &created,
+            Duration::from_secs(u64::from(self.wait_seconds)),
+        );
+        let result = self.report(socket, timeout, &plan, &created, &deployment);
         if self.fake_token_file.is_none() {
             deliver_fake(
                 plan.delivered.parent().unwrap_or(Path::new("/")),
@@ -233,10 +194,7 @@ impl InjectCredentialCommand {
     }
 
     fn plan(&self) -> io::Result<Plan> {
-        use asc_policy_types::Validate as _;
         let owner = self.resolve_owner()?;
-        let selector = self.selector.value();
-        selector.validate().map_err(io::Error::other)?;
         let template = self.template()?;
         let id = random_id()?;
         let staging = Path::new(STAGING_ROOT).join(&id);
@@ -245,12 +203,19 @@ impl InjectCredentialCommand {
             None => self.output_dir(&owner)?.join(fake_name(self.builtin, &id)),
         };
         // Validates the template structure before any token or daemon access.
-        let rendered = render(&template, &staging.join("real"), &staging.join("fake"))?;
+        let rendered = render(
+            &template,
+            &staging.join("real"),
+            &staging.join("fake"),
+            &self.agent_type,
+            owner.uid,
+        )?;
+        let policy_name = format!("{}/{id}", self.policy_prefix(owner.uid));
+        asc_policy_types::policy::validate_policy_name(&policy_name).map_err(failure)?;
         Ok(Plan {
-            policy_name: format!("{POLICY_PREFIX}/{}/{}/{id}", self.builtin.name(), owner.uid),
-            selector,
             owner,
             id,
+            policy_name,
             staging,
             delivered,
             rendered,
@@ -264,9 +229,9 @@ impl InjectCredentialCommand {
         timeout: Duration,
         plan: &Plan,
         created: &Created,
-        bindings: &Value,
+        deployment: &Deployment,
     ) -> Value {
-        let status = call(socket, timeout, GATEWAY_STATUS, &json!({})).unwrap_or(Value::Null);
+        let status = &deployment.gateway;
         let enabled = status["enabled"].as_bool().unwrap_or(false);
         let ready = status["ready"].as_bool().unwrap_or(false);
         let ca = if ready {
@@ -291,6 +256,11 @@ impl InjectCredentialCommand {
                 cli(socket)
             ));
         }
+        next.push(format!(
+            "if withdrawn before first assignment, check pairIds in `{} gateway key list`; \
+             retire a remaining pair only after confirming no other Policy or Scope references it",
+            cli(socket)
+        ));
         let pair_ids: std::collections::BTreeSet<&str> = created.policy["credentialBindings"]
             .as_array()
             .into_iter()
@@ -303,12 +273,13 @@ impl InjectCredentialCommand {
             "policyId": created.policy_id,
             "policyRevision": created.revision,
             "pairIds": pair_ids,
-            "scopeId": created.scope_id,
+            "agentType": self.agent_type,
+            "scopeId": deployment.bindings.as_ref().and_then(|rows| rows.first()).map(|row| &row["scopeId"]),
             "fakeTokenFile": plan.delivered,
             "gateway": {"enabled": enabled, "ready": ready, "caBundlePath": ca},
-            "bindings": bindings,
+            "bindings": deployment.bindings,
             "next": next,
-            "teardown": created.teardown,
+            "teardown": [&created.teardown],
         })
     }
 
@@ -363,35 +334,48 @@ impl InjectCredentialCommand {
         }
     }
 
-    /// Refuses a second active injection Scope for the same owner and selector.
-    fn reject_duplicate(
-        &self,
-        socket: &Path,
-        timeout: Duration,
-        owner_uid: u32,
-        selector: &ScopeSelector,
-    ) -> io::Result<()> {
-        let selector = serde_json::to_value(selector).map_err(io::Error::other)?;
-        let prefix = format!("{POLICY_PREFIX}/{}/", self.builtin.name());
-        for scope in list_all(socket, timeout, POLICY_SCOPES_LIST)? {
-            let injected = scope["policySnapshots"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|policy| {
-                    policy["policyName"]
-                        .as_str()
-                        .is_some_and(|name| name.starts_with(&prefix))
-                });
-            if scope["status"] == "ACTIVE"
-                && scope["ownerUid"] == owner_uid
-                && scope["selector"] == selector
-                && injected
-            {
+    fn policy_prefix(&self, owner_uid: u32) -> String {
+        format!(
+            "{POLICY_PREFIX}/{}/{owner_uid}/{}",
+            self.builtin.name(),
+            self.agent_type
+        )
+    }
+
+    /// A committed Policy reserves the target even before discovery publishes its first Scope.
+    fn reject_duplicate(&self, socket: &Path, timeout: Duration, owner_uid: u32) -> io::Result<()> {
+        let target = self.policy_prefix(owner_uid);
+        let subject = asc_policy_cedar::deployment::SubjectSelector {
+            agent_type: self.agent_type.clone(),
+            owner_uid: Some(owner_uid),
+        };
+        for policy in list_all(socket, timeout, POLICY_TEMPLATES_LIST)? {
+            let existing = policy["policyName"]
+                .as_str()
+                .and_then(|name| name.rsplit_once('/'));
+            if existing.is_none_or(|(prefix, _)| prefix != target) {
+                continue;
+            }
+            let policy: asc_policy_types::policy::PreparedPolicy =
+                serde_json::from_value(policy).map_err(io::Error::other)?;
+            let PolicySource::Cedar(source) = &policy.template else {
+                continue;
+            };
+            if policy.credential_bindings.is_empty() {
+                continue;
+            }
+            let statements =
+                asc_policy_cedar::deployment::statements(source).map_err(io::Error::other)?;
+            if statements.iter().any(|statement| {
+                statement.subject.as_ref().ok().and_then(Option::as_ref) == Some(&subject)
+                    && policy
+                        .credential_bindings
+                        .iter()
+                        .any(|binding| statement.credential_rule.as_ref() == Some(&binding.rule_id))
+            }) {
                 return Err(failure(format!(
-                    "Scope {} already injects this credential for the same owner and selector; \
-                     delete it first",
-                    scope["scopeId"].as_str().unwrap_or("?")
+                    "Policy {} already requests this credential for the same owner and Agent type; withdraw it first",
+                    policy.policy_id
                 )));
             }
         }
@@ -399,7 +383,7 @@ impl InjectCredentialCommand {
     }
 }
 
-/// Registers the staged pair through `policy create`, then assigns it with `scope create`.
+/// Registers the staged pair and submits the authored grants to PAP.
 fn create(
     socket: &Path,
     timeout: Duration,
@@ -436,12 +420,12 @@ fn create(
                 "{error}; root-only recovery files retained in {}. Find Policy {:?} with \
                  `{cli} policy list`; if absent, after fixing the failure run \
                  `{cli} policy create --name {} --file {} --language json` to recover \
-                 the same registration and its pair IDs. Check for referencing Scopes before \
-                 deleting the Policy or retiring unused pairs. Remove recovery files after cleanup",
+                 the same registration and its pair IDs. Check Gateway status after withdrawing \
+                 the Policy before retiring unused pairs. Remove recovery files after cleanup",
                 staging.path.display(),
                 plan.policy_name,
-                plan.policy_name,
-                recovery.display()
+                crate::sandbox::hook::shell_quote(&plan.policy_name),
+                crate::sandbox::hook::shell_quote(&recovery.to_string_lossy())
             ))
         })?
     };
@@ -451,40 +435,11 @@ fn create(
         "{cli} policy delete --policy-id {policy_id} --revision {}",
         revision.get()
     );
-    let scope = call(
-        socket,
-        timeout,
-        POLICY_SCOPES_CREATE,
-        &CreateScopeParams {
-            selector: plan.selector.clone(),
-            owner_uid: Some(plan.owner.uid),
-            policy_templates: vec![PolicyReference {
-                policy_id: policy_id.clone(),
-                policy_revision: revision,
-            }],
-        },
-    )
-    .map_err(|error| {
-        failure(format!(
-            "{error}; Scope admission may have committed: list Scopes referencing Policy {policy_id}, \
-             delete those Scopes and wait for cleanup before running `{delete_policy}`. \
-             If no Scope was created, retire newly imported pair IDs {:?} using \
-             `{cli} gateway key remove PAIR_ID` only after checking they have no other users",
-            policy["credentialBindings"].as_array().into_iter().flatten()
-                .filter_map(|binding| binding["pairId"].as_str())
-                .collect::<std::collections::BTreeSet<_>>()
-        ))
-    })?;
-    let scope_id: ResourceId = field(&scope, "scopeId")?;
     Ok(Created {
-        teardown: [
-            format!("{cli} scope delete --scope-id {scope_id}"),
-            delete_policy,
-        ],
+        teardown: delete_policy,
         policy,
         policy_id,
         revision,
-        scope_id,
     })
 }
 
@@ -497,7 +452,7 @@ fn deliver_fake(
     name: &str,
     fake: &str,
     owner: &ResolvedOwner,
-    teardown: &[String],
+    teardown: &str,
 ) -> io::Result<()> {
     (|| {
         #[cfg(target_os = "linux")]
@@ -509,9 +464,7 @@ fn deliver_fake(
     .map(drop)
     .map_err(|error| {
         failure(format!(
-            "Policy and Scope were created but the fake file was not delivered: {error}; \
-             tear down with: {}",
-            teardown.join(" && ")
+            "Policy was created but the fake file was not delivered: {error}; tear down with: {teardown}"
         ))
     })
 }
@@ -528,12 +481,19 @@ fn cli(socket: &Path) -> String {
     }
 }
 
-/// Renders the packaged template with per-run token paths.
-fn render(template: &CedarPolicySource, real: &Path, fake: &Path) -> io::Result<CedarPolicySource> {
+/// Targets every packaged grant to one mapped Agent type and non-root UID.
+fn render(
+    template: &CedarPolicySource,
+    real: &Path,
+    fake: &Path,
+    agent_type: &str,
+    owner_uid: u32,
+) -> io::Result<CedarPolicySource> {
     let (Some(real), Some(fake)) = (real.to_str(), fake.to_str()) else {
         return Err(failure("token file paths must be UTF-8"));
     };
-    asc_policy_cedar::rewrite_token_files(template, real, fake).map_err(io::Error::other)
+    asc_policy_cedar::render_credential_grants(template, real, fake, agent_type, owner_uid)
+        .map_err(io::Error::other)
 }
 
 fn rule_count(source: &CedarPolicySource) -> usize {
@@ -598,8 +558,8 @@ fn list_all(socket: &Path, timeout: Duration, method: &str) -> io::Result<Vec<Va
                 offset,
             },
         )?;
-        let batch = page["items"].as_array().cloned().unwrap_or_default();
-        let total = page["total"].as_u64().unwrap_or(0);
+        let batch: Vec<Value> = field(&page, "items")?;
+        let total: u64 = field(&page, "total")?;
         let done = batch.is_empty();
         items.extend(batch);
         if done || u64::try_from(items.len()).unwrap_or(u64::MAX) >= total {
@@ -608,49 +568,118 @@ fn list_all(socket: &Path, timeout: Duration, method: &str) -> io::Result<Vec<Va
     }
 }
 
-/// Polls until every Binding of `scope_id` is READY, one fails, or `limit` elapses.
-fn wait_bindings(
+#[derive(Default)]
+struct Deployment {
+    bindings: Option<Vec<Value>>,
+    gateway: Value,
+}
+
+impl Deployment {
+    fn binding_ready(&self, binding: &Value, created: &Created) -> bool {
+        let scope = &binding["spec"]["scope"]["scopeId"];
+        let id = &binding["spec"]["bindingId"];
+        let route_ready = binding["status"]["deployments"]
+            .as_array()
+            .is_some_and(|routes| {
+                routes.iter().any(|route| {
+                    route["route"] == "gateway" && route["deploy"]["state"] == "SUCCEEDED"
+                })
+            });
+        if binding["status"]["phase"] != "READY" || !route_ready {
+            return false;
+        }
+        self.gateway["scopes"].as_array().is_some_and(|scopes| {
+            scopes.iter().any(|domain| {
+                let publication = &domain["automatic"];
+                domain["scopeId"] == *scope
+                    && publication["routedBindings"]
+                        .as_array()
+                        .is_some_and(|ids| ids.contains(id))
+                    && publication["state"] == "serving"
+                    && publication["canInject"] == true
+                    && publication["policies"].as_array().is_some_and(|sources| {
+                        sources.iter().any(|source| {
+                            source["policyId"] == created.policy_id.as_str()
+                                && source["policyRevision"] == created.revision.get()
+                        })
+                    })
+            })
+        })
+    }
+
+    fn check_bindings(&mut self, items: &[Value], created: &Created) -> io::Result<bool> {
+        let mut views = Vec::new();
+        let mut failed = false;
+        let mut all_ready = true;
+        for item in items {
+            let spec = &item["spec"];
+            let scope = &spec["scope"]["scopeId"];
+            if spec["policy"]["policyId"] != created.policy_id.as_str()
+                || spec["policy"]["revision"] != created.revision.get()
+                || spec["policy"]["deployment"]["backend"] != "gateway"
+            {
+                continue;
+            }
+            let phase = &item["status"]["phase"];
+            if matches!(
+                phase.as_str(),
+                Some("PENDING_DELETE" | "DELETING" | "DELETE_FAILED" | "DELETED")
+            ) {
+                continue;
+            }
+            let ready = self.binding_ready(item, created);
+            all_ready &= ready;
+            if phase == "APPLY_FAILED" {
+                let error = serde_json::from_value::<Failure>(item["status"]["error"].clone());
+                failed |= !error.is_ok_and(|error| error.is_recoverable());
+            }
+            views.push(json!({"bindingId": spec["bindingId"], "scopeId": scope,
+                "pid": spec["scope"]["process"]["pid"], "phase": phase, "gatewayServing": ready}));
+        }
+        let ready = !views.is_empty() && all_ready;
+        self.bindings = Some(views);
+        if failed {
+            return Err(failure("a Gateway Binding for this Policy revision failed"));
+        }
+        Ok(ready)
+    }
+}
+
+fn observe_deployment(
     socket: &Path,
     timeout: Duration,
-    scope_id: &ResourceId,
-    limit: Duration,
-) -> (Value, io::Result<()>) {
-    let deadline = Instant::now() + limit;
+    created: &Created,
+    wait: Duration,
+) -> (Deployment, io::Result<()>) {
+    let deadline = Instant::now() + wait;
     loop {
-        let bindings = match list_all(socket, timeout, POLICY_BINDINGS_LIST) {
-            Ok(items) => items
-                .into_iter()
-                .filter(|item| item["spec"]["scope"]["scopeId"] == scope_id.as_str())
-                .map(|item| {
-                    json!({
-                        "bindingId": item["bindingId"],
-                        "pid": item["spec"]["scope"]["process"]["pid"],
-                        "phase": item["status"]["phase"],
-                    })
-                })
-                .collect::<Vec<_>>(),
-            Err(error) => return (Value::Null, Err(error)),
-        };
-        let phases: Vec<&str> = bindings
-            .iter()
-            .filter_map(|item| item["phase"].as_str())
-            .collect();
-        let outcome = if phases.iter().any(|phase| phase.ends_with("FAILED")) {
-            Some(Err(failure("a Binding of the new Scope failed")))
-        } else if !phases.is_empty() && phases.iter().all(|phase| *phase == "READY") {
-            Some(Ok(()))
-        } else if Instant::now() >= deadline {
-            Some(Err(failure(
-                "timed out waiting for the Scope's Bindings to become READY; \
-                 is the Agent process running as the owner?",
-            )))
-        } else {
-            None
-        };
-        if let Some(outcome) = outcome {
-            return (Value::Array(bindings), outcome);
+        let mut deployment = Deployment::default();
+        let outcome = (|| {
+            let status = call(socket, timeout, GATEWAY_STATUS, &json!({}));
+            deployment.gateway = if wait.is_zero() {
+                status.unwrap_or(Value::Null)
+            } else {
+                status?
+            };
+            if wait.is_zero() {
+                return Ok(true);
+            }
+            let bindings = list_all(socket, timeout, POLICY_BINDINGS_LIST)?;
+            deployment.check_bindings(&bindings, created)
+        })();
+        match outcome {
+            Ok(true) => return (deployment, Ok(())),
+            Err(error) => return (deployment, Err(error)),
+            Ok(false) if Instant::now() >= deadline => {
+                return (
+                    deployment,
+                    Err(failure(
+                        "timed out waiting for this Policy revision's Gateway Bindings to be READY and serving",
+                    )),
+                );
+            }
+            Ok(false) => std::thread::sleep(Duration::from_millis(200)),
         }
-        std::thread::sleep(Duration::from_millis(200));
     }
 }
 
@@ -697,42 +726,34 @@ mod tests {
     }
 
     #[test]
-    fn exactly_one_owner_and_one_process_selector_are_required() {
-        let command = parse(&["--owner-uid", "1000", "--executable", "/usr/bin/agent"]).unwrap();
-        assert_eq!(
-            command.selector.value(),
-            ScopeSelector::Process {
-                matcher: ProcessMatcher::Executable {
-                    executable: "/usr/bin/agent".into()
-                }
-            }
-        );
+    fn an_owner_and_an_agent_type_are_required() {
+        let command = parse(&["--owner-uid", "1000", "--agent-type", "cosh"]).unwrap();
+        assert_eq!(command.agent_type, "cosh");
         for extra in [
-            &["--executable", "/usr/bin/agent"][..],
+            &["--agent-type", "cosh"][..],
             &["--owner-uid", "1000"],
-            &["--owner-uid", "0", "--executable", "/a"],
-            &["--owner", "u", "--owner-uid", "1000", "--executable", "/a"],
+            &["--owner-uid", "0", "--agent-type", "cosh"],
             &[
+                "--owner",
+                "u",
                 "--owner-uid",
                 "1000",
-                "--executable",
-                "/a",
-                "--process-name",
-                "a",
+                "--agent-type",
+                "cosh",
             ],
-            &["--owner-uid", "1000", "--pid", "1"],
+            &["--owner-uid", "1000", "--executable", "/agent"],
             &[
                 "--owner-uid",
                 "1000",
-                "--executable",
-                "/a",
+                "--agent-type",
+                "cosh",
                 "--real-token-stdin",
             ],
             &[
                 "--owner-uid",
                 "1000",
-                "--executable",
-                "/a",
+                "--agent-type",
+                "cosh",
                 "--fake-token-file",
                 "/f",
                 "--output-dir",
@@ -747,7 +768,7 @@ mod tests {
 
     #[test]
     fn templates_resolve_only_inside_the_packaged_directory() {
-        let command = parse(&["--owner-uid", "1000", "--cmdline-arg", "/opt/agent"]).unwrap();
+        let command = parse(&["--owner-uid", "1000", "--agent-type", "cosh"]).unwrap();
         assert_eq!(
             command.template_path(),
             Path::new(GATEWAY_DATADIR).join("github.cedar")

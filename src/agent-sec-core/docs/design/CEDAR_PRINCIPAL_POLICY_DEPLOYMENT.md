@@ -4,7 +4,7 @@
 
 ## Single-revision contract
 
-`seccore.system` revision 3 is the public Cedar schema for both manual and automatic deployment. PAP selects statements separately. A bare file restriction can be pinned to a manual Scope. A supported file restriction that names an exact agent type can also reach matching processes through ActPlane. An automatic Gateway credential grant must name an exact agent type and a non-root owner UID on the grant itself. Sandbox evaluates the original subject predicates for each request. A single Policy can use all three consumers. See the [policy CLI guide](../../../../docs/user-guide/en/agent-sec-core/policy-cli.md#cedar-policy-source) for examples and the SQLite upgrade and rollback procedure.
+New deployments use automatic Scopes. PAP selects each Cedar statement by backend. File protection requires a configured Agent type. A Gateway credential grant also requires a non-root owner UID. Sandbox evaluates the subject on each request. Manual assignment examples below document the earlier implementation. For the current commands and upgrade procedure, see the [Policy CLI guide](../../../../docs/user-guide/en/agent-sec-core/policy-cli.md#manage-scopes).
 
 The proposal below records the original rollout with three schema revisions. Its CLI defaults, revision-based placement and compatibility rules describe that rollout.
 

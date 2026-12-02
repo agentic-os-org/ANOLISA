@@ -5,8 +5,7 @@ use asc_agentsight_client::{
     AgentSightClient, AgentSightHttpMethod, AgentSightHttpRequest, AgentSightHttpResponse,
     AgentSightTransport, AgentSightTransportError, ProcessIdentityError, ProcessIdentityResolver,
 };
-use asc_pcp::{AttemptSchedule, BindingReconciler, Clock, Disposition, RetryPolicy};
-use asc_policy_target_contracts::TargetDeploymentClientFactory;
+use asc_pcp::{AttemptSchedule, BindingReconciler, Disposition, RetryPolicy};
 use asc_policy_translator_agentsight::AgentSightTranslator;
 use asc_policy_types::binding::{DeployStatus, TranslateStatus};
 use serde_json::{Value, json};
@@ -83,17 +82,6 @@ impl AgentSightTransport for Transport {
             body: serde_json::to_vec(&body).unwrap(),
         })
     }
-}
-
-struct TestClock;
-impl Clock for TestClock {
-    fn now_ms(&self) -> u64 {
-        0
-    }
-}
-
-fn factory(client: Arc<dyn TargetDeploymentClient>) -> Arc<dyn TargetDeploymentClientFactory> {
-    Arc::new(move || Ok(client.clone()))
 }
 
 fn prepare(
@@ -202,7 +190,7 @@ fn reconciler(
             ("gateway".into(), factory(gateway)),
         ]),
         "agentsight".into(),
-        Arc::new(TestClock),
+        Arc::new(TestClock::default()),
         RetryPolicy {
             max_attempts: 2,
             base_delay_ms: 1,
@@ -378,8 +366,15 @@ fn retaining_a_route_requires_its_exact_confirmed_target() {
     let inner = service.lock();
     let scope_id = ScopeId::new(scope.scope_id.as_str()).unwrap();
     let attachment = &inner.state.scopes[&scope_id].bindings[id];
-    let eligible =
-        |snapshot: &_| GatewayService::attachment_eligible(snapshot, &scope, attachment).unwrap();
+    let eligible = |snapshot: &_| {
+        GatewayService::attachment_eligible(
+            snapshot,
+            &scope,
+            attachment,
+            crate::binding::AttachmentUse::Route,
+        )
+        .unwrap()
+    };
 
     // An interrupted retry may have cleared its public results before it reached Gateway.
     snapshot.binding.status.deployments.clear();

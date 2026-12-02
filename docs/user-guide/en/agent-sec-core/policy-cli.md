@@ -2,15 +2,9 @@
 
 [中文版](../../zh/agent-sec-core/policy-cli.md)
 
-Use `agent-sec-cli` to manage revisioned Policy Templates and immutable Scope
-assignments through `asc-daemon`. Each Scope saves the selected Policy revision's
-complete content. The daemon discovers matching process instances, creates their
-Bindings, and reconciles deployment automatically. Binding commands are read-only.
-
-These commands are available in the V2 CLI; the released Python CLI does not yet
-include them. Policy, Scope and Binding state persists in SQLite across daemon restarts. Scope acceptance does not
-mean protection has taken effect. Upgrade CLI and daemon together: Scope update,
-Scope revision arguments and manual Binding mutations have been removed.
+Publish a Policy with `agent-sec-cli`. The V2 daemon derives Scopes from the Policy's
+Agent type, discovers matching processes, and deploys a Binding for each instance.
+Query Scopes and Bindings to inspect deployment. Upgrade the V2 CLI and daemon together.
 
 ## Connect to the daemon
 
@@ -52,7 +46,7 @@ with the root's current process tree. Descendants that have left the tree lose
 that module's protection.
 
 Lua modules survive daemon stops. When discovery observes a root process exit or
-an administrator deletes its Scope, the daemon schedules Binding cleanup. Any
+an administrator withdraws its Policy, the daemon schedules Binding cleanup. Any
 surviving descendants lose that Binding's protection when the module unloads.
 A same-boot daemon restart preserves Ready Bindings. A write-protected file
 also rejects atomic replacement by rename. Preserve the Client state directory with the Policy
@@ -63,20 +57,17 @@ syscall entries, semantic differences and remaining acceptance work.
 
 ## Built-in credential injection (unreleased V2)
 
-`agent-sec-cli inject-credential` combines fake generation, Policy creation and
-Scope assignment for the packaged GitHub Cedar template. Existing step-by-step
-commands remain available. This source-tree feature is not a released Gateway
-installation path; it requires a matching V2 CLI/daemon and installed gateway assets.
+Publish a GitHub credential Policy from the packaged template. Use a matching
+V2 CLI and daemon with the gateway assets installed.
 
 ```bash
 sudo agent-sec-cli inject-credential --builtin github \
   --real-token-file /root/github.token \
-  --owner agentuser --cmdline-arg /usr/local/bin/my-agent
+  --owner agentuser --agent-type cosh
 ```
 
-Run as root, select a non-root Agent owner (`--owner` or `--owner-uid`), and target
-that Agent with exactly one of `--cmdline-arg`, `--executable` or `--process-name`.
-For script Agents, use their full command path, not a shared interpreter selector.
+Run as root. Select a registered Agent type and its non-root owner (`--owner` or
+`--owner-uid`). Each generated grant targets this type and UID.
 The real token file must be private and owned by root or the owner; every ancestor
 must be trusted and non-writable by group/others. Keep the real token inaccessible
 to the Agent. The root-owned packaged template is never changed or embedded in the CLI.
@@ -96,10 +87,19 @@ The command never enables the gateway. Enable it separately with
 `sudo agent-sec-cli gateway enable`, then obtain the shared CA with
 `agent-sec-cli gateway ca` and configure the Agent's TLS trust. Binding acceptance
 alone does not establish traffic protection. `--wait-seconds N` waits for existing
-matching processes to reach READY; timeout still prints the result and exits 1.
+matching processes to reach READY and the Gateway to serve this Policy revision; timeout still prints the result and exits 1.
+`gateway status` lists forwarded Binding IDs in `automatic.routedBindings` and their serving
+Policy revisions in `automatic.policies`. After a restart, a saved Binding can appear in
+`bindings` before the daemon verifies the process and restores forwarding.
 `--dry-run` reads only the template, without token reads or daemon calls.
-To revoke injection, execute the returned Scope deletion command, wait for cleanup,
-then delete the Policy. See the [Gateway contract (Chinese)](../../../../src/agent-sec-core/docs/design/V2_SECRET_GATEWAY_DESIGN_zh.md#22-scope-准备与发现)
+To revoke this grant, run the returned `policy delete` command. Check that the
+Policy ID has disappeared from the serving rules in `gateway status`.
+Other grants in the same Scope keep serving when Gateway admits the remaining rules.
+If those rules fail validation, Gateway suspends that Scope until a valid Policy is published.
+If you withdraw the Policy before its first assignment, its registered pair can remain in
+`gateway key list`. Before retiring a returned `pairId` with `gateway key remove <pairId>`,
+check that no remaining Policy or Scope snapshot references it. Retirement affects every grant using that pair.
+See the [Gateway contract (Chinese)](../../../../src/agent-sec-core/docs/design/V2_SECRET_GATEWAY_DESIGN_zh.md#22-scope-准备与发现)
 for readiness, response-rewrite limits and partial-failure recovery.
 
 ## Policy database location
@@ -255,14 +255,6 @@ Before publishing, check `unresolved` and any compatibility warnings. Compare th
 generated paths, operations, and approval targets with the task.
 
 ### Scope and publish the candidate
-
-Automatic deployment is the default workflow for intent-generated task policies.
-File protection supports two publication workflows.
-
-| Deployment | Cedar principal | Publication steps |
-| --- | --- | --- |
-| Automatic | `principal is SecCore::Subject` with an exact `agentType` condition | Run `policy create`. The daemon matches target processes by configured agent type. |
-| Manual | Bare `principal` with no subject predicates | Run `policy create`, then `scope create` to select the target process. |
 
 `intent propose --task` generates `principal is SecCore::Subject` rules. For automatic
 deployment of supported file protection rules, pass a configured agent type, such as
@@ -617,15 +609,13 @@ without it are rejected by the daemon with `invalid_argument` and no Policy
 change; add `--language json` to keep their behavior.
 
 Use the ID and revision returned by successful commands. These are reference
-examples, not a sequential script. Create a Scope while the desired Policy revision
-is current. Both create and update require a name and complete template; update is
+examples, not a sequential script. Both create and update require a name and complete template; update is
 not a partial patch. A changed name or template increments the revision; identical
 content does not. Only the current complete record is retained. Policy get/delete
 require its exact revision; an old revision returns `not_found`. File paths are
 resolved relative to the CLI working directory.
 
-Manual Scopes and their Bindings retain the snapshots selected at creation.
-Delete the Scope to withdraw its assignments. A known deleted Policy ID retains its
+Deleting the Policy withdraws its automatic deployments. A known deleted Policy ID retains its
 revision counter; updating it recreates content at the next revision. An unknown ID
 cannot be updated.
 
@@ -657,9 +647,9 @@ PAP evaluates placement separately for each statement.
 
 | Statement | Where it applies |
 |---|---|
-| File restriction with a bare `principal` and no subject predicate | Use `scope create` to pin it to the selected process. |
+| File restriction with a bare `principal` and no subject predicate | Add an exact Agent type to deploy this rule to processes. |
 | Supported file rule with `principal has agentType && principal.agentType == "qoder"` | ActPlane automatically targets matching Qoder processes. An exact `ownerUid` narrows the target. Sandbox evaluates the original predicate on requests. |
-| HTTP credential grant | Automatic Gateway placement requires an exact agent type and non-root owner UID on that grant. A bare grant requires a manual Scope and non-root owner UID. |
+| HTTP credential grant | Automatic Gateway placement requires an exact agent type and non-root owner UID on that grant. |
 | `process.spawn` or whole-network `network.use` | Sandbox evaluates the rule at request time. |
 
 If a bare-principal statement can match both a file action and either `process.spawn` or `network.use`,
@@ -669,12 +659,7 @@ this on every Policy create or update, including single-statement Policies.
 File `forbid` statements can carry a nonempty `@id("label")`. The label stays in
 the source and has no effect on file protection.
 
-A mixed Policy can produce automatic Scopes and a separate manually pinned assignment.
-An HTTP restriction scoped to `SecCore::HttpEndpoint` stays in the Gateway view even
-when its action is unconstrained. A manual file Binding can apply its file rules
-independently of a subject-specific HTTP restriction. Gateway checks the full network
-view when a Scope grants a credential. Each ActPlane enforcer supports one active
-Binding at a time across manual and automatic assignments.
+A mixed Policy can target both file protection and Gateway. Each ActPlane enforcer supports one active Binding at a time.
 
 Automatic file Policies with the same process target share a Scope. The daemon checks
 each Policy ID separately. If a revision fails to compile, its previous admitted revision
@@ -745,8 +730,7 @@ missing category appears in policy diagnostics and can be configured after
 the Policy is saved. If the file is missing, the daemon uses its built-in
 mappings. An invalid or unreadable file suspends automatic deployment. New
 root processes receive no automatic file Binding and automatic credential
-routes stay offline. Fix the file and restart. Manual Scopes and Sandbox
-requests remain available.
+routes stay offline. Fix the file and restart. Sandbox requests remain available.
 
 When `policy get` has automatic assignment results, it returns `automaticDiagnostics`
 with the source revision, status, reason and available `scopeId`. Use the Scope ID
@@ -784,7 +768,7 @@ actions. Network actions cover whole-network permissions and HTTP requests;
 credential injection is one network capability. Mixed deployment currently supports
 independent file-protection `forbid` rules and HTTP credential-injection `permit`
 rules. Credential administration requires root. Before downgrading to a version without mixed-policy support, delete
-mixed Scopes, confirm cleanup and remove their mixed Policy records before restoring
+mixed Policies and confirm that their deployments have been withdrawn before restoring
 older policies and assignments.
 
 Policy creation success does not establish target PEP support. The current PEP
@@ -800,11 +784,9 @@ Binding. In a mixed policy, supported file `forbid` rules can still deploy.
 When skipped permits cover the Binding's whole process scope, `binding get` shows
 `PARTIAL` under `status.deployments[].translate.state` and lists them in `translate.skipped`.
 For a Scope covering all UIDs, look up UID-specific skips in `policy get`.
-For a manual Binding, AgentSight rejects a file view containing only permits.
 An unsupported file denial in the selected view also rejects the plan.
 
-Existing manual Scope/Binding snapshots retain their saved Policy revision and schema when a
-Policy is updated or deleted. Source can be reloaded into an in-memory PST;
+Automatic Scopes retain the last admitted file revision if compilation of a replacement fails. Source can be reloaded into an in-memory PST;
 neither AST nor PST is stored in SQLite. Keep a pre-upgrade database backup.
 When rolling back to a daemon that cannot read the saved Cedar revision or
 the `skipped` field on automatic snapshots, restore its matching backup.
@@ -827,56 +809,30 @@ See the [sandbox guide](sandbox.md#use-policy-authorization).
 
 ## Manage Scopes
 
-Create an assignment with a Policy ID and exact revision, plus one selector:
-`--process-name` for an exact Linux process name (1–15 bytes), `--executable` for an
-exact normalized absolute executable path, `--cmdline-arg` for an exact normalized
-absolute path that appears as one whole command-line argument, or `--pid` for one
-process instance. Name, executable and command-line selectors discover existing and
-future matching processes. PID selection pins the first observed instance and never
-follows PID reuse. Cgroup assignments are currently rejected.
-
-Use `--cmdline-arg` for script Agents that run under a shared interpreter such as
-node or python, where the process name and executable identify only the interpreter.
-Pass the command path users run, as printed by `which`. A process matches when any
-argument in `/proc/PID/cmdline` equals the path byte for byte. Symbolic links are
-not resolved, and substrings or prefixes do not match. For example, running
-`qodercli` from a shell produces `node /usr/local/bin/qodercli ...`, which
-`--cmdline-arg /usr/local/bin/qodercli` selects. Starting the script by another
-path, such as its resolved `.js` file or a relative path, does not match. Other
-processes of the same user that pass the path as an argument, such as an editor
-opening it, are also selected. Command-line arguments are set by the process, so
-this selector identifies processes within the owner UID; it does not authenticate
-them.
-
-**Breaking change:** `scope create --cgroup-id` has been removed. Cgroup assignments
-were not supported. Scripts that pass this option now fail locally with exit code 2;
-select the intended processes with `--pid`, `--process-name`, or `--executable` instead.
+The daemon owns process assignments. Publish, update or withdraw their source Policy.
+Inspect the resulting assignments with:
 
 ```bash
-agent-sec-cli --socket "$SOCKET" scope create --process-name openclaw --policy-id "$POLICY_ID" --policy-revision 1
-agent-sec-cli --socket "$SOCKET" scope create --cmdline-arg "$(which qodercli)" --policy-id "$POLICY_ID" --policy-revision 1
-agent-sec-cli --socket "$SOCKET" scope get --scope-id "$SCOPE_ID"
 agent-sec-cli --socket "$SOCKET" scope list --limit 100 --offset 0
-agent-sec-cli --socket "$SOCKET" scope delete --scope-id "$SCOPE_ID"
-agent-sec-cli --socket "$SOCKET" scope retry --scope-id "$SCOPE_ID"
+agent-sec-cli --socket "$SOCKET" scope get --scope-id "$SCOPE_ID"
 ```
 
-Scope has no revision and cannot be updated. Its `policySnapshots` contain the
-complete selected Policies. If a concurrent Policy update or deletion wins before
-Scope admission, creation fails with `not_found`; it never selects another revision
-silently. Once admitted, the saved snapshot also applies to future matching instances.
-The CLI assigns one Policy; the RPC accepts 1–32 distinct Policies per Scope.
+**Upgrading from manual assignments.** Before replacing the old CLI and daemon,
+page through `scope list`. Manual assignments lack a `deployment` selection in
+their Policy snapshots. This also identifies assignments whose source Policy has
+already been deleted. Review the intended target before replacing any protection.
+A one-time PID assignment cannot be converted into an Agent-wide grant automatically.
+Retire each manual assignment using the **old version**:
 
-To replace an assignment, create a new Scope, inspect its Bindings until the required
-instances are `READY`, then delete the old Scope. This is not an atomic switch.
+```bash
+agent-sec-cli --socket "$SOCKET" scope delete --scope-id "$SCOPE_ID"
+agent-sec-cli --socket "$SOCKET" scope get --scope-id "$SCOPE_ID"
+```
 
-Deletion closes discovery admission, stops its worker and asynchronously removes
-owned deployments. The response is `{"scopeId":"...","completed":false}` while
-cleanup remains, or `completed:true` after removal. Until then the Scope remains
-`DELETING`, with failed Bindings visible. Repeating delete preserves retry budgets.
-Use `scope retry` to retry terminal failures after resolving their cause; it does not
-change the assignment or restart work that is already running. Completed deletion and deletion of unknown Scope IDs both return `completed:true`,
-including after daemon restart. Other Scopes and the source Policy are unaffected.
+Wait for the assignment to disappear and verify that the file deployment or Gateway
+route has been withdrawn. If cleanup failed, resolve the cause and run `scope retry`
+on the old version. Upgrade once no manual assignments remain. Installations containing
+only automatic Scopes can upgrade directly.
 
 ## Inspect Bindings
 
@@ -901,8 +857,7 @@ Permanent or exhausted failures appear as `APPLY_FAILED` or `DELETE_FAILED` with
 `status.error`; query commands still exit successfully. A target applied before
 `APPLY_FAILED` can remain active until the Binding is deleted. Process exit or selector
 mismatch retires the Binding through the same cleanup path as Scope deletion.
-Cleanup retains uncertain deployment outcomes until absence is confirmed. Automatic
-retries are bounded; `scope retry` retries failed owned work. There is no `--wait`.
+Cleanup retains uncertain deployment outcomes until absence is confirmed. The daemon retries recoverable deployment and removal failures in the background.
 
 ## Common options
 

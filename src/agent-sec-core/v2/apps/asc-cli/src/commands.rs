@@ -58,7 +58,7 @@ pub(crate) enum Command {
     /// Manage authored Policy templates.
     #[command(subcommand)]
     Policy(PolicyCommand),
-    /// Manage Scope process selectors and Policy assignments.
+    /// Inspect automatically derived process assignments.
     #[command(subcommand)]
     Scope(ScopeCommand),
     /// Manage Binding desired state; acceptance does not imply enforcement.
@@ -82,8 +82,7 @@ pub(crate) enum Command {
     Gateway(GatewayCommand),
     /// Inject a credential in one step from a packaged template (root only).
     ///
-    /// Generates a fake, registers per-run token paths, creates the Policy and
-    /// Scope; it does not enable the gateway.
+    /// Generates a fake and publishes the credential Policy for the selected Agent.
     InjectCredential(InjectCredentialCommand),
     /// Generate fake credentials locally without sending tokens to a daemon.
     #[command(subcommand)]

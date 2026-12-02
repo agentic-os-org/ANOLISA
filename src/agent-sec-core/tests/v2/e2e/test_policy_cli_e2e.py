@@ -6,6 +6,8 @@ See test_policy_delivery_e2e.py for real discovery and HTTP delivery to a mock.
 import json
 from pathlib import Path
 
+from tests.v2.automatic import file_rule, wait_scope, wait_withdrawn, withdraw
+
 
 def test_help_and_version_do_not_require_a_daemon(cli):
     # --help / --version resolve entirely in the parser; no socket, no daemon.
@@ -16,113 +18,60 @@ def test_help_and_version_do_not_require_a_daemon(cli):
 
 
 def _write_template(tmp_path: Path, name: str, files: list[str]) -> str:
-    """Writes a reusable file-deletion policy and returns its path."""
+    """Writes a targeted file-read policy and returns its path."""
     path = tmp_path / name
-    path.write_text(
-        json.dumps(
-            {
-                "specVersion": "0.1",
-                "rules": [
-                    {
-                        "effect": "block",
-                        "category": "file",
-                        "action": "write",
-                        "target": {"type": "file", "path": path},
-                        "where": {"operation": {"eq": "delete"}},
-                    }
-                    for path in files
-                ],
-            }
-        )
-    )
+    path.write_text("".join(file_rule(filename) for filename in files))
     return str(path)
 
 
 def test_policy_assignment_snapshot_and_cleanup(daemon, tmp_path):
-    template_v1 = _write_template(
-        tmp_path, "policy-v1.json", ["/workspace/important/**"]
-    )
-    template_v2 = _write_template(tmp_path, "policy-v2.json", ["/srv/data"])
-    policy = daemon.request(
-        "policy",
-        "create",
-        "--name",
-        "protect-important-files",
-        "--language",
-        "json",
-        "--file",
-        template_v1,
-    )
-    policy_id = policy["policyId"]
-    assert policy["revision"] == 1
-    scope = daemon.request(
-        "scope",
-        "create",
-        "--executable",
-        str(tmp_path / "never-executed"),
-        "--policy-id",
-        policy_id,
-        "--policy-revision",
-        "1",
-    )
+    source = _write_template(tmp_path, "policy.cedar", ["/workspace/important"])
+    policy = daemon.request("policy", "create", "--name", "initial", "--file", source)
+    scope = wait_scope(daemon.request, policy)
     scope_id = scope["scopeId"]
     assert "revision" not in scope
-    assert scope["policySnapshots"] == [policy]
-    assert scope["status"] == "ACTIVE"
+    assert scope["policySnapshots"][0]["template"] == policy["template"]
+    source = _write_template(tmp_path, "policy.cedar", ["/srv/data"])
     updated = daemon.request(
         "policy",
         "update",
         "--policy-id",
-        policy_id,
+        policy["policyId"],
         "--name",
-        "protect-v2",
-        "--language",
-        "json",
+        "updated",
         "--file",
-        template_v2,
+        source,
     )
     assert updated["revision"] == 2
+    current = wait_scope(daemon.request, updated)
     assert (
-        daemon.request("policy", "get", "--policy-id", policy_id, "--revision", "2")
-        == updated
+        current["scopeId"] == scope_id
+        and current["policySnapshots"][0]["template"] == updated["template"]
     )
+    assert daemon.request("scope", "get", "--scope-id", scope_id) == current
     stale = daemon.cli(
-        "scope",
-        "create",
-        "--pid",
-        "4242",
-        "--policy-id",
-        policy_id,
-        "--policy-revision",
-        "1",
+        "policy", "get", "--policy-id", policy["policyId"], "--revision", "1"
     )
-    assert stale.returncode == 1
-    assert json.loads(stale.stderr)["error"]["code"] == "not_found"
-    assert daemon.request("scope", "get", "--scope-id", scope_id) == scope
-    assert daemon.request("scope", "retry", "--scope-id", scope_id) == scope
-    for resource, total in (("policy", 1), ("scope", 1), ("binding", 0)):
-        listing = daemon.request(resource, "list", "--limit", "10", "--offset", "0")
-        assert set(listing) == {"items", "total"}
-        assert listing["total"] == total
-        assert len(listing["items"]) == total
+    assert (
+        stale.returncode == 1
+        and json.loads(stale.stderr)["error"]["code"] == "not_found"
+    )
+    for resource, count in (("policy", 1), ("scope", 1), ("binding", 0)):
+        page = daemon.request(resource, "list", "--limit", "10", "--offset", "0")
+        assert page["total"] == len(page["items"]) == count
     missing = daemon.cli("binding", "get", "--binding-id", "missing")
-    assert missing.returncode == 1
-    assert json.loads(missing.stderr)["error"]["code"] == "not_found"
-    daemon.request("policy", "delete", "--policy-id", policy_id, "--revision", "2")
-    assert daemon.request("scope", "get", "--scope-id", scope_id) == scope
-    for _ in range(2):
-        assert daemon.request("scope", "delete", "--scope-id", scope_id) == {
-            "scopeId": scope_id,
-            "completed": True,
-        }
-    assert daemon.request("scope", "list")["total"] == 0
-    for resource, operation in (
-        ("scope", "update"),
-        ("binding", "create"),
-        ("binding", "update"),
-        ("binding", "delete"),
+    assert (
+        missing.returncode == 1
+        and json.loads(missing.stderr)["error"]["code"] == "not_found"
+    )
+    withdraw(daemon.request, updated)
+    wait_withdrawn(daemon.request, scope_id)
+    for resource, operations in (
+        ("scope", ("create", "update", "delete", "retry")),
+        ("binding", ("create", "update", "delete")),
     ):
-        assert daemon.cli(resource, operation).returncode == 2
+        for operation in operations:
+            assert daemon.cli(resource, operation).returncode == 2
 
 
 def test_raw_cedar_files_round_trip_through_the_daemon(cli, daemon, tmp_path):
@@ -186,8 +135,24 @@ def test_raw_cedar_files_round_trip_through_the_daemon(cli, daemon, tmp_path):
         == updated
     )
 
-    native = _write_template(tmp_path, "native.json", ["/workspace/important"])
-    for source in (native, str(envelope)):
+    native = tmp_path / "native.json"
+    native.write_text(
+        json.dumps(
+            {
+                "specVersion": "0.1",
+                "rules": [
+                    {
+                        "effect": "block",
+                        "category": "file",
+                        "action": "write",
+                        "target": {"type": "file", "path": "/workspace/important"},
+                        "where": {"operation": {"eq": "delete"}},
+                    }
+                ],
+            }
+        )
+    )
+    for source in (str(native), str(envelope)):
         for operation in ("create", "update"):
             args = ["policy", operation, "--name", "legacy", "--file", source]
             if operation == "update":

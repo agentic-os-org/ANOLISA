@@ -217,15 +217,7 @@ The shared flow is:
 6. Sight validates target existence/types, topology and capacity, then installs
    protection. Scope deletion uses the saved target reference for cleanup.
 
-With the V2 daemon and Sight configured, commands from `src/agent-sec-core/v2` are:
-
-```sh
-agent-sec-cli policy create --name prevent-delete --language json --file fixtures/adapters/agentsight/cedar-file-protection/prevent-delete.json
-agent-sec-cli policy create --name prevent-write --language json --file fixtures/adapters/agentsight/cedar-file-protection/prevent-write.json
-agent-sec-cli scope create --pid <PID> --policy-id <POLICY_ID> --policy-revision <REVISION>
-agent-sec-cli binding list
-agent-sec-cli scope delete --scope-id <SCOPE_ID>
-```
+Publish a file Policy with a configured Agent type, inspect its Binding, and withdraw the source Policy to remove protection. See the [Policy CLI guide](../../../../docs/user-guide/en/agent-sec-core/policy-cli.md#scope-and-publish-the-candidate).
 
 Use one selected Policy for each Scope; combine both operation constraints into
 one Policy when both are needed on a process. Inspect the resulting Binding

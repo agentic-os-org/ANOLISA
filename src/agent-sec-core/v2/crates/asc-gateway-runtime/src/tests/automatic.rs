@@ -285,6 +285,56 @@ fn rejected_candidate_keeps_the_serving_rules_until_restart_or_valid_publication
 }
 
 #[test]
+fn recovered_listener_reports_only_routed_bindings() {
+    let fixture = Fixture::new();
+    fixture.key(REAL);
+    let scope = grant_for(&fixture, "grant", 1, UID, &fixture.pair_id(), "auto");
+    let service = fixture.service();
+    publish(&service, None, &scope, &[]).unwrap();
+    service.enable().unwrap();
+    let client = GatewayBindingClient::new(service.clone());
+    let first = ready_binding(&fixture, &client, &scope, 77, &[]).binding_id;
+    let second = ready_binding(&fixture, &client, &scope, 78, &[77]).binding_id;
+    let routes = |service: &GatewayService| {
+        let scope = service.status(UID).scopes.remove(0);
+        assert!(scope.bindings.contains(&first));
+        assert!(scope.bindings.contains(&second));
+        let Some(crate::AutomaticPublication::Serving {
+            routed_bindings, ..
+        }) = scope.automatic
+        else {
+            panic!("expected an acknowledged listener");
+        };
+        routed_bindings
+    };
+    assert_eq!(routes(&service).len(), 2);
+    drop(client);
+    drop(service);
+    let restarted = fixture.service();
+    restarted.recover().unwrap();
+    publish(&restarted, Some(&scope), &scope, &[]).unwrap();
+    assert!(routes(&restarted).is_empty());
+    let generation = fixture
+        .repository
+        .automatic_scope_generation(&scope.scope_id)
+        .unwrap()
+        .unwrap();
+    restarted
+        .resume_observed(&scope.scope_id, generation, &[process(77)])
+        .unwrap();
+    assert_eq!(routes(&restarted).as_slice(), std::slice::from_ref(&first));
+    let root = fixture.host.log().processes[&77].cgroup.clone();
+    fixture
+        .host
+        .log()
+        .processes
+        .insert(90, foreign_member(root, 0));
+    restarted.prepare_scope(&scope).unwrap();
+    assert_eq!(fixture.rules().matches("counter redirect").count(), 0);
+    assert!(routes(&restarted).is_empty());
+}
+
+#[test]
 fn moving_a_grant_between_owners_preserves_the_credential_and_removes_the_old_listener() {
     let fixture = Fixture::new();
     fixture.key(REAL);
@@ -417,6 +467,465 @@ fn grant_for(
 }
 
 #[test]
+fn detach_retries_if_pap_retires_a_scope_during_routing() {
+    let fixture = Fixture::new();
+    fixture.key(REAL);
+    let service = fixture.service();
+    let scope = grant_for(&fixture, "grant", 1, UID, &fixture.pair_id(), "auto");
+    publish(&service, None, &scope, &[]).unwrap();
+    service.enable().unwrap();
+    let client = GatewayBindingClient::new(service.clone());
+    let binding = fixture.instance(&scope, 77, &[]).remove(0);
+    let prepared = Fixture::prepared(&client, &binding);
+    assert!(client.create(&prepared).error.is_none());
+    fixture.transition(&binding, BindingStatus::Ready);
+    ready_binding(&fixture, &client, &scope, 88, &[77]);
+    fixture.transition(&binding, BindingStatus::Deleting);
+
+    let policy = &scope.policy_snapshots[0];
+    fixture
+        .repository
+        .delete_policy_revision(&policy.policy_id, policy.revision)
+        .unwrap();
+    let repository = fixture.repository.clone();
+    let retiring = scope.clone();
+    fixture.host.log().on_route = Some(Box::new(move |_| {
+        repository.delete_automatic_scope(&retiring, &[]).unwrap();
+    }));
+    let target = [prepared.target];
+    assert!(client.delete(&target).error.unwrap().is_recoverable());
+    assert_eq!(fixture.rules(), crate::nft::render_delete());
+    assert!(
+        service.status(UID).scopes[0]
+            .bindings
+            .contains(&binding.binding_id)
+    );
+
+    let deleting = fixture.repository.get_scope(&scope.scope_id).unwrap();
+    assert_eq!(deleting.status, ScopeStatus::Deleting);
+    service.revoke_scope(&deleting).unwrap();
+    assert!(client.delete(&target).error.is_none());
+    assert!(
+        !service.status(UID).scopes[0]
+            .bindings
+            .contains(&binding.binding_id)
+    );
+}
+
+#[test]
+fn replacing_a_shared_grant_retries_until_the_old_attachment_detaches() {
+    let fixture = Fixture::new();
+    fixture.key(REAL);
+    let pair = fixture.pair_id();
+    let service = fixture.service();
+    let client = GatewayBindingClient::new(service.clone());
+    let mut shared = grant_for(&fixture, "a", 1, UID, &pair, "shared");
+    shared
+        .policy_snapshots
+        .extend(grant_for(&fixture, "b", 1, UID, &pair, "shared").policy_snapshots);
+    publish(&service, None, &shared, &[]).unwrap();
+    service.enable().unwrap();
+    let mut old_target = None;
+    for binding in fixture.instance(&shared, 77, &[]) {
+        let prepared = Fixture::prepared(&client, &binding);
+        assert!(client.create(&prepared).error.is_none());
+        fixture.transition(&binding, BindingStatus::Ready);
+        if binding.policy.policy_id.as_str() == "a" {
+            old_target = Some(prepared.target);
+        }
+    }
+    let mut with_c = shared.clone();
+    with_c
+        .policy_snapshots
+        .extend(grant_for(&fixture, "c", 1, UID, &pair, "shared").policy_snapshots);
+    publish(&service, Some(&shared), &with_c, &[]).unwrap();
+    let c = fixture.instance(&with_c, 77, &[]).remove(0);
+    assert_eq!(c.policy.policy_id.as_str(), "c");
+    let prepared = Fixture::prepared(&client, &c);
+    let mut next = with_c.clone();
+    let removed = next.policy_snapshots.remove(0);
+    fixture
+        .repository
+        .delete_policy_revision(&removed.policy_id, removed.revision)
+        .unwrap();
+    publish(&service, Some(&with_c), &next, &[]).unwrap();
+
+    let retry = || {
+        let error = client.create(&prepared).error.unwrap();
+        assert_eq!(error.kind, FailureKind::Retryable);
+        assert_eq!(error.code, "GATEWAY_NOT_READY");
+        assert_eq!(fixture.host.log().moves, [77]);
+        assert_eq!(fixture.rules().matches("counter redirect").count(), 1);
+    };
+    retry();
+    let pid = process(77);
+    let changes = fixture
+        .repository
+        .sync_observed_scope_instances(
+            &next.scope_id,
+            std::slice::from_ref(&pid),
+            &BTreeMap::from([(pid.clone(), UID)]),
+            fixture
+                .repository
+                .automatic_scope_generation(&next.scope_id)
+                .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].spec.policy.policy_id, removed.policy_id);
+    retry();
+    assert!(client.delete(&[old_target.unwrap()]).error.is_none());
+    assert!(client.create(&prepared).error.is_none());
+    assert_eq!(fixture.host.log().moves, [77]);
+    assert_eq!(fixture.rules().matches("counter redirect").count(), 1);
+}
+
+#[test]
+fn shared_attachment_revision_advances_before_or_during_another_apply() {
+    for during_validation in [false, true] {
+        let fixture = Arc::new(Fixture::new());
+        fixture.key(REAL);
+        let pair = fixture.pair_id();
+        let service = fixture.service();
+        let client = GatewayBindingClient::new(service.clone());
+        let b1 = grant_for(&fixture, "b", 1, UID, &pair, "shared");
+        publish(&service, None, &b1, &[]).unwrap();
+        service.enable().unwrap();
+        let b = ready_binding(&fixture, &client, &b1, 77, &[]);
+        let mut shared = b1.clone();
+        shared
+            .policy_snapshots
+            .extend(grant_for(&fixture, "c", 1, UID, &pair, "shared").policy_snapshots);
+        publish(&service, Some(&b1), &shared, &[]).unwrap();
+        let c = fixture.instance(&shared, 77, &[]).remove(0);
+        assert_eq!(c.policy.policy_id.as_str(), "c");
+        let c_apply = Fixture::prepared(&client, &c);
+
+        let PolicySource::Cedar(source) = &b.policy.template else {
+            unreachable!()
+        };
+        let b2 = named_source(
+            &fixture,
+            "b",
+            2,
+            &source.text.replace("b.example.com", "new.example.com"),
+        );
+        let mut next = candidate(&b2, "shared", UID, &["policy1"]);
+        next.policy_snapshots.push(c.policy.clone());
+        publish(&service, Some(&shared), &next, &[]).unwrap();
+        let owner = fixture.clone();
+        let refresh = move || {
+            let pid = process(77);
+            let changes = owner
+                .repository
+                .sync_observed_scope_instances(
+                    &next.scope_id,
+                    std::slice::from_ref(&pid),
+                    &BTreeMap::from([(pid.clone(), UID)]),
+                    owner
+                        .repository
+                        .automatic_scope_generation(&next.scope_id)
+                        .unwrap(),
+                )
+                .unwrap();
+            assert_eq!(changes.len(), 1);
+            assert_eq!(changes[0].spec.policy, next.policy_snapshots[0]);
+            if during_validation {
+                // A worker may claim B's new revision while C holds the Gateway lock.
+                owner.transition(&changes[0].spec, BindingStatus::Applying);
+            }
+        };
+        if during_validation {
+            let path = fixture.host.log().processes[&77].cgroup.clone();
+            fixture.host.log().on_scope_read = Some((
+                path,
+                Box::new(move |_| {
+                    refresh();
+                    Ok(())
+                }),
+            ));
+        } else {
+            refresh();
+        }
+        let error = client.create(&c_apply).error.unwrap();
+        assert_eq!(error.kind, FailureKind::Retryable);
+        assert_eq!(error.code, "GATEWAY_NOT_READY");
+        assert!(fixture.host.log().on_scope_read.is_none());
+        assert!(
+            !service.status(UID).scopes[0]
+                .bindings
+                .contains(&c.binding_id)
+        );
+
+        let current = fixture.repository.get_binding(&b.binding_id).unwrap();
+        assert_eq!(current.spec.policy.revision.get(), 2);
+        if !during_validation {
+            assert_eq!(current.status.phase, BindingStatus::PendingApply);
+            fixture.transition(&current.spec, BindingStatus::Applying);
+        }
+        assert!(
+            client
+                .create(&Fixture::prepared(&client, &current.spec))
+                .error
+                .is_none()
+        );
+        fixture.transition(&current.spec, BindingStatus::Ready);
+        assert!(client.create(&c_apply).error.is_none());
+        assert_eq!(fixture.host.log().moves, [77]);
+        assert_eq!(fixture.rules().matches("counter redirect").count(), 1);
+    }
+}
+
+fn shared_revision(fixture: &Fixture, revision: u32) -> PreparedScope {
+    let [mut shared, other] = ["a", "b"].map(|name| {
+        let text = QODER
+            .replace("qoder-github", name)
+            .replace("== 1000", &format!("== {UID}"))
+            .replace("api.github.com", &format!("{name}-{revision}.example.com"));
+        candidate(
+            &named_source(fixture, name, revision, &text),
+            "shared",
+            UID,
+            &["policy1"],
+        )
+    });
+    shared.policy_snapshots.extend(other.policy_snapshots);
+    shared
+}
+
+fn discover_shared(
+    fixture: &Fixture,
+    scope: &PreparedScope,
+) -> Vec<asc_policy_repository::BindingIntentReceipt> {
+    let pid = process(77);
+    fixture
+        .repository
+        .sync_observed_scope_instances(
+            &scope.scope_id,
+            std::slice::from_ref(&pid),
+            &BTreeMap::from([(pid.clone(), UID)]),
+            fixture
+                .repository
+                .automatic_scope_generation(&scope.scope_id)
+                .unwrap(),
+        )
+        .unwrap()
+}
+
+fn gateway_worker(
+    fixture: &Fixture,
+    service: Arc<GatewayService>,
+    clock: Arc<TestClock>,
+) -> asc_pcp::BindingReconciler {
+    use asc_policy_types::target::TranslationOutcome;
+    asc_pcp::BindingReconciler::new(
+        fixture.repository.clone(),
+        Arc::new(|b: &PreparedBinding| Ok(TranslationOutcome::Translated(Fixture::target_plan(b)))),
+        BTreeMap::from([(
+            "gateway".into(),
+            factory(Arc::new(GatewayBindingClient::new(service))),
+        )]),
+        "gateway".into(),
+        clock,
+        asc_pcp::RetryPolicy {
+            max_attempts: 2,
+            base_delay_ms: 1,
+            max_delay_ms: 1,
+        },
+    )
+    .unwrap()
+}
+
+fn assert_historical_ownership(
+    fixture: &Fixture,
+    service: &GatewayService,
+    scope: &PreparedScope,
+    id: &ResourceId,
+) {
+    use asc_pcp::Presence;
+    let mut saved = fixture.repository.get_binding_snapshot(id).unwrap();
+    assert_eq!(saved.binding.status.phase, BindingStatus::PendingApply);
+    assert_eq!(saved.deployments[0].revision.get(), 1);
+    assert_eq!(saved.deployments[0].last_confirmed, Some(Presence::Present));
+    let inner = service.lock();
+    let attachment = &inner.state.scopes[&ScopeId::new("shared").unwrap()].bindings[id];
+    let owns = |state: &_| {
+        GatewayService::attachment_eligible(
+            state,
+            scope,
+            attachment,
+            crate::binding::AttachmentUse::OwnCgroup,
+        )
+        .unwrap()
+    };
+    saved.deployments[0].presence = Presence::Unknown;
+    assert!(owns(&saved));
+    saved.deployments[0].last_confirmed = None;
+    assert!(!owns(&saved));
+    saved.deployments[0].last_confirmed = Some(Presence::Present);
+    saved.deployments[0].target.cleanup.clear();
+    assert!(!owns(&saved));
+}
+
+fn serving_bindings(service: &GatewayService) -> BTreeSet<ResourceId> {
+    let scope = service.status(UID).scopes.remove(0);
+    let Some(crate::AutomaticPublication::Serving {
+        routed_bindings, ..
+    }) = scope.automatic
+    else {
+        panic!("expected an acknowledged listener");
+    };
+    routed_bindings.into_iter().collect()
+}
+
+#[test]
+fn serial_workers_update_two_confirmed_shared_attachments_even_after_restart() {
+    use asc_pcp::{AttemptSchedule, Disposition};
+    for (restart, fail_once) in [(false, false), (true, false), (false, true)] {
+        let fixture = Fixture::new();
+        fixture.key(REAL);
+        let mut service = fixture.service();
+        let first = shared_revision(&fixture, 1);
+        publish(&service, None, &first, &[]).unwrap();
+        service.enable().unwrap();
+        fixture.host.log().processes.insert(77, TestProcess::new(0));
+        let clock = Arc::new(TestClock::default());
+        let first_worker = gateway_worker(&fixture, service.clone(), clock.clone());
+        for receipt in discover_shared(&fixture, &first) {
+            assert_eq!(
+                first_worker
+                    .reconcile(&receipt.spec.binding_id, &mut AttemptSchedule::default())
+                    .unwrap(),
+                Disposition::Completed
+            );
+        }
+        drop(first_worker);
+        let next = shared_revision(&fixture, 2);
+        publish(&service, Some(&first), &next, &[]).unwrap();
+        let [a, b] = discover_shared(&fixture, &next).try_into().unwrap();
+        let [a, b] =
+            [a, b].map(|r: asc_policy_repository::BindingIntentReceipt| r.binding.spec.binding_id);
+        for id in [&a, &b] {
+            assert_historical_ownership(&fixture, &service, &next, id);
+        }
+        if restart {
+            drop(service);
+            service = fixture.service();
+            service.recover().unwrap();
+            publish(&service, Some(&next), &next, &[]).unwrap();
+            let generation = fixture
+                .repository
+                .automatic_scope_generation(&next.scope_id)
+                .unwrap()
+                .unwrap();
+            service
+                .resume_observed(&next.scope_id, generation, &[process(77)])
+                .unwrap();
+        } else {
+            service.prepare_scope(&next).unwrap();
+        }
+        assert_eq!(service.lock().pins.len(), 2);
+        assert!(serving_bindings(&service).is_empty());
+        assert!(!fixture.rules().contains("counter redirect"));
+        let worker = gateway_worker(&fixture, service.clone(), clock.clone());
+        let mut a_schedule = AttemptSchedule::default();
+        if fail_once {
+            fixture.host.log().failed_operation = Some("next route install");
+            let Disposition::RetryAt { at } = worker.reconcile(&a, &mut a_schedule).unwrap() else {
+                panic!("expected a scheduled retry after the nft install failed");
+            };
+            assert!(fixture.host.log().failed_operation.is_none());
+            assert!(!service.lock().pins.contains_key(&a));
+            assert!(serving_bindings(&service).is_empty());
+            clock.0.store(at, Ordering::Relaxed);
+        }
+        assert_eq!(
+            worker
+                .reconcile(&b, &mut AttemptSchedule::default())
+                .unwrap(),
+            Disposition::Completed
+        );
+        assert_eq!(serving_bindings(&service), BTreeSet::from([b.clone()]));
+        if fail_once {
+            assert!(!service.lock().pins.contains_key(&a));
+        }
+        assert_eq!(
+            worker.reconcile(&a, &mut a_schedule).unwrap(),
+            Disposition::Completed
+        );
+        assert_eq!(
+            serving_bindings(&service),
+            BTreeSet::from([a.clone(), b.clone()])
+        );
+        for id in [a, b] {
+            assert_eq!(
+                fixture.repository.get_binding(&id).unwrap().status.phase,
+                BindingStatus::Ready
+            );
+        }
+        assert_eq!(fixture.host.log().moves, [77]);
+        assert_eq!(fixture.rules().matches("counter redirect").count(), 1);
+    }
+}
+
+#[test]
+fn binding_retries_wait_for_republication_after_gateway_withdrawal() {
+    use asc_pcp::{AttemptSchedule, Disposition};
+    let fixture = Fixture::new();
+    fixture.key(REAL);
+    let service = fixture.service();
+    let first = shared_revision(&fixture, 1);
+    publish(&service, None, &first, &[]).unwrap();
+    service.enable().unwrap();
+    fixture.host.log().processes.insert(77, TestProcess::new(0));
+    let clock = Arc::new(TestClock::default());
+    let worker = gateway_worker(&fixture, service.clone(), clock.clone());
+    for receipt in discover_shared(&fixture, &first) {
+        assert_eq!(
+            worker
+                .reconcile(&receipt.spec.binding_id, &mut AttemptSchedule::default())
+                .unwrap(),
+            Disposition::Completed
+        );
+    }
+    let next = shared_revision(&fixture, 2);
+    publish(&service, Some(&first), &next, &[]).unwrap();
+    let [a, b]: [_; 2] = discover_shared(&fixture, &next).try_into().unwrap();
+    let [a, b] = [a, b].map(|receipt| receipt.binding.spec.binding_id);
+    let mut a_schedule = AttemptSchedule::default();
+    let mut b_schedule = AttemptSchedule::default();
+    fixture.host.log().failed_operation = Some("publish routes");
+    let Disposition::RetryAt { at: a_due } = worker.reconcile(&a, &mut a_schedule).unwrap() else {
+        panic!("expected a retry after both route installs failed");
+    };
+    assert!(!fixture.host.log().active);
+    assert_eq!(fixture.rules(), crate::nft::render_delete());
+    fixture.host.log().failed_operation = None;
+    let Disposition::RetryAt { at: b_due } = worker.reconcile(&b, &mut b_schedule).unwrap() else {
+        panic!("a sibling Binding completed while the gateway was stopped");
+    };
+    assert!(!service.status(UID).ready);
+    assert!(!fixture.rules().contains("counter redirect"));
+
+    // The periodic PAP reconciliation sees the same candidate after the fault clears.
+    publish(&service, Some(&next), &next, &[]).unwrap();
+    assert!(service.status(UID).ready);
+    clock.0.store(a_due.max(b_due), Ordering::Relaxed);
+    for (id, schedule) in [(&a, &mut a_schedule), (&b, &mut b_schedule)] {
+        assert_eq!(
+            worker.reconcile(id, schedule).unwrap(),
+            Disposition::Completed
+        );
+        assert_eq!(
+            fixture.repository.get_binding(id).unwrap().status.phase,
+            BindingStatus::Ready
+        );
+    }
+    assert_eq!(serving_bindings(&service), BTreeSet::from([a, b]));
+    assert_eq!(fixture.rules().matches("counter redirect").count(), 1);
+}
+
+#[test]
 fn splitting_one_listener_publishes_both_destinations_or_keeps_both_original_grants() {
     let fixture = Fixture::new();
     fixture.key(REAL);
@@ -516,6 +1025,14 @@ fn recovering_a_shared_automatic_scope_restores_only_its_live_credential() {
     assert_eq!(live_plan[0].credentials, vec![live]);
     assert_eq!(live_plan[0].rules.len(), 1);
     assert_eq!(live_plan[0].rules[0].matcher.host, "new.example.com");
+    let status = service.status(UID);
+    let Some(crate::AutomaticPublication::Serving { policies, .. }) = &status.scopes[0].automatic
+    else {
+        panic!("expected the shared listener to keep serving the live policy");
+    };
+    assert_eq!(policies.len(), 1);
+    assert_eq!(policies[0].policy_id.as_str(), "gitlab");
+    assert_eq!(policies[0].policy_revision.get(), 2);
     drop(service);
     let restarted = fixture.service();
     restarted.recover().unwrap();
@@ -600,6 +1117,62 @@ fn deleted_grant_stays_withdrawn_when_another_scope_republishes() {
     assert_eq!(plans.len(), 1);
     assert_eq!(plans[0].scope_id.as_str(), "unrelated");
     assert_eq!(fixture.rules().matches("counter redirect").count(), 0);
+}
+
+#[test]
+fn disable_reports_routed_bindings_until_nft_withdraws_them() {
+    let fixture = Fixture::new();
+    fixture.key(REAL);
+    let service = fixture.service();
+    let scope = grant_for(&fixture, "grant", 1, UID, &fixture.pair_id(), "auto");
+    publish(&service, None, &scope, &[]).unwrap();
+    service.enable().unwrap();
+    let binding = ready_binding(
+        &fixture,
+        &GatewayBindingClient::new(service.clone()),
+        &scope,
+        77,
+        &[],
+    );
+    let installed = fixture.host.log().installed_rules.clone().unwrap();
+    assert!(installed.contains("counter redirect"));
+    fixture.host.log().failed_operation = Some("unroute");
+    assert!(service.disable().is_err());
+    assert_eq!(
+        fixture.host.log().installed_rules.as_ref(),
+        Some(&installed)
+    );
+    assert_eq!(
+        serving_bindings(&service),
+        BTreeSet::from([binding.binding_id])
+    );
+
+    fixture.host.log().failed_operation = Some("stop");
+    assert!(service.disable().is_err());
+    assert!(fixture.host.log().installed_rules.is_none());
+    assert!(serving_bindings(&service).is_empty());
+}
+
+#[test]
+fn failed_publication_allows_an_unchanged_sibling_scope_to_restore_its_listener() {
+    let fixture = Fixture::new();
+    fixture.key(REAL);
+    let service = fixture.service();
+    let pair = fixture.pair_id();
+    let serving = grant_for(&fixture, "first", 1, UID, &pair, "first");
+    publish(&service, None, &serving, &[]).unwrap();
+    service.enable().unwrap();
+    let other = grant_for(&fixture, "other", 1, UID + 1, &pair, "other");
+    fixture.host.log().failed_operation = Some("publish routes");
+    assert!(publish(&service, None, &other, &[]).is_err());
+    assert!(!fixture.host.log().active);
+    fixture.host.log().failed_operation = None;
+
+    publish(&service, Some(&serving), &serving, &[]).unwrap();
+    assert!(service.status(UID).ready);
+    let plans = published(&fixture);
+    assert_eq!(plans.len(), 1);
+    assert_eq!(plans[0].scope_id.as_str(), serving.scope_id.as_str());
 }
 
 #[test]

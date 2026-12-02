@@ -17,6 +17,8 @@ use asc_policy_repository::{
 use asc_policy_types::binding::BindingStatus;
 use asc_policy_types::target::{Failure, FailureKind};
 
+const DELETE_RECOVERY_INTERVAL: Duration = Duration::from_secs(30);
+
 /// One shared clock domain for core deadlines and queue timers.
 pub struct MonotonicClock(Instant);
 impl Default for MonotonicClock {
@@ -154,11 +156,31 @@ impl ReconciliationRuntime {
         drop(reconciler);
         service.spawn("binding-timer".into(), move || {
             let mut cursor = None;
+            let mut next_recovery = retry_at(clock.now_ms(), DELETE_RECOVERY_INTERVAL);
+            let mut recover_deletions = false;
             loop {
-                queue.tick(clock.now_ms());
+                let now = clock.now_ms();
+                queue.tick(now);
                 match repository.scan_reconciliation(cursor.as_ref(), config.scan_batch) {
                     Ok(batch) => {
-                        queue.state.lock().unwrap().scan_failed = false;
+                        if cursor.is_none() {
+                            recover_deletions = now >= next_recovery;
+                            if recover_deletions {
+                                next_recovery = retry_at(now, DELETE_RECOVERY_INTERVAL);
+                            }
+                        }
+                        let mut scan_failed = false;
+                        if recover_deletions {
+                            for candidate in &batch {
+                                if candidate.status == BindingStatus::DeleteFailed
+                                    && let Err(error) = retry_failed_deletion(repository.as_ref(), &candidate.id)
+                                {
+                                    tracing::warn!(target: "asc_process_diagnostic", binding_id = %candidate.id, %error, "cannot requeue Binding deletion");
+                                    scan_failed = true;
+                                }
+                            }
+                        }
+                        queue.state.lock().unwrap().scan_failed = scan_failed;
                         let end = batch.len() < config.scan_batch;
                         cursor = if end {
                             None
@@ -255,6 +277,32 @@ impl ReconciliationRuntime {
         }
     }
 }
+// A deleted source no longer owns a discovery worker; the persisted Binding still owns cleanup.
+fn retry_failed_deletion(
+    repository: &dyn BindingStateRepository,
+    id: &ResourceId,
+) -> Result<(), StoreError> {
+    let Some(snapshot) = repository.get_binding_state(id)? else {
+        return Ok(());
+    };
+    let mut status = snapshot.binding.status.clone();
+    if status.phase == BindingStatus::DeleteFailed
+        && snapshot.binding.spec.policy.deployment.is_some()
+        && status.error.as_ref().is_some_and(Failure::is_recoverable)
+    {
+        status.phase = BindingStatus::PendingDelete;
+        status.error = None;
+        repository.compare_exchange_binding_state(
+            &snapshot,
+            &BindingStateWrite::patch(ReconciliationPatch {
+                status: Some(status),
+                deployments: None,
+            }),
+        )?;
+    }
+    Ok(())
+}
+
 impl Drop for ReconciliationRuntime {
     fn drop(&mut self) {
         self.queue.stop();

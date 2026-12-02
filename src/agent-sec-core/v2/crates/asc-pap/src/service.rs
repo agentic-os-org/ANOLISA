@@ -1182,7 +1182,7 @@ where
                     tracing::error!(
                         target: "asc_process_diagnostic", scope_id = %scope.scope_id,
                         status = ?scope.status, %error,
-                        "scope recovery failed; intent retained; inspect and explicitly retry Scope work"
+                        "scope recovery failed; intent retained"
                     );
                     // An optional gateway failure must not block existing file-policy admission.
                     if !restore_active || !scope.uses_credentials() {

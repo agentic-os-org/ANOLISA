@@ -106,96 +106,6 @@ async fn start(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn scope_cli_creates_discovery_jobs_and_rejects_nonadministrators() {
-    for role in [PrincipalRole::PolicyAdministrator, PrincipalRole::LocalUser] {
-        let directory = common::Directory::new();
-        let socket = directory.0.join("daemon.sock");
-        let file = directory.0.join("template.json");
-        std::fs::write(
-            &file,
-            r#"{"specVersion": "0.1", "rules": [{"effect": "block", "category": "file", "action": "write", "target": {"type": "file", "path": "/protected"}, "where": {"operation": {"eq": "delete"}}}]}"#,
-        )
-        .unwrap();
-        let (shutdown, task, requests) = start(&socket, role).await;
-        let policy = if role == PrincipalRole::PolicyAdministrator {
-            let args: Vec<OsString> = vec![
-                "--socket".into(),
-                socket.clone().into_os_string(),
-                "policy".into(),
-                "create".into(),
-                "--name".into(),
-                "scope-policy".into(),
-                "--language".into(),
-                "json".into(),
-                "--file".into(),
-                file.into_os_string(),
-            ];
-            let output = tokio::task::spawn_blocking(move || common::run(&args))
-                .await
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            serde_json::from_slice::<Value>(&output.stdout).unwrap()
-        } else {
-            json!({"policyId":"10000000-0000-4000-8000-000000000001", "revision":1})
-        };
-        let args: Vec<OsString> = vec![
-            "--socket".into(),
-            socket.into_os_string(),
-            "scope".into(),
-            "create".into(),
-            "--process-name".into(),
-            "sleep".into(),
-            "--policy-id".into(),
-            policy["policyId"].as_str().unwrap().into(),
-            "--policy-revision".into(),
-            policy["revision"].to_string().into(),
-        ];
-        let mut previous_id = Value::Null;
-        for _ in 0..2 {
-            let args = args.clone();
-            let output = tokio::task::spawn_blocking(move || common::run(&args))
-                .await
-                .unwrap();
-            if role == PrincipalRole::PolicyAdministrator {
-                assert!(
-                    output.status.success(),
-                    "{}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-                let result: Value = serde_json::from_slice(&output.stdout).unwrap();
-                assert_eq!(
-                    result["selector"],
-                    json!({"kind":"process","match":{"processName":"sleep"}})
-                );
-                assert_eq!(result["policySnapshots"], json!([policy]));
-                assert!(result["scopeId"].is_string());
-                assert_ne!(result["scopeId"], previous_id);
-                previous_id = result["scopeId"].clone();
-            } else {
-                assert_eq!(output.status.code(), Some(1));
-                assert!(output.stdout.is_empty());
-                let result: Value = serde_json::from_slice(&output.stderr).unwrap();
-                assert_eq!(result["error"]["code"], "permission_denied");
-            }
-        }
-        assert_eq!(
-            requests.lock().unwrap().len(),
-            if role == PrincipalRole::PolicyAdministrator {
-                3
-            } else {
-                2
-            }
-        );
-        shutdown.request();
-        task.await.unwrap();
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_cli_processes_execute_the_complete_frozen_pap_crud_scenario() {
     let directory = common::Directory::new();
     let socket = directory.0.join("daemon.sock");
@@ -242,7 +152,6 @@ async fn real_cli_processes_execute_the_complete_frozen_pap_crud_scenario() {
         );
         expected_requests.push(request);
     }
-    assert_ne!(variables["policy_id"], variables["scope_id"]);
     let actual: Vec<_> = requests
         .lock()
         .unwrap()
@@ -506,15 +415,8 @@ async fn domain_validation_and_pagination_are_owned_by_the_daemon() {
         "invalid_argument"
     );
     let create_policy = json!({"method":"policy.templates.create","params":{"policyName":"test", "template":{"specVersion": "0.1", "rules": [{"effect": "block", "category": "file", "action": "write", "target": {"type": "file", "path": "/work"}, "where": {"operation": {"eq": "delete"}}}]}}});
-    let args = common::args_for(&create_policy, &directory.0, &socket);
-    let output = tokio::task::spawn_blocking(move || common::run(&args))
-        .await
-        .unwrap();
-    assert!(output.status.success());
-    let policy: Value = serde_json::from_slice(&output.stdout).unwrap();
-    for pid in 1..=3 {
-        let request = json!({"method":"policy.scopes.create","params":{"selector":{"kind":"pid","pid":pid},"policyTemplates":[{"policyId":policy["policyId"],"policyRevision":policy["revision"]}]}});
-        let args = common::args_for(&request, &directory.0, &socket);
+    for _ in 0..3 {
+        let args = common::args_for(&create_policy, &directory.0, &socket);
         assert!(
             tokio::task::spawn_blocking(move || common::run(&args))
                 .await
@@ -523,7 +425,7 @@ async fn domain_validation_and_pagination_are_owned_by_the_daemon() {
                 .success()
         );
     }
-    let request = json!({"method":"policy.scopes.list","params":{"limit":1,"offset":1}});
+    let request = json!({"method":"policy.templates.list","params":{"limit":1,"offset":1}});
     let args = common::args_for(&request, &directory.0, &socket);
     let output = tokio::task::spawn_blocking(move || common::run(&args))
         .await
@@ -534,7 +436,7 @@ async fn domain_validation_and_pagination_are_owned_by_the_daemon() {
     assert_eq!(result["items"].as_array().unwrap().len(), 1);
     assert_eq!(
         requests.lock().unwrap().len(),
-        6,
+        5,
         "CLI must not auto-page or perform hidden reads"
     );
     shutdown.request();

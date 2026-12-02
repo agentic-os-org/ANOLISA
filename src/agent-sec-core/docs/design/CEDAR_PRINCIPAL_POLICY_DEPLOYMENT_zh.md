@@ -4,7 +4,7 @@
 
 ## 统一 revision 后的部署约定
 
-手工和自动部署共用对外的 Cedar schema `seccore.system` revision 3。PAP 逐条选择语句。未限定主体的文件限制可绑定到手工 Scope。明确指定 Agent 类型且 ActPlane 支持的文件限制可自动下发到匹配进程。Gateway 自动部署要求同一条凭据授权同时指定 Agent 类型和非 root 的 owner UID。Sandbox 在每次请求时求值原有主体条件。同一份 Policy 可以供三者使用。示例及 SQLite 升级、回滚步骤见[策略 CLI 指南](../../../../docs/user-guide/zh/agent-sec-core/policy-cli.md#cedar-policy-源码)。
+新增部署统一使用自动 Scope。PAP 按后端逐条选择 Cedar 语句。文件保护要求已配置的 Agent 类别，Gateway 凭据授权还须限定非 root UID，Sandbox 按每个请求对主体求值。下文中的手工分配示例描述早期实现，当前操作与升级步骤见[Policy CLI 指南](../../../../docs/user-guide/zh/agent-sec-core/policy-cli.md#管理-scope)。
 
 下文保留最初分三个 schema revision 推出的设计。文中的 CLI 默认值、按 revision 分配策略及兼容规则均描述该阶段。
 
