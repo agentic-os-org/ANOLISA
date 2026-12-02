@@ -2916,14 +2916,7 @@ async fn control_wait_trial_native_question_interrupt_records_both_stops() {
         "trial-question",
         CONTROL_WAIT_QUESTION,
     ));
-    let context = serde_json::from_value(serde_json::json!({
-        "schema_version": 1,
-        "shell_session_id": "trial-question",
-        "intent": "user_initiated",
-        "auto_use_allowed": true
-    }))
-    .unwrap();
-    let (provider, access) = provider_access::wrap_with_check(inner, context, Arc::new(|| true));
+    let (provider, access) = provider_access::wrap_with_check(inner, true, Arc::new(|| true));
     let mut core = CoshCore::new_legacy(
         CoreConfig::default(),
         provider,

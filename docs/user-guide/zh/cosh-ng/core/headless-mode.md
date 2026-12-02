@@ -15,6 +15,10 @@
 任务输入是一个非空 UTF-8 参数；传 `-` 时从非 TTY stdin 读到 EOF，上限
 1 MiB。直接传问题不会消费 stdin。
 
+在符合条件的阿里云 ECS 实例上，未配置 Provider、端点或凭据且已开启自动接入时，
+Cosh 可以用实例身份调用模型。配置了 `auth_source = "ecs_identity"` 的 Provider
+也会检查实例资格和自动接入偏好。参见 [ECS 免配置接入](providers.md#ecs-免配置接入)。
+
 ### 不需要执行命令
 
 默认不授予任何工具，适合问答、总结和方案设计：
@@ -100,9 +104,10 @@ stdout 默认只写最终文本。`--output json` 输出一个含 `schema_versio
 部署策略禁止宿主执行时，任务以 `execution_forbidden` 失败。
 公开模式只输出最终结果；需要逐事件流式输出时，使用下面的
 `cosh-core --headless`。
-缺凭据返回 `auth_required`，必须补充输入返回 `user_input_required`，
-两者都不发送控制请求；需要人审的工具返回 `approval_required`，同样不
-发送控制请求，也不派发同批后续调用。
+缺少凭据且无法使用 ECS 自动接入，或 ECS 接入需要在操作系统控制台开通时，
+Cosh 返回 `auth_required`。必须补充输入时返回 `user_input_required`，
+需要人审的工具返回 `approval_required` 并停止派发同批后续调用。
+这些错误都不会发送控制请求。
 任务取消信号处理器安装失败时，返回 `runtime_unavailable` 和退出码 `1`，
 不会联系 Provider；这与策略文件加载失败不同。
 

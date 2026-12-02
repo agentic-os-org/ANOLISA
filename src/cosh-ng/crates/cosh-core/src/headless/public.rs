@@ -10,7 +10,11 @@ use crate::config::CoreConfig;
 use crate::core::public::PublicHeadlessRuntime;
 use crate::core::{AgentTurnOutcome, CoshCore};
 use crate::extension::{RuntimeGeneration, RuntimeSnapshot};
+use crate::protocol::{ecs_trial::TrialIntent, EcsTrialContext};
+use crate::provider::{DispatchState, ProviderFailure, ProviderFailureKind};
 use crate::tool::{SessionWorkspace, ToolRegistry, WorkspaceStartupPolicy};
+
+use super::trial;
 
 const MAX_INPUT_BYTES: usize = 1024 * 1024;
 const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
@@ -135,15 +139,8 @@ async fn run_task(
     let mut config = loaded.config;
     crate::logging::init_logging(&config.logging.effective_level(false));
     config.agent.max_turns = args.max_turns.unwrap_or(12);
-    if crate::needs_auth(&config)
-        || config.resolve_provider().auth_source.as_deref() == Some("ecs_identity")
-    {
-        return Err(Failure::new(
-            "auth_required",
-            "the selected provider needs non-interactive credentials",
-            1,
-        ));
-    }
+    let requires_ecs = crate::needs_auth(&config)
+        || config.resolve_provider().auth_source.as_deref() == Some("ecs_identity");
     let project_root =
         workspace_root(args).map_err(|error| Failure::new("workspace_unavailable", error, 1))?;
     let workspace = if file_tools == PublicFileTools::None && args.exec.is_none() {
@@ -183,8 +180,40 @@ async fn run_task(
     engine.extra_params = extra_params;
     let mut reader = BufReader::new(&b""[..]).lines();
     let mut protocol_sink = std::io::sink();
+    let task = async {
+        if requires_ecs {
+            let context = EcsTrialContext {
+                schema_version: 1,
+                shell_session_id: engine.session_id.clone(),
+                intent: TrialIntent::UserInitiated,
+                auto_use_allowed: true,
+            };
+            match trial::prepare(&mut engine, true, Some(context)).await {
+                Ok(trial::Prepared::Trial) => {}
+                Ok(_) => {
+                    return Err(Failure::new(
+                        "auth_required",
+                        "the selected provider needs non-interactive credentials",
+                        1,
+                    ))
+                }
+                Err(code) => return Err(ecs_auth_failure(code)),
+            }
+        }
+        engine
+            .handle_user_message(&prompt, &mut reader, &mut protocol_sink)
+            .await
+            .map_err(|error| {
+                let ecs_failure = engine
+                    .trial_identity_provider
+                    .as_ref()
+                    .and(engine.trial_access.as_ref())
+                    .and_then(|access| access.failure());
+                turn_failure(engine.public_failure_code(), ecs_failure, error)
+            })
+    };
     let turn = tokio::select! {
-        result = tokio::time::timeout_at(deadline, engine.handle_user_message(&prompt, &mut reader, &mut protocol_sink)) => Some(result),
+        result = tokio::time::timeout_at(deadline, task) => Some(result),
         _ = cancellation.wait() => None,
     };
     let failure = match turn {
@@ -209,17 +238,7 @@ async fn run_task(
             format!("agent exceeded max turns ({limit})"),
             1,
         ),
-        Some(Ok(Err(error))) => {
-            let code =
-                engine
-                    .public_failure_code()
-                    .unwrap_or(if crate::auth::is_auth_error(&error) {
-                        "auth_required"
-                    } else {
-                        "provider_error"
-                    });
-            Failure::new(code, error, 1)
-        }
+        Some(Ok(Err(failure))) => failure,
         Some(Err(_)) => {
             engine.provider.cancel();
             timeout_failure(engine.public_cleanup_failed())
@@ -239,6 +258,38 @@ async fn run_task(
     };
     engine.shutdown_extension_runtime().await;
     Err(failure)
+}
+
+fn turn_failure(
+    public_code: Option<&'static str>,
+    ecs_failure: Option<ProviderFailure>,
+    error: String,
+) -> Failure {
+    if let Some(failure) = ecs_failure.filter(|failure| {
+        failure.dispatch == DispatchState::NotDispatched
+            && matches!(
+                failure.kind,
+                ProviderFailureKind::Identity
+                    | ProviderFailureKind::PermissionDenied
+                    | ProviderFailureKind::ActivationRequired
+            )
+    }) {
+        return ecs_auth_failure(&failure.code);
+    }
+    let code = public_code.unwrap_or(if crate::auth::is_auth_error(&error) {
+        "auth_required"
+    } else {
+        "provider_error"
+    });
+    Failure::new(code, error, 1)
+}
+
+fn ecs_auth_failure(code: &str) -> Failure {
+    Failure::new(
+        "auth_required",
+        format!("automatic ECS model access is unavailable: {code}"),
+        1,
+    )
 }
 
 fn validate_args(args: &CliArgs) -> Result<(), String> {
@@ -508,6 +559,64 @@ mod tests {
         assert_eq!(failure.code, "runtime_unavailable");
         assert_eq!(failure.exit_code, 1);
         assert!(failure.message.contains("task cancellation"));
+    }
+
+    #[test]
+    fn ecs_admission_failures_require_credentials() {
+        for (code, kind) in [
+            (
+                "Sysom.Identity.PermissionDenied",
+                ProviderFailureKind::PermissionDenied,
+            ),
+            (
+                "Sysom.ServiceNotActivated",
+                ProviderFailureKind::ActivationRequired,
+            ),
+            ("EcsIdentityUnavailable", ProviderFailureKind::Identity),
+            ("trial_preferences_disabled", ProviderFailureKind::Identity),
+        ] {
+            let failure = turn_failure(
+                None,
+                Some(ProviderFailure {
+                    code: code.into(),
+                    kind,
+                    dispatch: DispatchState::NotDispatched,
+                    request_id: None,
+                }),
+                format!("provider_access:{code}"),
+            );
+            assert_eq!(failure.code, "auth_required", "{code}");
+            assert_eq!(failure.exit_code, 1);
+            assert!(failure.message.contains(code));
+        }
+    }
+
+    #[test]
+    fn ecs_model_failures_keep_the_provider_error() {
+        for (code, kind, dispatch) in [
+            (
+                "Sysom.CreditsExhausted",
+                ProviderFailureKind::QuotaExhausted,
+                DispatchState::NotDispatched,
+            ),
+            (
+                "Sysom.Identity.PermissionDenied",
+                ProviderFailureKind::PermissionDenied,
+                DispatchState::Accepted,
+            ),
+        ] {
+            let failure = turn_failure(
+                None,
+                Some(ProviderFailure {
+                    code: code.into(),
+                    kind,
+                    dispatch,
+                    request_id: None,
+                }),
+                format!("provider_access:{code}"),
+            );
+            assert_eq!(failure.code, "provider_error", "{code}");
+        }
     }
 
     #[test]

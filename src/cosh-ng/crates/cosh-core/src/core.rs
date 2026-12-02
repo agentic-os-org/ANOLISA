@@ -182,6 +182,10 @@ impl CoshCore {
             .and_then(PublicHeadlessRuntime::terminal_code)
     }
 
+    pub(crate) fn is_public_headless(&self) -> bool {
+        self.execution_profile.is_public_headless()
+    }
+
     pub(crate) fn public_cleanup_failed(&self) -> bool {
         self.public
             .as_ref()
