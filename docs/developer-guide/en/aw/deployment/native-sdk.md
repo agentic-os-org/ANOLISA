@@ -386,6 +386,8 @@ restart with the corresponding AW executable available.
 
 ## Framework-free integration
 
+For Linux file tools and child creation, see [custom SDK tool attribution](../providers/sec-core.md#attribute-custom-sdk-tools).
+
 Configure a target named `app` with `adapter: sdk` and the application's ordinary
 `argv` (the application starts itself; `aw run` does not launch `adapter: sdk`):
 

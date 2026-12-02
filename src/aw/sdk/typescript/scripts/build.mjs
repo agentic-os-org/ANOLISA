@@ -42,6 +42,9 @@ for (const file of [
   "sources.d.ts",
   "configuration.d.ts",
   "task-scope.d.ts",
+  "tid-carrier.mjs",
+  "tid-carrier.d.ts",
+  "tid-carrier.c",
   "qoder.d.ts",
   "pi.d.ts",
 ])
@@ -77,3 +80,8 @@ for (const file of ["scope.mjs", "transport.mjs"])
     new URL(`../../crates/aw-adapter/native/shared/${file}`, root),
     new URL(`native/shared/${file}`, output),
   );
+
+await copyFile(
+  new URL("../../../../providers/agent-sec-core/include/tid_session_abi.h", root),
+  new URL("tid_session_abi.h", output),
+);

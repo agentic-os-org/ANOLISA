@@ -41,6 +41,11 @@
       "import": "./dist/configuration.mjs",
       "default": "./dist/configuration.mjs"
     },
+    "./tid-carrier": {
+      "types": "./dist/tid-carrier.d.ts",
+      "import": "./dist/tid-carrier.mjs",
+      "default": "./dist/tid-carrier.mjs"
+    },
     "./task-scope": {
       "types": "./dist/task-scope.d.ts",
       "import": "./dist/task-scope.mjs",

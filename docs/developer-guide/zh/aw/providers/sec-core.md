@@ -42,7 +42,7 @@ aw-provider-sec-core [--transport cli|daemon] [--cli ABSOLUTE_PATH] --socket ABS
 
 ## 绑定 Linux 工具会话
 
-常驻应用可以在同一进程内处理多个会话。`bind_session` 为每个已接入会话分配一个非零 u32 槽号，Python SDK 在执行工具的原生线程上发布该槽号。请在受信任的父目录下创建权限为 `0700` 的专用目录，配置其规范化绝对路径。Provider 与 SDK 均以目录所有者身份运行。
+常驻应用可以在同一进程内处理多个会话。`bind_session` 为每个已接入会话分配一个非零 u32 槽号，Python 或 Node.js SDK 在执行工具的原生线程上发布该槽号。请在受信任的父目录下创建权限为 `0700` 的专用目录，配置其规范化绝对路径。Provider 与 SDK 均以目录所有者身份运行。
 
 在 security Provider 的私有配置中加入会话注册表。
 
@@ -71,6 +71,42 @@ session.start:
 本地绑定可使用 `--transport daemon --socket /run/agent-sec-core/daemon.sock`，daemon 启动前即可工作。`notify_daemon: true` 需要后端支持 V2 方法 `session.bind`。参数包含注册表版本 `version`、`session_id` 和带目标 `active` 状态的完整 `binding`。后端应在持久应用后返回 V2 成功响应，并支持相同请求重试。新分配的槽号在收到确认前保持 `pending: true, active: false`。结束时先停用本地记录，再通知后端。RPC 失败进入 AW 上报流程。Provider 在 RPC 返回后和每次重命名已同步的快照前检查剩余时间。激活前超时的会话尚未入表或仍待确认。若回复在重命名后丢失，使用原归属字段和 epoch 重试同一事件即可确认原槽号。新注册的应用无法恢复原归属时，应使用新的会话 ID。SDK 无法解析活跃槽号时拒绝执行工具。
 
 原生布局与子进程继承约定见 [ABI 头文件](../../../../../providers/agent-sec-core/include/tid_session_abi.h)。应用接入见 [Python 线程归属配置](../deployment/python-sdk.md#发布原生工具线程归属)。
+
+### 自定义 SDK 工具的线程归属
+
+应用使用 `availability: required`，在已确认的 SDK Task 上发送 `session.start`，提供 `session_id` 和新生成的 `session_epoch`，在 `session.end` 时沿用这两个值。工具采纳 `tool.before` 的决定后，把获准访问的绝对路径传给实际读写函数，完成后照常处理 `tool.after`。调用入口核对 Task 的本地状态，以及活跃注册记录的工作目录、适配器、目标、实例和 epoch。绑定缺失或不匹配时，工具函数不会执行。
+
+应用代码须可信，运行在宿主机 PID 命名空间内。`pin` 指向可写的 ABI 表，`registry_path` 或 `registryPath` 指向已配置的注册表，均使用绝对路径。活跃记录和可写映射只能确认身份。部署方须在放行受保护操作前确认内核消费程序和对应会话策略已生效。所有工具和继承身份的子进程结束后，才能关闭 Task、会话和映射。
+
+```python
+from pathlib import Path
+from aw_sdk.tid_carrier import SessionSlotResolver, TidCarrier
+
+carrier = TidCarrier.from_bpf_pin(pin, SessionSlotResolver(registry_path))
+# Inside an admitted tool
+text = carrier.run_tool(task, session_id, epoch, Path(path).read_text)
+```
+
+工具为 `async def` 时，使用 `await carrier.run_tool(...)`，首次执行时检查绑定。协程单步和事件循环的线程池复用 Python 已有的身份传播机制。这个入口要求函数返回最终结果。工具全部结束后调用 `carrier.close()`。
+
+Node.js 应用安装核心 npm 包后，在应用目录用 Linux C 编译器和匹配的 Node 头文件编译一次可选扩展。头文件不在默认位置时，将 `NODE_INCLUDE` 设为 `node_api.h` 所在目录。
+
+```bash
+sdk="$(npm root)/@anolisa/aw-sdk/dist"
+cc -shared -fPIC -O2 -I"${NODE_INCLUDE:-/usr/include/node}" \
+  "$sdk/tid-carrier.c" -o "$sdk/tid-carrier.node"
+```
+
+```js
+import { readFileSync } from "node:fs";
+import { TidCarrier } from "@anolisa/aw-sdk/tid-carrier";
+
+const carrier = TidCarrier.fromBpfPin(pin, registryPath);
+// Inside an admitted tool
+const text = carrier.runToolSync(task, sessionId, epoch, () => readFileSync(path, "utf8"));
+```
+
+回调只执行当前线程上的同步操作。使用 `spawn()` 时，在回调中返回子进程对象，在回调外等待结束。子进程归属依赖内核继承。入口拒绝异步函数和生成器。返回 Promise 会报错，但已经派发的工作无法撤回。请勿在回调中派发 `fs.promises`、其他线程池任务或远端工具。同步文件操作会阻塞当前事件循环。
 
 ## 重叠后端与 Agent 启动
 
