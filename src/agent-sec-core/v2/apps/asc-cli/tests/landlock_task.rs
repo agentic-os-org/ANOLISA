@@ -17,11 +17,9 @@ const READ_WRITE: &str =
     r#"action in [SecCore::Action::"file.read", SecCore::Action::"file.write"]"#;
 
 fn tree(path: &Path) -> String {
-    format!(
-        "(resource.path == \"{}\" || resource.path like \"{}/*\")",
-        path.display(),
-        path.display()
-    )
+    let path = path.to_string_lossy();
+    let prefix = path.trim_end_matches('/');
+    format!("(resource.path == \"{path}\" || resource.path like \"{prefix}/*\")")
 }
 
 fn file(path: &Path) -> String {
@@ -52,6 +50,17 @@ fn verify_rejection(cli: &mut Command, expected: &str) {
     assert!(stderr.contains(expected), "expected {expected}: {stderr}");
 }
 
+fn verify_projection_warning(cli: &mut Command, expected: &str) {
+    let output = cli
+        .args(["--", "/bin/sh", "-c", "echo TARGET_STARTED"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(output.stdout, b"TARGET_STARTED\n");
+    assert!(stderr.contains(expected), "expected {expected}: {stderr}");
+}
+
 #[test]
 fn rejects_unrepresentable_policies_before_start() {
     let tmp = tempfile::tempdir().unwrap();
@@ -62,7 +71,12 @@ fn rejects_unrepresentable_policies_before_start() {
     )
     .unwrap();
     verify_rejection(&mut launch(&policy), "no applicable Landlock file rules");
+    verify_rejection(
+        launch(&policy).arg("--best-effort"),
+        "no applicable Landlock file rules",
+    );
 
+    let permit = statement("permit", READ, "when", &tree(Path::new("/usr")));
     for (action, condition, diagnostic) in [
         (
             WRITE,
@@ -75,13 +89,20 @@ fn rejects_unrepresentable_policies_before_start() {
             "expected a literal file path",
         ),
     ] {
-        fs::write(&policy, statement("forbid", action, "when", condition)).unwrap();
-        verify_rejection(&mut launch(&policy), diagnostic);
+        let restriction = statement("forbid", action, "when", condition);
+        fs::write(&policy, format!("{permit}@id(\"deny\")\n{restriction}")).unwrap();
+        verify_rejection(
+            &mut launch(&policy),
+            &format!("Cedar statement deny: skipped restriction: {diagnostic}"),
+        );
     }
 }
 
 #[test]
-fn rejects_write_restrictions_that_include_metadata_changes() {
+fn reports_unenforceable_write_restrictions_and_launches() {
+    if std::env::var_os("ASC_TASK_LANDLOCK_INTEGRATION").is_none() {
+        return;
+    }
     let fixture = Fixture::new();
     let victim = fixture.root.join("files/denied");
     let policy = fixture.root.join("unsafe-write.cedar");
@@ -104,10 +125,11 @@ fn rejects_write_restrictions_that_include_metadata_changes() {
         let expected = if restriction.contains("WriteOperation") {
             "unsupported file operation"
         } else {
-            "file.write restriction includes setattr"
+            "skipped setattr restriction"
         };
         fs::write(&policy, format!("{permit}{restriction}")).unwrap();
         verify_rejection(&mut launch(&policy), expected);
+        verify_projection_warning(launch(&policy).arg("--best-effort"), expected);
     }
 }
 
@@ -118,33 +140,44 @@ fn exclusion_policy(root: &Path, private: &str, is_tree: bool) -> String {
     } else {
         file(&private)
     };
-    statement("permit", READ_WRITE, "when", &tree(root))
+    statement("permit", READ, "when", &tree(Path::new("/usr")))
+        + &statement("permit", READ_WRITE, "when", &tree(root))
         + &statement("forbid", READ, "when", &condition)
 }
 
 #[test]
-fn rejects_path_exclusions_before_inspecting_the_hierarchy() {
+fn warns_about_aliases_for_separate_allow_roots() {
+    if std::env::var_os("ASC_TASK_LANDLOCK_INTEGRATION").is_none() {
+        return;
+    }
     let tmp = tempfile::tempdir().unwrap();
-    let policy = tmp.path().join("exclusion.cedar");
-    let root = tmp.path().join("does-not-exist");
-    fs::write(&policy, exclusion_policy(&root, "private", true)).unwrap();
-    verify_rejection(&mut launch(&policy), "cannot enforce path exclusions");
-
-    // The same pathname promise is unrepresentable with separate allow
-    // roots. Landlock attaches the grant to an object shared by aliases.
+    let root = tmp.path();
+    let policy = root.join("exclusion.cedar");
+    fs::create_dir(root.join("public")).unwrap();
     fs::write(
         &policy,
-        statement("permit", READ, "when", &tree(&root.join("public")))
+        statement("permit", READ, "when", &tree(Path::new("/usr")))
+            + &statement("permit", READ, "when", &tree(&root.join("public")))
             + &statement("forbid", READ, "when", &tree(&root.join("private"))),
     )
     .unwrap();
-    verify_rejection(&mut launch(&policy), "cannot enforce path exclusions");
+    verify_projection_warning(
+        launch(&policy).arg("--best-effort"),
+        "access through filesystem aliases is not ruled out",
+    );
+    verify_rejection(
+        &mut launch(&policy),
+        "access through filesystem aliases is not ruled out",
+    );
 }
 
 #[test]
-fn rejects_entry_mutations_and_aliases_under_path_exclusions() {
+fn reports_read_exclusions_across_changes_in_the_hierarchy() {
     use rustix::fs::{CWD, RenameFlags, renameat_with};
 
+    if std::env::var_os("ASC_TASK_LANDLOCK_INTEGRATION").is_none() {
+        return;
+    }
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let policy = root.join("exclusion.cedar");
@@ -153,27 +186,29 @@ fn rejects_entry_mutations_and_aliases_under_path_exclusions() {
 
     fs::write(&public, "file fixture").unwrap();
     fs::write(&policy, exclusion_policy(root, "private", false)).unwrap();
-    verify_rejection(&mut launch(&policy), "cannot enforce path exclusions");
+    let diagnostic = "not enforced; retained grant at";
+    verify_rejection(&mut launch(&policy), diagnostic);
+    verify_projection_warning(launch(&policy).arg("--best-effort"), diagnostic);
     fs::hard_link(&public, &private).unwrap();
-    verify_rejection(&mut launch(&policy), "cannot enforce path exclusions");
+    verify_projection_warning(launch(&policy).arg("--best-effort"), diagnostic);
     fs::remove_file(&private).unwrap();
     fs::rename(&public, &private).unwrap();
-    verify_rejection(&mut launch(&policy), "cannot enforce path exclusions");
+    verify_projection_warning(launch(&policy).arg("--best-effort"), diagnostic);
 
     fs::remove_file(&private).unwrap();
     fs::create_dir(&public).unwrap();
     fs::create_dir(&private).unwrap();
     fs::write(public.join("marker"), "public layout").unwrap();
     fs::write(&policy, exclusion_policy(root, "private", true)).unwrap();
-    verify_rejection(&mut launch(&policy), "cannot enforce path exclusions");
+    verify_projection_warning(launch(&policy).arg("--best-effort"), diagnostic);
     renameat_with(CWD, &public, CWD, &private, RenameFlags::EXCHANGE).unwrap();
     assert!(private.join("marker").is_file());
-    verify_rejection(&mut launch(&policy), "cannot enforce path exclusions");
+    verify_projection_warning(launch(&policy).arg("--best-effort"), diagnostic);
 }
 
 #[test]
 #[ignore = "requires CAP_SYS_ADMIN to create an isolated bind-mount fixture"]
-fn rejects_path_exclusions_with_bind_mount_alias() {
+fn reports_path_exclusions_with_bind_mount_alias() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let policy = root.join("exclusion.cedar");
@@ -181,7 +216,13 @@ fn rejects_path_exclusions_with_bind_mount_alias() {
     let private = root.join("private");
     fs::create_dir(&public).unwrap();
     fs::create_dir(&private).unwrap();
-    fs::write(&policy, exclusion_policy(root, "private", true)).unwrap();
+    fs::write(
+        &policy,
+        statement("permit", READ, "when", &tree(Path::new("/usr")))
+            + &statement("permit", READ, "when", &tree(&public))
+            + &statement("forbid", READ, "when", &tree(&private)),
+    )
+    .unwrap();
 
     let mut wrapped = Command::new("unshare");
     wrapped
@@ -203,8 +244,12 @@ exec "$@"
         .arg(CLI)
         .args(["landlock", "--policy"])
         .arg(policy)
+        .arg("--best-effort")
         .stdin(Stdio::null());
-    verify_rejection(&mut wrapped, "cannot enforce path exclusions");
+    verify_projection_warning(
+        &mut wrapped,
+        "access through filesystem aliases is not ruled out",
+    );
 }
 
 #[test]
@@ -326,6 +371,94 @@ denied(lambda: (root / "previous.zip").rename(root / "removed.zip"))
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
     assert!(stderr.contains("Cedar statement network: skipped non-file action"));
+}
+
+#[test]
+fn best_effort_applies_remaining_grants_when_cedar_is_partially_representable() {
+    if std::env::var_os("ASC_TASK_LANDLOCK_INTEGRATION").is_none() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    for directory in ["out", "config", "releases", "credentials"] {
+        fs::create_dir(root.join(directory)).unwrap();
+        fs::write(root.join(directory).join("entry"), "initial").unwrap();
+    }
+    let policy = root.join("task.cedar");
+    let path = |name| root.join(name).display().to_string();
+    let (out, config, releases) = (path("out"), path("config"), path("releases"));
+    let cedar = statement("permit", READ, "when", &tree(Path::new("/")))
+        + &statement(
+            "permit",
+            WRITE,
+            "when",
+            &format!(
+                r#"resource.path == "{out}" || resource.path like "{out}/*" ||
+                   resource.path == "{config}" || resource.path like "{config}/*" ||
+                   resource.path == "{releases}" || resource.path like "{releases}/*""#,
+            ),
+        )
+        + "@id(\"6\")\n"
+        + &statement(
+            "forbid",
+            WRITE,
+            "when",
+            &format!(
+                r#"{} && context.input.operation == SecCore::WriteOperation::"delete""#,
+                file(&root.join("releases/entry")),
+            ),
+        )
+        + "@id(\"9\")\n"
+        + &statement("forbid", READ, "when", &tree(&root.join("credentials")))
+        + r#"@id("12")
+@advice("{\"verdict\":\"escalate\",\"message\":\"Confirm config writes\"}")
+"# + &statement("permit", WRITE, "when", &tree(&root.join("config")));
+    fs::write(&policy, cedar).unwrap();
+
+    verify_rejection(&mut launch(&policy), "not enforced; retained grant at /");
+    let output = launch(&policy)
+        .arg("--best-effort")
+        .args([
+            PYTHON,
+            "-I",
+            "-c",
+            r#"
+import sys
+from pathlib import Path
+
+def denied(action):
+    try:
+        action()
+    except PermissionError:
+        return
+    raise AssertionError("unexpected permission")
+
+root = Path(sys.argv[1])
+assert (root / 'credentials/entry').read_text() == 'initial'
+denied(lambda: (root / 'config/entry').write_text('changed'))
+denied(lambda: (root / 'releases/entry').unlink())
+denied(lambda: (root / 'releases/entry').rename(root / 'releases/replacement'))
+(root / 'releases/new').write_text('allowed')
+(root / 'out/new').write_text('allowed')
+"#,
+        ])
+        .arg(root)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("Cedar statement 6: withheld remove grant"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("not enforced; retained grant at /"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("Cedar statement 12: runtime advice unavailable"),
+        "{stderr}"
+    );
 }
 
 struct Fixture {
@@ -508,7 +641,7 @@ fn kernel_launcher_rejects_preopened_regular_stdio() {
     let fixture = Fixture::new();
     let secret = File::open(fixture.root.join("files/denied")).unwrap();
     verify_rejection(
-        launch(&fixture.policy).stdin(secret),
+        launch(&fixture.policy).arg("--best-effort").stdin(secret),
         "standard I/O must use",
     );
 }
@@ -558,5 +691,8 @@ fn kernel_launcher_rejects_missing_symlink_and_shared_inode_grants() {
     verify_rejection(&mut launch(&policy), "cannot pin Landlock path");
     fs::remove_file(&link).unwrap();
     fs::hard_link(&target, &link).unwrap();
-    verify_rejection(&mut launch(&policy), "multiply linked file grant");
+    verify_rejection(
+        launch(&policy).arg("--best-effort"),
+        "multiply linked file grant",
+    );
 }

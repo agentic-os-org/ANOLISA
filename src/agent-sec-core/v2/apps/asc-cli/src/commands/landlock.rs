@@ -11,8 +11,16 @@ use clap::Args;
 #[derive(Debug, Args)]
 pub struct LandlockRun {
     /// Cedar policy text or a Cedar source envelope.
+    ///
+    /// Unenforceable file restrictions block launch by default.
     #[arg(long)]
     policy: PathBuf,
+    /// Allow launch with unenforced Cedar file restrictions and report them on stderr.
+    ///
+    /// Broad read grants can remain active despite a descendant deny. Conflicting
+    /// write or approval rules still withhold the affected grants when possible.
+    #[arg(long)]
+    best_effort: bool,
     /// Executable name or path, followed by its arguments.
     #[arg(trailing_var_arg = true, required = true, num_args = 1..)]
     command: Vec<OsString>,
@@ -29,7 +37,12 @@ impl LandlockRun {
             .split_first()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing command"))?;
         let executable = resolve_executable(program)?;
-        asc_landlock::exec(&self.policy, &executable, program, args)
+        let launch = if self.best_effort {
+            asc_landlock::exec_best_effort
+        } else {
+            asc_landlock::exec
+        };
+        launch(&self.policy, &executable, program, args)
             .map(|never| match never {})
             .map_err(io::Error::other)
     }

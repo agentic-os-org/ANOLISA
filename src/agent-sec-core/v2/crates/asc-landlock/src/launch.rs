@@ -33,18 +33,47 @@ const MAX_POLICY_BYTES: u64 = 4 * 1024 * 1024;
 /// launcher with the target's inherited standard I/O and an executable path.
 ///
 /// # Errors
-/// Rejects unsupported policies, invalid grant paths and incomplete
-/// kernel enforcement. If the final exec fails, the calling thread remains
-/// restricted and should exit.
+/// Rejects invalid input, unenforced file restrictions, invalid grant paths,
+/// and incomplete kernel enforcement. If exec fails after enforcement, the
+/// calling thread remains restricted and should exit.
 pub fn exec(
     policy_path: &Path,
     executable: &Path,
     argv0: &OsStr,
     args: &[OsString],
 ) -> Result<Infallible, LandlockError> {
+    exec_with_projection(policy_path, executable, argv0, args, false)
+}
+
+/// Install the usable file rules and report unenforced restrictions on stderr.
+///
+/// Ordinary read grants can survive a conflicting descendant deny. Write and
+/// approval-related conflicts still narrow the corresponding grants. Use this
+/// only when the caller accepts incomplete file policy enforcement.
+///
+/// # Errors
+/// Rejects invalid input, a policy without applicable file rules, invalid
+/// grant paths, and incomplete kernel enforcement. If exec fails after
+/// enforcement, the calling thread remains restricted and should exit.
+pub fn exec_best_effort(
+    policy_path: &Path,
+    executable: &Path,
+    argv0: &OsStr,
+    args: &[OsString],
+) -> Result<Infallible, LandlockError> {
+    exec_with_projection(policy_path, executable, argv0, args, true)
+}
+
+fn exec_with_projection(
+    policy_path: &Path,
+    executable: &Path,
+    argv0: &OsStr,
+    args: &[OsString],
+    best_effort: bool,
+) -> Result<Infallible, LandlockError> {
     let source = cedar_source(read_policy(policy_path)?)?;
     let executable = executable.canonicalize()?;
-    let (rules, diagnostics) = prepare_file_projection(&source, &executable)?;
+    let (rules, diagnostics) = prepare_file_projection(&source, &executable, best_effort)?;
     enforce(rules)?;
     for diagnostic in diagnostics {
         eprintln!("Landlock file projection: {diagnostic}");
@@ -59,11 +88,22 @@ pub fn exec(
 fn prepare_file_projection(
     source: &CedarPolicySource,
     executable: &Path,
+    best_effort: bool,
 ) -> Result<(RulesetCreated, Vec<String>), LandlockError> {
-    let plan = projection::compile(source, executable, rustix::process::geteuid().as_raw())?;
+    let projection::Plan {
+        access,
+        mut diagnostics,
+        unenforced_restrictions,
+    } = projection::compile(source, executable, rustix::process::geteuid().as_raw())?;
+    if !best_effort && !unenforced_restrictions.is_empty() {
+        return Err(LandlockError::UnenforcedRestrictions(
+            unenforced_restrictions.join("\n"),
+        ));
+    }
+    diagnostics.extend(unenforced_restrictions);
     let handled = AccessFs::ReadFile | AccessFs::ReadDir | AccessFs::from_write(ABI::V3);
     let mut rules = strict_ruleset(handled)?;
-    for (scope, access) in plan.access {
+    for (scope, access) in access {
         let (descriptor, kind) = open_grant(&scope.path)?;
         let access = match (scope.tree, kind) {
             (true, FileType::Directory) | (false, FileType::RegularFile) => access,
@@ -76,7 +116,7 @@ fn prepare_file_projection(
             .add_rule(PathBeneath::new(descriptor, access))
             .map_err(kernel_error)?;
     }
-    Ok((rules, plan.diagnostics))
+    Ok((rules, diagnostics))
 }
 
 fn strict_ruleset(access: BitFlags<AccessFs>) -> Result<RulesetCreated, LandlockError> {
