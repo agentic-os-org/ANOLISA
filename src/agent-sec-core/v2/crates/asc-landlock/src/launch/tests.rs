@@ -22,6 +22,7 @@ fn prepares_projected_ruleset_without_restricting_caller() {
     ))
     .unwrap();
 
-    let (_rules, diagnostics) = prepare_file_projection(&source, Path::new("/bin/sh")).unwrap();
+    let (_rules, diagnostics) =
+        prepare_file_projection(&source, Path::new("/bin/sh"), false).unwrap();
     assert!(diagnostics.is_empty());
 }

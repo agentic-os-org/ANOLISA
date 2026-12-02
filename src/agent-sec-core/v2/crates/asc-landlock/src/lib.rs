@@ -10,7 +10,7 @@ mod policy;
 mod projection;
 
 #[cfg(target_os = "linux")]
-pub use launch::exec;
+pub use launch::{exec, exec_best_effort};
 
 #[cfg(target_os = "linux")]
 const MAX_PATHS: usize = 512;
@@ -18,9 +18,13 @@ const MAX_PATHS: usize = 512;
 /// Failure to prepare the policy, install the ruleset, or execute the target.
 #[derive(Debug, thiserror::Error)]
 pub enum LandlockError {
-    /// The launch or policy exceeds the statically enforceable subset.
+    /// The input or launch configuration is invalid or has no applicable file rules.
     #[error("{0}")]
     Invalid(String),
+    /// Strict projection cannot guarantee all of the Cedar file restrictions.
+    #[cfg(target_os = "linux")]
+    #[error("cannot fully project Landlock file restrictions:\n{0}")]
+    UnenforcedRestrictions(String),
     /// A Cedar policy failed the shared schema or syntax checks.
     #[error(transparent)]
     Cedar(#[from] asc_policy_cedar::CedarError),
