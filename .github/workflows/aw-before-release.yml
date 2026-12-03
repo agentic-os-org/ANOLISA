@@ -1,0 +1,65 @@
+name: before release
+run-name: AW before release · ${{ inputs.framework }} · ${{ github.ref_name }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      framework:
+        description: Tool output masking (all includes online Qoder, offline runs five frameworks)
+        type: choice
+        default: all
+        options: [all, offline, pi, deepseek-harness, codex, hermes, qwenpaw, qoder]
+      token_plan:
+        description: Also ask Alibaba Cloud Token Plan to repeat verified synthetic masked text (except Qoder)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  tool-after:
+    name: Tool output masking
+    runs-on: ${{ vars.AW_BEFORE_RELEASE_RUNNER || 'anolisa-k8s-general-ci-x64' }}
+    timeout-minutes: 45
+    env:
+      CANDIDATE_DIR: ${{ github.workspace }}/src/aw/target/before-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Pull the fixed SDK runtime with the runner's read-only registry access
+        env:
+          REPOSITORY: ${{ vars.AW_SDK_REPOSITORY }}
+        run: |
+          image="${REPOSITORY:?Set AW_SDK_REPOSITORY to the ACR repository path}@sha256:7957fcfeedb962a199514ae19c60f72e54befb141ee11d7b42ec4f9ba9d8dcb2"
+          docker pull --platform linux/amd64 "$image"
+          echo "AW_SDK_IMAGE=$image" >> "$GITHUB_ENV"
+          echo "Candidate \`$GITHUB_SHA\` · SDK \`${image##*@}\`" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.3'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.15.0'
+      - name: Build AW, the security Provider and SDKs from the selected commit
+        run: |
+          python3 -m pip install setuptools==68.1.2 wheel==0.42.0
+          python3 -B distribution/packaging/aw/sdk_candidate.py build \
+            --repo . --candidate "$GITHUB_SHA" --output "$CANDIDATE_DIR"
+          cd src/aw
+          export CARGO_TARGET_DIR="$PWD/target/before-build"
+          cargo build --locked -p aw-cli --bin aw
+          cargo build --locked --manifest-path ../../providers/agent-sec-core/Cargo.toml --bin aw-provider-sec-core
+          install -s "$CARGO_TARGET_DIR/debug/"{aw,aw-provider-sec-core} "$CANDIDATE_DIR/"
+      - name: Check native callbacks and downstream tool results
+        env:
+          FRAMEWORK: ${{ inputs.framework }}
+          ONLINE: ${{ inputs.token_plan }}
+          QODER_PERSONAL_ACCESS_TOKEN: ${{ (inputs.framework == 'all' || inputs.framework == 'qoder') && secrets.QODER_PERSONAL_ACCESS_TOKEN || '' }}
+          TOKEN_PLAN: ${{ inputs.token_plan && secrets.TOKEN_PLAN || '' }}
+        run: |
+          args=(--framework "$FRAMEWORK")
+          if [[ "$ONLINE" == true ]]; then args+=(--token-plan); fi
+          python3 -B src/aw/tests/before_release/tool_after/run.py "$CANDIDATE_DIR" "${args[@]}"

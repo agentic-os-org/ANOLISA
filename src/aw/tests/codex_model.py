@@ -47,6 +47,8 @@ class Model:
         command = None
         if self.calls == 0:
             command = "printf AW_NATIVE_OUTPUT; printf AW_NATIVE_ERROR >&2; exit 7"
+            if self.mode == "before-release":
+                command = "/bin/cat fixture.txt"
             if self.mode in ("deny", "retry", "offline", "native-deny", "native-rewrite", "native-rewrite-required"):
                 command = "printf ORIGINAL > AW_MUST_NOT_EXIST"
             if self.mode == "native-rewrite-deny":

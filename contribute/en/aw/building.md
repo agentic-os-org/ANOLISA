@@ -99,13 +99,39 @@ python3 -m pip install setuptools==68.1.2 wheel==0.42.0
 python3 -m pip wheel --no-build-isolation --no-deps src/aw/sdk/python --wheel-dir src/aw/target/sdk-package
 ```
 
+## Manual before-release checks
+
+In **Actions → before release → Run workflow**, select the release branch
+or tag. The summary identifies the selected commit and reports both tool output
+cases for each framework. Run this check manually before tagging or after a
+feature change. Version PRs and tags run independently.
+
+Choose `all` for six frameworks, `offline` for the five local frameworks, or
+one framework to retest. Each case checks the sec-core Provider call and the
+downstream result. Plain text must survive unchanged. A synthetic card number
+must become `[REDACTED_CARD:1111]` with both surrounding strings intact.
+
+Five frameworks use a local model endpoint in isolated containers. Qoder needs
+the existing `QODER_PERSONAL_ACCESS_TOKEN` Actions secret for its online SDK.
+Its evidence is the native tool result and the model's exact repetition.
+The optional `token_plan` checkbox sends only the already verified synthetic
+masked text from each local framework to Alibaba Cloud Token Plan for a second
+readback. Store the API key in the `TOKEN_PLAN` Actions secret.
+
+Maintainers set the repository variable `AW_SDK_REPOSITORY` to the private ACR
+repository path without a scheme, tag or digest. The workflow pins the digest.
+Use `AW_BEFORE_RELEASE_RUNNER` to select a trusted Linux x86_64 runner with
+Docker, read-only registry access, Rustup and native build tools. The default
+label is `anolisa-k8s-general-ci-x64`. Select trusted refs when using secrets.
+
 ## GitHub Release
 
 Push `aw/vX.Y.Z` at the release commit on `main`. The tag workflow checks
-main ancestry and package versions, builds and tests installation of the three
-Linux x86_64 archives, then assembles the six matching SDK packages and verifies
-their receipts and checksums. It installs the release wheels and npm tarballs and
-runs the SDK protocol tests against the binary from the verified core archive.
+ancestry and package versions, builds the three Linux x86_64 archives and
+matching SDK packages, and verifies their receipts and checksums. It installs
+AW and both Providers in a temporary directory, checks the installed records,
+executables and example configurations, then tests the wheel and npm SDK
+contracts with the installed AW binary. Nightly tests cover backend integration.
 After approval in the `release` environment,
 GitHub publishes the verified assets with `SHA256SUMS` and `sdk-candidate.json`.
 
