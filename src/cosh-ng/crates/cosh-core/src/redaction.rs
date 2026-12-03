@@ -466,6 +466,7 @@ fn is_sensitive_key(key: &str) -> bool {
             | "accesskeyid"
             | "accesskeysecret"
             | "securitytoken"
+            | "ststoken"
             | "awssecretaccesskey"
             | "awsaccesskeyid"
             | "openaiapikey"

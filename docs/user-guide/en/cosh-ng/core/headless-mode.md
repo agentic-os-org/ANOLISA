@@ -46,11 +46,17 @@ selected servers cause startup to fail.
 An unavailable or unauthorized server returns `mcp_unavailable`. A deployment
 policy that blocks a stdio server returns `execution_forbidden`.
 
-When context runs low, Cosh can replace older tool outputs with references.
-The agent can page through the captured text with `read_tool_result` during
-the same task. This applies to MCP results without granting workspace access
-or host command execution. A policy that denies `cosh/read_tool_result` also
-disables this replacement.
+When an MCP text result exceeds the preview limit, Cosh can retain the
+received text and structured content after redaction. The agent receives a
+preview and a result ID, then can read 4 KiB at a time with
+`read_tool_result`, or use `tail: true` to see the end. The ID remains valid
+after context compaction and expires when the task ends. Reading a result
+uses one tool call and does not invoke MCP again.
+
+This works with `--mcp` alone and also works when compaction is disabled.
+The `cosh/read_tool_result` audit policy and the shared 32 MiB task retention
+limit apply. If retention is unavailable, the preview explains why when it
+is truncated. MCP messages larger than 1 MiB still fail at reception.
 
 ### With Skills
 

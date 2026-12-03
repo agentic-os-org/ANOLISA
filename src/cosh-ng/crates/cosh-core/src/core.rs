@@ -221,6 +221,8 @@ impl CoshCore {
                 .public
                 .as_ref()
                 .map(PublicHeadlessRuntime::cleanup_status),
+            retain_mcp_result: self.execution_profile.is_public_headless()
+                && self.compaction.task_results_enabled(),
         }
     }
 
@@ -2271,6 +2273,11 @@ impl CoshCore {
                 "tool {name} cannot execute inside cosh-core under the gateway brokered profile"
             ));
         }
+        let is_public_mcp = self.is_public_headless()
+            && self
+                .tools
+                .get(name)
+                .is_some_and(|tool| tool.kind() == ToolKind::Mcp);
         let mut command_capture = None;
         let invoked = match self.tools.get(name) {
             Some(_)
@@ -2291,6 +2298,7 @@ impl CoshCore {
             Some(tool) => tool.invoke(params, ctx).await,
             None => return ToolResult::error(format!("Unknown tool: {name}")),
         };
+        let mcp_received_result = is_public_mcp && invoked.is_ok();
         let result = match invoked {
             Ok(result) => result,
             Err(error) => {
@@ -2304,6 +2312,17 @@ impl CoshCore {
         };
 
         let (mut output, truncated) = self.truncator.truncate(&result.output);
+        if mcp_received_result && truncated {
+            if !ctx.retain_mcp_result() {
+                output
+                    .push_str("\n[MCP output not retained: result reading is forbidden by policy]");
+                return ToolResult {
+                    output,
+                    is_error: result.is_error,
+                };
+            }
+            return self.retain_mcp_result(result).await;
+        }
         if let Some((complete, exit_code, filtered)) = command_capture.filter(|_| truncated) {
             use std::fmt::Write as _;
             let _ = write!(output, "\n[exit code: {}]", exit_code.unwrap_or(-1));
