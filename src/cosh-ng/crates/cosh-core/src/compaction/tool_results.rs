@@ -1,4 +1,7 @@
 use std::collections::BTreeMap;
+use std::io::Write;
+use std::os::unix::fs::FileExt;
+use std::sync::Arc;
 
 use serde::Deserialize;
 
@@ -11,6 +14,8 @@ use super::budget::estimate_text_tokens;
 
 pub(crate) const READ_TOOL_RESULT: &str = "read_tool_result";
 const PAGE_BYTES: usize = 4096;
+const MAX_RETAINED_RESULT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_TASK_RETENTION_BYTES: usize = 32 * 1024 * 1024;
 
 struct ResultReference {
     id: String,
@@ -21,6 +26,8 @@ struct ResultReference {
 pub(super) struct ToolResultProjection {
     readable: BTreeMap<usize, Option<ReadRequest>>,
     projected: BTreeMap<usize, ResultReference>,
+    retained: BTreeMap<String, Arc<RetainedResult>>,
+    retained_bytes: usize,
 }
 
 #[derive(serde::Deserialize)]
@@ -29,18 +36,48 @@ struct ReadRequest {
     result_id: String,
     #[serde(default)]
     offset: usize,
+    #[serde(default)]
+    tail: bool,
+}
+
+struct RetainedResult {
+    file: std::fs::File,
+    len: usize,
 }
 
 impl ToolResultProjection {
+    pub(super) async fn retain_filtered(&mut self, text: String) -> Result<String, &'static str> {
+        let len = text.len();
+        if len > MAX_RETAINED_RESULT_BYTES {
+            return Err("result exceeds the 8 MiB retention limit");
+        }
+        if len > MAX_TASK_RETENTION_BYTES - self.retained_bytes {
+            return Err("redacted output exceeds the task retention budget");
+        }
+        let retained = tokio::task::spawn_blocking(move || {
+            let mut file = tempfile::tempfile().map_err(|_| "cannot create result file")?;
+            file.write_all(text.as_bytes())
+                .map_err(|_| "cannot write result file")?;
+            Ok::<_, &'static str>(RetainedResult { file, len })
+        })
+        .await
+        .map_err(|_| "cannot retain command output")??;
+        let id = uuid::Uuid::new_v4().to_string();
+        self.retained_bytes += retained.len;
+        self.retained.insert(id.clone(), Arc::new(retained));
+        Ok(id)
+    }
+
     pub(super) fn record(&mut self, index: usize, tool_name: &str, params: &serde_json::Value) {
         let source = if tool_name == READ_TOOL_RESULT {
             let Ok(request) = ReadRequest::deserialize(params) else {
                 return;
             };
-            if !self
-                .projected
-                .values()
-                .any(|item| item.id == request.result_id)
+            if !self.retained.contains_key(&request.result_id)
+                && !self
+                    .projected
+                    .values()
+                    .any(|item| item.id == request.result_id)
             {
                 return;
             }
@@ -89,7 +126,12 @@ impl ToolResultProjection {
                 || (uuid::Uuid::new_v4().to_string(), 0),
                 |request| (request.result_id.clone(), request.offset),
             );
-            let summary = format!("[Earlier tool result. Use {READ_TOOL_RESULT} with result_id {id} and offset {offset} to read it.]");
+            let location = if source.as_ref().is_some_and(|request| request.tail) {
+                "tail true".to_owned()
+            } else {
+                format!("offset {offset}")
+            };
+            let summary = format!("[Earlier tool result. Use {READ_TOOL_RESULT} with result_id {id} and {location} to read it.]");
             let savings = estimate_text_tokens(text).saturating_sub(estimate_text_tokens(&summary));
             if savings > 0 {
                 self.projected
@@ -114,12 +156,25 @@ impl ToolResultProjection {
         }
     }
 
-    pub(super) fn read(&self, messages: &[Message], params: &serde_json::Value) -> ToolResult {
+    pub(super) async fn read(
+        &self,
+        messages: &[Message],
+        params: &serde_json::Value,
+    ) -> ToolResult {
         let Ok(request) = ReadRequest::deserialize(params) else {
             return ToolResult::error(
                 "a string result_id and optional nonnegative offset are required",
             );
         };
+        if request.tail && params.get("offset").is_some() {
+            return ToolResult::error("tail and offset cannot be used together");
+        }
+        if let Some(result) = self.retained.get(&request.result_id) {
+            let result = Arc::clone(result);
+            return tokio::task::spawn_blocking(move || result.read(&request))
+                .await
+                .unwrap_or_else(|_| ToolResult::error("cannot read result file"));
+        }
         let Some((&index, _)) = self.projected.iter().find(|(index, reference)| {
             reference.id == request.result_id
                 && self.readable.get(index).is_some_and(Option::is_none)
@@ -130,8 +185,55 @@ impl ToolResultProjection {
         else {
             return ToolResult::error("tool result is unavailable");
         };
-        read_page(text, request.offset)
+        let offset = if request.tail {
+            tail_offset(text.as_bytes(), text.len().saturating_sub(PAGE_BYTES))
+        } else {
+            request.offset
+        };
+        read_page(text, offset)
     }
+}
+
+impl RetainedResult {
+    fn read(&self, request: &ReadRequest) -> ToolResult {
+        let offset = if request.tail {
+            self.len.saturating_sub(PAGE_BYTES)
+        } else {
+            request.offset
+        };
+        if offset > self.len {
+            return ToolResult::error("offset is outside the result");
+        }
+        let mut bytes = vec![0; (self.len - offset).min(PAGE_BYTES + 3)];
+        if self.file.read_exact_at(&mut bytes, offset as u64).is_err() {
+            return ToolResult::error("cannot read result file");
+        }
+        let start = tail_offset(&bytes, 0);
+        if start > 0 && !request.tail {
+            return ToolResult::error("offset is not a UTF-8 boundary");
+        }
+        let bytes = &bytes[start..];
+        let text = match std::str::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(error) if error.error_len().is_none() => {
+                std::str::from_utf8(&bytes[..error.valid_up_to()]).unwrap_or_default()
+            }
+            Err(_) => return ToolResult::error("result file is not UTF-8"),
+        };
+        let offset = offset + start;
+        let page = truncate_to_byte_limit(text, PAGE_BYTES);
+        format_page(page, offset, self.len)
+    }
+}
+
+fn tail_offset(bytes: &[u8], mut offset: usize) -> usize {
+    while bytes
+        .get(offset)
+        .is_some_and(|byte| byte & 0b1100_0000 == 0b1000_0000)
+    {
+        offset += 1;
+    }
+    offset
 }
 
 pub(super) fn read_page(text: &str, offset: usize) -> ToolResult {
@@ -139,10 +241,14 @@ pub(super) fn read_page(text: &str, offset: usize) -> ToolResult {
         return ToolResult::error("offset is outside the result or not a UTF-8 boundary");
     }
     let page = truncate_to_byte_limit(&text[offset..], PAGE_BYTES);
+    format_page(page, offset, text.len())
+}
+
+fn format_page(page: &str, offset: usize, total: usize) -> ToolResult {
     let end = offset + page.len();
     ToolResult::success(format!(
         "{}\n{page}",
-        if end < text.len() {
+        if end < total {
             format!("[Result bytes {offset}-{end}; next_offset: {end}]")
         } else {
             format!("[Result bytes {offset}-{end}; end of result]")
@@ -153,13 +259,14 @@ pub(super) fn read_page(text: &str, offset: usize) -> ToolResult {
 pub(crate) fn read_tool_result_declaration() -> ToolDeclaration {
     ToolDeclaration {
         name: READ_TOOL_RESULT.to_string(),
-        description: "Read a bounded page of an earlier tool result using a result_id from this task. Pass next_offset to continue.".to_string(),
+        description: "Read a bounded page of an earlier tool result using a result_id from this task. Pass next_offset to continue, or tail=true to read from the end.".to_string(),
         parameters: serde_json::json!({
             "type": "object",
             "additionalProperties": false,
             "properties": {
                 "result_id": {"type": "string"},
-                "offset": {"type": "integer", "minimum": 0}
+                "offset": {"type": "integer", "minimum": 0},
+                "tail": {"type": "boolean"}
             },
             "required": ["result_id"]
         }),
@@ -170,6 +277,31 @@ pub(crate) fn read_tool_result_declaration() -> ToolDeclaration {
 mod tests {
     use super::*;
     use crate::provider::{ToolCallFunction, ToolCallInfo};
+
+    #[tokio::test]
+    async fn retained_output_is_bounded_and_task_local() {
+        let mut results = ToolResultProjection::default();
+        let text = format!("{}\nLAST", "证据".repeat(3000));
+        let id = results
+            .retain_filtered(text)
+            .await
+            .expect("retain complete output");
+        let params = serde_json::json!({"result_id": id, "tail": true});
+        let page = results.read(&[], &params).await;
+        assert!(!page.is_error);
+        assert!(page.output.ends_with("LAST"));
+        assert!(page.output.len() <= PAGE_BYTES + 100);
+        assert!(
+            ToolResultProjection::default()
+                .read(&[], &params)
+                .await
+                .is_error
+        );
+        assert!(results
+            .retain_filtered("x".repeat(MAX_RETAINED_RESULT_BYTES + 1))
+            .await
+            .is_err());
+    }
 
     fn batch(messages: &mut Vec<Message>, id: &str, text: &str) {
         let mut assistant = Message::assistant("");
@@ -185,8 +317,8 @@ mod tests {
         messages.push(Message::tool_result(id, text, false));
     }
 
-    #[test]
-    fn reads_old_mcp_result_without_replacing_latest_batch() {
+    #[tokio::test]
+    async fn reads_old_mcp_result_without_replacing_latest_batch() {
         let mut projection = ToolResultProjection::default();
         let original = "证据".repeat(1800);
         let mut messages = vec![Message::user("diagnose")];
@@ -206,13 +338,14 @@ mod tests {
             original
         );
         let params = serde_json::json!({"result_id": reference.id});
-        let page = projection.read(&messages, &params);
+        let page = projection.read(&messages, &params).await;
         assert!(!page.is_error);
         assert!(page.output.contains("next_offset: 4095"));
         assert!(page.output.contains("证据"));
         assert!(
             ToolResultProjection::default()
                 .read(&messages, &params)
+                .await
                 .is_error
         );
         assert!(
@@ -221,6 +354,7 @@ mod tests {
                     &messages,
                     &serde_json::json!({"result_id": reference.id, "offset": 1})
                 )
+                .await
                 .is_error
         );
         assert_eq!(projection.shrink(&messages, 9000, 5000, 0), 0);

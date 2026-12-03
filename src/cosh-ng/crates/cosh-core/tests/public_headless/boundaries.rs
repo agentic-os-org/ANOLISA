@@ -90,6 +90,54 @@ fn text_reply() -> serde_json::Value {
 }
 
 #[test]
+fn public_truncated_command_output_has_reference_only_when_enabled() {
+    let home = tempfile::tempdir().expect("home");
+    let workspace = tempfile::tempdir().expect("workspace");
+    configure_mock(home.path());
+    let arguments = serde_json::json!({
+        "program": "/bin/sh",
+        "args": ["-c", "i=0; while [ $i -lt 1100 ]; do printf 'preview line\\n'; i=$((i+1)); done; printf '%s\\n' '{\"Cookie\":\"session=fixture-value-never-store\",\"diagnostic\":\"LATE-ERROR\"}' >&2; exit 7"]
+    }).to_string();
+    let call = serde_json::json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"command","type":"function","function":{"name":"run_command","arguments":arguments}}]},"finish_reason":"tool_calls"}]});
+    for retain in [false, true] {
+        let (requests, worker) = provider_fixture(home.path(), vec![call.clone(), text_reply()]);
+        let mut args = vec![
+            "--workspace",
+            workspace.path().to_str().unwrap(),
+            "--exec=host",
+            "--output=json",
+        ];
+        if retain {
+            args.push("--retain-command-output");
+        }
+        args.push("run once");
+        let output = run_with_env(
+            home.path(),
+            &args,
+            None,
+            &[("AGENT_SEC_COSH_SANDBOX_ALL_SHELL", "0")],
+        );
+        assert!(output.status.success(), "{output:?}");
+        worker.join().expect("fixture exit");
+        let requests = requests.lock().expect("requests");
+        let preview = requests[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| message["tool_call_id"] == "command")
+            .unwrap()["content"]
+            .as_str()
+            .unwrap();
+        assert_eq!(preview.contains("Retained output result_id:"), retain);
+        assert!(!preview.contains("LATE-ERROR"));
+        if retain {
+            assert!(preview.contains("exit code: 7"));
+            assert!(preview.contains("Retained output contains redacted text"));
+        }
+    }
+}
+
+#[test]
 fn public_headless_loads_named_skills_without_granting_tools() {
     let home = tempfile::tempdir().expect("home");
     let workspace = tempfile::tempdir().expect("workspace");

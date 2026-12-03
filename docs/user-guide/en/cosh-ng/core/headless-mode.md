@@ -121,6 +121,12 @@ cosh --headless --workspace "$PWD" --file-tools=write --exec=host --timeout 10m 
   'Reproduce the failing test, fix it, and rerun it'
 ```
 
+Add `--retain-command-output` with `--exec=host` to let the agent recover
+truncated command output during the task. The `read_tool_result` tool accepts
+the ID shown in the preview. Use `tail: true` to inspect the end of the
+redacted output. Retention is limited to 8 MiB per result and 32 MiB per task.
+When output cannot be retained, the preview includes the reason.
+
 Boundaries of `--exec=host`:
 
 - `--exec=host` requires an existing `--workspace`.
