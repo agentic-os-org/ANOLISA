@@ -34,6 +34,24 @@ fi
 # That setting lists mod files, not the directories holding them.
 HOST_MODS_DIR="$HOME/.commandcode/mods"
 MODS_DIR="${TOKENLESS_CMD_MODS_DIR:-${COMMANDCODE_HOME:-$HOME/.commandcode}/mods}"
+
+# The warning below names a mod file the user has to copy into "mods.paths",
+# and the host reads that setting from its own working directory with no shell
+# to expand a tilde, so MODS_DIR has to be absolute before MOD_LINK is derived
+# from it — the same normalization install.sh applies.
+tilde="~"
+case "$MODS_DIR" in
+    /*) ;;
+    "$tilde") MODS_DIR="$HOME" ;;
+    "$tilde"/*) MODS_DIR="$HOME${MODS_DIR#"$tilde"}" ;;
+    *) MODS_DIR="$(pwd)/$MODS_DIR" ;;
+esac
+# Collapse ./ and ../ while the directory exists to resolve against; a path
+# that does not exist yet keeps the absolute form built above.
+if [ -d "$MODS_DIR" ]; then
+    MODS_DIR="$(cd "$MODS_DIR" && pwd)"
+fi
+
 MOD_LINK="$MODS_DIR/tokenless.ts"
 if [ -L "$MOD_LINK" ] && [ "$MOD_LINK" -ef "$MOD_SOURCE" ]; then
     NOTE=""

@@ -21,6 +21,24 @@ if [ ! -f "$MOD_SOURCE" ]; then
 fi
 
 MODS_DIR="${TOKENLESS_CMD_MODS_DIR:-${COMMANDCODE_HOME:-$HOME/.commandcode}/mods}"
+
+# Everything this script prints for the user to copy somewhere else — the
+# "mods.paths" entry and the `cmd --mod` argument — is read by another process
+# with its own working directory and no shell to expand a tilde, so MODS_DIR
+# has to be absolute before MOD_LINK is derived from it.
+tilde="~"
+case "$MODS_DIR" in
+    /*) ;;
+    "$tilde") MODS_DIR="$HOME" ;;
+    "$tilde"/*) MODS_DIR="$HOME${MODS_DIR#"$tilde"}" ;;
+    *) MODS_DIR="$(pwd)/$MODS_DIR" ;;
+esac
+# Collapse ./ and ../ while the directory exists to resolve against; a path
+# that does not exist yet keeps the absolute form built above.
+if [ -d "$MODS_DIR" ]; then
+    MODS_DIR="$(cd "$MODS_DIR" && pwd)"
+fi
+
 MOD_LINK="$MODS_DIR/tokenless.ts"
 
 # Command Code discovers user mods in ~/.commandcode/mods plus the mod files
@@ -39,6 +57,19 @@ shell_quote() {
     printf "'%s'" "${1//\'/\'\\\'\'}"
 }
 
+# The settings entry below is pasted into JSON, so the path has to be a valid
+# JSON string: a quote or a backslash in an install path would otherwise
+# produce an entry the host cannot parse, while the install itself still looks
+# like it succeeded.
+json_string() {
+    local escaped=${1//\\/\\\\}
+    escaped=${escaped//\"/\\\"}
+    escaped=${escaped//$'\t'/\\t}
+    escaped=${escaped//$'\n'/\\n}
+    escaped=${escaped//$'\r'/\\r}
+    printf '%s' "$escaped"
+}
+
 warn_when_not_host_scanned() {
     if [ "$MODS_DIR" = "$HOST_MODS_DIR" ]; then
         return 0
@@ -46,7 +77,7 @@ warn_when_not_host_scanned() {
     echo "[${COMPONENT}] WARNING: Command Code scans ${HOST_MODS_DIR}, not ${MODS_DIR}." >&2
     echo "[${COMPONENT}] WARNING: TOKENLESS_CMD_MODS_DIR and COMMANDCODE_HOME only move this link; the ${AGENT} mod stays inactive until \"mods.paths\" in $HOME/.commandcode/settings.json lists the mod file itself, or it is loaded per session with: cmd --mod $(shell_quote "$MOD_LINK")" >&2
     echo "[${COMPONENT}] WARNING: add the file, not ${MODS_DIR} — a directory entry is rejected with \"configured mod path not found\":" >&2
-    echo "[${COMPONENT}] WARNING:   {\"mods\": {\"paths\": [\"${MOD_LINK}\"]}}" >&2
+    echo "[${COMPONENT}] WARNING:   {\"mods\": {\"paths\": [\"$(json_string "$MOD_LINK")\"]}}" >&2
 }
 
 is_managed_link() {

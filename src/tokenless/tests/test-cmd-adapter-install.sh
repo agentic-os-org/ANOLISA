@@ -7,6 +7,32 @@ FAIL=0
 pass() { echo "[PASS] $1"; PASS=$((PASS + 1)); }
 fail() { echo "[FAIL] $1" >&2; FAIL=$((FAIL + 1)); }
 
+# The settings entry the installer prints is meant to be pasted into
+# settings.json, so it has to survive the round trip: extract it, decode it as
+# JSON, and require the decoded path to be the link that was actually created.
+# An unescaped quote or backslash decodes to nothing and a relative path
+# resolves from the host's own working directory; Command Code 1.93.6 reports
+# "configured mod path not found" and Mods (0) for both, while the install
+# itself still looks like it succeeded.
+check_settings_round_trip() {
+    label=$1
+    output=$2
+    expected=$3
+    entry="$(printf '%s\n' "$output" | grep -m1 -o '{.*}' || true)"
+    if [ -z "$entry" ]; then
+        fail "$label: the installer printed no settings entry to round-trip"
+        return
+    fi
+    decoded="$(printf '%s' "$entry" |
+        python3 -c 'import json, sys; print(json.load(sys.stdin)["mods"]["paths"][0])' 2>/dev/null ||
+        printf '<unparseable>')"
+    if [ "$decoded" = "$expected" ] && [ -L "$decoded" ]; then
+        pass "$label: the printed settings entry decodes back to the installed link"
+    else
+        fail "$label: the printed entry decoded to '$decoded', expected the link at '$expected'"
+    fi
+}
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SOURCE_ADAPTER_DIR="$SCRIPT_DIR/../adapters/tokenless"
 SANDBOX="$(mktemp -d -t tokenless-cmd-install-test.XXXXXX)"
@@ -195,6 +221,7 @@ case "$override_out" in
     *)
         fail "installer did not warn that mods.paths takes files, not directories" ;;
 esac
+check_settings_round_trip "override" "$override_out" "$OVERRIDE_DIR/tokenless.ts"
 if [ ! -e "$MOD_LINK" ] && [ ! -L "$MOD_LINK" ]; then
     pass "an override leaves the host-scanned mods directory untouched"
 else
@@ -265,6 +292,43 @@ case "$cmd_home_out" in
 esac
 bash "$UNINSTALL_SH" >/dev/null
 unset COMMANDCODE_HOME
+
+# A path a user could realistically choose has to survive JSON serialization:
+# the install succeeds either way, so a broken entry only ever shows up as a
+# mod the host silently refuses to load.
+TRICKY_DIR="$SANDBOX/quote\"back\\slash/mods"
+export TOKENLESS_CMD_MODS_DIR="$TRICKY_DIR"
+tricky_out="$(bash "$INSTALL_SH" 2>&1)" && tricky_rc=0 || tricky_rc=$?
+if [ "$tricky_rc" -eq 0 ] && [ -L "$TRICKY_DIR/tokenless.ts" ]; then
+    pass "installer creates the link under a path holding a quote and a backslash"
+else
+    fail "installer did not create the quote/backslash override link (rc=$tricky_rc)"
+fi
+check_settings_round_trip "quote-and-backslash override" "$tricky_out" "$TRICKY_DIR/tokenless.ts"
+unset TOKENLESS_CMD_MODS_DIR
+
+# A relative override installs against this shell's working directory, but the
+# host reads the printed entry from wherever it happens to run, so the script
+# has to absolutize the path before printing it.
+RELATIVE_DIR="relative mods"
+RELATIVE_CWD="$SANDBOX/relative cwd"
+mkdir -p "$RELATIVE_CWD"
+export TOKENLESS_CMD_MODS_DIR="$RELATIVE_DIR"
+relative_out="$(cd "$RELATIVE_CWD" && bash "$INSTALL_SH" 2>&1)" && relative_rc=0 || relative_rc=$?
+relative_expected="$(cd "$RELATIVE_CWD" && pwd)/$RELATIVE_DIR/tokenless.ts"
+if [ "$relative_rc" -eq 0 ] && [ -L "$relative_expected" ]; then
+    pass "installer accepts a relative TOKENLESS_CMD_MODS_DIR"
+else
+    fail "installer did not create the relative override link (rc=$relative_rc)"
+fi
+check_settings_round_trip "relative override" "$relative_out" "$relative_expected"
+case "$relative_out" in
+    *"{\"mods\": {\"paths\": [\"$RELATIVE_DIR/tokenless.ts\"]}}"*)
+        fail "the relative override printed a path the host would resolve elsewhere" ;;
+    *)
+        pass "the relative override is printed as an absolute path" ;;
+esac
+unset TOKENLESS_CMD_MODS_DIR
 
 # Without an override the link lands where the host scans it, so nothing warns.
 host_out="$(bash "$INSTALL_SH" 2>&1)" && host_rc=0 || host_rc=$?
