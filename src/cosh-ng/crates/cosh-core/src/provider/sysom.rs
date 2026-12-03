@@ -35,7 +35,7 @@ library_tests! {
 mod identity_provider_tests;
 }
 #[cfg(test)]
-mod identity_test_support;
+pub(crate) mod identity_test_support;
 pub mod oauth;
 #[cfg(test)]
 library_tests! {
