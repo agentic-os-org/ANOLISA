@@ -15,8 +15,8 @@ mod report;
 pub use launch::{Launch, exec, exec_best_effort, open_status_pipe};
 #[cfg(target_os = "linux")]
 pub use report::{
-    Decision, Diagnostic, DiagnosticKind, FailureStage, Installation, Mode, Operation,
-    ProjectedRule, Report, ReportError,
+    Decision, Diagnostic, DiagnosticKind, FailureStage, Installation, KernelLimitation, Mode,
+    Operation, ProjectedRule, Report, ReportError,
 };
 
 #[cfg(target_os = "linux")]

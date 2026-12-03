@@ -2,10 +2,11 @@
 
 use std::fmt;
 
-use landlock::{ABI, AccessFs, BitFlags};
+use landlock::{AccessFs, BitFlags};
 use serde::Serialize;
 
-pub(super) const MINIMUM_ABI: ABI = ABI::V3;
+pub(super) const MINIMUM_ABI: i32 = 1;
+pub(super) const STRICT_MINIMUM_ABI: i32 = 3;
 
 /// Policy completeness required by the caller.
 #[derive(Clone, Copy, Debug, Default, Serialize, PartialEq, Eq)]
@@ -14,7 +15,7 @@ pub enum Mode {
     /// Reject Cedar file restrictions that cannot be guaranteed.
     #[default]
     Strict,
-    /// Accept and report incomplete Cedar projection.
+    /// Accept and report incomplete Cedar projection and older kernel limits.
     BestEffort,
 }
 
@@ -48,6 +49,30 @@ pub enum Installation {
     Failed,
     /// The kernel confirmed complete installation of the selected ruleset.
     Installed,
+}
+
+/// Filesystem differences caused by the host ABI.
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum KernelLimitation {
+    /// ABI 1 cannot grant cross-directory rename and hard-link operations.
+    CrossDirectoryReparentingDenied,
+    /// ABI 1–2 cannot restrict truncation of existing files.
+    TruncateUnrestricted,
+    /// ABI 1–4 cannot govern device-specific ioctl operations with Landlock.
+    DeviceIoctlUnrestricted,
+}
+
+impl fmt::Display for KernelLimitation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::CrossDirectoryReparentingDenied => {
+                "cross-directory rename and hard links cannot be granted"
+            }
+            Self::TruncateUnrestricted => "file truncation is not restricted by Landlock",
+            Self::DeviceIoctlUnrestricted => "device ioctl is not restricted by Landlock",
+        })
+    }
 }
 
 /// A reason associated with a Cedar statement in the projection.
@@ -123,6 +148,7 @@ pub(super) fn access_names(access: BitFlags<AccessFs>) -> Vec<&'static str> {
         (AccessFs::MakeBlock, "make_block"),
         (AccessFs::MakeSym, "make_sym"),
         (AccessFs::Refer, "refer"),
+        (AccessFs::IoctlDev, "ioctl_dev"),
     ]
     .into_iter()
     .filter_map(|(right, name)| access.contains(right).then_some(name))
@@ -169,12 +195,14 @@ pub struct Report {
     pub decision: Decision,
     /// ABI reported by the host. Null if the probe yielded no ABI.
     pub kernel_abi: Option<i32>,
-    /// Lowest ABI supported by the selected file rights.
+    /// Lowest ABI accepted by the selected mode.
     pub minimum_abi: i32,
     /// Actual kernel result for the selected policy, independent of projection.
     pub installation: Installation,
     /// Rights enforced by default denial when omitted from a path's grants.
     pub handled_access: Vec<&'static str>,
+    /// Filesystem limitations of the probed ABI.
+    pub kernel_limitations: Vec<KernelLimitation>,
     /// Selected allowances. They become effective only once installation succeeds.
     pub projected: Vec<ProjectedRule>,
     /// Unenforced restrictions, narrowing, and skipped statements.
@@ -184,16 +212,21 @@ pub struct Report {
 }
 
 impl Report {
-    pub(super) fn new(operation: Operation, mode: Mode, handled: BitFlags<AccessFs>) -> Self {
+    pub(super) fn new(operation: Operation, mode: Mode) -> Self {
         Self {
             version: 1,
             operation,
             mode,
             decision: Decision::Reject,
             kernel_abi: None,
-            minimum_abi: MINIMUM_ABI as i32,
+            minimum_abi: if mode == Mode::Strict {
+                STRICT_MINIMUM_ABI
+            } else {
+                MINIMUM_ABI
+            },
             installation: Installation::NotAttempted,
-            handled_access: access_names(handled),
+            handled_access: Vec::new(),
+            kernel_limitations: Vec::new(),
             projected: Vec::new(),
             diagnostics: Vec::new(),
             error: None,

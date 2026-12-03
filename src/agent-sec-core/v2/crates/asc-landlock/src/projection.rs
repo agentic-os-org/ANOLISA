@@ -10,10 +10,10 @@ use std::path::Path;
 use asc_policy_cedar::deployment::split_subject;
 use asc_policy_types::cedar::CedarPolicySource;
 use cedar_policy::pst::{BinaryOp, Clause, Effect, Expr, ResourceConstraint, Template};
-use landlock::{AccessFs, BitFlags};
+use landlock::{ABI, AccessFs, BitFlags};
 
 use crate::policy::{Scope, actions, only_non_file_actions, paths, write_operation_equality};
-use crate::report::{Diagnostic, DiagnosticKind, MINIMUM_ABI};
+use crate::report::{Diagnostic, DiagnosticKind};
 use crate::{LandlockError, MAX_PATHS, invalid};
 
 fn content_access() -> BitFlags<AccessFs> {
@@ -25,7 +25,7 @@ fn read_access() -> BitFlags<AccessFs> {
 }
 
 fn entry_access() -> BitFlags<AccessFs> {
-    AccessFs::from_write(MINIMUM_ABI) & !content_access()
+    AccessFs::from_write(ABI::V3) & !content_access()
 }
 
 fn remove_access() -> BitFlags<AccessFs> {
@@ -44,7 +44,7 @@ impl Plan {
             .push(Diagnostic::new(kind, statement_id, reason));
     }
 
-    fn add_grants(&mut self, statements: &[Statement<'_>]) {
+    fn add_grants(&mut self, statements: &[Statement<'_>], handled: BitFlags<AccessFs>) {
         for (name, access, directories_only) in [
             ("read", read_access(), false),
             ("write content", content_access(), false),
@@ -54,10 +54,17 @@ impl Plan {
                 true,
             ),
             ("remove", remove_access(), true),
+            ("device ioctl", AccessFs::IoctlDev.into(), true),
         ] {
+            let access = access & handled;
+            if access.is_empty() {
+                continue;
+            }
             for grant in grants(statements, name, access, directories_only, self) {
                 let access = if grant.tree {
                     access
+                } else if grant.path == "/dev/null" {
+                    access & (AccessFs::ReadFile | AccessFs::WriteFile | AccessFs::IoctlDev)
                 } else {
                     access & (content_access() | AccessFs::ReadFile)
                 };
@@ -71,6 +78,7 @@ pub(super) fn compile(
     source: &CedarPolicySource,
     executable: &Path,
     uid: u32,
+    handled: BitFlags<AccessFs>,
 ) -> Result<Plan, LandlockError> {
     let syntax = asc_policy_cedar::pst(source)?;
     let is_cosh = ["/usr/bin/cosh", "/usr/local/bin/cosh"]
@@ -114,7 +122,7 @@ pub(super) fn compile(
         }
         let guarded = body.annotations.keys().any(|name| name.as_str() != "id");
         let restrict = body.effect == Effect::Forbid || guarded;
-        let rule = match lower(residual.body(), restrict) {
+        let rule = match lower(residual.body(), restrict, handled) {
             Ok(rule) => rule,
             Err(error) => {
                 if restrict {
@@ -159,7 +167,7 @@ pub(super) fn compile(
         });
     }
     plan.has_applicable_rules = !statements.is_empty();
-    plan.add_grants(&statements);
+    plan.add_grants(&statements, handled);
     Ok(plan)
 }
 
@@ -184,7 +192,11 @@ fn grants<'a>(
     let mut permits: BTreeSet<_> = relevant
         .filter(|stmt| !stmt.restrict)
         .flat_map(|stmt| &stmt.rule.scopes)
-        .filter(|scope| !directories_only || scope.tree)
+        .filter(|scope| {
+            !directories_only
+                || scope.tree
+                || (access == AccessFs::IoctlDev && scope.path == "/dev/null")
+        })
         .collect();
     permits.retain(|grant| {
         for restriction in &restrictions {
@@ -284,7 +296,11 @@ impl Rule {
     }
 }
 
-fn lower(body: &Template, restrict: bool) -> Result<Rule, LandlockError> {
+fn lower(
+    body: &Template,
+    restrict: bool,
+    handled: BitFlags<AccessFs>,
+) -> Result<Rule, LandlockError> {
     if !matches!(body.resource, ResourceConstraint::Any)
         && !matches!(&body.resource, ResourceConstraint::Is(name) if name.to_string() == "SecCore::File")
     {
@@ -301,7 +317,7 @@ fn lower(body: &Template, restrict: bool) -> Result<Rule, LandlockError> {
         access |= read_access();
     }
     if rights.write {
-        access |= AccessFs::from_write(MINIMUM_ABI);
+        access |= handled & !read_access();
     }
     let mut rule = Rule {
         access,
@@ -333,6 +349,7 @@ fn lower(body: &Template, restrict: bool) -> Result<Rule, LandlockError> {
         }
         _ => return Err(invalid("expected one static path condition")),
     };
+    rule.access &= handled;
     Ok(rule)
 }
 

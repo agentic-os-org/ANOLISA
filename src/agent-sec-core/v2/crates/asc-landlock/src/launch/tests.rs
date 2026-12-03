@@ -1,11 +1,116 @@
-use super::require_abi;
+use super::{file_access_for_abi, install_rules, kernel_limitations, probe_abi, require_abi};
+use crate::policy::Scope;
+use crate::{KernelLimitation, Mode, Operation, Report};
+use landlock::AccessFs;
 
 #[test]
-fn minimum_abi_includes_truncate_support() {
-    for unsupported in [0, 1, 2] {
-        assert!(require_abi(unsupported).is_err());
+fn best_effort_accepts_older_abis_and_strict_requires_truncate_support() {
+    let strict = Report::new(Operation::Check, Mode::Strict);
+    let best_effort = Report::new(Operation::Check, Mode::BestEffort);
+    for unsupported in [1, 2] {
+        assert!(require_abi(unsupported, strict.minimum_abi).is_err());
+        assert!(require_abi(unsupported, best_effort.minimum_abi).is_ok());
     }
+    assert!(require_abi(0, best_effort.minimum_abi).is_err());
     for supported in [3, 4, 5, 20] {
-        assert!(require_abi(supported).is_ok());
+        assert!(require_abi(supported, strict.minimum_abi).is_ok());
+    }
+}
+
+#[test]
+fn filesystem_rights_and_limitations_follow_host_abi() {
+    let abi1 = file_access_for_abi(1);
+    let abi2 = file_access_for_abi(2);
+    let abi3 = file_access_for_abi(3);
+    let abi5 = file_access_for_abi(5);
+    assert!(abi1.contains(AccessFs::ReadFile | AccessFs::WriteFile | AccessFs::RemoveFile));
+    assert_eq!(abi2, abi1 | AccessFs::Refer);
+    assert_eq!(abi3, abi2 | AccessFs::Truncate);
+    assert_eq!(file_access_for_abi(4), abi3);
+    assert_eq!(abi5, abi3 | AccessFs::IoctlDev);
+    assert_eq!(file_access_for_abi(20), abi5);
+    assert_eq!(
+        kernel_limitations(1),
+        [
+            KernelLimitation::CrossDirectoryReparentingDenied,
+            KernelLimitation::TruncateUnrestricted,
+            KernelLimitation::DeviceIoctlUnrestricted
+        ]
+    );
+    assert_eq!(
+        kernel_limitations(2),
+        [
+            KernelLimitation::TruncateUnrestricted,
+            KernelLimitation::DeviceIoctlUnrestricted
+        ]
+    );
+    assert_eq!(
+        kernel_limitations(3),
+        [KernelLimitation::DeviceIoctlUnrestricted]
+    );
+    assert!(kernel_limitations(5).is_empty());
+}
+
+#[test]
+fn kernel_installation_honors_selected_abi_masks() {
+    use std::collections::BTreeMap;
+    use std::fs::{self, OpenOptions};
+
+    if std::env::var_os("ASC_TASK_LANDLOCK_INTEGRATION").is_none() {
+        return;
+    }
+    let host_abi = probe_abi().unwrap();
+    for abi in (1..=3).filter(|abi| *abi <= host_abi) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let readonly = root.join("readonly");
+        let writable = root.join("writable");
+        fs::create_dir(&readonly).unwrap();
+        fs::create_dir_all(writable.join("a")).unwrap();
+        fs::create_dir_all(writable.join("b")).unwrap();
+        fs::write(readonly.join("data"), "content").unwrap();
+        fs::write(writable.join("a/move-me"), "content").unwrap();
+
+        // Landlock changes the invoking thread only. Each test domain is
+        // created on a new thread and is discarded when it exits.
+        std::thread::spawn(move || {
+            let access = file_access_for_abi(abi);
+            install_rules(
+                access,
+                BTreeMap::from([
+                    (
+                        Scope::new(readonly.to_str().unwrap(), true).unwrap(),
+                        AccessFs::ReadFile | AccessFs::ReadDir,
+                    ),
+                    (
+                        Scope::new(writable.to_str().unwrap(), true).unwrap(),
+                        access,
+                    ),
+                ]),
+                &mut [],
+            )
+            .unwrap();
+            assert!(fs::read(readonly.join("data")).is_ok());
+            assert!(fs::write(readonly.join("new"), "denied").is_err());
+            assert!(
+                OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(readonly.join("data"))
+                    .is_err()
+            );
+            let truncated = rustix::fs::open(
+                readonly.join("data"),
+                rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::TRUNC,
+                rustix::fs::Mode::empty(),
+            );
+            assert_eq!(truncated.is_ok(), abi < 3);
+            assert_eq!(
+                fs::rename(writable.join("a/move-me"), writable.join("b/move-me")).is_ok(),
+                abi >= 2
+            );
+        })
+        .join()
+        .unwrap();
     }
 }
