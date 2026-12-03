@@ -304,7 +304,12 @@ pub async fn compact_session(
         session.model.clone()
     };
 
-    let capability = ModelCapability::resolve(policy, config.agent.session_token_limit, &model);
+    let capability = ModelCapability::resolve(
+        policy,
+        config.agent.session_token_limit,
+        &model,
+        Some(provider),
+    );
     let budget = ContextBudget::compute(capability, prefix_tokens, policy);
 
     let effective_before = effective_messages(&session.messages, session.compaction.as_ref());
@@ -451,7 +456,12 @@ pub(crate) async fn compact_in_memory(
         .ok_or(CompactionError::NothingToCompact)?;
     // Emergency compaction shares the exact model-aware input budget used by
     // the manual/automatic engine path, so the three triggers cannot drift.
-    let capability = ModelCapability::resolve(policy, config.agent.session_token_limit, model);
+    let capability = ModelCapability::resolve(
+        policy,
+        config.agent.session_token_limit,
+        model,
+        Some(provider),
+    );
     let (cut, input) = bounded_cut_and_input(
         messages,
         previous,

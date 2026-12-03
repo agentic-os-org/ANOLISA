@@ -393,6 +393,10 @@ fn admission_error(access: &TrialAccess, error: AdmissionError) -> String {
 
 #[async_trait]
 impl ContentGenerator for TrialProvider {
+    fn model_context_window(&self, model: &str) -> Option<u64> {
+        self.inner.model_context_window(model)
+    }
+
     fn auth_generation(&self) -> Option<u64> {
         self.inner.auth_generation()
     }

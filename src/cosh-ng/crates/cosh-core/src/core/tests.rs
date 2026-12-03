@@ -173,7 +173,7 @@ async fn requested_and_reserved_output_tokens(
         .expect("turn completes");
 
     let capability =
-        crate::compaction::ModelCapability::resolve(&compaction, session_token_limit, model);
+        crate::compaction::ModelCapability::resolve(&compaction, session_token_limit, model, None);
     let budget = crate::compaction::ContextBudget::compute(capability, 1_000, &compaction);
     let sent = configs.lock().unwrap();
     assert_eq!(sent.len(), 1, "exactly one provider request per turn");

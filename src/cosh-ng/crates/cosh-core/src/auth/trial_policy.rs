@@ -4,7 +4,7 @@ use std::ffi::OsString;
 
 use crate::config::{CoreConfig, ProviderConfig};
 
-pub(crate) const MODEL: &str = "auto";
+pub(crate) use crate::provider::sysom::ECS_AUTO_MODEL as MODEL;
 
 /// Selects the existing configuration, an ECS trial candidate, or no trial.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
