@@ -161,7 +161,6 @@ impl CoshCore {
             public: public_runtime,
             request_counter: AtomicU32::new(0),
             truncator: OutputTruncator::default(),
-            loop_detector: LoopDetector::new(),
             client_capabilities: crate::protocol::ClientControlCapabilities::default(),
             trial_access: None,
             trial_identity_provider: None,
