@@ -34,7 +34,7 @@ import sys
 import time
 import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Awaitable, Callable, List
 from http.server import HTTPServer, BaseHTTPRequestHandler
 
 import re
@@ -46,6 +46,64 @@ try:
 except ImportError:
     print("pyyaml required: pip install pyyaml", file=sys.stderr)
     sys.exit(1)
+
+
+_JSON_TYPE_MAP = {
+    "string": str,
+    "integer": int,
+    "number": float,
+    "boolean": bool,
+    "object": dict,
+    "array": list,
+}
+
+
+def _python_type_for(prop_info: dict) -> Any:
+    """Map a JSON schema property definition to a Python type annotation."""
+    json_type = prop_info.get("type", "string")
+    if json_type == "array":
+        items = prop_info.get("items", {})
+        items_type = items.get("type")
+        if items_type and items_type in _JSON_TYPE_MAP:
+            return List[_JSON_TYPE_MAP[items_type]]
+        return list
+    return _JSON_TYPE_MAP.get(json_type, str)
+
+
+def build_tool_handler(
+    call_fn: Callable[..., Awaitable[str]], tool_name: str, props: dict, req_fields: list
+) -> Callable[..., Awaitable[str]]:
+    """Build a FastMCP handler whose signature reflects the task schema."""
+    parameters = []
+    unset_optional = set()
+    for name, prop_info in props.items():
+        py_type = _python_type_for(prop_info)
+        if name in req_fields:
+            parameter = inspect.Parameter(
+                name, inspect.Parameter.KEYWORD_ONLY, annotation=py_type
+            )
+        else:
+            if "default" not in prop_info:
+                unset_optional.add(name)
+            # A concrete annotation keeps the top-level FastMCP schema type.
+            parameter = inspect.Parameter(
+                name,
+                inspect.Parameter.KEYWORD_ONLY,
+                default=prop_info.get("default"),
+                annotation=py_type,
+            )
+        parameters.append(parameter)
+
+    async def handler(**kwargs: Any) -> str:
+        filtered_kwargs = {
+            name: value
+            for name, value in kwargs.items()
+            if value is not None or name not in unset_optional
+        }
+        return await call_fn(tool_name, **filtered_kwargs)
+
+    handler.__signature__ = inspect.Signature(parameters)
+    return handler
 
 
 def _shift_url(url: str, offset: int) -> str:
@@ -372,31 +430,6 @@ def main():
         ),
     )
 
-    # JSON schema type → Python type mapping for FastMCP schema inference.
-    # FastMCP derives the MCP tool schema from function parameter annotations,
-    # so we must provide correct types to preserve array/object/number semantics
-    # declared in task.yaml (bug-fix P1: schema type loss).
-    import typing as _typing
-    _JSON_TYPE_MAP = {
-        "string": str,
-        "integer": int,
-        "number": float,
-        "boolean": bool,
-        "object": dict,
-        "array": list,  # fallback when items type is unknown
-    }
-
-    def _python_type_for(prop_info: dict):
-        """Map a JSON schema property definition to a Python type annotation."""
-        json_type = prop_info.get("type", "string")
-        if json_type == "array":
-            items = prop_info.get("items", {})
-            items_type = items.get("type")
-            if items_type and items_type in _JSON_TYPE_MAP:
-                return _typing.List[_JSON_TYPE_MAP[items_type]]
-            return list
-        return _JSON_TYPE_MAP.get(json_type, str)
-
     for tool_def in manager.tool_endpoints:
         name = tool_def["name"]
         desc = tool_def.get("description", f"Call {name}")
@@ -408,35 +441,7 @@ def main():
         properties = schema.get("properties", {})
         required = schema.get("required", [])
 
-        # Create a handler with explicit parameters matching the tool schema.
-        # Uses inspect.Signature with type annotations so FastMCP correctly
-        # infers the MCP tool schema (preserving array/object types from
-        # task.yaml instead of collapsing everything to string).
-        def make_handler(tname: str, props: dict, req_fields: list):
-            parameters = []
-            for k, pinfo in props.items():
-                py_type = _python_type_for(pinfo)
-                if k in req_fields:
-                    parameters.append(
-                        inspect.Parameter(k, inspect.Parameter.KEYWORD_ONLY,
-                                          annotation=py_type)
-                    )
-                else:
-                    default = pinfo.get("default", "")
-                    parameters.append(
-                        inspect.Parameter(k, inspect.Parameter.KEYWORD_ONLY,
-                                          default=default, annotation=py_type)
-                    )
-
-            sig = inspect.Signature(parameters)
-
-            async def handler(**kwargs):
-                return await manager.call_tool(tname, **kwargs)
-
-            handler.__signature__ = sig
-            return handler
-
-        handler = make_handler(name, properties, required)
+        handler = build_tool_handler(manager.call_tool, name, properties, required)
         handler.__doc__ = f"{desc}\n\nEndpoint: {method} {url}"
 
         # Register the tool
