@@ -25,7 +25,7 @@
 import { spawn } from "node:child_process";
 import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 /** Stats attribution: `tokenless stats list` reports these savings as cmd. */
@@ -155,35 +155,50 @@ function configuredModPaths(cmdHome, home) {
 }
 
 /**
- * The adapter tree a registered mod link points into.
+ * The adapter tree a registered mod path belongs to.
  *
- * Registration is a link: that is what install.sh creates and what the RPM
- * erase script expects to remove. A plain file sitting in a mods directory is
- * a hand-made copy with no tree behind it, so it identifies no install and the
- * FHS defaults stay in play for it.
+ * Two registration shapes count, and they are told apart because they carry
+ * different amounts of evidence:
  *
- * @param {string} modPath a `tokenless.ts` the host may have registered
+ * - a **link**, which is what install.sh creates and what the RPM erase script
+ *   expects to remove. The link is itself the proof of a deliberate
+ *   registration, so it binds to the tree it points into even when that tree's
+ *   dispatcher has gone missing. The target's own name does not matter: the
+ *   host derives the mod name from the link.
+ * - the **file shipped inside an adapter tree**, which a host can register in
+ *   `mods.paths` directly. That binds only when the tree is really there — the
+ *   shared hooks directory beside `cmd/` — so a hand-made copy dropped into a
+ *   mods directory identifies no install and stays eligible for the FHS
+ *   fallback, rather than binding the hooks to a directory that never was one.
+ *
+ * Anything else, a directory entry left over from the older "list the mods
+ * directory" wording say, is not a registration of this mod at all.
+ *
+ * @param {string} modPath a mod path the host may have registered
  * @returns {string} its `.../adapters/tokenless/cmd`, or "" when unregistered
  */
 function installDirOf(modPath) {
   if (!modPath || !isAbsolute(modPath)) return "";
+  let entry;
   try {
-    if (!lstatSync(modPath).isSymbolicLink()) return "";
+    entry = lstatSync(modPath);
   } catch {
     return ""; // nothing registered here
   }
-  let installed;
-  try {
-    installed = realpathSync(modPath);
-  } catch {
-    return ""; // the link dangles, e.g. after a package erase
+
+  if (entry.isSymbolicLink()) {
+    let installed;
+    try {
+      installed = realpathSync(modPath);
+    } catch {
+      return ""; // the link dangles, e.g. after a package erase
+    }
+    return isFile(installed) ? dirname(installed) : "";
   }
-  // cmd registers loose mod files, so anything else — a directory left over
-  // from the older "list the mods directory" wording, say — is not a
-  // registration of this mod. Treating one as an install would bind the hooks
-  // to whatever tree happens to sit above it.
-  if (basename(installed) !== MOD_FILE_NAME || !isFile(installed)) return "";
-  return dirname(installed);
+
+  if (!entry.isFile()) return "";
+  const cmdDir = dirname(modPath);
+  return isDirectory(join(cmdDir, "..", "common", "hooks")) ? cmdDir : "";
 }
 
 /**
@@ -195,10 +210,12 @@ function installDirOf(modPath) {
  *      dispatcher — the host named the path it loaded.
  *   2. the directory `import.meta.url` names holds a registered `tokenless.ts`.
  *      cmd 1.93.6 reads a mod's bytes and evaluates them under a synthetic
- *      filename derived from the link it discovered — `tokenless.ts` runs as
+ *      filename derived from the path it registered — `tokenless.ts` runs as
  *      `tokenless.load-1.ts` — so that file never exists and route 1 cannot
  *      fire, but its directory is still the registration the name came from.
- *   3. a directory the host scans holds a registered `tokenless.ts`, for a host
+ *      This is what binds a mod registered as the file shipped inside its own
+ *      adapter tree, which has no link to follow.
+ *   3. a location the host scans holds a registered `tokenless.ts`, for a host
  *      that names the evaluated module after somewhere else again.
  *
  * Whichever route resolves first owns this mod for the whole process. That is
@@ -235,6 +252,18 @@ function isFile(path) {
     return existsSync(path) && statSync(path).isFile();
   } catch {
     // Hook discovery is fail-open so an unreadable path never blocks startup.
+    return false;
+  }
+}
+
+/**
+ * @param {string} path
+ * @returns {boolean} true when `path` is a readable directory
+ */
+function isDirectory(path) {
+  try {
+    return existsSync(path) && statSync(path).isDirectory();
+  } catch {
     return false;
   }
 }

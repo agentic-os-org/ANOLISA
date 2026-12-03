@@ -630,7 +630,9 @@ Mod 生效。当解析出的目录不是 `~/.commandcode/mods` 时，`install.sh
 }
 ```
 
-也可以用 `cmd --mod <mods 目录>/tokenless.ts` 按会话加载；路径含空格时要加引号，否则会被 shell
+该条目也可以直接指向随包的 `adapters/tokenless/cmd/tokenless.ts`，这样连软链接都不需要：Mod 会从
+宿主实际加载的那个文件解析自己的 Hook，因此以这种方式注册的安装仍然使用它自己那一份。也可以用
+`cmd --mod <mods 目录>/tokenless.ts` 按会话加载；路径含空格时要加引号，否则会被 shell
 拆成多个参数。
 
 该 Mod 把 `beforeToolCall` 与 `afterToolCall` 映射到共享 Tokenless Hook。`beforeToolCall`

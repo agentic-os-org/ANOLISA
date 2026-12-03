@@ -395,6 +395,81 @@ export async function load(url, context, next) {
       ownedRunner,
       "the loaded install's own dispatcher wins over the one mods.paths adds",
     );
+
+    // -- a mod registered as the file shipped inside its own tree ------------
+    // `mods.paths` takes a mod file, and the file an install ships is the one
+    // already sitting in `<adapter>/cmd/`. Registering that directly is a
+    // supported shape and leaves no link to follow, so ownership has to come
+    // from the file the host actually loaded. Two complete installs are
+    // registered below, the shipped file first and an installer link second,
+    // and the host loads the first: its own runner has to win rather than the
+    // next registration's.
+    const shippedRoot = join(
+      sandbox,
+      "shipped prefix",
+      "share",
+      "anolisa",
+      "adapters",
+      "tokenless",
+    );
+    const shippedRunner = stageAdapterTree(shippedRoot);
+    const shippedMod = join(shippedRoot, "cmd", "tokenless.ts");
+    const shippedName = join(shippedRoot, "cmd", "tokenless.load-1.ts");
+    const linkedRoot = join(sandbox, "linked prefix", "share", "anolisa", "adapters", "tokenless");
+    const linkedRunner = stageAdapterTree(linkedRoot);
+    const linkedMods = join(sandbox, "linked mods");
+    mkdirSync(linkedMods, { recursive: true });
+    const linkedLink = join(linkedMods, "tokenless.ts");
+    symlinkSync(join(linkedRoot, "cmd", "tokenless.ts"), linkedLink);
+
+    const directHome = join(sandbox, "direct home");
+    const directSettings = join(directHome, ".commandcode", "settings.json");
+    mkdirSync(join(directHome, ".commandcode", "mods"), { recursive: true });
+    writeFileSync(
+      directSettings,
+      `${JSON.stringify({ mods: { paths: [shippedMod, linkedLink] } })}\n`,
+    );
+
+    const shippedLoad = discoverEvaluatedAs(shippedMod, shippedName, { HOME: directHome });
+    assert.equal(
+      shippedLoad.runner,
+      shippedRunner,
+      "a mod registered as the file shipped in its own tree binds to that tree, " +
+        `not to the next registration (got ${shippedLoad.runner}, the other is ${linkedRunner})`,
+    );
+
+    // The same registration on its own. This is the case that resolved to
+    // nothing at all before: a shipped file has no link to follow, so a lookup
+    // that only accepts links reports no install and every hook is dropped.
+    writeFileSync(directSettings, `${JSON.stringify({ mods: { paths: [shippedMod] } })}\n`);
+    const onlyShipped = discoverEvaluatedAs(shippedMod, shippedName, { HOME: directHome });
+    assert.equal(
+      onlyShipped.runner,
+      shippedRunner,
+      "a shipped-file registration on its own still resolves its own runner",
+    );
+
+    // A hand-made copy in the mods directory has no adapter tree beside it, so
+    // it identifies no install. The real registration still has to resolve the
+    // runner instead of the copy binding the hooks to the mods directory.
+    const copiedHome = join(sandbox, "copied home");
+    const copiedMods = join(copiedHome, ".commandcode", "mods");
+    mkdirSync(copiedMods, { recursive: true });
+    copyFileSync(shippedMod, join(copiedMods, "tokenless.ts"));
+    writeFileSync(
+      join(copiedHome, ".commandcode", "settings.json"),
+      `${JSON.stringify({ mods: { paths: [shippedMod] } })}\n`,
+    );
+    const copiedLoad = discoverEvaluatedAs(
+      join(copiedMods, "tokenless.ts"),
+      join(copiedMods, "tokenless.load-1.ts"),
+      { HOME: copiedHome },
+    );
+    assert.equal(
+      copiedLoad.runner,
+      shippedRunner,
+      "a plain copy in the mods directory is not an install, so the real registration resolves it",
+    );
   }
 
   // -- beforeToolCall: RTK rewrite ------------------------------------------

@@ -705,8 +705,11 @@ That setting takes mod files, not the directories holding them: a directory entr
 }
 ```
 
-Alternatively load the mod for a single session with `cmd --mod <mods-dir>/tokenless.ts`; quote that
-path when it contains spaces, or the shell splits it into several arguments.
+The entry may also point straight at the bundled `adapters/tokenless/cmd/tokenless.ts`, which needs
+no link at all: the mod resolves its hooks from the file the host actually loaded, so an install
+registered this way keeps using its own. Alternatively load the mod for a single session with
+`cmd --mod <mods-dir>/tokenless.ts`; quote that path when it contains spaces, or the shell splits it
+into several arguments.
 
 The mod maps `beforeToolCall` and `afterToolCall` onto the shared Tokenless hooks. `beforeToolCall`
 replaces the `command` of the `shell_command` and `powershell` tools and carries every other input
