@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -35,7 +36,12 @@ class SkillLedgerActivationJob(BackgroundJob):
         self.debounce_seconds = debounce_seconds
         self._task: asyncio.Task[None] | None = None
         self._wake_event: asyncio.Event | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
         self._pending: dict[Path, SkillFsChange] = {}
+        # Dispatch runs sync handlers on a worker thread, so the notify
+        # handler may call enqueue() off the event-loop thread. Guard the
+        # shared pending map and wake the loop in a thread-safe way.
+        self._pending_lock = threading.Lock()
         self._state = "stopped"
         self._last_error: str | None = None
         self._last_tick_at: str | None = None
@@ -46,6 +52,7 @@ class SkillLedgerActivationJob(BackgroundJob):
         """Start the activation worker and enqueue startup reconciliation."""
         if self._task is not None and not self._task.done():
             return
+        self._loop = asyncio.get_running_loop()
         self._wake_event = asyncio.Event()
         self._state = "running"
         self._task = asyncio.create_task(self._run_loop())
@@ -61,7 +68,9 @@ class SkillLedgerActivationJob(BackgroundJob):
                 self._task = None
         finally:
             await self._worker_client.stop()
-            self._wake_event = None
+            with self._pending_lock:
+                self._wake_event = None
+                self._loop = None
             self._state = "stopped"
 
     def status(self) -> JobStatus:
@@ -76,16 +85,25 @@ class SkillLedgerActivationJob(BackgroundJob):
 
     def enqueue(self, change: SkillFsChange) -> bool:
         """Queue a SkillFS change. Returns whether it was newly queued."""
-        if self._wake_event is None:
-            raise UnavailableError("skill-ledger activation job is not running")
-        existing = self._pending.get(change.canonical_skill_dir)
-        newly_queued = existing is None
-        if existing is None:
-            self._pending[change.canonical_skill_dir] = change
-        else:
-            existing.merge(change)
-        self._wake_event.set()
+        with self._pending_lock:
+            wake_event = self._wake_event
+            if wake_event is None:
+                raise UnavailableError("skill-ledger activation job is not running")
+            existing = self._pending.get(change.canonical_skill_dir)
+            newly_queued = existing is None
+            if existing is None:
+                self._pending[change.canonical_skill_dir] = change
+            else:
+                existing.merge(change)
+        self._wake(wake_event)
         return newly_queued
+
+    def _wake(self, wake_event: asyncio.Event) -> None:
+        loop = self._loop
+        if loop is not None and loop.is_running():
+            loop.call_soon_threadsafe(wake_event.set)
+        else:
+            wake_event.set()
 
     @property
     def last_processed(self) -> dict[str, Any] | None:
@@ -108,8 +126,9 @@ class SkillLedgerActivationJob(BackgroundJob):
             await self._drain_pending()
 
     async def _drain_pending(self) -> None:
-        pending = self._pending
-        self._pending = {}
+        with self._pending_lock:
+            pending = self._pending
+            self._pending = {}
         changes = list(pending.values())
         for index, change in enumerate(changes):
             try:
@@ -119,14 +138,16 @@ class SkillLedgerActivationJob(BackgroundJob):
                 raise
 
     def _requeue_changes(self, changes: list[SkillFsChange]) -> None:
-        for change in changes:
-            existing = self._pending.get(change.canonical_skill_dir)
-            if existing is None:
-                self._pending[change.canonical_skill_dir] = change
-            else:
-                existing.merge(change)
-        if changes and self._wake_event is not None:
-            self._wake_event.set()
+        with self._pending_lock:
+            for change in changes:
+                existing = self._pending.get(change.canonical_skill_dir)
+                if existing is None:
+                    self._pending[change.canonical_skill_dir] = change
+                else:
+                    existing.merge(change)
+            wake_event = self._wake_event
+        if changes and wake_event is not None:
+            self._wake(wake_event)
 
     async def _process_change(self, change: SkillFsChange) -> None:
         self._last_tick_at = utc_now()
