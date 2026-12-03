@@ -5,7 +5,10 @@ import sys
 from pathlib import Path
 
 import pytest  # noqa: F401  (used by pytest parametrize, keep for linting)
-from agent_sec_cli.code_scanner.engine.code_extractor import extract_inline_code
+from agent_sec_cli.code_scanner.engine.code_extractor import (
+    extract_inline_code,
+    extract_inline_payloads,
+)
 from agent_sec_cli.code_scanner.models import Language
 from standalone_hook_test_loader import load_standalone_hook
 
@@ -548,6 +551,34 @@ class TestExtractInlineCode:
     def test_interpreter_path_without_quoted_payload_no_match(self) -> None:
         """N3d: a path-qualified interpreter still needs the quoted payload."""
         assert extract_inline_code("/usr/bin/python3 -c code") is None
+
+    def test_path_operand_no_match(self) -> None:
+        """N4: a path token in operand position is not an invocation."""
+        assert extract_inline_code('rm -rf -- /tmp/python3 -c "print(1)"') is None
+        assert extract_inline_code('echo hello /usr/bin/python3 -c "print(1)"') is None
+
+    def test_assignment_value_path_no_match(self) -> None:
+        """N5: an assignment value spelled like a path is not an invocation."""
+        assert extract_inline_code('x=/tmp/python3 -c "print(1)"') is None
+
+    def test_path_interpreter_after_separator_matches(self) -> None:
+        """N6: a path-qualified interpreter after `;` is an invocation."""
+        result = extract_inline_code('echo hi; /usr/bin/python3 -c "print(1)"')
+        assert result is not None
+        code, lang = result
+        assert code == "print(1)"
+        assert lang == Language.PYTHON
+
+    def test_extract_inline_payloads_keeps_every_call(self) -> None:
+        """N7: an earlier call must not hide a later one."""
+        for command in (
+            '/bin/bash -c "echo hi"; python3 -c "pickle.loads(data)"',
+            '/bin/bash -c "echo hi"; /usr/bin/python3 -c "pickle.loads(data)"',
+        ):
+            assert extract_inline_payloads(command) == [
+                ("echo hi", Language.BASH),
+                ("pickle.loads(data)", Language.PYTHON),
+            ]
 
     # --- O. Escaped quote as sole content ---
 

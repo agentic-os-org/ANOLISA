@@ -5,12 +5,11 @@
 //! [`ScanResult`]. Every failure is turned into an error result rather than
 //! propagated, because the caller must always receive a verdict.
 
-use std::borrow::Cow;
 use std::time::Instant;
 
 use crate::engine::run_regex_rules_for_inputs;
 use crate::errors::CodeScanError;
-use crate::extractor::{extract_inline_code, extract_python_shell_commands};
+use crate::extractor::{extract_inline_payloads, extract_python_shell_commands};
 use crate::findings::{Finding, Verdict, build_summary, compute_verdict, merge_findings};
 use crate::rules::{Language, load_rules};
 use crate::run_regex_rules;
@@ -103,49 +102,57 @@ pub fn scan(code: &str, language: Language, rules: Option<&[String]>, mode: &str
     }
 
     // Resolved before the pipeline runs so that a failure reports the language
-    // actually scanned. V1 rebinds its `code`/`language` locals inside the try
-    // block, so its error handler already sees the rewritten language.
-    let (target, language) = resolve_target(code, language);
-    let findings = scan_with_regex(&target, language, rules).and_then(|mut findings| {
-        if matches!(target, Cow::Owned(_)) {
-            merge_findings(&mut findings, scan_with_regex(code, Language::Bash, rules)?);
-        }
-        Ok(findings)
-    });
+    // actually scanned. Every supported inline payload of a Bash command is
+    // scanned in addition to the complete command, so no wrapper can hide an
+    // outer finding and an earlier call cannot suppress a later one.
+    let payloads = if language == Language::Bash {
+        extract_inline_payloads(code)
+    } else {
+        Vec::new()
+    };
+    let scanned_language = payloads.first().map_or(language, |(_, item)| *item);
+    let findings = scan_payloads(code, language, &payloads, rules);
 
     match findings {
         Ok(findings) => {
             let verdict = compute_verdict(&findings);
-            let summary = build_summary(&findings, language);
+            let summary = build_summary(&findings, scanned_language);
             ScanResult {
                 ok: true,
                 verdict,
                 summary,
                 findings,
-                language,
+                language: scanned_language,
                 engine_version: ENGINE_VERSION,
                 elapsed_ms: elapsed_ms(start),
             }
         }
-        Err(error) => ScanResult::error(language, elapsed_ms(start), &error),
+        Err(error) => ScanResult::error(scanned_language, elapsed_ms(start), &error),
     }
 }
 
-/// Returns the code and language that will actually be scanned.
+/// Scans the complete Bash command plus every extracted inline payload.
 ///
-/// A Bash command may wrap an inline interpreter call; rewriting code and
-/// language together is what makes a python-in-bash snippet report
-/// `language = python`. Nested interpreters are out of scope, matching V1.
-///
-/// Kept separate from the pipeline so the success and error paths cannot
-/// disagree about the language.
-fn resolve_target(code: &str, language: Language) -> (Cow<'_, str>, Language) {
-    if language == Language::Bash
-        && let Some((inline_code, inline_language)) = extract_inline_code(code)
-    {
-        return (Cow::Owned(inline_code), inline_language);
+/// Payload findings come first, in source order, then the findings of the
+/// complete command are merged in; overlapping rule ids combine their evidence.
+fn scan_payloads(
+    code: &str,
+    language: Language,
+    payloads: &[(String, Language)],
+    rules: Option<&[String]>,
+) -> Result<Vec<Finding>, CodeScanError> {
+    if payloads.is_empty() {
+        return scan_with_regex(code, language, rules);
     }
-    (Cow::Borrowed(code), language)
+    let mut findings = Vec::new();
+    for (payload_code, payload_language) in payloads {
+        merge_findings(
+            &mut findings,
+            scan_with_regex(payload_code, *payload_language, rules)?,
+        );
+    }
+    merge_findings(&mut findings, scan_with_regex(code, Language::Bash, rules)?);
+    Ok(findings)
 }
 
 /// Loads the rule set for `language`, narrows it, and runs the regex engine.
@@ -220,22 +227,22 @@ mod tests {
 
     #[test]
     fn inline_rewrite_resolves_the_language_before_the_pipeline_runs() {
-        // V1 rebinds its code/language locals before entering the pipeline, so
-        // an error result carries the rewritten language. Resolve once before
-        // either the success or error path for the same contract in V2.
-        let (code, language) = resolve_target(
-            r#"python3 -c "import os; os.system('rm -rf /')""#,
-            Language::Bash,
+        // Scan reports the rewritten language even though the full command is
+        // also scanned as Bash, so an error result carries the same language.
+        assert_eq!(
+            extract_inline_payloads(r#"python3 -c "import os; os.system('rm -rf /')""#),
+            vec![(
+                "import os; os.system('rm -rf /')".to_owned(),
+                Language::Python
+            )]
         );
-        assert_eq!(language, Language::Python);
-        assert_eq!(code, "import os; os.system('rm -rf /')");
-
-        let (code, language) = resolve_target("rm -rf /tmp/test", Language::Bash);
-        assert_eq!(language, Language::Bash);
-        assert!(matches!(code, Cow::Borrowed(_)));
-
-        let (_, language) = resolve_target("bash -c 'rm -rf /'", Language::Python);
-        assert_eq!(language, Language::Python);
+        assert!(extract_inline_payloads("rm -rf /tmp/test").is_empty());
+        // Extraction only runs for Bash input; the Python-language path has no
+        // payloads to scan in addition to the source.
+        assert_eq!(
+            scan("bash -c 'rm -rf /'", Language::Python, None, "regex").language,
+            Language::Python
+        );
     }
 
     #[test]
@@ -398,6 +405,45 @@ mod tests {
             assert!(result.ok, "{code}: {}", result.summary);
             assert_eq!(result.verdict, Verdict::Pass, "{code}");
             assert!(result.findings.is_empty(), "{code}");
+        }
+    }
+
+    #[test]
+    fn path_operand_keeps_the_outer_bash_finding() {
+        // `rm -- /tmp/python3` is not an interpreter call; the recursive delete
+        // must survive and no Python payload may be reported from the operand.
+        let result = scan(
+            r#"rm -rf -- /tmp/python3 -c "print(1)""#,
+            Language::Bash,
+            None,
+            "regex",
+        );
+        assert!(result.ok, "{}", result.summary);
+        assert_eq!(result.verdict, Verdict::Warn);
+        let rule_ids: Vec<&str> = result
+            .findings
+            .iter()
+            .map(|finding| finding.rule_id.as_str())
+            .collect();
+        assert_eq!(rule_ids, vec!["shell-recursive-delete"]);
+    }
+
+    #[test]
+    fn earlier_path_payload_does_not_hide_a_later_python_payload() {
+        for code in [
+            r#"/bin/bash -c "echo hi"; python3 -c "pickle.loads(data)""#,
+            r#"/bin/bash -c "echo hi"; /usr/bin/python3 -c "pickle.loads(data)""#,
+        ] {
+            let result = scan(code, Language::Bash, None, "regex");
+            assert!(result.ok, "{code}: {}", result.summary);
+            assert!(
+                result
+                    .findings
+                    .iter()
+                    .any(|finding| finding.rule_id == "py-unsafe-deserialization"),
+                "{code}: {:?}",
+                result.findings
+            );
         }
     }
 

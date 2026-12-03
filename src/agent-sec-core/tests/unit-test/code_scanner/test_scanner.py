@@ -203,6 +203,36 @@ def test_scan_python_input_no_extraction() -> None:
     assert result.findings == []
 
 
+def test_scan_path_operand_preserves_outer_bash_finding() -> None:
+    """A path operand must not replace the command or hide its Bash finding."""
+    result = scan('rm -rf -- /tmp/python3 -c "print(1)"', Language.BASH)
+    assert result.ok is True
+    assert result.verdict == Verdict.WARN
+    assert [f.rule_id for f in result.findings] == ["shell-recursive-delete"]
+
+
+def test_scan_inline_payload_keeps_outer_bash_finding() -> None:
+    """The outer Bash scan survives a recognised inline payload."""
+    result = scan('rm -rf /tmp/x && /usr/bin/python3 -c "print(1)"', Language.BASH)
+    assert result.ok is True
+    shell = [f for f in result.findings if f.rule_id == "shell-recursive-delete"]
+    assert len(shell) == 1
+
+
+def test_scan_mixed_call_keeps_later_python_finding() -> None:
+    """An earlier path-qualified call must not hide a later Python payload."""
+    for code in (
+        '/bin/bash -c "echo hi"; python3 -c "pickle.loads(data)"',
+        '/bin/bash -c "echo hi"; /usr/bin/python3 -c "pickle.loads(data)"',
+    ):
+        result = scan(code, Language.BASH)
+        assert result.ok is True
+        matched = [
+            f for f in result.findings if f.rule_id == "py-unsafe-deserialization"
+        ]
+        assert len(matched) == 1, f"{code}: {[f.rule_id for f in result.findings]}"
+
+
 # -- DENY verdict path (no real DENY-severity rules exist yet) --
 
 

@@ -1,5 +1,5 @@
 import re
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
 
 from agent_sec_cli.code_scanner.models import Language
 
@@ -7,21 +7,67 @@ from agent_sec_cli.code_scanner.models import Language
 _SHELL_INTERPRETERS = {"bash", "sh", "zsh"}
 _PYTHON_INTERPRETERS = {"python", "python3"}
 
-# Regex: match `[uv run [options]] [<path>/]<interpreter> -c '<code>'`
-# Group 1 = interpreter name, Group 2 = quote char, Group 3 = code content
-_INLINE_RE = re.compile(
-    r"""(?:^|\s)"""
-    r"""(?:uv\s+run\s+(?:--\w[\w-]*(?:\s+\S+)?\s+)*)?"""  # optional uv run prefix
-    r"""(?:[^\s'"]*/)?"""  # optional unambiguous path prefix, e.g. /usr/bin/
-    r"""(bash|sh|zsh|python3?)\s+"""  # interpreter
-    r"""-c\s+"""  # -c flag
-    r"""(["'])((?:\\.|(?!\2).)*)\2""",  # quoted code (escape-aware)
+# `[uv run [options]]` prefix shared by the bare and path-qualified forms.
+_UV_PREFIX = r"""(?:uv\s+run\s+(?:--\w[\w-]*(?:\s+\S+)?\s+)*)?"""
+
+# Bare interpreter form: `[uv run [options]] <interpreter> -c '<code>'`.
+# The whitespace prefix is historical: a bare interpreter token after any
+# whitespace counts, as it always has.
+_BARE_RE = re.compile(
+    r"""(?:^|\s)""" + _UV_PREFIX + r"""(?P<interpreter>bash|sh|zsh|python3?)\s+"""
+    r"""-c\s+"""
+    r"""(?P<quote>["'])(?P<code>(?:\\.|(?!\2).)*)\2""",
+    re.DOTALL,
+)
+
+# A path-qualified interpreter only counts when it occupies executable
+# position: at the start of the command or right after a command separator.
+# Operands (`rm -- /tmp/python3`), assignment values (`x=/tmp/python3`) and
+# other token positions are not invocations and must not match.
+_COMMAND_START = r"""(?:^|(?<=[;&|({\n]))"""
+_LEADING_TOKEN = (
+    r"""(?:"""
+    r"""[A-Za-z_]\w*=(?:"[^"]*"|'[^']*'|[^\s;&|()]*)"""
+    r"""|(?:sudo|env|command|exec|nohup|time)(?:[ \t]+-{1,2}[A-Za-z][\w-]*)*"""
+    r""")\s+"""
+)
+# The path must be a real path token; `=` and shell metacharacters are
+# excluded so an assignment (`x=/tmp/python3`) cannot masquerade as one.
+_PATH_TOKEN = r"""(?:[^\s'";|&=()]+/)+"""
+
+_PATH_RE = re.compile(
+    _COMMAND_START
+    + r"""[ \t]*"""
+    + r"""(?:"""
+    + _LEADING_TOKEN
+    + r""")*"""
+    + _UV_PREFIX
+    + _PATH_TOKEN
+    + r"""(?P<interpreter>bash|sh|zsh|python3?)\s+"""
+    r"""-c\s+"""
+    r"""(?P<quote>["'])(?P<code>(?:\\.|(?!\2).)*)\2""",
     re.DOTALL,
 )
 
 
-def extract_inline_code(command: str) -> Optional[Tuple[str, Language]]:
-    """Extract inline code from a shell command string.
+def _payload(match: "re.Match[str]") -> Optional[Tuple[str, Language]]:
+    """Return the payload of a regex match, or ``None`` for unknown interpreters."""
+    interpreter = match.group("interpreter")
+    code = match.group("code")
+    if interpreter in _SHELL_INTERPRETERS:
+        return (code, Language.BASH)
+    if interpreter in _PYTHON_INTERPRETERS:
+        return (code, Language.PYTHON)
+    return None
+
+
+def extract_inline_payloads(command: str) -> List[Tuple[str, Language]]:
+    """Extract every supported interpreter payload from *command*.
+
+    Returns each payload in source order. Both the bare and the
+    command-position path-qualified forms are recognised, so an earlier
+    path-qualified call never hides a later bare Python payload that an
+    earlier extractor generation reported.
 
     Supports:
       Shell (returned as Language.BASH):
@@ -35,26 +81,26 @@ def extract_inline_code(command: str) -> Optional[Tuple[str, Language]]:
         'uv run python -c "os.system(...)"'
         'uv run --with pkg python3 -c "..."'
         '/usr/bin/python3 -c "..."'
+    """
+    matches: List[Tuple[int, Tuple[str, Language]]] = []
+    for regex in (_BARE_RE, _PATH_RE):
+        for match in regex.finditer(command):
+            payload = _payload(match)
+            if payload is not None:
+                matches.append((match.start(), payload))
+    matches.sort(key=lambda item: item[0])
+    return [payload for _, payload in matches]
+
+
+def extract_inline_code(command: str) -> Optional[Tuple[str, Language]]:
+    """Extract the first inline payload from *command*.
 
     An interpreter invoked through an absolute or relative path counts as the
-    same interpreter; otherwise the path spelling would escape its rule pack.
+    same interpreter, but only in executable position; otherwise the path
+    spelling would escape its rule pack while an operand would create a false
+    match.
 
     Returns ``None`` when the command does not match any known pattern.
     """
-    return _try_extract(command)
-
-
-def _try_extract(command: str) -> Optional[Tuple[str, Language]]:
-    """Attempt to extract inline code from *command*."""
-    m = _INLINE_RE.search(command)
-    if m is None:
-        return None
-
-    interpreter = m.group(1)
-    code = m.group(3)
-
-    if interpreter in _SHELL_INTERPRETERS:
-        return (code, Language.BASH)
-    if interpreter in _PYTHON_INTERPRETERS:
-        return (code, Language.PYTHON)
-    return None
+    payloads = extract_inline_payloads(command)
+    return payloads[0] if payloads else None
