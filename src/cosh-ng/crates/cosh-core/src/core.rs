@@ -421,6 +421,12 @@ impl CoshCore {
     }
 
     fn classify_tool_grant(&self, tool_name: &str, params: &serde_json::Value) -> Outcome {
+        if self.execution_profile.is_public_headless()
+            && self.compaction.task_results_enabled()
+            && tool_name == crate::compaction::READ_TOOL_RESULT
+        {
+            return Outcome::Allow;
+        }
         let tool = match self.tools.get(tool_name) {
             Some(t) => t,
             None => return Outcome::Deny,
@@ -690,7 +696,10 @@ impl CoshCore {
                 .push(Message::system(&format!("[Hook context] {ctx}")));
         }
 
-        let tool_decls = self.tools.declarations();
+        let mut tool_decls = self.tools.declarations();
+        if self.compaction.task_results_enabled() {
+            tool_decls.push(crate::compaction::read_tool_result_declaration());
+        }
         let skill_summaries = self.tools.skill_summaries().await;
         // One resolver drives both sides of the output accounting: the cap this
         // request may spend and the `O` the compaction budget reserves for it.
@@ -2131,6 +2140,13 @@ impl CoshCore {
                     tool_start.elapsed().as_millis() as u64,
                     result.output.len() as u64,
                 );
+                if outcome == Outcome::Allow {
+                    self.compaction.record_task_result(
+                        self.messages.len(),
+                        &tc.name,
+                        &params_for_post_hook,
+                    );
+                }
                 self.messages.push(Message::tool_result(
                     &tc.id,
                     &result.output,
@@ -2240,6 +2256,11 @@ impl CoshCore {
         params: serde_json::Value,
         ctx: &ToolContext,
     ) -> ToolResult {
+        if self.execution_profile.is_public_headless()
+            && name == crate::compaction::READ_TOOL_RESULT
+        {
+            return self.compaction.read_task_result(&self.messages, &params);
+        }
         let is_workspace_write = self.execution_profile.writes_workspace()
             && name == "write_file"
             && self.tools.get(name).map(|tool| tool.kind()) == Some(ToolKind::FileEdit);

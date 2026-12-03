@@ -260,6 +260,9 @@ async fn run_task(
         }
         public_runtime.enable_mcp();
     }
+    let enable_task_results = config.session.compaction.enabled
+        && !tools.names().is_empty()
+        && public_runtime.allows_task_result_read();
     let snapshot = RuntimeSnapshot::bootstrap(
         RuntimeGeneration::healthy(0, "public-headless-v1"),
         Arc::new(tools),
@@ -276,6 +279,9 @@ async fn run_task(
         public_runtime,
         audit_settings,
     );
+    if enable_task_results {
+        engine.compaction.enable_task_results();
+    }
     engine.extra_params = extra_params;
     let mut reader = BufReader::new(&b""[..]).lines();
     let mut protocol_sink = std::io::sink();

@@ -72,8 +72,18 @@ fn endpoint(discovery: Discovery) -> (String, Receiver<String>) {
                     json!({"choices": [{"index": 0, "delta": {"content": "provider-complete"}, "finish_reason": "stop"}]})
                 } else {
                     let tools = message["tools"].as_array().unwrap();
-                    assert_eq!(tools.len(), 1, "{tools:?}");
-                    assert_eq!(tools[0]["function"]["name"], "mcp__probe__lookup");
+                    let names = tools
+                        .iter()
+                        .filter_map(|tool| tool["function"]["name"].as_str())
+                        .collect::<std::collections::BTreeSet<_>>();
+                    assert_eq!(tools.len(), 2, "{tools:?}");
+                    assert_eq!(
+                        names,
+                        std::collections::BTreeSet::from([
+                            "mcp__probe__lookup",
+                            "read_tool_result",
+                        ])
+                    );
                     json!({"choices": [{"index": 0, "delta": {"tool_calls": [{
                         "index": 0, "id": "lookup-fixture", "type": "function", "function": {
                             "name": "mcp__probe__lookup", "arguments": r#"{"query":"status"}"#
