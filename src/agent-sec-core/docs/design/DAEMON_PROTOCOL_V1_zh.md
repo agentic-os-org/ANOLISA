@@ -499,23 +499,28 @@ Policy domain DTO。
 | `policy.templates.create` | `{policyName, template}` | `PreparedPolicy` |
 | `policy.templates.update` | `{policyId, policyName, template}` | `PreparedPolicy` |
 | `policy.templates.get` | `{id, revision}` | `PreparedPolicy` |
-| `policy.templates.list` | `{limit=100, offset=0}` | `{items: PreparedPolicy[], total}` |
+| `policy.templates.list` | `{limit=100, offset=0}` | `{items: PreparedPolicy[], total, nextOffset?}` |
 | `policy.templates.delete` | `{id, revision}` | `PreparedPolicy` |
 | `policy.scopes.create` | `{selector}` | `PreparedScope` |
 | `policy.scopes.update` | `{scopeId, selector}` | `PreparedScope` |
 | `policy.scopes.get` | `{id, revision}` | `PreparedScope` |
-| `policy.scopes.list` | `{limit=100, offset=0}` | `{items: PreparedScope[], total}` |
+| `policy.scopes.list` | `{limit=100, offset=0}` | `{items: PreparedScope[], total, nextOffset?}` |
 | `policy.scopes.delete` | `{id, revision}` | `PreparedScope` |
 | `policy.bindings.create` | `{policyId, policyRevision, scopeId, scopeRevision}` | `BindingView` |
 | `policy.bindings.update` | `{bindingId, policyId, policyRevision, scopeId, scopeRevision}` | `BindingView` |
 | `policy.bindings.get` | `{id}` | `BindingView` |
-| `policy.bindings.list` | `{limit=100, offset=0}` | `{items: BindingView[], total}` |
+| `policy.bindings.list` | `{limit=100, offset=0}` | `{items: BindingView[], total, nextOffset?}` |
 | `policy.bindings.delete` | `{id}` | `BindingView` |
 
 CREATE 的 stable identity 由 PAP 生成；UPDATE 不兼作 upsert。Policy/Scope GET 和 DELETE
 要求精确 current revision；Binding GET 读取唯一 current record。Binding CREATE 和新
 Apply/Delete 意图返回对应 pending 状态；幂等请求返回已有状态（如 READY、APPLYING、
 DELETING）。daemon handler 不等待 Reconciler，不把 acceptance 表述为目标完成。
+
+[TARGET V2] PAP `*.list` 分页当 `items` 非空且 `offset + items.len() < total`（包括受
+3 MiB 响应字节预算截断而返回少于 `limit` 条记录的场景）时，返回可选整数字段 `nextOffset`
+（值为 `offset + items.len()`），调用方应以此作为下一页 `offset` 续页，而非假定 `offset + limit`。
+当 `items` 为空或已到达末页时，序列化省略 `nextOffset`（反序列化兼容显式 `nextOffset: null`）。
 
 [TARGET V2] Binding 入队被拒且条件失败写入成功时，命令返回错误：队列满为
 `resource_exhausted`，提交后队列停止为 `unavailable`。message 包含已保存的 Binding
