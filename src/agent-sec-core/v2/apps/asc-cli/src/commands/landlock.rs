@@ -1,11 +1,13 @@
 //! CLI arguments for launching a program with Landlock.
 
-use std::ffi::{OsStr, OsString};
-use std::io;
-use std::os::unix::fs::PermissionsExt as _;
-use std::path::{Path, PathBuf};
+use std::ffi::OsString;
+use std::fs::File;
+use std::io::{self, Write as _};
+use std::path::PathBuf;
 
+use asc_landlock::{Decision, Launch, Mode, Report};
 use clap::Args;
+use rustix::event::{PollFd, PollFlags, poll};
 
 /// Launch parameters for a static file access policy.
 #[derive(Debug, Args)]
@@ -21,46 +23,84 @@ pub struct LandlockRun {
     /// write or approval rules still withhold the affected grants when possible.
     #[arg(long)]
     best_effort: bool,
+    /// Rehearse rule installation and print a JSON report without executing the command.
+    #[arg(long)]
+    check: bool,
+    /// Write newline-delimited launch reports to an inherited pipe's write FD.
+    #[arg(long, conflicts_with = "check", value_name = "FD")]
+    status_fd: Option<u32>,
     /// Executable name or path, followed by its arguments.
     #[arg(trailing_var_arg = true, required = true, num_args = 1..)]
     command: Vec<OsString>,
 }
 
 impl LandlockRun {
-    /// Installs the selected policy and replaces the launcher with the command.
+    /// Checks the selected policy or installs it and executes the command.
     ///
     /// # Errors
-    /// Returns an error if policy compilation, rule installation, or exec fails.
+    /// Returns an error on launch or reporting failures. A rejected check prints
+    /// its report and returns a nonzero exit code.
     pub fn run(&self) -> io::Result<u8> {
         let (program, args) = self
             .command
             .split_first()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing command"))?;
-        let executable = resolve_executable(program)?;
-        let launch = if self.best_effort {
-            asc_landlock::exec_best_effort
-        } else {
-            asc_landlock::exec
+        let launch = Launch {
+            policy_path: &self.policy,
+            program,
+            args,
+            mode: if self.best_effort {
+                Mode::BestEffort
+            } else {
+                Mode::Strict
+            },
         };
-        launch(&self.policy, &executable, program, args)
+        if self.check {
+            let report = launch.check();
+            write_report(io::stdout().lock(), &report)?;
+            return Ok(u8::from(report.decision == Decision::Reject));
+        }
+        let status_pipe = self
+            .status_fd
+            .map(asc_landlock::open_status_pipe)
+            .transpose()
+            .map_err(io::Error::other)?;
+        launch
+            .exec(|report| {
+                if let Some(pipe) = &status_pipe {
+                    write_status_report(pipe, report)?;
+                }
+                Ok(())
+            })
             .map(|never| match never {})
             .map_err(io::Error::other)
     }
 }
 
-fn resolve_executable(program: &OsStr) -> io::Result<PathBuf> {
-    let path = Path::new(program);
-    if program.as_encoded_bytes().contains(&b'/') {
-        return std::fs::canonicalize(path);
+fn write_report(mut out: impl io::Write, report: &Report) -> io::Result<()> {
+    serde_json::to_writer(&mut out, report).map_err(io::Error::other)?;
+    writeln!(out)
+}
+
+fn write_status_report(mut pipe: &File, report: &Report) -> io::Result<()> {
+    let mut record = Vec::new();
+    write_report(&mut record, report)?;
+    let mut pending = record.as_slice();
+    while !pending.is_empty() {
+        match pipe.write(pending) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(written) => pending = &pending[written..],
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => (),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                // Drain the full report without changing O_NONBLOCK on the
+                // supervisor's shared open file description.
+                match poll(&mut [PollFd::new(pipe, PollFlags::OUT)], None) {
+                    Ok(_) | Err(rustix::io::Errno::INTR) => (),
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            Err(error) => return Err(error),
+        }
     }
-    let search_path = std::env::var_os("PATH").unwrap_or_default();
-    std::env::split_paths(&search_path)
-        .map(|directory| directory.join(path))
-        .find(|candidate| {
-            candidate.metadata().is_ok_and(|metadata| {
-                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
-            })
-        })
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "launch executable is not on PATH"))?
-        .canonicalize()
+    Ok(())
 }

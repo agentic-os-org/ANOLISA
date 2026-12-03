@@ -20,7 +20,9 @@ thiserror = { workspace = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 close_fds = { workspace = true }
 landlock = { workspace = true }
+nix = { workspace = true, features = ["uio"] }
 rustix = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]

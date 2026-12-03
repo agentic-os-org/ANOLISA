@@ -1,0 +1,387 @@
+//! Checks the structured launcher contract with and without kernel installation.
+
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::process::CommandExt as _;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use seccompiler::{BpfProgram, SeccompAction, SeccompFilter};
+use serde_json::Value;
+
+use super::{CLI, Fixture, PYTHON, READ, READ_WRITE, file, launch, statement, tree};
+
+fn kernel_tests_enabled() -> bool {
+    std::env::var_os("ASC_TASK_LANDLOCK_INTEGRATION").is_some()
+}
+
+#[test]
+fn strict_check_reports_read_conflict_and_candidate_rules() {
+    let fixture = Fixture::new();
+    let policy = fixture.root.join("mixed.cedar");
+    let credentials = fixture.root.join("credentials");
+    let out = fixture.root.join("out");
+    fs::create_dir(&out).unwrap();
+    fs::write(
+        &policy,
+        statement("permit", READ, "when", &tree(Path::new("/")))
+            + &statement("permit", READ_WRITE, "when", &tree(&out))
+            + "@id(\"9\")\n"
+            + &statement("forbid", READ, "when", &tree(&credentials))
+            + r#"@id("network")
+permit(principal, action == SecCore::Action::"network.use", resource == SecCore::Network::"all");"#,
+    )
+    .unwrap();
+
+    let checked = |extra: &[&str]| {
+        launch(&policy)
+            .arg("--check")
+            .args(extra)
+            .args(["--", "/bin/sh", "-c", "echo TARGET_STARTED"])
+            .output()
+            .unwrap()
+    };
+    let rejected = checked(&[]);
+    assert_eq!(rejected.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&rejected.stdout).unwrap();
+    assert_eq!(report["version"], 1);
+    assert_eq!(report["operation"], "check");
+    assert_eq!(report["mode"], "strict");
+    assert_eq!(report["decision"], "reject");
+    assert_eq!(report["installation"], "not_attempted");
+    assert_eq!(report["error"]["stage"], "policy");
+    assert!(report["projected"].as_array().unwrap().iter().any(|rule| {
+        rule["path"] == out.to_str().unwrap()
+            && rule["recursive"].as_bool() == Some(true)
+            && rule["access"]
+                .as_array()
+                .unwrap()
+                .contains(&"truncate".into())
+    }));
+    let diagnostics = report["diagnostics"].as_array().unwrap();
+    assert!(diagnostics.iter().any(|item| {
+        item["kind"] == "unenforced"
+            && item["statement_id"] == "9"
+            && item["reason"].as_str().unwrap().contains("credentials")
+    }));
+    assert!(
+        diagnostics
+            .iter()
+            .any(|item| { item["kind"] == "out_of_scope" && item["statement_id"] == "network" })
+    );
+
+    if kernel_tests_enabled() {
+        let allowed = checked(&["--best-effort"]);
+        let best_effort: Value = serde_json::from_slice(&allowed.stdout).unwrap();
+        assert!(allowed.status.success(), "{best_effort}");
+        assert_eq!(best_effort["mode"], "best_effort");
+        assert_eq!(best_effort["decision"], "allow");
+        assert_eq!(best_effort["installation"], "installed");
+        assert_eq!(best_effort["diagnostics"], report["diagnostics"]);
+        assert_eq!(best_effort["minimum_abi"], 3);
+        assert!(best_effort["kernel_abi"].as_u64().unwrap() >= 3);
+        assert_eq!(best_effort["kernel_abi"], report["kernel_abi"]);
+    }
+}
+
+#[test]
+fn successful_check_only_writes_its_report() {
+    if !kernel_tests_enabled() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let policy = fixture.root.join("check.cedar");
+    let result_file = fixture.root.join("check.json");
+    let marker = fixture.root.join("read-write/marker");
+    fs::write(
+        &policy,
+        statement("permit", READ, "when", &tree(Path::new("/usr")))
+            + &statement(
+                "permit",
+                READ_WRITE,
+                "when",
+                &tree(&fixture.root.join("read-write")),
+            )
+            + &statement("permit", READ_WRITE, "when", &file(Path::new("/dev/null"))),
+    )
+    .unwrap();
+    let status = launch(&policy)
+        .args([
+            "--check",
+            "--",
+            "/bin/sh",
+            "-c",
+            "echo yes > \"$1\"",
+            "probe",
+        ])
+        .arg(&marker)
+        .stdout(File::create(&result_file).unwrap())
+        .status()
+        .unwrap();
+    let report: Value = serde_json::from_slice(&fs::read(result_file).unwrap()).unwrap();
+    assert!(status.success(), "{report}");
+    assert_eq!(report["installation"], "installed");
+    let null_grant = report["projected"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|rule| rule["path"] == "/dev/null")
+        .unwrap();
+    assert_eq!(
+        null_grant["access"],
+        serde_json::json!(["read_file", "write_file"])
+    );
+    assert!(!marker.exists());
+}
+
+fn with_status_pipe(policy: &Path) -> Command {
+    // The harness captures the status pipe as its stdout. The target sees a
+    // different channel for both its ordinary output and stderr.
+    let mut command = Command::new("/bin/sh");
+    command
+        .args([
+            "-c",
+            "exec 9>&1 1>&2; exec \"$@\"",
+            "pipe",
+            CLI,
+            "landlock",
+            "--status-fd",
+            "9",
+            "--policy",
+        ])
+        .arg(policy)
+        .stdin(Stdio::null());
+    command
+}
+
+#[test]
+fn launch_rejects_a_status_pipe_shared_with_the_target() {
+    let fixture = Fixture::new();
+    let output = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "exec 9>&1; exec \"$@\"",
+            "pipe",
+            CLI,
+            "landlock",
+            "--status-fd",
+            "9",
+            "--policy",
+        ])
+        .arg(&fixture.policy)
+        .args(["--", "/bin/sh", "-c", "echo TARGET_STARTED"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("status FD must not alias standard I/O")
+    );
+}
+
+#[test]
+fn launch_reports_installation_without_passing_status_fd_to_target() {
+    if !kernel_tests_enabled() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let output = with_status_pipe(&fixture.policy)
+        .args(["--", PYTHON, "-I", "-c", "import errno, os\ntry: os.fstat(9)\nexcept OSError as error: assert error.errno == errno.EBADF\nelse: raise AssertionError('status fd survived exec')\nprint('TARGET_STARTED')"])
+        .output().unwrap();
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{report}\n{stderr}");
+    assert!(stderr.contains("TARGET_STARTED"));
+    assert_eq!(report["operation"], "launch");
+    assert_eq!(report["decision"], "allow");
+    assert_eq!(report["installation"], "installed");
+    assert!(report["error"].is_null());
+}
+
+#[test]
+#[ignore = "requires root to launch Landlock under a different UID"]
+fn launch_reports_to_a_cross_uid_supervisor() {
+    // The alternate UID may be unable to traverse the build tree or TMPDIR.
+    let scratch = tempfile::tempdir_in("/tmp").unwrap();
+    let cli = scratch.path().join("agent-sec-cli");
+    fs::copy(CLI, &cli).unwrap();
+    fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
+    let policy = scratch.path().join("status.cedar");
+    let denied = scratch.path().join("denied");
+    fs::write(
+        &policy,
+        statement("permit", READ, "when", &tree(Path::new("/usr"))),
+    )
+    .unwrap();
+    fs::write(&denied, "readable before confinement").unwrap();
+    for file in [&policy, &denied] {
+        fs::set_permissions(file, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    fs::set_permissions(scratch.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    let output = Command::new(PYTHON)
+        .args(["-I", "-c", CROSS_UID_STATUS_PIPE])
+        .arg(cli)
+        .arg(policy)
+        .arg(denied)
+        .current_dir(scratch.path())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["operation"], "launch");
+    assert_eq!(report["decision"], "allow");
+    assert_eq!(report["installation"], "installed");
+    assert!(report["error"].is_null());
+}
+
+const CROSS_UID_STATUS_PIPE: &str = r"
+import fcntl
+import os
+import subprocess
+import sys
+
+cli, policy, denied = sys.argv[1:]
+read_fd, write_fd = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+os.set_blocking(read_fd, True)
+os.fchmod(write_fd, 0o600)
+assert os.fstat(write_fd).st_uid == os.geteuid() == 0
+flags = fcntl.fcntl(write_fd, fcntl.F_GETFL)
+assert flags & os.O_NONBLOCK
+
+# Force the launcher to tolerate backpressure without changing shared flags.
+prefill = b'x' * fcntl.fcntl(write_fd, fcntl.F_GETPIPE_SZ)
+assert os.write(write_fd, prefill) == len(prefill)
+
+target = '''
+import errno
+import os
+import sys
+
+assert os.geteuid() == 65534
+try:
+    os.fstat(int(sys.argv[1]))
+except OSError as error:
+    assert error.errno == errno.EBADF
+else:
+    raise AssertionError('status fd survived exec')
+try:
+    open(sys.argv[2]).close()
+except PermissionError:
+    pass
+else:
+    raise AssertionError('Landlock did not deny file access')
+print('TARGET_STARTED')
+'''
+with subprocess.Popen(
+    [cli, 'landlock', '--policy', policy, '--status-fd', str(write_fd), '--',
+     sys.executable, '-I', '-c', target, str(write_fd), denied],
+    user=65534, group=65534, extra_groups=[],
+    pass_fds=(write_fd,), stdin=subprocess.DEVNULL,
+    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+) as child, os.fdopen(read_fd, 'rb') as status:
+    try:
+        child.wait(timeout=0.5)
+    except subprocess.TimeoutExpired:
+        pass
+    assert status.read(len(prefill)) == prefill
+    try:
+        stdout, stderr = child.communicate(timeout=15)
+    except subprocess.TimeoutExpired:
+        child.kill()
+        raise
+    assert child.returncode == 0, stderr.decode()
+    assert stdout == b'TARGET_STARTED\n', stdout
+    assert fcntl.fcntl(write_fd, fcntl.F_GETFL) == flags
+    os.close(write_fd)
+    sys.stdout.buffer.write(status.read())
+";
+
+#[test]
+fn status_pipe_distinguishes_exec_failure_after_installation() {
+    if !kernel_tests_enabled() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let executable = fixture.root.join("read-only/exec-error");
+    fs::write(
+        &executable,
+        "#!/nonexistent/asc-landlock-test-interpreter\n",
+    )
+    .unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+    let output = with_status_pipe(&fixture.policy)
+        .arg("--")
+        .arg(executable)
+        .output()
+        .unwrap();
+    let reports = serde_json::Deserializer::from_slice(&output.stdout)
+        .into_iter::<Value>()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert!(!output.status.success());
+    assert_eq!(reports.len(), 2);
+    assert_eq!(reports[0]["decision"], "allow");
+    assert_eq!(reports[1]["decision"], "reject");
+    assert_eq!(reports[1]["error"]["stage"], "exec");
+    assert_eq!(reports[1]["installation"], "installed");
+}
+
+#[test]
+fn installation_failure_is_distinct_from_cedar_projection() {
+    if !kernel_tests_enabled() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "reports::installation_failure_fixture",
+            "--nocapture",
+            "--ignored",
+        ])
+        .env("ASC_TEST_LANDLOCK_INSTALLATION_POLICY", &fixture.policy)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let json = stdout.lines().find(|line| line.starts_with('{')).unwrap();
+    let report: Value = serde_json::from_str(json).unwrap();
+    assert_eq!(report["mode"], "best_effort");
+    assert_eq!(report["decision"], "reject");
+    assert_eq!(report["installation"], "failed");
+    assert_eq!(report["error"]["stage"], "installation");
+    assert!(!report["projected"].as_array().unwrap().is_empty());
+    assert!(!stdout.contains("TARGET_STARTED"));
+}
+
+#[test]
+#[ignore = "subprocess fixture invoked by the installation failure test"]
+fn installation_failure_fixture() {
+    let filter = SeccompFilter::new(
+        BTreeMap::from([(libc::SYS_landlock_restrict_self, vec![])]),
+        SeccompAction::Allow,
+        SeccompAction::Errno(u32::try_from(libc::EPERM).unwrap()),
+        std::env::consts::ARCH.try_into().unwrap(),
+    )
+    .unwrap();
+    let program: BpfProgram = filter.try_into().unwrap();
+    seccompiler::apply_filter(&program).unwrap();
+    let policy = std::env::var_os("ASC_TEST_LANDLOCK_INSTALLATION_POLICY").unwrap();
+    let error = Command::new(CLI)
+        .args(["landlock", "--policy"])
+        .arg(policy)
+        .args([
+            "--check",
+            "--best-effort",
+            "--",
+            "/bin/sh",
+            "-c",
+            "echo TARGET_STARTED",
+        ])
+        .exec();
+    panic!("cannot run launcher fixture: {error}");
+}

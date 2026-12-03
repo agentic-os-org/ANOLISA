@@ -4,6 +4,8 @@
 
 #[path = "landlock_task/descriptor_failures.rs"]
 mod descriptor_failures;
+#[path = "landlock_task/reports.rs"]
+mod reports;
 
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
