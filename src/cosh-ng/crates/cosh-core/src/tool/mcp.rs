@@ -740,12 +740,13 @@ impl Tool for McpTool {
         Some(&self.client.server_name)
     }
 
-    async fn invoke(&self, params: Value, _ctx: &ToolContext) -> Result<ToolResult, String> {
-        if self.task_required {
+    async fn invoke(&self, params: Value, ctx: &ToolContext) -> Result<ToolResult, String> {
+        let result = if self.task_required {
             self.client.call_task_tool(&self.remote_name, params).await
         } else {
             self.client.call_tool(&self.remote_name, params).await
-        }
+        }?;
+        Ok(format_tool_result(&result, ctx.retain_mcp_result()))
     }
 }
 
@@ -1021,21 +1022,15 @@ impl McpClient {
         ))
     }
 
-    async fn call_tool(&self, tool_name: &str, arguments: Value) -> Result<ToolResult, String> {
-        let result = self
-            .request(
-                "tools/call",
-                json!({ "name": tool_name, "arguments": arguments }),
-            )
-            .await?;
-        Ok(format_tool_result(&result))
+    async fn call_tool(&self, tool_name: &str, arguments: Value) -> Result<Value, String> {
+        self.request(
+            "tools/call",
+            json!({ "name": tool_name, "arguments": arguments }),
+        )
+        .await
     }
 
-    async fn call_task_tool(
-        &self,
-        tool_name: &str,
-        arguments: Value,
-    ) -> Result<ToolResult, String> {
+    async fn call_task_tool(&self, tool_name: &str, arguments: Value) -> Result<Value, String> {
         if !*self.supports_tool_tasks.lock().await {
             return Err(format!(
                 "MCP tool '{tool_name}' requires task execution, but server {} does not support \
@@ -1063,10 +1058,8 @@ impl McpClient {
             .to_string();
         self.wait_for_task(&task_id, &result["task"], tool_name)
             .await?;
-        let result = self
-            .request("tasks/result", json!({ "taskId": task_id }))
-            .await?;
-        Ok(format_tool_result(&result))
+        self.request("tasks/result", json!({ "taskId": task_id }))
+            .await
     }
 
     async fn wait_for_task(
@@ -1544,7 +1537,7 @@ pub(crate) fn expand_env_vars(value: &str) -> String {
     expanded
 }
 
-fn format_tool_result(result: &Value) -> ToolResult {
+fn format_tool_result(result: &Value, retain: bool) -> ToolResult {
     let is_error = result
         .get("isError")
         .and_then(Value::as_bool)
@@ -1607,10 +1600,13 @@ fn format_tool_result(result: &Value) -> ToolResult {
         parts.push(result.to_string());
     }
 
-    ToolResult {
-        output: truncate_output(parts.join("\n")),
-        is_error,
-    }
+    let output = parts.join("\n");
+    let output = if retain {
+        output
+    } else {
+        truncate_output(output)
+    };
+    ToolResult { output, is_error }
 }
 
 fn truncate_output(output: String) -> String {
@@ -1782,20 +1778,28 @@ mod tests {
 
     #[test]
     fn formats_error_result() {
-        let result = format_tool_result(&json!({
-            "isError": true,
-            "content": [{"type": "text", "text": "not found"}]
-        }));
+        let result = format_tool_result(
+            &json!({
+                "isError": true,
+                "content": [{"type": "text", "text": "not found"}]
+            }),
+            false,
+        );
         assert!(result.is_error);
         assert_eq!(result.output, "not found");
     }
 
     #[test]
     fn truncates_large_tool_output() {
-        let result = format_tool_result(&json!({
+        let payload = json!({
             "content": [{"type": "text", "text": "x".repeat(MAX_TOOL_OUTPUT_BYTES + 1)}]
-        }));
+        });
+        let result = format_tool_result(&payload, false);
         assert!(result.output.ends_with("[MCP output truncated]"));
+        assert_eq!(
+            format_tool_result(&payload, true).output.len(),
+            MAX_TOOL_OUTPUT_BYTES + 1
+        );
     }
 
     #[test]

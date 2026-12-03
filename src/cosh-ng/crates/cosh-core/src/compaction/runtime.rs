@@ -107,6 +107,12 @@ impl CompactionRuntime {
         self.task_results.is_some()
     }
 
+    pub(crate) fn record_retained_tool_result(&mut self, index: usize, result_id: String) {
+        if let Some(results) = &mut self.task_results {
+            results.record_retained(index, result_id);
+        }
+    }
+
     pub(crate) fn record_task_result(
         &mut self,
         index: usize,

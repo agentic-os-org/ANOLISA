@@ -37,10 +37,14 @@ cosh --headless --mcp inventory --mcp metrics --output json \
 选中的服务之间如果有工具名冲突，任务会在启动阶段失败。服务不可用或未授权时返回 `mcp_unavailable`，
 部署策略禁止启动 stdio 服务时返回 `execution_forbidden`。
 
-当上下文接近上限时，Cosh 可以用引用替换较早的工具输出。Agent 可以在本次
-任务内通过 `read_tool_result` 分页读取已捕获的文本。MCP 结果同样适用，
-无需开启工作区文件工具或宿主命令执行权限。审计策略禁止
-`cosh/read_tool_result` 时，Cosh 会保留原工具结果。
+MCP 文本结果超过预览上限时，Cosh 可以脱敏并留存已接收的文本和结构化结果。
+Agent 先收到预览和结果 ID，再用 `read_tool_result` 按每页最多 4 KiB 回读，
+或用 `tail: true` 看末尾。上下文压缩后仍使用同一个 ID，任务结束后 ID 失效。
+每次回读计入工具调用额度，且不会再次调用 MCP。
+
+仅启用 `--mcp` 即可使用，关闭上下文压缩也可按需回读。留存受
+`cosh/read_tool_result` 审计策略和任务共享的 32 MiB 留存额度约束。
+无法留存且需要截断时，预览会说明原因。超过 1 MiB 的 MCP 消息在接收时会报错。
 
 ### 使用 Skills
 

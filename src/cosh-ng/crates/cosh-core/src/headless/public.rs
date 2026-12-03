@@ -272,6 +272,7 @@ async fn run_task(
     }
     let enable_task_results = public_runtime.allows_task_result_read()
         && (args.retain_command_output
+            || !args.mcp.is_empty()
             || (config.session.compaction.enabled && !tools.names().is_empty()));
     let snapshot = RuntimeSnapshot::bootstrap(
         RuntimeGeneration::healthy(0, "public-headless-v1"),
