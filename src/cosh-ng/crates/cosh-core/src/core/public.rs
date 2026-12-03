@@ -99,6 +99,13 @@ impl PublicHeadlessRuntime {
             .fold(Outcome::Allow, narrow_outcome)
     }
 
+    pub(crate) fn allows_task_result_read(&self) -> bool {
+        Self::outcome(&self.decisions(
+            crate::compaction::READ_TOOL_RESULT,
+            &serde_json::Value::Null,
+        )) == Outcome::Allow
+    }
+
     pub(super) fn decisions(&self, tool_name: &str, params: &serde_json::Value) -> Vec<Decision> {
         let mut actions = vec![public_policy_action(tool_name, params)];
         if tool_name == "run_command" {
@@ -186,12 +193,16 @@ impl CoshCore {
         let Some(progress) = &mut public.progress else {
             return Ok(());
         };
-        let Some(tool) = self.tools.get(name) else {
-            return Ok(());
+        let (name, mcp_server) = match self.tools.get(name) {
+            Some(tool) => (tool.name(), tool.mcp_server_name()),
+            None if name == crate::compaction::READ_TOOL_RESULT
+                && self.compaction.task_results_enabled() =>
+            {
+                (name, None)
+            }
+            None => return Ok(()),
         };
         let call_id = public.tool_calls;
-        let name = tool.name();
-        let mcp_server = tool.mcp_server_name();
         let event = match is_error {
             Some(is_error) => PublicEvent::ToolFinished {
                 call_id,
@@ -220,6 +231,11 @@ impl CoshCore {
 }
 
 fn public_policy_action(tool_name: &str, params: &serde_json::Value) -> Action {
+    let params = if tool_name == crate::compaction::READ_TOOL_RESULT {
+        &serde_json::Value::Null
+    } else {
+        params
+    };
     let target_key = if tool_name == "run_command" {
         "program"
     } else {
@@ -288,6 +304,21 @@ mod tests {
             PublicTerminalReason::from_shared_code("cleanup_failed"),
             PublicTerminalReason::CleanupFailed
         );
+    }
+
+    #[test]
+    fn deny_by_default_policy_disables_task_result_references() {
+        let policy = LoadedPolicy {
+            policy: cosh_types::audit::Policy {
+                version: "1".to_owned(),
+                default: Outcome::Deny,
+                rules: Vec::new(),
+            },
+            source: PolicySource::UserFile("audit.toml".into()),
+            policy_version: "fixture".to_owned(),
+        };
+        assert!(!PublicHeadlessRuntime::new(vec![policy]).allows_task_result_read());
+        assert!(PublicHeadlessRuntime::new(Vec::new()).allows_task_result_read());
     }
 
     #[test]

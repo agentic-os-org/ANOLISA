@@ -37,6 +37,11 @@ cosh --headless --mcp inventory --mcp metrics --output json \
 选中的服务之间如果有工具名冲突，任务会在启动阶段失败。服务不可用或未授权时返回 `mcp_unavailable`，
 部署策略禁止启动 stdio 服务时返回 `execution_forbidden`。
 
+当上下文接近上限时，Cosh 可以用引用替换较早的工具输出。Agent 可以在本次
+任务内通过 `read_tool_result` 分页读取已捕获的文本。MCP 结果同样适用，
+无需开启工作区文件工具或宿主命令执行权限。审计策略禁止
+`cosh/read_tool_result` 时，Cosh 会保留原工具结果。
+
 ### 使用 Skills
 
 用 `--skill NAME` 指定已安装的 [Skill](skills.md)，每个 Skill 传一次参数。

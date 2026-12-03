@@ -203,6 +203,125 @@ fn configure_large_context_mock(home: &std::path::Path) {
 }
 
 #[test]
+fn public_mcp_only_compacts_and_reads_older_tool_result() {
+    let home = tempfile::tempdir().expect("home");
+    configure_mock(home.path());
+    let call = |id: &str, name: &str, arguments: &str| serde_json::json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":id,"type":"function","function":{"name":name,"arguments":arguments}}]},"finish_reason":"tool_calls"}]});
+    let (requests, fixture) = public_boundaries::scripted_provider_fixture(
+        home.path(),
+        4,
+        move |index, request| match index {
+            0 => call("first", "mcp__probe__echo", "{}"),
+            1 => call("second", "mcp__probe__echo", "{}"),
+            2 => {
+                let old = request["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|message| message["tool_call_id"] == "first")
+                    .unwrap();
+                let reference = old["content"].as_str().unwrap();
+                let (_, suffix) = reference
+                    .split_once("result_id ")
+                    .expect("projected result ID");
+                let id = suffix.split_whitespace().next().unwrap();
+                uuid::Uuid::parse_str(id).expect("valid result ID");
+                call(
+                    "read",
+                    "read_tool_result",
+                    &serde_json::json!({"result_id": id}).to_string(),
+                )
+            }
+            _ => {
+                serde_json::json!({"choices":[{"index":0,"delta":{"content":"completed"},"finish_reason":"stop"}]})
+            }
+        },
+    );
+    let mut config = std::fs::OpenOptions::new()
+        .append(true)
+        .open(home.path().join(".copilot-shell/config.toml"))
+        .expect("open provider config");
+    let text = "MCP-EVIDENCE ".repeat(1900);
+    let server = format!(
+        r#"
+while IFS= read -r line; do
+    case "$line" in
+        *'"method":"initialize"'*) printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":"2025-11-25","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"fixture","version":"1"}}}}}}' ;;
+        *'"method":"tools/list"'*) printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"tools":[{{"name":"echo","inputSchema":{{"type":"object"}}}}]}}}}' ;;
+        *'"method":"tools/call"'*) printf '%s\n' invoked >> "$1"; printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$next_id,\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"{text}\"}}]}}}}"; next_id=4 ;;
+    esac
+done
+"#
+    );
+    let calls = home.path().join("mcp-calls");
+    writeln!(config, "\n[session.compaction]\nmodel_context_window=16000\n\n[mcp.servers.probe]\ncommand='/bin/sh'\nargs=['-c', '''next_id=3\n{server}''', 'fixture', {}]", serde_json::json!(calls))
+        .expect("configure the MCP-only scenario");
+    drop(config);
+    let trust = common::cosh_core_command(home.path())
+        .args(["mcp", "trust", "probe", "--yes"])
+        .output()
+        .expect("trust MCP server");
+    assert!(trust.status.success(), "{trust:?}");
+    let output = run_with_env(
+        home.path(),
+        &["--output=jsonl", "--timeout=10s", "--mcp=probe", "diagnose"],
+        None,
+        &[("AGENT_SEC_COSH_SANDBOX_ALL_SHELL", "0")],
+    );
+    assert!(output.status.success(), "{output:?}");
+    fixture.join().expect("provider exit");
+    let requests = requests.lock().expect("captured requests");
+    assert_eq!(requests.len(), 4);
+    let latest = requests[2]["messages"]
+        .as_array()
+        .expect("third request messages");
+    let older = latest
+        .iter()
+        .find(|message| message["tool_call_id"] == "first")
+        .unwrap();
+    let recent = latest
+        .iter()
+        .find(|message| message["tool_call_id"] == "second")
+        .unwrap();
+    assert!(older["content"]
+        .as_str()
+        .unwrap()
+        .contains("read_tool_result"));
+    assert!(recent["content"].as_str().unwrap().contains("MCP-EVIDENCE"));
+    let page = requests[3]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["tool_call_id"] == "read")
+        .unwrap();
+    assert!(page["content"].as_str().unwrap().contains("MCP-EVIDENCE"));
+    assert_eq!(
+        std::fs::read_to_string(calls).unwrap(),
+        "invoked\ninvoked\n"
+    );
+    let events: Vec<serde_json::Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let reader_events: Vec<_> = events
+        .iter()
+        .filter(|event| event["name"] == "read_tool_result")
+        .collect();
+    assert_eq!(reader_events.len(), 2);
+    assert_eq!(reader_events[0]["type"], "tool_started");
+    assert_eq!(reader_events[1]["type"], "tool_finished");
+    assert_eq!(reader_events[0]["call_id"], reader_events[1]["call_id"]);
+    assert_eq!(reader_events[1]["is_error"], false);
+    assert!(requests[0]["tools"].as_array().unwrap().iter().all(|tool| {
+        matches!(
+            tool["function"]["name"].as_str(),
+            Some("mcp__probe__echo" | "read_tool_result")
+        )
+    }));
+}
+
+#[test]
 fn public_jsonl_bounds_progress_and_reserves_a_terminal_record() {
     let home = tempfile::tempdir().expect("home");
     configure_large_context_mock(home.path());

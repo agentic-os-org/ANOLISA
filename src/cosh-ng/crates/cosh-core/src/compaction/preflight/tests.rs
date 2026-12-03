@@ -59,6 +59,56 @@ fn summarizer() -> MockProvider {
     MockProvider::repeat_text("## Objective and constraints\n- keep diagnosing")
 }
 
+#[tokio::test]
+async fn task_result_trim_reprices_before_emergency_check() {
+    use crate::provider::{ToolCallFunction, ToolCallInfo};
+
+    let config = config(1);
+    let budget = budget_for(&config);
+    let mut runtime = CompactionRuntime::default();
+    runtime.enable_task_results();
+    let mut messages = vec![Message::user("diagnose")];
+    for id in ["first", "second"] {
+        let mut assistant = Message::assistant("");
+        assistant.tool_calls = Some(vec![ToolCallInfo {
+            id: id.to_owned(),
+            call_type: "function".to_owned(),
+            function: ToolCallFunction {
+                name: "lookup".to_owned(),
+                arguments: "{}".to_owned(),
+            },
+        }]);
+        messages.push(assistant);
+        runtime.record_task_result(messages.len(), "lookup", &serde_json::json!({}));
+        messages.push(Message::tool_result(id, &sized_text(id, 4000), false));
+    }
+    runtime.note_provider_usage(PREFIX_TOKENS + budget.emergency_tokens + 1000);
+    assert!(budget.over_emergency(runtime.effective_history_tokens(&messages, PREFIX_TOKENS)));
+    let mut writer = Vec::new();
+    run_context_preflight(
+        &mut runtime,
+        &messages,
+        &summarizer(),
+        "mock-model",
+        &config,
+        PREFIX_TOKENS,
+        &mut writer,
+    )
+    .await
+    .expect("the trimmed request fits");
+    let projected = runtime.effective_messages(&messages);
+    assert!(projected[2].content.as_text().contains("read_tool_result"));
+    assert_eq!(
+        projected[4].content.as_text(),
+        messages[4].content.as_text()
+    );
+    assert_eq!(
+        runtime.effective_history_tokens(&messages, PREFIX_TOKENS),
+        estimate_messages_tokens(&projected),
+    );
+    assert!(writer.is_empty(), "an emergency summary was not needed");
+}
+
 struct AccessFailureProvider {
     failure: crate::provider::ProviderFailure,
     calls: std::sync::atomic::AtomicUsize,

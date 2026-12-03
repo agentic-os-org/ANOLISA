@@ -121,19 +121,29 @@ pub(crate) fn effective_messages(
     messages: &[Message],
     state: Option<&CompactionState>,
 ) -> Vec<Message> {
-    let (snapshot, tail) = match state {
+    project_messages(messages, state, |_, message| message.clone())
+}
+
+pub(super) fn project_messages(
+    messages: &[Message],
+    state: Option<&CompactionState>,
+    project: impl Fn(usize, &Message) -> Message,
+) -> Vec<Message> {
+    let (snapshot, start) = match state {
         Some(state) if state.compacted_through <= messages.len() => (
             Some(render_snapshot_message(state)),
-            &messages[state.compacted_through..],
+            state.compacted_through,
         ),
-        _ => (None, messages),
+        _ => (None, 0),
     };
     snapshot
         .into_iter()
         .chain(
-            tail.iter()
-                .filter(|message| !super::boundary::is_cancelled_run_marker(message))
-                .cloned(),
+            messages[start..]
+                .iter()
+                .enumerate()
+                .filter(|(_, message)| !super::boundary::is_cancelled_run_marker(message))
+                .map(|(offset, message)| project(start + offset, message)),
         )
         .collect()
 }

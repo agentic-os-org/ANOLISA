@@ -46,6 +46,12 @@ selected servers cause startup to fail.
 An unavailable or unauthorized server returns `mcp_unavailable`. A deployment
 policy that blocks a stdio server returns `execution_forbidden`.
 
+When context runs low, Cosh can replace older tool outputs with references.
+The agent can page through the captured text with `read_tool_result` during
+the same task. This applies to MCP results without granting workspace access
+or host command execution. A policy that denies `cosh/read_tool_result` also
+disables this replacement.
+
 ### With Skills
 
 Pass `--skill NAME` once per installed [Skill](skills.md). Cosh loads the named

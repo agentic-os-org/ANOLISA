@@ -10,6 +10,19 @@ pub(super) fn provider_fixture(
     Arc<Mutex<Vec<serde_json::Value>>>,
     std::thread::JoinHandle<()>,
 ) {
+    let count = replies.len();
+    let mut replies = replies.into_iter();
+    scripted_provider_fixture(home, count, move |_, _| replies.next().unwrap())
+}
+
+pub(super) fn scripted_provider_fixture(
+    home: &Path,
+    count: usize,
+    mut reply: impl FnMut(usize, &serde_json::Value) -> serde_json::Value + Send + 'static,
+) -> (
+    Arc<Mutex<Vec<serde_json::Value>>>,
+    std::thread::JoinHandle<()>,
+) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("fixture listener");
     let address = listener.local_addr().expect("fixture address");
     listener
@@ -21,7 +34,7 @@ pub(super) fn provider_fixture(
     let requests = Arc::new(Mutex::new(Vec::new()));
     let captured = Arc::clone(&requests);
     let worker = std::thread::spawn(move || {
-        for reply in replies {
+        for index in 0..count {
             let deadline = Instant::now() + Duration::from_secs(10);
             let mut stream = loop {
                 match listener.accept() {
@@ -41,7 +54,7 @@ pub(super) fn provider_fixture(
                 .expect("read deadline");
             let mut bytes = Vec::new();
             let mut buffer = [0; 8192];
-            loop {
+            let request = loop {
                 let count = stream.read(&mut buffer).expect("read provider request");
                 if count == 0 {
                     return;
@@ -58,15 +71,14 @@ pub(super) fn provider_fixture(
                         })
                         .expect("request content length");
                     if bytes.len() >= end + 4 + length {
-                        captured.lock().expect("capture lock").push(
-                            serde_json::from_slice(&bytes[end + 4..end + 4 + length])
-                                .expect("provider JSON"),
-                        );
-                        break;
+                        break serde_json::from_slice(&bytes[end + 4..end + 4 + length])
+                            .expect("provider JSON");
                     }
                 }
-            }
-            let body = format!("data: {reply}\n\ndata: [DONE]\n\n");
+            };
+            let response = reply(index, &request);
+            captured.lock().expect("capture lock").push(request);
+            let body = format!("data: {response}\n\ndata: [DONE]\n\n");
             write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).expect("provider reply");
         }
     });

@@ -14,6 +14,7 @@ mod preflight;
 mod projection;
 mod runtime;
 mod summarize;
+mod tool_results;
 
 pub use budget::{ContextBudget, ModelCapability};
 pub use projection::CompactionState;
@@ -27,3 +28,4 @@ pub(crate) use engine::{ecs_auto_prefix_tokens, run_compact_cli};
 pub(crate) use preflight::run_context_preflight;
 pub(crate) use projection::{sanitize_loaded_state, source_digest};
 pub(crate) use runtime::estimate_prefix_tokens;
+pub(crate) use tool_results::{read_tool_result_declaration, READ_TOOL_RESULT};

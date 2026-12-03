@@ -4,7 +4,8 @@
 use crate::provider::Message;
 
 use super::budget::{estimate_messages_tokens, estimate_text_tokens};
-use super::projection::{effective_messages, CompactionState};
+use super::projection::{effective_messages, project_messages, CompactionState};
+use super::tool_results::ToolResultProjection;
 
 /// Tokens reserved on top of the measurable prefix for context that is
 /// injected later in a run (hook context, asynchronously loaded skill
@@ -42,6 +43,7 @@ pub struct CompactionRuntime {
     revision: u64,
     /// Provider-reported prompt tokens from the most recent request.
     last_prompt_tokens: Option<u64>,
+    task_results: Option<ToolResultProjection>,
 }
 
 impl CompactionRuntime {
@@ -89,13 +91,73 @@ impl CompactionRuntime {
 
     /// Provider-visible view of the transcript under the active projection.
     pub(crate) fn effective_messages(&self, messages: &[Message]) -> Vec<Message> {
-        effective_messages(messages, self.state.as_ref())
+        match &self.task_results {
+            Some(results) => project_messages(messages, self.state.as_ref(), |index, message| {
+                results.project(index, message)
+            }),
+            None => effective_messages(messages, self.state.as_ref()),
+        }
+    }
+
+    pub(crate) fn enable_task_results(&mut self) {
+        self.task_results = Some(ToolResultProjection::default());
+    }
+
+    pub(crate) fn task_results_enabled(&self) -> bool {
+        self.task_results.is_some()
+    }
+
+    pub(crate) fn record_task_result(
+        &mut self,
+        index: usize,
+        tool_name: &str,
+        params: &serde_json::Value,
+    ) {
+        if let Some(results) = &mut self.task_results {
+            results.record(index, tool_name, params);
+        }
+    }
+
+    pub(crate) fn read_task_result(
+        &self,
+        messages: &[Message],
+        params: &serde_json::Value,
+    ) -> crate::tool::ToolResult {
+        self.task_results.as_ref().map_or_else(
+            || crate::tool::ToolResult::error("task result reader is unavailable"),
+            |results| results.read(messages, params),
+        )
+    }
+
+    pub(super) fn shrink_task_results(
+        &mut self,
+        messages: &[Message],
+        tokens: u64,
+        target: u64,
+    ) -> bool {
+        if let Some(results) = &mut self.task_results {
+            let compacted_through = self
+                .state
+                .as_ref()
+                .map_or(0, |state| state.compacted_through);
+            let saved = results.shrink(messages, tokens, target, compacted_through);
+            if saved > 0 {
+                self.last_prompt_tokens = None;
+                tracing::debug!(
+                    estimated_tokens_saved = saved,
+                    "trimmed public task tool results"
+                );
+                return true;
+            }
+        }
+        false
     }
 
     /// Current effective-context size in tokens.
     ///
-    /// Keeps the larger of the local estimate and the provider-reported
-    /// input size so estimation error can never under-report pressure.
+    /// Uses the provider-reported input as a floor while its projection
+    /// remains active. Immediately after a trim, only the local estimate
+    /// applies until the provider reports usage for the new projection.
     pub(crate) fn effective_history_tokens(&self, messages: &[Message], prefix_tokens: u64) -> u64 {
         let estimated = estimate_messages_tokens(&self.effective_messages(messages));
         match self.last_prompt_tokens {
