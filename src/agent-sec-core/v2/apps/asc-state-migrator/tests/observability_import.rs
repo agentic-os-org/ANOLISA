@@ -113,6 +113,28 @@ fn make_old(path: &Path) {
         .unwrap_or_else(|err| panic!("utimensat {} failed: {err}", path.display()));
 }
 
+/// Creates a FIFO without spawning a helper on Linux.
+///
+/// `mkfifoat` is a syscall wrapper there; Apple targets do not expose it, so
+/// they fall back to the `mkfifo` tool.
+fn make_fifo(path: &Path) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    rustix::fs::mkfifoat(
+        rustix::fs::CWD,
+        path,
+        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+    )
+    .unwrap_or_else(|err| panic!("mkfifo {} failed: {err}", path.display()));
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let status = std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .expect("mkfifo runs");
+        assert!(status.success(), "mkfifo {} failed", path.display());
+    }
+}
+
 /// Seeds one v1 source directory owned by `uid` with observability streams.
 fn seed_observability_source(
     dir: &Path,
@@ -1602,12 +1624,7 @@ fn a_fifo_observability_stream_is_rejected_without_blocking() {
     );
     let db = source.join("observability.db");
     fs::remove_file(&db).unwrap();
-    rustix::fs::mkfifoat(
-        rustix::fs::CWD,
-        &db,
-        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
-    )
-    .expect("fifo");
+    make_fifo(&db);
     chown(&db, Some(fixture_uid(1001)), None).unwrap();
     make_old(&db);
 

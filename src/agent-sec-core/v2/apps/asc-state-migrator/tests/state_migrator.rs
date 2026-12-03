@@ -1631,12 +1631,23 @@ fn a_root_owned_source_is_accepted_with_an_explicit_owner_map() {
 }
 
 fn make_fifo(path: &Path) {
+    // `mkfifoat` is a syscall wrapper on Linux; Apple targets do not expose
+    // it, so they fall back to the `mkfifo` tool.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     rustix::fs::mkfifoat(
         rustix::fs::CWD,
         path,
         rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
     )
     .unwrap_or_else(|err| panic!("mkfifo {} failed: {err}", path.display()));
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let status = std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .expect("mkfifo runs");
+        assert!(status.success(), "mkfifo {} failed", path.display());
+    }
 }
 
 /// A planted FIFO must fail its type check immediately: opening it

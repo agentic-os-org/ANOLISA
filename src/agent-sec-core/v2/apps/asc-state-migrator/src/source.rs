@@ -278,11 +278,19 @@ impl SourceDir {
     fn identity_now(&self, name: &OsStr) -> Option<FileIdentity> {
         rustix::fs::statat(&self.file, name, AtFlags::SYMLINK_NOFOLLOW)
             .ok()
-            .map(|stat| FileIdentity {
-                dev: stat.st_dev,
-                ino: stat.st_ino,
-                size: stat.st_size.max(0).cast_unsigned(),
-                mtime: stat.st_mtime.max(0),
+            .map(|stat| {
+                // `st_dev` is `u64` on Linux but `i32` on Apple targets; the
+                // identity stays unsigned on every target.
+                #[cfg(target_vendor = "apple")]
+                let dev = u64::try_from(stat.st_dev).unwrap_or_default();
+                #[cfg(not(target_vendor = "apple"))]
+                let dev = stat.st_dev;
+                FileIdentity {
+                    dev,
+                    ino: stat.st_ino,
+                    size: stat.st_size.max(0).cast_unsigned(),
+                    mtime: stat.st_mtime.max(0),
+                }
             })
     }
 

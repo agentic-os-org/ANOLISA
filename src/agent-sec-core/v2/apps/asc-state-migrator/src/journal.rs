@@ -731,6 +731,26 @@ mod tests {
         .unwrap()
     }
 
+    fn make_fifo(path: &Path) {
+        // `mkfifoat` is a syscall wrapper on Linux; Apple targets do not
+        // expose it, so they fall back to the `mkfifo` tool.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            path,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        )
+        .unwrap_or_else(|err| panic!("mkfifo {} failed: {err}", path.display()));
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            let status = std::process::Command::new("mkfifo")
+                .arg(path)
+                .status()
+                .expect("mkfifo runs");
+            assert!(status.success(), "mkfifo {} failed", path.display());
+        }
+    }
+
     fn event(id: &str) -> EventInsert {
         EventInsert {
             event_id: id.to_owned(),
@@ -853,12 +873,7 @@ mod tests {
     #[test]
     fn a_fifo_journal_is_rejected_without_blocking() {
         let (temp, path) = temp_journal();
-        rustix::fs::mkfifoat(
-            rustix::fs::CWD,
-            &path,
-            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
-        )
-        .expect("fifo");
+        make_fifo(&path);
         let err = RunJournal::begin(
             &path,
             "r1",
