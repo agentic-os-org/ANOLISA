@@ -1,25 +1,40 @@
 import re
-from typing import Optional, Tuple
 
 from agent_sec_cli.code_scanner.models import Language
 
-# Interpreter -> Language mapping
-_SHELL_INTERPRETERS = {"bash", "sh", "zsh"}
-_PYTHON_INTERPRETERS = {"python", "python3"}
+_INTERPRETER_LANGUAGES = {
+    "bash": Language.BASH,
+    "sh": Language.BASH,
+    "zsh": Language.BASH,
+    "python": Language.PYTHON,
+    "python3": Language.PYTHON,
+}
 
-# Regex: match `[uv run [options]] <interpreter> -c '<code>'`
-# Group 1 = interpreter name, Group 2 = quote char, Group 3 = code content
-_INLINE_RE = re.compile(
-    r"""(?:^|\s)"""
-    r"""(?:uv\s+run\s+(?:--\w[\w-]*(?:\s+\S+)?\s+)*)?"""  # optional uv run prefix
-    r"""(bash|sh|zsh|python3?)\s+"""  # interpreter
-    r"""-c\s+"""  # -c flag
-    r"""(["'])((?:\\.|(?!\2).)*)\2""",  # quoted code (escape-aware)
-    re.DOTALL,
-)
+# An interpreter after `uv run` or its flags already starts at a whitespace
+# boundary. Searching from that boundary avoids parsing ambiguous option values.
+# The two possessive whitespace matches each traverse a run at most once.
+_INLINE_START = re.compile(r"""(?<!\S)(bash|sh|zsh|python3?)\s++-c\s++(["'])""")
 
 
-def extract_inline_code(command: str) -> Optional[Tuple[str, Language]]:
+def _find_quote_end(command: str, start: int, quote: str) -> int | None:
+    last_escaped_quote = None
+    index = start
+    while index < len(command):
+        char = command[index]
+        if char == quote:
+            return index
+        if char == "\\" and index + 1 < len(command):
+            index += 1
+            if command[index] == quote:
+                last_escaped_quote = index
+        index += 1
+
+    # Preserve the legacy fallback to the last escaped quote if the preferred
+    # escape-aware parse never finds an unescaped closing quote.
+    return last_escaped_quote
+
+
+def extract_inline_code(command: str) -> tuple[str, Language] | None:
     """Extract inline code from a shell command string.
 
     Supports:
@@ -36,20 +51,13 @@ def extract_inline_code(command: str) -> Optional[Tuple[str, Language]]:
 
     Returns ``None`` when the command does not match any known pattern.
     """
-    return _try_extract(command)
-
-
-def _try_extract(command: str) -> Optional[Tuple[str, Language]]:
-    """Attempt to extract inline code from *command*."""
-    m = _INLINE_RE.search(command)
-    if m is None:
-        return None
-
-    interpreter = m.group(1)
-    code = m.group(3)
-
-    if interpreter in _SHELL_INTERPRETERS:
-        return (code, Language.BASH)
-    if interpreter in _PYTHON_INTERPRETERS:
-        return (code, Language.PYTHON)
+    # A failed body scan proves there is no later quote of that kind, since even
+    # an escaped quote would give a fallback. There is at most one body scan per
+    # quote kind, and the prefix search advances monotonically.
+    for match in _INLINE_START.finditer(command):
+        interpreter, quote = match.groups()
+        start = match.end()
+        end = _find_quote_end(command, start, quote)
+        if end is not None:
+            return command[start:end], _INTERPRETER_LANGUAGES[interpreter]
     return None
