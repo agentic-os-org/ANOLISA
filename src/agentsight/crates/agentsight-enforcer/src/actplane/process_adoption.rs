@@ -58,17 +58,20 @@ impl Report {
 
 /// 隔离 procfs 与 map 操作，以便构造确定性的并发调度。
 pub(super) trait Surface {
-    fn validate_namespace(&self) -> io::Result<()>;
+    fn validate_namespace(&self, control_pid: i32) -> io::Result<bool>;
+    fn kernel_pid(&self, task: Process) -> io::Result<i32>;
     fn tree(&self, root: i32) -> io::Result<Vec<Process>>;
     fn process(&self, pid: i32) -> io::Result<Option<Process>>;
     fn domain(&self, pid: i32) -> io::Result<Option<u32>>;
     fn adopt(&self, parent: i32, child: i32, domain: u32) -> io::Result<bool>;
-    fn revoke(&self, pid: i32, domain: u32) -> io::Result<()>;
 }
 
 impl Surface for PinnedEngine {
-    fn validate_namespace(&self) -> io::Result<()> {
-        validate_initial_procfs()
+    fn validate_namespace(&self, control_pid: i32) -> io::Result<bool> {
+        validate_procfs(control_pid)
+    }
+    fn kernel_pid(&self, task: Process) -> io::Result<i32> {
+        Ok(ebpf_ifc_engine::resolve_process_identity(task.pid, task.start)?.kernel_pid)
     }
     fn tree(&self, root: i32) -> io::Result<Vec<Process>> {
         process_tree(root)
@@ -82,9 +85,6 @@ impl Surface for PinnedEngine {
     fn adopt(&self, parent: i32, child: i32, domain: u32) -> io::Result<bool> {
         self.adopt_child(parent, child, domain)
     }
-    fn revoke(&self, pid: i32, domain: u32) -> io::Result<()> {
-        self.revoke_adopted_child(pid, domain)
-    }
 }
 
 pub(super) fn adopt(
@@ -96,12 +96,24 @@ pub(super) fn adopt(
     domain: u32,
 ) -> Report {
     let mut report = Report::default();
-    if root != kernel_pid || control_pid != std::process::id() as i32 {
-        report.gap(format!("PID namespace prevents descendant adoption (procfs root {root}, kernel root {kernel_pid})"));
-        return report;
-    }
-    if let Err(error) = surface.validate_namespace() {
-        report.gap(format!("PID namespace could not be validated: {error}"));
+    let initial = match surface.validate_namespace(control_pid) {
+        Ok(initial) => initial,
+        Err(error) => {
+            report.gap(format!("PID namespace could not be validated: {error}"));
+            return report;
+        }
+    };
+    // Host 保留直接使用内核 PID 的路径；嵌套 namespace 的数字相等不能证明身份。
+    let resolved_root = surface.process(root).and_then(|task| {
+        let task = task
+            .filter(|task| task.start == start)
+            .ok_or_else(|| io::Error::other("root process changed identity"))?;
+        map_pid(surface, task, initial)
+    });
+    if resolved_root.as_ref().ok() != Some(&kernel_pid) {
+        report.gap(format!(
+            "root kernel identity could not be confirmed: {resolved_root:?}"
+        ));
         return report;
     }
     let mut seen = HashMap::new();
@@ -130,7 +142,7 @@ pub(super) fn adopt(
             let Some(parent) = identities.get(&child.parent) else {
                 continue;
             };
-            // 写入前复查父子身份；写入后只因身份失效撤销，保留 subreaper 接管的同一进程。
+            // 写入前复查父子身份；写入后保留 subreaper 接管的同一进程，并显式报告身份缺口。
             let result = (|| -> io::Result<bool> {
                 if surface
                     .process(parent.pid)?
@@ -139,23 +151,38 @@ pub(super) fn adopt(
                 {
                     return Ok(false);
                 }
-                if !surface.adopt(parent.pid, child.pid, domain)? {
+                let parent_kernel = map_pid(surface, *parent, initial)?;
+                let child_kernel = map_pid(surface, *child, initial)?;
+                // 解析可能扫描 task iterator；嵌套视图在写入前再次核验父子边。
+                if !initial
+                    && (surface
+                        .process(parent.pid)?
+                        .is_none_or(|task| task.start != parent.start)
+                        || surface.process(child.pid)? != Some(*child))
+                {
                     return Ok(false);
                 }
-                match surface.process(child.pid) {
-                    Ok(Some(current)) if current.start == child.start => {
-                        report.adopted += 1;
-                        Ok(true)
-                    }
-                    current => {
-                        surface.revoke(child.pid, domain)?;
-                        report.gap(format!(
-                            "pid {} identity could not be confirmed after adoption: {current:?}",
-                            child.pid
-                        ));
-                        Ok(true)
-                    }
+                if !surface.adopt(parent_kernel, child_kernel, domain)? {
+                    return Ok(false);
                 }
+                let confirmed = surface
+                    .process(child.pid)
+                    .and_then(|current| match current {
+                        Some(current) if current.start == child.start => {
+                            Ok(map_pid(surface, current, initial)? == child_kernel)
+                        }
+                        _ => Ok(false),
+                    });
+                if confirmed.as_ref().ok() == Some(&true) {
+                    report.adopted += 1;
+                } else {
+                    // 不按旧 PID 删除：它可能已属于另一实例或被并发 fork 激活。
+                    report.gap(format!(
+                        "pid {} identity could not be confirmed after adoption: {confirmed:?}",
+                        child.pid
+                    ));
+                }
+                Ok(true)
             })();
             match result {
                 Ok(changed) => progress |= changed,
@@ -192,7 +219,8 @@ pub(super) fn adopt(
                         continue;
                     }
                 }
-                match surface.domain(task.pid) {
+                let actual = map_pid(surface, task, initial).and_then(|pid| surface.domain(pid));
+                match actual {
                     Ok(Some(actual)) if actual == domain => {}
                     Ok(actual) => report.gap(format!(
                         "pid {} is outside domain {domain} (actual {actual:?})",
@@ -210,6 +238,14 @@ pub(super) fn adopt(
     report
 }
 
+fn map_pid(surface: &impl Surface, task: Process, initial: bool) -> io::Result<i32> {
+    if initial {
+        Ok(task.pid)
+    } else {
+        surface.kernel_pid(task)
+    }
+}
+
 fn remember(seen: &mut HashMap<(i32, u64), Process>, tree: &[Process]) -> bool {
     for task in tree {
         if seen.len() == MAX_PROCESSES && !seen.contains_key(&(task.pid, task.start)) {
@@ -220,16 +256,23 @@ fn remember(seen: &mut HashMap<(i32, u64), Process>, tree: &[Process]) -> bool {
     true
 }
 
-fn validate_initial_procfs() -> io::Result<()> {
+fn validate_procfs(control_pid: i32) -> io::Result<bool> {
     let init = read_process(1)?.ok_or_else(|| io::Error::other("procfs init disappeared"))?;
     let identity = ebpf_ifc_engine::resolve_process_identity(1, init.start)?;
-    // 解析器已核验 procfs init 与调用方 namespace 相同；kernel PID 1 才证明这是初始 namespace。
-    if identity.kernel_pid != 1 {
-        return Err(io::Error::other(
-            "procfs does not expose the initial PID namespace",
-        ));
+    // 解析器核验 procfs 与调用方 namespace；只有 kernel PID 1 才允许 Host 快速路径。
+    let initial = identity.kernel_pid == 1;
+    let local_control = std::process::id() as i32;
+    let verified_control = if initial {
+        local_control
+    } else {
+        let task = read_process(local_control)?
+            .ok_or_else(|| io::Error::other("control process disappeared"))?;
+        ebpf_ifc_engine::resolve_process_identity(local_control, task.start)?.kernel_pid
+    };
+    if verified_control != control_pid {
+        return Err(io::Error::other("control process kernel identity changed"));
     }
-    Ok(())
+    Ok(initial)
 }
 
 fn read_process(pid: i32) -> io::Result<Option<Process>> {

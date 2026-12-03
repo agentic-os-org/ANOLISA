@@ -49,6 +49,39 @@ pub(super) enum ProtectedScope {
     },
 }
 
+/// 从目标视图中的固定根构造写入预检身份；别名不能绕过目录排除规则。
+pub(super) fn structured_write_entries(
+    target: &super::file_protection_policy::NormalizedFileProtectionTarget,
+    root: &super::file_protection_resolver::HeldPath,
+) -> Result<Vec<ProtectedEntry>, BackendError> {
+    use agentsight_enforcement_protocol::FileProtectionTargetKind;
+
+    if !target.ordinary_write {
+        return Ok(Vec::new());
+    }
+    let scope = match target.kind {
+        FileProtectionTargetKind::ExactFile => ProtectedScope::Exact {
+            dev: root.identity.dev,
+            ino: root.identity.ino,
+        },
+        FileProtectionTargetKind::DirectoryTree => ProtectedScope::Identities {
+            files: super::file_protection_tree_scan::scan_write_tree(target, root)?,
+        },
+    };
+    let mut entries = vec![ProtectedEntry {
+        path: target.path.clone(),
+        scope,
+    }];
+    if target.kind == FileProtectionTargetKind::DirectoryTree {
+        // 保留词法匹配以覆盖扫描前已 unlink、但仍被映射或打开的文件。
+        entries.push(ProtectedEntry {
+            path: target.path.clone(),
+            scope: super::tree_scope(target),
+        });
+    }
+    Ok(entries)
+}
+
 struct Mapping {
     dev: u32,
     ino: u64,
