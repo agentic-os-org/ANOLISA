@@ -2258,7 +2258,10 @@ impl CoshCore {
         if self.execution_profile.is_public_headless()
             && name == crate::compaction::READ_TOOL_RESULT
         {
-            return self.compaction.read_task_result(&self.messages, &params);
+            return self
+                .compaction
+                .read_task_result(&self.messages, &params)
+                .await;
         }
         let is_workspace_write = self.execution_profile.writes_workspace()
             && name == "write_file"
@@ -2268,22 +2271,61 @@ impl CoshCore {
                 "tool {name} cannot execute inside cosh-core under the gateway brokered profile"
             ));
         }
-        let result = match self.tools.get(name) {
-            Some(tool) => match tool.invoke(params, ctx).await {
-                Ok(r) => r,
-                Err(error) => {
-                    if let Some(public) = &mut self.public {
-                        if public.cleanup_failed() {
-                            public.terminal = Some(PublicTerminalReason::CleanupFailed);
-                        }
-                    }
-                    ToolResult::error(error)
-                }
-            },
+        let mut command_capture = None;
+        let invoked = match self.tools.get(name) {
+            Some(_)
+                if name == "run_command"
+                    && self
+                        .public
+                        .as_ref()
+                        .is_some_and(|public| public.retain_command_output) =>
+            {
+                crate::tool::shell::run_public_command(params, ctx, true)
+                    .await
+                    .map(|output| {
+                        command_capture =
+                            Some((output.complete, output.exit_code, output.filtered));
+                        output.result
+                    })
+            }
+            Some(tool) => tool.invoke(params, ctx).await,
             None => return ToolResult::error(format!("Unknown tool: {name}")),
         };
+        let result = match invoked {
+            Ok(result) => result,
+            Err(error) => {
+                if let Some(public) = &mut self.public {
+                    if public.cleanup_failed() {
+                        public.terminal = Some(PublicTerminalReason::CleanupFailed);
+                    }
+                }
+                ToolResult::error(error)
+            }
+        };
 
-        let (output, _truncated) = self.truncator.truncate(&result.output);
+        let (mut output, truncated) = self.truncator.truncate(&result.output);
+        if let Some((complete, exit_code, filtered)) = command_capture.filter(|_| truncated) {
+            use std::fmt::Write as _;
+            let _ = write!(output, "\n[exit code: {}]", exit_code.unwrap_or(-1));
+            let retained = if complete {
+                self.compaction
+                    .retain_filtered_task_result(result.output)
+                    .await
+            } else {
+                Err("command output was not captured completely")
+            };
+            match retained {
+                Ok(id) => {
+                    let _ = write!(output, "\n[Retained output result_id: {id}. Use read_tool_result with tail=true for the end.]");
+                    if filtered {
+                        output.push_str("\n[Retained output contains redacted text]");
+                    }
+                }
+                Err(reason) => {
+                    let _ = write!(output, "\n[Command output not retained: {reason}]");
+                }
+            }
+        }
         ToolResult {
             output,
             is_error: result.is_error,

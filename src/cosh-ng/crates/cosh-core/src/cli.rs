@@ -175,6 +175,10 @@ pub struct CliArgs {
     #[arg(long, value_enum)]
     pub exec: Option<PublicExec>,
 
+    /// Retain bounded, truncated command output for this Headless task.
+    #[arg(long, requires = "exec")]
+    pub retain_command_output: bool,
+
     /// Enable a configured MCP server for this public headless task. Repeat to enable more.
     #[arg(long, value_name = "SERVER", value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub mcp: Vec<String>,
@@ -333,6 +337,7 @@ impl CliArgs {
         self.output.is_some()
             || self.file_tools.is_some()
             || self.exec.is_some()
+            || self.retain_command_output
             || !self.mcp.is_empty()
             || !self.skill.is_empty()
             || self.max_turns.is_some()

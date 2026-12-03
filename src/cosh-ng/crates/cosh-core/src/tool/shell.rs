@@ -45,77 +45,140 @@ impl Tool for RunCommandTool {
     }
 
     async fn invoke(&self, params: Value, ctx: &ToolContext) -> Result<ToolResult, String> {
-        let program = params
-            .get("program")
-            .and_then(Value::as_str)
-            .filter(|program| !program.is_empty())
-            .ok_or("run_command requires a non-empty 'program'")?;
-        let args = params
-            .get("args")
-            .cloned()
-            .unwrap_or_else(|| Value::Array(Vec::new()));
-        let args = serde_json::from_value::<Vec<String>>(args)
-            .map_err(|_| "run_command 'args' must be an array of strings".to_string())?;
-        let timeout_ms = params
-            .get("timeout_ms")
-            .and_then(Value::as_u64)
-            .unwrap_or(30_000);
-        let mut command = Command::new(program);
-        command.args(args).current_dir(&ctx.cwd);
-        for name in [
-            "DASHSCOPE_API_KEY",
-            "OPENAI_API_KEY",
-            "ALIBABA_CLOUD_ACCESS_KEY_ID",
-            "ALIBABA_CLOUD_ACCESS_KEY_SECRET",
-            "ALIBABA_CLOUD_SECURITY_TOKEN",
-        ] {
-            command.env_remove(name);
-        }
-        let output = output_with_timeout_session(
-            command,
-            std::time::Duration::from_millis(timeout_ms),
-            ctx.cleanup_failure(),
-        )
-        .await;
-        match output {
-            Ok(output) => {
-                let (stdout, stdout_credentials) = credential_safe_output(&output.stdout);
-                let (stderr, stderr_credentials) = credential_safe_output(&output.stderr);
-                let mut text = String::new();
-                if output.stdout_truncated || output.stderr_truncated {
-                    text.push_str(
-                        "command output exceeded the 32 MiB pipe limit; the session was killed\n",
-                    );
-                }
-                if !stdout.is_empty() {
-                    text.push_str(&stdout);
-                }
-                if !stderr.is_empty() {
-                    text.push_str("\n[stderr]\n");
-                    text.push_str(&stderr);
-                }
-                text.push_str(&format!(
-                    "\n[exit code: {}]\n",
-                    output.status.code().unwrap_or(-1)
-                ));
-                Ok(ToolResult {
-                    output: text,
-                    is_error: !output.status.success()
-                        || output.stdout_truncated
-                        || output.stderr_truncated
-                        || stdout_credentials
-                        || stderr_credentials,
-                })
+        run_public_command(params, ctx, false)
+            .await
+            .map(|output| output.result)
+    }
+}
+
+pub(crate) struct PublicCommandOutput {
+    pub(crate) result: ToolResult,
+    pub(crate) exit_code: Option<i32>,
+    pub(crate) complete: bool,
+    pub(crate) filtered: bool,
+}
+
+pub(crate) async fn run_public_command(
+    params: Value,
+    ctx: &ToolContext,
+    redact_output: bool,
+) -> Result<PublicCommandOutput, String> {
+    let program = params
+        .get("program")
+        .and_then(Value::as_str)
+        .filter(|program| !program.is_empty())
+        .ok_or("run_command requires a non-empty 'program'")?;
+    let args = params
+        .get("args")
+        .cloned()
+        .unwrap_or_else(|| Value::Array(Vec::new()));
+    let args = serde_json::from_value::<Vec<String>>(args)
+        .map_err(|_| "run_command 'args' must be an array of strings".to_string())?;
+    let timeout_ms = params
+        .get("timeout_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(30_000);
+    let mut command = Command::new(program);
+    command.args(args).current_dir(&ctx.cwd);
+    for name in [
+        "DASHSCOPE_API_KEY",
+        "OPENAI_API_KEY",
+        "ALIBABA_CLOUD_ACCESS_KEY_ID",
+        "ALIBABA_CLOUD_ACCESS_KEY_SECRET",
+        "ALIBABA_CLOUD_SECURITY_TOKEN",
+    ] {
+        command.env_remove(name);
+    }
+    let output = output_with_timeout_session(
+        command,
+        std::time::Duration::from_millis(timeout_ms),
+        ctx.cleanup_failure(),
+    )
+    .await;
+    match output {
+        Ok(output) => {
+            if redact_output {
+                tokio::task::spawn_blocking(move || format_public_command_output(output, true))
+                    .await
+                    .map_err(|_| "failed to process command output".to_owned())
+            } else {
+                Ok(format_public_command_output(output, false))
             }
-            Err(OutputError::Timeout) => Ok(ToolResult::error(format!(
-                "Command timed out after {timeout_ms}ms"
-            ))),
-            Err(OutputError::Cleanup(error)) => Err(format!(
-                "cleanup_failed: process group cleanup failed: {error}"
-            )),
-            Err(error) => Err(format!("failed to execute command: {error}")),
+        }
+        Err(OutputError::Timeout) => Ok(PublicCommandOutput {
+            result: ToolResult::error(format!("Command timed out after {timeout_ms}ms")),
+            exit_code: None,
+            complete: false,
+            filtered: false,
+        }),
+        Err(OutputError::Cleanup(error)) => Err(format!(
+            "cleanup_failed: process group cleanup failed: {error}"
+        )),
+        Err(error) => Err(format!("failed to execute command: {error}")),
+    }
+}
+
+fn format_public_command_output(
+    output: crate::process::BoundedOutput,
+    redact_output: bool,
+) -> PublicCommandOutput {
+    let (stdout, stdout_credentials) = credential_safe_output(&output.stdout);
+    let (stderr, stderr_credentials) = credential_safe_output(&output.stderr);
+    let (stdout, stdout_redacted) = redact_command_stream(
+        stdout,
+        redact_output,
+        stdout_credentials.then_some(&output.stdout),
+    );
+    let (stderr, stderr_redacted) = redact_command_stream(
+        stderr,
+        redact_output,
+        stderr_credentials.then_some(&output.stderr),
+    );
+    let capture_truncated = output.stdout_truncated || output.stderr_truncated;
+    let mut text = String::new();
+    if capture_truncated {
+        text.push_str("command output exceeded the 32 MiB pipe limit; the session was killed\n");
+    }
+    text.push_str(&stdout);
+    if !stderr.is_empty() {
+        text.push_str("\n[stderr]\n");
+        text.push_str(&stderr);
+    }
+    let exit_code = output.status.code();
+    text.push_str(&format!("\n[exit code: {}]\n", exit_code.unwrap_or(-1)));
+    PublicCommandOutput {
+        result: ToolResult {
+            output: text,
+            is_error: !output.status.success()
+                || capture_truncated
+                || stdout_credentials
+                || stderr_credentials,
+        },
+        exit_code,
+        complete: !capture_truncated
+            && (!redact_output
+                || (decoded_completely(&output.stdout) && decoded_completely(&output.stderr))),
+        filtered: stdout_credentials || stderr_credentials || stdout_redacted || stderr_redacted,
+    }
+}
+
+fn redact_command_stream<'a>(
+    text: Cow<'a, str>,
+    enabled: bool,
+    original_bytes: Option<&[u8]>,
+) -> (Cow<'a, str>, bool) {
+    if enabled {
+        if let Some(original) = original_bytes.and_then(|bytes| std::str::from_utf8(bytes).ok()) {
+            let redacted = crate::redaction::redact_log_stream(original);
+            let (safe, _) = credential_safe_output(redacted.as_bytes());
+            return (Cow::Owned(safe.into_owned()), true);
+        }
+        let redacted = crate::redaction::redact_log_stream(&text);
+        if redacted != text {
+            return (Cow::Owned(redacted), true);
         }
     }
+    (text, false)
 }
 
 #[async_trait]
@@ -233,6 +296,10 @@ impl Tool for ShellTool {
             Err(e) => Err(format!("Failed to execute command: {e}")),
         }
     }
+}
+
+fn decoded_completely(bytes: &[u8]) -> bool {
+    bytes.len() <= MAX_PIPE_OUTPUT_BYTES / 3 || std::str::from_utf8(bytes).is_ok()
 }
 
 fn credential_safe_output(bytes: &[u8]) -> (Cow<'_, str>, bool) {
@@ -358,6 +425,42 @@ fn decode_within_limit(bytes: &[u8], max_bytes: usize) -> Cow<'_, str> {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn retained_json_stream_redacts_outer_fields_and_nested_credentials() {
+        let cookie = "fixture-cookie-value";
+        let key = "fixture-key-value";
+        let stdout = serde_json::json!({
+            "Cookie": cookie,
+            "nested": {
+                "mode": "StsToken",
+                "access_key_id": "fixture-id",
+                "access_key_secret": key,
+                "sts_token": "fixture-sts-value"
+            },
+            "diagnostic": "late evidence"
+        })
+        .to_string();
+        for prefix in ["", "diagnostic header\n"] {
+            let formatted = format_public_command_output(
+                crate::process::BoundedOutput {
+                    status: std::process::ExitStatus::default(),
+                    stdout: format!("{prefix}{stdout}").into_bytes(),
+                    stderr: Vec::new(),
+                    stdout_truncated: false,
+                    stderr_truncated: false,
+                },
+                true,
+            );
+            assert!(formatted.filtered);
+            assert!(formatted.result.output.contains("late evidence"));
+            assert!(
+                !formatted.result.output.contains(cookie),
+                "cookie survived redaction with prefix {prefix:?}"
+            );
+            assert!(!formatted.result.output.contains(key));
+        }
+    }
 
     fn test_ctx() -> ToolContext {
         let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/tmp"));

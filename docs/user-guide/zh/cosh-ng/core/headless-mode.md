@@ -106,6 +106,11 @@ cosh --headless --workspace "$PWD" --file-tools=write --exec=host --timeout 10m 
   '复现失败测试，修复并重跑'
 ```
 
+与 `--exec=host` 一起传入 `--retain-command-output`，Agent 可在本次任务中
+用预览里的 ID 调用 `read_tool_result`，回读超出预览的脱敏命令输出。
+用 `tail: true` 查看末尾。每条结果最多留存 8 MiB，每次任务合计 32 MiB。
+无法留存时，预览会给出原因。
+
 `--exec=host` 的边界：
 
 - `--exec=host` 必须和已存在的 `--workspace` 一起使用。

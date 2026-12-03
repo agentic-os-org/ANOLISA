@@ -118,15 +118,26 @@ impl CompactionRuntime {
         }
     }
 
-    pub(crate) fn read_task_result(
+    pub(crate) async fn read_task_result(
         &self,
         messages: &[Message],
         params: &serde_json::Value,
     ) -> crate::tool::ToolResult {
-        self.task_results.as_ref().map_or_else(
-            || crate::tool::ToolResult::error("task result reader is unavailable"),
-            |results| results.read(messages, params),
-        )
+        match &self.task_results {
+            Some(results) => results.read(messages, params).await,
+            None => crate::tool::ToolResult::error("task result reader is unavailable"),
+        }
+    }
+
+    pub(crate) async fn retain_filtered_task_result(
+        &mut self,
+        text: String,
+    ) -> Result<String, &'static str> {
+        self.task_results
+            .as_mut()
+            .ok_or("task result reader is unavailable")?
+            .retain_filtered(text)
+            .await
     }
 
     pub(super) fn shrink_task_results(
