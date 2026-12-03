@@ -1,6 +1,6 @@
 use crate::input::InputClassifier;
 #[cfg(target_os = "linux")]
-use std::{fs, path::PathBuf, sync::OnceLock};
+use std::{fs, path::Path};
 
 use super::super::event_parser::NativeLineState;
 use super::super::event_parser::BRACKETED_PASTE_START;
@@ -269,19 +269,27 @@ pub(super) fn bash_submission_needs_guard_with_overage(
 
 #[cfg(target_os = "linux")]
 fn bash_memory_overage() -> bool {
-    static CGROUP_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
-    let directory = CGROUP_DIR.get_or_init(|| {
-        let cgroup = fs::read_to_string("/proc/self/cgroup").ok()?;
-        let relative = cgroup.strip_prefix("0::")?.trim();
-        if !relative.starts_with('/') || relative == "/" {
-            return None;
-        }
-        let directory = PathBuf::from("/sys/fs/cgroup").join(relative.trim_start_matches('/'));
-        directory.join("memory.high").is_file().then_some(directory)
-    });
-    let Some(directory) = directory else {
+    memory_overage_at(Path::new("/proc/self/cgroup"), Path::new("/sys/fs/cgroup"))
+}
+
+#[cfg(target_os = "linux")]
+// Membership can change while the session runs (systemd applying MemoryHigh to
+// a live scope, systemd-run --scope, supervisors migrating pids), so resolve it
+// on every probe instead of caching the first answer for the process lifetime.
+pub(super) fn memory_overage_at(cgroup_file: &Path, cgroup_root: &Path) -> bool {
+    let Ok(cgroup) = fs::read_to_string(cgroup_file) else {
         return false;
     };
+    let Some(relative) = cgroup.strip_prefix("0::").map(str::trim) else {
+        return false;
+    };
+    if !relative.starts_with('/') || relative == "/" {
+        return false;
+    }
+    let directory = cgroup_root.join(relative.trim_start_matches('/'));
+    if !directory.join("memory.high").is_file() {
+        return false;
+    }
     let Ok(current) = fs::read_to_string(directory.join("memory.current")) else {
         return false;
     };
