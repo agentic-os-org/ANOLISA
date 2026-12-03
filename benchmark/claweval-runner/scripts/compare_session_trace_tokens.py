@@ -213,13 +213,12 @@ def main():
             if srow["output"] != trow["output"]:
                 issues.append("output")
                 summary["output_mismatch"] += 1
-            if (
-                trow["end_input"] is not None
-                and (
-                    trow["end_input"] != trow["input"]
-                    or trow["end_output"] != trow["output"]
-                )
-            ):
+            end_counts = (
+                (trow["end_input"], trow["input"]),
+                (trow["end_output"], trow["output"]),
+                (trow["end_total"], trow["input"] + trow["output"]),
+            )
+            if any(reported is not None and reported != measured for reported, measured in end_counts):
                 issues.append("trace_end")
                 summary["trace_end_mismatch"] += 1
             if srow["cache_read"] or srow["cache_write"]:
@@ -248,7 +247,7 @@ def main():
                     f"  [{why}] {run}/{stem}  "
                     f"session(in={si}, out={so}, n={sa})  "
                     f"trace(in={t['input']}, out={t['output']}, n={t['assistants']}, "
-                    f"end_in={t['end_input']}, end_out={t['end_output']})"
+                    f"end_in={t['end_input']}, end_out={t['end_output']}, end_total={t['end_total']})"
                 )
 
     if args.detail:
