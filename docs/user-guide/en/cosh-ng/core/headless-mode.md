@@ -208,8 +208,14 @@ or host execution is enabled. `--timeout` accepts seconds or minutes up to
 the caller must treat a missing or partial result as unknown. SIGINT and SIGTERM
 cancel the task and clean up the supervised command group; JSON reports
 `cancelled` when the output transport permits it. SIGKILL and processes that
-deliberately leave the supervised group are not covered. `--max-turns` accepts
-1–50 and defaults to 12. A task also has a fixed 30-call cumulative tool budget.
+deliberately leave the supervised group are not covered.
+
+`--max-turns` limits provider generations and defaults to 12. `--max-tool-calls`
+limits cumulative tool calls across the task and defaults to 30. Both options
+accept integers from 1 to 4,294,967,295. When a tool batch exceeds the
+remaining tool budget, Cosh skips the excess calls and ends the task with
+`max_tool_calls`. A task that needs another generation after reaching its
+generation limit ends with `max_turns`.
 
 Public mode does not load project runtime configuration, Hooks, or Extensions,
 and does not write a resumable transcript. It uses

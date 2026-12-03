@@ -244,7 +244,7 @@ async fn run_execution_until_sigint(execution: impl std::future::Future<Output =
 async fn run_legacy(args: cli::CliArgs) {
     if args.has_public_headless_options() {
         eprintln!(
-            "[cosh-core] --output, --file-tools, --exec, --max-turns and --timeout require public cosh --headless"
+            "[cosh-core] --output, --file-tools, --exec, --max-turns, --max-tool-calls and --timeout require public cosh --headless"
         );
         std::process::exit(2);
     }

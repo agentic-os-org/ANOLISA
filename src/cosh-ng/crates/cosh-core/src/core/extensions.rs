@@ -80,7 +80,7 @@ impl CoshCore {
             execution_profile,
             execution_profile
                 .is_public_headless()
-                .then(|| PublicHeadlessRuntime::new(vec![loaded_policy])),
+                .then(|| PublicHeadlessRuntime::new(vec![loaded_policy], None)),
             None,
         )
     }

@@ -184,8 +184,12 @@ pub struct CliArgs {
     pub skill: Vec<String>,
 
     /// Public headless provider-generation limit.
-    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=50))]
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     pub max_turns: Option<u32>,
+
+    /// Public headless cumulative tool-call limit.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    pub max_tool_calls: Option<u32>,
 
     /// Public headless wall-clock limit in seconds or minutes.
     #[arg(long, value_name = "DURATION")]
@@ -332,6 +336,7 @@ impl CliArgs {
             || !self.mcp.is_empty()
             || !self.skill.is_empty()
             || self.max_turns.is_some()
+            || self.max_tool_calls.is_some()
             || self.timeout.is_some()
     }
 

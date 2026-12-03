@@ -1428,9 +1428,12 @@ impl CoshCore {
                 }
 
                 if let Some(public) = &mut self.public {
-                    if public.tool_calls >= 30 {
+                    if public.tool_calls >= public.max_tool_calls {
                         fatal_turn = Some(FatalTurn::new(
-                            "agent exceeded the 30-call task tool budget".to_string(),
+                            format!(
+                                "agent exceeded the {}-call task tool budget",
+                                public.max_tool_calls
+                            ),
                             "max_tool_calls",
                         ));
                         self.skip_unexecuted_tool_call(
