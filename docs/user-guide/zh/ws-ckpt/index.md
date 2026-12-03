@@ -412,6 +412,9 @@ OpenClaw 的工作目录是否位于工作区内，并向 daemon 传入 ID。插
 在此期间，会话开始和轮次结束时都会跳过自动检查点。显式传入 `workspace` 的工具调用
 仍使用指定的目标，并执行原有的 daemon 检查。
 
+暂停期间，如果插件仍绑定着工作区，`ws-ckpt-list`、`ws-ckpt-diff` 和
+`ws-ckpt-status` 仍会查询上一次绑定成功的工作区，此时配置中显示的是新工作区。
+
 修复报错原因后，从工作区目录以外启动的会话调用 `ws-ckpt-config`，
 将 `action` 设为 `"update"`、`key` 设为 `"workspace"`，并将 `value` 设为同一路径或 ID。
 初始化成功后，默认操作将在新工作区恢复。

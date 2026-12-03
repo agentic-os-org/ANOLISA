@@ -472,6 +472,10 @@ new workspace is ready. The session-start and end-of-turn hooks skip automatic
 checkpoints during that time. Tools called with an explicit `workspace` still
 use that target and the usual daemon checks.
 
+If the plugin still has a workspace bound during this pause, `ws-ckpt-list`,
+`ws-ckpt-diff`, and `ws-ckpt-status` continue to query the last successfully
+bound workspace, even though the configuration shows the new workspace.
+
 After fixing the reported problem, use `ws-ckpt-config` with `action: "update"`,
 `key: "workspace"`, and the same path or ID as `value`. Run the update from a session
 outside that directory. Once setup succeeds, default operations resume on the
