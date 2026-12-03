@@ -326,7 +326,7 @@ fn invalid_or_overlapping_policy_never_compiles_a_partial_plan() {
         ),
         (
             "context.input.method == \"POST\"",
-            "context.input.method == \"OPTIONS\"",
+            "context.input.method != \"POST\"",
         ),
     ] {
         let mut policy = github_policy();
@@ -639,10 +639,163 @@ fn automatic_scope_compiles_only_selected_rules_and_requires_their_registered_pa
     let plan = compile_scope(&scope(std::slice::from_ref(&policy))).unwrap();
     assert_eq!(plan.rules.len(), 1);
     assert_eq!(plan.rules[0].matcher.host, "api.github.com");
+    // The four receive and refs grants precede the selected rest grant by rule ID.
+    assert_eq!(plan.rules[0].source.rule_index, 4);
+    policy.credential_bindings.reverse();
+    assert_eq!(
+        compile_scope(&scope(std::slice::from_ref(&policy))).unwrap(),
+        plan
+    );
     policy
         .credential_bindings
         .retain(|binding| binding.rule_id != "github-rest-auto");
     assert!(compile_scope(&scope(&[policy])).is_err());
+}
+
+#[test]
+fn fixed_methods_project_only_supported_routes_and_keep_the_source_guards() {
+    use asc_policy_cedar::selection::{SelectedStatement, ValidatedPolicy, ValidatedStatement};
+    use asc_policy_types::policy::{DeploymentBackend, DeploymentSelection};
+
+    let mut policy = github_policy();
+    policy
+        .credential_bindings
+        .retain(|b| b.rule_id == "github-rest-auto");
+    let all = r#"["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]"#;
+    let mixed = r#"["OPTIONS", "GET", "TRACE"]"#;
+    let bare = GITHUB_CEDAR
+        .split("\n\n")
+        .next()
+        .unwrap()
+        .replace(all, mixed);
+    let select = |policy: &PreparedPolicy| {
+        let AuthoredPolicySource::Cedar(source) = &policy.template else {
+            unreachable!()
+        };
+        let parsed = ValidatedPolicy::parse(source).unwrap();
+        (crate::selection::SELECTOR.select)(&ValidatedStatement {
+            policy_id: &policy.policy_id,
+            revision: policy.revision,
+            schema: &source.schema,
+            rule: &parsed.statements[0],
+        })
+        .selected
+    };
+    cedar_mut(&mut policy).text = bare.clone();
+    assert!(asc_policy_cedar::http::compile(cedar_mut(&mut policy)).is_err());
+    let manual = compile_scope(&scope(std::slice::from_ref(&policy))).unwrap();
+    assert_eq!(manual.rules.len(), 1);
+    assert_eq!(manual.rules[0].matcher.methods, [crate::Method::Get]);
+
+    cedar_mut(&mut policy).text = bare.replace("when {", r#"when { principal has agentType && principal.agentType == "qoder" && principal has ownerUid && principal.ownerUid == 1000 } when {"#);
+    let SelectedStatement::Fragment { cedar, branches } = select(&policy) else {
+        panic!("expected a partial Gateway grant")
+    };
+    assert_eq!(branches.len(), 1);
+    assert_eq!(
+        (
+            branches[0].clause,
+            branches[0].set_index,
+            branches[0].operation.as_str()
+        ),
+        (1, Some(1), "GET")
+    );
+    for retained in [
+        "qoder",
+        "ownerUid",
+        "api.github.com",
+        "https",
+        "path",
+        "GET",
+    ] {
+        assert!(cedar.contains(retained), "{retained}");
+    }
+    assert!(!cedar.contains("OPTIONS") && !cedar.contains("TRACE"));
+    policy.deployment = Some(DeploymentSelection {
+        backend: DeploymentBackend::Gateway,
+        skipped: Vec::new(),
+        statement_ids: ["policy0".into()].into(),
+        fragments: [("policy0".into(), cedar)].into(),
+    });
+    assert_eq!(
+        compile_scope(&scope(std::slice::from_ref(&policy))).unwrap(),
+        manual
+    );
+
+    policy.deployment = None;
+    for foreign in [
+        r#"["OPTIONS", "TRACE"].contains(context.input.method)"#,
+        r#"context.input.method == "OPTIONS""#,
+    ] {
+        cedar_mut(&mut policy).text =
+            bare.replace(&format!("{mixed}.contains(context.input.method)"), foreign);
+        assert_eq!(select(&policy), SelectedStatement::Unrelated);
+        let empty = compile_scope(&scope(std::slice::from_ref(&policy))).unwrap();
+        assert!(empty.rules.is_empty() && empty.credentials.is_empty());
+        assert_eq!(empty.policies, manual.policies);
+    }
+    let source = cedar_mut(&mut policy);
+    source.text = source
+        .text
+        .replace("};", r#"} unless { context.input.path == "/private" };"#);
+    assert_eq!(select(&policy), SelectedStatement::Undetermined);
+    assert!(compile_scope(&scope(&[policy])).is_err());
+}
+
+#[test]
+fn a_disjoint_method_guard_can_be_omitted_only_before_any_possible_error() {
+    use asc_policy_cedar::selection::{SelectedStatement, ValidatedPolicy, ValidatedStatement};
+    let mut policy = github_policy();
+    let original = cedar_mut(&mut policy).text.clone();
+    let expected = compile_scope(&scope(std::slice::from_ref(&policy))).unwrap();
+    let disjoint = r#"context.input.method == "OPTIONS""#;
+    let fallible = "9223372036854775807 + 1 > 0";
+    for (predicate, omit) in [
+        (disjoint.to_owned(), true),
+        (
+            format!(r#"{disjoint} || context.input.method == "TRACE""#),
+            true,
+        ),
+        (format!("{disjoint} && {fallible}"), true),
+        (format!("{fallible} && {disjoint}"), false),
+        (
+            format!(r#"(context.input.method == "GET" || {fallible}) && {disjoint}"#),
+            false,
+        ),
+        (
+            r#"["GET", "OPTIONS"].contains(context.input.method)"#.into(),
+            false,
+        ),
+    ] {
+        let source = cedar_mut(&mut policy);
+        source.text = format!(
+            r#"{original}
+            @id("restriction") forbid(principal, action == SecCore::Action::"network.send", resource is SecCore::HttpEndpoint)
+            unless {{ context.input.path == "/public" }}
+            when {{ {predicate} }};"#
+        );
+        let parsed = ValidatedPolicy::parse(source).unwrap();
+        let rule = parsed
+            .statements
+            .iter()
+            .find(|rule| rule.credential_rule.is_none())
+            .unwrap();
+        let selected = (crate::selection::SELECTOR.select)(&ValidatedStatement {
+            schema: &source.schema,
+            policy_id: &ResourceId::new("policy").unwrap(),
+            revision: Revision::new(1).unwrap(),
+            rule,
+        })
+        .selected;
+        let plan = compile_scope(&scope(std::slice::from_ref(&policy)));
+        if omit {
+            assert_eq!(selected, SelectedStatement::Unrelated);
+            assert_eq!(plan.unwrap(), expected);
+        } else {
+            assert_eq!(selected, SelectedStatement::Undetermined);
+            assert!(plan.is_err());
+        }
+    }
 }
 
 #[test]

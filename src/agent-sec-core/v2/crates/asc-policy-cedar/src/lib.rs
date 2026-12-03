@@ -173,13 +173,13 @@ pub fn project_pst(
     domain: PolicyDomain,
 ) -> Option<cedar_policy::pst::PolicySet> {
     use cedar_policy::pst::ActionConstraint;
-    let other_domain = |id: &cedar_policy::pst::EntityUID| {
+    let in_domain = |id: &cedar_policy::pst::EntityUID| {
         id.ty.to_string() == "SecCore::Action"
             && match domain {
-                PolicyDomain::File => matches!(id.eid.as_str(), "network.use" | "network.send"),
-                PolicyDomain::Network => {
+                PolicyDomain::File => {
                     matches!(id.eid.as_str(), "file.read" | "file.write" | "file.exec")
                 }
+                PolicyDomain::Network => matches!(id.eid.as_str(), "network.use" | "network.send"),
             }
     };
     let projected = cedar_policy::pst::PolicySet {
@@ -189,10 +189,10 @@ pub fn project_pst(
             .filter(|(_, policy)| {
                 resource_domain(&policy.body().resource).is_none_or(|r| r == domain)
             })
-            .filter(|(_, policy)| !match &policy.body().action {
-                ActionConstraint::Eq(id) => other_domain(id),
-                ActionConstraint::In(ids) => !ids.is_empty() && ids.iter().all(other_domain),
-                ActionConstraint::Any => false,
+            .filter(|(_, policy)| match &policy.body().action {
+                ActionConstraint::Eq(id) => in_domain(id),
+                ActionConstraint::In(ids) => ids.iter().any(in_domain),
+                ActionConstraint::Any => true,
             })
             .map(|(id, policy)| (id.clone(), policy.clone()))
             .collect(),

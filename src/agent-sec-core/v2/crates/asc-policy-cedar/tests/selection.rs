@@ -64,6 +64,46 @@ fn original_branch_path_and_combined_guards_survive_deployment() {
 }
 
 #[test]
+fn fixed_operation_sets_keep_member_positions_and_exclusions() {
+    let rule = source(
+        r#"when { resource.path == "/work" && [SecCore::WriteOperation::"rename", SecCore::WriteOperation::"write", SecCore::WriteOperation::"delete"].contains(context.input.operation) }
+        unless { resource.path == "/excluded" }"#,
+    );
+    let SelectedStatement::Fragment { cedar, branches } = select(&rule, &["delete", "write"])
+    else {
+        panic!("expected a fixed-set projection");
+    };
+    assert!(cedar.contains("/work") && cedar.contains("/excluded") && cedar.contains("unless"));
+    assert!(!cedar.contains("rename"));
+    assert_eq!(
+        branches
+            .iter()
+            .map(|b| (b.clause, &b.path[..], b.set_index, b.operation.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (1, &[true][..], Some(1), "write"),
+            (1, &[true][..], Some(2), "delete")
+        ]
+    );
+    assert_eq!(select(&rule, &["setattr"]), SelectedStatement::Unrelated);
+    assert_eq!(
+        select(&rule, &["rename", "write", "delete"]),
+        SelectedStatement::Whole
+    );
+
+    for clauses in [
+        r#"when { [context.input.operation, SecCore::WriteOperation::"write"].contains(context.input.operation) }"#,
+        r#"unless { [SecCore::WriteOperation::"rename"].contains(context.input.operation) }"#,
+        r#"when { 9223372036854775807 + 1 > 0 && [SecCore::WriteOperation::"rename"].contains(context.input.operation) }"#,
+    ] {
+        assert_eq!(
+            select(&source(clauses), &["write"]),
+            SelectedStatement::Undetermined
+        );
+    }
+}
+
+#[test]
 fn preserve_possible_errors_and_unpartitionable_conditions() {
     let only_delete = r#"when { context.input.operation == SecCore::WriteOperation::"delete" }"#;
     assert_eq!(
@@ -96,6 +136,33 @@ fn preserve_possible_errors_and_unpartitionable_conditions() {
             &source(
                 r#"when { context.input.operation == SecCore::WriteOperation::"delete" || resource.path == "/any-operation" }"#
             ),
+            &["write"]
+        ),
+        SelectedStatement::Undetermined
+    );
+}
+
+#[test]
+fn dead_right_operands_do_not_obscure_other_write_branches() {
+    let write = r#"context.input.operation == SecCore::WriteOperation::"write" && resource.path == "/keep""#;
+    let foreign = r#"context.input.operation == SecCore::WriteOperation::"rename""#;
+    let unknown = r#"context.input.operation != SecCore::WriteOperation::"write" && context.input.program == "/runtime""#;
+    let clauses = format!(
+        r#"when {{ ({foreign} && ({unknown})) || ({write}) }} unless {{ resource.path == "/except" }}"#
+    );
+    let SelectedStatement::Fragment { cedar, branches } = select(&source(&clauses), &["write"])
+    else {
+        panic!("the right side of a false conjunction is unreachable");
+    };
+    assert_eq!(branches.len(), 1);
+    assert_eq!(branches[0].path, [true, false]);
+    assert!(cedar.contains("/keep") && cedar.contains("/except") && cedar.contains("qoder"));
+    assert!(!cedar.contains("/runtime"));
+    assert_eq!(
+        select(
+            &source(&format!(
+                "when {{ (({unknown}) && {foreign}) || ({write}) }}"
+            )),
             &["write"]
         ),
         SelectedStatement::Undetermined

@@ -93,9 +93,18 @@ impl LuaLsmTranslator {
         {
             return reject("LUA_LSM_INCOMPATIBLE_SELECTION");
         }
-        let policy = match syntax {
-            Some(syntax) => file_protection::translate_pst(syntax, cedar_target),
-            None => file_protection::translate(source, cedar_target),
+        let policy = match (syntax, &binding.policy.deployment) {
+            (Some(syntax), _) => file_protection::translate_pst(syntax, cedar_target),
+            (None, Some(selected)) => {
+                if selected.backend != asc_policy_types::policy::DeploymentBackend::ActPlane {
+                    return reject("INVALID_DEPLOYMENT_BACKEND");
+                }
+                let Ok(files) = asc_policy_cedar::deployment::selected_pst(source, selected) else {
+                    return reject("INVALID_CEDAR_POLICY");
+                };
+                file_protection::translate_pst(&files, cedar_target)
+            }
+            (None, None) => file_protection::translate(source, cedar_target),
         };
         let (policy, patterns) = match policy {
             Ok(policy) => policy,

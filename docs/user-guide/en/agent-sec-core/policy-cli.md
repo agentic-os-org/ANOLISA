@@ -327,7 +327,9 @@ Redirected and piped output contains the final Cedar with its subject applied.
 The JSON draft retains the original model text. An empty model draft grants no permissions.
 For OS requests, the PDP confirms network access at command launch; the sandbox projects an ordinary network grant to a process-wide network mode. Tasks requiring approval per connection remain unresolved.
 Review the `HUMAN GATE` notes for gated paths and whole-network access, and
-`COVERAGE` for the consumers each statement shape can support. No format prompts for
+`COVERAGE` for the consumers each statement shape can support. For AgentSight, each
+file denial in an accepted view lists the operations it contributes to the plan, or
+appears as `outside AgentSight coverage` if it contributes none. No format prompts for
 input or requests approval.
 Communication defaults to 45 seconds; the model has at most 30 seconds, unaffected
 by increasing `--timeout-ms`. `--ttl` accepts `1..=1800` seconds, default `1800`,

@@ -702,7 +702,6 @@ fn credentials_reject_overlapping_rules_principals_and_every_unconsumed_conditio
         r#"context.input.path == "/a#x""#,
         r#"context.input.path == "/a%xx""#,
         r#"context.input.path == "/a//b""#,
-        r#"context.input.method == "OPTIONS""#,
         "[].contains(context.input.method)",
         r#"["GET", "GET"].contains(context.input.method)"#,
         "[context.input.method].contains(context.input.method)",

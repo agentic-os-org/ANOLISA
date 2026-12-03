@@ -21,7 +21,7 @@ fn source_with_pair(
         schema: asc_policy_cedar::schema::embedded_reference(),
         text: text.into(),
     };
-    let registrations = asc_policy_cedar::http::compile(&source).unwrap();
+    let registrations = asc_policy_cedar::http::registrations(&source).unwrap();
     let policy = PreparedPolicy {
         policy_id: ResourceId::new(id).unwrap(),
         policy_name: "Qoder".into(),
@@ -241,7 +241,7 @@ fn rejected_candidate_keeps_the_serving_rules_until_restart_or_valid_publication
     assert!(published(&fixture).is_empty());
     let post = get.replace(
         "context.input.method == \"GET\"",
-        "[\"GET\", \"POST\"].contains(context.input.method)",
+        "[\"GET\", \"OPTIONS\", \"POST\"].contains(context.input.method)",
     );
     let corrected = candidate(
         &source(&fixture, 3, &post),

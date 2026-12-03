@@ -54,6 +54,12 @@ struct Selection {
 
 首版只裁剪能保持原意的分支。“写 A 或删 B”选中删除后仍须是“删 B”。Sandbox 对无法安全裁剪、但可能影响其请求的语句，保留整句及 `when`、`unless` 和注解，沿用现有路径检查与 Cedar 求值。合法 Cedar 若无法生成所需的 Sandbox 权限，保留装载错误。v1/v2 先按现有整份 Policy 的 principal 头部判断请求准入，原先只分配给手工 Scope 的规则继续用于该快照。[旧版准入](../../v2/crates/asc-policy-cedar/src/lib.rs) · [路径检查](../../v2/crates/asc-pdp-runtime/src/path_conditions.rs)
 
+### 2.1 面向扩展的选择原则
+
+每个 PEP 应按自身能力正向选择动作、资源和操作值。公共前端能够校验扩展后的 schema 后，新增枚举值可以由新增或升级的 PEP 承接。旧选择器应能继续选出原有操作，保持这些操作的执行含义，无需为每个新值增补排除项。多个 PEP 可以选择同一分支。若变更涉及既有操作的含义、条件求值或规则组合方式，所有 PEP 都要复核假设，并调整受影响的选择器。[schema 版本校验](../../v2/crates/asc-policy-cedar/src/schema.rs)
+
+对于本 PEP 声明支持的操作，裁剪后的片段与原句应给出相同的求值结果，包括可能的 Cedar 求值错误。例如，文件 PEP 可以从“写 A 或归档 B”中取出“写 A”。如果“写 A”本身还要求新条件 X，片段就必须保留 X。无法证明等价时，返回 `Undetermined`，将整句交给下游求值或准入。后端无法执行该条件时，应报告来源和原因。只有能够证明规则与本 PEP 无关时，才返回 `Unrelated`。[选择结果类型](../../v2/crates/asc-policy-cedar/src/selection.rs)
+
 ## 3. 缓存和发布
 
 公共调用层维护进程内缓存，键为 **PAP 策略集更新编号和 PEP 类型**。缓存保存静态选择，三个 PEP 各自复用自己的结果。每个 PEP 只需保留当前选择；已发布的执行内容由 PDP 或 Scope 快照承载。

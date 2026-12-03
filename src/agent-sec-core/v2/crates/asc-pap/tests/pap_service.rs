@@ -531,7 +531,7 @@ impl asc_pap::CredentialRegistration for ScopeLifecycle {
         if let Some(bindings) = self.registration_override.lock().unwrap().clone() {
             return Ok(bindings);
         }
-        Ok(asc_policy_cedar::http::compile(source)
+        Ok(asc_policy_cedar::http::registrations(source)
             .unwrap()
             .into_iter()
             .map(|rule| asc_policy_types::policy::CredentialBinding {
@@ -702,7 +702,7 @@ fn credential_scope_service() -> (
 }
 
 #[test]
-fn http_contract_rejection_still_precedes_registration_and_persistence() {
+fn invalid_credential_metadata_still_precedes_registration_and_persistence() {
     let (pap, repo, lifecycle, first) = credential_scope_service();
     let PolicySource::Cedar(source) = &first.template else {
         unreachable!()
@@ -710,7 +710,9 @@ fn http_contract_rejection_still_precedes_registration_and_persistence() {
     for text in [
         source.text.replace("Authorization", "Host"),
         source.text.replace("inject_credential", "unsupported"),
-        source.text.replace("api.github.com", "*.github.com"),
+        source
+            .text
+            .replace("@real_token_file(\"", "@real_token_file(\"/../"),
     ] {
         let mut invalid = source.clone();
         invalid.text = text;

@@ -54,6 +54,12 @@ struct Selection {
 
 Only split branches when their meaning is preserved. Selecting deletion from “write A or delete B” must retain “delete B.” For a potentially relevant statement that cannot be split safely, Sandbox keeps the whole statement with its guards, `unless` clauses and annotations, then applies the existing path check and Cedar evaluation. Preserve the load error when valid Cedar cannot produce the required OS permissions. For v1/v2, first apply existing whole-Policy principal-header eligibility. Rules assigned only through a manual Scope stay in that snapshot. [Legacy eligibility](../../v2/crates/asc-policy-cedar/src/lib.rs) · [Path checks](../../v2/crates/asc-pdp-runtime/src/path_conditions.rs)
 
+### 2.1 Selecting for an extensible schema
+
+Each PEP should select from the actions, resources and operation values it explicitly supports. Once the common frontend validates an extended schema, a new or upgraded PEP can consume an added enum value. Existing selectors should continue to select their supported operations with the same meaning, without adding an exclusion for each new value. Several PEPs may select the same branch. If the meaning of an existing operation, condition evaluation or rule composition changes, review every PEP's assumptions and update the affected selectors. [Schema revision check](../../v2/crates/asc-policy-cedar/src/schema.rs)
+
+For operations the PEP claims to support, a projected statement should evaluate like the original, including possible Cedar evaluation errors. For example, a file PEP can select “write A” from “write A or archive B.” If writing A also requires a new condition X, the fragment must retain X. When equivalence cannot be established, return `Undetermined` and pass the whole statement to evaluation or admission. A backend that cannot enforce the condition should report its source and the reason. Return `Unrelated` only when the statement is provably outside the PEP's domain. [Selection result types](../../v2/crates/asc-policy-cedar/src/selection.rs)
+
 ## 3. Cache and publication
 
 The shared caller keeps an in-process cache keyed by **PAP policy-set generation and PEP type**. Each PEP reuses its own static selections. It only needs the current selection in memory. The PDP or Scope snapshot holds published execution state.

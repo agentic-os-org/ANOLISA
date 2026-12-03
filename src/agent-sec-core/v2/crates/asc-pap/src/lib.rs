@@ -70,7 +70,7 @@ pub fn validate_policy_snapshot(
     use asc_policy_types::{Validate, authoring::PolicySource};
     policy.validate().map_err(PapError::InvalidPolicy)?;
     let rules = match &policy.template {
-        PolicySource::Cedar(source) => asc_policy_cedar::http::compile(source)?,
+        PolicySource::Cedar(source) => asc_policy_cedar::http::registrations(source)?,
         PolicySource::SecCore(source) if source.uses_credentials() => {
             return Err(PapError::InvalidCedar(
                 "native credential snapshots are unsupported".into(),
