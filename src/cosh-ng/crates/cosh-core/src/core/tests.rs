@@ -2814,7 +2814,7 @@ async fn assert_control_wait_batch_interrupt(name: &str, arguments: &str, subtyp
             .as_text()
             .contains("was not executed: an earlier tool call"));
     }
-    assert!(crate::compaction::has_new_compactable_prefix(&core.messages, 1, 0).is_ok());
+    assert!(crate::compaction::has_new_compactable_prefix(&core.messages, 1, 0, false).is_ok());
     let requests: Vec<_> = protocol
         .iter()
         .filter(|message| message["type"] == "control_request")
@@ -2983,7 +2983,7 @@ async fn control_wait_last_tool_interrupt_allows_next_request() {
         .unwrap()
         .contains("Provider continued."));
     assert_eq!(
-        crate::compaction::has_new_compactable_prefix(&core.messages, 1, 0),
+        crate::compaction::has_new_compactable_prefix(&core.messages, 1, 0, false),
         Ok(true),
     );
 }
@@ -3109,7 +3109,7 @@ async fn control_wait_approval_interrupt_keeps_loop_warning_after_all_results() 
             crate::compaction::CANCELLED_RUN_MARKER,
         ]
     );
-    assert!(crate::compaction::has_new_compactable_prefix(&core.messages, 1, 0).is_ok());
+    assert!(crate::compaction::has_new_compactable_prefix(&core.messages, 1, 0, false).is_ok());
 }
 
 #[cfg(unix)]

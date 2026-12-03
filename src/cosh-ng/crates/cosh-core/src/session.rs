@@ -122,6 +122,12 @@ pub struct PersistedSession {
     /// Non-secret binding to the local OAuth environment, application and login slot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_domain: Option<String>,
+    /// Effective history of the most recent completed ECS instance-identity Auto run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ecs_auto_history_tokens: Option<u64>,
+    /// Runtime prefix estimate used with the ECS Auto history measurement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ecs_auto_prefix_tokens: Option<u64>,
     #[serde(skip)]
     pub(crate) was_loaded: bool,
 }
@@ -148,6 +154,8 @@ impl PersistedSession {
             compaction_revision: 0,
             auth_generation: None,
             auth_domain: None,
+            ecs_auto_history_tokens: None,
+            ecs_auto_prefix_tokens: None,
             was_loaded: false,
         }
     }

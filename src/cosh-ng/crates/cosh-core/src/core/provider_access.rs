@@ -81,6 +81,13 @@ impl TrialAccess {
         self.state().failure.clone()
     }
 
+    pub(crate) fn completed_request(&self) -> bool {
+        let state = self.state();
+        state.stage == Stage::Finished
+            && state.dispatch == DispatchState::Accepted
+            && !state.stopped
+    }
+
     /// Reports whether this run has permanently stopped accepting model steps.
     pub(crate) fn stopped(&self) -> bool {
         self.state().stopped

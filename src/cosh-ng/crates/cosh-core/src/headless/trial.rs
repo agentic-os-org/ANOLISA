@@ -5,6 +5,7 @@ use std::sync::Arc;
 use tokio::sync::OnceCell;
 
 use crate::auth::trial_policy::{self, ProviderIntent, TrialDecision};
+use crate::config::CoreConfig;
 use crate::core::{provider_access, CoshCore};
 use crate::protocol::{ecs_trial::TrialIntent, EcsTrialContext};
 use crate::provider::{
@@ -201,14 +202,7 @@ fn apply_policy(
             Err(code)
         }
         TrialDecision::EcsIdentity => {
-            let selected_name = engine.config.ai.active_provider.as_deref().or_else(|| {
-                (engine.config.ai.providers.len() == 1)
-                    .then(|| engine.config.ai.providers.keys().next().map(String::as_str))
-                    .flatten()
-            });
-            let resolved = selected_name
-                .map(|name| engine.config.resolve_named_provider(name))
-                .unwrap_or(resolved);
+            let resolved = resolve_ecs_provider(&engine.config);
             engine.model = trial_policy::MODEL.to_string();
             engine.extra_params = resolved.extra_params;
             let endpoint = resolved.sysom_endpoint;
@@ -217,23 +211,51 @@ fn apply_policy(
                 .as_ref()
                 .filter(|(previous, _)| previous == &endpoint)
                 .map(|(_, provider)| Arc::clone(provider));
-            let provider = cached.unwrap_or_else(|| {
-                Arc::new(IdentifiedProvider {
-                    inner: Arc::new(
-                        crate::provider::sysom::SysomProvider::from_ecs_identity_with_admission(
-                            &endpoint,
-                            Arc::new(|| crate::auth::trial_preferences::load().unwrap_or(false)),
-                        ),
-                    ),
-                    identified: OnceCell::new(),
-                })
-            });
+            let provider = cached.unwrap_or_else(|| Arc::new(ecs_identity_provider(&endpoint)));
             engine.trial_identity_provider = Some((endpoint, Arc::clone(&provider)));
             let (provider, access) = provider_access::wrap(provider, control_input);
             engine.provider = provider;
             engine.trial_access = Some(access);
             Ok(Prepared::Trial)
         }
+    }
+}
+
+fn resolve_ecs_provider(config: &CoreConfig) -> crate::config::ResolvedProvider {
+    let selected_name = config.ai.active_provider.as_deref().or_else(|| {
+        (config.ai.providers.len() == 1)
+            .then(|| config.ai.providers.keys().next().map(String::as_str))
+            .flatten()
+    });
+    selected_name.map_or_else(
+        || config.resolve_provider(),
+        |name| config.resolve_named_provider(name),
+    )
+}
+
+pub(crate) fn ecs_auto_selected(config: &CoreConfig) -> bool {
+    trial_policy::decide(config, &ProviderIntent::from_env(), true, true, true)
+        == TrialDecision::EcsIdentity
+        && matches!(
+            crate::auth::oauth::effective(config),
+            crate::auth::oauth::SourceState::NotSelected
+        )
+}
+
+pub(crate) fn ecs_auto_compactor(config: &CoreConfig) -> Option<impl ContentGenerator> {
+    ecs_auto_selected(config)
+        .then(|| ecs_identity_provider(&resolve_ecs_provider(config).sysom_endpoint))
+}
+
+fn ecs_identity_provider(endpoint: &str) -> IdentifiedProvider {
+    IdentifiedProvider {
+        inner: Arc::new(
+            crate::provider::sysom::SysomProvider::from_ecs_identity_with_admission(
+                endpoint,
+                Arc::new(|| crate::auth::trial_preferences::load().unwrap_or(false)),
+            ),
+        ),
+        identified: OnceCell::new(),
     }
 }
 
