@@ -23,17 +23,23 @@ _BARE_RE = re.compile(
 # A path-qualified interpreter only counts when it occupies executable
 # position: at the start of the command or right after a command separator.
 # Operands (`rm -- /tmp/python3`), assignment values (`x=/tmp/python3`) and
-# other token positions are not invocations and must not match.
+# other token positions are not invocations and must not match. Valid command
+# positions include same-line control-flow bodies (`then`, `do`, `elif`) and
+# wrappers with valued options (`sudo -u root`).
 _COMMAND_START = r"""(?:^|(?<=[;&|({\n]))"""
 _LEADING_TOKEN = (
     r"""(?:"""
-    r"""[A-Za-z_]\w*=(?:"[^"]*"|'[^']*'|[^\s;&|()]*)"""
-    r"""|(?:sudo|env|command|exec|nohup|time)(?:[ \t]+-{1,2}[A-Za-z][\w-]*)*"""
+    r"""then|do|elif"""
+    r"""|[A-Za-z_]\w*=(?:"[^"]*"|'[^']*'|[^\s;&|()]*)"""
+    r"""|(?:sudo|env|command|exec|nohup|time)"""
+    r"""(?:[ \t]+-{1,2}[A-Za-z][\w-]*(?:[ \t]+[^\s/&;|()]+)?)*(?:[ \t]+--)?"""
     r""")\s+"""
 )
-# The path must be a real path token; `=` and shell metacharacters are
-# excluded so an assignment (`x=/tmp/python3`) cannot masquerade as one.
-_PATH_TOKEN = r"""(?:[^\s'";|&=()]+/)+"""
+# The path must be a real path token: each segment contains no `/`, so a
+# multi-segment path has exactly one partition and backtracking stays bounded.
+# `=` and shell metacharacters stay excluded so an assignment
+# (`x=/tmp/python3`) cannot masquerade as one.
+_PATH_TOKEN = r"""(?:/?[^/\s'";|&=()]+/)+"""
 
 _PATH_RE = re.compile(
     _COMMAND_START

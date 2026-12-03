@@ -1,5 +1,7 @@
 from unittest.mock import patch
 
+import pytest
+
 from agent_sec_cli.code_scanner.errors import (
     CodeScanError,
     ErrRegexCompile,
@@ -165,7 +167,12 @@ def test_scan_inline_bash_keeps_language() -> None:
 
 
 def test_scan_inline_python_no_bash_rules() -> None:
-    """After language switch, Bash rules must NOT be applied to Python code."""
+    """The Python payload is scanned as Python, not as Bash.
+
+    The complete original Bash command is additionally scanned as Bash, but a
+    plain `python3 -c "..."` line carries no shell-rule evidence, so no
+    shell-* finding is expected from either pass.
+    """
     result = scan("python3 -c \"exec(base64.b64decode('cHJpbnQ='))\"", Language.BASH)
     assert result.ok is True
     assert result.language == Language.PYTHON
@@ -227,10 +234,33 @@ def test_scan_mixed_call_keeps_later_python_finding() -> None:
     ):
         result = scan(code, Language.BASH)
         assert result.ok is True
+        assert result.verdict == Verdict.WARN
+        # The reported language stays that of the first payload (here the
+        # earlier Bash call); aggregated findings may cover several languages.
+        assert result.language == Language.BASH
         matched = [
             f for f in result.findings if f.rule_id == "py-unsafe-deserialization"
         ]
         assert len(matched) == 1, f"{code}: {[f.rule_id for f in result.findings]}"
+        narrowed = scan(code, Language.BASH, rules=["py-unsafe-deserialization"])
+        assert narrowed.ok is True
+        assert [f.rule_id for f in narrowed.findings] == ["py-unsafe-deserialization"]
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        'if true; then /usr/bin/python3 -c "pickle.loads(data)"; fi',
+        'sudo -u root /usr/bin/python3 -c "pickle.loads(data)"',
+    ],
+)
+def test_scan_valid_command_positions_keep_python_finding(code: str) -> None:
+    """Control-flow bodies and wrapper option values are executable positions."""
+    result = scan(code, Language.BASH)
+    assert result.ok is True
+    assert result.verdict == Verdict.WARN
+    matched = [f for f in result.findings if f.rule_id == "py-unsafe-deserialization"]
+    assert len(matched) == 1, f"{code}: {[f.rule_id for f in result.findings]}"
 
 
 # -- DENY verdict path (no real DENY-severity rules exist yet) --

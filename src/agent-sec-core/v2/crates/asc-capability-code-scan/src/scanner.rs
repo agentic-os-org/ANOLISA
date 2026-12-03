@@ -448,6 +448,28 @@ mod tests {
     }
 
     #[test]
+    fn valid_command_positions_keep_the_python_finding() {
+        // Control-flow bodies and wrapper option values are executable
+        // positions; the Python finding and verdict must survive there.
+        for code in [
+            r#"if true; then /usr/bin/python3 -c "pickle.loads(data)"; fi"#,
+            r#"sudo -u root /usr/bin/python3 -c "pickle.loads(data)""#,
+        ] {
+            let result = scan(code, Language::Bash, None, "regex");
+            assert!(result.ok, "{code}: {}", result.summary);
+            assert_eq!(result.verdict, Verdict::Warn, "{code}");
+            assert!(
+                result
+                    .findings
+                    .iter()
+                    .any(|finding| finding.rule_id == "py-unsafe-deserialization"),
+                "{code}: {:?}",
+                result.findings
+            );
+        }
+    }
+
+    #[test]
     fn large_multiline_input_scans_the_tail_without_resource_exhaustion() {
         let filler = (0..4_000)
             .map(|index| format!("echo line-{index}"))

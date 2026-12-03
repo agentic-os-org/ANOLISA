@@ -96,8 +96,10 @@ fn bare_regex() -> &'static Regex {
 /// the interpreter as a path would escape the interpreter's rule pack while
 /// still executing the same payload. A path-qualified interpreter only counts
 /// at the start of a command or after a command separator, optionally behind
-/// leading assignments and wrapper commands, so operands (`rm -- /tmp/python3`)
-/// and assignment values (`x=/tmp/python3`) cannot masquerade as invocations.
+/// control-flow keywords, assignments and wrapper commands, so operands
+/// (`rm -- /tmp/python3`) and assignment values (`x=/tmp/python3`) cannot
+/// masquerade as invocations. Path segments contain no `/`, so a multi-segment
+/// path has exactly one partition and backtracking stays bounded.
 fn path_regex() -> &'static Regex {
     static PATH: OnceLock<Regex> = OnceLock::new();
     PATH.get_or_init(|| {
@@ -107,12 +109,14 @@ fn path_regex() -> &'static Regex {
             r"[ \t]*",
             r"(?:",
             r"(?:",
-            r#"[A-Za-z_]\w*=(?:"[^"]*"|'[^']*'|[^\s;&|()]*)"#,
-            r"|(?:sudo|env|command|exec|nohup|time)(?:[ \t]+-{1,2}[A-Za-z][\w-]*)*",
+            r"then|do|elif",
+            r#"|[A-Za-z_]\w*=(?:"[^"]*"|'[^']*'|[^\s;&|()]*)"#,
+            r"|(?:sudo|env|command|exec|nohup|time)",
+            r"(?:[ \t]+-{1,2}[A-Za-z][\w-]*(?:[ \t]+[^\s/&;|()]+)?)*(?:[ \t]+--)?",
             r")\s+",
             r")*",
             r"(?:uv\s+run\s+(?:--\w[\w-]*(?:\s+\S+)?\s+)*)?",
-            r#"(?:[^\s'";|&=()]+/)+"#,
+            r#"(?:/?[^/\s'";|&=()]+/)+"#,
             r"(bash|sh|zsh|python3?)\s+",
             r"-c\s+",
             r#"(["'])((?:\\.|(?!\2).)*)\2"#,
@@ -384,5 +388,52 @@ mod tests {
                 "{code}"
             );
         }
+    }
+
+    #[test]
+    fn control_flow_bodies_and_wrapper_options_are_executable_positions() {
+        // Same-line control-flow bodies keep their interpreter recognition.
+        assert_eq!(
+            extract_inline_code(r#"if true; then /usr/bin/python3 -c "print(1)"; fi"#),
+            Some(("print(1)".to_owned(), Language::Python))
+        );
+        assert_eq!(
+            extract_inline_code(r#"for i in 1; do /bin/sh -c "echo hi"; done"#),
+            Some(("echo hi".to_owned(), Language::Bash))
+        );
+        // Wrapper options, their values and `--` precede the invocation.
+        for code in [
+            r#"sudo -u root /usr/bin/python3 -c "print(1)""#,
+            r#"sudo -n /usr/bin/python3 -c "print(1)""#,
+            r#"sudo -- /usr/bin/python3 -c "print(1)""#,
+            r#"env FOO=bar /usr/bin/python3 -c "print(1)""#,
+        ] {
+            assert_eq!(
+                extract_inline_code(code),
+                Some(("print(1)".to_owned(), Language::Python)),
+                "{code}"
+            );
+        }
+    }
+
+    #[test]
+    fn overlapping_path_repetition_is_bounded() {
+        // Segments contain no `/`, so a long path without an interpreter fails
+        // fast instead of exploring exponentially many partitions; the test
+        // itself would not finish under the old overlapping group.
+        let no_interpreter = vec!["x"; 48].join("/");
+        assert!(extract_inline_payloads(&no_interpreter).is_empty());
+        let trailing_segment = format!(" {} ", vec!["a"; 40].join("/"));
+        assert!(extract_inline_payloads(&trailing_segment).is_empty());
+        // Absolute and relative recognition survives the disjoint segments.
+        let long_path = format!("{}/python3 -c 'print(1)'", vec!["x"; 48].join("/"));
+        assert_eq!(
+            extract_inline_payloads(&long_path),
+            vec![("print(1)".to_owned(), Language::Python)]
+        );
+        assert_eq!(
+            extract_inline_payloads(r"./python3 -c 'print(1)'"),
+            vec![("print(1)".to_owned(), Language::Python)]
+        );
     }
 }

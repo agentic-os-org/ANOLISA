@@ -5,12 +5,13 @@ import sys
 from pathlib import Path
 
 import pytest  # noqa: F401  (used by pytest parametrize, keep for linting)
+from standalone_hook_test_loader import load_standalone_hook
+
 from agent_sec_cli.code_scanner.engine.code_extractor import (
     extract_inline_code,
     extract_inline_payloads,
 )
 from agent_sec_cli.code_scanner.models import Language
-from standalone_hook_test_loader import load_standalone_hook
 
 # Path to the standalone cosh hook script
 _COSH_HOOK = str(
@@ -579,6 +580,51 @@ class TestExtractInlineCode:
                 ("echo hi", Language.BASH),
                 ("pickle.loads(data)", Language.PYTHON),
             ]
+
+    def test_path_interpreter_in_control_flow_matches(self) -> None:
+        """N8: same-line control-flow bodies are executable positions."""
+        for command, expected in (
+            ('if true; then /usr/bin/python3 -c "print(1)"; fi', "print(1)"),
+            ('for i in 1; do /bin/sh -c "echo hi"; done', "echo hi"),
+            (
+                'if a; then b; elif true; then /usr/bin/python3 -c "print(1)"; fi',
+                "print(1)",
+            ),
+        ):
+            result = extract_inline_code(command)
+            assert result is not None, command
+            code, lang = result
+            assert code == expected, command
+
+    def test_path_interpreter_behind_wrapper_options_matches(self) -> None:
+        """N9: wrapper options, their values and `--` keep the invocation."""
+        for command in (
+            'sudo -u root /usr/bin/python3 -c "print(1)"',
+            'sudo -n /usr/bin/python3 -c "print(1)"',
+            'sudo -- /usr/bin/python3 -c "print(1)"',
+            'env FOO=bar /usr/bin/python3 -c "print(1)"',
+        ):
+            result = extract_inline_code(command)
+            assert result is not None, command
+            code, lang = result
+            assert code == "print(1)", command
+            assert lang == Language.PYTHON, command
+
+    def test_overlapping_path_repetition_is_bounded(self) -> None:
+        """N10: a long path without an interpreter must fail fast, not
+        backtrack over exponentially many segment partitions."""
+        # These inputs used to make the overlapping `([^...]+/)+` group
+        # explore 2**n partitions on a nonmatching suffix.
+        no_interpreter = "/".join(["x"] * 48)
+        assert extract_inline_payloads(no_interpreter) == []
+        trailing_segment = " " + "/".join(["a"] * 40) + " "
+        assert extract_inline_payloads(trailing_segment) == []
+        # Absolute and relative recognition must survive the disjoint segments.
+        long_path = "/".join(["x"] * 48) + "/python3 -c 'print(1)'"
+        assert extract_inline_payloads(long_path) == [("print(1)", Language.PYTHON)]
+        assert extract_inline_payloads("./python3 -c 'print(1)'") == [
+            ("print(1)", Language.PYTHON)
+        ]
 
     # --- O. Escaped quote as sole content ---
 
