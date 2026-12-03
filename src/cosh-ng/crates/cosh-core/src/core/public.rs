@@ -319,8 +319,8 @@ mod tests {
             source: PolicySource::UserFile("audit.toml".into()),
             policy_version: "fixture".to_owned(),
         };
-        assert!(!PublicHeadlessRuntime::new(vec![policy]).allows_task_result_read());
-        assert!(PublicHeadlessRuntime::new(Vec::new()).allows_task_result_read());
+        assert!(!PublicHeadlessRuntime::new(vec![policy], None).allows_task_result_read());
+        assert!(PublicHeadlessRuntime::new(Vec::new(), None).allows_task_result_read());
     }
 
     #[test]
