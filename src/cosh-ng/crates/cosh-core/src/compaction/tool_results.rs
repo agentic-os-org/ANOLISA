@@ -61,7 +61,7 @@ impl ToolResultProjection {
             Ok::<_, &'static str>(RetainedResult { file, len })
         })
         .await
-        .map_err(|_| "cannot retain command output")??;
+        .map_err(|_| "cannot retain tool output")??;
         let id = uuid::Uuid::new_v4().to_string();
         self.retained_bytes += retained.len;
         self.retained.insert(id.clone(), Arc::new(retained));
@@ -85,7 +85,18 @@ impl ToolResultProjection {
         } else {
             None
         };
-        self.readable.insert(index, source);
+        self.readable.entry(index).or_insert(source);
+    }
+
+    pub(super) fn record_retained(&mut self, index: usize, result_id: String) {
+        self.readable.insert(
+            index,
+            Some(ReadRequest {
+                result_id,
+                offset: 0,
+                tail: false,
+            }),
+        );
     }
 
     pub(super) fn shrink(

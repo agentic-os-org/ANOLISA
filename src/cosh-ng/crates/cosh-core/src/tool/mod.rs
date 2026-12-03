@@ -100,6 +100,7 @@ pub(crate) struct ToolRuntimeContext {
     pub(crate) tools: Vec<String>,
     pub(crate) active_extensions: Vec<String>,
     pub(crate) cleanup_failure: Option<Arc<AtomicBool>>,
+    pub(crate) retain_mcp_result: bool,
 }
 
 const WORKSPACE_FILE_TOOLS: &[&str] = &[
@@ -215,6 +216,10 @@ impl SessionWorkspace {
 }
 
 impl ToolContext {
+    pub(crate) fn retain_mcp_result(&self) -> bool {
+        self.runtime.retain_mcp_result
+    }
+
     pub(crate) fn cleanup_failure(&self) -> Option<Arc<AtomicBool>> {
         self.runtime.cleanup_failure.clone()
     }

@@ -58,6 +58,49 @@ pub(crate) fn redact_text(text: &str) -> String {
     redacted
 }
 
+pub(crate) fn redact_log_stream(text: &str) -> String {
+    static JSON_FIELDS: OnceLock<Regex> = OnceLock::new();
+    let fields = JSON_FIELDS.get_or_init(|| {
+        Regex::new(r#"("(?:\\[^\r\n]|[^"\\\r\n])*")[ \t\r\n]*:"#)
+            .unwrap_or_else(|_| unreachable!("static JSON field pattern must compile"))
+    });
+    let mut filtered = String::new();
+    let mut cursor = 0;
+    for captures in fields.captures_iter(text) {
+        let Some(field) = captures.get(0) else {
+            continue;
+        };
+        if field.start() < cursor {
+            continue;
+        }
+        let (_, [key]) = captures.extract();
+        let Ok(name) = serde_json::from_str::<String>(key) else {
+            continue;
+        };
+        if !is_sensitive_key(&name)
+            && !sensitive_assignment_pattern().is_match(&format!("{name}=x"))
+        {
+            continue;
+        }
+        let value = text[field.end()..].trim_start();
+        let value_start = text.len() - value.len();
+        let mut stream = serde_json::Deserializer::from_str(value).into_iter::<Value>();
+        filtered.push_str(&text[cursor..value_start]);
+        filtered.push_str("\"<redacted>\"");
+        if matches!(stream.next(), Some(Ok(_))) {
+            cursor = value_start + stream.byte_offset();
+        } else {
+            cursor = text.len();
+            break;
+        }
+    }
+    if cursor == 0 {
+        return redact_text(text);
+    }
+    filtered.push_str(&text[cursor..]);
+    redact_text(&filtered)
+}
+
 fn redact_json_text_value(value: &mut Value) -> bool {
     match value {
         Value::Object(values) => {
@@ -314,6 +357,7 @@ fn is_sensitive_key(key: &str) -> bool {
             | "accesskeyid"
             | "accesskeysecret"
             | "securitytoken"
+            | "ststoken"
             | "awssecretaccesskey"
             | "awsaccesskeyid"
             | "openaiapikey"

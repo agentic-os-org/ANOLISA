@@ -1048,7 +1048,11 @@ mod tests {
             .unwrap();
         assert_eq!(tools.len(), 1);
         assert_eq!(
-            client.call_tool("echo", json!({})).await.unwrap().output,
+            super::super::format_tool_result(
+                &client.call_tool("echo", json!({})).await.unwrap(),
+                false
+            )
+            .output,
             "called"
         );
         server.await.unwrap();

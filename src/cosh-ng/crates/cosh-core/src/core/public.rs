@@ -147,6 +147,35 @@ impl PublicHeadlessRuntime {
 }
 
 impl CoshCore {
+    pub(super) async fn retain_mcp_result(
+        &mut self,
+        result: crate::tool::ToolResult,
+    ) -> crate::tool::ToolResult {
+        use std::fmt::Write as _;
+
+        let crate::tool::ToolResult { output, is_error } = result;
+        let sanitized =
+            tokio::task::spawn_blocking(move || crate::redaction::redact_log_stream(&output)).await;
+        let Ok(text) = sanitized else {
+            return crate::tool::ToolResult::error(
+                "MCP output could not be sanitized for preview and retention",
+            );
+        };
+        let bytes = text.len();
+        let (mut output, _) = self.truncator.truncate(&text);
+        match self.compaction.retain_filtered_task_result(text).await {
+            Ok(id) => {
+                let _ = write!(output, "\n[Retained MCP output: {bytes} readable bytes. Use read_tool_result with result_id: {id} and tail=true for the end.]");
+                self.compaction
+                    .record_retained_tool_result(self.messages.len(), id);
+            }
+            Err(reason) => {
+                let _ = write!(output, "\n[MCP output not retained: {reason}]");
+            }
+        }
+        crate::tool::ToolResult { output, is_error }
+    }
+
     pub(crate) fn public_progress_writable(&self) -> bool {
         self.public
             .as_ref()
