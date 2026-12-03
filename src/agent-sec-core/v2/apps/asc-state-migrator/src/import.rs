@@ -8,7 +8,7 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -33,6 +33,67 @@ pub const INSERT_SQL: &str = "INSERT INTO security_events (event_id, event_type,
      result, timestamp, timestamp_epoch, trace_id, pid, uid, session_id, run_id, call_id, \
      tool_call_id, verdict, details) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, \
      ?12, ?13, ?14, ?15) ON CONFLICT(event_id) DO NOTHING";
+
+/// Provenance table of security-event inserts, written by the same
+/// transaction that inserts the row.
+///
+/// Ownership lives in the destination, not only in the journal: a transaction
+/// that commits and loses its journal tail still proves its rows (the
+/// provenance row committed with them), while a transaction that rolled back
+/// proves nothing even if its prepare line reached the disk. The row is
+/// `WITHOUT ROWID` because `event_id` is the whole key.
+pub const EVENT_PROVENANCE_TABLE: &str = "migrator_event_inserts";
+
+/// Creates the security-event provenance table when it is missing.
+///
+/// Returns whether it already existed, which `rollback` needs to refuse
+/// destructive work on a destination whose provenance was lost.
+///
+/// # Errors
+///
+/// Propagates `rusqlite` failures.
+pub fn ensure_event_provenance(conn: &Connection) -> Result<bool, KernelError> {
+    let existed: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        [EVENT_PROVENANCE_TABLE],
+        |row| row.get(0),
+    )?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS migrator_event_inserts (\
+         event_id TEXT PRIMARY KEY NOT NULL, migration_run_id TEXT NOT NULL, \
+         owner_uid INTEGER NOT NULL) WITHOUT ROWID",
+    )?;
+    Ok(existed)
+}
+
+/// Returns whether one destination database carries a provenance table.
+///
+/// # Errors
+///
+/// Propagates `rusqlite` failures.
+pub fn provenance_table_exists(conn: &Connection, table: &str) -> Result<bool, KernelError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        [table],
+        |row| row.get(0),
+    )?)
+}
+
+/// Records that the current transaction inserted (or re-took) one event row.
+fn record_event_owner(
+    conn: &Connection,
+    event_id: &str,
+    migration_run_id: &str,
+    owner_uid: u32,
+) -> Result<(), rusqlite::Error> {
+    conn.execute(
+        "INSERT INTO migrator_event_inserts (event_id, migration_run_id, owner_uid) \
+         VALUES (?1, ?2, ?3) ON CONFLICT(event_id) DO UPDATE SET \
+         migration_run_id = excluded.migration_run_id, owner_uid = excluded.owner_uid",
+        rusqlite::params![event_id, migration_run_id, i64::from(owner_uid)],
+    )?;
+    Ok(())
+}
 
 /// Row ids per verification/rollback lookup batch.
 pub(crate) const ID_CHUNK: usize = 500;
@@ -259,6 +320,10 @@ pub fn apply(
     let store = open_destination(destination)?;
     let observability_destination = crate::observability::destination_for(destination);
     let observability_store = crate::observability::open_destination(&observability_destination)?;
+    // The provenance tables are part of the destination contract the run
+    // relies on; they exist before the first row is inserted.
+    required(store.with_connection(true, ensure_event_provenance)?)?;
+    required(observability_store.with_connection(true, crate::observability::ensure_provenance)?)?;
 
     let started_at = asc_security_events::timestamp::now_iso();
     let run_id = uuid::Uuid::new_v4().to_string();
@@ -434,12 +499,14 @@ fn import_source(
                 ..crate::journal::ObservabilitySourceStats::default()
             });
 
+    let run_id = run_journal.run_id().to_owned();
     let mut import = SourceImport {
         store,
         owner_uid: scan.owner_uid,
         cutoff,
         seen: &mut run_state.seen,
         journal: run_journal,
+        run_id,
     };
     if let Some(sqlite_scan) = &scan.sqlite {
         import.sqlite_pass(sqlite_scan, &mut stats)?;
@@ -479,6 +546,7 @@ struct SourceImport<'a> {
     cutoff: Option<f64>,
     seen: &'a mut HashSet<String>,
     journal: &'a mut RunJournal,
+    run_id: String,
 }
 
 impl SourceImport<'_> {
@@ -531,6 +599,7 @@ impl SourceImport<'_> {
 
             let store = self.store;
             let owner_uid = self.owner_uid;
+            let run_id = &self.run_id;
             let journal = &mut *self.journal;
             let mut journal_error: Option<crate::MigratorError> = None;
             let results = required(store.with_connection(true, |conn| {
@@ -538,6 +607,7 @@ impl SourceImport<'_> {
                     conn,
                     &rows_to_insert,
                     owner_uid,
+                    run_id,
                     journal,
                     &mut journal_error,
                 )
@@ -574,6 +644,7 @@ impl SourceImport<'_> {
         let store = self.store;
         let owner_uid = self.owner_uid;
         let cutoff = self.cutoff;
+        let run_id = &self.run_id;
         let seen = &mut *self.seen;
         let journal = &mut *self.journal;
         source::for_each_jsonl_record(scan, |record| {
@@ -611,6 +682,7 @@ impl SourceImport<'_> {
                     journal,
                     &event,
                     owner_uid,
+                    run_id,
                     epoch,
                     &details,
                     &mut journal_error,
@@ -642,6 +714,7 @@ fn insert_rows_transactional(
     conn: &Connection,
     rows: &[&SourceRow],
     owner_uid: u32,
+    run_id: &str,
     journal: &mut RunJournal,
     journal_error: &mut Option<crate::MigratorError>,
 ) -> Result<Vec<bool>, KernelError> {
@@ -669,6 +742,9 @@ fn insert_rows_transactional(
                     row.details,
                 ],
             )?;
+            if changed > 0 {
+                record_event_owner(conn, &row.event_id, run_id, owner_uid)?;
+            }
             results.push(changed > 0);
         }
         Ok(())
@@ -703,11 +779,13 @@ fn insert_rows_transactional(
 
 /// Inserts one recovery row transactionally and journals it before the
 /// commit.
+#[allow(clippy::too_many_arguments)] // Mirrors the INSERT_SQL binding order; bundling would hide it.
 fn insert_event_row(
     conn: &Connection,
     journal: &mut RunJournal,
     event: &SecurityEvent,
     owner_uid: u32,
+    run_id: &str,
     epoch: f64,
     details: &str,
     journal_error: &mut Option<crate::MigratorError>,
@@ -745,6 +823,10 @@ fn insert_event_row(
     };
     let inserted = changed > 0;
     if inserted {
+        if let Err(err) = record_event_owner(conn, &event.event_id, run_id, owner_uid) {
+            let _ = conn.execute_batch("ROLLBACK");
+            return Err(err.into());
+        }
         let evidence = EventInsert {
             event_id: event.event_id.clone(),
             owner_uid,
@@ -834,10 +916,7 @@ fn wal_identity_matches(dir: &str, file: &str, identity: &FileIdentity) -> bool 
     let Ok(meta) = fs::symlink_metadata(&path) else {
         return true;
     };
-    meta.dev() == identity.dev
-        && meta.ino() == identity.ino
-        && meta.size() == identity.size
-        && meta.mtime() == identity.mtime
+    identity.matches_metadata(&meta)
 }
 
 /// Re-checks one journaled run against both destination stores.
@@ -845,42 +924,73 @@ fn wal_identity_matches(dir: &str, file: &str, identity: &FileIdentity) -> bool 
 /// # Errors
 ///
 /// Propagates destination read failures.
+#[allow(clippy::too_many_lines)] // Both streams' evidence is verified together so the two cannot drift apart.
 fn verify_run(
     record: &RunRecord,
     store: &SqliteStore,
     observability_store: &SqliteStore,
 ) -> Result<RunVerification, crate::MigratorError> {
-    let (present, security_expected) = if record.event_inserts.is_empty() {
-        let present = required(store.with_connection(true, |conn| {
-            chunked_ids(conn, &record.imported_event_ids, count_ids_present)
-        })?)?;
-        (present, record.imported_event_ids.len())
+    let event_provenance = required(store.with_connection(true, |conn| {
+        provenance_table_exists(conn, EVENT_PROVENANCE_TABLE)
+    })?)?;
+    let observability_provenance = required(
+        observability_store.with_connection(true, crate::observability::provenance_exists)?,
+    )?;
+    let (present, security_expected, security_verified) = if record.transactional {
+        if event_provenance {
+            let present = required(store.with_connection(true, |conn| {
+                count_owned_events(conn, &record.run_id).map_err(KernelError::from)
+            })?)?;
+            (present, record.event_inserts.len(), true)
+        } else {
+            (0, record.event_inserts.len(), false)
+        }
     } else {
-        let present = required(store.with_connection(true, |conn| {
-            count_event_inserts(conn, &record.event_inserts)
-        })?)?;
-        (present, record.event_inserts.len())
+        let (present, expected) = if record.event_inserts.is_empty() {
+            let present = required(store.with_connection(true, |conn| {
+                chunked_ids(conn, &record.imported_event_ids, count_ids_present)
+            })?)?;
+            (present, record.imported_event_ids.len())
+        } else {
+            let present = required(store.with_connection(true, |conn| {
+                count_event_inserts(conn, &record.event_inserts)
+            })?)?;
+            (present, record.event_inserts.len())
+        };
+        (present, expected, false)
     };
     let expected = if record.rolled_back {
         0
     } else {
         security_expected
     };
-    let (observability_present, observability_expected_len) =
-        if record.observability_inserts.is_empty() {
-            let present = required(observability_store.with_connection(true, |conn| {
-                crate::observability::chunked_rowids(
-                    conn,
-                    &record.imported_observability_rowids,
-                    crate::observability::count_rowids_present,
-                )
-            })?)?;
-            (present, record.imported_observability_rowids.len())
+    let (observability_present, observability_expected_len, observability_verified) =
+        if record.transactional {
+            if observability_provenance {
+                let present = required(observability_store.with_connection(true, |conn| {
+                    crate::observability::count_owned_rows(conn, &record.run_id)
+                })?)?;
+                (present, record.observability_inserts.len(), true)
+            } else {
+                (0, record.observability_inserts.len(), false)
+            }
         } else {
-            let present = required(observability_store.with_connection(true, |conn| {
-                count_observability_inserts(conn, &record.observability_inserts)
-            })?)?;
-            (present, record.observability_inserts.len())
+            let (present, expected) = if record.observability_inserts.is_empty() {
+                let present = required(observability_store.with_connection(true, |conn| {
+                    crate::observability::chunked_rowids(
+                        conn,
+                        &record.imported_observability_rowids,
+                        crate::observability::count_rowids_present,
+                    )
+                })?)?;
+                (present, record.imported_observability_rowids.len())
+            } else {
+                let present = required(observability_store.with_connection(true, |conn| {
+                    count_observability_inserts(conn, &record.observability_inserts)
+                })?)?;
+                (present, record.observability_inserts.len())
+            };
+            (present, expected, false)
         };
     let observability_expected = if record.rolled_back {
         0
@@ -935,7 +1045,11 @@ fn verify_run(
         present,
         observability_expected_present: observability_expected as u64,
         observability_present,
-        ok: present == expected as u64 && observability_present == observability_expected as u64,
+        provenance_verified: security_verified && observability_verified,
+        ok: security_verified
+            && observability_verified
+            && present == expected as u64
+            && observability_present == observability_expected as u64,
         sources,
     })
 }
@@ -946,12 +1060,9 @@ fn identity_matches(dir: &str, file: &str, identity: &FileIdentity) -> bool {
         return false;
     };
     // The full captured identity: an in-place append keeps dev/ino but grows
-    // the file, so size and mtime are what distinguish real drift from a
-    // replaced file.
-    meta.dev() == identity.dev
-        && meta.ino() == identity.ino
-        && meta.size() == identity.size
-        && meta.mtime() == identity.mtime
+    // the file, so size, mtime and ctime are what distinguish real drift from
+    // a replaced file.
+    identity.matches_metadata(&meta)
 }
 
 /// Removes the rows journaled runs imported.
@@ -1004,52 +1115,55 @@ pub fn rollback(
         }
     }
 
+    // A journal written before transaction-bound provenance cannot prove
+    // which rows a run inserted: refusing here, before any destination work,
+    // keeps its id lists from being treated as deletion targets.
+    for index in &targets {
+        let record = &records[*index];
+        if !record.transactional {
+            return Err(crate::MigratorError::LegacyProvenance(
+                record.run_id.clone(),
+            ));
+        }
+    }
+
     let store = open_destination(destination)?;
     let observability_destination = crate::observability::destination_for(destination);
     let observability_store = crate::observability::open_destination(&observability_destination)?;
+    let event_provenance = required(store.with_connection(true, |conn| {
+        provenance_table_exists(conn, EVENT_PROVENANCE_TABLE)
+    })?)?;
+    let observability_provenance = required(
+        observability_store.with_connection(true, crate::observability::provenance_exists)?,
+    )?;
+    if !event_provenance || !observability_provenance {
+        return Err(crate::MigratorError::DestinationUnusable {
+            path: destination.display().to_string(),
+            reason: "the migration provenance table is missing; rollback cannot prove which \
+                     rows these runs inserted"
+                .to_owned(),
+        });
+    }
     let mut runs = Vec::new();
     let now = asc_security_events::timestamp::now_iso();
     for index in targets {
         let record = &records[index];
-        let removed = if record.event_inserts.is_empty() {
-            required(store.with_connection(true, |conn| {
-                chunked_ids(conn, &record.imported_event_ids, delete_ids)
-            })?)?
-        } else {
-            required(store.with_connection(true, |conn| {
-                delete_event_inserts(conn, &record.event_inserts)
-            })?)?
-        };
-        let observability_removed = if record.observability_inserts.is_empty() {
+        let removed = required(
+            store.with_connection(true, |conn| delete_owned_events(conn, &record.run_id))?,
+        )?;
+        let observability_removed =
             required(observability_store.with_connection(true, |conn| {
-                crate::observability::chunked_rowids(
-                    conn,
-                    &record.imported_observability_rowids,
-                    crate::observability::delete_rowids,
-                )
-            })?)?
-        } else {
-            required(observability_store.with_connection(true, |conn| {
-                delete_observability_inserts(conn, &record.observability_inserts)
-            })?)?
-        };
-        // Deletes are idempotent and evidence-bound, so a crash between them
-        // and this marker is repaired by re-running rollback; the marker is
-        // appended, never rewritten over other evidence.
+                crate::observability::delete_owned_rows(conn, &record.run_id)
+            })?)?;
+        // Deletes are idempotent and provenance-bound, so a crash between
+        // them and this marker is repaired by re-running rollback; the marker
+        // is appended, never rewritten over other evidence.
         lock.append_rollback(&record.run_id, &now)?;
         runs.push(RolledBackRun {
             run_id: record.run_id.clone(),
-            requested: if record.event_inserts.is_empty() {
-                record.imported_event_ids.len() as u64
-            } else {
-                record.event_inserts.len() as u64
-            },
+            requested: record.event_inserts.len() as u64,
             removed,
-            observability_requested: if record.observability_inserts.is_empty() {
-                record.imported_observability_rowids.len() as u64
-            } else {
-                record.observability_inserts.len() as u64
-            },
+            observability_requested: record.observability_inserts.len() as u64,
             observability_removed,
         });
     }
@@ -1077,34 +1191,51 @@ fn count_event_inserts(conn: &Connection, inserts: &[EventInsert]) -> Result<u64
     Ok(total)
 }
 
-/// Deletes journaled event rows, binding each delete to the verified owner so
-/// a pre-existing row that merely shares the id is never removed.
-fn delete_event_inserts(conn: &Connection, inserts: &[EventInsert]) -> Result<u64, KernelError> {
-    let mut total = 0u64;
-    for chunk in inserts.chunks(ID_CHUNK) {
-        conn.execute_batch("BEGIN IMMEDIATE")?;
-        let outcome = (|| -> Result<u64, rusqlite::Error> {
-            let mut removed = 0u64;
-            for insert in chunk {
-                removed += conn.execute(
-                    "DELETE FROM security_events WHERE event_id = ?1 AND uid = ?2",
-                    rusqlite::params![insert.event_id, i64::from(insert.owner_uid)],
-                )? as u64;
-            }
+/// Counts the destination rows the provenance table attributes to one run,
+/// only while the row still carries the owner recorded with it.
+fn count_owned_events(conn: &Connection, run_id: &str) -> Result<u64, rusqlite::Error> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM migrator_event_inserts p JOIN security_events s \
+         ON s.event_id = p.event_id AND s.uid = p.owner_uid \
+         WHERE p.migration_run_id = ?1",
+        [run_id],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|count| u64::try_from(count).expect("COUNT(*) is never negative"))
+}
+
+/// Deletes the rows the provenance table attributes to one run, then the
+/// provenance rows themselves, in a single transaction.
+///
+/// Idempotent: a retried rollback finds no provenance rows and removes
+/// nothing. A row whose content or owner changed since the insert no longer
+/// matches the join and is left alone.
+fn delete_owned_events(conn: &Connection, run_id: &str) -> Result<u64, KernelError> {
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    let outcome = (|| -> Result<u64, rusqlite::Error> {
+        let removed = conn.execute(
+            "DELETE FROM security_events WHERE event_id IN (SELECT p.event_id FROM \
+             migrator_event_inserts p JOIN security_events s \
+             ON s.event_id = p.event_id AND s.uid = p.owner_uid \
+             WHERE p.migration_run_id = ?1)",
+            [run_id],
+        )? as u64;
+        conn.execute(
+            "DELETE FROM migrator_event_inserts WHERE migration_run_id = ?1",
+            [run_id],
+        )?;
+        Ok(removed)
+    })();
+    match outcome {
+        Ok(removed) => {
+            conn.execute_batch("COMMIT")?;
             Ok(removed)
-        })();
-        match outcome {
-            Ok(removed) => {
-                conn.execute_batch("COMMIT")?;
-                total += removed;
-            }
-            Err(err) => {
-                let _ = conn.execute_batch("ROLLBACK");
-                return Err(err.into());
-            }
+        }
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(err.into())
         }
     }
-    Ok(total)
 }
 
 /// Counts how many journaled observability rows are still present exactly as
@@ -1117,36 +1248,6 @@ fn count_observability_inserts(
     for chunk in inserts.chunks(ID_CHUNK) {
         for insert in chunk {
             total += crate::observability::count_insert_present(conn, insert)?;
-        }
-    }
-    Ok(total)
-}
-
-/// Deletes journaled observability rows, binding each delete to the inserted
-/// content so a recycled id pointing at other content is left alone.
-fn delete_observability_inserts(
-    conn: &Connection,
-    inserts: &[crate::journal::ObservabilityInsert],
-) -> Result<u64, KernelError> {
-    let mut total = 0u64;
-    for chunk in inserts.chunks(ID_CHUNK) {
-        conn.execute_batch("BEGIN IMMEDIATE")?;
-        let outcome = (|| -> Result<u64, rusqlite::Error> {
-            let mut removed = 0u64;
-            for insert in chunk {
-                removed += crate::observability::delete_insert(conn, insert)?;
-            }
-            Ok(removed)
-        })();
-        match outcome {
-            Ok(removed) => {
-                conn.execute_batch("COMMIT")?;
-                total += removed;
-            }
-            Err(err) => {
-                let _ = conn.execute_batch("ROLLBACK");
-                return Err(err.into());
-            }
         }
     }
     Ok(total)
@@ -1173,13 +1274,4 @@ fn count_ids_present(conn: &Connection, ids: &[String]) -> Result<u64, rusqlite:
         row.get::<_, i64>(0)
     })
     .map(|count| u64::try_from(count).expect("COUNT(*) is never negative"))
-}
-
-fn delete_ids(conn: &Connection, ids: &[String]) -> Result<u64, rusqlite::Error> {
-    let placeholders = std::iter::repeat_n("?", ids.len())
-        .collect::<Vec<_>>()
-        .join(",");
-    let sql = format!("DELETE FROM security_events WHERE event_id IN ({placeholders})");
-    conn.execute(&sql, rusqlite::params_from_iter(ids.iter()))
-        .map(|removed| removed as u64)
 }

@@ -92,7 +92,9 @@ pub fn run(cli: &Cli) -> Result<(), MigratorError> {
             emit(&report, &report::render_verify(&report), cli.common.json);
             if !quick_check_ok || !runs_ok {
                 return Err(MigratorError::Usage(if quick_check_ok {
-                    "verification found mismatches".to_owned()
+                    "verification found mismatches or runs whose ownership cannot be \
+                     proven from destination provenance"
+                        .to_owned()
                 } else {
                     "verification failed the destination integrity check".to_owned()
                 }));
@@ -150,10 +152,7 @@ fn observability_retention_days(common: &CommonArgs) -> Option<u32> {
 
 fn is_explicit(dir: &Path, explicit: &[std::path::PathBuf]) -> bool {
     explicit.iter().any(|candidate| {
-        candidate == dir
-            || (std::fs::canonicalize(candidate)
-                .ok()
-                .is_some_and(|canonical| canonical == dir))
+        candidate == dir || std::fs::canonicalize(candidate).is_ok_and(|canonical| canonical == dir)
     })
 }
 

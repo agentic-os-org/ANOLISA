@@ -10,6 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -25,9 +26,13 @@ pub enum SourceOrigin {
 }
 
 /// A candidate source directory with its verified owner.
-#[derive(Debug, Clone)]
+///
+/// The directory is opened once here; `source` validation and the import
+/// reuse that descriptor ([`Self::dir_file`]) so the object that is scanned is
+/// the object discovery classified.
+#[derive(Debug)]
 pub struct DiscoveredSource {
-    /// The source directory.
+    /// The source directory, without trailing separators.
     pub dir: PathBuf,
     /// How the directory was found.
     pub origin: SourceOrigin,
@@ -37,6 +42,8 @@ pub struct DiscoveredSource {
     pub admin_mapped: bool,
     /// The directory's own `uid`, for evidence.
     pub dir_uid: u32,
+    /// The directory descriptor opened with `O_NOFOLLOW|O_DIRECTORY`.
+    pub(crate) dir_file: fs::File,
 }
 
 /// A directory that was considered and rejected, with the reason.
@@ -140,6 +147,10 @@ pub fn discover(options: &DiscoveryOptions) -> Discovery {
     }
 
     for (dir, origin) in candidates {
+        // A trailing separator changes how the kernel resolves the final
+        // component (it follows a symlink there), so drop it before both the
+        // destination check and the no-follow open.
+        let dir = trim_trailing_separators(&dir);
         let normalized = normalize(&dir);
         if normalized == destination {
             discovery.system_owned.push(dir);
@@ -151,6 +162,20 @@ pub fn discover(options: &DiscoveryOptions) -> Discovery {
         }
     }
     discovery
+}
+
+/// Removes trailing separators, keeping a bare `/` intact.
+fn trim_trailing_separators(path: &Path) -> PathBuf {
+    let bytes = path.as_os_str().as_bytes();
+    let mut end = bytes.len();
+    while end > 1 && bytes[end - 1] == b'/' {
+        end -= 1;
+    }
+    if end == bytes.len() {
+        path.to_path_buf()
+    } else {
+        PathBuf::from(std::ffi::OsStr::from_bytes(&bytes[..end]))
+    }
 }
 
 fn scan_home_root(root: &Path, candidates: &mut Vec<(PathBuf, SourceOrigin)>) {
@@ -222,6 +247,33 @@ fn classify(
         return Err("is not readable".to_owned());
     }
 
+    // Hold the directory open without following a final symlink. Validation
+    // and the import share this descriptor, so the classified object is the
+    // one that is read even if the pathname is later re-pointed (the
+    // lstat/open race is closed by `O_NOFOLLOW`).
+    let fd = rustix::fs::open(
+        dir,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::DIRECTORY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map_err(|err| {
+        if err == rustix::io::Errno::NOTDIR || err == rustix::io::Errno::LOOP {
+            "is a symlink — refusing to use".to_owned()
+        } else {
+            format!("cannot open: {err}")
+        }
+    })?;
+    let dir_file = fs::File::from(fd);
+    let opened_meta = dir_file
+        .metadata()
+        .map_err(|err| format!("cannot stat: {err}"))?;
+    if opened_meta.dev() != symlink_meta.dev() || opened_meta.ino() != symlink_meta.ino() {
+        return Err("changed while it was being classified — refusing to use".to_owned());
+    }
+
     let (owner_uid, admin_mapped) = match owner_map.owner_of(dir) {
         Some(mapped) => (mapped, true),
         None => (dir_uid, false),
@@ -233,6 +285,7 @@ fn classify(
         owner_uid,
         admin_mapped,
         dir_uid,
+        dir_file,
     })
 }
 

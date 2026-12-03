@@ -58,6 +58,14 @@ pub enum MigratorError {
     #[error("run '{0}' was already rolled back")]
     AlreadyRolledBack(String),
 
+    /// A run predates transaction-bound provenance, so destroying rows on its
+    /// behalf is not safe.
+    #[error(
+        "run '{0}' predates transactional provenance: its journal does not prove which rows it \
+         inserted, so rollback refuses to delete anything"
+    )]
+    LegacyProvenance(String),
+
     /// A source was modified too recently to assume its writers are stopped.
     #[error("source '{path}' was modified {age_seconds}s ago; stop all v1 writers or pass --force")]
     SourceRecentlyWritten {

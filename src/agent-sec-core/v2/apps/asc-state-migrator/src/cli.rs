@@ -135,7 +135,10 @@ mod tests {
     #[test]
     fn defaults_match_the_v1_contract() {
         let cli = Cli::try_parse_from(["asc-state-migrator", "plan"]).expect("parses");
-        assert!(cli.common.sources.is_empty());
+        assert!(
+            cli.common.sources.is_empty(),
+            "no --source is given by default"
+        );
         assert_eq!(
             cli.common.discover_homes.as_deref(),
             Some(std::path::Path::new("/home"))

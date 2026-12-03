@@ -107,6 +107,12 @@ pub struct RunVerification {
     pub observability_expected_present: u64,
     /// Observability rows actually present.
     pub observability_present: u64,
+    /// Whether ownership could be checked against destination provenance.
+    ///
+    /// `false` marks a run journaled before transaction-bound provenance
+    /// existed (or a destination missing the provenance table): its counts are
+    /// informational and cannot make the run `ok`.
+    pub provenance_verified: bool,
     /// Whether expected and present agree on both streams.
     pub ok: bool,
     /// Per-source file-identity checks.
@@ -321,12 +327,23 @@ pub fn render_verify(report: &VerifyReport) -> String {
             out,
             "run {}: {} present {} of {} expected, observability {} of {}{state}",
             run.run_id,
-            if run.ok { "ok" } else { "MISMATCH" },
+            match (run.provenance_verified, run.ok) {
+                (false, _) => "UNVERIFIED",
+                (true, true) => "ok",
+                (true, false) => "MISMATCH",
+            },
             run.present,
             run.expected_present,
             run.observability_present,
             run.observability_expected_present
         );
+        if !run.provenance_verified {
+            let _ = writeln!(
+                out,
+                "  ownership unverified: the run predates transactional provenance or the \
+                 destination lost its provenance table"
+            );
+        }
         for source in &run.sources {
             for (label, unchanged) in [
                 ("sqlite", source.sqlite_unchanged),

@@ -19,7 +19,7 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use asc_observability::{OBSERVABILITY_SQLITE_SCHEMA_VERSION, ObservabilityRecord};
@@ -37,6 +37,17 @@ const INSERT_SQL: &str = "INSERT INTO observability_events (hook, observed_at, \
      observed_at_epoch, session_id, run_id, metrics_json, metadata_json, call_id, tool_call_id, \
      uid) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)";
 
+/// Provenance table of observability inserts, written by the same transaction
+/// that inserts the row.
+///
+/// The v1 stream has no stable identifier, so the destination row id is the
+/// only handle; the table records the full inserted content under that id so
+/// verification and rollback can tell the inserted row apart from unrelated
+/// content that later reuses the same id. The primary key is the id itself:
+/// a later insert that recycles it overwrites this row in the same
+/// transaction, which transfers ownership to that run.
+pub const PROVENANCE_TABLE: &str = "migrator_observability_inserts";
+
 /// Candidate lookup: everything except the JSON blobs, which are compared
 /// semantically in Rust after the fetch.
 ///
@@ -50,15 +61,19 @@ const FIND_CANDIDATES_SQL: &str = "SELECT id, metrics_json, metadata_json FROM \
 /// Finds one exact inserted row by id, owner and full content.
 ///
 /// This is the binding verification and rollback use: a recycled id pointing
-/// at different content does not match.
+/// at different content does not match. `observed_at_epoch` is compared only
+/// when the evidence carries it (`0` means a pre-epoch-field journal, whose
+/// run is never trusted for ownership anyway).
 const FIND_INSERT_SQL: &str = "SELECT COUNT(*) FROM observability_events WHERE id = ?1 AND \
      uid = ?2 AND hook = ?3 AND observed_at = ?4 AND session_id = ?5 AND run_id = ?6 AND \
-     metrics_json = ?7 AND metadata_json = ?8 AND call_id IS ?9 AND tool_call_id IS ?10";
+     metrics_json = ?7 AND metadata_json = ?8 AND call_id IS ?9 AND tool_call_id IS ?10 AND \
+     (observed_at_epoch = ?11 OR ?11 = 0.0)";
 
 /// Deletes one exact inserted row; the `WHERE` clause is `FIND_INSERT_SQL`'s.
 const DELETE_INSERT_SQL: &str = "DELETE FROM observability_events WHERE id = ?1 AND \
      uid = ?2 AND hook = ?3 AND observed_at = ?4 AND session_id = ?5 AND run_id = ?6 AND \
-     metrics_json = ?7 AND metadata_json = ?8 AND call_id IS ?9 AND tool_call_id IS ?10";
+     metrics_json = ?7 AND metadata_json = ?8 AND call_id IS ?9 AND tool_call_id IS ?10 AND \
+     (observed_at_epoch = ?11 OR ?11 = 0.0)";
 
 /// Returns the observability destination that pairs with a security-events
 /// destination.
@@ -127,6 +142,157 @@ pub fn open_destination_readonly(path: &Path) -> Result<SqliteStore, crate::Migr
     )?)
 }
 
+/// Creates the observability provenance table when it is missing.
+///
+/// Returns whether it already existed (see
+/// [`crate::import::ensure_event_provenance`]).
+///
+/// # Errors
+///
+/// Propagates `rusqlite` failures.
+pub fn ensure_provenance(conn: &Connection) -> Result<bool, KernelError> {
+    let existed = provenance_exists(conn)?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS migrator_observability_inserts (\
+         id INTEGER PRIMARY KEY NOT NULL, migration_run_id TEXT NOT NULL, \
+         owner_uid INTEGER NOT NULL, hook TEXT NOT NULL, observed_at TEXT NOT NULL, \
+         observed_at_epoch REAL NOT NULL, session_id TEXT NOT NULL, \
+         correlation_run_id TEXT NOT NULL, metrics_json TEXT NOT NULL, \
+         metadata_json TEXT NOT NULL, call_id TEXT, tool_call_id TEXT)",
+    )?;
+    Ok(existed)
+}
+
+/// Returns whether the observability provenance table exists.
+///
+/// # Errors
+///
+/// Propagates `rusqlite` failures.
+pub fn provenance_exists(conn: &Connection) -> Result<bool, KernelError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        [PROVENANCE_TABLE],
+        |row| row.get(0),
+    )?)
+}
+
+/// Records that the current transaction inserted (or re-took) one
+/// observability row.
+fn record_owner(
+    conn: &Connection,
+    migration_run_id: &str,
+    insert: &ObservabilityInsert,
+) -> Result<(), rusqlite::Error> {
+    conn.execute(
+        "INSERT INTO migrator_observability_inserts \
+         (id, migration_run_id, owner_uid, hook, observed_at, observed_at_epoch, session_id, \
+         correlation_run_id, metrics_json, metadata_json, call_id, tool_call_id) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) \
+         ON CONFLICT(id) DO UPDATE SET migration_run_id = excluded.migration_run_id, \
+         owner_uid = excluded.owner_uid, hook = excluded.hook, \
+         observed_at = excluded.observed_at, \
+         observed_at_epoch = excluded.observed_at_epoch, \
+         session_id = excluded.session_id, \
+         correlation_run_id = excluded.correlation_run_id, \
+         metrics_json = excluded.metrics_json, \
+         metadata_json = excluded.metadata_json, call_id = excluded.call_id, \
+         tool_call_id = excluded.tool_call_id",
+        rusqlite::params![
+            insert.id,
+            migration_run_id,
+            i64::from(insert.owner_uid),
+            insert.hook,
+            insert.observed_at,
+            insert.observed_at_epoch,
+            insert.session_id,
+            insert.run_id,
+            insert.metrics_json,
+            insert.metadata_json,
+            insert.call_id,
+            insert.tool_call_id,
+        ],
+    )?;
+    Ok(())
+}
+
+/// Reads the provenance rows one migration run owns.
+fn owned_rows(
+    conn: &Connection,
+    migration_run_id: &str,
+) -> Result<Vec<ObservabilityInsert>, rusqlite::Error> {
+    let mut statement = conn.prepare(&format!(
+        "SELECT id, owner_uid, hook, observed_at, observed_at_epoch, session_id, \
+         correlation_run_id, metrics_json, metadata_json, call_id, tool_call_id \
+         FROM {PROVENANCE_TABLE} WHERE migration_run_id = ?1"
+    ))?;
+    let rows = statement.query_map([migration_run_id], |row| {
+        Ok(ObservabilityInsert {
+            id: row.get(0)?,
+            owner_uid: u32::try_from(row.get::<_, i64>(1)?).unwrap_or_default(),
+            hook: row.get(2)?,
+            observed_at: row.get(3)?,
+            observed_at_epoch: row.get(4)?,
+            session_id: row.get(5)?,
+            run_id: row.get(6)?,
+            metrics_json: row.get(7)?,
+            metadata_json: row.get(8)?,
+            call_id: row.get(9)?,
+            tool_call_id: row.get(10)?,
+        })
+    })?;
+    rows.collect()
+}
+
+/// Counts the destination rows the provenance table attributes to one run,
+/// only while each row still matches the recorded content.
+///
+/// # Errors
+///
+/// Propagates `rusqlite` failures.
+pub fn count_owned_rows(conn: &Connection, migration_run_id: &str) -> Result<u64, KernelError> {
+    let inserts = owned_rows(conn, migration_run_id)?;
+    let mut total = 0u64;
+    for insert in &inserts {
+        total += count_insert_present(conn, insert)?;
+    }
+    Ok(total)
+}
+
+/// Deletes the rows the provenance table attributes to one run, then the
+/// provenance rows themselves, in a single transaction.
+///
+/// Idempotent, and bound to the recorded content: a recycled id pointing at
+/// other content is left alone.
+///
+/// # Errors
+///
+/// Propagates `rusqlite` failures.
+pub fn delete_owned_rows(conn: &Connection, migration_run_id: &str) -> Result<u64, KernelError> {
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    let outcome = (|| -> Result<u64, rusqlite::Error> {
+        let inserts = owned_rows(conn, migration_run_id)?;
+        let mut removed = 0u64;
+        for insert in &inserts {
+            removed += delete_insert(conn, insert)?;
+        }
+        conn.execute(
+            &format!("DELETE FROM {PROVENANCE_TABLE} WHERE migration_run_id = ?1"),
+            [migration_run_id],
+        )?;
+        Ok(removed)
+    })();
+    match outcome {
+        Ok(removed) => {
+            conn.execute_batch("COMMIT")?;
+            Ok(removed)
+        }
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(err.into())
+        }
+    }
+}
+
 /// The content identity of one observability row under one owner.
 ///
 /// The JSON blobs are compared semantically: the same object re-serialized
@@ -173,30 +339,318 @@ impl RowKey {
 /// Re-serializes a JSON object compactly so two spellings of the same object
 /// compare equal.
 ///
-/// `serde_json` is built with `preserve_order`, so key order survives and the
-/// two encodings of one record normalize identically. Text that is not JSON
-/// compares by its original bytes rather than disappearing.
+/// Key order survives and the two encodings of one record normalize
+/// identically. Text that is not JSON compares by its original bytes rather
+/// than disappearing.
 fn normalize_json(text: &str) -> Cow<'_, str> {
-    match serde_json::from_str::<serde_json::Value>(text) {
-        Ok(value) => Cow::Owned(value.to_string()),
-        Err(_) => Cow::Borrowed(text),
+    match canonicalize_json(text) {
+        Some(canonical) => Cow::Owned(canonical),
+        None => Cow::Borrowed(text),
     }
+}
+
+/// Compacts one complete JSON value without folding its numbers.
+///
+/// `serde_json::Value` parses integers outside `i64`/`u64` as `f64`, so
+/// `18446744073709551616` and `18446744073709551617` both print as the same
+/// float and two distinct events would dedupe into one. This tokenizer only
+/// rewrites whitespace, string escaping and float spelling; integer tokens are
+/// kept verbatim. Returns `None` when the text is not exactly one JSON value,
+/// so the caller can fall back to the raw bytes.
+fn canonicalize_json(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut position = 0;
+    let mut out = String::with_capacity(text.len());
+    skip_whitespace(bytes, &mut position);
+    write_value(bytes, &mut position, &mut out)?;
+    skip_whitespace(bytes, &mut position);
+    (position == bytes.len()).then_some(out)
+}
+
+fn skip_whitespace(bytes: &[u8], position: &mut usize) {
+    while matches!(bytes.get(*position), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+        *position += 1;
+    }
+}
+
+fn write_value(bytes: &[u8], position: &mut usize, out: &mut String) -> Option<()> {
+    match bytes.get(*position)? {
+        b'{' => write_object(bytes, position, out),
+        b'[' => write_array(bytes, position, out),
+        b'"' => write_string(bytes, position, out),
+        b't' => write_literal(bytes, position, out, "true"),
+        b'f' => write_literal(bytes, position, out, "false"),
+        b'n' => write_literal(bytes, position, out, "null"),
+        _ => write_number(bytes, position, out),
+    }
+}
+
+fn write_object(bytes: &[u8], position: &mut usize, out: &mut String) -> Option<()> {
+    *position += 1;
+    out.push('{');
+    skip_whitespace(bytes, position);
+    if bytes.get(*position) == Some(&b'}') {
+        *position += 1;
+        out.push('}');
+        return Some(());
+    }
+    loop {
+        skip_whitespace(bytes, position);
+        write_string(bytes, position, out)?;
+        skip_whitespace(bytes, position);
+        if bytes.get(*position) != Some(&b':') {
+            return None;
+        }
+        *position += 1;
+        out.push(':');
+        skip_whitespace(bytes, position);
+        write_value(bytes, position, out)?;
+        skip_whitespace(bytes, position);
+        match bytes.get(*position) {
+            Some(b',') => {
+                *position += 1;
+                out.push(',');
+            }
+            Some(b'}') => {
+                *position += 1;
+                out.push('}');
+                return Some(());
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn write_array(bytes: &[u8], position: &mut usize, out: &mut String) -> Option<()> {
+    *position += 1;
+    out.push('[');
+    skip_whitespace(bytes, position);
+    if bytes.get(*position) == Some(&b']') {
+        *position += 1;
+        out.push(']');
+        return Some(());
+    }
+    loop {
+        skip_whitespace(bytes, position);
+        write_value(bytes, position, out)?;
+        skip_whitespace(bytes, position);
+        match bytes.get(*position) {
+            Some(b',') => {
+                *position += 1;
+                out.push(',');
+            }
+            Some(b']') => {
+                *position += 1;
+                out.push(']');
+                return Some(());
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn write_string(bytes: &[u8], position: &mut usize, out: &mut String) -> Option<()> {
+    let start = *position;
+    if bytes.get(*position) != Some(&b'"') {
+        return None;
+    }
+    *position += 1;
+    loop {
+        match bytes.get(*position)? {
+            b'\\' => *position += 2,
+            b'"' => {
+                *position += 1;
+                break;
+            }
+            // Raw control characters are never legal inside a JSON string.
+            0x00..=0x1f => return None,
+            _ => *position += 1,
+        }
+    }
+    let token = std::str::from_utf8(&bytes[start..*position]).ok()?;
+    let decoded: String = serde_json::from_str(token).ok()?;
+    out.push_str(&serde_json::to_string(&decoded).ok()?);
+    Some(())
+}
+
+fn write_literal(
+    bytes: &[u8],
+    position: &mut usize,
+    out: &mut String,
+    literal: &str,
+) -> Option<()> {
+    if !bytes[*position..].starts_with(literal.as_bytes()) {
+        return None;
+    }
+    *position += literal.len();
+    out.push_str(literal);
+    Some(())
+}
+
+fn write_number(bytes: &[u8], position: &mut usize, out: &mut String) -> Option<()> {
+    let start = *position;
+    let mut index = *position;
+    if bytes.get(index) == Some(&b'-') {
+        index += 1;
+    }
+    match bytes.get(index) {
+        Some(b'0') => index += 1,
+        Some(b'1'..=b'9') => {
+            index += 1;
+            while matches!(bytes.get(index), Some(b'0'..=b'9')) {
+                index += 1;
+            }
+        }
+        _ => return None,
+    }
+    let mut float = false;
+    if bytes.get(index) == Some(&b'.') {
+        float = true;
+        index += 1;
+        if !matches!(bytes.get(index), Some(b'0'..=b'9')) {
+            return None;
+        }
+        while matches!(bytes.get(index), Some(b'0'..=b'9')) {
+            index += 1;
+        }
+    }
+    if matches!(bytes.get(index), Some(b'e' | b'E')) {
+        float = true;
+        index += 1;
+        if matches!(bytes.get(index), Some(b'+' | b'-')) {
+            index += 1;
+        }
+        if !matches!(bytes.get(index), Some(b'0'..=b'9')) {
+            return None;
+        }
+        while matches!(bytes.get(index), Some(b'0'..=b'9')) {
+            index += 1;
+        }
+    }
+    let token = std::str::from_utf8(&bytes[start..index]).ok()?;
+    *position = index;
+    if !float {
+        // Every integer spelling is preserved; only `-0` folds to `0`, which
+        // is how `serde_json` has always treated it.
+        out.push_str(if token == "-0" { "0" } else { token });
+        return Some(());
+    }
+    let value: f64 = token.parse().ok()?;
+    if !value.is_finite() {
+        return None;
+    }
+    out.push_str(&serde_json::Number::from_f64(value)?.to_string());
+    Some(())
+}
+
+/// Rebuilds the metrics object from the source line exactly.
+///
+/// Parsing the line into [`ObservabilityRecord`] goes through
+/// `serde_json::Value`, whose parser turns integers outside `i64`/`u64` into
+/// `f64`; re-serializing that would merge the distinct V1 payloads
+/// `18446744073709551616` and `18446744073709551617`. This copies the
+/// allowlisted members from the original text, canonicalizing only their
+/// values and sorting keys the way `HookMetrics` serializes them.
+fn raw_metrics_json(line: &str, record: &ObservabilityRecord) -> Option<String> {
+    let top = object_members(line)?;
+    let (_, metrics) = top.into_iter().find(|(key, _)| key == "metrics")?;
+    let allowed = record.hook().metric_names();
+    let mut kept: Vec<(String, String)> = Vec::new();
+    for (key, raw_value) in object_members(metrics)? {
+        if !allowed.contains(&key.as_str()) {
+            continue;
+        }
+        let bytes = raw_value.as_bytes();
+        let mut position = 0;
+        let mut value = String::new();
+        skip_whitespace(bytes, &mut position);
+        write_value(bytes, &mut position, &mut value)?;
+        skip_whitespace(bytes, &mut position);
+        if position != bytes.len() {
+            return None;
+        }
+        kept.push((key, value));
+    }
+    kept.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut out = String::from("{");
+    for (index, (key, value)) in kept.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        out.push_str(&serde_json::to_string(key).ok()?);
+        out.push(':');
+        out.push_str(value);
+    }
+    out.push('}');
+    Some(out)
+}
+
+/// Splits one complete JSON object into decoded keys and raw value slices.
+fn object_members(text: &str) -> Option<Vec<(String, &str)>> {
+    let bytes = text.as_bytes();
+    let mut position = 0;
+    skip_whitespace(bytes, &mut position);
+    if bytes.get(position) != Some(&b'{') {
+        return None;
+    }
+    position += 1;
+    skip_whitespace(bytes, &mut position);
+    let mut members = Vec::new();
+    if bytes.get(position) == Some(&b'}') {
+        position += 1;
+        skip_whitespace(bytes, &mut position);
+        return (position == bytes.len()).then_some(members);
+    }
+    loop {
+        skip_whitespace(bytes, &mut position);
+        let key_start = position;
+        let mut ignored = String::new();
+        write_string(bytes, &mut position, &mut ignored)?;
+        let key: String = serde_json::from_str(&text[key_start..position]).ok()?;
+        skip_whitespace(bytes, &mut position);
+        if bytes.get(position) != Some(&b':') {
+            return None;
+        }
+        position += 1;
+        skip_whitespace(bytes, &mut position);
+        let value_start = position;
+        write_value(bytes, &mut position, &mut ignored)?;
+        members.push((key, &text[value_start..position]));
+        skip_whitespace(bytes, &mut position);
+        match bytes.get(position) {
+            Some(b',') => position += 1,
+            Some(b'}') => {
+                position += 1;
+                break;
+            }
+            _ => return None,
+        }
+    }
+    skip_whitespace(bytes, &mut position);
+    (position == bytes.len()).then_some(members)
 }
 
 /// Converts a recovered `JSONL` record into the row form the importer writes.
 ///
-/// Metrics and metadata are re-serialized through the record's own
-/// serialization — the same filtering the v1 `SQLite` writer applied — so a
-/// recovered row lands exactly where the lost `SQLite` row would have.
+/// Metrics are rebuilt from the original line so integers outside
+/// `i64`/`u64` keep their exact spelling; the parsed record has already
+/// validated the payload. Metadata has only string fields, so its own
+/// serialization is used.
 ///
 /// # Errors
 ///
 /// Returns a message when either JSON blob cannot be serialized.
-fn row_of_record(record: &ObservabilityRecord) -> Result<ObservabilitySourceRow, String> {
-    let metrics_json = record
-        .metrics()
-        .to_json_string()
-        .map_err(|err| format!("metrics must be an object: {err}"))?;
+fn row_of_record(
+    record: &ObservabilityRecord,
+    line: &str,
+) -> Result<ObservabilitySourceRow, String> {
+    let metrics_json = match raw_metrics_json(line, record) {
+        Some(metrics) => metrics,
+        None => record
+            .metrics()
+            .to_json_string()
+            .map_err(|err| format!("metrics must be an object: {err}"))?,
+    };
     let metadata_json = record
         .metadata()
         .to_json_string()
@@ -388,12 +842,12 @@ impl<'a> ObservabilityImport<'a> {
         let store = self.store;
         let journal = &mut *self.journal;
         source::for_each_observability_jsonl_record(scan, |record| {
-            let Ok(record) = record else {
+            let Ok((line, record)) = record else {
                 stats.malformed_jsonl += 1;
                 return;
             };
             stats.jsonl_records_read += 1;
-            let Ok(row) = row_of_record(&record) else {
+            let Ok(row) = row_of_record(&record, &line) else {
                 stats.malformed_jsonl += 1;
                 return;
             };
@@ -452,7 +906,9 @@ fn insert_batch(
             let (inserted, id) = find_or_insert(conn, owner_uid, row)?;
             inserted_flags.push(inserted);
             if inserted {
-                inserts.push(ObservabilityInsert::of(owner_uid, id, row));
+                let evidence = ObservabilityInsert::of(owner_uid, id, row);
+                record_owner(conn, journal.run_id(), &evidence)?;
+                inserts.push(evidence);
             }
         }
         Ok(())
@@ -495,6 +951,10 @@ fn insert_one(
     };
     if inserted {
         let evidence = ObservabilityInsert::of(owner_uid, id, row);
+        if let Err(err) = record_owner(conn, journal.run_id(), &evidence) {
+            let _ = conn.execute_batch("ROLLBACK");
+            return Err(err.into());
+        }
         if let Err(err) = journal.observability_batch(&[evidence]) {
             let _ = conn.execute_batch("ROLLBACK");
             *journal_error = Some(err);
@@ -528,6 +988,7 @@ pub fn count_insert_present(
             insert.metadata_json,
             insert.call_id,
             insert.tool_call_id,
+            insert.observed_at_epoch,
         ],
         |row| row.get::<_, i64>(0),
     )
@@ -557,6 +1018,7 @@ pub fn delete_insert(
             insert.metadata_json,
             insert.call_id,
             insert.tool_call_id,
+            insert.observed_at_epoch,
         ],
     )
     .map(|removed| removed as u64)
@@ -579,23 +1041,6 @@ pub fn count_rowids_present(conn: &Connection, ids: &[i64]) -> Result<u64, rusql
         row.get::<_, i64>(0)
     })
     .map(|count| u64::try_from(count).expect("COUNT(*) is never negative"))
-}
-
-/// Deletes the observability rows `ids` names.
-///
-/// Legacy entries only; journals written before per-row evidence existed
-/// recorded bare row ids.
-///
-/// # Errors
-///
-/// Propagates `rusqlite` failures.
-pub fn delete_rowids(conn: &Connection, ids: &[i64]) -> Result<u64, rusqlite::Error> {
-    let placeholders = std::iter::repeat_n("?", ids.len())
-        .collect::<Vec<_>>()
-        .join(",");
-    let sql = format!("DELETE FROM observability_events WHERE id IN ({placeholders})");
-    conn.execute(&sql, rusqlite::params_from_iter(ids.iter()))
-        .map(|removed| removed as u64)
 }
 
 /// Runs `operation` over `ids` in bounded batches.
@@ -623,10 +1068,59 @@ pub fn identity_matches(dir: &str, file: &str, identity: &FileIdentity) -> bool 
         return false;
     };
     // The full captured identity: an in-place append keeps dev/ino but grows
-    // the file, so size and mtime are what distinguish real drift from a
-    // replaced file.
-    meta.dev() == identity.dev
-        && meta.ino() == identity.ino
-        && meta.size() == identity.size
-        && meta.mtime() == identity.mtime
+    // the file, so size, mtime and ctime are what distinguish real drift from
+    // a replaced file.
+    identity.matches_metadata(&meta)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two V1 payloads above `u64` are distinct data; a `Value` round trip
+    /// would fold both to the same `f64` and merge them.
+    #[test]
+    fn canonicalization_keeps_out_of_range_integer_spellings_apart() {
+        let low = canonicalize_json(r#"{"user_input": 18446744073709551616}"#).unwrap();
+        let high = canonicalize_json(r#"{"user_input": 18446744073709551617}"#).unwrap();
+        assert_ne!(low, high);
+        assert_eq!(low, r#"{"user_input":18446744073709551616}"#);
+    }
+
+    #[test]
+    fn canonicalization_ignores_spacing_escapes_and_float_spelling() {
+        assert_eq!(
+            canonicalize_json(r#"{ "a" : [1, 2.50, -0] , "b" : "\u0061" }"#).unwrap(),
+            r#"{"a":[1,2.5,0],"b":"a"}"#
+        );
+        assert_eq!(
+            canonicalize_json("1e2").unwrap(),
+            canonicalize_json("100.0").unwrap()
+        );
+    }
+
+    #[test]
+    fn canonicalization_rejects_anything_but_one_value() {
+        assert!(canonicalize_json("").is_none());
+        assert!(canonicalize_json("{} trailing").is_none());
+        assert!(canonicalize_json(r#"{"a":1,}"#).is_none());
+    }
+
+    /// Recovery must keep the on-wire integer and apply the hook allowlist the
+    /// way `HookMetrics` does: known keys only, sorted.
+    #[test]
+    fn raw_metrics_keep_integer_spellings_and_drop_disallowed_keys() {
+        let line = concat!(
+            r#"{"hook":"before_agent_run","observedAt":"2026-10-08T00:00:00Z","#,
+            r#""metadata":{"sessionId":"s","runId":"r"},"metrics":{"#,
+            r#""user_input":18446744073709551616,"model_id":"m","unknown":1}}"#
+        );
+        let value: serde_json::Value = serde_json::from_str(line).unwrap();
+        let record = ObservabilityRecord::from_json_value(&value).unwrap();
+        let metrics = raw_metrics_json(line, &record).unwrap();
+        assert_eq!(
+            metrics,
+            r#"{"model_id":"m","user_input":18446744073709551616}"#
+        );
+    }
 }

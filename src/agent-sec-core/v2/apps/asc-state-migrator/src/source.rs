@@ -64,6 +64,13 @@ const OBSERVABILITY_REQUIRED_COLUMNS: &[&str] = &[
 ];
 
 /// Identity of one stream file, captured for journal evidence.
+///
+/// The nanosecond timestamps and `ctime` are what make same-size drift
+/// detectable: a `WAL` checkpoint/restart or an in-place rewrite can leave
+/// size and seconds-resolution `mtime` unchanged, while restoring the exact
+/// `mtime` still moves `ctime`. They are defaulted on load so journals
+/// written before they were recorded still parse (and compare on the coarse
+/// fields only).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FileIdentity {
     /// `st_dev` of the file.
@@ -74,6 +81,52 @@ pub struct FileIdentity {
     pub size: u64,
     /// Modification time in epoch seconds at scan time.
     pub mtime: i64,
+    /// Nanoseconds part of the modification time.
+    #[serde(default)]
+    pub mtime_nsec: i64,
+    /// Inode-change time in epoch seconds.
+    #[serde(default)]
+    pub ctime: i64,
+    /// Nanoseconds part of the inode-change time.
+    #[serde(default)]
+    pub ctime_nsec: i64,
+}
+
+impl FileIdentity {
+    /// Whether `meta` still describes the same file generation.
+    ///
+    /// A journal written before the fine-grained fields existed carries
+    /// zeroes in all of them; a real file's `ctime` is never the epoch, so
+    /// that is the marker for coarse-only evidence. Everything captured with
+    /// the rich identity compares every field, including a whole-second
+    /// `mtime` whose nanosecond part happens to be zero.
+    #[must_use]
+    pub fn matches_metadata(&self, meta: &fs::Metadata) -> bool {
+        let coarse = self.dev == meta.dev()
+            && self.ino == meta.ino()
+            && self.size == meta.size()
+            && self.mtime == meta.mtime();
+        if self.ctime == 0 && self.ctime_nsec == 0 {
+            return coarse;
+        }
+        coarse
+            && self.mtime_nsec == meta.mtime_nsec()
+            && self.ctime == meta.ctime()
+            && self.ctime_nsec == meta.ctime_nsec()
+    }
+}
+
+/// Captures the full identity of an open file.
+fn identity_of(meta: &fs::Metadata) -> FileIdentity {
+    FileIdentity {
+        dev: meta.dev(),
+        ino: meta.ino(),
+        size: meta.size(),
+        mtime: meta.mtime(),
+        mtime_nsec: meta.mtime_nsec(),
+        ctime: meta.ctime(),
+        ctime_nsec: meta.ctime_nsec(),
+    }
 }
 
 /// One validated source, with what the plan needs to know about it.
@@ -221,6 +274,7 @@ struct SourceDir {
 
 impl SourceDir {
     /// Opens and validates the directory itself.
+    #[cfg(test)]
     fn open(path: &Path) -> Result<Self, String> {
         let fd = rustix::fs::open(
             path,
@@ -255,6 +309,30 @@ impl SourceDir {
         })
     }
 
+    /// Takes a duplicate of the descriptor discovery opened.
+    ///
+    /// The source pathname is checked separately ([`confirm_discovered_dir`]);
+    /// this object is the one discovery classified, so a pathname that was
+    /// re-pointed afterwards cannot substitute a different directory.
+    fn from_discovered(source: &DiscoveredSource) -> Result<Self, String> {
+        let file = source.dir_file.try_clone().map_err(|err| {
+            format!(
+                "{}: cannot use the discovered directory: {err}",
+                source.dir.display()
+            )
+        })?;
+        let meta = file
+            .metadata()
+            .map_err(|err| format!("{}: cannot stat: {err}", source.dir.display()))?;
+        if !meta.is_dir() {
+            return Err(format!("{}: is not a directory", source.dir.display()));
+        }
+        Ok(Self {
+            path: source.dir.clone(),
+            file,
+        })
+    }
+
     /// The discovery-time owner of the directory this descriptor names.
     fn owner_uid(&self) -> Result<u32, String> {
         self.file
@@ -273,25 +351,24 @@ impl SourceDir {
         rustix::fs::statat(&self.file, name, AtFlags::SYMLINK_NOFOLLOW).is_ok()
     }
 
-    /// The `(dev, ino, size, mtime)` of `name` right now, without following a
-    /// symlink.
+    /// The full identity of `name` right now, without following a symlink.
+    ///
+    /// The entry is opened relative to the held directory descriptor and
+    /// `fstat`ed, so the timestamps come from the same representation as
+    /// every other identity in the journal.
     fn identity_now(&self, name: &OsStr) -> Option<FileIdentity> {
-        rustix::fs::statat(&self.file, name, AtFlags::SYMLINK_NOFOLLOW)
-            .ok()
-            .map(|stat| {
-                // `st_dev` is `u64` on Linux but `i32` on Apple targets; the
-                // identity stays unsigned on every target.
-                #[cfg(target_vendor = "apple")]
-                let dev = u64::try_from(stat.st_dev).unwrap_or_default();
-                #[cfg(not(target_vendor = "apple"))]
-                let dev = stat.st_dev;
-                FileIdentity {
-                    dev,
-                    ino: stat.st_ino,
-                    size: stat.st_size.max(0).cast_unsigned(),
-                    mtime: stat.st_mtime.max(0),
-                }
-            })
+        let fd = rustix::fs::openat(
+            &self.file,
+            name,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::NONBLOCK
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .ok()?;
+        let file = File::from(fd);
+        file.metadata().ok().map(|meta| identity_of(&meta))
     }
 
     /// Opens one stream name relative to this directory, without following
@@ -388,14 +465,40 @@ impl ValidatedFile {
         Ok(Self {
             path,
             file,
-            identity: FileIdentity {
-                dev: meta.dev(),
-                ino: meta.ino(),
-                size: meta.size(),
-                mtime: meta.mtime(),
-            },
+            identity: identity_of(&meta),
         })
     }
+}
+
+/// Confirms the discovered pathname still names the object discovery opened.
+///
+/// The final component must not be a symlink, and the path must resolve to
+/// the same device and inode as the descriptor discovery retained. Checking
+/// the resolved object closes the substitution hole an ancestor symlink
+/// leaves: `O_NOFOLLOW` only protects the last component.
+fn confirm_discovered_dir(source: &DiscoveredSource) -> Result<(), String> {
+    let path = &source.dir;
+    let entry = fs::symlink_metadata(path)
+        .map_err(|err| format!("{}: cannot stat: {err}", path.display()))?;
+    if entry.file_type().is_symlink() {
+        return Err(format!(
+            "{}: is a symlink — refusing to use",
+            path.display()
+        ));
+    }
+    let resolved =
+        fs::metadata(path).map_err(|err| format!("{}: cannot stat: {err}", path.display()))?;
+    let held = source
+        .dir_file
+        .metadata()
+        .map_err(|err| format!("{}: cannot stat: {err}", path.display()))?;
+    if resolved.dev() != held.dev() || resolved.ino() != held.ino() {
+        return Err(format!(
+            "{}: resolves to a different directory than the one discovery opened — refusing to use",
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 /// Maps an `O_NOFOLLOW` open failure to the operator-facing rejection.
@@ -658,11 +761,13 @@ pub fn validate_and_scan(
         reason,
     };
 
-    // The directory is opened once, without following symlinks, and every
-    // stream below is opened relative to this descriptor. A directory
-    // substituted between discovery and this point is either a symlink
-    // (rejected by the open) or a different owner (rejected here).
-    let dir = SourceDir::open(&source.dir).map_err(reject)?;
+    // The directory must still be the object discovery opened: a pathname
+    // swapped for a symlink, or an ancestor re-pointed at another tree, is
+    // rejected before any stream is read. The retained descriptor is what the
+    // streams are opened against, so even a successful check cannot be raced
+    // into reading a different directory.
+    confirm_discovered_dir(source).map_err(reject)?;
+    let dir = SourceDir::from_discovered(source).map_err(reject)?;
     let current_uid = dir.owner_uid().map_err(reject)?;
     if current_uid != source.dir_uid {
         return Err(reject(format!(
@@ -1154,24 +1259,55 @@ where
 /// Streams every observability `JSONL` record of a source, main log then
 /// backups (#6605 phase 5).
 ///
+/// Each record is paired with its original line: the parsed form validates
+/// the record, while the line keeps number spellings the parser would fold.
+///
 /// Malformed lines are reported instead of aborting, exactly like the
 /// security-events recovery stream.
 ///
 /// # Errors
 ///
 /// Returns an error only when a held descriptor cannot be rewound.
-pub fn for_each_observability_jsonl_record<F>(scan: &JsonlScan, on_record: F) -> Result<(), String>
+pub fn for_each_observability_jsonl_record<F>(
+    scan: &JsonlScan,
+    mut on_record: F,
+) -> Result<(), String>
 where
-    F: FnMut(Result<asc_observability::ObservabilityRecord, String>),
+    F: FnMut(Result<(String, asc_observability::ObservabilityRecord), String>),
 {
-    for_each_jsonl_line(scan, on_record)
+    for_each_jsonl_parsed(
+        scan,
+        |line| {
+            serde_json::from_str::<asc_observability::ObservabilityRecord>(line)
+                .map(|record| (line.to_owned(), record))
+                .map_err(|err| err.to_string())
+        },
+        &mut on_record,
+    )
 }
 
 /// The line-walking core shared by both recovery streams, reading the held
 /// validated descriptors.
-fn for_each_jsonl_line<T, F>(scan: &JsonlScan, mut on_record: F) -> Result<(), String>
+fn for_each_jsonl_line<T, F>(scan: &JsonlScan, on_record: F) -> Result<(), String>
 where
     T: serde::de::DeserializeOwned,
+    F: FnMut(Result<T, String>),
+{
+    for_each_jsonl_parsed(
+        scan,
+        |line| serde_json::from_str(line).map_err(|err| err.to_string()),
+        on_record,
+    )
+}
+
+/// The line-walking core with an explicit line parser.
+fn for_each_jsonl_parsed<T, P, F>(
+    scan: &JsonlScan,
+    mut parse: P,
+    mut on_record: F,
+) -> Result<(), String>
+where
+    P: FnMut(&str) -> Result<T, String>,
     F: FnMut(Result<T, String>),
 {
     for stream in &scan.streams {
@@ -1196,7 +1332,7 @@ where
             if trimmed.is_empty() {
                 continue;
             }
-            match serde_json::from_str(trimmed) {
+            match parse(trimmed) {
                 Ok(record) => on_record(Ok(record)),
                 Err(err) => on_record(Err(format!("{}: {err}", stream.path.display()))),
             }

@@ -510,7 +510,10 @@ fn observability_import_is_idempotent_across_reruns_and_rolls_back_exactly() {
     let rollback = import::rollback(&destination, None, true).unwrap();
     assert_eq!(rollback.runs.len(), 2);
     assert_eq!(rollback.runs[0].observability_removed, 2);
-    assert!(observability_rows(&observability_destination).is_empty());
+    assert!(
+        observability_rows(&observability_destination).is_empty(),
+        "rollback must remove the imported observability rows"
+    );
     assert_eq!(
         sqlite_count(&destination, "security_events"),
         0,
@@ -1635,4 +1638,515 @@ fn a_fifo_observability_stream_is_rejected_without_blocking() {
         rejected[0].reason.contains("regular file"),
         "the rejection must name the type: {rejected:?}"
     );
+}
+
+// --- Review 6163189444: transaction-bound ownership, stable capture,
+// --- precision-preserving recovery ---
+
+/// Adds one row to an already-seeded v1 observability database and re-homes
+/// the streams to the fixture owner, keeping later force-scans valid.
+fn add_source_obs_row(dir: &Path, owner: u32, row: &ObsRow) {
+    let conn = Connection::open(dir.join("observability.db")).unwrap();
+    insert_obs_row(&conn, row);
+    drop(conn);
+    for entry in fs::read_dir(dir).unwrap().flatten() {
+        let path = entry.path();
+        chown(&path, Some(fixture_uid(owner)), None).unwrap();
+        make_old(&path);
+    }
+}
+
+/// A batch fsynced before its observability COMMIT is prepare evidence: the
+/// row a retry commits belongs to the retry, not to the crashed run.
+#[test]
+#[allow(clippy::too_many_lines)] // One crash-and-retry scenario; splitting would hide the flow.
+fn an_uncommitted_observability_batch_does_not_own_the_retry_s_row() {
+    let home = tempfile::tempdir().unwrap();
+    let destination = home.path().join("dest/security-events.db");
+    fs::create_dir_all(destination.parent().unwrap()).unwrap();
+    let observability_destination = home.path().join("dest/observability.db");
+
+    let now = current_epoch();
+    let source = home.path().join("a/.agent-sec-core");
+    seed_observability_source(
+        &source,
+        1001,
+        &[(
+            "before_agent_run",
+            now,
+            "s-1",
+            "r-1",
+            "{\"user_input\":\"kept\"}",
+            None,
+        )],
+        "",
+        false,
+    );
+    let options = discovery_for(&destination, std::slice::from_ref(&source));
+    import::apply(
+        &scan_all(&options),
+        &[],
+        &destination,
+        &apply_options(Some(30), Some(7), false),
+    )
+    .unwrap();
+    add_source_obs_row(
+        &source,
+        1001,
+        &(
+            "before_agent_run",
+            now,
+            "s-2",
+            "r-2",
+            "{\"user_input\":\"retry\"}",
+            None,
+        ),
+    );
+    let owner = u32::try_from(observability_rows(&observability_destination)[0].3).unwrap();
+
+    let journal_path = journal::journal_path(&destination);
+    let aborted = "uncommitted-obs-run";
+    let metrics = "{\"user_input\":\"retry\"}";
+    let observed_at = obs_iso_of(now);
+    let metadata = metadata_of("s-2", "r-2");
+    {
+        let mut run = journal::RunJournal::begin(
+            &journal_path,
+            aborted,
+            &iso_of(now),
+            &destination.display().to_string(),
+            None,
+            vec![],
+        )
+        .unwrap();
+        let conn = Connection::open(&observability_destination).unwrap();
+        conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        conn.execute(
+            "INSERT INTO observability_events (hook, observed_at, observed_at_epoch, \
+             session_id, run_id, metrics_json, metadata_json, call_id, tool_call_id, uid) \
+             VALUES ('before_agent_run', ?1, ?2, 's-2', 'r-2', ?3, ?4, NULL, NULL, ?5)",
+            rusqlite::params![observed_at, now, metrics, metadata, i64::from(owner)],
+        )
+        .unwrap();
+        let id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO migrator_observability_inserts (id, migration_run_id, owner_uid, \
+             hook, observed_at, observed_at_epoch, session_id, correlation_run_id, \
+             metrics_json, metadata_json, call_id, tool_call_id) \
+             VALUES (?1, ?2, ?3, 'before_agent_run', ?4, ?5, 's-2', 'r-2', ?6, ?7, NULL, NULL)",
+            rusqlite::params![
+                id,
+                aborted,
+                i64::from(owner),
+                observed_at,
+                now,
+                metrics,
+                metadata
+            ],
+        )
+        .unwrap();
+        run.observability_batch(&[journal::ObservabilityInsert {
+            id,
+            owner_uid: owner,
+            hook: "before_agent_run".to_owned(),
+            observed_at,
+            observed_at_epoch: now,
+            session_id: "s-2".to_owned(),
+            run_id: "r-2".to_owned(),
+            metrics_json: metrics.to_owned(),
+            metadata_json: metadata,
+            call_id: None,
+            tool_call_id: None,
+        }])
+        .unwrap();
+        conn.execute_batch("ROLLBACK").unwrap();
+    }
+
+    let retry = import::apply(
+        &scan_all(&options),
+        &[],
+        &destination,
+        &apply_options(Some(30), Some(7), false),
+    )
+    .unwrap();
+    assert_eq!(retry.totals.observability.imported, 1);
+
+    let verification = import::verify(&destination, Some(aborted)).unwrap();
+    assert_eq!(verification.runs[0].observability_present, 0);
+    assert!(!verification.runs[0].ok, "{verification:?}");
+
+    let rollback = import::rollback(&destination, Some(aborted), false).unwrap();
+    assert_eq!(rollback.runs[0].observability_removed, 0);
+    assert_eq!(observability_rows(&observability_destination).len(), 2);
+
+    let rollback = import::rollback(&destination, Some(&retry.run_id), false).unwrap();
+    assert_eq!(rollback.runs[0].observability_removed, 1);
+    assert_eq!(observability_rows(&observability_destination).len(), 1);
+}
+
+/// A pruned observability row re-inserted by a later run from the same source
+/// belongs to that later run; the earlier run's content predicate must not
+/// claim it.
+#[test]
+fn a_pruned_observability_row_reapplied_by_a_later_run_belongs_to_that_run() {
+    let home = tempfile::tempdir().unwrap();
+    let destination = home.path().join("dest/security-events.db");
+    fs::create_dir_all(destination.parent().unwrap()).unwrap();
+    let observability_destination = home.path().join("dest/observability.db");
+
+    let now = current_epoch();
+    let source = home.path().join("a/.agent-sec-core");
+    seed_observability_source(
+        &source,
+        1001,
+        &[(
+            "before_agent_run",
+            now,
+            "s-1",
+            "r-1",
+            "{\"user_input\":\"same\"}",
+            None,
+        )],
+        "",
+        false,
+    );
+    let options = discovery_for(&destination, std::slice::from_ref(&source));
+    let first = import::apply(
+        &scan_all(&options),
+        &[],
+        &destination,
+        &apply_options(Some(30), Some(7), false),
+    )
+    .unwrap();
+    assert_eq!(first.totals.observability.imported, 1);
+    let records = journal::load(&journal::journal_path(&destination)).unwrap();
+    let id = records[0].observability_inserts[0].id;
+
+    let conn = Connection::open(&observability_destination).unwrap();
+    conn.execute(
+        "DELETE FROM observability_events WHERE id = ?1",
+        rusqlite::params![id],
+    )
+    .unwrap();
+    drop(conn);
+
+    let second = import::apply(
+        &scan_all(&options),
+        &[],
+        &destination,
+        &apply_options(Some(30), Some(7), false),
+    )
+    .unwrap();
+    assert_eq!(second.totals.observability.imported, 1);
+
+    let rollback = import::rollback(&destination, Some(&first.run_id), false).unwrap();
+    assert_eq!(
+        rollback.runs[0].observability_removed, 0,
+        "the reinsert belongs to the later run"
+    );
+    assert_eq!(observability_rows(&observability_destination).len(), 1);
+
+    let rollback = import::rollback(&destination, Some(&second.run_id), false).unwrap();
+    assert_eq!(rollback.runs[0].observability_removed, 1);
+    assert!(
+        observability_rows(&observability_destination).is_empty(),
+        "rollback must remove the imported observability rows"
+    );
+}
+
+/// A rollback that commits its observability deletes but dies before its
+/// marker must not delete a row the next run committed.
+#[test]
+fn an_interrupted_observability_rollback_spares_a_later_run_s_row() {
+    let home = tempfile::tempdir().unwrap();
+    let destination = home.path().join("dest/security-events.db");
+    fs::create_dir_all(destination.parent().unwrap()).unwrap();
+    let observability_destination = home.path().join("dest/observability.db");
+
+    let now = current_epoch();
+    let source = home.path().join("a/.agent-sec-core");
+    seed_observability_source(
+        &source,
+        1001,
+        &[(
+            "before_agent_run",
+            now,
+            "s-1",
+            "r-1",
+            "{\"user_input\":\"same\"}",
+            None,
+        )],
+        "",
+        false,
+    );
+    let options = discovery_for(&destination, std::slice::from_ref(&source));
+    let first = import::apply(
+        &scan_all(&options),
+        &[],
+        &destination,
+        &apply_options(Some(30), Some(7), false),
+    )
+    .unwrap();
+    assert_eq!(first.totals.observability.imported, 1);
+    let records = journal::load(&journal::journal_path(&destination)).unwrap();
+    let id = records[0].observability_inserts[0].id;
+
+    let conn = Connection::open(&observability_destination).unwrap();
+    conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+    conn.execute(
+        "DELETE FROM observability_events WHERE id = ?1",
+        rusqlite::params![id],
+    )
+    .unwrap();
+    conn.execute(
+        "DELETE FROM migrator_observability_inserts WHERE migration_run_id = ?1",
+        rusqlite::params![first.run_id],
+    )
+    .unwrap();
+    conn.execute_batch("COMMIT").unwrap();
+    drop(conn);
+
+    let second = import::apply(
+        &scan_all(&options),
+        &[],
+        &destination,
+        &apply_options(Some(30), Some(7), false),
+    )
+    .unwrap();
+    assert_eq!(second.totals.observability.imported, 1);
+
+    let rollback = import::rollback(&destination, Some(&first.run_id), false).unwrap();
+    assert_eq!(rollback.runs[0].observability_removed, 0);
+    assert_eq!(observability_rows(&observability_destination).len(), 1);
+
+    let rollback = import::rollback(&destination, Some(&second.run_id), false).unwrap();
+    assert_eq!(rollback.runs[0].observability_removed, 1);
+    assert!(
+        observability_rows(&observability_destination).is_empty(),
+        "rollback must remove the imported observability rows"
+    );
+}
+
+/// Rewriting the WAL in place at the same length and restoring its `mtime`
+/// still changes `ctime`: the capture stamp must report the drift.
+#[test]
+fn a_same_size_wal_rewrite_reports_drift() {
+    use std::io::{Seek as _, SeekFrom, Write as _};
+
+    let home = tempfile::tempdir().unwrap();
+    let destination = home.path().join("dest/security-events.db");
+    fs::create_dir_all(destination.parent().unwrap()).unwrap();
+
+    let now = current_epoch();
+    let source = home.path().join("a/.agent-sec-core");
+    seed_observability_source(
+        &source,
+        1001,
+        &[(
+            "before_agent_run",
+            now,
+            "s-1",
+            "r-1",
+            "{\"user_input\":\"main\"}",
+            None,
+        )],
+        "",
+        false,
+    );
+    {
+        let conn = Connection::open(source.join("observability.db")).unwrap();
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
+        insert_obs_row(
+            &conn,
+            &(
+                "after_tool_call",
+                now,
+                "s-1",
+                "r-1",
+                "{\"user_input\":\"wal-only\"}",
+                None,
+            ),
+        );
+        std::mem::forget(conn);
+    }
+    let wal = source.join("observability.db-wal");
+    chown(&wal, Some(fixture_uid(1001)), None).unwrap();
+    make_old(&wal);
+    make_old(&source.join("observability.db"));
+
+    let options = discovery_for(&destination, std::slice::from_ref(&source));
+    import::apply(
+        &scan_all(&options),
+        &[],
+        &destination,
+        &apply_options(Some(30), Some(7), false),
+    )
+    .unwrap();
+    let verification = import::verify(&destination, None).unwrap();
+    assert_eq!(
+        verification.runs[0].sources[0].observability_sqlite_wal_unchanged,
+        Some(true),
+        "positive control"
+    );
+
+    let before = fs::metadata(&wal).unwrap();
+    let length = usize::try_from(before.size()).unwrap();
+    let overwrite = length.clamp(1, 32);
+    {
+        let mut file = fs::OpenOptions::new().write(true).open(&wal).unwrap();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        file.write_all(&vec![0u8; overwrite]).unwrap();
+        file.sync_all().unwrap();
+    }
+    let times = rustix::fs::Timestamps {
+        last_access: rustix::fs::Timespec {
+            tv_sec: before.atime(),
+            tv_nsec: before.atime_nsec(),
+        },
+        last_modification: rustix::fs::Timespec {
+            tv_sec: before.mtime(),
+            tv_nsec: before.mtime_nsec(),
+        },
+    };
+    rustix::fs::utimensat(rustix::fs::CWD, &wal, &times, rustix::fs::AtFlags::empty()).unwrap();
+    let after = fs::metadata(&wal).unwrap();
+    assert_eq!(
+        (after.size(), after.mtime(), after.mtime_nsec(), after.ino()),
+        (
+            before.size(),
+            before.mtime(),
+            before.mtime_nsec(),
+            before.ino()
+        ),
+        "the fixture must only move ctime"
+    );
+
+    let verification = import::verify(&destination, None).unwrap();
+    assert_eq!(
+        verification.runs[0].sources[0].observability_sqlite_wal_unchanged,
+        Some(false),
+        "a same-size WAL rewrite with a restored mtime must report drift: {:?}",
+        verification.runs[0].sources
+    );
+}
+
+/// Adjacent integers above `u64` are distinct V1 data: deduplication across
+/// the `SQLite` stream, cross-run matching and `JSONL` recovery must all keep
+/// them apart instead of folding both into one `f64`.
+#[test]
+fn out_of_range_integer_metrics_stay_distinct_and_recover_exactly() {
+    let home = tempfile::tempdir().unwrap();
+    let destination = home.path().join("dest/security-events.db");
+    fs::create_dir_all(destination.parent().unwrap()).unwrap();
+    let observability_destination = home.path().join("dest/observability.db");
+
+    let now = current_epoch();
+    let low = "{\"user_input\":18446744073709551616}";
+    let high = "{\"user_input\":18446744073709551617}";
+    let jsonl = format!(
+        "{{\"hook\":\"before_agent_run\",\"observedAt\":\"{}\",\"metadata\":\
+         {{\"sessionId\":\"s-1\",\"runId\":\"r-1\"}},\"metrics\":{{ \"user_input\" : \
+         18446744073709551616 }}}}\n\
+         {{\"hook\":\"before_agent_run\",\"observedAt\":\"{}\",\"metadata\":\
+         {{\"sessionId\":\"s-2\",\"runId\":\"r-2\"}},\"metrics\":{{ \"user_input\" : \
+         18446744073709551617 }}}}\n",
+        iso_of(now),
+        iso_of(now),
+    );
+    let source = home.path().join("a/.agent-sec-core");
+    seed_observability_source(
+        &source,
+        1001,
+        &[
+            ("before_agent_run", now, "s-1", "r-1", low, None),
+            ("before_agent_run", now, "s-2", "r-2", high, None),
+        ],
+        &jsonl,
+        false,
+    );
+
+    let options = discovery_for(&destination, std::slice::from_ref(&source));
+    let first = import::apply(
+        &scan_all(&options),
+        &[],
+        &destination,
+        &apply_options(Some(30), Some(7), false),
+    )
+    .unwrap();
+    assert_eq!(
+        first.totals.observability.imported, 2,
+        "both out-of-range payloads are distinct"
+    );
+    let conn = Connection::open(&observability_destination).unwrap();
+    let stored: Vec<String> = conn
+        .prepare("SELECT metrics_json FROM observability_events ORDER BY id")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(stored, [low, high]);
+
+    // Recovery's copies spell the numbers differently (spacing) but carry
+    // the same integers: both must match, not insert folded duplicates.
+    let second = import::apply(
+        &scan_all(&options),
+        &[],
+        &destination,
+        &apply_options(Some(30), Some(7), true),
+    )
+    .unwrap();
+    assert_eq!(second.totals.observability.imported, 0);
+    assert_eq!(second.totals.observability.duplicates_existing, 2);
+    assert_eq!(observability_rows(&observability_destination).len(), 2);
+
+    let third = import::apply(
+        &scan_all(&options),
+        &[],
+        &destination,
+        &apply_options(Some(30), Some(7), true),
+    )
+    .unwrap();
+    assert_eq!(third.totals.observability.imported, 0);
+    assert_eq!(third.totals.observability.duplicates_existing, 2);
+}
+
+/// A `JSONL`-only event with out-of-range integers keeps its exact spelling
+/// in the destination, so nothing is lost when the `SQLite` row is gone.
+#[test]
+fn recovered_out_of_range_integers_keep_their_spelling() {
+    let home = tempfile::tempdir().unwrap();
+    let destination = home.path().join("dest/security-events.db");
+    fs::create_dir_all(destination.parent().unwrap()).unwrap();
+    let observability_destination = home.path().join("dest/observability.db");
+
+    let now = current_epoch();
+    let jsonl = format!(
+        "{{\"hook\":\"before_agent_run\",\"observedAt\":\"{}\",\"metadata\":\
+         {{\"sessionId\":\"s-1\",\"runId\":\"r-1\"}},\"metrics\":{{\"user_input\":\
+         18446744073709551616}}}}\n",
+        iso_of(now),
+    );
+    let source = home.path().join("a/.agent-sec-core");
+    seed_observability_source(&source, 1001, &[], &jsonl, false);
+
+    let options = discovery_for(&destination, std::slice::from_ref(&source));
+    let report = import::apply(
+        &scan_all(&options),
+        &[],
+        &destination,
+        &apply_options(Some(30), Some(7), true),
+    )
+    .unwrap();
+    assert_eq!(report.totals.observability.imported, 1);
+    let conn = Connection::open(&observability_destination).unwrap();
+    let stored: String = conn
+        .query_row("SELECT metrics_json FROM observability_events", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(stored, "{\"user_input\":18446744073709551616}");
 }

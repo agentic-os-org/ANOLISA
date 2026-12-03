@@ -6,23 +6,30 @@
 //! daemon and v1 converge to. It is created `0600` in the destination's `0700`
 //! directory.
 //!
-//! Provenance is written ahead of the destination commits it describes: a
-//! `begin` line is durable before the first insert, each committed batch adds
-//! a `security_batch` / `observability_batch` line that is fsynced **while
-//! the destination transaction is still open**, and a final `end` line closes
-//! the run. A crashed or failed run therefore leaves exactly the rows it
-//! proved it inserted — never rows it merely found already present — and can
-//! still be rolled back. Rollback marks runs with further append-only
-//! `rollback` lines instead of rewriting the file, so no crash can truncate
-//! unrelated evidence.
+//! A `begin` line is durable before the first insert, each committed batch
+//! adds a `security_batch` / `observability_batch` line that is fsynced
+//! **while the destination transaction is still open**, and a final `end`
+//! line closes the run. Those lines are *prepare* evidence: the authority for
+//! ownership is the provenance table the same transaction writes into the
+//! destination, so rows are owned only if the commit that inserted them
+//! succeeded. A rolled-back transaction leaves provenance for no row, and a
+//! crashed run's committed batches stay owned by it. Rollback marks runs with
+//! further append-only `rollback` lines instead of rewriting the file, so no
+//! crash can truncate unrelated evidence.
+//!
+//! Journals written before transaction-bound provenance existed have no
+//! `transactional` marker and only id lists. Their ownership cannot be proven,
+//! so `verify` reports them as unverified and `rollback` refuses to delete
+//! rows from them.
 //!
 //! All mutating commands serialize on an exclusive `flock` of the journal
 //! (see [`RunJournal`] and [`JournalLock`]); the lock is released when the
-//! handle drops.
+//! handle drops. A writer repairs a torn final append under that lock before
+//! adding its own lines or deleting destination rows.
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::{Read as _, Write as _};
+use std::io::{Read as _, Seek as _, Write as _};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -52,7 +59,7 @@ pub struct EventInsert {
 /// plain rowid alias, so a pruned-and-reused id can later point at unrelated
 /// content. Every field the row was inserted with is recorded here and used
 /// to bind verification and deletion to the exact row (#6605 phase 5).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ObservabilityInsert {
     /// Destination row id at insert time.
     pub id: i64,
@@ -62,6 +69,12 @@ pub struct ObservabilityInsert {
     pub hook: String,
     /// Wire-format observation timestamp.
     pub observed_at: String,
+    /// Observation timestamp as epoch seconds, exactly as inserted.
+    ///
+    /// Absent (0.0) in journals written before it was recorded; those runs
+    /// are never trusted for ownership (see [`RunRecord::transactional`]).
+    #[serde(default)]
+    pub observed_at_epoch: f64,
     /// Session correlation.
     pub session_id: String,
     /// Run correlation.
@@ -85,6 +98,7 @@ impl ObservabilityInsert {
             owner_uid,
             hook: row.hook.clone(),
             observed_at: row.observed_at.clone(),
+            observed_at_epoch: row.observed_at_epoch,
             session_id: row.session_id.clone(),
             run_id: row.run_id.clone(),
             metrics_json: row.metrics_json.clone(),
@@ -137,6 +151,15 @@ pub struct RunRecord {
     /// interrupted run whose committed batches are still owned by it.
     #[serde(default = "default_true")]
     pub complete: bool,
+    /// Whether ownership is transaction-bound in the destination database.
+    ///
+    /// `true` means the destination carries a provenance row for every insert
+    /// the run committed, written in the same transaction as the row itself.
+    /// `false` marks a journal written before that existed; its id lists are
+    /// not proof that the run inserted anything, so it must not drive
+    /// destructive rollback.
+    #[serde(default)]
+    pub transactional: bool,
 }
 
 /// Per-source evidence inside a run record.
@@ -269,6 +292,10 @@ enum Line {
         destination: String,
         retention_days: Option<u32>,
         sources: Vec<RunSource>,
+        /// See [`RunRecord::transactional`]; defaulted so pre-provenance
+        /// journals still parse.
+        #[serde(default)]
+        transactional: bool,
     },
     /// A destination transaction committed these inserted event rows.
     SecurityBatch {
@@ -318,6 +345,15 @@ pub fn load(path: &Path) -> Result<Vec<RunRecord>, crate::MigratorError> {
     let mut content = String::new();
     file.read_to_string(&mut content)
         .map_err(|err| journal_error(err.to_string()))?;
+    parse_records(&content).map_err(journal_error)
+}
+
+/// Parses a whole journal body into assembled runs.
+///
+/// A malformed final line without a trailing newline is a torn append and is
+/// ignored; any other malformed line is corruption. The error string is the
+/// diagnostic, without the file path.
+fn parse_records(content: &str) -> Result<Vec<RunRecord>, String> {
     let ends_with_newline = content.ends_with('\n');
     let lines: Vec<&str> = content.lines().collect();
     let last_index = lines.len().saturating_sub(1);
@@ -338,18 +374,18 @@ pub fn load(path: &Path) -> Result<Vec<RunRecord>, crate::MigratorError> {
                 if index == last_index && !ends_with_newline {
                     continue;
                 }
-                return Err(journal_error(format!("line {}: {err}", index + 1)));
+                return Err(format!("line {}: {err}", index + 1));
             }
         };
         if value.get("kind").is_none() {
             let record: RunRecord = serde_json::from_value(value)
-                .map_err(|err| journal_error(format!("line {}: {err}", index + 1)))?;
+                .map_err(|err| format!("line {}: {err}", index + 1))?;
             by_id.insert(record.run_id.clone(), records.len());
             records.push(record);
             continue;
         }
-        let line: Line = serde_json::from_value(value)
-            .map_err(|err| journal_error(format!("line {}: {err}", index + 1)))?;
+        let line: Line =
+            serde_json::from_value(value).map_err(|err| format!("line {}: {err}", index + 1))?;
         match line {
             Line::Begin {
                 run_id,
@@ -357,12 +393,10 @@ pub fn load(path: &Path) -> Result<Vec<RunRecord>, crate::MigratorError> {
                 destination,
                 retention_days,
                 sources,
+                transactional,
             } => {
                 if by_id.contains_key(&run_id) {
-                    return Err(journal_error(format!(
-                        "line {}: run '{run_id}' begun twice",
-                        index + 1
-                    )));
+                    return Err(format!("line {}: run '{run_id}' begun twice", index + 1));
                 }
                 by_id.insert(run_id.clone(), records.len());
                 records.push(RunRecord {
@@ -380,6 +414,7 @@ pub fn load(path: &Path) -> Result<Vec<RunRecord>, crate::MigratorError> {
                     rolled_back: false,
                     rolled_back_at: None,
                     complete: false,
+                    transactional,
                 });
             }
             Line::SecurityBatch { run_id, events } => {
@@ -417,14 +452,49 @@ fn record_mut<'a>(
     by_id: &HashMap<String, usize>,
     run_id: &str,
     index: usize,
-) -> Result<&'a mut RunRecord, crate::MigratorError> {
+) -> Result<&'a mut RunRecord, String> {
     let Some(position) = by_id.get(run_id) else {
-        return Err(crate::MigratorError::Journal {
-            path: String::new(),
-            reason: format!("line {}: run '{run_id}' was never begun", index + 1),
-        });
+        return Err(format!(
+            "line {}: run '{run_id}' was never begun",
+            index + 1
+        ));
     };
     Ok(&mut records[*position])
+}
+
+/// Repairs the framing of a torn final append under a held write lock.
+///
+/// A crash mid-`write_all` can leave a partial line without its trailing
+/// newline. If the bytes form a complete record, only the newline is missing
+/// and it is restored; otherwise the incomplete tail is truncated to the last
+/// complete line. Interior corruption is never repaired: it is returned as an
+/// error before anything is appended or deleted.
+fn repair_tail(file: &mut fs::File, path: &Path) -> Result<(), crate::MigratorError> {
+    let journal_error = |reason: String| crate::MigratorError::Journal {
+        path: path.display().to_string(),
+        reason,
+    };
+    file.seek(std::io::SeekFrom::Start(0))?;
+    let mut content = String::new();
+    file.read_to_string(&mut content)
+        .map_err(|err| journal_error(err.to_string()))?;
+    if content.is_empty() || content.ends_with('\n') {
+        parse_records(&content).map_err(journal_error)?;
+        return Ok(());
+    }
+    let complete_len = content.rfind('\n').map_or(0, |index| index + 1);
+    let (complete, tail) = content.split_at(complete_len);
+    parse_records(complete).map_err(journal_error)?;
+    // Only a tail that makes the journal load as a whole is a complete record
+    // whose terminator was lost; any other tail is an interrupted append.
+    let terminated = format!("{complete}{tail}\n");
+    if !tail.trim().is_empty() && parse_records(&terminated).is_ok() {
+        file.write_all(b"\n")?;
+    } else {
+        file.set_len(complete_len as u64)?;
+    }
+    file.sync_data()?;
+    Ok(())
 }
 
 /// The writer side of one apply run's journal.
@@ -459,7 +529,7 @@ impl RunJournal {
         sources: Vec<RunSource>,
     ) -> Result<Self, crate::MigratorError> {
         let fresh = fs::symlink_metadata(path).is_err();
-        let file = match open_no_follow(path, OFlags::WRONLY | OFlags::CREATE | OFlags::APPEND)? {
+        let mut file = match open_no_follow(path, OFlags::RDWR | OFlags::CREATE | OFlags::APPEND)? {
             Opened::File(file) => file,
             Opened::Missing => unreachable!("O_CREAT always yields a file"),
         };
@@ -468,6 +538,9 @@ impl RunJournal {
             sync_parent_dir(path);
         }
         lock(&file, path, FlockOperation::NonBlockingLockExclusive)?;
+        // Repair a torn final append left by a crashed writer before this
+        // run's own lines (and later deletion) build on the file.
+        repair_tail(&mut file, path)?;
         let mut journal = Self {
             path: path.to_path_buf(),
             file,
@@ -479,8 +552,15 @@ impl RunJournal {
             destination: destination.to_owned(),
             retention_days,
             sources,
+            transactional: true,
         })?;
         Ok(journal)
+    }
+
+    /// The id of the run this journal is recording.
+    #[must_use]
+    pub fn run_id(&self) -> &str {
+        &self.run_id
     }
 
     /// Records event rows a destination transaction is about to commit.
@@ -578,11 +658,18 @@ impl JournalLock {
     ///
     /// Fails when the journal cannot be opened or is locked.
     pub fn acquire_write(path: &Path) -> Result<Option<Self>, crate::MigratorError> {
-        Self::acquire(
+        let Some(mut lock) = Self::acquire(
             path,
             OFlags::RDWR | OFlags::APPEND,
             FlockOperation::NonBlockingLockExclusive,
-        )
+        )?
+        else {
+            return Ok(None);
+        };
+        // A writer must not append markers to, or delete rows recorded by, a
+        // journal whose last line is torn: repair the framing first.
+        repair_tail(&mut lock.file, path)?;
+        Ok(Some(lock))
     }
 
     fn acquire(
@@ -764,6 +851,7 @@ mod tests {
             owner_uid: 1001,
             hook: "h".to_owned(),
             observed_at: "2026-10-08T00:00:00Z".to_owned(),
+            observed_at_epoch: 0.0,
             session_id: "s".to_owned(),
             run_id: "r".to_owned(),
             metrics_json: "{}".to_owned(),
@@ -916,8 +1004,14 @@ mod tests {
         assert_eq!(records.len(), 1);
         assert!(records[0].complete);
         assert_eq!(records[0].imported_event_ids, ["e1"]);
-        assert!(records[0].event_inserts.is_empty());
-        assert!(records[0].imported_observability_rowids.is_empty());
+        assert!(
+            records[0].event_inserts.is_empty(),
+            "the legacy line has no batch evidence"
+        );
+        assert!(
+            records[0].imported_observability_rowids.is_empty(),
+            "the legacy line names no observability rows"
+        );
         assert!(records[0].sources[0].observability.is_none());
         assert_eq!(records[0].totals.observability.imported, 0);
     }
@@ -959,5 +1053,86 @@ mod tests {
         content.push('\n');
         fs::write(&path, &content).unwrap();
         assert!(load(&path).is_err());
+    }
+
+    /// A torn final append must not swallow the next run: `begin` repairs the
+    /// boundary before it appends, so the ignored tail never becomes an
+    /// interior malformed line.
+    #[test]
+    fn a_torn_tail_is_truncated_before_the_next_begin() {
+        let (_temp, path) = temp_journal();
+        let mut journal = begin(&path, "r1");
+        journal
+            .finish("2026-10-08T00:00:09Z", vec![], &RunTotals::default())
+            .unwrap();
+        drop(journal);
+
+        let mut content = fs::read_to_string(&path).unwrap();
+        content.push_str(r#"{"kind":"security_batch","run_id":"r1","events":[{"event_id":"x"#);
+        fs::write(&path, &content).unwrap();
+
+        let mut journal = begin(&path, "r2");
+        journal.security_batch(&[event("e2")]).unwrap();
+        journal
+            .finish("2026-10-08T00:00:19Z", vec![], &RunTotals::default())
+            .unwrap();
+        drop(journal);
+
+        let records = load(&path).unwrap();
+        assert_eq!(records.len(), 2, "both runs remain loadable");
+        assert!(records[0].complete && records[1].complete);
+        assert_eq!(records[1].event_inserts, [event("e2")]);
+    }
+
+    /// A complete record that only lost its trailing newline is completed,
+    /// not discarded: the evidence it carries is preserved.
+    #[test]
+    fn a_complete_tail_missing_its_newline_keeps_its_evidence() {
+        let (_temp, path) = temp_journal();
+        let mut journal = begin(&path, "r1");
+        journal.security_batch(&[event("e1")]).unwrap();
+        journal
+            .finish("2026-10-08T00:00:09Z", vec![], &RunTotals::default())
+            .unwrap();
+        drop(journal);
+
+        let content = fs::read_to_string(&path).unwrap();
+        fs::write(&path, content.trim_end_matches('\n')).unwrap();
+        assert!(
+            load(&path).unwrap()[0].complete,
+            "a torn tail still loads as before"
+        );
+
+        let journal = begin(&path, "r2");
+        drop(journal);
+
+        let records = load(&path).unwrap();
+        assert_eq!(records.len(), 2);
+        assert!(records[0].complete, "the unterminated record kept its end");
+        assert_eq!(records[0].event_inserts, [event("e1")]);
+        assert_eq!(records[1].run_id, "r2");
+    }
+
+    /// Rollback repairs the boundary before appending its marker, so a torn
+    /// tail cannot break the record it is about to write.
+    #[test]
+    fn a_torn_tail_is_repaired_before_a_rollback_marker() {
+        let (_temp, path) = temp_journal();
+        let mut journal = begin(&path, "r1");
+        journal.security_batch(&[event("e1")]).unwrap();
+        drop(journal);
+
+        let mut content = fs::read_to_string(&path).unwrap();
+        content.push_str(r#"{"kind":"observability_batch","run_id":"r1","ro"#);
+        fs::write(&path, &content).unwrap();
+
+        let mut lock = JournalLock::acquire_write(&path).unwrap().unwrap();
+        lock.append_rollback("r1", "2026-10-08T00:00:09Z").unwrap();
+        drop(lock);
+
+        let records = load(&path).unwrap();
+        assert_eq!(records.len(), 1);
+        assert!(records[0].rolled_back);
+        assert_eq!(records[0].event_inserts, [event("e1")]);
     }
 }

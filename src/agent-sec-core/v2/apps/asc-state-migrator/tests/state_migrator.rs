@@ -211,6 +211,61 @@ fn destination_row_uids(destination: &Path) -> Vec<(String, i64)> {
         .unwrap()
 }
 
+/// Adds one row to an already-seeded v1 database and re-homes the streams to
+/// the fixture owner, keeping later force-scans valid.
+fn add_source_row(dir: &Path, owner: u32, id: &str, epoch: f64) {
+    let uid = fixture_uid(owner);
+    let conn = Connection::open(dir.join("security-events.db")).unwrap();
+    insert_source_row(&conn, id, epoch, i64::from(uid));
+    drop(conn);
+    for entry in fs::read_dir(dir).unwrap().flatten() {
+        let path = entry.path();
+        chown(&path, Some(uid), None).unwrap();
+        make_old(&path);
+    }
+}
+
+/// Appends one pre-provenance run record, the format journals written before
+/// tagged lines and provenance existed used.
+fn append_legacy_record(destination: &Path, run_id: &str, event_id: &str) {
+    let iso = iso_of(current_epoch());
+    let record = serde_json::json!({
+        "run_id": run_id,
+        "started_at": iso,
+        "finished_at": iso,
+        "destination": destination.display().to_string(),
+        "retention_days": null,
+        "sources": [],
+        "totals": {
+            "imported": 1,
+            "duplicates_existing": 0,
+            "duplicates_cross_source": 0,
+            "retention_skipped": 0,
+            "uid_conflicts": 0,
+            "malformed_jsonl": 0
+        },
+        "imported_event_ids": [event_id],
+        "rolled_back": false,
+        "rolled_back_at": null
+    });
+    let path = journal::journal_path(destination);
+    let mut content = fs::read_to_string(&path).unwrap_or_default();
+    content.push_str(&serde_json::to_string(&record).unwrap());
+    content.push('\n');
+    fs::write(&path, content).unwrap();
+}
+
+/// Appends an unfinished (no trailing newline) batch line, the shape a crash
+/// mid-append leaves.
+fn append_torn_tail(destination: &Path, run_id: &str) {
+    let path = journal::journal_path(destination);
+    let mut content = fs::read_to_string(&path).unwrap();
+    content.push_str(r#"{"kind":"security_batch","run_id":""#);
+    content.push_str(run_id);
+    content.push_str(r#""events":[{"event_id":"x"#);
+    fs::write(&path, content).unwrap();
+}
+
 #[test]
 fn apply_imports_under_the_verified_owner_and_journals_the_run() {
     // This scenario needs two distinct owning uids, which only root can
@@ -435,7 +490,7 @@ fn recent_source_writes_are_refused_without_force() {
     let options = discovery_for(&destination, &[source]);
     let (scans, rejected, _) = import::scan_sources(&options, false, 300, current_epoch(), true);
     assert!(scans.is_empty());
-    assert!(rejected.len() == 1);
+    assert_eq!(rejected.len(), 1);
     assert!(
         rejected[0].reason.contains("--force"),
         "the remedy must be in the message: {}",
@@ -585,7 +640,10 @@ fn rollback_is_exact_once_per_run_and_reports_unknown_ids() {
     assert_eq!(destination_row_uids(&destination).len(), 1);
 
     import::rollback(&destination, Some(&report.run_id), false).unwrap();
-    assert!(destination_row_uids(&destination).is_empty());
+    assert!(
+        destination_row_uids(&destination).is_empty(),
+        "rollback must leave no rows behind"
+    );
 
     match import::rollback(&destination, Some(&report.run_id), false) {
         Err(MigratorError::AlreadyRolledBack(id)) => assert_eq!(id, report.run_id),
@@ -1445,7 +1503,10 @@ fn rollback_only_removes_rows_the_run_inserted() {
     .unwrap();
     assert_eq!(third.totals.imported, 0);
     let records = journal::load(&journal::journal_path(&destination)).unwrap();
-    assert!(records[2].event_inserts.is_empty());
+    assert!(
+        records[2].event_inserts.is_empty(),
+        "the no-op run claims no inserts"
+    );
 
     let rollback = import::rollback(&destination, Some(&third.run_id), false).unwrap();
     assert_eq!(
@@ -1468,7 +1529,10 @@ fn rollback_only_removes_rows_the_run_inserted() {
 
     let rollback = import::rollback(&destination, Some(&first.run_id), false).unwrap();
     assert_eq!(rollback.runs[0].removed, 1);
-    assert!(destination_row_uids(&destination).is_empty());
+    assert!(
+        destination_row_uids(&destination).is_empty(),
+        "every imported row is gone"
+    );
 }
 
 /// A run interrupted after a committed batch (no `end` line) still owns the
@@ -1493,9 +1557,10 @@ fn an_interrupted_run_keeps_and_rolls_back_its_journaled_batches() {
     .unwrap();
     let owner = u32::try_from(destination_row_uids(&destination)[0].1).unwrap();
 
-    // Simulate the crash window: one destination transaction commits with
-    // its `security_batch` line written and fsynced inside that transaction,
-    // then the process dies before the `end` line.
+    // Simulate the crash window: one destination transaction writes its row
+    // and its transaction-bound provenance, fsyncs the matching
+    // `security_batch` line inside that transaction, commits, and dies before
+    // the `end` line.
     let journal_path = journal::journal_path(&destination);
     let aborted = "aborted-run";
     {
@@ -1511,6 +1576,12 @@ fn an_interrupted_run_keeps_and_rolls_back_its_journaled_batches() {
         let conn = Connection::open(&destination).unwrap();
         conn.execute_batch("BEGIN IMMEDIATE").unwrap();
         insert_source_row(&conn, "crash-row", now, i64::from(owner));
+        conn.execute(
+            "INSERT INTO migrator_event_inserts (event_id, migration_run_id, owner_uid) \
+             VALUES (?1, ?2, ?3)",
+            rusqlite::params!["crash-row", aborted, i64::from(owner)],
+        )
+        .unwrap();
         run.security_batch(&[journal::EventInsert {
             event_id: "crash-row".to_owned(),
             owner_uid: owner,
@@ -1535,6 +1606,458 @@ fn an_interrupted_run_keeps_and_rolls_back_its_journaled_batches() {
         .map(|(id, _)| id)
         .collect();
     assert_eq!(ids, ["kept"], "only the interrupted run's row was removed");
+}
+
+/// A batch fsynced before its destination COMMIT is prepare evidence, not
+/// ownership: when that transaction rolls back, the row a retry later commits
+/// belongs to the retry.
+#[test]
+fn a_pre_commit_interruption_does_not_own_the_row_a_retry_commits() {
+    let home = tempfile::tempdir().unwrap();
+    let destination = home.path().join("dest/security-events.db");
+    fs::create_dir_all(destination.parent().unwrap()).unwrap();
+
+    let now = current_epoch();
+    let source = home.path().join("a/.agent-sec-core");
+    seed_source(&source, 1001, &[("kept", now, 1001)], &[], false);
+    let options = discovery_for(&destination, std::slice::from_ref(&source));
+    import::apply(
+        &scan_all(&options),
+        &[],
+        &destination,
+        &apply_options(Some(30)),
+    )
+    .unwrap();
+    let owner = u32::try_from(destination_row_uids(&destination)[0].1).unwrap();
+    add_source_row(&source, 1001, "retry", now);
+
+    // The crashed run writes its row, provenance and journal line inside one
+    // transaction, then the transaction rolls back.
+    let journal_path = journal::journal_path(&destination);
+    let aborted = "uncommitted-run";
+    {
+        let mut run = journal::RunJournal::begin(
+            &journal_path,
+            aborted,
+            &iso_of(now),
+            &destination.display().to_string(),
+            None,
+            vec![],
+        )
+        .unwrap();
+        let conn = Connection::open(&destination).unwrap();
+        conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        insert_source_row(&conn, "retry", now, i64::from(owner));
+        conn.execute(
+            "INSERT INTO migrator_event_inserts (event_id, migration_run_id, owner_uid) \
+             VALUES (?1, ?2, ?3)",
+            rusqlite::params!["retry", aborted, i64::from(owner)],
+        )
+        .unwrap();
+        run.security_batch(&[journal::EventInsert {
+            event_id: "retry".to_owned(),
+            owner_uid: owner,
+        }])
+        .unwrap();
+        conn.execute_batch("ROLLBACK").unwrap();
+    }
+
+    let retry = import::apply(
+        &scan_all(&options),
+        &[],
+        &destination,
+        &apply_options(Some(30)),
+    )
+    .unwrap();
+    assert_eq!(retry.totals.imported, 1, "the retry commits the row");
+
+    let verification = import::verify(&destination, Some(aborted)).unwrap();
+    assert_eq!(
+        verification.runs[0].present, 0,
+        "an uncommitted batch owns nothing"
+    );
+    assert!(!verification.runs[0].ok, "{verification:?}");
+
+    let rollback = import::rollback(&destination, Some(aborted), false).unwrap();
+    assert_eq!(rollback.runs[0].removed, 0);
+    let ids: Vec<String> = destination_row_uids(&destination)
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(
+        ids,
+        ["kept", "retry"],
+        "the retry's committed row survives the crashed run's rollback"
+    );
+
+    let verification = import::verify(&destination, Some(&retry.run_id)).unwrap();
+    assert!(verification.runs[0].ok, "{verification:?}");
+    let rollback = import::rollback(&destination, Some(&retry.run_id), false).unwrap();
+    assert_eq!(rollback.runs[0].removed, 1);
+}
+
+/// A destination row pruned after run A, then re-inserted from unchanged
+/// source by run B, belongs to B: rolling A back must not delete it even
+/// though A's recorded content still matches.
+#[test]
+fn a_pruned_row_reapplied_by_a_later_run_belongs_to_that_run() {
+    let home = tempfile::tempdir().unwrap();
+    let destination = home.path().join("dest/security-events.db");
+    fs::create_dir_all(destination.parent().unwrap()).unwrap();
+
+    let now = current_epoch();
+    let source = home.path().join("a/.agent-sec-core");
+    seed_source(&source, 1001, &[("recycled", now, 1001)], &[], false);
+    let options = discovery_for(&destination, std::slice::from_ref(&source));
+    let first = import::apply(
+        &scan_all(&options),
+        &[],
+        &destination,
+        &apply_options(Some(30)),
+    )
+    .unwrap();
+    assert_eq!(first.totals.imported, 1);
+
+    // Retention-style prune: the event row goes, the provenance evidence
+    // stays behind until the reinsert overwrites it.
+    let conn = Connection::open(&destination).unwrap();
+    conn.execute(
+        "DELETE FROM security_events WHERE event_id = 'recycled'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    let second = import::apply(
+        &scan_all(&options),
+        &[],
+        &destination,
+        &apply_options(Some(30)),
+    )
+    .unwrap();
+    assert_eq!(second.totals.imported, 1, "the pruned id is free again");
+
+    let rollback = import::rollback(&destination, Some(&first.run_id), false).unwrap();
+    assert_eq!(
+        rollback.runs[0].removed, 0,
+        "the reinsert belongs to the later run"
+    );
+    assert_eq!(destination_row_uids(&destination).len(), 1);
+
+    let rollback = import::rollback(&destination, Some(&second.run_id), false).unwrap();
+    assert_eq!(rollback.runs[0].removed, 1);
+}
+
+/// A rollback that commits its deletes but dies before its marker must not
+/// delete the row a later run committed in between.
+#[test]
+fn an_interrupted_rollback_does_not_delete_a_later_run_s_row() {
+    let home = tempfile::tempdir().unwrap();
+    let destination = home.path().join("dest/security-events.db");
+    fs::create_dir_all(destination.parent().unwrap()).unwrap();
+
+    let now = current_epoch();
+    let source = home.path().join("a/.agent-sec-core");
+    seed_source(&source, 1001, &[("committed", now, 1001)], &[], false);
+    let options = discovery_for(&destination, std::slice::from_ref(&source));
+    let first = import::apply(
+        &scan_all(&options),
+        &[],
+        &destination,
+        &apply_options(Some(30)),
+    )
+    .unwrap();
+    assert_eq!(first.totals.imported, 1);
+
+    // The interrupted rollback's transaction: rows and provenance go, the
+    // journal marker never lands.
+    let conn = Connection::open(&destination).unwrap();
+    conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+    conn.execute(
+        "DELETE FROM security_events WHERE event_id = 'committed'",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "DELETE FROM migrator_event_inserts WHERE migration_run_id = ?1",
+        rusqlite::params![first.run_id],
+    )
+    .unwrap();
+    conn.execute_batch("COMMIT").unwrap();
+    drop(conn);
+
+    let second = import::apply(
+        &scan_all(&options),
+        &[],
+        &destination,
+        &apply_options(Some(30)),
+    )
+    .unwrap();
+    assert_eq!(second.totals.imported, 1);
+
+    let rollback = import::rollback(&destination, Some(&first.run_id), false).unwrap();
+    assert_eq!(
+        rollback.runs[0].removed, 0,
+        "retrying the interrupted rollback removes nothing"
+    );
+    assert_eq!(
+        destination_row_uids(&destination),
+        vec![("committed".to_owned(), i64::from(fixture_uid(1001)))],
+        "the later run's row survives"
+    );
+
+    let rollback = import::rollback(&destination, Some(&second.run_id), false).unwrap();
+    assert_eq!(rollback.runs[0].removed, 1);
+    assert!(
+        destination_row_uids(&destination).is_empty(),
+        "every imported row is gone"
+    );
+}
+
+/// An interrupted append must be repaired before the next apply and before a
+/// rollback appends its marker.
+#[test]
+fn a_torn_journal_tail_is_repaired_before_apply_and_rollback() {
+    let home = tempfile::tempdir().unwrap();
+    let destination = home.path().join("dest/security-events.db");
+    fs::create_dir_all(destination.parent().unwrap()).unwrap();
+
+    let now = current_epoch();
+    let source = home.path().join("a/.agent-sec-core");
+    seed_source(&source, 1001, &[("one", now, 1001)], &[], false);
+    let options = discovery_for(&destination, std::slice::from_ref(&source));
+    let first = import::apply(
+        &scan_all(&options),
+        &[],
+        &destination,
+        &apply_options(Some(30)),
+    )
+    .unwrap();
+    append_torn_tail(&destination, &first.run_id);
+
+    add_source_row(&source, 1001, "two", now);
+    let second = import::apply(
+        &scan_all(&options),
+        &[],
+        &destination,
+        &apply_options(Some(30)),
+    )
+    .unwrap();
+    assert_eq!(second.totals.imported, 1);
+    let records = journal::load(&journal::journal_path(&destination)).unwrap();
+    assert_eq!(records.len(), 2, "{records:?}");
+    assert!(records.iter().all(|record| record.complete));
+
+    append_torn_tail(&destination, &second.run_id);
+    let rollback = import::rollback(&destination, Some(&second.run_id), false).unwrap();
+    assert_eq!(rollback.runs[0].removed, 1);
+    let rollback = import::rollback(&destination, Some(&first.run_id), false).unwrap();
+    assert_eq!(rollback.runs[0].removed, 1);
+    assert!(
+        destination_row_uids(&destination).is_empty(),
+        "every imported row is gone"
+    );
+    let records = journal::load(&journal::journal_path(&destination)).unwrap();
+    assert!(records.iter().all(|record| record.rolled_back));
+}
+
+/// A journal written before transaction-bound provenance cannot prove what it
+/// inserted; verification says so and rollback refuses to delete anything.
+#[test]
+fn a_legacy_journal_is_reported_unverified_and_refuses_rollback() {
+    let home = tempfile::tempdir().unwrap();
+    let destination = home.path().join("dest/security-events.db");
+    fs::create_dir_all(destination.parent().unwrap()).unwrap();
+
+    let now = current_epoch();
+    let source = home.path().join("a/.agent-sec-core");
+    seed_source(&source, 1001, &[("pre-existing", now, 1001)], &[], false);
+    let options = discovery_for(&destination, std::slice::from_ref(&source));
+    import::apply(
+        &scan_all(&options),
+        &[],
+        &destination,
+        &apply_options(Some(30)),
+    )
+    .unwrap();
+    append_legacy_record(&destination, "legacy-run", "pre-existing");
+
+    let verification = import::verify(&destination, Some("legacy-run")).unwrap();
+    let run = &verification.runs[0];
+    assert_eq!(run.present, 1, "the bare id is present");
+    assert_eq!(run.expected_present, 1);
+    assert!(
+        !run.provenance_verified,
+        "a legacy journal has no ownership evidence"
+    );
+    assert!(!run.ok, "reading is allowed, but the run is not verified");
+
+    let error = import::rollback(&destination, Some("legacy-run"), false).unwrap_err();
+    assert!(
+        matches!(&error, MigratorError::LegacyProvenance(id) if id == "legacy-run"),
+        "{error:?}"
+    );
+    assert_eq!(
+        destination_row_uids(&destination),
+        vec![("pre-existing".to_owned(), i64::from(fixture_uid(1001)))],
+        "the pre-existing row is untouched"
+    );
+}
+
+/// Swapping an ancestor directory for a symlink after discovery must be
+/// refused: the final component is a real directory, so only the retained
+/// descriptor's identity can tell the trees apart.
+#[test]
+fn an_ancestor_symlink_swapped_after_discovery_is_rejected() {
+    let home = tempfile::tempdir().unwrap();
+    let destination = home.path().join("dest/security-events.db");
+    fs::create_dir_all(destination.parent().unwrap()).unwrap();
+
+    let now = current_epoch();
+    let restore = home.path().join("alice/restore");
+    let source = restore.join(".agent-sec-core");
+    seed_source(&source, 1001, &[("alice", now, 1001)], &[], false);
+    let decoy = home.path().join("decoy-root/.agent-sec-core");
+    seed_source(&decoy, 0, &[("root-only", now, 0)], &[], false);
+
+    // The mapped owner (2000) is what makes the decoy valuable: root-owned
+    // private streams would import under Alice's uid.
+    let options = discovery_for_owners(
+        &destination,
+        std::slice::from_ref(&source),
+        &[(&source, 2000)],
+    );
+    let discovery = asc_state_migrator::discovery::discover(&options);
+    assert_eq!(discovery.sources.len(), 1);
+    let found = discovery.sources.into_iter().next().unwrap();
+
+    let moved = home.path().join("alice/restore-real");
+    fs::rename(&restore, &moved).unwrap();
+    std::os::unix::fs::symlink(home.path().join("decoy-root"), &restore).unwrap();
+
+    let rejected =
+        asc_state_migrator::source::validate_and_scan(&found, true, 300, current_epoch(), true)
+            .expect_err("a substituted ancestor must be rejected");
+    assert!(
+        rejected.reason.contains("different directory"),
+        "the rejection must name the substituted object: {rejected:?}"
+    );
+}
+
+/// A trailing separator follows a symlinked final component when the kernel
+/// resolves it; discovery must trim it before deciding, while a plain
+/// directory with a trailing separator stays perfectly usable.
+#[test]
+fn trailing_separators_do_not_change_source_open_semantics() {
+    let home = tempfile::tempdir().unwrap();
+    let destination = home.path().join("dest/security-events.db");
+    fs::create_dir_all(destination.parent().unwrap()).unwrap();
+
+    let now = current_epoch();
+    let source = home.path().join("a/.agent-sec-core");
+    seed_source(&source, 1001, &[("e1", now, 1001)], &[], false);
+    let with_separator = PathBuf::from(format!("{}/", source.display()));
+    let options = discovery_for(&destination, std::slice::from_ref(&with_separator));
+    let discovery = asc_state_migrator::discovery::discover(&options);
+    assert!(
+        discovery.rejected.is_empty(),
+        "a plain directory with a trailing separator is a source: {:?}",
+        discovery.rejected
+    );
+    let found = discovery.sources.into_iter().next().unwrap();
+    let scan =
+        asc_state_migrator::source::validate_and_scan(&found, true, 300, current_epoch(), true)
+            .unwrap();
+    import::apply(&[scan], &[], &destination, &apply_options(Some(30))).unwrap();
+    assert_eq!(destination_row_uids(&destination).len(), 1);
+
+    let link = home.path().join("linked-source");
+    std::os::unix::fs::symlink(&source, &link).unwrap();
+    let linked_with_separator = PathBuf::from(format!("{}/", link.display()));
+    let options = discovery_for(&destination, std::slice::from_ref(&linked_with_separator));
+    let discovery = asc_state_migrator::discovery::discover(&options);
+    assert_eq!(discovery.rejected.len(), 1);
+    assert!(
+        discovery.rejected[0].reason.contains("symlink"),
+        "the trailing separator must not make a symlink look like a directory: {:?}",
+        discovery.rejected
+    );
+}
+
+/// A same-size, same-`mtime` rewrite still changes `ctime`; the capture
+/// stamp must catch that instead of accepting the old snapshot.
+#[test]
+fn a_same_size_same_mtime_rewrite_is_not_a_stable_capture() {
+    let home = tempfile::tempdir().unwrap();
+    let destination = home.path().join("dest/security-events.db");
+    fs::create_dir_all(destination.parent().unwrap()).unwrap();
+
+    let now = current_epoch();
+    let source = home.path().join("a/.agent-sec-core");
+    seed_source(
+        &source,
+        1001,
+        &[("db-row", now, 1001)],
+        &[jsonl_event("jsonl-row", now, 1001)],
+        false,
+    );
+    let options = discovery_for(&destination, std::slice::from_ref(&source));
+    import::apply(
+        &scan_all(&options),
+        &[],
+        &destination,
+        &apply_options(Some(30)),
+    )
+    .unwrap();
+    let verification = import::verify(&destination, None).unwrap();
+    assert_eq!(
+        verification.runs[0].sources[0].jsonl_unchanged,
+        Some(true),
+        "positive control"
+    );
+
+    let jsonl = source.join("security-events.jsonl");
+    let before = fs::metadata(&jsonl).unwrap();
+    let content = fs::read_to_string(&jsonl).unwrap();
+    let rewritten = content.replacen("sandbox_prehook", "sandbox_prehooX", 1);
+    assert_eq!(rewritten.len(), content.len(), "the size must not move");
+    fs::write(&jsonl, &rewritten).unwrap();
+    let times = rustix::fs::Timestamps {
+        last_access: rustix::fs::Timespec {
+            tv_sec: before.atime(),
+            tv_nsec: before.atime_nsec(),
+        },
+        last_modification: rustix::fs::Timespec {
+            tv_sec: before.mtime(),
+            tv_nsec: before.mtime_nsec(),
+        },
+    };
+    rustix::fs::utimensat(
+        rustix::fs::CWD,
+        &jsonl,
+        &times,
+        rustix::fs::AtFlags::empty(),
+    )
+    .unwrap();
+    let after = fs::metadata(&jsonl).unwrap();
+    assert_eq!(
+        (after.size(), after.mtime(), after.mtime_nsec(), after.ino()),
+        (
+            before.size(),
+            before.mtime(),
+            before.mtime_nsec(),
+            before.ino()
+        ),
+        "the fixture must only move ctime"
+    );
+
+    let verification = import::verify(&destination, None).unwrap();
+    assert_eq!(
+        verification.runs[0].sources[0].jsonl_unchanged,
+        Some(false),
+        "a same-size rewrite with a restored mtime must report drift: {:?}",
+        verification.runs[0].sources
+    );
 }
 
 /// The directory validated must be the one discovery saw: swapping it for a
