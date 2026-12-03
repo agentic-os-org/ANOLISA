@@ -1502,7 +1502,7 @@ def test_repeat_cleanup_refuses_dirty_containers_without_opt_in(tmp_path: Path) 
 
 def test_l4_regressions_have_an_explicit_ci_entry() -> None:
     makefile = (TOKENLESS / "Makefile").read_text()
-    workflow = (TOKENLESS.parents[1] / ".github" / "workflows" / "ci.yaml").read_text()
+    workflow = (TOKENLESS.parents[1] / ".github" / "workflows" / "ci-tokenless.yaml").read_text()
     assert "test-benchmark-l4:" in makefile
     assert "make -C src/tokenless test-benchmark-l4" in workflow
 
