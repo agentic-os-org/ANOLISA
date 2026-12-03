@@ -1,7 +1,6 @@
 from unittest.mock import patch
 
 from agent_sec_cli.code_scanner.errors import (
-    CodeScanError,
     ErrRegexCompile,
     ErrRuleFileNotFound,
     ErrRuleRefResolve,
@@ -286,6 +285,26 @@ def test_scan_near_miss_option_cluster_stays_linear() -> None:
     findings = {finding.rule_id for finding in result.findings}
     assert "shell-download-exec" not in findings
     assert "shell-recursive-delete" in findings
+
+
+def test_scan_with_long_uv_options_still_checks_bash() -> None:
+    flags = "--with=pkg " * 2_000
+    result = scan(f"rm -rf /tmp/fixture # uv run {flags}script.py", Language.BASH)
+
+    assert result.ok is True
+    assert result.language == Language.BASH
+    assert result.elapsed_ms < 1_000
+    assert "shell-recursive-delete" in {finding.rule_id for finding in result.findings}
+
+
+def test_scan_with_long_unclosed_inline_body_still_checks_bash() -> None:
+    body = "print(1) " * 5_000
+    result = scan(f'rm -rf /tmp/fixture # python3 -c "{body}', Language.BASH)
+
+    assert result.ok is True
+    assert result.language == Language.BASH
+    assert result.elapsed_ms < 1_000
+    assert "shell-recursive-delete" in {finding.rule_id for finding in result.findings}
 
 
 def test_scan_python_wrapper_clean_source_passes() -> None:
