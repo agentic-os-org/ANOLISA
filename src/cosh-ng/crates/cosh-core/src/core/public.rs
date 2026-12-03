@@ -41,6 +41,7 @@ impl PublicTerminalReason {
 
 pub(crate) struct PublicHeadlessRuntime {
     pub(super) tool_calls: u32,
+    pub(super) max_tool_calls: u32,
     pub(super) terminal: Option<PublicTerminalReason>,
     pub(super) cleanup_failure: Arc<AtomicBool>,
     pub(super) mcp_enabled: bool,
@@ -50,9 +51,10 @@ pub(crate) struct PublicHeadlessRuntime {
 }
 
 impl PublicHeadlessRuntime {
-    pub(crate) fn new(policies: Vec<LoadedPolicy>) -> Self {
+    pub(crate) fn new(policies: Vec<LoadedPolicy>, max_tool_calls: Option<u32>) -> Self {
         Self {
             tool_calls: 0,
+            max_tool_calls: max_tool_calls.unwrap_or(30),
             terminal: None,
             cleanup_failure: Arc::new(AtomicBool::new(false)),
             mcp_enabled: false,

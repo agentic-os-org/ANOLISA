@@ -188,11 +188,34 @@ fn public_rejects_empty_and_invalid_budget_input() {
     for args in [
         &[""][..],
         &["--max-turns=0", "hello"][..],
+        &["--max-turns=-1", "hello"][..],
+        &["--max-turns=4294967296", "hello"][..],
+        &["--max-tool-calls=0", "hello"][..],
+        &["--max-tool-calls=-1", "hello"][..],
+        &["--max-tool-calls=4294967296", "hello"][..],
         &["--timeout=forever", "hello"][..],
     ] {
         let output = run(home.path(), args, None);
         assert_eq!(output.status.code(), Some(2), "args {args:?}: {output:?}");
     }
+}
+
+#[test]
+fn public_accepts_maximum_budget_values() {
+    let home = tempfile::tempdir().expect("temp home");
+    configure_mock(home.path());
+
+    let output = run(
+        home.path(),
+        &[
+            "--max-turns=4294967295",
+            "--max-tool-calls=4294967295",
+            "hello",
+        ],
+        None,
+    );
+
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
 }
 
 #[test]
@@ -205,6 +228,7 @@ fn legacy_core_rejects_public_only_options() {
         "--file-tools=read",
         "--exec=host",
         "--max-turns=1",
+        "--max-tool-calls=1",
         "--timeout=1s",
     ] {
         let output = common::cosh_core_command(home.path())
@@ -560,23 +584,26 @@ fn public_max_turns_stops_a_tool_loop() {
     std::fs::write(workspace.path().join("input.txt"), "fixture").expect("fixture");
     configure_model(home.path(), "mock-public-loop");
 
-    let output = run(
-        home.path(),
-        &[
+    for (options, limit) in [(&[][..], 12), (&["--max-turns=1"][..], 1)] {
+        let mut args = vec![
             "--output=json",
             "--file-tools=read",
-            "--max-turns=1",
             "--workspace",
             workspace.path().to_str().expect("workspace"),
-            "loop",
-        ],
-        None,
-    );
+        ];
+        args.extend_from_slice(options);
+        args.push("loop");
+        let output = run(home.path(), &args, None);
 
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
-    let result: serde_json::Value =
-        serde_json::from_slice(&output.stdout).expect("max turns JSON result");
-    assert_eq!(result["error_code"], "max_turns");
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let result: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("max turns JSON result");
+        assert_eq!(result["error_code"], "max_turns");
+        assert_eq!(
+            result["answer"],
+            format!("agent exceeded max turns ({limit})")
+        );
+    }
 }
 
 #[test]
@@ -603,6 +630,123 @@ fn public_task_tool_budget_is_cumulative() {
     let result: serde_json::Value =
         serde_json::from_slice(&output.stdout).expect("tool budget JSON result");
     assert_eq!(result["error_code"], "max_tool_calls");
+    assert_eq!(
+        result["answer"],
+        "agent exceeded the 30-call task tool budget"
+    );
+}
+
+#[test]
+fn public_completes_past_both_former_budget_ceiling_values() {
+    let home = tempfile::tempdir().expect("temp home");
+    let workspace = tempfile::tempdir().expect("temp workspace");
+    std::fs::write(workspace.path().join("input.txt"), "fixture\n".repeat(51)).expect("fixture");
+    configure_mock(home.path());
+    let mut replies = (0..51)
+        .map(|offset| {
+            let call = serde_json::json!({
+                "index": 0,
+                "id": format!("read-{offset}"),
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "arguments": serde_json::json!({"path":"input.txt", "offset":offset, "limit":1}).to_string()
+                }
+            });
+            tool_batch(vec![call])
+        })
+        .collect::<Vec<_>>();
+    replies.push(serde_json::json!({"choices":[{"index":0,"delta":{"content":"done"},"finish_reason":"stop"}]}));
+    let (requests, provider) = public_boundaries::provider_fixture(home.path(), replies);
+
+    let output = run(
+        home.path(),
+        &[
+            "--output=json",
+            "--file-tools=read",
+            "--workspace",
+            workspace.path().to_str().expect("workspace"),
+            "--max-turns=52",
+            "--max-tool-calls=51",
+            "read all lines",
+        ],
+        None,
+    );
+
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    provider.join().expect("provider exits");
+    let requests = requests.lock().expect("requests");
+    assert_eq!(requests.len(), 52);
+    let last_request = requests.last().expect("last request");
+    let tool_replies = last_request["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .collect::<Vec<_>>();
+    assert_eq!(tool_replies.len(), 51);
+    for (offset, reply) in tool_replies.into_iter().enumerate() {
+        assert_eq!(reply["tool_call_id"], format!("read-{offset}"));
+        assert!(reply["content"]
+            .as_str()
+            .expect("file tool result")
+            .starts_with(&format!("{}\tfixture\n", offset + 1)));
+    }
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON result");
+    assert_eq!(result["answer"], "done");
+}
+
+#[test]
+fn public_tool_budget_stops_the_unexecuted_remainder_of_a_batch() {
+    let home = tempfile::tempdir().expect("temp home");
+    let workspace = tempfile::tempdir().expect("temp workspace");
+    configure_mock(home.path());
+    let calls = ["first", "second", "third"]
+        .into_iter()
+        .enumerate()
+        .map(|(index, name)| {
+            serde_json::json!({
+                "index": index,
+                "id": name,
+                "type": "function",
+                "function": {
+                    "name": "write_file",
+                    "arguments": serde_json::json!({"path": name, "content":"fixture"}).to_string()
+                }
+            })
+        })
+        .collect();
+    let (requests, provider) =
+        public_boundaries::provider_fixture(home.path(), vec![tool_batch(calls)]);
+
+    let output = run(
+        home.path(),
+        &[
+            "--output=json",
+            "--file-tools=write",
+            "--workspace",
+            workspace.path().to_str().expect("workspace"),
+            "--max-tool-calls=1",
+            "write the files",
+        ],
+        None,
+    );
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    provider.join().expect("provider exits");
+    assert_eq!(requests.lock().expect("requests").len(), 1);
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON result");
+    assert_eq!(result["error_code"], "max_tool_calls");
+    assert_eq!(
+        std::fs::read_to_string(workspace.path().join("first")).expect("first file"),
+        "fixture"
+    );
+    assert!(!workspace.path().join("second").exists());
+    assert!(!workspace.path().join("third").exists());
+}
+
+fn tool_batch(calls: Vec<serde_json::Value>) -> serde_json::Value {
+    serde_json::json!({"choices":[{"index":0,"delta":{"tool_calls":calls},"finish_reason":"tool_calls"}]})
 }
 
 #[test]

@@ -211,7 +211,7 @@ async fn run_task(
     if args.exec == Some(PublicExec::Host) {
         tools.register(Box::new(crate::tool::shell::RunCommandTool));
     }
-    let mut public_runtime = PublicHeadlessRuntime::new(public_policies);
+    let mut public_runtime = PublicHeadlessRuntime::new(public_policies, args.max_tool_calls);
     if args.output == Some(PublicOutput::Jsonl) {
         public_runtime = public_runtime.with_progress(stream::Progress::new(deadline));
     }
