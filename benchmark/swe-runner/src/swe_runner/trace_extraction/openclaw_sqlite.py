@@ -35,6 +35,7 @@ import logging
 import sqlite3
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import quote_from_bytes
 
 logger = logging.getLogger(__name__)
 
@@ -229,7 +230,7 @@ def read_store_usage(store_path: Path) -> SessionUsage:
             for instance because the transcript table is absent, or contains
             billed turns from multiple sessions that cannot be attributed to one.
     """
-    uri = f"file:{store_path}?mode=ro"
+    uri = f"file:{quote_from_bytes(bytes(store_path))}?mode=ro"
     try:
         with sqlite3.connect(uri, uri=True) as connection:
             session_id, turns = _read_turns(connection, store_path)

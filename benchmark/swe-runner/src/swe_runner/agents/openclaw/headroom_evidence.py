@@ -34,6 +34,7 @@ import json
 import logging
 import sqlite3
 from pathlib import Path
+from urllib.parse import quote_from_bytes
 
 from swe_runner.agents.openclaw.artifacts import OpenClawArtifacts
 from swe_runner.agents.openclaw.evidence_probes import (
@@ -72,7 +73,8 @@ def _summarize_session_jsonl(path: Path, store: Path, session_id: str) -> dict[s
         summary["source"] = "jsonl"
     elif store.is_file():
         try:
-            with sqlite3.connect(f"file:{store}?mode=ro", uri=True) as connection:
+            uri = f"file:{quote_from_bytes(bytes(store))}?mode=ro"
+            with sqlite3.connect(uri, uri=True) as connection:
                 records = connection.execute(
                     "SELECT event_json FROM transcript_events WHERE session_id = ? ORDER BY seq", (session_id,)
                 ).fetchall()
