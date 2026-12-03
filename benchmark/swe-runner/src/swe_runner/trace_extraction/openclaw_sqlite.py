@@ -35,6 +35,7 @@ import logging
 import sqlite3
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import quote_from_bytes
 
 logger = logging.getLogger(__name__)
 
@@ -226,7 +227,7 @@ def read_store_usage(store_path: Path) -> SessionUsage:
         SqliteUsageError: The file is not readable as an OpenClaw agent store,
             for instance because the transcript table is absent.
     """
-    uri = f"file:{store_path}?mode=ro"
+    uri = f"file:{quote_from_bytes(bytes(store_path))}?mode=ro"
     try:
         with sqlite3.connect(uri, uri=True) as connection:
             session_id, turns = _read_turns(connection)
