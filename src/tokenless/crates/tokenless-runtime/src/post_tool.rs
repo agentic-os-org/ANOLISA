@@ -2,7 +2,6 @@
 
 mod arbitration;
 mod content;
-mod diff;
 mod fact_guard;
 pub(crate) mod file_read;
 mod mixed;

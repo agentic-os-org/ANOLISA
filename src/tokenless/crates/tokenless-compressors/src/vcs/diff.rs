@@ -1,14 +1,25 @@
 //! Cost-aware context cropping for Git diffs; metadata and changed lines stay verbatim.
+
+use std::sync::LazyLock;
+
 use regex::Regex;
 
 mod cost;
+
+static HUNK_HEADER: LazyLock<Result<Regex, regex::Error>> =
+    LazyLock::new(|| Regex::new(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$"));
 
 const BASELINE_NOTICE: &str =
     "[Diff context reduced to 2 lines; all changes retained. Retrieve original for full context.]";
 const OPTIMIZED_NOTICE: &str =
     "[Diff context reduced; all changes retained. Retrieve original for full context.]";
 
-pub(super) fn render(input: &str) -> Option<String> {
+/// Reduces unchanged context lines in a Git unified diff while preserving metadata and edits.
+///
+/// Returns `None` when the input is not a supported Git diff or context cropping does not
+/// shrink the diff.
+#[must_use]
+pub fn render(input: &str) -> Option<String> {
     render_impl(input, true)
 }
 
@@ -86,8 +97,7 @@ fn render_impl(input: &str, optimize: bool) -> Option<String> {
         .enumerate()
         .filter_map(|(i, l)| l.starts_with("diff --git ").then_some(i))
         .collect();
-    // The regular expression is a compile-time constant with valid syntax.
-    let header = Regex::new(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$").unwrap();
+    let header = HUNK_HEADER.as_ref().ok()?;
     // Build both views from the same parse. Shared metadata and untouched
     // hunks cancel in the final comparison; measure only differing parts.
     let mut baseline = String::new();
