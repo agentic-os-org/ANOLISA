@@ -437,11 +437,19 @@ AgentScope 中间件，通过 `api.register_tool` 注册 `tokenless_retrieve` �
 make qwenpaw-install
 ```
 
-安装器执行 `qwenpaw plugin install <bundle> --force`，由 QwenPaw 把 Bundle 复制到
-`<工作目录>/plugins/tokenless/`（`QWENPAW_WORKING_DIR`，否则 `COPAW_WORKING_DIR`，否则已存在的
-`~/.copaw`，否则 `~/.qwenpaw`），并按 `requirements.txt` 从对应 GitHub Release
-安装 `anolisa_tokenless` wheel。统计记录默认写入 `<workspace>/.tokenless`；可在 QwenPaw 环境中
-设置绝对路径 `TOKENLESS_DATA_DIR` 覆盖此目录。
+自带安装脚本在隔离的临时工作目录中准备插件，再发布到 `<工作目录>/plugins/tokenless/`
+（`QWENPAW_WORKING_DIR`，否则 `COPAW_WORKING_DIR`，否则已存在的 `~/.copaw`，否则
+`~/.qwenpaw`）。新安装带有 `.tokenless-owner` 归属标记；升级时，整个旧目录及用户文件会保留
+在安装器打印的备份位置。无标记的旧目录或其他插件目录若文件不同，会被拒绝；检查内容后可设置
+`ANOLISA_TOKENLESS_FORCE_ADAPTERS=1`，保留备份并安装新插件。符号链接和普通文件始终被拒绝，
+旧目录冲突也会使 `make setup` 停止。启动或重启 QwenPaw 后插件才会加载。
+
+独立的 `anolisa adapter enable tokenless qwenpaw` 会核验自己的归属凭据，升级受管插件时会
+备份原目录。命令与脚本使用不同的归属标记，后续升级请沿用原来的安装方式。
+冻结打包的 QwenPaw 桌面版本尚未验证，安装在临时目录中的
+依赖可能随其清理而丢失。详情见[框架集成指南](../../docs/user-guide/zh/tokenless/framework-integration.md#qwenpaw)。
+统计记录默认写入 `<workspace>/.tokenless`；可在 QwenPaw 环境中设置绝对路径
+`TOKENLESS_DATA_DIR` 覆盖此目录。
 
 在把 Bundle 交给 QwenPaw 之前，安装器会先探测这个 wheel URL，资产返回 `404` 时给出说明性报错并停止。
 离线或镜像网络可用 `ANOLISA_SKIP_WHEEL_PREFLIGHT=1` 跳过探测；
