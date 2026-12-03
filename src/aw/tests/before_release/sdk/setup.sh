@@ -1,11 +1,13 @@
 set -euo pipefail
 mkdir -p /evidence /usr/libexec/aw/providers/sec-core
-install /candidate/aw /usr/bin/aw
-install /candidate/aw-provider-sec-core /usr/libexec/aw/providers/sec-core/
+if [ "$2" != native ]; then
+  install /candidate/aw /usr/bin/aw
+  install /candidate/aw-provider-sec-core /usr/libexec/aw/providers/sec-core/
+fi
 mkdir -p /run/fixture /opt/bridge/fixture /opt/pi/fixture /opt/overlay
 chmod 700 /run/fixture
 cp -r /case/. /opt/bridge/fixture/
-cp /case/{query,warm-wiring}.mjs /opt/qoder/
+cp /case/{query,cold-qoder,warm-wiring}.mjs /opt/qoder/
 cp /case/pi-*.mjs /opt/pi/fixture/
 
 for pkg in /candidate/*.tgz; do

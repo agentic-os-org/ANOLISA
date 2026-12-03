@@ -38,6 +38,7 @@ class ModelRelay:
         self.tool = tool
         self.command = command
         self.outputs = []
+        self.first_request = None
         self.model = "qwen3.8-flash"
         owner = self
 
@@ -83,6 +84,16 @@ class ModelRelay:
         self.thread.join(3)
 
     def handle(self, native):
+        if self.first_request:
+            self.first_request()
+            return (
+                200,
+                *chat(
+                    {"role": "assistant", "content": "DONE"},
+                    bool(native.get("stream")),
+                    self.model,
+                ),
+            )
         outputs = [
             message["content"]
             for message in native["messages"]

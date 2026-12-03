@@ -18,13 +18,16 @@ const { layers, skippedBundles } = loadProfileDirectory(
 );
 if (skippedBundles.length) throw new Error("Cordis bundle unavailable");
 
-const { createDeepSeekBridge } =
-  await import("@anolisa/aw-sdk-deepseek-harness");
-const bridge = await createDeepSeekBridge({
-  configFile: process.env.AW_CONFIG,
-  descriptorFile: process.env.AW_DESCRIPTOR,
-  attachTimeoutMs: 15000,
-});
+let bridge;
+if (process.env.AW_CONFIG) {
+  const { createDeepSeekBridge } =
+    await import("@anolisa/aw-sdk-deepseek-harness");
+  bridge = await createDeepSeekBridge({
+    configFile: process.env.AW_CONFIG,
+    descriptorFile: process.env.AW_DESCRIPTOR,
+    attachTimeoutMs: 15000,
+  });
+}
 let current;
 const emit = (row) => process.stdout.write(JSON.stringify(row) + "\n");
 
@@ -85,12 +88,13 @@ const context = await boot(
   ],
   async (ctx) => {
     ctx.plugin(integration);
-    ctx.plugin(bridge.plugin);
+    if (bridge) ctx.plugin(bridge.plugin);
   },
   pathToFileURL(anchor).href,
 );
 try {
-  if (!context.awDeepseek) throw new Error("AW Cordis plugin inactive");
+  if (bridge && !context.awDeepseek)
+    throw new Error("AW Cordis plugin inactive");
   emit({ type: "ready", pid: process.pid, tools: "native" });
   const input = createInterface({ input: process.stdin });
   for await (const line of input) {
@@ -104,6 +108,10 @@ try {
       agentOptions: { provider: "deepseek-official", model: current.model },
     });
     const work = async () => {
+      if (process.env.MEASURE_STARTUP) {
+        emit({ type: "session" });
+        return;
+      }
       handle.agent.followup(
         createUserMessage({
           content: [
@@ -118,11 +126,12 @@ try {
       await context.sessions.flush(handle.agent.session);
     };
     try {
-      await bridge.runTask(sid, work, {
-        cwd,
-        signal: AbortSignal.timeout(90000),
-      });
-
+      if (bridge)
+        await bridge.runTask(sid, work, {
+          cwd,
+          signal: AbortSignal.timeout(90000),
+        });
+      else await work();
       emit({ type: "done", outputs });
     } finally {
       await handle.dispose();

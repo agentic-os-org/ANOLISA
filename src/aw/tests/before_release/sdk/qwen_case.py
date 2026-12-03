@@ -8,30 +8,31 @@ import time
 import runtime_case as h
 
 
-def run(work, home, env, out, relay):
+def run(work, home, env, out, relay, startup):
     sys.path.insert(0, "/fixtures/qwenpaw")
     sys.path.append("/fixtures/sec_core")
     from native_app_config import request
 
     relay.tool = "execute_shell_command"
     relay.command = "cat /tmp/work/fixture.txt"
-    plugin = home / "plugins/aw-after"
-    plugin.mkdir(parents=True)
     (home / "secret").mkdir()
-    h.save(
-        plugin / "plugin.json",
-        dict(
-            id="aw-after",
-            name="AW",
-            version="1.0.0",
-            type="general",
-            entry={"backend": "plugin.py"},
-            dependencies=[],
-        ),
-    )
-    (plugin / "plugin.py").write_text(
-        'from aw_sdk_qwenpaw import QwenPawPlugin\nplugin=QwenPawPlugin.from_config("/root/aw.yaml",target="qwenpaw",descriptor_file="/root/descriptor.json")\n'
-    )
+    if startup.managed:
+        plugin = home / "plugins/aw-after"
+        plugin.mkdir(parents=True)
+        h.save(
+            plugin / "plugin.json",
+            dict(
+                id="aw-after",
+                name="AW",
+                version="1.0.0",
+                type="general",
+                entry={"backend": "plugin.py"},
+                dependencies=[],
+            ),
+        )
+        (plugin / "plugin.py").write_text(
+            'from aw_sdk_qwenpaw import QwenPawPlugin\nplugin=QwenPawPlugin.from_config("/root/aw.yaml",target="qwenpaw",descriptor_file="/root/descriptor.json")\n'
+        )
     h.save(
         home / "config.json",
         dict(
@@ -39,7 +40,7 @@ def run(work, home, env, out, relay):
                 "active_agent": "default",
                 "profiles": {"default": {"id": "default", "workspace_dir": str(work)}},
             },
-            plugins={"aw-after": {"enabled": True}},
+            plugins={"aw-after": {"enabled": True}} if startup.managed else {},
         ),
     )
     active = {"provider_id": "fixture", "model": relay.model}
@@ -90,6 +91,7 @@ def run(work, home, env, out, relay):
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
     with (out / "worker.log").open("w") as log:
+        startup.start()
         child = subprocess.Popen(
             [
                 "/usr/bin/python3",
@@ -109,23 +111,28 @@ def run(work, home, env, out, relay):
         )
         try:
 
-            def ready():
+            def ready(require_plugin=False):
                 if child.poll() is not None:
                     raise RuntimeError("app exited")
                 try:
+                    plugins = json.loads(request(port, "plugins"))
+                    if not require_plugin:
+                        return True
                     return any(
-                        p["id"] == "aw-after" and p.get("loaded")
-                        for p in json.loads(request(port, "plugins"))
+                        p["id"] == "aw-after" and p.get("loaded") for p in plugins
                     )
                 except (OSError, ValueError):
                     time.sleep(0.2)
 
-            h.wait(ready, 90, "QwenPaw plugin")
-            h.cmd(
-                ["aw", "connect", "--config", env["AW_CONFIG"], "--sdk-pid", child.pid],
+            h.wait(ready, 90, "QwenPaw plugin API")
+            startup.ready(
+                child.pid,
                 work,
-                values,
+                {**values, **env},
+                before_attach=lambda: h.wait(lambda: ready(True), 90, "QwenPaw plugin"),
             )
+            if startup.measuring:
+                relay.first_request = startup.session
             data = request(
                 port,
                 "console/chat",

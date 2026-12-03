@@ -1,7 +1,9 @@
 import json
 import os
+import shutil
 import signal
 import subprocess
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -93,7 +95,25 @@ def audit():
                 }
 
 
-def gateway_turn(ws, work, url, model):
+def prepare_codex_hooks(trust_hooks, exe, env, home, out, expected):
+    """Keep the hook path stable while isolating Codex inventory state."""
+    with tempfile.TemporaryDirectory(dir=home.parent) as tmp:
+        root = Path(tmp)
+        clean = root / "clean"
+        shutil.copytree(home, clean, symlinks=True)
+        workspace = root / "work"
+        workspace.mkdir()
+        try:
+            trust_hooks(
+                exe, workspace, dict(env, HOME=str(root)), home, out, expected=expected
+            )
+            shutil.copyfile(home / "config.toml", clean / "config.toml")
+        finally:
+            home.rename(root / "inventory")
+            clean.rename(home)
+
+
+def gateway_turn(ws, work, url, model, startup):
     sid = str(uuid.uuid4())
 
     def rpc(method, **params):
@@ -124,6 +144,11 @@ def gateway_turn(ws, work, url, model):
         toolsets=["terminal"],
         ignore_rules=True,
     )
+    if not session["session_id"]:
+        raise RuntimeError("Missing Hermes session")
+    if startup.measuring:
+        startup.session()
+        return
     rpc(
         "prompt.submit",
         session_id=session["session_id"],
@@ -131,3 +156,56 @@ def gateway_turn(ws, work, url, model):
         text="Use the terminal tool once, then reply DONE.",
     )
     return session["session_id"]
+
+
+class Startup:
+    """Measure from application launch through its first usable session."""
+
+    def __init__(self, case):
+        self.managed = case != "native"
+        self.measuring = case in ("native", "aw")
+        self.session_time = None
+
+    def start(self):
+        self.launch = time.monotonic_ns()
+
+    def ready(self, pid, cwd, env, before_attach=None):
+        self.application = time.monotonic_ns()
+        self.attach_start = self.application
+        if self.managed and before_attach is not None:
+            before_attach()
+            self.attach_start = time.monotonic_ns()
+        if self.managed:
+            result = cmd(
+                [
+                    "aw",
+                    "connect",
+                    "--config",
+                    env["AW_CONFIG"],
+                    "--sdk-pid",
+                    pid,
+                    "--timeout-ms",
+                    "30000",
+                ],
+                cwd,
+                env,
+            )
+            if json.loads(result.stdout)["result"]["state"] != "completed":
+                raise RuntimeError("AW attachment did not complete")
+        self.attached = time.monotonic_ns()
+
+    def session(self):
+        if self.session_time is None:
+            self.session_time = time.monotonic_ns()
+
+    def report(self):
+        if self.session_time is None or self.session_time < self.attached:
+            raise RuntimeError("Missing first session after application readiness")
+        return {
+            "ready_ms": (self.application - self.launch) / 1e6,
+            "pre_attach_wait_ms": (self.attach_start - self.application) / 1e6,
+            "attach_ms": (self.attached - self.attach_start) / 1e6
+            if self.managed
+            else None,
+            "session_ms": (self.session_time - self.launch) / 1e6,
+        }
