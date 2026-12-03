@@ -44,6 +44,23 @@ pub const INSERT_SQL: &str = "INSERT INTO security_events (event_id, event_type,
 /// `WITHOUT ROWID` because `event_id` is the whole key.
 pub const EVENT_PROVENANCE_TABLE: &str = "migrator_event_inserts";
 
+/// Triggers that expire provenance with its business row.
+///
+/// The v2 repositories prune by plain `DELETE` (`RecordRepository::prune`), and
+/// background maintenance may rewrite a row. Either way the provenance row
+/// must go with it: otherwise a pruned `event_id` that a live writer later
+/// reuses would still look owned by the old migration run, and a later
+/// rollback would delete the live row.
+const EVENT_PROVENANCE_TRIGGERS: &str = "\
+CREATE TRIGGER IF NOT EXISTS migrator_event_inserts_expire_delete \
+AFTER DELETE ON security_events BEGIN \
+DELETE FROM migrator_event_inserts WHERE event_id = old.event_id; \
+END; \
+CREATE TRIGGER IF NOT EXISTS migrator_event_inserts_expire_update \
+AFTER UPDATE ON security_events BEGIN \
+DELETE FROM migrator_event_inserts WHERE event_id = old.event_id; \
+END;";
+
 /// Creates the security-event provenance table when it is missing.
 ///
 /// Returns whether it already existed, which `rollback` needs to refuse
@@ -63,7 +80,18 @@ pub fn ensure_event_provenance(conn: &Connection) -> Result<bool, KernelError> {
          event_id TEXT PRIMARY KEY NOT NULL, migration_run_id TEXT NOT NULL, \
          owner_uid INTEGER NOT NULL) WITHOUT ROWID",
     )?;
+    ensure_event_triggers(conn)?;
     Ok(existed)
+}
+
+/// Installs the provenance-expiry triggers on an existing provenance table.
+///
+/// # Errors
+///
+/// Propagates `rusqlite` failures.
+pub fn ensure_event_triggers(conn: &Connection) -> Result<(), KernelError> {
+    conn.execute_batch(EVENT_PROVENANCE_TRIGGERS)?;
+    Ok(())
 }
 
 /// Returns whether one destination database carries a provenance table.
@@ -149,13 +177,8 @@ pub fn resolve_destination(explicit: Option<&Path>) -> Result<PathBuf, crate::Mi
     }
 }
 
-/// Opens the destination store through the daemon's kernel path and forces
-/// schema convergence.
-///
-/// # Errors
-///
-/// Propagates kernel open/convergence failures.
-pub fn open_destination(path: &Path) -> Result<SqliteStore, crate::MigratorError> {
+/// Creates the destination's parent directory when it is missing.
+fn ensure_destination_parent(path: &Path) -> Result<(), crate::MigratorError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
         && !parent.exists()
@@ -163,6 +186,17 @@ pub fn open_destination(path: &Path) -> Result<SqliteStore, crate::MigratorError
         fs::create_dir_all(parent)?;
         fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
     }
+    Ok(())
+}
+
+/// Opens the destination store through the daemon's kernel path and forces
+/// schema convergence.
+///
+/// # Errors
+///
+/// Propagates kernel open/convergence failures.
+pub fn open_destination(path: &Path) -> Result<SqliteStore, crate::MigratorError> {
+    ensure_destination_parent(path)?;
     let store = SqliteStore::new(
         path,
         false,
@@ -199,6 +233,47 @@ pub fn open_destination_readonly(path: &Path) -> Result<SqliteStore, crate::Migr
         None,
         LOG_PREFIX,
     )?)
+}
+
+/// Checks, before any destination initialization, that a destination which
+/// already carries un-rolled-back transactional runs still carries the
+/// provenance those runs depend on.
+///
+/// The first `apply` to a fresh destination creates both provenance tables;
+/// that is first use, not loss. But once a journal records a transactional run
+/// that was not rolled back, the tables must already exist: recreating an
+/// empty one would silently discard the ownership evidence and let a later
+/// rollback either delete nothing while claiming success or, if the ids were
+/// reused, delete unrelated rows.
+fn preflight_destination(
+    destination: &Path,
+    records: &[crate::journal::RunRecord],
+) -> Result<(), crate::MigratorError> {
+    if !records
+        .iter()
+        .any(|record| record.transactional && !record.rolled_back)
+    {
+        return Ok(());
+    }
+    let store = open_destination_readonly(destination)?;
+    let event_provenance = required(store.with_connection(true, |conn| {
+        provenance_table_exists(conn, EVENT_PROVENANCE_TABLE)
+    })?)?;
+    let observability_destination = crate::observability::destination_for(destination);
+    let observability_store =
+        crate::observability::open_destination_readonly(&observability_destination)?;
+    let observability_provenance = required(
+        observability_store.with_connection(true, crate::observability::provenance_exists)?,
+    )?;
+    if !event_provenance || !observability_provenance {
+        return Err(crate::MigratorError::DestinationUnusable {
+            path: destination.display().to_string(),
+            reason: "the journal records an unrolled-back migration run but the provenance \
+                     table that proves its rows is missing; refusing to recreate it"
+                .to_owned(),
+        });
+    }
+    Ok(())
 }
 
 /// Discovery plus validation of every configured source.
@@ -317,6 +392,29 @@ pub fn apply(
         return Err(crate::MigratorError::NoSources);
     }
 
+    let started_at = asc_security_events::timestamp::now_iso();
+    let run_id = uuid::Uuid::new_v4().to_string();
+    let journal_path = journal::journal_path(destination);
+    // The journal lives beside the destination, so a first apply into a
+    // missing directory must create it before the journal can be opened.
+    ensure_destination_parent(destination)?;
+
+    // The journal lock is taken and the earlier evidence is checked before
+    // any destination store is opened: the preflight must see the provenance
+    // state the earlier runs left, and it must not initialize (and thereby
+    // recreate) a missing table. The `begin` line is durable before the first
+    // destination write, so a crash from here on leaves a run whose committed
+    // batches can be rolled back precisely.
+    let mut run_journal = RunJournal::begin_with_preflight(
+        &journal_path,
+        &run_id,
+        &started_at,
+        &destination.display().to_string(),
+        options.retention_days,
+        scans.iter().map(source_evidence).collect(),
+        |records| preflight_destination(destination, records),
+    )?;
+
     let store = open_destination(destination)?;
     let observability_destination = crate::observability::destination_for(destination);
     let observability_store = crate::observability::open_destination(&observability_destination)?;
@@ -325,20 +423,6 @@ pub fn apply(
     required(store.with_connection(true, ensure_event_provenance)?)?;
     required(observability_store.with_connection(true, crate::observability::ensure_provenance)?)?;
 
-    let started_at = asc_security_events::timestamp::now_iso();
-    let run_id = uuid::Uuid::new_v4().to_string();
-    let journal_path = journal::journal_path(destination);
-    // The `begin` line is durable before the first destination write, so a
-    // crash from here on leaves a run whose committed batches can be rolled
-    // back precisely.
-    let mut run_journal = RunJournal::begin(
-        &journal_path,
-        &run_id,
-        &started_at,
-        &destination.display().to_string(),
-        options.retention_days,
-        scans.iter().map(source_evidence).collect(),
-    )?;
     let mut state = RunState::default();
     let mut run_sources = Vec::with_capacity(scans.len());
     for scan in scans {
@@ -648,6 +732,12 @@ impl SourceImport<'_> {
         let seen = &mut *self.seen;
         let journal = &mut *self.journal;
         source::for_each_jsonl_record(scan, |record| {
+            // A failed destination write or append already ends the pass; the
+            // journal may now be poisoned, so stop rather than keep reading
+            // and reporting further records.
+            if fatal.is_some() || journal_error.is_some() {
+                return;
+            }
             let Ok(event) = record else {
                 stats.malformed_jsonl += 1;
                 return;
@@ -1127,6 +1217,11 @@ pub fn rollback(
         }
     }
 
+    // Refuse before any write-open when the provenance that makes deletion
+    // provable is gone: read-only checks cannot recreate it, so a missing
+    // table is reported instead of silently turning into "nothing to delete".
+    preflight_destination(destination, &records)?;
+
     let store = open_destination(destination)?;
     let observability_destination = crate::observability::destination_for(destination);
     let observability_store = crate::observability::open_destination(&observability_destination)?;
@@ -1144,6 +1239,10 @@ pub fn rollback(
                 .to_owned(),
         });
     }
+    // Keep provenance tied to its business row for the deletes below and for
+    // every later writer of this destination.
+    required(store.with_connection(true, ensure_event_triggers)?)?;
+    required(observability_store.with_connection(true, crate::observability::ensure_triggers)?)?;
     let mut runs = Vec::new();
     let now = asc_security_events::timestamp::now_iso();
     for index in targets {
@@ -1207,19 +1306,31 @@ fn count_owned_events(conn: &Connection, run_id: &str) -> Result<u64, rusqlite::
 /// Deletes the rows the provenance table attributes to one run, then the
 /// provenance rows themselves, in a single transaction.
 ///
-/// Idempotent: a retried rollback finds no provenance rows and removes
-/// nothing. A row whose content or owner changed since the insert no longer
-/// matches the join and is left alone.
+/// The ids are materialized before any delete: the destination's provenance
+/// triggers remove provenance rows as their business rows go, so a subquery
+/// re-evaluating against the provenance table during the delete could shrink
+/// under itself. Idempotent: a retried rollback finds no provenance rows and
+/// removes nothing. A row whose content or owner changed since the insert no
+/// longer matches the join and is left alone.
 fn delete_owned_events(conn: &Connection, run_id: &str) -> Result<u64, KernelError> {
     conn.execute_batch("BEGIN IMMEDIATE")?;
     let outcome = (|| -> Result<u64, rusqlite::Error> {
-        let removed = conn.execute(
-            "DELETE FROM security_events WHERE event_id IN (SELECT p.event_id FROM \
-             migrator_event_inserts p JOIN security_events s \
-             ON s.event_id = p.event_id AND s.uid = p.owner_uid \
-             WHERE p.migration_run_id = ?1)",
-            [run_id],
-        )? as u64;
+        let ids: Vec<String> = {
+            let mut statement = conn.prepare(
+                "SELECT p.event_id FROM migrator_event_inserts p JOIN security_events s \
+                 ON s.event_id = p.event_id AND s.uid = p.owner_uid \
+                 WHERE p.migration_run_id = ?1",
+            )?;
+            let rows = statement.query_map([run_id], |row| row.get::<_, String>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let mut removed = 0u64;
+        for event_id in &ids {
+            removed += conn.execute(
+                "DELETE FROM security_events WHERE event_id = ?1",
+                [event_id],
+            )? as u64;
+        }
         conn.execute(
             "DELETE FROM migrator_event_inserts WHERE migration_run_id = ?1",
             [run_id],

@@ -56,19 +56,35 @@ pub struct RejectedSource {
 }
 
 /// Parsed `--map-owner DIR=UID` entries.
+///
+/// Each entry is resolved to the directory's identity (`dev`/`ino`) when it is
+/// parsed, so classification matches the directory the administrator named
+/// rather than whatever the mutable pathname points at later. A mapped path
+/// that was replaced between parse and scan is rejected instead of silently
+/// losing (or changing) its owner mapping.
 #[derive(Debug, Clone, Default)]
 pub struct OwnerMap {
-    entries: BTreeMap<PathBuf, u32>,
+    entries: BTreeMap<PathBuf, OwnerMapping>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct OwnerMapping {
+    uid: u32,
+    dev: u64,
+    ino: u64,
 }
 
 impl OwnerMap {
-    /// Parses every `DIR=UID` entry; invalid entries are reported, not parsed.
+    /// Parses and resolves every `DIR=UID` entry; invalid entries are
+    /// reported, not parsed.
     ///
     /// # Errors
     ///
-    /// Returns the first malformed entry verbatim.
+    /// Returns the first malformed entry, an entry whose directory cannot be
+    /// stat'ed, or two entries that resolve to the same directory with
+    /// different owners.
     pub fn parse(specs: &[String]) -> Result<Self, String> {
-        let mut entries = BTreeMap::new();
+        let mut entries: BTreeMap<PathBuf, OwnerMapping> = BTreeMap::new();
         for spec in specs {
             let Some((dir, uid)) = spec.rsplit_once('=') else {
                 return Err(format!("--map-owner expects DIR=UID, got '{spec}'"));
@@ -81,21 +97,59 @@ impl OwnerMap {
                 .trim()
                 .parse()
                 .map_err(|_| format!("--map-owner uid must be numeric, got '{spec}'"))?;
-            entries.insert(dir, uid);
+            let meta = fs::symlink_metadata(&dir)
+                .map_err(|err| format!("--map-owner cannot stat '{}': {err}", dir.display()))?;
+            let mapping = OwnerMapping {
+                uid,
+                dev: meta.dev(),
+                ino: meta.ino(),
+            };
+            for existing in entries.values() {
+                if existing.dev == mapping.dev
+                    && existing.ino == mapping.ino
+                    && existing.uid != mapping.uid
+                {
+                    return Err(format!(
+                        "--map-owner maps one directory to both uid {} and uid {uid}",
+                        existing.uid
+                    ));
+                }
+            }
+            entries.insert(dir, mapping);
         }
         Ok(Self { entries })
     }
 
-    /// Returns the mapped owner for `dir`, matching by canonical path first
-    /// and by literal path second.
-    #[must_use]
-    pub fn owner_of(&self, dir: &Path) -> Option<u32> {
-        if let Ok(canonical) = fs::canonicalize(dir)
-            && let Some(uid) = self.entries.get(&canonical)
-        {
-            return Some(*uid);
+    /// Returns the mapped owner for the directory that is open with the given
+    /// identity.
+    ///
+    /// A path whose parsed entry no longer matches the opened directory is an
+    /// error: the administrator's mapping must not silently follow a
+    /// replacement.
+    fn owner_for(&self, dir: &Path, dev: u64, ino: u64) -> Result<Option<u32>, String> {
+        let mut matched: Option<u32> = None;
+        for mapping in self.entries.values() {
+            if mapping.dev != dev || mapping.ino != ino {
+                continue;
+            }
+            if let Some(uid) = matched
+                && uid != mapping.uid
+            {
+                return Err(format!(
+                    "is mapped to more than one owner ({uid} and {})",
+                    mapping.uid
+                ));
+            }
+            matched = Some(mapping.uid);
         }
-        self.entries.get(dir).copied()
+        if let Some(mapping) = self.entries.get(dir)
+            && (mapping.dev != dev || mapping.ino != ino)
+        {
+            return Err(
+                "changed identity since --map-owner was parsed — refusing to use".to_owned(),
+            );
+        }
+        Ok(matched)
     }
 }
 
@@ -274,10 +328,11 @@ fn classify(
         return Err("changed while it was being classified — refusing to use".to_owned());
     }
 
-    let (owner_uid, admin_mapped) = match owner_map.owner_of(dir) {
-        Some(mapped) => (mapped, true),
-        None => (dir_uid, false),
-    };
+    let (owner_uid, admin_mapped) =
+        match owner_map.owner_for(dir, opened_meta.dev(), opened_meta.ino())? {
+            Some(mapped) => (mapped, true),
+            None => (dir_uid, false),
+        };
 
     Ok(DiscoveredSource {
         dir: dir.to_path_buf(),
@@ -298,15 +353,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn owner_map_parses_and_matches_literals_and_canonical_paths() {
+    fn owner_map_resolves_directories_to_their_identity() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().join("old-user");
         fs::create_dir_all(&dir).unwrap();
-        let map =
-            OwnerMap::parse(&[format!("{}=1001", dir.display()), "/abs/x=7".to_owned()]).unwrap();
-        assert_eq!(map.owner_of(&dir), Some(1001));
-        assert_eq!(map.owner_of(Path::new("/abs/x")), Some(7));
-        assert_eq!(map.owner_of(Path::new("/abs/y")), None);
+        let other = temp.path().join("other");
+        fs::create_dir_all(&other).unwrap();
+        let map = OwnerMap::parse(&[format!("{}=1001", dir.display())]).expect("owner map");
+        let meta = fs::metadata(&dir).unwrap();
+        assert_eq!(
+            map.owner_for(&dir, meta.dev(), meta.ino()).unwrap(),
+            Some(1001)
+        );
+        let other_meta = fs::metadata(&other).unwrap();
+        assert_eq!(
+            map.owner_for(&other, other_meta.dev(), other_meta.ino())
+                .unwrap(),
+            None
+        );
+    }
+
+    /// An alias of the mapped directory resolves by identity, not spelling.
+    #[test]
+    fn owner_map_matches_an_alias_of_the_mapped_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("mapped");
+        fs::create_dir_all(&dir).unwrap();
+        let alias = dir.join("..").join("mapped");
+        let map = OwnerMap::parse(&[format!("{}=1001", alias.display())]).expect("owner map");
+        let meta = fs::metadata(&dir).unwrap();
+        assert_eq!(
+            map.owner_for(&dir, meta.dev(), meta.ino()).unwrap(),
+            Some(1001)
+        );
     }
 
     #[test]
@@ -314,6 +393,43 @@ mod tests {
         assert!(OwnerMap::parse(&["no-equals-sign".to_owned()]).is_err());
         assert!(OwnerMap::parse(&["/dir=notanumber".to_owned()]).is_err());
         assert!(OwnerMap::parse(&["=1001".to_owned()]).is_err());
+        assert!(
+            OwnerMap::parse(&["/definitely/not/a/real/dir=1001".to_owned()]).is_err(),
+            "the mapped directory must be resolvable when it is parsed"
+        );
+    }
+
+    #[test]
+    fn owner_map_rejects_one_directory_mapped_to_two_owners() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("mapped");
+        fs::create_dir_all(&dir).unwrap();
+        let alias = dir.join("..").join("mapped");
+        let err = OwnerMap::parse(&[
+            format!("{}=1001", dir.display()),
+            format!("{}=1002", alias.display()),
+        ])
+        .expect_err("one identity cannot carry two owners");
+        assert!(err.contains("both uid"), "{err}");
+    }
+
+    /// A mapped path replaced by another directory after parsing must not
+    /// silently lose its owner mapping.
+    #[test]
+    fn a_mapped_directory_replaced_before_classification_is_rejected() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("mapped");
+        fs::create_dir_all(&dir).unwrap();
+        let map = OwnerMap::parse(&[format!("{}=1001", dir.display())]).expect("owner map");
+
+        let replacement = temp.path().join("replacement");
+        fs::create_dir_all(&replacement).unwrap();
+        fs::remove_dir(&dir).unwrap();
+        fs::rename(&replacement, &dir).unwrap();
+
+        let err = classify(&dir, &SourceOrigin::Explicit, &map)
+            .expect_err("a replaced mapped directory must be rejected");
+        assert!(err.contains("changed identity"), "{err}");
     }
 
     #[test]

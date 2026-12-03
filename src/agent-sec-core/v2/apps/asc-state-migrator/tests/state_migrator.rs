@@ -561,12 +561,6 @@ fn admin_owner_mapping_overrides_directory_ownership() {
     let source = home.path().join("a/.agent-sec-core");
     seed_source(&source, 1001, &[("e1", now, 1001)], &[], false);
 
-    assert!(
-        OwnerMap::parse(&[format!("{}=2000", source.display())])
-            .unwrap()
-            .owner_of(&source)
-            .is_some()
-    );
     let options = DiscoveryOptions {
         explicit: vec![source.clone()],
         owner_map: OwnerMap::parse(&[format!("{}=2000", source.display())]).unwrap(),

@@ -342,40 +342,75 @@ pub fn load(path: &Path) -> Result<Vec<RunRecord>, crate::MigratorError> {
         Ok(Opened::Missing) => return Ok(Vec::new()),
         Err(err) => return Err(err),
     };
-    let mut content = String::new();
-    file.read_to_string(&mut content)
-        .map_err(|err| journal_error(err.to_string()))?;
+    let content = read_bytes(&mut file).map_err(|err| journal_error(err.to_string()))?;
     parse_records(&content).map_err(journal_error)
+}
+
+/// Reads the whole journal from the start.
+fn read_bytes(file: &mut fs::File) -> std::io::Result<Vec<u8>> {
+    file.seek(std::io::SeekFrom::Start(0))?;
+    let mut buffer = Vec::new();
+    file.read_to_end(&mut buffer)?;
+    Ok(buffer)
+}
+
+/// One newline-delimited frame of the journal.
+enum Frame {
+    /// Blank or whitespace-only line.
+    Empty,
+    /// A complete JSON value.
+    Json(serde_json::Value),
+    /// The bytes cannot be a complete frame: invalid UTF-8 or invalid JSON.
+    ///
+    /// On the unterminated final frame this is a torn append; anywhere else
+    /// it is corruption.
+    Incomplete(String),
+}
+
+/// Classifies one frame. This is the single rule readers and writers share:
+/// anything that is not a decodable JSON value is an unfinished append, while
+/// a decoded value that fails semantic validation is corruption.
+fn decode_frame(frame: &[u8]) -> Frame {
+    let Ok(text) = std::str::from_utf8(frame) else {
+        return Frame::Incomplete("not valid UTF-8".to_owned());
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Frame::Empty;
+    }
+    match serde_json::from_str(trimmed) {
+        Ok(value) => Frame::Json(value),
+        Err(err) => Frame::Incomplete(err.to_string()),
+    }
 }
 
 /// Parses a whole journal body into assembled runs.
 ///
-/// A malformed final line without a trailing newline is a torn append and is
-/// ignored; any other malformed line is corruption. The error string is the
-/// diagnostic, without the file path.
-fn parse_records(content: &str) -> Result<Vec<RunRecord>, String> {
-    let ends_with_newline = content.ends_with('\n');
-    let lines: Vec<&str> = content.lines().collect();
-    let last_index = lines.len().saturating_sub(1);
+/// The final frame may lack its trailing newline. If it is not decodable it is
+/// a torn append and is ignored; if it decodes but fails semantic validation
+/// (unknown run, duplicate begin) it is corruption and is reported, so no
+/// repair can silently truncate complete-but-invalid evidence. The error
+/// string is the diagnostic, without the file path.
+fn parse_records(content: &[u8]) -> Result<Vec<RunRecord>, String> {
+    let ends_with_newline = content.last() == Some(&b'\n');
+    let frames: Vec<&[u8]> = content.split(|byte| *byte == b'\n').collect();
+    let last_index = frames.len().saturating_sub(1);
 
     let mut records: Vec<RunRecord> = Vec::new();
     let mut by_id: HashMap<String, usize> = HashMap::new();
-    for (index, line) in lines.iter().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let value: serde_json::Value = match serde_json::from_str(trimmed) {
-            Ok(value) => value,
-            Err(err) => {
-                // A crash mid-append can leave a torn final line. It carries
+    for (index, frame) in frames.iter().enumerate() {
+        let value = match decode_frame(frame) {
+            Frame::Empty => continue,
+            Frame::Incomplete(reason) => {
+                // A crash mid-append can leave a torn final frame. It carries
                 // no trailing newline, so it was never completed and can be
-                // ignored; any other malformed line is real corruption.
+                // ignored; any other undecodable frame is real corruption.
                 if index == last_index && !ends_with_newline {
                     continue;
                 }
-                return Err(format!("line {}: {err}", index + 1));
+                return Err(format!("line {}: {reason}", index + 1));
             }
+            Frame::Json(value) => value,
         };
         if value.get("kind").is_none() {
             let record: RunRecord = serde_json::from_value(value)
@@ -465,33 +500,42 @@ fn record_mut<'a>(
 /// Repairs the framing of a torn final append under a held write lock.
 ///
 /// A crash mid-`write_all` can leave a partial line without its trailing
-/// newline. If the bytes form a complete record, only the newline is missing
-/// and it is restored; otherwise the incomplete tail is truncated to the last
-/// complete line. Interior corruption is never repaired: it is returned as an
-/// error before anything is appended or deleted.
+/// newline. Frames are classified by bytes, not by decoded text, so a tail cut
+/// inside a multibyte UTF-8 sequence is torn like any other incomplete append.
+/// A tail that decodes as JSON and validates is a complete record whose
+/// newline was lost: the newline is restored. An undecodable tail is truncated
+/// to the last complete line. A decoded but semantically invalid tail is
+/// corruption and is returned as an error without truncation; interior
+/// corruption is likewise never repaired.
 fn repair_tail(file: &mut fs::File, path: &Path) -> Result<(), crate::MigratorError> {
     let journal_error = |reason: String| crate::MigratorError::Journal {
         path: path.display().to_string(),
         reason,
     };
-    file.seek(std::io::SeekFrom::Start(0))?;
-    let mut content = String::new();
-    file.read_to_string(&mut content)
-        .map_err(|err| journal_error(err.to_string()))?;
-    if content.is_empty() || content.ends_with('\n') {
+    let content = read_bytes(file).map_err(|err| journal_error(err.to_string()))?;
+    if content.last() == Some(&b'\n') {
         parse_records(&content).map_err(journal_error)?;
         return Ok(());
     }
-    let complete_len = content.rfind('\n').map_or(0, |index| index + 1);
+    let complete_len = content
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map_or(0, |index| index + 1);
     let (complete, tail) = content.split_at(complete_len);
     parse_records(complete).map_err(journal_error)?;
-    // Only a tail that makes the journal load as a whole is a complete record
-    // whose terminator was lost; any other tail is an interrupted append.
-    let terminated = format!("{complete}{tail}\n");
-    if !tail.trim().is_empty() && parse_records(&terminated).is_ok() {
-        file.write_all(b"\n")?;
-    } else {
-        file.set_len(complete_len as u64)?;
+    match decode_frame(tail) {
+        Frame::Empty | Frame::Incomplete(_) => {
+            file.set_len(complete_len as u64)?;
+        }
+        Frame::Json(_) => {
+            // Only a tail that makes the whole journal load is a complete
+            // record whose terminator was lost; a semantic error is
+            // corruption and must not be truncated away.
+            let mut terminated = content.clone();
+            terminated.push(b'\n');
+            parse_records(&terminated).map_err(journal_error)?;
+            file.write_all(b"\n")?;
+        }
     }
     file.sync_data()?;
     Ok(())
@@ -507,6 +551,9 @@ pub struct RunJournal {
     path: PathBuf,
     file: fs::File,
     run_id: String,
+    /// Set after a failed append: the file may now end in a torn frame, so
+    /// the run must stop appending instead of building on broken framing.
+    poisoned: bool,
 }
 
 impl RunJournal {
@@ -528,6 +575,45 @@ impl RunJournal {
         retention_days: Option<u32>,
         sources: Vec<RunSource>,
     ) -> Result<Self, crate::MigratorError> {
+        Self::begin_with_preflight(
+            path,
+            run_id,
+            started_at,
+            destination,
+            retention_days,
+            sources,
+            |_| Ok(()),
+        )
+    }
+
+    /// Opens, locks and begins one run after validating what the journal
+    /// already records.
+    ///
+    /// `preflight` runs under the exclusive lock, after a torn tail is
+    /// repaired and before the `begin` line or any destination write. It can
+    /// therefore inspect every earlier run while nothing else can append, and
+    /// a refusal leaves the journal without this run's evidence.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the open/lock/write failures of [`Self::begin`] and any
+    /// error from `preflight`.
+    pub fn begin_with_preflight<F>(
+        path: &Path,
+        run_id: &str,
+        started_at: &str,
+        destination: &str,
+        retention_days: Option<u32>,
+        sources: Vec<RunSource>,
+        preflight: F,
+    ) -> Result<Self, crate::MigratorError>
+    where
+        F: FnOnce(&[RunRecord]) -> Result<(), crate::MigratorError>,
+    {
+        let journal_error = |reason: String| crate::MigratorError::Journal {
+            path: path.display().to_string(),
+            reason,
+        };
         let fresh = fs::symlink_metadata(path).is_err();
         let mut file = match open_no_follow(path, OFlags::RDWR | OFlags::CREATE | OFlags::APPEND)? {
             Opened::File(file) => file,
@@ -541,10 +627,13 @@ impl RunJournal {
         // Repair a torn final append left by a crashed writer before this
         // run's own lines (and later deletion) build on the file.
         repair_tail(&mut file, path)?;
+        let existing = read_bytes(&mut file).map_err(|err| journal_error(err.to_string()))?;
+        preflight(&parse_records(&existing).map_err(journal_error)?)?;
         let mut journal = Self {
             path: path.to_path_buf(),
             file,
             run_id: run_id.to_owned(),
+            poisoned: false,
         };
         journal.write(&Line::Begin {
             run_id: run_id.to_owned(),
@@ -623,7 +712,22 @@ impl RunJournal {
     }
 
     fn write(&mut self, line: &Line) -> Result<(), crate::MigratorError> {
-        write_line(&mut self.file, line, &self.path)
+        if self.poisoned {
+            return Err(crate::MigratorError::Journal {
+                path: self.path.display().to_string(),
+                reason: "journal is unusable after a failed append".to_owned(),
+            });
+        }
+        match write_line(&mut self.file, line, &self.path) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                // A partial write may have left a torn frame; further appends
+                // could fuse with it and corrupt an earlier record, so the
+                // run must not journal anything else.
+                self.poisoned = true;
+                Err(err)
+            }
+        }
     }
 }
 
@@ -1038,6 +1142,95 @@ mod tests {
             load(&path).is_err(),
             "a completed malformed line is corruption"
         );
+    }
+
+    /// A tail cut inside a multibyte sequence is a torn append, not a decode
+    /// error, and the next writer repairs it.
+    #[test]
+    fn a_torn_multibyte_tail_is_truncated_without_failing_the_journal() {
+        let (_temp, path) = temp_journal();
+        let mut journal = begin(&path, "r1");
+        journal
+            .finish("2026-10-08T00:00:09Z", vec![], &RunTotals::default())
+            .unwrap();
+        drop(journal);
+
+        let mut content = fs::read(&path).unwrap();
+        content.extend_from_slice(br#"{"kind":"security_batch","run_id":"r1","raw":""#);
+        content.extend_from_slice(&[0xE4, 0xB8]); // half of a 3-byte character
+        fs::write(&path, &content).unwrap();
+        assert_eq!(load(&path).unwrap().len(), 1, "torn tail is ignored");
+
+        let mut journal = begin(&path, "r2");
+        journal
+            .finish("2026-10-08T00:00:19Z", vec![], &RunTotals::default())
+            .unwrap();
+        drop(journal);
+        let records = load(&path).unwrap();
+        assert_eq!(records.len(), 2, "repair kept both complete runs");
+        assert!(records[0].complete && records[1].complete);
+    }
+
+    /// A tail that decodes but fails validation is corruption: it must be
+    /// reported and preserved, never mistaken for a torn append.
+    #[test]
+    fn a_decodable_but_invalid_tail_is_not_truncated() {
+        let (_temp, path) = temp_journal();
+        let mut journal = begin(&path, "r1");
+        journal
+            .finish("2026-10-08T00:00:09Z", vec![], &RunTotals::default())
+            .unwrap();
+        drop(journal);
+
+        let mut content = fs::read(&path).unwrap();
+        content.extend_from_slice(br#"{"kind":"rollback","run_id":"ghost","at":"x"}"#);
+        fs::write(&path, &content).unwrap();
+        assert!(
+            load(&path).is_err(),
+            "a valid JSON tail with an unknown run is corruption"
+        );
+
+        let before = fs::read(&path).unwrap();
+        let err = RunJournal::begin(
+            &path,
+            "r2",
+            "2026-10-08T00:00:19Z",
+            "/dest/security-events.db",
+            None,
+            vec![],
+        )
+        .expect_err("repair must refuse the corruption");
+        assert!(err.to_string().contains("never begun"), "{err}");
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            before,
+            "repair must not truncate decodable evidence"
+        );
+    }
+
+    /// After a failed append the run must not append again: a partial frame
+    /// could otherwise swallow the next line.
+    #[test]
+    fn a_failed_append_poisons_later_appends() {
+        let (_temp, path) = temp_journal();
+        let mut journal = begin(&path, "r1");
+        journal.security_batch(&[event("e1")]).unwrap();
+        // Swap in a read-only descriptor so the next append fails.
+        journal.file = fs::File::open(&path).unwrap();
+        assert!(
+            journal.security_batch(&[event("e2")]).is_err(),
+            "the append fails"
+        );
+        let err = journal
+            .finish("2026-10-08T00:00:09Z", vec![], &RunTotals::default())
+            .expect_err("a poisoned journal must not append again");
+        assert!(err.to_string().contains("unusable"), "{err}");
+        drop(journal);
+
+        let records = load(&path).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].event_inserts, [event("e1")]);
+        assert!(!records[0].complete);
     }
 
     #[test]

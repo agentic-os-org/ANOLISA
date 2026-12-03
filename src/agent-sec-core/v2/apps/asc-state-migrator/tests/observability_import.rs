@@ -12,6 +12,11 @@ use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
 use std::path::{Path, PathBuf};
 
+use asc_observability::ObservabilityRecord;
+use asc_persistence_sqlite::observability::ObservabilityEventRepository;
+use asc_persistence_sqlite::security_events::SecurityEventRepository;
+use asc_security_events::SecurityEvent;
+use asc_sqlite_kernel::RecordRepository;
 use asc_sqlite_kernel::current_epoch;
 use asc_state_migrator::discovery::{DiscoveryOptions, OwnerMap};
 use asc_state_migrator::import::{self, ApplyOptions};
@@ -2149,4 +2154,314 @@ fn recovered_out_of_range_integers_keep_their_spelling() {
         })
         .unwrap();
     assert_eq!(stored, "{\"user_input\":18446744073709551616}");
+}
+
+// --- Review 6164653387: provenance lifetime and lossless identity ---
+
+/// Returns whether a table or other schema object exists in `path`.
+fn table_exists(path: &Path, table: &str) -> bool {
+    let conn = Connection::open(path).unwrap();
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = ?1)",
+        [table],
+        |row| row.get::<_, bool>(0),
+    )
+    .unwrap()
+}
+
+/// A prune deletes the business row, so the provenance row that proved it
+/// must go in the same statement. Otherwise a live writer that reuses the
+/// freed `event_id`/rowid would inherit the old run's ownership and a later
+/// rollback would delete the live row.
+#[test]
+#[allow(clippy::too_many_lines)] // One cohesive lifecycle: import, prune, replace, roll back.
+fn pruned_rows_take_their_provenance_with_them() {
+    let home = tempfile::tempdir().unwrap();
+    let destination = home.path().join("dest/security-events.db");
+    fs::create_dir_all(destination.parent().unwrap()).unwrap();
+    let observability_destination = home.path().join("dest/observability.db");
+
+    let now = current_epoch();
+    let source = home.path().join("a/.agent-sec-core");
+    seed_observability_source(
+        &source,
+        1001,
+        &[(
+            "before_agent_run",
+            now - 10.0 * DAY,
+            "s-1",
+            "r-1",
+            "{\"user_input\":\"x\"}",
+            None,
+        )],
+        "",
+        true,
+    );
+
+    let options = discovery_for(&destination, std::slice::from_ref(&source));
+    let report = import::apply(
+        &scan_all(&options),
+        &[],
+        &destination,
+        &apply_options(Some(30), Some(30), false),
+    )
+    .unwrap();
+    assert_eq!(report.totals.imported, 1);
+    assert_eq!(report.totals.observability.imported, 1);
+    assert_eq!(
+        sqlite_count(&destination, "migrator_event_inserts"),
+        1,
+        "the security insert is proved before the prune"
+    );
+    assert_eq!(
+        sqlite_count(&observability_destination, "migrator_observability_inserts"),
+        1,
+        "the observability insert is proved before the prune"
+    );
+    let old_observability_id =
+        journal::load(&journal::journal_path(&destination)).unwrap()[0].observability_inserts[0].id;
+
+    // The v2 repositories prune with a plain DELETE; both the business row
+    // and its ownership evidence must go.
+    let conn = Connection::open(&destination).unwrap();
+    let pruned = SecurityEventRepository
+        .prune(&conn, 1, current_epoch())
+        .unwrap();
+    assert_eq!(pruned, 1);
+    let observability_conn = Connection::open(&observability_destination).unwrap();
+    let pruned = ObservabilityEventRepository
+        .prune(&observability_conn, 1, current_epoch())
+        .unwrap();
+    assert_eq!(pruned, 1);
+    assert_eq!(
+        sqlite_count(&destination, "migrator_event_inserts"),
+        0,
+        "provenance expires with the pruned security row"
+    );
+    assert_eq!(
+        sqlite_count(&observability_destination, "migrator_observability_inserts"),
+        0,
+        "provenance expires with the pruned observability row"
+    );
+
+    // A live writer reuses the freed identities with unrelated content.
+    let mut details = serde_json::Map::new();
+    details.insert(
+        "marker".to_owned(),
+        serde_json::Value::String("replacement".to_owned()),
+    );
+    let mut event = SecurityEvent::new("sandbox_prehook", "exec", details);
+    event.event_id = "e1".to_owned();
+    event.timestamp = iso_of(current_epoch());
+    event.pid = 4242;
+    event.uid = fixture_uid(1001);
+    assert!(
+        SecurityEventRepository
+            .insert_or_raise(&conn, &event)
+            .unwrap()
+    );
+    let record = ObservabilityRecord::from_json_value(&serde_json::json!({
+        "hook": "before_agent_run",
+        "observedAt": iso_of(current_epoch()),
+        "metadata": {"sessionId": "s-live", "runId": "r-live"},
+        "metrics": {"user_input": "live row"},
+    }))
+    .unwrap();
+    assert!(
+        ObservabilityEventRepository
+            .insert_or_raise(&observability_conn, &(record, fixture_uid(1001)))
+            .unwrap()
+    );
+    assert_eq!(
+        observability_conn.last_insert_rowid(),
+        old_observability_id,
+        "the live writer reuses the pruned row's id"
+    );
+    drop((conn, observability_conn));
+
+    let rollback = import::rollback(&destination, Some(&report.run_id), false).unwrap();
+    assert_eq!(
+        rollback.runs[0].removed, 0,
+        "the pruned row is already gone"
+    );
+    assert_eq!(
+        rollback.runs[0].observability_removed, 0,
+        "the pruned row is already gone"
+    );
+    assert_eq!(
+        sqlite_count(&destination, "security_events"),
+        1,
+        "rollback must leave the live replacement event"
+    );
+    let conn = Connection::open(&destination).unwrap();
+    let details: String = conn
+        .query_row(
+            "SELECT details FROM security_events WHERE event_id = 'e1'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(details.contains("replacement"), "{details}");
+    assert_eq!(
+        sqlite_count(&observability_destination, "observability_events"),
+        1,
+        "rollback must leave the live replacement observability row"
+    );
+    let conn = Connection::open(&observability_destination).unwrap();
+    let session: String = conn
+        .query_row("SELECT session_id FROM observability_events", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(session, "s-live");
+}
+
+/// Once a journal records an un-rolled-back transactional run, a missing
+/// provenance table is lost evidence, not first use: apply and rollback must
+/// refuse instead of recreating it and silently succeeding.
+#[test]
+fn a_lost_provenance_table_is_neither_recreated_nor_deleted_through() {
+    let home = tempfile::tempdir().unwrap();
+    let destination = home.path().join("dest/security-events.db");
+    fs::create_dir_all(destination.parent().unwrap()).unwrap();
+    let observability_destination = home.path().join("dest/observability.db");
+
+    let now = current_epoch();
+    let source = home.path().join("a/.agent-sec-core");
+    seed_observability_source(
+        &source,
+        1001,
+        &[(
+            "before_agent_run",
+            now,
+            "s-1",
+            "r-1",
+            "{\"user_input\":\"x\"}",
+            None,
+        )],
+        "",
+        true,
+    );
+    let options = discovery_for(&destination, std::slice::from_ref(&source));
+    let first = import::apply(
+        &scan_all(&options),
+        &[],
+        &destination,
+        &apply_options(Some(30), Some(7), false),
+    )
+    .unwrap();
+
+    let conn = Connection::open(&destination).unwrap();
+    conn.execute_batch("DROP TABLE migrator_event_inserts")
+        .unwrap();
+    drop(conn);
+    let conn = Connection::open(&observability_destination).unwrap();
+    conn.execute_batch("DROP TABLE migrator_observability_inserts")
+        .unwrap();
+    drop(conn);
+
+    let err = import::apply(
+        &scan_all(&options),
+        &[],
+        &destination,
+        &apply_options(Some(30), Some(7), false),
+    )
+    .expect_err("apply must refuse a destination that lost its provenance");
+    assert!(err.to_string().contains("provenance"), "{err}");
+    assert!(
+        !table_exists(&destination, "migrator_event_inserts"),
+        "apply must not recreate the lost table"
+    );
+    assert!(
+        !table_exists(&observability_destination, "migrator_observability_inserts"),
+        "apply must not recreate the lost table"
+    );
+    assert_eq!(sqlite_count(&destination, "security_events"), 1);
+    assert_eq!(
+        sqlite_count(&observability_destination, "observability_events"),
+        1
+    );
+    assert_eq!(
+        journal::load(&journal::journal_path(&destination))
+            .unwrap()
+            .len(),
+        1,
+        "the refused apply leaves no run of its own"
+    );
+
+    let err = import::rollback(&destination, Some(&first.run_id), false)
+        .expect_err("rollback must refuse without provenance");
+    assert!(err.to_string().contains("provenance"), "{err}");
+    assert_eq!(
+        sqlite_count(&destination, "security_events"),
+        1,
+        "nothing is deleted when ownership cannot be proved"
+    );
+    assert_eq!(
+        sqlite_count(&observability_destination, "observability_events"),
+        1
+    );
+    assert!(
+        !journal::load(&journal::journal_path(&destination)).unwrap()[0].rolled_back,
+        "a refused rollback must not mark the run"
+    );
+}
+
+/// The v1 `SQLite` and `JSONL` writers emit the same metrics object with
+/// different member orders; recovery must treat them as one event.
+#[test]
+fn reordered_metrics_members_are_one_event() {
+    let home = tempfile::tempdir().unwrap();
+    let destination = home.path().join("dest/security-events.db");
+    fs::create_dir_all(destination.parent().unwrap()).unwrap();
+    let observability_destination = home.path().join("dest/observability.db");
+
+    let now = current_epoch();
+    let source = home.path().join("a/.agent-sec-core");
+    let db_row = "{\"user_input\": \"list files\", \"model_id\": \"m-1\"}";
+    let jsonl = format!(
+        "{{\"hook\":\"before_agent_run\",\"observedAt\":\"{}\",\"metadata\":\
+         {{\"sessionId\":\"s-1\",\"runId\":\"r-1\"}},\"metrics\":{{\"model_id\":\"m-1\",\
+         \"user_input\":\"list files\"}}}}\n",
+        iso_of(now),
+    );
+    seed_observability_source(
+        &source,
+        1001,
+        &[("before_agent_run", now, "s-1", "r-1", db_row, None)],
+        &jsonl,
+        false,
+    );
+
+    let options = discovery_for(&destination, std::slice::from_ref(&source));
+    let first = import::apply(
+        &scan_all(&options),
+        &[],
+        &destination,
+        &apply_options(Some(30), Some(7), true),
+    )
+    .unwrap();
+    assert_eq!(
+        first.totals.observability.imported, 1,
+        "the SQLite row is the only imported row"
+    );
+    assert_eq!(
+        observability_rows(&observability_destination).len(),
+        1,
+        "the reordered JSONL copy must not become a second row"
+    );
+
+    let second = import::apply(
+        &scan_all(&options),
+        &[],
+        &destination,
+        &apply_options(Some(30), Some(7), true),
+    )
+    .unwrap();
+    assert_eq!(second.totals.observability.imported, 0);
+    assert_eq!(
+        observability_rows(&observability_destination).len(),
+        1,
+        "a rerun also sees one event"
+    );
 }

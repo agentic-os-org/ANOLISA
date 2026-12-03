@@ -142,6 +142,22 @@ pub fn open_destination_readonly(path: &Path) -> Result<SqliteStore, crate::Migr
     )?)
 }
 
+/// Triggers that expire observability provenance with its business row.
+///
+/// `observability_events.id` is a rowid alias the v2 store may reuse after a
+/// prune (`RecordRepository::prune` issues a plain `DELETE`), so provenance
+/// must be deleted by the same statement: otherwise a recycled id would keep
+/// the old run's payload and a later rollback could delete the new row.
+const PROVENANCE_TRIGGERS: &str = "\
+CREATE TRIGGER IF NOT EXISTS migrator_observability_inserts_expire_delete \
+AFTER DELETE ON observability_events BEGIN \
+DELETE FROM migrator_observability_inserts WHERE id = old.id; \
+END; \
+CREATE TRIGGER IF NOT EXISTS migrator_observability_inserts_expire_update \
+AFTER UPDATE ON observability_events BEGIN \
+DELETE FROM migrator_observability_inserts WHERE id = old.id; \
+END;";
+
 /// Creates the observability provenance table when it is missing.
 ///
 /// Returns whether it already existed (see
@@ -160,7 +176,18 @@ pub fn ensure_provenance(conn: &Connection) -> Result<bool, KernelError> {
          correlation_run_id TEXT NOT NULL, metrics_json TEXT NOT NULL, \
          metadata_json TEXT NOT NULL, call_id TEXT, tool_call_id TEXT)",
     )?;
+    ensure_triggers(conn)?;
     Ok(existed)
+}
+
+/// Installs the provenance-expiry triggers on an existing provenance table.
+///
+/// # Errors
+///
+/// Propagates `rusqlite` failures.
+pub fn ensure_triggers(conn: &Connection) -> Result<(), KernelError> {
+    conn.execute_batch(PROVENANCE_TRIGGERS)?;
+    Ok(())
 }
 
 /// Returns whether the observability provenance table exists.
@@ -339,9 +366,10 @@ impl RowKey {
 /// Re-serializes a JSON object compactly so two spellings of the same object
 /// compare equal.
 ///
-/// Key order survives and the two encodings of one record normalize
-/// identically. Text that is not JSON compares by its original bytes rather
-/// than disappearing.
+/// Object member order is sorted away, so the two encodings of one record
+/// normalize identically even when their writers emitted the members in
+/// different orders. Text that is not JSON compares by its original bytes
+/// rather than disappearing.
 fn normalize_json(text: &str) -> Cow<'_, str> {
     match canonicalize_json(text) {
         Some(canonical) => Cow::Owned(canonical),
@@ -354,9 +382,12 @@ fn normalize_json(text: &str) -> Cow<'_, str> {
 /// `serde_json::Value` parses integers outside `i64`/`u64` as `f64`, so
 /// `18446744073709551616` and `18446744073709551617` both print as the same
 /// float and two distinct events would dedupe into one. This tokenizer only
-/// rewrites whitespace, string escaping and float spelling; integer tokens are
-/// kept verbatim. Returns `None` when the text is not exactly one JSON value,
-/// so the caller can fall back to the raw bytes.
+/// rewrites whitespace, string escaping, object member order and float
+/// spelling; integer tokens and array order are kept verbatim. Members are
+/// sorted so two spellings of the same object compare equal regardless of the
+/// order their writers emitted. Returns `None` when the text is not exactly
+/// one JSON value or an object repeats a member name (ambiguous), so the
+/// caller can fall back to the raw bytes.
 fn canonicalize_json(text: &str) -> Option<String> {
     let bytes = text.as_bytes();
     let mut position = 0;
@@ -387,38 +418,53 @@ fn write_value(bytes: &[u8], position: &mut usize, out: &mut String) -> Option<(
 
 fn write_object(bytes: &[u8], position: &mut usize, out: &mut String) -> Option<()> {
     *position += 1;
-    out.push('{');
     skip_whitespace(bytes, position);
     if bytes.get(*position) == Some(&b'}') {
         *position += 1;
-        out.push('}');
+        out.push_str("{}");
         return Some(());
     }
+    let mut members: Vec<(String, String)> = Vec::new();
     loop {
         skip_whitespace(bytes, position);
-        write_string(bytes, position, out)?;
+        let mut key = String::new();
+        write_string(bytes, position, &mut key)?;
         skip_whitespace(bytes, position);
         if bytes.get(*position) != Some(&b':') {
             return None;
         }
         *position += 1;
-        out.push(':');
         skip_whitespace(bytes, position);
-        write_value(bytes, position, out)?;
+        let mut value = String::new();
+        write_value(bytes, position, &mut value)?;
+        members.push((key, value));
         skip_whitespace(bytes, position);
         match bytes.get(*position) {
-            Some(b',') => {
-                *position += 1;
-                out.push(',');
-            }
+            Some(b',') => *position += 1,
             Some(b'}') => {
                 *position += 1;
-                out.push('}');
-                return Some(());
+                break;
             }
             _ => return None,
         }
     }
+    members.sort_by(|left, right| left.0.cmp(&right.0));
+    // A repeated member name makes the object's meaning ambiguous; refuse to
+    // canonicalize it rather than silently picking one value.
+    if members.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return None;
+    }
+    out.push('{');
+    for (index, (key, value)) in members.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        out.push_str(key);
+        out.push(':');
+        out.push_str(value);
+    }
+    out.push('}');
+    Some(())
 }
 
 fn write_array(bytes: &[u8], position: &mut usize, out: &mut String) -> Option<()> {
@@ -550,7 +596,10 @@ fn write_number(bytes: &[u8], position: &mut usize, out: &mut String) -> Option<
 /// `f64`; re-serializing that would merge the distinct V1 payloads
 /// `18446744073709551616` and `18446744073709551617`. This copies the
 /// allowlisted members from the original text, canonicalizing only their
-/// values and sorting keys the way `HookMetrics` serializes them.
+/// values and emitting them in the hook's declaration order — the order
+/// `HookMetrics` serializes, so the JSONL-recovered row matches the row the
+/// V1 `SQLite` writer stored. A repeated metric key is rejected (`None`) so
+/// the typed serialization is used instead of guessing.
 fn raw_metrics_json(line: &str, record: &ObservabilityRecord) -> Option<String> {
     let top = object_members(line)?;
     let (_, metrics) = top.into_iter().find(|(key, _)| key == "metrics")?;
@@ -559,6 +608,9 @@ fn raw_metrics_json(line: &str, record: &ObservabilityRecord) -> Option<String> 
     for (key, raw_value) in object_members(metrics)? {
         if !allowed.contains(&key.as_str()) {
             continue;
+        }
+        if kept.iter().any(|(seen, _)| *seen == key) {
+            return None;
         }
         let bytes = raw_value.as_bytes();
         let mut position = 0;
@@ -571,7 +623,7 @@ fn raw_metrics_json(line: &str, record: &ObservabilityRecord) -> Option<String> 
         }
         kept.push((key, value));
     }
-    kept.sort_by(|left, right| left.0.cmp(&right.0));
+    kept.sort_by_key(|(key, _)| allowed.iter().position(|name| *name == key.as_str()));
     let mut out = String::from("{");
     for (index, (key, value)) in kept.iter().enumerate() {
         if index > 0 {
@@ -842,6 +894,12 @@ impl<'a> ObservabilityImport<'a> {
         let store = self.store;
         let journal = &mut *self.journal;
         source::for_each_observability_jsonl_record(scan, |record| {
+            // A failed destination write or append already ends the pass; the
+            // journal may now be poisoned, so stop rather than keep reading
+            // and reporting further records.
+            if fatal.is_some() || journal_error.is_some() {
+                return;
+            }
             let Ok((line, record)) = record else {
                 stats.malformed_jsonl += 1;
                 return;
@@ -1106,8 +1164,31 @@ mod tests {
         assert!(canonicalize_json(r#"{"a":1,}"#).is_none());
     }
 
+    /// V1's two writers can emit the same object with different member
+    /// orders; dedupe must treat them as one value.
+    #[test]
+    fn canonicalization_sorts_object_members_regardless_of_source_order() {
+        let sqlite_order =
+            canonicalize_json(r#"{"user_input":"list files","model_id":"m-1"}"#).unwrap();
+        let jsonl_order =
+            canonicalize_json(r#"{"model_id":"m-1","user_input":"list files"}"#).unwrap();
+        assert_eq!(sqlite_order, jsonl_order);
+        assert_eq!(
+            canonicalize_json(r#"{"b":[{"y":1,"x":2}],"a":{}}"#).unwrap(),
+            r#"{"a":{},"b":[{"x":2,"y":1}]}"#,
+            "nested objects sort too; array order is preserved"
+        );
+    }
+
+    /// A repeated member name has no single meaning; it must not normalize as
+    /// if one spelling were authoritative.
+    #[test]
+    fn canonicalization_rejects_duplicate_members() {
+        assert!(canonicalize_json(r#"{"a":1,"a":2}"#).is_none());
+    }
+
     /// Recovery must keep the on-wire integer and apply the hook allowlist the
-    /// way `HookMetrics` does: known keys only, sorted.
+    /// way `HookMetrics` does: known keys only, in declaration order.
     #[test]
     fn raw_metrics_keep_integer_spellings_and_drop_disallowed_keys() {
         let line = concat!(
@@ -1120,7 +1201,19 @@ mod tests {
         let metrics = raw_metrics_json(line, &record).unwrap();
         assert_eq!(
             metrics,
-            r#"{"model_id":"m","user_input":18446744073709551616}"#
+            r#"{"user_input":18446744073709551616,"model_id":"m"}"#
         );
+    }
+
+    #[test]
+    fn raw_metrics_reject_a_repeated_metric_key() {
+        let line = concat!(
+            r#"{"hook":"before_agent_run","observedAt":"2026-10-08T00:00:00Z","#,
+            r#""metadata":{"sessionId":"s","runId":"r"},"metrics":{"#,
+            r#""user_input":1,"user_input":2}}"#
+        );
+        let value: serde_json::Value = serde_json::from_str(line).unwrap();
+        let record = ObservabilityRecord::from_json_value(&value).unwrap();
+        assert!(raw_metrics_json(line, &record).is_none());
     }
 }
