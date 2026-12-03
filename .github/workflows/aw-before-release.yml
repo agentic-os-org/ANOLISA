@@ -1,16 +1,26 @@
 name: before release
-run-name: AW before release · ${{ inputs.framework }} · ${{ github.ref_name }}
+run-name: AW before release · ${{ inputs.scenario }} · ${{ inputs.framework }} · ${{ github.ref_name }}
 
 on:
   workflow_dispatch:
     inputs:
+      scenario:
+        description: Check tool output masking or compare native and AW startup
+        type: choice
+        default: tool-after
+        options: [tool-after, cold-start]
       framework:
-        description: Tool output masking (all includes online Qoder, offline runs five frameworks)
+        description: All includes online Qoder. Offline runs five frameworks.
         type: choice
         default: all
         options: [all, offline, pi, deepseek-harness, codex, hermes, qwenpaw, qoder]
+      pairs:
+        description: Cold startup only. Number of native and AW pairs per framework
+        type: choice
+        default: '2'
+        options: ['1', '2', '4', '8']
       token_plan:
-        description: Also ask Alibaba Cloud Token Plan to repeat verified synthetic masked text (except Qoder)
+        description: Tool masking only. Ask Alibaba Cloud Token Plan to repeat verified synthetic masked text (except Qoder)
         type: boolean
         default: false
 
@@ -18,10 +28,10 @@ permissions:
   contents: read
 
 jobs:
-  tool-after:
-    name: Tool output masking
+  sdk:
+    name: AW / ${{ inputs.scenario }}
     runs-on: ${{ vars.AW_BEFORE_RELEASE_RUNNER || 'anolisa-k8s-general-ci-x64' }}
-    timeout-minutes: 45
+    timeout-minutes: ${{ inputs.scenario == 'cold-start' && 120 || 45 }}
     env:
       CANDIDATE_DIR: ${{ github.workspace }}/src/aw/target/before-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
@@ -44,22 +54,36 @@ jobs:
         with:
           node-version: '24.15.0'
       - name: Build AW, the security Provider and SDKs from the selected commit
+        env:
+          PROFILE: ${{ inputs.scenario == 'cold-start' && 'release' || 'dev' }}
         run: |
           python3 -m pip install setuptools==68.1.2 wheel==0.42.0
           python3 -B distribution/packaging/aw/sdk_candidate.py build \
             --repo . --candidate "$GITHUB_SHA" --output "$CANDIDATE_DIR"
           cd src/aw
           export CARGO_TARGET_DIR="$PWD/target/before-build"
-          cargo build --locked -p aw-cli --bin aw
-          cargo build --locked --manifest-path ../../providers/agent-sec-core/Cargo.toml --bin aw-provider-sec-core
-          install -s "$CARGO_TARGET_DIR/debug/"{aw,aw-provider-sec-core} "$CANDIDATE_DIR/"
-      - name: Check native callbacks and downstream tool results
+          cargo build --profile "$PROFILE" --locked -p aw-cli --bin aw
+          cargo build --profile "$PROFILE" --locked --manifest-path ../../providers/agent-sec-core/Cargo.toml --bin aw-provider-sec-core
+          output=debug
+          if [[ "$PROFILE" == release ]]; then output=release; fi
+          install -s "$CARGO_TARGET_DIR/$output/"{aw,aw-provider-sec-core} "$CANDIDATE_DIR/"
+      - name: Run the selected SDK scenario
         env:
+          SCENARIO: ${{ inputs.scenario }}
+          PAIRS: ${{ inputs.pairs }}
           FRAMEWORK: ${{ inputs.framework }}
-          ONLINE: ${{ inputs.token_plan }}
+          ONLINE: ${{ inputs.scenario == 'tool-after' && inputs.token_plan }}
           QODER_PERSONAL_ACCESS_TOKEN: ${{ (inputs.framework == 'all' || inputs.framework == 'qoder') && secrets.QODER_PERSONAL_ACCESS_TOKEN || '' }}
-          TOKEN_PLAN: ${{ inputs.token_plan && secrets.TOKEN_PLAN || '' }}
+          TOKEN_PLAN: ${{ inputs.scenario == 'tool-after' && inputs.token_plan && secrets.TOKEN_PLAN || '' }}
         run: |
-          args=(--framework "$FRAMEWORK")
+          args=(--scenario "$SCENARIO" --framework "$FRAMEWORK" --pairs "$PAIRS"
+                --output "$CANDIDATE_DIR/cold-start.json")
           if [[ "$ONLINE" == true ]]; then args+=(--token-plan); fi
-          python3 -B src/aw/tests/before_release/tool_after/run.py "$CANDIDATE_DIR" "${args[@]}"
+          python3 -B src/aw/tests/before_release/sdk/run.py "$CANDIDATE_DIR" "${args[@]}"
+      - uses: actions/upload-artifact@v4
+        if: always() && inputs.scenario == 'cold-start'
+        with:
+          name: aw-cold-start-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ env.CANDIDATE_DIR }}/cold-start.json
+          if-no-files-found: error
+          retention-days: 14

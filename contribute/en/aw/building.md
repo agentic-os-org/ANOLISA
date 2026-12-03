@@ -102,12 +102,15 @@ python3 -m pip wheel --no-build-isolation --no-deps src/aw/sdk/python --wheel-di
 ## Manual before-release checks
 
 In **Actions → before release → Run workflow**, select the release branch
-or tag. The summary identifies the selected commit and reports both tool output
-cases for each framework. Run this check manually before tagging or after a
+or tag and a scenario. The summary identifies the selected commit and reports each framework. Run this check manually before tagging or after a
 feature change. Version PRs and tags run independently.
 
 Choose `all` for six frameworks, `offline` for the five local frameworks, or
-one framework to retest. Each case checks the sec-core Provider call and the
+one framework to retest.
+
+### Tool output masking
+
+The default `tool-after` scenario checks the sec-core Provider call and the
 downstream result. Plain text must survive unchanged. A synthetic card number
 must become `[REDACTED_CARD:1111]` with both surrounding strings intact.
 
@@ -117,6 +120,35 @@ Its evidence is the native tool result and the model's exact repetition.
 The optional `token_plan` checkbox sends only the already verified synthetic
 masked text from each local framework to Alibaba Cloud Token Plan for a second
 readback. Store the API key in the `TOKEN_PLAN` Actions secret.
+
+### Paired cold startup
+
+Select `cold-start` and a pair count. Two pairs give a quick comparison in both
+orders. Choose eight for a larger sample. Qoder needs its own login. Token Plan
+is unused. Run on an idle runner when comparing commits.
+
+Each sample starts a new application in a fresh container with one CPU and
+2 GiB of memory. The host page cache can persist. Timing starts at process
+launch, after image and package setup. The AW arm uses release binaries,
+the same tool policy as the masking scenario, and already running AW and
+sec-core services. The workflow alternates native-first and AW-first pairs.
+
+The summary shows median application readiness, AW attachment and cumulative
+first-session times in milliseconds. Each delta is the median of paired
+AW minus native times. Positive values mean extra latency. Download the
+`aw-cold-start` artifact for order, endpoints and individual samples. An
+incomplete pair fails the run. There is no latency threshold.
+
+| Framework | Application ready | First session ready |
+|---|---|---|
+| Pi | Worker ready | Agent session created |
+| DeepSeek Harness | Cordis ready | Agent created and task entered |
+| Codex | App-server initialized | Thread started |
+| Hermes | Gateway ready | Session created |
+| QwenPaw | First successful plugin API response. JSON records the subsequent AW plugin wait in `pre_attach_wait_ms` | First chat request reaches the local model |
+| Qoder | WarmQuery returned | Ready to submit, including AW admission when enabled |
+
+### Runner setup
 
 Maintainers set the repository variable `AW_SDK_REPOSITORY` to the private ACR
 repository path without a scheme, tag or digest. The workflow pins the digest.

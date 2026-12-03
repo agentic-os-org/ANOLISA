@@ -18,7 +18,7 @@ async def main():
                     "base_url": os.environ["MODEL_URL"],
                 },
                 "plugins": {
-                    "enabled": ["aw-native-hooks"],
+                    "enabled": ["aw-native-hooks"] if "AW_CONFIG" in os.environ else [],
                     "hook_callback_timeout": 80,
                 },
                 "gateway": {"multiplex_profiles": False, "managed_workers": False},
@@ -31,7 +31,6 @@ async def main():
     import model_tools
 
     model_tools.discover_builtin_tools()
-    from aw_sdk.hermes import listen
     from gateway.run import GatewayRunner
     from gateway.run_api import start_gateway_api, stop_gateway_api
     from gateway.session_authority import initialize_session_authority
@@ -42,12 +41,16 @@ async def main():
     await initialize_session_authority(
         runner, profile_id=str(home), instance_id="fixture"
     )
-    control = listen(
-        runner,
-        config_file=os.environ["AW_CONFIG"],
-        descriptor_file=os.environ["AW_DESCRIPTOR"],
-        attach_timeout_ms=30000,
-    )
+    control = None
+    if "AW_CONFIG" in os.environ:
+        from aw_sdk.hermes import listen
+
+        control = listen(
+            runner,
+            config_file=os.environ["AW_CONFIG"],
+            descriptor_file=os.environ["AW_DESCRIPTOR"],
+            attach_timeout_ms=30000,
+        )
     api = await start_gateway_api(runner)
     try:
         web_server.app.state.auth_required = True
@@ -57,7 +60,8 @@ async def main():
         await asyncio.to_thread(sys.stdin.readline)
     finally:
         await stop_gateway_api(api)
-        await control.close()
+        if control:
+            await control.close()
 
 
 sys.stdout = sys.stderr

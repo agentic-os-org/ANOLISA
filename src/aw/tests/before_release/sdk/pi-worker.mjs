@@ -92,7 +92,7 @@ export async function runWorker({ createSession, closeSession }) {
   })) {
     const { session } = await createSession({ cwd: process.cwd() });
     try {
-      await session.prompt(line);
+      if (!process.env.MEASURE_STARTUP) await session.prompt(line);
       console.log(JSON.stringify({ done: true }));
     } finally {
       await closeSession(session);

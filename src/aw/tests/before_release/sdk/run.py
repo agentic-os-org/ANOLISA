@@ -1,4 +1,4 @@
-"""Run selected tool.after cases in disposable containers on a Docker runner."""
+"""Run selected SDK cases in disposable containers on a Docker runner."""
 
 import argparse
 import json
@@ -9,6 +9,7 @@ import urllib.request
 import uuid
 from pathlib import Path
 
+import cold_start
 from verify import EXPECTED, TOOLS, checked_payload
 
 HERE = Path(__file__).resolve().parent
@@ -42,6 +43,11 @@ def run_case(name, case, candidate, login):
             "--platform",
             "linux/amd64",
             "--init",
+            *(
+                ["--cpus=1", "--memory=2g", "--memory-swap=2g"]
+                if case in ("native", "aw")
+                else []
+            ),
             "-i",
             "--network",
             "bridge" if online else "none",
@@ -75,6 +81,8 @@ def run_case(name, case, candidate, login):
         if not output:
             raise ValueError("Native driver returned no evidence")
         result = json.loads(output.splitlines()[-1])
+        if case in ("native", "aw"):
+            return result
         return checked_payload(name, case, result["consumer"], result["provider"])
     finally:
         docker("rm", "-f", container)
@@ -111,10 +119,17 @@ def main():
     parser.add_argument(
         "--framework", choices=["all", "offline", *TOOLS], default="all"
     )
+    parser.add_argument(
+        "--scenario", choices=["tool-after", "cold-start"], default="tool-after"
+    )
+    parser.add_argument("--pairs", type=int, choices=[1, 2, 4, 8], default=2)
+    parser.add_argument("--output", type=Path, default=Path("cold-start.json"))
     parser.add_argument("--token-plan", action="store_true")
     args = parser.parse_args()
     login = os.environ.pop("QODER_PERSONAL_ACCESS_TOKEN", "")
     key = os.environ.pop("TOKEN_PLAN", "")
+    if args.scenario == "cold-start" and args.token_plan:
+        parser.error("Token Plan applies only to tool-after")
     if args.token_plan and args.framework == "qoder":
         parser.error(
             "Token Plan applies only to local frameworks. Qoder uses its own model."
@@ -137,17 +152,34 @@ def main():
         names.remove("qoder")
     elif args.framework != "all":
         names = [args.framework]
+
+    def sample(name, case):
+        return run_case(name, case, args.candidate.resolve(), login)
+
+    if args.scenario == "cold-start":
+        failed, rows = cold_start.measure(names, args.pairs, sample, args.output)
+    else:
+        failed, rows = masking(names, sample, args.token_plan, key)
+    summary = "\n".join(rows) + "\n"
+    print(summary)
+    if path := os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(path, "a") as output:
+            output.write(summary)
+    return int(failed)
+
+
+def masking(names, sample, online, key):
     failed = False
     rows = ["| Framework | Plain | Mask |", "|---|---|---|"]
-    if args.token_plan:
+    if online:
         rows = ["Mask includes Token Plan readback for local frameworks.", "", *rows]
     for name in names:
         statuses = []
         for case in EXPECTED:
             print(f"Running {name} {case}", flush=True)
             try:
-                result = run_case(name, case, args.candidate.resolve(), login)
-                if args.token_plan and case == "mask" and name != "qoder":
+                result = sample(name, case)
+                if online and case == "mask" and name != "qoder":
                     token_plan(result, key)
                 statuses.append("Pass")
             except (
@@ -167,12 +199,7 @@ def main():
         rows.extend(
             ["", "Qoder checks the native tool result and the hosted model reply."]
         )
-    summary = "\n".join(rows) + "\n"
-    print(summary)
-    if path := os.environ.get("GITHUB_STEP_SUMMARY"):
-        with open(path, "a") as output:
-            output.write(summary)
-    return int(failed)
+    return failed, rows
 
 
 if __name__ == "__main__":
