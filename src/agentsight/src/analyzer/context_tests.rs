@@ -899,6 +899,83 @@ fn delivery_merges_sse_continuation_bytes_usage_for_split_terminal_events() {
 }
 
 #[test]
+fn partial_usage_boundaries_ignore_schema_examples_in_captured_responses() {
+    let analyzer = Analyzer::new();
+    let mut result = captured(
+        "/v1/responses",
+        json!({"model":"fixture","stream":true,"input":"hello"}),
+        json!([
+            {"type":"response.output_text.delta","delta":"hi"}
+        ]),
+        true,
+    );
+    if let AggregatedResult::SseComplete(pair) = &mut result {
+        pair.response.sse_continuation_bytes = Some(
+            concat!(
+                "event: response.completed\n",
+                "data: {\"sequence_number\":10,\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",",
+                "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"meter\",\"parameters\":{\"type\":\"object\",",
+                "\"properties\":{\"input_tokens\":{\"type\":\"integer\",\"default\":9000},",
+                "\"output_tokens\":{\"type\":\"integer\",\"default\":8000},",
+                "\"cached_tokens\":{\"type\":\"integer\",\"default\":7000},",
+                "\"usage\":{\"type\":\"object\",\"default\":{\"input_tokens\":9000,\"output_tokens\":8000,",
+                "\"input_tokens_details\":{\"cached_tokens\":7000}}}}}}}],",
+                "\"usage\":{\"total_tokens\":60,\"input_tokens_details\":{\"cached_tokens\":2},",
+                "\"output_tokens\":3,\"input_tokens\":57},\"metadata\":{\"tail\":\"truncated"
+            )
+            .as_bytes()
+            .to_vec(),
+        );
+    }
+
+    let analysis = analyzer.analyze_aggregated(&result);
+    let token = analysis
+        .iter()
+        .find_map(|item| match item {
+            AnalysisResult::Token(record) => Some(record),
+            _ => None,
+        })
+        .expect("canonical response.usage should yield a Token record");
+    assert_eq!(token.input_tokens, 57);
+    assert_eq!(token.output_tokens, 3);
+    assert_eq!(token.cache_read_tokens, Some(2));
+}
+
+#[test]
+fn partial_usage_boundaries_do_not_invent_usage_before_the_usage_block_arrives() {
+    let analyzer = Analyzer::new();
+    let mut result = captured(
+        "/v1/responses",
+        json!({"model":"fixture","stream":true,"input":"hello"}),
+        json!([
+            {"type":"response.output_text.delta","delta":"hi"}
+        ]),
+        true,
+    );
+    if let AggregatedResult::SseComplete(pair) = &mut result {
+        pair.response.sse_continuation_bytes = Some(
+            concat!(
+                "event: response.completed\n",
+                "data: {\"sequence_number\":10,\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",",
+                "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"meter\",\"parameters\":{\"type\":\"object\",",
+                "\"properties\":{\"usage\":{\"type\":\"object\",\"default\":{\"input_tokens\":9000,",
+                "\"output_tokens\":8000,\"input_tokens_details\":{\"cached_tokens\":7000}}}}}}}]"
+            )
+            .as_bytes()
+            .to_vec(),
+        );
+    }
+
+    let analysis = analyzer.analyze_aggregated(&result);
+    assert!(
+        !analysis
+            .iter()
+            .any(|item| matches!(item, AnalysisResult::Token(_))),
+        "truncated prefix ending before real response.usage must not invent a Token record"
+    );
+}
+
+#[test]
 fn capped_prefix_continuation_does_not_override_authoritative_message_delta() {
     let analyzer = Analyzer::new();
 
