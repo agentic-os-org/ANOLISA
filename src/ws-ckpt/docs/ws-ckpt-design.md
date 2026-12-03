@@ -488,7 +488,7 @@ init/rollback 都会让老 inode 失效，cwd 落在工作区内的进程会 ENO
 
 ### 4. Seccomp
 
-Daemon 在启动期、bootstrap 之后、listener 之前应用 `seccomp-bpf` syscall 过滤（`seccomp::apply_seccomp_filter`），限制可调用的系统调用面，降低 root 进程的攻击面。`TargetArch` 按编译时 `cfg(target_arch)` 选择（x86_64 / aarch64），而非运行时检测。失败仅 warn 不退出，保持向后兼容。
+Daemon 在启动期、bootstrap 之后、scheduler 与 listener 之前应用 `seccomp-bpf` syscall 过滤（`seccomp::apply_seccomp_filter`），限制可调用的系统调用面，降低 root 进程的攻击面。`TargetArch` 按编译时 `cfg(target_arch)` 选择（x86_64 / aarch64 / riscv64），而非运行时检测。安装失败按 fail-closed 处理：记录错误、清理 lockfile 并立即返回错误退出，不启动 scheduler 与 listener，避免 daemon 在无 syscall 过滤的情况下静默对外提供服务。
 
 ---
 
@@ -633,9 +633,9 @@ pub struct DaemonState {
    并按 Btrfs lineage 校正过期的 `index.head`
 6. `save_manifest`：持久化初始状态（bootstrap 可能改了 backend 选择）
 7. `util::ensure_symlinks`：重启后修复工作区 symlink
-8. `seccomp::apply_seccomp_filter`
-9. `scheduler::start_scheduler` 启动后台任务
-10. 注册 SIGTERM / SIGINT 处理器；SIGHUP 改成 no-op（reload 走 IPC）
+8. `seccomp::apply_seccomp_filter`（fail-closed：安装失败则清理 lockfile 并退出，不启动 scheduler 与 listener）
+9. 注册 SIGTERM / SIGINT 处理器；SIGHUP 改成 no-op（reload 走 IPC）
+10. `scheduler::start_scheduler` 启动后台任务
 11. spawn `listener::run_listener` 进入 accept 循环
 12. 等待 shutdown 信号 → cancel token → drain listener → flush 所有 index.json → save final state.json → 删 lockfile
 

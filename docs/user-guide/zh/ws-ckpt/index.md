@@ -321,6 +321,8 @@ ws-ckpt diff -w /home/user/projects/my-project -f snap-001 --format json
 请检查配置的路径是否过长，以及该路径是否被目录占用。修复后，
 打包的 systemd 服务可按失败重启策略重新启动 daemon。
 
+如果启动期安装 seccomp-bpf 系统调用过滤器失败，daemon 会按 fail-closed 策略直接以退出码 `1` 退出，而不会在缺少系统调用过滤的情况下继续对外提供服务。此时后台 scheduler 与 Unix socket listener 都不会启动，启动 lockfile 也会在退出前被清理。请运行 `sudo journalctl -u ws-ckpt -n 100 --no-pager` 查看具体失败原因（例如内核未启用 seccomp、宿主机/容器 seccomp 策略限制或不受支持的 CPU 架构），修正底层环境或策略限制后再重新启动服务。
+
 systemd 服务在失败后等待 10 秒重试，5 分钟内最多启动 4 次（首次启动加 3 次重试）。达到限制后停止自动重启；此限制统计所有启动，不区分恢复失败和配置、环境错误。若每轮失败耗时较长、跨过计数窗口，仍可能继续重试。
 
 先运行 `sudo journalctl -u ws-ckpt -n 100 --no-pager` 查看具体原因。修复原因后，运行 `sudo systemctl start ws-ckpt`。若仍提示启动频率受限，先执行 `sudo systemctl reset-failed ws-ckpt`清除启动计数，再重新启动。
