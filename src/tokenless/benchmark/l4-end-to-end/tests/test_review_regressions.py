@@ -1901,3 +1901,205 @@ def test_disclosure_audit_uses_the_cached_runner_dataset(
     )
     audit.main()
     assert requested == ["SWE-bench/SWE-bench_Lite"]
+
+
+def test_solve_rate_treats_harness_error_ids_as_unscored_not_model_failures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+
+    solve = load_analysis("analyze_solve_rate")
+    selected = ["resolved", "graded_fail", "harness_err", "empty_patch", "timeout"]
+    preds_doc = {
+        "resolved": {"instance_id": "resolved", "model_patch": "diff --git a/a b/a"},
+        "graded_fail": {
+            "instance_id": "graded_fail",
+            "model_patch": "diff --git a/b b/b",
+        },
+        "harness_err": {
+            "instance_id": "harness_err",
+            "model_patch": "diff --git a/c b/c",
+        },
+        "empty_patch": {"instance_id": "empty_patch", "model_patch": ""},
+    }
+
+    def write_repeat(repeat: int, run_id: str, report: dict[str, object]) -> Path:
+        run = tmp_path / "host1" / "out" / f"repeat-{repeat}" / "arm-a" / "run"
+        run.mkdir(parents=True, exist_ok=True)
+        preds = run / "preds.json"
+        preds.write_text(json.dumps(preds_doc), encoding="utf-8")
+        (run / "run_metadata.json").write_text(
+            json.dumps({"instance_ids": selected}), encoding="utf-8"
+        )
+        evaluation = tmp_path / "host1" / "eval" / f"repeat-{repeat}-arm-a"
+        (evaluation / "evaluate").mkdir(parents=True, exist_ok=True)
+        digest = hashlib.sha256(preds.read_bytes()).hexdigest()
+        (evaluation / ".eval-complete").write_text(
+            f"{digest} {run_id}\n", encoding="utf-8"
+        )
+        report_path = evaluation / "evaluate" / f"model.{run_id}.json"
+        report_path.write_text(json.dumps(report), encoding="utf-8")
+        return report_path
+
+    # Repeat 1 has a submitted patch in error_ids (harness obtained no verdict).
+    write_repeat(
+        1,
+        "run-1",
+        {
+            "submitted_instances": 4,
+            "completed_instances": 2,
+            "resolved_ids": ["resolved"],
+            "unresolved_ids": ["graded_fail"],
+            "empty_patch_ids": ["empty_patch"],
+            "error_ids": ["harness_err"],
+        },
+    )
+    # Repeat 2 is unaffected and fully graded.
+    write_repeat(
+        2,
+        "run-2",
+        {
+            "submitted_instances": 4,
+            "completed_instances": 3,
+            "resolved_ids": ["resolved"],
+            "unresolved_ids": ["graded_fail", "harness_err"],
+            "empty_patch_ids": ["empty_patch"],
+            "error_ids": [],
+        },
+    )
+
+    output = tmp_path / "solve.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "solve",
+            "--evals",
+            str(tmp_path),
+            "--runs",
+            str(tmp_path),
+            "--out",
+            str(output),
+        ],
+    )
+    solve.main()
+    doc = json.loads(output.read_text(encoding="utf-8"))
+
+    r1 = doc["per_repeat_arm"]["repeat1-arma"]
+    r2 = doc["per_repeat_arm"]["repeat2-arma"]
+    pooled = doc["pooled_by_arm_over_repeats"]["a"]
+    failures = {
+        row["instance_id"]: row["failed_cells"]
+        for row in doc["instances_failing_most_often"]
+    }
+
+    assert r1["evaluation_complete"] is False
+    assert r1["solve_rate_pct"] is None
+    assert r1["hosts_scored"] == 0
+    assert r1["unscored_ids"] == ["harness_err"]
+    assert r1["error_ids"] == ["harness_err"]
+    assert r1["unresolved_ids"] == ["empty_patch", "graded_fail", "timeout"]
+    assert r2["evaluation_complete"] is True
+    assert r2["solve_rate_pct"] == 20.0
+    assert r2["hosts_scored"] == 1
+    assert pooled["evaluation_complete"] is False
+    assert pooled["solve_rate_pct"] is None
+    assert doc["prediction_verification"] == "incomplete"
+    assert failures == {
+        "empty_patch": 2,
+        "graded_fail": 2,
+        "timeout": 2,
+        "harness_err": 1,
+    }
+
+    # A subsequent successful re-grading of repeat 1 restores the normal 20% rate.
+    write_repeat(
+        1,
+        "run-1-retry",
+        {
+            "submitted_instances": 4,
+            "completed_instances": 3,
+            "resolved_ids": ["resolved"],
+            "unresolved_ids": ["graded_fail", "harness_err"],
+            "empty_patch_ids": ["empty_patch"],
+            "error_ids": [],
+        },
+    )
+    solve.main()
+    restored = json.loads(output.read_text(encoding="utf-8"))
+    assert restored["per_repeat_arm"]["repeat1-arma"]["evaluation_complete"] is True
+    assert restored["per_repeat_arm"]["repeat1-arma"]["solve_rate_pct"] == 20.0
+    assert restored["per_repeat_arm"]["repeat1-arma"]["unscored_ids"] == []
+    assert restored["pooled_by_arm_over_repeats"]["a"]["evaluation_complete"] is True
+    assert restored["pooled_by_arm_over_repeats"]["a"]["solve_rate_pct"] == 20.0
+    assert restored["prediction_verification"] == "current"
+    restored_failures = {
+        row["instance_id"]: row["failed_cells"]
+        for row in restored["instances_failing_most_often"]
+    }
+    assert restored_failures["harness_err"] == 2
+
+
+def test_solve_rate_marks_submitted_patch_missing_from_verdicts_as_unscored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+
+    solve = load_analysis("analyze_solve_rate")
+    run = tmp_path / "host1" / "out" / "repeat-1" / "arm-a" / "run"
+    run.mkdir(parents=True)
+    preds = run / "preds.json"
+    preds.write_text(
+        json.dumps(
+            [
+                {"instance_id": "resolved", "model_patch": "diff"},
+                {"instance_id": "dropped", "model_patch": "diff"},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    (run / "run_metadata.json").write_text(
+        json.dumps({"instance_ids": ["resolved", "dropped", "timeout"]}),
+        encoding="utf-8",
+    )
+    evaluation = tmp_path / "host1" / "eval" / "repeat-1-arm-a"
+    (evaluation / "evaluate").mkdir(parents=True)
+    digest = hashlib.sha256(preds.read_bytes()).hexdigest()
+    (evaluation / ".eval-complete").write_text(f"{digest} run-1\n", encoding="utf-8")
+    (evaluation / "evaluate" / "model.run-1.json").write_text(
+        json.dumps(
+            {
+                "submitted_instances": 2,
+                "completed_instances": 1,
+                "resolved_ids": ["resolved"],
+                "error_ids": ["timeout"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    output = tmp_path / "solve.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "solve",
+            "--evals",
+            str(tmp_path),
+            "--runs",
+            str(tmp_path),
+            "--out",
+            str(output),
+        ],
+    )
+    solve.main()
+    doc = json.loads(output.read_text(encoding="utf-8"))
+    cell = doc["per_repeat_arm"]["repeat1-arma"]
+    assert cell["evaluation_complete"] is False
+    assert cell["solve_rate_pct"] is None
+    # Submitted patch missing from verdicts is unscored even when unresolved_ids is
+    # omitted, while unsubmitted timeout stays unresolved even if listed in error_ids.
+    assert cell["unscored_ids"] == ["dropped"]
+    assert cell["unresolved_ids"] == ["timeout"]
+    assert doc["instances_failing_most_often"] == [
+        {"instance_id": "timeout", "failed_cells": 1}
+    ]
