@@ -333,6 +333,55 @@ Views 阶段执行前的状态为 `unknown`，执行后为 `absent`、`loaded` �
 后续标记 `default = true` 的 views 仍是 secondary。没有默认 view 时，显式分配的
 secondary skills 保持 secondary，未分配的 skills 仍纳入有效默认视图。
 
+#### 检查同名 skill 的生效来源
+
+无需创建挂载点或启动 FUSE 会话，即可在本地磁盘上验证多源优先级。在 Linux 临时目录中
+准备两个均包含有效 `demo/SKILL.md` 的源目录，使用绝对路径写入挂载配置，然后对比反转
+`sources` 顺序前后的 JSON 输出：
+
+```bash
+tmp=$(mktemp -d)
+mkdir -p "$tmp/source-a/demo" "$tmp/source-b/demo"
+
+cat > "$tmp/source-a/demo/SKILL.md" <<'EOF'
+---
+name: demo
+description: Demo skill from source A
+---
+Body from source A.
+EOF
+
+cat > "$tmp/source-b/demo/SKILL.md" <<'EOF'
+---
+name: demo
+description: Demo skill from source B
+---
+Body from source B.
+EOF
+
+cat > "$tmp/mount.toml" <<EOF
+mountpoint = "$tmp/mnt"
+sources = ["$tmp/source-a", "$tmp/source-b"]
+EOF
+
+skillfs explain --config "$tmp/mount.toml" --skill demo --format json
+
+cat > "$tmp/mount.toml" <<EOF
+mountpoint = "$tmp/mnt"
+sources = ["$tmp/source-b", "$tmp/source-a"]
+EOF
+
+skillfs explain --config "$tmp/mount.toml" --skill demo --format json
+rm -rf "$tmp"
+```
+
+两次执行均返回退出码 `0`，且 `status` 为 `"complete"`、`selection_status` 为
+`"discovered"`。第一次输出中，`skills[0].selected.source` 为 `"$tmp/source-a"` 的
+规范路径，`skills[0].shadowed[0].source` 为 `"$tmp/source-b"` 的规范路径（对应
+`path` 字段分别指向各自的 `demo/SKILL.md`）。反转 `sources` 顺序后，
+`skills[0].selected.source` 与 `skills[0].shadowed[0].source` 互换位置：
+`"$tmp/source-b"` 成为胜出副本，`"$tmp/source-a"` 移入 `shadowed[0]`。
+
 #### 查询运行中的挂载
 
 对于至少有两个不同配置来源的 Linux `--managed` 挂载，使用挂载者的用户身份、
