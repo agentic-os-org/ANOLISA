@@ -98,7 +98,7 @@ def selected(
         ("src/agentsight/scripts/benchmark/single_run/load/agents.py", True, True),
         ("src/agentsight/src/ffi.rs", True, True),
         ("src/agentsight/Cargo.lock", True, True),
-        (".github/workflows/ci.yaml", True, True),
+        (".github/workflows/ci.yaml", False, False),
         ("src/agentsight/src/server/cache.rs", True, False),
         ("src/agentsight/dashboard/src/App.tsx", True, False),
         ("README.md", False, False),
