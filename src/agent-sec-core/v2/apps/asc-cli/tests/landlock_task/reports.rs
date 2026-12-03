@@ -79,7 +79,7 @@ permit(principal, action == SecCore::Action::"network.use", resource == SecCore:
         assert_eq!(best_effort["decision"], "allow");
         assert_eq!(best_effort["installation"], "installed");
         assert_eq!(best_effort["diagnostics"], report["diagnostics"]);
-        assert_eq!(best_effort["minimum_abi"], 3);
+        assert_eq!(best_effort["minimum_abi"], 1);
         assert!(best_effort["kernel_abi"].as_u64().unwrap() >= 3);
         assert_eq!(best_effort["kernel_abi"], report["kernel_abi"]);
     }
@@ -128,10 +128,12 @@ fn successful_check_only_writes_its_report() {
         .iter()
         .find(|rule| rule["path"] == "/dev/null")
         .unwrap();
-    assert_eq!(
-        null_grant["access"],
+    let expected = if report["kernel_abi"].as_i64().unwrap() >= 5 {
+        serde_json::json!(["read_file", "write_file", "ioctl_dev"])
+    } else {
         serde_json::json!(["read_file", "write_file"])
-    );
+    };
+    assert_eq!(null_grant["access"], expected);
     assert!(!marker.exists());
 }
 

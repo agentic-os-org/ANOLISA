@@ -19,15 +19,16 @@ use std::process::Command;
 use asc_policy_types::authoring::PolicySource;
 use asc_policy_types::cedar::CedarPolicySource;
 use landlock::{
-    AccessFs, BitFlags, CompatLevel, Compatible as _, LandlockStatus, PathBeneath, RestrictSelf,
-    Ruleset, RulesetAttr as _, RulesetCreated, RulesetCreatedAttr as _, RulesetStatus,
+    ABI, AccessFs, BitFlags, CompatLevel, Compatible as _, LandlockStatus, PathBeneath,
+    RestrictSelf, Ruleset, RulesetAttr as _, RulesetCreated, RulesetCreatedAttr as _,
+    RulesetStatus,
 };
 use rustix::fs::{self, FileType, Mode, OFlags, ResolveFlags};
 
-use crate::report::{MINIMUM_ABI, access_names};
+use crate::report::access_names;
 use crate::{
-    Decision, DiagnosticKind, FailureStage, Installation, LandlockError, Mode as ProjectionMode,
-    Operation, ProjectedRule, Report, invalid, projection,
+    Decision, DiagnosticKind, FailureStage, Installation, KernelLimitation, LandlockError,
+    Mode as ProjectionMode, Operation, ProjectedRule, Report, invalid, projection,
 };
 pub use descriptors::open_status_pipe;
 
@@ -104,7 +105,7 @@ impl Launch<'_> {
     /// restricts the calling thread. Target stdio is validated at real exec time
     /// so the check's JSON can be redirected to a regular file.
     pub fn check(&self) -> Report {
-        let mut report = Report::new(Operation::Check, self.mode, handled_access());
+        let mut report = Report::new(Operation::Check, self.mode);
         if let Err((stage, error)) = self.install(None, &mut report) {
             report.reject(stage, &error);
         }
@@ -133,7 +134,7 @@ impl Launch<'_> {
         executable: Option<&Path>,
         mut emit: impl FnMut(&Report) -> io::Result<()>,
     ) -> Result<Infallible, LandlockError> {
-        let mut report = Report::new(Operation::Launch, self.mode, handled_access());
+        let mut report = Report::new(Operation::Launch, self.mode);
         let executable = match self.install(executable, &mut report) {
             Ok(executable) => executable,
             Err((stage, error)) => {
@@ -148,6 +149,11 @@ impl Launch<'_> {
                 DiagnosticKind::Mapped | DiagnosticKind::NotApplicable
             ) {
                 eprintln!("Landlock file projection: {diagnostic}");
+            }
+        }
+        for limitation in &report.kernel_limitations {
+            if *limitation != KernelLimitation::DeviceIoctlUnrestricted {
+                eprintln!("Landlock kernel limitation: {limitation}");
             }
         }
         emit(&report)?;
@@ -167,14 +173,24 @@ impl Launch<'_> {
     ) -> Result<PathBuf, SetupError> {
         let abi = probe_abi();
         report.kernel_abi = abi.as_ref().ok().copied();
+        let handled = file_access_for_abi(report.kernel_abi.unwrap_or(3));
+        if let Some(abi) = report.kernel_abi {
+            report.handled_access = access_names(handled);
+            report.kernel_limitations = kernel_limitations(abi);
+        }
         let executable = executable
             .map_or_else(|| resolve_executable(self.program), Path::canonicalize)
             .map_err(|error| (FailureStage::Target, error.into()))?;
         let source = read_policy(self.policy_path)
             .and_then(cedar_source)
             .map_err(|error| (FailureStage::Policy, error))?;
-        let plan = projection::compile(&source, &executable, rustix::process::geteuid().as_raw())
-            .map_err(|error| (FailureStage::Policy, error))?;
+        let plan = projection::compile(
+            &source,
+            &executable,
+            rustix::process::geteuid().as_raw(),
+            handled,
+        )
+        .map_err(|error| (FailureStage::Policy, error))?;
         report.projected = plan
             .access
             .iter()
@@ -188,11 +204,14 @@ impl Launch<'_> {
         validate_projection(plan.has_applicable_rules, report)
             .map_err(|error| (FailureStage::Policy, error))?;
 
-        require_abi(abi.map_err(|error| (FailureStage::AbiProbe, error))?)
-            .map_err(|error| (FailureStage::AbiProbe, error))?;
+        require_abi(
+            abi.map_err(|error| (FailureStage::AbiProbe, error))?,
+            report.minimum_abi,
+        )
+        .map_err(|error| (FailureStage::AbiProbe, error))?;
 
         verify_descriptors(report.operation).map_err(|error| (FailureStage::Descriptors, error))?;
-        install_rules(plan.access, &mut report.projected).inspect_err(|error| {
+        install_rules(handled, plan.access, &mut report.projected).inspect_err(|error| {
             if error.0 == FailureStage::Installation {
                 report.installation = Installation::Failed;
             }
@@ -264,18 +283,38 @@ fn probe_abi() -> Result<i32, LandlockError> {
     }
 }
 
-fn require_abi(abi: i32) -> Result<(), LandlockError> {
-    if abi < MINIMUM_ABI as i32 {
+fn require_abi(abi: i32, minimum_abi: i32) -> Result<(), LandlockError> {
+    if abi < minimum_abi {
         return Err(kernel_error(format!(
-            "kernel ABI {abi} is older than required ABI {}",
-            MINIMUM_ABI as i32
+            "kernel ABI {abi} is older than required ABI {minimum_abi}"
         )));
     }
     Ok(())
 }
 
-fn handled_access() -> BitFlags<AccessFs> {
-    AccessFs::ReadFile | AccessFs::ReadDir | AccessFs::from_write(MINIMUM_ABI)
+pub(super) fn file_access_for_abi(abi: i32) -> BitFlags<AccessFs> {
+    let filesystem_abi = match abi {
+        ..=0 => return BitFlags::empty(),
+        1 => ABI::V1,
+        2 => ABI::V2,
+        // ABI 4 adds only TCP port controls, so its filesystem rights match ABI 3.
+        3 | 4 => ABI::V3,
+        // ABI 5 adds device ioctl. Later rights such as pathname Unix socket
+        // controls are outside this PEP's file access policy.
+        _ => ABI::V5,
+    };
+    AccessFs::ReadFile | AccessFs::ReadDir | AccessFs::from_write(filesystem_abi)
+}
+
+fn kernel_limitations(abi: i32) -> Vec<KernelLimitation> {
+    [
+        (2, KernelLimitation::CrossDirectoryReparentingDenied),
+        (3, KernelLimitation::TruncateUnrestricted),
+        (5, KernelLimitation::DeviceIoctlUnrestricted),
+    ]
+    .into_iter()
+    .filter_map(|(minimum, limitation)| (abi < minimum).then_some(limitation))
+    .collect()
 }
 
 fn verify_descriptors(operation: Operation) -> Result<(), LandlockError> {
@@ -289,12 +328,13 @@ fn verify_descriptors(operation: Operation) -> Result<(), LandlockError> {
 }
 
 fn install_rules(
+    handled: BitFlags<AccessFs>,
     access: BTreeMap<crate::policy::Scope, BitFlags<AccessFs>>,
     projected: &mut [ProjectedRule],
 ) -> Result<(), SetupError> {
     let mut rules: RulesetCreated = Ruleset::default()
         .set_compatibility(CompatLevel::HardRequirement)
-        .handle_access(handled_access())
+        .handle_access(handled)
         .and_then(Ruleset::create)
         .map_err(install_error)?;
     for (scope, access) in access {
@@ -303,7 +343,8 @@ fn install_rules(
         let access = match (scope.tree, kind) {
             (true, FileType::Directory) | (false, FileType::RegularFile) => access,
             (false, FileType::CharacterDevice) if scope.path == "/dev/null" => {
-                let access = access & (AccessFs::ReadFile | AccessFs::WriteFile);
+                let access =
+                    access & (AccessFs::ReadFile | AccessFs::WriteFile | AccessFs::IoctlDev);
                 if let Some(rule) = projected
                     .iter_mut()
                     .find(|rule| rule.path == scope.path && !rule.recursive)

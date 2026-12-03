@@ -118,9 +118,12 @@ The current crates are:
   receipt handling for embedding applications.
 - `asc-landlock`: compile Cedar file rules and enforce them with Landlock
   before the Linux `agent-sec-cli landlock` command starts the target.
-  The launcher probes the host ABI and requires at least ABI 3. Strict projection
-  rejects unenforceable file restrictions. `--best-effort` permits incomplete Cedar
-  projection with diagnostics and still requires complete kernel installation.
+  The launcher probes the host ABI and selects the supported filesystem rights.
+  ABI 2 adds `REFER`, ABI 3 adds `TRUNCATE`, and ABI 5 adds device `IOCTL_DEV`.
+  Strict projection requires ABI 3 and rejects unenforceable file restrictions.
+  `--best-effort` also supports ABI 1–2 and reports the missing truncation control
+  and, on ABI 1, the restriction on cross-directory renames and hard links.
+  Both modes require complete installation of the selected kernel rules.
   POSIX permissions and other LSMs govern metadata operations such as `chmod` and `chown`.
 
   `agent-sec-cli landlock --check --policy policy.cedar -- PROGRAM` rehearses rule

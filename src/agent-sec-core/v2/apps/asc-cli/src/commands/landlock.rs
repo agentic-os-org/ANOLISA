@@ -17,10 +17,11 @@ pub struct LandlockRun {
     /// Unenforceable file restrictions block launch by default.
     #[arg(long)]
     policy: PathBuf,
-    /// Allow launch with unenforced Cedar file restrictions and report them on stderr.
+    /// Allow and report incomplete Cedar projection or older Landlock ABIs.
     ///
     /// Broad read grants can remain active despite a descendant deny. Conflicting
     /// write or approval rules still withhold the affected grants when possible.
+    /// ABI 1 and 2 cannot restrict file truncation.
     #[arg(long)]
     best_effort: bool,
     /// Rehearse rule installation and print a JSON report without executing the command.
