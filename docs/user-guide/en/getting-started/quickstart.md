@@ -10,6 +10,11 @@ For AW Preview packages, see [Install AW](../aw/installation.md).
 
 ## Install the CLI
 
+The Bash installer below is for Linux and macOS. On Windows x64, skip it
+and install Tokenless with `npm install -g anolisa-tokenless`.
+See [QwenWorkCN local mode](../tokenless/framework-integration.md#qwenwork-windows-x64-local-mode) or
+[Windows build instructions](../../../developer-guide/en/tokenless/windows.md#build-and-test-on-windows).
+
 ```bash
 curl -fsSL https://get.agentic-os.sh | bash
 export PATH="$HOME/.local/bin:$PATH"
@@ -21,11 +26,6 @@ can alternatively install the CLI with `sudo yum install anolisa`.
 ## Choose your first outcome
 
 ### Reduce Agent Token usage
-
-Windows x64 users can build the native Tokenless npm packages and connect
-[QwenWorkCN local mode](../tokenless/framework-integration.md#qwenwork-windows-x64-local-mode).
-See [Windows build instructions](../../../developer-guide/en/tokenless/windows.md#build-and-test-on-windows); these packages
-are not yet published. The anolisa CLI installation above is for Linux/macOS.
 
 Install Tokenless, connect it to Codex, Claude Code, Qoder, OpenClaw, Hermes,
 Qwen Code, or cosh-ng, then verify a before/after Token record.
