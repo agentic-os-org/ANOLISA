@@ -602,24 +602,25 @@ on successful `validate`. Error variants identify the failure class;
 SDK diagnostics retain policy IDs and source locations where available. A failed
 call returns no partial PST. These interfaces do not check live backend capabilities.
 
-`pst` returns the full SDK public syntax tree. `project_pst` returns the same
-representation for `PolicyDomain::File` and `PolicyDomain::Network`, preserving
-statement identities, annotations, effects and conditions. Only statements proven
-to belong wholly to the other domain are excluded. Unconstrained, cross-domain
-and unclassified actions remain in both views for explicit consumer validation.
-Network includes `network.use` and `network.send`, regardless of credential annotations.
-Projection borrows the successful result of `pst(source)?`, clones only selected
-statements and leaves that input reusable. It does not parse or validate source.
-`PolicySet` in the projection signature means `cedar_policy::pst::PolicySet`.
+`pst` returns the full SDK public syntax tree. `project_pst` copies a complete
+statement into each view allowed by its resource constraint and action header.
+`PolicyDomain::File` recognizes `file.read`, `file.write` and `file.exec`.
+`PolicyDomain::Network` recognizes `network.use` and `network.send`, regardless of
+credential annotations. An explicit action list needs one matching action for the
+view to retain the whole statement, including its ID, annotations, effect and
+conditions. A statement whose actions all fall outside both sets remains only in
+the full PST. An unconstrained action goes to every view allowed by its resource constraint.
+Projection borrows the validated `cedar_policy::pst::PolicySet` from `pst(source)?`.
 
-Target lowering follows projection. AgentSight translates the file PST;
-`http::lower(&network_pst, &schema_ref)` produces the currently supported Gateway
-HTTP credential instructions. Any unsupported statement rejects that complete view.
-`http::compile(&source)` is an HTTP-specific convenience for credential registration
-and source utilities: non-credential sources return no instructions, while annotated
-sources must lower their complete network view. It is not the network projection API.
-Common `validate`/`pst` do not invoke HTTP lowering. PAP explicitly checks credential
-instructions before registration and rejects HTTP annotations on OS request policies.
+AgentSight translates the file PST. For credential registration, PAP uses
+`http::registrations(&source)` to validate the annotations and identify the real
+and fake token files for each rule. Credential annotations require a `network.send`
+permit on `SecCore::HttpEndpoint`. When compiling a Scope or Binding, Gateway calls
+`http::lower(&network_pst, &schema_ref)` on the selected network view. Gateway
+intersects fixed method sets with its supported methods. If a restriction could affect
+a supported request and Gateway cannot enforce it, Gateway rejects the view.
+Source editing and export tools use `http::compile(&source)` to compile the complete
+HTTP rules from credential-annotated statements.
 
 Binding reconciliation builds all routed plans in one `with_plan_builder` call.
 The composition parses and validates each Cedar snapshot once, then shares that
@@ -785,9 +786,8 @@ Revision 2 deployment source may mix credential injection permits with independe
 `file.read`/`file.write` forbids. The full source is validated and persisted once.
 `project_pst` produces file and network PST views; deployment dispatch follows these
 domains. AgentSight translates the file view, and Gateway lowers the network view
-with `http::lower`. Unannotated HTTP
-rules, unconstrained or cross-domain actions and non-file statements cannot be
-silently omitted from a credential set. Each Translator still checks its own subset.
+with `http::lower`. An HTTP restriction remains relevant to Gateway admission
+whenever it may affect a supported route, even if it has no credential annotations.
 
 One manual mixed Binding retains its manual Scope’s Policy snapshot and owns both deployments.
 Each PEP prepares its own plan and the reconciler records its cleanup responsibility
@@ -850,7 +850,7 @@ fake is rejected even on an unmatched host/header/format. No fake means no injec
 
 Validation is pure. Both file annotations must contain normalized absolute paths
 on the daemon host; reject relative paths, `~`, environment expansion, NUL and
-`.`/`..` before I/O. Only after full admission and root authorization does management
+`.`/`..` before I/O. After credential metadata validation and root authorization, management
 safely read root-owned private regular single-link files and register pairs once.
 Store registration is atomic; PAP saves trusted non-secret rule-to-opaque-pair-ID
 associations, and Scope/Binding save those associations with source snapshots.

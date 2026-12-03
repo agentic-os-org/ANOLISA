@@ -227,6 +227,39 @@ when { resource.path == "/secret" && context.input.program == "/bin/cat" };"#;
 }
 
 #[test]
+fn agentsight_preview_reports_only_operations_in_the_file_plan() {
+    let delete = r#"forbid(principal, action == SecCore::Action::"file.write", resource is SecCore::File)
+when { resource.path == "/safe" && context.input.operation == SecCore::WriteOperation::"delete" };"#;
+    let rename = delete
+        .replace("delete", "rename")
+        .replace("/safe", "/other");
+    let mixed = delete.replace(
+        r#"context.input.operation == SecCore::WriteOperation::"delete""#,
+        r#"[SecCore::WriteOperation::"delete", SecCore::WriteOperation::"rename"].contains(context.input.operation)"#,
+    );
+    let covered = "AgentSight file protection (delete)";
+    for (text, expected) in [
+        (
+            format!("{delete}\n{rename}"),
+            vec![covered, "outside AgentSight coverage"],
+        ),
+        (mixed, vec![covered]),
+    ] {
+        let candidate = proposed_candidate(&Scripted::new(vec![Ok(body(&text))]));
+        assert!(notes(&candidate, RUNTIME_VIEW_NOTE).is_empty());
+        let coverage = notes(&candidate, COVERAGE_NOTE);
+        let rows: Vec<_> = coverage[0].lines().skip(1).collect();
+        assert_eq!(rows.len(), expected.len());
+        for (index, (row, label)) in rows.into_iter().zip(expected).enumerate() {
+            assert!(
+                row.contains(&format!("#{} ", index + 1)) && row.ends_with(label),
+                "{coverage:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn mixed_principal_headers_are_repaired_or_returned_for_clarification() {
     let mixed = format!("{PLAIN_SPAWN}\n{GATED_NETWORK}");
     let (result, calls) = try_responses(vec![Ok(body(&mixed)), Ok(body(GATED_NETWORK))]);

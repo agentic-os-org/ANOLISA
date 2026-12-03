@@ -180,7 +180,7 @@ where
     /// Rejects malformed Cedar and retired native credential policies.
     pub fn source_uses_credentials(template: &PolicySource) -> Result<bool, PapError> {
         match template {
-            PolicySource::Cedar(source) => asc_policy_cedar::http::compile(source)
+            PolicySource::Cedar(source) => asc_policy_cedar::http::registrations(source)
                 .map(|rules| !rules.is_empty())
                 .map_err(|error| PapError::InvalidCedar(error.diagnostic())),
             PolicySource::SecCore(source) if source.uses_credentials() => {

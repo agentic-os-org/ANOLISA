@@ -513,19 +513,20 @@ Dogwood 事件派生，`events.dwschema` 属于该时序扩展。SecCore 需要�
 非阻断的 SDK warnings 在 `validate` 成功时返回。错误枚举区分失败类别，SDK 诊断保留
 可获得的策略 ID 和源码位置。失败时不返回部分 PST。Translator 检查语义支持范围，Client 检查运行时能力。
 
-`pst` 返回完整 SDK 公共语法树；`project_pst` 对 `PolicyDomain::File` 和
-`PolicyDomain::Network` 返回相同的 PST 表达，保留语句身份、注解、effect 和完整条件。
-只有能证明完全属于另一域的语句才被排除；未限定、跨域或未分类 action 保留在两个视图中，
-由消费方明确校验。network 包含 `network.use` 和 `network.send`，不依赖是否带凭据注解。
-投影借用 `pst(source)?` 的成功值，只复制被选中的语句，原输入可继续复用；不重新解析或校验源码。
-投影签名中的 `PolicySet` 指 `cedar_policy::pst::PolicySet`。
+`pst` 返回完整的 SDK 公共语法树。`project_pst` 根据资源约束和语句头的动作约束，将整条语句复制到匹配的视图。
+`PolicyDomain::File` 识别 `file.read`、`file.write` 和 `file.exec`。
+`PolicyDomain::Network` 识别 `network.use` 和 `network.send`，与语句是否带凭据注解无关。
+显式动作列表中只要有一个动作匹配该视图，视图就保留整条语句，包括语句 ID、注解、effect 和全部条件。
+仅含两个视图都不识别的动作时，语句只保留在完整 PST 中。未限定动作时，语句进入资源约束允许的每个视图。
+投影直接借用 `pst(source)?` 返回的已校验 `cedar_policy::pst::PolicySet`。
 
-目标 lowering 位于视图抽取之后：AgentSight 翻译 file PST；
-`http::lower(&network_pst, &schema_ref)` 生成当前 Gateway 支持的 HTTP 凭据指令。
-任何不支持的语句都使整个视图被拒绝。`http::compile(&source)` 是凭据登记和源码工具使用的
-HTTP 专用便捷入口：无凭据源码返回空指令，带执行注解的源码必须完整降低其 network 视图；
-它不是 network 视图接口。公共 `validate`/`pst` 不调用 HTTP lowering；PAP 在登记凭据前
-显式检查指令，并拒绝 OS 请求策略中的 HTTP 执行注解。
+AgentSight 翻译文件视图。PAP 登记凭据时使用 `http::registrations(&source)` 校验注解，
+并识别每条凭据规则对应的真、假 Token 文件。凭据注解要求语句的 effect 为 permit、
+动作为 `network.send`、资源为 `SecCore::HttpEndpoint`。
+Gateway 编译 Scope 或 Binding 时，对选中的网络视图调用 `http::lower(&network_pst, &schema_ref)`。
+Gateway 取规则中的固定 HTTP 方法集合与自身支持的方法集合的交集。如果某项限制可能影响受支持的请求，
+而 Gateway 无法执行这项限制，它会拒绝整个视图。源码编辑和导出工具使用 `http::compile(&source)`
+编译带凭据注解的语句中的完整 HTTP 规则。
 
 Binding reconciliation 通过一次 `with_plan_builder` 调用生成全部 route 的目标计划。
 组合层对每份 Cedar 快照只解析和校验一次，域投影、AgentSight 的 `translate_cedar_pst`
@@ -662,8 +663,7 @@ V2 HTTP 前端保留 `seccore.system@1`，
 revision 2 部署源码允许凭据注入 permit 与独立的 `file.read`/`file.write` forbid 混写。
 完整源码统一校验并保存；`project_pst` 返回 file 和 network PST 视图，部署按动作域分流。
 AgentSight 翻译 file 视图，Gateway 通过 `http::lower` 降低 network 视图。
-凭据集合中的无注解 HTTP 规则、未限定或跨域
-action，以及其他非文件语句不能被静默忽略。各 Translator 仍检查自己的支持子集。
+只要一条 HTTP 限制可能影响受支持的路由，即使它没有凭据注解，Gateway 也会在准入时检查它。
 
 手工混合 Binding 保留该手工 Scope 的 Policy 快照，负责两端部署。每个 PEP 准备自己的计划，
 Reconciler 在修改该目标前保存其清理责任。文件翻译失败或文件部署返回 `UNKNOWN` 时，
@@ -709,7 +709,7 @@ HTTPS、Host/SNI/authority、退役检查独立于 permit。同一有效 pair/he
 原样转发；托管 fake 即使位于未匹配 host/header/格式也不得降级为无凭据。无 fake 不注入。
 
 前端校验是纯函数。两个文件注解必须是 daemon 主机的规范绝对路径；相对路径、`~`、
-环境展开、NUL、`.`/`..` 在 I/O 前拒绝。全部准入及 root 授权完成后，管理入口才安全读取
+环境展开、NUL、`.`/`..` 在 I/O 前拒绝。凭据元数据校验及 root 授权完成后，管理入口安全读取
 root-owned/private/regular/single-link 文件，一次登记配对。Store 原子登记；PAP 保存可信
 非秘密规则→opaque pair ID 关联，Scope/Binding 与源码一起固定该关联，作者输入不可伪造。
 路径只是导入来源，不是身份或轮换触发器。部署/恢复不得重读源文件；CAS 重试和回执丢失

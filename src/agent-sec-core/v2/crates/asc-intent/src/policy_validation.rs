@@ -13,7 +13,7 @@ use cedar_policy::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr as _;
 use thiserror::Error;
 
@@ -319,10 +319,12 @@ pub(crate) fn consumer_review(text: &str) -> Result<ConsumerReview, PolicyError>
         })
         .filter(|view| !view.policies.is_empty());
     let mut protection = Vec::new();
-    if let Some(files) = &files
-        && let Err(error) = asc_policy_translator_agentsight::validate_file_protection(files)
-    {
-        protection.push(error.code);
+    let mut file_coverage = BTreeMap::new();
+    if let Some(view) = files {
+        match asc_policy_translator_agentsight::file_protection_coverage(&view) {
+            Ok(coverage) => file_coverage = coverage,
+            Err(error) => protection.push(error.code),
+        }
     }
 
     let sandbox_input = policies
@@ -347,17 +349,18 @@ pub(crate) fn consumer_review(text: &str) -> Result<ConsumerReview, PolicyError>
                 "PDP"
             });
         }
-        if protection.is_empty()
-            && files.as_ref().is_some_and(|view| {
-                view.policies
-                    .keys()
-                    .any(|id| id.to_string() == policy.id().as_ref())
-            })
-        {
-            consumers.push("AgentSight file protection");
+        let operations = file_coverage.get::<str>(policy.id().as_ref());
+        let file_label;
+        if let Some(names) = operations.filter(|names| !names.is_empty()) {
+            let names = names.iter().copied().collect::<Vec<_>>().join(", ");
+            file_label = format!("AgentSight file protection ({names})");
+            consumers.push(&file_label);
         }
         if consumers.is_empty() {
             consumers.push("no compatible consumer identified");
+        }
+        if operations.is_some_and(BTreeSet::is_empty) {
+            consumers.push("outside AgentSight coverage");
         }
         statements.push((requirement_key(policy), consumers.join(", "), index + 1));
     }

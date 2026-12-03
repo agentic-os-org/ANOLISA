@@ -653,7 +653,7 @@ impl asc_pap::CredentialRegistration for Gateway {
         &self,
         source: &CedarPolicySource,
     ) -> Result<Vec<asc_policy_types::policy::CredentialBinding>, PapError> {
-        Ok(asc_policy_cedar::http::compile(source)
+        Ok(asc_policy_cedar::http::registrations(source)
             .unwrap()
             .into_iter()
             .map(|r| asc_policy_types::policy::CredentialBinding {
@@ -706,6 +706,64 @@ fn credential(rule: &str, uid: u32) -> PolicySource {
         when {{resource.host == "{rule}.example.com" && context.input.scheme == "https"}};"#
     );
     PolicySource::Cedar(source)
+}
+
+#[test]
+fn a_gateway_admission_error_does_not_block_the_file_rule_in_the_same_revision() {
+    use asc_policy_types::policy::DeploymentBackend;
+
+    let (pap, repo) = automatic_file_service();
+    let gateway = Arc::new(Gateway {
+        repo,
+        rejected: false.into(),
+        revoked: Mutex::default(),
+    });
+    let pap = pap
+        .with_credential_registration(gateway.clone())
+        .with_scope_execution(gateway);
+    let PolicySource::Cedar(mut source) = credential("service", 1000) else {
+        unreachable!()
+    };
+    source.text = source
+        .text
+        .replace("};", r#"} unless { context.input.path == "/private" };"#);
+    let PolicySource::Cedar(files) = file("/restricted") else {
+        unreachable!()
+    };
+    source.text.push_str(&files.text);
+    let template = PolicySource::Cedar(source.clone());
+    assert!(PapService::<SqlitePolicyRepository>::source_uses_credentials(&template).unwrap());
+    let saved = pap.create_policy("mixed", &template).unwrap();
+    assert_eq!(
+        pap.update_file_policy(&saved.policy_id, "mixed", &template),
+        Err(PapError::CredentialAuthorityRequired)
+    );
+    assert_eq!(saved.template, template);
+    assert_eq!(saved.credential_bindings.len(), 1);
+    pap.recover_scopes().unwrap();
+    let scopes = pap.list_scopes(10, 0).unwrap().items;
+    assert_eq!(scopes.len(), 2);
+    for scope in scopes {
+        let snapshot = &scope.policy_snapshots[0];
+        assert_eq!(snapshot.revision, saved.revision);
+        let selection = snapshot.deployment.as_ref().unwrap();
+        match selection.backend {
+            DeploymentBackend::ActPlane => {
+                assert_eq!(selection.statement_ids, ["policy1".to_owned()].into());
+                let view = asc_policy_cedar::deployment::selected_pst(&source, selection).unwrap();
+                asc_policy_translator_agentsight::validate_file_protection(&view).unwrap();
+            }
+            DeploymentBackend::Gateway => {
+                assert_eq!(selection.statement_ids, ["policy0".to_owned()].into());
+                assert!(
+                    asc_gateway_plan::compile_scope(&scope)
+                        .unwrap_err()
+                        .to_string()
+                        .contains("unless")
+                );
+            }
+        }
+    }
 }
 
 #[test]
