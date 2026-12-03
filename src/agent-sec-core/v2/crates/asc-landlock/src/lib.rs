@@ -8,9 +8,16 @@ mod launch;
 mod policy;
 #[cfg(target_os = "linux")]
 mod projection;
+#[cfg(target_os = "linux")]
+mod report;
 
 #[cfg(target_os = "linux")]
-pub use launch::{exec, exec_best_effort};
+pub use launch::{Launch, exec, exec_best_effort, open_status_pipe};
+#[cfg(target_os = "linux")]
+pub use report::{
+    Decision, Diagnostic, DiagnosticKind, FailureStage, Installation, Mode, Operation,
+    ProjectedRule, Report, ReportError,
+};
 
 #[cfg(target_os = "linux")]
 const MAX_PATHS: usize = 512;

@@ -241,7 +241,18 @@ test-landlock-coverage: ## Add standalone Landlock kernel samples to the V2 prof
 	@if [ "$(ASC_TASK_LANDLOCK_INTEGRATION)" = 1 ] || sudo -n grep -qw landlock /sys/kernel/security/lsm; then \
 		cd v2 && export ASC_TASK_LANDLOCK_INTEGRATION=1 && \
 		cargo llvm-cov --locked --no-report -p asc-landlock --lib && \
-		cargo llvm-cov --locked --no-report -p asc-cli --test landlock_task; \
+		cargo llvm-cov --locked --no-report -p asc-cli --test landlock_task && \
+		if sudo -n true; then \
+			set -eu; \
+			eval "$$(CARGO_TARGET_DIR="$$PWD/target/llvm-cov-target" cargo llvm-cov show-env --sh)"; \
+			binary=$$(cargo test --locked -p asc-cli --target-dir "$$CARGO_LLVM_COV_TARGET_DIR" \
+				--test landlock_task --no-run --message-format=json | \
+				jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable'); \
+			test -n "$$binary"; \
+			sudo -n env LLVM_PROFILE_FILE="$$LLVM_PROFILE_FILE" "$$binary" \
+				--ignored --exact reports::launch_reports_to_a_cross_uid_supervisor; \
+			sudo -n chown "$$(id -u):$$(id -g)" "$$CARGO_LLVM_COV_TARGET_DIR"/*.profraw; \
+		fi; \
 	fi
 
 .PHONY: test-authorized-sandbox-coverage

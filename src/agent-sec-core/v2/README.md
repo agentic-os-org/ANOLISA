@@ -118,10 +118,20 @@ The current crates are:
   receipt handling for embedding applications.
 - `asc-landlock`: compile Cedar file rules and enforce them with Landlock
   before the Linux `agent-sec-cli landlock` command starts the target.
-  Explicit grants describe trusted file hierarchies. Landlock rejects scoped
-  exclusions that coexist with grants for the same access and write restrictions
-  that include metadata changes. POSIX permissions and other LSMs retain control
-  over operations such as `chmod` and `chown`.
+  The launcher probes the host ABI and requires at least ABI 3. Strict projection
+  rejects unenforceable file restrictions. `--best-effort` permits incomplete Cedar
+  projection with diagnostics and still requires complete kernel installation.
+  POSIX permissions and other LSMs govern metadata operations such as `chmod` and `chown`.
+
+  `agent-sec-cli landlock --check --policy policy.cedar -- PROGRAM` rehearses rule
+  installation and writes one JSON report to stdout without executing `PROGRAM`.
+  Check exits nonzero on rejection. `agent-sec-cli landlock --status-fd FD --policy policy.cedar -- PROGRAM`
+  emits the same versioned report on a separate inherited pipe that the caller
+  drains during launch. Each line is one JSON record. Read until EOF to receive
+  any subsequent exec failure. The target's exit status is passed through. In the
+  report, `projected` lists candidate allowances, `diagnostics` records Cedar
+  statement outcomes, and `installation` records whether the kernel installed
+  those rules. An `error.stage` identifies preparation, installation, or exec failure.
 - `asc-pdp-runtime`: OS request evaluation over a combined Cedar policy set, advice
   handling and five-state decisions within the requested permissions.
   PAP supplies revision-pinned Sandbox statement selections to the daemon.

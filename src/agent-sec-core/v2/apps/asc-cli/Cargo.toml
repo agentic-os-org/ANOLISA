@@ -31,7 +31,7 @@ asc-intent = { workspace = true }
 asc-skill-score = { workspace = true }
 tempfile = { workspace = true }
 dirs = { workspace = true }
-rustix = { workspace = true }
+rustix = { workspace = true, features = ["event"] }
 nix = { workspace = true }
 asc-observability = { workspace = true, features = ["runtime"] }
 tracing.workspace = true

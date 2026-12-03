@@ -3,6 +3,8 @@ use asc_policy_types::cedar::CedarPolicySource;
 use landlock::AccessFs;
 use std::path::Path;
 
+use crate::DiagnosticKind;
+
 #[test]
 fn projected_grants_preserve_explicit_rights_and_skip_unrelated_statements() {
     let tmp = tempfile::tempdir().unwrap();
@@ -36,17 +38,21 @@ permit(principal, action == SecCore::Action::"file.exec", resource is SecCore::F
         content_access() | AccessFs::ReadFile
     );
     assert!(!plan.access.contains_key(&scope("credentials", true)));
-    assert!(plan.unenforced_restrictions.is_empty());
     assert!(
         plan.diagnostics
             .iter()
-            .any(|message| message.contains("Cedar statement network: skipped non-file"))
+            .all(|diagnostic| diagnostic.kind != DiagnosticKind::Unenforced)
     );
-    assert!(
-        plan.diagnostics
-            .iter()
-            .any(|message| message.contains("Cedar statement exec: skipped grant"))
-    );
+    assert!(plan.diagnostics.iter().any(|message| {
+        message
+            .to_string()
+            .contains("Cedar statement network: skipped non-file")
+    }));
+    assert!(plan.diagnostics.iter().any(|message| {
+        message
+            .to_string()
+            .contains("Cedar statement exec: skipped grant")
+    }));
 }
 
 #[test]
@@ -70,9 +76,20 @@ when { resource.path == "/private" &&
     };
     let plan = compile(&source, Path::new("/usr/bin/bash"), 1000).unwrap();
     assert!(plan.access.is_empty());
-    assert!(plan.unenforced_restrictions.is_empty());
+    assert!(
+        plan.diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.kind == DiagnosticKind::Mapped)
+    );
+    assert!(
+        plan.diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.kind != DiagnosticKind::Unenforced)
+    );
     assert!(plan.diagnostics.iter().any(|message| {
-        message.contains("runtime advice unavailable; withholding matching grants")
+        message
+            .to_string()
+            .contains("runtime advice unavailable; withholding matching grants")
     }));
 }
 
@@ -135,7 +152,8 @@ when { resource.path == "/" || resource.path like "//*" };
         assert!(
             plan.diagnostics
                 .iter()
-                .any(|message| message.starts_with(diagnostic)),
+                .any(|message| message.kind == DiagnosticKind::Narrowed
+                    && message.to_string().starts_with(diagnostic)),
             "{diagnostic}: {:?}",
             plan.diagnostics
         );
@@ -147,11 +165,12 @@ when { resource.path == "/" || resource.path like "//*" };
         "Cedar statement pattern: skipped restriction",
     ] {
         assert!(
-            plan.unenforced_restrictions
+            plan.diagnostics
                 .iter()
-                .any(|message| message.starts_with(restriction)),
+                .any(|message| message.kind == DiagnosticKind::Unenforced
+                    && message.to_string().starts_with(restriction)),
             "{restriction}: {:?}",
-            plan.unenforced_restrictions
+            plan.diagnostics
         );
     }
 }

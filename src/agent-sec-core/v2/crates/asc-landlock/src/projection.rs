@@ -10,9 +10,10 @@ use std::path::Path;
 use asc_policy_cedar::deployment::split_subject;
 use asc_policy_types::cedar::CedarPolicySource;
 use cedar_policy::pst::{BinaryOp, Clause, Effect, Expr, ResourceConstraint, Template};
-use landlock::{ABI, AccessFs, BitFlags};
+use landlock::{AccessFs, BitFlags};
 
 use crate::policy::{Scope, actions, only_non_file_actions, paths, write_operation_equality};
+use crate::report::{Diagnostic, DiagnosticKind, MINIMUM_ABI};
 use crate::{LandlockError, MAX_PATHS, invalid};
 
 fn content_access() -> BitFlags<AccessFs> {
@@ -24,7 +25,7 @@ fn read_access() -> BitFlags<AccessFs> {
 }
 
 fn entry_access() -> BitFlags<AccessFs> {
-    AccessFs::from_write(ABI::V3) & !content_access()
+    AccessFs::from_write(MINIMUM_ABI) & !content_access()
 }
 
 fn remove_access() -> BitFlags<AccessFs> {
@@ -33,11 +34,16 @@ fn remove_access() -> BitFlags<AccessFs> {
 
 pub(super) struct Plan {
     pub access: BTreeMap<Scope, BitFlags<AccessFs>>,
-    pub diagnostics: Vec<String>,
-    pub unenforced_restrictions: Vec<String>,
+    pub diagnostics: Vec<Diagnostic>,
+    pub has_applicable_rules: bool,
 }
 
 impl Plan {
+    fn record(&mut self, kind: DiagnosticKind, statement_id: &str, reason: impl Into<String>) {
+        self.diagnostics
+            .push(Diagnostic::new(kind, statement_id, reason));
+    }
+
     fn add_grants(&mut self, statements: &[Statement<'_>]) {
         for (name, access, directories_only) in [
             ("read", read_access(), false),
@@ -74,7 +80,7 @@ pub(super) fn compile(
     let mut plan = Plan {
         access: BTreeMap::new(),
         diagnostics: Vec::new(),
-        unenforced_restrictions: Vec::new(),
+        has_applicable_rules: false,
     };
     let mut statements = Vec::new();
     let mut total_paths = 0;
@@ -86,8 +92,7 @@ pub(super) fn compile(
             .find(|(name, _)| name.as_str() == "id")
             .map_or_else(|| id.0.as_str(), |(_, value)| value.as_str());
         if only_non_file_actions(&body.action) {
-            plan.diagnostics
-                .push(format!("Cedar statement {label}: skipped non-file action"));
+            plan.record(DiagnosticKind::OutOfScope, label, "skipped non-file action");
             continue;
         }
         let (subject, residual) = split_subject(statement)?;
@@ -99,6 +104,11 @@ pub(super) fn compile(
                 )));
             }
             if subject.agent_type != "cosh" || subject.owner_uid.is_some_and(|owner| owner != uid) {
+                plan.record(
+                    DiagnosticKind::NotApplicable,
+                    label,
+                    "subject does not match the launch",
+                );
                 continue;
             }
         }
@@ -108,12 +118,17 @@ pub(super) fn compile(
             Ok(rule) => rule,
             Err(error) => {
                 if restrict {
-                    plan.unenforced_restrictions.push(format!(
-                        "Cedar statement {label}: skipped restriction: {error}"
-                    ));
+                    plan.record(
+                        DiagnosticKind::Unenforced,
+                        label,
+                        format!("skipped restriction: {error}"),
+                    );
                 } else {
-                    plan.diagnostics
-                        .push(format!("Cedar statement {label}: skipped grant: {error}"));
+                    plan.record(
+                        DiagnosticKind::SkippedGrant,
+                        label,
+                        format!("skipped grant: {error}"),
+                    );
                 }
                 continue;
             }
@@ -123,14 +138,18 @@ pub(super) fn compile(
             return Err(invalid("too many Landlock projection paths"));
         }
         if guarded {
-            plan.diagnostics.push(format!(
-                "Cedar statement {label}: runtime advice unavailable; withholding matching grants"
-            ));
+            plan.record(
+                DiagnosticKind::Narrowed,
+                label,
+                "runtime advice unavailable; withholding matching grants",
+            );
         }
         if rule.skips_setattr {
-            plan.unenforced_restrictions.push(format!(
-                "Cedar statement {label}: skipped setattr restriction; Landlock cannot enforce metadata changes"
-            ));
+            plan.record(
+                DiagnosticKind::Unenforced,
+                label,
+                "skipped setattr restriction; Landlock cannot enforce metadata changes",
+            );
         }
         statements.push(Statement {
             label,
@@ -139,16 +158,7 @@ pub(super) fn compile(
             rule,
         });
     }
-    if statements.is_empty() {
-        let message = "the policy has no applicable Landlock file rules";
-        plan.diagnostics.extend(plan.unenforced_restrictions);
-        return Err(invalid(if plan.diagnostics.is_empty() {
-            message.to_owned()
-        } else {
-            format!("{message}\n{}", plan.diagnostics.join("\n"))
-        }));
-    }
-
+    plan.has_applicable_rules = !statements.is_empty();
     plan.add_grants(&statements);
     Ok(plan)
 }
@@ -185,10 +195,14 @@ fn grants<'a>(
             // Best-effort can retain broad ordinary reads. Write and advice
             // conflicts always use the narrower effective policy.
             if overlap == Overlap::Partial && (access != read_access() || restriction.guarded) {
-                plan.diagnostics.push(format!(
-                    "Cedar statement {}: withheld {name} grant at {} to preserve a path restriction",
-                    restriction.label, grant.path
-                ));
+                plan.record(
+                    DiagnosticKind::Narrowed,
+                    restriction.label,
+                    format!(
+                        "withheld {name} grant at {} to preserve a path restriction",
+                        grant.path
+                    ),
+                );
                 return false;
             }
         }
@@ -212,15 +226,25 @@ fn grants<'a>(
             .iter()
             .find(|grant| restriction.rule.overlap(grant) == Overlap::Partial)
         {
-            plan.unenforced_restrictions.push(format!(
-                "Cedar statement {label}: {name} restriction {qualifier} {paths} not enforced; retained grant at {}",
-                grant.path
-            ));
+            plan.record(
+                DiagnosticKind::Unenforced,
+                label,
+                format!(
+                    "{name} restriction {qualifier} {paths} not enforced; retained grant at {}",
+                    grant.path
+                ),
+            );
         } else if !permits.is_empty() {
             // The strict launcher cannot guarantee disjoint inode grants from path names.
-            plan.unenforced_restrictions.push(format!(
-                "Cedar statement {label}: excluded {name} grants {qualifier} {paths}; access through filesystem aliases is not ruled out"
+            plan.record(DiagnosticKind::Unenforced, label, format!(
+                "excluded {name} grants {qualifier} {paths}; access through filesystem aliases is not ruled out"
             ));
+        } else {
+            plan.record(
+                DiagnosticKind::Mapped,
+                label,
+                format!("{name} restriction {qualifier} {paths} is covered by default denial"),
+            );
         }
     }
     permits
@@ -277,7 +301,7 @@ fn lower(body: &Template, restrict: bool) -> Result<Rule, LandlockError> {
         access |= read_access();
     }
     if rights.write {
-        access |= AccessFs::from_write(ABI::V3);
+        access |= AccessFs::from_write(MINIMUM_ABI);
     }
     let mut rule = Rule {
         access,
