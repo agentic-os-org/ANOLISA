@@ -2,6 +2,25 @@
 
 [English](CHANGELOG.md)
 
+## 0.7.5
+
+### Fixed
+
+- `auto_cleanup_interval_secs` 配置过大时，自动清理不再提前执行
+- `ws-ckpt init` 与回滚现在能发现运行在工作区子目录 bind mount 里的进程
+- `ws-ckpt rollback --preview` 收到非预期 daemon 回复时报错，不再报告成功 (#10915)
+- `ws-ckpt recover` 无法记录注销步骤时报错退出 (#10928)
+- loop 镜像调整大小失败时 daemon 拒绝启动，不再把快照写入未挂载目录
+- 拷贝稀疏磁盘镜像不再写满磁盘并报 ENOSPC (#11071)
+- btrfs 输出大量诊断信息时，`ws-ckpt diff` 不再卡住 (#10547)
+- `ws-ckpt recover` 中途中断后工作区链接保持完好，可直接重试 (#10748)
+- `ws-ckpt config` 写入失败不再清空已有配置文件 (#10837)
+- checkpoint 失败不再让工作区指向未记录的快照
+- umount 循环后的恢复指引给出真正生效的挂载点 (#11186)
+- daemon 无法建立 IPC 监听时报错退出并给出 socket 路径，不再空转存活 (#10911)
+- `ws-ckpt list --orphans` 不再把复用已清理 ID 的新快照列为孤儿
+- daemon 未确认新配置时，`ws-ckpt config -g` 报错退出 (#11319)
+
 ## 0.7.4
 
 ### Changed
