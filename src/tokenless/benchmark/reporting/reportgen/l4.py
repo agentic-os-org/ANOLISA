@@ -43,33 +43,87 @@ def read_predictions(path):
     return doc, hashlib.sha256(raw).hexdigest()
 
 
-def verified_score(root, repeat, arm, selected, predictions_hash=None):
+def _id_list(report, field, selected, *, required=False):
+    value = report.get(field)
+    if value is None and not required:
+        return set()
+    if (
+        not isinstance(value, list)
+        or not all(isinstance(iid, str) and iid for iid in value)
+        or len(set(value)) != len(value)
+        or selected is None
+        or not set(value) <= selected
+    ):
+        raise ReportError("L4 评分任务与选定任务集不一致")
+    return set(value)
+
+
+def _submitted_ids(prediction_doc):
+    if isinstance(prediction_doc, dict):
+        ids = set()
+        for key, value in prediction_doc.items():
+            if (
+                isinstance(value, dict)
+                and isinstance(value.get("instance_id"), str)
+                and value["instance_id"]
+            ):
+                ids.add(value["instance_id"])
+            elif isinstance(key, str) and key:
+                ids.add(key)
+        return ids
+    if isinstance(prediction_doc, list):
+        return {
+            item["instance_id"]
+            for item in prediction_doc
+            if isinstance(item, dict)
+            and isinstance(item.get("instance_id"), str)
+            and item["instance_id"]
+        }
+    return set()
+
+
+def _verified_evaluation(root, repeat, arm, selected, predictions_hash=None, prediction_doc=None):
     evaluation = root / "eval" / f"repeat-{repeat}-arm-{arm.name.split('-', 1)[1]}"
     marker = evaluation / ".eval-complete"
     predictions = arm / "run" / "preds.json"
     if not marker.is_file() or not predictions.is_file():
-        return None
+        return None, False
+    if prediction_doc is None or predictions_hash is None:
+        loaded_doc, loaded_hash = read_predictions(predictions)
+        if prediction_doc is None:
+            prediction_doc = loaded_doc
+        if predictions_hash is None:
+            predictions_hash = loaded_hash
     completed = marker.read_text(encoding="utf-8").split()
     if (
         len(completed) != 2
         or not re.fullmatch(r"[A-Za-z0-9_-]+", completed[1])
-        or completed[0] != (predictions_hash or read_predictions(predictions)[1])
+        or completed[0] != predictions_hash
     ):
-        return None
+        return None, False
     matches = list((evaluation / "evaluate").glob(f"*.{completed[1]}.json"))
     if len(matches) != 1:
         raise ReportError("L4 完成标记没有唯一对应的评分报告")
     report = read_json(matches[0])
-    resolved = report.get("resolved_ids")
-    if (
-        not isinstance(resolved, list)
-        or not all(isinstance(iid, str) and iid for iid in resolved)
-        or len(set(resolved)) != len(resolved)
-        or selected is None
-        or not set(resolved) <= selected
-    ):
+    resolved = _id_list(report, "resolved_ids", selected, required=True)
+    error = _id_list(report, "error_ids", selected)
+    empty_patch = _id_list(report, "empty_patch_ids", selected)
+    if resolved & error:
         raise ReportError("L4 评分任务与选定任务集不一致")
-    return len(resolved)
+    submitted = _submitted_ids(prediction_doc) & selected
+    unscored = set(error)
+    if "unresolved_ids" in report:
+        # Full SWE-bench reports enumerate unresolved_ids; minimal fixtures such
+        # as {"resolved_ids": []} omit it to represent a 0-resolved graded run.
+        unresolved = _id_list(report, "unresolved_ids", selected)
+        unscored |= submitted - (resolved | unresolved | empty_patch)
+    if unscored:
+        return None, True
+    return len(resolved), False
+
+
+def verified_score(root, repeat, arm, selected, predictions_hash=None, prediction_doc=None):
+    return _verified_evaluation(root, repeat, arm, selected, predictions_hash, prediction_doc)[0]
 
 
 def usage(arm, selected=None):
@@ -160,9 +214,11 @@ def load(path, input_index=1):
                 selected, finished = selected_ids(arm)
                 preds = arm / "run" / "preds.json"
                 prediction_doc, predictions_hash = read_predictions(preds)
-                resolved = verified_score(root, repeat, arm, selected, predictions_hash)
+                resolved, evaluation_incomplete = _verified_evaluation(
+                    root, repeat, arm, selected, predictions_hash, prediction_doc
+                )
                 submitted = len(prediction_doc) if preds.is_file() or finished else None
-                no_predictions = finished and submitted == 0
+                no_predictions = finished and submitted == 0 and not evaluation_incomplete
                 if resolved is None and no_predictions and selected is not None:
                     resolved = 0
                 prompt, requests, meter_note = usage(arm, selected)
