@@ -45,6 +45,10 @@ mod stream;
 
 type HmacSha256 = Hmac<Sha256>;
 
+/// Model alias used by ECS instance-identity access.
+pub const ECS_AUTO_MODEL: &str = "auto";
+const ECS_AUTO_CONTEXT_WINDOW: u64 = 1_000_000;
+
 const API_PATH: &str = "/api/v1/copilot/generate_copilot_stream_response";
 const API_VERSION: &str = "2023-12-30";
 const API_ACTION: &str = "GenerateCopilotStreamResponse";
@@ -402,6 +406,11 @@ impl SysomProvider {
 
 #[async_trait]
 impl ContentGenerator for SysomProvider {
+    fn model_context_window(&self, model: &str) -> Option<u64> {
+        (matches!(self.source, CredentialSource::EcsIdentity(_)) && model == ECS_AUTO_MODEL)
+            .then_some(ECS_AUTO_CONTEXT_WINDOW)
+    }
+
     async fn generate(
         &self,
         messages: &[Message],

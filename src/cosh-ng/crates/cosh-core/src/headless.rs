@@ -1480,6 +1480,7 @@ impl SessionRuntime {
             policy,
             engine.config.agent.session_token_limit,
             &engine.model,
+            Some(engine.provider.as_ref()),
         );
         let prefix_tokens = engine.estimate_prefix_tokens();
         let budget = ContextBudget::compute(capability, prefix_tokens, policy);

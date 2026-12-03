@@ -27,7 +27,7 @@ fn config(preserve_recent_runs: usize) -> CoreConfig {
 fn budget_for(config: &CoreConfig) -> ContextBudget {
     let policy = &config.session.compaction;
     let capability =
-        ModelCapability::resolve(policy, config.agent.session_token_limit, "mock-model");
+        ModelCapability::resolve(policy, config.agent.session_token_limit, "mock-model", None);
     ContextBudget::compute(capability, PREFIX_TOKENS, policy)
 }
 

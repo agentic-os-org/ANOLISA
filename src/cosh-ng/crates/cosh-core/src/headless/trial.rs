@@ -263,6 +263,10 @@ fn classify_identity_probe(
 
 #[async_trait::async_trait]
 impl ContentGenerator for IdentifiedProvider {
+    fn model_context_window(&self, model: &str) -> Option<u64> {
+        self.inner.model_context_window(model)
+    }
+
     async fn generate(
         &self,
         messages: &[Message],
@@ -305,6 +309,58 @@ mod tests {
             "intent":"user_initiated","auto_use_allowed":allowed
         }))
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn ecs_auto_uses_the_service_context_window_for_an_active_run() {
+        let mut core = CoshCore::new_legacy(
+            CoreConfig::default(),
+            Box::new(MockProvider::history_echo()),
+            ToolRegistry::new(),
+        );
+        core.model = "auto".into();
+        let messages = [crate::provider::Message::user(&"测".repeat(24_000))];
+
+        async fn preflight(
+            core: &CoshCore,
+            messages: &[crate::provider::Message],
+        ) -> Result<(), String> {
+            crate::compaction::run_context_preflight(
+                &mut crate::compaction::CompactionRuntime::default(),
+                messages,
+                core.provider.as_ref(),
+                &core.model,
+                &core.config,
+                4_713,
+                &mut Vec::new(),
+            )
+            .await
+        }
+
+        let error = preflight(&core, &messages).await.unwrap_err();
+        assert!(error.starts_with("context_limit:"));
+        assert_eq!(
+            super::apply_policy(
+                &mut core,
+                true,
+                Some(context(true)),
+                &ProviderIntent::default(),
+                true,
+            ),
+            Ok(super::Prepared::Trial)
+        );
+        let capability = crate::compaction::ModelCapability::resolve(
+            &core.config.session.compaction,
+            core.config.agent.session_token_limit,
+            &core.model,
+            Some(core.provider.as_ref()),
+        );
+        assert_eq!(capability.context_window, 1_000_000);
+        assert_eq!(preflight(&core, &messages).await, Ok(()));
+
+        core.config.session.compaction.model_context_window = Some(32_768);
+        let error = preflight(&core, &messages).await.unwrap_err();
+        assert!(error.starts_with("context_limit:"));
     }
 
     #[tokio::test]

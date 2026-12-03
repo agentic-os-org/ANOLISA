@@ -370,6 +370,11 @@ pub trait ContentGenerator: Send + Sync {
 
     fn cancel(&self);
 
+    /// Context window guaranteed by this provider for the selected model.
+    fn model_context_window(&self, _model: &str) -> Option<u64> {
+        None
+    }
+
     /// Login generation this provider's credential source is bound to, if any.
     fn auth_generation(&self) -> Option<u64> {
         None

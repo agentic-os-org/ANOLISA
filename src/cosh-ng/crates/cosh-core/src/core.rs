@@ -700,6 +700,7 @@ impl CoshCore {
             &self.config.session.compaction,
             self.config.agent.session_token_limit,
             &self.model,
+            Some(self.provider.as_ref()),
         );
         let generate_config = GenerateConfig {
             model: self.model.clone(),
