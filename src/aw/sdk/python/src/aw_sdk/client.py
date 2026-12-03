@@ -2,16 +2,15 @@
 
 import asyncio
 from copy import deepcopy
-from aw_sdk.approval import present_approvals, presenter_capabilities
 import json
 import inspect
 import os
 from pathlib import Path
 from typing import Any, Callable
-from uuid import uuid4
 
 from aw_sdk._source_helpers import is_plain_json, matches_tool, parse_sdk_directive, reply_directive
-from aw_sdk.transport import AwError, SDK, rpc, same_identity
+from aw_sdk.approval import poll_approval, present_approvals, presenter_capabilities
+from aw_sdk.transport import AwError, SDK, register_sdk_command, rpc, same_identity
 from aw_sdk.scope_watch import ScopeWatch
 
 _UNSET = object()
@@ -29,6 +28,7 @@ class Instance:
         availability: str,
         install: Callable,
         on_approval_requested: Callable | None = None,
+        callback_windows: dict | None = None,
         cwd: str | None = None,
         environment: dict[str, str] | None = None,
         config: str | None = None,
@@ -45,6 +45,7 @@ class Instance:
         self.capabilities = presenter_capabilities(capabilities, on_approval_requested)
         self.on_approval_requested = on_approval_requested
         self._presenter = None
+        self.callback_windows = deepcopy(callback_windows or {})
         self._availability, self.install = availability, install
         self.cwd = str(Path(cwd or os.getcwd()).resolve(strict=True))
         self.environment = dict(os.environ if environment is None else environment)
@@ -102,31 +103,11 @@ class Instance:
                 self.retired["released"] = True
             self.retired = None
             recovered = self.pending and same_identity(self.pending["identity"], identity)
-            if not recovered:
-                ticks = Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()[19]
-                self.pending = {
-                    "identity": identity,
-                    "key": {
-                        "request_id": str(uuid4()),
-                        "owner": {"pid": os.getpid(), "start_ticks": ticks},
-                    },
-                }
-            key = self.pending["key"]
-            command = (
-                {"action": "query", "key": key}
-                if recovered
-                else {
-                    "action": "register_sdk",
-                    "sdk_version": SDK,
-                    "availability": self.availability,
-                    "key": key,
-                    "target": self.target,
-                    "capabilities": self.capabilities,
-                    "cwd": self.cwd,
-                    "environment": self.environment,
-                    **({"config": self.config} if self.config is not None else {}),
-                }
-            )
+            if recovered:
+                command = {"action": "query", "key": self.pending["key"]}
+            else:
+                command = register_sdk_command(self)
+                self.pending = {"identity": identity, "key": command["key"]}
             try:
                 result = await self._registration(identity, command)
             except AwError as error:
@@ -179,6 +160,20 @@ class Instance:
             ):
                 return False
             raise
+
+    async def registration_routes(self) -> dict:
+        """Read the ready registration's active routes without opening a Task."""
+        connection = self.connection
+        if connection is None:
+            raise AwError("instance_not_ready")
+        handle = connection["handle"]
+        snapshot = await self._registration(
+            connection["identity"], {"action": "query", "key": handle["key"]}
+        )
+        if (self.connection is not connection or snapshot["state"] != "ready"
+                or snapshot["handle"] != handle):
+            raise AwError("instance_not_ready")
+        return snapshot["routes"]
 
     async def _registration(self, identity: dict, command: dict) -> dict:
         response = await rpc(
@@ -453,9 +448,9 @@ class Task:
         await self.watch.start()
         return self.watch
 
-    async def invoke_native(self, hook: dict, payload: dict) -> tuple[int, bytes, bytes]:
+    async def invoke_native(self, hook: dict, payload: dict, *, verify_native: Callable | None = None) -> tuple[int, bytes, bytes]:
         try:
-            return await self._invoke_step(hook, payload)
+            return await self._invoke_step(hook, payload, verify_native)
         except BaseException:
             await self.abort_event(hook, payload)
             raise
@@ -512,28 +507,9 @@ class Task:
             max(self.instance.timeout_ms, hook.get("budget_ms", 0) + 1000),
         )
         if result and "approval_pending" in result:
-            op = {
-                "method": "approval_poll",
-                "instance_id": self.binding["instance_id"],
-                "request_id": result["approval_pending"],
-                "event_id": result["event_id"],
-                "raw_input_json": payload["raw_input_json"],
-                "cwd": payload["cwd"],
-            }
-            while True:
-                await asyncio.sleep(0.04)
-                if check_snapshot:
-                    check_snapshot()
-                result = await self.call(op, 2000)
-                if not result or result.get("approval_pending") != op["request_id"]:
-                    break
-            if result and result.get("decision") == "allow_once":
-                if check_snapshot:
-                    check_snapshot()
-                return 0, b"", b"", reply_directive(result)
-            if result and result.get("decision") == "block":
-                return 2, b"", b"", {"reason_code": result["reason_code"]}
-            raise AwError("approval_closed")
+            return await poll_approval(
+                self.call, self.binding["instance_id"], result, payload, check_snapshot
+            )
         if result is None:
             return 0, b"", b"", None
         if type(result.get("code")) is not int or result["code"] not in (0, 2):
@@ -550,8 +526,8 @@ class Task:
             outputs.append(bytes(value))
         return result["code"], outputs[0], outputs[1], reply_directive(result)
 
-    async def _invoke_step(self, hook: dict, payload: dict) -> tuple[int, bytes, bytes]:
-        code, stdout, stderr, _ = await self._invoke_step_raw(hook, payload)
+    async def _invoke_step(self, hook: dict, payload: dict, check_snapshot: Callable | None = None) -> tuple[int, bytes, bytes]:
+        code, stdout, stderr, _ = await self._invoke_step_raw(hook, payload, check_snapshot)
         return code, stdout, stderr
 
     async def _invoke_semantic(

@@ -34,6 +34,7 @@ pub(crate) mod auth;
 mod live_state_tests;
 pub(crate) mod public;
 mod trial;
+pub(crate) use trial::ecs_auto_compactor;
 
 use auth::request_auth;
 
@@ -238,25 +239,24 @@ pub async fn run(
             .handle_user_message(prompt, &mut lines, &mut writer)
             .await;
         let persist_result = session.persist(&engine);
-        let upload_handle;
-        match combine_turn_and_persist(turn_result, persist_result) {
+        let upload_handle = match combine_turn_and_persist(turn_result, persist_result) {
             Ok(()) => {
                 let duration = start.elapsed();
                 let result_msg = successful_turn_result(&engine.session_id, duration);
                 // Emit the result before awaiting telemetry so a stalled
                 // metadata probe does not delay the visible turn result.
-                engine.emit(&mut writer, &result_msg);
-                upload_handle = sls::emit(&engine.build_sls_record(duration)).await;
                 session.recommend_auto_compaction(&mut engine, &mut writer);
+                engine.emit(&mut writer, &result_msg);
+                sls::emit(&engine.build_sls_record(duration)).await
             }
             Err(failure) => {
                 let err_msg = failure.output_message(&engine.session_id);
                 // Emit the error result before awaiting telemetry so a stalled
                 // metadata probe does not delay the visible turn result.
                 engine.emit(&mut writer, &err_msg);
-                upload_handle = sls::emit(&engine.build_sls_record(start.elapsed())).await;
+                sls::emit(&engine.build_sls_record(start.elapsed())).await
             }
-        }
+        };
         let turn_exit_code = if engine.approval_timed_out() {
             EXIT_TURN_FAILURE
         } else {
@@ -1036,22 +1036,27 @@ where
             if let Some(access) = engine.trial_access.as_ref() {
                 protocol.pending_input.extend(access.drain_input());
             }
+            let ecs_auto_prefix_tokens = (matches!(&turn_result, Ok(AgentTurnOutcome::Completed))
+                && engine.trial_identity_provider.is_some()
+                && engine
+                    .trial_access
+                    .as_ref()
+                    .is_some_and(|access| access.completed_request()))
+            .then(|| engine.estimate_prefix_tokens());
+            session.record.ecs_auto_history_tokens =
+                ecs_auto_prefix_tokens.map(|prefix| engine.effective_history_tokens(prefix));
+            session.record.ecs_auto_prefix_tokens = ecs_auto_prefix_tokens;
             let persist_result = session.persist(engine);
             let mut end = InputLineResult::Continue;
             match combine_turn_and_persist(turn_result, persist_result) {
                 Ok(()) => {
                     let duration = start.elapsed();
                     let result_msg = successful_turn_result(&engine.session_id, duration);
+                    session.recommend_auto_compaction(engine, writer);
                     // Emit the result before awaiting telemetry so a stalled
                     // metadata probe does not delay the visible turn result.
                     engine.emit(writer, &result_msg);
-                    // Interactive mode: the process stays alive, so fire-and-forget is safe.
                     let _ = sls::emit(&engine.build_sls_record(duration)).await;
-                    // Idle boundary: the Agent run finished and its transcript
-                    // was persisted, so background compaction is safe now. The
-                    // shell owns the compactor process so its prompt returns
-                    // immediately; this process only reports the pressure.
-                    session.recommend_auto_compaction(engine, writer);
                 }
                 Err(failure) => {
                     let trial_failure = engine
@@ -1403,6 +1408,13 @@ impl SessionRuntime {
         }
         self.record.messages = engine.messages.clone();
         self.record.model = engine.model.clone();
+        if self.record.ecs_auto_history_tokens.is_some()
+            && (engine.model != crate::auth::trial_policy::MODEL
+                || !trial::ecs_auto_selected(&engine.config))
+        {
+            self.record.ecs_auto_history_tokens = None;
+            self.record.ecs_auto_prefix_tokens = None;
+        }
         self.record.auth_generation = engine.session_auth_generation();
         self.record.auth_domain = engine.session_auth_domain().map(str::to_owned);
         // Emergency in-run compaction updates the projection in memory; it
@@ -1462,28 +1474,42 @@ impl SessionRuntime {
     /// revision) so the shell can suppress retrigger loops per revision.
     fn recommend_auto_compaction<W: io::Write>(&self, engine: &mut CoshCore, writer: &mut W) {
         let policy = &engine.config.session.compaction;
-        if engine.trial_access.is_some()
-            || crate::auth::trial_policy::decide(
-                &engine.config,
-                &crate::auth::trial_policy::ProviderIntent::from_env(),
-                true,
-                true,
-                true,
-            ) == crate::auth::trial_policy::TrialDecision::EcsIdentity
-        {
-            return;
-        }
         if !policy.enabled || !policy.auto || !self.resumable() {
             return;
         }
+        let ecs_history = self.record.ecs_auto_history_tokens;
+        let ecs_provider;
+        let provider: &dyn crate::provider::ContentGenerator = if ecs_history.is_some() {
+            if engine.model != crate::auth::trial_policy::MODEL {
+                return;
+            }
+            let Some(provider) = trial::ecs_auto_compactor(&engine.config) else {
+                return;
+            };
+            ecs_provider = provider;
+            &ecs_provider
+        } else {
+            if engine.trial_access.is_some() || trial::ecs_auto_selected(&engine.config) {
+                return;
+            }
+            engine.provider.as_ref()
+        };
         let capability = ModelCapability::resolve(
             policy,
             engine.config.agent.session_token_limit,
             &engine.model,
+            Some(provider),
         );
-        let prefix_tokens = engine.estimate_prefix_tokens();
+        let (prefix_tokens, history_tokens) = if let Some(history) = ecs_history {
+            (
+                crate::compaction::ecs_auto_prefix_tokens(&engine.config, &self.record),
+                history,
+            )
+        } else {
+            let prefix = engine.estimate_prefix_tokens();
+            (prefix, engine.effective_history_tokens(prefix))
+        };
         let budget = ContextBudget::compute(capability, prefix_tokens, policy);
-        let history_tokens = engine.effective_history_tokens(prefix_tokens);
         if !budget.over_trigger(history_tokens) {
             return;
         }
@@ -1496,6 +1522,7 @@ impl SessionRuntime {
             &engine.messages,
             policy.preserve_recent_runs,
             compacted_through,
+            ecs_history.is_some(),
         ) {
             Ok(true) => {}
             Ok(false) => return,

@@ -2,10 +2,12 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::PathBuf;
+use std::time::Instant;
 
 use chrono::Utc;
+use fs2::FileExt;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, WWW_AUTHENTICATE};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
@@ -21,8 +23,10 @@ use crate::config::{config_dir, McpOAuthConfig, McpServerConfig};
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(300);
 const EXPIRY_SKEW_SECONDS: i64 = 60;
 const CREDENTIALS_FILE: &str = "mcp-oauth.json";
+const CREDENTIALS_LOCK: &str = "mcp-oauth.lock";
+const CREDENTIALS_LOCK_TIMEOUT: Duration = Duration::from_millis(400);
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct OAuthCredentials {
     pub(super) access_token: String,
     refresh_token: Option<String>,
@@ -33,6 +37,15 @@ pub(super) struct OAuthCredentials {
     #[serde(default)]
     endpoint: String,
     expires_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    revision: Option<String>,
+}
+
+impl OAuthCredentials {
+    pub(super) fn is_expired(&self) -> bool {
+        self.expires_at
+            .is_some_and(|expires_at| expires_at <= Utc::now().timestamp())
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -155,7 +168,7 @@ pub(super) async fn login(
     .await?;
     save_credentials(
         server_name,
-        OAuthCredentials {
+        &OAuthCredentials {
             access_token: token.access_token,
             refresh_token: token.refresh_token,
             token_endpoint: discovery.token_endpoint,
@@ -166,7 +179,9 @@ pub(super) async fn login(
             expires_at: token
                 .expires_in
                 .map(|seconds| Utc::now().timestamp().saturating_add(seconds)),
+            revision: Some(Uuid::new_v4().to_string()),
         },
+        None,
     )?;
     eprintln!("OAuth login completed for MCP server '{server_name}'.");
     Ok(())
@@ -192,21 +207,25 @@ pub(super) fn has_credentials(server_name: &str) -> Result<bool, String> {
 
 /// Deletes credentials when present and returns whether anything was removed.
 pub(super) fn remove_credentials(server_name: &str) -> Result<bool, String> {
-    let mut credentials = read_credentials()?;
-    let removed = credentials.servers.remove(server_name).is_some();
-    if removed {
-        write_credentials(&credentials)?;
-    }
-    Ok(removed)
+    with_credentials_lock(|| {
+        let mut credentials = read_credentials()?;
+        let removed = credentials.servers.remove(server_name).is_some();
+        if removed {
+            write_credentials(&credentials)?;
+        }
+        Ok(removed)
+    })
 }
 
 /// Loads credentials only when they were authorized for this endpoint and configured resource.
-pub(super) fn load_credentials(
+pub(super) async fn load_credentials(
     server_name: &str,
     endpoint: &Url,
     resource: Option<&str>,
 ) -> Result<Option<OAuthCredentials>, String> {
-    let mut credentials = read_credentials()?;
+    let mut credentials = tokio::task::spawn_blocking(read_credentials)
+        .await
+        .map_err(|error| format!("failed to load MCP OAuth credentials: {error}"))??;
     Ok(credentials
         .servers
         .remove(server_name)
@@ -261,14 +280,24 @@ pub(super) async fn refresh_credentials(
         .json()
         .await
         .map_err(|error| format!("MCP OAuth refresh response is invalid: {error}"))?;
-    credentials.access_token = token.access_token;
+    let previous = credentials.clone();
+    let mut updated = previous.clone();
+    updated.access_token = token.access_token;
     if token.refresh_token.is_some() {
-        credentials.refresh_token = token.refresh_token;
+        updated.refresh_token = token.refresh_token;
     }
-    credentials.expires_at = token
+    updated.expires_at = token
         .expires_in
         .map(|seconds| Utc::now().timestamp().saturating_add(seconds));
-    save_credentials(server_name, credentials.clone())
+    updated.revision = Some(Uuid::new_v4().to_string());
+    let server_name = server_name.to_owned();
+    *credentials = tokio::task::spawn_blocking(move || {
+        save_credentials(&server_name, &updated, Some(&previous))?;
+        Ok::<_, String>(updated)
+    })
+    .await
+    .map_err(|error| format!("failed to save refreshed MCP OAuth credentials: {error}"))??;
+    Ok(())
 }
 
 struct Discovery {
@@ -807,23 +836,64 @@ fn oauth_client() -> Result<reqwest::Client, String> {
 }
 
 fn read_credentials() -> Result<CredentialFile, String> {
-    let path = credentials_path();
-    match fs::read_to_string(&path) {
-        Ok(contents) => serde_json::from_str(&contents).map_err(|error| {
-            format!(
-                "MCP OAuth credentials file {} is invalid: {error}",
-                path.display()
-            )
-        }),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(CredentialFile::default()),
-        Err(error) => Err(format!("failed to read MCP OAuth credentials: {error}")),
+    super::trust::read_state(&credentials_path())
+        .map_err(|error| format!("cannot read MCP OAuth credentials: {error}"))
+}
+
+fn with_credentials_lock<T>(transaction: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let dir = config_dir();
+    fs::create_dir_all(&dir)
+        .map_err(|error| format!("failed to create MCP OAuth directory: {error}"))?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+    }
+    let lock = options
+        .open(dir.join(CREDENTIALS_LOCK))
+        .map_err(|error| format!("failed to open MCP OAuth credentials lock: {error}"))?;
+    let metadata = lock
+        .metadata()
+        .map_err(|error| format!("failed to check MCP OAuth credentials lock: {error}"))?;
+    if !metadata.is_file() {
+        return Err("MCP OAuth credentials lock is not a regular file".to_string());
+    }
+    let deadline = Instant::now() + CREDENTIALS_LOCK_TIMEOUT;
+    loop {
+        match FileExt::try_lock_exclusive(&lock) {
+            Ok(()) => return transaction(),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err("timed out waiting for MCP OAuth credentials lock".to_string());
+                }
+                std::thread::sleep(Duration::from_millis(10).min(remaining));
+            }
+            Err(error) => return Err(format!("failed to lock MCP OAuth credentials: {error}")),
+        }
     }
 }
 
-fn save_credentials(server_name: &str, credentials: OAuthCredentials) -> Result<(), String> {
-    let mut file = read_credentials()?;
-    file.servers.insert(server_name.to_string(), credentials);
-    write_credentials(&file)
+fn save_credentials(
+    server_name: &str,
+    credentials: &OAuthCredentials,
+    refresh_source: Option<&OAuthCredentials>,
+) -> Result<(), String> {
+    with_credentials_lock(|| {
+        let mut file = read_credentials()?;
+        if refresh_source.is_some() && file.servers.get(server_name) != refresh_source {
+            return Err(format!(
+                "MCP OAuth credentials changed during refresh for server '{server_name}'"
+            ));
+        }
+        file.servers
+            .insert(server_name.to_string(), credentials.clone());
+        write_credentials(&file)
+    })
 }
 
 fn write_credentials(credentials: &CredentialFile) -> Result<(), String> {
@@ -831,8 +901,6 @@ fn write_credentials(credentials: &CredentialFile) -> Result<(), String> {
     let dir = path
         .parent()
         .ok_or_else(|| "MCP OAuth credentials path has no parent".to_string())?;
-    fs::create_dir_all(dir)
-        .map_err(|error| format!("failed to create MCP OAuth directory: {error}"))?;
     let temporary = dir.join(format!("{CREDENTIALS_FILE}.tmp.{}", Uuid::new_v4()));
     let contents = serde_json::to_vec(credentials)
         .map_err(|error| format!("failed to encode MCP OAuth credentials: {error}"))?;
@@ -1046,6 +1114,7 @@ mod tests {
             resource: "https://example.com/mcp".to_string(),
             endpoint: "https://example.com/mcp".to_string(),
             expires_at: Some(0),
+            revision: None,
         };
         let error = refresh_credentials("remote", &mut credentials, false)
             .await

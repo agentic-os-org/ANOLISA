@@ -8,6 +8,7 @@ from decimal import Decimal
 from threading import Event
 from typing import Any, Callable
 
+from aw_sdk._source_helpers import reply_directive
 from aw_sdk.transport import AwError, rpc
 
 VERSION = "aw-approval/v1alpha1"
@@ -232,3 +233,31 @@ def presenter_capabilities(capabilities: dict, on_approval_requested: Callable |
         if "ask" in effects and not on_approval_requested:
             raise AwError("approval_presenter_required")
     return result
+
+
+async def poll_approval(
+    call: Callable, instance_id: str, result: dict, payload: dict, check_snapshot: Callable | None
+) -> tuple[int, bytes, bytes, dict | None]:
+    """Wait for a single decision while the caller still holds the original input."""
+    op = {
+        "method": "approval_poll",
+        "instance_id": instance_id,
+        "request_id": result["approval_pending"],
+        "event_id": result["event_id"],
+        "raw_input_json": payload["raw_input_json"],
+        "cwd": payload["cwd"],
+    }
+    while True:
+        await asyncio.sleep(0.04)
+        if check_snapshot:
+            check_snapshot()
+        result = await call(op, 2000)
+        if not result or result.get("approval_pending") != op["request_id"]:
+            break
+    if result and result.get("decision") == "allow_once":
+        if check_snapshot:
+            check_snapshot()
+        return 0, b"", b"", reply_directive(result)
+    if result and result.get("decision") == "block":
+        return 2, b"", b"", {"reason_code": result["reason_code"]}
+    raise AwError("approval_closed")

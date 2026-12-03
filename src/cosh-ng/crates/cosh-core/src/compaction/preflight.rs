@@ -201,7 +201,12 @@ pub(crate) async fn run_context_preflight<W: Write>(
     if !policy.enabled {
         return Ok(());
     }
-    let capability = ModelCapability::resolve(policy, config.agent.session_token_limit, model);
+    let capability = ModelCapability::resolve(
+        policy,
+        config.agent.session_token_limit,
+        model,
+        Some(provider),
+    );
     let budget = ContextBudget::compute(capability, prefix_tokens, policy);
     if !budget.over_emergency(runtime.effective_history_tokens(messages, prefix_tokens)) {
         return Ok(());

@@ -216,8 +216,8 @@ or Python `on_approval_requested(request, cancel_event)`. A presenter can answer
 `allow_once`, `reject_once`, or `cancelled`, or return the correlated response.
 Only a presenter-equipped source can advertise `ask` on its admitted events.
 A native prompt emits `permission.request` after its policy checks. A Provider
-can interrupt `tool.before` with an `ask` effect. The ten framework adapters
-currently advertise zero native approval routes. TypeScript ProfileSource
+can interrupt `tool.before` with an `ask` effect. Default framework profiles
+omit interactive approval. TypeScript ProfileSource
 supports presentation on asynchronous targets.
 
 The Service authenticates the registered owner process. Its `approval_next`

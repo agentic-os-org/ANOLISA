@@ -1,0 +1,109 @@
+name: CI / copilot-shell tests
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_DIST_SERVER: https://static.rust-lang.org
+  RUSTUP_UPDATE_ROOT: https://static.rust-lang.org/rustup
+
+jobs:
+  build-copilot-shell:
+    name: Build copilot-shell
+    runs-on: anolisa-k8s-general-ci-x64
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: deprecated/copilot-shell/package-lock.json
+
+      - name: Install dependencies
+        run: cd deprecated/copilot-shell && npm ci
+
+      - name: Check formatting
+        run: |
+          cd deprecated/copilot-shell
+          npm run format
+          git diff --exit-code
+
+      - name: Lint
+        run: cd deprecated/copilot-shell && npm run lint:ci
+
+      - name: Build
+        run: cd deprecated/copilot-shell && npm run build
+
+      - name: Type check
+        run: cd deprecated/copilot-shell && npm run typecheck
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-dist-nodejs20
+          path: |
+            deprecated/copilot-shell/packages/*/dist/**/*
+            deprecated/copilot-shell/package-lock.json
+          retention-days: 1
+
+  test-copilot-shell-cli:
+    name: Test copilot-shell/cli
+    needs: build-copilot-shell
+    runs-on: anolisa-k8s-general-ci-x64
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: deprecated/copilot-shell/package-lock.json
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: build-dist-nodejs20
+          path: '.'
+
+      - name: Install and build
+        run: |
+          cd deprecated/copilot-shell
+          npm ci
+          npm run build
+
+      - name: Run cli tests
+        run: |
+          cd deprecated/copilot-shell
+          NO_COLOR=true npm run test:ci --workspace=@copilot-shell/cli
+
+  test-copilot-shell-core:
+    name: Test copilot-shell/core
+    needs: build-copilot-shell
+    runs-on: anolisa-k8s-general-ci-x64
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: deprecated/copilot-shell/package-lock.json
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: build-dist-nodejs20
+          path: '.'
+
+      - name: Install and build
+        run: |
+          cd deprecated/copilot-shell
+          npm ci
+          npm run build
+
+      - name: Run core tests
+        run: |
+          cd deprecated/copilot-shell
+          NO_COLOR=true npm run test:ci --workspace=@copilot-shell/core

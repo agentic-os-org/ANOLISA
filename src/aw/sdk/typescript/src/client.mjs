@@ -1,7 +1,7 @@
 /** Application-owned instances and immutable per-task availability. */
 import { setTimeout as approvalDelay } from "node:timers/promises";
 import { encodeApprovalInput, parseApprovalInput, presentApprovals } from "./approval.mjs";
-export { presentApprovals, toAcpPermissionRequest, resolveAcpPermissionResponse, SingleUseAcpOptions } from "./approval.mjs";
+export { checkNativeApprovalInput, presentApprovals, toAcpPermissionRequest, resolveAcpPermissionResponse, SingleUseAcpOptions } from "./approval.mjs";
 import { readFile, realpath } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { checkedReplacement, cloneStrictPlainJson, jsonEqual, matchesTool, UNCLONEABLE } from "./source-helpers.mjs";
@@ -510,7 +510,7 @@ export class Task {
       } while (result?.approval_pending === op.request_id);
       if (result?.decision === "allow_once") {
         checkSnapshot?.();
-        return { ...neutral(), directive: result.directive, replacementJson: result.replacement_json };
+        return { ...neutral(), approvalDecision: "allow_once", directive: result.directive, replacementJson: result.replacement_json };
       }
       if (result?.decision === "block") return { ...neutral(), code: 2, reasonCode: result.reason_code };
       throw new AwError("approval_closed");
@@ -535,12 +535,12 @@ export class Task {
     };
   }
   async invokeStep(hook, payload, signal) {
-    const { code, stdout, stderr } = await this.invokeStepRaw(
+    const { code, stdout, stderr, reasonCode, approvalDecision } = await this.invokeStepRaw(
       hook,
       payload,
       signal,
     );
-    return { code, stdout, stderr };
+    return { code, stdout, stderr, ...(reasonCode && { reasonCode }), ...(approvalDecision && { approvalDecision }) };
   }
   async invokeSemantic(hook, payload, signal = this.signal, checkSnapshot) {
     try {

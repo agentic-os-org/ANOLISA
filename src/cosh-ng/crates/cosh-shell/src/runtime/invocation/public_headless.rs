@@ -6,25 +6,51 @@ use std::time::{Duration, Instant};
 
 use wait_timeout::ChildExt;
 
+use super::Invocation;
+
+const ALIYUN_CLI_CREDENTIALS_FLAG: &str = "--__aliyun-cli-credentials-v1";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PublicHeadlessPlan {
     pub(crate) args: Vec<OsString>,
 }
 
-pub(crate) fn plan(argv0: &OsStr, args: &[OsString]) -> Option<PublicHeadlessPlan> {
-    (super::is_cosh_entry(argv0) && args.first().and_then(|arg| arg.to_str()) == Some("--headless"))
-        .then(|| PublicHeadlessPlan {
+pub(super) fn plan(argv0: &OsStr, args: &[OsString]) -> Option<Invocation> {
+    if !super::is_cosh_entry(argv0) {
+        return None;
+    }
+    match args.first()?.to_str()? {
+        "--headless" => Some(Invocation::PublicHeadless(PublicHeadlessPlan {
             args: args[1..].to_vec(),
-        })
+        })),
+        ALIYUN_CLI_CREDENTIALS_FLAG if args.len() == 1 => Some(Invocation::AliyunCliCredentials),
+        ALIYUN_CLI_CREDENTIALS_FLAG => Some(Invocation::UsageError(
+            "credential process does not accept arguments",
+        )),
+        _ => None,
+    }
 }
 
 pub(crate) fn exec(plan: PublicHeadlessPlan) -> i32 {
-    use std::os::unix::process::CommandExt;
-
     if plan.args.len() == 1 && plan.args[0] == "--help" {
         print!("{PUBLIC_HEADLESS_HELP}");
         return 0;
     }
+    exec_core(
+        ["--headless", "--execution-profile=public-headless-v1"]
+            .map(OsString::from)
+            .into_iter()
+            .chain(plan.args),
+    )
+}
+
+pub(crate) fn exec_aliyun_cli_credentials() -> i32 {
+    exec_core([ALIYUN_CLI_CREDENTIALS_FLAG.into()])
+}
+
+fn exec_core(args: impl IntoIterator<Item = OsString>) -> i32 {
+    use std::os::unix::process::CommandExt;
+
     let core = std::env::current_exe()
         .ok()
         .and_then(|executable| executable.parent().map(|parent| parent.join("cosh-core")));
@@ -41,8 +67,7 @@ pub(crate) fn exec(plan: PublicHeadlessPlan) -> i32 {
         return 126;
     }
     let error = std::process::Command::new(&core)
-        .args(["--headless", "--execution-profile=public-headless-v1"])
-        .args(plan.args)
+        .args(args)
         .arg0("cosh-core")
         .exec();
     eprintln!("cosh: cannot execute {}: {error}", core.display());
@@ -117,11 +142,13 @@ const PUBLIC_HEADLESS_HELP: &str = concat!(
     "Usage: cosh --headless [OPTIONS] PROMPT\n",
     "       cosh --headless [OPTIONS] -\n\n",
     "Options:\n",
-    "  --output text|json       Final result format (default: text)\n",
+    "  --output text|json|jsonl  Output format, jsonl streams events (default: text)\n",
     "  --workspace PATH         Existing workspace for authorized tools\n",
     "  --file-tools MODE        none, read, or write (default: none)\n",
     "  --exec=host              Allow model-selected commands as the calling user\n",
     "                           (not a Cosh sandbox; host permissions still apply)\n",
+    "  --mcp SERVER             Enable a configured MCP server (repeatable)\n",
+    "  --skill NAME             Load an installed Skill (repeatable)\n",
     "  --max-turns N            Provider generations, 1-50 (default: 12)\n",
     "  --timeout DURATION       Seconds or minutes, up to 30m\n",
     "  --help                   Show this help without contacting a provider\n",

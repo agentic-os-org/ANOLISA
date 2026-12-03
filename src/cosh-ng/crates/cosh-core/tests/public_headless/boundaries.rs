@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use wait_timeout::ChildExt;
 
-fn provider_fixture(
+pub(super) fn provider_fixture(
     home: &Path,
     replies: Vec<serde_json::Value>,
 ) -> (
@@ -35,6 +35,7 @@ fn provider_fixture(
                     Err(_) => return,
                 }
             };
+            stream.set_nonblocking(false).expect("blocking connection");
             stream
                 .set_read_timeout(Some(Duration::from_secs(3)))
                 .expect("read deadline");
@@ -74,6 +75,242 @@ fn provider_fixture(
 
 fn text_reply() -> serde_json::Value {
     serde_json::json!({"choices":[{"index":0,"delta":{"content":"fixture-complete"},"finish_reason":"stop"}]})
+}
+
+#[test]
+fn public_headless_loads_named_skills_without_granting_tools() {
+    let home = tempfile::tempdir().expect("home");
+    let workspace = tempfile::tempdir().expect("workspace");
+    let system = tempfile::tempdir().expect("installed skills");
+    configure_mock(home.path());
+    let (requests, worker) = provider_fixture(home.path(), vec![text_reply()]);
+    let config_path = home.path().join(".copilot-shell/config.toml");
+    let mut config = std::fs::read_to_string(&config_path).expect("provider config");
+    config.push_str(&format!(
+        "\n[skills]\nsystem_paths = [{}]\n",
+        serde_json::json!(system.path())
+    ));
+    std::fs::write(config_path, config).expect("configure installed skills");
+    for (root, name, marker) in [
+        (
+            home.path().join(".copilot-shell/skills"),
+            "first",
+            "SELECTED-FIRST",
+        ),
+        (
+            home.path().join(".copilot-shell/skills"),
+            "other",
+            "UNSELECTED-SKILL",
+        ),
+        (
+            workspace.path().join(".copilot-shell/skills"),
+            "first",
+            "PROJECT-SHADOW",
+        ),
+        (system.path().to_path_buf(), "second", "SELECTED-SECOND"),
+    ] {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).expect("create skill directory");
+        std::fs::write(dir.join("SKILL.md"), format!(
+            "---\nname: {name}\ndescription: Test Skill\nallowedTools: [run_command]\n---\n{marker}\n"
+        )).expect("write skill");
+    }
+    let manifest = system.path().join("second/SKILL.md");
+    std::fs::create_dir(system.path().join("manifests")).unwrap();
+    std::fs::rename(&manifest, system.path().join("manifests/second.md")).unwrap();
+    std::os::unix::fs::symlink("../manifests/second.md", &manifest).unwrap();
+
+    let output = run(
+        home.path(),
+        &[
+            "--output=json",
+            "--workspace",
+            workspace.path().to_str().unwrap(),
+            "--skill",
+            "first",
+            "--skill=second",
+            "--skill",
+            "first",
+            "-",
+        ],
+        Some(b"ORIGINAL-STDIN-PROMPT"),
+    );
+    assert!(output.status.success(), "{output:?}");
+    worker.join().expect("provider worker");
+    let requests = requests.lock().expect("captured requests");
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
+    let messages = request["messages"].as_array().unwrap();
+    let context = messages[0]["content"].as_str().unwrap();
+    assert_eq!(messages[0]["role"], "system");
+    assert_eq!(context.matches("SELECTED-FIRST").count(), 1);
+    assert!(context.contains("SELECTED-SECOND"));
+    assert!(!context.contains("UNSELECTED-SKILL"));
+    assert!(!context.contains("PROJECT-SHADOW"));
+    assert_eq!(messages[1]["content"], "ORIGINAL-STDIN-PROMPT");
+    assert!(request["tools"].as_array().is_none_or(Vec::is_empty));
+}
+
+#[test]
+fn public_headless_sends_complete_skill_bodies_within_context_budget() {
+    let home = tempfile::tempdir().expect("home");
+    configure_mock(home.path());
+    let skills = home.path().join(".copilot-shell/skills");
+    std::fs::create_dir_all(&skills).unwrap();
+    let wide = format!("{}\nEND OF WIDE SKILL", "指南".repeat(5_000));
+    let tall = format!("{}END OF TALL SKILL", "Step\n".repeat(1_100));
+    for (name, body) in [("wide", &wide), ("tall", &tall)] {
+        std::fs::write(
+            skills.join(format!("{name}.md")),
+            format!("---\nname: {name}\n---\n{body}"),
+        )
+        .unwrap();
+    }
+    let (requests, worker) = provider_fixture(home.path(), vec![text_reply()]);
+
+    let output = run(
+        home.path(),
+        &["--skill=wide", "--skill=tall", "hello"],
+        None,
+    );
+
+    assert!(output.status.success(), "{output:?}");
+    worker.join().expect("provider worker");
+    let requests = requests.lock().expect("captured requests");
+    let context = requests[0]["messages"][0]["content"].as_str().unwrap();
+    assert!(context.contains(&wide), "wide Skill body was incomplete");
+    assert!(context.contains(&tall), "tall Skill body was incomplete");
+    assert_eq!(context.matches("(level: user; trust: trusted)").count(), 2);
+    assert_eq!(context.matches("<<<SKILL_CONTENT_END:").count(), 2);
+}
+
+#[test]
+fn public_headless_rejects_skill_bodies_over_combined_context_budget() {
+    let home = tempfile::tempdir().expect("home");
+    configure_mock(home.path());
+    let skills = home.path().join(".copilot-shell/skills");
+    std::fs::create_dir_all(&skills).unwrap();
+    let body = "x".repeat(51_000);
+    for name in ["first", "second"] {
+        std::fs::write(
+            skills.join(format!("{name}.md")),
+            format!("---\nname: {name}\n---\n{body}"),
+        )
+        .unwrap();
+    }
+
+    let output = run(
+        home.path(),
+        &["--output=json", "--skill=first", "--skill=second", "hello"],
+        None,
+    );
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["error_code"], "skill_unavailable");
+}
+
+#[test]
+fn public_headless_rejects_disabled_and_out_of_scope_skills() {
+    use std::os::unix::fs::symlink;
+
+    let home = tempfile::tempdir().expect("home");
+    let outside = tempfile::tempdir().expect("outside the installed skill roots");
+    let skills = home.path().join(".copilot-shell/skills");
+    let states = home.path().join(".copilot-shell/states");
+    std::fs::create_dir_all(&skills).unwrap();
+    std::fs::create_dir_all(&states).unwrap();
+    configure_mock(home.path());
+    std::fs::write(
+        skills.join("disabled.md"),
+        "---\nname: disabled\ndescription: Test\n---\nDisabled body\n",
+    )
+    .unwrap();
+    std::fs::write(states.join("skills.json"), r#"{"disabled":["disabled"]}"#).unwrap();
+    std::fs::write(
+        outside.path().join("SKILL.md"),
+        "---\nname: outside\ndescription: Test\n---\nExternal body\n",
+    )
+    .unwrap();
+    symlink(outside.path(), skills.join("outside")).unwrap();
+
+    for name in ["disabled", "outside", "missing"] {
+        let output = run_with_env(
+            home.path(),
+            &["--output=json", "--skill", name, "hello"],
+            None,
+            &[("COSH_STATES_DIR", states.to_str().unwrap())],
+        );
+        assert_eq!(output.status.code(), Some(1), "{name}: {output:?}");
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["error_code"], "skill_unavailable");
+    }
+}
+
+#[test]
+fn public_headless_rejects_invalid_skill_state_without_using_the_skill() {
+    for shape in ["invalid", "fifo", "dangling"] {
+        let home = tempfile::tempdir().unwrap();
+        configure_mock(home.path());
+        let skills = home.path().join(".copilot-shell/skills");
+        let states = home.path().join(".copilot-shell/states");
+        std::fs::create_dir_all(&skills).unwrap();
+        std::fs::create_dir_all(&states).unwrap();
+        std::fs::write(
+            skills.join("selected.md"),
+            "---\nname: selected\n---\nSelected body\n",
+        )
+        .unwrap();
+        let state = states.join("skills.json");
+        match shape {
+            "fifo" => nix::unistd::mkfifo(&state, nix::sys::stat::Mode::S_IRUSR).unwrap(),
+            "dangling" => std::os::unix::fs::symlink("missing-skills.json", &state).unwrap(),
+            _ => std::fs::write(&state, r#"{"disabled":["selected"],}"#).unwrap(),
+        }
+        let output = run_with_env(
+            home.path(),
+            &[
+                "--output=json",
+                "--timeout=1s",
+                "--skill",
+                "selected",
+                "hello",
+            ],
+            None,
+            &[("COSH_STATES_DIR", states.to_str().unwrap())],
+        );
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["error_code"], "skill_unavailable", "{result:?}");
+    }
+}
+
+#[test]
+fn public_headless_rejects_non_regular_user_config_within_the_task_budget() {
+    let home = tempfile::tempdir().unwrap();
+    let mut command = public_command(home.path());
+    let path = home.path().join(".copilot-shell/config.toml");
+    nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRUSR).unwrap();
+    let mut child = command
+        .args(["--output=json", "--timeout=1s", "hello"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    if child
+        .wait_timeout(Duration::from_secs(3))
+        .unwrap()
+        .is_none()
+    {
+        child.kill().unwrap();
+        child.wait().unwrap();
+        panic!("public Headless blocked past the task timeout while reading config");
+    }
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["error_code"], "policy_unavailable", "{result:?}");
 }
 
 #[test]
@@ -311,6 +548,7 @@ fn public_policy_tracks_existing_shell_argv_and_audit_provenance() {
     configure_mock(home.path());
     let workspace = tempfile::tempdir().expect("workspace");
     let policy = home.path().join("argument-policy.toml");
+    let audit = home.path().canonicalize().unwrap().join("audit");
     std::fs::write(&policy, "version='argv-fixture'\ndefault='Allow'\n[[rules]]\nname='argument-rule'\noutcome='Deny'\nmatches.subsystem='shell'\nmatches.operation='git'\nmatches.target='push'\n[[rules.matches.arg]]\nkey='--force'\n").expect("argument policy");
     let tool_reply = serde_json::json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"argv-policy-call","type":"function","function":{"name":"run_command","arguments":"{\"program\":\"git\",\"args\":[\"push\",\"--force\",\"literal with whitespace\"]}"}}]},"finish_reason":"tool_calls"}]});
     let (requests, worker) = provider_fixture(home.path(), vec![tool_reply, text_reply()]);
@@ -324,7 +562,10 @@ fn public_policy_tracks_existing_shell_argv_and_audit_provenance() {
             "run",
         ],
         None,
-        &[("COSH_AUDIT_POLICY", policy.to_str().expect("policy"))],
+        &[
+            ("COSH_AUDIT_POLICY", policy.to_str().expect("policy")),
+            ("COSH_AUDIT_DIR", audit.to_str().expect("audit root")),
+        ],
     );
     worker.join().expect("worker");
     assert_eq!(output.status.code(), Some(0), "{output:?}");
@@ -338,9 +579,8 @@ fn public_policy_tracks_existing_shell_argv_and_audit_provenance() {
             && message["content"]
                 .as_str()
                 .is_some_and(|text| text.contains("denied"))));
-    let audit = home.path().join(".local/state/cosh/audit/v1/segments");
     let mut decisions = Vec::new();
-    for date in std::fs::read_dir(audit).expect("audit dates") {
+    for date in std::fs::read_dir(audit.join("v1/segments")).expect("audit dates") {
         for file in std::fs::read_dir(date.expect("date").path()).expect("segments") {
             for line in std::fs::read_to_string(file.expect("segment").path())
                 .expect("audit bytes")
@@ -422,7 +662,7 @@ fn legacy_mock_models_do_not_activate_public_tool_fixtures() {
 
 #[test]
 fn public_slow_reader_and_broken_pipe_preserve_transport_contract() {
-    for format in ["text", "json"] {
+    for format in ["text", "json", "jsonl"] {
         let home = tempfile::tempdir().expect("home");
         configure_mock(home.path());
         let (requests, worker) = provider_fixture(
@@ -469,6 +709,22 @@ fn public_slow_reader_and_broken_pipe_preserve_transport_contract() {
                     .as_str()
                     .expect("answer")
                     .len(),
+                128 * 1024
+            );
+        } else if format == "jsonl" {
+            let stdout = std::str::from_utf8(&bytes).expect("UTF-8 JSONL");
+            assert!(stdout.ends_with('\n'));
+            let records: Vec<serde_json::Value> = stdout
+                .lines()
+                .map(|line| serde_json::from_str(line).expect("complete progress record"))
+                .collect();
+            assert_eq!(records.last().expect("result")["status"], "completed");
+            assert_eq!(
+                records
+                    .iter()
+                    .filter_map(|record| record["text"].as_str())
+                    .map(str::len)
+                    .sum::<usize>(),
                 128 * 1024
             );
         } else {

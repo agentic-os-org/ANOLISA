@@ -12,7 +12,8 @@ from threading import RLock
 from typing import Any, Callable
 
 from . import aw_result, aw_skill
-from .aw_gateway_lifecycle import admission_terminal, register_retirement
+from .aw_gateway_lifecycle import (GatewayLifecycle, LIFECYCLE_EVENTS, admission_terminal,
+                                   install_hook_identity, observe_command, register_retirement)
 
 
 _bindings: dict[str, "Binding"] = {}
@@ -108,7 +109,7 @@ def _release(binding: "Binding") -> None:
 
 class Binding:
     def __init__(self, path: str, launch: dict[str, Any], ctx: Any, load: Any,
-                 *, workspace: Path | None = None, scope: str | None = None):
+                 *, workspace: Path | None = None, scope: str | None = None, lifecycle_hooks=()):
         from agent.shell_hooks import ShellHookSpec
 
         self.path, self.launch, self.ctx, self.load = path, launch, ctx, load
@@ -119,11 +120,12 @@ class Binding:
         self.cwd = str(workspace) if workspace is not None else launch["cwd"]
         self.admission_id = ""
         self.before, self.after, self.replacement = [], [], None
+        self.observers = {}
         seen = set()
-        for hook in launch["hooks"]:
+        for hook in (*launch["hooks"], *lifecycle_hooks):
             event, step, action, timeout = (
                 hook.get("event"), hook.get("step"), hook.get("on_error"), hook.get("timeout"))
-            if (event not in ("tool.before", "tool.after") or not isinstance(step, str)
+            if (event not in (*LIFECYCLE_EVENTS, "tool.before", "tool.after") or not isinstance(step, str)
                     or not step or (action not in ("block", "report") and not (event == "tool.after" and action == "withhold_result" and launch.get("final_result")))
                     or isinstance(timeout, bool) or not isinstance(timeout, int)
                     or not 1 <= timeout <= 300 or (event, step) in seen):
@@ -131,14 +133,19 @@ class Binding:
             seen.add((event, step))
             if launch.get("final_result") and event == "tool.after":
                 continue
-            command = shlex.join([
+            args = [
                 launch["binary"], "hook", "--binding", scope or launch["binding"],
                 "--adapter", "hermes", "--event", event, "--step", step,
                 "--on-error", action,
-            ])
+            ]
+            if event in LIFECYCLE_EVENTS:
+                if action != "report" or hook.get("replace_result"):
+                    raise ValueError("Hermes lifecycle callbacks require observation")
+                self.observers.setdefault(event, []).append((args, timeout))
+                continue
             spec = ShellHookSpec(
                 event="pre_tool_call" if event == "tool.before" else "post_tool_call",
-                command=command, timeout=timeout, fail_closed=action == "block")
+                command=shlex.join(args), timeout=timeout, fail_closed=action == "block")
             if hook.get("replace_result"):
                 if event != "tool.after" or self.replacement is not None:
                     raise ValueError("Hermes allows one tool result replacement step")
@@ -147,6 +154,12 @@ class Binding:
                 self.before.append((hook, spec))
             else:
                 self.after.append((hook, spec))
+
+    def observe(self, event, native):
+        if self.load(self.path) != self.launch:
+            raise ValueError("AW Hermes Gateway launch changed after binding")
+        for command, timeout in self.observers.get(event, ()):
+            observe_command(command, native, timeout)
 
     def evaluate(self, payload):
         return aw_result.evaluate(self.launch, self.scope, payload)
@@ -175,6 +188,7 @@ def register(ctx: Any, load: Any, *, gateway_config: str | None = None) -> Calla
     from hermes_constants import get_hermes_home
 
     _alive = True
+    lifecycle = GatewayLifecycle()
 
     def prime(params: dict, *, session_id: str | None = None) -> dict:
         if (not isinstance(params, dict)
@@ -226,6 +240,7 @@ def register(ctx: Any, load: Any, *, gateway_config: str | None = None) -> Calla
                 if new in _deferred and _deferred[new] is not deferred:
                     raise ValueError("Hermes compressed session belongs to another AW turn")
                 _deferred[new] = deferred
+            lifecycle.compact(old, new)
             binding = _bindings.get(old)
             if binding is None:
                 return
@@ -339,11 +354,11 @@ def register(ctx: Any, load: Any, *, gateway_config: str | None = None) -> Calla
                         _checked.pop(key, None)
 
     bridge_hooks = [("pre_tool_call", pre), ("post_tool_call", post),
-                    ("transform_tool_result", transform), ("post_compaction", compact)]
+                    ("transform_tool_result", transform), ("post_compaction", compact), *lifecycle.hooks()]
     for name, callback in bridge_hooks:
         ctx.register_hook(name, callback)
     ctx.register_rpc("prime", prime)
-    register_retirement(ctx, _known, _active, _release, _lock, load)
+    register_retirement(ctx, _known, _active, _release, _lock, load, lifecycle)
     ctx.on_unload(_unload)
 
     def verify_hooks():
@@ -354,12 +369,12 @@ def register(ctx: Any, load: Any, *, gateway_config: str | None = None) -> Calla
                                  for name, cb in bridge_hooks):
                 raise RuntimeError("AW Hermes Gateway callbacks are not active")
 
-    def start_sdk(runner, config_file, descriptor_file, target, timeout_ms):
-        from .aw_sdk_attach import create_attachment
+    def start_sdk(runner, config_file, descriptor_file, target, timeout_ms, **presenter):
+        from .aw_sdk_attach import SdkAttachment
         if runner.config.multiplex_profiles or _attachment is not None or _known:
             raise RuntimeError("AW requires an unattached dedicated Hermes Gateway")
         verify_hooks()
-        attachment = create_attachment(ctx, verify_hooks, bridge_hooks, config_file, descriptor_file, target, timeout_ms)
+        attachment = SdkAttachment(ctx, verify_hooks, config_file, descriptor_file, target, timeout_ms, **presenter)
         activate(attachment)
         return attachment
 
@@ -480,23 +495,7 @@ def _install_guards(binding: Binding | None) -> None:
     original_coerce = model_tools.coerce_tool_args
     signature = inspect.signature(original_handle)
 
-    if _attachment is not None:
-        from hermes_cli import plugins_dispatch
-
-        native_hook_identity = plugins_dispatch._hook_call_identity
-
-        def hook_identity(values: dict, hook_name: str = "") -> Any:
-            call = native_hook_identity(values, hook_name)
-            if hook_name in ("pre_tool_call", "post_tool_call", "transform_tool_result"):
-                session, request = values.get("session_id"), values.get("api_request_id")
-                if call and isinstance(session, str) and isinstance(request, str):
-                    # A provider may reuse its call ID in different turns. Keep native
-                    # callback timeouts and deduplication scoped to the actual tool call.
-                    return session, request, call
-            return call
-
-        plugins_dispatch._hook_call_identity = hook_identity
-        _restores.append((plugins_dispatch, "_hook_call_identity", native_hook_identity, hook_identity))
+    install_hook_identity(_restores, _attachment is not None)
 
     def coerce(tool_name: str, arguments: dict) -> dict:
         effective = original_coerce(tool_name, arguments)

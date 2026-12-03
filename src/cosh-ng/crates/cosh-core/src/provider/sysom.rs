@@ -24,6 +24,8 @@ use super::{DispatchState, GenerateEvent, ProviderFailure, ProviderFailureKind};
 pub use self::ecs_metadata::{probe_ecs_ram_role, CredentialStatus, NotReadyReason, ProbeError};
 
 pub(super) mod credential_manager;
+#[doc(hidden)]
+pub mod credential_process;
 pub(super) mod ecs_identity;
 mod ecs_metadata;
 pub mod endpoint;
@@ -33,7 +35,7 @@ library_tests! {
 mod identity_provider_tests;
 }
 #[cfg(test)]
-mod identity_test_support;
+pub(crate) mod identity_test_support;
 pub mod oauth;
 #[cfg(test)]
 library_tests! {
@@ -42,6 +44,10 @@ mod oauth_provider_tests;
 mod stream;
 
 type HmacSha256 = Hmac<Sha256>;
+
+/// Model alias used by ECS instance-identity access.
+pub const ECS_AUTO_MODEL: &str = "auto";
+const ECS_AUTO_CONTEXT_WINDOW: u64 = 1_000_000;
 
 const API_PATH: &str = "/api/v1/copilot/generate_copilot_stream_response";
 const API_VERSION: &str = "2023-12-30";
@@ -400,6 +406,11 @@ impl SysomProvider {
 
 #[async_trait]
 impl ContentGenerator for SysomProvider {
+    fn model_context_window(&self, model: &str) -> Option<u64> {
+        (matches!(self.source, CredentialSource::EcsIdentity(_)) && model == ECS_AUTO_MODEL)
+            .then_some(ECS_AUTO_CONTEXT_WINDOW)
+    }
+
     async fn generate(
         &self,
         messages: &[Message],

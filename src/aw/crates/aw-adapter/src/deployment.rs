@@ -10,6 +10,50 @@ use aw_core::{admission::AdapterCapabilities, instrumentation};
 /// Python startup shim installed in a private profile bootstrap directory.
 pub const PYTHON_PROFILE_STARTUP: &[u8] = include_bytes!("../native/sdk/profile_sitecustomize.py");
 
+/// Enumerates prompt counts for adapters whose native and normalized names coincide.
+pub(crate) fn prompt_counts(
+    adapter: &str,
+    requirements: &[aw_config::requirements::HookRequirement<'_>],
+) -> std::collections::BTreeMap<String, usize> {
+    let wildcard = [String::from("*")];
+    let mut prompts = Vec::new();
+    for req in requirements {
+        if req.event == "permission.request" {
+            // Policy checks feed one synthetic native prompt.
+            prompts.push((req.event_tools.as_slice(), wildcard.as_slice()));
+        } else if req.event == "tool.before" {
+            for step in req.steps.iter().filter(|s| s.effects.contains(&"ask")) {
+                prompts.push((req.event_tools.as_slice(), step.step_tools.as_slice()));
+            }
+        }
+    }
+    // Exact names on either side and "*" for all other names exhaust the
+    // possible intersections. The runtime matcher excludes foreign selectors.
+    let prefix = format!("native:{adapter}:");
+    let mut counts = std::collections::BTreeMap::new();
+    for (event, step) in &prompts {
+        for selector in event.iter().chain(*step) {
+            let name = selector.strip_prefix(&prefix).unwrap_or(selector);
+            counts.entry(name.to_owned()).or_insert_with(|| {
+                prompts
+                    .iter()
+                    .filter(|(event, step)| {
+                        aw_core::admission::matches_tool_selectors(
+                            event,
+                            step,
+                            Some(adapter),
+                            Some(name),
+                            Some(name),
+                        )
+                    })
+                    .count()
+            });
+        }
+    }
+    counts.retain(|_, count| *count > 0);
+    counts
+}
+
 /// Builds the SDK registration ceiling for a configured builtin profile set.
 ///
 /// # Errors
@@ -72,6 +116,14 @@ const PROFILES: &[ProfileDefinition] = &[
         },
     },
     ProfileDefinition {
+        name: "qoder-bash-approvals",
+        build: || DeploymentProfile {
+            capabilities: crate::adapters::qoder_sdk::approval::capabilities(),
+            requires_service: true,
+            session_start_hint: false,
+        },
+    },
+    ProfileDefinition {
         name: "qwenpaw-installed-native-hooks",
         build: || {
             let mut capabilities =
@@ -88,6 +140,10 @@ const PROFILES: &[ProfileDefinition] = &[
         },
     },
     ProfileDefinition {
+        name: "openclaw-exec-approvals",
+        build: openclaw_exec_approvals,
+    },
+    ProfileDefinition {
         name: "codex-gateway-hooks",
         build: || DeploymentProfile {
             capabilities: codex_gateway_sdk(),
@@ -96,35 +152,47 @@ const PROFILES: &[ProfileDefinition] = &[
         },
     },
     ProfileDefinition {
-        name: "deepseek-cordis-hooks",
-        build: || {
-            let mut capabilities = catalog::DEEPSEEK.capabilities("cordis-hooks/v1", "cordis");
-            capabilities.events.retain(|event, _| {
-                matches!(
-                    event.as_str(),
-                    "session.start" | "input.submit" | "tool.before" | "tool.after"
-                )
-            });
-            capabilities
-                .failure_actions
-                .insert("tool.after".into(), vec!["withhold_result".into()]);
-            DeploymentProfile {
-                capabilities,
-                requires_service: true,
-                session_start_hint: false,
-            }
+        name: "codex-gateway-approvals",
+        build: || DeploymentProfile {
+            capabilities: codex_approval_sdk(),
+            requires_service: true,
+            session_start_hint: false,
         },
+    },
+    ProfileDefinition {
+        name: "deepseek-cordis-hooks",
+        build: || deepseek_cordis(false),
+    },
+    ProfileDefinition {
+        name: "deepseek-cordis-approvals",
+        build: || deepseek_cordis(true),
     },
     ProfileDefinition {
         name: "hermes-installed-native-hooks",
         build: || DeploymentProfile {
-            capabilities: hermes_gateway_sdk(),
+            capabilities: hermes_gateway_sdk(false),
+            requires_service: true,
+            session_start_hint: true,
+        },
+    },
+    ProfileDefinition {
+        name: "hermes-gateway-approvals",
+        build: || DeploymentProfile {
+            capabilities: hermes_gateway_sdk(true),
             requires_service: true,
             session_start_hint: true,
         },
     },
     // Cooperative resident workers reuse the managed bridges and their fail-closed
     // cleanup, so AW must be available for every admitted Task.
+    ProfileDefinition {
+        name: "claude-resident-approvals",
+        build: || DeploymentProfile {
+            capabilities: claude_approvals(),
+            requires_service: true,
+            session_start_hint: false,
+        },
+    },
     ProfileDefinition {
         name: "claude-resident-hooks",
         build: || DeploymentProfile {
@@ -151,6 +219,68 @@ const PROFILES: &[ProfileDefinition] = &[
     },
 ];
 
+pub(crate) const CLAUDE_APPROVALS: &str = "resident-approvals/0.2.88-2.1.161";
+
+pub(crate) fn claude_approvals() -> AdapterCapabilities {
+    let mut caps = catalog::CLAUDE_SDK.capabilities(CLAUDE_APPROVALS, "sdk-worker");
+    for event in ["permission.request", "tool.before"] {
+        caps.events.insert(
+            event.into(),
+            ["observe".into(), "block".into(), "ask".into()].into(),
+        );
+    }
+    caps
+}
+
+pub(crate) fn deepseek_cordis(interactive: bool) -> DeploymentProfile {
+    let version = if interactive {
+        "0.2.1-rc.5"
+    } else {
+        "cordis-hooks/v1"
+    };
+    let mut capabilities = catalog::DEEPSEEK.capabilities(version, "cordis");
+    capabilities.events.retain(|event, _| {
+        matches!(
+            event.as_str(),
+            "session.start" | "input.submit" | "tool.before" | "tool.after"
+        )
+    });
+    capabilities
+        .failure_actions
+        .insert("tool.after".into(), vec!["withhold_result".into()]);
+    if interactive {
+        capabilities
+            .events
+            .entry("tool.before".into())
+            .or_default()
+            .push("ask".into());
+        capabilities.events.insert(
+            "permission.request".into(),
+            vec!["observe".into(), "block".into(), "ask".into()],
+        );
+    }
+    DeploymentProfile {
+        capabilities,
+        requires_service: true,
+        session_start_hint: false,
+    }
+}
+
+pub(crate) fn openclaw_exec_approvals() -> DeploymentProfile {
+    let mut capabilities = catalog::OPENCLAW.capabilities("2026.9.6", "gateway-exec-approvals");
+    capabilities.events.retain(|name, _| name == "tool.before");
+    capabilities
+        .events
+        .entry("tool.before".into())
+        .or_default()
+        .push("ask".into());
+    DeploymentProfile {
+        capabilities,
+        requires_service: true,
+        session_start_hint: false,
+    }
+}
+
 pub(crate) fn codex_gateway_sdk() -> AdapterCapabilities {
     let mut capabilities = catalog::CODEX.capabilities("0.166.0", "gateway-worker");
     capabilities
@@ -159,18 +289,46 @@ pub(crate) fn codex_gateway_sdk() -> AdapterCapabilities {
     capabilities
 }
 
-pub(crate) fn hermes_gateway_sdk() -> AdapterCapabilities {
-    let mut capabilities = catalog::HERMES.capabilities("installed-native-hooks/v1", "sdk-worker");
+pub(crate) fn codex_approval_sdk() -> AdapterCapabilities {
+    let mut caps = codex_gateway_sdk();
+    caps.entrypoint = "gateway-approval-worker".into();
+    for event in ["tool.before", "permission.request"] {
+        caps.events.insert(
+            event.into(),
+            vec!["observe".into(), "block".into(), "ask".into()],
+        );
+    }
+    caps
+}
+
+pub(crate) fn hermes_gateway_sdk(interactive: bool) -> AdapterCapabilities {
+    let version = if interactive {
+        "0.23.1"
+    } else {
+        "installed-native-hooks/v1"
+    };
+    let mut capabilities = catalog::HERMES.capabilities(version, "sdk-worker");
     capabilities.events.retain(|event, _| {
         matches!(
             event.as_str(),
-            "session.start" | "tool.before" | "tool.after"
+            "session.start" | "turn.stop" | "session.end" | "tool.before" | "tool.after"
         )
     });
     observe_or_block_before(&mut capabilities);
     capabilities
         .failure_actions
         .insert("tool.after".into(), vec!["withhold_result".into()]);
+    if interactive {
+        capabilities
+            .events
+            .get_mut("tool.before")
+            .expect("before route")
+            .push("ask".into());
+        capabilities.events.insert(
+            "permission.request".into(),
+            vec!["observe".into(), "block".into(), "ask".into()],
+        );
+    }
     capabilities
 }
 
@@ -180,6 +338,21 @@ pub fn emits_session_start_hint(adapter: &str) -> bool {
         let profile = (definition.build)();
         profile.session_start_hint && profile.capabilities.adapter == adapter
     })
+}
+
+/// Restricts each approval route to one supported native tool.
+pub(crate) fn require_approval_tool(
+    adapter: &str,
+    tool: &str,
+    requirements: &[aw_config::requirements::HookRequirement<'_>],
+) -> Result<()> {
+    if prompt_counts(adapter, requirements)
+        .keys()
+        .any(|name| name != tool)
+    {
+        return Err(format!("{adapter} approval must select only {tool}").into());
+    }
+    Ok(())
 }
 
 /// These SDK bindings capture the public before boundary without input rewriting.
@@ -249,11 +422,35 @@ mod tests {
         }
         for name in profile_names() {
             let enabled = profile(name, true).unwrap().capabilities;
-            if enabled.adapter == "hermes" {
+            if name == "qoder-bash-approvals" {
+                assert!(enabled.post_permission);
+                assert_eq!(enabled.events.len(), 2);
+                assert_eq!(
+                    enabled.events["permission.request"],
+                    ["observe", "block", "ask"]
+                );
+            } else if enabled.adapter == "hermes" {
                 assert!(!enabled.events.contains_key("input.submit"));
-                assert_eq!(enabled.events["session.start"], ["observe"]);
-                assert_eq!(enabled.events.len(), 3);
+                for event in ["session.start", "turn.stop", "session.end"] {
+                    assert_eq!(enabled.events[event], ["observe"]);
+                }
+                let interactive = name == "hermes-gateway-approvals";
+                assert_eq!(
+                    enabled.events.contains_key("permission.request"),
+                    interactive
+                );
+                assert_eq!(
+                    enabled.events["tool.before"].iter().any(|e| e == "ask"),
+                    interactive
+                );
+                assert!(!enabled.post_permission);
+                assert_eq!(enabled.events.len(), if interactive { 6 } else { 5 });
                 assert_eq!(enabled.failure_actions["tool.after"], ["withhold_result"]);
+            } else if name == "openclaw-exec-approvals" {
+                assert_eq!(enabled.events.len(), 1);
+                assert_eq!(enabled.events["tool.before"], ["observe", "block", "ask"]);
+                assert!(!enabled.post_permission);
+                assert!(profile(name, true).unwrap().requires_service);
             } else {
                 assert_eq!(enabled.events["input.submit"], ["observe", "block"]);
             }

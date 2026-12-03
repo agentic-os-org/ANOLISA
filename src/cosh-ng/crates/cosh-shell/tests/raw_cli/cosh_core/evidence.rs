@@ -1234,21 +1234,18 @@ exit 0
     );
     let home_str = home.to_string_lossy().to_string();
     let cosh_core_path_str = cosh_core_path.to_string_lossy().to_string();
-    let output = run_raw_cli_with_args_env_and_delayed_input(
+    let output = run_raw_cli_with_args_env_current_dir_and_marker_input(
         "cosh-core",
         &[],
         &[("HOME", &home_str), ("COSH_CORE_PATH", &cosh_core_path_str)],
-        vec![
-            (b"/mode approval recommend\n".to_vec(), Duration::ZERO),
-            (
-                b"printf 'recommend-output\\n'\n".to_vec(),
-                Duration::from_millis(300),
-            ),
-            (
-                b"?? cosh-core-recommend-evidence-check\n".to_vec(),
-                Duration::from_millis(300),
-            ),
-            (b"exit 0\n".to_vec(), Duration::from_millis(3_000)),
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+        &[
+            ("cosh-osc$ ", b"/mode approval recommend\n"),
+            ("Mode set to recommend.", b""),
+            ("cosh-osc$ ", b"printf 'recommend-%s\\n' output\n"),
+            ("recommend-output", b""),
+            ("cosh-osc$ ", b"?? cosh-core-recommend-evidence-check\n"),
+            ("RECOMMEND EVIDENCE INSTRUCTIONS SUPPRESSED", b"exit 0\n"),
         ],
     );
     let _ = fs::remove_dir_all(&home);

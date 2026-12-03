@@ -36,9 +36,7 @@ Agent Memory 可使用 `make smoke SMOKE_TIMEOUT=10` 将协议检查期限设为
 `cargo doc --workspace --no-deps`。`ktuner tune`、FUSE 挂载、
 eBPF tracing 和系统 daemon 需要普通单元测试之外的主机权限或内核能力。
 
-[CI workflow](https://github.com/agentic-os-org/ANOLISA/blob/main/.github/workflows/ci.yaml) 还会为部分组件执行 coverage、打包、前端、
-adapter 和集成检查。这些任务比矩阵中的最小本地命令更严格，涉及生成制品或框架
-adapter 时应再查看 workflow。
+[组件 CI 入口](https://github.com/agentic-os-org/ANOLISA/blob/main/.github/workflows/ci.yaml) 按 PR 改动选择测试。要查看某个组件执行哪些命令，沿入口中该组件的 `uses` 找到对应的 `ci-<组件名>.yaml`。例如，修改 Tokenless 的工作流会触发 Tokenless 检查。只改分流入口会验证分流和仓库规则，无需启动各组件测试。修改共享构建环境时可能选中多个组件。AgentSight 资源测试在入口里有单独的触发条件。
 
 ## 2. 聚合测试与 PR 门禁
 

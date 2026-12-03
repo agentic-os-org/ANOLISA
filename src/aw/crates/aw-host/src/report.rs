@@ -60,6 +60,8 @@ pub struct CallRecord {
     pub step_id: Option<String>,
     /// Time spent encoding, executing, cleaning up and validating this attempt.
     pub elapsed: Duration,
+    /// The structured or boolean Provider exchange failed after its process was spawned.
+    pub provider_execution_failed: bool,
     /// Absent when transport failed or no command was started.
     pub process: Option<ProcessOutput>,
 }

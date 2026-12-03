@@ -44,6 +44,7 @@ if args.protocol == "provider":
     reply = {"api_version": "aw-provider/v1alpha1", "request_id": request["request_id"], "status": "ok"}
     if request["method"] == "describe":
         reply["operations"] = [
+            {"name": "observe-session", "events": ["session.start", "session.end"], "effects": ["observe"]},
             {"name": "check", "events": ["input.submit", "tool.before"], "effects": ["observe", "block"]},
             {"name": "record", "events": ["tool.after"], "effects": ["observe", "replace_result"]}]
     elif request["method"] == "invoke":
@@ -54,7 +55,20 @@ if args.protocol == "provider":
             sys.exit(0)
         if request["event"]["name"] == "input.submit" and request["event"]["native"].get("scenario") == "timeout":
             time.sleep(30)
-        if request["event"]["name"] == "tool.after":
+        if request["operation"] == "observe-session":
+            if (args.root / "hold-observer").exists():
+                marker = args.root / "observer-ready.tmp"
+                marker.write_text(str(os.getpid()))
+                marker.replace(args.root / "observer-ready.json")
+                deadline = time.monotonic() + 10
+                while not (args.root / "resume-observer").exists():
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("observer release missing")
+                    time.sleep(.005)
+                with (args.root / "observed").open("a") as completed:
+                    completed.write(request["event"]["session_id"] + "\n")
+            reply["effects"] = [{"type": "observe", "reason_code": "session_observed"}]
+        elif request["event"]["name"] == "tool.after":
             reply["effects"] = ([{"type": "replace_result", "text": "compact"}]
                 if args.behavior == "replace" else [{"type": "observe", "reason_code": "after_recorded"}])
             if args.behavior == "replace" and "result_projection" not in request["event"]["tool"]:

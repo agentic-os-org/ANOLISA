@@ -1,5 +1,6 @@
 pub mod loader;
 pub mod manager;
+pub(crate) mod public;
 pub mod types;
 
 pub use manager::SkillManager;

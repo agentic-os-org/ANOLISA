@@ -72,10 +72,6 @@ concurrency:
 permissions:
   contents: read
 
-env:
-  RUSTUP_DIST_SERVER: https://static.rust-lang.org
-  RUSTUP_UPDATE_ROOT: https://static.rust-lang.org/rustup
-
 jobs:
   # =========================================================================
   # Step 1: Detect which components have changed
@@ -96,14 +92,11 @@ jobs:
       skillfs: ${{ steps.changes.outputs.skillfs }}
       cosh_ng: ${{ steps.changes.outputs.cosh_ng }}
       ktuner: ${{ steps.changes.outputs.ktuner }}
-      cache_environment: >-
-        ${{ github.ref == 'refs/heads/main' && github.ref_protected &&
-            (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
-            'ci-sccache-writer' || 'ci-sccache-reader' }}
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          # PR routing compares the synthetic merge commit to its first parent.
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 0 }}
 
       - name: Check which components changed
         id: changes
@@ -208,16 +201,38 @@ jobs:
             KTUNER=true
           fi
 
-          # Run sec-core checks when their workflow changes.
-          if echo "$CHANGED" | grep -Eq '^\.github/workflows/(ci|ci-sec-core)\.yaml$'; then
-            AGENT_SEC=true
-          fi
+          # A component workflow change validates that component. Sight also
+          # selects its resource check above, before functional-only triggers.
+          while IFS= read -r path; do
+            case "$path" in
+              .github/workflows/ci-sec-core.yaml) AGENT_SEC=true ;;
+              .github/workflows/ci-copilot-shell.yaml) COPILOT_SHELL=true ;;
+              .github/workflows/ci-tokenless.yaml) TOKENLESS=true ;;
+              .github/workflows/ci-ws-ckpt.yaml) WS_CKPT=true ;;
+              .github/workflows/ci-agent-memory.yaml) AGENT_MEMORY=true ;;
+              .github/workflows/ci-anolisa.yaml) ANOLISA=true ;;
+              .github/workflows/ci-skillfs.yaml) SKILLFS=true ;;
+              .github/workflows/ci-cosh-ng.yaml) COSH_NG=true ;;
+              .github/workflows/ci-ktuner.yaml) KTUNER=true ;;
+              .github/workflows/ci-omarchy.yaml) OMARCHY=true ;;
+            esac
+          done <<< "$CHANGED"
 
-          # Exercise cache consumers when the runner image or cache bootstrap changes.
-          if echo "$CHANGED" | grep -Eq '^\.github/actions/setup-sccache/|^\.github/runner-images/ubuntu22-ci/|^\.github/workflows/ci\.yaml$'; then
-            AGENTSIGHT=true
-            TOKENLESS=true
+          # Select all users of the compiler cache when its bootstrap changes.
+          if grep -Eq '^\.github/actions/setup-sccache/|^\.github/runner-images/ubuntu22-ci/' <<< "$CHANGED"; then
+            AGENT_SEC=true
             AGENT_MEMORY=true
+            ANOLISA=true
+            COSH_NG=true
+            KTUNER=true
+            SKILLFS=true
+            TOKENLESS=true
+            WS_CKPT=true
+          fi
+          # The general runner image also supports non-cache jobs.
+          if grep -q '^\.github/runner-images/ubuntu22-ci/' <<< "$CHANGED"; then
+            COPILOT_SHELL=true
+            AGENTSIGHT=true
           fi
 
           # Manual override via workflow_dispatch
@@ -311,113 +326,6 @@ jobs:
           bash tests/test-build-env.sh
           bash tests/test-build-all-runtime-deps.sh
 
-  # =========================================================================
-  # Step 3: Build & Lint copilot-shell
-  # =========================================================================
-  build-copilot-shell:
-    name: Build copilot-shell
-    needs: detect-changes
-    if: needs.detect-changes.outputs.copilot_shell == 'true'
-    runs-on: anolisa-k8s-general-ci-x64
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-          cache: 'npm'
-          cache-dependency-path: deprecated/copilot-shell/package-lock.json
-
-      - name: Install dependencies
-        run: cd deprecated/copilot-shell && npm ci
-
-      - name: Check formatting
-        run: |
-          cd deprecated/copilot-shell
-          npm run format
-          git diff --exit-code
-
-      - name: Lint
-        run: cd deprecated/copilot-shell && npm run lint:ci
-
-      - name: Build
-        run: cd deprecated/copilot-shell && npm run build
-
-      - name: Type check
-        run: cd deprecated/copilot-shell && npm run typecheck
-
-      - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-dist-nodejs20
-          path: |
-            deprecated/copilot-shell/packages/*/dist/**/*
-            deprecated/copilot-shell/package-lock.json
-          retention-days: 1
-
-  # =========================================================================
-  # Step 4: Test copilot-shell (cli + core in parallel)
-  # =========================================================================
-  test-copilot-shell-cli:
-    name: Test copilot-shell/cli
-    needs: [detect-changes, build-copilot-shell]
-    if: needs.detect-changes.outputs.copilot_shell == 'true'
-    runs-on: anolisa-k8s-general-ci-x64
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-          cache: 'npm'
-          cache-dependency-path: deprecated/copilot-shell/package-lock.json
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: build-dist-nodejs20
-          path: '.'
-
-      - name: Install and build
-        run: |
-          cd deprecated/copilot-shell
-          npm ci
-          npm run build
-
-      - name: Run cli tests
-        run: |
-          cd deprecated/copilot-shell
-          NO_COLOR=true npm run test:ci --workspace=@copilot-shell/cli
-
-  test-copilot-shell-core:
-    name: Test copilot-shell/core
-    needs: [detect-changes, build-copilot-shell]
-    if: needs.detect-changes.outputs.copilot_shell == 'true'
-    runs-on: anolisa-k8s-general-ci-x64
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-          cache: 'npm'
-          cache-dependency-path: deprecated/copilot-shell/package-lock.json
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: build-dist-nodejs20
-          path: '.'
-
-      - name: Install and build
-        run: |
-          cd deprecated/copilot-shell
-          npm ci
-          npm run build
-
-      - name: Run core tests
-        run: |
-          cd deprecated/copilot-shell
-          NO_COLOR=true npm run test:ci --workspace=@copilot-shell/core
-
   sec-core:
     name: sec-core
     needs: detect-changes
@@ -434,896 +342,70 @@ jobs:
     with:
       run_resources: ${{ needs.detect-changes.outputs.agentsight_resource == 'true' }}
 
-  # =========================================================================
-  # Step 8: Test tokenless
-  # =========================================================================
-  test-tokenless-rust:
-    name: Test tokenless (Rust & benchmarks)
+  copilot-shell:
+    name: copilot-shell
+    needs: detect-changes
+    if: needs.detect-changes.outputs.copilot_shell == 'true'
+    uses: ./.github/workflows/ci-copilot-shell.yaml
+
+  tokenless:
+    name: tokenless
     needs: detect-changes
     if: needs.detect-changes.outputs.tokenless == 'true'
-    runs-on: anolisa-k8s-general-ci-x64
-    environment: ${{ needs.detect-changes.outputs.cache_environment }}
-    timeout-minutes: 20
-    env:
-      # Disable Fat LTO and codegen-units=1 in PR CI while preserving Cargo.toml
-      # release profiles for release/preview/prebuilt workflows.
-      CARGO_PROFILE_RELEASE_LTO: 'false'
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
-    steps:
-      - uses: actions/checkout@v4
+    uses: ./.github/workflows/ci-tokenless.yaml
+    secrets:
+      CI_SCCACHE_REDIS_WRITER_PASSWORD: ${{ secrets.CI_SCCACHE_REDIS_WRITER_PASSWORD }}
 
-      # The workspace MSRV, which RTK also requires.
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: '1.91.0'
-          components: 'rustfmt, clippy'
-
-      - name: Configure trusted compiler cache writes
-        if: needs.detect-changes.outputs.cache_environment == 'ci-sccache-writer'
-        uses: ./.github/actions/setup-sccache
-        with:
-          writer-password: ${{ secrets.CI_SCCACHE_REDIS_WRITER_PASSWORD }}
-
-      - name: Cache Cargo registry downloads
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: tokenless-cargo-registry-rust-v1-${{ hashFiles('src/tokenless/Cargo.lock', 'src/tokenless/benchmark/l1-compressor/Cargo.lock', 'src/tokenless/benchmark/l2-module/Cargo.lock') }}
-          restore-keys: |
-            tokenless-cargo-registry-rust-v1-
-            tokenless-cargo-registry-integration-v1-
-
-      # RTK is a path dependency of the workspace, so every cargo command below
-      # needs the pinned, patched checkout. The cache keeps its mtimes, which
-      # lets Cargo reuse the cached RTK build.
-      - name: Cache pinned RTK source
-        uses: actions/cache@v4
-        with:
-          path: src/tokenless/third_party/rtk
-          key: tokenless-rtk-source-v1-${{ hashFiles('src/tokenless/packaging/build/setup-rtk.sh', 'src/tokenless/third_party/patches/*.patch') }}
-
-      - name: Set up pinned RTK source
-        run: bash src/tokenless/packaging/build/setup-rtk.sh
-
-      - name: Check formatting
-        run: |
-          cd src/tokenless
-          cargo fmt --all -- --check
-
-      - name: Lint
-        run: |
-          cd src/tokenless
-          cargo clippy --workspace -- -D warnings
-
-      - name: Run tests
-        run: make -C src/tokenless test-tokenless
-
-      # The benchmark suite is split into two standalone workspaces (each with an
-      # empty [workspace] table in its Cargo.toml), so the --workspace commands
-      # above never touch them. Exercise both explicitly: fmt, clippy and the
-      # quality/adversarial tests, all with --locked so a stale Cargo.lock fails
-      # fast. Criterion benches stay a manual/periodic task.
-      - name: Check L1 benchmark suite formatting
-        run: |
-          cd src/tokenless/benchmark/l1-compressor
-          cargo fmt --all -- --check
-
-      - name: Lint L1 benchmark suite
-        run: |
-          cd src/tokenless/benchmark/l1-compressor
-          cargo clippy --all-targets --locked -- -D warnings
-
-      - name: Test L1 benchmark suite
-        env:
-          # Deep-recursion adversarial tests overflow the default Linux
-          # thread stack; give test threads 16 MiB.
-          RUST_MIN_STACK: '16777216'
-        run: |
-          cd src/tokenless/benchmark/l1-compressor
-          cargo test --release --locked
-
-      - name: Check L2 benchmark suite formatting
-        run: |
-          cd src/tokenless/benchmark/l2-module
-          cargo fmt --all -- --check
-
-      - name: Lint L2 benchmark suite
-        run: |
-          cd src/tokenless/benchmark/l2-module
-          cargo clippy --all-targets --locked -- -D warnings
-
-      - name: Test L2 benchmark suite
-        env:
-          # Deep-recursion adversarial tests overflow the default Linux
-          # thread stack; give test threads 16 MiB.
-          RUST_MIN_STACK: '16777216'
-        run: |
-          cd src/tokenless/benchmark/l2-module
-          cargo test --release --locked
-
-  test-tokenless-integration:
-    name: Test tokenless (hooks, adapters & npm)
-    needs: detect-changes
-    if: needs.detect-changes.outputs.tokenless == 'true'
-    runs-on: anolisa-k8s-general-ci-x64
-    environment: ${{ needs.detect-changes.outputs.cache_environment }}
-    timeout-minutes: 20
-    env:
-      CARGO_PROFILE_RELEASE_LTO: 'false'
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: '1.91.0'
-
-      - name: Configure trusted compiler cache writes
-        if: needs.detect-changes.outputs.cache_environment == 'ci-sccache-writer'
-        uses: ./.github/actions/setup-sccache
-        with:
-          writer-password: ${{ secrets.CI_SCCACHE_REDIS_WRITER_PASSWORD }}
-
-      - name: Cache Cargo registry downloads
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: tokenless-cargo-registry-integration-v1-${{ hashFiles('src/tokenless/Cargo.lock') }}
-          restore-keys: |
-            tokenless-cargo-registry-integration-v1-
-
-      - name: Cache pinned RTK source
-        uses: actions/cache@v4
-        with:
-          path: src/tokenless/third_party/rtk
-          key: tokenless-rtk-source-v1-${{ hashFiles('src/tokenless/packaging/build/setup-rtk.sh', 'src/tokenless/third_party/patches/*.patch') }}
-
-      - name: Set up pinned RTK source
-        run: bash src/tokenless/packaging/build/setup-rtk.sh
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-
-      - uses: extractions/setup-just@v2
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-          cache: npm
-          cache-dependency-path: src/tokenless/adapters/tokenless/openclaw/package-lock.json
-
-      - name: Build debug CLI for integration tests
-        run: cargo build --locked --manifest-path src/tokenless/Cargo.toml -p tokenless-cli
-
-      - name: Run Python integration tests
-        run: make -C src/tokenless -j4 test-integration
-
-      - name: Test bundled RTK integration
-        run: make -C src/tokenless test-rtk-integration
-
-      # Adapter lifecycle tests (install / detect / uninstall for openclaw,
-      # dsh, qoder, opencode and qwenpaw) sit behind `make test-adapters`,
-      # which no CI job ever called: a broken adapter installer only showed
-      # up on a developer machine. They need node (the openclaw plugin build
-      # plus two `node --test` suites) and python3 (installer probes), both
-      # already set up above.
-      - name: Test adapter installers
-        run: make -C src/tokenless test-adapters
-
-      - name: npm packaging smoke test (native Linux)
-        run: |
-          set -euo pipefail
-          make -C src/tokenless npm-package
-          # Install root + platform tarballs into a scratch project and verify
-          # the binary and its embedded RTK actually run. The root install
-          # omits registry optional deps (unpublished during CI); the platform
-          # tarball installed in step 1 satisfies the platform lookup instead.
-          DIST="$GITHUB_WORKSPACE/src/tokenless/npm/dist"
-          SMOKE=$(mktemp -d)
-          cd "$SMOKE"
-          npm init -y >/dev/null
-          npm install --no-audit --no-fund "$DIST"/tokenless-linux-x64/*.tgz
-          npm install --no-audit --no-fund --omit=optional \
-            --install-strategy=nested "$DIST"/tokenless/*.tgz
-          ./node_modules/.bin/tokenless --version
-          ./node_modules/.bin/tokenless rtk --version
-          test ! -e ./node_modules/.bin/rtk
-          # Verify the bundled OpenClaw adapter was built and packaged
-          test -f ./node_modules/anolisa-tokenless/adapters/tokenless/openclaw/dist/index.js
-          # Verify adapter install scripts are executable
-          test -x ./node_modules/anolisa-tokenless/adapters/tokenless/openclaw/scripts/install.sh
-
-  test-tokenless-python:
-    name: Test tokenless (Python packages & L4)
-    needs: detect-changes
-    if: needs.detect-changes.outputs.tokenless == 'true'
-    runs-on: anolisa-k8s-general-ci-x64
-    environment: ${{ needs.detect-changes.outputs.cache_environment }}
-    timeout-minutes: 20
-    env:
-      CARGO_PROFILE_RELEASE_LTO: 'false'
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
-      CARGO_PROFILE_PYTHON_RELEASE_LTO: 'false'
-      CARGO_PROFILE_PYTHON_RELEASE_CODEGEN_UNITS: '16'
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: '1.91.0'
-
-      - name: Configure trusted compiler cache writes
-        if: needs.detect-changes.outputs.cache_environment == 'ci-sccache-writer'
-        uses: ./.github/actions/setup-sccache
-        with:
-          writer-password: ${{ secrets.CI_SCCACHE_REDIS_WRITER_PASSWORD }}
-
-      - name: Cache Cargo registry downloads
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: tokenless-cargo-registry-python-v1-${{ hashFiles('src/tokenless/Cargo.lock') }}
-          restore-keys: |
-            tokenless-cargo-registry-python-v1-
-            tokenless-cargo-registry-integration-v1-
-
-      - name: Cache pinned RTK source
-        uses: actions/cache@v4
-        with:
-          path: src/tokenless/third_party/rtk
-          key: tokenless-rtk-source-v1-${{ hashFiles('src/tokenless/packaging/build/setup-rtk.sh', 'src/tokenless/third_party/patches/*.patch') }}
-
-      - name: Set up pinned RTK source
-        run: bash src/tokenless/packaging/build/setup-rtk.sh
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-
-      - uses: astral-sh/setup-uv@v6
-        with:
-          enable-cache: true
-          prune-cache: false
-          cache-dependency-glob: |
-            src/tokenless/python/tokenless/pyproject.toml
-            src/tokenless/python/agentscope/pyproject.toml.in
-            src/tokenless/tests/test-agentscope-integration.sh
-
-      - uses: extractions/setup-just@v2
-
-      - name: Test L4 benchmark offline regressions
-        run: |
-          uv venv --python 3.12 "$RUNNER_TEMP/l4-benchmark-venv"
-          uv pip install --python "$RUNNER_TEMP/l4-benchmark-venv/bin/python" pytest pydantic tiktoken
-          make -C src/tokenless test-benchmark-l4 L4_TEST_PYTHON="$RUNNER_TEMP/l4-benchmark-venv/bin/python"
-
-      - name: Test benchmark subset reports
-        run: |
-          uv venv --python 3.12 "$RUNNER_TEMP/report-benchmark-venv"
-          uv pip install --python "$RUNNER_TEMP/report-benchmark-venv/bin/python" pytest
-          make -C src/tokenless test-benchmark-reporting REPORT_TEST_PYTHON="$RUNNER_TEMP/report-benchmark-venv/bin/python"
-
-      - name: Build and test Tokenless Python packages
-        run: |
-          make -C src/tokenless \
-            test-python-runtime test-agentscope-integration
-
-      - name: Remove local wheels from UV dependency cache
-        run: uv cache clean anolisa-tokenless anolisa-tokenless-agentscope
-
-  test-tokenless:
-    name: Test tokenless
-    needs:
-      - detect-changes
-      - test-tokenless-rust
-      - test-tokenless-integration
-      - test-tokenless-python
-    if: ${{ always() && needs.detect-changes.outputs.tokenless == 'true' }}
-    runs-on: anolisa-k8s-general-ci-x64
-    timeout-minutes: 15
-    steps:
-      - name: Require all tokenless test jobs
-        env:
-          RUST_RESULT: ${{ needs.test-tokenless-rust.result }}
-          INTEGRATION_RESULT: ${{ needs.test-tokenless-integration.result }}
-          PYTHON_RESULT: ${{ needs.test-tokenless-python.result }}
-        run: |
-          test "$RUST_RESULT" = success
-          test "$INTEGRATION_RESULT" = success
-          test "$PYTHON_RESULT" = success
-
-  # =========================================================================
-  # Step 9: Test ws-ckpt
-  # =========================================================================
-  test-ws-ckpt:
-    name: Test ws-ckpt
+  ws-ckpt:
+    name: ws-ckpt
     needs: detect-changes
     if: needs.detect-changes.outputs.ws_ckpt == 'true'
-    runs-on: anolisa-k8s-general-ci-x64
-    environment: ${{ needs.detect-changes.outputs.cache_environment }}
-    steps:
-      - uses: actions/checkout@v4
+    uses: ./.github/workflows/ci-ws-ckpt.yaml
+    secrets:
+      CI_SCCACHE_REDIS_WRITER_PASSWORD: ${{ secrets.CI_SCCACHE_REDIS_WRITER_PASSWORD }}
 
-      - uses: dtolnay/rust-toolchain@1.98.0
-        with:
-          components: 'rustfmt, clippy'
-
-      - name: Configure trusted compiler cache writes
-        if: needs.detect-changes.outputs.cache_environment == 'ci-sccache-writer'
-        uses: ./.github/actions/setup-sccache
-        with:
-          writer-password: ${{ secrets.CI_SCCACHE_REDIS_WRITER_PASSWORD }}
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          cache-bin: false
-          workspaces: src/ws-ckpt/src
-
-      - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y btrfs-progs rsync
-
-      - name: Check formatting
-        run: |
-          cd src/ws-ckpt/src
-          cargo fmt --all --check
-
-      - name: Lint
-        run: |
-          cd src/ws-ckpt/src
-          cargo clippy --workspace -- -D warnings
-
-      - name: Run tests
-        run: |
-          cd src/ws-ckpt/src
-          cargo test --workspace
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-
-      - name: Select Python for Raw package tests
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-
-      - name: Run Raw package tests
-        working-directory: src/ws-ckpt
-        run: make test-package-raw
-
-      - name: Run OpenClaw script tests
-        working-directory: src/ws-ckpt
-        run: make test-openclaw-scripts
-
-      # ── Rust coverage gate ──────────────────────────────────────────────
-      - name: Rust coverage gate (≥45%)
-        run: |
-          if [[ "$(cargo tarpaulin --version)" != *' 0.37.2' ]]; then
-            echo '::error::Runner image must provide cargo-tarpaulin 0.37.2'
-            exit 1
-          fi
-          cd src/ws-ckpt/src
-          cargo tarpaulin --workspace --out Stdout --fail-under 45
-
-      # ── Plugin tests + coverage gates ───────────────────────────────────
-      - name: OpenClaw plugin coverage gate (≥90%)
-        working-directory: src/ws-ckpt/src/plugins/openclaw
-        run: |
-          npm install -g npm@10.9.0
-          npm ci --registry=https://registry.npmmirror.com --replace-registry-host=always
-          ./node_modules/.bin/vitest run --coverage
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-
-      - name: Hermes plugin coverage gate (≥90%)
-        run: |
-          pip install pytest pytest-cov pyyaml
-          cd src/ws-ckpt/src/plugins
-          python -m pytest hermes/tests/ --cov=hermes --cov-report=term --cov-fail-under=90
-
-
-  # =========================================================================
-  # Step 10: Test agent-memory (Linux-only Rust crate)
-  # =========================================================================
-  test-agent-memory:
-    name: Test agent-memory
+  agent-memory:
+    name: agent-memory
     needs: detect-changes
     if: needs.detect-changes.outputs.agent_memory == 'true'
-    runs-on: anolisa-k8s-general-ci-x64
-    environment: ${{ needs.detect-changes.outputs.cache_environment }}
-    steps:
-      - uses: actions/checkout@v4
+    uses: ./.github/workflows/ci-agent-memory.yaml
+    secrets:
+      CI_SCCACHE_REDIS_WRITER_PASSWORD: ${{ secrets.CI_SCCACHE_REDIS_WRITER_PASSWORD }}
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11.6'
-
-      # scripts/install.sh talks to the openclaw CLI, which cargo cannot
-      # cover; the stub-based negotiation test needs no Node/npm and runs
-      # in ~1 s using only the runner's bash + make, so it precedes all
-      # toolchain setup — cheapest check fails fastest.
-      - name: Test OpenClaw adapter installer script
-        run: |
-          cd src/agent-memory
-          make test-openclaw-install
-
-      - name: Test memory smoke failure detection
-        run: python3 src/agent-memory/tests/test_smoke.py -v
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: '1.89.0'
-          components: 'rustfmt, clippy'
-
-      - name: Configure trusted compiler cache writes
-        if: needs.detect-changes.outputs.cache_environment == 'ci-sccache-writer'
-        uses: ./.github/actions/setup-sccache
-        with:
-          writer-password: ${{ secrets.CI_SCCACHE_REDIS_WRITER_PASSWORD }}
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          cache-bin: false
-          workspaces: src/agent-memory
-
-      - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libsystemd-dev cmake
-
-      - name: Check formatting
-        run: |
-          cd src/agent-memory
-          cargo fmt --all --check
-
-      - name: Lint
-        run: |
-          cd src/agent-memory
-          cargo clippy --all-targets --locked -- -D warnings
-
-      - name: Run tests
-        run: |
-          cd src/agent-memory
-          cargo test --locked
-
-      - name: Setup Node.js (agent-memory plugin tests)
-        uses: actions/setup-node@v4
-        with:
-          # Match the packaging suite's OpenClaw runtime requirement.
-          node-version: '22.23.2'
-
-      - name: Test OpenClaw plugin (TypeScript unit suite)
-        run: |
-          cd src/agent-memory
-          make test-openclaw-plugin
-
-      - name: Test automatic capture over MCP
-        run: make -C src/agent-memory test-auto-capture
-
-  # =========================================================================
-  # Step 11: Test anolisa (Rust workspace)
-  # =========================================================================
-  test-anolisa:
-    name: Test anolisa
+  anolisa:
+    name: anolisa
     needs: detect-changes
     if: needs.detect-changes.outputs.anolisa == 'true'
-    runs-on: anolisa-k8s-general-ci-x64
-    environment: ${{ needs.detect-changes.outputs.cache_environment }}
-    steps:
-      - uses: actions/checkout@v4
+    uses: ./.github/workflows/ci-anolisa.yaml
+    secrets:
+      CI_SCCACHE_REDIS_WRITER_PASSWORD: ${{ secrets.CI_SCCACHE_REDIS_WRITER_PASSWORD }}
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: '1.93.1'
-          components: 'rustfmt, clippy, llvm-tools-preview'
-
-      - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@cargo-llvm-cov
-
-      - name: Configure trusted compiler cache writes
-        if: needs.detect-changes.outputs.cache_environment == 'ci-sccache-writer'
-        uses: ./.github/actions/setup-sccache
-        with:
-          writer-password: ${{ secrets.CI_SCCACHE_REDIS_WRITER_PASSWORD }}
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          cache-bin: false
-          workspaces: distribution/anolisa
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-
-      - name: Validate npm packaging
-        run: |
-          cd distribution/anolisa
-          node npm/tests/platforms.test.js
-          node npm/scripts/package-npm.js --validate
-
-      - name: Validate nightly E2E harness
-        run: |
-          bash -n distribution/anolisa/tests/nightly/raw-lifecycle.sh
-          distribution/anolisa/tests/nightly/raw-lifecycle.sh --list
-          REPO_CONFIG=$(mktemp)
-          trap 'rm -f "$REPO_CONFIG"' EXIT
-          cp distribution/anolisa/manifests/repo.toml "$REPO_CONFIG"
-          ANOLISA_E2E_REPO_CONFIG_PATH="$REPO_CONFIG" \
-            ANOLISA_RAW_REPO_URL="https://mirror.example.com/raw/v1/" \
-            distribution/anolisa/tests/nightly/raw-lifecycle.sh --configure-repo
-          grep -Fx 'base_url = "https://mirror.example.com/raw/v1/"' \
-            "$REPO_CONFIG"
-
-      - name: Validate install promotion permissions
-        run: |
-          bash distribution/anolisa/tests/test-install-chmod-scope.sh
-
-      - name: Check formatting
-        run: |
-          cd distribution/anolisa
-          cargo fmt --all --check
-
-      - name: Lint
-        run: |
-          cd distribution/anolisa
-          cargo clippy --all-targets --locked -- -D warnings
-
-      - name: Run documentation tests
-        run: |
-          cd distribution/anolisa
-          cargo test --workspace --doc --locked
-
-      - name: Run tests with coverage
-        run: |
-          cd distribution/anolisa
-          mkdir -p coverage
-          cargo llvm-cov clean --workspace
-          cargo llvm-cov --workspace --all-targets --locked --no-report
-          # Permission-path tests can leave their process profile write-only;
-          # llvm-profdata needs every emitted profile to be readable.
-          find target/llvm-cov-target -type f -name '*.profraw' \
-            -exec chmod u+r {} +
-          cargo llvm-cov report --json --output-path coverage/coverage.json
-          cargo llvm-cov report --lcov --output-path coverage/lcov.info
-
-      - name: Publish coverage summary
-        id: coverage
-        run: |
-          cd distribution/anolisa
-          LINE_COVERAGE=$(node -e '
-            const report = require("./coverage/coverage.json");
-            process.stdout.write(String(report.data[0].totals.lines.percent));
-          ')
-          FUNCTION_COVERAGE=$(node -e '
-            const report = require("./coverage/coverage.json");
-            process.stdout.write(String(report.data[0].totals.functions.percent));
-          ')
-          echo "line-coverage=${LINE_COVERAGE}" >> "$GITHUB_OUTPUT"
-          {
-            echo "## anolisa code coverage"
-            echo ""
-            echo "| Metric | Coverage |"
-            echo "|--------|----------|"
-            printf '| Lines | **%.2f%%** |\n' "$LINE_COVERAGE"
-            printf '| Functions | %.2f%% |\n' "$FUNCTION_COVERAGE"
-            echo ""
-            echo "Coverage is reported for the full \`distribution/anolisa\` Rust workspace."
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload coverage reports
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: anolisa-coverage
-          path: |
-            distribution/anolisa/coverage/coverage.json
-            distribution/anolisa/coverage/lcov.info
-          if-no-files-found: warn
-          retention-days: 14
-
-  # =========================================================================
-  # Step 12: Test SkillFS (Rust workspace)
-  # =========================================================================
-  test-skillfs:
-    name: Test SkillFS
+  skillfs:
+    name: skillfs
     needs: detect-changes
     if: needs.detect-changes.outputs.skillfs == 'true'
-    runs-on: anolisa-k8s-general-ci-x64
-    environment: ${{ needs.detect-changes.outputs.cache_environment }}
-    steps:
-      - uses: actions/checkout@v4
+    uses: ./.github/workflows/ci-skillfs.yaml
+    secrets:
+      CI_SCCACHE_REDIS_WRITER_PASSWORD: ${{ secrets.CI_SCCACHE_REDIS_WRITER_PASSWORD }}
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: '1.86.0'
-          components: 'rustfmt, clippy'
-
-      - name: Configure trusted compiler cache writes
-        if: needs.detect-changes.outputs.cache_environment == 'ci-sccache-writer'
-        uses: ./.github/actions/setup-sccache
-        with:
-          writer-password: ${{ secrets.CI_SCCACHE_REDIS_WRITER_PASSWORD }}
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          cache-bin: false
-          workspaces: src/skillfs
-
-      - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y fuse3 libfuse3-dev pkg-config
-
-      - name: Check formatting
-        run: |
-          cd src/skillfs
-          cargo fmt --all --check
-
-      - name: Lint
-        run: |
-          cd src/skillfs
-          cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: Run tests
-        run: |
-          cd src/skillfs
-          cargo test --workspace
-
-      - name: Run FUSE smoke test
-        run: |
-          cd src/skillfs
-          scripts/test.sh
-
-  # =========================================================================
-  # Step 13: Test cosh-ng (Rust workspace)
-  # =========================================================================
-  # Integration uses three complete target shards and the historical
-  # "Test cosh-ng" aggregate check. Fast checks and release build remain
-  # separate jobs.
-  test-cosh-ng-integration:
-    name: Test cosh-ng integration (${{ matrix.gate }})
+  cosh-ng:
+    name: cosh-ng
     needs: detect-changes
     if: needs.detect-changes.outputs.cosh_ng == 'true'
-    runs-on: anolisa-k8s-general-ci-x64
-    environment: ${{ needs.detect-changes.outputs.cache_environment }}
-    timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        gate: [integration-process, integration-raw-cli, integration-shell-host]
-    env:
-      # This override takes precedence over the workspace's `stable` channel.
-      RUSTUP_TOOLCHAIN: '1.97.1'
-    steps:
-      - uses: actions/checkout@v4
+    uses: ./.github/workflows/ci-cosh-ng.yaml
+    secrets:
+      CI_SCCACHE_REDIS_WRITER_PASSWORD: ${{ secrets.CI_SCCACHE_REDIS_WRITER_PASSWORD }}
 
-      - uses: dtolnay/rust-toolchain@1.97.1
-
-      - name: Configure trusted compiler cache writes
-        if: needs.detect-changes.outputs.cache_environment == 'ci-sccache-writer'
-        uses: ./.github/actions/setup-sccache
-        with:
-          writer-password: ${{ secrets.CI_SCCACHE_REDIS_WRITER_PASSWORD }}
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          cache-bin: false
-          workspaces: src/cosh-ng
-
-      - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y pkg-config ripgrep zsh
-
-      - name: Run process and PTY integration tests
-        env:
-          # ZLE must decode the Unicode fixtures independently of runner locale.
-          LANG: C.UTF-8
-          LC_ALL: C.UTF-8
-          # Libtest still schedules 16 workers, while the harness gate bounds
-          # live PTY sessions to avoid oversubscribing loaded CI runners.
-          COSH_RAW_CLI_TEST_PARALLELISM: '8'
-        run: |
-          cd src/cosh-ng
-          bash --version
-          zsh --version
-          locale
-          test "$(locale charmap)" = UTF-8
-          scripts/run-test-gates.sh "${{ matrix.gate }}"
-
-  test-cosh-ng:
-    name: Test cosh-ng
-    needs: [detect-changes, test-cosh-ng-integration]
-    if: ${{ always() && needs.detect-changes.outputs.cosh_ng == 'true' }}
-    runs-on: anolisa-k8s-general-ci-x64
-    timeout-minutes: 15
-    steps:
-      - name: Require every integration shard
-        env:
-          INTEGRATION_RESULT: ${{ needs.test-cosh-ng-integration.result }}
-        run: test "$INTEGRATION_RESULT" = success
-
-  test-cosh-ng-fast:
-    name: Test cosh-ng fast checks
-    needs: detect-changes
-    if: needs.detect-changes.outputs.cosh_ng == 'true'
-    runs-on: anolisa-k8s-general-ci-x64
-    environment: ${{ needs.detect-changes.outputs.cache_environment }}
-    env:
-      # Keep lint upgrades explicit; this overrides the workspace's `stable` channel.
-      RUSTUP_TOOLCHAIN: '1.97.1'
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-
-      - uses: dtolnay/rust-toolchain@1.97.1
-        with:
-          components: 'rustfmt, clippy'
-
-      - name: Configure trusted compiler cache writes
-        if: needs.detect-changes.outputs.cache_environment == 'ci-sccache-writer'
-        uses: ./.github/actions/setup-sccache
-        with:
-          writer-password: ${{ secrets.CI_SCCACHE_REDIS_WRITER_PASSWORD }}
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          cache-bin: false
-          workspaces: src/cosh-ng
-
-      - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y pkg-config ripgrep shellcheck
-
-      - name: Check formatting
-        run: |
-          cd src/cosh-ng
-          cargo fmt --all --check
-
-      - name: Lint
-        run: |
-          cd src/cosh-ng
-          cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: Validate stage E2E contract
-        run: |
-          cd src/cosh-ng
-          python3 -m unittest discover -s e2e/tests -v
-          python3 e2e/run.py --plan --profile local
-
-      # run-test-gates.sh fast already runs the layout and inventory audits,
-      # so no separate audit step is needed here.
-      - name: Run fast regression tests
-        run: |
-          cd src/cosh-ng
-          scripts/run-test-gates.sh fast
-
-  test-cosh-ng-release-build:
-    name: Build cosh-ng release
-    needs: detect-changes
-    if: needs.detect-changes.outputs.cosh_ng == 'true'
-    runs-on: anolisa-k8s-general-ci-x64
-    environment: ${{ needs.detect-changes.outputs.cache_environment }}
-    env:
-      RUSTUP_TOOLCHAIN: '1.88.0'
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@1.88.0
-
-      - name: Configure trusted compiler cache writes
-        if: needs.detect-changes.outputs.cache_environment == 'ci-sccache-writer'
-        uses: ./.github/actions/setup-sccache
-        with:
-          writer-password: ${{ secrets.CI_SCCACHE_REDIS_WRITER_PASSWORD }}
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          cache-bin: false
-          workspaces: src/cosh-ng
-
-      - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y pkg-config
-
-      - name: Build release workspace
-        run: |
-          cd src/cosh-ng
-          cargo build --workspace --release --locked
-
-  # =========================================================================
-  # Step 14: Test ktuner (deterministic kernel-tuning engine)
-  # =========================================================================
-  test-ktuner:
-    name: Test ktuner
+  ktuner:
+    name: ktuner
     needs: detect-changes
     if: needs.detect-changes.outputs.ktuner == 'true'
-    runs-on: anolisa-k8s-general-ci-x64
-    environment: ${{ needs.detect-changes.outputs.cache_environment }}
-    steps:
-      - uses: actions/checkout@v4
+    uses: ./.github/workflows/ci-ktuner.yaml
+    secrets:
+      CI_SCCACHE_REDIS_WRITER_PASSWORD: ${{ secrets.CI_SCCACHE_REDIS_WRITER_PASSWORD }}
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: '1.89.0'
-          components: 'rustfmt, clippy'
-
-      - name: Configure trusted compiler cache writes
-        if: needs.detect-changes.outputs.cache_environment == 'ci-sccache-writer'
-        uses: ./.github/actions/setup-sccache
-        with:
-          writer-password: ${{ secrets.CI_SCCACHE_REDIS_WRITER_PASSWORD }}
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          cache-bin: false
-          workspaces: src/ktuner
-
-      - name: Check formatting
-        run: |
-          cd src/ktuner
-          cargo fmt --all --check
-
-      - name: Lint
-        run: |
-          cd src/ktuner
-          cargo clippy --all-targets -- -D warnings
-
-      - name: Run tests
-        run: |
-          cd src/ktuner
-          cargo test
-
-  test-omarchy:
-    name: Test Omarchy integration
+  omarchy:
+    name: omarchy
     needs: detect-changes
     if: needs.detect-changes.outputs.omarchy == 'true'
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11.6'
-      - name: Install test dependencies
-        run: python -m pip install -r distribution/omarchy/tests/requirements.txt
-      - name: Install offscreen Qt runtime libraries
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libegl1 libopengl0 libxkbcommon0
-      - name: Check Python formatting and lint
-        run: |
-          python -m ruff check distribution/omarchy
-          python -m ruff format --check distribution/omarchy
-      - name: Run integration and release failure tests
-        run: python -m pytest distribution/omarchy/tests -q
-      - name: Test the real QML view
-        run: python distribution/omarchy/tests/run_qml.py
-      - name: Render the panel and check actions and metrics
-        run: python distribution/omarchy/tests/check_panel.py --output "$RUNNER_TEMP/omarchy-panel-proof"
-      - name: Keep offscreen panel evidence
-        uses: actions/upload-artifact@v4
-        with:
-          name: omarchy-panel-proof
-          path: ${{ runner.temp }}/omarchy-panel-proof
-          retention-days: 14
-          if-no-files-found: error
+    uses: ./.github/workflows/ci-omarchy.yaml

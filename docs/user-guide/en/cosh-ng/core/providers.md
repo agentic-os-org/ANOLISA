@@ -47,6 +47,36 @@ An explicit server quota failure produces a quota warning without automatic
 retries; check OS Console or use `/auth` to change providers. Network, permission, and identity errors
 are reported separately from activation requirements.
 
+## Call SysOM OpenAPI from ECS with Alibaba Cloud CLI
+
+On eligible Linux ECS instances, Cosh can exchange the instance identity for
+short-lived SysOM credentials. Alibaba Cloud CLI obtains them through an
+`External` profile. The grant issued by SysOM determines which APIs it can call.
+
+An administrator must add the CLI account's numeric UID (`id -u ACCOUNT`) to
+`/etc/cosh/ecs-cli-credential-uids`, one UID per line. Use a root-owned
+`/etc/cosh` directory (mode `0755`) and a root-owned regular file (mode `0644`).
+Cosh denies export by default. Remove the UID to stop future exports.
+This policy is independent of automatic model access.
+
+For an RPM installation, configure that account's profile as follows.
+
+```bash
+aliyun configure set --profile cosh-ecs --mode External --region cn-hangzhou \
+  --process-command '/usr/bin/cosh --__aliyun-cli-credentials-v1'
+```
+
+`aliyun configure set` also selects the profile as the default. Restore your
+previous default with `aliyun configure switch --profile PREVIOUS_PROFILE`, then
+pass `--profile cosh-ecs` on authorized SysOM calls.
+
+Cosh sends the short-lived STS fields to the Alibaba Cloud CLI over a pipe.
+When an Agent runs the workload, expose a trusted script that returns only the
+API result. Keep the Agent from executing as the enrolled UID and from
+accessing the ECS Instance Metadata Service (IMDS). If you cannot enforce
+both controls on a shared instance, run the credentialed workload on a
+separate ECS instance.
+
 ## Choose a provider interactively
 
 ```text

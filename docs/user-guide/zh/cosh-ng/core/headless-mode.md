@@ -7,13 +7,52 @@
 
 ## 公开单次任务
 
-`cosh --headless` 有两类用法：只让模型生成文本或按需读写文件，或进一步
-授权它执行宿主命令。完整参数可用 `cosh --headless --help` 离线查看。
+`cosh --headless` 可以只做问答，也可以按需授权工作区文件、宿主命令或 MCP 工具。
+完整参数可用 `cosh --headless --help` 离线查看。
 `--file-tools` 和 `--exec=host` 是两项独立授权：可以只开文件、只开命令，
 也可以两者都开。
 
 任务输入是一个非空 UTF-8 参数；传 `-` 时从非 TTY stdin 读到 EOF，上限
 1 MiB。直接传问题不会消费 stdin。
+
+在符合条件的阿里云 ECS 实例上，未配置 Provider、端点或凭据且已开启自动接入时，
+Cosh 可以用实例身份调用模型。配置了 `auth_source = "ecs_identity"` 的 Provider
+也会检查实例资格和自动接入偏好。参见 [ECS 免配置接入](providers.md#ecs-免配置接入)。
+
+### 使用 MCP 工具
+
+用 `--mcp SERVER` 指定本次任务可用的服务。每个服务传一次参数。
+
+```bash
+cosh --headless --mcp inventory --mcp metrics --output json \
+  '用 inventory 和 metrics 工具检查实例状态'
+```
+
+服务定义来自系统或用户的 [MCP 配置](../mcp.md)。Cosh 只连接点名的服务，
+并应用各服务的工具白名单和任务审计策略。本地 stdio 服务还须提前建立
+启动信任，并符合部署的宿主执行策略。`--mcp` 与 `--exec=host` 和
+`--file-tools` 各自授权。MCP 服务按自己的权限访问资源。任务超时包含
+服务启动和工具调用。任务退出前最多额外用 500 毫秒关闭 HTTP 会话。
+本地任务取消后，MCP 服务仍可能继续执行它已接收的工作。
+选中的服务之间如果有工具名冲突，任务会在启动阶段失败。服务不可用或未授权时返回 `mcp_unavailable`，
+部署策略禁止启动 stdio 服务时返回 `execution_forbidden`。
+
+### 使用 Skills
+
+用 `--skill NAME` 指定已安装的 [Skill](skills.md)，每个 Skill 传一次参数。
+Cosh 在首次模型请求前加载点名的说明。用户安装的同名 Skill 优先于系统安装的
+版本，`skills.system_paths` 排在标准系统目录之后。公开模式跳过项目 Skill、
+自定义搜索目录和 Extension 提供的 Skill。
+
+```bash
+cosh --headless --skill service-health --skill incident-summary \
+  --mcp inventory --output json - < prompt.txt
+```
+
+Skill 提供工作流说明。MCP、文件和宿主命令工具仍由各自的参数授权。
+Skill 缺失、已禁用，或 Skill 状态文件不可读、无效时，任务在联系模型或 MCP
+服务前返回 `skill_unavailable`。
+Skill 文件须位于安装根目录内且最多 1 MiB。选中的 Skill 渲染后合计最多 100,000 字节。
 
 ### 不需要执行命令
 
@@ -37,8 +76,10 @@ cosh --headless --workspace "$PWD" --file-tools=write '修正工作区配置里�
 
 文件工具默认 `none`。`read` 开启读取、grep、glob 和目录列表，`write`
 额外开启编辑和写入。两种授权都要求已存在的 `--workspace`；Core 文件
-操作固定在该工作区内，并拒绝路径和符号链接逃逸。公开模式不会隐式加载
-全局或项目的 `.copilot-shell/CONTEXT.md`。
+操作固定在该工作区内，并拒绝路径和符号链接逃逸。在 Linux 上，这两种文件授权
+都需要内核提供 `openat2`，该系统调用由上游 Linux 5.6 引入。缺少它时，任务在联系
+模型前返回 `workspace_unavailable`。这项内核要求适用于内置工作区文件工具。
+公开模式不会隐式加载全局或项目的 `.copilot-shell/CONTEXT.md`。
 
 ### 需要执行命令
 
@@ -98,16 +139,39 @@ stdout 默认只写最终文本。`--output json` 输出一个含 `schema_versio
 `1` 覆盖 Provider、授权、策略、预算、超时和清理失败；`2` 表示输入错误。
 最终答案最多 1 MiB。
 部署策略禁止宿主执行时，任务以 `execution_forbidden` 失败。
-公开模式只输出最终结果；需要逐事件流式输出时，使用下面的
-`cosh-core --headless`。
-缺凭据返回 `auth_required`，必须补充输入返回 `user_input_required`，
-两者都不发送控制请求；需要人审的工具返回 `approval_required`，同样不
-发送控制请求，也不派发同批后续调用。
+缺少凭据且无法使用 ECS 自动接入，或 ECS 接入需要在操作系统控制台开通时，
+Cosh 返回 `auth_required`。必须补充输入时返回 `user_input_required`，
+需要人审的工具返回 `approval_required` 并停止派发同批后续调用。
+这些错误都不会发送控制请求。
 任务取消信号处理器安装失败时，返回 `runtime_unavailable` 和退出码 `1`，
 不会联系 Provider；这与策略文件加载失败不同。
 
 `cosh` 的终态描述整次 Agent 运行，不证明调用方自己的验收命令已通过；
 CI 应独立运行该检查。
+
+### 以 JSONL 流式输出进度
+
+```bash
+cosh --headless --output jsonl --mcp inventory 'Check the instance status'
+```
+
+stdout 每行是一个 JSON 对象，包含 `schema_version: 1` 和 `type`。
+调用方可逐行读取，并用最后的 `result` 判断任务结果。只需要一个最终答案时，
+使用 `--output json`。
+
+| `type` | 字段 |
+|---|---|
+| `assistant_delta` | `text` 是一段可见的模型输出。按接收顺序拼接可得到实时正文，其中可能包含工具调用前的说明。 |
+| `tool_started` | `call_id` 标识本次任务中的这次调用，`name` 是注册后的工具名。MCP 调用还包含 `mcp_server`，其值为配置中的服务器名称。 |
+| `tool_finished` | 包含相同的 `call_id`、`name`、可选的 `mcp_server`，以及 `is_error`。调用中断或超时时，任务可能在发出 `tool_finished` 前直接输出 `result`。 |
+| `result` | `status` 为 `completed` 或 `failed`。成功时 `error_code` 为 `null`，失败时为稳定错误码。此事件没有答案或诊断文本字段。 |
+
+事件字段包括可见的模型正文和工具元数据。原始提示词、工具参数和结果、模型的
+内部推理均无对应字段。模型仍可能在可见正文中引用数据。工具授权、审批规则和
+进程退出码沿用公开模式。序列化后的进度事件共用 1 MiB 的预算。达到上限后，
+Cosh 结束任务并发出 `output_limit` 结果。工具事件超过当前平台管道的原子写入大小时，
+也会返回 `output_limit`。stdout 阻塞或断开时，Cosh 非零退出，最终结果可能无法送达。
+通过其他传输方式读取时，丢弃末尾没有换行的片段。
 
 ### 超时、预算和部署限制
 
@@ -118,14 +182,14 @@ CI 应独立运行该检查。
 SIGKILL 和主动脱离受监督组的进程不在此保证内。
 `--max-turns` 接受 1–50，默认 12。每次任务另有固定的累计 30 次工具调用预算。
 
-公开模式不发现或启动项目运行配置、Skills、Hooks、MCP 和 Extensions，
-也不写可恢复 transcript。它使用受信用户／系统 Provider 配置，不进入
-交互登录；凭据来自配置或环境变量，非交互脚本不会自动加载 `.zshrc`
+公开模式不加载项目运行配置、Hooks 和 Extensions，
+也不写可恢复 transcript。它使用受信用户／系统配置，无需进入交互登录。
+已配置的 Provider 可从配置或环境变量获取凭据。非交互脚本不会自动加载 `.zshrc`
 等 shell 启动文件。管理员可在受保护的 `/etc/copilot-shell/config.toml` 设置
 `[headless] allow_host_exec = false`。环境声明
 `AGENT_SEC_COSH_SANDBOX_ALL_SHELL=1` 或 `true` 也会在联系 Provider 前
-拒绝 `--exec=host`。强制系统配置不可读、非法或来源不可信时返回
-`policy_unavailable`。
+拒绝 `--exec=host`。已有的系统和用户配置必须是可读的普通文件，且每份最多 1 MiB。
+配置无效或系统策略来源不可信时返回 `policy_unavailable`。
 公开任务会同时落实适用的系统、用户和显式选择的审计策略；新增策略
 只能收窄上述授权。非空 `COSH_AUDIT_POLICY` 必须指向可读的普通策略文件，
 缺失或悬空链接返回 `policy_unavailable`。宿主命令同时按 `cosh/run_command`

@@ -116,3 +116,72 @@ To stop using this startup bridge, exit the Gateway and the dedicated shell,
 then remove the files listed by `setup` from the selected startup directory.
 A subsequent native launch uses the original configuration. Existing Gateway
 processes need their own restart before this preparation takes effect.
+
+## Single-use approval for Gateway exec
+
+An application that owns a foreground OpenClaw 2026.9.6 Gateway can select
+`openclaw-exec-approvals`. This profile supports a Provider returning `ask`
+on `tool.before` for the native `exec` tool. Use the pinned npm installation
+with the matching `@anolisa/aw-sdk` and `@anolisa/aw-sdk-openclaw` packages,
+Node 24.16.0 on Linux, the native OpenAI Completions model transport and
+the local Gateway exec host. The accepted model arguments are `command`, an
+optional `workdir` and an optional `timeoutSeconds`.
+
+1. Start the AW Service with `aw service serve --config /absolute/aw.yaml`.
+   Set an absolute Service endpoint or state directory. Scope the enabled
+   `tool.before` event to `match.tools: ["native:openclaw:exec"]`. Configure
+   `approval_timeout_ms`, a Provider operation that declares the `ask` effect,
+   and `on_error: block` for every step.
+2. From the application, obtain the approval plugin's absolute directory with
+   the following command. Put this path in the native `plugins.load.paths`,
+   include `aw-native-hooks` in `plugins.allow`, and enable its entry.
+   Use one installation of that plugin ID per Gateway.
+
+   ```sh
+   node --input-type=module -e 'import {openClawApprovalPluginDirectory as dir} from "@anolisa/aw-sdk-openclaw"; console.log(dir)'
+   ```
+
+3. Create an application preload such as `approval-app.mjs`. Supply a UI
+   callback that displays the session, tool name, native call ID, absolute
+   execution directory and verbatim `request.toolCall.rawInputJson`. Return
+   the user's `allow_once`, `reject_once` or `cancelled` choice. Close the
+   prompt when the signal aborts.
+
+   ```js
+   import { installOpenClawExecApprovals } from "@anolisa/aw-sdk-openclaw";
+   import { showApprovalDialog } from "./approval-ui.mjs";
+
+   await installOpenClawExecApprovals({
+     configFile: "/absolute/aw.yaml",
+     onApprovalRequested: showApprovalDialog,
+   });
+   ```
+
+4. Start the application-owned Gateway with this preload before importing
+   OpenClaw. Its `aw.yaml` agent command should identify the same Node binary,
+   native entry and Gateway arguments.
+
+   ```sh
+   OPENCLAW_NO_RESPAWN=1 NODE_DISABLE_COMPILE_CACHE=1 \
+     node --import /absolute/approval-app.mjs /absolute/node_modules/openclaw/openclaw.mjs gateway run
+   ```
+
+The Gateway binds the native call object to its original argument text and
+resolved working directory before presentation. Unknown builds, unverified
+directories and numeric values lost in JavaScript parsing stop the call.
+After native hooks and parameter finalization, the executor consumes the
+single-use decision and checks the arguments and directory again. At process launch, including after deferred host approval,
+the Linux launcher opens the directory and checks its path, device and inode.
+The spawn broker receives the same binding over IPC. Both launchers start the
+child through the checked directory descriptor in procfs. Gateway modes that
+require a separate service-child relay reject the call. Native
+plugin vetoes, `requireApproval` and the host exec policy keep their own
+decision. A denial from `exec.approval.resolve` after AW allows the call
+still prevents host execution. Native approval RPCs carry a command or presentation summary that
+lacks the model's verbatim inputs, so this profile exposes no
+`permission.request` route and declares `post_permission: false`.
+
+The normal Gateway profile, operator `tools.invoke` and unattended `aw run`
+have no AW presenter for this route. To disable it, stop the Gateway, remove
+the approval preload and its plugin entry, and restart with the previous native
+configuration.

@@ -64,13 +64,19 @@ function checkUniqueMembers(raw) {
   }
 }
 
-export function checkedReplacement(raw, projection, stringBinding) {
+export function checkedReplacement(raw, projection, stringBinding, nativeNumbers = false) {
   const decoded = JSON.parse(raw, (_key, value, context) => {
-    if (!stringBinding && typeof value === "number" &&
-        (!Number.isFinite(value) || Object.is(value, -0) ||
-         (Number.isInteger(value) && !Number.isSafeInteger(value)) ||
-         (String(value) !== context.source && decimalValue(String(value)) !== decimalValue(context.source)))) {
-      throw new AwError("source_input_not_lossless");
+    if (!stringBinding && typeof value === "number") {
+      const large = Number.isInteger(value) && !Number.isSafeInteger(value);
+      if (!Number.isFinite(value) || Object.is(value, -0) || (large && !nativeNumbers))
+        throw new AwError("source_input_not_lossless");
+      // Service compares the full binary64 fraction against the source token.
+      // Its shortest round-trip spelling can differ from the exact value.
+      if (nativeNumbers && !Number.isInteger(value)) return value;
+      // Large integers may have a shortest spelling different from the held value.
+      const text = large ? String(BigInt(value)) : String(value);
+      if (text !== context.source && decimalValue(text) !== decimalValue(context.source))
+        throw new AwError("source_input_not_lossless");
     }
     return value;
   });

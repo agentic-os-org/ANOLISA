@@ -62,6 +62,34 @@ target/debug/aw service status --config crates/aw-service/examples/aw.qoder.yaml
 target/debug/aw service stop --config crates/aw-service/examples/aw.qoder.yaml
 ```
 
+## Single-use tool approvals
+
+The standalone `qoder` adapter rejects policies that enable `permission.request`
+or request `tool.before / ask`. This applies to managed launches, preinstalled
+startup Hooks and TUI attachment. An application's `presentApprovals` or
+`present_approvals` handler can receive requests only from a source admitted
+on its owning registration.
+
+On CLI 1.1.64 and 1.1.91, native print-mode `PermissionRequest` Hooks allowed
+one Bash call or denied it. The same decisions were observed in the 1.1.91
+TUI. The 1.1.91 callback omitted `tool_use_id`. Both it and `PreToolUse`
+delivered a parsed `tool_input`: the producer's `1234.5678901234567890123`
+arrived as `1234.567890123457`. Print mode can emit the original digits in a
+separate partial-message stream. The standalone command Hook does not receive
+that stream. After Bash ran `cd`, the next Hook reported the launch directory
+while the shell ran in the new directory.
+
+A synchronous `PreToolUse` on 1.1.91 waited for a delayed denial. Interrupting
+the CLI during the wait produced no tool effect. Expiry of the native Hook
+timer returned control to Qoder's permission flow. The Service's
+`approval_timeout_ms` only governs requests admitted to the AW broker.
+
+To support an external presenter, Qoder needs a held call with a stable tool
+ID, exact argument JSON and the effective directory. It must discard the call
+on cancellation, timeout or loss of the decision channel. A grant must resume
+native permission checks for those same arguments and allow at most one
+execution. The Qoder SDK has a separate [integration guide](qoder-sdk.md).
+
 ## Prepare native startup
 
 Install the startup Hooks once while Qoder is stopped, then use the usual `qoder`

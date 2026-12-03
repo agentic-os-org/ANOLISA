@@ -1,0 +1,105 @@
+name: CI / ws-ckpt tests
+
+on:
+  workflow_call:
+    secrets:
+      CI_SCCACHE_REDIS_WRITER_PASSWORD:
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_DIST_SERVER: https://static.rust-lang.org
+  RUSTUP_UPDATE_ROOT: https://static.rust-lang.org/rustup
+
+jobs:
+  test-ws-ckpt:
+    name: Test ws-ckpt
+    runs-on: anolisa-k8s-general-ci-x64
+    environment: >-
+      ${{ github.ref == 'refs/heads/main' && github.ref_protected && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+          'ci-sccache-writer' || 'ci-sccache-reader' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.98.0
+        with:
+          components: 'rustfmt, clippy'
+
+      - name: Configure trusted compiler cache writes
+        if: >-
+          github.ref == 'refs/heads/main' && github.ref_protected && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        uses: ./.github/actions/setup-sccache
+        with:
+          writer-password: ${{ secrets.CI_SCCACHE_REDIS_WRITER_PASSWORD }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+          workspaces: src/ws-ckpt/src
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y btrfs-progs rsync
+
+      - name: Check formatting
+        run: |
+          cd src/ws-ckpt/src
+          cargo fmt --all --check
+
+      - name: Lint
+        run: |
+          cd src/ws-ckpt/src
+          cargo clippy --workspace -- -D warnings
+
+      - name: Run tests
+        run: |
+          cd src/ws-ckpt/src
+          cargo test --workspace
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Select Python for Raw package tests
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Run Raw package tests
+        working-directory: src/ws-ckpt
+        run: make test-package-raw
+
+      - name: Run OpenClaw script tests
+        working-directory: src/ws-ckpt
+        run: make test-openclaw-scripts
+
+      # ── Rust coverage gate ──────────────────────────────────────────────
+      - name: Rust coverage gate (≥45%)
+        run: |
+          if [[ "$(cargo tarpaulin --version)" != *' 0.37.2' ]]; then
+            echo '::error::Runner image must provide cargo-tarpaulin 0.37.2'
+            exit 1
+          fi
+          cd src/ws-ckpt/src
+          cargo tarpaulin --workspace --out Stdout --fail-under 45
+
+      # ── Plugin tests + coverage gates ───────────────────────────────────
+      - name: OpenClaw plugin coverage gate (≥90%)
+        working-directory: src/ws-ckpt/src/plugins/openclaw
+        run: |
+          npm install -g npm@10.9.0
+          npm ci --registry=https://registry.npmmirror.com --replace-registry-host=always
+          ./node_modules/.bin/vitest run --coverage
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Hermes plugin coverage gate (≥90%)
+        run: |
+          pip install pytest pytest-cov pyyaml
+          cd src/ws-ckpt/src/plugins
+          python -m pytest hermes/tests/ --cov=hermes --cov-report=term --cov-fail-under=90

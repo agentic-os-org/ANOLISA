@@ -41,10 +41,13 @@ the affected Rust component's gate. `ktuner tune`,
 FUSE mounts, eBPF tracing, and system daemons need host privileges or kernel
 features beyond a normal unit-test run.
 
-The [CI workflow](https://github.com/agentic-os-org/ANOLISA/blob/main/.github/workflows/ci.yaml) adds coverage, packaging,
-frontend, adapter, and integration checks for selected components. Those jobs
-are stricter than the smallest local commands in the matrix, so consult the
-workflow when a change touches a generated package or a framework adapter.
+The [Components workflow](https://github.com/agentic-os-org/ANOLISA/blob/main/.github/workflows/ci.yaml)
+selects tests for each PR. To find the commands for a selected component,
+follow its `uses` entry to `ci-<component>.yaml`. Editing the Tokenless
+workflow runs the Tokenless checks. Editing only the dispatcher exercises
+the routing and repository checks without starting component suites.
+Shared build inputs can select multiple components. AgentSight resource
+measurements have their own selection rule in the dispatcher.
 
 ## 2. Aggregate tests and pull-request gates
 

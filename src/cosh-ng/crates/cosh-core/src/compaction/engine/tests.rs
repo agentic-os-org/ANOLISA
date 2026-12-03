@@ -181,6 +181,152 @@ async fn standalone_compaction_cannot_start_ecs_identity_access() {
     }
 }
 
+#[test]
+fn background_ecs_auto_checks_admission_and_commits_a_bound_summary() {
+    for allow in [false, true] {
+        let home = tempfile::tempdir().unwrap();
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "compaction::engine::tests::background_ecs_auto_isolated_worker",
+                "--nocapture",
+            ])
+            .env_clear()
+            .env("HOME", home.path())
+            .env("COSH_TEST_ECS_AUTO_COMPACTION_HOME", home.path());
+        if allow {
+            command.env("COSH_INTERNAL_ALLOW_ECS_AUTO_COMPACTION", "1");
+        }
+        let output = command.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "allow={allow}\nstdout: {stdout}\nstderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[tokio::test]
+async fn background_ecs_auto_isolated_worker() {
+    use crate::auth::trial_preferences;
+    use crate::provider::sysom::identity_test_support::Fixture;
+    use clap::Parser;
+
+    let Some(home) = std::env::var_os("COSH_TEST_ECS_AUTO_COMPACTION_HOME") else {
+        return;
+    };
+    assert_eq!(std::env::var_os("HOME").as_ref(), Some(&home));
+    let home = std::path::PathBuf::from(home);
+    let mut config = CoreConfig::default();
+    config.session.persist_dir = home.join("sessions").to_string_lossy().into_owned();
+    config.session.compaction.preserve_recent_runs = 1;
+    let store = SessionStore::for_workspace(&config.session.persist_dir, &home).unwrap();
+    let mut session = persisted(&store, 4);
+    session.model = crate::auth::trial_policy::MODEL.into();
+    session.ecs_auto_history_tokens = Some(650_000);
+    store.persist(&mut session).unwrap();
+    let legacy = store.load(&session.session_id).unwrap();
+    assert_eq!(legacy.ecs_auto_history_tokens, Some(650_000));
+    assert_eq!(legacy.ecs_auto_prefix_tokens, None);
+
+    let original = session.messages.clone();
+    session.messages.insert(0, Message::user("failed run"));
+    session.ecs_auto_prefix_tokens = Some(150_000);
+    store.persist(&mut session).unwrap();
+
+    let fixture = Fixture::start("Success", false).await;
+    config.ai.active_provider = Some("trial".to_string());
+    config.ai.providers.insert(
+        "trial".into(),
+        crate::config::ProviderConfig {
+            provider_type: Some("aliyun".into()),
+            auth_source: Some("ecs_identity".into()),
+            sysom_endpoint: Some(fixture.endpoint.clone()),
+            ..Default::default()
+        },
+    );
+    let mut args = CliArgs::try_parse_from([
+        "cosh-core",
+        "--compact",
+        "--auto-compact",
+        "--resume",
+        session.session_id.as_str(),
+        "--workspace",
+        home.to_str().unwrap(),
+        "--expect-generation",
+        &session.generation.to_string(),
+        "--expect-revision",
+        "0",
+    ])
+    .unwrap();
+    fixture
+        .with_endpoints(async {
+            if std::env::var_os("COSH_INTERNAL_ALLOW_ECS_AUTO_COMPACTION").is_none() {
+                trial_preferences::save(true).unwrap();
+                let blocked = compact_cli_inner(&args, &config).await.unwrap_err();
+                assert_eq!(blocked.code(), "EcsTrialDisabled");
+                assert!(fixture.requests.lock().await.is_empty());
+                return;
+            }
+
+            trial_preferences::save(false).unwrap();
+            let blocked = compact_cli_inner(&args, &config).await.unwrap_err();
+            assert_eq!(blocked.code(), "EcsTrialDisabled");
+            trial_preferences::save(true).unwrap();
+            args.expect_generation = Some(session.generation - 1);
+            let stale = compact_cli_inner(&args, &config).await.unwrap_err();
+            assert_eq!(stale.code(), "conflict");
+            args.expect_generation = Some(session.generation);
+            config.session.compaction.auto = false;
+            let disabled = compact_cli_inner(&args, &config).await.unwrap_err();
+            assert_eq!(disabled.code(), "disabled");
+            config.session.compaction.auto = true;
+            let incomplete = compact_cli_inner(&args, &config).await.unwrap_err();
+            assert_eq!(incomplete.code(), "nothing_to_compact");
+            assert!(fixture.requests.lock().await.is_empty());
+
+            session.messages = original;
+            store.persist(&mut session).unwrap();
+            args.expect_generation = Some(session.generation);
+            let report = compact_cli_inner(&args, &config).await.unwrap();
+            assert_eq!(report.trigger, CompactionTrigger::Auto);
+            assert_eq!(report.budget.prefix_tokens, 150_000);
+            assert!(report.budget.over_trigger(650_000));
+            let old_budget = ContextBudget::compute(
+                ModelCapability::resolve(
+                    &config.session.compaction,
+                    config.agent.session_token_limit,
+                    &session.model,
+                    crate::headless::ecs_auto_compactor(&config)
+                        .as_ref()
+                        .map(|provider| provider as &dyn ContentGenerator),
+                ),
+                cli_prefix_tokens(&config, &home),
+                &config.session.compaction,
+            );
+            assert!(!old_budget.over_trigger(650_000));
+            let saved = store.load(&session.session_id).unwrap();
+            assert_eq!(saved.compaction.unwrap().summary, "answer");
+            assert_eq!(saved.compaction_revision, 1);
+            assert_eq!(
+                source_digest(&saved.messages),
+                source_digest(&session.messages)
+            );
+            assert!(saved.ecs_auto_history_tokens.unwrap() < 650_000);
+            let requests = fixture.requests.lock().await;
+            assert_eq!(
+                requests
+                    .iter()
+                    .filter(|r| r.starts_with("POST /api/v1/copilot/"))
+                    .count(),
+                1
+            );
+        })
+        .await;
+}
+
 #[tokio::test]
 async fn access_failure_preserves_persisted_projection_and_transcript() {
     use crate::provider::{DispatchState, GenerateEvent, ProviderFailure, ProviderFailureKind};
@@ -738,6 +884,7 @@ async fn stale_generation_fails_closed_without_calling_provider() {
         ExpectedRevision {
             generation: session.generation + 5,
             projection_revision: 0,
+            ecs_auto_context: None,
         },
     )
     .await
@@ -764,6 +911,7 @@ async fn stale_projection_revision_fails_closed_without_calling_provider() {
         ExpectedRevision {
             generation: session.generation,
             projection_revision: 3,
+            ecs_auto_context: None,
         },
     )
     .await
@@ -789,6 +937,7 @@ async fn matching_expected_revision_compacts_normally() {
         ExpectedRevision {
             generation: session.generation,
             projection_revision: 0,
+            ecs_auto_context: None,
         },
     )
     .await
@@ -1340,7 +1489,8 @@ async fn normal_auto_trigger_still_protects_two_recent_runs() {
     let config = CoreConfig::default();
     assert_eq!(config.session.compaction.preserve_recent_runs, 2);
     assert!(
-        !super::super::boundary::has_new_compactable_prefix(&session.messages, 2, 0).unwrap(),
+        !super::super::boundary::has_new_compactable_prefix(&session.messages, 2, 0, false)
+            .unwrap(),
         "the idle-boundary preflight must see no eligible prefix"
     );
 

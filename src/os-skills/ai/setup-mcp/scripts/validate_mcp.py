@@ -28,6 +28,9 @@ def merge(json_str, config_path):
     except json.JSONDecodeError as e:
         print(f"ERROR: Invalid JSON: {e}", file=sys.stderr)
         sys.exit(1)
+    if not isinstance(new, dict):
+        print("ERROR: Input JSON is not an object", file=sys.stderr)
+        sys.exit(1)
 
     servers = new.get("mcpServers", {})
     if not isinstance(servers, dict):
@@ -135,6 +138,9 @@ def check(config_path):
     except (UnicodeDecodeError, json.JSONDecodeError) as e:
         print(f"ERROR: Invalid JSON: {e}", file=sys.stderr)
         sys.exit(1)
+    if not isinstance(data, dict):
+        print("ERROR: Config is not a JSON object", file=sys.stderr)
+        sys.exit(1)
 
     servers = data.get("mcpServers", {})
     if not isinstance(servers, dict):
@@ -187,4 +193,7 @@ def main():
 
 
 if __name__ == "__main__":
+    # Preserve the host error policy while changing only the report encoding.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors=sys.stdout.errors)
     main()

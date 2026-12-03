@@ -71,13 +71,21 @@ impl std::fmt::Display for OutputError {
 ///
 /// Covers cancellation of the caller's future: drop runs synchronously, and
 /// tokio's orphan reaper collects the killed child afterwards.
-struct ProcessGroupGuard {
+pub(crate) struct ProcessGroupGuard {
     pgid: Option<u32>,
     cleanup_failure: Option<Arc<AtomicBool>>,
     kill: fn(u32) -> Result<(), nix::errno::Errno>,
 }
 
 impl ProcessGroupGuard {
+    pub(crate) fn supervise(child: &Child, cleanup_failure: Arc<AtomicBool>) -> Self {
+        Self::new(
+            child.id(),
+            Some(cleanup_failure),
+            cosh_platform::process::kill_process_group,
+        )
+    }
+
     fn new(
         pgid: Option<u32>,
         cleanup_failure: Option<Arc<AtomicBool>>,

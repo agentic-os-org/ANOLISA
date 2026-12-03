@@ -425,7 +425,7 @@ where
         session.child.id(),
         input_event_sender,
         input_capabilities::configure(
-            input_classifier,
+            input_classifier.with_bash_readline_state(session.parser.bash_readline_state()),
             config,
             bounded_bash_handoff,
             slash_route_enabled,

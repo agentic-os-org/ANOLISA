@@ -7,11 +7,13 @@ await mkdir(new URL("native/deepseek-harness/", dist), { recursive: true });
 for (const file of ["index.d.ts", "acp.d.ts", "acp.mjs"])
   await copyFile(new URL("src/" + file, root), new URL(file, dist));
 await copyFile(new URL("../../../../../LICENSE", root), new URL("LICENSE", dist));
-const entry = (await readFile(new URL("src/index.mjs", root), "utf8"))
-  .replace("../../../typescript/src/client.mjs", "@anolisa/aw-sdk")
-  .replace("../../../typescript/src/configuration.mjs", "@anolisa/aw-sdk/configuration")
-  .replaceAll("../../../../crates/aw-adapter/native/", "./native/");
-await writeFile(new URL("index.mjs", dist), entry);
+for (const file of ["index.mjs", "approvals.mjs"]) {
+  const entry = (await readFile(new URL("src/" + file, root), "utf8"))
+    .replace("../../../typescript/src/client.mjs", "@anolisa/aw-sdk")
+    .replace("../../../typescript/src/configuration.mjs", "@anolisa/aw-sdk/configuration")
+    .replaceAll("../../../../crates/aw-adapter/native/", "./native/");
+  await writeFile(new URL(file, dist), entry);
+}
 for (const file of ["deepseek-harness/hooks.mjs", "deepseek-harness/callback.mjs",
   "deepseek-harness/result-preload.mjs", "shared/js-runtime/module-patch.mjs"])
   await copyFile(new URL("../../../crates/aw-adapter/native/" + file, root), new URL("native/" + file, dist));

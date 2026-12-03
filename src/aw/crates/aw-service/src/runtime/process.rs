@@ -126,6 +126,12 @@ impl Process {
         Ok(())
     }
 
+    /// Require a live peer with the same pinned process identity.
+    pub(super) fn same_process(&self, peer: &Self) -> Result<()> {
+        peer.check()?;
+        self.matches(peer.pid)
+    }
+
     /// Require the exact worker identity recorded at task admission.
     pub(super) fn matches(&self, pid: u32) -> Result<()> {
         self.check()?;

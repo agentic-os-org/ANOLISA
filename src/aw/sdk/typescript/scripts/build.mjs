@@ -19,6 +19,7 @@ for (const file of [
   "codex-worker.mjs",
   "codex-worker.d.ts",
   "codex-worker-rpc.mjs",
+  "codex-worker-approval.mjs",
   "codex-worker-lifecycle.py",
   "deployment.mjs",
   "transport.mjs",

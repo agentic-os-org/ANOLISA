@@ -48,6 +48,31 @@ fn commandless_preexec_revokes_prompt_without_creating_a_command() {
 }
 
 #[test]
+fn legacy_bash_transport_updates_require_an_authenticated_prompt() {
+    let mut parser = parser_for_test("legacy-capability");
+    let classifier = crate::input::InputClassifier::default()
+        .with_bash_slash_submission_guard(true)
+        .with_bash_readline_state(parser.bash_readline_state());
+    assert!(!classifier.bash_legacy_readline());
+    parser
+        .feed(b"\x1b]1337;COSH;{\"e\":\"p\",\"t\":\"wrong-token\",\"rl\":true}\x07")
+        .expect("untrusted prompt");
+    parser.feed(b"\x1b]1337;COSH;{\"e\":\"p\",\"t\":\"test-marker-token\",\"session_id\":\"other-session\",\"rl\":true}\x07").expect("foreign prompt");
+    parser
+        .feed(b"\x1b]1337;COSH;{\"e\":\"preexec\",\"t\":\"test-marker-token\",\"rl\":true}\x07")
+        .expect("non-prompt marker");
+    assert!(!classifier.bash_legacy_readline());
+    parser
+        .feed(b"\x1b]1337;COSH;{\"e\":\"p\",\"t\":\"test-marker-token\",\"rl\":true}\x07")
+        .expect("trusted prompt");
+    assert!(classifier.bash_legacy_readline());
+    parser
+        .feed(b"\x1b]1337;COSH;{\"e\":\"p\",\"t\":\"test-marker-token\",\"rl\":false}\x07")
+        .expect("editing disabled");
+    assert!(!classifier.bash_slash_submission_guard_enabled());
+}
+
+#[test]
 fn bounded_raw_session_spools_output_without_materializing_result() {
     // Serialize with process-wide PATH rewrites so a concurrent env-guard
     // holder cannot change PATH while this test spawns bash.

@@ -173,7 +173,7 @@ async fn requested_and_reserved_output_tokens(
         .expect("turn completes");
 
     let capability =
-        crate::compaction::ModelCapability::resolve(&compaction, session_token_limit, model);
+        crate::compaction::ModelCapability::resolve(&compaction, session_token_limit, model, None);
     let budget = crate::compaction::ContextBudget::compute(capability, 1_000, &compaction);
     let sent = configs.lock().unwrap();
     assert_eq!(sent.len(), 1, "exactly one provider request per turn");
@@ -2814,7 +2814,7 @@ async fn assert_control_wait_batch_interrupt(name: &str, arguments: &str, subtyp
             .as_text()
             .contains("was not executed: an earlier tool call"));
     }
-    assert!(crate::compaction::has_new_compactable_prefix(&core.messages, 1, 0).is_ok());
+    assert!(crate::compaction::has_new_compactable_prefix(&core.messages, 1, 0, false).is_ok());
     let requests: Vec<_> = protocol
         .iter()
         .filter(|message| message["type"] == "control_request")
@@ -2916,14 +2916,7 @@ async fn control_wait_trial_native_question_interrupt_records_both_stops() {
         "trial-question",
         CONTROL_WAIT_QUESTION,
     ));
-    let context = serde_json::from_value(serde_json::json!({
-        "schema_version": 1,
-        "shell_session_id": "trial-question",
-        "intent": "user_initiated",
-        "auto_use_allowed": true
-    }))
-    .unwrap();
-    let (provider, access) = provider_access::wrap_with_check(inner, context, Arc::new(|| true));
+    let (provider, access) = provider_access::wrap_with_check(inner, true, Arc::new(|| true));
     let mut core = CoshCore::new_legacy(
         CoreConfig::default(),
         provider,
@@ -2990,7 +2983,7 @@ async fn control_wait_last_tool_interrupt_allows_next_request() {
         .unwrap()
         .contains("Provider continued."));
     assert_eq!(
-        crate::compaction::has_new_compactable_prefix(&core.messages, 1, 0),
+        crate::compaction::has_new_compactable_prefix(&core.messages, 1, 0, false),
         Ok(true),
     );
 }
@@ -3116,7 +3109,7 @@ async fn control_wait_approval_interrupt_keeps_loop_warning_after_all_results() 
             crate::compaction::CANCELLED_RUN_MARKER,
         ]
     );
-    assert!(crate::compaction::has_new_compactable_prefix(&core.messages, 1, 0).is_ok());
+    assert!(crate::compaction::has_new_compactable_prefix(&core.messages, 1, 0, false).is_ok());
 }
 
 #[cfg(unix)]

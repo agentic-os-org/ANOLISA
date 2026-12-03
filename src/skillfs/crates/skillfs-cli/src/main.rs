@@ -1517,7 +1517,8 @@ async fn cmd_mount(
         // `central`, it reads the schema-v2 activation contract from the
         // central ledger store instead. Invalid or missing activation
         // data maps to hidden (fail-safe).
-        let resolver = ActiveSkillResolver::new(runtime_roots.physical_source_root().to_path_buf());
+        // Bootstrap and reload both build snapshot paths under the daemon root.
+        let resolver = ActiveSkillResolver::new(daemon_root.clone());
         let skill_names: Vec<String> = if skill_layout == Some(skillfs_fuse::SkillLayout::Hermes) {
             skillfs_fuse::security::enumerate_hermes_skill_ids(&daemon_root)
         } else {

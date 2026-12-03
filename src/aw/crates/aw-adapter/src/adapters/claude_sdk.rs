@@ -18,6 +18,27 @@ struct Prepared {
     final_profile: Option<Value>,
 }
 
+pub(super) fn validate_approvals(caps: &Capabilities) -> Result<()> {
+    if caps.post_permission
+        || caps.events.contains_key("permission.request")
+        || caps.events.values().flatten().any(|effect| effect == "ask")
+    {
+        let ceiling = crate::deployment::claude_approvals();
+        if caps.version != ceiling.version
+            || caps.post_permission
+            || caps.events.iter().any(|(event, effects)| {
+                ceiling
+                    .events
+                    .get(event)
+                    .is_none_or(|allowed| effects.iter().any(|effect| !allowed.contains(effect)))
+            })
+        {
+            return Err("unsupported Claude approval profile".into());
+        }
+    }
+    Ok(())
+}
+
 impl Adapter for ClaudeSdk {
     fn prepare(
         &self,
@@ -249,6 +270,29 @@ mod tests {
     fn native() -> Value {
         json!({"session_id":"native-session", "cwd":"/work", "tool_use_id":"native-call", "tool_name":"Bash", "tool_input":{"command":"exit 7"}, "hook_event_name":"PreToolUse"})
     }
+    #[test]
+    fn approvals_require_the_pinned_resident_profile() {
+        let caps = crate::deployment::profile("claude-resident-approvals", false)
+            .unwrap()
+            .capabilities;
+        assert!(validate_approvals(&caps).is_ok());
+        for event in ["tool.before", "permission.request"] {
+            assert_eq!(caps.events[event], ["observe", "block", "ask"]);
+        }
+        assert!(!caps.post_permission);
+        let default = crate::deployment::profile("claude-resident-hooks", false)
+            .unwrap()
+            .capabilities;
+        assert!(!default.events.contains_key("permission.request"));
+        assert!(!default.events["tool.before"].contains(&"ask".into()));
+        let mut wrong = caps.clone();
+        wrong.version = default.version;
+        assert!(validate_approvals(&wrong).is_err());
+        wrong = caps;
+        wrong.post_permission = true;
+        assert!(validate_approvals(&wrong).is_err());
+    }
+
     #[test]
     fn sdk_session_reports_require_initialized_session_and_disconnect_reason() {
         let start =

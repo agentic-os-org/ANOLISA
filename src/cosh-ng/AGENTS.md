@@ -84,17 +84,18 @@ and state directories; file installation never migrates them.
 
 ## RPM Package Ownership
 
-[packaging/rpm/cosh-ng.spec.in](packaging/rpm/cosh-ng.spec.in) is the authority
-for physical RPM products, dependencies, file ownership and scriptlets.
+The standard and portable specs define their RPM dependencies, file ownership,
+and scriptlets.
 
 | Package | Responsibility |
 |---------|----------------|
-| `cosh-ng` | Public CLI, shell launcher; private Core, Gateway and shell binaries; Gateway service unit, license, runtime documentation and the `manage-task-checkpoints` workflow skill. Retains `Provides: anolisa-component(cosh-ng)`. |
+| [`cosh-ng`](packaging/rpm/cosh-ng.spec.in) | CLI, Shell, Core, Gateway, the Gateway service unit, license, runtime documentation, and bundled `manage-task-checkpoints` skill. It alone provides `anolisa-component(cosh-ng)`. |
+| [`cosh-ng-portable`](packaging/rpm/cosh-ng-portable.spec.in) | CLI, interactive Shell, and Headless Core. It conflicts with `cosh-ng` and `copilot-shell`. Run `make rpm-portable` through [the portable builder](packaging/rpm/build-portable.sh) on native x86_64 or aarch64 with glibc 2.17. |
 
-The single `cosh-ng` RPM owns all runtime files and the bundled skill. Keep the
-service and login-shell scriptlets with this package and preserve the
-final-erase guards that protect active login shells and stop Gateway instances.
-Installing the service unit must not enable or start it.
+Keep Gateway service and login registration scriptlets in the standard package.
+Installing the Gateway unit must leave it inactive. Preserve both packages'
+final-erase guards for active login shells and the standard package's Gateway
+instance cleanup.
 
 When changing payloads, update [packaging/payload.sh](packaging/payload.sh) and
 the corresponding RPM `%install`/`%files` inventory together.

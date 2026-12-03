@@ -114,12 +114,18 @@ export class ApiRequestError extends Error {
   }
 }
 
-export async function apiFetch<T>(url: string, init: RequestInit = {}, redirectOnUnauthorized = true): Promise<T> {
-  const res = await fetch(url, { ...init, credentials: 'same-origin' });
-  if (res.status === 401 && redirectOnUnauthorized) {
+function redirectIfUnauthorized(res: Response): void {
+  if (res.status === 401) {
     // Session expired or invalid — redirect to login
     window.location.hash = '#/login';
     throw new Error('Authentication required');
+  }
+}
+
+export async function apiFetch<T>(url: string, init: RequestInit = {}, redirectOnUnauthorized = true): Promise<T> {
+  const res = await fetch(url, { ...init, credentials: 'same-origin' });
+  if (redirectOnUnauthorized) {
+    redirectIfUnauthorized(res);
   }
   if (!res.ok) {
     const text = await res.text().catch(() => res.statusText);
@@ -1259,6 +1265,7 @@ export async function resolveInterruption(interruptionId: string): Promise<void>
     `${API_BASE}/api/interruptions/${encodeURIComponent(interruptionId)}/resolve`,
     { method: 'POST', credentials: 'same-origin' }
   );
+  redirectIfUnauthorized(res);
   if (!res.ok) {
     const text = await res.text().catch(() => res.statusText);
     throw new Error(`POST /api/interruptions/${interruptionId}/resolve -> ${res.status}: ${text}`);
@@ -1325,6 +1332,7 @@ export async function fetchAgentProcessHealth(opts?: {
  */
 export async function deleteAgentHealth(pid: number): Promise<void> {
   const res = await fetch(`${API_BASE}/api/agent-health/${pid}`, { method: 'DELETE', credentials: 'same-origin' });
+  redirectIfUnauthorized(res);
   if (!res.ok) {
     const text = await res.text().catch(() => res.statusText);
     throw new Error(`DELETE /api/agent-health/${pid} -> ${res.status}: ${text}`);
@@ -1337,6 +1345,7 @@ export async function deleteAgentHealth(pid: number): Promise<void> {
  */
 export async function restartAgentHealth(pid: number): Promise<{ ok: boolean; new_pid: number; cmd: string[] }> {
   const res = await fetch(`${API_BASE}/api/agent-health/${pid}/restart`, { method: 'POST', credentials: 'same-origin' });
+  redirectIfUnauthorized(res);
   const body = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(`POST /api/agent-health/${pid}/restart -> ${res.status}: ${body.error ?? res.statusText}`);
@@ -2252,6 +2261,7 @@ export async function saveStorageLimit(maxTotalSizeMb: number): Promise<void> {
     credentials: 'same-origin',
     body: JSON.stringify({ max_total_size_mb: maxTotalSizeMb }),
   });
+  redirectIfUnauthorized(res);
   if (!res.ok) {
     const detail = await res.text().catch(() => '');
     throw new Error(detail || `POST /api/storage/config -> ${res.status}`);

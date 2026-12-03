@@ -79,6 +79,11 @@ from a different workspace so a relative command resolves elsewhere —
 invalidates the pin, so the server stops auto-starting until you trust it
 again. Re-run `show` and `trust` after editing the definition.
 
+Cosh starts the stdio executable at the target path resolved during the trust
+check. Renew older approvals for commands found through `PATH` or through
+symbolic links with `show` and `trust`. If a script depends on the link path
+it was invoked through, configure a direct executable wrapper.
+
 The running session uses the config loaded at startup. A trust or revocation
 is written to disk immediately and applies to future startups; the current
 session picks it up on the next snapshot rebuild. If you edited the config or

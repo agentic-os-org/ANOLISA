@@ -1,5 +1,5 @@
-// Lib-only regressions for the readonly-pipeline option-operand guards
-// and the trusted-dirs stage pinning:
+// Lib-only regressions for the readonly-pipeline option-operand guards,
+// the trusted-dirs stage pinning, and the ps-stage broker gating:
 // `library_tests!` expands to nothing in the bin target (src/main.rs), so
 // these tests never enter the exact lib/bin overlap count, mirroring
 // `command_risk_tests.rs`. Keeping them in a dedicated `_tests.rs` module
@@ -311,5 +311,44 @@ library_tests! {
         );
         assert!(!output.stdout.trim().is_empty());
         assert_eq!(output.exit_code, Some(0));
+    }
+
+    // procps' BSD `e` modifier appends the target process's environment
+    // to the command column: an auto-approved `ps auxe | head` stage reads
+    // /proc/<pid>/environ of the shell's own process and prints every
+    // exported secret into the captured output. The compound/broker paths
+    // already reject these forms via `is_readonly_ps`; the pipeline stage
+    // shares that predicate instead of accepting any ps argument.
+    // Verified on procps-ng 4.0.2: `ps auxe` shows the environment,
+    // `ps aux` does not.
+    #[test]
+    fn readonly_pipeline_rejects_ps_environment_flags() {
+        for command in [
+            "ps auxe | head -5",
+            "ps auxeww | head -5",
+            "ps e | head -1",
+            "ps eww | head -1",
+            "ps eaux | head -1",
+        ] {
+            assert!(
+                validate_readonly_pipeline(command).is_err(),
+                "{command} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn readonly_pipeline_keeps_broker_safe_ps_diagnostics() {
+        for command in [
+            "ps aux | head -5",
+            "ps -ef | head -1",
+            "ps -e -o pid,command | head -3",
+            "ps -Ao pid,pcpu,comm -r | head -5",
+        ] {
+            assert!(
+                validate_readonly_pipeline(command).is_ok(),
+                "{command} should stay allowed"
+            );
+        }
     }
 }

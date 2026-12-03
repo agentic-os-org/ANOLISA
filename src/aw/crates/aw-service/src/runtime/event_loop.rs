@@ -296,6 +296,8 @@ impl Runtime {
                                     None => event.invoke(&step),
                                 }
                                 .map_err(|_| rejected("step_rejected"))?;
+                                let mut execution_failed =
+                                    invocation.record.provider_execution_failed;
                                 let replacement = match self.adopt_input(
                                     instance_id,
                                     event,
@@ -313,6 +315,7 @@ impl Runtime {
                                         ));
                                         invocation.failure_action =
                                             Some(aw_host::FailureAction::Block);
+                                        execution_failed = false;
                                         None
                                     }
                                 };
@@ -337,6 +340,11 @@ impl Runtime {
                                     &result,
                                 )?;
                                 self.audit.append(key, record)?;
+                                // Retained expiry replies and adoption errors have no audited
+                                // execution failure to acknowledge to a resident client.
+                                if execution_failed {
+                                    result["execution_failed"] = json!(true);
+                                }
                                 if let Some(timeout) = approval_timeout {
                                     let state = rewrite.lock().map_err(|_| rejected("input_replacement_state"))?;
                                     return self.settle_approval_step((key, original, execution), timeout, result, permission_metadata, approval_denied, state.replacement.as_ref());

@@ -224,7 +224,7 @@ jobs:
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             # diff 不可读时执行完整用例，不能静默跳过。
             if CHANGED=$(git diff --name-only --no-renames "origin/$BASE_REF...HEAD") \
-              && ! echo "$CHANGED" | grep -Eq '^src/agentsight/(scripts/|src/ffi(\.rs|/)|cbindgen\.toml$|build\.rs$|Cargo\.(toml|lock)$|agentsight\.json$|Makefile$|packaging/|dist/)|^\.github/(workflows/(ci|ci-agentsight)\.yaml$|actions/package-source/)'; then
+              && ! echo "$CHANGED" | grep -Eq '^src/agentsight/(scripts/|src/ffi(\.rs|/)|cbindgen\.toml$|build\.rs$|Cargo\.(toml|lock)$|agentsight\.json$|Makefile$|packaging/|dist/)|^\.github/(workflows/ci-agentsight\.yaml$|actions/package-source/)'; then
               RUN=false
             fi
           fi

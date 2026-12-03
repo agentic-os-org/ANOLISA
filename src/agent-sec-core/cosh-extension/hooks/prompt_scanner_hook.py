@@ -204,6 +204,16 @@ def main() -> None:
         print(_allow())
         return
 
+    # Valid JSON that is not an object (array/scalar/null) has no verdict to
+    # read: fail open with a diagnostic, mirroring the qwen/qoder/hermes hooks.
+    if not isinstance(scan_result, dict):
+        print(
+            "[prompt-scanner] CLI output is not a JSON object; failing open",
+            file=sys.stderr,
+        )
+        print(_allow())
+        return
+
     # 5. Format and print cosh output
     print(_format_cosh(scan_result))
 

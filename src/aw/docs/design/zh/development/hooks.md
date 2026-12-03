@@ -150,7 +150,7 @@ SDK 实例通过 TypeScript 的 `onApprovalRequested(request, signal)` 或 Pytho
 `on_approval_requested(request, cancel_event)` 安装审批回调。回调可返回 `allow_once`、
 `reject_once`、`cancelled` 或带请求 ID 的完整答复。来源须安装回调，才能为相应事件声明
 `ask`。原生权限提示走 `permission.request`，先执行策略检查。Provider 也可以在
-`tool.before` 返回 `ask` 暂停调用。十个框架 Adapter 的原生审批覆盖仍为零。
+`tool.before` 返回 `ask` 暂停调用。框架默认 Profile 未声明交互审批。
 TypeScript ProfileSource 支持在异步目标上运行审批回调。
 
 Service 验证实例所有者的进程身份。`approval_next` 向所有者返回本实例及其子任务的待审请求，

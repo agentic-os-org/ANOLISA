@@ -9,7 +9,7 @@ import sys
 import uuid
 
 
-async def serve(root):
+async def serve(root, **options):
     from aw_sdk.hermes import listen
     from gateway.run import GatewayRunner
     from gateway.run_api import start_gateway_api, stop_gateway_api
@@ -21,7 +21,7 @@ async def serve(root):
     await initialize_session_authority(runner, profile_id=os.environ["HERMES_HOME"],
                                        instance_id="aw-sdk-fixture")
     control = listen(runner, config_file=str(root / "aw.json"),
-                     descriptor_file=str(root / "descriptor.json"), attach_timeout_ms=15000)
+                     descriptor_file=str(root / "descriptor.json"), attach_timeout_ms=15000, **options)
     api = await start_gateway_api(runner)
     try:
         web_server.app.state.auth_required = True
@@ -33,7 +33,7 @@ async def serve(root):
         await control.close()
 
 
-def test_gateway(aw, env, root, work, config, output, requests, model_url):
+def test_gateway(aw, env, root, work, config, output, requests, model_url, *, lifecycle=False):
     import websockets
 
     def cli(*args):
@@ -41,6 +41,8 @@ def test_gateway(aw, env, root, work, config, output, requests, model_url):
 
     (root / "descriptor.json").write_bytes(cli("config", "descriptor", "--config", config,
         "--agent", "hermes", "--profile", "hermes-installed-native-hooks"))
+
+    (root / "descriptor.json").chmod(0o400)
 
     async def exercise():
         worker = await asyncio.create_subprocess_exec(
@@ -68,6 +70,7 @@ def test_gateway(aw, env, root, work, config, output, requests, model_url):
                         base_url=model_url, api_key="fixture", toolsets=["terminal"], ignore_rules=True)
                     await rpc("prompt.submit", session_id=session["session_id"],
                               input_id=str(uuid.uuid4()), text="Use the terminal tool")
+                    return session
 
                 async def wait_for(condition):
                     async with asyncio.timeout(60):
@@ -75,25 +78,41 @@ def test_gateway(aw, env, root, work, config, output, requests, model_url):
                             await asyncio.sleep(.05)
 
                 marker = work / "denied-marker"
-                await submit()
-                await wait_for(lambda: any("AW result withheld" in str(group) for group in requests))
-                assert not marker.exists() and not (root / "provider.jsonl").exists()
-                assert not (root / "state/aw.sock").exists()
-                prior = len(requests)
-                await submit()
-                await wait_for(lambda: len(requests) > prior)
-                assert not marker.exists() and not (root / "provider.jsonl").exists()
+                if not lifecycle:
+                    await submit()
+                    await wait_for(lambda: any("AW result withheld" in str(group) for group in requests))
+                    assert not marker.exists() and not (root / "provider.jsonl").exists()
+                    assert not (root / "state/aw.sock").exists()
+                    prior = len(requests)
+                    await submit()
+                    await wait_for(lambda: len(requests) > prior)
+                    assert not marker.exists() and not (root / "provider.jsonl").exists()
                 reply = await asyncio.to_thread(cli, "connect", "--config", config,
                     "--sdk-pid", str(worker.pid), "--timeout-ms", "30000")
                 assert json.loads(reply)["result"]["state"] == "completed"
+                if lifecycle:
+                    first = await submit()
                 await wait_for(lambda: any("MODEL_VISIBLE_REPLACEMENT" in str(group) for group in requests))
                 assert marker.read_text() == "HERMES_TOOL_OK"
                 prior = len(requests)
                 (root / "fault").touch()
-                await submit()
+                last = await submit()
                 await wait_for(lambda: any("AW result withheld" in str(group) for group in requests[prior:]))
                 assert marker.read_text() == "HERMES_TOOL_OK" * 2
                 assert "HERMES_TOOL_OK" not in json.dumps(requests)
+                if lifecycle:
+                    def names(session):
+                        return [row["name"] for line in (root / "provider.jsonl").read_text().splitlines()
+                                if (row := json.loads(line))["session_id"] == session["session_id"]
+                                and row["name"] in ("session.start", "turn.stop", "session.end")]
+
+                    for session in (first, last):
+                        await wait_for(lambda: "turn.stop" in names(session))
+                        assert names(session) == ["session.start", "turn.stop"], names(session)
+                        await rpc("session.detach", session_id=session["session_id"],
+                                  subscription_id=session["subscription_id"], end_reason="cli_close")
+                        await wait_for(lambda: "session.end" in names(session))
+                        assert names(session) == ["session.start", "turn.stop", "session.end"]
         finally:
             (output / "model-requests.json").write_text(json.dumps(requests))
             if (root / "provider.jsonl").exists():

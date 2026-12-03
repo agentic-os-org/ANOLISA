@@ -25,7 +25,7 @@ def main(binary: Path, receipt: Path) -> None:
         aw,
         (
             packages["npm", "core"], packages["npm", "qoder"],
-            packages["npm", "pi"], packages["npm", "deepseek-harness"],
+            packages["npm", "pi"], packages["npm", "deepseek-harness"], packages["npm", "openclaw"],
         ),
     )
 
