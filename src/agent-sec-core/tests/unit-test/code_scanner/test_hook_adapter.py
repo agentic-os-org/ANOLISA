@@ -5,13 +5,12 @@ import sys
 from pathlib import Path
 
 import pytest  # noqa: F401  (used by pytest parametrize, keep for linting)
-from standalone_hook_test_loader import load_standalone_hook
-
 from agent_sec_cli.code_scanner.engine.code_extractor import (
     extract_inline_code,
     extract_inline_payloads,
 )
 from agent_sec_cli.code_scanner.models import Language
+from standalone_hook_test_loader import load_standalone_hook
 
 # Path to the standalone cosh hook script
 _COSH_HOOK = str(

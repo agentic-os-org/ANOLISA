@@ -1,7 +1,6 @@
 from unittest.mock import patch
 
 import pytest
-
 from agent_sec_cli.code_scanner.errors import (
     CodeScanError,
     ErrRegexCompile,
