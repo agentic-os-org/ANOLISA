@@ -10,6 +10,7 @@ mod json;
 mod search_results;
 mod tabular;
 mod terminal_cleanup;
+pub mod vcs;
 
 pub use browser_snapshot::{
     BrowserSnapshotCompressor, fold_advance, is_cdt_listing, is_pw_element_line, name_continues,
