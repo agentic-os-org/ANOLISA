@@ -177,8 +177,11 @@ class IdentityTests(StoreTestCase):
         assert same is not None
         self.assertEqual(same.generation_id, "g000001")
 
-        # Replace the directory (new inode) -> new generation.
-        shutil.rmtree(self.skill_dir)
+        # Replace the directory (new inode) -> new generation. Rename the old
+        # directory aside so its inode stays allocated; filesystems such as
+        # ext4 recycle freed inode numbers, which would otherwise keep the
+        # installation marker unchanged and the test flaky.
+        self.skill_dir.rename(self.skill_dir.with_name("demo-skill-retired"))
         self.skill_dir.mkdir()
         replaced = self.store.plan_identity(self.skill_dir, create=False)
         self.assertIsNone(replaced)
