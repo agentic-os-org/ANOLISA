@@ -236,6 +236,10 @@ pub struct ObservabilitySourceStats {
     pub retention_skipped: u64,
     /// Malformed observability `JSONL` records skipped during recovery.
     pub malformed_jsonl: u64,
+    /// Observability `SQLite` rows skipped because their epoch cannot be
+    /// stored and re-read as an `f64` (non-finite).
+    #[serde(default)]
+    pub malformed_sqlite: u64,
 }
 
 /// Run-wide counters.
@@ -271,6 +275,9 @@ pub struct ObservabilityTotals {
     pub retention_skipped: u64,
     /// Malformed observability `JSONL` records skipped during recovery.
     pub malformed_jsonl: u64,
+    /// Observability `SQLite` rows skipped for a non-finite epoch.
+    #[serde(default)]
+    pub malformed_sqlite: u64,
 }
 
 fn default_true() -> bool {
@@ -610,6 +617,32 @@ impl RunJournal {
     where
         F: FnOnce(&[RunRecord]) -> Result<(), crate::MigratorError>,
     {
+        let mut journal = Self::lock_with_preflight(path, run_id, preflight)?;
+        journal.start(started_at, destination, retention_days, sources)?;
+        Ok(journal)
+    }
+
+    /// Opens, locks and repairs the journal, then validates what it already
+    /// records, without writing this run's `begin` line.
+    ///
+    /// The caller owns the exclusive lock and may initialize the destination
+    /// stores in between: initializing never overwrites evidence, and a crash
+    /// or failure before [`Self::start`] leaves no `begin` record, so the
+    /// first apply stays recoverable. `start` must be called before any
+    /// business-row transaction.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the open/lock/repair failures of [`Self::begin`] and any
+    /// error from `preflight`.
+    pub fn lock_with_preflight<F>(
+        path: &Path,
+        run_id: &str,
+        preflight: F,
+    ) -> Result<Self, crate::MigratorError>
+    where
+        F: FnOnce(&[RunRecord]) -> Result<(), crate::MigratorError>,
+    {
         let journal_error = |reason: String| crate::MigratorError::Journal {
             path: path.display().to_string(),
             reason,
@@ -629,21 +662,39 @@ impl RunJournal {
         repair_tail(&mut file, path)?;
         let existing = read_bytes(&mut file).map_err(|err| journal_error(err.to_string()))?;
         preflight(&parse_records(&existing).map_err(journal_error)?)?;
-        let mut journal = Self {
+        Ok(Self {
             path: path.to_path_buf(),
             file,
             run_id: run_id.to_owned(),
             poisoned: false,
-        };
-        journal.write(&Line::Begin {
-            run_id: run_id.to_owned(),
+        })
+    }
+
+    /// Makes this run's `begin` line durable.
+    ///
+    /// Called after the destination stores are initialized and before the
+    /// first business-row transaction, so every committed batch has a
+    /// preceding record that can roll it back, while an interrupted
+    /// initialization leaves no misleading record behind.
+    ///
+    /// # Errors
+    ///
+    /// Propagates journal write failures.
+    pub fn start(
+        &mut self,
+        started_at: &str,
+        destination: &str,
+        retention_days: Option<u32>,
+        sources: Vec<RunSource>,
+    ) -> Result<(), crate::MigratorError> {
+        self.write(&Line::Begin {
+            run_id: self.run_id.clone(),
             started_at: started_at.to_owned(),
             destination: destination.to_owned(),
             retention_days,
             sources,
             transactional: true,
-        })?;
-        Ok(journal)
+        })
     }
 
     /// The id of the run this journal is recording.
@@ -675,6 +726,11 @@ impl RunJournal {
     /// Records observability rows a destination transaction is about to
     /// commit; see [`Self::security_batch`].
     ///
+    /// A non-finite epoch cannot round-trip: the writer would emit JSON
+    /// `null` while every reader expects an `f64`, making the whole journal
+    /// unloadable. Refusing here rolls the destination transaction back
+    /// instead of committing a row whose evidence cannot be read.
+    ///
     /// # Errors
     ///
     /// Propagates journal write failures, which the caller must treat as a
@@ -685,6 +741,12 @@ impl RunJournal {
     ) -> Result<(), crate::MigratorError> {
         if rows.is_empty() {
             return Ok(());
+        }
+        if rows.iter().any(|row| !row.observed_at_epoch.is_finite()) {
+            return Err(crate::MigratorError::Journal {
+                path: self.path.display().to_string(),
+                reason: "refusing to journal a non-finite observation epoch".to_owned(),
+            });
         }
         self.write(&Line::ObservabilityBatch {
             run_id: self.run_id.clone(),

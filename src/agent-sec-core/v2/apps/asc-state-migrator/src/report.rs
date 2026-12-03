@@ -262,12 +262,13 @@ pub fn render_apply(report: &ApplyReport) -> String {
             let _ = writeln!(
                 out,
                 "  observability: imported {}, already-present {}, cross-source {}, \
-                 retention-skipped {}, malformed-jsonl {}",
+                 retention-skipped {}, malformed-jsonl {}, malformed-sqlite {}",
                 observability.imported,
                 observability.duplicates_existing,
                 observability.duplicates_cross_source,
                 observability.retention_skipped,
-                observability.malformed_jsonl
+                observability.malformed_jsonl,
+                observability.malformed_sqlite
             );
         }
     }
@@ -286,12 +287,13 @@ pub fn render_apply(report: &ApplyReport) -> String {
     let _ = writeln!(
         out,
         "observability totals: imported {}, already-present {}, cross-source {}, \
-         retention-skipped {}, malformed-jsonl {}",
+         retention-skipped {}, malformed-jsonl {}, malformed-sqlite {}",
         totals.observability.imported,
         totals.observability.duplicates_existing,
         totals.observability.duplicates_cross_source,
         totals.observability.retention_skipped,
-        totals.observability.malformed_jsonl
+        totals.observability.malformed_jsonl,
+        totals.observability.malformed_sqlite
     );
     let _ = writeln!(out, "journal: {}", report.journal);
     for (dir, reason) in &report.rejected {

@@ -35,6 +35,10 @@ pub struct CommonArgs {
     /// Defaults to the daemon's own resolution (`AGENT_SEC_DATA_DIR` override,
     /// else `/var/log/agent-sec`), so the migrator and the daemon agree on one
     /// store without configuration.
+    ///
+    /// The file must be named `security-events.db`: its data directory's
+    /// `observability.db` is its single partner and shares the migrator's
+    /// journal and lock.
     #[arg(long, global = true)]
     pub destination: Option<PathBuf>,
 

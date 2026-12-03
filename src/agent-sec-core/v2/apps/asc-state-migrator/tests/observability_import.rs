@@ -2465,3 +2465,300 @@ fn reordered_metrics_members_are_one_event() {
         "a rerun also sees one event"
     );
 }
+
+/// The `begin` line is written only after both stores are initialized, so a
+/// failure between them leaves no run record and the first apply is simply
+/// retried instead of being refused as a lost provenance generation.
+#[test]
+fn an_initialization_failure_leaves_the_first_apply_recoverable() {
+    let home = tempfile::tempdir().unwrap();
+    let destination = home.path().join("dest/security-events.db");
+    fs::create_dir_all(destination.parent().unwrap()).unwrap();
+    let observability_destination = home.path().join("dest/observability.db");
+    // A directory where the observability store must be a database makes the
+    // second store fail after the first one is already initialized.
+    fs::create_dir_all(&observability_destination).unwrap();
+
+    let now = current_epoch();
+    let source = home.path().join("a/.agent-sec-core");
+    seed_observability_source(
+        &source,
+        1001,
+        &[(
+            "before_agent_run",
+            now,
+            "s-1",
+            "r-1",
+            "{\"user_input\":\"x\"}",
+            None,
+        )],
+        "",
+        true,
+    );
+    let options = discovery_for(&destination, std::slice::from_ref(&source));
+    let journal_path = journal::journal_path(&destination);
+
+    import::apply(
+        &scan_all(&options),
+        &[],
+        &destination,
+        &apply_options(Some(30), Some(7), false),
+    )
+    .expect_err("the observability store cannot open");
+    assert!(
+        journal::load(&journal_path).unwrap().is_empty(),
+        "a run that never reached its stores must not claim to have begun"
+    );
+
+    fs::remove_dir(&observability_destination).unwrap();
+    let report = import::apply(
+        &scan_all(&options),
+        &[],
+        &destination,
+        &apply_options(Some(30), Some(7), false),
+    )
+    .expect("the retried first apply initializes both stores");
+    assert_eq!(report.totals.imported, 1);
+    assert_eq!(report.totals.observability.imported, 1);
+    assert_eq!(journal::load(&journal_path).unwrap().len(), 1);
+}
+
+/// The v2 writer repairs a lost business table with `CREATE TABLE IF NOT
+/// EXISTS`, which leaves the independent provenance table behind but drops
+/// the triggers binding it. A rebuilt table invalidates the recorded ids, so
+/// rollback must refuse instead of deleting a live row that reused an id.
+#[test]
+fn a_rebuilt_business_table_invalidates_the_recorded_ownership() {
+    let home = tempfile::tempdir().unwrap();
+    let destination = home.path().join("dest/security-events.db");
+    fs::create_dir_all(destination.parent().unwrap()).unwrap();
+    let observability_destination = home.path().join("dest/observability.db");
+
+    let now = current_epoch();
+    let source = home.path().join("a/.agent-sec-core");
+    seed_observability_source(
+        &source,
+        1001,
+        &[(
+            "before_agent_run",
+            now,
+            "s-1",
+            "r-1",
+            "{\"user_input\":\"x\"}",
+            None,
+        )],
+        "",
+        true,
+    );
+    let options = discovery_for(&destination, std::slice::from_ref(&source));
+    let first = import::apply(
+        &scan_all(&options),
+        &[],
+        &destination,
+        &apply_options(Some(30), Some(7), false),
+    )
+    .unwrap();
+    assert_eq!(first.totals.imported, 1);
+
+    // Rebuild the business table the way schema convergence does: the table
+    // comes back, its triggers do not, and the provenance table survives.
+    let conn = Connection::open(&destination).unwrap();
+    let schema: String = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'security_events'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    conn.execute_batch("DROP TABLE security_events").unwrap();
+    conn.execute_batch(&schema).unwrap();
+    let trigger_present: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'trigger' \
+             AND name = 'migrator_event_inserts_expire_delete')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        !trigger_present,
+        "rebuilding the table is what removes the trigger that preflight relies on"
+    );
+    let mut replacement = SecurityEvent::new("sandbox_prehook", "exec", serde_json::Map::new());
+    replacement.event_id = "e1".to_owned();
+    replacement.timestamp = iso_of(now);
+    replacement.pid = 4242;
+    replacement.uid = fixture_uid(1001);
+    assert!(
+        SecurityEventRepository
+            .insert_or_raise(&conn, &replacement)
+            .unwrap(),
+        "the live writer reuses the rebuilt table"
+    );
+    drop(conn);
+
+    let err = import::rollback(&destination, Some(&first.run_id), false)
+        .expect_err("a rebuilt table no longer proves which rows the run inserted");
+    assert!(err.to_string().contains("trigger"), "{err}");
+    assert_eq!(
+        sqlite_count(&destination, "security_events"),
+        1,
+        "the live row survives the refused rollback"
+    );
+    assert_eq!(
+        sqlite_count(&observability_destination, "observability_events"),
+        1
+    );
+    assert!(
+        !journal::load(&journal::journal_path(&destination)).unwrap()[0].rolled_back,
+        "a refused rollback must not mark the run"
+    );
+}
+
+/// A second security database name in the same directory would share
+/// `observability.db` and its provenance while getting a separate journal and
+/// lock. The contract is one pair per directory, so the name is rejected.
+#[test]
+fn a_second_security_database_name_in_the_data_directory_is_rejected() {
+    let home = tempfile::tempdir().unwrap();
+    let destination = home.path().join("dest/security-events.db");
+    fs::create_dir_all(destination.parent().unwrap()).unwrap();
+
+    let now = current_epoch();
+    let source = home.path().join("a/.agent-sec-core");
+    seed_observability_source(
+        &source,
+        1001,
+        &[(
+            "before_agent_run",
+            now,
+            "s-1",
+            "r-1",
+            "{\"user_input\":\"x\"}",
+            None,
+        )],
+        "",
+        true,
+    );
+    let options = discovery_for(&destination, std::slice::from_ref(&source));
+    import::apply(
+        &scan_all(&options),
+        &[],
+        &destination,
+        &apply_options(Some(30), Some(7), false),
+    )
+    .unwrap();
+
+    let conflicting = home.path().join("dest/agent-sec.db");
+    let err = import::apply(
+        &scan_all(&options),
+        &[],
+        &conflicting,
+        &apply_options(Some(30), Some(7), false),
+    )
+    .expect_err("a second security database name shares observability.db");
+    assert!(err.to_string().contains("security-events.db"), "{err}");
+    assert!(
+        !conflicting.exists(),
+        "the rejected destination must not be created"
+    );
+    assert!(!journal::journal_path(&conflicting).exists());
+    assert!(
+        import::rollback(&conflicting, None, true).is_err(),
+        "rollback follows the same destination contract"
+    );
+}
+
+/// A non-finite epoch passes the retention comparison and would serialize as
+/// JSON `null`, making the whole journal unloadable. It is malformed input and
+/// must be skipped before insertion, leaving earlier evidence readable.
+#[test]
+fn a_non_finite_observability_epoch_is_rejected_before_journaling() {
+    let home = tempfile::tempdir().unwrap();
+    let destination = home.path().join("dest/security-events.db");
+    fs::create_dir_all(destination.parent().unwrap()).unwrap();
+    let observability_destination = home.path().join("dest/observability.db");
+
+    let now = current_epoch();
+    let source = home.path().join("a/.agent-sec-core");
+    seed_observability_source(&source, 1001, &[], "", false);
+    let source_db = source.join("observability.db");
+    {
+        let conn = Connection::open(&source_db).unwrap();
+        conn.execute(
+            "INSERT INTO observability_events (hook, observed_at, observed_at_epoch, \
+             session_id, run_id, metrics_json, metadata_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            rusqlite::params![
+                "before_agent_run",
+                obs_iso_of(now),
+                f64::INFINITY,
+                "s-1",
+                "r-1",
+                "{\"user_input\":\"x\"}",
+                metadata_of("s-1", "r-1"),
+            ],
+        )
+        .unwrap();
+    }
+    make_old(&source_db);
+
+    let options = discovery_for(&destination, std::slice::from_ref(&source));
+    let report = import::apply(
+        &scan_all(&options),
+        &[],
+        &destination,
+        &apply_options(Some(30), Some(7), false),
+    )
+    .expect("malformed input is reported, not fatal");
+    assert_eq!(report.totals.observability.imported, 0);
+    assert_eq!(report.totals.observability.malformed_sqlite, 1);
+    assert_eq!(
+        sqlite_count(&observability_destination, "observability_events"),
+        0
+    );
+
+    let journal_path = journal::journal_path(&destination);
+    let records = journal::load(&journal_path).expect("the journal stays readable");
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].observability_inserts, Vec::new());
+    import::verify(&destination, None).expect("verification can read the run");
+    import::rollback(&destination, Some(&report.run_id), false)
+        .expect("rollback reaches an empty run");
+}
+
+/// A recovery line with a repeated member has no single meaning; it is
+/// rejected as malformed instead of falling back to a typed re-serialization
+/// that could change the record or lose precision.
+#[test]
+fn an_ambiguous_recovery_record_is_malformed_not_guessed() {
+    let home = tempfile::tempdir().unwrap();
+    let destination = home.path().join("dest/security-events.db");
+    fs::create_dir_all(destination.parent().unwrap()).unwrap();
+    let observability_destination = home.path().join("dest/observability.db");
+
+    let now = current_epoch();
+    let source = home.path().join("a/.agent-sec-core");
+    let jsonl = format!(
+        "{{\"hook\":\"before_agent_run\",\"observedAt\":\"{}\",\"metadata\":\
+         {{\"sessionId\":\"s-1\",\"runId\":\"r-1\"}},\"metrics\":{{\"user_input\":\"a\",\
+         \"user_input\":\"b\"}}}}\n",
+        iso_of(now),
+    );
+    seed_observability_source(&source, 1001, &[], &jsonl, false);
+
+    let options = discovery_for(&destination, std::slice::from_ref(&source));
+    let report = import::apply(
+        &scan_all(&options),
+        &[],
+        &destination,
+        &apply_options(Some(30), Some(7), true),
+    )
+    .unwrap();
+    assert_eq!(report.totals.observability.imported, 0);
+    assert_eq!(report.totals.observability.malformed_jsonl, 1);
+    assert_eq!(
+        sqlite_count(&observability_destination, "observability_events"),
+        0
+    );
+    journal::load(&journal::journal_path(&destination)).expect("the journal stays readable");
+}

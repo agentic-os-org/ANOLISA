@@ -97,12 +97,19 @@ impl OwnerMap {
                 .trim()
                 .parse()
                 .map_err(|_| format!("--map-owner uid must be numeric, got '{spec}'"))?;
-            let meta = fs::symlink_metadata(&dir)
-                .map_err(|err| format!("--map-owner cannot stat '{}': {err}", dir.display()))?;
+            // The key is the canonical spelling, so a source named through an
+            // equivalent spelling (relative, `..`, `.`) still finds its
+            // mapping, and a replaced directory is detected instead of
+            // silently falling back to the filesystem uid.
+            let canonical = fs::canonicalize(&dir)
+                .map_err(|err| format!("--map-owner cannot resolve '{}': {err}", dir.display()))?;
+            let target = fs::metadata(&canonical).map_err(|err| {
+                format!("--map-owner cannot stat '{}': {err}", canonical.display())
+            })?;
             let mapping = OwnerMapping {
                 uid,
-                dev: meta.dev(),
-                ino: meta.ino(),
+                dev: target.dev(),
+                ino: target.ino(),
             };
             for existing in entries.values() {
                 if existing.dev == mapping.dev
@@ -115,7 +122,7 @@ impl OwnerMap {
                     ));
                 }
             }
-            entries.insert(dir, mapping);
+            entries.insert(canonical, mapping);
         }
         Ok(Self { entries })
     }
@@ -142,7 +149,13 @@ impl OwnerMap {
             }
             matched = Some(mapping.uid);
         }
-        if let Some(mapping) = self.entries.get(dir)
+        // A mapping is bound to the canonical directory it named at parse
+        // time, not to a spelling: an equivalent spelling of a replaced
+        // directory still finds its entry and is rejected instead of
+        // silently defaulting to the filesystem uid.
+        let canonical = fs::canonicalize(dir)
+            .map_err(|err| format!("cannot resolve '{}' for --map-owner: {err}", dir.display()))?;
+        if let Some(mapping) = self.entries.get(&canonical)
             && (mapping.dev != dev || mapping.ino != ino)
         {
             return Err(
@@ -472,5 +485,28 @@ mod tests {
         )
         .expect_err("symlink must be rejected");
         assert!(err.contains("symlink"));
+    }
+
+    /// Mappings are bound to the canonical directory, so a replaced mapped
+    /// directory is still caught when the source is named through an
+    /// equivalent spelling (`./`, `..`) instead of the exact mapped text.
+    #[test]
+    fn a_replaced_mapping_is_rejected_through_an_equivalent_spelling() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("mapped");
+        fs::create_dir_all(&dir).unwrap();
+        let mapped_spelling = temp.path().join(".").join("mapped");
+        let map =
+            OwnerMap::parse(&[format!("{}=1001", mapped_spelling.display())]).expect("owner map");
+
+        let replacement = temp.path().join("replacement");
+        fs::create_dir_all(&replacement).unwrap();
+        fs::remove_dir(&dir).unwrap();
+        fs::rename(&replacement, &dir).unwrap();
+
+        let source_spelling = dir.join(".");
+        let err = classify(&source_spelling, &SourceOrigin::Explicit, &map)
+            .expect_err("a replaced mapped directory must not default to the uid");
+        assert!(err.contains("changed identity"), "{err}");
     }
 }

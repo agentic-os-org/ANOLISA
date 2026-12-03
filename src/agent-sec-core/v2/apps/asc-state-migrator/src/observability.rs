@@ -190,6 +190,24 @@ pub fn ensure_triggers(conn: &Connection) -> Result<(), KernelError> {
     Ok(())
 }
 
+const TRIGGER_NAMES: [&str; 2] = [
+    "migrator_observability_inserts_expire_delete",
+    "migrator_observability_inserts_expire_update",
+];
+
+/// Returns whether every provenance-expiry trigger is installed.
+///
+/// A business-table rebuild drops these triggers with the old table; preflight
+/// uses their absence as the witness that journaled row ids can no longer be
+/// trusted.
+///
+/// # Errors
+///
+/// Propagates `rusqlite` failures.
+pub fn triggers_exist(conn: &Connection) -> Result<bool, KernelError> {
+    crate::import::triggers_exist(conn, &TRIGGER_NAMES)
+}
+
 /// Returns whether the observability provenance table exists.
 ///
 /// # Errors
@@ -598,11 +616,18 @@ fn write_number(bytes: &[u8], position: &mut usize, out: &mut String) -> Option<
 /// allowlisted members from the original text, canonicalizing only their
 /// values and emitting them in the hook's declaration order — the order
 /// `HookMetrics` serializes, so the JSONL-recovered row matches the row the
-/// V1 `SQLite` writer stored. A repeated metric key is rejected (`None`) so
-/// the typed serialization is used instead of guessing.
-fn raw_metrics_json(line: &str, record: &ObservabilityRecord) -> Option<String> {
+/// V1 `SQLite` writer stored.
+///
+/// A repeated member name (at the top level or inside `metrics`) is rejected
+/// as an error instead of falling back to typed serialization: picking one
+/// value could change the record's meaning or lose numeric precision.
+/// `Ok(None)` means the line carries no usable `metrics` member and the typed
+/// serialization is the only representation available.
+fn raw_metrics_json(line: &str, record: &ObservabilityRecord) -> Result<Option<String>, String> {
     let top = object_members(line)?;
-    let (_, metrics) = top.into_iter().find(|(key, _)| key == "metrics")?;
+    let Some((_, metrics)) = top.into_iter().find(|(key, _)| key == "metrics") else {
+        return Ok(None);
+    };
     let allowed = record.hook().metric_names();
     let mut kept: Vec<(String, String)> = Vec::new();
     for (key, raw_value) in object_members(metrics)? {
@@ -610,16 +635,18 @@ fn raw_metrics_json(line: &str, record: &ObservabilityRecord) -> Option<String> 
             continue;
         }
         if kept.iter().any(|(seen, _)| *seen == key) {
-            return None;
+            return Err(format!("repeats metrics member '{key}'"));
         }
         let bytes = raw_value.as_bytes();
         let mut position = 0;
         let mut value = String::new();
         skip_whitespace(bytes, &mut position);
-        write_value(bytes, &mut position, &mut value)?;
+        if write_value(bytes, &mut position, &mut value).is_none() {
+            return Ok(None);
+        }
         skip_whitespace(bytes, &mut position);
         if position != bytes.len() {
-            return None;
+            return Ok(None);
         }
         kept.push((key, value));
     }
@@ -629,44 +656,57 @@ fn raw_metrics_json(line: &str, record: &ObservabilityRecord) -> Option<String> 
         if index > 0 {
             out.push(',');
         }
-        out.push_str(&serde_json::to_string(key).ok()?);
+        out.push_str(&serde_json::to_string(key).expect("metric names are valid strings"));
         out.push(':');
         out.push_str(value);
     }
     out.push('}');
-    Some(out)
+    Ok(Some(out))
 }
 
 /// Splits one complete JSON object into decoded keys and raw value slices.
-fn object_members(text: &str) -> Option<Vec<(String, &str)>> {
+///
+/// A repeated member name is rejected: it has no single meaning, and choosing
+/// one of its values could change the record or lose numeric precision.
+fn object_members(text: &str) -> Result<Vec<(String, &str)>, String> {
     let bytes = text.as_bytes();
     let mut position = 0;
     skip_whitespace(bytes, &mut position);
     if bytes.get(position) != Some(&b'{') {
-        return None;
+        return Err("is not a JSON object".to_owned());
     }
     position += 1;
     skip_whitespace(bytes, &mut position);
-    let mut members = Vec::new();
+    let mut members: Vec<(String, &str)> = Vec::new();
     if bytes.get(position) == Some(&b'}') {
         position += 1;
         skip_whitespace(bytes, &mut position);
-        return (position == bytes.len()).then_some(members);
+        return if position == bytes.len() {
+            Ok(members)
+        } else {
+            Err("trails the object".to_owned())
+        };
     }
     loop {
         skip_whitespace(bytes, &mut position);
         let key_start = position;
         let mut ignored = String::new();
-        write_string(bytes, &mut position, &mut ignored)?;
-        let key: String = serde_json::from_str(&text[key_start..position]).ok()?;
+        write_string(bytes, &mut position, &mut ignored)
+            .ok_or_else(|| "has a malformed member name".to_owned())?;
+        let key: String = serde_json::from_str(&text[key_start..position])
+            .map_err(|_| "has a malformed member name".to_owned())?;
+        if members.iter().any(|(seen, _)| *seen == key) {
+            return Err(format!("repeats object member '{key}'"));
+        }
         skip_whitespace(bytes, &mut position);
         if bytes.get(position) != Some(&b':') {
-            return None;
+            return Err("has a member without a value".to_owned());
         }
         position += 1;
         skip_whitespace(bytes, &mut position);
         let value_start = position;
-        write_value(bytes, &mut position, &mut ignored)?;
+        write_value(bytes, &mut position, &mut ignored)
+            .ok_or_else(|| "has a member with an unsupported value".to_owned())?;
         members.push((key, &text[value_start..position]));
         skip_whitespace(bytes, &mut position);
         match bytes.get(position) {
@@ -675,11 +715,15 @@ fn object_members(text: &str) -> Option<Vec<(String, &str)>> {
                 position += 1;
                 break;
             }
-            _ => return None,
+            _ => return Err("is not a complete JSON object".to_owned()),
         }
     }
     skip_whitespace(bytes, &mut position);
-    (position == bytes.len()).then_some(members)
+    if position == bytes.len() {
+        Ok(members)
+    } else {
+        Err("trails the object".to_owned())
+    }
 }
 
 /// Converts a recovered `JSONL` record into the row form the importer writes.
@@ -697,11 +741,12 @@ fn row_of_record(
     line: &str,
 ) -> Result<ObservabilitySourceRow, String> {
     let metrics_json = match raw_metrics_json(line, record) {
-        Some(metrics) => metrics,
-        None => record
+        Ok(Some(metrics)) => metrics,
+        Ok(None) => record
             .metrics()
             .to_json_string()
             .map_err(|err| format!("metrics must be an object: {err}"))?,
+        Err(reason) => return Err(format!("recovery record {reason}")),
     };
     let metadata_json = record
         .metadata()
@@ -838,6 +883,14 @@ impl<'a> ObservabilityImport<'a> {
 
             let mut survivors: Vec<&ObservabilitySourceRow> = Vec::new();
             for (_, row) in &batch {
+                // A non-finite epoch can pass the retention comparison and
+                // would serialize as JSON `null` in the batch evidence, so
+                // the whole journal would stop loading. Reject it as
+                // malformed input before anything is inserted.
+                if !row.observed_at_epoch.is_finite() {
+                    stats.malformed_sqlite += 1;
+                    continue;
+                }
                 if let Some(cutoff) = self.cutoff
                     && row.observed_at_epoch < cutoff
                 {
@@ -909,6 +962,10 @@ impl<'a> ObservabilityImport<'a> {
                 stats.malformed_jsonl += 1;
                 return;
             };
+            if !row.observed_at_epoch.is_finite() {
+                stats.malformed_sqlite += 1;
+                return;
+            }
             if let Some(cutoff) = self.cutoff
                 && row.observed_at_epoch < cutoff
             {
@@ -1198,7 +1255,7 @@ mod tests {
         );
         let value: serde_json::Value = serde_json::from_str(line).unwrap();
         let record = ObservabilityRecord::from_json_value(&value).unwrap();
-        let metrics = raw_metrics_json(line, &record).unwrap();
+        let metrics = raw_metrics_json(line, &record).unwrap().unwrap();
         assert_eq!(
             metrics,
             r#"{"user_input":18446744073709551616,"model_id":"m"}"#
@@ -1214,6 +1271,8 @@ mod tests {
         );
         let value: serde_json::Value = serde_json::from_str(line).unwrap();
         let record = ObservabilityRecord::from_json_value(&value).unwrap();
-        assert!(raw_metrics_json(line, &record).is_none());
+        let err = raw_metrics_json(line, &record)
+            .expect_err("a repeated metric key is ambiguous, not a fallback");
+        assert!(!err.is_empty(), "the reason is reported: {err}");
     }
 }

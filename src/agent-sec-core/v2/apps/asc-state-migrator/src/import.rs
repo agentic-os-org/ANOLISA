@@ -44,6 +44,30 @@ pub const INSERT_SQL: &str = "INSERT INTO security_events (event_id, event_type,
 /// `WITHOUT ROWID` because `event_id` is the whole key.
 pub const EVENT_PROVENANCE_TABLE: &str = "migrator_event_inserts";
 
+/// The only destination filename the migration contract supports.
+///
+/// One `security-events.db` per data directory, paired with the single
+/// `observability.db` beside it. A second security database name in the same
+/// directory would share that observability store and its provenance while
+/// getting its own journal and lock, so a rollback could not tell its rows
+/// apart from the other journal's.
+const CANONICAL_SECURITY_DB_NAME: &str = "security-events.db";
+
+/// Rejects a destination that is not the data directory's canonical store.
+fn require_canonical_destination(destination: &Path) -> Result<(), crate::MigratorError> {
+    if destination.file_name().and_then(|name| name.to_str()) == Some(CANONICAL_SECURITY_DB_NAME) {
+        return Ok(());
+    }
+    Err(crate::MigratorError::DestinationUnusable {
+        path: destination.display().to_string(),
+        reason: format!(
+            "the destination must be the data directory's {CANONICAL_SECURITY_DB_NAME}; every \
+             migrator run there shares the observability.db beside it, so a differently named \
+             security database would share that provenance without sharing its journal"
+        ),
+    })
+}
+
 /// Triggers that expire provenance with its business row.
 ///
 /// The v2 repositories prune by plain `DELETE` (`RecordRepository::prune`), and
@@ -105,6 +129,46 @@ pub fn provenance_table_exists(conn: &Connection, table: &str) -> Result<bool, K
         [table],
         |row| row.get(0),
     )?)
+}
+
+/// The triggers that bind the security-event provenance table to its rows.
+const EVENT_TRIGGER_NAMES: [&str; 2] = [
+    "migrator_event_inserts_expire_delete",
+    "migrator_event_inserts_expire_update",
+];
+
+/// Returns whether every provenance-expiry trigger is installed.
+///
+/// A business-table rebuild (`DROP`/`CREATE`, which is how the v2 writer
+/// repairs a lost table) drops these triggers with the old table. Their
+/// absence is the generation witness that the rows a journal names may no
+/// longer be the rows this run inserted, so preflight refuses instead of
+/// reinstalling them over stale markers.
+///
+/// # Errors
+///
+/// Propagates `rusqlite` failures.
+pub fn event_triggers_exist(conn: &Connection) -> Result<bool, KernelError> {
+    triggers_exist(conn, &EVENT_TRIGGER_NAMES)
+}
+
+/// Returns whether all named triggers are present in this database.
+///
+/// # Errors
+///
+/// Propagates `rusqlite` failures.
+pub(crate) fn triggers_exist(conn: &Connection, names: &[&str]) -> Result<bool, KernelError> {
+    for name in names {
+        let present: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = ?1)",
+            [name],
+            |row| row.get(0),
+        )?;
+        if !present {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Records that the current transaction inserted (or re-took) one event row.
@@ -171,6 +235,7 @@ pub fn resolve_destination(explicit: Option<&Path>) -> Result<PathBuf, crate::Mi
                     reason: "destination must be an absolute path".to_owned(),
                 });
             }
+            require_canonical_destination(path)?;
             Ok(path.to_path_buf())
         }
         None => Ok(daemon_security_event_paths_readonly()?.1),
@@ -259,17 +324,29 @@ fn preflight_destination(
     let event_provenance = required(store.with_connection(true, |conn| {
         provenance_table_exists(conn, EVENT_PROVENANCE_TABLE)
     })?)?;
+    let event_triggers = required(store.with_connection(true, event_triggers_exist)?)?;
     let observability_destination = crate::observability::destination_for(destination);
     let observability_store =
         crate::observability::open_destination_readonly(&observability_destination)?;
     let observability_provenance = required(
         observability_store.with_connection(true, crate::observability::provenance_exists)?,
     )?;
+    let observability_triggers =
+        required(observability_store.with_connection(true, crate::observability::triggers_exist)?)?;
     if !event_provenance || !observability_provenance {
         return Err(crate::MigratorError::DestinationUnusable {
             path: destination.display().to_string(),
             reason: "the journal records an unrolled-back migration run but the provenance \
                      table that proves its rows is missing; refusing to recreate it"
+                .to_owned(),
+        });
+    }
+    if !event_triggers || !observability_triggers {
+        return Err(crate::MigratorError::DestinationUnusable {
+            path: destination.display().to_string(),
+            reason: "the journal records an unrolled-back migration run but a provenance \
+                     trigger is missing; the business table was rebuilt without its \
+                     ownership binding, so the recorded ids can no longer be proved"
                 .to_owned(),
         });
     }
@@ -391,6 +468,7 @@ pub fn apply(
     if scans.is_empty() {
         return Err(crate::MigratorError::NoSources);
     }
+    require_canonical_destination(destination)?;
 
     let started_at = asc_security_events::timestamp::now_iso();
     let run_id = uuid::Uuid::new_v4().to_string();
@@ -402,19 +480,17 @@ pub fn apply(
     // The journal lock is taken and the earlier evidence is checked before
     // any destination store is opened: the preflight must see the provenance
     // state the earlier runs left, and it must not initialize (and thereby
-    // recreate) a missing table. The `begin` line is durable before the first
-    // destination write, so a crash from here on leaves a run whose committed
-    // batches can be rolled back precisely.
-    let mut run_journal = RunJournal::begin_with_preflight(
-        &journal_path,
-        &run_id,
-        &started_at,
-        &destination.display().to_string(),
-        options.retention_days,
-        scans.iter().map(source_evidence).collect(),
-        |records| preflight_destination(destination, records),
-    )?;
+    // recreate) a missing table.
+    let mut run_journal = RunJournal::lock_with_preflight(&journal_path, &run_id, |records| {
+        preflight_destination(destination, records)
+    })?;
 
+    // Initialize both stores while the journal is locked but before this
+    // run's `begin` line: an interrupted or failed first initialization then
+    // leaves no record that claims the stores existed, so the next apply
+    // simply initializes again. The `begin` line below is durable before any
+    // business-row transaction, so a crash after this point still leaves a
+    // run whose committed batches can be rolled back precisely.
     let store = open_destination(destination)?;
     let observability_destination = crate::observability::destination_for(destination);
     let observability_store = crate::observability::open_destination(&observability_destination)?;
@@ -422,6 +498,12 @@ pub fn apply(
     // relies on; they exist before the first row is inserted.
     required(store.with_connection(true, ensure_event_provenance)?)?;
     required(observability_store.with_connection(true, crate::observability::ensure_provenance)?)?;
+    run_journal.start(
+        &started_at,
+        &destination.display().to_string(),
+        options.retention_days,
+        scans.iter().map(source_evidence).collect(),
+    )?;
 
     let mut state = RunState::default();
     let mut run_sources = Vec::with_capacity(scans.len());
@@ -451,6 +533,7 @@ pub fn apply(
                 acc.observability.duplicates_cross_source += observability.duplicates_cross_source;
                 acc.observability.retention_skipped += observability.retention_skipped;
                 acc.observability.malformed_jsonl += observability.malformed_jsonl;
+                acc.observability.malformed_sqlite += observability.malformed_sqlite;
             }
             acc
         });
@@ -941,6 +1024,7 @@ pub fn verify(
     destination: &Path,
     run_id: Option<&str>,
 ) -> Result<VerifyReport, crate::MigratorError> {
+    require_canonical_destination(destination)?;
     let journal_path = journal::journal_path(destination);
     // Serialize against an in-flight apply: reading the journal while a batch
     // line is being appended would otherwise see a half-told provenance story.
@@ -1172,6 +1256,7 @@ pub fn rollback(
             reason: "pass --run-id or --all".to_owned(),
         });
     }
+    require_canonical_destination(destination)?;
     let journal_path = journal::journal_path(destination);
     // The write lock covers the whole delete-and-mark sequence: a concurrent
     // apply cannot journal new batches while their rows are being removed.
