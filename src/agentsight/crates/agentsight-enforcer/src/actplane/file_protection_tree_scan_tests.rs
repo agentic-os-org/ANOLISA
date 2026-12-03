@@ -140,6 +140,111 @@ fn exclusions_exempt_hard_linked_entries_with_their_scope() {
 }
 
 #[test]
+fn write_preflight_uses_held_target_not_enforcer_paths_and_honors_alias_exclusions() {
+    use super::super::{file_protection_resolver::open_held, preexisting_maps};
+    use std::os::fd::AsRawFd;
+
+    let fixture = Fixture::new();
+    fs::create_dir_all(fixture.tree().join("cache")).unwrap();
+    fs::write(fixture.tree().join("cache/public"), vec![0; 4096]).unwrap();
+    fs::write(fixture.tree().join("nested/deeper/secret"), vec![0; 4096]).unwrap();
+    fs::hard_link(
+        fixture.tree().join("nested/deeper/secret"),
+        fixture.root.join("outside/alias"),
+    )
+    .unwrap();
+    let root = fs::File::open(&fixture.root).unwrap();
+    let held = open_held(&root, "/tree").unwrap();
+    let mut target = fixture.target(vec![]);
+    // 目标根不同于当前进程的根：这个路径在 enforcer 视图中不存在。
+    target.path = "/tree".into();
+    target.read = false;
+    target.ordinary_write = true;
+    target.exclusions = vec![NormalizedFileProtectionExclusion {
+        path: "/tree/cache".into(),
+        kind: FileProtectionExclusionKind::DirectorySubtree,
+    }];
+    let entries = preexisting_maps::structured_write_entries(&target, &held).unwrap();
+    let pid = std::process::id() as i32;
+    let excluded = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(fixture.tree().join("cache/public"))
+        .unwrap();
+    preexisting_maps::reject_preexisting_write_access(pid, &entries).unwrap();
+    let alias = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(fixture.root.join("outside/alias"))
+        .unwrap();
+    assert!(matches!(
+        preexisting_maps::reject_preexisting_write_access(pid, &entries),
+        Err(BackendError::PreexistingWritableFd { .. })
+    ));
+    // SAFETY: 映射有效文件的一页；关闭 fd 后仍须由映射预检发现，并在返回前解除映射。
+    let mapping = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            4096,
+            libc::PROT_READ,
+            libc::MAP_SHARED,
+            alias.as_raw_fd(),
+            0,
+        )
+    };
+    assert_ne!(mapping, libc::MAP_FAILED);
+    drop(alias);
+    let result = preexisting_maps::reject_preexisting_write_access(pid, &entries);
+    unsafe {
+        libc::munmap(mapping, 4096);
+    }
+    assert!(matches!(
+        result,
+        Err(BackendError::PreexistingWritableMap { .. })
+    ));
+    drop(excluded);
+    preexisting_maps::reject_preexisting_write_access(pid, &entries).unwrap();
+}
+
+#[test]
+fn exact_write_preflight_distinguishes_same_path_in_two_roots() {
+    use super::super::{file_protection_resolver::open_held, preexisting_maps};
+    let fixture = Fixture::new();
+    let other = Fixture::new();
+    let mut target = fixture.target(vec![]);
+    target.path = "/tree/nested/deeper/secret".into();
+    target.kind = FileProtectionTargetKind::ExactFile;
+    target.read = false;
+    target.ordinary_write = true;
+    let root = fs::File::open(&fixture.root).unwrap();
+    let held = open_held(&root, &target.path).unwrap();
+    let entries = preexisting_maps::structured_write_entries(&target, &held).unwrap();
+    let pid = std::process::id() as i32;
+    let unrelated = fs::OpenOptions::new()
+        .write(true)
+        .open(other.tree().join("nested/deeper/secret"))
+        .unwrap();
+    preexisting_maps::reject_preexisting_write_access(pid, &entries).unwrap();
+    let protected = fs::OpenOptions::new()
+        .write(true)
+        .open(fixture.tree().join("nested/deeper/secret"))
+        .unwrap();
+    assert!(matches!(
+        preexisting_maps::reject_preexisting_write_access(pid, &entries),
+        Err(BackendError::PreexistingWritableFd { .. })
+    ));
+    drop(protected);
+    preexisting_maps::reject_preexisting_write_access(pid, &entries).unwrap();
+    drop(unrelated);
+    target.ordinary_write = false;
+    assert!(
+        preexisting_maps::structured_write_entries(&target, &held)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
 fn oversized_tree_fails_closed() {
     let fixture = Fixture::new();
     let error = scan(&fixture.target(vec![]), &fixture.tree(), 2)
