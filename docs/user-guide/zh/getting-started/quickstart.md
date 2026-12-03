@@ -9,6 +9,11 @@ AW Preview 包的安装步骤见[安装 AW](../aw/installation.md)。
 
 ## 安装 CLI
 
+下面的 Bash 安装命令适用于 Linux 和 macOS。Windows x64 用户请跳过它，
+直接运行 `npm install -g anolisa-tokenless` 安装 Tokenless。
+参见[千问办公本地模式](../tokenless/framework-integration.md#千问办公windows-x64-本地模式)或
+[Windows 构建说明](../../../developer-guide/zh/tokenless/windows.md#在-windows-上构建和测试)。
+
 ```bash
 curl -fsSL https://get.agentic-os.sh | bash
 export PATH="$HOME/.local/bin:$PATH"
@@ -20,11 +25,6 @@ export PATH="$HOME/.local/bin:$PATH"
 ## 选择第一个目标
 
 ### 减少 Agent Token 开销
-
-Windows x64 用户可以构建 Tokenless 原生 npm 包，并接入
-[千问办公本地模式](../tokenless/framework-integration.md#千问办公windows-x64-本地模式)。
-参见 [Windows 构建说明](../../../developer-guide/zh/tokenless/windows.md#在-windows-上构建和测试)，这些软件包尚未发布。
-上面的 anolisa CLI 安装方式适用于 Linux/macOS。
 
 安装 Tokenless，将它接入 Codex、Claude Code、Qoder、OpenClaw、Hermes、
 Qwen Code 或 cosh-ng，然后确认一条压缩前后的 Token 记录。
