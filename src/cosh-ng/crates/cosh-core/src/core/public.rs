@@ -45,6 +45,7 @@ pub(crate) struct PublicHeadlessRuntime {
     pub(super) terminal: Option<PublicTerminalReason>,
     pub(super) cleanup_failure: Arc<AtomicBool>,
     pub(super) mcp_enabled: bool,
+    pub(super) retain_command_output: bool,
     pub(super) progress: Option<Progress>,
     skill_context: String,
     policies: Vec<LoadedPolicy>,
@@ -58,6 +59,7 @@ impl PublicHeadlessRuntime {
             terminal: None,
             cleanup_failure: Arc::new(AtomicBool::new(false)),
             mcp_enabled: false,
+            retain_command_output: false,
             progress: None,
             skill_context: String::new(),
             policies,
@@ -74,6 +76,10 @@ impl PublicHeadlessRuntime {
 
     pub(crate) fn enable_mcp(&mut self) {
         self.mcp_enabled = true;
+    }
+
+    pub(crate) fn enable_command_output_retention(&mut self) {
+        self.retain_command_output = true;
     }
 
     pub(crate) fn with_progress(mut self, progress: Progress) -> Self {

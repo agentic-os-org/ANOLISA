@@ -212,6 +212,16 @@ async fn run_task(
         tools.register(Box::new(crate::tool::shell::RunCommandTool));
     }
     let mut public_runtime = PublicHeadlessRuntime::new(public_policies, args.max_tool_calls);
+    if args.retain_command_output {
+        if !public_runtime.allows_task_result_read() {
+            return Err(Failure::new(
+                "execution_forbidden",
+                "deployment policy forbids reading retained command output",
+                1,
+            ));
+        }
+        public_runtime.enable_command_output_retention();
+    }
     if args.output == Some(PublicOutput::Jsonl) {
         public_runtime = public_runtime.with_progress(stream::Progress::new(deadline));
     }
@@ -260,9 +270,9 @@ async fn run_task(
         }
         public_runtime.enable_mcp();
     }
-    let enable_task_results = config.session.compaction.enabled
-        && !tools.names().is_empty()
-        && public_runtime.allows_task_result_read();
+    let enable_task_results = public_runtime.allows_task_result_read()
+        && (args.retain_command_output
+            || (config.session.compaction.enabled && !tools.names().is_empty()));
     let snapshot = RuntimeSnapshot::bootstrap(
         RuntimeGeneration::healthy(0, "public-headless-v1"),
         Arc::new(tools),

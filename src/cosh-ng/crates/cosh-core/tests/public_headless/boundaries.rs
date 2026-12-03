@@ -90,6 +90,385 @@ fn text_reply() -> serde_json::Value {
 }
 
 #[test]
+fn public_truncated_command_output_has_reference_only_when_enabled() {
+    let home = tempfile::tempdir().expect("home");
+    let workspace = tempfile::tempdir().expect("workspace");
+    configure_mock(home.path());
+    let arguments = serde_json::json!({
+        "program": "/bin/sh",
+        "args": ["-c", "i=0; while [ $i -lt 1100 ]; do printf 'preview line\\n'; i=$((i+1)); done; printf '%s\\n' '{\"Cookie\":\"session=fixture-value-never-store\",\"diagnostic\":\"LATE-ERROR\"}' >&2; exit 7"]
+    }).to_string();
+    let call = serde_json::json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"command","type":"function","function":{"name":"run_command","arguments":arguments}}]},"finish_reason":"tool_calls"}]});
+    for retain in [false, true] {
+        let (requests, worker) = provider_fixture(home.path(), vec![call.clone(), text_reply()]);
+        let mut args = vec![
+            "--workspace",
+            workspace.path().to_str().unwrap(),
+            "--exec=host",
+            "--output=json",
+        ];
+        if retain {
+            args.push("--retain-command-output");
+        }
+        args.push("run once");
+        let output = run_with_env(
+            home.path(),
+            &args,
+            None,
+            &[("AGENT_SEC_COSH_SANDBOX_ALL_SHELL", "0")],
+        );
+        assert!(output.status.success(), "{output:?}");
+        worker.join().expect("fixture exit");
+        let requests = requests.lock().expect("requests");
+        let preview = requests[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| message["tool_call_id"] == "command")
+            .unwrap()["content"]
+            .as_str()
+            .unwrap();
+        assert_eq!(preview.contains("Retained output result_id:"), retain);
+        assert!(!preview.contains("LATE-ERROR"));
+        if retain {
+            assert!(preview.contains("exit code: 7"));
+            assert!(preview.contains("Retained output contains redacted text"));
+        }
+    }
+}
+
+fn retained_output_tool_call(
+    id: &str,
+    name: &str,
+    arguments: serde_json::Value,
+) -> serde_json::Value {
+    serde_json::json!({
+        "choices": [{
+            "index": 0,
+            "delta": {"tool_calls": [{
+                "index": 0,
+                "id": id,
+                "type": "function",
+                "function": {"name": name, "arguments": arguments.to_string()}
+            }]},
+            "finish_reason": "tool_calls"
+        }]
+    })
+}
+
+fn provider_tool_result<'a>(request: &'a serde_json::Value, id: &str) -> &'a str {
+    request["messages"]
+        .as_array()
+        .expect("provider messages")
+        .iter()
+        .find(|message| message["tool_call_id"] == id)
+        .expect("tool message")["content"]
+        .as_str()
+        .expect("tool result text")
+}
+
+#[test]
+fn public_command_retention_failures_keep_the_preview() {
+    use std::os::unix::process::CommandExt;
+
+    let long_output =
+        r#"printf 'EARLY-DIAGNOSTIC\n'; head -c 32768 /dev/zero | tr '\000' x; exit 7"#;
+    let incomplete_output = r#"printf 'EARLY-DIAGNOSTIC\n'; head -c 12000000 /dev/zero | LC_ALL=C tr '\000' '\377'; exit 7"#;
+    for (scenario, script, expected) in [
+        (
+            "incomplete",
+            incomplete_output,
+            "command output was not captured completely",
+        ),
+        ("create", long_output, "cannot create result file"),
+        ("write", long_output, "cannot write result file"),
+    ] {
+        let home = tempfile::tempdir().expect("home");
+        let workspace = tempfile::tempdir().expect("workspace");
+        configure_mock(home.path());
+        let call = retained_output_tool_call(
+            "command",
+            "run_command",
+            serde_json::json!({"program":"/bin/sh","args":["-c",script]}),
+        );
+        let (requests, worker) = provider_fixture(home.path(), vec![call, text_reply()]);
+        let mut command = public_command(home.path());
+        command
+            .args([
+                "--workspace",
+                workspace.path().to_str().expect("workspace path"),
+                "--exec=host",
+                "--retain-command-output",
+                "--output=json",
+                "run once",
+            ])
+            .env("AGENT_SEC_COSH_SANDBOX_ALL_SHELL", "0")
+            .stdin(Stdio::null());
+        if scenario == "create" {
+            command.env("TMPDIR", home.path().join("missing-tmpdir"));
+        } else if scenario == "write" {
+            use nix::libc;
+
+            // Apply the signal disposition and file limit only in the child.
+            unsafe {
+                command.pre_exec(|| {
+                    let limit = libc::rlimit {
+                        rlim_cur: 8192,
+                        rlim_max: 8192,
+                    };
+                    if libc::signal(libc::SIGXFSZ, libc::SIG_IGN) == libc::SIG_ERR
+                        || libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0
+                    {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+        let output = command.output().expect("run public Headless command");
+        worker.join().expect("provider exit");
+        assert!(output.status.success(), "{scenario}: {output:?}");
+        let requests = requests.lock().expect("provider requests");
+        let preview = provider_tool_result(&requests[1], "command");
+        assert!(preview.contains("EARLY-DIAGNOSTIC"), "{scenario}");
+        assert!(preview.contains("[exit code: 7]"), "{scenario}");
+        assert!(
+            preview.contains(&format!("[Command output not retained: {expected}]")),
+            "{scenario}: {:?}",
+            preview.lines().rev().take(3).collect::<Vec<_>>()
+        );
+        assert!(
+            !preview.contains("Retained output result_id:"),
+            "{scenario}"
+        );
+    }
+}
+
+#[test]
+fn public_retention_requires_policy_permission_to_read_retained_output() {
+    let home = tempfile::tempdir().expect("home");
+    let workspace = tempfile::tempdir().expect("workspace");
+    configure_mock(home.path());
+    let listener = TcpListener::bind("127.0.0.1:0").expect("provider sentinel");
+    listener
+        .set_nonblocking(true)
+        .expect("nonblocking sentinel");
+    let address = listener.local_addr().expect("provider address");
+    std::fs::write(home.path().join(".copilot-shell/config.toml"), format!(
+        "[ai]\nactive_provider='fixture'\n[ai.providers.fixture]\ntype='openai'\nbase_url='http://{address}/v1'\napi_key='fixture'\nmodel='fixture'\n"
+    ))
+    .expect("provider config");
+    let policy = home.path().join("retention-policy.toml");
+    std::fs::write(
+        &policy,
+        "version='fixture'\ndefault='Allow'\n[[rules]]\nname='retention-rule'\nmatches.subsystem='cosh'\nmatches.operation='read_tool_result'\noutcome='Deny'\n",
+    )
+    .expect("retention policy");
+    let output = run_with_env(
+        home.path(),
+        &[
+            "--workspace",
+            workspace.path().to_str().expect("workspace path"),
+            "--exec=host",
+            "--retain-command-output",
+            "--output=json",
+            "--timeout=1s",
+            "run",
+        ],
+        None,
+        &[
+            ("COSH_AUDIT_POLICY", policy.to_str().expect("policy path")),
+            ("AGENT_SEC_COSH_SANDBOX_ALL_SHELL", "0"),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).expect("result");
+    assert_eq!(result["error_code"], "execution_forbidden", "{result:?}");
+    assert_eq!(
+        listener
+            .accept()
+            .expect_err("provider must not be contacted")
+            .kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn public_retained_mixed_output_redacts_structured_fields_on_readback() {
+    let home = tempfile::tempdir().expect("home");
+    let workspace = tempfile::tempdir().expect("workspace");
+    configure_mock(home.path());
+    let script = r#"
+        index=0
+        while [ "$index" -lt 1100 ]; do printf 'preview line\n'; index=$((index+1)); done
+        printf 'prefix %s\n' '{"Cookie":"probe-cookie-987","diagnostic":"STDOUT-LATE"}'
+        printf '%s\n' '{"message":"{\"Cookie\":\"encoded-cookie-238\"}","diagnostic":"ENCODED-STDOUT"}'
+        printf '%s\n' '{"message":"Authorization:\tBasic escaped-basic-472","diagnostic":"TAB-STDOUT"}' '{"message":"\u0043ookie: session=escaped-cookie-473","diagnostic":"UNICODE-STDOUT"}'
+        printf '%s\n' '{"nested":{"mode":"StsToken","access_key_id":"probe-id-987","access_key_secret":"probe-secret-987","sts_token":"probe-session-987"}}' '{"diagnostic":"NESTED-LATE"}'
+        printf '%s\n' 'diagnostic header' '{"Authorization":"Basic probe-basic-987","diagnostic":"STDERR-LATE"}' '{"diagnostic":"JSONL-LATE"}' >&2
+        printf '%s\n' '{"message":"prefix {\"Authorization\":\"Basic encoded-basic-238\"}","diagnostic":"ENCODED-STDERR"}' >&2
+        printf '%s\n' '{"message":"\u0043ookie: session=escaped-cookie-472","diagnostic":"UNICODE-STDERR"}' '{"message":"Authorization:\tBasic escaped-basic-473","diagnostic":"TAB-STDERR"}' >&2
+        printf 'batch %s\n' '{"messages":["{\"Cookie\":\"array-cookie-984\"}"],"diagnostic":"ARRAY-COOKIE-STDOUT"}'
+        printf '%s\n' '{"messages":["Authorization:\tBasic array-basic-984"],"diagnostic":"ARRAY-AUTH-STDOUT"}' '{"Authorization:\tBasic key-basic-984":"detail","diagnostic":"KEY-AUTH-STDOUT"}'
+        printf 'batch %s\n' '{"messages":["{\"Cookie\":\"array-cookie-985\"}"],"diagnostic":"ARRAY-COOKIE-STDERR"}' >&2
+        printf '%s\n' '{"messages":["Authorization:\tBasic array-basic-985"],"diagnostic":"ARRAY-AUTH-STDERR"}' '{"Authorization:\tBasic key-basic-985":"detail","diagnostic":"KEY-AUTH-STDERR"}' >&2
+        printf '%s\n' '{"message":"\"{\\\"Cookie\\\": \\\"wrapped-cookie-984\\\"}\"","diagnostic":"WRAPPED-STDOUT"}'
+        printf 'batch %s\n' '["{\"Cookie\": \"root-array-cookie-985\"}","ROOT-ARRAY-STDERR"]' >&2
+        printf '%s\n' 'ROOT-STDOUT-BEFORE' '"{\"Cookie\": \"root-cookie-620\"}"' '"Authorization:\tBasic root-basic-620"' 'ROOT-STDOUT-AFTER'
+        printf '%s\n' 'ROOT-STDERR-BEFORE' '"{\"Cookie\": \"root-cookie-621\"}"' '"Authorization:\tBasic root-basic-621"' 'ROOT-STDERR-AFTER' >&2
+        printf 'event %s\n' '{"access_key_secret":"structured-sensitive-777","message":"STRUCTURED-SENSITIVE-STDOUT"}'
+        printf '%s\n' '{"Authorization": Basic unquoted-sensitive-777}' '{"diagnostic":"AFTER-MALFORMED-STDOUT"}'
+        printf '%s\n' 'Cookie: {"payload":"raw-prefix-sensitive-777"}'
+        printf 'event %s\n' '{"api_key":"structured-sensitive-778","message":"STRUCTURED-SENSITIVE-STDERR"}' >&2
+        printf '%s\n' '{"Authorization": Basic unquoted-sensitive-778}' '{"diagnostic":"AFTER-MALFORMED-STDERR"}' >&2
+        printf '%s\n' 'Authorization: Basic {"payload":"raw-prefix-sensitive-778"}' >&2
+        printf '%s\n' '-----BEGIN PRIVATE KEY-----' '{"Cookie":"block-sensitive-778","diagnostic":"WITHIN-PRIVATE-KEY"}' '-----END PRIVATE KEY-----' 'AFTER-PRIVATE-KEY' >&2
+        printf '%s\n' '{"line":"-----BEGIN PRIVATE KEY-----"}' '{"line":"split-pem-body-stdout"}' '{"line":"-----END PRIVATE KEY-----"}' '{"line":"AFTER-SPLIT-PEM-STDOUT"}'
+        printf '%s\n' '{"line":"-----BEGIN PRIVATE KEY-----"}' 'split-pem-body-stderr' '-----END PRIVATE KEY-----' '{"line":"AFTER-SPLIT-PEM-STDERR"}' >&2
+        exit 7
+    "#;
+    let (requests, worker) =
+        scripted_provider_fixture(home.path(), 3, move |turn, request| match turn {
+            0 => retained_output_tool_call(
+                "command",
+                "run_command",
+                serde_json::json!({"program":"/bin/sh","args":["-c",script]}),
+            ),
+            1 => {
+                let preview = provider_tool_result(request, "command");
+                assert!(preview.contains("Retained output contains redacted text"));
+                let (_, suffix) = preview
+                    .split_once("Retained output result_id: ")
+                    .expect("retained result reference");
+                let id = suffix
+                    .split_whitespace()
+                    .next()
+                    .expect("result ID")
+                    .trim_end_matches('.');
+                retained_output_tool_call(
+                    "page",
+                    "read_tool_result",
+                    serde_json::json!({"result_id": id,"tail":true}),
+                )
+            }
+            _ => text_reply(),
+        });
+    let output = run_with_env(
+        home.path(),
+        &[
+            "--workspace",
+            workspace.path().to_str().expect("workspace path"),
+            "--exec=host",
+            "--retain-command-output",
+            "--output=json",
+            "run once",
+        ],
+        None,
+        &[("AGENT_SEC_COSH_SANDBOX_ALL_SHELL", "0")],
+    );
+    assert!(output.status.success(), "{output:?}");
+    worker.join().expect("provider exit");
+    let requests = requests.lock().expect("provider requests");
+    let page = provider_tool_result(&requests[2], "page");
+    for evidence in [
+        "STDOUT-LATE",
+        "ENCODED-STDOUT",
+        "ENCODED-STDERR",
+        "NESTED-LATE",
+        "STDERR-LATE",
+        "JSONL-LATE",
+        "WRAPPED-STDOUT",
+        "ROOT-ARRAY-STDERR",
+        "ROOT-STDOUT-BEFORE",
+        "ROOT-STDOUT-AFTER",
+        "ROOT-STDERR-BEFORE",
+        "ROOT-STDERR-AFTER",
+        "AFTER-MALFORMED-STDOUT",
+        "AFTER-MALFORMED-STDERR",
+        "AFTER-PRIVATE-KEY",
+        "AFTER-SPLIT-PEM-STDOUT",
+        "AFTER-SPLIT-PEM-STDERR",
+        "exit code: 7",
+        "<redacted>",
+    ] {
+        assert!(page.contains(evidence), "missing {evidence}");
+    }
+    for diagnostic in [
+        "TAB-STDOUT",
+        "TAB-STDERR",
+        "UNICODE-STDOUT",
+        "UNICODE-STDERR",
+    ] {
+        let line = page
+            .lines()
+            .find(|line| line.contains(diagnostic))
+            .unwrap_or_else(|| panic!("missing {diagnostic}"));
+        let record: serde_json::Value = serde_json::from_str(line).expect("retained JSON record");
+        assert_eq!(record["diagnostic"], diagnostic);
+        assert_eq!(record["message"], "<redacted>");
+    }
+    for (stream, key) in [("STDOUT", "access_key_secret"), ("STDERR", "api_key")] {
+        let message = format!("STRUCTURED-SENSITIVE-{stream}");
+        let line = page
+            .lines()
+            .find(|line| line.contains(&message))
+            .unwrap_or_else(|| panic!("missing {message}"));
+        let json = line.strip_prefix("event ").expect("structured log prefix");
+        let record: serde_json::Value = serde_json::from_str(json).expect("retained JSON record");
+        assert_eq!(record["message"], message);
+        assert_eq!(record[key], "<redacted>");
+        for case in ["ARRAY-COOKIE", "ARRAY-AUTH", "KEY-AUTH"] {
+            let diagnostic = format!("{case}-{stream}");
+            let line = page
+                .lines()
+                .find(|line| line.contains(&diagnostic))
+                .unwrap_or_else(|| panic!("missing {diagnostic}"));
+            let json = line.strip_prefix("batch ").unwrap_or(line);
+            let record: serde_json::Value =
+                serde_json::from_str(json).expect("retained JSON record");
+            assert_eq!(record["diagnostic"], diagnostic);
+        }
+    }
+    assert!(!page.contains("WITHIN-PRIVATE-KEY"));
+    for secret in [
+        "probe-cookie-987",
+        "probe-id-987",
+        "probe-secret-987",
+        "probe-session-987",
+        "probe-basic-987",
+        "encoded-cookie-238",
+        "encoded-basic-238",
+        "escaped-basic-472",
+        "escaped-cookie-472",
+        "escaped-basic-473",
+        "escaped-cookie-473",
+        "array-cookie-984",
+        "array-basic-984",
+        "key-basic-984",
+        "array-cookie-985",
+        "array-basic-985",
+        "key-basic-985",
+        "wrapped-cookie-984",
+        "root-array-cookie-985",
+        "root-cookie-620",
+        "root-basic-620",
+        "root-cookie-621",
+        "root-basic-621",
+        "structured-sensitive-777",
+        "structured-sensitive-778",
+        "unquoted-sensitive-777",
+        "unquoted-sensitive-778",
+        "raw-prefix-sensitive-777",
+        "raw-prefix-sensitive-778",
+        "block-sensitive-778",
+        "split-pem-body-stdout",
+        "split-pem-body-stderr",
+    ] {
+        assert!(!page.contains(secret), "unexpected fixture secret {secret}");
+    }
+}
+
+#[test]
 fn public_headless_loads_named_skills_without_granting_tools() {
     let home = tempfile::tempdir().expect("home");
     let workspace = tempfile::tempdir().expect("workspace");
