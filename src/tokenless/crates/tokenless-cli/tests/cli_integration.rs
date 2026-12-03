@@ -5066,6 +5066,15 @@ fn clean_json_object(keys: usize) -> String {
 /// schema compressor and the CLI only warn about.
 #[cfg(target_os = "linux")]
 fn create_stash_db_blocking(path: &std::path::Path, event: &str) {
+    create_stash_db_with_trigger(
+        path,
+        event,
+        &format!("RAISE(ABORT, 'stash {event} blocked')"),
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn create_stash_db_with_trigger(path: &std::path::Path, event: &str, action: &str) {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).unwrap();
     }
@@ -5082,7 +5091,7 @@ fn create_stash_db_blocking(path: &std::path::Path, event: &str) {
              singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
              last_generation INTEGER NOT NULL CHECK(last_generation >= 0));
          CREATE TRIGGER {trigger} BEFORE {event} ON stash
-         BEGIN SELECT RAISE(ABORT, 'stash {event} blocked'); END;"
+         BEGIN SELECT {action}; END;"
     ))
     .unwrap();
 }
@@ -5112,6 +5121,18 @@ fn run_standalone_stash_command(
     input: &str,
     flags: &[&str],
 ) -> String {
+    String::from_utf8(run_standalone_stash_output(fixture, command, database, input, flags).stdout)
+        .unwrap()
+}
+
+#[cfg(target_os = "linux")]
+fn run_standalone_stash_output(
+    fixture: &TempDataDir,
+    command: &str,
+    database: &std::path::Path,
+    input: &str,
+    flags: &[&str],
+) -> std::process::Output {
     let input_path = fixture.data_dir.join("standalone-input.json");
     std::fs::write(&input_path, input).unwrap();
     let mut child = tokenless_bin();
@@ -5128,7 +5149,7 @@ fn run_standalone_stash_command(
         .output()
         .unwrap();
     assert!(output.status.success(), "{:?}", output);
-    String::from_utf8(output.stdout).unwrap()
+    output
 }
 
 #[cfg(target_os = "linux")]
@@ -5169,6 +5190,40 @@ fn standalone_stash_schema_preserves_data_on_open_failure() {
 #[cfg(target_os = "linux")]
 fn standalone_stash_schema_preserves_data_on_insert_failure() {
     assert_standalone_stash_failure_keeps_data("compress-schema", true);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn standalone_stash_preserves_data_on_ignored_insert() {
+    for command in ["compress-response", "compress-schema"] {
+        let fixture = TempDataDir::new().unwrap();
+        let database = fixture.data_dir.join("standalone-stash.db");
+        create_stash_db_with_trigger(&database, "INSERT", "RAISE(IGNORE)");
+        let input = standalone_stash_input(command);
+        let output = run_standalone_stash_output(&fixture, command, &database, &input, &[]);
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            input,
+            "{command} lost data after an ignored insert"
+        );
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("stash operation(s) failed"), "{stderr}");
+
+        let conn = rusqlite::Connection::open(&database).unwrap();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM stash", [], |row| row.get(0))
+            .unwrap();
+        let generation: i64 = conn
+            .query_row("SELECT last_generation FROM stash_metadata", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            (count, generation),
+            (0, 0),
+            "{command} committed stale state"
+        );
+    }
 }
 
 #[test]
