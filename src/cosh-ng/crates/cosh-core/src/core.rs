@@ -97,7 +97,6 @@ pub struct CoshCore {
     public: Option<PublicHeadlessRuntime>,
     request_counter: AtomicU32,
     truncator: OutputTruncator,
-    loop_detector: LoopDetector,
     /// Control capabilities the attached client declared at `initialize`.
     ///
     /// Defaults to "no capabilities" (headless or legacy clients), which
@@ -737,6 +736,7 @@ impl CoshCore {
         // tool call on the *next* turn, so a per-turn counter would never see two
         // attempts in a row.
         let mut invalid_arguments = InvalidArgumentStreak::default();
+        let mut loop_detector = LoopDetector::new();
 
         for _turn in 0..max_turns {
             self.admit_auth_generation()?;
@@ -1397,7 +1397,7 @@ impl CoshCore {
             // this batch is fully answered.
             let mut fatal_turn: Option<FatalTurn> = None;
 
-            let mut loop_warnings = 0;
+            let mut loop_detected = false;
 
             for tc in &tool_calls {
                 provider_access::drive(
@@ -1477,6 +1477,7 @@ impl CoshCore {
                 if tc.name == ask_user_question::TOOL_NAME
                     && self.tools.supports_ask_user_question()
                 {
+                    loop_detector.clear();
                     let dispatched = self
                         .dispatch_ask_user_tool_call(
                             tool_scope,
@@ -1522,9 +1523,11 @@ impl CoshCore {
                 let params = match parsed_params {
                     Ok(params) => {
                         invalid_arguments.clear();
+                        loop_detected |= loop_detector.record_action(&tc.name, &params);
                         params
                     }
                     Err(parse_error) => {
+                        loop_detector.clear();
                         // Executing a tool with `null` parameters used to look like
                         // a call with every field absent; fail the call instead so
                         // the model can re-issue it.
@@ -2158,14 +2161,10 @@ impl CoshCore {
                         fatal_turn = Some(FatalTurn::new(code.to_string(), code));
                     }
                 }
-
-                if self.loop_detector.record_action(&tc.name, &tc.arguments) {
-                    loop_warnings += 1;
-                }
             }
 
             // The tool results must stay together for history compaction.
-            for _ in 0..loop_warnings {
+            if loop_detected {
                 self.messages
                     .push(Message::system(LoopDetector::loop_warning()));
             }
