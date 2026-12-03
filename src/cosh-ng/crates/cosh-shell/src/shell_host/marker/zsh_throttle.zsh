@@ -41,19 +41,21 @@ _cosh_json_escape() {
   printf '%s' "$_COSH_JSON_ESCAPE_RESULT"
 }
 _cosh_memory_overage() {
-  local dir="${_COSH_CGROUP_DIR-}"
+  # Membership can change while the session runs (systemd applying MemoryHigh to
+  # a live scope, systemd-run --scope, supervisors migrating pids), so resolve it
+  # on every probe instead of caching the first answer for the process lifetime.
+  local dir="${_COSH_CGROUP_DIR:-}"
   if [[ -z "$dir" ]]; then
-    local line=""
+    local line="" rel=""
     if [[ -r /proc/self/cgroup ]]; then
       { IFS= read -r line < /proc/self/cgroup; } 2>/dev/null || true
     fi
-    local rel="${line#0::}"
+    rel="${line#0::}"
     if [[ "$rel" == /* && "$rel" != "/" && -r "/sys/fs/cgroup${rel}/memory.high" ]]; then
       dir="/sys/fs/cgroup${rel}"
     else
-      dir="none"
+      return 1
     fi
-    typeset -g _COSH_CGROUP_DIR="$dir"
   fi
   [[ "$dir" != none ]] || return 1
   local current="" high=""

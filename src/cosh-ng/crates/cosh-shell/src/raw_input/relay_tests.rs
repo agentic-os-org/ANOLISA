@@ -4498,6 +4498,37 @@ fn bash_memory_overage_requires_clean_submission_guard() {
     ));
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn memory_overage_follows_runtime_cgroup_migration() {
+    let root = std::env::temp_dir().join(format!(
+        "cosh-memory-overage-migration-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(root.join("session.scope")).unwrap();
+    fs::create_dir_all(root.join("throttled")).unwrap();
+    fs::write(root.join("session.scope/memory.high"), "max\n").unwrap();
+    fs::write(root.join("session.scope/memory.current"), "10\n").unwrap();
+    fs::write(root.join("throttled/memory.high"), "100\n").unwrap();
+    fs::write(root.join("throttled/memory.current"), "200\n").unwrap();
+    let membership = root.join("cgroup");
+    fs::write(&membership, "0::/session.scope\n").unwrap();
+    assert!(!super::bash_submission_guard::memory_overage_at(
+        &membership,
+        &root
+    ));
+    fs::write(&membership, "0::/throttled\n").unwrap();
+    assert!(super::bash_submission_guard::memory_overage_at(
+        &membership,
+        &root
+    ));
+    fs::remove_dir_all(root).ok();
+}
+
 #[test]
 fn bash_pressure_guard_is_independent_of_history_privacy() {
     let relay = include_str!("relay.rs");
