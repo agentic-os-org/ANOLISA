@@ -123,8 +123,24 @@ def test_unicode_separators_inside_content_keep_one_record(
     assert getattr(MODULE, reader)(path)["assistants"] == 1
 
 
+@pytest.mark.parametrize(
+    ("end_counts", "status"),
+    [
+        ({"model_input_tokens": 3, "model_output_tokens": 2, "total_tokens": 5}, "ok"),
+        ({"model_input_tokens": 3}, "ok"),
+        ({"model_output_tokens": 2}, "ok"),
+        ({"total_tokens": 5}, "ok"),
+        ({"model_output_tokens": 9}, "trace_end"),
+        ({"model_input_tokens": 3, "model_output_tokens": 2, "total_tokens": 900}, "trace_end"),
+        ({"model_input_tokens": 9, "model_output_tokens": 8, "total_tokens": 17}, "trace_end"),
+    ],
+)
 def test_offline_comparison_csv_contract(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    end_counts: dict[str, int],
+    status: str,
 ) -> None:
     run = tmp_path / "run-one"
     sessions = run / "sessions"
@@ -141,14 +157,7 @@ def test_offline_comparison_csv_contract(
     (run / "case-1.jsonl").write_text(
         json.dumps(_record("trace_totals"))
         + "\n"
-        + json.dumps(
-            {
-                "type": "trace_end",
-                "model_input_tokens": 3,
-                "model_output_tokens": 2,
-                "total_tokens": 5,
-            }
-        ),
+        + json.dumps({"type": "trace_end", **end_counts}),
         encoding="utf-8",
     )
     output = tmp_path / "comparison.csv"
@@ -164,11 +173,13 @@ def test_offline_comparison_csv_contract(
         ],
     )
     MODULE.main()
-    assert "matched: 1" in capsys.readouterr().out
+    summary = capsys.readouterr().out.splitlines()
+    assert f"  matched: {int(status == 'ok')}" in summary
+    assert f"  trace_end_mismatch: {int(status == 'trace_end')}" in summary
     with output.open(encoding="utf-8", newline="") as source:
         rows = list(csv.DictReader(source))
     assert len(rows) == 1
-    assert rows[0]["status"] == "ok"
+    assert rows[0]["status"] == status
     assert rows[0]["session_input"] == rows[0]["trace_input"] == "3"
 
 
