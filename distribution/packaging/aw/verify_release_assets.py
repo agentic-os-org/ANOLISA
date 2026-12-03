@@ -40,7 +40,7 @@ def verify(directory: Path, candidate: str, version: str) -> None:
     sums[receipt.name] = digest(receipt, cancel)
     if {p.name for p in directory.iterdir()} != {*sums, "SHA256SUMS"}:
         raise ValueError("unexpected release asset set")
-    # The manifest also binds the native archives verified by the install job.
+    # The manifest also binds the native archives built from the same commit.
     expected = sorted(f"{value}  {name}" for name, value in sums.items())
     if sorted((directory / "SHA256SUMS").read_text().splitlines()) != expected:
         raise ValueError("release asset checksums differ from SHA256SUMS")
