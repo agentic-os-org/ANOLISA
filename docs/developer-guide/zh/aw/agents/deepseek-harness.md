@@ -7,6 +7,8 @@ DeepSeek Harness 由 `aw run` 启动或通过 Cordis 插件接入原生 ACP 进�
 模型、凭据、工具权限及 profile 仍由 DSH 配置。当前在 Linux、DSH 0.2.1-rc.5 和
 Node 24.15.0 上验证了 headless 和 ACP 中原生工具的实际调用。
 
+受管 DSH 0.2.1-rc.5 在生成摘要前写入 `compaction/start`，AW 据此触发 `compact.before`，保留原生事务标识和可用的轮次标识。单独的 `compaction/prune` 不触发观察。空闲会话压缩记为手动，轮次内压缩记为自动。观察任务沿用有界生命周期队列，摘要可能在 Provider 完成前开始生成。原生标记没有待压缩的消息，因此该事件仅传递元数据。协作式 ACP 桥接尚未安装该会话监听器。
+
 ## 准备与配置
 
 先按[接入教程](../integration.md)构建 AW，安装并初始化 DSH，在 `DSH_HOME` 中配置模型

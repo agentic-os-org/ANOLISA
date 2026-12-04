@@ -67,6 +67,25 @@ fn launch(f: &Fixture, mode: &str) -> Command {
 }
 
 #[test]
+fn pre_compact_observers_share_the_start_marker_and_drain_after_failure() {
+    let f = Fixture::new();
+    let mut document = setup(&f, "allow");
+    f.compact_observers(&mut document);
+    let service = Service::start(&f, &document);
+    assert_eq!(f.successful(launch(&f, "compact"))["executed"], true);
+    let events = f.compact_events();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0], events[1]);
+    assert_eq!(events[0]["turn_id"], "0");
+    assert_eq!(
+        events[0]["compaction"],
+        json!({"id":"native-operation","trigger":"automatic"})
+    );
+    assert_eq!(events[0]["native"], json!({}));
+    service.released(&f);
+}
+
+#[test]
 fn profile_overlay_blocks_tools_and_releases_binding() {
     for mode in ["allow", "deny", "bypass", "error"] {
         let f = Fixture::new();
