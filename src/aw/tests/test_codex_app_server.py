@@ -120,6 +120,75 @@ def turn(rpc, request_id, prompt, **thread_options):
     return thread
 
 
+def exercise_compaction(aw, codex):
+    with tempfile.TemporaryDirectory() as temp, ExitStack() as cleanup:
+        root = Path(temp)
+        home, work = root / "native", root / "work"
+        home.mkdir(mode=0o700)
+        work.mkdir()
+        env = {"PATH": os.environ["PATH"], "HOME": temp, "CODEX_HOME": str(home), "TERM": "dumb"}
+        model = Model(root, "replace")
+        cleanup.callback(model.close)
+        model.calls = 1
+        observations_at_send = []
+        reply = model.reply
+        log = root / "events.jsonl"
+
+        def record_order(request):
+            observations_at_send.append(len(log.read_text().splitlines()) if log.exists() else 0)
+            return reply(request)
+
+        model.reply = record_order
+        (home / "config.toml").write_text(
+            'model_auto_compact_token_limit=1\nmodel="gpt-5.4"\nmodel_provider="fixture"\napproval_policy="never"\n'
+            '[model_providers.fixture]\nname="fixture"\nwire_api="responses"\n'
+            f'base_url="http://127.0.0.1:{model.server.server_port}/v1"\n'
+            'requires_openai_auth=false\nsupports_websockets=false\n'
+        )
+        policy = document(aw, codex, root / "state", "compact", root)
+        policy["spec"]["agents"]["codex"]["argv"] = [str(codex), "app-server"]
+        policy["spec"]["events"] = {"compact.before": {"enabled": True, "steps": [
+            {"id": op, "provider": "policy", "operation": op, "effects": ["observe"],
+             "on_error": "report"} for op in ("fail", "observe")
+        ]}}
+        config = root / "aw.json"
+        config.write_text(json.dumps(policy))
+        options = ["--config", str(config)]
+        run([aw, "connect", *options, "--agent", "codex"], work, env, root)
+        trust_hooks(codex, work, env, home, root, expected=4)
+        child = start_child([aw, "run", *options, "--agent", "codex"], work, env, root / "stderr")
+        cleanup.callback(run, [aw, "service", "stop", *options], work, env, root)
+        cleanup.callback(stop_child, child)
+        rpc = Rpc(child)
+        initialize(rpc)
+        session = turn(rpc, 2, "Return the fixture text.")
+        assert not log.exists()
+        operations = set()
+
+        for index, trigger in enumerate(("automatic", "manual")):
+            before = len(model.requests)
+            if trigger == "automatic":
+                rpc.call(4, "turn/start", {"threadId": session, "input": [
+                    {"type": "text", "text": "Continue.", "text_elements": []}
+                ]})
+            else:
+                rpc.call(5, "thread/compact/start", {"threadId": session})
+            done = rpc.receive(lambda frame: frame.get("method") == "turn/completed")
+            compact = done["params"]["turn"]
+            assert compact["status"] == "completed", compact
+            rows = [json.loads(line) for line in log.read_text().splitlines()]
+            assert len(rows) == (index + 1) * 2
+            assert observations_at_send[before] == len(rows)
+            first, second = rows[-2:]
+            assert [first["operation"], second["operation"]] == ["fail", "observe"]
+            event = first["event"]
+            assert event == second["event"]
+            assert event["session_id"] == session and event["turn_id"] == compact["id"]
+            assert event["native"] == {} and event["compaction"]["trigger"] == trigger
+            operations.add(event["compaction"]["id"])
+        assert len(operations) == 2
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--aw", type=Path, required=True)
@@ -133,6 +202,7 @@ def main():
     args.output.mkdir(parents=True)
     version = subprocess.check_output([args.codex, "--version"], text=True, timeout=5).strip()
     assert version == f"codex-cli {args.expected_version}", version
+    exercise_compaction(args.aw, args.codex)
     with tempfile.TemporaryDirectory(prefix="aw-codex-app-") as temporary, ExitStack() as cleanup:
         root = Path(temporary)
         home, workspace, state = root / "native", root / "work", root / "state"
