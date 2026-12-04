@@ -1193,10 +1193,16 @@ class TestClaudeVersionCacheCorruption(unittest.TestCase):
       conversion raised `ValueError` under Python 3.11+'s digit limit, so the
       hook exited 1 before it could probe or answer.
 
-    A valid hit stays a hit (no probe), and a probe that cannot answer still
-    fails open without pinning a verdict, exactly as
-    `TestClaudeVersionProbeFailure` requires.
+    A valid hit stays a hit (no probe) whichever line ending the record uses:
+    the cache is read as bytes now, so the file layer no longer folds CRLF into
+    LF, and a record a host rewrote with CRLF is still the same record. And a
+    probe that cannot answer still fails open without pinning a verdict,
+    exactly as `TestClaudeVersionProbeFailure` requires.
     """
+
+    # Line endings a *valid* record may use. The hook writes LF, but the file
+    # lives in a shared HOME and anything on the host can rewrite it.
+    CACHE_LINE_ENDINGS = (b"\n", b"\r\n")
 
     # One entry per way a cache write can end up unusable.
     CORRUPT_CACHE_MODES = (
@@ -1273,27 +1279,37 @@ class TestClaudeVersionCacheCorruption(unittest.TestCase):
                         shutil.rmtree(isolated_home, ignore_errors=True)
 
     def test_valid_cache_hit_still_answers_without_a_probe(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            isolated_home = tempfile.mkdtemp(prefix="test_hook_home_")
-            try:
-                binary = _create_mock_tokenless(directory, "compress")
-                # Unspawnable on purpose: only the cached answer can enable
-                # replacement here, so a regression that drops cache hits
-                # (or re-probes unconditionally) fails instead of passing.
-                claude = _create_broken_mock_claude(directory, "unspawnable")
-                staged = f"{_claude_cache_key(claude)}\n2.1.210".encode()
-                cache = _write_version_cache(isolated_home, staged)
-                result = _run_hook(
-                    self._bash_payload(), "claude-code", binary, isolated_home)
-                self.assertNotIn("_subprocess_error", result,
-                                 f"Hook subprocess failed: {result}")
-                self.assertIn(
-                    "updatedToolOutput", result.get("hookSpecificOutput", {}),
-                    "a valid cached version must keep replacement enabled")
-                self.assertEqual(_read_version_cache(cache), staged,
-                                 "a cache hit must not rewrite the cache")
-            finally:
-                shutil.rmtree(isolated_home, ignore_errors=True)
+        for newline in self.CACHE_LINE_ENDINGS:
+            with self.subTest(newline=newline):
+                with tempfile.TemporaryDirectory() as directory:
+                    isolated_home = tempfile.mkdtemp(prefix="test_hook_home_")
+                    try:
+                        binary = _create_mock_tokenless(directory, "compress")
+                        # Unspawnable on purpose: only the cached answer can
+                        # enable replacement here, so a regression that drops
+                        # cache hits (or re-probes unconditionally) fails
+                        # instead of passing.
+                        claude = _create_broken_mock_claude(
+                            directory, "unspawnable")
+                        staged = (
+                            _claude_cache_key(claude).encode()
+                            + newline + b"2.1.210")
+                        cache = _write_version_cache(isolated_home, staged)
+                        result = _run_hook(
+                            self._bash_payload(), "claude-code", binary,
+                            isolated_home)
+                        self.assertNotIn("_subprocess_error", result,
+                                         f"Hook subprocess failed: {result}")
+                        self.assertIn(
+                            "updatedToolOutput",
+                            result.get("hookSpecificOutput", {}),
+                            "a valid cached version must keep replacement "
+                            f"enabled for a {newline!r} record")
+                        self.assertEqual(
+                            _read_version_cache(cache), staged,
+                            "a cache hit must not rewrite the cache")
+                    finally:
+                        shutil.rmtree(isolated_home, ignore_errors=True)
 
     def test_corrupt_cache_with_a_failing_probe_fails_open(self) -> None:
         for probe_mode in TestClaudeVersionProbeFailure.BROKEN_PROBE_MODES:
