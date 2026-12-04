@@ -223,15 +223,16 @@ def from_proxy_log(
         if not isinstance(entry, dict):
             continue
         stamp = entry.get("timestamp")
-        if isinstance(stamp, str):
-            try:
-                when = datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
-                if when.tzinfo is None:
-                    when = when.replace(tzinfo=datetime.timezone.utc)
-                if when < since:
-                    continue
-            except ValueError:
-                pass
+        if not isinstance(stamp, str):
+            continue
+        try:
+            when = datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=datetime.timezone.utc)
+        if when < since:
+            continue
         before = entry.get("request_messages") or []
         after = entry.get("compressed_messages") or []
         if not isinstance(before, list) or not isinstance(after, list):
