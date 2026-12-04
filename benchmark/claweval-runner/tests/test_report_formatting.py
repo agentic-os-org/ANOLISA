@@ -12,8 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import csv
 import importlib.util
 import json
+import subprocess
 import sys
 from pathlib import Path
 from types import ModuleType
@@ -21,6 +23,50 @@ from types import ModuleType
 import pytest
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+
+
+@pytest.mark.parametrize("setting", ["relative", "absolute", "default", "empty", "missing", "explicit"])
+def test_summary_cli_uses_only_configured_trace_root(tmp_path: Path, setting: str) -> None:
+    config_dir = tmp_path / "claw-eval"
+    config_dir.mkdir()
+    trace_name = "traces" if setting == "default" else "evidence"
+    intended = config_dir / trace_name
+    config = config_dir / "config.yaml"
+    value = intended.as_posix() if setting == "absolute" else trace_name
+    config.write_text(
+        "defaults: {}\n" if setting == "default" else f"defaults:\n  trace_dir: {json.dumps(value)}\n"
+    )
+
+    def write_batch(root: Path, task_id: str) -> Path:
+        run = root / "run"
+        run.mkdir(parents=True)
+        path = run / "batch_results.json"
+        task = {"task_id": task_id, "task_name": "example", "difficulty": "easy", "trials": [{}]}
+        path.write_text(json.dumps([task]))
+        return path
+
+    write_batch(tmp_path / trace_name, "unrelated")
+    if setting == "empty":
+        intended.mkdir()
+    elif setting != "missing":
+        write_batch(intended, "selected")
+    command = [
+        sys.executable, str(SCRIPTS / "summarize_results.py"),
+        "--config", str(config), "--format", "csv",
+    ]
+    if setting in {"empty", "missing"}:
+        write_batch(config_dir / "traces", "fallback")
+    if setting == "explicit":
+        command.extend(["--input", str(write_batch(tmp_path / "overrides", "explicit"))])
+    result = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True)
+    if setting in {"empty", "missing"}:
+        assert result.returncode != 0
+        assert str(intended) in result.stderr
+        assert not result.stdout
+    else:
+        assert result.returncode == 0, result.stderr
+        expected = "explicit" if setting == "explicit" else "selected"
+        assert list(csv.reader(result.stdout.splitlines()))[1][0] == expected
 
 
 @pytest.fixture(params=["analyze", "summarize_results"])
