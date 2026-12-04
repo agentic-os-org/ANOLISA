@@ -239,8 +239,13 @@ contexts. Both fields receive the verified masked text. Configure
 `tool.after` with `on_error: withhold_result` to deliver a fixed error if a
 scan fails, a sensitive result has divergent fields, or strict verification
 cannot finish. The error contains no original value, metadata or contexts.
-With `on_error: report`, a Provider fault can deliver the original result.
-The tool may already have performed its external action.
+AW checks the event and step tool selectors before sending a callback.
+Events with no matching steps open no Service journal. If any step matches,
+the Service records the full ordered event, including skipped steps.
+A matching replacement failure returns a fixed tool error even under `report`.
+The model can call another tool in the same turn. The tool may already have
+performed its external action. Report-only observer failures preserve native
+delivery.
 
 ## Single-use Bash approvals
 

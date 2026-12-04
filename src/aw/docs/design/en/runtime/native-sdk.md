@@ -55,8 +55,11 @@ deny. For an attached Claude blocking pre-tool check, `sdk_provider_check_failed
 identifies a completed, audited Provider fault. Other response errors return
 `sdk_step_failed`. Neither error permits native fallback.
 For Qoder SDK, an audited Provider fault in an observe-only `tool.after` step
-with `on_error: report` emits a diagnostic and continues to the next step. A
-failed result replacement still stops the current Query.
+with `on_error: report` emits a diagnostic and continues to the next step.
+On a completed, recoverable replacement Provider fault, a successful
+`PostToolUse` callback returns fixed text in `updatedToolOutput`. This replaces
+the entire unchecked result and lets the Query continue. A failed check on
+`PostToolUseFailure` has no replacement channel and still requests a Query stop.
 The callback records native metadata through the existing Hook path, without
 claiming that the application adopted a returned effect.
 

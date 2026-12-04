@@ -1,5 +1,6 @@
 //! Native callback normalization and response adoption, independent of service RPCs.
 
+use crate::adapter::catalog::{profile, ResultDelivery};
 use crate::{
     adapter::{self, Adapter, HookOutput},
     Exit, Result,
@@ -17,7 +18,14 @@ pub fn correlation_source(event: &Value) -> Option<&'static str> {
 
 /// Whether the public SDK can continue after an audited report-only observer fault.
 pub fn supports_sdk_observer_report(adapter: &str, event: &str) -> bool {
-    adapter == "qoder-sdk" && event == "tool.after"
+    profile(adapter).is_some_and(|p| p.owns_result_failure(event))
+}
+
+/// Preserve command failure when the native bridge owns the final decision.
+pub fn propagate_failure(adapter: &str, event: &str) -> bool {
+    profile(adapter).is_some_and(|p| {
+        p.owns_result_failure(event) || p.additional_failure_events.contains(&event)
+    })
 }
 
 /// Whether the native bridge explicitly closes an abandoned event.
@@ -162,6 +170,40 @@ fn withheld_result() -> HookOutput {
     }
 }
 
+/// Adopt an audited failed replacement without returning any part of the unchecked result.
+/// A missing native disposition leaves the existing failure contract in force.
+fn replacement_failure(
+    adapter_id: &str,
+    native: &Value,
+    replacement_step: bool,
+    on_error: &str,
+    output: &Value,
+) -> Option<HookOutput> {
+    if !replacement_step
+        || on_error != "report"
+        || output["failure_action"] != on_error
+        || !recoverable_provider_fault(output)
+    {
+        return None;
+    }
+    match profile(adapter_id)?.result {
+        ResultDelivery::Withheld => Some(withheld_result()),
+        ResultDelivery::Codex => Some(codex_withheld()),
+        // Replace the whole envelope. Failure callbacks have no such native channel.
+        ResultDelivery::Qoder if native["hook_event_name"] == "PostToolUse" => Some(HookOutput {
+            exit: Exit::Code(0),
+            stdout: serde_json::json!({"hookSpecificOutput": {
+                "hookEventName": "PostToolUse",
+                "updatedToolOutput": "AW could not check the tool output. The tool already ran. Its result was withheld."
+            }})
+            .to_string()
+            .into_bytes(),
+            stderr: Vec::new(),
+        }),
+        _ => None,
+    }
+}
+
 /// Identifies completed Provider faults eligible for the configured failure action.
 pub fn recoverable_provider_fault(output: &Value) -> bool {
     output["status"] == "error"
@@ -172,6 +214,66 @@ pub fn recoverable_provider_fault(output: &Value) -> bool {
             Some("exit" | "incomplete_input" | "provider" | "protocol")
         ) || (output["failure"] == "transport"
             && output["failure_detail"] == "deadline_exceeded"))
+}
+
+/// Delivery facts from the admitted route and the normalized event.
+pub struct StepDelivery<'a> {
+    /// Configured failure action.
+    pub on_error: &'a str,
+    /// Whether this step owns the result replacement.
+    pub replaces_result: bool,
+    /// Whether normalization retained the result projection.
+    pub has_projection: bool,
+    /// Whether this caller can continue after an audited observation fault.
+    pub report_observer: bool,
+}
+
+impl StepDelivery<'_> {
+    /// Adopt a completed step consistently across bound, SDK and reloaded callbacks.
+    /// Transport failures stay with the caller that owns the native delivery boundary.
+    pub fn reply(
+        self,
+        adapter: &dyn Adapter,
+        adapter_id: &str,
+        event: &str,
+        native: &Value,
+        output: Value,
+        diagnostics: &mut dyn std::io::Write,
+    ) -> Result<HookOutput> {
+        let replaces = event == "tool.after" && self.replaces_result;
+        if let Some(reply) =
+            replacement_failure(adapter_id, native, replaces, self.on_error, &output)
+        {
+            writeln!(diagnostics, "AW result withheld after replacement failure")?;
+            return Ok(reply);
+        }
+        if !replaces
+            && self.report_observer
+            && self.on_error == "report"
+            && output["failure_action"] == "report"
+            && recoverable_provider_fault(&output)
+        {
+            writeln!(diagnostics, "AW observer failed; see the instance audit")?;
+            return Ok(adapter.reply(false));
+        }
+        let withheld = unprojected_result(
+            adapter_id,
+            self.on_error,
+            replaces,
+            self.has_projection,
+            &output,
+        );
+        let reply = response(
+            adapter,
+            event,
+            self.on_error,
+            output,
+            adapter_id,
+            native,
+            diagnostics,
+        )?;
+        Ok(withheld.unwrap_or(reply))
+    }
 }
 
 /// Adopt a native or Provider response using the selected Agent dialect.

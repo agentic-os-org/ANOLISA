@@ -76,9 +76,16 @@ await aw.close();
 可用性属于 SDK 生命周期选项，策略统一留在文件中。`qoder-public-hooks` 支持已配置输入和工具前的
 观察与阻断，以及工具后的观察与 `replace_result`。替换步骤使用 `on_error: report`，排在观察步骤之后。
 所有步骤接收原始工具结果。Adapter 在 `PostToolUse` 中通过 `hookSpecificOutput.updatedToolOutput`
-替换受支持的文本槽，保留结果的其他字段。`PostToolUseFailure` 提供错误详情供观察，缺少可替换的结果槽。Provider 出错时，接入层向应用
-传递错误并请求停止 Query。停止请求无法证明 Qoder 已扣留未经检查的结果。需要 `withhold_result`
-或最终结果检查时，使用已验收的受管入口。
+替换受支持的文本槽，保留结果的其他字段。命中的替换 Provider 发生可恢复故障时，
+Service 确认并审计故障后，AW 用固定错误提示替换整份结果，包括元数据。工具已经执行，
+当前 Query 可以继续调用其他工具。仅观察且配置为 `report` 的步骤失败后，后续检查继续执行。
+`PostToolUseFailure` 缺少可替换的结果槽。检查失败且无法安全交付时，接入层请求停止 Query，
+并向应用报告错误。停止请求本身无法保证扣留结果。需要 `withhold_result` 或最终结果检查时，
+使用已验收的受管入口。
+
+工具某个阶段没有配置检查时，辅助观察达到大小或次数上限，AW 核实调用身份后记录审计缺口，
+工具继续执行。超限回调未命中任何工具选择器时，Service 核实关联身份及受管调用参数，
+并确认没有已有事件占用该调用后，也允许继续。命中的检查和传输帧大小限制仍然生效。
 
 业务原生就绪后，部署方后台准备 sec-core，并以应用用户执行：
 
@@ -560,10 +567,10 @@ Ready 记录应用对路由安装的确认；后续每个 Query 是否实际安�
 Provider 调用。已经采用的输入／结果改写继续保留。
 
 可向 `instance.task({signal})` 或 `task.invoke` 传入 `AbortSignal`，用户取消继续传播。
-协议不匹配、输入无效、配置拒绝、远端期限错误与 Provider 失败继续报错。
-Qoder before Hook 失败拒绝工具，post Hook 的 Provider 失败停止 Query，并保存在
-`integration.failure`。传输回退保持 Query 运行。消费结束后检查 `integration.failure`，
-向业务暴露策略执行错误。
+协议不匹配、输入无效、配置拒绝与远端期限错误继续报错。Qoder before Hook 失败拒绝工具。
+[Qoder 公开桥接](#按配置接入-qoder)按单次调用处理可恢复的 post Hook 故障。
+其他 post Hook 故障请求停止 Query，并保存在 `integration.failure`。消费结束后检查此字段。
+`native_fallback` 下 AW Service 失联会保留原生输出。必须在失联时停止交付的应用应选择 `required`。
 
 Service 仍可达时，回调 RPC 失败或取消会先清理该事件，再传播错误。原生代码在有序步骤之间提前结束时，
 调用 `await task.closeEvent(hook, originalPayload)`。清理使用原 Scope 和独立的有界请求，

@@ -367,6 +367,9 @@ fn prewarmed_qoder_and_qwenpaw_switch_before_dispatch_without_restarting() {
                 serde_json::from_str(held["after"][0]["stdout"].as_str().unwrap()).unwrap();
             assert_eq!(reply["hookSpecificOutput"]["updatedToolOutput"], "compact");
         } else {
+            assert_eq!(held["output"].as_array().unwrap().len(), 2);
+            assert_eq!(held["output"][0]["is_last"], true);
+            assert_eq!(held["output"][1]["content"][0]["text"], "compact");
             assert_eq!(held["output"][0]["content"][0]["text"], "compact");
             assert_eq!(held["output"][0]["metadata"]["kept"], true);
         }

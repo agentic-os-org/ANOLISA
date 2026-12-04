@@ -72,7 +72,10 @@ resident 路由：Qoder SDK、QwenPaw、AgentScope、Pi、Claude SDK。Capabilit
 输出使用字节数组，code 2 保留原生拒绝。挂接的 Claude 执行阻断式工具前置检查时，
 `sdk_provider_check_failed` 表示 Provider 执行失败且已完成审计。其他响应处理错误返回
 `sdk_step_failed`。这两类错误均禁止原生回退。
-Qoder SDK 在仅声明 `observe` 且配置 `on_error: report` 的 `tool.after` 步骤中遇到已审计的 Provider 执行故障时，记录诊断并继续后续步骤。结果替换失败仍会终止当前 Query。
+Qoder SDK 在仅声明 `observe` 且配置 `on_error: report` 的 `tool.after` 步骤中遇到已审计的 Provider 执行故障时，记录诊断并继续后续步骤。
+命中的替换 Provider 已结束并发生可恢复故障时，`PostToolUse` 通过 `updatedToolOutput`
+返回固定提示，替换整份未经检查的结果，当前 Query 可以继续。`PostToolUseFailure` 缺少替换通道，
+检查失败时仍请求停止 Query。
 回调沿既有 Hook 路径记录原生元数据，不将返回效果声明为应用已采用。
 
 按返回的原生 Hook 顺序调用；同事件跨调用共享原预算及单次步骤账本。`close: true` 等待该

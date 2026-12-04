@@ -13,6 +13,9 @@
 //! };
 //! ```
 
+mod selection;
+pub use selection::{callback_steps, is_shadow};
+
 use crate::admission::{matches_tool_selectors, AdapterCapabilities, AdmittedStep, StepExecution};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -222,6 +225,7 @@ pub struct HookRoute {
     post_permission: bool,
     skill_check: bool,
     ask: bool,
+    shadow: Option<Value>,
     tool_selectors: Option<(Vec<String>, Vec<String>)>,
 }
 
@@ -266,6 +270,9 @@ impl HookRoute {
         if let Some((event_tools, step_tools)) = &self.tool_selectors {
             hook["event_tools"] = json!(event_tools);
             hook["step_tools"] = json!(step_tools);
+        }
+        if let Some(shadow) = &self.shadow {
+            hook["shadow"] = shadow.clone();
         }
         if self.ask {
             hook["ask"] = json!(true);
@@ -345,6 +352,7 @@ impl PreparedRoutes {
                     post_permission: false,
                     skill_check: false,
                     ask: false,
+                    shadow: None,
                     tool_selectors: Some((req.event_tools, vec!["*".into()])),
                 });
             }
@@ -494,30 +502,6 @@ pub fn event_budget_ms(document: &Value, event: &str, max_ms: u64) -> Result<u64
         .ok_or(RouteError::BudgetOutOfRange { max_ms })
 }
 
-/// Whether this admitted step is an observation deferred by the event runtime.
-pub fn is_shadow(document: &Value, step: &AdmittedStep) -> bool {
-    aw_config::requirements::configured_step(document, &step.event, &step.step_id)
-        .is_some_and(|configured| configured["mode"] == "shadow")
-}
-
-/// Select the native callbacks for an event.
-///
-/// Enforcing steps own the callback path. A shadow-only event retains one
-/// neutral trigger so the Service can open the event and evaluate its shadows.
-pub fn callback_steps<'a>(
-    document: &Value,
-    steps: &'a [AdmittedStep],
-    event: &str,
-) -> Vec<&'a AdmittedStep> {
-    let mut selected: Vec<_> = steps.iter().filter(|step| step.event == event).collect();
-    if selected.iter().any(|step| !is_shadow(document, step)) {
-        selected.retain(|step| !is_shadow(document, step));
-    } else {
-        selected.truncate(1);
-    }
-    selected
-}
-
 /// Compiles [`AdmittedStep`]s and event budgets into an immutable [`PreparedRoutes`].
 ///
 /// # Errors
@@ -556,6 +540,7 @@ pub fn compile(
                     post_permission: false,
                     skill_check: false,
                     ask: false,
+                    shadow: None,
                     tool_selectors: options
                         .include_tool_selectors
                         .then(|| (vec!["*".into()], vec!["*".into()])),
@@ -577,6 +562,10 @@ pub fn compile(
         if options.reverse_on_result_replacement && any_replacement {
             registration.reverse();
         }
+        let mut shadow = options
+            .include_tool_selectors
+            .then(|| selection::shadow_tools(document, steps, selected[0]))
+            .flatten();
         for step in registration {
             let skill_check = eval_skill_check(step, options.skill_check)?;
             if !retained {
@@ -595,6 +584,7 @@ pub fn compile(
                 post_permission: replace_input && step.post_permission,
                 skill_check,
                 ask: !is_shadow(document, step) && matches!(&step.execution, StepExecution::Provider { effects, .. } if effects.iter().any(|effect| effect == "ask")),
+                shadow: shadow.take(),
                 tool_selectors: options.include_tool_selectors.then(|| {
                     if is_shadow(document, step) {
                         (vec!["*".into()], vec!["*".into()])

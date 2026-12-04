@@ -277,7 +277,7 @@ class ReloadTests(unittest.IsolatedAsyncioTestCase):
         entered, release = asyncio.Event(), asyncio.Event()
 
         class Probe(MODULE.AwReloadMiddleware):
-            async def lifecycle(self, phase, key):
+            async def lifecycle(self, phase, key, **kwargs):
                 phases.append(phase)
 
         async def reply(**kwargs):
@@ -308,7 +308,7 @@ class ReloadTests(unittest.IsolatedAsyncioTestCase):
             entered = asyncio.Event()
 
             class Probe(MODULE.AwReloadMiddleware):
-                async def lifecycle(self, phase, key):
+                async def lifecycle(self, phase, key, **kwargs):
                     phases.append(phase)
 
             async def reply(**kwargs):
@@ -338,7 +338,7 @@ class ReloadTests(unittest.IsolatedAsyncioTestCase):
         phases = []
 
         class Probe(MODULE.AwReloadMiddleware):
-            async def lifecycle(self, phase, key):
+            async def lifecycle(self, phase, key, **kwargs):
                 phases.append(phase)
 
         async def reply(**kwargs):
@@ -359,7 +359,7 @@ class ReloadTests(unittest.IsolatedAsyncioTestCase):
                 phases = []
 
                 class Probe(MODULE.AwReloadMiddleware):
-                    async def lifecycle(self, phase, key):
+                    async def lifecycle(self, phase, key, **kwargs):
                         phases.append(phase)
 
                 async def tool(tool_call):
@@ -382,7 +382,7 @@ class ReloadTests(unittest.IsolatedAsyncioTestCase):
         phases = []
 
         class Probe(MODULE.AwReloadMiddleware):
-            async def lifecycle(self, phase, key):
+            async def lifecycle(self, phase, key, **kwargs):
                 phases.append(phase)
 
         async def tool(tool_call):
@@ -405,7 +405,7 @@ class ReloadTests(unittest.IsolatedAsyncioTestCase):
                 phases = []
 
                 class Probe(MODULE.AwReloadMiddleware):
-                    async def lifecycle(self, phase, key):
+                    async def lifecycle(self, phase, key, **kwargs):
                         phases.append(phase)
 
                 async def tool(tool_call):
@@ -440,7 +440,7 @@ class ReloadTests(unittest.IsolatedAsyncioTestCase):
                 phases = []
 
                 class Probe(MODULE.AwReloadMiddleware):
-                    async def lifecycle(self, phase, key):
+                    async def lifecycle(self, phase, key, **kwargs):
                         phases.append(phase)
 
                 async def tool(tool_call):
@@ -465,7 +465,7 @@ class ReloadTests(unittest.IsolatedAsyncioTestCase):
         entered = asyncio.Event()
 
         class Probe(MODULE.AwReloadMiddleware):
-            async def lifecycle(self, phase, key):
+            async def lifecycle(self, phase, key, **kwargs):
                 phases.append(phase)
 
         async def tool(tool_call):

@@ -106,7 +106,20 @@ pub(super) fn invoke_bound(binding: HookBinding, bytes: Vec<u8>) -> Result<Exit>
         )?;
         return super::hook::emit(output?);
     }
-    client.call(
+    // Reject legacy plugins before taking a claim. They publish chunks before
+    // the active replacement policy can inspect the terminal result.
+    let tool = if aw_adapter::reload::selects_at_tool_start(&binding.adapter)
+        && matches!(phase, LifecyclePhase::ToolStart)
+    {
+        Some(
+            native["tool_name"]
+                .as_str()
+                .ok_or("reload the QwenPaw plugin before dispatch")?,
+        )
+    } else {
+        None
+    };
+    let receipt = client.call(
         Operation::BridgeLifecycle {
             instance_id: binding.binding.instance_id.clone(),
             pid,
@@ -115,6 +128,19 @@ pub(super) fn invoke_bound(binding: HookBinding, bytes: Vec<u8>) -> Result<Exit>
         },
         deadline,
     )?;
+    if let Some(name) = tool {
+        // A missing policy from an older Service cannot authorize streaming.
+        // Keep the acknowledged claim so the plugin can drain and release it.
+        let protected = match receipt.get("result_policy") {
+            Some(serde_json::Value::Null) => false,
+            Some(value) => {
+                serde_json::from_value::<aw_adapter::reload::ResultPolicy>(value.clone())
+                    .map_or(true, |policy| policy.selects("qwenpaw", name))
+            }
+            None => true,
+        };
+        println!("{protected}");
+    }
     // Only pre-installed Qoder hooks hold a registration across both session boundaries.
     if binding.adapter == "qoder" && binding.registration.is_some() {
         let event = match native["hook_event_name"].as_str() {

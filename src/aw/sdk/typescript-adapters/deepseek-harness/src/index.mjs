@@ -116,7 +116,7 @@ async function createBridge({
         signal?.throwIfAborted();
         const { hooks, events: routes } = admission.routes;
         const binding = {
-          hooks, signal,
+          hooks, signal, replacement_step: routes["tool.after"]?.replacement_step,
           ...(approvals && approvalBinding(hooks, routes)),
           async decide(snapshot, reason, requestSignal) {
             for (const hook of hooks.filter(h => h.event === "permission.request")) {

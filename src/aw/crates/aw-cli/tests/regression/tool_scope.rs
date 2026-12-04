@@ -70,9 +70,8 @@ pub fn drained(service: &Service) {
     }
 }
 
-/// Check ordered durable claims, successful skip metadata and terminal state.
-pub fn audit(fixture: &Fixture, event: &str, expected: &[(&str, bool)], terminal: &str) {
-    let journals: Vec<Vec<Value>> = fs::read_dir(fixture.root.join("state/journal"))
+fn event_journals(fixture: &Fixture, event: &str) -> Vec<Vec<Value>> {
+    fs::read_dir(fixture.root.join("state/journal"))
         .unwrap()
         .filter(|entry| {
             entry
@@ -92,7 +91,17 @@ pub fn audit(fixture: &Fixture, event: &str, expected: &[(&str, bool)], terminal
         .filter(|records: &Vec<Value>| {
             records[0]["plan"]["kind"] == "event" && records[0]["plan"]["event"]["name"] == event
         })
-        .collect();
+        .collect()
+}
+
+/// Verify that local selection skipped the entire event before opening a journal.
+pub fn assert_unopened(fixture: &Fixture, event: &str) {
+    assert!(event_journals(fixture, event).is_empty(), "{event}");
+}
+
+/// Check ordered durable claims, successful skip metadata and terminal state.
+pub fn audit(fixture: &Fixture, event: &str, expected: &[(&str, bool)], terminal: &str) {
+    let journals = event_journals(fixture, event);
     assert_eq!(journals.len(), 1, "{event}: {journals:?}");
     let records = &journals[0];
     let started: Vec<&str> = records
@@ -122,4 +131,90 @@ pub fn audit(fixture: &Fixture, event: &str, expected: &[(&str, bool)], terminal
     }
     assert_eq!(records.last().unwrap()["phase"], "closed");
     assert_eq!(records.last().unwrap()["status"], terminal);
+}
+
+/// Keep the native host alive until asynchronous shadow dispatch records its call.
+pub fn mixed_shadow(
+    fixture: &Fixture,
+    document: &mut Value,
+    mut command: std::process::Command,
+    observed: &str,
+    protected: &str,
+) -> Value {
+    let after = "tool.after";
+    document["spec"]["events"][after] = json!({"enabled":true,"steps":[]});
+    step(
+        fixture,
+        document,
+        after,
+        "candidate",
+        &[observed],
+        "observe",
+    );
+    document["spec"]["events"][after]["steps"][0]["mode"] = json!("shadow");
+    step(fixture, document, after, "live", &[protected], "replace");
+    command.env(
+        "WAIT_FOR_SHADOW",
+        fixture.root.join("scope-invocations.jsonl"),
+    );
+    let service = Service::start(fixture, document);
+    let report = fixture.successful(command);
+    drained(&service);
+    service.released(fixture);
+    let calls = invocations(fixture);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["label"], "candidate");
+    report
+}
+
+/// Exercise the command error path after native input expands during normalization.
+pub fn oversized_before(
+    fixture: &Fixture,
+    document: &mut Value,
+    mut command: std::process::Command,
+    observed: &str,
+    guarded: &str,
+) -> bool {
+    document["spec"]["events"] = json!({});
+    step(
+        fixture,
+        document,
+        "tool.before",
+        "candidate",
+        &[observed],
+        "observe",
+    );
+    document["spec"]["events"]["tool.before"]["steps"][0]["mode"] = json!("shadow");
+    // A failed, unmatched callback must still leave the later guard authoritative.
+    step(
+        fixture,
+        document,
+        "tool.before",
+        "earlier",
+        &["file_read"],
+        "deny",
+    );
+    step(
+        fixture,
+        document,
+        "tool.before",
+        "guard",
+        &[guarded],
+        "deny",
+    );
+    let service = Service::start(fixture, document);
+    command.env("LARGE_TOOL_INPUT", "1");
+    let output = fixture.run(command);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stderr.contains("event_size_limit"),
+        "{stderr}"
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    drained(&service);
+    service.released(fixture);
+    assert!(invocations(fixture).is_empty());
+    report["executed"]
+        .as_bool()
+        .unwrap_or_else(|| fixture.root.join("side-effect").exists())
 }

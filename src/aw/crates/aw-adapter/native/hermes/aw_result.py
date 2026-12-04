@@ -30,25 +30,45 @@ def remember_post(**values):
         ) if k in values}
 
 
+def selects(hook, name):
+    # A connector batch has no single trustworthy tool identity.
+    if not isinstance(name, str) or not name.strip() or len(name.encode()) > 512 or name == "tool_call":
+        return True
+    names = {"*", "native:hermes:*", f"native:hermes:{name}"}
+    if not name.startswith("native:"):
+        names.add(name)
+    return all(key not in hook or not names.isdisjoint(hook[key])
+               for key in ("event_tools", "step_tools"))
+
+
+def replacement(reply):
+    if reply == {}:
+        return None
+    if isinstance(reply, dict) and reply.get("aw_withheld") is True:
+        return WITHHELD
+    if isinstance(reply, dict) and set(reply) == {"aw_replacement"} and isinstance(reply["aw_replacement"], str):
+        return reply["aw_replacement"]
+    raise ValueError("invalid Hermes result directive")
+
+
 def select_result(hooks, payload, invoke):
     result = payload["extra"]["result"]
+    name = payload.get("tool_name")
     withheld = False
     for hook in hooks:
         if hook["event"] != "tool.after":
             continue
-        strict = hook["on_error"] == "withhold_result"
+        strict = hook["on_error"] == "withhold_result" or hook.get("replace_result", False)
         try:
-            reply = json.loads(invoke(hook))
-            if reply.get("aw_withheld") is True:
+            value = replacement(json.loads(invoke(hook)))
+            if value == WITHHELD:
                 withheld = True
-            elif set(reply) == {"aw_replacement"} and isinstance(reply["aw_replacement"], str):
-                result = reply["aw_replacement"]
-            elif reply != {}:
-                raise ValueError("invalid Hermes result directive")
+            elif value is not None:
+                result = value
         except Exception as error:
             LOG.warning("AW Hermes result check failed (%s), action=%s",
                         type(error).__name__, hook["on_error"])
-            withheld |= strict
+            withheld |= strict and selects(hook, name)
     return WITHHELD if withheld else result
 
 

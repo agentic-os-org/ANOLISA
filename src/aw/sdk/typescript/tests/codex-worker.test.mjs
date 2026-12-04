@@ -245,3 +245,17 @@ test("an early gateway item waits for the worker turn and retains its original i
   await cancelled;
   assert.equal(thread.calls.has("next"), false);
 });
+
+test("inexact shadow observations record a gap without extending enforcement", async t => {
+  const { checkInexactResult } = await import("../src/codex-worker.mjs");
+  const log = t.mock.method(process.stderr, "write", () => true);
+  const shadow = { event_tools: ["*"], step_tools: ["native:codex:read"], only: false };
+  const hooks = [{ step_tools: ["write"], shadow }];
+  checkInexactResult(hooks, "other");
+  assert.equal(log.mock.callCount(), 0);
+  checkInexactResult(hooks, "read");
+  checkInexactResult([{ shadow: { ...shadow, only: true } }], "read");
+  assert.equal(log.mock.callCount(), 2);
+  assert.match(log.mock.calls[0].arguments[0], /shadow evaluation skipped/);
+  assert.throws(() => checkInexactResult(hooks, "write"), /Unrepresentable/);
+});

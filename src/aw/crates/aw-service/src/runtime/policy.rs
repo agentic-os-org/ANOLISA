@@ -238,7 +238,21 @@ impl Runtime {
                 claims.remove(key);
             }
         }
-        Ok(json!({"policy_revision":instance.host.revision(),"ready":state.ready}))
+        let mut reply = json!({"policy_revision":instance.host.revision(),"ready":state.ready});
+        if matches!(phase, LifecyclePhase::ToolStart)
+            && aw_adapter::reload::selects_at_tool_start(&instance.host.capabilities().adapter)
+        {
+            // The live tool claim pins this revision until native delivery finishes.
+            reply["result_policy"] = json!(instance
+                .host
+                .steps()
+                .iter()
+                .find(|step| step.event == "tool.after"
+                    && step.execution.replaces_result()
+                    && !aw_core::routes::is_shadow(instance.host.configuration().as_value(), step))
+                .map(aw_adapter::reload::ResultPolicy::from));
+        }
+        Ok(reply)
     }
 
     pub(crate) fn session_hook(

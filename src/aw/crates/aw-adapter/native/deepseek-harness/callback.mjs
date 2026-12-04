@@ -99,7 +99,8 @@ export function parseDirective(stdout, hook, payload, replacementStep) {
     ? JSON.parse(stdout.toString("utf8"))
     : {};
   if (directive?.aw_withheld === true && Object.keys(directive).length === 1 &&
-      hook.event === "tool.after" && hook.on_error === "withhold_result") return directive;
+      hook.event === "tool.after" && (hook.on_error === "withhold_result" || hook.step === replacementStep))
+    return directive;
   if (
     !directive ||
     Array.isArray(directive) ||

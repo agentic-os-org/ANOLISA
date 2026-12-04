@@ -21,6 +21,14 @@ from .aw_skill import metadata as skill_metadata, skill_context, verify as verif
 
 
 
+def withheld_response(call_id):
+    return ToolResponse(
+        id=call_id, state=ToolResultState.ERROR,
+        content=[TextBlock(text="AW withheld the tool result because output processing failed. "
+                                "Check whether the operation completed before retrying.")],
+    )
+
+
 def validate_hooks(config: dict[str, Any]) -> None:
     """Apply the same native route contract at launch and task handoff."""
     if not isinstance(config.get("hooks"), list):
@@ -129,6 +137,9 @@ class AwToolMiddleware(MiddlewareBase):
             )
             if self.hook["event"] == "tool.after" and self.hook["on_error"] == "withhold_result":
                 raise CallbackFailure("strict_posttool_failed") from error
+            if self.hook.get("replace_result"):
+                # An unconfirmed callback cannot authorize publication of the original.
+                raise CallbackFailure("unconfirmed_result_replacement") from error
             if self.hook["event"] == "tool.before" and self.hook["on_error"] == "block":
                 return ToolResponse(
                     state=ToolResultState.DENIED,
@@ -163,6 +174,8 @@ class AwToolMiddleware(MiddlewareBase):
             if set(directive) != {"aw_updated_input"} or not isinstance(directive["aw_updated_input"], dict):
                 raise CallbackFailure("invalid_input_replacement")
             return directive
+        if self.hook["event"] == "tool.after" and directive == {"aw_withheld": True}:
+            return withheld_response(payload["tool_call"]["id"])
         if self.hook["event"] == "tool.after" and isinstance(directive, dict) and "aw_replacement" in directive:
             try:
                 return ToolResponse.model_validate(directive["aw_replacement"])
@@ -208,8 +221,11 @@ class AwReloadMiddleware(MiddlewareBase):
     def __init__(self, config: dict[str, Any]) -> None:
         self.config = config
 
-    async def lifecycle(self, phase: str, key: str) -> None:
-        payload = json.dumps({"phase": phase, "key": key, "pid": os.getpid()}).encode()
+    async def lifecycle(self, phase: str, key: str, *, tool_name: str | None = None) -> bool:
+        request = {"phase": phase, "key": key, "pid": os.getpid()}
+        if tool_name is not None:
+            request["tool_name"] = tool_name
+        payload = json.dumps(request).encode()
         proc = await asyncio.create_subprocess_exec(
             self.config["executable"], "bridge", "--adapter", "qwenpaw",
             "--binding", self.config["binding"], stdin=asyncio.subprocess.PIPE,
@@ -217,9 +233,11 @@ class AwReloadMiddleware(MiddlewareBase):
             start_new_session=True,
         )
         try:
-            _, stderr = await asyncio.wait_for(proc.communicate(payload), timeout=3)
+            stdout, stderr = await asyncio.wait_for(proc.communicate(payload), timeout=3)
             if proc.returncode:
                 raise CallbackFailure(f"lifecycle_{phase}_failed: {stderr.decode(errors='replace')}")
+            # Missing or incompatible receipts cannot authorize raw streaming.
+            return tool_name is not None and stdout.strip() != b"false"
         finally:
             if proc.returncode is None:
                 try:
@@ -251,7 +269,7 @@ class AwReloadMiddleware(MiddlewareBase):
         session = agent.state.session_id
         # This identity need only be consistent within this middleware's lifetime.
         key = hashlib.sha256(json.dumps([session, call.id]).encode()).hexdigest()
-        await self.lifecycle("tool_start", key)
+        protected = await self.lifecycle("tool_start", key, tool_name=call.name)
         payload = {"session_id": session, "tool_call": call.model_dump(mode="json")}
         before = AwToolMiddleware(self.config, {"event": "tool.before", "step": "$aw.dispatch", "on_error": "block", "budget_ms": 55000})
         after = AwToolMiddleware(self.config, {"event": "tool.after", "step": "$aw.dispatch", "on_error": "report", "budget_ms": 55000})
@@ -268,7 +286,7 @@ class AwReloadMiddleware(MiddlewareBase):
             if denied is not None:
                 replacement = await after._run({**payload, "event": "tool.after", "tool_response": denied.model_dump(mode="json")})
                 finished = True
-                yield replacement if replacement is not None else denied
+                yield replacement or (withheld_response(call.id) if protected else denied)
                 return
             generator = next_handler(**input_kwargs)
             # Callback failures do not prove that the native generator finished.
@@ -284,21 +302,34 @@ class AwReloadMiddleware(MiddlewareBase):
                     replacement = await after._run({**payload, "event": "tool.after", "tool_response": item.model_dump(mode="json")})
                     # QwenPaw's Coordinator stops pulling at the final response.
                     # Exhaust the native stream before publishing that response.
-                    response = replacement if replacement is not None else item
+                    response = replacement or (withheld_response(call.id) if protected else item)
                 elif isinstance(item, ToolChunk) and item.state in (ToolResultState.ERROR, ToolResultState.INTERRUPTED):
                     # Coordinator also stops on these chunks. Toolkit may still
                     # yield its accumulated response and await native cleanup.
                     terminal_chunk = item
-                else:
+                elif not protected:
                     yield item
+        except Exception:
+            if protected:
+                # Coordinator renders native exception text as a tool response.
+                raise CallbackFailure("AW could not verify the tool result") from None
+            raise
         finally:
             if generator is not None:
-                await generator.aclose()
+                try:
+                    await generator.aclose()
+                except Exception:
+                    if protected:
+                        raise CallbackFailure("AW could not confirm native cleanup") from None
+                    raise
             # A final response or wrapper closure cannot prove native cleanup.
             # Release only on normal exhaustion or denial before native entry.
             if finished:
                 await self.lifecycle("tool_end", key)
-        if terminal_chunk is not None:
+        if protected:
+            response = response or withheld_response(call.id)
+            yield ToolChunk.model_validate({**response.model_dump(mode="json"), "is_last": True})
+        elif terminal_chunk is not None:
             yield terminal_chunk
         if response is not None:
             yield response

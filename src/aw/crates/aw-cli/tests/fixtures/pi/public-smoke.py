@@ -24,10 +24,10 @@ node = shutil.which("node")
 assert node
 
 
-def call(command, *, input=None, env=None):
-    with subprocess.Popen(command, cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+def call(command, *, input=None, env=None, cwd=root):
+    with subprocess.Popen(command, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, text=True, env=env, start_new_session=True) as proc:
-        record = {"command": command, "cwd": str(root), "pid": proc.pid, "ports": [],
+        record = {"command": command, "cwd": str(cwd), "pid": proc.pid, "ports": [],
                   "deadline_seconds": 30, "stop": f"kill -TERM -- -{proc.pid}"}
         (root / "active-command.json").write_text(json.dumps(record))
         try:
@@ -123,7 +123,7 @@ for case, extra in cases.items():
     config.write_text(json.dumps(configure(state, extra)))
     env = {**os.environ, "PI_TEST_ROOT": str(state), **extra}
     try:
-        code, out, err = call([aw, "run", "--config", str(config), "--agent", "pi-test"], env=env)
+        code, out, err = call([aw, "run", "--config", str(config), "--agent", "pi-test"], env=env, cwd=state)
         (state / "run.stdout").write_text(out)
         (state / "run.stderr").write_text(err)
         assert code == 0, (case, code, err)

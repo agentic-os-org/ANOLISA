@@ -243,9 +243,7 @@ pub trait Adapter: Sync {
 
 /// Select a compiled native integration by its configured name.
 pub fn select(name: &str) -> Result<&'static dyn Adapter> {
-    catalog::PROFILES
-        .iter()
-        .find(|profile| profile.name == name)
+    catalog::profile(name)
         .map(|profile| profile.adapter)
         .ok_or_else(|| format!("unsupported launcher adapter: {name}").into())
 }

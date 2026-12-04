@@ -52,7 +52,7 @@ const exec = {
   agent: { id: "session" },
   callId: "call",
   name: "bash",
-  arguments: { command: mode === "deny" ? "forbidden" : "echo okay" },
+  arguments: { ...(process.env.LARGE_TOOL_INPUT && { padding: "x".repeat(600000) }), command: mode === "deny" ? "forbidden" : "echo okay" },
   signal: controller.signal,
 };
 const pre =
@@ -78,6 +78,12 @@ let final = {
 if (config.result_gate) final = await slot.current.after(exec, final);
 for (const callback of listeners.get("tools/result") ?? [])
   callback(exec, final);
+if (process.env.WAIT_FOR_SHADOW) {
+  const { statSync } = await import("node:fs");
+  const deadline = Date.now() + 5000;
+  while (!statSync(process.env.WAIT_FOR_SHADOW, { throwIfNoEntry: false })?.size && Date.now() < deadline)
+    await new Promise(resolve => setTimeout(resolve, 10));
+}
 console.log(JSON.stringify({ executed: !reason, result: final }));
 for (const dispose of effects.reverse()) dispose();
 if (
