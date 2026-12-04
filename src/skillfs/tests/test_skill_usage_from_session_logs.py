@@ -742,6 +742,30 @@ class TestPrefixedSkillAttribution(SessionLogsTestCase):
         self.assertNotIn("web:", proc.stdout)
 
 
+class TestConfigWorkspaces(SessionLogsTestCase):
+    def test_invalid_agent_records_do_not_hide_valid_workspaces(self):
+        config = self.logs_dir / "openclaw.json"
+        output = self.logs_dir / "usage.json"
+        agents = [
+            {"id": "first", "workspace": "/work/first"},
+            {"id": "agent-1", "workspace": ["not a path"]},
+            None,
+            {"id": ["not an id"], "workspace": "/ignored"},
+            {"id": "last", "workspace": "/work/last"},
+        ]
+        config.write_text(json.dumps({"agents": {"list": agents}}), encoding="utf-8")
+        self.write_log([json.dumps({"cwd": "/from-session"})])
+
+        proc = self.run_cli("--output", str(output))
+
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        report = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(
+            report["workspaces"],
+            {"first": "/work/first", "agent-1": "/from-session", "last": "/work/last"},
+        )
+
+
 class TestUtf8JsonBoundaries(SessionLogsTestCase):
     """JSON config and report files must be UTF-8 regardless of locale."""
 
