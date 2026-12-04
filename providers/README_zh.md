@@ -11,6 +11,7 @@ AW 框架与协议库留在 `../src/aw/crates/`。
 | [model-policy](model-policy/README_zh.md) | API 与模型白名单 | 独立 Python 3 示例 |
 | [sec-core](agent-sec-core/README_zh.md) | 命令安全检查 | 第一方 sec-core CLI 与后端 |
 | [Tokenless](tokenless/README_zh.md) | 工具输出压缩和命令建议 | 单独安装的 Tokenless CLI |
+| [compress2file](compress2file/README_zh.md) | 记录压缩前的快照和元数据 | 独立 Python 示例 |
 
 ## 协作与分发
 

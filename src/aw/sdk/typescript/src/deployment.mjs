@@ -293,7 +293,7 @@ function validateInstrumentation(binding, profile) {
       typeof digest !== "string" || !/^[a-f0-9]{64}$/.test(digest))
   ) throw new Error();
   const names = Object.keys(events);
-  if (names.includes("model.before_request")) throw new Error();
+  if (names.includes("model.before_request") || names.includes("compact.before")) throw new Error();
   if (names.length) {
     const allowed = sourceCapabilities(names, {
       replaceInput: names.includes("tool.before"),

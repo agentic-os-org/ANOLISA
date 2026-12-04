@@ -15,6 +15,7 @@ async def main() -> None:
         "entrypoint": "application",
         "events": {
             "model.before_request": ["observe", "block"],
+            "compact.before": ["observe"],
             "session.start": ["observe"],
             "turn.stop": ["observe", "block"],
             "session.end": ["observe"],
@@ -47,6 +48,10 @@ async def main() -> None:
         async with source.session("restored") as session:
             for epoch in ("first-open", "resumed"):
                 await session.session_start(session_epoch=epoch)
+                await session.compact_before(
+                    "manual", operation_id=epoch,
+                    context={"scope": "history", "messages": [{"text": "private-" + epoch}]},
+                )
                 await session.session_end("owner_closed", session_epoch=epoch)
                 try:
                     await session.session_end("owner_closed", session_epoch=epoch)

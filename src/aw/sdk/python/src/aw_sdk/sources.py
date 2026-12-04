@@ -14,8 +14,10 @@ from uuid import uuid4
 
 from aw_sdk._source_helpers import (
     ActiveStream,
+    compaction_fields,
     Instrumentation,
     default_extract_text,
+    instrumentation_specs,
     isolate_call_args,
     model_request_fields,
     normalize_json,
@@ -201,6 +203,17 @@ class SourceSession:
     ) -> dict[str, str]:
         assert self.task is not None
         return await self.task.emit(event, {"session_id": session_id, **fields})
+
+    async def compact_before(
+        self, trigger: str, *, operation_id: str | None = None,
+        context_revision: str | None = None, session_id: str | None = None,
+        turn_id: str | None = None, context: dict[str, Any] | None = None,
+    ) -> None:
+        """Notify observers once the application has selected a compaction attempt."""
+        fields = compaction_fields(trigger, operation_id, context_revision, turn_id)
+        if context is not None:
+            fields["compaction_context"] = context
+        await self._lifecycle("compact.before", session_id=session_id, **fields)
 
     async def session_start(
         self, *, session_id: str | None = None, session_epoch: str | None = None
@@ -457,21 +470,7 @@ class SourceSession:
     ) -> Instrumentation:
         """Patch methods until restored, with a default snapshot callback for their arguments."""
         self._require_open()
-        input_spec = (
-            dict(input_methods)
-            if isinstance(input_methods, Mapping)
-            else {name: {} for name in input_methods}
-        )
-        tool_spec: dict[str, dict[str, Any]] = {}
-        if isinstance(tool_methods, Mapping):
-            for attr, spec in tool_methods.items():
-                tool_spec[attr] = {"name": spec} if isinstance(spec, str) else dict(spec)
-        else:
-            for attr in tool_methods:
-                tool_spec[attr] = {}
-        if set(input_spec) & set(tool_spec):
-            raise AwError("source_method_conflict")
-
+        input_spec, tool_spec = instrumentation_specs(input_methods, tool_methods)
         patched: list[tuple[Any, str, str, Any, Any]] = []
         try:
             for attr, opts in input_spec.items():

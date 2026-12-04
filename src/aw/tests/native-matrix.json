@@ -7842,7 +7842,7 @@
                 "status": "passed",
                 "packages": 2,
                 "protocol": "aw-hook-source/v1",
-                "lifecycle": ["session.start", "turn.stop", "session.end"]
+                "lifecycle": ["session.start", "compact.before", "turn.stop", "session.end"]
               }
             }
           ]

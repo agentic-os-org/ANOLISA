@@ -67,6 +67,7 @@ pub(super) fn lock_until<'a, T>(
 pub(super) fn callback_id(event: &Value) -> Result<String> {
     let identity = match event["name"].as_str() {
         Some("session.start" | "session.end") => &event["session_id"],
+        Some("compact.before") => &event["compaction"]["id"],
         Some("input.submit" | "turn.stop") => &event["turn_id"],
         Some("model.before_request") => {
             let request = &event["model_request"];

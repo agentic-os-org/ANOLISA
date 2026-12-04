@@ -36,9 +36,38 @@ pub fn supports_event_close(adapter: &str) -> bool {
     )
 }
 
-/// Semantic lifecycle gates use session or turn correlation instead of a tool call.
+/// Lifecycle callbacks use durable session, turn or operation receipts.
 pub fn lifecycle(event: &str) -> bool {
-    matches!(event, "session.start" | "turn.stop" | "session.end")
+    matches!(
+        event,
+        "compact.before" | "session.start" | "turn.stop" | "session.end"
+    )
+}
+
+/// Snapshot one native PreCompact command for every step in its observation chain.
+///
+/// Only command metadata crosses the Service boundary. A fresh operation ID
+/// distinguishes repeated compactions within the same native turn.
+pub fn pre_compact(input: &[u8]) -> Result<Value> {
+    let native: Value = serde_json::from_slice(input)?;
+    let trigger = match native["trigger"].as_str() {
+        Some("manual") => "manual",
+        Some("auto") => "automatic",
+        _ => "unknown",
+    };
+    let id = std::fs::read_to_string("/proc/sys/kernel/random/uuid")?;
+    let mut snapshot = serde_json::json!({
+        "hook_event_name": native["hook_event_name"],
+        "cwd": native["cwd"],
+        "session_id": native["session_id"],
+        "compaction": {"id": id.trim(), "trigger": trigger},
+    });
+    for field in ["turn_id", "request_set_id"] {
+        if let Some(value) = native.get(field).filter(|value| !value.is_null()) {
+            snapshot[field] = value.clone();
+        }
+    }
+    Ok(snapshot)
 }
 
 /// These callbacks use durable receipts independent of the tool invocation ledger.
@@ -586,3 +615,25 @@ mod tests;
 
 #[cfg(test)]
 mod strict_tests;
+
+#[cfg(test)]
+mod compact_tests {
+    use super::pre_compact;
+    use serde_json::json;
+
+    #[test]
+    fn command_attempts_have_distinct_ids_and_only_forward_metadata() {
+        let input = br#"{"hook_event_name":"PreCompact","cwd":"/work","session_id":"s",
+            "trigger":"auto","turn_id":"t","custom_instructions":"private",
+            "transcript_path":"/private","compaction":{"id":"supplied"}}"#;
+        let first = pre_compact(input).unwrap();
+        let second = pre_compact(input).unwrap();
+        let id = &first["compaction"]["id"];
+        assert_ne!(id, &second["compaction"]["id"]);
+        assert_eq!(
+            first,
+            json!({"hook_event_name":"PreCompact","cwd":"/work",
+            "session_id":"s","turn_id":"t","compaction":{"id":id,"trigger":"automatic"}})
+        );
+    }
+}

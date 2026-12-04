@@ -13,6 +13,7 @@ pub const SDK_PROTOCOL: &str = "aw-hook-source/v1";
 pub const SDK_ENTRYPOINT: &str = "application";
 /// Default semantic effects available without a presenter.
 pub const SDK_EVENTS: &[(&str, &[&str])] = &[
+    ("compact.before", &["observe"]),
     ("session.start", &["observe"]),
     ("turn.stop", &["observe", "block"]),
     ("session.end", &["observe"]),

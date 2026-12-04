@@ -1,0 +1,22 @@
+{
+  "apiVersion": "aw-provider-capabilities/v1alpha1",
+  "version": "0.1.0",
+  "capabilities": {
+    "save_context": {
+      "modes": [
+        "best_effort"
+      ],
+      "tool_class": "all",
+      "bindings": [
+        {
+          "id": "before",
+          "event": "compact.before",
+          "operation": "append",
+          "effects": [
+            "observe"
+          ]
+        }
+      ]
+    }
+  }
+}

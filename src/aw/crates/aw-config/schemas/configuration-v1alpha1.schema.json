@@ -509,6 +509,7 @@
         "config": {
           "type": "object"
         },
+        "include_compaction_context": { "const": true },
         "view": {
           "type": "object",
           "additionalProperties": false,

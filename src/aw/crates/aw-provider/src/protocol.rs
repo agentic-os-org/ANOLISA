@@ -565,6 +565,11 @@ fn check_obligation(value: &Value) -> Result<(), Error> {
 }
 
 fn check_event_result(event: &Value) -> Result<(), Error> {
+    if let Some(context) = event.get("compaction_context") {
+        if encode(context)?.len() > 256 * 1024 {
+            return Err(Error::Invalid("compaction context size limit"));
+        }
+    }
     if matches!(
         event["name"].as_str(),
         Some("tool.before" | "permission.request")

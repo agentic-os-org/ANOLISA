@@ -613,6 +613,21 @@ and `aw_sdk.sources`):
   in TypeScript; `async with source.session(...)` in Python) owning one
   `Admission` and immutable `Task`. Narrowed session event lists cannot skip
   admitted Task routes (`source_route_coverage_incomplete`).
+- To observe compaction, add `compact.before` to the Source events and configure
+  an `observe` step with `on_error: report`. Once the application selects content,
+  call `await session.compactBefore("automatic")` in TypeScript or
+  `await session.compact_before("automatic")` in Python before the first fold or
+  summary. Use `manual` or `unknown` when appropriate. Each call
+  generates an ID by default. If delivery may repeat, supply the same ID
+  from the first call (`id` in TypeScript, `operation_id` in Python).
+  The call waits within the event budget and returns no veto. Handle delivery errors
+  at the callback boundary so compaction can continue. The [Provider event](../providers/protocol.md)
+  carries attempt metadata and an empty `native` object. To share an authorized
+  snapshot before changing history, pass `context={"scope": "history", "messages": history}`
+  in Python or `{context: {scope: "history", messages: history}}` as the TypeScript
+  options. Set `include_compaction_context: true` on the receiving Provider binding.
+  Use `selected` for a subset. A later cancellation
+  or failure can leave history unchanged.
 - Wrap callables or patch object methods with `session.wrapInput`,
   `session.wrapTool`, `session.wrapInputStream` / `session.wrapToolStream`, and
   `session.instrument` in TypeScript, or `session.wrap_input`,

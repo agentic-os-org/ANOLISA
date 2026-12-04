@@ -39,9 +39,9 @@ pub fn source(
         }
         let capability = profile.source_capability(adapter, SDK_ENTRYPOINT)?;
         for (event, hook) in capability.hooks() {
-            // A generic function target cannot attest to the final serialized body.
+            // A method call alone proves neither a final send nor a compaction selection.
             let allowed = sdk_effects(event)
-                .filter(|_| event != "model.before_request")
+                .filter(|_| !matches!(event.as_str(), "model.before_request" | "compact.before"))
                 .ok_or(Error::Invariant(
                     "profile event is outside the SDK instrumentation surface",
                 ))?;
