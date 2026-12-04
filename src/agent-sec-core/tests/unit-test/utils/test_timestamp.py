@@ -60,16 +60,13 @@ def test_epoch_and_ns_helpers_emit_utc_iso() -> None:
 def test_ns_to_utc_iso_preserves_subsecond_precision() -> None:
     # Float division by 1e9 rounds these to the wrong second / microsecond.
     assert (
-        ns_to_utc_iso(1_700_000_000_999_999_999)
-        == "2023-11-14T22:13:20.999999+00:00"
+        ns_to_utc_iso(1_700_000_000_999_999_999) == "2023-11-14T22:13:20.999999+00:00"
     )
     assert (
-        ns_to_utc_iso(1_700_000_000_123_456_789)
-        == "2023-11-14T22:13:20.123456+00:00"
+        ns_to_utc_iso(1_700_000_000_123_456_789) == "2023-11-14T22:13:20.123456+00:00"
     )
     assert (
-        ns_to_utc_iso(1_699_999_999_999_999_999)
-        == "2023-11-14T22:13:19.999999+00:00"
+        ns_to_utc_iso(1_699_999_999_999_999_999) == "2023-11-14T22:13:19.999999+00:00"
     )
 
 
@@ -79,3 +76,12 @@ def test_ns_to_utc_iso_matches_float_result_for_whole_seconds() -> None:
         assert ns_to_utc_iso(seconds * 1_000_000_000) == (
             epoch_to_utc_iso(float(seconds))
         )
+
+
+def test_ns_to_utc_iso_handles_negative_and_submicrosecond_values() -> None:
+    # Integer divmod floors negative values into the previous second, and
+    # nanoseconds below one microsecond are dropped (floor to microseconds).
+    assert ns_to_utc_iso(-1) == "1969-12-31T23:59:59.999999+00:00"
+    assert ns_to_utc_iso(-1001) == "1969-12-31T23:59:59.999998+00:00"
+    assert ns_to_utc_iso(999) == "1970-01-01T00:00:00+00:00"
+    assert ns_to_utc_iso(1000) == "1970-01-01T00:00:00.000001+00:00"
