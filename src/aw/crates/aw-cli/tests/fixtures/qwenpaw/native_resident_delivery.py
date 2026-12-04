@@ -209,16 +209,18 @@ class DeliveryResidentTests(NativeFixture):
         coordinator._entries[entry.ctx.tool_call_id] = entry
         await asyncio.wait_for(entered.wait(), 1)
         budgets = []
-        async def short_budget(operation, timeout=None):
+        async def short_budget(operation, timeout=None, *, stage):
             budgets.append(timeout)
-            return await aw_resident.settle(operation, timeout=0.05)
+            return await aw_resident.settle(operation, timeout=0.05, stage=stage)
         retained_before = set(aw_resident.pending_cleanup)
         started = asyncio.get_running_loop().time()
         try:
             with patch.object(aw_resident, "cleanup_failed", False):
                 with patch.object(aw_native, "settle", short_budget):
-                    with self.assertRaisesRegex(ResidentFailure, "deadline"):
-                        await coordinator.shutdown()
+                    with self.assertLogs(aw_resident.__name__, level="ERROR") as logs:
+                        with self.assertRaisesRegex(ResidentFailure, "deadline"):
+                            await coordinator.shutdown()
+                    self.assertIn("stage=coordinator_shutdown error=TimeoutError", logs.output[0])
                 self.assertEqual(budgets, [10])
                 self.assertLess(asyncio.get_running_loop().time() - started, 0.2)
                 self.assertTrue(entry.ctx.cancel_event.is_set())

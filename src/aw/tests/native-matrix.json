@@ -4770,7 +4770,7 @@
           ],
           "timeout_seconds": 180,
           "report": "unittest",
-          "tests": 78
+          "tests": 82
         },
         {
           "name": "resident-service",
