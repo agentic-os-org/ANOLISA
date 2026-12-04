@@ -53,6 +53,15 @@ Rerun installation and review native trust after editing Hook definitions.
 Cancellation observed before publication leaves the live Hooks unchanged; once
 publication commits, AW completes its sync and recovery checks.
 
+On Codex 0.163.0 and 0.166.0, managed `exec` and local stdio `app-server`
+can observe `compact.before`. Select a Provider's `best_effort` compaction
+observer or configure `effects: [observe]` with `on_error: report`. Rerun
+`aw connect` and trust the additional `PreCompact` command. Codex waits
+for the command within its budget before generating a summary. Observers
+receive the session, turn, operation ID and trigger without transcript
+contents or paths. Compaction continues on observer failure. The TUI and
+gateway workers do not advertise this event.
+
 For a business client using local app-server stdio, set `spec.agents.codex.argv` to
 `[/absolute/path/to/codex, app-server]`. Have the client spawn
 `aw run --config aw.yaml --agent codex` as its stdio child. The same AW Provider

@@ -141,7 +141,7 @@ Qoder SDK 1.0.57 / Worker 1.1.81 在 Linux arm64/x64 上支持单次前台 Bash 
 | Hermes | 受管 chat、专用原生 Gateway 和 SDK Gateway 均可在 `on_session_start` 观察 `session.start`，在带轮次 ID 的 `on_session_end` 观察 `turn.stop`，在 `on_session_finalize` 观察 `session.end`。专用原生 Gateway 在启动时选定生命周期事件，空闲时可更新这些事件的观察步骤。reloadable 本地 chat 沿用工具和输入边界。SDK 观察会话开始需要 `plugins.hook_callback_timeout: 0`。 |
 | Pi | 工厂创建和释放时报告会话，原生 Agent 的 `turn_end` 记录模型停止原因，包含错误和中断。 |
 | OpenClaw | 已验证构建的普通 Gateway 使用原生会话 Hook。首次 `before_agent_finalize` 以原生轮次或运行标识观察停止请求。 |
-| Codex | 受信任命令观察 `SessionStart` 和首次 `Stop`。Codex 0.163.0 和 0.166.0 在 `exec --ephemeral` 入口还可观察原生 `SessionEnd`。将 `session.end.budget_ms` 设为 1–1000 毫秒，以满足 Codex 的 3 秒关闭时限。启用所需事件后运行 `aw connect`，并在原生端确认信任。 |
+| Codex | 0.163.0 和 0.166.0 的受管 `exec` 与本地 stdio `app-server` 还可观察 `compact.before`。 受信任命令观察 `SessionStart` 和首次 `Stop`。Codex 0.163.0 和 0.166.0 在 `exec --ephemeral` 入口还可观察原生 `SessionEnd`。将 `session.end.budget_ms` 设为 1–1000 毫秒，以满足 Codex 的 3 秒关闭时限。启用所需事件后运行 `aw connect`，并在原生端确认信任。 |
 | DeepSeek Harness | Cordis SDK Bridge 在每个会话 ID 的首个 Task 准入时观察会话开始。受管启动观察 Agent 创建及已提交的 `turn/end`，保留原生轮次结束原因。固定版本的 headless 入口在退出时缺少可确认的会话结束回执。 |
 
 ### 观察宿主关闭活跃会话

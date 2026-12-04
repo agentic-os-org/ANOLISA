@@ -17,6 +17,11 @@ pub(super) struct Invocation {
 }
 
 impl Invocation {
+    pub(super) fn pre_compact(&self, version: &str) -> bool {
+        matches!(self.entrypoint, Entrypoint::AppServer | Entrypoint::Exec)
+            && matches!(version, "0.163.0" | "0.166.0")
+    }
+
     pub(super) fn session_end(&self, version: &str) -> bool {
         self.ephemeral && matches!(version, "0.163.0" | "0.166.0")
     }
