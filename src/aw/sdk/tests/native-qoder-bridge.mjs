@@ -174,15 +174,12 @@ async function warmPost(fail) {
     const delivered = JSON.stringify(blocks("user", "tool_result"));
     const assistant = JSON.stringify(blocks("assistant", "text"));
     assert(nativeSawOriginal, "native PostToolUse Hook did not receive the original tool output");
-    if (fail) {
-      assert.equal(integration.failure?.code, "sdk_step_failed");
-      return { original_in_tool_event: delivered.includes(rawResult), original_in_model_reply: assistant.includes(rawResult) };
-    }
+    const expected = fail ? "AW could not check the tool output" : reviewedResult;
     assert.equal(integration.failure, undefined);
     assert(messages.some((msg) => msg.type === "result" && !msg.is_error));
-    assert(delivered.includes(reviewedResult), "native tool event lacks reviewed output");
+    assert(delivered.includes(expected), "native tool event lacks reviewed output");
     assert(!delivered.includes(rawResult), "native tool event contains original output");
-    assert(assistant.includes(reviewedResult), "model did not quote reviewed output");
+    assert(assistant.includes(expected), "model did not quote reviewed output");
     assert(!assistant.includes(rawResult), "model echoed original output");
     return true;
   } finally {
@@ -280,7 +277,7 @@ try {
     await startService();
     evidence = {
       warm_query_replacement: await warmPost(false),
-      public_stop: await warmPost(true),
+      public_withheld_result: await warmPost(true),
     };
   } else {
     evidence = await checkBridge();

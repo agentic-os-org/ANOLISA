@@ -86,7 +86,8 @@ For Tokenless, use the Pi SDK target in the [shared optimization example](https:
 Keep security checks before `pre_tool` and observers/custom Hooks before the final
 `post_tool` replacement. Retry reasons reach the model; only a fresh tool call can
 execute the suggested command. PostTool replaces one successful text block while
-preserving SDK metadata; report failures retain the original result. Raw native
+preserving SDK metadata. A failed replacement returns a tool error even under
+`report`. The model can continue the same prompt. Raw native
 Hooks cannot supply replacements. AW uses a fresh invocation UUID for pairing,
 retains the original tool ID in `native`, and closes events on early denial.
 
@@ -98,8 +99,9 @@ retain/remove the audit state using the same local-service cleanup procedure.
 For strict output inspection, set the sec-core `scan_tool_output` step to
 `on_error: withhold_result`. Both Pi packages must have the same stable version
 from 0.84.2 through 1.5.2, inclusive. Later releases require a new AW
-acceptance check before strict admission. Configuring any strict
-after route suppresses intermediate tool updates across the target. Subscribers
+acceptance check before strict admission. On versions with `Agent.processEvents`,
+strict checks and replacements suppress intermediate updates for matching tools. Other tools retain native
+streaming. For a strict check, subscribers
 and the model receive the detached JSON result the Provider inspected,
 including effective native after-callback overrides and metadata. For example,
 a native `Map` with entries serializes to `{}` and reaches subscribers as an
@@ -117,10 +119,9 @@ tool-owned metadata cannot affect final subscribers. For example, sec-core
 command's output.
 A tool with only a text block keeps its single-field replacement. If the
 structured output differs, AW projects only the text block. When sec-core
-finds sensitive data outside that block, `withhold_result` discards the full
-result, including its details and structured output, and Pi delivers an error
-message. Under `report`, the original result reaches the caller. Targets
-without strict routes retain native streaming.
+cannot safely replace the result, Pi discards the full result, including details
+and structured output. Only the failed call receives a tool error. A report-only
+observer failure preserves native delivery.
 
 ## Single-use Bash approvals
 

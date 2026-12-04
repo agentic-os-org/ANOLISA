@@ -23,7 +23,11 @@ pub(super) fn invoke(args: &Arguments, adapter: &dyn Adapter) -> Result<HookOutp
     }
     let event = args.required("--event")?;
     let transport_deadline = Instant::now() + Duration::from_secs(59);
-    let input = super::hook::read_input(transport_deadline)?;
+    let input = if binding.adapter == "hermes" && event == "tool.after" {
+        super::hook::read_limited_input(transport_deadline, 4 * aw_provider::MAX_MESSAGE_BYTES)?
+    } else {
+        super::hook::read_input(transport_deadline)?
+    };
     invoke_bound(adapter, binding, event, input, transport_deadline)
 }
 
@@ -98,6 +102,20 @@ pub(super) fn invoke_bound(
             transport_deadline,
         )?;
         let plan: Plan = serde_json::from_value(route["plan"].clone())?;
+        let selected = |step: &Step| {
+            step.result_policy.as_ref().is_none_or(|policy| {
+                policy.selects(
+                    &binding.adapter,
+                    raw["tool_name"].as_str().unwrap_or_default(),
+                )
+            })
+        };
+        if input.len() > aw_provider::MAX_MESSAGE_BYTES
+            && !plan.groups.is_empty()
+            && !plan.groups.iter().flatten().any(selected)
+        {
+            return Ok(adapter.reply(false));
+        }
         // The startup owner delivers each boundary once and releases on SessionEnd.
         if session_hook && plan.groups.is_empty() {
             return Ok(adapter.reply(false));
@@ -158,6 +176,7 @@ pub(super) fn invoke_bound(
             }
             return native_reply(&binding.adapter, event, output, plan.skill_check.as_deref());
         }
+        let has_projection = normalized["tool"].get("result_projection").is_some();
         let handle: EventHandle = serde_json::from_value(client.call(
             Operation::OpenHookEvent {
                 instance_id: id.clone(),
@@ -182,6 +201,7 @@ pub(super) fn invoke_bound(
                                 &handle,
                                 event,
                                 step,
+                                has_projection,
                                 &native,
                                 deadline,
                             );
@@ -193,7 +213,12 @@ pub(super) fn invoke_bound(
                                     let mut output = adapter.reply(block);
                                     if binding.adapter == "hermes"
                                         && event == "tool.after"
-                                        && step.on_error == "withhold_result"
+                                        && selected(step)
+                                        && (step.on_error == "withhold_result"
+                                            || step
+                                                .result_policy
+                                                .as_ref()
+                                                .map_or(plan.replacement, |p| p.replaces_result))
                                     {
                                         output.stdout = br#"{"aw_withheld":true}"#.to_vec();
                                     }
@@ -302,6 +327,7 @@ fn step_output(
     handle: &EventHandle,
     event: &str,
     step: &Step,
+    has_projection: bool,
     native: &Value,
     deadline: Instant,
 ) -> Result<HookOutput> {
@@ -314,13 +340,21 @@ fn step_output(
         },
         deadline,
     )?;
-    let output = aw_adapter::callback::response(
+    let output = aw_adapter::callback::StepDelivery {
+        on_error: &step.on_error,
+        replaces_result: step
+            .result_policy
+            .as_ref()
+            .is_some_and(|p| p.replaces_result),
+        has_projection,
+        report_observer: false,
+    }
+    .reply(
         adapter,
-        event,
-        &step.on_error,
-        value,
         adapter_id,
+        event,
         native,
+        value,
         &mut std::io::stderr(),
     )?;
     Ok(aw_adapter::reload::adopt_step(

@@ -164,7 +164,7 @@ fn skipped_final_replacement_preserves_native_envelope_and_failure() {
         assert_eq!(requests[0]["label"], "observe");
         assert_eq!(requests[0]["event"]["tool"]["result"], report["expected"]);
         scope::drained(&service);
-        scope::audit(&fixture, "tool.before", &[("first", true)], "completed");
+        scope::assert_unopened(&fixture, "tool.before");
         scope::audit(
             &fixture,
             "tool.after",
@@ -176,7 +176,7 @@ fn skipped_final_replacement_preserves_native_envelope_and_failure() {
 }
 
 #[test]
-fn all_skipped_callbacks_close_and_native_permissions_keep_precedence() {
+fn unmatched_events_stay_closed_and_native_permissions_keep_precedence() {
     for (event_mismatch, native_denial) in [(false, false), (true, false), (false, true)] {
         let fixture = Fixture::new();
         let mut document = scoped_setup(&fixture);
@@ -208,16 +208,8 @@ fn all_skipped_callbacks_close_and_native_permissions_keep_precedence() {
         assert_eq!(fixture.root.join("side-effect").exists(), !native_denial);
         assert!(scope::invocations(&fixture).is_empty());
         scope::drained(&service);
-        if !native_denial {
-            for event in ["tool.before", "tool.after"] {
-                scope::audit(
-                    &fixture,
-                    event,
-                    &[("first", true), ("middle", true), ("last", true)],
-                    "completed",
-                );
-            }
-        }
+        scope::assert_unopened(&fixture, "tool.before");
+        scope::assert_unopened(&fixture, "tool.after");
         service.released(&fixture);
     }
 }

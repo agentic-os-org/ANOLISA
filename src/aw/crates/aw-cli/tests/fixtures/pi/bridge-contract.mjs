@@ -191,7 +191,7 @@ test("a replacement that changes only one of two matching fields is rejected", a
   f.original.isError = false;
   f.original.structuredContent = { output: f.original.content[0].text };
   await f.agent.beforeToolCall(f.context);
-  assert.strictEqual(await f.agent.afterToolCall(f.context), f.original);
+  await assert.rejects(f.agent.afterToolCall(f.context), /withheld by policy/);
   assert.equal(f.original.structuredContent.output, "native");
 });
 
@@ -212,11 +212,12 @@ test("strict snapshot errors do not expose the uncloneable value", async (t) => 
   f.original.details = { callback: function PRIVATE_OUTPUT_SECRET() {} };
   await f.agent.beforeToolCall(f.context);
   await assert.rejects(f.agent.afterToolCall(f.context), {
-    message: "AW could not snapshot tool result; result withheld by policy",
+    message: "AW post-tool check failed; result withheld by policy",
   });
 });
 for (const [name, options] of [
-  ["unauthorized replacement", { authorized: false }],
+  ["invalid response", { mode: "invalid" }],
+  ["callback exit", { mode: "exit" }],
   ["changed native metadata", { mode: "metadata" }],
   ["empty text", { mode: "empty" }],
   ["non-string text", { mode: "number" }],
@@ -234,11 +235,10 @@ for (const [name, options] of [
     { content: [{ type: "image", mimeType: "image/png", data: "fixture" }] },
   ],
 ])
-  test(`${name} reports failure and preserves original result`, async (t) => {
+  test(`${name} withholds a failed replacement`, async (t) => {
     const f = fixture(t, options);
     await f.agent.beforeToolCall(f.context);
-    const result = await f.agent.afterToolCall(f.context);
-    assert.strictEqual(result, f.original);
+    await assert.rejects(f.agent.afterToolCall(f.context), /withheld by policy/);
     assert.deepEqual(f.counts(), { beforeCalls: 1, afterCalls: 1 });
   });
 
@@ -320,15 +320,15 @@ for (const mode of ["invalid", "exit", "metadata"])
     await assert.rejects(f.agent.afterToolCall(f.context), /result withheld by policy/);
   });
 
-test("report-only streams and final replacements retain native semantics", async (t) => {
-  const f = fixture(t);
+test("report-only observers preserve native streams", async (t) => {
+  const f = fixture(t, { authorized: false });
   const event = { type: "tool_execution_update", partialResult: "native" };
   await f.agent.processEvents(event);
   assert.strictEqual(f.events[0], event);
 });
 
-test("non-strict callbacks cannot consume an audited withholding marker", async (t) => {
-  const f = fixture(t, { mode: "withhold" });
+for (const mode of ["withhold", "replace"]) test(`observers cannot adopt ${mode}`, async (t) => {
+  const f = fixture(t, { authorized: false, mode });
   await f.agent.beforeToolCall(f.context);
   assert.strictEqual(await f.agent.afterToolCall(f.context), f.original);
 });
@@ -447,4 +447,72 @@ const { appendFileSync } = require("node:fs");
   assert.equal(read.args.path, "docs/README.md");
   assert.deepEqual(JSON.parse(readFileSync(calls, "utf8").trim().split("\n").at(-1)),
     ["sandbox", { path: "docs/README.md" }]);
+});
+
+test("a post-only replacement isolates native callback faults and unrelated tools", async (t) => {
+  const hook = { event: "tool.after", step: "mask", replace_result: true, on_error: "report",
+    budget_ms: 1000, event_tools: ["native:pi:*"], step_tools: ["bash"] };
+  const policy = { hooks: [hook], replacement_step: "mask" };
+  const scope = new Scope(policy);
+  scope.handle = {};
+  scope.invocationLimit = 8;
+  const actions = [];
+  scope.command = async action => { actions.push(action); return { code: 0 }; };
+  let fail = "before";
+  scope.invoke = async () => {
+    if (fail === "provider") throw Error("fixture callback failed");
+    return { code: 0, stdout: Buffer.from("{}") };
+  };
+  const updates = [];
+  const agent = {
+    abort: () => assert.fail("a single tool failure must not abort the session"),
+    subscribe: () => () => {},
+    processEvents: event => updates.push(event.toolName),
+    beforeToolCall({ args }) {
+      if (fail === "before") throw Error("native pre-tool error");
+      args.staged = true;
+    },
+    afterToolCall() { if (fail === "after") throw Error("native post-tool error"); },
+  };
+  const bridge = installSessionBridge(sessionFor(agent), process.cwd(), scope, policy);
+  t.after(() => bridge.dispose());
+  const prepare = async (name, args = {}) => {
+    const stream = await bridge.model(() => ({ result: () => ({ stopReason: "toolUse",
+      content: [{ type: "toolCall", name, arguments: args }] }) }))();
+    const [toolCall] = (await stream.result()).content;
+    const context = { toolCall, args, result: { content: [{ type: "text", text: "fixture" }] } };
+    const decision = await agent.beforeToolCall(context);
+    return { context, decision };
+  };
+  scope.begin();
+  assert.equal((await prepare("write")).decision.block, true);
+  fail = null;
+  const large = "x".repeat(1024 * 1024);
+  const write = await prepare("write", { text: large });
+  assert.equal(write.decision, undefined);
+  assert.equal(write.context.args.staged, true);
+  await agent.processEvents({ type: "tool_execution_update", toolName: "write" });
+  await agent.afterToolCall(write.context);
+  const oversized = await prepare("bash", { text: large });
+  assert.equal(oversized.decision, undefined);
+  await assert.rejects(agent.afterToolCall(oversized.context), /withheld by policy/);
+  assert.deepEqual(actions, []);
+  for (fail of ["after", "provider", "snapshot"]) {
+    const { context } = await prepare("bash");
+    if (fail === "snapshot") Object.defineProperty(context.result, "details", {
+      enumerable: true, get() { throw Error("fixture snapshot failed"); },
+    });
+    await agent.processEvents({ type: "tool_execution_update", toolName: "bash" });
+    await assert.rejects(agent.afterToolCall(context), /withheld by policy/);
+    assert.equal(scope.invocations.size, 0);
+  }
+  assert.deepEqual(updates, ["write"]);
+  fail = null;
+  await agent.afterToolCall((await prepare("bash")).context);
+  await bridge.drain();
+  scope.begin();
+  await agent.afterToolCall((await prepare("bash")).context);
+  await bridge.drain();
+  assert.deepEqual(actions, Array(5).fill(["register", "finish"]).flat());
+  assert.equal(scope.failed, false);
 });

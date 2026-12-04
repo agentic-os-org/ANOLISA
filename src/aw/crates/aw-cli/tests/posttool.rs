@@ -23,6 +23,26 @@ mod scope;
 mod tool_scope;
 
 #[test]
+fn missing_binding_withholds_selected_results_in_native_bridges() {
+    let fixture = Fixture::new();
+    let mut command = std::process::Command::new("node");
+    command
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/posttool-binding.mjs"
+        ))
+        .arg(env!("CARGO_BIN_EXE_aw"))
+        .arg(fixture.root.join("missing-binding.json"))
+        .current_dir(&fixture.root);
+    let output = fixture.run(command);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
 fn optional_projection_does_not_remove_large_results_from_the_journal() {
     for bytes in [340_000, 400_000] {
         let fixture = Fixture::new();

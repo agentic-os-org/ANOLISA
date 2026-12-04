@@ -319,7 +319,7 @@ pub(crate) const fn route_options() -> aw_core::routes::RouteOptions<'static> {
         event_filter: aw_core::routes::EventFilter::All,
         max_budget_ms: aw_core::routes::DEFAULT_MAX_BUDGET_MS,
         reverse_on_result_replacement: false,
-        include_replace_result: false,
+        include_replace_result: true,
         include_replace_input: true,
         include_tool_selectors: true,
         skill_check: aw_core::routes::SkillCheck::InputSubmit,

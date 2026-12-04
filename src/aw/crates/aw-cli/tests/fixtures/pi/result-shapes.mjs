@@ -35,7 +35,7 @@ export async function runWorker({ withSession }) {
   assert.deepEqual(native, original);
   assert.equal(events.length, 1);
   const [{ isError, result }] = events;
-  if (scenario === 'divergent-strict') {
+  if (scenario.startsWith('divergent')) {
     assert.equal(isError, true);
     assert.match(result.content[0].text, /withheld by policy/);
     assert.deepEqual(result.details, {});
@@ -44,10 +44,8 @@ export async function runWorker({ withSession }) {
   } else {
     assert.equal(isError, false);
     const expected = structuredClone(original);
-    if (scenario !== 'divergent-report') {
-      expected.content[0].text = masked;
-      if (expected.structuredContent) expected.structuredContent.output = masked;
-    }
+    expected.content[0].text = masked;
+    if (expected.structuredContent) expected.structuredContent.output = masked;
     if (scenario === 'paired-strict') expected.details.lookup = {};
     assert.deepEqual(result.content, expected.content);
     assert.deepEqual(result.details, expected.details);

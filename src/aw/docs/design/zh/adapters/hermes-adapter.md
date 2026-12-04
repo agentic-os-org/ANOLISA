@@ -258,7 +258,10 @@ before 回调停止执行。原生 `action: approve` 表示请求人工确认，
 都会在工具执行处再次比较参数，原生 Hook 或 middleware 后续改写时返回工具错误。
 Gateway 的 registry 和 inline 工具在 schema 参数转换后也会检查受检输入。
 原生阻断继续生效。空策略和仅 after 路由保留原生改写
-行为。固定的 0.23.1 修订支持在 `tool.after` 配置 `on_error: withhold_result`。AW 在 Hermes 写入工具历史前检查最终结果，严格检查失败时模型只会收到 `AW result withheld`。
+行为。在固定的 0.23.1 修订上，SDK 和严格路由在 Hermes 写入工具历史前检查最终结果。普通 CLI 替换沿用原生结果转换，保留原有的工具拒绝处理。
+命中替换步骤后，如果检查失败，`report` 和 `withhold_result` 都向模型返回 `AW result withheld`。
+工具已经执行，模型可以继续调用下一个工具。检查成功且只返回观测时保留原结果。
+未命中的结果超过 1 MiB 事件上限时，AW 不会仅因该上限暂扣结果。Gateway 仍需先完成绑定才能确定适用步骤。
 若 Hermes 将多个连接器结果收进同一个 `tool_call`，该历史条目缺少独立工具身份，严格策略会暂扣整个聚合结果。
 
 AW 事件期限与 Hermes 回调期限共同生效。原生命令期限及清理余量超过

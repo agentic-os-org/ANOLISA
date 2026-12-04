@@ -51,7 +51,7 @@ def main():
                     body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
                     requests.append(body)
                     encoded = json.dumps(body)
-                    if 'PRIVATE_OUTPUT_SECRET' in encoded and scenario != 'divergent-report':
+                    if 'PRIVATE_OUTPUT_SECRET' in encoded:
                         forbidden.append(body)
                         self.send_error(500, 'rejected input reached model')
                         return
@@ -113,9 +113,8 @@ def main():
                 if args.result_shapes:
                     assert len(requests) == 2, (scenario, requests)
                     model_output = json.dumps(requests[-1]['input'][-1])
-                    expected = {'divergent-report': 'prefix PRIVATE_OUTPUT_SECRET suffix',
-                                'divergent-strict': 'withheld by policy'}
-                    assert expected.get(scenario, 'prefix [MASKED] suffix') in model_output, model_output
+                    expected = 'withheld by policy' if scenario.startswith('divergent') else 'prefix [MASKED] suffix'
+                    assert expected in model_output, model_output
                     if scenario.startswith('divergent'):
                         records = [json.loads(line)['record'] for path in (root / 'state/journal').glob('*.jsonl')
                                    for line in path.read_text().splitlines()]

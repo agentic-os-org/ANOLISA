@@ -28,8 +28,10 @@ Tokenless 重试参数。脱敏函数必须幂等，以支持多个交付及 Hoo
 After Hook 接收脱敏后的终结 `ToolResponse`，包括 AW 拒绝结果。应用凭据扩展提供
 每次 Agent reply 一个私有执行租约，由该 reply 的工具共享，并负责清理；见
 [私有执行租约](../../../../../src/aw/docs/design/zh/adapters/private-execution.md)。
-授权所依据的工具参数保持原样。`on_error: report` 保持配置的
-回调故障报告策略，工具前 `block` 拒绝执行。结构化 Provider 和布尔 Hook 的工具后
+授权所依据的工具参数保持原样。普通工具仅命中后置策略时，原生中间件可在派发前
+暂存文件，AW 在派发时固定执行副本的参数。命中的结果替换 Provider 在
+`on_error: report` 下失败且 AW 能确认回调已完成时，工具返回固定错误，原文不会交付，
+Agent 可继续调用其他工具。工具前 `block` 拒绝执行。结构化 Provider 和布尔 Hook 的工具后
 `withhold_result` 阻止未核验结果交付及后续派发，仅普通 resident 启动准入该动作。
 严格 After 路径暂扣匹配工具的流式 chunk；任务私有执行也会暂扣中间 chunk，直到终态脱敏。
 前台工具在检查及清理完成后，将审核后的最终正文作为一次 chunk 交给原生 Agent，

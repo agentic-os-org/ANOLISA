@@ -34,7 +34,7 @@ def exercise(aw, codex, output, action):
         events["tool.before"]["required"] = True
         observe_only = action == "observe-withhold"
         events["tool.after"]["steps"][0]["on_error"] = "withhold_result" if observe_only else action
-        if action == "withhold_result":
+        if not observe_only:
             events["tool.after"]["steps"][0]["match"] = {"tools": ["native:codex:Bash"]}
         if observe_only:
             events["tool.after"]["steps"][0]["effects"] = ["observe"]
@@ -145,10 +145,12 @@ def exercise(aw, codex, output, action):
             assert "sample-pii" in str(model.outputs), model.outputs
         else:
             assert "[pii]" in str(model.outputs) and "sample-pii" not in str(model.outputs), model.outputs
-        model.mode, model.calls = "gateway-provider-failure", 0
+        model.mode, model.calls = ("recover-after-failure" if action == "report" else "gateway-provider-failure"), 0
         turn(rpc, 40, "Check the sample output")
         if action == "report":
-            assert "AW_SCAN_UNAVAILABLE" in str(model.outputs), model.outputs
+            assert model.outputs[0] == "AW result withheld", model.outputs
+            assert "[pii]" in model.outputs[1] and "sample-pii" not in model.outputs[1]
+            assert "AW_SCAN_UNAVAILABLE" not in str(model.requests[-1])
         else:
             assert model.outputs == ["AW result withheld"], model.outputs
         if action == "withhold_result":
@@ -164,6 +166,11 @@ def exercise(aw, codex, output, action):
                                     and r["params"]["threadId"] == thread and r["params"]["item"]["type"] == "mcpToolCall")
             record_id = completed["params"]["item"]["result"]["structuredContent"]["id"]
             assert type(record_id) is int and record_id == 9223372036854775807, record_id
+            assert str(record_id) in str(model.outputs)
+            model.mode, model.calls = "replace-mcp-large", 0
+            thread = turn(rpc, 47, "Read the large fixture record")
+            assert "AW_MCP_ORIGINAL" in str(model.outputs)
+            check_after_skipped(output, thread)
         model.mode, model.calls = "native-rewrite-deny", 0
         turn(rpc, 50, "Run the fixture tool")
         assert "Blocked by AW policy" in str(model.outputs) and not (cwd / "AW_MUST_NOT_EXIST").exists()

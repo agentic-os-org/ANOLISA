@@ -129,6 +129,9 @@ class AwToolMiddleware(MiddlewareBase):
             )
             if self.hook["event"] == "tool.after" and self.hook["on_error"] == "withhold_result":
                 raise CallbackFailure("strict_posttool_failed") from error
+            if self.hook.get("replace_result"):
+                # An unconfirmed callback cannot authorize publication of the original.
+                raise CallbackFailure("unconfirmed_result_replacement") from error
             if self.hook["event"] == "tool.before" and self.hook["on_error"] == "block":
                 return ToolResponse(
                     state=ToolResultState.DENIED,
@@ -163,6 +166,9 @@ class AwToolMiddleware(MiddlewareBase):
             if set(directive) != {"aw_updated_input"} or not isinstance(directive["aw_updated_input"], dict):
                 raise CallbackFailure("invalid_input_replacement")
             return directive
+        if self.hook["event"] == "tool.after" and directive == {"aw_withheld": True}:
+            from .aw_resident import withheld_response
+            return withheld_response(payload["tool_call"]["id"])
         if self.hook["event"] == "tool.after" and isinstance(directive, dict) and "aw_replacement" in directive:
             try:
                 return ToolResponse.model_validate(directive["aw_replacement"])

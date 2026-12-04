@@ -39,8 +39,11 @@ results. The application credential extension supplies one private execution
 lease per Agent reply, shared by that reply's tools, and owns its cleanup; see
 [Private execution leases](../../../../../src/aw/docs/design/en/adapters/private-execution.md).
 Redactors must be idempotent across repeated delivery/Hook checks.
-Authorization-bearing arguments remain unchanged. `on_error: report`
-preserves callback error reporting; before `block` denies execution. For structured
+Authorization binds the checked arguments. With only an applicable after policy,
+native middleware may stage input before dispatch. AW then binds the execution
+copy. If a selected replacement Provider fails under `on_error: report` and AW
+can verify the completed callback, the tool returns a fixed error without the
+original output. The Agent can continue. A before `block` denies execution. For structured
 Providers and boolean Hooks, after `withhold_result` prevents unverified result
 delivery and later dispatch. This action is admitted only on ordinary resident
 launches. Strict after processing withholds streaming chunks for matching tools.

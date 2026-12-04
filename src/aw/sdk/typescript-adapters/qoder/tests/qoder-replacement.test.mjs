@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFile, writeFile } from "node:fs/promises";
+import { readFile, unlink, writeFile } from "node:fs/promises";
 import { Admission, Instance } from "../../../typescript/src/client.mjs";
 import { qoderCapabilities, qoderInstallRoutes, qoderOptions } from "../src/index.mjs";
 import { before, fixture, rawResult, replacementOutput, reviewedResult } from "./qoder-bridge-fixture.mjs";
@@ -104,17 +104,78 @@ test("clean failures are observed and sensitive failures have no replaceable slo
   }
 });
 
-test("reachable Post Provider failure surfaces through the public Query in fallback mode", async (t) => {
+test("a failed result check replaces the whole output and allows the next tool in the same Query", async (t) => {
   const f = await fixture(false);
   t.after(() => f.close());
   await f.configureReplacement();
-  const bridge = await f.bridge();
+  const outputs = [];
+  let interrupts = 0;
+  const bridge = await f.bridge({
+    query: ({ options }) => ({
+      async close() {},
+      async interrupt() { interrupts++; },
+      async *[Symbol.asyncIterator]() {
+        const post = options.hooks.PostToolUse.at(-1).hooks[0];
+        for (const id of ["first", "second"]) {
+          if (id === "first") await writeFile(f.root + "/fail", "");
+          else await unlink(f.root + "/fail");
+          const reply = await post({
+            ...before, cwd: f.root + "/work", tool_use_id: id,
+            hook_event_name: "PostToolUse",
+            tool_response: id === "first"
+              ? { stdout: rawResult, stderr: rawResult, metadata: rawResult }
+              : rawResult,
+          }, id);
+          outputs.push(reply);
+        }
+        yield { type: "result" };
+      },
+    }),
+  });
   await f.attach();
-  await writeFile(f.root + "/fail", "");
-  await assert.rejects(consume(bridge.query({ prompt: "sensitive" })), /sdk_step_failed/);
-  assert.deepEqual(f.calls, ["model", "tool", "interrupt"]);
-  assert.deepEqual(f.postOutputs, [{ continue: false, stopReason: "AW result check failed" }]);
+  assert.deepEqual(await consume(bridge.query({ prompt: "sensitive" })), ["result"]);
+  assert.deepEqual(outputs, [{
+    hookSpecificOutput: {
+      hookEventName: "PostToolUse",
+      updatedToolOutput: "AW could not check the tool output. The tool already ran. Its result was withheld.",
+    },
+  }, replacementOutput]);
+  assert.equal(interrupts, 0);
+  assert.deepEqual((await observeResults(f.root)).map(r => r.operation), ["record", "scan", "record", "scan"]);
   assert.equal(bridge.state, "ready");
+});
+
+test("after-only selection leaves oversized unrelated callbacks local and keeps matching checks", async (t) => {
+  const f = await fixture(false);
+  t.after(() => f.close());
+  await f.configureReplacement();
+  const spec = f.configuration.spec;
+  delete spec.events["tool.before"];
+  spec.events["tool.after"].match = { tools: ["native:qoder-sdk:Bash"] };
+  await writeFile(f.configFile, JSON.stringify(f.configuration));
+  const large = "x".repeat(600_000);
+  const bridge = await f.bridge({
+    query: ({ options }) => ({
+      async close() {},
+      async *[Symbol.asyncIterator]() {
+        const pre = options.hooks.PreToolUse.at(-1).hooks[0];
+        const post = options.hooks.PostToolUse.at(-1).hooks[0];
+        const base = { ...before, cwd: f.root + "/work" };
+        assert.deepEqual(await pre({
+          ...base, tool_name: "Write", tool_input: { content: large }, tool_use_id: "write",
+        }, "write"), {});
+        const result = { ...base, hook_event_name: "PostToolUse", tool_response: large };
+        assert.deepEqual(await post({ ...result, tool_name: "Read" }, "call"), {});
+        assert.deepEqual(await post({
+          ...result, tool_use_id: "next", tool_response: rawResult,
+        }, "next"), replacementOutput);
+        yield { type: "result" };
+      },
+    }),
+  });
+  await f.attach();
+  assert.deepEqual(await consume(bridge.query({ prompt: "tool" })), ["result"]);
+  assert.deepEqual((await observeResults(f.root)).map(r => r.operation), ["record", "scan"]);
 });
 
 test("loss at Post leaves active and new fallback Queries with only their native result", async (t) => {

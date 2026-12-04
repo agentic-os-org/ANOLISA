@@ -9,6 +9,7 @@ import { PassThrough } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { matchesTool } from "./source-helpers.mjs";
 import { Admission, Instance } from "./client.mjs";
 import { loadDescriptor } from "./deployment.mjs";
 import { approvalGate, isApproval } from "./codex-worker-approval.mjs";
@@ -33,7 +34,7 @@ async function callback(socket, nonce, run) {
   // destroy its writable side before the asynchronous decision is available.
   socket.on("data", chunk => {
     size += chunk.length;
-    if (size > inputLimit + nonce.length + 17) socket.destroy(Error("Oversized Codex callback"));
+    if (size > frameLimit + nonce.length + 17) socket.destroy(Error("Oversized Codex callback"));
     else chunks.push(chunk);
   });
   await once(socket, "end");
@@ -41,12 +42,23 @@ async function callback(socket, nonce, run) {
   if (bytes.length < nonce.length + 2 || bytes[nonce.length] !== 10 ||
       !timingSafeEqual(bytes.subarray(0, nonce.length), nonce)) throw Error("Invalid Codex worker credential");
   const newline = bytes.indexOf(10, nonce.length + 1);
-  if (newline < 0 || bytes.length - newline - 1 > inputLimit) throw Error("Invalid Codex callback");
+  if (newline < 0) throw Error("Invalid Codex callback");
   const event = bytes.toString("utf8", nonce.length + 1, newline);
-  const payload = decodeJSON(bytes.subarray(newline + 1));
+  const raw = bytes.subarray(newline + 1);
+  if (raw.length > (event === "tool.after" ? frameLimit : inputLimit)) throw Error("Invalid Codex callback");
+  let payload, inexact = false;
+  try {
+    payload = decodeJSON(raw);
+  } catch (error) {
+    if (event !== "tool.after") throw error;
+    // An unrelated MCP result can contain integers outside the JS exact range.
+    // Read only its identity. Never submit the rounded representation to AW.
+    payload = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw));
+    inexact = true;
+  }
   if (!Object.hasOwn(nativeNames, event) || nativeNames[event] !== payload?.hook_event_name)
     throw Error("Unexpected native Codex event");
-  const { code, data } = await run(event, payload);
+  const { code, data } = await run(event, payload, inexact);
   socket.end(Buffer.concat([Buffer.from([code]), Buffer.from(data)]));
 }
 
@@ -98,9 +110,9 @@ export async function startCodexWorker({
     socket.once("close", () => sockets.delete(socket));
     const timer = setTimeout(() => socket.destroy(), 57000);
     socket.once("close", () => clearTimeout(timer));
-    callback(socket, nonce, async (event, payload) => {
+    callback(socket, nonce, async (event, payload, inexact) => {
       try {
-        return await handleHook(event, payload);
+        return await handleHook(event, payload, inexact);
       } catch (error) {
         // A failed observational command alone cannot stop native model dispatch.
         if (event === "session.start" || event === "turn.stop") stopped.reject(error);
@@ -110,7 +122,7 @@ export async function startCodexWorker({
   });
   server.maxConnections = 128;
 
-  async function handleHook(event, payload) {
+  async function handleHook(event, payload, inexact) {
     const id = payload.session_id;
     if (payload.cwd !== cwd || typeof id !== "string" || !id.trim() || Buffer.byteLength(id) > 512)
       throw Error("Invalid Codex callback identity");
@@ -130,6 +142,15 @@ export async function startCodexWorker({
       return { code: 0, data: "{}" };
     }
     const hooks = task.routes.hooks.filter(hook => hook.event === event);
+    if (inexact) {
+      const name = payload.tool_name;
+      if (typeof name !== "string" || !name.trim() || Buffer.byteLength(name) > 512)
+        throw Error("Invalid Codex tool identity");
+      const matches = selectors => matchesTool(selectors, name, name, "codex");
+      if (!hooks.some(hook => matches(hook.event_tools) && matches(hook.step_tools)))
+        return { code: 0, data: "{}" };
+      throw Error("Unrepresentable Codex result");
+    }
     if (hooks.length && ++eventCount > 1024) throw Error("Codex event limit");
     const deadline = AbortSignal.timeout((task.routes.events[event]?.budget_ms ?? 0) + 1000);
     for (const hook of hooks) {

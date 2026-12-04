@@ -349,9 +349,9 @@ pub(crate) fn route_options(_: &str) -> aw_core::routes::RouteOptions<'static> {
         event_filter: aw_core::routes::EventFilter::All,
         max_budget_ms: aw_core::routes::DEFAULT_MAX_BUDGET_MS,
         reverse_on_result_replacement: false,
-        include_replace_result: false,
+        include_replace_result: true,
         include_replace_input: false,
-        include_tool_selectors: false,
+        include_tool_selectors: true,
         skill_check: aw_core::routes::SkillCheck::Unsupported,
     }
 }
@@ -365,7 +365,6 @@ pub(super) fn cordis_routes(adapter: &str) -> aw_core::routes::RouteOptions<'sta
             "permission.request",
             "tool.after",
         ],
-        include_tool_selectors: true,
         ..route_options(adapter)
     }
 }
