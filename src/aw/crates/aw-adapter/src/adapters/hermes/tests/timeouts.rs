@@ -41,6 +41,32 @@ fn action(event: &str) -> AdmittedStep {
 }
 
 #[test]
+fn compact_requires_managed_chat_with_the_pinned_internal_gateway() {
+    let profile = Profile::new("plugins: {}\n");
+    let mut prepared = prepared(&profile, "auto");
+    assert!(!prepared
+        .capabilities()
+        .events
+        .contains_key("compact.before"));
+    prepared.revision = VERIFIED_GATEWAY.into();
+    assert_eq!(
+        prepared.capabilities().events["compact.before"],
+        ["observe"]
+    );
+    prepared.gateway = true;
+    assert!(!prepared
+        .capabilities()
+        .events
+        .contains_key("compact.before"));
+    prepared.gateway = false;
+    prepared.input.options.reloadable = true;
+    assert!(!prepared
+        .capabilities()
+        .events
+        .contains_key("compact.before"));
+}
+
+#[test]
 fn strict_result_requires_the_verified_history_commit() {
     let profile = Profile::new("plugins: {}\n");
     let mut prepared = prepared(&profile, "auto");

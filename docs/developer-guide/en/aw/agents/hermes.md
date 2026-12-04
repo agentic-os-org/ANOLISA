@@ -4,6 +4,18 @@
 
 ## Prepare
 
+The pinned 0.23.1 managed chat uses its internal Gateway to observe `compact.before` on an active
+bound session after removing earlier handoffs from the selected window and
+before summary generation. Empty selections stay silent. AW forwards the native
+attempt ID. For a bound summary, AW reports `auto`, `idle`, `turn_start_threshold`,
+`engine_preflight`, `pre_api`, `post_tool`, `overflow` and `gateway_hygiene` as
+`automatic`. Manual attempts retain `manual`. Unrecognized triggers map to `unknown`.
+The event includes the native `turn_id` while that turn is active. A manual
+compression after the turn ends omits it. The observation cannot veto the
+summary. This integration covers fixed launch policies. SDK attachment,
+reloadable policies and compression paths that bypass summary dispatch remain
+outside its scope.
+
 The in-process baseline is commit `952c941e741e922a9be8fc403c8944c6e96318bb`.
 Hermes `0.23.1` is pinned at commit `3b421578588243f920886e6fe79a6faa87ea026e`
 in the native acceptance matrix. Its CLI chat turns run in the internal Gateway; AW binds that

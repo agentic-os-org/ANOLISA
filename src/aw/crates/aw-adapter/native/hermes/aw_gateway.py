@@ -131,7 +131,7 @@ class Binding:
         for hook in (*launch["hooks"], *lifecycle_hooks):
             event, step, action, timeout = (
                 hook.get("event"), hook.get("step"), hook.get("on_error"), hook.get("timeout"))
-            if (event not in (*LIFECYCLE_EVENTS, "tool.before", "tool.after") or not isinstance(step, str)
+            if (event not in (*LIFECYCLE_EVENTS, "compact.before", "tool.before", "tool.after") or not isinstance(step, str)
                     or not step or (action not in ("block", "report") and not (event == "tool.after" and action == "withhold_result" and launch.get("final_result")))
                     or isinstance(timeout, bool) or not isinstance(timeout, int)
                     or not 1 <= timeout <= 300 or (event, step) in seen):
@@ -144,7 +144,7 @@ class Binding:
                 "--adapter", "hermes", "--event", event, "--step", step,
                 "--on-error", action,
             ]
-            if event in LIFECYCLE_EVENTS:
+            if event in LIFECYCLE_EVENTS or event == "compact.before":
                 if action != "report" or hook.get("replace_result"):
                     raise ValueError("Hermes lifecycle callbacks require observation")
                 self.observers.setdefault(event, []).append((args, timeout))
@@ -222,16 +222,12 @@ def register(ctx: Any, load: Any, *, gateway_config: str | None = None) -> Calla
         with discovery if discovery is not None else nullcontext(), _lock:
             if not _alive:
                 raise ValueError("AW Hermes Gateway plugin was unloaded")
-            # Policy step count alone cannot prove these Gateway callbacks are live.
-            registered = getattr(manager, "_hooks", None)
-            if not isinstance(registered, dict) or any(
-                    not manager.has_hook(name)
-                    or not any(active is callback for active in registered.get(name, ()))
-                    for name, callback in bridge_hooks):
+            if not lifecycle.callbacks_active(manager, bridge_hooks):
                 raise ValueError("AW Hermes Gateway callbacks are not active in the native registry")
             known = _known.get(session_id)
             if known is not None and (known[0] != path or known[1] != launch):
                 raise ValueError("Hermes session already belongs to another AW launch")
+            lifecycle.install_compaction(binding)
             _guard_manager(ctx)
             _known[session_id] = path, launch, ctx, load
         return {"adapter": "hermes", "token": launch["token"],
@@ -367,9 +363,7 @@ def register(ctx: Any, load: Any, *, gateway_config: str | None = None) -> Calla
     def verify_hooks():
         manager = ctx._manager
         with manager._discovery_lock:
-            if not _alive or any(not manager.has_hook(name) or
-                                 not any(fn is cb for fn in manager._hooks.get(name, ()))
-                                 for name, cb in bridge_hooks):
+            if not _alive or not lifecycle.callbacks_active(manager, bridge_hooks):
                 raise RuntimeError("AW Hermes Gateway callbacks are not active")
 
     def start_sdk(runner, config_file, descriptor_file, target, timeout_ms, **presenter):
