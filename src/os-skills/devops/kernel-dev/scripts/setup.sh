@@ -97,9 +97,12 @@ echo ""
 # Verify installation
 echo -e "${BLUE}Step 5: Verification${NC}"
 BUILD_DIR="/lib/modules/$KERNEL_VER/build"
-if [ -L "$BUILD_DIR" ] || [ -d "$BUILD_DIR" ]; then
+if [ -d "$BUILD_DIR" ]; then
     REAL_PATH=$(readlink -f "$BUILD_DIR" 2>/dev/null || echo "$BUILD_DIR")
     echo -e "  ${GREEN}✓${NC} Kernel build directory: $REAL_PATH"
+elif [ -L "$BUILD_DIR" ]; then
+    echo -e "  ${RED}✗${NC} Kernel build directory is a broken symlink: $BUILD_DIR"
+    exit 1
 else
     echo -e "  ${RED}✗${NC} Kernel build directory not found"
     exit 1
