@@ -55,8 +55,10 @@ echo ""
 # Verify installation
 echo "Verifying installation..."
 BUILD_DIR="/lib/modules/$KERNEL_VER/build"
-if [ -L "$BUILD_DIR" ] || [ -d "$BUILD_DIR" ]; then
+if [ -d "$BUILD_DIR" ]; then
     echo -e "${GREEN}✓ Kernel build directory verified${NC}"
+elif [ -L "$BUILD_DIR" ]; then
+    echo -e "${YELLOW}⚠ Kernel build directory is a broken symlink: $BUILD_DIR${NC}"
 else
     echo -e "${YELLOW}⚠ Kernel build directory not found${NC}"
 fi
