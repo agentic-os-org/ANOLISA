@@ -3,8 +3,11 @@
 ``sed --in-place`` is the GNU long form of ``sed -i``; both must leave the
 read-only shortcut and classify the same way their short spellings do. Option
 parsing must respect sed's getopt boundaries: values of ``-e``/``-f``/``-l``
-and ``--expression``/``--file``/``--line-length`` are not options, and ``--``
-ends option parsing only in an option position (GH-3740 review 6111051051).
+and ``--expression``/``--file``/``--line-length`` are not options, ``--``
+ends option parsing only in an option position, and getopt permutes so options
+after a script or file are still options. Long options resolve as getopt_long
+prefixes over sed's full table, so an abbreviation keeps its argument arity
+(GH-3740 review 6111051051, review 6184517551).
 """
 
 import pytest
@@ -103,11 +106,63 @@ def test_value_bearing_options_do_not_hide_real_in_place(
 
 
 @pytest.mark.parametrize(
+    "command",
+    [
+        "sed s/a/b/ -i t.txt",
+        "sed s/a/b/ --in-place t.txt",
+        "sed -n s/a/b/ t.txt -i",
+        'bash -c "sed s/a/b/ -i t.txt"',
+    ],
+)
+def test_in_place_after_positionals_is_dangerous(
+    classifier: CommandClassifier, command: str
+) -> None:
+    # GNU getopt permutes: options are still options after the script or a
+    # file operand, so the scan must not stop at the first positional.
+    assert classifier.classify(command)["decision"] == "dangerous"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "sed --fi -- -i t.txt",
+        "sed --l 10 --in-place t.txt",
+    ],
+)
+def test_abbreviated_value_options_do_not_swallow_real_in_place(
+    classifier: CommandClassifier, command: str
+) -> None:
+    # --fi is --file and --l is --line-length, so their value slot is skipped;
+    # the in-place option after it is still a real option.
+    assert classifier.classify(command)["decision"] == "dangerous"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "sed --fi --in-place in.txt",
+        "sed --fil --in-place in.txt",
+        "sed --ex --in-place f.txt",
+        "sed --fi -i f.txt",
+    ],
+)
+def test_abbreviated_value_options_consume_their_value(
+    classifier: CommandClassifier, command: str
+) -> None:
+    # The abbreviated option's next token is its value, even when it looks
+    # like an in-place option, so these stay read-only.
+    assert classifier.classify(command)["decision"] == "safe"
+
+
+@pytest.mark.parametrize(
     ("command", "expected_decision", "expected_mode"),
     [
         ('sed "s/a/b/" f.txt', "safe", "read-only"),
         ('sed --in-place "s/a/b/" f.txt', "dangerous", "workspace-write"),
         ('sed --in-place=.bak "s/a/b/" f.txt', "default", "workspace-write"),
+        ("sed s/a/b/ -i t.txt", "dangerous", "workspace-write"),
+        ("sed --fi -- -i t.txt", "dangerous", "workspace-write"),
+        ("sed --fi --in-place in.txt", "safe", "read-only"),
     ],
 )
 def test_sandbox_mode_matches_classification(

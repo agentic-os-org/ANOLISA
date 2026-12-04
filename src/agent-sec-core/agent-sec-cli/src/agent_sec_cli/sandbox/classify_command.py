@@ -238,35 +238,68 @@ _VALUE_FLAGS: Dict[str, frozenset] = {
 
 # sed short options that consume an argument (-e SCRIPT, -f FILE, -l N).
 _SED_SHORT_VALUE_OPTS = frozenset("efl")
+# The long options GNU sed knows, so prefixes resolve the way getopt_long
+# resolves them and ambiguous ones (--f, --s) are not read as a single option.
+_SED_LONG_OPTS = frozenset(
+    (
+        "binary",
+        "debug",
+        "expression",
+        "file",
+        "follow-symlinks",
+        "help",
+        "in-place",
+        "line-length",
+        "null-data",
+        "posix",
+        "quiet",
+        "regexp-extended",
+        "sandbox",
+        "separate",
+        "silent",
+        "unbuffered",
+        "version",
+        "zero-terminated",
+    )
+)
 # sed long options that consume a value (either after ``=`` or as the next token).
 _SED_LONG_VALUE_OPTS = frozenset(("expression", "file", "line-length"))
 _IN_PLACE = "in-place"
 
 
+def _sed_long_option(name: str) -> Optional[str]:
+    """Resolve a sed long option name or unambiguous getopt_long prefix."""
+    if name in _SED_LONG_OPTS:
+        return name
+    matches = [option for option in _SED_LONG_OPTS if option.startswith(name)]
+    return matches[0] if len(matches) == 1 else None
+
+
 def _sed_option_tokens(args: List[str]) -> List[str]:
     """Return the sed option tokens, skipping option values.
 
-    sed uses getopt, so an argument that follows a value-bearing option
-    (``-e``/``-f``/``-l``, ``--expression``/``--file``/``--line-length``) is
-    that option's value, not a new option. ``--`` ends option parsing only
-    when it appears in an option position, never when it fills a value slot.
+    sed parses with GNU getopt, which permutes: options are still recognized
+    after positionals, so a script or filename does not end the scan. ``--``
+    ends option parsing only in an option position, never when it fills a value
+    slot. An argument that follows a value-bearing option (``-e``/``-f``/``-l``,
+    ``--expression``/``--file``/``--line-length``, abbreviations included) is
+    that option's value, not a new option.
     """
     tokens: List[str] = []
-    i = 0
-    n = len(args)
-    while i < n:
-        arg = args[i]
-        i += 1
+    skip_value = False
+    for arg in args:
+        if skip_value:
+            skip_value = False
+            continue
         if arg == "--":
             break
         if not arg.startswith("-") or arg == "-":
-            # First positional (script or file) ends option parsing.
-            break
+            continue  # positional; getopt still recognizes later options
         tokens.append(arg)
         if arg.startswith("--"):
             name, sep, _ = arg[2:].partition("=")
-            if not sep and name in _SED_LONG_VALUE_OPTS:
-                i += 1  # the following token is this option's value
+            if not sep and _sed_long_option(name) in _SED_LONG_VALUE_OPTS:
+                skip_value = True  # the following token is this option's value
             continue
         # Short-option cluster, e.g. ``-ni`` or ``-ni.bak``.
         cluster = arg[1:]
@@ -275,7 +308,7 @@ def _sed_option_tokens(args: List[str]) -> List[str]:
                 break  # -i takes an attached optional suffix and ends the cluster
             if ch in _SED_SHORT_VALUE_OPTS:
                 if idx == len(cluster) - 1:
-                    i += 1  # the following token is this option's value
+                    skip_value = True  # the following token is this option's value
                 break
     return tokens
 
@@ -284,13 +317,13 @@ def _sed_token_in_place_kind(token: str) -> Optional[str]:
     """Classify a single sed option token as ``'exact'``, ``'other'`` or None.
 
     GNU sed parses ``--in-place`` with getopt_long, which accepts any
-    unambiguous prefix (``--i``, ``--in``, ``--in-pl``, ...). Only the
-    unsuffixed spelling is 'exact'; abbreviations, ``=SUFFIX`` and clustered
-    forms are 'other'.
+    unambiguous prefix (``--i``, ``--in``, ``--in-pl``, ...) of the full
+    long-option table. Only the unsuffixed spelling is 'exact'; abbreviations,
+    ``=SUFFIX`` and clustered forms are 'other'.
     """
     if token.startswith("--"):
         name, sep, _ = token[2:].partition("=")
-        if name and _IN_PLACE.startswith(name):
+        if _sed_long_option(name) == _IN_PLACE:
             return "exact" if name == _IN_PLACE and not sep else "other"
         return None
     cluster = token[1:]
