@@ -254,6 +254,11 @@ fn staged_journal(
         Ok(file) => file,
         Err(_) => return Ok(None),
     };
+    if !file.metadata()?.is_file() {
+        // A directory or device under a staging name is not a journal; leaving it
+        // for the conflict report keeps one bad entry from failing the whole pass.
+        return Ok(None);
+    }
     let mut bytes = Vec::new();
     file.by_ref()
         .take(MAX_JOURNAL_BYTES + 1)
@@ -288,10 +293,24 @@ pub(super) fn adopt_staged(
         {
             continue;
         }
-        if fs::exists(&next)? {
-            return Ok(false);
-        }
         let from = fs::cstring(name)?;
+        if fs::exists(&next)? {
+            // Publication links `journal.next` before the staging name is retired.
+            // When a crash kept both, the staging name is redundant only while it
+            // still resolves to the same file as `journal.next`; a distinct
+            // occupant stays in place and is reported by recovery.
+            let published = fs::cstring(std::ffi::OsStr::new("journal.next"))?;
+            let (Some(published), Some(staged)) = (
+                fs::identity_at(held, &published)?,
+                fs::identity_at(held, &from)?,
+            ) else {
+                return Ok(false);
+            };
+            if published != staged {
+                return Ok(false);
+            }
+            return fs::remove_verified(held, directory, &from, staged);
+        }
         let to = fs::cstring(std::ffi::OsStr::new("journal.next"))?;
         return fs::rename_noreplace(held, &from, &to, directory);
     }

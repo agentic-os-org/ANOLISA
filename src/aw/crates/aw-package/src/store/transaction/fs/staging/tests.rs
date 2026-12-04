@@ -570,3 +570,34 @@ fn restoring_our_entry_leaves_a_foreign_conflict_record_alone() {
     );
     assert_eq!(std::fs::read(&record).expect("occupant"), b"foreign record");
 }
+
+/// A crash between moving a conflict record aside and deleting it leaves a name
+/// whose original is the record itself. The next pass puts it back instead of
+/// stranding the entry.
+#[test]
+fn an_interrupted_record_retirement_is_put_back() {
+    use std::ffi::OsStr;
+
+    let (_root, parent) = staging_directory();
+    let directory = std::fs::File::open(&parent).expect("open directory");
+    let entry = cstring(OsStr::new(".aw-staging-txn-1-0")).expect("staging name");
+    let record = conflict_name(&entry);
+    std::fs::write(parent.join(&record), entry.as_bytes()).expect("write record");
+    let record_name = cstring(OsStr::new(&record)).expect("record name");
+    let identity = identity_at(&directory, &record_name)
+        .expect("record identity")
+        .expect("record exists");
+    let scratch = scratch_name(&record_name, identity).expect("scratch name");
+    std::fs::rename(
+        parent.join(&record),
+        parent.join(scratch.to_str().expect("utf-8 scratch name")),
+    )
+    .expect("move aside");
+
+    restore_scratch(&directory, &parent, "txn").expect("restore");
+
+    assert!(
+        parent.join(&record).exists(),
+        "the record must come back under its own name"
+    );
+}

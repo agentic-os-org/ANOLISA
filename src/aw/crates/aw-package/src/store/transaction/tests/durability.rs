@@ -11,6 +11,12 @@ fn pending(fixture: &Fixture) -> journal::Journal {
     journal::read(&fixture.paths, &entries.remove(0)).unwrap()
 }
 
+fn transaction_directory(fixture: &Fixture) -> std::path::PathBuf {
+    let mut entries = fs::entries(&fixture.paths.root.join("transactions")).unwrap();
+    assert_eq!(entries.len(), 1);
+    entries.remove(0)
+}
+
 #[test]
 fn failed_database_directory_sync_retains_backups_until_recovery_confirms_commit() {
     let fixture = Fixture::new();
@@ -493,4 +499,91 @@ fn journal_directory_conflict_survives_two_recovery_passes() {
             "pass {pass} must keep the moved-aside bytes"
         );
     }
+}
+
+/// A crash can leave the published `journal.next` and the staging name pointing
+/// at the same file. Recovery retires the redundant name once, and the next pass
+/// has nothing left to do.
+#[test]
+fn interrupted_journal_publication_is_adopted_once_and_then_a_no_op() {
+    let fixture = Fixture::new();
+    fixture.kill_with_env(
+        "journal-staged-unpublished",
+        false,
+        &[("AW_PACKAGE_TEST_FORCE_FALLBACK", "yes")],
+    );
+    let directory = transaction_directory(&fixture);
+    let staged = std::fs::read_dir(&directory)
+        .expect("transaction directory")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .find(|path| is_staging(path))
+        .expect("a staged journal");
+    std::fs::hard_link(&staged, directory.join("journal.next")).expect("hard link");
+
+    let report = fixture.recover();
+    assert_eq!((report.committed, report.rolled_back), (0, 1));
+    assert!(report.conflicts.is_empty(), "{:?}", report.conflicts);
+    assert!(!staged.exists(), "the redundant name must be retired");
+
+    let again = fixture.recover();
+    assert_eq!((again.committed, again.rolled_back), (0, 0));
+    assert!(again.conflicts.is_empty(), "{:?}", again.conflicts);
+}
+
+/// A `journal.next` that is a different file from the staged journal is not
+/// ours to overwrite: recovery reports it and leaves both names in place.
+#[test]
+fn a_journal_next_with_another_identity_is_reported() {
+    let fixture = Fixture::new();
+    fixture.kill_with_env(
+        "journal-staged-unpublished",
+        false,
+        &[("AW_PACKAGE_TEST_FORCE_FALLBACK", "yes")],
+    );
+    let directory = transaction_directory(&fixture);
+    let staged = std::fs::read_dir(&directory)
+        .expect("transaction directory")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .find(|path| is_staging(path))
+        .expect("a staged journal");
+    std::fs::copy(&staged, directory.join("journal.next")).expect("distinct copy");
+
+    let report = fixture.recover();
+    assert!(
+        report.conflicts.iter().any(|path| path == &staged),
+        "{:?}",
+        report.conflicts
+    );
+    assert!(staged.exists(), "the staged journal must survive");
+}
+
+/// A directory under a staging name is left for the conflict report instead of
+/// failing the pass with `EISDIR`.
+#[test]
+fn a_directory_under_a_staging_name_does_not_abort_recovery() {
+    let fixture = Fixture::new();
+    fixture.kill_with_env(
+        "journal-staged-unpublished",
+        false,
+        &[("AW_PACKAGE_TEST_FORCE_FALLBACK", "yes")],
+    );
+    let directory = transaction_directory(&fixture);
+    let staged = std::fs::read_dir(&directory)
+        .expect("transaction directory")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .find(|path| is_staging(path))
+        .expect("a staged journal");
+    std::fs::remove_file(&staged).expect("remove the staged journal");
+    std::fs::create_dir(&staged).expect("directory in its place");
+
+    let report = fixture.recover();
+    assert!(
+        report.conflicts.iter().any(|path| path == &directory),
+        "{:?}",
+        report.conflicts
+    );
+    assert!(staged.is_dir(), "the directory must survive");
 }

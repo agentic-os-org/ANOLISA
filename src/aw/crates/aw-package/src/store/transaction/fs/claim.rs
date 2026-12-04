@@ -116,7 +116,7 @@ pub(in crate::store::transaction) fn empty_workspace(
 /// Prefix of durable conflict records: a record names the staging entry that a
 /// replacement took over, so cleanup and recovery keep that entry and report a
 /// conflict instead of reclaiming it.
-const CONFLICT_PREFIX: &str = ".aw-conflict-";
+pub(super) const CONFLICT_PREFIX: &str = ".aw-conflict-";
 
 pub(super) fn conflict_name(name: &CString) -> String {
     format!("{CONFLICT_PREFIX}{}", name.to_string_lossy())

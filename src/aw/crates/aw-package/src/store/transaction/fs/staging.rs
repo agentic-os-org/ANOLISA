@@ -127,6 +127,19 @@ struct Scratch {
     name: CString,
     original: CString,
     expected: (u64, u64),
+    record: bool,
+}
+
+/// True when `name` is the conflict record this transaction writes for one of its
+/// staging entries; retiring such a record moves that name aside as well.
+fn record_name(name: &OsStr, owner: &str) -> bool {
+    let Some(rest) = name
+        .to_str()
+        .and_then(|name| name.strip_prefix(super::claim::CONFLICT_PREFIX))
+    else {
+        return false;
+    };
+    staging_name(OsStr::new(rest), owner)
 }
 
 /// Parse a move-aside name, but only when the original name is one `owner`
@@ -136,13 +149,17 @@ fn parse_scratch(name: &OsStr, owner: &str) -> Option<Scratch> {
     let (device, rest) = rest.split_once('-')?;
     let (inode, original) = rest.split_once('-')?;
     let (device, inode): (u64, u64) = (device.parse().ok()?, inode.parse().ok()?);
-    if !staging_name(OsStr::new(original), owner) {
+    let original = OsStr::new(original);
+    let staged = staging_name(original, owner);
+    let record = !staged && record_name(original, owner);
+    if !staged && !record {
         return None;
     }
     Some(Scratch {
         name: cstring(name).ok()?,
-        original: cstring(OsStr::new(original)).ok()?,
+        original: cstring(original).ok()?,
         expected: (device, inode),
+        record,
     })
 }
 
@@ -179,7 +196,10 @@ pub(in crate::store::transaction) fn rename_noreplace(
 
 /// Identity of the regular file `name` currently resolves to through
 /// `directory`; `None` when it is gone, unreadable or not a regular file.
-pub(super) fn identity_at(directory: &File, name: &CString) -> Result<Option<(u64, u64)>> {
+pub(in crate::store::transaction) fn identity_at(
+    directory: &File,
+    name: &CString,
+) -> Result<Option<(u64, u64)>> {
     let mut status: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: name is one child of a live directory and status is writable.
     if unsafe {
@@ -223,9 +243,12 @@ pub(super) fn restore_scratch(directory: &File, path: &Path, owner: &str) -> Res
             // The name changed hands before the move-aside. Record it before the
             // entry gets its name back; a record that cannot be written (the name
             // is already occupied) leaves the name here, where the encoded
-            // identity keeps it foreign.
-            let _recorded = record_conflict(directory, path, &scratch.original)?;
-        } else {
+            // identity keeps it foreign. A moved-aside record is simply put back:
+            // the record is only honoured when its own identity matches.
+            if !scratch.record {
+                let _recorded = record_conflict(directory, path, &scratch.original)?;
+            }
+        } else if !scratch.record {
             // The move-aside still holds our file. A record left behind by an
             // earlier occupant must not keep it a conflict after that occupant
             // went away, so it is retired before the name comes back.
@@ -238,7 +261,7 @@ pub(super) fn restore_scratch(directory: &File, path: &Path, owner: &str) -> Res
             // the occupant's current inode as the entry it is allowed to remove.
             // A record that cannot be written aborts the pass before any removal.
             Err(Error::Filesystem { source, .. })
-                if source.raw_os_error() == Some(libc::EEXIST) =>
+                if source.raw_os_error() == Some(libc::EEXIST) && !scratch.record =>
             {
                 let _recorded = record_conflict(directory, path, &scratch.original)?;
             }
@@ -250,7 +273,7 @@ pub(super) fn restore_scratch(directory: &File, path: &Path, owner: &str) -> Res
 
 /// Remove `name` only while it still refers to `expected`, without recording
 /// anything. A name that changed hands is put back and reported as `false`.
-pub(super) fn remove_verified(
+pub(in crate::store::transaction) fn remove_verified(
     directory: &File,
     path: &Path,
     name: &CString,

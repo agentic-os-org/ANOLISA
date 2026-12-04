@@ -17,7 +17,8 @@ pub(super) use marker::{
     clear_workspace, new_workspace_nonce, workspace_nonce_hash, write_workspace_marker,
 };
 pub(super) use staging::{
-    anonymous, publish, remove_staging, rename_noreplace, staging_name, write_bytes,
+    anonymous, identity_at, publish, remove_staging, remove_verified, rename_noreplace,
+    staging_name, write_bytes,
 };
 
 use crate::store::{require, Error, Payload, Result};
