@@ -155,6 +155,7 @@ def bind_agent(agent):
     async def checked(tool_call):
         call = invocation()
         expected = call.check(tool_call, dispatch=True)
+        await call.owner.prepare_dispatch(call, expected)
         stream = original(tool_call)
         try:
             async for item in stream:
@@ -370,6 +371,8 @@ def bind_coordinator(coordinator):
             response = ToolResponse.model_validate(
                 call.owner.lease.redact(private.final_response.model_dump(mode="json"))
             )
+            # Native middleware may return a result without dispatching the tool.
+            await call.owner.prepare_dispatch(call, call.arguments)
             response = await call.owner.hooks(call, "tool.after", response)
             # HTTP reads hot entries too. Keep the result private until native
             # scheduling chooses foreground finalization or background delivery.
