@@ -163,16 +163,16 @@ ls ~/.config/openclaw/plugins/
 
 **Symptom**: `ws-ckpt checkpoint` fails with "not a btrfs filesystem"
 
-**Solution**:
+`df -T /path/to/workspace` shows the workspace filesystem, not necessarily the
+daemon's snapshot storage. On a fresh install with an unpinned `auto` backend,
+the daemon chooses a writable physical btrfs mount or uses a btrfs loop image
+if none is available. There is no rsync snapshot backend.
 
-```bash
-# Check filesystem type
-df -T /path/to/workspace
-
-# ws-ckpt will fall back to rsync if btrfs is unavailable
-# Ensure workspace path is correctly configured
-ws-ckpt config
-```
+Check `/etc/ws-ckpt/config.toml`. If `btrfs_mount` is set, run `df -T` on
+that mount point and check that it is mounted read-write. An invalid pin is an
+error, not a request to switch backends. For an existing installation, see
+[storage backend selection](../ws-ckpt/index.md#storage-backend-selection)
+before changing settings: switching storage can hide existing snapshots.
 
 ---
 
