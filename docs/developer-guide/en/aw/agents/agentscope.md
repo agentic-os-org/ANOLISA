@@ -6,6 +6,14 @@ Run source examples from `src/aw`; build AW with the [integration tutorial](../i
 
 ## Start AgentScope SDK
 
+The managed 2.0.6 factory observes `compact.before` when AgentScope selects a
+nonempty history prefix, before summary generation. An empty first split can
+retry with a smaller reserve. Only the selected prefix triggers observation.
+The trigger is `unknown` because the split carries no caller intent. Direct
+`compress_context()` calls omit the turn ID and require selection at launch.
+Inside replies the current policy snapshot controls observation. The separate approval factory
+does not expose this Hook.
+
 The verified standalone baseline is AgentScope 2.0.6; QwenPaw's verified runtime
 uses AgentScope 2.0.10. Other releases can use the same public factory and middleware
 contract. `argv` selects the SDK environment's Python and a `.py` application or
