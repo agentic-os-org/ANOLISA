@@ -138,9 +138,7 @@ def _format_message(scan: dict[str, Any], final_message: str) -> str:
         desc = (
             desc_zh
             if isinstance(desc_zh, str) and desc_zh
-            else desc_en
-            if isinstance(desc_en, str) and desc_en
-            else ""
+            else desc_en if isinstance(desc_en, str) and desc_en else ""
         )
         line = f"- {rule_id}"
         if desc:
