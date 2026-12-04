@@ -27,7 +27,7 @@ from aw_sdk._profile_patch import (
     Seam,
     function_code_sha256,
 )
-from aw_sdk._profile_stream import _Request, _SyncStream
+from aw_sdk._profile_stream import _Request
 from aw_sdk._source_helpers import validate_identity
 from aw_sdk._source_profile import SUPPORTED_EVENTS, profile_capabilities
 from aw_sdk.client import Instance
@@ -601,17 +601,6 @@ class ProfileSource:
     def _check_drained(self, request: _Request) -> None:
         if request.ended and request.calls == 0 and not request.sync_streams:
             self._loop.call_soon_threadsafe(request.drained.set)
-
-    def _settle_stream(
-        self, request: _Request, stream: _SyncStream, error: BaseException | None = None
-    ) -> None:
-        with self._lock:
-            if stream not in request.sync_streams:
-                return
-            request.sync_streams.remove(stream)
-            if error is not None and request.cleanup_error is None:
-                request.cleanup_error = error
-            self._check_drained(request)
 
     def _sync(self, hook: Coroutine[Any, Any, _Result]) -> _Result:
         loop = self._loop
