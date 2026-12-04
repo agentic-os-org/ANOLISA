@@ -292,6 +292,7 @@ mod tests {
             cmd: cmd.into(),
             err: false,
             target: None,
+            extra_targets: Vec::new(),
             command: None,
             result_tokens: None,
         }
@@ -337,6 +338,7 @@ mod tests {
             cmd: cmd.into(),
             err,
             target: None,
+            extra_targets: Vec::new(),
             command: None,
             result_tokens: None,
         }

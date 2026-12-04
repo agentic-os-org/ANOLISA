@@ -965,7 +965,7 @@ fn is_backtrack_cmd(cmd: &str) -> bool {
 /// Tools whose target file identifies the artifact a turn produced.
 ///
 /// The single write-tool set for the crate: the turn ledger's rework targets
-/// (`write_target`) and the accuracy coverage evidence
+/// (`write_targets`) and the accuracy coverage evidence
 /// (`requirement_check::aggregate_files_touched`) must agree, or edits made with
 /// a name one of them misses vanish from that consumer.
 const WRITE_TOOLS: &[&str] = &[
@@ -992,15 +992,12 @@ pub(crate) fn is_write_tool(name: &str) -> bool {
     WRITE_TOOLS.contains(&name.to_lowercase().as_str())
 }
 
-/// The file a call writes to, if it is a write-like tool.
-fn write_target(call: &crate::atif::AtifToolCall) -> Option<String> {
-    if !is_write_tool(&call.function_name) {
-        return None;
+/// The files a call writes to, if it is a write-like tool.
+fn write_targets(call: &crate::atif::AtifToolCall) -> Vec<String> {
+    if !is_write_tool(&call.display_name()) {
+        return Vec::new();
     }
-    ["file_path", "path", "notebook_path", "filePath"]
-        .iter()
-        .find_map(|k| call.arguments.get(k).and_then(|v| v.as_str()))
-        .map(|p| p.to_string())
+    crate::trace::file_targets(call)
 }
 
 /// Collapse digit runs to `N` so that line numbers, ports, timestamps and
@@ -1135,7 +1132,7 @@ pub(crate) fn build_turn_ledger(
                     .results()
                     .iter()
                     .find(|r| observation_result_is_error(r));
-                let files: Vec<String> = step.calls().iter().filter_map(write_target).collect();
+                let files: Vec<String> = step.calls().iter().flat_map(write_targets).collect();
                 let backtrack = step.calls().iter().any(|c| {
                     crate::tool_command::from_arguments(&c.arguments)
                         .as_deref()
@@ -2738,5 +2735,31 @@ mod tests {
         assert_eq!(cost.total_real_input_tok, 8_100);
         let m3 = compute_ratio_metrics(&cost).m3_cache_hit_rate.expect("m3");
         assert!(m3 <= 1.0, "m3_cache_hit_rate must stay in [0, 1], got {m3}");
+    }
+
+    #[test]
+    fn turn_ledger_records_multi_file_apply_patch_targets() {
+        let t = traj(
+            r#"[
+            {"step_id":1,"source":"user","timestamp":"2026-07-02T06:30:00.000Z","message":"patch"},
+            {"step_id":2,"source":"agent","timestamp":"2026-07-02T06:30:02.000Z",
+             "metrics":{"prompt_tokens":100,"completion_tokens":50},
+             "tool_calls":[
+               {"tool_call_id":"c1","function_name":"apply_patch","arguments":{"raw":"*** Begin Patch\n*** Update File: src/a.rs\n*** Move to: src/b.rs\n@@\n*** Add File: src/c.rs\n+fn c() {}\n*** Delete File: src/d.rs\n*** End Patch"}}
+             ],
+             "observation":{"results":[{"source_call_id":"c1","content":"ok"}]}}
+        ]"#,
+        );
+        let cost = compute_cost(&t).expect("compute_cost");
+        let ledger = build_turn_ledger(&cost, &t);
+        assert_eq!(ledger.len(), 1);
+        assert_eq!(
+            ledger[0].files,
+            vec![
+                "src/b.rs".to_string(),
+                "src/c.rs".to_string(),
+                "src/d.rs".to_string(),
+            ]
+        );
     }
 }
