@@ -496,6 +496,16 @@
       "boundary": "The opt-in claude-resident-approvals profile binds streamed Bash arguments to native pre-tool and permission callbacks for a single-use presenter. SDK and bundled CLI 2.1.161 with a deterministic local HTTP model, permissions, native hooks and real Tokenless; no hosted model. Managed model-produced identities, one persistent session with 1,280 calls over five executions (768 in one execution), active-state reclamation, RSS/FD/thread samples and cleanup. Native cancelled custom-Hook asynchronous cleanup blocks terminal delivery and subsequent queries; the same client resumes after drain. Native user/project/local and inline settings, project Skills, local plugin command discovery, and HTTP MCP with a tenant header coexist with AW tool Hooks. CLI-loaded inline/project/plugin rewrite cases demonstrate that only the public Hook input is checked and ordinary rewritten Bash commands can execute without a final AW check; AW denial still prevents execution. Native HTTP MCP tool.after compression projects the model-visible string (structuredContent serialization or single text block) and the bundled CLI adopts the string replacement in the next model request; a report fault keeps the original projection. input.submit checks foreground/resident text factories before native dispatch; rejection/cancellation closes the event before reuse, preserves native UserPromptSubmit hooks, and covers real sec-core prompt/PII scans with controlled model requests. An installed Python wheel attaches cooperatively to a worker that starts independently from a compiled claude-resident-hooks descriptor without the offline parser, observes Bash results at the model, and releases all Scopes after allow and deny. Native startup retains configured-Hook observation with unverified source identity and unknown coverage; each acknowledged task owns and drains its own observation state. Same-call replace_input is covered by the shared service regression; native adopter cases verify revised arguments without granting approval. Final-result acceptance captures actual model HTTP after an application Post callback returns updatedToolOutput later than AW Post for Bash and SDK MCP. Exact SDK/CLI fingerprints admit a private Bun preload; global fetch and FetchSession fetch adopt only checked text or a withheld envelope. Safe controls, late mutation, policy timeout/error and rejection of fail-open policy are required. Scope is a fresh foreground Python client or TypeScript 0.3.325 Query, empty settings sources and Anthropic Messages. The TypeScript suite checks the complete bundled SDK/CLI fingerprint on linux-x64, with Bash/MCP safe, late-mutation, timeout/error and fail-open rejection cases. Scheduled acceptance uses a deterministic endpoint; opt-in hosted Python acceptance captures unchanged request bytes through an authorized gateway.",
       "cases": [
         {
+          "name": "foreground-compaction",
+          "argv": [
+            "{python}",
+            "crates/aw-cli/tests/fixtures/claude-sdk/compact_native.py"
+          ],
+          "timeout_seconds": 120,
+          "report": "unittest",
+          "tests": 3
+        },
+        {
           "name": "resident-bash-approvals",
           "argv": [
             "{python}",

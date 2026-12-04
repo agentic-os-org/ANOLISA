@@ -16,6 +16,7 @@ import signal
 import sys
 import tempfile
 from typing import Any, AsyncIterator
+from uuid import uuid4
 
 import claude_agent_sdk
 from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient, HookMatcher, PermissionResultDeny
@@ -149,7 +150,8 @@ class Bridge:
             event = hook.get("event")
             if (
                 event not in {"session.start", "input.submit", "permission.request", "tool.before", "tool.after", "security.violation",
-                                          "turn.stop", "session.end"}
+                                          "turn.stop", "session.end", "compact.before"}
+                or (event == "compact.before" and hook.get("on_error") != "report")
                 or not isinstance(hook.get("step"), str)
                 or not hook["step"]
                 or hook.get("on_error") not in {"report", "block"}
@@ -304,14 +306,37 @@ class Bridge:
 
     async def _observe_session(self, event: str, native: str, cwd: str, **fields: str) -> None:
         payload = {"hook_event_name": native, "session_id": self.session_id, "cwd": cwd, **fields}
+        await self._observe(event, payload)
+
+    async def compact_callback(
+        self, payload: dict[str, Any], tool_use_id: str | None, context: Any
+    ) -> dict[str, Any]:
+        if payload.get("hook_event_name") != "PreCompact":
+            return {}
+        trigger = {"manual": "manual", "auto": "automatic"}.get(payload.get("trigger"), "unknown")
+        report = {
+            "hook_event_name": "PreCompact",
+            "cwd": payload.get("cwd"),
+            "session_id": payload.get("session_id"),
+            "compaction": {"id": uuid4().hex, "trigger": trigger},
+        }
+        if self.turn_id:
+            report["turn_id"] = self.turn_id
+        await self._observe("compact.before", report)
+        return {}
+
+    async def _observe(self, event: str, payload: dict[str, Any]) -> None:
         for hook in self.config["hooks"]:
             if hook["event"] == event:
                 try:
                     code, stdout = await self._transport(hook, payload)
                     if code != 0 or stdout.strip() not in (b"", b"{}"):
                         raise CallbackFailure("invalid_native_response")
-                except (OSError, ValueError, TimeoutError, RuntimeError) as error:
-                    logging.getLogger(__name__).error("AW %s/%s failed: %s", event, hook["step"], error)
+                except Exception as error:
+                    if event != "compact.before" and not isinstance(error, (OSError, ValueError, RuntimeError)):
+                        raise
+                    detail = type(error).__name__ if event == "compact.before" else error
+                    logging.getLogger(__name__).error("AW %s/%s failed: %s", event, hook["step"], detail)
 
     async def session_initialized(self, message: Any, cwd: str) -> None:
         if self.session_id is not None:
@@ -495,6 +520,12 @@ class Bridge:
                     hooks.setdefault(native, []).append(
                         HookMatcher(hooks=[self.callback], timeout=timeout)
                     )
+        compact = [hook for hook in self.config["hooks"] if hook["event"] == "compact.before"]
+        if compact:
+            timeout = sum(hook["budget_ms"] + 3000 for hook in compact) / 1000 + 1
+            hooks.setdefault("PreCompact", []).append(
+                HookMatcher(hooks=[self.compact_callback], timeout=timeout)
+            )
         stops = [hook for hook in self.config["hooks"] if hook["event"] == "turn.stop"]
         if stops:
             timeout = sum(hook["budget_ms"] + 3000 for hook in stops) / 1000 + 1

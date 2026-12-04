@@ -95,11 +95,11 @@ Path(sys.argv[1]).write_text(version('claude-agent-sdk') + ':' + cli, encoding='
         if event == "security.violation" {
             return super::claude_final::normalize(binding, native);
         }
-        if matches!(event, "session.start" | "session.end") {
-            let name = if event == "session.start" {
-                "AWSessionInit"
-            } else {
-                "AWSessionDisconnect"
+        if matches!(event, "session.start" | "session.end" | "compact.before") {
+            let name = match event {
+                "session.start" => "AWSessionInit",
+                "session.end" => "AWSessionDisconnect",
+                _ => "PreCompact",
             };
             if native["hook_event_name"] != name || native["cwd"].as_str() != binding.cwd.to_str() {
                 return Err("Claude lifecycle report differs from its SDK session or cwd".into());
@@ -312,6 +312,27 @@ mod tests {
         );
         assert!(ClaudeSdk
             .normalize(&binding(), "session.end", &start)
+            .is_err());
+    }
+
+    #[test]
+    fn compact_projects_only_native_attempt_metadata() {
+        let mut native = json!({"hook_event_name":"PreCompact","session_id":"session","cwd":"/work",
+            "compaction":{"id":"attempt","trigger":"automatic"},"custom_instructions":"private"});
+        let event = ClaudeSdk
+            .normalize(&binding(), "compact.before", &native)
+            .unwrap();
+        assert_eq!(event["compaction"], native["compaction"]);
+        assert_eq!(event["native"], json!({}));
+        assert!(!event.to_string().contains("private"));
+        native["cwd"] = json!("/other");
+        assert!(ClaudeSdk
+            .normalize(&binding(), "compact.before", &native)
+            .is_err());
+        native["cwd"] = json!("/work");
+        native["hook_event_name"] = json!("PostCompact");
+        assert!(ClaudeSdk
+            .normalize(&binding(), "compact.before", &native)
             .is_err());
     }
 
