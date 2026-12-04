@@ -33,21 +33,34 @@ _CLAUDE_VERSION_CACHE = os.path.join(
 def _read_cached_claude_version(cache_key: str) -> tuple | None:
     """The cached probe answer for ``cache_key``, or ``None`` on a miss.
 
-    Undecodable or unparseable cache content is a miss, never an answer: an
-    interrupted write leaves the key with no version after it, and trusting
-    that would pin "version unknown" for the lifetime of the binary, so every
-    later tool call would lose replacement until the CLI changed or the cache
-    was removed by hand. ``errors="replace"`` keeps a non-UTF-8 cache file on
-    the same miss path instead of raising out of the hook.
+    Only a whole, well-formed record counts as an answer; anything else is a
+    miss that falls through to the bounded live probe. An interrupted write
+    leaves the key with no version after it, and trusting that — or trusting a
+    damaged version line — would pin a wrong verdict for the lifetime of the
+    binary, so every later tool call would lose replacement until the CLI
+    changed or the cache was removed by hand.
+
+    Decoding is strict on purpose: ``errors="replace"`` would keep the intact
+    prefix of a corrupt payload parseable, and a prefix such as ``2.1.12`` is
+    worse than no answer at all, because it looks like one — it sits below the
+    replacement threshold and never triggers the re-probe that would correct
+    it. The parse stays guarded even though ``parse_version`` bounds its own
+    integer conversion: this adapter and ``hook_utils`` are installed as
+    separate files, so a stale helper must not be able to raise out of the
+    hook either.
     """
     try:
-        with open(_CLAUDE_VERSION_CACHE, encoding="utf-8", errors="replace") as f:
-            key, _, ver_str = f.read().strip().partition("\n")
-    except (OSError, ValueError):
+        with open(_CLAUDE_VERSION_CACHE, "rb") as f:
+            record = f.read().decode("utf-8")
+    except (OSError, UnicodeDecodeError):
         return None
+    key, _, ver_str = record.strip().partition("\n")
     if key != cache_key:
         return None
-    return parse_version(ver_str)
+    try:
+        return parse_version(ver_str)
+    except (TypeError, ValueError):
+        return None
 
 
 def _cached_claude_version(claude_bin: str) -> tuple | None:
