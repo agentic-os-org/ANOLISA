@@ -35,8 +35,14 @@ if [[ "${1:-}" == "--non-interactive" ]]; then
     INTERACTIVE=0
 fi
 
-PREFIX="${TOKENLESS_INSTALL_PREFIX:-${HOME:-}/.local}"
-BINDIR="$PREFIX/bin"
+# Same lazy discipline as install.sh: without TOKENLESS_INSTALL_PREFIX and
+# without HOME there is no prefix at all, and an empty BINDIR means "no prefix
+# resolved" instead of a root-relative /.local/bin that step 3 would rm -f.
+PREFIX="${TOKENLESS_INSTALL_PREFIX:-}"
+if [[ -z "$PREFIX" && -n "${HOME:-}" ]]; then
+    PREFIX="$HOME/.local"
+fi
+BINDIR="${PREFIX:+${PREFIX}/bin}"
 CODEX_BIN="${CODEX_BIN:-}"
 MARKETPLACE_NAME="anolisa-tokenless"
 PLUGIN_ID="tokenless@${MARKETPLACE_NAME}"
@@ -85,7 +91,11 @@ if [ "$DRY_RUN" = "1" ]; then
     # whenever TOKENLESS_DEREGISTER_ONLY is unset, whether or not the
     # registration could be confirmed, so it is previewed in every branch.
     if [ "$DEREGISTER_ONLY" = "0" ]; then
-        echo "DRY-RUN: rm -f ${BINDIR}/tokenless (only when it is there; interactive mode asks first; without a terminal it is kept)"
+        if [[ -n "$BINDIR" ]]; then
+            echo "DRY-RUN: rm -f ${BINDIR}/tokenless (only when it is there; interactive mode asks first; without a terminal it is kept)"
+        else
+            echo "DRY-RUN: no install prefix (set TOKENLESS_INSTALL_PREFIX or HOME), so the component binary is left where its owner put it"
+        fi
     fi
     exit 0
 fi
@@ -211,7 +221,13 @@ fi
 
 # 3. Remove binary
 if [[ $DEREGISTER_ONLY -eq 1 ]]; then
-    echo "[tokenless] Deregistration only: keeping $BINDIR/tokenless (its owner decides)."
+    if [[ -n "$BINDIR" ]]; then
+        echo "[tokenless] Deregistration only: keeping $BINDIR/tokenless (its owner decides)."
+    else
+        echo "[tokenless] Deregistration only: keeping the component binary (its owner decides)."
+    fi
+elif [[ -z "$BINDIR" ]]; then
+    echo "[tokenless] No install prefix (set TOKENLESS_INSTALL_PREFIX or HOME), so the component binary is left where its owner put it."
 elif [[ -f "$BINDIR/tokenless" ]]; then
     if [[ $INTERACTIVE -eq 1 ]]; then
         answer=""

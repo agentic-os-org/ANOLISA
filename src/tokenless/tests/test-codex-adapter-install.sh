@@ -78,7 +78,7 @@ write_tokenless_stub
 CODEX_STUB="$SANDBOX/bin/codex"
 cat > "$CODEX_STUB" <<'STUBEOF'
 #!/usr/bin/env bash
-printf '%s\n' "$*" >> "$HOME/.codex-stub.log"
+printf '%s\n' "$*" >> "${CODEX_STUB_LOG:-$HOME/.codex-stub.log}"
 exit 0
 STUBEOF
 chmod +x "$CODEX_STUB"
@@ -426,6 +426,35 @@ else
     mv "$SANDBOX/tokenless.saved" "$TOKENLESS_BIN"
 fi
 rm -rf "$NOHOME_BIN_DIR"
+
+# ── XDG_DATA_HOME set / HOME unset: the install path this PR added must be invertible ──
+# install.sh now completes on this host class, so uninstall.sh has to as well.
+# CODEX_STUB_LOG keeps the stub's log inside the sandbox: with HOME unset its
+# default `$HOME/.codex-stub.log` would be a write at the filesystem root.
+XDGONLY_DIR="$SANDBOX/xdgonly"
+mkdir -p "$XDGONLY_DIR/anolisa/codex-marketplace/.agents/plugins"
+printf '{"name":"anolisa-tokenless"}\n' > "$XDGONLY_DIR/anolisa/codex-marketplace/.agents/plugins/marketplace.json"
+ln -sfn "$PLUGIN_SRC" "$XDGONLY_DIR/anolisa/codex-marketplace/tokenless"
+xdgonly_out="$(env -i PATH="$SANDBOX/bin:/usr/bin:/bin" XDG_DATA_HOME="$XDGONLY_DIR" \
+    CODEX_HOME="$CODEX_HOME_DIR" CODEX_STUB_LOG="$STUB_LOG" \
+    bash "$UNINSTALL_SH" --non-interactive 2>&1)"
+xdgonly_rc=$?
+if [ "$xdgonly_rc" -eq 0 ]; then
+    pass "an XDG-only uninstall completes instead of aborting on HOME"
+else
+    fail "an XDG-only uninstall: expected exit 0, got $xdgonly_rc: ${xdgonly_out}"
+fi
+expect_no_line "an XDG-only uninstall never trips an unbound variable" \
+    "unbound variable" "$xdgonly_out"
+expect_line "an XDG-only uninstall reports removing the marketplace tree" \
+    "Removed marketplace directory: $XDGONLY_DIR/anolisa/codex-marketplace" "$xdgonly_out"
+if [ ! -e "$XDGONLY_DIR/anolisa/codex-marketplace" ]; then
+    pass "an XDG-only uninstall really removed the marketplace tree"
+else
+    fail "an XDG-only uninstall left the marketplace tree behind"
+fi
+expect_no_line "an XDG-only uninstall never aims the binary removal at a root-relative prefix" \
+    "/.local/bin" "$xdgonly_out"
 
 echo ""
 echo "Codex adapter tests: $PASS passed, $FAIL failed, $SKIP skipped"
