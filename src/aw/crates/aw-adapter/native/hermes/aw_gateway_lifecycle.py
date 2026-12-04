@@ -67,6 +67,42 @@ class GatewayLifecycle:
     def pending_end(self, root):
         return root in self.finalizing or any(entry[0] == root for entry in self.closes.values())
 
+    @staticmethod
+    def install_compaction(binding) -> None:
+        if "compact.before" not in binding.observers:
+            return
+        from agent import conversation_compression as compression
+        from . import aw_gateway as gateway
+
+        name = "_run_summary_dispatch"
+        if any(module is compression and attr == name for module, attr, _, _ in gateway._restores):
+            return
+        original = compression._run_summary_dispatch
+
+        def dispatch(agent, *args, **kwargs):
+            # The pinned Gateway sets this seed under the session lease immediately
+            # before dispatch. It survives session rotation and distinguishes retries.
+            try:
+                seed = agent.context_compressor._compression_telemetry_seed
+                session = seed["session_id"]
+                with gateway._lock:
+                    binding = gateway._bindings.get(session)
+                if binding and session == agent.session_id and "compact.before" in binding.observers:
+                    trigger = {"manual": "manual", "auto": "automatic", "overflow": "automatic"}
+                    binding.observe("compact.before", {
+                        "hook_event_name": "summary_dispatch", "session_id": session,
+                        "cwd": binding.cwd,
+                        "compaction": {"id": seed["attempt_id"],
+                                       "trigger": trigger.get(seed.get("trigger_source"), "unknown")},
+                    })
+            except Exception as error:
+                logging.getLogger(__name__).warning("AW compact.before failed: %s", type(error).__name__)
+            return original(agent, *args, **kwargs)
+
+        compression._run_summary_dispatch = dispatch
+        gateway._restores.append((compression, name, original, dispatch))
+
+
     def hooks(self):
         return [(name, partial(self.observe, event)) for event, name in LIFECYCLE_EVENTS.items()]
 

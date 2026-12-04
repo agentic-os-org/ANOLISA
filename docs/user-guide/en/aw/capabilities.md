@@ -43,7 +43,7 @@ remain available for read-only mappings.
 | `claude-sdk` | ✓ | ✓ | ✓ | ✓ | ✓ | × | ✓ | ✓ | × | × | ✓ | ✓ | ✓ | ✓ |
 | `codex` | ✓ | ✓ | × | ✓ | ✓ | × | ✓ | ✓ | × | × | × | ✓ | ✓ | × |
 | `deepseek-harness` | ✓ | ✓ | × | ✓ | ✓ | × | ✓ | ✓ | ✓ | ✓ | × | ✓ | ✓ | × |
-| `hermes` | ✓ | ✓ | ✓ | ✓ | ✓ | × | ✓ | ✓ | × | × | ✓ | ✓ | ✓ | × |
+| `hermes` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | ✓ | ✓ | ✓ | × |
 | `openclaw` | ✓ | ✓ | × | ✓ | ✓ | × | ✓ | ✓ | × | × | ✓ | ✓ | ✓ | × |
 | `pi` | ✓ | ✓ | ✓ | ✓ | ✓ | × | ✓ | ✓ | × | × | ✓ | ✓ | ✓ | × |
 | `qoder` | ✓ | ✓ | ✓ | ✓ | ✓ | × | ✓ | ✓ | × | × | ✓ | ✓ | × | × |
@@ -130,7 +130,7 @@ Generated from [tests/regression-matrix.json](../../../../src/aw/tests/regressio
 | `claude-sdk` | o | o b | o b ri | o rr | × | × | × | × | × | o b | o | × | × |
 | `codex` | o | o b | o b | o rr | × | × | × | × | × | o | × | × | × |
 | `deepseek-harness` | o | o b | o b | o rr | × | × | × | × | × | o | × | × | o b |
-| `hermes` | o | o b | o b ri | o rr | × | × | × | × | × | o | o | × | × |
+| `hermes` | o | o b | o b ri | o rr | × | o | × | × | × | o | o | × | × |
 | `openclaw` | o | o b | o b | o rr | × | × | × | × | × | o | o | × | × |
 | `pi` | o | o b | o b ri | o rr | × | × | × | × | × | o | o | × | × |
 | `qoder` | o | o b | o b ri | o rr | × | × | × | × | × | × | o | × | × |

@@ -125,7 +125,7 @@ class Binding:
         for hook in (*launch["hooks"], *lifecycle_hooks):
             event, step, action, timeout = (
                 hook.get("event"), hook.get("step"), hook.get("on_error"), hook.get("timeout"))
-            if (event not in (*LIFECYCLE_EVENTS, "tool.before", "tool.after") or not isinstance(step, str)
+            if (event not in (*LIFECYCLE_EVENTS, "compact.before", "tool.before", "tool.after") or not isinstance(step, str)
                     or not step or (action not in ("block", "report") and not (event == "tool.after" and action == "withhold_result" and launch.get("final_result")))
                     or isinstance(timeout, bool) or not isinstance(timeout, int)
                     or not 1 <= timeout <= 300 or (event, step) in seen):
@@ -138,7 +138,7 @@ class Binding:
                 "--adapter", "hermes", "--event", event, "--step", step,
                 "--on-error", action,
             ]
-            if event in LIFECYCLE_EVENTS:
+            if event in LIFECYCLE_EVENTS or event == "compact.before":
                 if action != "report" or hook.get("replace_result"):
                     raise ValueError("Hermes lifecycle callbacks require observation")
                 self.observers.setdefault(event, []).append((args, timeout))
@@ -224,6 +224,7 @@ def register(ctx: Any, load: Any, *, gateway_config: str | None = None) -> Calla
             known = _known.get(session_id)
             if known is not None and (known[0] != path or known[1] != launch):
                 raise ValueError("Hermes session already belongs to another AW launch")
+            lifecycle.install_compaction(binding)
             _guard_manager(ctx)
             _known[session_id] = path, launch, ctx, load
         return {"adapter": "hermes", "token": launch["token"],
