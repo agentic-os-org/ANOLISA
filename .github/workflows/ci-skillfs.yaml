@@ -1,0 +1,66 @@
+name: CI / skillfs tests
+
+on:
+  workflow_call:
+    secrets:
+      CI_SCCACHE_REDIS_WRITER_PASSWORD:
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_DIST_SERVER: https://static.rust-lang.org
+  RUSTUP_UPDATE_ROOT: https://static.rust-lang.org/rustup
+
+jobs:
+  test-skillfs:
+    name: Test SkillFS
+    runs-on: anolisa-k8s-general-ci-x64
+    environment: >-
+      ${{ github.ref == 'refs/heads/main' && github.ref_protected && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+          'ci-sccache-writer' || 'ci-sccache-reader' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.86.0'
+          components: 'rustfmt, clippy'
+
+      - name: Configure trusted compiler cache writes
+        if: >-
+          github.ref == 'refs/heads/main' && github.ref_protected && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        uses: ./.github/actions/setup-sccache
+        with:
+          writer-password: ${{ secrets.CI_SCCACHE_REDIS_WRITER_PASSWORD }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+          workspaces: src/skillfs
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y fuse3 libfuse3-dev pkg-config
+
+      - name: Check formatting
+        run: |
+          cd src/skillfs
+          cargo fmt --all --check
+
+      - name: Lint
+        run: |
+          cd src/skillfs
+          cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run tests
+        run: |
+          cd src/skillfs
+          cargo test --workspace
+
+      - name: Run FUSE smoke test
+        run: |
+          cd src/skillfs
+          scripts/test.sh

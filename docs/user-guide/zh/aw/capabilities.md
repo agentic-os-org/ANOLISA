@@ -44,6 +44,18 @@ JSON 字符串编码。可写路径支持内置字典、列表和元组，只读
 | `qoder-sdk` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | ✓ | ✓ | × | × |
 | `qwenpaw` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | × | ✓ | ✓ | × |
 | `sdk` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | ✓ | ✓ | ✓ | ✓ |
+
+> `claude-resident-approvals` (Python 0.2.88 / CLI 2.1.161) · `bash` · `permission.request / ask`, `tool.before / ask`
+
+> `hermes-gateway-approvals` (0.23.1) · `terminal` · `permission.request / ask`, `tool.before / ask`
+
+> `openclaw-exec-approvals` (2026.9.6) · `exec` · `tool.before / ask`
+
+> `qoder-bash-approvals` (SDK 1.0.56 / Worker 1.1.78) · `bash` · `permission.request / ask`, `tool.before / ask`
+
+> `deepseek-cordis-approvals` (0.2.1-rc.5) · `bash` · `permission.request / ask`, `tool.before / ask`
+
+> `codex-gateway-approvals` (0.166.0) · `exec_command, apply_patch` · `permission.request / ask`, `tool.before / ask`
 <!-- aw-regression-matrix:end -->
 `tool.before` 可观察或阻断，`tool.after` 可观察或通过结构化 Provider 替换结果。布尔脚本和原生命令不能请求结果替换。
 配置可按[工具选择步骤](configuration.md#为-hook-步骤选择工具)，原生权限和拒绝优先。
@@ -114,11 +126,11 @@ Qoder SDK 1.0.57 / Worker 1.1.81 在 Linux arm64/x64 上支持单次前台 Bash 
 
 | 入口 | 生命周期接点 |
 | --- | --- |
-| Qoder CLI | 普通托管启动使用原生 `SessionStart` 和 `SessionEnd`。当前固定版本的 Stop 回调缺少轮次 ID。启动挂接与 reloadable 模式沿用原有就绪和清理协议。 |
+| Qoder CLI | 普通托管启动和通过 `aw instance setup` 预装的 Hook 均可向 Provider 投递原生 `SessionStart` 和 `SessionEnd` 观测。预装 Hook 会在注册前检查服务是否支持会话 Hook。升级 AW 后，若服务仍运行旧版本，请先用匹配的 AW 版本重启服务，再启动 Qoder。当前固定版本的 Stop 回调缺少轮次 ID。显式 `aw run --reloadable` 和运行中 TUI 挂接使用这两个边界确认就绪和清理状态。 |
 | Qoder SDK | 普通托管 Query 观察原生会话开始和结束。应用自行安装的公开 Hook bridge 观察会话开始。受限 reloadable 模式及精确最终结果 profile 暂不覆盖这些接点。 |
 | Claude SDK | Python 前台及常驻工厂在 SDK 活跃轮次的原生 `Stop` 接点执行检查。阻断时将 Provider 原因交给 Claude 请求继续。消费端收到带原生会话 ID 的 SDK `init` 消息时记录会话开始，确认断开后记录会话结束。这些接点适用于 Python SDK profile。同一原生控制请求 ID 的 Stop 重送复用当前轮次决策。阻断后收到新请求 ID 时重新执行策略。 |
 | QwenPaw、AgentScope | 普通回复观察原生 `ReplyEndEvent`，保留中断、迭代耗尽等原因。继续已挂起的回复沿用原生回复 ID。两种 Adapter 均在每个原生会话 ID 的首次已准入 `on_reply` 观察会话开始。 |
-| Hermes | 普通本地 chat 使用 `on_session_start`、含轮次标识的 `on_session_end` 以及 `on_session_finalize`。SDK Gateway 工作进程需要设置 `plugins.hook_callback_timeout: 0` 才能在受保护轮次观察 `on_session_start`。受管 Gateway 挂接和 reloadable 模式沿用工具边界。 |
+| Hermes | 受管 chat、专用原生 Gateway 和 SDK Gateway 均可在 `on_session_start` 观察 `session.start`，在带轮次 ID 的 `on_session_end` 观察 `turn.stop`，在 `on_session_finalize` 观察 `session.end`。专用原生 Gateway 在启动时选定生命周期事件，空闲时可更新这些事件的观察步骤。reloadable 本地 chat 沿用工具和输入边界。SDK 观察会话开始需要 `plugins.hook_callback_timeout: 0`。 |
 | Pi | 工厂创建和释放时报告会话，原生 Agent 的 `turn_end` 记录模型停止原因，包含错误和中断。 |
 | OpenClaw | 已验证构建的普通 Gateway 使用原生会话 Hook。首次 `before_agent_finalize` 以原生轮次或运行标识观察停止请求。 |
 | Codex | 受信任命令观察 `SessionStart` 和首次 `Stop`。Codex 0.163.0 和 0.166.0 在 `exec --ephemeral` 入口还可观察原生 `SessionEnd`。将 `session.end.budget_ms` 设为 1–1000 毫秒，以满足 Codex 的 3 秒关闭时限。启用所需事件后运行 `aw connect`，并在原生端确认信任。 |
@@ -155,7 +167,7 @@ AgentScope 和 QwenPaw 需要应用持有明确的关闭动作。回复结束、
 | `input.submit` | 十个 Adapter 均在各自已验证的文本入口支持观察和阻断。OpenClaw 限已核验的 2026.9.6 前台 Gateway。 |
 | `tool.before` | 已实现 |
 | `tool.after` | 已实现 |
-| `permission.request` | 规划中 |
+| `permission.request` | 见上表支持此事件的交互 Profile |
 | `compact.before` | 规划中 |
 | `compact.after` | 规划中 |
 | `subagent.start` | 规划中 |

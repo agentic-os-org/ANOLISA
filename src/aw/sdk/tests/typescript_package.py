@@ -45,19 +45,19 @@ def assert_core_tarball_boundary(artifact: Path) -> None:
         dist/vendor/es-module-lexer/LICENSE dist/vendor/es-module-lexer/lexer.mjs
     """.split()}
     for stem in ("codex-gateway", "codex-worker", "configuration", "pi", "profile-preload",
-                 "profile-source", "qoder", "sources", "task-scope"):
+                 "profile-source", "qoder", "sources", "task-scope", "tid-carrier"):
         expected.update(f"package/dist/{stem}.{ext}" for ext in ("mjs", "d.ts"))
     expected.update("package/dist/" + filename for filename in """
-        admission.mjs client.mjs codex-worker-lifecycle.py codex-worker-rpc.mjs
+        admission.mjs approval.mjs client.mjs codex-worker-approval.mjs codex-worker-lifecycle.py codex-worker-rpc.mjs
         control.mjs deployment.mjs index.d.ts profile-call.mjs profile-callable.mjs
         profile-connection.mjs profile-eval.mjs profile-loader.mjs profile-patch.mjs
         profile-set.mjs profile-worker.mjs source-helpers.mjs source-mutation.mjs
-        source-profile.mjs transport.mjs
+        source-profile.mjs transport.mjs tid-carrier.c tid_session_abi.h
     """.split())
     assert set(names) == expected, f"unexpected core package contents: {sorted(set(names) ^ expected)}"
 
 
-def main(binary: str, packages: tuple[Path, Path, Path, Path] | None = None) -> None:
+def main(binary: str, packages: tuple[Path, Path, Path, Path, Path] | None = None) -> None:
     sdk = Path(__file__).resolve().parents[1]
     core_package = sdk / "typescript"
     adapters = sdk / "typescript-adapters"
@@ -89,12 +89,14 @@ def main(binary: str, packages: tuple[Path, Path, Path, Path] | None = None) -> 
                 qoder_f = pool.submit(pack, adapters / "qoder", root / "pack-qoder", environment)
                 pi_f = pool.submit(pack, adapters / "pi", root / "pack-pi", environment)
                 dsh_f = pool.submit(pack, adapters / "deepseek-harness", root / "pack-dsh", environment)
+                openclaw_f = pool.submit(pack, adapters / "openclaw", root / "pack-openclaw", environment)
+                openclaw_artifact = openclaw_f.result()
                 dsh_artifact = dsh_f.result()
                 core_artifact = core_f.result()
                 qoder_artifact = qoder_f.result()
                 pi_artifact = pi_f.result()
         else:
-            core_artifact, qoder_artifact, pi_artifact, dsh_artifact = packages
+            core_artifact, qoder_artifact, pi_artifact, dsh_artifact, openclaw_artifact = packages
         assert_core_tarball_boundary(core_artifact)
         core_root = root / "core-app"
         core_root.mkdir(mode=0o700)
@@ -136,6 +138,9 @@ def main(binary: str, packages: tuple[Path, Path, Path, Path] | None = None) -> 
         missing_check.write_text(
             """import assert from 'node:assert/strict';
 import { Instance } from '@anolisa/aw-sdk';
+import { TidCarrier } from '@anolisa/aw-sdk/tid-carrier';
+assert.throws(() => TidCarrier.fromBpfPin('/map', '/registry'),
+              { code: 'tid_carrier_native_unavailable' });
 import { startCodexWorker } from '@anolisa/aw-sdk/codex-worker';
 assert.equal(typeof startCodexWorker, 'function');
 import { LanguageSource } from '@anolisa/aw-sdk/sources';
@@ -189,6 +194,7 @@ await assert.rejects(
                 str(qoder_artifact),
                 str(pi_artifact),
                 str(dsh_artifact),
+                str(openclaw_artifact),
             ],
             core_root,
             environment,
@@ -254,6 +260,8 @@ await assert.rejects(
 import { Instance } from '@anolisa/aw-sdk';
 import { runPiWorker } from '@anolisa/aw-sdk/pi';
 import { createDeepSeekBridge } from '@anolisa/aw-sdk-deepseek-harness';
+import { installOpenClawExecApprovals } from '@anolisa/aw-sdk-openclaw';
+assert.equal(typeof installOpenClawExecApprovals, 'function');
 import '@anolisa/aw-sdk-deepseek-harness/preload';
 assert.equal(typeof createDeepSeekBridge, 'function');
 import { runPiWorker as directPiWorker } from '@anolisa/aw-sdk-pi';

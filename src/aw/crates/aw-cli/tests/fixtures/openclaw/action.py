@@ -23,6 +23,8 @@ if "method" in request:
                                {"name": "scan-input", "events": ["input.submit"], "effects": ["observe", "block"]},
                                {"name": "record", "events": ["tool.after"], "effects": ["observe"]},
                                {"name": "check-final", "events": ["security.violation"], "effects": ["observe", "block"]}]
+        if args.behavior == "approval":
+            reply["operations"].append({"name": "confirm", "events": ["tool.before"], "effects": ["ask"]})
     elif request["method"] == "invoke":
         if args.behavior == "final-error" and request["operation"] == "check-final":
             sys.exit(3)
@@ -44,6 +46,8 @@ if "method" in request:
                                 "[tokenless:rewrite] Retry this tool with arguments: " + json.dumps(corrected)}]
         elif args.behavior == "retry-security" and command == "rtk git status --short":
             reply["effects"] = [{"type": "block", "reason_code": "security_denied", "text": "Corrected call denied by security"}]
+        if request["operation"] == "confirm" and args.behavior == "approval":
+            reply["effects"] = [{"type": "ask", "reason_code": "confirm_exec", "text": "Review this exec call"}]
     print(json.dumps(reply))
     sys.exit(0)
 

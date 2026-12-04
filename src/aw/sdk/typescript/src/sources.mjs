@@ -200,7 +200,15 @@ export class SourceSession {
     });
   }
 
-  async beforeTool(name, input, { callId, sessionId = this.sessionId, signal } = {}) {
+  async beforeTool(name, input, options = {}) {
+    return this._toolGate("tool.before", name, input, options);
+  }
+
+  async permissionRequest(name, input, options = {}) {
+    return this._toolGate("permission.request", name, input, options);
+  }
+
+  async _toolGate(event, name, input, { callId, sessionId = this.sessionId, signal, rawInputJson, verifyNative, stringBinding = false } = {}) {
     validateIdentity(sessionId);
     this._requireOpen();
     signal?.throwIfAborted();
@@ -209,20 +217,23 @@ export class SourceSession {
     const snapshot = snapshotToolInput(input);
     const combined = this._combineSignal(signal);
     await this.prepare(combined);
-    if (this.events.includes("tool.before")) {
+    if (this.events.includes(event)) {
       return this._runAdmittedCall(async () => {
         const decision = await this.task.emit(
-          "tool.before",
+          event,
           {
             session_id: sessionId,
             call_id: resolvedCall,
             name: toolName,
             input: snapshot,
+            ...(rawInputJson === undefined ? {} : { raw_input_json: rawInputJson }),
           },
           combined,
+          verifyNative,
+          stringBinding,
         );
         if (decision.decision === "block")
-          throw new SourceDenied("tool.before", {
+          throw new SourceDenied(event, {
             sessionId,
             callId: resolvedCall,
             toolName,
@@ -240,6 +251,7 @@ export class SourceSession {
     }
     this._requireOpen();
     signal?.throwIfAborted();
+    if (event === "permission.request") throw new AwError("approval_unavailable");
     return {
       callId: resolvedCall,
       input: snapshot,
@@ -523,7 +535,8 @@ export class LanguageSource {
     endpoint,
     target,
     availability = "required",
-    events = DEFAULT_SOURCE_EVENTS,
+    onApprovalRequested,
+    events = onApprovalRequested ? [...DEFAULT_SOURCE_EVENTS, "permission.request"] : DEFAULT_SOURCE_EVENTS,
     replaceInput = false,
     replaceResult = false,
     withholdResult = false,
@@ -534,11 +547,13 @@ export class LanguageSource {
     reconnectMs,
   }) {
     const capabilities = sourceCapabilities(events, {
+      onApprovalRequested,
       replaceInput,
       replaceResult,
       withholdResult,
     });
     const instance = new Instance({
+      onApprovalRequested,
       endpoint,
       target,
       capabilities,

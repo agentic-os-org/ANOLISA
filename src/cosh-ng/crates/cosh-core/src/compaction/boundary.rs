@@ -151,9 +151,21 @@ pub(crate) fn is_safe_split_point(messages: &[Message], index: usize) -> bool {
     }
 }
 
-fn last_compactable_run_index(runs: &[RunSpan], preserve_recent_runs: usize) -> Option<usize> {
-    let preserve = preserve_recent_runs.max(1);
-    (runs.len() > preserve).then(|| runs.len() - preserve)
+fn recent_run_cuts<'a>(
+    messages: &'a [Message],
+    runs: &'a [RunSpan],
+    preserve_recent_runs: usize,
+    compacted_through: usize,
+    completed_only: bool,
+) -> impl Iterator<Item = usize> + 'a {
+    let eligible = runs.len().saturating_sub(preserve_recent_runs.max(1));
+    runs.iter()
+        .take(eligible)
+        .skip_while(move |run| run.end <= compacted_through)
+        .take_while(move |run| {
+            !completed_only || transcript_ends_with_complete_agent_run(messages, **run)
+        })
+        .map(|run| run.end)
 }
 
 fn choose_target_cut(
@@ -220,10 +232,17 @@ pub(crate) fn has_new_compactable_prefix(
     messages: &[Message],
     preserve_recent_runs: usize,
     compacted_through: usize,
+    completed_only: bool,
 ) -> Result<bool, BoundaryError> {
     let runs = group_agent_runs(messages)?;
-    Ok(last_compactable_run_index(&runs, preserve_recent_runs)
-        .is_some_and(|index| runs[index].start > compacted_through))
+    let mut cuts = recent_run_cuts(
+        messages,
+        &runs,
+        preserve_recent_runs,
+        compacted_through,
+        completed_only,
+    );
+    Ok(cuts.next().is_some())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -242,6 +261,8 @@ pub(crate) enum PreservationPolicy {
     /// Values below one are raised to one: normal automatic compaction never
     /// summarizes away the run the model is still reasoning about.
     RecentRuns(usize),
+    /// Preserve recent runs and stop before the first incomplete run in history.
+    RecentCompletedRuns(usize),
     /// Keep no complete run unconditionally; the latest *completed* run may be
     /// summarized.
     ///
@@ -267,37 +288,18 @@ pub(crate) fn select_compacted_through_after(
     compacted_through: usize,
 ) -> Result<Option<usize>, BoundaryError> {
     match policy {
-        PreservationPolicy::RecentRuns(runs) => {
-            select_preserving_recent_runs(messages, runs, target_tokens, compacted_through)
+        PreservationPolicy::RecentRuns(preserve)
+        | PreservationPolicy::RecentCompletedRuns(preserve) => {
+            let runs = group_agent_runs(messages)?;
+            let completed_only = matches!(policy, PreservationPolicy::RecentCompletedRuns(_));
+            let candidates =
+                recent_run_cuts(messages, &runs, preserve, compacted_through, completed_only);
+            Ok(choose_target_cut(messages, candidates, target_tokens))
         }
         PreservationPolicy::ThroughLatestCompletedRun => {
             select_through_latest_completed_run(messages, target_tokens, compacted_through)
         }
     }
-}
-
-/// Selects a cut that keeps at least `preserve_recent_runs` trailing runs.
-///
-/// Within that constraint the cut preserving the most history whose retained
-/// suffix still fits `target_tokens` wins; when nothing fits, semantic
-/// integrity wins and exactly `preserve_recent_runs` runs are preserved.
-fn select_preserving_recent_runs(
-    messages: &[Message],
-    preserve_recent_runs: usize,
-    target_tokens: u64,
-    compacted_through: usize,
-) -> Result<Option<usize>, BoundaryError> {
-    let runs = group_agent_runs(messages)?;
-    let Some(last_candidate) = last_compactable_run_index(&runs, preserve_recent_runs) else {
-        return Ok(None);
-    };
-    // Candidate cuts are run starts from runs[1] (compact at least one run)
-    // through runs[len - preserve] (keep the required recent runs).
-    let candidates = runs[1..=last_candidate]
-        .iter()
-        .map(|span| span.start)
-        .filter(|cut| *cut > compacted_through);
-    Ok(choose_target_cut(messages, candidates, target_tokens))
 }
 
 /// Selects a cut that may reach the end of the latest *completed* Agent run,
@@ -402,11 +404,11 @@ mod tests {
         let mut messages = run_with_tools("first", "call-1");
         messages.extend(run_with_tools("second", "call-2"));
 
-        assert!(!has_new_compactable_prefix(&messages, 2, 0).unwrap());
-        assert!(has_new_compactable_prefix(&messages, 1, 0).unwrap());
+        assert!(!has_new_compactable_prefix(&messages, 2, 0, false).unwrap());
+        assert!(has_new_compactable_prefix(&messages, 1, 0, false).unwrap());
 
         let first_cut = group_agent_runs(&messages).unwrap()[1].start;
-        assert!(!has_new_compactable_prefix(&messages, 1, first_cut).unwrap());
+        assert!(!has_new_compactable_prefix(&messages, 1, first_cut, false).unwrap());
     }
 
     #[test]

@@ -36,8 +36,10 @@ enum Event {
     },
     #[serde(rename = "input.submit")]
     Input { turn_id: String, text: String },
-    #[serde(rename = "tool.before")]
+    #[serde(rename = "tool.before", alias = "permission.request")]
     Before {
+        #[serde(flatten)]
+        approval: ApprovalInput,
         call_id: String,
         name: String,
         input: Value,
@@ -51,6 +53,17 @@ enum Event {
     },
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApprovalInput {
+    raw_input_json: Option<String>,
+    native_name: Option<String>,
+    reason_code: Option<String>,
+    reason: Option<String>,
+    requested_permissions: Option<Value>,
+    cwd: Option<String>,
+}
+
 fn identity(value: &str) -> Result<()> {
     if value.trim().is_empty() || value.len() > 512 || value.chars().any(char::is_control) {
         return Err("SDK semantic identities must be nonempty and at most 512 bytes".into());
@@ -59,6 +72,10 @@ fn identity(value: &str) -> Result<()> {
 }
 
 impl Adapter for Sdk {
+    fn post_permission(&self, entrypoint: &str) -> bool {
+        entrypoint == SDK_ENTRYPOINT
+    }
+
     fn prepare(&self, _: LaunchInput, _: &AtomicBool) -> Result<Box<dyn PreparedLaunch>> {
         Err("sdk requires application-owned registration and installed semantic callbacks".into())
     }
@@ -110,7 +127,28 @@ impl Adapter for Sdk {
                         call_id,
                         name,
                         input,
-                    } => (call_id, name, input, Value::Null),
+                        approval,
+                    } => {
+                        let mut tool = json!({});
+                        for (key, value) in [
+                            ("reason", approval.reason),
+                            ("reason_code", approval.reason_code),
+                            ("raw_input_json", approval.raw_input_json),
+                            ("native_name", approval.native_name),
+                        ] {
+                            if let Some(value) = value {
+                                tool[key] = json!(value);
+                            }
+                        }
+                        if let Some(value) = approval.requested_permissions {
+                            tool["requested_permissions"] = value;
+                        }
+                        if native.get("cwd").is_some() {
+                            tool["cwd"] = json!(approval.cwd);
+                        }
+                        output["tool"] = tool;
+                        (call_id, name, input, Value::Null)
+                    }
                     Event::After {
                         call_id,
                         name,
@@ -124,8 +162,14 @@ impl Adapter for Sdk {
                 if !input.is_object() {
                     return Err("SDK semantic tool input must be an object".into());
                 }
-                output["tool"] = json!({"call_id":call_id,"name":name,"native_name":name,
-                    "input":input,"result":result});
+                let tool = &mut output["tool"];
+                tool["call_id"] = json!(call_id);
+                if tool.get("native_name").is_none() {
+                    tool["native_name"] = json!(name);
+                }
+                tool["name"] = json!(name);
+                tool["input"] = input;
+                tool["result"] = result;
             }
         }
         Ok(output)
@@ -143,19 +187,19 @@ impl Adapter for Sdk {
 pub(crate) fn validate_capabilities(
     capabilities: &aw_core::admission::AdapterCapabilities,
 ) -> Result<()> {
-    let supported = crate::adapter::catalog::SDK.capabilities(SDK_PROTOCOL, SDK_ENTRYPOINT);
     let invalid_failure = capabilities.failure_actions.iter().any(|(event, actions)| {
         event != "tool.after"
             || !capabilities.events.contains_key("tool.after")
             || actions.iter().any(|action| action != "withhold_result")
     });
-    if capabilities.version != supported.version
+    if capabilities.version != SDK_PROTOCOL
         || invalid_failure
         || capabilities.events.iter().any(|(event, effects)| {
-            supported
-                .events
-                .get(event)
-                .is_none_or(|allowed| effects.iter().any(|effect| !allowed.contains(effect)))
+            aw_contracts::deployment::sdk_effects(event).is_none_or(|allowed| {
+                effects
+                    .iter()
+                    .any(|effect| !allowed.contains(&effect.as_str()))
+            })
         })
     {
         return Err("unsupported semantic SDK profile or effect".into());
@@ -237,7 +281,7 @@ mod tests {
             .get_mut("tool.before")
             .unwrap()
             .push("ask".into());
-        assert!(crate::reload::scope_policy(&document, "app", &[], &capabilities).is_err());
+        assert!(validate_capabilities(&capabilities).is_ok());
         capabilities.events.get_mut("tool.before").unwrap().pop();
         capabilities.version = "v0".into();
         assert!(crate::reload::scope_policy(&document, "app", &[], &capabilities).is_err());

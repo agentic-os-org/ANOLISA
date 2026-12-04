@@ -1,0 +1,564 @@
+name: CI / AgentSight tests
+
+on:
+  workflow_call:
+    inputs:
+      run_resources:
+        type: boolean
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_DIST_SERVER: https://static.rust-lang.org
+  RUSTUP_UPDATE_ROOT: https://static.rust-lang.org/rustup
+
+jobs:
+  test-agentsight:
+    name: Test agentsight
+    runs-on: anolisa-agentsight-ci-x64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.89.0'
+          components: 'rustfmt, clippy, llvm-tools-preview'
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@cargo-llvm-cov
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+          workspaces: src/agentsight
+
+      - name: astral-sh/setup-uv
+        uses: astral-sh/setup-uv@v8.0.0
+        with:
+          python-version: '3.11.6'
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: src/agentsight/dashboard/package-lock.json
+
+      - name: Install dashboard dependencies
+        working-directory: src/agentsight/dashboard
+        run: npm ci --no-audit --no-fund
+
+      - name: Run dashboard API and ATIF regression
+        working-directory: src/agentsight/dashboard
+        run: npm run test:api-client
+
+      - name: Run dashboard i18n regression
+        working-directory: src/agentsight/dashboard
+        run: npm run test:i18n
+
+      - name: Run dashboard navigation regression
+        working-directory: src/agentsight/dashboard
+        run: npm run test:navigation
+
+      - name: Run dashboard stale-load regression
+        working-directory: src/agentsight/dashboard
+        run: npm run test:stale-load
+
+      - name: Run dashboard controls regression
+        working-directory: src/agentsight/dashboard
+        run: npm run test:dashboard-controls
+
+      - name: Install eBPF build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang llvm libbpf-dev libelf-dev elfutils libssl-dev zlib1g-dev pkg-config
+          sudo apt-get install -y perl
+
+      - name: Check formatting
+        run: |
+          cd src/agentsight
+          cargo fmt --all --check
+
+      - name: Check architecture boundaries
+        run: |
+          cd src/agentsight
+          python3 scripts/check-arch-boundaries.py
+
+      - name: Check SQLite entry points
+        run: |
+          cd src/agentsight
+          python3 scripts/check-sqlite-entrypoints.py --self-test
+          python3 scripts/check-sqlite-entrypoints.py
+
+      - name: Check Codex offset extraction
+        run: |
+          cd src/agentsight
+          python3 tests/test_extract_codex_offsets.py
+
+      - name: Run scripts test suites
+        working-directory: src/agentsight
+        run: uv run --python 3.11.6 --with pytest --no-project -m pytest scripts/tests -q
+
+      - name: Lint
+        run: |
+          cd src/agentsight
+          cargo clippy --workspace --exclude ebpf-ifc-engine --exclude actplane-ifc-compiler --all-targets -- -D warnings
+
+      - name: Check build without server feature
+        run: |
+          cd src/agentsight
+          cargo check --no-default-features --features bpf-build
+
+      - name: Build enforcer (actplane feature + attested build)
+        run: |
+          cd src/agentsight
+          cargo build -p agentsight-enforcer --no-default-features --features actplane
+          ./scripts/build-enforcer.sh
+
+      - name: Test raw packaging and batch analysis
+        working-directory: src/agentsight
+        run: uv run --python 3.11.6 --no-project make test-raw-package test-batch-analysis
+
+      - name: Test doctests
+        run: |
+          cd src/agentsight
+          cargo test --workspace --exclude ebpf-ifc-engine --exclude actplane-ifc-compiler --doc
+
+      - name: Run tests with coverage
+        run: |
+          cd src/agentsight
+          # Cap parallelism: full-core parallel compile/link/test of instrumented
+          # binaries has OOM-killed the self-hosted runner mid-step.
+          JOBS=$(( ($(nproc) + 1) / 2 ))
+          cargo llvm-cov --workspace --exclude ebpf-ifc-engine --exclude actplane-ifc-compiler --cobertura --output-path coverage.xml \
+            --ignore-filename-regex '(\.skel\.rs|target/debug/build|target/release/build|src/probes/|src/bin/|crates/agentsight-opt/src/bin/analyze\.rs|crates/agentsight-opt/src/llm/client\.rs|crates/agentsight-opt/src/(perf|cost)/llm\.rs|src/server/(optimize|causal)\.rs|src/local/|crates/ebpf-ifc-engine/|crates/actplane-ifc-compiler/)' \
+            -j "$JOBS" -- --test-threads="$JOBS"
+
+      - name: Generate coverage summary
+        if: always()
+        shell: python3 {0}
+        run: |
+          import xml.etree.ElementTree as ET, os, pathlib
+          cov = pathlib.Path("src/agentsight/coverage.xml")
+          summary = os.environ.get("GITHUB_STEP_SUMMARY", "/dev/null")
+          with open(summary, "a") as f:
+              if cov.exists():
+                  root = ET.parse(cov).getroot()
+                  rate = float(root.get("line-rate", "0"))
+                  valid = root.get("lines-valid", "0")
+                  covered = root.get("lines-covered", "0")
+                  pct = f"{rate * 100:.1f}"
+                  f.write("### agentsight (Rust) Test Coverage\n\n")
+                  f.write("| Metric | Coverage | Detail |\n")
+                  f.write("|--------|----------|--------|\n")
+                  f.write(f"| Line Coverage | **{pct}%** | {covered}/{valid} lines |\n")
+              else:
+                  f.write("### agentsight coverage report not found\n")
+
+      - name: Upload coverage artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: agentsight-coverage
+          path: src/agentsight/coverage.xml
+          retention-days: 30
+
+      - name: Install diff-cover
+        if: github.event_name == 'pull_request'
+        run: uv tool install --force diff-cover
+
+      - name: Incremental coverage gate (PR only)
+        if: github.event_name == 'pull_request'
+        env:
+          COMPARE_BRANCH: "origin/${{ github.base_ref }}"
+        run: |
+          cd src/agentsight
+          THRESHOLD=80
+          GATE_FAILED=false
+          echo "=== Diff-cover: comparing against $COMPARE_BRANCH ==="
+          DIFF_OUTPUT=$(diff-cover coverage.xml --compare-branch="$COMPARE_BRANCH" --fail-under=$THRESHOLD 2>&1) || GATE_FAILED=true
+          echo "$DIFF_OUTPUT"
+
+          PCT=$(echo "$DIFF_OUTPUT" | grep -oP 'Coverage:\s*\K[0-9.]+(?=%)' || echo "N/A")
+          TOTAL=$(echo "$DIFF_OUTPUT" | grep -oP 'Total:\s+\K[0-9]+' || echo "-")
+          MISSING=$(echo "$DIFF_OUTPUT" | grep -oP 'Missing:\s*\K[0-9]+' || echo "-")
+
+          {
+            echo "### Incremental Coverage Gate (agentsight)"
+            echo ""
+            echo "| New Code Coverage | Total New Lines | Missing | Threshold |"
+            echo "|-------------------|-----------------|---------|-----------|"
+            echo "| ${PCT}% | ${TOTAL} | ${MISSING} | ${THRESHOLD}% |"
+            if [ "${GATE_FAILED:-}" = "true" ]; then
+              echo ""
+              echo "> **Gate FAILED**: New code coverage is below ${THRESHOLD}%. Please add tests for uncovered changes."
+              echo ""
+              echo "<details><summary>Uncovered files (click to expand)</summary>"
+              echo ""
+              echo '```'
+              echo "$DIFF_OUTPUT" | grep -E '^\S.*Missing lines' || true
+              echo '```'
+              echo "</details>"
+            else
+              echo ""
+              echo "> **Gate PASSED**: All new code meets the ${THRESHOLD}% coverage threshold."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "${GATE_FAILED:-}" = "true" ]; then
+            echo "::error::Incremental coverage gate failed: new code coverage < ${THRESHOLD}%"
+            exit 1
+          fi
+
+      # 保留快速 benchmark 回归；仅相关 PR 执行有真实等待窗口的负载/资源集成用例。
+      # main/release 和手动执行仍覆盖全部用例，不改资源上限或覆盖率门禁。
+      - name: Decide whether the benchmark Python suite applies
+        id: benchmark
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          RUN=true
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            # diff 不可读时执行完整用例，不能静默跳过。
+            if CHANGED=$(git diff --name-only --no-renames "origin/$BASE_REF...HEAD") \
+              && ! echo "$CHANGED" | grep -Eq '^src/agentsight/(scripts/|src/ffi(\.rs|/)|cbindgen\.toml$|build\.rs$|Cargo\.(toml|lock)$|agentsight\.json$|Makefile$|packaging/|dist/)|^\.github/(workflows/ci-agentsight\.yaml$|actions/package-source/)'; then
+              RUN=false
+            fi
+          fi
+          echo "run=$RUN" >> "$GITHUB_OUTPUT"
+          echo "Benchmark Python suite: run=$RUN" >> "$GITHUB_STEP_SUMMARY"
+
+      # 本地合成测试数据不需要模型词表；先构建，保证 native 用例能读取生成的 FFI 头文件。
+      - name: Test benchmark Python suite
+        working-directory: src/agentsight/scripts/benchmark
+        run: |
+          uv venv "$RUNNER_TEMP/benchmark-venv" --python 3.11.6
+          uv pip install --python "$RUNNER_TEMP/benchmark-venv/bin/python" -r requirements.txt
+          PATH="$RUNNER_TEMP/benchmark-venv/bin:$PATH" \
+            "$RUNNER_TEMP/benchmark-venv/bin/python" -m pytest -q tests \
+              --ignore=tests/test_agent_load.py \
+              --ignore=tests/test_resource_run.py \
+              --ignore=tests/test_ffi_resource_run.py \
+              --ignore=tests/test_resource_port_reuse.py
+
+      - name: Test benchmark load and resource regressions
+        if: steps.benchmark.outputs.run == 'true'
+        working-directory: src/agentsight/scripts/benchmark
+        run: |
+          PATH="$RUNNER_TEMP/benchmark-venv/bin:$PATH" \
+            "$RUNNER_TEMP/benchmark-venv/bin/python" -m pytest -q \
+              tests/test_agent_load.py tests/test_resource_run.py \
+              tests/test_ffi_resource_run.py tests/test_resource_port_reuse.py
+
+  # =========================================================================
+  # Test AgentSight resources on a fixed kernel after the functional checks.
+  # =========================================================================
+  test-agentsight-resource:
+    name: Test agentsight resources
+    needs: test-agentsight
+    if: inputs.run_resources
+    runs-on: anolisa-agentsight-kernel66-x64
+    timeout-minutes: 60
+    # Serialize the whole resource job, not just the measurement step, across
+    # PRs that share this runner. The flock below remains a second layer for
+    # processes started outside this workflow.
+    concurrency:
+      group: ${{ github.repository }}-agentsight-resource-kernel66
+      cancel-in-progress: false
+      # Keep earlier PRs queued when a later job arrives.
+      queue: max
+    defaults:
+      run:
+        shell: bash
+        working-directory: src/agentsight
+    env:
+      RUSTUP_TOOLCHAIN: '1.89.0'
+      CARGO_BUILD_JOBS: '2'
+      # Define these at job level so always() steps never see an empty path and
+      # degrade the artifact glob to "/" after an early checkout failure.
+      RESOURCE_OUTPUT: /tmp/agentsight-resource-${{ github.run_id }}-${{ github.run_attempt }}
+      RESOURCE_DIAGNOSTICS: /tmp/agentsight-resource-log-tails-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Configure resource test paths
+        run: |
+          echo "XDG_CACHE_HOME=$RUNNER_TEMP/agentsight-resource-cache" >> "$GITHUB_ENV"
+          echo "PYTHON=$RUNNER_TEMP/agentsight-benchmark-venv/bin/python" >> "$GITHUB_ENV"
+
+      - name: Verify eBPF runner
+        run: |
+          case "$(uname -r)" in
+            6.6.*) ;;
+            *) echo "Expected Linux 6.6.x for resource measurements" >&2; exit 1 ;;
+          esac
+          sudo -n true
+          sudo test -r /sys/kernel/btf/vmlinux
+
+          tracefs_failure() {
+            local tracefs_status="$1"
+            local tracefs_command="$2"
+            trap - ERR
+            set +e
+            mkdir -p "$RESOURCE_DIAGNOSTICS"
+            {
+              echo "::error::Tracefs preparation failed (exit $tracefs_status): $tracefs_command"
+              uname -a
+              findmnt -t tracefs,debugfs
+              cat /proc/self/mountinfo
+              cat /proc/self/cgroup
+              sudo -n grep -E '^(Cap(Eff|Bnd)|NoNewPrivs|Seccomp):' /proc/self/status
+              for tracefs_root in /sys/kernel/tracing /sys/kernel/debug/tracing; do
+                sudo -n ls -ld "$tracefs_root" "$tracefs_root/events" "$tracefs_root/events/syscalls"
+                sudo -n ls -l "$tracefs_root/events/syscalls/sys_exit_execve"
+                sudo -n grep -E 'syscalls:sys_(enter_execve|exit_execve|enter_write)|sched:sched_process_exit' \
+                  "$tracefs_root/available_events"
+              done
+              for tracefs_config in /proc/config.gz "/boot/config-$(uname -r)"; do
+                if sudo -n test -r "$tracefs_config"; then
+                  echo "Kernel config: $tracefs_config"
+                  if [[ "$tracefs_config" == *.gz ]]; then
+                    sudo -n gzip -dc "$tracefs_config"
+                  else
+                    sudo -n cat "$tracefs_config"
+                  fi | grep -E 'CONFIG_(FTRACE|HAVE_SYSCALL_TRACEPOINTS|BPF_SYSCALL|PERF_EVENTS)'
+                else
+                  echo "Kernel config unavailable: $tracefs_config"
+                fi
+              done
+            } 2>&1 | tee "$RESOURCE_DIAGNOSTICS/tracefs-environment.log"
+            exit "$tracefs_status"
+          }
+          trap 'tracefs_failure "$?" "$BASH_COMMAND"' ERR
+
+          if ! findmnt --mountpoint /sys/kernel/tracing \
+              --types tracefs --noheadings >/dev/null; then
+            sudo -n mkdir -p /sys/kernel/tracing
+            sudo -n mount -t tracefs nodev /sys/kernel/tracing
+          fi
+          for tracefs_event in syscalls/sys_enter_execve syscalls/sys_exit_execve \
+              syscalls/sys_enter_write sched/sched_process_exit; do
+            echo "Checking tracepoint: $tracefs_event"
+            sudo -n cat "/sys/kernel/tracing/events/$tracefs_event/id"
+          done
+          trap - ERR
+
+      - uses: dtolnay/rust-toolchain@1.89.0
+        with:
+          components: rustfmt
+
+      - uses: astral-sh/setup-uv@v8.0.0
+        with:
+          python-version: '3.11.6'
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+          cache-targets: false
+          cache-on-failure: true
+          workspaces: src/agentsight
+          cache-directories: |
+            ${{ env.XDG_CACHE_HOME }}/agentsight-benchmark/target
+
+      - name: Install resource test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-15 llvm-15 libbpf-dev libelf-dev elfutils libssl-dev zlib1g-dev pkg-config perl openssl curl util-linux
+          echo "/usr/lib/llvm-15/bin" >> "$GITHUB_PATH"
+          uv venv --python 3.11.6 "$RUNNER_TEMP/agentsight-benchmark-venv"
+          uv pip install --python "$PYTHON" -r scripts/benchmark/requirements.txt
+
+      - name: Verify non-interactive benchmark privileges
+        run: |
+          sudo -n -- "$PYTHON" -c \
+            'import os; raise SystemExit(os.geteuid() != 0)'
+
+      - name: Record resource test environment
+        run: |
+          {
+            uname -a
+            lscpu
+            free -m
+            df -h "$RUNNER_TEMP"
+            rustc --version
+            clang --version
+            "$PYTHON" --version
+            openssl version
+            sudo grep -E '^(Cap(Inh|Prm|Eff|Bnd|Amb)|NoNewPrivs|Seccomp):' /proc/self/status
+            cat /proc/self/cgroup
+            for resource_file in /sys/fs/cgroup/cpu.max /sys/fs/cgroup/memory.max /sys/fs/cgroup/cpuset.cpus.effective; do
+              if [[ -r "$resource_file" ]]; then
+                echo "$resource_file"
+                cat "$resource_file"
+              fi
+            done
+          } > "$RUNNER_TEMP/agentsight-resource-environment.txt"
+
+      - name: Test resource report and limit checks
+        run: |
+          "$PYTHON" -B -m pytest -q -p no:cacheprovider \
+            scripts/benchmark/tests/test_resource_limits.py \
+            scripts/benchmark/tests/test_resource_report.py \
+            scripts/benchmark/tests/test_resource_cpu_intervals.py
+
+      - name: Measure resource usage
+        run: |
+          # Serialize measurements on this host without canceling other PR jobs.
+          # The eBPF load (6.6) job in agentsight-runner-test.yml acquires the
+          # same lock around its kernel loading step.
+          exec 9>/tmp/anolisa-agentsight-resource.lock
+          flock --timeout 1800 9
+          resource_status=0
+          bash scripts/benchmark/single_run/resource_run.sh \
+            --candidate HEAD \
+            --agents 32 \
+            --connection-capacity 128 \
+            --payload-kb 1024 \
+            --tokens-per-second 100 \
+            --tokens-per-response 1000 \
+            --duration 300 \
+            --ring-buffer-mb 64 \
+            --cpu-budget-percent 25 \
+            --output-dir "$RESOURCE_OUTPUT" \
+            | tee "$RUNNER_TEMP/agentsight-resource-run.log" || resource_status=$?
+
+          # Keep the host lock while collecting diagnostics so other measurements stay isolated.
+          if (( resource_status != 0 )) && [[ -f "$RESOURCE_OUTPUT/run/worker-result.json" ]]; then
+            if ! sudo -n -- "$PYTHON" - "$RESOURCE_OUTPUT" <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          output = Path(sys.argv[1])
+          directory = output / "run"
+          result = json.loads((directory / "worker-result.json").read_text())
+          if not result.get("error", "").startswith((
+              "AgentSight exited during startup (",
+              "AgentSight initialization timed out;",
+          )):
+              print("Skipping startup diagnostics: no AgentSight startup failure reported.")
+              sys.exit(0)
+
+          diagnostics = output / "startup-diagnostics"
+          diagnostics.mkdir()
+          config = json.loads((directory / "config.json").read_text())
+          config["verbose"] = 1
+          config.pop("log_path", None)
+          config.setdefault("storage", {})["base_path"] = str(diagnostics / "db")
+          config_path = diagnostics / "config.json"
+          config_path.write_text(json.dumps(config, indent=2) + "\n")
+          job = json.loads((directory / "job.json").read_text())
+          env = dict(
+              os.environ,
+              **job["env"],
+              RUST_LOG="info",
+              AGENTSIGHT_METRICS_FILE=str(diagnostics / "internal-metrics.prom"),
+          )
+          log_path = directory / "libbpf-startup.log"
+          print("Diagnosing AgentSight startup with verbose libbpf logging (20 s limit).", flush=True)
+          with log_path.open("wb") as log:
+              diagnostic = subprocess.run(
+                  [
+                      "timeout", "--signal=INT", "--kill-after=5s", "20s",
+                      job["binary"], "trace", "--verbose", "--config", str(config_path),
+                  ],
+                  env=env,
+                  stdout=log,
+                  stderr=subprocess.STDOUT,
+                  check=False,
+              )
+          (diagnostics / "result.json").write_text(
+              json.dumps({"returncode": diagnostic.returncode}, indent=2) + "\n"
+          )
+          print(f"Startup diagnostic exit code: {diagnostic.returncode}; log: {log_path}")
+          PY
+            then
+              echo "::warning::AgentSight startup diagnostics could not complete"
+            fi
+            if [[ -f "$RESOURCE_OUTPUT/run/libbpf-startup.log" ]]; then
+              tail -n 80 -- "$RESOURCE_OUTPUT/run/libbpf-startup.log"
+            fi
+          fi
+          exit "$resource_status"
+
+      - name: Warn on missing resource HTML report
+        if: success()
+        run: |
+          if [[ ! -s "$RESOURCE_OUTPUT/run/metrics-report.html" ]]; then
+            echo "::warning::resource HTML report missing; benchmark result remains valid"
+          fi
+
+      - name: Enforce resource limits and publish summary
+        if: always()
+        run: |
+          python3 -B scripts/benchmark/single_run/check_resource_limits.py \
+            --summary "$RESOURCE_OUTPUT/resource-summary.json"
+
+      - name: Collect failure log tails (2 MiB per file)
+        if: failure()
+        run: |
+          mkdir -p "$RESOURCE_DIAGNOSTICS/run"
+          if [[ -n "${RESOURCE_OUTPUT:-}" && -d "$RESOURCE_OUTPUT" ]]; then
+            for resource_log in "$RESOURCE_OUTPUT"/*.log; do
+              if [[ -f "$resource_log" ]]; then
+                tail -c 2097152 -- "$resource_log" > "$RESOURCE_DIAGNOSTICS/${resource_log##*/}"
+              fi
+            done
+            for resource_log in "$RESOURCE_OUTPUT"/run/*.log; do
+              if [[ -f "$resource_log" ]]; then
+                tail -c 2097152 -- "$resource_log" > "$RESOURCE_DIAGNOSTICS/run/${resource_log##*/}"
+              fi
+            done
+          fi
+          if [[ -f "$RUNNER_TEMP/agentsight-resource-run.log" ]]; then
+            tail -c 2097152 -- "$RUNNER_TEMP/agentsight-resource-run.log" \
+              > "$RESOURCE_DIAGNOSTICS/agentsight-resource-run.log"
+          fi
+
+      - name: Upload resource reports and diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: agentsight-resources-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 14
+          if-no-files-found: warn
+          path: |
+            ${{ runner.temp }}/agentsight-resource-environment.txt
+            ${{ env.RESOURCE_OUTPUT }}/resource-report.txt
+            ${{ env.RESOURCE_OUTPUT }}/resource-summary.json
+            ${{ env.RESOURCE_OUTPUT }}/settings.json
+            ${{ env.RESOURCE_OUTPUT }}/inputs.json
+            ${{ env.RESOURCE_OUTPUT }}/configuration.json
+            ${{ env.RESOURCE_OUTPUT }}/run-error.txt
+            ${{ env.RESOURCE_OUTPUT }}/run/benchmark-report.md
+            ${{ env.RESOURCE_OUTPUT }}/run/run-summary.json
+            ${{ env.RESOURCE_OUTPUT }}/run/report.json
+            ${{ env.RESOURCE_OUTPUT }}/run/agent-summary.json
+            ${{ env.RESOURCE_OUTPUT }}/run/worker-result.json
+            ${{ env.RESOURCE_OUTPUT }}/run/capture-readiness.json
+            ${{ env.RESOURCE_OUTPUT }}/run/safety-stop.json
+            ${{ env.RESOURCE_OUTPUT }}/run/metrics.csv
+            ${{ env.RESOURCE_OUTPUT }}/run/metrics-report.html
+            ${{ env.RESOURCE_OUTPUT }}/run/internal-metrics.prom
+            ${{ env.RESOURCE_OUTPUT }}/startup-diagnostics/config.json
+            ${{ env.RESOURCE_OUTPUT }}/startup-diagnostics/result.json
+            ${{ env.RESOURCE_DIAGNOSTICS }}/
+
+      - name: Clean resource results
+        if: always()
+        run: |
+          rm -rf -- "$RUNNER_TEMP/agentsight-benchmark-venv" \
+            "${RESOURCE_DIAGNOSTICS:-}"
+          rm -f -- "$RUNNER_TEMP/agentsight-resource-environment.txt" \
+            "$RUNNER_TEMP/agentsight-resource-run.log"
+          if [[ "${RESOURCE_OUTPUT:-}" == "/tmp/agentsight-resource-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" ]]; then
+            sudo -n rm -rf -- "$RESOURCE_OUTPUT"
+          fi

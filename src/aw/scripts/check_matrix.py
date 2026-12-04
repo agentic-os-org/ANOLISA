@@ -160,6 +160,10 @@ def table(matrix: dict) -> str:
             "✓" if effect in row["events"].get(event, {}) else "×" for event, effect in columns
         ]
         rows.append(f"| `{agent}` | " + " | ".join(cells) + " |")
+    for row in matrix["agents"].values():
+        for name, profile in sorted(row.get("approval_profiles", {}).items()):
+            effects = ", ".join(f"`{event} / ask`" for event in profile["events"])
+            rows.extend(["", f"> `{name}` ({profile['version']}) · `{profile['tool']}` · {effects}"])
     return "\n".join(rows)
 
 
@@ -233,6 +237,8 @@ def validate(matrix: dict, runnable: dict[str, set[str]], root: Path) -> None:
                 continue
             if case not in row[obligation]:
                 raise ValueError(f"{agent}: shared {obligation} regression is required")
+        for name, profile in row.get("approval_profiles", {}).items():
+            covered(profile["cases"], f"{agent}/{name}")
         if not row.get("events"):
             raise ValueError(f"{agent}: missing hook coverage")
         for event, effects in row["events"].items():

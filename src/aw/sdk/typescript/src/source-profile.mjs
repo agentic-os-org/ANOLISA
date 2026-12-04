@@ -12,16 +12,18 @@ const SUPPORTED_EVENTS = Object.freeze({
   "turn.stop": ["observe", "block"],
   "session.end": ["observe"],
   "input.submit": ["observe", "block"],
+  "permission.request": ["observe", "block"],
   "tool.before": ["observe", "block"],
   "tool.after": ["observe"],
 });
 
 export function sourceCapabilities(
   events = DEFAULT_SOURCE_EVENTS,
-  { replaceInput = false, replaceResult = false, withholdResult = false } = {},
+  { onApprovalRequested, replaceInput = false, replaceResult = false, withholdResult = false } = {},
 ) {
   if (!Array.isArray(events)) throw new AwError("semantic_event_unavailable");
   const selected = [...new Set(events)];
+  if (events === DEFAULT_SOURCE_EVENTS && onApprovalRequested) selected.push("permission.request");
   if (
     !selected.length ||
     selected.some(
@@ -37,6 +39,9 @@ export function sourceCapabilities(
   const declared = Object.fromEntries(
     selected.map((event) => [event, [...SUPPORTED_EVENTS[event]]]),
   );
+  if (onApprovalRequested) {
+    for (const event of ["permission.request", "tool.before"]) if (declared[event]) declared[event].push("ask");
+  }
   if (replaceInput) declared["tool.before"].push("replace_input");
   if (replaceResult) declared["tool.after"].push("replace_result");
   const caps = {

@@ -13,8 +13,7 @@ use tokio::time::{sleep_until, Instant};
 
 use crate::protocol::ecs_trial::TrialAction;
 use crate::protocol::{
-    EcsTrialContext, EcsTrialControl, EcsTrialProgress, InputMessage, OutputMessage,
-    ShellControlRequest,
+    EcsTrialControl, EcsTrialProgress, InputMessage, OutputMessage, ShellControlRequest,
 };
 use crate::provider::{
     ContentGenerator, DispatchState, GenerateConfig, GenerateEvent, GenerateStream, Message,
@@ -65,6 +64,7 @@ pub(crate) struct TrialAccess {
     progress_tx: mpsc::UnboundedSender<EcsTrialProgress>,
     progress_rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<EcsTrialProgress>>,
     inner: Arc<dyn ContentGenerator>,
+    control_input: bool,
     #[cfg(test)]
     preference_check: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
@@ -79,6 +79,13 @@ impl TrialAccess {
     /// Returns only the terminal, typed failure for the current run.
     pub(crate) fn failure(&self) -> Option<ProviderFailure> {
         self.state().failure.clone()
+    }
+
+    pub(crate) fn completed_request(&self) -> bool {
+        let state = self.state();
+        state.stage == Stage::Finished
+            && state.dispatch == DispatchState::Accepted
+            && !state.stopped
     }
 
     /// Reports whether this run has permanently stopped accepting model steps.
@@ -329,18 +336,16 @@ fn local_failure(code: &str, dispatch: DispatchState) -> ProviderFailure {
         request_id: None,
     }
 }
-fn pollable(failure: &ProviderFailure) -> bool {
+fn pollable(failure: &ProviderFailure, control_input: bool) -> bool {
     failure.dispatch == DispatchState::NotDispatched
-        && matches!(
-            (failure.kind, failure.code.as_str()),
+        && match (failure.kind, failure.code.as_str()) {
             (
                 ProviderFailureKind::ActivationRequired,
-                "Sysom.ServiceNotActivated" | "Sysom.Identity.SysomNotActivated"
-            ) | (
-                ProviderFailureKind::CreditsPreparing,
-                "Sysom.CreditsPreparing"
-            )
-        )
+                "Sysom.ServiceNotActivated" | "Sysom.Identity.SysomNotActivated",
+            ) => control_input,
+            (ProviderFailureKind::CreditsPreparing, "Sysom.CreditsPreparing") => true,
+            _ => false,
+        }
 }
 fn real_content(event: &GenerateEvent) -> bool {
     match event {
@@ -395,6 +400,10 @@ fn admission_error(access: &TrialAccess, error: AdmissionError) -> String {
 
 #[async_trait]
 impl ContentGenerator for TrialProvider {
+    fn model_context_window(&self, model: &str) -> Option<u64> {
+        self.inner.model_context_window(model)
+    }
+
     fn auth_generation(&self) -> Option<u64> {
         self.inner.auth_generation()
     }
@@ -426,10 +435,13 @@ impl ContentGenerator for TrialProvider {
             let result = {
                 let request = async {
                     if !self.access.permitted().await {
-                        return Err(local_failure(
-                            "trial_preferences_disabled",
-                            DispatchState::NotDispatched,
-                        ));
+                        return Err(ProviderFailure {
+                            kind: ProviderFailureKind::Identity,
+                            ..local_failure(
+                                "trial_preferences_disabled",
+                                DispatchState::NotDispatched,
+                            )
+                        });
                     }
                     let mut stream =
                         self.inner
@@ -466,7 +478,7 @@ impl ContentGenerator for TrialProvider {
             match first {
                 Some(GenerateEvent::ProviderFailure(failure)) => {
                     drop(stream);
-                    if !pollable(&failure) {
+                    if !pollable(&failure, self.access.control_input) {
                         self.access.fail(failure.clone());
                         return Ok(failure_stream(failure));
                     }
@@ -654,12 +666,8 @@ impl Drop for AccessStream {
 /// Wraps one already validated ECS trial run without changing persisted configuration.
 pub(crate) fn wrap(
     inner: Arc<dyn ContentGenerator>,
-    _context: EcsTrialContext,
+    control_input: bool,
 ) -> (Box<dyn ContentGenerator>, Arc<TrialAccess>) {
-    construct(inner)
-}
-
-fn construct(inner: Arc<dyn ContentGenerator>) -> (Box<dyn ContentGenerator>, Arc<TrialAccess>) {
     let (control, _) = watch::channel(Mode::Running);
     let (progress_tx, progress_rx) = mpsc::unbounded_channel();
     let access = Arc::new(TrialAccess {
@@ -682,6 +690,7 @@ fn construct(inner: Arc<dyn ContentGenerator>) -> (Box<dyn ContentGenerator>, Ar
         progress_tx,
         progress_rx: tokio::sync::Mutex::new(progress_rx),
         inner: inner.clone(),
+        control_input,
         #[cfg(test)]
         preference_check: None,
     });
@@ -712,7 +721,7 @@ pub(crate) async fn drive<F: Future, R: AsyncBufReadExt + Unpin, W: Write>(
     };
     let mut progress = access.progress_rx.lock().await;
     tokio::pin!(future);
-    let mut input_open = true;
+    let mut input_open = access.control_input;
     loop {
         tokio::select! {
             biased;
@@ -739,10 +748,10 @@ pub(crate) async fn drive<F: Future, R: AsyncBufReadExt + Unpin, W: Write>(
 #[cfg(test)]
 pub(super) fn wrap_with_check(
     inner: Arc<dyn ContentGenerator>,
-    _context: EcsTrialContext,
+    control_input: bool,
     check: Arc<dyn Fn() -> bool + Send + Sync>,
 ) -> (Box<dyn ContentGenerator>, Arc<TrialAccess>) {
-    let (provider, access) = construct(inner.clone());
+    let (provider, access) = wrap(inner.clone(), control_input);
     drop(provider);
     let mut access = Arc::try_unwrap(access).ok().unwrap();
     access.preference_check = Some(check);

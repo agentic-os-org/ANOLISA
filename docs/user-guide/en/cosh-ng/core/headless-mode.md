@@ -8,8 +8,8 @@ existing clients and frontend adapters.
 
 ## Public one-shot task
 
-`cosh --headless` has two common modes: text-only or file-based work, or
-host command execution. The full option list is available offline with
+`cosh --headless` can answer questions and can use workspace files,
+host commands, or MCP tools when granted. The full option list is available offline with
 `cosh --headless --help`.
 `--file-tools` and `--exec=host` are independent grants: enable either one,
 or both.
@@ -17,6 +17,54 @@ or both.
 The prompt is one non-empty UTF-8 argument, or `-` to read non-terminal stdin
 through EOF. Input is limited to 1 MiB. A prompt argument does not consume
 stdin.
+
+On eligible Alibaba Cloud ECS instances, Cosh can use the instance identity
+for automatic model access when no provider, endpoint, or credentials are
+configured and automatic access is enabled. A provider configured with
+`auth_source = "ecs_identity"` follows the same eligibility and preference checks.
+See [Automatic model access on ECS](providers.md#automatic-model-access-on-ecs).
+
+### With MCP tools
+
+Use `--mcp SERVER` once per server to make its tools available to the task.
+
+```bash
+cosh --headless --mcp inventory --mcp metrics --output json \
+  'Check the instance status using the inventory and metrics tools'
+```
+
+Define servers in the system or user [MCP configuration](../mcp.md). Cosh
+connects only to the named servers and applies their tool allowlists and the
+task's audit policy. A local stdio server also requires existing startup trust
+and permission under the deployment's host execution policy. `--mcp` grants
+the selected MCP tools independently of `--exec=host` and `--file-tools`.
+MCP servers use their own resource permissions. The task timeout includes
+server startup and tool calls. Cosh allows up to 500 ms of additional time to
+close HTTP sessions on exit. An MCP server may continue work it has already
+accepted after Cosh cancels the local task. Conflicting tool names across the
+selected servers cause startup to fail.
+An unavailable or unauthorized server returns `mcp_unavailable`. A deployment
+policy that blocks a stdio server returns `execution_forbidden`.
+
+### With Skills
+
+Pass `--skill NAME` once per installed [Skill](skills.md). Cosh loads the named
+instructions before sending the first model request. User installations take
+precedence over system installations. The configured `skills.system_paths`
+are searched after the standard system roots. Project Skills, custom roots,
+and extension Skills are excluded.
+
+```bash
+cosh --headless --skill service-health --skill incident-summary \
+  --mcp inventory --output json - < prompt.txt
+```
+
+Skills supply instructions. Grant any MCP, file, or host command tools with
+the corresponding options. A missing or disabled Skill, or an unreadable or
+invalid Skill state file, returns `skill_unavailable` before the task contacts a
+provider or MCP server.
+The manifest must stay within its installed Skill root and be at most 1 MiB.
+The combined rendered Skill context is limited to 100,000 bytes.
 
 ### Without command execution
 
@@ -41,8 +89,11 @@ cosh --headless --workspace "$PWD" --file-tools=write 'Fix the typo in the works
 File tools default to `none`; `read` enables read, grep, glob, and directory
 listing, while `write` also enables edit and write. Either grant requires an
 existing `--workspace`. Core file operations are confined to that pinned
-workspace, including protection against path and symlink escapes. Public mode
-does not implicitly load global or project `.copilot-shell/CONTEXT.md` files.
+workspace, including protection against path and symlink escapes. On Linux,
+both file grants require `openat2`, introduced in Linux 5.6. If the syscall is
+unavailable, the task returns `workspace_unavailable` before contacting the
+model. This kernel requirement applies to the built-in workspace file tools.
+Public mode does not implicitly load global or project `.copilot-shell/CONTEXT.md` files.
 
 ### With command execution
 
@@ -110,8 +161,9 @@ Text is the default stdout format. `--output json` emits one object with
 and cleanup failures; exit `2` is invalid input. The final answer is capped at
 1 MiB. A deployment policy that blocks host execution fails the task with
 `execution_forbidden`.
-Public mode emits only the final result; use `cosh-core --headless` below
-when you need streaming events. Missing credentials return `auth_required`.
+Cosh returns `auth_required` when credentials
+are missing and automatic ECS access is unavailable. It also returns
+`auth_required` when ECS access requires activation in OS Console.
 Required user input returns `user_input_required` without sending a control
 request. A tool requiring human approval returns `approval_required` without
 sending a control request or starting later calls in that batch. Failure to
@@ -120,6 +172,33 @@ policy-loading error, and exits with code `1` before Provider contact.
 
 The `cosh` status describes the overall Agent run, not proof that a caller's
 own acceptance check passed. Run that check separately in CI.
+
+### Stream progress as JSONL
+
+```bash
+cosh --headless --output jsonl --mcp inventory 'Check the instance status'
+```
+
+Each stdout line is one JSON object with `schema_version: 1` and a `type`.
+Read the lines as they arrive and use the terminal `result` to determine the
+outcome. `--output json` remains available when you need one final answer.
+
+| `type` | Fields |
+|---|---|
+| `assistant_delta` | `text` contains a fragment of visible model output. Join fragments in arrival order for the live transcript, which can include narration before a tool call. |
+| `tool_started` | `call_id` identifies the invocation within the task. `name` is the registered tool name. MCP calls also carry `mcp_server`, the configured server name. |
+| `tool_finished` | The same `call_id`, `name`, and optional `mcp_server`, plus `is_error`. An interrupted or timed-out call can end with a `result` before a `tool_finished` event. |
+| `result` | `status` is `completed` or `failed`. `error_code` is `null` on success and a stable code on failure. This record carries no answer or diagnostic text. |
+
+The stream exposes visible model text and tool metadata. Raw prompts, tool
+arguments and results, and private model reasoning have no event fields.
+The model can still quote data in its visible text. Tool grants, approval
+rules, and exit codes are the same as in the other public output formats.
+Progress records share a 1 MiB serialized budget. If the budget is exceeded,
+Cosh ends the task with an `output_limit` result. A tool event that exceeds the
+platform's atomic pipe record size also returns `output_limit`. If stdout is
+blocked or closed, Cosh exits nonzero and the final result may be unavailable.
+When reading from another transport, skip an unterminated trailing fragment.
 
 ### Timeouts, budgets, and deployment limits
 
@@ -132,15 +211,16 @@ cancel the task and clean up the supervised command group; JSON reports
 deliberately leave the supervised group are not covered. `--max-turns` accepts
 1–50 and defaults to 12. A task also has a fixed 30-call cumulative tool budget.
 
-Public mode does not discover or start project runtime configuration, Skills,
-Hooks, MCP, or Extensions, and does not write a resumable transcript. It uses
-the trusted user/system Provider configuration without interactive login;
-credentials come from configuration or environment variables, and
-non-interactive scripts do not load shell startup files such as `.zshrc`.
+Public mode does not load project runtime configuration, Hooks, or Extensions,
+and does not write a resumable transcript. It uses
+trusted user or system configuration without interactive login. Configured
+providers can receive credentials from configuration or environment variables.
+Non-interactive scripts do not load shell startup files such as `.zshrc`.
 An administrator can set `[headless] allow_host_exec = false` in the protected
 `/etc/copilot-shell/config.toml`. Setting `AGENT_SEC_COSH_SANDBOX_ALL_SHELL=1`
-or `true` also rejects `--exec=host` before Provider contact. Unreadable,
-malformed, or untrusted mandatory system policy fails as `policy_unavailable`.
+or `true` also rejects `--exec=host` before Provider contact. Existing system
+and user configuration files must be readable regular files of at most 1 MiB.
+Invalid configuration or untrusted system policy returns `policy_unavailable`.
 Applicable system, user, and explicitly selected audit policies are enforced
 together; an additional policy can only narrow the grants above. A nonempty
 `COSH_AUDIT_POLICY` must name a readable regular policy file; missing or dangling

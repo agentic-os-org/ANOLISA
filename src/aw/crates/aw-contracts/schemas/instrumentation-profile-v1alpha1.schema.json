@@ -460,7 +460,26 @@
           }
         },
         "code_sha256": {
-          "$ref": "#/$defs/sha256"
+          "oneOf": [
+            {
+              "$ref": "#/$defs/sha256"
+            },
+            {
+              "type": "object",
+              "minProperties": 1,
+              "maxProperties": 32,
+              "propertyNames": {
+                "maxLength": 128,
+                "pattern": "^[0-9]+(\\.[0-9]+){0,3}$",
+                "not": {
+                  "pattern": "[^0-9.]"
+                }
+              },
+              "additionalProperties": {
+                "$ref": "#/$defs/sha256"
+              }
+            }
+          ]
         },
         "stream": {
           "$ref": "#/$defs/streamConfig"

@@ -54,6 +54,7 @@ fn callback(f: &Fixture, id: &str) -> Operation {
     }
 }
 
+mod claude;
 mod codex;
 mod connections;
 
@@ -478,6 +479,12 @@ fn fallback_updates_project_the_candidate_and_preserve_rejected_policy() {
     let result = update(&accepted, snapshot["policy_revision"].as_str().unwrap()).unwrap();
     let revision = result["policy_revision"].as_str().unwrap();
     assert_ne!(result["policy_revision"], snapshot["policy_revision"]);
+    let refreshed = f.query("target-update");
+    assert_eq!(refreshed["policy_revision"], revision);
+    assert_eq!(
+        refreshed["routes"]["events"]["tool.before"]["budget_ms"],
+        4000
+    );
 
     let mut rejected = accepted.clone();
     rejected["spec"]["events"]["tool.before"]["match"] = json!({"tools":["native:qoder-sdk:Bash"]});
@@ -506,7 +513,13 @@ fn fallback_updates_project_the_candidate_and_preserve_rejected_policy() {
 #[test]
 fn sdk_callbacks_reuse_cached_routes_and_adopt_resident_policy_updates() {
     let f = Fixture::new();
-    let (root, id) = task(&f, "cached-routes");
+    let mut registration =
+        serde_json::to_value(command(&f, "cached-routes", Availability::Required)).unwrap();
+    registration["callback_windows"] = json!({
+        "tool.before": {"max_hook_budget_ms": 25000},
+        "tool.after": {"available_ms": 10000, "per_hook_overhead_ms": 5000}
+    });
+    let (root, id) = registered_task(&f, serde_json::from_value(registration).unwrap());
     let root_id = &root.binding.instance_id;
     let initial_routes = {
         let instances = f.runtime.instances.lock().unwrap();
@@ -575,25 +588,38 @@ fn sdk_callbacks_reuse_cached_routes_and_adopt_resident_policy_updates() {
         .unwrap()
         .to_owned();
     let mut updated_doc: Value = serde_json::from_slice(&f.runtime.bytes).unwrap();
-    updated_doc["spec"]["events"]["tool.before"]["steps"][0]["id"] = json!("observe-v2");
-    let request = crate::Request {
-        api_version: crate::VERSION.into(),
-        identity: Some(f.runtime.identity.clone()),
-        deadline_ns: crate::deadline::encode(Instant::now() + Duration::from_secs(5)).unwrap(),
-        operation: Operation::UpdatePolicy {
-            instance_id: root_id.clone(),
-            expected_revision: expected,
-            config: serde_json::to_string(&updated_doc).unwrap(),
-        },
-    };
-    // SAFETY: geteuid only reads this test process's effective UID.
-    f.runtime
-        .update_policy(
+    let before = &mut updated_doc["spec"]["events"]["tool.before"];
+    before["budget_ms"] = json!(25000);
+    before["steps"][0]["id"] = json!("observe-v2");
+    let mut second = before["steps"][0].clone();
+    second["id"] = json!("second");
+    before["steps"].as_array_mut().unwrap().push(second);
+    let update = |doc: &Value| {
+        let request = crate::Request {
+            api_version: crate::VERSION.into(),
+            identity: Some(f.runtime.identity.clone()),
+            deadline_ns: crate::deadline::encode(Instant::now() + Duration::from_secs(5)).unwrap(),
+            operation: Operation::UpdatePolicy {
+                instance_id: root_id.clone(),
+                expected_revision: expected.clone(),
+                config: serde_json::to_string(doc).unwrap(),
+            },
+        };
+        // SAFETY: geteuid only reads this test process's effective UID.
+        f.runtime.update_policy(
             &request,
             (unsafe { libc::geteuid() }, pid as i32),
             &Arc::new(AtomicBool::new(false)),
         )
-        .unwrap();
+    };
+    for (event, budget) in [("tool.before", 25001), ("tool.after", 5001)] {
+        let mut too_slow = updated_doc.clone();
+        too_slow["spec"]["events"][event]["budget_ms"] = json!(budget);
+        assert!(matches!(update(&too_slow), Err(Error::Attempt { code, .. })
+                         if code == "sdk_callback_budget_exceeded"));
+        assert_eq!(f.query("cached-routes")["policy_revision"], expected);
+    }
+    update(&updated_doc).unwrap();
     f.runtime
         .lifecycle(root_id, pid, crate::LifecyclePhase::RequestStart, "turn-2")
         .unwrap();
@@ -636,3 +662,5 @@ fn sdk_callbacks_reuse_cached_routes_and_adopt_resident_policy_updates() {
 }
 
 mod shadow;
+
+mod approval;

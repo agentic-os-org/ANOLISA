@@ -357,6 +357,11 @@ successful JSON on stdout; check the exit status before reading `changes`.
 
 ## Service startup failures
 
+If the daemon cannot bind its Unix socket, it exits with an error that
+includes the socket path. Check that the configured path is short enough for
+Unix sockets and that no directory occupies it. The packaged systemd service
+can then restart the daemon according to its failure policy.
+
 The systemd service waits 10 seconds before retrying after failure and allows four starts within five minutes (the initial start plus three retries). Once the limit is reached, automatic restarts stop. This counts all starts, without distinguishing recovery failures from configuration or environment errors. Failures that take long enough to span the counting window may continue to restart.
 
 Inspect the cause with `sudo journalctl -u ws-ckpt -n 100 --no-pager`. After fixing the cause, run `sudo systemctl start ws-ckpt`. If startup is still rate-limited, run `sudo systemctl reset-failed ws-ckpt` to clear the start counter, then start the service again.
@@ -593,7 +598,7 @@ ws-ckpt config -w /home/user/projects/my-project --enable-auto-cleanup --auto-cl
 ws-ckpt config -g --enable-auto-cleanup --auto-cleanup-keep 20
 ```
 
-The global config file is read by the daemon, so `config -g` does more than write it: after saving `/etc/ws-ckpt/config.toml` it asks the daemon to reload, then compares what the daemon actually loaded against what was written. On any mismatch the command lists each differing field and exits non-zero instead of reporting success.
+The global config file is read by the daemon, so `config -g` does more than write it: after saving `/etc/ws-ckpt/config.toml` it asks the daemon to reload, then compares what the daemon actually loaded against what was written. On any mismatch the command lists each differing field and exits non-zero instead of reporting success. If the connection drops before the reply arrives, the local file has been saved. The command exits non-zero because the daemon’s settings could not be verified.
 
 This matters most in a Kubernetes sidecar deployment, where the CLI (app container) and the daemon run in separate containers with separate filesystems. Mount `/etc/ws-ckpt` on a volume shared by both containers (an `emptyDir` is enough); otherwise every `config -g` setting silently stays at the daemon's built-in default. The bundled `k8s-sidecar-example.yaml` already wires this shared volume up.
 

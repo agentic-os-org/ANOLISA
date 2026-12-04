@@ -157,6 +157,18 @@ fn withheld_result() -> HookOutput {
     }
 }
 
+/// Identifies completed Provider faults eligible for the configured failure action.
+pub fn recoverable_provider_fault(output: &Value) -> bool {
+    output["status"] == "error"
+        && output["kind"] == "provider"
+        && output["effects"] == serde_json::json!([])
+        && (matches!(
+            output["failure"].as_str(),
+            Some("exit" | "incomplete_input" | "provider" | "protocol")
+        ) || (output["failure"] == "transport"
+            && output["failure_detail"] == "deadline_exceeded"))
+}
+
 /// Adopt a native or Provider response using the selected Agent dialect.
 pub fn response(
     adapter: &dyn Adapter,
@@ -192,14 +204,7 @@ pub fn response(
     if output["status"] != "ok" {
         // Recoverable native dispositions require a completed, audited Provider fault. Scope/RPC,
         // native directive, cancellation and cleanup errors remain failures.
-        let provider_fault = output["status"] == "error"
-            && output["kind"] == "provider"
-            && output["effects"] == serde_json::json!([])
-            && (matches!(
-                output["failure"].as_str(),
-                Some("exit" | "incomplete_input" | "provider" | "protocol")
-            ) || (output["failure"] == "transport"
-                && output["failure_detail"] == "deadline_exceeded"));
+        let provider_fault = recoverable_provider_fault(&output);
         if matches!(adapter_id, "pi" | "deepseek-harness" | "hermes" | "sdk")
             && provider_fault
             && event == "tool.after"
@@ -226,6 +231,14 @@ pub fn response(
             return Ok(adapter.reply(on_error == "block"));
         }
         let claude_fault = adapter_id == "claude-sdk" && provider_fault;
+        if claude_fault
+            && event == "tool.before"
+            && on_error == "block"
+            && output["failure_action"] == "block"
+            && output["execution_failed"] == true
+        {
+            return Err(crate::Error::ProviderCheckFailed);
+        }
         if claude_fault && event == "input.submit" && output["failure_action"] == on_error {
             writeln!(
                 diagnostics,
@@ -325,6 +338,17 @@ pub fn response(
             let specific = &value["hookSpecificOutput"];
             if specific["hookEventName"] == "PreToolUse" && specific["permissionDecision"] == "deny"
             {
+                if adapter_id == "claude-sdk"
+                    && (specific
+                        .get("permissionDecisionReason")
+                        .is_some_and(|v| !v.is_string())
+                        || specific
+                            .get("additionalContext")
+                            .is_some_and(|v| !v.is_string())
+                        || specific.get("updatedInput").is_some_and(|v| !v.is_object()))
+                {
+                    return Err("invalid_native_response".into());
+                }
                 let mut reply = adapter.reply(true);
                 if let Some(reason) = specific["permissionDecisionReason"]
                     .as_str()
@@ -373,11 +397,18 @@ pub fn response(
             effect["text"].as_str().ok_or("missing replacement text")?,
         );
     }
+    if effects.iter().any(|effect| effect["type"] == "ask") {
+        return Err("unresolved approval".into());
+    }
     let blocked = effects.iter().any(|effect| effect["type"] == "block");
     if blocked {
         if !matches!(
             event,
-            "input.submit" | "tool.before" | "security.violation" | "turn.stop"
+            "permission.request"
+                | "input.submit"
+                | "tool.before"
+                | "security.violation"
+                | "turn.stop"
         ) {
             return Err("block requires an admitted blocking event".into());
         }

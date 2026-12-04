@@ -197,6 +197,16 @@ impl Runtime {
                 }
                 Some(Some(instance)) => {
                     if let Some(owner) = owners.get(&record.id) {
+                        if owner.sdk.is_some()
+                            && snapshot["policy_revision"] != instance.host.revision()
+                        {
+                            let routes = instance
+                                .routes
+                                .as_ref()
+                                .ok_or_else(|| rejected("native_policy_unsupported"))?;
+                            snapshot["routes"] = routes.to_policy_value();
+                            snapshot["policy_revision"] = json!(instance.host.revision());
+                        }
                         snapshot["confirmation_remaining_ms"] =
                             json!(owner.acknowledge_by.map(|at| at
                                 .saturating_duration_since(Instant::now())
@@ -229,18 +239,19 @@ impl Runtime {
                 serde_json::to_vec(&command).map_err(|_| rejected("registration_encoding"))?
             )
         );
-        let sdk = match &command {
+        let (sdk, callback_windows) = match &command {
             RegistrationCommand::RegisterSdk {
                 sdk_version,
+                callback_windows,
                 availability,
                 ..
             } => {
                 if sdk_version != crate::SDK_VERSION {
                     return Err(rejected("sdk_protocol_version"));
                 }
-                Some(*availability)
+                (Some(*availability), callback_windows.clone())
             }
-            _ => None,
+            _ => (None, Default::default()),
         };
         let native = matches!(&command, RegistrationCommand::RegisterNative { .. });
         let (key, target, capabilities, cwd, environment, config) = match command {
@@ -336,13 +347,15 @@ impl Runtime {
                 .map_err(|_| rejected("registration_adapter_unsupported"))?;
                 json!({"events": aw_adapter::reload::routes()})
             } else {
-                aw_adapter::reload::scope_policy(
+                let routes = aw_adapter::reload::scope_routes(
                     document.as_value(),
                     &target,
                     candidate.requirements(),
                     &capabilities.clone().into(),
                 )
-                .map_err(|_| rejected("registration_adapter_unsupported"))?
+                .map_err(|_| rejected("registration_adapter_unsupported"))?;
+                super::sdk::validate_callback_windows(&routes, &callback_windows)?;
+                routes.to_policy_value()
             };
             if !std::path::Path::new(&cwd).is_absolute() {
                 return Err(rejected("registration_cwd"));
@@ -356,6 +369,7 @@ impl Runtime {
                         process.clone(),
                         native,
                         sdk,
+                        callback_windows,
                         Arc::clone(&record.cancellation),
                         deadline,
                     ),

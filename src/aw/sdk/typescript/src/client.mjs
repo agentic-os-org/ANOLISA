@@ -1,6 +1,10 @@
 /** Application-owned instances and immutable per-task availability. */
+import { setTimeout as approvalDelay } from "node:timers/promises";
+import { encodeApprovalInput, parseApprovalInput, presentApprovals } from "./approval.mjs";
+export { checkNativeApprovalInput, presentApprovals, toAcpPermissionRequest, resolveAcpPermissionResponse, SingleUseAcpOptions } from "./approval.mjs";
 import { readFile, realpath } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
+import { checkedReplacement, cloneStrictPlainJson, jsonEqual, matchesTool, UNCLONEABLE } from "./source-helpers.mjs";
 import { AwError, rpc, SDK, sameIdentity } from "./transport.mjs";
 export { AwError } from "./transport.mjs";
 export { Admission } from "./admission.mjs";
@@ -53,11 +57,22 @@ export class Instance {
       throw new AwError("availability_required");
     if (typeof options.install !== "function")
       throw new AwError("ready_confirmation_required");
+    const capabilities = structuredClone(options.capabilities);
+    if (options.onApprovalRequested !== undefined && typeof options.onApprovalRequested !== "function")
+      throw new AwError("approval_presenter_required");
+    const infer = options.onApprovalRequested && capabilities.adapter === "sdk" &&
+      !Object.values(capabilities.events).some(effects => effects.includes("ask"));
+    if (infer) capabilities.events["permission.request"] ??= ["observe", "block"];
+    for (const [event, effects] of Object.entries(capabilities?.events ?? {})) {
+      if (infer &&
+          ["tool.before", "permission.request"].includes(event) && !effects.includes("ask")) effects.push("ask");
+      if (effects.includes("ask") && !options.onApprovalRequested) throw new AwError("approval_presenter_required");
+    }
     this.options = Object.freeze({
       timeoutMs: 1000,
       reconnectMs: 1000,
       ...options,
-      capabilities: structuredClone(options.capabilities),
+      capabilities,
       environment: options.environment && { ...options.environment },
     });
     if (
@@ -174,6 +189,7 @@ export class Instance {
       };
       if (this.confirmControl) await this.confirmControl(connection);
       this.connection = connection;
+      this.startPresenter();
       this.pending = undefined;
       this.state = "ready";
       this.lastError = undefined;
@@ -222,6 +238,7 @@ export class Instance {
           connection.released = true;
         }
       }
+      this.presenter?.abort();
       this.connection = this.retired = this.pending = undefined;
       this.state = "detached";
       this.lastError = undefined;
@@ -229,10 +246,26 @@ export class Instance {
       this.detaching = false;
     }
   }
+  startPresenter() {
+    const callback = this.options.onApprovalRequested;
+    if (!callback || !this.connection || this.presenter && !this.presenter.signal.aborted) return;
+    const connection = this.connection;
+    const { identity, handle } = connection;
+    const controller = this.presenter = new AbortController();
+    this.pump = presentApprovals(this.options.endpoint, identity, handle.binding.instance_id,
+      callback, controller.signal).catch(error => {
+        if (!controller.signal.aborted && this.connection === connection) {
+          this.lastError = error;
+          this.lost(connection, error);
+        }
+        controller.abort();
+      });
+  }
   start() {
     if (this.controller && !this.controller.finished)
       throw new AwError("sdk_control_already_listening");
     if (this.closed) throw new AwError("instance_closed");
+    this.startPresenter();
     if (this.timer) return;
     const attempt = () => {
       this.connect().catch((error) => {
@@ -244,9 +277,11 @@ export class Instance {
     this.timer = setInterval(attempt, this.options.reconnectMs);
     this.timer.unref();
   }
-  stop() {
+  async stop() {
+    this.presenter?.abort();
     clearInterval(this.timer);
     this.timer = undefined;
+    await this.pump;
     return (
       this.controller?.stop().catch((error) => {
         this.lastError = error;
@@ -255,6 +290,7 @@ export class Instance {
   }
   lost(connection, error = new AwError("ECONNRESET", { transport: true })) {
     if (this.connection === connection) {
+      this.presenter?.abort();
       this.state = "unavailable";
       this.retired = connection;
       this.connection = undefined;
@@ -290,8 +326,8 @@ export class Instance {
     }
   }
   async close() {
-    this.stop();
     this.closed = true;
+    await this.stop();
     await this.controller?.stop();
     if (this.connecting) await this.connecting.catch(() => {});
     await Promise.all([...this.tasks].map((task) => task.close()));
@@ -369,6 +405,7 @@ export class Task {
     }
   }
   async open(deferAcknowledgement) {
+    this.acknowledged = false;
     if (this.fallback) return;
     this.cwd = await realpath(this.cwd);
     const binding = await this.call({
@@ -400,6 +437,18 @@ export class Task {
       instance_id: this.binding.instance_id,
     });
     this.acknowledgementDeferred = false;
+    this.acknowledged = !this.fallback;
+  }
+  // Check local Scope validity before admitting work without an RPC.
+  _activeScope() {
+    const instance = this.instance;
+    return Boolean(
+      this.acknowledged && !this.acknowledgementDeferred && this.binding &&
+      !this.closed && !this.closing && !this.fallback && !this.connectionError &&
+      instance.state === "ready" && !instance.closed && !instance.detaching &&
+      instance.tasks.has(this) && this.connection &&
+      this.connection === instance.connection && !this.connection.released
+    );
   }
   async invoke(hook, payload, signal = this.signal) {
     try {
@@ -434,11 +483,11 @@ export class Task {
       null,
     );
   }
-  async invokeStepRaw(hook, payload, signal) {
+  async invokeStepRaw(hook, payload, signal, checkSnapshot) {
     signal?.throwIfAborted();
     if (this.closed || this.closing) throw new AwError("task_closed");
     if (this.fallback) return { ...neutral(), directive: undefined };
-    const result = await this.call(
+    let result = await this.call(
       {
         method: "sdk_callback",
         instance_id: this.binding.instance_id,
@@ -450,6 +499,22 @@ export class Task {
       signal,
       Math.max(this.instance.options.timeoutMs, (hook.budget_ms ?? 0) + 1000),
     );
+    if (result?.approval_pending) {
+      const op = { method: "approval_poll", instance_id: this.binding.instance_id,
+        event_id: result.event_id, request_id: result.approval_pending,
+        raw_input_json: payload.raw_input_json, cwd: payload.cwd };
+      do {
+        await approvalDelay(40, undefined, { signal: signal ?? undefined });
+        checkSnapshot?.();
+        result = await this.call(op, signal, 2000);
+      } while (result?.approval_pending === op.request_id);
+      if (result?.decision === "allow_once") {
+        checkSnapshot?.();
+        return { ...neutral(), approvalDecision: "allow_once", directive: result.directive, replacementJson: result.replacement_json };
+      }
+      if (result?.decision === "block") return { ...neutral(), code: 2, reasonCode: result.reason_code };
+      throw new AwError("approval_closed");
+    }
     if (!result) return { ...neutral(), directive: undefined };
     const bytes = (value) =>
       Array.isArray(value) &&
@@ -466,26 +531,27 @@ export class Task {
       stdout: Buffer.from(result.stdout),
       stderr: Buffer.from(result.stderr),
       directive: result.directive,
+      replacementJson: result.replacement_json,
     };
   }
   async invokeStep(hook, payload, signal) {
-    const { code, stdout, stderr } = await this.invokeStepRaw(
+    const { code, stdout, stderr, reasonCode, approvalDecision } = await this.invokeStepRaw(
       hook,
       payload,
       signal,
     );
-    return { code, stdout, stderr };
+    return { code, stdout, stderr, ...(reasonCode && { reasonCode }), ...(approvalDecision && { approvalDecision }) };
   }
-  async invokeSemantic(hook, payload, signal = this.signal) {
+  async invokeSemantic(hook, payload, signal = this.signal, checkSnapshot) {
     try {
-      return await this.invokeStepRaw(hook, payload, signal);
+      return await this.invokeStepRaw(hook, payload, signal, checkSnapshot);
     } catch (error) {
       await this.abortEvent(hook, payload);
       throw error;
     }
   }
   /** Emit from an installed semantic boundary and adopt block, rewrites and withholding. */
-  async emit(event, payload, signal = this.signal) {
+  async emit(event, payload, signal = this.signal, verifyNative, stringBinding = false) {
     signal?.throwIfAborted();
     if (this.closed || this.closing) throw new AwError("task_closed");
     if (this.instance.options.capabilities.adapter !== "sdk")
@@ -497,22 +563,59 @@ export class Task {
       api_version: "aw-hook-source/v1",
       event,
     };
+    let checkSnapshot;
+    const interactive = this.routes.events?.[event]?.approval_timeout_ms;
+    if (event === "permission.request" && !interactive)
+      throw new AwError("approval_unavailable");
     const hooks = this.routes.hooks.filter((hook) => hook.event === event);
-    let updatedInput;
+    if (event === "permission.request" &&
+        hooks.every(h => !matchesTool(h.event_tools, native.name, native.native_name)))
+      return { decision: "continue", coverage: "not_configured" };
+    if (interactive || payload.raw_input_json !== undefined) {
+      if (cloneStrictPlainJson(payload.input) === UNCLONEABLE)
+        throw new AwError("approval_input_not_lossless");
+      const logical = payload.raw_input_json === undefined
+        ? encodeApprovalInput(native.input) : JSON.stringify(native.input);
+      if (payload.raw_input_json !== undefined) {
+        verifyNative?.();
+        if (!jsonEqual(JSON.parse(payload.raw_input_json), native.input, (a, b) => a === b))
+          throw new AwError("approval_snapshot_changed");
+        // Only a string binding executes the original tokens. Object bindings
+        // send their actual numbers for the Service's exact projection check.
+        if (stringBinding) native.input = parseApprovalInput(payload.raw_input_json);
+      }
+      native.raw_input_json ??= logical;
+      if (!Object.hasOwn(native, "cwd")) native.cwd = this.cwd;
+      checkSnapshot = () => {
+        verifyNative?.();
+        if (JSON.stringify(payload.input) !== logical ||
+            (payload.raw_input_json ?? logical) !== native.raw_input_json ||
+            (Object.hasOwn(payload, "cwd") ? payload.cwd : this.cwd) !== native.cwd ||
+            payload.name !== native.name || payload.call_id !== native.call_id || payload.session_id !== native.session_id)
+          throw new AwError("approval_snapshot_changed");
+      };
+    }
+    let updatedInput, replacementJson;
     let replacedResult = UNSET;
     for (const hook of hooks) {
-      const response = await this.invokeSemantic(hook, native, signal);
+      const response = await this.invokeSemantic(hook, native, signal, checkSnapshot);
       if (response.code === 2)
-        return { decision: "block", coverage: "checked" };
+        return { decision: "block", coverage: "checked", ...(response.reasonCode && { reason_code: response.reasonCode }) };
       if (this.fallback) break;
       if (response.directive !== undefined) {
         const [kind, value] = parseSdkDirective(event, response.directive);
         if (kind === "withhold")
           return { decision: "withhold", coverage: "checked" };
-        if (kind === "replace_input") updatedInput = value;
+        if (kind === "replace_input") {
+          const raw = response.replacementJson ?? JSON.stringify(value);
+          checkedReplacement(raw, value, stringBinding);
+          updatedInput = value;
+          if (stringBinding) replacementJson = raw;
+        }
         else if (kind === "replace_result") replacedResult = value;
       }
     }
+    if (interactive && this.fallback) throw new AwError("approval_unavailable");
     const reply = {
       decision: "continue",
       coverage: this.fallback
@@ -522,12 +625,15 @@ export class Task {
           : "not_configured",
     };
     if (updatedInput !== undefined) reply.updated_input = updatedInput;
+    if (replacementJson !== undefined) reply.updated_input_json = replacementJson;
     if (replacedResult !== UNSET) reply.replaced_result = replacedResult;
     return reply;
   }
   async close() {
     if (this.closing) return this.closing;
     if (this.closed) return;
+    // A failed release leaves the Scope uncertain. Stop local tool entry too.
+    this.acknowledged = false;
     this.closing = this.release();
     try {
       await this.closing;

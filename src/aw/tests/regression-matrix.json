@@ -116,6 +116,10 @@
       "target": "aw-cli/test/openclaw",
       "test": "plugin_callbacks_preserve_configuration_profile_raw_events_and_native_parallelism"
     },
+    "hermes-gateway-approvals": {
+      "target": "aw-adapter/lib/aw_adapter",
+      "test": "adapters::hermes::sdk::gateway_approval_profile_binds_native_identity_and_directory"
+    },
     "hermes-lifecycle": {
       "target": "aw-cli/test/launcher",
       "test": "hermes_trust::signals::hermes_probes_and_install_writers_cancel_and_reap_on_signals"
@@ -1192,6 +1196,10 @@
       "target": "aw-service/lib/aw_service",
       "test": "runtime::registration::tests::native::native_owner_exit_during_activation_audit_keeps_previous_policy"
     },
+    "openclaw-exec-approvals": {
+      "target": "aw-adapter/lib/aw_adapter",
+      "test": "adapters::openclaw::tests::approval_snapshot_binds_native_identity_exact_input_and_directory"
+    },
     "openclaw-native-startup-contract": {
       "target": "aw-cli/test/openclaw",
       "test": "native_update::native_gateway_checks_launch_identity_and_completed_run_replay"
@@ -1231,6 +1239,10 @@
     "submit-deepseek": {
       "target": "aw-adapter/lib/aw_adapter",
       "test": "adapters::deepseek::tests::submission_uses_the_shared_input_contract"
+    },
+    "codex-gateway-approvals": {
+      "target": "aw-adapter/lib/aw_adapter",
+      "test": "adapters::codex::tests::single_use_approval_requires_the_pinned_gateway_worker"
     },
     "codex-launch": {
       "target": "aw-cli/test/codex",
@@ -1304,6 +1316,10 @@
       "target": "aw-adapter/lib/aw_adapter",
       "test": "adapters::qoder_sdk::lifecycle_tests::session_callbacks_preserve_the_native_session_end_reason"
     },
+    "claude-resident-approvals": {
+      "target": "aw-adapter/lib/aw_adapter",
+      "test": "adapters::claude_sdk::tests::approvals_require_the_pinned_resident_profile"
+    },
     "claude-sdk-lifecycle-hooks": {
       "target": "aw-adapter/lib/aw_adapter",
       "test": "adapters::claude_sdk::tests::stop_uses_native_session_and_the_active_sdk_turn"
@@ -1319,6 +1335,10 @@
     "agentscope-lifecycle-hooks": {
       "target": "aw-adapter/lib/aw_adapter",
       "test": "adapters::agentscope::tests::turn_stop_retains_native_reply_identity_and_reason"
+    },
+    "deepseek-cordis-approvals": {
+      "target": "aw-adapter/lib/aw_adapter",
+      "test": "adapters::deepseek::tests::single_use_approval_requires_the_pinned_cordis_profile"
     },
     "deepseek-harness-lifecycle-hooks": {
       "target": "aw-adapter/lib/aw_adapter",
@@ -1351,6 +1371,14 @@
     "agentscope-session-start": {
       "target": "aw-adapter/lib/aw_adapter",
       "test": "adapters::agentscope::tests::session_start_uses_first_native_reply_identity"
+    },
+    "qoder-cli-approval-admission": {
+      "target": "aw-cli/test/launcher",
+      "test": "qoder_bootstrap::single_use_approval_requires_a_supported_native_source"
+    },
+    "qoder-bash-approval": {
+      "target": "aw-adapter/lib/aw_adapter",
+      "test": "adapters::qoder_sdk::tests::single_use_approval_requires_the_pinned_bash_entrypoint"
     }
   },
   "agents": {
@@ -1427,6 +1455,14 @@
       ]
     },
     "claude-sdk": {
+      "approval_profiles": {
+        "claude-resident-approvals": {
+          "version": "Python 0.2.88 / CLI 2.1.161",
+          "tool": "bash",
+          "events": ["permission.request", "tool.before"],
+          "cases": ["claude-resident-approvals"]
+        }
+      },
       "events": {
         "tool.before": {
           "observe": [
@@ -1538,6 +1574,14 @@
       ]
     },
     "hermes": {
+      "approval_profiles": {
+        "hermes-gateway-approvals": {
+          "version": "0.23.1",
+          "tool": "terminal",
+          "events": ["permission.request", "tool.before"],
+          "cases": ["hermes-gateway-approvals"]
+        }
+      },
       "events": {
         "tool.before": {
           "observe": [
@@ -1615,6 +1659,14 @@
       ]
     },
     "openclaw": {
+      "approval_profiles": {
+        "openclaw-exec-approvals": {
+          "version": "2026.9.6",
+          "tool": "exec",
+          "events": ["tool.before"],
+          "cases": ["openclaw-exec-approvals"]
+        }
+      },
       "events": {
         "tool.before": {
           "observe": [
@@ -1879,7 +1931,8 @@
         "security-retry",
         "scope-native-skips",
         "coverage-native-identity",
-        "input-rewrite"
+        "input-rewrite",
+        "qoder-cli-approval-admission"
       ],
       "tokenless": [
         "final-replacement",
@@ -2137,9 +2190,25 @@
         "security-retry",
         "final-replacement",
         "input-rewrite"
-      ]
+      ],
+      "approval_profiles": {
+        "qoder-bash-approvals": {
+          "version": "SDK 1.0.56 / Worker 1.1.78",
+          "tool": "bash",
+          "events": ["permission.request", "tool.before"],
+          "cases": ["qoder-bash-approval", "typescript-sdk-package"]
+        }
+      }
     },
     "deepseek-harness": {
+      "approval_profiles": {
+        "deepseek-cordis-approvals": {
+          "version": "0.2.1-rc.5",
+          "tool": "bash",
+          "events": ["permission.request", "tool.before"],
+          "cases": ["deepseek-cordis-approvals"]
+        }
+      },
       "events": {
         "input.submit": {
           "observe": [
@@ -2199,6 +2268,14 @@
       ]
     },
     "codex": {
+      "approval_profiles": {
+        "codex-gateway-approvals": {
+          "version": "0.166.0",
+          "tool": "exec_command, apply_patch",
+          "events": ["permission.request", "tool.before"],
+          "cases": ["codex-gateway-approvals"]
+        }
+      },
       "events": {
         "input.submit": {
           "observe": [

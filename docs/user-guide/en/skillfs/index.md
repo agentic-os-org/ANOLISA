@@ -172,10 +172,28 @@ skillfs stop /mnt/skillfs
 
 `skillfs stop <MOUNTPOINT>` clears desired state, terminates the supervisor and
 worker, and unmounts. It is idempotent and safe to run when the mount is already
-stopped. Successful cleanup removes runtime state and any frozen mount
-configuration. For configuration-based mounts, if the mount is busy or unmount
-cannot be confirmed, `stop` returns an error and retains the `stopped` state and
-frozen configuration. Resolve the cause and run `stop` again to retry cleanup.
+stopped. Mount and stop require exclusive access to the managed instance.
+Mount rejects an occupied endpoint and accepts an active instance only when the
+requested mount options match. Stop leaves foreign mounts in place. If the
+mount is busy, release the files or working directories holding it and run
+`stop` again. The worker keeps its control socket and monitoring active until
+FUSE unmounts. If the worker exits during backing cleanup, `stop` can release
+the recorded bind mount and empty directory in the original mount namespace.
+If startup was interrupted before SkillFS recorded their identities, inspect
+the reported backing path, restore its previous mount and directory, and retry
+`stop`.
+Successful cleanup removes runtime state and any frozen mount
+configuration. Manage an endpoint with one user, mount namespace and runtime
+directory. Positional security TOML is frozen at startup. Reusing the instance
+accepts the same TOML values. Reissue commands using a security file or external
+decision command from the original working directory so relative paths retain
+their meaning. To apply changes, stop and start the instance.
+
+Stop older managed instances with their original binary before upgrading. The
+new client refuses to unmount an unnamed FUSE endpoint. If one remains after
+an upgrade, identify the old supervisor, worker and mount in their original
+mount namespace. Stop the supervisor first to prevent a remount, retire the
+verified worker and mount, then run `skillfs stop` to clear the stale state.
 
 Managed mode also detects stale or dead FUSE endpoints after unexpected worker
 termination, clears them, and remounts with bounded recovery retries. Default
@@ -255,9 +273,11 @@ skillfs stop /mnt/skillfs &&
 
 An active managed instance created from a mount configuration is not updated
 in place. A later request for the same mountpoint must match its source paths
-and order, input mode (mount configuration or positional paths), and effective
-read-only and `--allow-other` settings. A different configuration is rejected
-until the existing instance is stopped.
+and order, input mode (mount configuration or positional paths), and the
+worker's effective settings. Both modes compare read-only access, `--allow-other`,
+`--verbose`, and the `--log-file` path, including its `{pid}` template.
+Spelling out a default such as `--skill-layout auto` in positional mode reuses
+the instance. Stop the existing instance before changing its settings.
 
 For OpenClaw, point the intended skill loader at the mounted `skills` directory
 and verify actual loaded paths. Adding it as an extra directory alone does not

@@ -55,6 +55,12 @@ impl EventGate {
             allows_native_hook: true,
         },
         Self {
+            event: "permission.request",
+            kind: GateKind::Decision,
+            has_tool_payload: true,
+            allows_native_hook: false,
+        },
+        Self {
             event: "tool.after",
             kind: GateKind::Mutation(MutationSlot::PostToolResult),
             has_tool_payload: true,
@@ -115,22 +121,23 @@ impl EventGate {
 
     /// Returns whether a candidate Provider or boolean Hook effect is permitted by this gate.
     pub fn allows_effect(self, effect: &str) -> bool {
-        matches!(
-            (self.kind, effect),
-            (_, "observe")
-                | (
-                    GateKind::Decision | GateKind::Mutation(MutationSlot::PreToolInput),
-                    "block"
-                )
-                | (
-                    GateKind::Mutation(MutationSlot::PreToolInput),
-                    "replace_input"
-                )
-                | (
-                    GateKind::Mutation(MutationSlot::PostToolResult),
-                    "replace_result"
-                )
-        )
+        (effect == "ask" && matches!(self.event, "tool.before" | "permission.request"))
+            || matches!(
+                (self.kind, effect),
+                (_, "observe")
+                    | (
+                        GateKind::Decision | GateKind::Mutation(MutationSlot::PreToolInput),
+                        "block"
+                    )
+                    | (
+                        GateKind::Mutation(MutationSlot::PreToolInput),
+                        "replace_input"
+                    )
+                    | (
+                        GateKind::Mutation(MutationSlot::PostToolResult),
+                        "replace_result"
+                    )
+            )
     }
 
     /// Returns whether a step `on_error` failure action is defined for this gate.

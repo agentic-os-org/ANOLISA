@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import net from "node:net";
 import { mkdtemp, chmod, rm, readFile } from "node:fs/promises";
 import { once } from "node:events";
-import { Instance } from "../src/client.mjs";
+import { Instance, presentApprovals } from "../src/client.mjs";
 import { rpc } from "../src/transport.mjs";
 
 const contract = JSON.parse(
@@ -246,6 +246,45 @@ test("deferred Task release tolerates unacknowledged lease expiry and rejects po
   } finally {
     instance.tasks.clear();
     await instance.close().catch(() => {});
+    await peer.close();
+  }
+});
+
+test("presenter retries poll failures and retains the active request", { timeout: 4000 }, async () => {
+  const controller = new AbortController();
+  const request = { requestId: "held" };
+  const active = [];
+  let polls = 0, shown = 0, resolveDecision;
+  const decision = new Promise((resolve) => { resolveDecision = resolve; });
+  const peer = await server((op, reply, socket) => {
+    if (op.method === "approval_reply") {
+      assert.equal(op.response.decision, "reject_once");
+      reply({ accepted: true });
+      return;
+    }
+    active.push(op.active);
+    polls++;
+    if (polls === 1) {
+      // The Service selected a live request but the first nonempty frame was cut short.
+      const body = Buffer.from(JSON.stringify({ result: { request, cancelled: [] } }));
+      const length = Buffer.alloc(4);
+      length.writeUInt32BE(body.length);
+      return socket.end(Buffer.concat([length, body.subarray(0, -1)]));
+    }
+    if (polls === 3) return reply(null, "connection_limit");
+    if (polls === 5) setImmediate(() => resolveDecision("reject_once"));
+    if (polls === 6) controller.abort();
+    reply({ request: polls === 2 || polls === 4 ? request : null, cancelled: [] });
+  });
+  try {
+    await assert.rejects(presentApprovals(peer.endpoint, identity, "owner", () => {
+      shown++;
+      return decision;
+    }, controller.signal), () => controller.signal.aborted);
+    assert.deepEqual(active, [[], [], ["held"], ["held"], ["held"], []]);
+    assert.equal(shown, 1);
+  } finally {
+    controller.abort();
     await peer.close();
   }
 });

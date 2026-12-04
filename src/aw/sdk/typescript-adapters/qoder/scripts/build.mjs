@@ -11,15 +11,17 @@ await copyFile(
   new URL("LICENSE", output),
 );
 
-const source = (await readFile(new URL("src/index.mjs", root), "utf8"))
-  .replaceAll(
-    "../../../typescript/src/configuration.mjs",
-    "@anolisa/aw-sdk/configuration",
-  )
-  .replaceAll("../../../typescript/src/client.mjs", "@anolisa/aw-sdk")
-  .replaceAll("../../../typescript/src/admission.mjs", "@anolisa/aw-sdk")
-  .replaceAll("../../../../crates/aw-adapter/native/", "./native/");
-await writeFile(new URL("index.mjs", output), source);
+for (const name of ["index.mjs", "bash.mjs", "bash-approval.mjs", "query.mjs"]) {
+  const source = (await readFile(new URL(`src/${name}`, root), "utf8"))
+    .replaceAll(
+      "../../../typescript/src/configuration.mjs",
+      "@anolisa/aw-sdk/configuration",
+    )
+    .replaceAll("../../../typescript/src/client.mjs", "@anolisa/aw-sdk")
+    .replaceAll("../../../typescript/src/admission.mjs", "@anolisa/aw-sdk")
+    .replaceAll("../../../../crates/aw-adapter/native/", "./native/");
+  await writeFile(new URL(name, output), source);
+}
 
 await mkdir(new URL("native/qoder-sdk/", output), { recursive: true });
 for (const file of ["sdk.mjs", "callback.mjs", "skills.mjs"])

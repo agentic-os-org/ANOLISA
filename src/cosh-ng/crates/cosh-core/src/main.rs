@@ -177,7 +177,7 @@ fn main() {
             std::process::exit(1);
         });
 
-    runtime.block_on(run_selected_profile());
+    runtime.block_on(run_entrypoint());
     // Tokio reads stdin on a blocking thread, which cannot be cancelled while a pipe stays open.
     runtime.shutdown_timeout(Duration::from_millis(100));
 }
@@ -185,11 +185,36 @@ fn main() {
 #[cfg(not(unix))]
 #[tokio::main]
 async fn main() {
+    run_entrypoint().await;
+}
+
+async fn run_entrypoint() {
+    let mut process_args = std::env::args_os().skip(1);
+    if process_args.next().as_deref() == Some(std::ffi::OsStr::new("--__aliyun-cli-credentials-v1"))
+    {
+        if process_args.next().is_some() {
+            eprintln!("cosh: credential process does not accept arguments");
+            std::process::exit(2);
+        }
+        if let Err(error) = provider::sysom::credential_process::run().await {
+            eprintln!("cosh: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     run_selected_profile().await;
 }
 
 async fn run_selected_profile() {
-    let args = cli::CliArgs::parse();
+    let args = match cli::CliArgs::try_parse() {
+        Ok(args) => args,
+        Err(error) => {
+            if error.use_stderr() && cli::requests_public_jsonl(std::env::args_os().skip(1)) {
+                std::process::exit(headless::public::invalid_stream_input().await);
+            }
+            error.exit();
+        }
+    };
     if args.execution_profile.is_public_headless() {
         std::process::exit(headless::public::run(&args).await);
     }

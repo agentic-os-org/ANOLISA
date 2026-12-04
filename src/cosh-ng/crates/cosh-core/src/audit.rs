@@ -93,6 +93,14 @@ impl CoreAuditRecorder {
                 (settings, true)
             }
         };
+        Self::initialize_recorder(session_id, settings, config_failed)
+    }
+
+    pub(crate) fn initialize_with_settings(session_id: &str, settings: AuditSettings) -> Self {
+        Self::initialize_recorder(session_id, settings, false)
+    }
+
+    fn initialize_recorder(session_id: &str, settings: AuditSettings, config_failed: bool) -> Self {
         let state = AuditOperationalState::new(settings.clone());
         let (root, sink) = if config_failed {
             (None, CoreAuditSink::Unavailable)

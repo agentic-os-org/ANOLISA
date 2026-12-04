@@ -47,8 +47,15 @@ impl ModelProvider for Replay {
         assert_eq!(input.as_object().unwrap().len(), 1);
         assert!(input.get("paths").is_none());
         assert_eq!(input["task"].as_object().unwrap().len(), 2);
-        let text = input["task"]["text"].as_str().unwrap();
+        let text = input["task"]["text"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("[L1] ")
+            .unwrap();
         let (path, tree) = match text {
+            "Build and review reports" => {
+                return Ok(json!({"policy": COMPACT_TASK_POLICY, "unresolved": []}).to_string());
+            }
             "Read report.csv" | "Read report.csv\u{1b}[2J\u{202e}" => {
                 ("/work/report.csv".to_owned(), false)
             }
@@ -90,6 +97,17 @@ impl ModelProvider for Replay {
         Ok(json!({"policy":policy,"unresolved":[]}).to_string())
     }
 }
+
+const COMPACT_TASK_POLICY: &str = r#"// Launch bash
+@id("R4") permit(principal, action == SecCore::Action::"process.spawn", resource is SecCore::Process) when {resource.program == "/bin/bash"};
+// Read source
+@id("R2.1") permit(principal, action == SecCore::Action::"file.read", resource is SecCore::File) when {resource.path == "/work/report"};
+// Write output
+permit(principal, action == SecCore::Action::"file.write", resource is SecCore::File) when {resource.path == "/work/output"};
+// Keep the baseline
+@id("R2.2") forbid(principal, action == SecCore::Action::"file.write", resource is SecCore::File) when {resource.path == "/work/baseline" && context.input.operation == SecCore::WriteOperation::"delete"};
+// Ask before networking
+@id("R5") @advice("{\"verdict\":\"escalate\",\"message\":\"Confirm network access\"}") permit(principal, action == SecCore::Action::"network.use", resource == SecCore::Network::"all");"#;
 
 struct Recording {
     inner: DaemonDispatcher,
@@ -372,10 +390,238 @@ fn check_unprivileged_peer(directory: &common::Directory, socket: &Path, server:
     );
 }
 
-/// A task the model and schema cannot express stays a successful run: the JSON says so, the reasons
-/// stay visible and no caller has to infer the outcome from an exit code.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn unsupported_task_is_a_successful_run() {
+async fn task_agent_type_is_applied_to_the_candidate_without_changing_the_model_draft() {
+    let directory = common::Directory::new();
+    let socket = directory.0.join("daemon.sock");
+    let server = Server::start(&socket, Arc::new(Replay::default()), None).await;
+    let task = "Read /outside/missing.csv";
+    let default = cli(&socket, &directory.0, task)
+        .args(["--format", "json"])
+        .output()
+        .unwrap();
+    let default = output_json(&default, 0);
+    let scoped = cli(&socket, &directory.0, task)
+        .args(["--format", "json", "--agent-type", "cosh"])
+        .output()
+        .unwrap();
+    let scoped = output_json(&scoped, 0);
+    let default_text = default["candidate"]["artifact"]["text"].as_str().unwrap();
+    let scoped_text = scoped["candidate"]["artifact"]["text"].as_str().unwrap();
+    assert!(default_text.contains("principal is SecCore::Subject"));
+    assert!(!default_text.contains("agentType"));
+    assert!(
+        scoped_text.contains("principal has agentType"),
+        "{scoped_text}"
+    );
+    assert!(scoped_text.contains("principal.agentType"), "{scoped_text}");
+    assert!(scoped_text.contains(r#""cosh""#), "{scoped_text}");
+    assert!(scoped_text.contains("/outside/missing.csv"));
+    assert_eq!(
+        scoped["candidate"]["draft"]["policy"],
+        default["candidate"]["draft"]["policy"]
+    );
+    assert_eq!(
+        server.requests.lock().unwrap().last().unwrap().1["params"]["agent_type"],
+        "cosh"
+    );
+    let before = server.requests.lock().unwrap().len();
+    let invalid = cli(&socket, &directory.0, task)
+        .args(["--format", "cedar", "--agent-type", " "])
+        .output()
+        .unwrap();
+    assert_eq!(invalid.status.code(), Some(2));
+    assert!(invalid.stdout.is_empty());
+    assert_eq!(server.requests.lock().unwrap().len(), before);
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_cedar_export_formats_and_numbers_rules_in_source_order() {
+    let directory = common::Directory::new();
+    let socket = directory.0.join("daemon.sock");
+    let server = Server::start(&socket, Arc::new(Replay::default()), None).await;
+    for agent_flag in [None, Some("--agent-type"), Some("--agent")] {
+        let mut command = cli(&socket, &directory.0, "Build and review reports");
+        command.args(["--format", "cedar"]);
+        if let Some(agent_flag) = agent_flag {
+            command.args([agent_flag, "cosh"]);
+        }
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = String::from_utf8(output.stdout).unwrap();
+        let ids = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("@id(\""))
+            .map(|id| id.strip_suffix("\")").unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["1", "2", "3", "4", "5"], "{text}");
+        assert!(
+            text.contains(
+                "// Launch bash\n@id(\"1\")\npermit (\n    principal is SecCore::Subject,"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("// Keep the baseline\n@id(\"4\")\nforbid (\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("// Ask before networking\n@id(\"5\")\n@advice"),
+            "{text}"
+        );
+        assert!(text.contains("};\n\n// Read source"), "{text}");
+        let guarded = agent_flag.is_some();
+        assert_eq!(
+            text.matches("\nwhen {").count(),
+            if guarded { 5 } else { 4 }
+        );
+        assert_eq!(
+            text.matches("principal has agentType").count(),
+            if guarded { 5 } else { 0 }
+        );
+        assert!(text.contains("//   #5 @id(\"5\") network.use"), "{text}");
+        assert!(
+            text.find("// COVERAGE:").unwrap() > text.find("@id(\"5\")\n").unwrap(),
+            "{text}"
+        );
+        asc_policy_cedar::validate(&asc_policy_types::cedar::CedarPolicySource {
+            schema: asc_policy_cedar::schema::embedded_reference(),
+            text,
+        })
+        .unwrap();
+    }
+    server.stop().await;
+}
+
+const CREDENTIAL_POLICY: &str = include_str!("fixtures/intent-credential.cedar");
+
+fn credential_rejected(output: Output, hint: &str) {
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains(hint), "{error}");
+    assert!(!error.contains("FIXTURE_REAL_FILE") && !error.contains("FIXTURE_FAKE_FILE"));
+}
+
+#[test]
+fn include_policy_requires_cedar_output_and_agent_type() {
+    let directory = common::Directory::new();
+    let socket = directory.0.join("missing.sock");
+    let proposal = || {
+        let mut command = cli(&socket, &directory.0, "Read report.csv");
+        command.args(["--include-policy", "/root/missing.cedar"]);
+        command
+    };
+    credential_rejected(
+        proposal().args(["--format", "cedar"]).output().unwrap(),
+        "--agent",
+    );
+    credential_rejected(
+        proposal()
+            .args(["--agent", "cosh", "--format", "json"])
+            .output()
+            .unwrap(),
+        "--format cedar",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_credential_export_uses_only_the_explicit_local_rule() {
+    let directory = common::Directory::new();
+    let socket = directory.0.join("daemon.sock");
+    let server = Server::start(&socket, Arc::new(Replay::default()), None).await;
+    let root = rustix::process::geteuid().is_root();
+    let profile_dir = tempfile::tempdir_in(if root {
+        Path::new("/root")
+    } else {
+        Path::new("/tmp")
+    })
+    .unwrap();
+    let profile = profile_dir.path().join("github.cedar");
+    fs::write(&profile, CREDENTIAL_POLICY).unwrap();
+    let task = "Build and review reports";
+    let proposal = |task: &str, agent: &str| {
+        let mut command = cli(&socket, &directory.0, task);
+        command
+            .args(["--agent", agent, "--format", "cedar", "--include-policy"])
+            .arg(&profile);
+        command
+    };
+    if !root {
+        credential_rejected(proposal(task, "cosh").output().unwrap(), "requires root");
+        server.stop().await;
+        return;
+    }
+    let mut unprivileged = proposal(task, "cosh");
+    unprivileged.current_dir("/").uid(65534).gid(65534);
+    credential_rejected(unprivileged.output().unwrap(), "requires root");
+    credential_rejected(
+        proposal(task, "other").output().unwrap(),
+        "selected agent type",
+    );
+
+    fs::set_permissions(&profile, fs::Permissions::from_mode(0o666)).unwrap();
+    credential_rejected(
+        proposal(task, "cosh").output().unwrap(),
+        "trusted credential policy file",
+    );
+    fs::set_permissions(&profile, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&profile, [0xff]).unwrap();
+    credential_rejected(proposal(task, "cosh").output().unwrap(), "UTF-8 Cedar");
+    fs::write(&profile, CREDENTIAL_POLICY).unwrap();
+    assert!(server.requests.lock().unwrap().is_empty());
+
+    credential_rejected(
+        proposal("Run tests", "cosh").output().unwrap(),
+        "outstanding task requirements",
+    );
+    let complete = proposal(task, "cosh").output().unwrap();
+    assert!(
+        complete.status.success(),
+        "{}",
+        String::from_utf8_lossy(&complete.stderr)
+    );
+    let cedar = String::from_utf8(complete.stdout).unwrap();
+    assert!(cedar.contains("@id(\"5\")\n@advice"), "{cedar}");
+    assert!(
+        cedar.contains("// Gateway credential rule selected by the administrator.\n@id(\"6\")"),
+        "{cedar}"
+    );
+    let source = asc_policy_types::cedar::CedarPolicySource {
+        schema: asc_policy_cedar::schema::embedded_reference(),
+        text: cedar,
+    };
+    let rules = asc_policy_cedar::http::compile(&source).unwrap();
+    let [rule] = rules.as_slice() else {
+        panic!("expected one exported Gateway rule");
+    };
+    assert_eq!(rule.rule_id, "6");
+    assert_eq!(rule.path.as_ref().unwrap().value, "/user");
+    assert_eq!(rule.host, "api.github.com");
+    assert!(asc_policy_cedar::request_authorization_eligible(&source).unwrap());
+    {
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].1["params"]["task"], "Run tests");
+        assert_eq!(requests[1].1["params"]["task"], task);
+        assert!(!requests.iter().any(|(_, request)| {
+            let request = request.to_string();
+            request.contains("FIXTURE_REAL_FILE")
+                || request.contains("api.github.com")
+                || request.contains("github.cedar")
+        }));
+    }
+    server.stop().await;
+}
+
+/// Inspection formats retain clarification details while Cedar export reports that it wrote no artifact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unsupported_task_reports_no_cedar_export() {
     let directory = common::Directory::new();
     let socket = directory.0.join("daemon.sock");
     let server = Server::start(&socket, Arc::new(Replay::default()), None).await;
@@ -402,6 +648,17 @@ async fn unsupported_task_is_a_successful_run() {
     assert!(text.contains("review the draft and clarification reasons"));
     assert!(text.contains("canonical absolute"));
     assert!(text.contains("Model Cedar draft (unconfirmed)"));
+    let exported = cli(&socket, &directory.0, "Read work/report.csv")
+        .args(["--format", "cedar"])
+        .output()
+        .unwrap();
+    assert_eq!(exported.status.code(), Some(2));
+    assert!(exported.stdout.is_empty());
+    assert!(
+        String::from_utf8(exported.stderr)
+            .unwrap()
+            .contains("canonical absolute")
+    );
     server.stop().await;
 }
 
@@ -449,7 +706,7 @@ async fn request_carries_only_task_text_and_ttl() {
     let text = String::from_utf8(output.stdout).unwrap();
     for expected in [
         "Rule review (pending confirmation)",
-        "Allow reading file contents when the path is \"/work/docs\" or a descendant",
+        "Allow reading file contents for SecCore subjects when the path is \"/work/docs\" or a descendant",
         "Read file contents of the current directory and subdirectories",
         "resource.path like",
         "Validated Cedar",

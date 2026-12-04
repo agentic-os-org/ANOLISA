@@ -166,9 +166,21 @@ skillfs stop /mnt/skillfs
 
 `skillfs stop <MOUNTPOINT>` 会清除 desired state、终止 supervisor 和 worker，并
 执行 unmount。该命令是幂等的，挂载已经停止时重复执行也安全。
-成功清理后会删除运行时状态及冻结的挂载配置。对于配置文件启动的挂载，若挂载点
-busy 或无法确认已卸载，`stop` 会返回错误并保留 `stopped` 状态和冻结配置。
-解决原因后再次执行 `stop` 可重试清理。
+挂载和停止操作需要独占该 managed 实例。挂载点已被其他文件系统占用时，启动会
+失败，停止操作也会保留已有挂载。复用活动实例时，请求的挂载选项必须匹配。
+若挂载点仍被文件或工作目录占用，释放占用后再次运行 `stop`。FUSE 卸载前，worker
+持续提供控制 socket 和监测。若 worker 在清理 backing root 时退出，`stop` 可在原挂载命名空间
+继续释放该实例记录的绑定挂载及空目录。若启动在记录资源身份前中断，请核实错误信息中的
+backing 路径，将挂载和目录恢复到启动前的状态，再重试 `stop`。
+清理成功后会删除运行时状态及冻结的挂载配置。管理同一挂载点时请使用相同的用户、
+挂载命名空间和运行时目录。位置参数模式在启动时冻结 security TOML。再次请求相同的
+配置值可复用已有实例。使用安全配置文件或外部决策命令时，在原工作目录再次发起请求，
+以保持相对路径的含义。更新配置值时先停止再启动实例。
+
+升级前先使用原版本停止旧 managed 实例。新客户端会拒绝卸载无名称标记的 FUSE 挂载。
+若升级后仍保留旧实例，请在原挂载命名空间核实旧 supervisor、worker 和挂载的归属。
+先停止 supervisor，防止其自动重挂，再停止已核实的 worker、卸载旧挂载，
+最后运行 `skillfs stop` 清理残留状态。
 
 Managed mode 还会在 worker 异常退出后检测 stale/dead FUSE endpoint，清理后按
 有界重试重新挂载。默认 foreground mount 行为不变：收到 `SIGTERM` 或 `Ctrl+C`
@@ -234,8 +246,10 @@ skillfs stop /mnt/skillfs &&
 ```
 
 从挂载配置启动的 managed 实例运行后不会被原地更新。对同一挂载点再次发起请求时，
-来源路径和顺序、输入模式（挂载配置或位置参数）、有效只读设置和 `--allow-other`
-设置必须匹配。不同配置会被拒绝，直到现有实例停止。
+来源路径和顺序、输入模式（挂载配置或位置参数）及 worker 的实际设置必须匹配。
+两种模式都会比较只读权限、`--allow-other`、`--verbose` 和 `--log-file` 路径
+（含 `{pid}` 模板）。位置参数模式下，显式填写默认值（如 `--skill-layout auto`）
+仍可复用实例。更改已有实例的设置时，先停止再启动。
 
 接入 OpenClaw 时，将所需 skill loader 指向挂载后的 `skills` 目录，并检查实际加载路径。
 仅添加 extra directory 不会替代更高优先级的原生来源；直接访问源目录仍不受此挂载覆盖。

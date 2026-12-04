@@ -1,4 +1,5 @@
 use std::io::IsTerminal;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,12 +11,19 @@ use crate::config::CoreConfig;
 use crate::core::public::PublicHeadlessRuntime;
 use crate::core::{AgentTurnOutcome, CoshCore};
 use crate::extension::{RuntimeGeneration, RuntimeSnapshot};
+use crate::protocol::{ecs_trial::TrialIntent, EcsTrialContext};
+use crate::provider::{DispatchState, ProviderFailure, ProviderFailureKind};
+use crate::tool::mcp::SelectedMcpSessions;
 use crate::tool::{SessionWorkspace, ToolRegistry, WorkspaceStartupPolicy};
+
+use super::trial;
 
 const MAX_INPUT_BYTES: usize = 1024 * 1024;
 const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+const MCP_CLEANUP_TIMEOUT: Duration = Duration::from_millis(500);
 mod mock;
 mod output;
+pub(crate) mod stream;
 
 #[derive(Default)]
 struct Cancellation {
@@ -64,6 +72,7 @@ pub(crate) async fn run(args: &CliArgs) -> i32 {
     let output = args.output.unwrap_or_default();
     let started = tokio::time::Instant::now();
     let mut cancellation = Cancellation::default();
+    let mut stream_writable = true;
     let timeout = validate_args(args).and_then(|()| {
         parse_timeout(
             args.timeout.as_deref(),
@@ -77,26 +86,60 @@ pub(crate) async fn run(args: &CliArgs) -> i32 {
         }
     };
     let deadline = started + timeout;
+    let mut mcp_sessions = SelectedMcpSessions::default();
     let result = match Cancellation::register() {
         Ok(registered) => {
             cancellation = registered;
-            run_task(args, deadline, &mut cancellation).await
-        }
-        Err(error) => Err(cancellation_registration_failure(error)),
-    };
-    match result {
-        Ok(answer) => emit_success(output, answer, deadline, &mut cancellation).await,
-        Err(failure) => {
-            emit_failure(
-                output,
-                failure.code,
-                &failure.message,
-                failure.exit_code,
+            run_task(
+                args,
+                deadline,
                 &mut cancellation,
+                &mut mcp_sessions,
+                &mut stream_writable,
             )
             .await
         }
-    }
+        Err(error) => Err(cancellation_registration_failure(error)),
+    };
+    let emit = async {
+        if output == PublicOutput::Jsonl && !stream_writable {
+            return 1;
+        }
+        match result {
+            Ok(answer) => emit_success(output, answer, deadline, &mut cancellation).await,
+            Err(failure) => {
+                emit_failure(
+                    output,
+                    failure.code,
+                    &failure.message,
+                    failure.exit_code,
+                    &mut cancellation,
+                )
+                .await
+            }
+        }
+    };
+    let cleanup = async {
+        if tokio::time::timeout(MCP_CLEANUP_TIMEOUT, mcp_sessions.close())
+            .await
+            .is_err()
+        {
+            tracing::warn!("timed out closing MCP sessions");
+        }
+    };
+    let (exit_code, ()) = tokio::join!(emit, cleanup);
+    exit_code
+}
+
+pub(crate) async fn invalid_stream_input() -> i32 {
+    emit_failure(
+        PublicOutput::Jsonl,
+        "invalid_input",
+        "invalid arguments",
+        2,
+        &mut Cancellation::default(),
+    )
+    .await
 }
 
 fn cancellation_registration_failure(error: std::io::Error) -> Failure {
@@ -111,39 +154,43 @@ async fn run_task(
     args: &CliArgs,
     deadline: tokio::time::Instant,
     cancellation: &mut Cancellation,
+    mcp_sessions: &mut SelectedMcpSessions,
+    stream_writable: &mut bool,
 ) -> Result<String, Failure> {
     let file_tools = args.file_tools.unwrap_or_default();
     let prompt = tokio::select! {
         result = read_prompt(args, deadline) => result,
         _ = cancellation.wait() => Err(Failure::new("cancelled", "task cancelled", 1)),
     }?;
-    let loaded = CoreConfig::load_public_headless()
-        .map_err(|error| Failure::new("policy_unavailable", error, 1))?;
-    if args.exec == Some(PublicExec::Host)
-        && (!loaded.allow_host_exec || sandbox_all_shell_requested())
-    {
-        return Err(Failure::new(
-            "execution_forbidden",
-            "host execution is forbidden by deployment policy",
-            1,
-        ));
-    }
-    cosh_platform::audit::config::load_audit_settings(None)
-        .map_err(|error| Failure::new("policy_unavailable", error.to_string(), 1))?;
-    let public_policies = cosh_platform::audit::policy::LoadedPolicy::load_public_headless()
-        .map_err(|error| Failure::new("policy_unavailable", error.to_string(), 1))?;
+    let host_requested = args.exec == Some(PublicExec::Host);
+    let load = tokio::task::spawn_blocking(move || {
+        let loaded = CoreConfig::load_public_headless()
+            .map_err(|error| Failure::new("policy_unavailable", error, 1))?;
+        let allow_host_exec = loaded.allow_host_exec && !sandbox_all_shell_requested();
+        if host_requested && !allow_host_exec {
+            return Err(Failure::new(
+                "execution_forbidden",
+                "host execution is forbidden by deployment policy",
+                1,
+            ));
+        }
+        let audit = cosh_platform::audit::config::load_audit_settings(None)
+            .map_err(|error| Failure::new("policy_unavailable", error.to_string(), 1))?;
+        let policies = cosh_platform::audit::policy::LoadedPolicy::load_public_headless()
+            .map_err(|error| Failure::new("policy_unavailable", error.to_string(), 1))?;
+        Ok((loaded, allow_host_exec, audit.settings, policies))
+    });
+    let (loaded, allow_host_exec, audit_settings, public_policies) = tokio::select! {
+        biased;
+        _ = cancellation.wait() => return Err(Failure::new("cancelled", "task cancelled", 1)),
+        _ = tokio::time::sleep_until(deadline) => return Err(timeout_failure(false)),
+        result = load => result.map_err(|_| Failure::new("policy_unavailable", "cannot load Headless startup policy", 1))??,
+    };
     let mut config = loaded.config;
     crate::logging::init_logging(&config.logging.effective_level(false));
     config.agent.max_turns = args.max_turns.unwrap_or(12);
-    if crate::needs_auth(&config)
-        || config.resolve_provider().auth_source.as_deref() == Some("ecs_identity")
-    {
-        return Err(Failure::new(
-            "auth_required",
-            "the selected provider needs non-interactive credentials",
-            1,
-        ));
-    }
+    let requires_ecs = crate::needs_auth(&config)
+        || config.resolve_provider().auth_source.as_deref() == Some("ecs_identity");
     let project_root =
         workspace_root(args).map_err(|error| Failure::new("workspace_unavailable", error, 1))?;
     let workspace = if file_tools == PublicFileTools::None && args.exec.is_none() {
@@ -164,12 +211,60 @@ async fn run_task(
     if args.exec == Some(PublicExec::Host) {
         tools.register(Box::new(crate::tool::shell::RunCommandTool));
     }
+    let mut public_runtime = PublicHeadlessRuntime::new(public_policies);
+    if args.output == Some(PublicOutput::Jsonl) {
+        public_runtime = public_runtime.with_progress(stream::Progress::new(deadline));
+    }
+    if !args.skill.is_empty() {
+        let names = args.skill.clone();
+        let system_paths = loaded.skill_system_paths;
+        let load = tokio::task::spawn_blocking(move || {
+            crate::skill::public::load_context(&names, &system_paths)
+        });
+        let context = tokio::select! {
+            biased;
+            _ = cancellation.wait() => return Err(Failure::new("cancelled", "task cancelled", 1)),
+            result = tokio::time::timeout_at(deadline, load) => match result {
+                Ok(Ok(Ok(context))) => context,
+                Ok(Ok(Err(message))) => return Err(Failure::new("skill_unavailable", message, 1)),
+                Ok(Err(_)) => return Err(Failure::new("skill_unavailable", "cannot load selected Skills", 1)),
+                Err(_) => return Err(timeout_failure(false)),
+            },
+        };
+        public_runtime = public_runtime.with_skill_context(context);
+    }
+    let cleanup = public_runtime.cleanup_status();
+    if !args.mcp.is_empty() {
+        let startup = crate::tool::mcp::register_selected_tools(
+            &mut tools,
+            &loaded.mcp.servers,
+            &args.mcp,
+            &project_root,
+            allow_host_exec,
+            &cleanup,
+            mcp_sessions,
+        );
+        let result = tokio::select! {
+            biased;
+            _ = cancellation.wait() => Err(Failure::new("cancelled", "task cancelled", 1)),
+            _ = tokio::time::sleep_until(deadline) => Err(timeout_failure(false)),
+            result = startup => result.map_err(|(code, message)| Failure::new(code, message, 1)),
+        };
+        if let Err(failure) = result {
+            drop(tools);
+            return Err(if cleanup.load(Ordering::SeqCst) {
+                Failure::new("cleanup_failed", "MCP process group cleanup failed", 1)
+            } else {
+                failure
+            });
+        }
+        public_runtime.enable_mcp();
+    }
     let snapshot = RuntimeSnapshot::bootstrap(
         RuntimeGeneration::healthy(0, "public-headless-v1"),
         Arc::new(tools),
     );
     let session_id = uuid::Uuid::new_v4().to_string();
-    let public_runtime = PublicHeadlessRuntime::new(public_policies);
     let extra_params = config.resolve_provider().extra_params;
     let mut engine = CoshCore::new_public_headless(
         config,
@@ -179,66 +274,123 @@ async fn run_task(
         project_root,
         workspace,
         public_runtime,
+        audit_settings,
     );
     engine.extra_params = extra_params;
     let mut reader = BufReader::new(&b""[..]).lines();
     let mut protocol_sink = std::io::sink();
-    let turn = tokio::select! {
-        result = tokio::time::timeout_at(deadline, engine.handle_user_message(&prompt, &mut reader, &mut protocol_sink)) => Some(result),
-        _ = cancellation.wait() => None,
+    let task = async {
+        if requires_ecs {
+            let context = EcsTrialContext {
+                schema_version: 1,
+                shell_session_id: engine.session_id.clone(),
+                intent: TrialIntent::UserInitiated,
+                auto_use_allowed: true,
+            };
+            match trial::prepare(&mut engine, true, Some(context)).await {
+                Ok(trial::Prepared::Trial) => {}
+                Ok(_) => {
+                    return Err(Failure::new(
+                        "auth_required",
+                        "the selected provider needs non-interactive credentials",
+                        1,
+                    ))
+                }
+                Err(code) => return Err(ecs_auth_failure(code)),
+            }
+        }
+        engine
+            .handle_user_message(&prompt, &mut reader, &mut protocol_sink)
+            .await
+            .map_err(|error| {
+                let ecs_failure = engine
+                    .trial_identity_provider
+                    .as_ref()
+                    .and(engine.trial_access.as_ref())
+                    .and_then(|access| access.failure());
+                turn_failure(engine.public_failure_code(), ecs_failure, error)
+            })
     };
-    let failure = match turn {
+    let turn = tokio::select! {
+        biased;
+        _ = cancellation.wait() => None,
+        result = tokio::time::timeout_at(deadline, task) => Some(result),
+    };
+    let result = match turn {
         Some(Ok(Ok(AgentTurnOutcome::Completed))) => {
             if let Some(code) = engine.public_failure_code() {
-                engine.shutdown_extension_runtime().await;
-                return Err(Failure::new(code, "public headless task failed", 1));
+                Err(Failure::new(code, "public headless task failed", 1))
+            } else {
+                Ok(engine
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|message| message.role == "assistant")
+                    .map(|message| message.content.as_text())
+                    .unwrap_or_default())
             }
-            let answer = engine
-                .messages
-                .iter()
-                .rev()
-                .find(|message| message.role == "assistant")
-                .map(|message| message.content.as_text())
-                .unwrap_or_default();
-            engine.shutdown_extension_runtime().await;
-            return Ok(answer);
         }
-        Some(Ok(Ok(AgentTurnOutcome::Cancelled))) => Failure::new("cancelled", "task cancelled", 1),
-        Some(Ok(Ok(AgentTurnOutcome::MaxTurns { limit }))) => Failure::new(
+        Some(Ok(Ok(AgentTurnOutcome::Cancelled))) => {
+            Err(Failure::new("cancelled", "task cancelled", 1))
+        }
+        Some(Ok(Ok(AgentTurnOutcome::MaxTurns { limit }))) => Err(Failure::new(
             "max_turns",
             format!("agent exceeded max turns ({limit})"),
             1,
-        ),
-        Some(Ok(Err(error))) => {
-            let code =
-                engine
-                    .public_failure_code()
-                    .unwrap_or(if crate::auth::is_auth_error(&error) {
-                        "auth_required"
-                    } else {
-                        "provider_error"
-                    });
-            Failure::new(code, error, 1)
-        }
+        )),
+        Some(Ok(Err(failure))) => Err(failure),
         Some(Err(_)) => {
             engine.provider.cancel();
-            timeout_failure(engine.public_cleanup_failed())
+            Err(timeout_failure(engine.public_cleanup_failed()))
         }
         None => {
             engine.provider.cancel();
-            Failure::new(
-                if engine.public_cleanup_failed() {
-                    "cleanup_failed"
-                } else {
-                    "cancelled"
-                },
-                "task cancelled",
-                1,
-            )
+            Err(Failure::new("cancelled", "task cancelled", 1))
         }
     };
+    *stream_writable = engine.public_progress_writable();
     engine.shutdown_extension_runtime().await;
-    Err(failure)
+    drop(engine);
+    if cleanup.load(Ordering::SeqCst) {
+        return Err(Failure::new(
+            "cleanup_failed",
+            "process group cleanup failed",
+            1,
+        ));
+    }
+    result
+}
+
+fn turn_failure(
+    public_code: Option<&'static str>,
+    ecs_failure: Option<ProviderFailure>,
+    error: String,
+) -> Failure {
+    if let Some(failure) = ecs_failure.filter(|failure| {
+        failure.dispatch == DispatchState::NotDispatched
+            && matches!(
+                failure.kind,
+                ProviderFailureKind::Identity
+                    | ProviderFailureKind::PermissionDenied
+                    | ProviderFailureKind::ActivationRequired
+            )
+    }) {
+        return ecs_auth_failure(&failure.code);
+    }
+    let code = public_code.unwrap_or(if crate::auth::is_auth_error(&error) {
+        "auth_required"
+    } else {
+        "provider_error"
+    });
+    Failure::new(code, error, 1)
+}
+
+fn ecs_auth_failure(code: &str) -> Failure {
+    Failure::new(
+        "auth_required",
+        format!("automatic ECS model access is unavailable: {code}"),
+        1,
+    )
 }
 
 fn validate_args(args: &CliArgs) -> Result<(), String> {
@@ -411,6 +563,9 @@ async fn emit_success(
         )
         .await;
     }
+    if output == PublicOutput::Jsonl {
+        return stream::emit_result(None, 0, deadline, cancellation).await;
+    }
     emit_result(
         output,
         PublicResult {
@@ -433,6 +588,9 @@ async fn emit_failure(
     cancellation: &mut Cancellation,
 ) -> i32 {
     let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+    if output == PublicOutput::Jsonl {
+        return stream::emit_result(Some(code), exit_code, deadline, cancellation).await;
+    }
     if output == PublicOutput::Text {
         let bytes = format!("cosh: {code}: {message}\n");
         let _ = output::write(std::io::stderr(), bytes.as_bytes(), deadline, cancellation).await;
@@ -508,6 +666,64 @@ mod tests {
         assert_eq!(failure.code, "runtime_unavailable");
         assert_eq!(failure.exit_code, 1);
         assert!(failure.message.contains("task cancellation"));
+    }
+
+    #[test]
+    fn ecs_admission_failures_require_credentials() {
+        for (code, kind) in [
+            (
+                "Sysom.Identity.PermissionDenied",
+                ProviderFailureKind::PermissionDenied,
+            ),
+            (
+                "Sysom.ServiceNotActivated",
+                ProviderFailureKind::ActivationRequired,
+            ),
+            ("EcsIdentityUnavailable", ProviderFailureKind::Identity),
+            ("trial_preferences_disabled", ProviderFailureKind::Identity),
+        ] {
+            let failure = turn_failure(
+                None,
+                Some(ProviderFailure {
+                    code: code.into(),
+                    kind,
+                    dispatch: DispatchState::NotDispatched,
+                    request_id: None,
+                }),
+                format!("provider_access:{code}"),
+            );
+            assert_eq!(failure.code, "auth_required", "{code}");
+            assert_eq!(failure.exit_code, 1);
+            assert!(failure.message.contains(code));
+        }
+    }
+
+    #[test]
+    fn ecs_model_failures_keep_the_provider_error() {
+        for (code, kind, dispatch) in [
+            (
+                "Sysom.CreditsExhausted",
+                ProviderFailureKind::QuotaExhausted,
+                DispatchState::NotDispatched,
+            ),
+            (
+                "Sysom.Identity.PermissionDenied",
+                ProviderFailureKind::PermissionDenied,
+                DispatchState::Accepted,
+            ),
+        ] {
+            let failure = turn_failure(
+                None,
+                Some(ProviderFailure {
+                    code: code.into(),
+                    kind,
+                    dispatch,
+                    request_id: None,
+                }),
+                format!("provider_access:{code}"),
+            );
+            assert_eq!(failure.code, "provider_error", "{code}");
+        }
     }
 
     #[test]

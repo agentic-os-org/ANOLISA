@@ -50,6 +50,18 @@ remain available for read-only mappings.
 | `qoder-sdk` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | ✓ | ✓ | × | × |
 | `qwenpaw` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | × | ✓ | ✓ | × |
 | `sdk` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | ✓ | ✓ | ✓ | ✓ |
+
+> `claude-resident-approvals` (Python 0.2.88 / CLI 2.1.161) · `bash` · `permission.request / ask`, `tool.before / ask`
+
+> `hermes-gateway-approvals` (0.23.1) · `terminal` · `permission.request / ask`, `tool.before / ask`
+
+> `openclaw-exec-approvals` (2026.9.6) · `exec` · `tool.before / ask`
+
+> `qoder-bash-approvals` (SDK 1.0.56 / Worker 1.1.78) · `bash` · `permission.request / ask`, `tool.before / ask`
+
+> `deepseek-cordis-approvals` (0.2.1-rc.5) · `bash` · `permission.request / ask`, `tool.before / ask`
+
+> `codex-gateway-approvals` (0.166.0) · `exec_command, apply_patch` · `permission.request / ask`, `tool.before / ask`
 <!-- aw-regression-matrix:end -->
 `tool.before` can observe or block; `tool.after` can observe or replace results through a structured Provider. Boolean scripts and native commands cannot request result replacement.
 Configuration can [select steps by tool](configuration.md#select-tools-for-a-hook-step); native permissions and denial retain precedence.
@@ -133,11 +145,11 @@ records the outcome of the policy step separately from the native result.
 
 | Entry | Lifecycle boundary |
 | --- | --- |
-| Qoder CLI | Ordinary managed launches use native `SessionStart` and `SessionEnd`. The pinned Stop payload lacks a turn ID. Startup attachment and reloadable mode use their existing readiness and drain protocol. |
+| Qoder CLI | Ordinary managed launches and pre-installed `aw instance setup` hooks deliver native `SessionStart` and `SessionEnd` observations. Pre-installed hooks require a service that advertises session hook support. Restart an older service with the matching AW build before starting Qoder. The pinned Stop payload lacks a turn ID. Explicit `aw run --reloadable` and running TUI attachment use these boundaries for readiness and cleanup. |
 | Qoder SDK | Ordinary managed Queries observe native session start and end. The application-owned public-Hook bridge observes session starts. The restricted reloadable and final-result profiles exclude these routes. |
 | Claude SDK | Python foreground and resident factories check the native `Stop` callback for an active SDK turn. A block asks Claude to continue with the Provider's reason. The SDK `init` message and confirmed disconnect supply session boundaries when the consumer receives the native session ID. These entries cover the Python SDK profile. Repeated Stop deliveries with the same native control request ID share the turn’s decision. A new request ID, including a follow-up after a veto, runs the policy again. |
 | QwenPaw and AgentScope | Ordinary replies observe the native `ReplyEndEvent`, including interruption and iteration limits. A resumed reply uses the native reply ID. Both adapters also observe the first admitted `on_reply` for each distinct native session ID. |
-| Hermes | Ordinary local chat uses `on_session_start`, the turn-aware form of `on_session_end`, and `on_session_finalize`. SDK Gateway workers require `plugins.hook_callback_timeout: 0` to observe `on_session_start` on protected turns. Managed Gateway attachment and reloadable mode retain their tool boundaries. |
+| Hermes | Managed chat, dedicated native Gateways and SDK Gateways observe `session.start` on `on_session_start`, `turn.stop` on `on_session_end` with a turn ID, and `session.end` on `on_session_finalize`. A dedicated native Gateway selects lifecycle events at startup. Idle policy updates can change their observer steps. Reloadable local chat retains its tool and input boundaries. SDK session-start observation requires `plugins.hook_callback_timeout: 0`. |
 | Pi | Factory creation and disposal report the session. The native Agent's `turn_end` reports the model's stop reason, including errors and cancellation. |
 | OpenClaw | Verified bundle, ordinary Gateway. Native session hooks report start and end. The initial `before_agent_finalize` observes a stop request with a turn or run ID. |
 | Codex | Trusted commands observe `SessionStart` and the initial `Stop`. Codex 0.163.0 and 0.166.0 also report native `SessionEnd` for `exec --ephemeral`. Set `session.end.budget_ms` to 1–1000 ms to fit Codex’s three-second shutdown limit. Enable the desired events, run `aw connect` and review the new native Hook definitions. |
@@ -182,7 +194,7 @@ Public Provider Hook status; see the matrix above for effects supported by each 
 | `input.submit` | All ten adapters support observe and block on their documented text entry points. OpenClaw requires the verified 2026.9.6 foreground Gateway. |
 | `tool.before` | Implemented |
 | `tool.after` | Implemented |
-| `permission.request` | Planned |
+| `permission.request` | Available on the interactive profiles listed above |
 | `compact.before` | Planned |
 | `compact.after` | Planned |
 | `subagent.start` | Planned |

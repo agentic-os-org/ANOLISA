@@ -42,13 +42,92 @@ for Gateway-backed chat, wait for `AW hermes Gateway callbacks active` before
 | Budget | At most 55000 ms per event, within the native callback deadline |
 
 Other native callbacks may still run after before denial; after can observe failed or blocked attempts.
-Forced plugin reload during an AW-bound Gateway turn or in-process tool execution is rejected. A committed context compaction keeps the same AW binding for later tools in that turn. Empty policy still requires plugin installation and registers zero tool callbacks.
+Forced plugin reload during an AW-bound Gateway turn or in-process tool execution is rejected. A committed context compaction keeps the same AW binding for later tools in that turn. An empty policy still requires the plugin and runs zero AW tool steps.
 The Gateway creates a binding when it claims an admitted turn and releases it when native execution returns, including automatic unknown settlement. A manually resolved unknown admission releases its binding at the next claim or retirement. On CLI exit, AW waits for queued, started and unknown admissions to settle and for the session to close before releasing its launch files and service instance. If a signal or drain failure prevents retirement, AW reports the retained instance and launch directory. Keep the AW service and Hermes Gateway available while resolving the admissions; the private `hermes-sessions.json` in that directory lists sessions requiring reconciliation. A forced process kill cannot complete the handshake.
 For `0.23.1`, restart an already running Gateway after connecting or upgrading the plugin.
 The CLI refuses to submit a turn if its Gateway cannot confirm the AW session binding.
-The Gateway checks that its four bridge callbacks are active in the native Hook registry
+The Gateway checks that its seven bridge callbacks for tools, compaction and session lifecycle are active in the native Hook registry
 before confirming, including when the policy has zero tool steps.
 For the pinned 0.23.1 revision, `tool.after` with `on_error: withhold_result` checks the final result before Hermes commits it to history. A failed strict check supplies `AW result withheld` to the model. The application-owned API also supports [Hermes SDK attachment](../deployment/python-sdk.md#hermes-gateway-workers).
+
+## Observe a Gateway conversation
+
+Hermes 0.23.1 runs managed CLI conversations in its Gateway worker. The managed
+CLI, dedicated native Gateway and SDK Gateway support three observation events.
+
+| AW event | Hermes callback | When the observer runs |
+| --- | --- | --- |
+| `session.start` | `on_session_start` | The first protected session start, including a turn without tools. A model switch that rebuilds the prompt keeps the same session. |
+| `turn.stop` | `on_session_end` | A turn finishes with a native turn ID and exit reason. |
+| `session.end` | `on_session_finalize` | Hermes finalizes the conversation, for example after the last viewer closes it and pending turns settle. |
+
+For a dedicated native Gateway, enable the desired lifecycle events at startup.
+A workspace Scope reads the current policy for those events, including updated
+observer steps. Finalization can happen after the turn Scope closes. The plugin
+then opens a short-lived Scope in the recorded session workspace for the close
+callback. A managed CLI waits for a pending session-end observer to finish before
+retiring its launch binding. If the retirement deadline expires, AW retains the
+binding and launch files for cleanup.
+
+For an SDK Gateway, compile the `hermes-installed-native-hooks` descriptor.
+Set `plugins.hook_callback_timeout: 0` when observing session start so the
+first callback can wait for PID attachment. Supply a protected Hermes source
+tree and a separate dependency environment for SDK source verification. With a
+positive timeout, a resident `turn.stop` policy must fit the registered callback
+window. Allow the attach wait plus 5 seconds for Task preparation, then the
+configured event budget plus 5 seconds per observer. Each `tool.before` step
+has its own native timeout and must leave 5 seconds for cleanup. AW rejects an oversized
+update before activation. Restart the SDK worker after changing the native timeout.
+
+## Single-use terminal approvals
+
+A dedicated in-process Hermes 0.23.1 Gateway can present the local foreground
+`terminal` call to its application. The frozen source revision is
+`3b421578588243f920886e6fe79a6faa87ea026e`. Install the native hooks and the
+Python SDK as described above, then compile the presenter profile.
+
+```sh
+aw config descriptor --config /absolute/aw.yaml --agent hermes \
+  --profile hermes-gateway-approvals > /absolute/hermes-descriptor.json
+```
+
+Select `native:hermes:terminal` in the event or approval step's tool selectors.
+For a native dangerous-command prompt, enable `permission.request` with
+`steps: []` and use Hermes' built-in approval transport. For a separate policy
+prompt, enable `tool.before` with a Provider step declaring `ask` and
+`on_error: block`. Set `approval_timeout_ms` on each event. A finite Hermes
+`plugins.hook_callback_timeout` must cover the before-event budget, one approval
+window per asking step, and five seconds for callback settlement. For native requests,
+Hermes `approvals.timeout` in seconds must cover the `permission.request` budget,
+its approval window and five seconds for settlement. Admission checks both limits.
+
+Install the presenter on the Gateway loop before publishing the application API.
+The application's `confirm_terminal` displays the complete request and returns
+`allow_once`, `reject_once` or `cancelled`. Use its cancellation event to close
+a withdrawn prompt.
+
+```python
+from aw_sdk.hermes import listen
+
+control = listen(runner, config_file="/absolute/aw.yaml",
+                 descriptor_file="/absolute/hermes-descriptor.json",
+                 on_approval_requested=confirm_terminal)
+```
+
+The presenter receives the model's original argument text in
+`toolCall.rawInputJson`, the native tool-call ID, the effective absolute
+directory and the reason. Display the raw text or decode it with
+`json.loads(raw, parse_float=Decimal)`. The bridge checks that Hermes will
+execute the displayed values. The integer `9007199254740993`, the decimal
+`1000.5` and Unicode keys survive this check. Hermes parses
+`1.0000000000000001` as `1.0`, so the bridge blocks that call before display
+and execution. Duplicate keys and unverified working directories also block.
+
+One native reply resolves one pending request ID. Rejection, cancellation,
+expiry and native denial prevent execution. A second identical command needs
+its own decision. Background and remote terminals are outside this profile.
+Unattended `aw run` rejects a policy requiring `ask` at admission. Hermes
+retains `post_permission: false` for terminal input replacement.
 
 ## Run a native Gateway with background attachment
 
@@ -58,6 +137,10 @@ configuration for the service and plugin. Keep the target's local `chat --cli`
 argv for Adapter selection and configure the tool events. This entrypoint
 requires `gateway.multiplex_profiles: false`, in-process tools and
 `plugins.hook_callback_timeout` of at least 60 seconds or zero (unlimited).
+When startup enables `session.start` or `turn.stop`, a positive timeout must also
+cover `AW_HERMES_GATEWAY_WAIT_MS` in addition to those 60 seconds. For example,
+the default 3-second attach wait requires at least 63 seconds. Hermes runs
+session finalization synchronously.
 The plugin uses the Gateway's launch profile. Each turn that calls tools
 opens an AW Scope in the session's working directory and inherits the
 Gateway's active policy. Idle updates apply to subsequent turns in every

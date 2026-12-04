@@ -155,6 +155,11 @@ fn sdk_application_admits_the_selected_mcp_tool_policy() {
         let profiles = aw_config::instrumentation::profiles("sdk", agent).unwrap();
         let source = instrumentation::source(&profiles, "sdk").unwrap().unwrap();
         let caps = instrumentation::capabilities(&source);
+        let mut offered = serde_json::to_value(&source).unwrap();
+        offered["hooks"]["tool.before"]["effects"] =
+            json!(["observe", "block", "ask", "replace_input"]);
+        let interactive = super::SourceCapability::from_value(offered).unwrap();
+        assert!(!instrumentation::capabilities(&interactive).post_permission);
         enable_event(
             &mut doc,
             "tool.before",

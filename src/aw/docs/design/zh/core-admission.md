@@ -152,8 +152,11 @@ Profile 纯函数编译为 `python` 或 `js` 类型的 `SourceCapability`，供�
   `source_capability` 对 `effects` 与 `failure_actions` 取交集，仅当该事件的全部目标均为
   `control` 时才保留 `HookAuthority::Control`；否则降级为 `HookAuthority::Observe`
   并丢弃控制类效果与失败动作。只有所有被包装路径都能执行的效果，Source 才可宣称。
-- **自定义接点指纹约束**：`builtin` Profile 可省略 `code_sha256`，但 `origin: "custom"`
-  Profile 的每个目标都必须提供 64 位小写十六进制 SHA-256 `code_sha256` 指纹。
+- 自定义 Profile 的每个目标都需要 `code_sha256`，内置 Profile 的目标可省略该字段。可以填写整个包版本范围共用的
+  64 位小写十六进制 SHA-256，也可以用对象将 1–32 个确切包版本分别映射到摘要。
+  版本键由一至四段数字组成，以点分隔，最长 128 个字符。安装版本须满足
+  `package.versions`，并按原始版本字符串匹配每个目标的指纹表。版本未列入表时返回
+  `source_probe_package_mismatch`，方法摘要不符时返回 `source_probe_fingerprint_mismatch`。
 - **JS 包版本绑定**：JS 目标的 `module` 必须等于声明的 `package.name`，或为该包内的
   子路径，使版本范围对应目标所属的包。
 - **最终结果候选映射**：声明 `security.violation` 的目标必须提供 `output` 字段绑定，

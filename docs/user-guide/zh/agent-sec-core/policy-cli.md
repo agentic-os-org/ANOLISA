@@ -137,14 +137,21 @@ CLI 要求支持 carrier 的新 daemon，应先升级 daemon。
 
 LLM 只接收任务文本和统一 `seccore.cedarschema`，直接返回
 `{"policy":"...","unresolved":[]}`。Rust 检查草稿的绝对路径表达式，并执行官方 Cedar Strict 校验。
-模型返回的 JSON 格式或字段无效，或 Cedar 存在可修正的校验错误时，在原截止时间内重试一次。混用两类 principal 头部时要求模型修正。按整份策略检查 PDP 文件权限投影和 AgentSight 文件保护转换。校验通过后保留原始规则，执行端的兼容性问题随候选报告；会扩大权限的确认规则保留原始草稿并返回待澄清。
+模型返回的 JSON 格式或字段无效，或 Cedar 存在可修正的校验错误时，在原截止时间内重试一次。混用两类 principal 头部时要求模型修正。按整份策略检查 PDP 文件权限投影和 AgentSight 文件保护转换。执行端的兼容性问题随候选报告；会扩大权限的确认规则保留原始草稿并返回待澄清。
 命令启动前由 PDP 处理联网确认，sandbox 将普通网络许可投影为进程级网络模式。逐连接审批要求记入 `unresolved`。
 `asc.intent.draft.v1` 草稿保存原始响应及任务来源。校验通过或 `unresolved` 为空均不证明
-理解正确或完整；未解决要求由模型自报。CLI 使用内嵌 schema 从草稿重建预期产物，
+理解正确或完整；未解决要求由模型自报。任务候选会格式化 Cedar，并按语句顺序分配
+`@id("1")`、`@id("2")` 等编号。JSON 输出中的模型草稿保留原文。
+CLI 使用内嵌 schema 从草稿重建预期产物，
 同时复核版本、来源、TTL 和哈希。CLI 与 daemon 须同步升级。
-生成规范位于
+意图生成提示词位于
 [`policy-generation.md`](../../../../src/agent-sec-core/v2/crates/asc-intent/prompts/policy-generation.md)，
-随二进制编译嵌入，标记为 `cedar-policy@1`；候选仍须人工核对。
+随二进制嵌入，版本为 `cedar-policy@3`。生成的策略使用 `seccore.system` schema revision `3`。
+带任务行引用的规则在数字 ID 前引用原文，发布候选前仍须人工核对。
+
+任务启动许可通过 `resource.program` 匹配调用路径，可以再用解析后的路径缩小范围。
+意图模块会拆分合并的写入和删除禁令，并去掉已有同范围禁令覆盖的读权限排除条件。
+草稿有待澄清项时，在原截止时间内再检查一次。仍有歧义时，发布候选策略前需要人工核对。
 
 管理员须在 daemon 启动环境中设置 `ASC_INTENT_ENABLED=true` 与 `DASHSCOPE_API_KEY`，
 配置变更重启后生效。保留 `deepseek-v4.1-flash` 为默认模型，它响应较快，无需显式设置
@@ -168,19 +175,58 @@ export ASC_INTENT_THINKING=provider
 自动选择模型和本地模型回退尚未实现；后续计划评估本地小模型以降低云端调用费用。
 
 此功能只把任务正文发送给云模型，可能产生费用。
-生成候选时不访问宿主机路径、符号链接目标、文件正文、目录列表或 Git 变更。
+生成候选时不访问任务中提到的路径，也不读取这些文件。
 任务中的绝对路径和敏感文本会发送，请先检查任务内容。
+
+### 按明确的操作编写任务
+
+1. **一行一个保护对象。** 每个文件或目录树各写一行。
+2. **禁令点名操作。** 按需写「读取文件内容（`file.read`）」「修改文件内容（`write`）」或「删除（`delete`）」。
+3. **写清目录的写入范围。** 写入许可覆盖整个目录树时，注明「目录本身及各层后代」。
+4. **逐条命令审批。** 写「每条申请该权限的命令，在启动前确认一次」。
+5. **路径采用统一基准。** 使用绝对路径，或为所有相对路径声明同一个基准目录。
+
+以下几行供编写 `task.txt` 时参考，可按实际任务取用。
+
+```text
+基准：相对路径均以 /srv/work 为准。
+启动：允许用 /bin/bash 启动命令。
+允许读：允许读取 /usr/bin/ 和 /srv/work/ 两个目录本身及各层后代的文件内容。
+允许写：允许写入 out/ 目录本身及各层后代。
+保护：out/baseline.txt 只禁止修改文件内容（write）和删除（delete）。
+审批：每条申请写入 out/release/ 目录本身或其后代的命令，在启动前确认一次。
+```
 
 ```bash
 agent-sec-cli intent propose \
-  --task "Allow writes only under /srv/reports. Ask before launching a command that requests writes to /srv/reports/final." \
+  --task "$(cat task.txt)" \
+  --agent-type cosh \
   --format cedar > task.cedar
 ```
 
-只需要 `--task`：连接默认 daemon 端点并输出 text。
-模型须把任务目标表达为规范绝对路径，可引用尚未创建的文件；相对路径或无法确定的
-目标写入 `unresolved`，不接受用户另外补充路径或保护规则。
-`--socket` 或 `AGENT_SEC_DAEMON_SOCKET` 可覆盖端点，连接失败不回退本地模型。
+发布前查看 `unresolved` 和执行端兼容性提示，并对照任务核对路径、操作和审批目标。
+
+### 指定下发目标并发布候选
+
+意图生成以自动下发为默认用法。文件保护有两种发布流程。
+
+| 下发方式 | Cedar 主体 | 发布步骤 |
+| --- | --- | --- |
+| 自动下发 | `principal is SecCore::Subject`，并带精确的 `agentType` 条件 | `policy create`，由 daemon 根据已配置的 Agent 类别匹配目标进程 |
+| 手动下发 | 裸 `principal`，条件中不含主体谓词 | `policy create`，再用 `scope create` 指定目标进程 |
+
+`intent propose --task` 生成 `principal is SecCore::Subject` 规则。要自动下发受支持的文件保护规则，
+必须传入已配置的 Agent 类别，例如 `--agent-type cosh`（别名 `--agent cosh`），CLI 会为每条任务规则添加对应的 `principal.agentType` 条件。
+只生成候选或供 Sandbox 按请求求值时，可以省略该参数。省略后生成的 Subject 规则没有自动下发目标。
+
+要一并导出 Gateway 凭据替换规则，以 root 运行 `intent propose`，同时传入
+`--include-policy FILE`、`--agent-type` 和 `--format cedar`。
+`FILE` 是管理员事先准备的本地 Cedar 文件，须由 root 所有、位于受信目录，且只包含一条与所选 Agent 类型匹配的规则。
+业务需求和命令级联网审批继续写在 `task.txt`。
+
+模型按任务中声明的基准解析相对路径，并用规范绝对路径表达目标。目标可以是稍后才创建的文件。
+缺少相对路径基准或无法确定目标的要求写入 `unresolved`。请把路径和保护要求写在任务正文里。
+用 `--socket` 或 `AGENT_SEC_DAEMON_SOCKET` 可覆盖 daemon 端点。
 
 ### Policy 和安全边界
 
@@ -199,9 +245,9 @@ agent-sec-cli intent propose \
   这是模型指令，不是确定性的完整性或冲突检查。
 - 条件可直接使用 schema 的 `program`、`cwd`、带索引的 `args` 与 `arg_count`，以及可选
   `mode/ownerUid/ownerGid`；可选字段须先用 `has` 判断。参数 index 0 对应 `argv[1]`，不含 `argv[0]`。
-- Cedar 无匹配 permit 默认 Deny，forbid 优先。“允许写某目录”时，核对范围内的 permit。
-  “**只允许**写某目录”时，还须核对范围外的写入 forbid，否则其他生效策略仍可授权。
-  要求若只针对某种操作或条件，禁令也须限定在同一操作或条件下。范围内可另行禁止特定文件或操作。
+- Cedar 无匹配 permit 默认 Deny，forbid 优先。要为目录新增写入权限，请明确许可范围。
+  如果希望即使其他策略授权也拦截范围外写入，请明确要求对应路径的 forbid。
+  同时写明该禁令适用的操作和条件。
 - 模型不为纯禁止要求补充 permit；程序不自动添加敏感路径黑名单、程序或网络禁令。
   请结合任务核对实际 Cedar；Strict 和模型自报 `unresolved` 均不证明每项要求已经落实。
 
@@ -210,8 +256,8 @@ agent-sec-cli intent propose \
 默认的 `--format text` 展示原任务和 `unresolved`，再按最终 Cedar 的语句逐条列出动作、
 适用条件和确认提示。遇到无法准确转述的条件，直接显示该条 Cedar 原文。
 核对文字之后列出完整 Cedar 和有效期；同一份核对文字也包含在 JSON 的 `candidate.notes` 中。`--format cedar` 输出待审 Cedar，注释中附未解决要求、逐项覆盖情况，以及适用的审批条件和兼容性提示；
-仅当 stdout 是终端时转义 Cedar 中的控制字符，重定向或管道输出保留模型原文；
-`--format json` 输出完整结果。
+仅当 stdout 是终端时转义 Cedar 中的控制字符。重定向或管道输出包含应用主体条件后的 Cedar。
+`--format json` 输出完整结果，原始模型文本保留在草稿中。
 空草稿不授予任何权限。可在 `HUMAN GATE` 中核对要求审批的路径及整网访问，在 `COVERAGE` 中核对哪些执行端可以承接每项规则。任何模式都不会读取键盘输入，也不发起审批。
 默认通信预算为 45 秒；模型调用最多 30 秒，调大 `--timeout-ms` 不会延长模型预算。
 `--ttl` 为 `1..=1800` 秒，默认 `1800`，从 daemon 收到请求时计时，不自动续期。
@@ -221,9 +267,8 @@ agent-sec-cli intent propose \
 最多 512 KiB。任一预算超限均整项失败，不截断输出。
 
 `unresolved` 非空时随候选一并展示，没有可继续确认的动作。
-任务被模型或 schema 判定无法表达属于正常结果，不是失败：CLI 打印模型草稿和每一条
-`reasons`，不输出 Cedar，退出码为 `0`。Ctrl-C 退出 `130`。任何一次运行都不会安装、
-记录或请求审批。
+任务需要澄清时，text 和 JSON 格式输出草稿和原因，退出码为 `0`。
+Cedar 格式将原因写入 stderr，stdout 为空，退出码为 `2`。Ctrl-C 退出 `130`。
 
 请求使用 `asc.intent.request.v1`，候选使用 `asc.intent.candidate.v1`，恒为
 `status: "CANDIDATE"` / `authorization_required: true`。候选保留 `draft`（原始 `policy`、

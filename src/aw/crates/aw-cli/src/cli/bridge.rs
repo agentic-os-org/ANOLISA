@@ -115,6 +115,30 @@ pub(super) fn invoke_bound(binding: HookBinding, bytes: Vec<u8>) -> Result<Exit>
         },
         deadline,
     )?;
+    // Only pre-installed Qoder hooks hold a registration across both session boundaries.
+    if binding.adapter == "qoder" && binding.registration.is_some() {
+        let event = match native["hook_event_name"].as_str() {
+            Some("SessionStart") => Some("session.start"),
+            Some("SessionEnd") => Some("session.end"),
+            _ => None,
+        };
+        if let Some(event) = event {
+            return match super::dispatch::invoke_bound(
+                aw_adapter::select("qoder")?,
+                binding,
+                event,
+                bytes,
+                Instant::now() + Duration::from_secs(59),
+            ) {
+                Ok(output) => super::hook::emit(output),
+                Err(error) if event == "session.end" => Err(error),
+                Err(error) => {
+                    eprintln!("AW session observation failed: {error}");
+                    Ok(Exit::Code(0))
+                }
+            };
+        }
+    }
     if binding.adapter == "qoder" && native["hook_event_name"] == "UserPromptSubmit" {
         let id = binding.binding.instance_id.clone();
         let output = super::dispatch::invoke_bound(

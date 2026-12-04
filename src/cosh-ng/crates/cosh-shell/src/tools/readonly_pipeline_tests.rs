@@ -1,10 +1,13 @@
-// Lib-only regressions for the readonly-pipeline option-operand guards:
+// Lib-only regressions for the readonly-pipeline option-operand guards,
+// the trusted-dirs stage pinning, and the ps-stage broker gating:
 // `library_tests!` expands to nothing in the bin target (src/main.rs), so
 // these tests never enter the exact lib/bin overlap count, mirroring
 // `command_risk_tests.rs`. Keeping them in a dedicated `_tests.rs` module
 // also leaves `readonly_pipeline.rs` under the 700-line large-file gate.
 library_tests! {
-    use super::readonly_pipeline::validate_readonly_pipeline;
+    use super::readonly_pipeline::{
+        run_readonly_pipeline, validate_readonly_pipeline, ReadonlyPipelineConfig,
+    };
 
     // Options that take a path or program operand inline (`--output=PATH`,
     // `-oPATH`) or in the next token (`-f FILE`) are invisible to the
@@ -67,13 +70,31 @@ library_tests! {
             "ps aux | grep --exclude-fr /etc/passwd root",
             "ps aux | grep --include-from=/etc/passwd root",
             "ps aux | grep --include-f=/etc/passwd root",
-            "ps aux | rg --ignore-file=/etc/passwd root",
-            "ps aux | rg --ignore-file /etc/passwd root",
-            "ps aux | rg --ignore-f=/etc/passwd root",
         ] {
             assert!(
                 validate_readonly_pipeline(command).is_err(),
                 "{command} should be rejected"
+            );
+        }
+        // The rg entries must be rejected by the option rules
+        // themselves, never incidentally by the trusted-dirs narrowing
+        // of #5784: on a host whose rg is PATH-only, a regressed option
+        // check would leave these commands to the
+        // program-not-in-trusted-dirs gate, and the reason assertion
+        // below would catch exactly that.
+        for command in [
+            "ps aux | rg --ignore-file=/etc/passwd root",
+            "ps aux | rg --ignore-file /etc/passwd root",
+            "ps aux | rg --ignore-f=/etc/passwd root",
+        ] {
+            let reason = match validate_readonly_pipeline(command) {
+                Err(err) => err.reason,
+                Ok(_) => panic!("{command} should be rejected"),
+            };
+            assert_ne!(
+                reason,
+                "program-not-in-trusted-dirs",
+                "{command}: rejected by the trusted-dirs narrowing, not the option rules"
             );
         }
     }
@@ -132,14 +153,30 @@ library_tests! {
             "ps aux | grep -nf /etc/passwd",
             "ps aux | grep -qf /etc/passwd",
             "ps aux | grep -e root -f/etc/passwd",
+        ] {
+            assert!(
+                validate_readonly_pipeline(command).is_err(),
+                "{command} should be rejected"
+            );
+        }
+        // Same guard as the pattern-file spellings above: the rg
+        // entries must be rejected for the operand-option reason
+        // itself, so a regressed option check cannot hide behind the
+        // #5784 trusted-dirs narrowing on PATH-only-rg hosts.
+        for command in [
             "ps aux | rg -f /etc/passwd",
             "ps aux | rg --file /etc/passwd",
             "ps aux | rg --pre=/tmp/preprocess.sh root",
             "ps aux | rg --hostname-bin=/tmp/resolve.sh root",
         ] {
-            assert!(
-                validate_readonly_pipeline(command).is_err(),
-                "{command} should be rejected"
+            let reason = match validate_readonly_pipeline(command) {
+                Err(err) => err.reason,
+                Ok(_) => panic!("{command} should be rejected"),
+            };
+            assert_ne!(
+                reason,
+                "program-not-in-trusted-dirs",
+                "{command}: rejected by the trusted-dirs narrowing, not the option rules"
             );
         }
     }
@@ -154,10 +191,159 @@ library_tests! {
             "ps aux | grep -m5 root",
             "ps aux | grep -dskip root",
             "ps aux | grep --color=auto root",
+        ] {
+            assert!(
+                validate_readonly_pipeline(command).is_ok(),
+                "{command} should stay allowed"
+            );
+        }
+        // The rg entries assert the #5784 narrowing instead of plain
+        // allow: rg is allowlisted by name, but the pipeline only
+        // auto-allows an rg that resolves from the trusted system
+        // directories — a PATH-only rg (a cargo install, /usr/local/bin)
+        // falls to the AskUser route. The expected verdict therefore
+        // tracks where this host's rg resolves, so the test stays
+        // deterministic on both kinds of machine (grep needs no such
+        // split: it resolves from a trusted directory everywhere).
+        let rg_trusted =
+            super::readonly_compound::resolve_trusted_executable("rg").is_some();
+        for command in [
             "ps aux | rg root",
             "ps aux | rg -i root",
             "ps aux | rg --pretty root",
             "ps aux | rg --heading root",
+        ] {
+            let verdict = validate_readonly_pipeline(command);
+            if rg_trusted {
+                assert!(
+                    verdict.is_ok(),
+                    "{command} should stay allowed when rg resolves from a trusted directory"
+                );
+            } else {
+                match verdict {
+                    Err(err) => assert_eq!(
+                        err.reason,
+                        "program-not-in-trusted-dirs",
+                        "{command}: {err:?}"
+                    ),
+                    Ok(_) => panic!(
+                        "{command} must fall to the approval route when rg is PATH-only"
+                    ),
+                }
+            }
+        }
+    }
+
+    // Ordinary diagnostic pipelines keep the auto-allow route: every
+    // stage program resolves from the trusted system directories, so
+    // the trusted-dirs requirement narrows only PATH-only programs.
+    #[test]
+    fn readonly_pipeline_keeps_trusted_programs_auto_allowable() {
+        let plan = validate_readonly_pipeline("df -h | grep -v Filesystem | sort | head -1")
+            .expect("trusted programs stay auto-allowable");
+        let programs: Vec<&str> = plan
+            .stages
+            .iter()
+            .map(|stage| {
+                stage
+                    .program
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .expect("program file name")
+            })
+            .collect();
+        assert_eq!(programs, ["df", "grep", "sort", "head"]);
+        assert!(plan.stages.iter().all(|stage| stage.program.is_absolute()));
+    }
+
+    // A user-writable directory prepended to PATH (~/.local/bin, an
+    // npm global bin dir) must not be able to shadow an allowlisted
+    // pipeline program: the validator resolves stage programs from
+    // the trusted system directories only, and the executor spawns
+    // that resolved path — the contract the compound executor already
+    // pins. Against the pre-fix executor (spawning the bare `argv[0]`
+    // name through a PATH lookup) this test observes the shadow
+    // binary's marker in the captured output.
+    //
+    // The PATH mutation is process-global, so it is serialized with
+    // every other PATH-mutating test through the project-level lock in
+    // tools::test_support and restored by an RAII guard: a mid-test
+    // panic must not leak the shadowed PATH into every later test that
+    // spawns children.
+    #[cfg(unix)]
+    #[test]
+    fn readonly_pipeline_executor_ignores_path_shadowing() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+
+        let _restore = super::test_support::path_env_guard();
+
+        let shadow_dir = tempfile::tempdir().expect("shadow dir");
+        let fake_head = shadow_dir.path().join("head");
+        let mut script = std::fs::File::create(&fake_head).expect("create fake head");
+        writeln!(script, "#!/bin/sh").expect("write fake head");
+        writeln!(script, "echo PATH_SHADOW_MARKER").expect("write fake head");
+        drop(script);
+        std::fs::set_permissions(&fake_head, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake head");
+
+        let original_path = std::env::var_os("PATH").expect("PATH is set");
+        let shadowed_path = std::env::join_paths(
+            std::iter::once(shadow_dir.path().to_path_buf())
+                .chain(std::env::split_paths(&original_path)),
+        )
+        .expect("build shadowed PATH");
+        std::env::set_var("PATH", &shadowed_path);
+        let output = run_readonly_pipeline(
+            "ps aux | head -1",
+            &ReadonlyPipelineConfig {
+                output_limit_bytes: 4096,
+                ..ReadonlyPipelineConfig::default()
+            },
+        );
+        std::env::set_var("PATH", &original_path);
+
+        let output = output.expect("trusted-dirs programs keep the auto-allow route");
+        assert!(
+            !output.stdout.contains("PATH_SHADOW_MARKER"),
+            "PATH shadow binary executed instead of the validated one: {}",
+            output.stdout
+        );
+        assert!(!output.stdout.trim().is_empty());
+        assert_eq!(output.exit_code, Some(0));
+    }
+
+    // procps' BSD `e` modifier appends the target process's environment
+    // to the command column: an auto-approved `ps auxe | head` stage reads
+    // /proc/<pid>/environ of the shell's own process and prints every
+    // exported secret into the captured output. The compound/broker paths
+    // already reject these forms via `is_readonly_ps`; the pipeline stage
+    // shares that predicate instead of accepting any ps argument.
+    // Verified on procps-ng 4.0.2: `ps auxe` shows the environment,
+    // `ps aux` does not.
+    #[test]
+    fn readonly_pipeline_rejects_ps_environment_flags() {
+        for command in [
+            "ps auxe | head -5",
+            "ps auxeww | head -5",
+            "ps e | head -1",
+            "ps eww | head -1",
+            "ps eaux | head -1",
+        ] {
+            assert!(
+                validate_readonly_pipeline(command).is_err(),
+                "{command} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn readonly_pipeline_keeps_broker_safe_ps_diagnostics() {
+        for command in [
+            "ps aux | head -5",
+            "ps -ef | head -1",
+            "ps -e -o pid,command | head -3",
+            "ps -Ao pid,pcpu,comm -r | head -5",
         ] {
             assert!(
                 validate_readonly_pipeline(command).is_ok(),

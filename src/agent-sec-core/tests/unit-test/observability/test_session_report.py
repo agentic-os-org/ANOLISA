@@ -69,6 +69,41 @@ class TestBuildSessionReport:
         assert rpt.turn_count == 3
         assert rpt.security_hint == "security-events DB not found"
 
+    def test_malformed_metrics_are_ignored_without_crashing(self):
+        reader = MagicMock()
+        reader.list_sessions.return_value = [_fake_session()]
+        reader.list_runs.return_value = [_fake_run()]
+        broken = MagicMock()
+        broken.hook = "before_tool_call"
+        broken.metrics_json = "{not json"
+        reader.list_events.return_value = [
+            _fake_event("after_llm_call", []),
+            _fake_event(
+                "after_llm_call",
+                {
+                    "request_payload_bytes": "not-a-number",
+                    "response_stream_bytes": None,
+                },
+            ),
+            _fake_event(
+                "after_llm_call",
+                {"request_payload_bytes": -10, "response_stream_bytes": True},
+            ),
+            _fake_event(
+                "after_llm_call",
+                {"request_payload_bytes": 1000, "response_stream_bytes": "200"},
+            ),
+            _fake_event("before_tool_call", {"tool_name": ["not", "text"]}),
+            _fake_event("before_tool_call", {"tool_name": ""}),
+            broken,
+        ]
+        rpt = build_session_report("sess-1", reader)
+        assert rpt is not None
+        assert rpt.llm_calls == 4
+        assert rpt.request_bytes == 1000
+        assert rpt.response_bytes == 200
+        assert rpt.tool_breakdown == {"unknown": 3}
+
     def test_security_verdicts(self):
         reader = MagicMock()
         reader.list_sessions.return_value = [_fake_session()]

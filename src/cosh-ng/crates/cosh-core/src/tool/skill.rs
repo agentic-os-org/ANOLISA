@@ -105,16 +105,10 @@ impl Tool for SkillTool {
                 }
 
                 match self.manager.load(name).await {
-                    Some(skill) => {
-                        let base_dir_hint = format!(
-                            "\nBase directory for this skill: {}\nImportant: ALWAYS resolve absolute paths from this base directory when working with skills.",
-                            metadata_render(&skill.base_dir.display().to_string(), PATH_RENDER_MAX)
-                        );
-                        Ok(ToolResult::success(fenced_skill_result(
-                            &skill,
-                            &base_dir_hint,
-                        )))
-                    }
+                    Some(skill) => Ok(ToolResult::success(render_skill_guidance(
+                        &skill,
+                        Some(OutputTruncator::default()),
+                    ))),
                     None => Ok(ToolResult::error(format!(
                         "Skill '{}' not found. Use action 'list' to see available skills.",
                         name
@@ -129,7 +123,22 @@ impl Tool for SkillTool {
     }
 }
 
-fn fenced_skill_result(skill: &SkillConfig, base_dir_hint: &str) -> String {
+pub(crate) fn render_skill_guidance(
+    skill: &SkillConfig,
+    budget: Option<OutputTruncator>,
+) -> String {
+    let base_dir_hint = format!(
+        "\nBase directory for this skill: {}\nImportant: ALWAYS resolve absolute paths from this base directory when working with skills.",
+        metadata_render(&skill.base_dir.display().to_string(), PATH_RENDER_MAX)
+    );
+    fenced_skill_result(skill, &base_dir_hint, budget)
+}
+
+fn fenced_skill_result(
+    skill: &SkillConfig,
+    base_dir_hint: &str,
+    budget: Option<OutputTruncator>,
+) -> String {
     let trusted = matches!(skill.level, SkillLevel::User | SkillLevel::System);
     let trust = if trusted { "trusted" } else { "untrusted" };
     let mut nonce = uuid::Uuid::new_v4().to_string();
@@ -155,10 +164,13 @@ fn fenced_skill_result(skill: &SkillConfig, base_dir_hint: &str) -> String {
         begin
     );
     let after = format!("\n{}\n\n{}", end, framing);
+    let body = &skill.body;
+    let Some(budget) = budget else {
+        return format!("{before}{body}{after}");
+    };
     // The engine applies OutputTruncator to every tool result and keeps only the
     // head; assemble within that budget so the closing marker and the post-fence
     // framing always reach the model, even for oversized bodies.
-    let budget = OutputTruncator::default();
     const NOTE_MAX_BYTES: usize = 200;
     let byte_budget = budget
         .max_bytes
@@ -166,7 +178,6 @@ fn fenced_skill_result(skill: &SkillConfig, base_dir_hint: &str) -> String {
     let line_budget = budget
         .max_lines
         .saturating_sub(before.lines().count() + after.lines().count() + 1);
-    let body = &skill.body;
     if body.len() <= byte_budget && body.lines().count() <= line_budget {
         return format!("{before}{body}{after}");
     }

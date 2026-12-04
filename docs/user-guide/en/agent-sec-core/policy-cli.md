@@ -174,13 +174,22 @@ and directly returns `{"policy":"...","unresolved":[]}`. Rust checks absolute pa
 A malformed policy/unresolved JSON response or a repairable Cedar error gets one admission retry
 within the original deadline. The `asc.intent.draft.v1` draft preserves the original response and task provenance. Neither validation nor an empty
 `unresolved` proves complete or correct interpretation; unresolved requirements
-are model-reported. Once a draft passes validation, compatibility findings accompany its
-original rules. A confirmation that would widen a grant returns the original draft for clarification.
+are model-reported. Compatibility findings accompany the rendered rules. A confirmation that would widen a grant returns the original draft for clarification.
+The task candidate formats Cedar and assigns `@id("1")`, `@id("2")` and so on
+in statement order. The model draft keeps its original text in JSON output.
 CLI rebuilds the expected artifact from the draft with its embedded schema,
 in addition to checking versions, provenance, TTL and hashes. Upgrade CLI and daemon
-together. The generation instructions in
+together. The intent prompt in
 [`policy-generation.md`](../../../../src/agent-sec-core/v2/crates/asc-intent/prompts/policy-generation.md)
-are embedded at build time and tagged `cedar-policy@1`; human review remains required.
+is embedded at build time with prompt version `cedar-policy@3`. Generated policies use
+`seccore.system` schema revision `3`. Exported rules with a task-line reference quote the
+original line above their numeric ID. Review the candidate before publishing.
+
+Task launch permits match the invocation path through `resource.program`. A resolved
+path can further restrict that invocation. Intent splits combined write and delete
+prohibitions and removes read exclusions already covered by an identical forbid.
+A draft with outstanding requirements gets one recheck within the original deadline.
+Genuine ambiguities still require review before publishing the candidate.
 
 An administrator must set `ASC_INTENT_ENABLED=true` and `DASHSCOPE_API_KEY` in the
 daemon startup environment. Configuration changes take effect after a restart.
@@ -209,21 +218,69 @@ other daemon features. Automatic model selection and local-model fallback are no
 implemented; a local small model is planned to reduce cloud costs.
 
 This feature sends only the task text to a cloud model and may incur charges.
-Proposal generation does not inspect host paths, link targets, file contents, directory listings or Git changes. Review the task text
-before sending it, including any absolute paths.
+Proposal generation does not inspect paths or read files referenced in the task.
+Review the task text before sending it, including any absolute paths.
+
+### Write the task with explicit operations
+
+1. **One protection target per line.** Give each file or directory tree its own line.
+2. **Name the prohibited operations.** Use “read file contents (`file.read`),”
+   “modify file contents (`write`),” or “delete (`delete`)” as applicable.
+3. **State the directory write scope.** If write access covers the whole tree,
+   say “the directory itself and all descendants.”
+4. **Set approval per command.** Write “confirm once before launching each
+   command that requests this permission.”
+5. **Give paths a fixed base.** Use absolute paths or state one base directory
+   for all relative paths.
+
+Use these lines as a reference when writing your own `task.txt`.
+
+```text
+Base: Resolve relative paths against /srv/work.
+Launch: Allow commands to launch using /bin/bash.
+Allow reads: Allow reading file contents in /usr/bin/ and /srv/work/, including each directory itself and all descendants.
+Allow writes: Allow writes to out/ itself and all descendants.
+Protect: For out/baseline.txt, forbid only modifying file contents (write) and deleting it (delete).
+Approval: Confirm once before launching each command that requests writes to out/release/ itself or any of its descendants.
+```
 
 ```bash
 agent-sec-cli intent propose \
-  --task "Allow writes only under /srv/reports. Ask before launching a command that requests writes to /srv/reports/final." \
+  --task "$(cat task.txt)" \
+  --agent-type cosh \
   --format cedar > task.cedar
 ```
 
-Only `--task` is required: it uses the default daemon endpoint and text output.
-The model must express task targets as canonical absolute paths; they may refer to
-files not yet created. Relative or ambiguous targets belong in `unresolved`, and
-users cannot supply extra path or protection rules. `--socket` or
-`AGENT_SEC_DAEMON_SOCKET` overrides the endpoint; a failed connection never falls
-back to a local model.
+Before publishing, check `unresolved` and any compatibility warnings. Compare the
+generated paths, operations, and approval targets with the task.
+
+### Scope and publish the candidate
+
+Automatic deployment is the default workflow for intent-generated task policies.
+File protection supports two publication workflows.
+
+| Deployment | Cedar principal | Publication steps |
+| --- | --- | --- |
+| Automatic | `principal is SecCore::Subject` with an exact `agentType` condition | Run `policy create`. The daemon matches target processes by configured agent type. |
+| Manual | Bare `principal` with no subject predicates | Run `policy create`, then `scope create` to select the target process. |
+
+`intent propose --task` generates `principal is SecCore::Subject` rules. For automatic
+deployment of supported file protection rules, pass a configured agent type, such as
+`--agent-type cosh` (alias `--agent cosh`). The CLI adds the corresponding `principal.agentType`
+guard to every task rule. For candidate review or Sandbox request evaluation, the option is
+optional. Omitting it leaves the generated Subject rules without an automatic deployment target.
+
+To include a Gateway credential replacement rule, run `intent propose` as root
+with `--include-policy FILE`, `--agent-type`, and `--format cedar`. Provide an
+existing root-owned Cedar file in a trusted directory with one rule for the
+selected agent type. Keep the business task and command-level network approval
+in `task.txt`.
+
+The model resolves relative paths against the base directory stated in the task and
+expresses targets as canonical absolute paths. A target can name a file that will
+be created later. Missing base directories and ambiguous targets belong in
+`unresolved`. Put path and protection requirements in the task text.
+Use `--socket` or `AGENT_SEC_DAEMON_SOCKET` to override the daemon endpoint.
 
 ### Policy and safety boundaries
 
@@ -252,11 +309,10 @@ back to a local model.
   `arg_count`, and optional `mode/ownerUid/ownerGid`. Optional fields require `has`
   guards. Argument index 0 represents `argv[1]`, excluding `argv[0]`.
 - Cedar defaults to Deny without a matching permit; forbid overrides permit.
-  For “allow writes under a directory,” check for a scoped permit. For “allow writes
-  **only** under a directory,” also check for a forbid covering writes outside it.
-  Other active policies can grant those writes if the forbid is missing. Any
-  operation or condition limiting the requirement must also limit the forbid.
-  A prohibition within that scope can target a particular file or operation.
+  To add write access under a directory, ask for a scoped permit. To block writes
+  outside that scope even when another policy grants them, explicitly ask for a
+  forbid covering those paths. Apply any operation or condition from the task
+  to that forbid as well.
 - The model leaves purely prohibitive requirements without additional permits. No sensitive-path
   blacklist, execution ban or network ban is added implicitly. Inspect the actual Cedar against the task;
   neither Strict nor model-reported `unresolved` proves that every requirement is met.
@@ -271,8 +327,9 @@ includes unresolved requirements, per-requirement coverage and any confirmation
 conditions or compatibility findings as Cedar comments. Mixed principal headers are rejected.
 The complete candidate is checked against the OS PDP filesystem projection and the AgentSight
 file-policy translator. A rejection is reported without rewriting the validated rules; `--format json` prints
-the complete result. Cedar control characters are escaped only while stdout is a terminal;
-redirected or piped output keeps the model text unchanged. An empty model draft grants no permissions.
+the complete result. Cedar control characters are escaped only while stdout is a terminal.
+Redirected and piped output contains the final Cedar with its subject applied.
+The JSON draft retains the original model text. An empty model draft grants no permissions.
 For OS requests, the PDP confirms network access at command launch; the sandbox projects an ordinary network grant to a process-wide network mode. Tasks requiring approval per connection remain unresolved.
 Review the `HUMAN GATE` notes for gated paths and whole-network access, and
 `COVERAGE` for the consumers each statement shape can support. No format prompts for
@@ -287,9 +344,9 @@ before Strict validation. The complete result is limited to 512 KiB.
 Exceeding any budget fails the whole request; output is never truncated.
 
 Any `unresolved` entry is printed with the candidate; nothing is left to confirm.
-A task the model or the schema cannot express is a normal result rather than a
-failure: the CLI prints the model draft with every `reasons` entry, emits no Cedar
-and exits `0`. Ctrl-C exits `130`. No run installs, records or requests an approval.
+When a task needs clarification, text and JSON print the draft and reasons
+and exit `0`. Cedar export leaves stdout empty, writes the reasons to
+stderr and exits `2`. Ctrl-C exits `130`.
 
 Requests use `asc.intent.request.v1`; candidates use `asc.intent.candidate.v1`
 with `status: "CANDIDATE"` and `authorization_required: true`. The candidate retains

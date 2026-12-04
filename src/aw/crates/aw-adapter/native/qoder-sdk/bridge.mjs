@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { resolveSkill, bindSkillQuery, noteSkillRead } from "./skills.mjs";
-import { invoke, callbackTimeoutMs } from "./callback.mjs";
+import { invoke, callbackTimeoutMs, verifyHookEnvironment } from "./callback.mjs";
 import { randomUUID } from "node:crypto";
 import { Reload } from "./reload.mjs";
 import { Resident, bounded, validateHooks } from "./resident.mjs";
@@ -35,11 +35,7 @@ function configuration() {
 
 function runtime(config, options, operation) {
   runtimeOptions(config, options, operation);
-  if (process.env.QODERCLI_PATH)
-    throw new Error("QODERCLI_PATH overrides the bundled Qoder SDK runtime");
-  for (const environment of [process.env, options.env ?? {}])
-    if (/^(1|true|yes|on)$/i.test((environment.QODER_HEADLESS_FAST_HOOKS ?? "").trim()))
-      throw new Error("QODER_HEADLESS_FAST_HOOKS disables native hooks");
+  verifyHookEnvironment(options.env);
 }
 
 /** Start the SDK daemon after admission; the caller still owns stop(). */

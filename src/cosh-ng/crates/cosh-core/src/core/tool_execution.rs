@@ -27,7 +27,7 @@ use crate::tool::ToolResult;
 use super::{ControlWaitResult, CoshCore, PendingToolCall};
 
 /// Marker introducing an in-band question inside assistant text.
-const IN_BAND_MARKER: &str = "COSH_QUESTION:";
+pub(super) const IN_BAND_MARKER: &str = "COSH_QUESTION:";
 
 /// What the assistant's plain text carries on the in-band question route.
 ///

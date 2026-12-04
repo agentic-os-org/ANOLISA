@@ -73,10 +73,18 @@ pub fn validate_resident(
         .map_err(|error| error.to_string())?
         .parse(&serde_json::to_vec(document)?)
         .map_err(|error| error.to_string())?;
-    let steps = aw_core::admission::preflight(&config, target, capabilities)
+    resident_candidate_routes(&config, target, capabilities).map(|_| ())
+}
+
+/// Compile an idle resident update before preparing its Providers.
+pub fn resident_candidate_routes(
+    config: &aw_config::Configuration,
+    target: &str,
+    capabilities: &AdapterCapabilities,
+) -> Result<PreparedRoutes> {
+    let steps = aw_core::admission::preflight(config, target, capabilities)
         .map_err(|error| error.to_string())?;
-    scope_routes(document, target, &steps, capabilities)?;
-    Ok(())
+    scope_routes(config.as_value(), target, &steps, capabilities)
 }
 
 /// Compile an immutable task's [`PreparedRoutes`] without exposing Provider configuration.
@@ -90,8 +98,16 @@ pub fn scope_routes(
     if document["spec"]["agents"][target]["adapter"] != capabilities.adapter {
         return Err("resident policy adapter differs from its target".into());
     }
+    if capabilities.events.values().flatten().any(|e| e == "ask") {
+        let requirements = aw_config::requirements::project_document(document, target)
+            .map_err(|error| error.to_string())?;
+        adapter::select(&capabilities.adapter)?.validate_approval_scope(&requirements)?;
+    }
     let mut routes =
         crate::adapters::sdk_tools::compile_resident_routes(document, steps, capabilities)?;
+    routes
+        .bind_approvals(document, target, capabilities)
+        .map_err(|error| error.to_string())?;
     if capabilities.adapter == "codex" {
         crate::adapters::codex::bind_worker(&mut routes, document, target, steps)?;
     }
@@ -140,11 +156,27 @@ pub fn validate(document: &Value, target: &str, capabilities: &AdapterCapabiliti
     {
         return Err("native policy updates currently require tool events".into());
     }
+    if capabilities.adapter == "hermes" && capabilities.entrypoint == "gateway" {
+        for event in capabilities
+            .events
+            .keys()
+            .filter(|event| crate::callback::lifecycle(event))
+        {
+            plan(document, target, &steps, event)?;
+        }
+    }
     for event in ["tool.before", "tool.after"] {
         plan(document, target, &steps, event)?;
     }
     if matches!(capabilities.adapter.as_str(), "qoder" | "hermes") {
         plan(document, target, &steps, "input.submit")?;
+    }
+    if capabilities.adapter == "qoder" {
+        for event in ["session.start", "session.end"] {
+            if capabilities.events.contains_key(event) {
+                plan(document, target, &steps, event)?;
+            }
+        }
     }
     Ok(())
 }
@@ -156,6 +188,8 @@ pub fn plan(document: &Value, target: &str, steps: &[AdmittedStep], event: &str)
         .ok_or("missing adapter")?;
     if !matches!(event, "tool.before" | "tool.after")
         && !(event == "input.submit" && matches!(adapter, "qoder" | "hermes"))
+        && !(adapter == "qoder" && matches!(event, "session.start" | "session.end"))
+        && !(adapter == "hermes" && crate::callback::lifecycle(event))
     {
         return Err("unsupported native event".into());
     }
@@ -220,7 +254,7 @@ pub fn plan(document: &Value, target: &str, steps: &[AdmittedStep], event: &str)
             })
             .collect(),
         replacement: scheduled.replacement,
-        observe: event != "input.submit"
+        observe: matches!(event, "tool.before" | "tool.after")
             && (matches!(adapter, "qwenpaw" | "qoder-sdk")
                 || adapter::observation_enabled(document, target)),
         skill_check: scheduled.skill_check,
@@ -283,16 +317,27 @@ pub fn qoder_lifecycle(context: &NativeContext, native: &Value) -> Result<(&'sta
 
 /// Unambiguous bounded native tool identity, shared by before and after callbacks.
 pub fn tool_key(session: &str, call: &str) -> Result<String> {
+    identity_pair(session, call)
+}
+
+/// Bounded identity for one session observation in the native bridge.
+pub fn session_hook_key(event: &str, session: &str) -> Result<String> {
+    identity_pair(event, session)
+}
+
+fn identity_pair(first: &str, second: &str) -> Result<String> {
     use sha2::{Digest, Sha256};
     Ok(format!(
         "{:x}",
-        Sha256::digest(serde_json::to_vec(&json!([session, call]))?)
+        Sha256::digest(serde_json::to_vec(&(first, second))?)
     ))
 }
 
 /// Native reservation selector used to bind an event to its admitted execution.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExecutionClaim {
+    /// One native session hook, independent of prompt and tool admission.
+    SessionHook(String),
     /// Exact native request identity.
     Request(String),
     /// Exact native tool identity.
@@ -330,7 +375,11 @@ pub fn execution_claim(adapter: &str, entrypoint: &str, event: &Value) -> Result
         }
         "qoder" => {
             let session = identity(&event["session_id"])?;
-            if event["name"] == "input.submit" {
+            if let Some(name @ ("session.start" | "session.end")) = event["name"].as_str() {
+                Ok(ExecutionClaim::SessionHook(session_hook_key(
+                    name, &session,
+                )?))
+            } else if event["name"] == "input.submit" {
                 Ok(ExecutionClaim::Request(session))
             } else {
                 let call = identity(&event["tool"]["call_id"])?;

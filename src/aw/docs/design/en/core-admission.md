@@ -189,9 +189,14 @@ offline resolver can reason about candidate language-instrumentation Sources:
   downgrades to `HookAuthority::Observe` and drops control effects and control
   failure actions. A Source claims an effect only when every wrapped path for
   that event can enforce it.
-- **Custom seam fingerprint requirement**: builtin profiles may omit
-  `code_sha256`, whereas `origin: "custom"` profiles must carry a 64-character
-  lowercase SHA-256 `code_sha256` fingerprint on every target.
+- Custom profiles require `code_sha256` on every target. Builtin targets can omit it.
+  Supply one lowercase
+  64-character SHA-256 digest for the package range, or an object mapping 1–32
+  exact package versions to digests. Each key has one to four dot-separated
+  numeric segments and at most 128 characters. Every target must match both
+  `package.versions` and its own table by exact installed version string.
+  An unlisted version fails with `source_probe_package_mismatch`. A different
+  method digest fails with `source_probe_fingerprint_mismatch`.
 - **Versioned JS package binding**: a JS target's `module` must equal the
   declared `package.name` or a subpath within that package, so the version range
   describes the target's package.

@@ -45,7 +45,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "aw-adapter"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "aw-config",
  "aw-contracts",
@@ -59,13 +59,14 @@ dependencies = [
  "serde_json",
  "serde_yaml_ng",
  "sha2",
+ "shlex 1.3.0",
  "tempfile",
  "thiserror",
 ]
 
 [[package]]
 name = "aw-config"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "aw-contracts",
  "jsonschema",
@@ -77,7 +78,7 @@ dependencies = [
 
 [[package]]
 name = "aw-contracts"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "jsonschema",
  "serde",
@@ -88,7 +89,7 @@ dependencies = [
 
 [[package]]
 name = "aw-core"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "aw-config",
  "aw-contracts",
@@ -101,7 +102,7 @@ dependencies = [
 
 [[package]]
 name = "aw-exec"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "libc",
  "thiserror",
@@ -109,7 +110,7 @@ dependencies = [
 
 [[package]]
 name = "aw-host"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "aw-config",
  "aw-core",
@@ -122,7 +123,7 @@ dependencies = [
 
 [[package]]
 name = "aw-package"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "aw-config",
  "aw-exec",
@@ -137,7 +138,7 @@ dependencies = [
 
 [[package]]
 name = "aw-provider"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "jsonschema",
  "serde",
@@ -148,7 +149,7 @@ dependencies = [
 
 [[package]]
 name = "aw-provider-sec-core"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "aw-adapter",
  "aw-exec",
@@ -237,7 +238,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "86e055fa6e3e40ad6187ba25b6855eeb635d5271f8e0f0e1e9a5826b8d75bea0"
 dependencies = [
  "find-msvc-tools",
- "shlex",
+ "shlex 2.0.1",
 ]
 
 [[package]]
@@ -1400,6 +1401,12 @@ dependencies = [
  "cpufeatures 0.2.17",
  "digest",
 ]
+
+[[package]]
+name = "shlex"
+version = "1.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0fda2ff0d084019ba4d7c6f371c95d8fd75ce3524c3cb8fb653a3023f6323e64"
 
 [[package]]
 name = "shlex"

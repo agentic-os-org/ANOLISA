@@ -545,6 +545,57 @@ fn prefixes() -> [&'static [u8]; 3] {
 }
 
 #[test]
+fn crash_interruption_is_exported_once_per_inserted_event() {
+    let _guard = crate::genai::logtail::tests::ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    crate::genai::logtail::set_dynamic_logtail_path("");
+    let dir = super::tests::unique_tmp_dir("crash-export");
+    let target = dir.join("events.jsonl");
+    crate::genai::logtail::set_dynamic_logtail_path(target.to_str().unwrap());
+    let interruptions = InterruptionStore::new_with_path(&dir.join("interruptions.db")).unwrap();
+    let pending = vec![(
+        "call-crash".to_string(),
+        Some("session-crash".to_string()),
+        None,
+        Some("conversation-crash".to_string()),
+    )];
+
+    record_agent_crash_interruptions(
+        PID,
+        "fixture",
+        ProcessExitStatus::decode(9),
+        &pending,
+        &interruptions,
+        None,
+    );
+
+    let crashes = interruptions
+        .list(0, i64::MAX, None, Some("agent_crash"), None, None, 100)
+        .unwrap();
+    assert_eq!(crashes.len(), 1);
+    let crash_id = crashes[0].interruption_id.clone();
+    let export_count = std::fs::read_to_string(&target)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|record| {
+            record
+                .get("agentsight.interruption.id")
+                .and_then(serde_json::Value::as_str)
+                == Some(crash_id.as_str())
+        })
+        .count();
+    assert_eq!(
+        export_count, 1,
+        "one inserted crash must produce exactly one logtail record"
+    );
+
+    crate::genai::logtail::set_dynamic_logtail_path("");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn response_pending_exit_and_dead_pid_preserve_crash_evidence() {
     for prefix in prefixes() {
         for dead_pid in [false, true] {

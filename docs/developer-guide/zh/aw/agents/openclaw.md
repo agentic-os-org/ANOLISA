@@ -74,3 +74,62 @@ aw update --config /absolute/aw.yaml --agent openclaw
 稳定桥接顺序执行前置步骤，并发执行普通后置观察步骤；含结果替换时，在之前的观察步骤完成后执行最终替换步骤。被拒绝工具的原生完成回调仍会留下审计。事件预算上限为 12,000 ms。
 
 退出 Gateway 和专用终端后，可删除 `setup` 输出中列出的启动文件。下一次原生启动使用原配置。已经运行的 Gateway 需要重启后才能使用这些准备结果。
+
+## Gateway exec 单次审批
+
+应用自持 OpenClaw 2026.9.6 前台 Gateway 时，可以选择
+`openclaw-exec-approvals`。Provider 在原生 `exec` 的 `tool.before` 返回
+`ask` 即可发起审批。已验证环境为 Linux、Node 24.16.0、固定版本的 npm
+安装、原生 OpenAI Completions 模型传输和 Gateway 本地执行。应用安装版本匹配的
+`@anolisa/aw-sdk` 与 `@anolisa/aw-sdk-openclaw`。模型参数支持
+`command`，以及可选的 `workdir`、`timeoutSeconds`。
+
+1. 使用 `aw service serve --config /absolute/aw.yaml` 启动 AW Service。
+   为 Service 设置绝对路径的 endpoint 或状态目录。启用 `tool.before`，
+   设置 `match.tools: ["native:openclaw:exec"]` 和 `approval_timeout_ms`。
+   Provider 操作须声明 `ask` effect，各步骤使用 `on_error: block`。
+2. 在应用目录运行下列命令，取出插件绝对路径并写入原生配置的
+   `plugins.load.paths`。在 `plugins.allow` 中加入 `aw-native-hooks`
+   并启用对应 entry。每个 Gateway 只加载一份该 ID 的插件。
+
+   ```sh
+   node --input-type=module -e 'import {openClawApprovalPluginDirectory as dir} from "@anolisa/aw-sdk-openclaw"; console.log(dir)'
+   ```
+
+3. 创建应用预加载文件，例如 `approval-app.mjs`。应用实现
+   `showApprovalDialog`，展示会话、工具名、原生调用 ID、绝对执行目录和
+   `request.toolCall.rawInputJson` 原文，根据用户选择返回 `allow_once`、
+   `reject_once` 或 `cancelled`。收到取消信号时关闭弹窗。
+
+   ```js
+   import { installOpenClawExecApprovals } from "@anolisa/aw-sdk-openclaw";
+   import { showApprovalDialog } from "./approval-ui.mjs";
+
+   await installOpenClawExecApprovals({
+     configFile: "/absolute/aw.yaml",
+     onApprovalRequested: showApprovalDialog,
+   });
+   ```
+
+4. 在加载 OpenClaw 前安装预加载文件。`aw.yaml` 的 Agent 命令使用相同的
+   Node、原生入口和 Gateway 参数。
+
+   ```sh
+   OPENCLAW_NO_RESPAWN=1 NODE_DISABLE_COMPILE_CACHE=1 \
+     node --import /absolute/approval-app.mjs /absolute/node_modules/openclaw/openclaw.mjs gateway run
+   ```
+
+展示前，Gateway 将原生调用对象与模型输入原文、实际工作目录绑定。构建指纹
+不符、目录无法确认或 JavaScript 解析造成数值失真时，Gateway 终止调用。
+原生 Hook 和工具 finalizer 完成后，执行器再次核对参数与目录，单次消费允许
+决定。直接启动和宿主审批后的启动都将目录身份传到实际创建子进程的一端。
+Linux 启动器或通过 IPC 接收请求的 spawn broker 打开目录、核对路径、设备号和 inode，
+再通过 procfs 中的目录描述符设置子进程工作目录。需要额外 service-child relay 的
+Gateway 模式会拒绝该调用。
+插件否决、`requireApproval` 和宿主 exec 策略仍各自生效。AW 放行后，
+原生 `exec.approval.resolve` 返回 `deny` 仍阻止执行。原生审批 RPC
+携带命令或展示摘要，缺少模型工具参数原文；此入口不声明 `permission.request`，
+`post_permission` 为 `false`。
+
+常规 Gateway、operator 的 `tools.invoke` 和无人值守的 `aw run` 均无此审批
+入口。停用时，先停止 Gateway，移除审批预加载和对应插件配置，再按原配置启动。

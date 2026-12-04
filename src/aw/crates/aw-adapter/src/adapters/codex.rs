@@ -38,6 +38,21 @@ pub(super) fn sdk_routes(source: &str) -> aw_core::routes::RouteOptions<'_> {
     }
 }
 
+pub(super) fn approval_routes(source: &str) -> aw_core::routes::RouteOptions<'_> {
+    aw_core::routes::RouteOptions {
+        events: &[
+            "session.start",
+            "input.submit",
+            "tool.before",
+            "permission.request",
+            "tool.after",
+            "turn.stop",
+        ],
+        include_tool_selectors: true,
+        ..sdk_routes(source)
+    }
+}
+
 pub(crate) fn bind_worker(
     routes: &mut aw_core::routes::PreparedRoutes,
     document: &Value,
@@ -74,7 +89,11 @@ pub(crate) fn bind_worker(
 }
 
 pub(super) fn validate_sdk(capabilities: &Capabilities) -> Result<()> {
-    let mut allowed = crate::deployment::codex_gateway_sdk();
+    let mut allowed = if capabilities.entrypoint == "gateway-approval-worker" {
+        crate::deployment::codex_approval_sdk()
+    } else {
+        crate::deployment::codex_gateway_sdk()
+    };
     if !capabilities.events.contains_key("input.submit") {
         allowed.events.remove("input.submit");
     }
@@ -170,7 +189,11 @@ impl Adapter for Codex {
     }
 
     fn normalize(&self, context: &NativeContext, event: &str, native: &Value) -> Result<Value> {
-        let expected = native_event(event)?;
+        let expected = match (event, native.get("raw_input_json")) {
+            ("tool.before", Some(_)) => "ResponsesToolCall",
+            ("permission.request", Some(_)) => "RequestApproval",
+            _ => native_event(event)?,
+        };
         if native["hook_event_name"] != expected || native["cwd"].as_str() != context.cwd.to_str() {
             return Err("Codex callback event or cwd does not match this launch".into());
         }
@@ -204,12 +227,43 @@ impl Adapter for Codex {
         if event == "tool.after" && native.get("tool_response").is_none() {
             return Err("Codex tool.after requires tool_response".into());
         }
-        Ok(json!({"name":event,
+        let mut normalized = json!({"name":event,
             "agent":{"adapter":"codex","binding_id":context.target,"instance_id":context.instance_id},
             "session_id":session,
             "tool":{"name":tool,"native_name":tool,"call_id":call,"input":native["tool_input"],
                 "result":native.get("tool_response").cloned().unwrap_or(Value::Null)},
-            "native":native}))
+            "native":native});
+        if let Some(raw) = native.get("raw_input_json") {
+            let input = &native["tool_input"];
+            let text = raw.as_str().ok_or("invalid Codex input snapshot")?;
+            if !matches!(event, "tool.before" | "permission.request")
+                || !aw_provider::approval_input_matches(text, input)
+                || !context.cwd.is_absolute()
+            {
+                return Err("invalid Codex approval snapshot".into());
+            }
+            let tool = &mut normalized["tool"];
+            tool["raw_input_json"] = raw.clone();
+            tool["cwd"] = native["cwd"].clone();
+            if event == "permission.request" && native["tool_name"] == "Bash" {
+                let command = native["command"]
+                    .as_str()
+                    .ok_or("missing Codex approval command")?;
+                let argv = shlex::split(command).ok_or("invalid Codex approval command")?;
+                if !matches!(argv.as_slice(), [shell, flag, script]
+                    if matches!(shell.as_str(), "/bin/bash" | "/usr/bin/bash" | "/bin/sh" | "/usr/bin/sh" | "/bin/zsh" | "/usr/bin/zsh")
+                        && matches!(flag.as_str(), "-lc" | "-c") && Some(script.as_str()) == input["cmd"].as_str())
+                    || shlex::try_join(argv.iter().map(String::as_str)).as_deref() != Ok(command)
+                {
+                    return Err("Codex approval command differs from tool input".into());
+                }
+                tool["requested_permissions"] = json!({"commandExecution": [command]});
+            }
+            if let Some(reason) = native["reason"].as_str() {
+                tool["reason"] = json!(reason);
+            }
+        }
+        Ok(normalized)
     }
 
     fn reply(&self, blocked: bool) -> HookOutput {

@@ -493,6 +493,29 @@ mod tests {
         }
     }
 
+    /// Spawn a process from an executable this test binary has just copied.
+    ///
+    /// A fork in another test thread can inherit the copy's still-open write
+    /// handle and hold it until its own `exec`, so an immediate spawn fails
+    /// with `ETXTBSY` under load (#7196). The copy has returned by then, so
+    /// the handle is a timing artifact of the runner rather than a property
+    /// under test: retry briefly instead of failing.
+    fn spawn_copied_executable(command: &mut Command) -> Child {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            match command.spawn() {
+                Ok(child) => return child,
+                Err(error)
+                    if error.kind() == io::ErrorKind::ExecutableFileBusy
+                        && Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(error) => panic!("spawn copied executable: {error}"),
+            }
+        }
+    }
+
     struct TestSink;
     impl asc_pap::ScopeBindingSink for TestSink {
         fn sync_instances(&self, _: &ResourceId, _: &[ProcessIdentity]) -> Result<(), PapError> {
@@ -624,7 +647,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let executable = directory.path().join("scope-agent");
         fs::copy("/bin/sleep", &executable).unwrap();
-        let first = Process(Command::new(&executable).arg("30").spawn().unwrap());
+        let first = Process(spawn_copied_executable(Command::new(&executable).arg("30")));
         let selector = ScopeSelector::Process {
             matcher: ProcessMatcher::Executable {
                 executable: executable.to_str().unwrap().to_owned(),
@@ -635,7 +658,7 @@ mod tests {
         let other = pap
             .create_scope_assignment(&selector, &refs[..1], None)
             .unwrap();
-        let second = Process(Command::new(&executable).arg("30").spawn().unwrap());
+        let second = Process(spawn_copied_executable(Command::new(&executable).arg("30")));
         {
             let guard = registry.jobs.lock().unwrap();
             let jobs = guard.as_ref().unwrap();
@@ -771,7 +794,7 @@ mod tests {
         );
         let executable = directory.path().join(&name);
         fs::copy("/bin/sleep", &executable).unwrap();
-        let first = Process(Command::new(&executable).arg("30").spawn().unwrap());
+        let first = Process(spawn_copied_executable(Command::new(&executable).arg("30")));
         let policy = policies().1;
         let scope: PreparedScope = serde_json::from_value(serde_json::json!({
             "scopeId":"lifecycle", "status":"ACTIVE",
@@ -794,7 +817,7 @@ mod tests {
         assert_eq!(instances[0].pid, first.0.id());
         assert!(instances[0].start_time > 0);
         assert!(instances[0].pid_namespace.starts_with("pid:["));
-        let second = Process(Command::new(&executable).arg("30").spawn().unwrap());
+        let second = Process(spawn_copied_executable(Command::new(&executable).arg("30")));
         let instances = wait_for_instances(&job, 2);
         assert!(
             instances

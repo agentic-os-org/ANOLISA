@@ -2,35 +2,18 @@
 
 import asyncio
 from copy import deepcopy
+import json
 import inspect
 import os
 from pathlib import Path
 from typing import Any, Callable
-from uuid import uuid4
 
-from aw_sdk.transport import AwError, SDK, rpc, same_identity
+from aw_sdk._source_helpers import is_plain_json, matches_tool, parse_sdk_directive, reply_directive
+from aw_sdk.approval import poll_approval, present_approvals, presenter_capabilities
+from aw_sdk.transport import AwError, SDK, register_sdk_command, rpc, same_identity
 from aw_sdk.scope_watch import ScopeWatch
 
 _UNSET = object()
-
-
-def _parse_sdk_directive(event: str, directive: Any) -> tuple[str, Any]:
-    if directive is None:
-        return ("none", None)
-    if not isinstance(directive, dict):
-        raise AwError("invalid_callback_response")
-    kind = directive.get("type")
-    if event == "tool.before" and kind == "replace_input" and set(directive) == {"type", "input"}:
-        updated = directive["input"]
-        if not isinstance(updated, dict):
-            raise AwError("invalid_callback_response")
-        return ("replace_input", updated)
-    if event == "tool.after":
-        if kind == "withhold_result" and set(directive) == {"type"}:
-            return ("withhold", None)
-        if kind == "replace_result" and set(directive) == {"type", "result"}:
-            return ("replace_result", directive["result"])
-    raise AwError("invalid_callback_response")
 
 
 class Instance:
@@ -44,6 +27,8 @@ class Instance:
         capabilities: dict,
         availability: str,
         install: Callable,
+        on_approval_requested: Callable | None = None,
+        callback_windows: dict | None = None,
         cwd: str | None = None,
         environment: dict[str, str] | None = None,
         config: str | None = None,
@@ -57,7 +42,10 @@ class Instance:
         if type(reconnect_ms) is not int or not 100 <= reconnect_ms <= 60000:
             raise AwError("invalid_reconnect_interval")
         self.endpoint, self.target = endpoint, target
-        self.capabilities = deepcopy(capabilities)
+        self.capabilities = presenter_capabilities(capabilities, on_approval_requested)
+        self.on_approval_requested = on_approval_requested
+        self._presenter = None
+        self.callback_windows = deepcopy(callback_windows or {})
         self._availability, self.install = availability, install
         self.cwd = str(Path(cwd or os.getcwd()).resolve(strict=True))
         self.environment = dict(os.environ if environment is None else environment)
@@ -115,31 +103,11 @@ class Instance:
                 self.retired["released"] = True
             self.retired = None
             recovered = self.pending and same_identity(self.pending["identity"], identity)
-            if not recovered:
-                ticks = Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()[19]
-                self.pending = {
-                    "identity": identity,
-                    "key": {
-                        "request_id": str(uuid4()),
-                        "owner": {"pid": os.getpid(), "start_ticks": ticks},
-                    },
-                }
-            key = self.pending["key"]
-            command = (
-                {"action": "query", "key": key}
-                if recovered
-                else {
-                    "action": "register_sdk",
-                    "sdk_version": SDK,
-                    "availability": self.availability,
-                    "key": key,
-                    "target": self.target,
-                    "capabilities": self.capabilities,
-                    "cwd": self.cwd,
-                    "environment": self.environment,
-                    **({"config": self.config} if self.config is not None else {}),
-                }
-            )
+            if recovered:
+                command = {"action": "query", "key": self.pending["key"]}
+            else:
+                command = register_sdk_command(self)
+                self.pending = {"identity": identity, "key": command["key"]}
             try:
                 result = await self._registration(identity, command)
             except AwError as error:
@@ -179,6 +147,7 @@ class Instance:
             if self.confirm_control:
                 await self.confirm_control(connection)
             self.connection = connection
+            self._start_presenter()
             self.pending = None
             self.state, self.last_error = "ready", None
             return True
@@ -191,6 +160,20 @@ class Instance:
             ):
                 return False
             raise
+
+    async def registration_routes(self) -> dict:
+        """Read the ready registration's active routes without opening a Task."""
+        connection = self.connection
+        if connection is None:
+            raise AwError("instance_not_ready")
+        handle = connection["handle"]
+        snapshot = await self._registration(
+            connection["identity"], {"action": "query", "key": handle["key"]}
+        )
+        if (self.connection is not connection or snapshot["state"] != "ready"
+                or snapshot["handle"] != handle):
+            raise AwError("instance_not_ready")
+        return snapshot["routes"]
 
     async def _registration(self, identity: dict, command: dict) -> dict:
         response = await rpc(
@@ -237,11 +220,33 @@ class Instance:
         finally:
             self.detaching = False
 
+    def _start_presenter(self) -> None:
+        if not self.on_approval_requested or not self.connection:
+            return
+        if self._presenter and not self._presenter.done():
+            return
+
+        async def run(connection: dict) -> None:
+            try:
+                await present_approvals(
+                    self.endpoint,
+                    connection["identity"],
+                    connection["handle"]["binding"]["instance_id"],
+                    self.on_approval_requested,
+                )
+            except Exception as error:
+                if self.connection is connection:
+                    self.last_error = error
+                    self.lost(connection, error)
+
+        self._presenter = asyncio.create_task(run(self.connection))
+
     def start(self) -> None:
         if self.controller and not self.controller.finished:
             raise AwError("sdk_control_already_listening")
         if self.closed:
             raise AwError("instance_closed")
+        self._start_presenter()
         if self._loop is None or self._loop.done():
             self._loop = asyncio.create_task(self._reconnect())
 
@@ -256,6 +261,10 @@ class Instance:
             await asyncio.sleep(self.reconnect_ms / 1000)
 
     async def stop(self) -> None:
+        if self._presenter is not None:
+            self._presenter.cancel()
+            await asyncio.gather(self._presenter, return_exceptions=True)
+            self._presenter = None
         if self.controller:
             await self.controller.stop()
         if self._loop is not None:
@@ -266,6 +275,8 @@ class Instance:
     def lost(self, connection: dict, error: AwError | None = None) -> None:
         error = error or AwError("ECONNRESET", unavailable=True)
         if self.connection is connection:
+            if self._presenter and self._presenter is not asyncio.current_task():
+                self._presenter.cancel()
             self.state, self.retired, self.connection = "unavailable", connection, None
         for task in self.tasks:
             if task.connection is connection:
@@ -349,6 +360,7 @@ class Task:
         self.fallback = connection is None
         self.routes: dict = {"events": {}, "hooks": []}
         self.binding: dict | None = None
+        self._acknowledged = False
         self.closed = False
         self._closing: asyncio.Task | None = None
         self._uncertain_release: tuple[dict, str] | None = None
@@ -380,6 +392,7 @@ class Task:
             raise
 
     async def open(self, *, install: Callable | None = None) -> None:
+        self._acknowledged = False
         if self.fallback:
             return
         self.binding = await self.call(
@@ -400,6 +413,22 @@ class Task:
         if not self.fallback:
             await self.instance.installed(self.routes, install=install)
             await self.call({"method": "acknowledge_scope", "instance_id": instance_id})
+            self._acknowledged = not self.fallback
+
+    def _active_scope(self) -> bool:
+        """Check local Scope validity before admitting work without an RPC."""
+        return bool(
+            self._acknowledged
+            and self.binding
+            and not (self.closed or self._closing or self.fallback or self.connection_error)
+            and not (self.watch and (self.watch.error or self.watch.closed))
+            and self.instance.state == "ready"
+            and not (self.instance.closed or self.instance.detaching)
+            and self in self.instance.tasks
+            and self.connection is not None
+            and self.connection is self.instance.connection
+            and not self.connection.get("released")
+        )
 
     async def watch_scope(
         self,
@@ -419,9 +448,9 @@ class Task:
         await self.watch.start()
         return self.watch
 
-    async def invoke_native(self, hook: dict, payload: dict) -> tuple[int, bytes, bytes]:
+    async def invoke_native(self, hook: dict, payload: dict, *, verify_native: Callable | None = None) -> tuple[int, bytes, bytes]:
         try:
-            return await self._invoke_step(hook, payload)
+            return await self._invoke_step(hook, payload, verify_native)
         except BaseException:
             await self.abort_event(hook, payload)
             raise
@@ -459,7 +488,9 @@ class Task:
             }
         )
 
-    async def _invoke_step_raw(self, hook: dict, payload: dict) -> tuple[int, bytes, bytes, Any]:
+    async def _invoke_step_raw(
+        self, hook: dict, payload: dict, check_snapshot: Callable | None = None
+    ) -> tuple[int, bytes, bytes, Any]:
         if self.closed or self._closing:
             raise AwError("task_closed")
         if self.fallback:
@@ -475,6 +506,10 @@ class Task:
             },
             max(self.instance.timeout_ms, hook.get("budget_ms", 0) + 1000),
         )
+        if result and "approval_pending" in result:
+            return await poll_approval(
+                self.call, self.binding["instance_id"], result, payload, check_snapshot
+            )
         if result is None:
             return 0, b"", b"", None
         if type(result.get("code")) is not int or result["code"] not in (0, 2):
@@ -489,21 +524,25 @@ class Task:
             ):
                 raise AwError("invalid_callback_response")
             outputs.append(bytes(value))
-        return result["code"], outputs[0], outputs[1], result.get("directive")
+        return result["code"], outputs[0], outputs[1], reply_directive(result)
 
-    async def _invoke_step(self, hook: dict, payload: dict) -> tuple[int, bytes, bytes]:
-        code, stdout, stderr, _ = await self._invoke_step_raw(hook, payload)
+    async def _invoke_step(self, hook: dict, payload: dict, check_snapshot: Callable | None = None) -> tuple[int, bytes, bytes]:
+        code, stdout, stderr, _ = await self._invoke_step_raw(hook, payload, check_snapshot)
         return code, stdout, stderr
 
-    async def _invoke_semantic(self, hook: dict, payload: dict) -> tuple[int, Any]:
+    async def _invoke_semantic(
+        self, hook: dict, payload: dict, check_snapshot: Callable | None = None
+    ) -> tuple[int, Any]:
         try:
-            code, _, _, directive = await self._invoke_step_raw(hook, payload)
+            code, _, _, directive = await self._invoke_step_raw(
+                hook, payload, check_snapshot
+            )
             return code, directive
         except BaseException:
             await self.abort_event(hook, payload)
             raise
 
-    async def emit(self, event: str, payload: dict) -> dict[str, Any]:
+    async def emit(self, event: str, payload: dict, *, verify_native: Callable | None = None, string_binding: bool = False) -> dict[str, Any]:
         """Emit at an installed boundary; caller adopts block, rewrites and withholding."""
         if self.closed or self._closing:
             raise AwError("task_closed")
@@ -512,23 +551,67 @@ class Task:
         if event not in self.instance.capabilities["events"]:
             raise AwError("semantic_event_unavailable")
         native = {**deepcopy(payload), "api_version": "aw-hook-source/v1", "event": event}
+        check_snapshot = None
+        interactive = (
+            self.routes.get("events", {}).get(event, {}).get("approval_timeout_ms")
+        )
+        if event == "permission.request" and not interactive:
+            raise AwError("approval_unavailable")
         hooks = [hook for hook in self.routes["hooks"] if hook["event"] == event]
+        if event == "permission.request" and not any(
+            matches_tool(h.get("event_tools", ["*"]), native["name"], native.get("native_name"))
+            for h in hooks
+        ):
+            return {"decision": "continue", "coverage": "not_configured"}
+        if interactive:
+
+            def encode(value: Any) -> str:
+                return json.dumps(
+                    value, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+                )
+
+            if not is_plain_json(native["input"], wire_integers=True):
+                raise AwError("approval_input_not_lossless")
+            logical = encode(native["input"])
+            native.setdefault("raw_input_json", logical)
+            native.setdefault("cwd", self.cwd)
+
+            def check_snapshot() -> None:
+                if verify_native:
+                    verify_native()
+                if (
+                    payload.get("cwd", self.cwd) != native["cwd"]
+                    or encode(payload.get("input")) != logical
+                    or any(
+                        payload.get(key) != native.get(key)
+                        for key in ("name", "call_id", "session_id")
+                    )
+                    or payload.get("raw_input_json", logical)
+                    != native["raw_input_json"]
+                ):
+                    raise AwError("approval_snapshot_changed")
+
         updated_input: dict[str, Any] | None = None
+        replacement_json = None
         replaced_result: Any = _UNSET
         for hook in hooks:
-            code, directive = await self._invoke_semantic(hook, native)
+            code, directive = await self._invoke_semantic(hook, native, check_snapshot)
             if code == 2:
-                return {"decision": "block", "coverage": "checked"}
+                return {"decision": "block", "coverage": "checked", **(directive or {})}
             if self.fallback:
                 break
             if directive is not None:
-                kind, value = _parse_sdk_directive(event, directive)
+                kind, value = parse_sdk_directive(event, directive, string_binding)
                 if kind == "withhold":
                     return {"decision": "withhold", "coverage": "checked"}
                 if kind == "replace_input":
                     updated_input = value
+                    if string_binding:
+                        replacement_json = directive.get("input_json")
                 elif kind == "replace_result":
                     replaced_result = value
+        if interactive and self.fallback:
+            raise AwError("approval_unavailable")
         reply: dict[str, Any] = {
             "decision": "continue",
             "coverage": (
@@ -537,6 +620,8 @@ class Task:
         }
         if updated_input is not None:
             reply["updated_input"] = updated_input
+        if replacement_json is not None:
+            reply["updated_input_json"] = replacement_json
         if replaced_result is not _UNSET:
             reply["replaced_result"] = replaced_result
         return reply
@@ -544,6 +629,7 @@ class Task:
     async def close(self) -> None:
         if self.closed:
             return
+        self._acknowledged = False
         if self._closing is None:
             self._closing = asyncio.create_task(self._release())
         closing = self._closing

@@ -66,7 +66,6 @@ def load_module() -> types.ModuleType:
 class ProbeTests(unittest.TestCase):
     def test_valid_but_unwired_events_are_unavailable(self) -> None:
         for event, fields in (
-            ("permission.request", {"tool_name": {"const": "run"}}),
             ("compact.before", {}),
             ("compact.after", {}),
             ("subagent.start", {}),

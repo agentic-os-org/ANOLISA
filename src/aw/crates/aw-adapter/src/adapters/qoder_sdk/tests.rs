@@ -343,3 +343,47 @@ fn native_shadow_is_rejected_and_the_final_adapter_checks_native_steps() {
         .to_string()
         .contains("fail-closed final steps"));
 }
+
+#[test]
+fn single_use_approval_requires_the_pinned_bash_entrypoint() {
+    let mut caps = approval::capabilities();
+    assert!(approval::validate(&caps).is_ok());
+    assert!(approval::ordinary(&caps).is_err());
+    assert!(QoderSdk.post_permission(&caps.entrypoint));
+    for ordinary in ["sdk-worker", "foreground-final-worker"] {
+        assert!(!QoderSdk.post_permission(ordinary));
+    }
+    caps.version = "1.0.57".into();
+    assert!(approval::validate(&caps).is_err());
+    let context = NativeContext {
+        target: "test".into(),
+        instance_id: "scope".into(),
+        cwd: "/tmp".into(),
+    };
+    let mut native = json!({"session_id":"s","cwd":"/tmp","tool_use_id":"call","tool_name":"Bash",
+        "tool_input":{"command":"printf x","timeout":1000.5},"hook_event_name":"PermissionRequest",
+        "raw_input_json":r#"{ "command":"printf x", "timeout":1000.5 }"#});
+    let normalized = QoderSdk
+        .normalize(&context, "permission.request", &native)
+        .unwrap();
+    assert_eq!(normalized["tool"]["call_id"], "call");
+    assert_eq!(
+        normalized["tool"]["raw_input_json"],
+        native["raw_input_json"]
+    );
+    native["tool_input"]["timeout"] = json!(1000.1);
+    native["raw_input_json"] = json!(
+        r#"{"command":"printf x","timeout":1000.1000000000000227373675443232059478759765625}"#
+    );
+    assert!(QoderSdk
+        .normalize(&context, "permission.request", &native)
+        .is_ok());
+    native["raw_input_json"] = json!(r#"{"command":"printf x","timeout":1000.1}"#);
+    assert!(QoderSdk
+        .normalize(&context, "permission.request", &native)
+        .is_err());
+    native["tool_input"]["timeout"] = json!(1001);
+    assert!(QoderSdk
+        .normalize(&context, "permission.request", &native)
+        .is_err());
+}

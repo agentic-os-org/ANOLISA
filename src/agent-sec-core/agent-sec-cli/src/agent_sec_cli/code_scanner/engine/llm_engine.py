@@ -106,6 +106,11 @@ SYSTEM_PROMPT = (
 # ---------------------------------------------------------------------------
 
 _JSON_RE = re.compile(r"\{[^{}]*\}", re.DOTALL)
+# Verdict tokens must be standalone words: a substring match would let
+# "password", "bypass", or "passed" fabricate a PASS verdict from a DENY
+# narrative. re.ASCII keeps CJK text adjacent to the token boundary-neutral.
+_DENY_TOKEN_RE = re.compile(r"\bDENY\b", re.ASCII)
+_PASS_TOKEN_RE = re.compile(r"\bPASS\b", re.ASCII)
 
 
 def _extract_verdict(content: str) -> tuple[Optional[str], str]:
@@ -130,11 +135,13 @@ def _extract_verdict(content: str) -> tuple[Optional[str], str]:
         reason = str(obj.get("reason", "")).strip()
         if verdict in {"PASS", "DENY"}:
             return verdict, reason
-    # Fallback: regex token search on the raw text.
+    # Fallback: word-boundary token search on the raw text.
     upper = text.upper()
-    if "DENY" in upper and "PASS" not in upper:
+    has_deny = _DENY_TOKEN_RE.search(upper) is not None
+    has_pass = _PASS_TOKEN_RE.search(upper) is not None
+    if has_deny and not has_pass:
         return "DENY", text[:60]
-    if "PASS" in upper and "DENY" not in upper:
+    if has_pass and not has_deny:
         return "PASS", text[:60]
     return None, text[:120]
 

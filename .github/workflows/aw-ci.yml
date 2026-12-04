@@ -99,6 +99,15 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24.15.0'
+      - name: Type-check the packed DeepSeek ACP entrypoint
+        run: |
+          cd "$(mktemp -d)"
+          sdk="$GITHUB_WORKSPACE/src/aw/sdk"
+          npm pack "$sdk/typescript" "$sdk/typescript-adapters/deepseek-harness"
+          npm install --ignore-scripts --no-audit --no-fund ./*.tgz typescript@5.9.3 @agentclientprotocol/sdk@1.4.0
+          cp "$sdk/typescript-adapters/deepseek-harness/tests/acp.types.mts" .
+          ./node_modules/.bin/tsc --strict --noEmit --module nodenext --target esnext acp.types.mts
+          ./node_modules/.bin/tsc --strict --exactOptionalPropertyTypes --noEmit --module nodenext --target esnext acp.types.mts
       - name: Prepare offline SDK packaging tools
         run: python3 -m pip install setuptools==68.1.2 wheel==0.42.0
       - name: Select trusted Python for native fixtures

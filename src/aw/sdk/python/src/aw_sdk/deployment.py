@@ -192,7 +192,8 @@ SDK_EVENTS = {
     "turn.stop": {"observe", "block"},
     "session.end": {"observe"},
     "input.submit": {"observe", "block"},
-    "tool.before": {"observe", "block", "replace_input"},
+    "tool.before": {"observe", "block", "ask", "replace_input"},
+    "permission.request": {"observe", "block", "ask"},
     "tool.after": {"observe", "replace_result"},
 }
 

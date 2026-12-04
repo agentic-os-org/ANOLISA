@@ -9,7 +9,7 @@ use std::{collections::BTreeSet, sync::OnceLock};
 pub struct Request(Value);
 
 impl Request {
-    /// Borrows the request to serialize it on a Host-owned transport.
+    /// Borrows the checked projection. Use [`Self::wire_bytes`] for transport.
     pub fn as_value(&self) -> &Value {
         &self.0
     }
@@ -54,32 +54,57 @@ pub struct ProviderEvidence {
 }
 
 /// Checked candidate effects or an executor acknowledgement from one invocation.
-pub struct Outcome(Value);
+pub struct Outcome {
+    value: Value,
+    interactive: bool,
+    replacement_json: Option<String>,
+}
 
 impl Outcome {
     /// Borrows the validated response; reason codes remain Provider-owned data.
     pub fn as_value(&self) -> &Value {
-        &self.0
+        &self.value
+    }
+
+    /// Exact JSON argument text carried by the validated replacement effect.
+    pub fn replacement_json(&self) -> Option<&str> {
+        self.replacement_json.as_deref()
     }
 
     /// Retains only observations, for a step configured to run in shadow.
     pub fn observe_only(&mut self) {
-        if let Some(effects) = self.0["effects"].as_array_mut() {
+        if let Some(effects) = self.value["effects"].as_array_mut() {
             effects.retain(|effect| effect["type"] == "observe");
         }
     }
 
-    /// Projects a validated decision into the existing native block effect.
+    /// Project an admitted interactive decision or a fail-closed block.
     ///
     /// The Host calls this only after block capability admission and completion
-    /// of any required actions. An approval request blocks until approval is supported.
+    /// of any required actions.
     pub fn apply_decision(&mut self) {
-        let reason = match self.0["decision"].as_str() {
+        if self.value["decision"] == "ask" && self.interactive {
+            let mut effect = json!({"type":"ask"});
+            for (src, dst) in [
+                ("reason_code", "reason_code"),
+                ("reason", "text"),
+                ("requested_permissions", "requested_permissions"),
+            ] {
+                if let Some(value) = self.value.get(src) {
+                    effect[dst] = value.clone();
+                }
+            }
+            if let Some(effects) = self.value["effects"].as_array_mut() {
+                effects.push(effect);
+            }
+            return;
+        }
+        let reason = match self.value["decision"].as_str() {
             Some("block") => "provider_decision_block",
             Some("ask") => "provider_decision_approval_required",
             _ => return,
         };
-        if let Some(effects) = self.0["effects"].as_array_mut() {
+        if let Some(effects) = self.value["effects"].as_array_mut() {
             effects.push(json!({"type":"block","reason_code":reason}));
         }
     }
@@ -88,7 +113,7 @@ impl Outcome {
     ///
     /// False adds no restriction; it does not authorize native execution or delivery.
     pub fn requests_block(&self) -> bool {
-        self.0["effects"]
+        self.value["effects"]
             .as_array()
             .is_some_and(|effects| effects.iter().any(|effect| effect["type"] == "block"))
     }
@@ -271,6 +296,7 @@ impl Protocol {
         if value["method"] != method || value.get("input_digest").is_some() {
             return Err(Error::Invalid("expected an unbound Provider request"));
         }
+        crate::exact_input::project_wire_input(&mut value)?;
         let digest = binding(&value)?;
         let object = value
             .as_object_mut()
@@ -302,6 +328,7 @@ impl Protocol {
                 "expected an unbound boolean Hook invocation",
             ));
         }
+        crate::exact_input::project_wire_input(&mut value)?;
         encode(&value["event"])?;
         let object = value
             .as_object_mut()
@@ -391,6 +418,21 @@ impl Protocol {
                     .and_then(EventGate::for_event)
                     .ok_or(Error::Invalid("invocation event is not implemented"))?;
                 let effects = array(&value["effects"])?;
+                if effects
+                    .iter()
+                    .filter(|effect| effect["type"] == "ask")
+                    .count()
+                    > 1
+                {
+                    return Err(Error::Invalid("ambiguous approval effects"));
+                }
+                if value["decision"] != "ask"
+                    && ["reason", "reason_code", "requested_permissions"]
+                        .iter()
+                        .any(|key| value.get(*key).is_some())
+                {
+                    return Err(Error::Invalid("unexpected approval metadata"));
+                }
                 if request.0["decision"] == true {
                     if value.get("decision").is_none()
                         || effects.iter().any(|effect| effect["type"] != "observe")
@@ -457,7 +499,13 @@ impl Protocol {
                         return Err(Error::Invalid("response effect was not admitted"));
                     }
                 }
-                Ok(Reply::Invocation(Outcome(value)))
+                Ok(Reply::Invocation(Outcome {
+                    replacement_json: crate::exact_input::replacement(bytes, effects)?,
+                    value,
+                    interactive: array(&request.0["allowed_effects"])?
+                        .iter()
+                        .any(|v| v == "ask"),
+                }))
             }
             Some("execute_obligation") => {
                 if value["input_digest"] != request.0["input_digest"]
@@ -467,7 +515,11 @@ impl Protocol {
                         "expected a correlated obligation acknowledgement",
                     ));
                 }
-                Ok(Reply::Invocation(Outcome(value)))
+                Ok(Reply::Invocation(Outcome {
+                    value,
+                    interactive: false,
+                    replacement_json: None,
+                }))
             }
             _ => Err(Error::Invalid("unknown request method")),
         }
@@ -482,8 +534,10 @@ fn check_obligation(value: &Value) -> Result<(), Error> {
 }
 
 fn check_event_result(event: &Value) -> Result<(), Error> {
-    if event["name"] == "tool.before"
-        && (!event["tool"]["result"].is_null() || event["tool"].get("result_projection").is_some())
+    if matches!(
+        event["name"].as_str(),
+        Some("tool.before" | "permission.request")
+    ) && (!event["tool"]["result"].is_null() || event["tool"].get("result_projection").is_some())
     {
         return Err(Error::Invalid("tool.before cannot supply a tool result"));
     }

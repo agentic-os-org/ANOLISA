@@ -87,6 +87,7 @@ fn decode(params: IntentProposeParams) -> Result<IntentInput, IntentServiceError
     Ok(IntentInput {
         task: params.task,
         ttl: params.ttl,
+        agent_type: params.agent_type,
     })
 }
 

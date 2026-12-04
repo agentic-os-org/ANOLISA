@@ -57,6 +57,16 @@ target/debug/aw service status --config crates/aw-service/examples/aw.qoder.yaml
 target/debug/aw service stop --config crates/aw-service/examples/aw.qoder.yaml
 ```
 
+## 单次工具审批
+
+独立 `qoder` 适配器在准入时拒绝启用 `permission.request` 或要求 `tool.before / ask` 的策略。该限制适用于受管启动、预装启动 Hook 和 TUI 挂接。应用的 `presentApprovals` 或 `present_approvals` 只能处理同一注册实例上已准入来源发出的请求。
+
+在 CLI 1.1.64 和 1.1.91 的 print 模式中，原生 `PermissionRequest` 回调返回允许时，Bash 执行一次，返回拒绝时执行零次。1.1.91 的 TUI 也采纳了两种决定。1.1.91 的许可回调缺少 `tool_use_id`，它和 `PreToolUse` 收到的 `tool_input` 均已解析，生产端的 `1234.5678901234567890123` 到达回调时为 `1234.567890123457`。print 模式可在独立的增量输出流中保留原始数字，独立命令 Hook 收不到这条流。Bash 执行 `cd` 后，下一次回调仍报告启动目录，实际命令在新目录执行。
+
+1.1.91 的同步 `PreToolUse` 会等待延迟返回的拒绝决定。等待期间中断 CLI，工具执行零次。原生 Hook 计时器到期后，Qoder 继续原生权限流程。Service 的 `approval_timeout_ms` 仅约束已进入 AW 审批代理的请求。
+
+要接入外部审批，Qoder 需在挂起调用时提供稳定的工具调用 ID、精确的参数 JSON 和有效工作目录，取消、超时或决策通道断开时终止该调用。批准后须对同一组参数继续原生权限检查，最多执行一次。Qoder SDK 的入口见 [SDK 接入说明](qoder-sdk.md)。
+
 ## 准备原生命令启动
 
 在 Qoder 停止时安装一次启动 Hook，之后继续使用原来的 `qoder` 或 `qodercli`

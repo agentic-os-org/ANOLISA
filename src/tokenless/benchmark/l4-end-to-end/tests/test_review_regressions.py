@@ -5,9 +5,11 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import ModuleType
 
@@ -1407,6 +1409,49 @@ def test_report_shared_config_matches_the_snapshot_and_rejects_drift(
         analysis.shared_configuration(str(tmp_path))
 
 
+@pytest.mark.parametrize(
+    ("gap_seconds", "displayed_gaps", "contiguous"),
+    [
+        pytest.param(-2700, [-2700], False, id="overlap"),
+        pytest.param(-0.1, [0], False, id="subsecond-overlap"),
+        pytest.param(0, [0], True, id="touching"),
+        pytest.param(1800, [1800], True, id="thirty-minute-gap"),
+        pytest.param(1800.25, [1800], True, id="rounded-thirty-minute-gap"),
+        pytest.param(1801, [1801], False, id="long-gap"),
+        pytest.param(None, [], None, id="single-arm"),
+    ],
+)
+def test_run_integrity_contiguity(
+    tmp_path: Path,
+    gap_seconds: float | None,
+    displayed_gaps: list[int],
+    contiguous: bool | None,
+) -> None:
+    analysis = load_analysis()
+    first_start = datetime.fromisoformat("2026-11-15T09:00:00+00:00")
+    duration = timedelta(hours=1)
+    starts = {"a": first_start}
+    if gap_seconds is not None:
+        starts["b"] = first_start + duration + timedelta(seconds=gap_seconds)
+
+    for arm, started_at in starts.items():
+        run_dir = tmp_path / "host1" / "out" / "repeat-1" / f"arm-{arm}" / "run"
+        run_dir.mkdir(parents=True)
+        (run_dir / "run_metadata.json").write_text(
+            json.dumps(
+                {
+                    "started_at": started_at.isoformat(),
+                    "ended_at": (started_at + duration).isoformat(),
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    host = analysis.run_integrity(str(tmp_path), {"host1": "host1"})["by_host"]["host1"]
+    assert host["inter_arm_gap_seconds"] == displayed_gaps
+    assert host["contiguous"] is contiguous
+
+
 def test_report_runtime_facts_do_not_inherit_authored_defaults(tmp_path: Path) -> None:
     analysis = load_analysis()
     summary = tmp_path / "host1" / "out" / "repeat-1" / "sweep-summary.txt"
@@ -1420,6 +1465,71 @@ def test_report_runtime_facts_do_not_inherit_authored_defaults(tmp_path: Path) -
     assert facts["observed_by_host"]["host1"] == [
         {"workers": 1, "timeout_seconds": 30, "pull_registry": "registry.invalid"}
     ]
+
+
+@pytest.mark.parametrize("directory", ("runs", "configs", "host"))
+def test_run_report_treats_input_directories_as_literal_paths(
+    tmp_path: Path, directory: str
+) -> None:
+    runs = tmp_path / "runs"
+    repeat = runs / "host1" / "out" / "repeat-1"
+    repeat.mkdir(parents=True)
+    (repeat / "sweep-summary.txt").write_text(
+        "[sweep] sweep repeat=1 arms=a,b instances=1\n"
+        "[sweep] all arms produced evidence-backed results\n",
+        encoding="utf-8",
+    )
+    for arm, tokens in (("a", 100), ("b", 50)):
+        run = repeat / f"arm-{arm}" / "run"
+        (run / "results").mkdir(parents=True)
+        (run.parent / "report.json").write_text(
+            json.dumps({"instances": {"case": {"prompt_tokens": tokens, "requests": 1}}}),
+            encoding="utf-8",
+        )
+        (run / "results" / "case.json").write_text(
+            '{"instance_id":"case","success":true,"patch_produced":true}',
+            encoding="utf-8",
+        )
+        (run / "run_metadata.json").write_text(
+            '{"started_at":"2025-01-01T23:59:00Z","ended_at":"2025-01-02T00:00:00Z"}',
+            encoding="utf-8",
+        )
+    evidence = repeat / "arm-b" / "run" / "openclaw-tokenless-evidence"
+    evidence.mkdir()
+    (evidence / "case.json").write_text('{"strong":true}', encoding="utf-8")
+    configs = shutil.copytree(SCRIPTS.parent / "configs", tmp_path / "configs")
+
+    def report(run_dir: Path, config_dir: Path) -> dict:
+        out = tmp_path / "report.json"
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPTS / "analyze_runs.py"),
+                "--runs",
+                str(run_dir),
+                "--configs-dir",
+                str(config_dir),
+                "--out",
+                str(out),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, result.stderr
+        return json.loads(out.read_text(encoding="utf-8"))
+
+    plain = report(runs, configs)
+    assert plain["arms_analysed"] == ["a", "b"]
+    assert plain["date"] == "2025-01-02"
+    assert plain["tokenless_activation_by_host"]["host1"] == {"instances": 1, "strong": 1}
+    assert plain["paired_prompt_tokens"]["guard_clean_pool"]["b"]["n"] == 1
+    if directory == "runs":
+        runs = runs.rename(tmp_path / "runs[copy]")
+    elif directory == "configs":
+        configs = configs.rename(tmp_path / "configs[copy]")
+    else:
+        (runs / "host1").rename(runs / "host1-[copy]")
+    assert report(runs, configs) == plain
 
 
 def test_collected_evaluation_keeps_completion_and_predictions(tmp_path: Path) -> None:
@@ -1502,7 +1612,7 @@ def test_repeat_cleanup_refuses_dirty_containers_without_opt_in(tmp_path: Path) 
 
 def test_l4_regressions_have_an_explicit_ci_entry() -> None:
     makefile = (TOKENLESS / "Makefile").read_text()
-    workflow = (TOKENLESS.parents[1] / ".github" / "workflows" / "ci.yaml").read_text()
+    workflow = (TOKENLESS.parents[1] / ".github" / "workflows" / "ci-tokenless.yaml").read_text()
     assert "test-benchmark-l4:" in makefile
     assert "make -C src/tokenless test-benchmark-l4" in workflow
 

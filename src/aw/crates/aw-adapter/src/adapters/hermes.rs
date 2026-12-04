@@ -2,6 +2,8 @@
 
 mod install;
 mod preflight;
+mod sdk;
+pub(super) use sdk::{sdk_routes, validate_sdk};
 
 #[cfg(test)]
 use preflight::python_entrypoint;
@@ -24,30 +26,6 @@ use std::{collections::BTreeMap, ffi::OsString, path::PathBuf, time::Duration};
 pub(crate) struct Hermes;
 
 const VERIFIED_GATEWAY: &str = "3b421578588243f920886e6fe79a6faa87ea026e";
-
-pub(super) fn sdk_routes(source: &str) -> aw_core::routes::RouteOptions<'_> {
-    use aw_core::routes::{RouteOptions, SkillCheck};
-    RouteOptions {
-        events: &["session.start", "tool.before", "tool.after"],
-        skill_check: SkillCheck::Unsupported,
-        ..super::sdk_tools::sdk_worker_observed(source)
-    }
-}
-
-pub(super) fn validate_sdk(capabilities: &Capabilities) -> Result<()> {
-    let mut allowed = crate::deployment::hermes_gateway_sdk();
-    // Workers without the startup observer retain first-tool admission.
-    if !capabilities.events.contains_key("session.start") {
-        allowed.events.remove("session.start");
-    }
-    if capabilities.version != allowed.version
-        || capabilities.events != allowed.events
-        || capabilities.failure_actions != allowed.failure_actions
-    {
-        return Err("unsupported Hermes Gateway SDK capabilities".into());
-    }
-    Ok(())
-}
 
 struct Prepared {
     input: LaunchInput,
@@ -134,9 +112,14 @@ impl Adapter for Hermes {
     }
 
     fn normalize(&self, binding: &NativeContext, event: &str, native: &Value) -> Result<Value> {
+        let workspace = if native.get("raw_input_json").is_some() {
+            &native["workspace"]
+        } else {
+            &native["cwd"]
+        };
         if (native["hook_event_name"] != event_name(event)?
             && !(event == "tool.after" && native["hook_event_name"] == "transform_tool_result"))
-            || native["cwd"].as_str() != binding.cwd.to_str()
+            || workspace.as_str() != binding.cwd.to_str()
         {
             return Err(
                 "Hermes callback event or working directory differs from its binding".into(),
@@ -172,7 +155,7 @@ impl Adapter for Hermes {
         } else {
             native["extra"]["result"].clone()
         };
-        Ok(json!({
+        let mut normalized = json!({
             "name": event,
             "agent": {"adapter": "hermes", "binding_id": binding.target,
                       "instance_id": binding.instance_id},
@@ -180,7 +163,9 @@ impl Adapter for Hermes {
             "tool": {"name": tool, "native_name": tool, "call_id": call,
                      "input": input, "result": result},
             "native": native,
-        }))
+        });
+        sdk::approval_fields(&mut normalized, event, tool, &native)?;
+        Ok(normalized)
     }
 
     fn reply(&self, blocked: bool) -> HookOutput {
@@ -366,10 +351,16 @@ impl PreparedLaunch for Prepared {
         if self.gateway {
             capabilities.events.remove("input.submit");
         }
-        if self.gateway || self.input.options.reloadable {
-            for event in ["session.start", "turn.stop", "session.end"] {
-                capabilities.events.remove(event);
-            }
+        if self.input.options.reloadable {
+            let requirements =
+                aw_config::requirements::project_document(&self.input.document, &self.input.target);
+            capabilities.events.retain(|event, _| {
+                !crate::callback::lifecycle(event)
+                    || (self.gateway
+                        && requirements
+                            .as_ref()
+                            .is_ok_and(|entries| entries.iter().any(|entry| entry.event == event)))
+            });
         }
         capabilities
     }
@@ -459,6 +450,7 @@ impl PreparedLaunch for Prepared {
                 },
             );
         }
+        let mut workspace_lifecycle = Vec::new();
         let final_result = self.revision == VERIFIED_GATEWAY
             && (self.input.options.reloadable
                 || hooks
@@ -468,6 +460,16 @@ impl PreparedLaunch for Prepared {
             events = crate::reload::routes();
             for event in events.values_mut() {
                 event.budget_ms = 55000;
+            }
+            if self.gateway {
+                for event in self
+                    .capabilities()
+                    .events
+                    .keys()
+                    .filter(|e| crate::callback::lifecycle(e))
+                {
+                    workspace_lifecycle.push(event.clone());
+                }
             }
             if !self.gateway && check_submission_args(&self.input.command.args).is_ok() {
                 events.insert(
@@ -498,7 +500,7 @@ impl PreparedLaunch for Prepared {
             "binding":context.binding_path.to_str().ok_or("Hermes binding path must be UTF-8")?,
             "profile":self.profile.to_str().ok_or("Hermes profile path must be UTF-8")?,
             "cwd":self.input.command.cwd.to_str().ok_or("Hermes working directory must be UTF-8")?,
-            "ready_path":ready.to_str().ok_or("Hermes launch directory must be UTF-8")?, "token":token, "hooks":hooks, "submissions":submissions, "revision":self.revision, "final_result":final_result, "reloadable":self.input.options.reloadable});
+            "ready_path":ready.to_str().ok_or("Hermes launch directory must be UTF-8")?, "token":token, "hooks":hooks, "submissions":submissions, "revision":self.revision, "final_result":final_result, "reloadable":self.input.options.reloadable, "workspace_lifecycle":workspace_lifecycle});
         let path = context
             .files
             .write("hermes-launch.json", &serde_json::to_vec(&launch)?)?;
@@ -584,6 +586,7 @@ fn event_name(event: &str) -> Result<&'static str> {
         "turn.stop" => Ok("on_session_end"),
         "session.end" => Ok("on_session_finalize"),
         "input.submit" => Ok("AWInputSubmit"),
+        "permission.request" => Ok("gateway_approval"),
         "tool.before" => Ok("pre_tool_call"),
         "tool.after" => Ok("post_tool_call"),
         _ => Err("unsupported Hermes hook event".into()),

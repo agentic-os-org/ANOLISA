@@ -256,8 +256,21 @@ def _validate_target(target: Any, custom: bool) -> None:
             "stream requires buffering",
         )
     if custom or "code_sha256" in target:
+        fingerprint = target.get("code_sha256")
+        if isinstance(fingerprint, dict):
+            require(1 <= len(fingerprint) <= 32, "invalid release fingerprint count")
+            require(
+                all(
+                    _matches(key, r"[0-9]+(?:\.[0-9]+){0,3}", 128)
+                    for key in fingerprint
+                ),
+                "invalid fingerprint release",
+            )
+            digests = fingerprint.values()
+        else:
+            digests = [fingerprint]
         require(
-            _matches(target.get("code_sha256"), r"[0-9a-f]{64}", 64),
+            all(_matches(digest, r"[0-9a-f]{64}", 64) for digest in digests),
             "invalid code fingerprint",
         )
 
@@ -402,6 +415,18 @@ def version_matches(installed: str, versions: str) -> bool:
     except ValueError:
         return False
     return True
+
+
+def bind_release(document: dict, installed: str) -> None:
+    """Resolve the private parsed targets before probing loaded or deferred seams."""
+    if not version_matches(installed, document["package"]["versions"]):
+        raise AwError("source_probe_package_mismatch")
+    for target in document["targets"]:
+        pins = target.get("code_sha256")
+        if isinstance(pins, dict):
+            if installed not in pins:
+                raise AwError("source_probe_package_mismatch")
+            target["code_sha256"] = pins[installed]
 
 
 def _read(value: Any, segment: str) -> Any:
@@ -574,7 +599,7 @@ class CallFields:
         return bound.arguments[key], replace_default
 
     def read(
-        self, binding: dict[str, str], result: Any = MISSING, *, nullable: bool = False
+        self, binding: dict[str, str], result: Any = MISSING, *, nullable: bool = False, raw: bool = False
     ) -> Any:
         if "const" in binding:
             return binding["const"]
@@ -592,7 +617,7 @@ class CallFields:
             return None
         if value is MISSING:
             raise AwError("source_profile_field_missing")
-        return decode(value, binding["codec"])
+        return value if raw else decode(value, binding["codec"])
 
     def isolate_input(self, binding: dict[str, str]) -> None:
         root, parts = parse_path(binding["from"])
@@ -606,10 +631,11 @@ class CallFields:
             raise AwError("source_profile_field_missing")
         store(_write(value, parts, snapshot_input_arg(leaf, None)))
 
-    def write_input(self, binding: dict[str, str], replacement: Any) -> None:
+    def write_input(self, binding: dict[str, str], replacement: Any, raw_json: str | None = None) -> None:
         root, parts = parse_path(binding["from"])
         value, store = self._slot(root)
-        store(_write(value, parts, encode(replacement, binding["codec"])))
+        encoded = raw_json if raw_json is not None and binding["codec"] == "json_string" else encode(replacement, binding["codec"])
+        store(_write(value, parts, encoded))
 
     def write_result(
         self, binding: dict[str, str], result: Any, replacement: Any

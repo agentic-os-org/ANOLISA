@@ -163,6 +163,64 @@ rc.5 受管启动中匹配的原生 bash 结果替换也采用这个顺序。
 扫描故障、含敏感信息的两处文本不一致，或严格检查未完成，均交付固定错误，原值、元数据和附加上下文随原结果一起扣留。
 `on_error: report` 下 Provider 故障可以放行原结果。工具此前产生的外部副作用仍然保留。
 
+## Bash 单次审批
+
+`deepseek-cordis-approvals` 已验证 DSH 0.2.1-rc.5 Agent 循环中的顶层 `bash`。
+应用安装 Bridge 插件、原生 `approval` 与 `workingDirectory` 服务，并预加载 `tools`。
+Service、核心 SDK 和 DeepSeek SDK 使用同一 AW 构建，部署时生成审批专用描述文件。
+
+```bash
+aw config descriptor --config "$AW_CONFIG" --agent dsh \
+  --profile deepseek-cordis-approvals > "$AW_DESCRIPTOR"
+```
+
+在 `spec.events` 下为 Bash 启用原生权限请求。需要由 Provider 独立发起审批时，
+在 `tool.before` 步骤上选择同一工具，配置 `ask` 并使用已声明该效果的 operation。
+
+```yaml
+permission.request:
+  enabled: true
+  required: true
+  match: {tools: ["native:deepseek-harness:bash"]}
+  approval_timeout_ms: 30000
+  steps: []
+```
+
+给 `createDeepSeekBridge` 传入 `onApprovalRequested`。两类事件都进入这个回调，
+由宿主向获授权的用户展示工具、有效工作目录、原因、请求的权限以及完整的
+`toolCall.rawInputJson` 原文。回调返回 `allow_once`、`reject_once` 或 `cancelled`；
+收到中止信号时撤下界面。AW 同意后，原生策略仍可拒绝执行。
+
+Cordis 宿主沿用上文的插件安装和 `runTask`。已验证的 headless 宿主停用单次运行的
+`headless-runner`，由应用驱动会话。ACP 宿主再传入一个专用、尚未连接的
+`@agentclientprotocol/sdk` 1.4.0 `ClientApp`。客户端、伴随插件和 DSH ACP 插件
+须运行在**同一进程**。先安装插件并连接客户端，再挂接 AW。Bridge 注册
+`session/request_permission` 处理函数，将答复映射为该次请求的原生单次选项 ID；
+无法关联的请求返回取消。
+
+```js
+const acpClient = client({ name: "business-host" });
+const bridge = await createDeepSeekBridge({
+  configFile, descriptorFile, acpClient, onApprovalRequested: present,
+});
+await ctx.plugin(bridge.plugin);
+const connection = acpClient.connect(clientStream);
+// AW 已挂接，ACP 已创建会话。
+await bridge.runTask(sessionId, () => connection.agent.request(
+  methods.agent.session.prompt, { sessionId, prompt }, { cancellationSignal: signal },
+), { cwd, signal });
+```
+
+伴随插件从已提交的 `tool/call` 取得参数原文，逐值核对冻结实参，取得原生有效目录，
+并在原生询问时带上原因。呈现器收到的原文保留空白、Unicode 键和 `1000.5` 等
+`timeoutMs` 小数。DSH 在执行前已将 `9007199254740993` 舍入为 `9007199254740992`，
+插件会在提示或执行前拒绝该调用。任何一层 JSON 对象出现重复键时也会阻断，包括 Unicode 转义解码后相同的键。
+缺少调用原文或无法核实目录时同样会阻断。预加载模块在 Bash 执行命令或启动作业前再次核对
+原生 Shell 解析的目录。描述符编译和运行时准入要求权限事件及每个审批步骤仅选择 Bash。
+
+原版 ACP 权限请求仅含调用 ID，前一条工具更新中携带的结构化输入已解析，无法恢复参数原文。
+无人值守的受管 headless 及普通 Cordis 描述文件在准入时拒绝必需审批策略。DSH 审批期间沿用冻结实参和原生执行器。
+
 ## 适用范围
 
 启用 `security.violation` 时，Adapter 检查已发布的 DSH 0.2.1-rc.5 Agent loop 构建；
@@ -174,3 +232,22 @@ rc.5 受管启动中匹配的原生 bash 结果替换也采用这个顺序。
 直接调用 `ToolRuntime.execute` 的消费者不经过该提交点；同进程的 `tools/result`
 观察插件会在该终检前收到 tool.after 的处理结果。DSH 的 `skill` 工具只向 Hook 提供名称，无法提供
 解析后的 Skill 对象，`check_skill` 步骤会在准入时被拒绝。
+
+## 观察应用自持的 ACP 会话关闭
+
+使用 DeepSeek Harness 0.2.1-rc.5 和 ACP SDK 1.4.0 时，持有 ACP 客户端的应用可在原生确认关闭后观察 `session.end`。AW CLI／Service、`@anolisa/aw-sdk` 与 DeepSeek SDK 请使用同一次包含会话活跃期标识（`sessionEpoch`）的构建，或使用统一发布且已包含该能力的版本。早期 0.2.2 核心 SDK 会静默忽略此参数。为 AW 的 `sdk` 目标配置 `observe` 和 `on_error: report`，连接 TypeScript `LanguageSource`，并保持其 `SourceSession` 开启至原生关闭返回。
+
+```js
+import { openDeepSeekAcpSession } from "@anolisa/aw-sdk-deepseek-harness/acp";
+
+await source.withSession({ sessionId: "acp-owner" }, async observer => {
+  const params = { cwd: process.cwd(), mcpServers: [] };
+  const active = await openDeepSeekAcpSession(connection.agent, observer, params);
+  await active.close();
+
+  const resumed = await openDeepSeekAcpSession(connection.agent, observer, { ...params, sessionId: active.sessionId });
+  await resumed.close();
+});
+```
+
+由同一 ACP 连接负责该原生会话。每次打开或恢复后，使用返回的句柄关闭本次活跃会话。锁版服务拒绝恢复仍然活跃的 ID。关闭后，同一连接上的两个恢复请求并发竞争时，一个获得本次活跃会话，另一个收到 ACP 错误。同一句柄的并发及后续关闭共享原生结果。恢复成功会沿用原生会话 ID，并分配新的 AW epoch。关闭失败会向调用方返回 ACP 错误；关闭成功后若观察失败，帮助函数记录诊断。受管 headless、ACP 启动和 Cordis 工具入口各自沿用现有 Hook 集。

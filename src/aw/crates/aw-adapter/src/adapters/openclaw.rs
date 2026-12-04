@@ -130,6 +130,35 @@ impl Adapter for OpenClaw {
             }
             return super::lifecycle::normalize(binding, "openclaw", name, native);
         }
+        if native["hook"] == "aw_exec_approval" {
+            let cwd = native["cwd"]
+                .as_str()
+                .filter(|cwd| {
+                    let path = Path::new(cwd);
+                    path.is_absolute() && path == binding.cwd
+                })
+                .ok_or("OpenClaw approval requires the bound execution directory")?;
+            let input = &native["input"];
+            let raw = native["raw_input_json"]
+                .as_str()
+                .ok_or("missing OpenClaw input text")?;
+            if name != "tool.before"
+                || native["name"] != "exec"
+                || !input.is_object()
+                || !aw_provider::approval_input_matches(raw, input)
+            {
+                return Err("invalid OpenClaw exec approval snapshot".into());
+            }
+            let session = identifier(native.get("session_id"), "session_id")?;
+            let call = identifier(native.get("call_id"), "call_id")?;
+            identifier(native.get("run_id"), "run_id")?;
+            return Ok(json!({
+                "name": name, "agent": {"adapter": "openclaw", "binding_id": binding.target,
+                    "instance_id": binding.instance_id}, "session_id": session,
+                "tool": {"name": "exec", "native_name": "exec", "call_id": call,
+                    "input": input, "result": null, "raw_input_json": raw, "cwd": cwd}, "native": native,
+            }));
+        }
         let hook = match name {
             "tool.before" => "before_tool_call",
             "tool.after" => "after_tool_call",
@@ -412,6 +441,29 @@ impl PreparedLaunch for Prepared {
             }),
         })
     }
+}
+
+pub(super) fn approval_routes(_: &str) -> aw_core::routes::RouteOptions<'static> {
+    aw_core::routes::RouteOptions {
+        events: &["tool.before"],
+        observe_events: &[],
+        include_tool_selectors: true,
+        skill_check: aw_core::routes::SkillCheck::Unsupported,
+        ..super::sdk_tools::sdk_worker_observed("openclaw")
+    }
+}
+
+pub(super) fn validate_approval_profile(caps: &Capabilities) -> Result<()> {
+    let expected = crate::deployment::openclaw_exec_approvals().capabilities;
+    if caps.version != expected.version
+        || caps.entrypoint != expected.entrypoint
+        || caps.events != expected.events
+        || caps.post_permission
+        || !caps.failure_actions.is_empty()
+    {
+        return Err("unsupported OpenClaw exec approval profile".into());
+    }
+    Ok(())
 }
 
 fn identifier<'a>(value: Option<&'a Value>, field: &str) -> Result<&'a str> {

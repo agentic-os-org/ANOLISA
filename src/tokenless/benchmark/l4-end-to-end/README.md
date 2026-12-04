@@ -440,6 +440,12 @@ isolate them, and the runner's stale-container cleanup will `docker rm -f` a
 concurrently running peer. Parallelism therefore has to come from `--workers`
 inside a single run, not from concurrent runs.
 
+The L4 analysis report marks a host's sweep as contiguous when its consecutive
+arms do not overlap and each gap rounds to at most 30 minutes. Any overlap
+sets `contiguous` to `false`, even when the displayed gap in
+`inter_arm_gap_seconds` rounds to zero. With fewer than two recorded arms,
+`contiguous` is `null`.
+
 **At `temperature=0` the seed is inert.** The runner pins greedy decoding for
 byte-comparable regression runs. Under greedy decoding a seed changes nothing, so
 N repeats are not N independent samples — they only detect server-side
