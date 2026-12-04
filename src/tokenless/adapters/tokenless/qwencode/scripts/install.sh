@@ -107,20 +107,34 @@ import json, sys
 path = sys.argv[1]
 with open(path) as f:
     d = json.load(f)
-if 'hooks' not in d:
+if not isinstance(d, dict) or not isinstance(d.get('hooks'), dict):
     sys.exit(1)
 changed = False
 for event, definitions in d['hooks'].items():
     if not isinstance(definitions, list):
         continue
-    filtered = [defn for defn in definitions
-                if not any(h.get('name', '').startswith('tokenless-')
-                           for h in defn.get('hooks', []))]
-    if len(filtered) != len(definitions):
-        d['hooks'][event] = filtered
-        changed = True
+    filtered = []
+    for defn in definitions:
+        if not isinstance(defn, dict):
+            filtered.append(defn)
+            continue
+        hooks = defn.get('hooks', [])
+        if not isinstance(hooks, list):
+            filtered.append(defn)
+            continue
+        remaining = [h for h in hooks
+                     if not (isinstance(h, dict)
+                             and isinstance(h.get('name'), str)
+                             and h['name'].startswith('tokenless-'))]
+        if len(remaining) != len(hooks):
+            changed = True
+            if not remaining:
+                continue
+            defn = {**defn, 'hooks': remaining}
+        filtered.append(defn)
+    d['hooks'][event] = filtered
 # If all hook events are now empty, remove the entire hooks key.
-if all(not v for v in d['hooks'].values()):
+if all(isinstance(v, list) and not v for v in d['hooks'].values()):
     del d['hooks']
 if changed:
     with open(path, 'w') as f:

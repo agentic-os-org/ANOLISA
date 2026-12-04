@@ -97,6 +97,9 @@ esac
     def test_dry_run_preserves_existing_extension_and_settings(self) -> None:
         self.manifest.write_text('{"name":"tokenless"}', encoding="utf-8")
         self.installed.write_text("original registration", encoding="utf-8")
+        settings = json.loads(self.settings.read_text())
+        settings["hooks"]["PostToolUse"][0]["hooks"].append({"name": "user-hook"})
+        self.settings.write_text(json.dumps(settings), encoding="utf-8")
         before = {
             path: path.read_bytes()
             for path in (self.installed, self.manifest, self.settings)
@@ -155,6 +158,194 @@ esac
         self.assertEqual(
             settings["hooks"]["PostToolUse"], [{"hooks": [{"name": "user-hook"}]}]
         )
+
+    def test_install_preserves_user_hooks_in_mixed_groups(self) -> None:
+        self.manifest.write_text('{"name":"tokenless"}', encoding="utf-8")
+        user_hooks = [
+            {"type": "command", "name": "user-audit", "command": "echo audit"},
+            {"type": "command", "command": "echo unnamed", "timeout": 30},
+            {"type": "command", "name": "user-log", "command": "echo log"},
+        ]
+        group = {
+            "matcher": "^run_shell_command$",
+            "sequential": True,
+            "hooks": [
+                user_hooks[0],
+                {"name": "tokenless-rewrite", "command": "echo legacy"},
+                user_hooks[1],
+                {"name": "tokenless-response", "command": "echo legacy"},
+                user_hooks[2],
+            ],
+        }
+        user_group = {"matcher": "read_file", "hooks": [user_hooks[0]]}
+        empty_group = {"matcher": "write_file", "hooks": []}
+        settings = {
+            "theme": "dark",
+            "hooks": {
+                "PostToolUse": [
+                    group,
+                    {"hooks": [{"name": "tokenless-response"}]},
+                    user_group,
+                    empty_group,
+                ],
+                "PreToolUse": [user_group],
+            },
+        }
+        self.settings.write_text(json.dumps(settings), encoding="utf-8")
+
+        result = self.run_install(dry_run=False)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            json.loads(self.settings.read_text()),
+            {
+                "theme": "dark",
+                "hooks": {
+                    "PostToolUse": [
+                        {**group, "hooks": user_hooks},
+                        user_group,
+                        empty_group,
+                    ],
+                    "PreToolUse": [user_group],
+                },
+            },
+        )
+
+    def test_install_removes_hooks_key_when_only_tokenless_hooks_remain(self) -> None:
+        self.manifest.write_text('{"name":"tokenless"}', encoding="utf-8")
+        self.settings.write_text(
+            json.dumps(
+                {
+                    "theme": "dark",
+                    "hooks": {
+                        "PostToolUse": [{"hooks": [{"name": "tokenless-response"}]}],
+                        "PreToolUse": [{"hooks": [{"name": "tokenless-rewrite"}]}],
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        result = self.run_install(dry_run=False)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(self.settings.read_text()), {"theme": "dark"})
+
+    def test_install_cleans_legacy_hooks_and_preserves_malformed_entries(self) -> None:
+        self.manifest.write_text('{"name":"tokenless"}', encoding="utf-8")
+        retained_hooks = [
+            {"name": 123, "command": "echo numeric"},
+            {"name": None, "command": "echo null"},
+            "unexpected hook",
+            None,
+            {"name": "user-hook", "command": "echo user"},
+            {"name": "tokenlessx", "command": "echo similar"},
+        ]
+        group = {
+            "matcher": "run_shell_command",
+            "sequential": True,
+            "custom": {"preserve": True},
+            "hooks": [
+                {"name": "tokenless-response", "command": "echo legacy"},
+                *retained_hooks,
+                {"name": "tokenless-rewrite", "command": "echo legacy"},
+            ],
+        }
+        malformed_group = {"matcher": "read_file", "hooks": "not-a-list"}
+        settings = {
+            "theme": "dark",
+            "hooks": {
+                "PostToolUse": ["unexpected group", group, malformed_group, None],
+                "PreToolUse": [{"hooks": [{"name": "tokenless-rewrite"}]}],
+                "OtherEvent": {"unexpected": "not-a-list"},
+            },
+        }
+        self.settings.write_text(json.dumps(settings), encoding="utf-8")
+
+        result = self.run_install(dry_run=False)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.installed.read_text().strip(), str(self.plugin))
+        self.assertEqual(
+            json.loads(self.settings.read_text()),
+            {
+                "theme": "dark",
+                "hooks": {
+                    "PostToolUse": [
+                        "unexpected group",
+                        {**group, "hooks": retained_hooks},
+                        malformed_group,
+                        None,
+                    ],
+                    "PreToolUse": [],
+                    "OtherEvent": {"unexpected": "not-a-list"},
+                },
+            },
+        )
+
+    def test_install_preserves_malformed_settings_bytes_without_matching_hooks(self) -> None:
+        self.manifest.write_text('{"name":"tokenless"}', encoding="utf-8")
+        cases = [
+            '{ "theme": "dark", "hooks": [] }\n',
+            '{ "hooks": {"PostToolUse": ["unexpected group", '
+            '{"hooks": [{"name": null}, {"name": 123}, "unexpected hook"]}]}}\n',
+        ]
+        for content in cases:
+            with self.subTest(settings=content):
+                self.settings.write_text(content, encoding="utf-8")
+                before = self.settings.read_bytes()
+
+                result = self.run_install(dry_run=False)
+
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.installed.read_text().strip(), str(self.plugin))
+                self.assertEqual(self.settings.read_bytes(), before)
+
+    def test_install_preserves_falsy_malformed_events_when_legacy_group_is_removed(self) -> None:
+        self.manifest.write_text('{"name":"tokenless"}', encoding="utf-8")
+        for malformed in (None, False, "", {}):
+            with self.subTest(malformed=malformed):
+                settings = {
+                    "theme": "dark",
+                    "hooks": {
+                        "PostToolUse": [{"hooks": [{"name": "tokenless-response"}]}],
+                        "OtherEvent": malformed,
+                    },
+                }
+                self.settings.write_text(json.dumps(settings), encoding="utf-8")
+
+                result = self.run_install(dry_run=False)
+
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(
+                    json.loads(self.settings.read_text()),
+                    {"theme": "dark", "hooks": {"PostToolUse": [], "OtherEvent": malformed}},
+                )
+
+    def test_install_without_tokenless_hooks_preserves_settings_bytes(self) -> None:
+        self.manifest.write_text('{"name":"tokenless"}', encoding="utf-8")
+        self.settings.write_text(
+            '{ "theme": "dark", "hooks": {"PostToolUse": '
+            '[{"hooks": [{"command": "echo unnamed"}]}], "PreToolUse": []} }\n',
+            encoding="utf-8",
+        )
+        before = self.settings.read_bytes()
+
+        result = self.run_install(dry_run=False)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.settings.read_bytes(), before)
+
+    def test_failed_install_preserves_legacy_hooks(self) -> None:
+        self.manifest.write_text('{"name":"tokenless"}', encoding="utf-8")
+        self.cli.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+        before = self.settings.read_bytes()
+
+        result = self.run_install(dry_run=False)
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("qwen extensions link failed", result.stderr)
+        self.assertEqual(self.settings.read_bytes(), before)
 
     def test_real_reinstall_still_unlinks_before_linking(self) -> None:
         self.manifest.write_text('{"name":"tokenless"}', encoding="utf-8")
