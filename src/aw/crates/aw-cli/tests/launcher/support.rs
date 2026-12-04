@@ -141,6 +141,14 @@ impl Fixture {
     // Only the compaction integration binaries use this shared fixture.
     #[allow(dead_code)]
     pub fn compact_events(&self) -> Vec<Value> {
+        self.compact_requests()
+            .into_iter()
+            .map(|mut request| request["event"].take())
+            .collect()
+    }
+
+    #[allow(dead_code)]
+    pub fn compact_requests(&self) -> Vec<Value> {
         fs::read_dir(&self.root)
             .unwrap()
             .map(Result::unwrap)
@@ -150,7 +158,7 @@ impl Fixture {
                     serde_json::from_slice(&fs::read(entry.path()).unwrap()).unwrap();
                 let request = &record["request"];
                 (request["method"] == "invoke" && request["operation"] == "compact")
-                    .then(|| request["event"].clone())
+                    .then(|| request.clone())
             })
             .collect()
     }
