@@ -72,7 +72,7 @@ def collect_targets_from_config(path: Path) -> list[dict]:
     """Return one entry per role in the yaml that has all required fields."""
     if not path.exists():
         raise FileNotFoundError(path)
-    with open(path) as f:
+    with open(path, encoding="utf-8") as f:
         data = yaml.safe_load(f) or {}
 
     targets: list[dict] = []
