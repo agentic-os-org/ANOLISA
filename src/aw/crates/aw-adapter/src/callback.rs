@@ -15,6 +15,11 @@ pub fn correlation_source(event: &Value) -> Option<&'static str> {
         .then_some(crate::adapters::claude_mcp::SOURCE)
 }
 
+/// Whether the public SDK can continue after an audited report-only observer fault.
+pub fn supports_sdk_observer_report(adapter: &str, event: &str) -> bool {
+    adapter == "qoder-sdk" && event == "tool.after"
+}
+
 /// Whether the native bridge explicitly closes an abandoned event.
 pub fn supports_event_close(adapter: &str) -> bool {
     matches!(
