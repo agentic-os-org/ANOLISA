@@ -111,6 +111,10 @@ def main() -> None:
     #    Codex normalizes all shell tools to tool_name="Bash",
     #    tool_input={"command": "..."}
     tool_input = input_data.get("tool_input", {})
+    # tool_input may arrive as a string/array/object (documented by the
+    # pii_checker hook for the same event). Only an object carries a command.
+    if not isinstance(tool_input, dict):
+        return  # no readable fields, allow
     command = tool_input.get("command", "")
 
     if not command or not isinstance(command, str) or not command.strip():
@@ -147,6 +151,11 @@ def main() -> None:
         scan_result = json.loads(proc.stdout)
     except (json.JSONDecodeError, ValueError):
         return  # fail-open on parse error
+
+    # Valid JSON that is not an object has no ScanResult fields to read;
+    # fail open exactly like a parse error.
+    if not isinstance(scan_result, dict):
+        return
 
     # 5. Self-protect check (highest priority, ignores MODE)
     # NOTE: 当前 agent-sec-cli 中仅有 shell-self-protect-hermes 和
