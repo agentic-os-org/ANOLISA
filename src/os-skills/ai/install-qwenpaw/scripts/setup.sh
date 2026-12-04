@@ -90,19 +90,76 @@ mkdir -p "$SECRET_DIR/providers/custom"
 chmod 700 "$SECRET_DIR" "$SECRET_DIR/providers" "$SECRET_DIR/providers/builtin" "$SECRET_DIR/providers/custom"
 echo "  目录创建完成"
 
+# ── 辅助函数：安全渲染 JSON 模板并原子写入（0600）──────────
+# 通过环境变量传递敏感值，避免 sed 转义/分隔符破坏、命令行泄露以及明文 0644 窗口。
+render_json_template() {
+  local template_path="$1"
+  local dest_path="$2"
+  shift 2
+  python3 - "$template_path" "$dest_path" "$@" <<'PY'
+import json
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+template_path = Path(sys.argv[1])
+dest_path = Path(sys.argv[2])
+assignments = sys.argv[3:]
+
+if len(assignments) % 2 != 0:
+    raise SystemExit("render_json_template requires <dotted.key> <env_var> pairs")
+
+with template_path.open("r", encoding="utf-8") as fh:
+    data = json.load(fh)
+
+for i in range(0, len(assignments), 2):
+    dotted_key = assignments[i]
+    env_var = assignments[i + 1]
+    value = os.environ[env_var]
+    parts = dotted_key.split(".")
+    cursor = data
+    for part in parts[:-1]:
+        if not isinstance(cursor, dict) or part not in cursor:
+            raise SystemExit(f"template missing key path: {dotted_key}")
+        cursor = cursor[part]
+    if not isinstance(cursor, dict) or parts[-1] not in cursor:
+        raise SystemExit(f"template missing key path: {dotted_key}")
+    cursor[parts[-1]] = value
+
+payload = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+dest_path.parent.mkdir(parents=True, exist_ok=True)
+fd, tmp_name = tempfile.mkstemp(prefix=f".{dest_path.name}.", dir=dest_path.parent)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as out:
+        os.chmod(tmp_name, 0o600)
+        out.write(payload)
+    os.replace(tmp_name, dest_path)
+except BaseException:
+    try:
+        os.unlink(tmp_name)
+    except OSError:
+        pass
+    raise
+PY
+}
+
 # ── 步骤 4: 写入配置文件 ──────────────────────────────────
 echo "[4/6] 写入配置文件..."
 
-# 3a: config.json — 从模板替换占位符
+# 3a: config.json — 从模板安全写入（含钉钉密钥，保持 0600）
 CONFIG_TEMPLATE="$SKILL_DIR/reference/config.json.example"
 if [ ! -f "$CONFIG_TEMPLATE" ]; then
   echo "  错误: 找不到模板文件 $CONFIG_TEMPLATE"
   exit 1
 fi
-sed \
-  -e "s|{DINGTALK_CLIENT_ID}|${DINGTALK_CLIENT_ID}|g" \
-  -e "s|{DINGTALK_CLIENT_SECRET}|${DINGTALK_CLIENT_SECRET}|g" \
-  "$CONFIG_TEMPLATE" > "$QWENPAW_DIR/config.json"
+QP_DINGTALK_CLIENT_ID="$DINGTALK_CLIENT_ID" \
+QP_DINGTALK_CLIENT_SECRET="$DINGTALK_CLIENT_SECRET" \
+render_json_template \
+  "$CONFIG_TEMPLATE" \
+  "$QWENPAW_DIR/config.json" \
+  "channels.dingtalk.client_id" "QP_DINGTALK_CLIENT_ID" \
+  "channels.dingtalk.client_secret" "QP_DINGTALK_CLIENT_SECRET"
 echo "  config.json 已写入"
 
 # 3b: dashscope.json — 百炼提供商
@@ -111,9 +168,11 @@ if [ ! -f "$DASHSCOPE_TEMPLATE" ]; then
   echo "  错误: 找不到模板文件 $DASHSCOPE_TEMPLATE"
   exit 1
 fi
-sed "s|{DASHSCOPE_API_KEY}|${DASHSCOPE_API_KEY}|g" \
-  "$DASHSCOPE_TEMPLATE" > "$SECRET_DIR/providers/builtin/dashscope.json"
-chmod 600 "$SECRET_DIR/providers/builtin/dashscope.json"
+QP_DASHSCOPE_API_KEY="$DASHSCOPE_API_KEY" \
+render_json_template \
+  "$DASHSCOPE_TEMPLATE" \
+  "$SECRET_DIR/providers/builtin/dashscope.json" \
+  "api_key" "QP_DASHSCOPE_API_KEY"
 echo "  dashscope.json 已写入"
 
 # 3c: active_model.json — 活跃模型
@@ -122,9 +181,11 @@ if [ ! -f "$ACTIVE_MODEL_TEMPLATE" ]; then
   echo "  错误: 找不到模板文件 $ACTIVE_MODEL_TEMPLATE"
   exit 1
 fi
-sed "s|{MODEL_NAME}|${MODEL_NAME}|g" \
-  "$ACTIVE_MODEL_TEMPLATE" > "$SECRET_DIR/providers/active_model.json"
-chmod 600 "$SECRET_DIR/providers/active_model.json"
+QP_MODEL_NAME="$MODEL_NAME" \
+render_json_template \
+  "$ACTIVE_MODEL_TEMPLATE" \
+  "$SECRET_DIR/providers/active_model.json" \
+  "model" "QP_MODEL_NAME"
 echo "  active_model.json 已写入"
 
 # 3d: Markdown 文件 — 复制到 ~/.qwenpaw/
@@ -161,7 +222,7 @@ done
 
 # 验证 JSON 合法性
 for jf in "$QWENPAW_DIR/config.json" "$SECRET_DIR/providers/builtin/dashscope.json" "$SECRET_DIR/providers/active_model.json"; do
-  if python3 -c "import json; json.load(open('$jf'))" 2>/dev/null; then
+  if python3 -c 'import json, sys; json.load(open(sys.argv[1], encoding="utf-8"))' "$jf" 2>/dev/null; then
     echo "  JSON OK: $jf"
   else
     echo "  JSON ERROR: $jf"
