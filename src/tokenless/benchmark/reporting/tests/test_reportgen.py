@@ -45,6 +45,12 @@ def test_source_aggregate_contracts_do_not_invent_row_measurements(tmp_path):
                         "retention_passed": 2,
                         "retention_total": 3,
                     },
+                    "headroom": {
+                        "n": 2,
+                        "compression_mean": 0.1,
+                        "retention_passed": 0,
+                        "retention_total": 7,
+                    },
                 }
             ],
             "tasks": [],
@@ -58,6 +64,11 @@ def test_source_aggregate_contracts_do_not_invent_row_measurements(tmp_path):
     assert "源汇总结果（不反推逐行测量）" in text
     assert "bytes/4 辅助估算" in text
     assert "not-certified" not in text
+    comparison = report(rows, comparison=True)
+    for document in (text, comparison):
+        assert "| 40.0% | 3 | 2/3 |" in document
+        assert "| 60.0% | 未记录 | 没有检查分母 |" in document
+    assert "| 10.0% | 2 | 0/7 |" in comparison
 
 
 @pytest.mark.parametrize("field", ["input", "output"])
