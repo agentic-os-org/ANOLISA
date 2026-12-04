@@ -651,6 +651,28 @@ fn next_question_id(state: &InlineState) -> String {
     format!("q-{}", state.questions.items.len() + 1)
 }
 
+/// Erases a displayed question card that no longer owns the raw-input
+/// capture (an auth flow took over), so the visible panel never invites input
+/// that lands elsewhere. The question itself stays pending and is painted
+/// again once auth releases the capture.
+pub(crate) fn clear_displayed_pending_question<W: Write>(
+    state: &mut InlineState,
+    output: &mut W,
+) -> std::io::Result<()> {
+    let Some(active_id) = state.questions.active_panel_id.as_deref() else {
+        return Ok(());
+    };
+    let displayed_pending = state
+        .questions
+        .items
+        .iter()
+        .any(|question| question.id == active_id && question.answer.is_none());
+    if displayed_pending {
+        clear_active_question_panel(state, output)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn render_user_questions<W: Write>(
     state: &mut InlineState,
     question_ids: &[String],
