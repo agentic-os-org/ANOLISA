@@ -133,6 +133,7 @@ pub(crate) const QODER_SDK: Profile = Profile {
     reload_selection: ReloadSelection::None,
     adapter: &super::super::adapters::qoder_sdk::QoderSdk,
     events: &[
+        ("compact.before", &["observe"]),
         ("session.start", &["observe"]),
         ("session.end", &["observe"]),
         ("input.submit", &["observe", "block"]),

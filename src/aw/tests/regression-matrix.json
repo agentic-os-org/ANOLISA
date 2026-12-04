@@ -1329,6 +1329,10 @@
       "target": "aw-adapter/lib/aw_adapter",
       "test": "qoder::tests::session_callbacks_keep_native_end_reason"
     },
+    "qoder-sdk-pre-compact": {
+      "target": "aw-cli/test/qoder_sdk",
+      "test": "pre_compact_reaches_the_provider_without_instructions_or_tool_state"
+    },
     "qoder-sdk-lifecycle-hooks": {
       "target": "aw-adapter/lib/aw_adapter",
       "test": "adapters::qoder_sdk::lifecycle_tests::session_callbacks_preserve_the_native_session_end_reason"
@@ -2175,6 +2179,11 @@
             "submit-service",
             "submit-qoder-sdk",
             "prompt-failure"
+          ]
+        },
+        "compact.before": {
+          "observe": [
+            "qoder-sdk-pre-compact"
           ]
         },
         "session.start": {
