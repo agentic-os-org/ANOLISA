@@ -283,6 +283,30 @@ def test_non_string_verdict_fails_open_in_deny_mode(mock_cli, verdict: object) -
     _assert_noop_stdout(proc)
 
 
+@pytest.mark.parametrize(
+    "verdict",
+    ["", "allow", "unknown", "skipped", "DENY"],
+    ids=["empty", "allow", "unknown", "skipped", "uppercase-deny"],
+)
+def test_unknown_string_verdict_fails_open_in_deny_mode(
+    mock_cli, verdict: str
+) -> None:
+    env, _capture = mock_cli(
+        output=json.dumps({"verdict": verdict}),
+        extra={"PROMPT_SCANNER_MODE": "deny"},
+    )
+
+    proc = _run_hook(
+        {
+            "hook_event_name": "UserPromptSubmit",
+            "prompt": "Hello.",
+        },
+        env,
+    )
+
+    _assert_noop_stdout(proc)
+
+
 def test_invalid_mode_warns_and_allows(mock_cli) -> None:
     env, _capture = mock_cli(
         output=_SCAN_DENY_RESULT,
