@@ -1333,6 +1333,10 @@
       "target": "aw-adapter/lib/aw_adapter",
       "test": "adapters::claude_sdk::tests::approvals_require_the_pinned_resident_profile"
     },
+    "claude-sdk-compact": {
+      "target": "aw-adapter/lib/aw_adapter",
+      "test": "adapters::claude_sdk::tests::compact_projects_only_native_attempt_metadata"
+    },
     "claude-sdk-lifecycle-hooks": {
       "target": "aw-adapter/lib/aw_adapter",
       "test": "adapters::claude_sdk::tests::stop_uses_native_session_and_the_active_sdk_turn"
@@ -1526,6 +1530,11 @@
           "block": [
             "claude-submission",
             "claude-submission-cleanup"
+          ]
+        },
+        "compact.before": {
+          "observe": [
+            "claude-sdk-compact"
           ]
         },
         "turn.stop": {

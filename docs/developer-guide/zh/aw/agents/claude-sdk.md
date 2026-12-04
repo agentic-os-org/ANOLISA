@@ -12,6 +12,12 @@ Python script 或 `-m` module，要求 worker 公共工厂显式使用
 `aw_claude.create_client(options)`。模型认证继续由 SDK 配置。AW 为启动的 worker
 通过 `PYTHONPATH` 提供此模块，不会自动向任意 SDK 应用注入 Hooks。
 
+Python 工厂和常驻 worker 通过原生 `PreCompact` 回调观测 `compact.before`。
+每次回调生成一个操作 ID，供同次通知的所有步骤共用。AW 区分手动和自动压缩，
+省略压缩指令和会话文件路径。观测失败时仍返回空响应，保留应用已有回调。
+仅启用这项观测时，前台客户端保留原生接收和查询顺序。已有策略跟踪轮次时，
+回调沿用该轮次 ID。TypeScript worker 暂未接入此事件。
+
 源码示例从 `src/aw` 运行，先准备选定的 Python 环境。固定 MCP 版本是为了处理已
 复现的 MCP 2.x 不兼容问题：
 

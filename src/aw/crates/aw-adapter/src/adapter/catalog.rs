@@ -229,6 +229,7 @@ pub(crate) const CLAUDE_SDK: Profile = Profile {
     events: &[
         ("session.start", &["observe"]),
         ("session.end", &["observe"]),
+        ("compact.before", &["observe"]),
         ("turn.stop", &["observe", "block"]),
         ("input.submit", &["observe", "block"]),
         ("tool.before", &["observe", "block", "replace_input"]),

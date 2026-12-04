@@ -14,6 +14,14 @@ to use `aw_claude.create_client(options)`. Model credentials remain SDK settings
 AW supplies this module on `PYTHONPATH` for the launched worker; it does not
 inject hooks into an arbitrary SDK application automatically.
 
+The Python factory and resident worker can observe `compact.before` through the native
+`PreCompact` callback. Each delivery receives an operation ID shared across its steps.
+Claude reports manual or automatic compaction. AW omits instructions and transcript
+paths, returns an empty Hook response even on observation failure, and leaves existing
+callbacks in place. With only this observation enabled, foreground clients keep
+native receive and query ordering. A client already tracking a turn includes
+its ID. The TypeScript worker does not expose this event.
+
 For the source example, prepare the selected Python environment and run from
 `src/aw`. The MCP pin addresses a reproduced incompatibility with MCP 2.x:
 
