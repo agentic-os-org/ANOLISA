@@ -14,7 +14,7 @@ p.add_argument("--bin", type=Path)
 p.add_argument("--output", type=Path, required=True)
 p.add_argument("--configured", action="store_true")
 p.add_argument("--long", action="store_true")
-p.add_argument("--boundary", choices=["after", "before", "input"], default="after")
+p.add_argument("--boundary", choices=["after", "before", "input", "shell"], default="after")
 for name in ["repo", "aw", "qwenpaw", "sdk"]:
     p.add_argument("--" + name, type=Path)
 a = p.parse_args()
@@ -177,7 +177,13 @@ print(json.dumps(r))
                 }
             )
         )
-        if a.boundary != "after":
+        if a.boundary == "shell":
+            document = json.loads(config.read_text())
+            post = document["spec"]["events"]["tool.after"]
+            post["required"] = False
+            post["steps"][0].update(match={"tools": ["native:qwenpaw:execute_shell_command"]}, on_error="report")
+            config.write_text(json.dumps(document))
+        elif a.boundary != "after":
             document = json.loads(config.read_text())
             event = "input.submit" if a.boundary == "input" else "tool.before"
             document["spec"]["providers"]["check"] = {
@@ -225,6 +231,10 @@ print(json.dumps(r))
             json.dumps({"name": "read_file", "arguments": {"file_path": str(source)}})
         )
         (root / "tool-call-id.txt").write_text("late-after")
+        if a.boundary == "shell":
+            (root / "tool-call.json").write_text(json.dumps({
+                "name": "execute_shell_command", "arguments": {"command": f"cat {source}", "timeout": 5},
+            }))
         if a.long and a.boundary == "input":
             (root / "model-delay-seconds").write_text("34")
         if a.long and a.boundary == "after":
@@ -286,6 +296,15 @@ print(json.dumps(r))
         (a.output / "model-requests.jsonl").write_bytes(
             (root / "model-requests.jsonl").read_bytes()
         )
+        if a.boundary == "shell":
+            from native_boundaries import verify_native_attachment
+
+            assert b"REVIEWED_SAFE_BODY" in data and b"SYNTHETIC_RAW_SECRET" not in data
+            model = (root / "model-requests.jsonl").read_bytes()
+            assert b"REVIEWED_SAFE_BODY" in model and b"SYNTHETIC_RAW_SECRET" not in model
+            verify_native_attachment(root, ports[0], payload)
+            (a.output / "results.json").write_text(json.dumps({"passed": True}))
+            raise SystemExit(0)
         if a.boundary != "after":
             from native_boundaries import verify
 
