@@ -7,6 +7,53 @@ from aw_resident_test import aw_resident
 
 
 class ReviewResidentTests(NativeFixture):
+    async def test_large_input_cannot_bypass_strict_result_policy(self):
+        executed = []
+        async def tool(call):
+            executed.append(call.id)
+            yield response()
+        hook = {"event": "tool.after", "step": "strict", "on_error": "withhold_result",
+                "budget_ms": 1000, "step_tools": ["tool"]}
+        mw, agent, coordinator = self.setup_agent(tool, hooks=[hook])
+        try:
+            with self.assertRaises(ResidentFailure):
+                await self.request(mw, agent, [self.call(value="a" * 1048576), self.call("next")])
+            self.assertTrue(mw.failed)
+            self.assertEqual(executed, [])
+            self.assertFalse(mw.active)
+            aw_resident.check_cleanup()
+        finally:
+            await coordinator.shutdown()
+
+    async def test_large_input_is_local_to_one_tool_and_preserves_registration_order(self):
+        for policy in ("unrelated", "replace", "before"):
+            with self.subTest(policy=policy):
+                executed = []
+                async def tool(call):
+                    executed.append(call.id)
+                    yield response("native result")
+                hook = {"event": "tool.before" if policy == "before" else "tool.after",
+                        "step": "check", "on_error": "report", "budget_ms": 1000,
+                        "replace_result": policy == "replace",
+                        "step_tools": ["other" if policy == "unrelated" else "tool"]}
+                mw, agent, coordinator = self.setup_agent(tool, hooks=[hook])
+                try:
+                    items = await self.request(mw, agent, [self.call(value="a" * 1048576), self.call("next")])
+                    self.assertEqual(executed, ["next"] if policy == "before" else ["native", "next"])
+                    self.assertEqual(mw.sequence, 1)
+                    self.assertFalse(mw.failed)
+                    self.assertFalse(mw.active)
+                    self.assertEqual(items[-1].state.value, "success")
+                    if policy == "replace":
+                        self.assertEqual(items[1].state.value, "error")
+                        self.assertNotIn("native result", str(items[:2]))
+                    elif policy == "before":
+                        self.assertNotEqual(items[0].state.value, "success")
+                    else:
+                        self.assertEqual(items[0].content[0].text, "native result")
+                finally:
+                    await coordinator.shutdown()
+
     async def test_incomplete_native_assembly_rejects_before_model_or_tool(self):
         for name in ("_aw_managed_acting_impl", "_aw_managed_parser",
                      "_aw_managed_toolkit", "_aw_managed_toolkit_call"):
