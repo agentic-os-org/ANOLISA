@@ -33,7 +33,7 @@ def inventory(root: Path) -> dict:
             "bom-ref": reference,
             "purl": reference,
         }
-    plugin_ref = f"pkg:npm/{package['name']}@{package['version']}"
+    plugin_ref = f"pkg:npm/{quote(package['name'], safe='/')}@{package['version']}"
     plugin = {
         "type": "library",
         "name": package["name"],
