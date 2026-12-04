@@ -72,9 +72,12 @@ codex plugin marketplace remove agent-sec
 
 ### 环境变量
 
+hook 从自身的进程环境读取下表中的变量。如果 Codex TUI 连接到已运行的 `codex app-server`，
+TUI 不会将这些变量传给服务端。请在服务端的启动环境中设置变量，修改后重启服务端。
+
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
-| `OBSERVABILITY_HOOK_ENABLED` | `true` | 仅显式设为 `false` 时关闭 Observability hook；修改后需重启 Codex |
+| `OBSERVABILITY_HOOK_ENABLED` | `true` | 仅显式设为 `false` 时关闭 Observability hook |
 | `OBSERVABILITY_TIMEOUT` | `5` | Observability agent-sec-cli 超时秒数；空值、非法值、非正数或大于 `5` 的值使用 `5` |
 | `CODE_SCANNER_HOOK_ENABLED` | `true` | `false` 时在读取 hook input 和调用 CLI 前短路；非法值等价于未设置 |
 | `CODE_SCANNER_MODE` | `observe` | `observe` 静默审计；`block` 对 scanner `warn` / `deny` 阻断；`debug` 等价于 `observe`，`deny` 等价于 `block`；`ask`、`warn` 及非法值等价于未设置，并向 stderr 写入 bounded diagnostic |
@@ -89,7 +92,7 @@ codex plugin marketplace remove agent-sec
 | `PII_CHECKER_MODE` | `observe` | `observe` 静默审计；`warn` 告警放行；`ask` 在不支持确认的事件 fallback 为 `warn`；`block` 在可控边界阻断；`debug` 等价于 `observe`，`deny` 等价于 `block` |
 | `PII_CHECKER_TIMEOUT` | `5` | PII 检测 agent-sec-cli 超时秒数 |
 
-启动示例：
+以下示例适用于 hook 能继承 `codex` 启动环境的情况。
 
 ```bash
 # 全部强制策略模式
