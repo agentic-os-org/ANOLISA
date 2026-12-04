@@ -1,6 +1,6 @@
 [component]
 name = "skillfs"
-version = "0.5.9"
+version = "0.6.0"
 layer = "runtime"
 domain = "tools"
 display_name = "SkillFS"
