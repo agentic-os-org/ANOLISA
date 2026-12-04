@@ -203,7 +203,7 @@ fn agentsight_skips_file_permits_without_binding_them() {
 }
 
 #[test]
-fn unlowerable_file_candidate_keeps_only_its_own_previous_revision() {
+fn unlowerable_file_revision_withdraws_its_previous_assignment() {
     let (pap, repo) = automatic_file_service();
     let saved = pap.create_policy("targeted", &file("/old")).unwrap();
     pap.recover_scopes().unwrap();
@@ -212,7 +212,7 @@ fn unlowerable_file_candidate_keeps_only_its_own_previous_revision() {
         .update_policy(&saved.policy_id, "targeted", &unlowerable_file())
         .unwrap();
     pap.recover_scopes().unwrap();
-    assert_eq!(pap.get_scope(&scope.scope_id).unwrap(), scope);
+    assert_eq!(pap.get_scope(&scope.scope_id), Err(PapError::NotFound));
     let diagnostics = pap
         .policy_details(&updated.policy_id, updated.revision)
         .unwrap()
@@ -226,9 +226,8 @@ fn unlowerable_file_candidate_keeps_only_its_own_previous_revision() {
     let sibling = pap.create_policy("sibling", &file("/sibling")).unwrap();
     pap.recover_scopes().unwrap();
     let snapshots = pap.get_scope(&scope.scope_id).unwrap().policy_snapshots;
-    assert_eq!(snapshots.len(), 2);
-    assert!(snapshots.contains(&scope.policy_snapshots[0]));
-    assert!(snapshots.iter().any(|p| p.policy_id == sibling.policy_id));
+    assert_eq!(snapshots.len(), 1);
+    assert_eq!(snapshots[0].policy_id, sibling.policy_id);
     let process = ProcessIdentity {
         boot_id: "boot".into(),
         pid_namespace: "pid:[1]".into(),
@@ -267,6 +266,92 @@ fn unlowerable_file_candidate_keeps_only_its_own_previous_revision() {
     let snapshots = pap.get_scope(&scope.scope_id).unwrap().policy_snapshots;
     assert_eq!(snapshots.len(), 1);
     assert_eq!(snapshots[0].policy_id, sibling.policy_id);
+}
+
+#[test]
+fn unsupported_file_revision_retires_only_its_binding_without_another_observation() {
+    use asc_policy_repository::{
+        BindingStateRepository, BindingStateWrite, Deployment, WriteResult,
+    };
+    use asc_policy_types::target::{Presence, TargetRef};
+
+    let (pap, repo) = automatic_file_service();
+    let old = pap.create_policy("updated", &file("/old")).unwrap();
+    let sibling = pap.create_policy("sibling", &file("/sibling")).unwrap();
+    pap.recover_scopes().unwrap();
+    let scope = pap.list_scopes(1, 0).unwrap().items.remove(0);
+    let process = ProcessIdentity {
+        boot_id: "boot".into(),
+        pid_namespace: "pid:[1]".into(),
+        pid: 31,
+        start_time: 42,
+    };
+    let bindings = repo
+        .sync_observed_scope_instances(
+            &scope.scope_id,
+            std::slice::from_ref(&process),
+            &BTreeMap::from([(process.clone(), 1000)]),
+            repo.automatic_scope_generation(&scope.scope_id).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(bindings.len(), 2);
+    let mut ready = BTreeMap::new();
+    for receipt in bindings {
+        let spec = &receipt.binding.spec;
+        let before = repo.get_binding_state(&spec.binding_id).unwrap().unwrap();
+        let mut deployed = before.clone();
+        deployed.binding.status.phase = BindingStatus::Ready;
+        deployed.deployments.push(Deployment {
+            target: TargetRef {
+                route: "agentsight".into(),
+                id: spec.binding_id.to_string(),
+                cleanup: vec![1],
+            },
+            revision: spec.binding_revision,
+            presence: Presence::Present,
+            last_confirmed: Some(Presence::Present),
+        });
+        assert!(matches!(
+            repo.compare_exchange_binding_state(&before, &BindingStateWrite::new(deployed))
+                .unwrap(),
+            WriteResult::Applied(_)
+        ));
+        let snapshot = repo.get_binding_state(&spec.binding_id).unwrap().unwrap();
+        ready.insert(spec.policy.policy_id.clone(), snapshot);
+    }
+    let PolicySource::Cedar(mut source) = file("/new") else {
+        unreachable!()
+    };
+    source.text = source.text.replace("file.read", "file.exec");
+    let new = pap
+        .update_policy(&old.policy_id, "updated", &PolicySource::Cedar(source))
+        .unwrap();
+    pap.recover_scopes().unwrap();
+    let active = pap.get_scope(&scope.scope_id).unwrap();
+    assert_eq!(active.policy_snapshots.len(), 1);
+    assert_eq!(active.policy_snapshots[0].policy_id, sibling.policy_id);
+    assert!(
+        pap.policy_details(&new.policy_id, new.revision)
+            .unwrap()
+            .automatic_diagnostics
+            .iter()
+            .any(|d| d.state == "unassigned")
+    );
+    pap.sweep_deleting_scopes().unwrap();
+    let kept = &ready[&sibling.policy_id];
+    assert_eq!(
+        repo.get_binding_state(&kept.binding.spec.binding_id)
+            .unwrap()
+            .as_ref(),
+        Some(kept)
+    );
+    let old = &ready[&old.policy_id];
+    let withdrawn = repo
+        .get_binding_state(&old.binding.spec.binding_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(withdrawn.binding.status.phase, BindingStatus::PendingDelete);
+    assert_eq!(withdrawn.deployments, old.deployments);
 }
 
 #[test]
@@ -311,7 +396,31 @@ fn failed_file_policy_does_not_block_a_siblings_update_or_withdrawal() {
 }
 
 #[test]
-fn deleted_file_policy_withdraws_while_its_scope_remains_over_capacity() {
+fn stale_file_assignment_cannot_be_republished_even_when_it_is_still_stored() {
+    let (pap, repo) = automatic_file_service();
+    let policy = pap.create_policy("file", &file("/old")).unwrap();
+    pap.recover_scopes().unwrap();
+    let serving = pap.list_scopes(1, 0).unwrap().items.pop().unwrap();
+    let id = &serving.scope_id;
+    pap.update_policy(&policy.policy_id, "file", &file("/new"))
+        .unwrap();
+    assert_eq!(
+        repo.validate_automatic_scopes(
+            &asc_pap::ScopePublication::from([(
+                id.clone(),
+                asc_pap::ScopeUpdate {
+                    expected: Some(serving.clone()),
+                    candidate: Some(serving.clone()),
+                }
+            )]),
+            &repo.automatic_source_revisions().unwrap(),
+        ),
+        Err(PapError::ReferencedPolicyRevisionNotFound),
+    );
+}
+
+#[test]
+fn superseded_file_policy_withdraws_while_its_scope_remains_over_capacity() {
     let (pap, repo) = automatic_file_service();
     let source = file("/protected");
     let a = pap.create_policy("A", &source).unwrap();
@@ -351,14 +460,13 @@ fn deleted_file_policy_withdraws_while_its_scope_remains_over_capacity() {
     pap.sweep_deleting_scopes().unwrap();
     assert_eq!(pap.get_scope(id).unwrap(), serving);
 
-    pap.delete_policy_revision(&a.policy_id, a.revision)
-        .unwrap();
+    let updated = pap.update_policy(&a.policy_id, "A", &file("/new")).unwrap();
     pap.sweep_deleting_scopes().unwrap();
     serving
         .policy_snapshots
         .retain(|p| p.policy_id != a.policy_id);
     assert_eq!(pap.get_scope(id).unwrap(), serving);
-    for policy in [&extra, &waiting] {
+    for policy in [&extra, &waiting, &updated] {
         let rows = pap
             .policy_details(&policy.policy_id, policy.revision)
             .unwrap()
@@ -399,6 +507,8 @@ fn deleted_file_policy_withdraws_while_its_scope_remains_over_capacity() {
             .collect()
     );
 
+    pap.delete_policy_revision(&updated.policy_id, updated.revision)
+        .unwrap();
     pap.delete_policy_revision(&extra.policy_id, extra.revision)
         .unwrap();
     pap.sweep_deleting_scopes().unwrap();
@@ -488,14 +598,14 @@ fn running_instance_follows_current_revision_and_new_policy_waits_for_fresh_uid(
     let remaining = repo.get_scope(&scope.scope_id).unwrap();
     assert_eq!(remaining.policy_snapshots.len(), 1);
     let after_delete = repo.automatic_scope_generation(&scope.scope_id).unwrap();
-    let retired = repo
-        .sync_observed_scope_instances(&scope.scope_id, selected, &verified, after_delete)
-        .unwrap();
-    assert_eq!(retired.len(), 1);
-    assert_eq!(retired[0].binding.spec.binding_id, original.binding_id);
     assert_eq!(
-        retired[0].binding.status.phase,
+        pap.get_binding(&original.binding_id).unwrap().status.phase,
         BindingStatus::PendingDelete
+    );
+    assert!(
+        repo.sync_observed_scope_instances(&scope.scope_id, selected, &verified, after_delete)
+            .unwrap()
+            .is_empty()
     );
 }
 
@@ -576,8 +686,24 @@ fn broken_mappings_keep_admitted_scopes_pending_without_starting_discovery() {
             || {},
         );
     let policy = ready.create_policy("Qoder file", &file("/work/A")).unwrap();
+    let sibling = ready.create_policy("Sibling", &file("/work/B")).unwrap();
     ready.recover_scopes().unwrap();
     let admitted = ready.list_scopes(10, 0).unwrap().items.pop().unwrap();
+
+    let process = ProcessIdentity {
+        boot_id: "boot".into(),
+        pid_namespace: "pid:[1]".into(),
+        pid: 31,
+        start_time: 42,
+    };
+    let bindings = repo
+        .sync_observed_scope_instances(
+            &admitted.scope_id,
+            std::slice::from_ref(&process),
+            &BTreeMap::from([(process.clone(), 1000)]),
+            repo.automatic_scope_generation(&admitted.scope_id).unwrap(),
+        )
+        .unwrap();
 
     let reason = "invalid agent-types.json";
     let paused = PapService::new(repo).with_automatic_scopes(Err(reason.into()), SELECTORS, || {});
@@ -600,8 +726,49 @@ fn broken_mappings_keep_admitted_scopes_pending_without_starting_discovery() {
         Some(reason)
     );
     paused
-        .create_policy("unrelated write", &file("/work/B"))
+        .update_policy(&policy.policy_id, "Qoder file", &file("/work/new"))
         .unwrap();
+    paused.sweep_deleting_scopes().unwrap();
+    let remaining = paused
+        .get_scope(&admitted.scope_id)
+        .unwrap()
+        .policy_snapshots;
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].policy_id, sibling.policy_id);
+    assert_eq!(bindings.len(), 2);
+    for receipt in &bindings {
+        let binding = paused
+            .get_binding(&receipt.binding.spec.binding_id)
+            .unwrap();
+        if binding.spec.policy.policy_id == policy.policy_id {
+            assert_eq!(binding.status.phase, BindingStatus::PendingDelete);
+        } else {
+            assert_eq!(binding.status, receipt.binding.status);
+        }
+    }
+
+    // The Scope can be persisted before its discovery worker updates this Binding.
+    ready
+        .update_policy(&sibling.policy_id, "Sibling", &file("/work/revised"))
+        .unwrap();
+    ready.recover_scopes().unwrap();
+    let latest = ready.get_scope(&admitted.scope_id).unwrap();
+    let peer = bindings
+        .iter()
+        .find(|r| r.binding.spec.policy.policy_id == sibling.policy_id)
+        .unwrap();
+    assert!(latest.policy_snapshots.iter().any(
+        |p| p.policy_id == sibling.policy_id && p.revision > peer.binding.spec.policy.revision
+    ));
+    paused.recover_scopes().unwrap();
+    assert_eq!(
+        paused
+            .get_binding(&peer.binding.spec.binding_id)
+            .unwrap()
+            .status
+            .phase,
+        BindingStatus::PendingDelete
+    );
 }
 
 #[test]
@@ -671,6 +838,14 @@ impl asc_pap::ScopeExecution for Gateway {
         sources: &[(ResourceId, Revision)],
     ) -> Result<(), PapError> {
         if self.rejected.load(std::sync::atomic::Ordering::Relaxed) {
+            for serving in updates
+                .values()
+                .filter_map(|update| update.expected.as_ref())
+            {
+                if serving.has_superseded_policy(sources) {
+                    self.revoke(serving)?;
+                }
+            }
             return Err(PapError::Unavailable);
         }
         self.repo.replace_automatic_scopes(updates, sources)
@@ -767,7 +942,7 @@ fn a_gateway_admission_error_does_not_block_the_file_rule_in_the_same_revision()
 }
 
 #[test]
-fn rejected_initial_gateway_candidate_can_retry_and_deleted_grants_are_withdrawn_on_rejection() {
+fn rejected_gateway_publication_withdraws_superseded_and_deleted_grants() {
     use std::sync::atomic::Ordering;
     let repo = Arc::new(SqlitePolicyRepository::temporary().unwrap());
     let gateway = Arc::new(Gateway {
@@ -811,7 +986,10 @@ fn rejected_initial_gateway_candidate_can_retry_and_deleted_grants_are_withdrawn
     pap.update_policy(&b.policy_id, "B", &credential("renamed", 1000))
         .unwrap();
     pap.sweep_deleting_scopes().unwrap();
-    assert!(gateway.revoked.lock().unwrap().is_empty());
+    assert_eq!(
+        std::mem::take(&mut *gateway.revoked.lock().unwrap()),
+        vec![id.clone()]
+    );
     pap.delete_policy_revision(&a.policy_id, a.revision)
         .unwrap();
     pap.sweep_deleting_scopes().unwrap();
@@ -1026,7 +1204,7 @@ fn registering_only_gateway_does_not_derive_file_scopes() {
 }
 
 #[test]
-fn splitting_a_shared_scope_preserves_both_grants_across_rejection_and_retry() {
+fn splitting_a_shared_scope_withdraws_the_old_grants_until_retry() {
     use std::sync::atomic::Ordering;
     let repo = Arc::new(SqlitePolicyRepository::temporary().unwrap());
     let gateway = Arc::new(Gateway {
@@ -1059,6 +1237,10 @@ fn splitting_a_shared_scope_preserves_both_grants_across_rejection_and_retry() {
     gateway.rejected.store(true, Ordering::Relaxed);
     pap.sweep_deleting_scopes().unwrap();
     assert_eq!(repo.get_scope(&shared.scope_id).unwrap(), shared);
+    assert_eq!(
+        *gateway.revoked.lock().unwrap(),
+        vec![shared.scope_id.clone()]
+    );
     gateway.rejected.store(false, Ordering::Relaxed);
     pap.sweep_deleting_scopes().unwrap();
     let active: BTreeMap<_, _> = pap

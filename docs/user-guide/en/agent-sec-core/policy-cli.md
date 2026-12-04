@@ -664,14 +664,14 @@ the source and has no effect on file protection.
 A mixed Policy can target both file protection and Gateway. Each ActPlane enforcer supports one active Binding at a time.
 
 Automatic file Policies with the same process target share a Scope. The daemon checks
-each Policy ID separately. If a revision fails to compile, its previous admitted revision
-continues to serve, if one exists. You can still publish, update or withdraw a sibling
+each Policy ID separately. When a committed replacement fails to compile, the daemon
+withdraws the previous revision during reconciliation. You can still publish, update or withdraw a sibling
 Policy. Deleting a file Policy withdraws its Bindings even while a sibling reports a
 compilation failure in `policy get`.
 
 An automatic file Scope holds up to 32 Policies. When additions would exceed
 that limit, `policy get` reports the capacity error for those Policies.
-Deleting a serving Policy still withdraws its Bindings. Other admitted Policies
+Replacing or deleting a serving Policy still withdraws its previous revision. Unchanged Policies
 continue serving, and the daemon admits the waiting additions once they all fit.
 
 For a generic file rule that should apply to every Sandbox request, write
@@ -739,9 +739,8 @@ with the source revision, status, reason and available `scopeId`. Use the Scope 
 to find the Bindings and inspect installation results for individual processes.
 A subject condition that process discovery cannot verify reports the affected statement and backend.
 After a credential Policy update, use `gateway status` to confirm the serving
-revision. If candidate admission fails, the old revision can still serve.
-To withdraw a grant independently of a failed update, delete its source Policy
-and verify withdrawal in Gateway.
+revision. If the updated Policy cannot be admitted, Gateway withdraws routes for
+Scopes that depended on its previous revision. They resume after a current plan is admitted.
 
 A JSON source envelope names the schema inside the file and is imported with
 `--language json`:
@@ -788,8 +787,7 @@ When skipped permits cover the Binding's whole process scope, `binding get` show
 For a Scope covering all UIDs, look up UID-specific skips in `policy get`.
 An unsupported file denial in the selected view also rejects the plan.
 
-Automatic Scopes retain the last admitted file revision if compilation of a replacement fails. Source can be reloaded into an in-memory PST;
-neither AST nor PST is stored in SQLite. Keep a pre-upgrade database backup.
+For a failed update, check the current revision’s diagnostics and Binding status. The daemon reloads the source into an in-memory PST. SQLite stores the source. Keep a pre-upgrade database backup.
 When rolling back to a daemon that cannot read the saved Cedar revision or
 the `skipped` field on automatic snapshots, restore its matching backup.
 The known SDK stack-overflow limit for deeply nested source remains unresolved;
@@ -856,8 +854,15 @@ When upgrading the daemon, also upgrade clients that decode responses with the o
 
 Application progresses from `PENDING_APPLY` through `APPLYING` to `READY`.
 Permanent or exhausted failures appear as `APPLY_FAILED` or `DELETE_FAILED` with
-`status.error`; query commands still exit successfully. A target applied before
-`APPLY_FAILED` can remain active until the Binding is deleted. Process exit or selector
+`status.error`; query commands still exit successfully. Targets already installed for the current Binding revision can remain active after
+`APPLY_FAILED`. When an automatic file Scope publishes a newer revision for the same Policy ID, the old Binding
+reports `FILE_REVISION_SUPERSEDED` until discovery advances or retires the Binding.
+The daemon withdraws its targets even if discovery stops reporting observations. If the
+replacement has already been admitted but its queue is full or stopped, background cleanup
+withdraws the older targets and keeps the Binding ID for retry.
+If a recoverable backend removal failure exhausts its retries while only older targets remain, the daemon retries their removal and retires the Binding after the backend confirms
+absence. A later process observation can create a new Binding. A UID-scoped Policy requires a
+matching UID in that observation. Process exit or selector
 mismatch retires the Binding through the same cleanup path as Scope deletion.
 Cleanup retains uncertain deployment outcomes until absence is confirmed. The daemon retries recoverable deployment and removal failures in the background.
 

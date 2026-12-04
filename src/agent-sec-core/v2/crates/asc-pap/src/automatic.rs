@@ -223,7 +223,7 @@ impl Derived {
         let mut bytes = 0;
         for (index, statement_ids) in self.members(scope) {
             let policy = &self.policies[index];
-            let selection = DeploymentSelection {
+            let mut selection = DeploymentSelection {
                 backend,
                 fragments: self.fragments(backend, index, &statement_ids),
                 skipped: self.skipped(&scope.group, index).cloned().collect(),
@@ -253,11 +253,15 @@ impl Derived {
                         id,
                         PapError::InvalidCedar(reason),
                     ));
-                    // Only this Policy can keep its own last admitted file revision.
-                    if let Some(saved) = saved {
-                        snapshots.push(saved.clone());
-                    }
-                    continue;
+                    // A backend switch can reject a different projection of the same source.
+                    // Only that revision may keep its already admitted selection.
+                    let Some(pinned) = saved
+                        .filter(|p| p.revision == policy.revision)
+                        .and_then(|p| p.deployment.as_ref())
+                    else {
+                        continue;
+                    };
+                    selection = pinned.clone();
                 }
             }
             // Bound allocation before cloning all source text into a single assignment.
@@ -292,8 +296,8 @@ impl Derived {
         Ok(Some(candidate))
     }
 
-    // Publish withdrawals from the last admitted assignment when replacements do not fit.
-    fn retain_serving_files(
+    // A full Scope may retain admitted selections of the same source revision.
+    fn retain_unchanged_files(
         &self,
         scope: &Candidate,
         serving: &PreparedScope,
@@ -307,11 +311,9 @@ impl Derived {
             .collect();
         for (index, statement_ids) in self.members(scope) {
             let policy = &self.policies[index];
-            if let Some(saved) = serving
-                .policy_snapshots
-                .iter()
-                .find(|p| p.policy_id == policy.policy_id)
-            {
+            if let Some(saved) = serving.policy_snapshots.iter().find(|saved| {
+                saved.policy_id == policy.policy_id && saved.revision == policy.revision
+            }) {
                 retained.push(saved.clone());
                 if self.same_snapshot(saved, scope, index, &statement_ids) {
                     continue;
@@ -369,7 +371,7 @@ impl Derived {
                 (Err(PapError::InvalidScope(error)), Some(saved))
                     if planned.group.backend == DeploymentBackend::ActPlane =>
                 {
-                    Ok(self.retain_serving_files(planned, saved, &error, &mut scope_failures))
+                    Ok(self.retain_unchanged_files(planned, saved, &error, &mut scope_failures))
                 }
                 (result, _) => result,
             };
@@ -531,7 +533,7 @@ fn index_candidates(groups: Groups) -> Result<BTreeMap<ResourceId, Candidate>, P
 /// An exact serving assignment and the desired assignment that replaces it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScopeUpdate {
-    /// Currently serving assignment, absent on first publication.
+    /// Persisted assignment for the publication check, even if its listener was withdrawn.
     pub expected: Option<PreparedScope>,
     /// Next assignment, absent when the source transfers its final grant.
     pub candidate: Option<PreparedScope>,

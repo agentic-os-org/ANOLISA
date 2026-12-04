@@ -197,6 +197,10 @@ impl BindingReconciler {
         };
         schedule.observe(&record.binding);
         schedule.status_version = Some(record.status_version);
+        let withdrawal: Vec<_> = record.withdrawal_targets().cloned().collect();
+        if !withdrawal.is_empty() {
+            return self.withdraw_before_admission(&record, slot, &withdrawal);
+        }
         // Caller serialization guarantees any earlier invocation has exited.
         // Recovery preserves budget and cannot overwrite a newer CRUD intent.
         if record.binding.status.phase.is_reconciling() {
@@ -256,7 +260,7 @@ impl BindingReconciler {
             schedule,
             &mut slot.unconfirmed,
         );
-        let claimed = match claimed {
+        let mut claimed = match claimed {
             Ok(Some(claimed)) => claimed,
             other => {
                 slot.pending = None;
@@ -264,7 +268,7 @@ impl BindingReconciler {
             }
         };
         let mut final_route = None;
-        let Some(report) = self.execute(&claimed, slot, &mut final_route)? else {
+        let Some(report) = self.execute(&mut claimed, slot, &mut final_route)? else {
             slot.pending = None;
             return Ok(Disposition::Superseded);
         };
@@ -280,15 +284,84 @@ impl BindingReconciler {
         Ok(disposition)
     }
 
+    // An obsolete snapshot or a refused queue entry authorizes cleanup only.
+    // Preserve its lifecycle so a later process observation can advance the same ID.
+    fn withdraw_before_admission(
+        &self,
+        record: &ReconcileRecord,
+        slot: &mut ExecutionSlot,
+        targets: &[TargetRef],
+    ) -> Result<Disposition, StoreError> {
+        let Some(report) = self.delete_targets(record, slot, targets)? else {
+            return Ok(Disposition::Superseded);
+        };
+        if !self.state.save_progress(
+            &ExpectedBinding::from_snapshot(record),
+            None,
+            &report.observations,
+            &mut slot.unconfirmed,
+        )? {
+            return Ok(Disposition::Superseded);
+        }
+        Ok(match report.error {
+            Some(error) => Disposition::Failed { error },
+            None => Disposition::Completed,
+        })
+    }
+
     fn execute(
+        &self,
+        record: &mut ReconcileRecord,
+        slot: &mut ExecutionSlot,
+        final_route: &mut Option<DeploymentStatus>,
+    ) -> Result<Option<DeploymentReport>, StoreError> {
+        let expected = ExpectedBinding::from_snapshot(record);
+        let deleting = expected.status == BindingStatus::Deleting;
+        let automatic_file =
+            record
+                .binding
+                .spec
+                .policy
+                .deployment
+                .as_ref()
+                .is_some_and(|selection| {
+                    selection.backend == asc_policy_types::policy::DeploymentBackend::ActPlane
+                });
+        let retiring: Vec<_> = record
+            .deployments
+            .iter()
+            .filter(|d| deleting || (automatic_file && d.revision < expected.revision))
+            .map(|d| d.target.clone())
+            .collect();
+        if deleting || !retiring.is_empty() {
+            let Some(report) = self.delete_targets(record, slot, &retiring)? else {
+                return Ok(None);
+            };
+            if deleting || report.error.is_some() {
+                return Ok(Some(report));
+            }
+            // Confirm withdrawal before translation or installation of the new file revision.
+            if !self.state.save_progress(
+                &expected,
+                None,
+                &report.observations,
+                &mut slot.unconfirmed,
+            )? {
+                return Ok(None);
+            }
+            record
+                .deployments
+                .retain(|d| d.revision == expected.revision);
+        }
+        self.apply_routes(record, slot, final_route)
+    }
+
+    fn apply_routes(
         &self,
         record: &ReconcileRecord,
         slot: &mut ExecutionSlot,
         final_route: &mut Option<DeploymentStatus>,
     ) -> Result<Option<DeploymentReport>, StoreError> {
-        if record.binding.status.phase == BindingStatus::Deleting {
-            return self.delete(record, slot);
-        }
         let expected = ExpectedBinding::from_snapshot(record);
         let plans = match self.plans(record) {
             Ok(plans) => plans,
@@ -313,7 +386,7 @@ impl BindingReconciler {
             }));
         }
         let mut aggregate = DeploymentReport {
-            observations: Vec::new(),
+            observations: vec![],
             error: None,
         };
         let count = plans.len();
@@ -339,7 +412,7 @@ impl BindingReconciler {
             };
             if !self
                 .state
-                .save_route(&expected, &status, &[], &mut slot.unconfirmed)?
+                .save_progress(&expected, Some(&status), &[], &mut slot.unconfirmed)?
             {
                 return Ok(None);
             }
@@ -349,10 +422,12 @@ impl BindingReconciler {
                 Err(error) => {
                     merge_error(&mut aggregate, &error);
                     status.deploy = Some(DeployStatus::Failed { error });
-                    if !self
-                        .state
-                        .save_route(&expected, &status, &[], &mut slot.unconfirmed)?
-                    {
+                    if !self.state.save_progress(
+                        &expected,
+                        Some(&status),
+                        &[],
+                        &mut slot.unconfirmed,
+                    )? {
                         return Ok(None);
                     }
                     continue;
@@ -378,9 +453,9 @@ impl BindingReconciler {
                 // can replay the receipt without repeating the remote request.
                 aggregate.observations = report.observations;
                 *final_route = Some(status);
-            } else if !self.state.save_route(
+            } else if !self.state.save_progress(
                 &expected,
-                &status,
+                Some(&status),
                 &report.observations,
                 &mut slot.unconfirmed,
             )? {
@@ -499,26 +574,22 @@ impl BindingReconciler {
         ))
     }
 
-    fn delete(
+    fn delete_targets(
         &self,
         record: &ReconcileRecord,
         slot: &mut ExecutionSlot,
+        targets: &[TargetRef],
     ) -> Result<Option<DeploymentReport>, StoreError> {
-        let targets: Vec<_> = record
-            .deployments
-            .iter()
-            .map(|d| d.target.clone())
-            .collect();
         if !self.state.register(
             &ExpectedBinding::from_snapshot(record),
             None,
-            &targets,
+            targets,
             &mut slot.unconfirmed,
         )? {
             return Ok(None);
         }
         let mut groups: BTreeMap<&str, Vec<TargetRef>> = BTreeMap::new();
-        for target in &targets {
+        for target in targets {
             groups
                 .entry(&target.route)
                 .or_default()

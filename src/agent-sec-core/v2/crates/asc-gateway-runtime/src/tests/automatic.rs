@@ -182,19 +182,40 @@ fn pap_size_and_scope_limits_reject_candidates_before_changing_the_live_gateway(
     check_rejected(&overflow, "32 active Scopes");
 }
 
+fn automatic_gateway_pap(
+    fixture: &Fixture,
+    service: Arc<GatewayService>,
+) -> asc_pap::PapService<SqlitePolicyRepository> {
+    asc_pap::PapService::new(fixture.repository.clone())
+        .with_scope_execution(service)
+        .with_scope_discovery(Arc::new(DiscoveryRecorder::default()))
+        .with_automatic_scopes(
+            Ok(BTreeMap::from([(
+                "qoder".into(),
+                ProcessMatcher::Name {
+                    process_name: "qoder".into(),
+                },
+            )])),
+            &[asc_gateway_plan::selection::SELECTOR],
+            || {},
+        )
+}
+
 #[test]
-fn rejected_candidate_keeps_the_serving_rules_until_restart_or_valid_publication() {
+fn rejected_current_revision_fences_the_old_gateway_until_valid_publication() {
     let fixture = Fixture::new();
     fixture.key(REAL);
     let service = fixture.service();
     let get = QODER.replace("== 1000", &format!("== {UID}"));
-    let first = candidate(
-        &source(&fixture, 1, &get),
-        "automatic-qoder",
-        UID,
-        &["policy1"],
-    );
-    publish(&service, None, &first, &[]).unwrap();
+    let pap = automatic_gateway_pap(&fixture, service.clone());
+    source(&fixture, 1, &get);
+    pap.recover_scopes().unwrap();
+    let first = fixture
+        .repository
+        .list_scopes(1, 0)
+        .unwrap()
+        .items
+        .remove(0);
     service.enable().unwrap();
     let client = GatewayBindingClient::new(service.clone());
     ready_binding(&fixture, &client, &first, 77, &[]);
@@ -215,18 +236,19 @@ fn rejected_candidate_keeps_the_serving_rules_until_restart_or_valid_publication
     );
     let invalid = candidate(
         &source(&fixture, 2, &denied),
-        "automatic-qoder",
+        first.scope_id.as_str(),
         UID,
         &["policy1", "policy2"],
     );
-    assert!(publish(&service, Some(&first), &invalid, &[]).is_err());
     ready_binding(&fixture, &client, &first, 78, &[77]);
-    assert_eq!(published(&fixture), serving);
-    assert_eq!(fixture.rules().matches("counter redirect").count(), 2);
+    pap.sweep_deleting_scopes().unwrap();
+    assert!(published(&fixture).is_empty());
+    assert_eq!(fixture.rules().matches("counter redirect").count(), 0);
     assert_eq!(
         fixture.repository.get_scope(&first.scope_id).unwrap(),
         first
     );
+    drop(pap);
     drop(client);
     drop(service);
     let restarted = fixture.service();
@@ -245,7 +267,7 @@ fn rejected_candidate_keeps_the_serving_rules_until_restart_or_valid_publication
     );
     let corrected = candidate(
         &source(&fixture, 3, &post),
-        "automatic-qoder",
+        first.scope_id.as_str(),
         UID,
         &["policy1"],
     );
@@ -282,6 +304,37 @@ fn rejected_candidate_keeps_the_serving_rules_until_restart_or_valid_publication
         fixture.repository.get_scope(&first.scope_id).unwrap(),
         corrected
     );
+}
+
+#[test]
+fn cached_noop_publication_with_stale_sources_withdraws_the_obsolete_listener() {
+    let fixture = Fixture::new();
+    fixture.key(REAL);
+    let service = fixture.service();
+    let scope = grant_for(&fixture, "grant", 1, UID, &fixture.pair_id(), "auto");
+    publish(&service, None, &scope, &[]).unwrap();
+    service.enable().unwrap();
+    ready_binding(
+        &fixture,
+        &GatewayBindingClient::new(service.clone()),
+        &scope,
+        77,
+        &[],
+    );
+    assert_eq!(published(&fixture).len(), 1);
+
+    let original = fixture.repository.automatic_source_revisions().unwrap();
+    grant_for(&fixture, "grant", 2, UID, &fixture.pair_id(), "auto");
+    let updates = asc_pap::ScopePublication::from([(
+        scope.scope_id.clone(),
+        asc_pap::ScopeUpdate {
+            expected: Some(scope.clone()),
+            candidate: Some(scope),
+        },
+    )]);
+    assert!(service.publish_candidate(&updates, &original).is_err());
+    assert!(published(&fixture).is_empty());
+    assert_eq!(fixture.rules().matches("counter redirect").count(), 0);
 }
 
 #[test]
@@ -926,7 +979,7 @@ fn binding_retries_wait_for_republication_after_gateway_withdrawal() {
 }
 
 #[test]
-fn splitting_one_listener_publishes_both_destinations_or_keeps_both_original_grants() {
+fn splitting_one_listener_withdraws_both_superseded_grants_on_rejection() {
     let fixture = Fixture::new();
     fixture.key(REAL);
     let a = fixture.pair_id();
@@ -938,7 +991,7 @@ fn splitting_one_listener_publishes_both_destinations_or_keeps_both_original_gra
         .extend(grant_for(&fixture, "gitlab", 1, UID, &b, "shared").policy_snapshots);
     publish(&service, None, &shared, &[]).unwrap();
     service.enable().unwrap();
-    let old_plans = published(&fixture);
+    assert_eq!(published(&fixture)[0].rules.len(), 2);
     let first = grant_for(&fixture, "github", 2, UID + 1, &a, "owner-a");
     let second = grant_for(&fixture, "gitlab", 2, UID + 2, &b, "owner-b");
     let mut invalid = second.clone();
@@ -952,7 +1005,7 @@ fn splitting_one_listener_publishes_both_destinations_or_keeps_both_original_gra
         )
         .is_err()
     );
-    assert_eq!(published(&fixture), old_plans);
+    assert!(published(&fixture).is_empty());
     assert_eq!(
         fixture.repository.get_scope(&shared.scope_id).unwrap(),
         shared
@@ -1059,7 +1112,7 @@ fn recovering_a_shared_automatic_scope_restores_only_its_live_credential() {
     let mut new_target = rejected;
     new_target.scope_id = ResourceId::new("other").unwrap();
     assert!(publish(&restarted, None, &new_target, &[]).is_err());
-    assert_eq!(published(&fixture), live_plan);
+    assert!(published(&fixture).is_empty());
 }
 
 #[test]
@@ -1109,7 +1162,6 @@ fn deleted_grant_stays_withdrawn_when_another_scope_republishes() {
         .policy_snapshots
         .retain(|p| p.policy_id != a.policy_id);
     assert!(publish(&service, Some(&shared), &invalid, &[]).is_err());
-    service.revoke_scope(&shared).unwrap();
     assert!(published(&fixture).is_empty());
     let manual = fixture.scope("unrelated", 1);
     service.prepare_scope(&manual).unwrap();

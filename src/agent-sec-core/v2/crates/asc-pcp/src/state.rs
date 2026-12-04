@@ -136,10 +136,10 @@ impl ReconcileState {
         Err(StoreError::Contended)
     }
 
-    pub fn save_route(
+    pub fn save_progress(
         &self,
         expected: &ExpectedBinding,
-        result: &asc_policy_types::binding::DeploymentStatus,
+        result: Option<&asc_policy_types::binding::DeploymentStatus>,
         observations: &[crate::Observation],
         pending: &mut Option<PendingWrite>,
     ) -> Result<bool, StoreError> {
@@ -149,16 +149,19 @@ impl ReconcileState {
         if !expected.matches(&record) {
             return Ok(false);
         }
-        let mut status = record.binding.status.clone();
-        if let Some(old) = status
-            .deployments
-            .iter_mut()
-            .find(|entry| entry.route == result.route)
-        {
-            old.clone_from(result);
-        } else {
-            status.deployments.push(result.clone());
-        }
+        let status = result.map(|result| {
+            let mut status = record.binding.status.clone();
+            if let Some(old) = status
+                .deployments
+                .iter_mut()
+                .find(|entry| entry.route == result.route)
+            {
+                old.clone_from(result);
+            } else {
+                status.deployments.push(result.clone());
+            }
+            status
+        });
         let deployments = if observations.is_empty() {
             None
         } else {
@@ -167,7 +170,7 @@ impl ReconcileState {
             Some(targets)
         };
         let write = BindingStateWrite::patch(asc_policy_repository::ReconciliationPatch {
-            status: Some(status),
+            status,
             deployments,
         });
         Ok(self.save(&record, write, pending)? != WriteResult::Conflict)
@@ -252,7 +255,9 @@ fn register(
     if !expected.matches(&record) {
         return Ok(None);
     }
-    if !expected.status.is_reconciling() {
+    if !expected.status.is_reconciling()
+        && (prepared.is_some() || targets.is_empty() || !record.withdrawal_targets().eq(targets))
+    {
         return Err(StoreError::Invalid);
     }
     if let Some(saved) = prepared
