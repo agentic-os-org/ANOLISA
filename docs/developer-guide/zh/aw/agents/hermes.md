@@ -4,6 +4,14 @@
 
 ## 准备
 
+锁版 0.23.1 受管 chat 通过内部 Gateway 执行。使用固定启动策略时，已绑定会话在
+排除历史交接信息并确认选段非空后、生成摘要前触发 `compact.before`。AW 沿用原生
+尝试 ID。已绑定会话的摘要触发原因中，`auto`、`idle`、`turn_start_threshold`、
+`engine_preflight`、`pre_api`、`post_tool`、`overflow` 和 `gateway_hygiene` 归为
+`automatic`。手动压缩保留 `manual`，未识别的原因归为 `unknown`。
+轮次进行中，事件携带原生 `turn_id`。轮次结束后手动压缩时省略该字段。观测结果不会否决摘要。
+SDK 挂接、动态策略和绕过摘要派发的压缩路径暂未覆盖。
+
 进程内基线为提交 `952c941e741e922a9be8fc403c8944c6e96318bb`。Hermes `0.23.1`
 的原生验收固定在提交 `3b421578588243f920886e6fe79a6faa87ea026e`。其 CLI chat 轮次在内部 Gateway 执行；AW 在提交每轮消息前，将 Gateway 插件绑定到
 当前会话。两个版本使用同一份 AW 配置。AW 记录实际检出的修订，其他具备所需原生接口

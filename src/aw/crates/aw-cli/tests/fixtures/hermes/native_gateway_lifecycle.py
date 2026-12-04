@@ -13,6 +13,98 @@ from native_support import NativeFixture
 class GatewayLifecycleTests(NativeFixture):
     bind_gateway = GatewayTests.bind_gateway
 
+    def dispatch_summary(self, session, source, messages, summarize, *, agent=None):
+        from agent import conversation_compression as compression
+        from agent.context_compressor import ContextCompressor
+
+        compressor = ContextCompressor("test/model", quiet_mode=True, config_context_length=16384)
+        if agent is None:
+            agent = SimpleNamespace(session_id=session)
+        agent.context_compressor = compressor
+        if source:
+            compressor._compression_telemetry_seed = {
+                "session_id": session, "attempt_id": "native-" + source, "trigger_source": source,
+            }
+        with patch.object(compressor, "_summarize_window", side_effect=summarize):
+            return compression._run_summary_dispatch(
+                agent, messages, compressor.compress, {"force": True}, commit_fence=None,
+                attempt_generation=1, hard_cancel_event=None,
+            )
+
+    def test_empty_or_unbound_summary_has_no_observation(self):
+        self.bind_gateway([("compact.before", "observe")])
+        messages = [{"role": "user", "content": "private"}] * 2
+        self.assertEqual(self.dispatch_summary("session", "pre_api", messages, self.fail), messages)
+        messages = [{"role": "user", "content": "private " * 500} for _ in range(25)]
+        for session, source in (("session", None), ("other", "overflow")):
+            self.dispatch_summary(session, source, messages, lambda *_: "summary")
+        self.assertFalse(self.trace.exists())
+
+    def test_selected_summary_observes_rotated_session_and_native_attempt_before_generation(self):
+        hooks, _ = self.bind_gateway([("compact.before", "observe")])
+        session = "session"
+        automatic = ("pre_api", "post_tool", "overflow", "auto", "idle", "turn_start_threshold",
+                     "engine_preflight", "gateway_hygiene")
+        cases = [(source, "automatic") for source in automatic]
+        cases.extend([("manual", "manual"), ("unrecognized", "unknown")])
+        for count, (source, expected) in enumerate(cases, 1):
+            if source == "post_tool":
+                hooks["post_compaction"](old_session_id=session, session_id="rotated")
+                session = "rotated"
+            messages = [{"role": "user", "content": "private " * 500} for _ in range(25)]
+
+            def summarize(original, middle, *args):
+                self.assertTrue(middle)
+                rows = self.trace.read_text().splitlines()
+                self.assertEqual(len(rows), count)
+                report = json.loads(rows[-1])["payload"]
+                self.assertEqual(report["session_id"], session)
+                self.assertEqual(report["compaction"], {"id": "native-" + source, "trigger": expected})
+                self.assertNotIn("private", json.dumps(report))
+                return "summary"
+
+            result = self.dispatch_summary(session, source, messages, summarize)
+            self.assertLess(len(result), len(messages))
+        self.assertEqual(len(self.trace.read_text().splitlines()), len(cases))
+
+    def test_compaction_uses_only_an_active_native_turn(self):
+        from agent.agent_runtime_helpers import note_turn_persisted
+        from agent.turn_context import _bind_turn_identity
+
+        self.bind_gateway([("compact.before", "observe")])
+        agent = SimpleNamespace(session_id="session")
+
+        def observe(source):
+            messages = [{"role": "user", "content": "private " * 500} for _ in range(25)]
+            self.dispatch_summary("session", source, messages, lambda *_: "summary", agent=agent)
+            report = json.loads(self.trace.read_text().splitlines()[-1])["payload"]
+            self.assertEqual(report["compaction"]["id"], "native-" + source)
+            return report
+
+        _, turn = _bind_turn_identity(agent, "task", None, None, None, None)
+        try:
+            for source in ("idle", "turn_start_threshold", "engine_preflight",
+                           "pre_api", "post_tool", "overflow"):
+                self.assertEqual(observe(source)["turn_id"], turn)
+            with patch.object(agent, "_current_turn_id", "unrelated"):
+                self.assertNotIn("turn_id", observe("post_tool"))
+        finally:
+            note_turn_persisted(agent)
+        self.assertEqual(agent._current_turn_id, turn)
+        self.assertNotIn("turn_id", observe("manual"))
+
+    def test_native_summary_failure_keeps_attempt_and_propagates(self):
+        self.bind_gateway([("compact.before", "observe")])
+        messages = [{"role": "user", "content": "private " * 500} for _ in range(25)]
+
+        def fail(*args):
+            raise RuntimeError("native summary failed")
+
+        with self.assertRaisesRegex(RuntimeError, "native summary failed"):
+            self.dispatch_summary("session", "pre_api", messages, fail)
+        self.assertEqual(json.loads(self.trace.read_text())["payload"]["compaction"]["id"],
+                         "native-pre_api")
+
     def test_gateway_prime_rejects_zero_native_hooks(self):
         self.bind_gateway([("tool.before", "block"), ("tool.after", "observe")],
                           prime_only=True, missing_hook="*")
