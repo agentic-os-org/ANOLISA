@@ -238,9 +238,20 @@ ce-runner 使用 openclaw 原生的 MCP 运行时(stdio)向 agent 暴露任务�
 | `scripts/summarize_results.py` | 汇总多次运行的批量结果 |
 | `scripts/compare_session_trace_tokens.py` | 对比 session/trace 的 Token 总数，流式读取大型 JSONL 日志而不缓冲整个文件 |
 | `scripts/generate_trial_reports.py` | 生成每次试验的详细报告 |
-| `scripts/prompt_task.py` | 显示指定任务的 system prompt |
+| `scripts/prompt_task.py` | 向任务 Agent 发送提示词并打印回复 |
 | `scripts/check_api_key.py` | 测试 API key 连通性 |
 | `scripts/check_openclaw_env.py` | 检查 openclaw 环境(`--fix` 可清理) |
+
+例如，在 `benchmark/claweval-runner` 下运行以下命令，会向配置的模型实际发送一次请求。
+请使用评测专用网关：脚本要求 OpenClaw 网关已启动，会启动 Docker 沙箱、配置任务工具和
+模拟服务，并在发送提示词前重启网关。
+
+```bash
+uv run python scripts/prompt_task.py T001zh_email_triage --prompt "查看邮件列表"
+```
+
+如果只想查看任务定义，不希望启动服务或调用模型，请直接阅读
+`claw-eval/tasks/T001zh_email_triage/task.yaml`。
 
 离线 Token 对比会将包含无效计数的 trial 标为 `insufficient_evidence`，其余
 trial 仍会写入汇总和 CSV。提供的计数须为非负整数，支持整数字符串和显式零值。

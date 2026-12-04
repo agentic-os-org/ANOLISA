@@ -248,9 +248,21 @@ Core logic: `src/ce_runner/tool_injector.py`
 | `scripts/summarize_results.py` | Summarize batch results across runs |
 | `scripts/compare_session_trace_tokens.py` | Compare session/trace token totals; report missing archives as `missing_session` and missing traces as `missing_trace` while streaming JSONL records |
 | `scripts/generate_trial_reports.py` | Generate per-trial detailed reports |
-| `scripts/prompt_task.py` | Display the system prompt for a given task |
+| `scripts/prompt_task.py` | Send a prompt to a task agent and print its reply |
 | `scripts/check_api_key.py` | Test API key connectivity |
 | `scripts/check_openclaw_env.py` | Inspect openclaw environment (`--fix` to cleanup) |
+
+For example, from `benchmark/claweval-runner`, the following runs a turn against
+the configured model. Use a dedicated evaluation gateway: the helper requires a
+running OpenClaw gateway, starts a Docker sandbox, configures task tools and
+mock services, and restarts the gateway before sending the prompt.
+
+```bash
+uv run python scripts/prompt_task.py T001zh_email_triage --prompt "List the available emails."
+```
+
+To inspect the task definition without starting services or calling a model,
+read `claw-eval/tasks/T001zh_email_triage/task.yaml` instead.
 
 The offline token comparison marks a trial `insufficient_evidence` when any
 supplied token count is not a non-negative integer. Other trials still appear
