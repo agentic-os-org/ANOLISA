@@ -329,6 +329,51 @@ class ResidentMiddleware(MiddlewareBase):
                 finally:
                     await settle(self.close_if_drained())
 
+    async def on_compress_context(self, agent, input_kwargs, next_handler):
+        hooks = [h for h in self.config["hooks"] if h["event"] == "compact.before"]
+        if not hooks or self.agent is not agent or self.request_done:
+            return await next_handler(**input_kwargs)
+
+        # The public middleware also runs below threshold. Observe the first
+        # pressure action on this reply's own Agent or Scroll manager instead.
+        manager = getattr(agent, "_context_manager", None)
+        if manager is not None:
+            from qwenpaw.agents.context.scroll.manager import ScrollContextManager
+
+            if type(manager) is not ScrollContextManager:
+                return await next_handler(**input_kwargs)
+        target = agent if manager is None else manager
+        name = ("_split_context_for_compression" if manager is None
+                else "_batch_fold_completed_tool_results")
+        original = getattr(target, name, None)
+        if original is None:
+            return await next_handler(**input_kwargs)
+        inherited = name not in vars(target)
+
+        async def observe(trigger):
+            await self.observe_lifecycle(hooks, {
+                "event": "compact.before", "session_id": self.session,
+                "compaction": {"id": uuid4().hex, "trigger": trigger},
+            })
+
+        async def checked(*args, **kwargs):
+            if manager is not None:
+                await observe("automatic")
+            result = await original(*args, **kwargs)
+            if manager is None and result[0]:
+                await observe("unknown")
+            return result
+
+        setattr(target, name, checked)
+        try:
+            return await next_handler(**input_kwargs)
+        finally:
+            if getattr(target, name, None) is checked:
+                if inherited:
+                    delattr(target, name)
+                else:
+                    setattr(target, name, original)
+
     async def observe_turn_stop(self, value):
         hooks = [hook for hook in self.config["hooks"] if hook["event"] == "turn.stop"]
         if not hooks:
@@ -339,16 +384,21 @@ class ResidentMiddleware(MiddlewareBase):
             return
         payload = {"event": "turn.stop", "session_id": value.session_id,
                    "turn_id": value.reply_id, "reason": str(value.finished_reason)}
+        await self.observe_lifecycle(hooks, payload)
+
+    async def observe_lifecycle(self, hooks, payload):
         for hook in hooks:
             try:
                 middleware = self.evaluate(self.config, hook)
                 middleware.scope = self.scope
                 code, stdout, _stderr = await middleware._invoke(payload)
                 if code != 0 or stdout.strip():
-                    raise ResidentFailure("invalid_turn_stop_response")
-            except (OSError, TimeoutError, ValueError, RuntimeError) as error:
+                    raise ResidentFailure("invalid_lifecycle_response")
+            except Exception as error:
+                if payload["event"] == "turn.stop" and not isinstance(error, (OSError, ValueError, RuntimeError)):
+                    raise
                 logging.getLogger(__name__).error(
-                    "AW turn.stop step %s failed: %s", hook["step"], type(error).__name__
+                    "AW %s step %s failed: %s", payload["event"], hook["step"], type(error).__name__
                 )
 
     async def acquire_lease(self):

@@ -63,6 +63,11 @@ class NativeResidentServiceTests(ResidentPolicyTests, unittest.IsolatedAsyncioTe
                 },
             },
         }
+        if self._testMethodName == "test_nonempty_split_reaches_the_provider_in_the_reply_scope":
+            document["spec"]["events"]["compact.before"] = {"enabled": True, "steps": [{
+                "id": "compact", "provider": "policy", "operation": "compact",
+                "effects": ["observe"], "on_error": "report",
+            }]}
         if self._testMethodName == "test_unmatched_steps_preserve_before_and_after_host_order":
             (self.root / "skipped").mkdir()
             document["spec"]["providers"]["skipped"] = json.loads(json.dumps(document["spec"]["providers"]["policy"]))
@@ -90,7 +95,8 @@ class NativeResidentServiceTests(ResidentPolicyTests, unittest.IsolatedAsyncioTe
             await asyncio.sleep(0.02)
         binding = await self.rpc("bind", target="native", cwd=str(self.root), environment={}, capabilities={
             "adapter": "qwenpaw", "version": "2.2.2.post1", "entrypoint": "app",
-            "events": {"tool.before": ["observe", "block"], "tool.after": ["observe", "replace_result"]},
+            "events": {"tool.before": ["observe", "block"], "tool.after": ["observe", "replace_result"],
+                       "compact.before": ["observe"]},
             "failure_actions": {"tool.after": ["withhold_result"]},
         })
         self.parent = binding["instance_id"]
@@ -122,7 +128,7 @@ class NativeResidentServiceTests(ResidentPolicyTests, unittest.IsolatedAsyncioTe
                 await self.service.wait()
         self.assertFalse(self.socket.exists(), "service left its socket behind")
 
-    async def run_native(self, deny, reason="security policy denied the tool"):
+    async def run_native(self, deny, reason="security policy denied the tool", *, compact=False):
         executed, finalized = [], []
         async def tool(tool_call):
             try:
@@ -150,6 +156,34 @@ class NativeResidentServiceTests(ResidentPolicyTests, unittest.IsolatedAsyncioTe
         agent._reply = MethodType(native.Agent._reply, agent)
         native.bind_agent(agent)
         async def reply():
+            if compact:
+                from unittest.mock import AsyncMock
+                from agentscope.message import UserMsg
+
+                from agentscope.state import AgentState
+
+                agent.name = "fixture"
+                agent.state = AgentState(session_id="session")
+                agent.state.context.append(UserMsg("user", "private"))
+                agent._get_system_prompt = AsyncMock(return_value="private")
+                agent.model = SimpleNamespace(count_tokens=AsyncMock(return_value=1))
+                agent._split_context_for_compression = MethodType(
+                    native.Agent._split_context_for_compression, agent
+                )
+                agent._compress_context_middlewares = [mw]
+
+                async def split(**kwargs):
+                    await agent._split_context_for_compression(100, [])
+                    self.assertFalse((self.root / "compact.before-provider.json").exists())
+                    await agent._split_context_for_compression(0, [])
+
+                agent._compress_context_impl = split
+                await native.Agent.compress_context(agent)
+                event = json.loads((self.root / "compact.before-provider.json").read_text())
+                self.assertEqual(event["session_id"], "session")
+                self.assertEqual(event["compaction"]["trigger"], "unknown")
+                self.assertEqual(event["native"], {})
+                self.assertNotIn("private", json.dumps(event))
             call = native.ToolCallBlock(id="original-native-id", name="tool", input=json.dumps({"deny": deny, "reason": reason}))
             async for item in native.Agent._acting(agent, call):
                 yield item
@@ -229,6 +263,9 @@ class NativeResidentServiceTests(ResidentPolicyTests, unittest.IsolatedAsyncioTe
 
     async def test_tokenless_retry_text_reaches_native_denial(self):
         await self.run_native(True, '[tokenless:rewrite] Retry this tool with arguments: {"command":"rtk git status"}')
+
+    async def test_nonempty_split_reaches_the_provider_in_the_reply_scope(self):
+        await self.run_native(False, compact=True)
 
     async def test_native_completion_drains_real_scope_and_provider_callbacks(self):
         await self.run_native(False)
