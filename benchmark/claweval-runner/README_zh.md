@@ -56,6 +56,16 @@ uv run ce-runner batch --prefix T --range 1-5 --parallel 4 --config claw-eval/co
 
 搭建完成后,给每条命令都加上 `uv run` 前缀(如 `uv run ce-runner --help`、`uv run pytest`、`uv run python scripts/list_tasks.py`)。`ce-runner` 与 `claw-eval` 作为 console script 暴露在 venv 内,由 `uv run` 自动解析。
 
+### 不启动网关，单独运行单元测试
+
+在 `benchmark/claweval-runner` 目录中，下面的任务清单测试只读取临时任务文件，不需要 Docker、模型或 OpenClaw 网关：
+
+```bash
+uv run pytest --noconftest -q tests/test_task_metadata_comments.py
+```
+
+如果只指定测试文件而不加 `--noconftest`，pytest 仍会加载 runner 的会话级 fixture。测试结束时，它会清理 ClawEval 服务和配置，并尝试重启网关。此选项仅适用于不依赖这些 fixture 的测试；集成测试请在专用评测环境中保留 fixture，不要指向共享网关。
+
 ## 模型配置
 
 ```bash
