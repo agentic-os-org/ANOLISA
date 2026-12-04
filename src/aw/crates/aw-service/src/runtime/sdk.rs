@@ -121,13 +121,18 @@ impl Runtime {
                 .ok_or_else(|| rejected("sdk_step_unavailable"))?
                 .to_owned();
             let report_observer = on_error == "report"
-                && route.approval_timeout_ms().is_some()
-                && instance.host.steps().iter().any(|s| {
-                    s.event == event && s.step_id == step && matches!(
+                && (route.approval_timeout_ms().is_some()
+                    || aw_adapter::callback::supports_sdk_observer_report(
+                        &instance.host.capabilities().adapter,
+                        event,
+                    )) && instance.host.steps().iter().any(|s| {
+                s.event == event
+                    && s.step_id == step
+                    && matches!(
                         &s.execution, aw_core::admission::StepExecution::Provider { effects, .. }
                         if effects.iter().all(|effect| effect == "observe")
                     )
-                });
+            });
             (
                 instance.host.capabilities().adapter.clone(),
                 NativeContext {
@@ -211,8 +216,7 @@ impl Runtime {
                 value["kind"] == "native" && value.get("input_replacement").is_none()
             });
             let result = invoked.and_then(|value| {
-                // The step was consumed and audited. An RPC error would make
-                // the SDK close the event before the following approval.
+                // The audited observer fault must not skip a later approval or result check.
                 if report_observer
                     && value["failure_action"] == "report"
                     && aw_adapter::callback::recoverable_provider_fault(&value)
