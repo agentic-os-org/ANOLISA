@@ -513,6 +513,79 @@ fn manual_prepare_mode_is_not_an_ecs_challenge() {
     assert_eq!(auth.phase, AuthPhase::ManagingProviders);
 }
 
+/// Regression for #6717: an agent question arriving while the user is
+/// blind-typing a secret auth field must not take over the raw-input
+/// capture. The question card renders free text in the clear and routes its
+/// Enter to the question answer path, so preempting the masked auth field
+/// echoed the secret and leaked it to the agent.
+#[test]
+fn an_agent_question_cannot_preempt_the_secret_auth_field() {
+    use crate::raw_input::RawInputCapture;
+    use crate::runtime::controller::pending_card_capture;
+    use crate::types::{
+        AgentEvent, GovernanceDecision, GovernancePolicyDecision, GovernedEvent,
+        QuestionSelectionMode,
+    };
+
+    let mut state = InlineState::default();
+
+    // A free-text question is recorded while auth owns the screen; before the
+    // fix it outranked the auth panel in pending_card_capture.
+    let events = vec![GovernedEvent {
+        decision: GovernanceDecision::Display,
+        policy_decision: GovernancePolicyDecision::DisplayOnly,
+        event: AgentEvent::UserQuestion {
+            run_id: "run-test".to_string(),
+            provider_request_id: Some("provider-question".to_string()),
+            question: "Choose".to_string(),
+            options: Vec::new(),
+            allow_free_text: true,
+            selection_mode: QuestionSelectionMode::Single,
+        },
+        reason: "display".to_string(),
+        display_text: String::new(),
+        auto_execute: false,
+    }];
+    crate::question::runtime::record_user_questions(
+        &mut state,
+        &events,
+        crate::agent::run::AgentRunOrigin::Standard,
+        Some("owner"),
+    );
+    assert!(crate::question::runtime::has_pending_question(&state));
+
+    // Auth is part-way through a secret field.
+    let mut auth = slash_auth_state(&["dashscope"], SysomMenu::on_manual());
+    auth.phase = AuthPhase::FillingField;
+    auth.providers[0].fields = vec![AuthFieldInfo {
+        name: "api_key".to_string(),
+        label: "API Key".to_string(),
+        hint: None,
+        secret: true,
+        required: true,
+        placeholder: None,
+    }];
+    auth.field_input = "sk-typed-so-far".to_string();
+    state.auth.state = Some(auth);
+
+    // The masked auth field keeps the capture: remaining keystrokes stay
+    // hidden and the trailing Enter goes to the auth handler.
+    assert!(matches!(
+        pending_card_capture(&state),
+        Some(RawInputCapture::TextQuestion { secret: true, .. })
+    ));
+
+    // Once auth finishes the queued question takes over; nothing is lost.
+    state.auth.state = None;
+    assert!(matches!(
+        pending_card_capture(&state),
+        Some(RawInputCapture::Question {
+            allow_free_text: true,
+            ..
+        })
+    ));
+}
+
 #[test]
 fn menu_prepare_preserves_oauth_source_markers() {
     for source in ["oauth_active", "oauth_needs_login"] {
