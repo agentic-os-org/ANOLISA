@@ -97,6 +97,7 @@ pub(super) const SEMANTIC_SDK: &[&str] = &[
 ];
 
 pub(super) const QODER_SDK: &[&str] = &[
+    "compact.before",
     "session.start",
     "input.submit",
     "tool.before",

@@ -2152,6 +2152,11 @@
             "prompt-failure"
           ]
         },
+        "compact.before": {
+          "observe": [
+            "qoder-sdk-lifecycle-hooks"
+          ]
+        },
         "session.start": {
           "observe": [
             "qoder-sdk-lifecycle-hooks",
