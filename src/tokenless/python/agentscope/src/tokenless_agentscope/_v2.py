@@ -46,19 +46,34 @@ logger = logging.getLogger(__name__)
 _STATE_KEY = "anolisa_tokenless"
 
 
+_DEFAULT_AGENT_ID = "unknown"
+
+
 def _marker_state(state: Any, session_markers: dict[str, frozenset[str]]) -> frozenset[str]:
     middle_context = getattr(state, "middle_context", None)
-    if middle_context is not None:
-        values = middle_context.get(_STATE_KEY, {}).get("visible_markers", [])
-        return frozenset(values)
+    if isinstance(middle_context, Mapping):
+        entry = middle_context.get(_STATE_KEY)
+        if not isinstance(entry, Mapping):
+            return frozenset()
+        values = entry.get("visible_markers")
+        if not isinstance(values, (list, tuple, set, frozenset)):
+            return frozenset()
+        return frozenset(item for item in values if isinstance(item, str))
     return session_markers.get(state.session_id, frozenset())
 
 
 def _agent_state(state: Any, session_agents: dict[str, str]) -> str:
     middle_context = getattr(state, "middle_context", None)
-    if middle_context is not None:
-        return middle_context[_STATE_KEY]["agent_id"]
-    return session_agents[state.session_id]
+    if isinstance(middle_context, Mapping):
+        entry = middle_context.get(_STATE_KEY)
+        if isinstance(entry, Mapping):
+            agent_id = entry.get("agent_id")
+            if isinstance(agent_id, str) and agent_id:
+                return agent_id
+    fallback = session_agents.get(getattr(state, "session_id", ""))
+    if isinstance(fallback, str) and fallback:
+        return fallback
+    return _DEFAULT_AGENT_ID
 
 
 def _set_marker_state(
