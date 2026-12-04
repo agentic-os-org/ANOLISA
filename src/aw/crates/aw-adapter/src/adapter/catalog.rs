@@ -198,6 +198,7 @@ pub(crate) const QWENPAW: Profile = Profile {
     reload_selection: ReloadSelection::ToolStart,
     adapter: &super::super::adapters::qwenpaw::QwenPaw,
     events: &[
+        ("compact.before", &["observe"]),
         ("session.start", &["observe"]),
         ("turn.stop", &["observe"]),
         ("input.submit", &["observe", "block"]),

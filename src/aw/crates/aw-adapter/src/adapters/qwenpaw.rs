@@ -224,6 +224,9 @@ impl PreparedLaunch for Prepared {
     fn capabilities(&self) -> Capabilities {
         let mut capabilities =
             super::super::adapter::catalog::QWENPAW.capabilities(&self.version, "app");
+        if self.input.options.reloadable || self.version != "2.2.2.post1" {
+            capabilities.events.remove("compact.before");
+        }
         if self.input.options.reloadable {
             capabilities.events.remove("input.submit");
             capabilities.events.remove("turn.stop");
@@ -448,6 +451,7 @@ pub(crate) const fn route_options(observe: bool) -> aw_core::routes::RouteOption
             "session.start",
             "input.submit",
             "turn.stop",
+            "compact.before",
         ],
         observe_events: if observe {
             aw_core::routes::OBSERVED_TOOL_EVENTS
@@ -493,7 +497,8 @@ fn identifier<'a>(value: &'a Value, label: &str) -> Result<&'a str> {
 
 fn normalize(binding: &NativeContext, event: &str, native: &Value) -> Result<Value> {
     if native["event"] == event
-        && (event == "turn.stop" || (event == "session.start" && native["seam"] == "on_reply"))
+        && (matches!(event, "turn.stop" | "compact.before")
+            || (event == "session.start" && native["seam"] == "on_reply"))
     {
         return super::lifecycle::normalize(binding, "qwenpaw", event, native);
     }
