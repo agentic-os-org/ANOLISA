@@ -118,16 +118,32 @@ def post_process_markdown(content):
     """Markdown 后处理：优化格式"""
     import re
 
-    # 1. 清理标题中的多余加粗标记：#### **标题** → #### 标题
-    content = re.sub(r'^(#{1,6}) \*{2}(.+?)\*{2}$', r'\1 \2', content, flags=re.MULTILINE)
-    
-    # 2. 清理标题中分散的加粗：#### **什么** **是** → #### 什么是
-    content = re.sub(r'^(#{1,6}) (\*{2}[^\*]+\*{2}\s*)+', r'\1 ', content, flags=re.MULTILINE)
-    # 更精确的处理
+    # 1. 清理标题中的多余加粗标记（保留完整标题文本，跳过围栏代码块中的 # 注释）
     lines = content.split('\n')
     processed_lines = []
+    in_fence = False
+    fence_char = ''
+    fence_len = 0
     for line in lines:
-        if re.match(r'^#{1,6} ', line):
+        stripped = line.lstrip()
+        fence_match = re.match(r'^(`{3,}|~{3,})', stripped)
+        if fence_match:
+            marker = fence_match.group(1)
+            if not in_fence:
+                in_fence = True
+                fence_char = marker[0]
+                fence_len = len(marker)
+            elif (
+                marker[0] == fence_char
+                and len(marker) >= fence_len
+                and not stripped[len(marker):].strip()
+            ):
+                in_fence = False
+                fence_char = ''
+                fence_len = 0
+            processed_lines.append(line)
+            continue
+        if not in_fence and re.match(r'^#{1,6} ', line):
             # 提取标题级别
             level = re.match(r'^#{1,6}', line).group()
             # 提取标题内容，去掉所有 ** 标记
