@@ -121,6 +121,7 @@ impl Adapter for OpenClaw {
         }
         if crate::callback::lifecycle(name) {
             let hook = match name {
+                "compact.before" => "before_compaction",
                 "session.start" => "session_start",
                 "turn.stop" => "before_agent_finalize",
                 _ => "session_end",
@@ -237,6 +238,7 @@ impl PreparedLaunch for Prepared {
         }
         if !self.bundle_verified || self.version != "2026.9.6" || self.input.options.reloadable {
             capabilities.events.remove("input.submit");
+            capabilities.events.remove("compact.before");
         }
         if self.bundle_verified
             && !self.input.options.reloadable
@@ -290,6 +292,7 @@ impl PreparedLaunch for Prepared {
         let mut hooks = json!({"before":[],"after":[]});
         let mut events = BTreeMap::new();
         for name in [
+            "compact.before",
             "session.start",
             "input.submit",
             "tool.before",

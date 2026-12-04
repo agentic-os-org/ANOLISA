@@ -289,6 +289,17 @@ fn lifecycle_callbacks_keep_session_and_end_reason() {
         instance_id: "instance".into(),
         cwd: "/work".into(),
     };
+    let mut compact = json!({"hook":"before_compaction","session_id":"session",
+        "compaction":{"id":"operation","trigger":"unknown"}});
+    let event = OpenClaw
+        .normalize(&binding, "compact.before", &compact)
+        .unwrap();
+    assert_eq!(event["compaction"], compact["compaction"]);
+    assert_eq!(event["native"], json!({}));
+    compact["hook"] = json!("after_compaction");
+    assert!(OpenClaw
+        .normalize(&binding, "compact.before", &compact)
+        .is_err());
     for (event, hook, reason) in [
         ("session.start", "session_start", Value::Null),
         (
