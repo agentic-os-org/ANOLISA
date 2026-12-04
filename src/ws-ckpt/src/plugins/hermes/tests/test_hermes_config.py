@@ -137,6 +137,16 @@ class TestLoadConfig:
             cfg = load_config()
         assert cfg.auto_checkpoint is False
 
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [("false", False), (" OFF ", False), ("0", False), ("typo", False),
+         (" true ", True), ("yes", True), (False, False), (True, True)],
+    )
+    def test_yaml_auto_checkpoint_requires_an_affirmative_value(self, value, expected):
+        with patch("hermes.config._read_yaml_config", return_value={"autoCheckpoint": value}), \
+             patch.dict(os.environ, {"WS_CKPT_AUTO_CHECKPOINT": ""}, clear=True):
+            assert load_config().auto_checkpoint is expected
+
     @patch("hermes.config._read_yaml_config", return_value={"workspace": "  "})
     def test_whitespace_workspace_treated_as_empty(self, _mock_yaml):
         with patch.dict(os.environ, {}, clear=True):
