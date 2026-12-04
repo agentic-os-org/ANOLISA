@@ -240,3 +240,164 @@ fn cache_window_filters_blank_agent_name_via_process_name() {
     drop(store);
     let _ = std::fs::remove_file(path);
 }
+
+#[test]
+fn cache_window_excludes_auxiliary_call_kinds_and_keeps_main_and_null() {
+    let (store, path) = temp_store("call_kind_filter");
+    {
+        let conn = store.conn.lock().unwrap();
+        for (call_id, start, call_kind) in [
+            ("main-1", 100, Some("main")),
+            ("recap-1", 150, Some("recap")),
+            ("analyzer-1", 200, Some("analyzer")),
+            ("search-1", 250, Some("web_search")),
+            ("main-2", 300, Some("main")),
+        ] {
+            conn.execute(
+                "INSERT INTO genai_events
+                 (event_type, status, call_id, trace_id, session_id, start_timestamp_ns,
+                  end_timestamp_ns, agent_name, provider, model, call_kind,
+                  input_tokens, cache_read_tokens, input_tokens_includes_cache, event_json)
+                 VALUES ('llm_call', 'complete', ?1, ?1, 'sess-1', ?2,
+                         ?2 + 50, 'qwen', 'openai', 'qwen3.8-max', ?3,
+                         5000, 4000, 1, '{}')",
+                params![call_id, start, call_kind],
+            )
+            .unwrap();
+        }
+    }
+
+    let window = store.get_cache_call_window(0, 500, None, None).unwrap();
+    let ids: Vec<_> = window
+        .rows
+        .iter()
+        .map(|row| row.call_id.as_deref())
+        .collect();
+    assert_eq!(
+        ids,
+        [Some("main-1"), Some("main-2")],
+        "auxiliary call_kinds (recap, analyzer, web_search) must not enter cache diagnosis"
+    );
+
+    drop(store);
+    let _ = std::fs::remove_file(path);
+
+    // Authentic historical read-only schemas must still query cleanly without
+    // running migrations:
+    // 1) Pre-conversation_id / pre-status schema (commit 9ed6e040d shape):
+    //    has `trace_id` and `start_timestamp_ns`/`end_timestamp_ns`, lacks
+    //    `conversation_id`, `status`, `interruption_type`, `call_kind`,
+    //    `first_output_timestamp_ns`, and `input_tokens_includes_cache`.
+    let legacy_path = std::env::temp_dir().join(format!(
+        "agentsight_cache_legacy_pre_v6_{}.db",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&legacy_path);
+    {
+        let conn = rusqlite::Connection::open(&legacy_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE genai_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_type TEXT NOT NULL,
+                call_id TEXT,
+                trace_id TEXT,
+                session_id TEXT,
+                agent_name TEXT,
+                process_name TEXT,
+                provider TEXT,
+                model TEXT,
+                start_timestamp_ns INTEGER NOT NULL,
+                end_timestamp_ns INTEGER,
+                input_tokens INTEGER,
+                cache_read_tokens INTEGER,
+                cache_creation_tokens INTEGER,
+                output_tokens INTEGER,
+                status_code INTEGER,
+                system_instructions TEXT,
+                event_json TEXT
+            );
+            INSERT INTO genai_events
+                (event_type, call_id, trace_id, session_id, agent_name, provider,
+                 model, start_timestamp_ns, end_timestamp_ns, input_tokens,
+                 cache_read_tokens, cache_creation_tokens, event_json)
+            VALUES
+                ('llm_call', 'legacy-anth', 't-1', 'sess-legacy', 'claude',
+                 'anthropic', 'claude-sonnet', 100, 150, 100, 800, 100, '{}'),
+                ('llm_call', 'legacy-oai', 't-2', 'sess-legacy', 'codex',
+                 'openai', 'gpt-5', 200, 250, 2000, 1500, 0, '{}');",
+        )
+        .unwrap();
+    }
+    let ro = GenAISqliteStore::open_read_only_existing(&legacy_path).unwrap();
+    let legacy_window = ro.get_cache_call_window(0, 500, None, None).unwrap();
+    assert_eq!(legacy_window.rows.len(), 2);
+    assert_eq!(
+        legacy_window.rows[0].call_id.as_deref(),
+        Some("legacy-anth")
+    );
+    assert_eq!(legacy_window.rows[0].conversation_id, None);
+    assert_eq!(legacy_window.rows[0].input_tokens, Some(1000));
+    assert_eq!(legacy_window.rows[0].ttft_ms, None);
+    assert_eq!(legacy_window.rows[1].call_id.as_deref(), Some("legacy-oai"));
+    assert_eq!(legacy_window.rows[1].input_tokens, Some(2000));
+    drop(ro);
+    let _ = std::fs::remove_file(legacy_path);
+
+    // 2) Initial schema (commit 760cccd61 shape): uses `timestamp_ns` +
+    //    `duration_ns` instead of `start_timestamp_ns`/`end_timestamp_ns`, and
+    //    lacks `trace_id`, `status`, `interruption_type`, `call_kind`,
+    //    `first_output_timestamp_ns`, and `input_tokens_includes_cache`.
+    let initial_path = std::env::temp_dir().join(format!(
+        "agentsight_cache_legacy_initial_{}.db",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&initial_path);
+    {
+        let conn = rusqlite::Connection::open(&initial_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE genai_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_type TEXT NOT NULL,
+                call_id TEXT,
+                session_id TEXT,
+                conversation_id TEXT,
+                timestamp_ns INTEGER NOT NULL,
+                duration_ns INTEGER,
+                process_name TEXT,
+                agent_name TEXT,
+                provider TEXT,
+                model TEXT,
+                input_tokens INTEGER,
+                output_tokens INTEGER,
+                cache_creation_tokens INTEGER,
+                cache_read_tokens INTEGER,
+                system_instructions TEXT,
+                status_code INTEGER,
+                event_json TEXT NOT NULL
+            );
+            INSERT INTO genai_events
+                (event_type, call_id, session_id, conversation_id, timestamp_ns,
+                 duration_ns, agent_name, provider, model, input_tokens,
+                 cache_read_tokens, cache_creation_tokens, event_json)
+            VALUES
+                ('llm_call', 'init-1', 'sess-init', 'conv-init', 100,
+                 50_000_000, 'claude', 'anthropic', 'claude-sonnet', 200,
+                 600, 200, '{}');",
+        )
+        .unwrap();
+    }
+    let ro_init = GenAISqliteStore::open_read_only_existing(&initial_path).unwrap();
+    let init_window = ro_init.get_cache_call_window(0, 500, None, None).unwrap();
+    assert_eq!(init_window.rows.len(), 1);
+    assert_eq!(init_window.rows[0].call_id.as_deref(), Some("init-1"));
+    assert_eq!(init_window.rows[0].trace_id, None);
+    assert_eq!(
+        init_window.rows[0].conversation_id.as_deref(),
+        Some("conv-init")
+    );
+    assert_eq!(init_window.rows[0].start_ns, 100);
+    assert_eq!(init_window.rows[0].end_ns, Some(50_000_100));
+    assert_eq!(init_window.rows[0].input_tokens, Some(1000));
+    drop(ro_init);
+    let _ = std::fs::remove_file(initial_path);
+}
