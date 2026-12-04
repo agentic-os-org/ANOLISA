@@ -184,14 +184,28 @@ impl Runtime {
             adapter.reply(false)
         } else {
             let has_projection = normalized["tool"].get("result_projection").is_some();
-            let handle: EventHandle = serde_json::from_value(self.open_hook(
-                None,
-                id.into(),
-                normalized,
-                input,
-                deadline,
-            )?)
-            .map_err(|_| rejected("sdk_event_invalid"))?;
+            // Completion frames bind a separate snapshot. Only the original
+            // direct callback can be reconstructed from the retained native value.
+            let direct = normalized["native"].get("aw_completion").is_none();
+            let opened = match self.open_hook(None, id.into(), normalized, input, deadline) {
+                Err(crate::Error::Rejected(code)) if direct && code == "event_size_limit" => {
+                    // Rebuild only on overflow, keeping the ordinary path free of extra copies.
+                    let normalized = adapter
+                        .normalize(&context, event, &native)
+                        .map_err(|_| rejected("sdk_input_invalid"))?;
+                    let input =
+                        serde_json::to_vec(&native).map_err(|_| rejected("sdk_input_invalid"))?;
+                    self.record_unselected_gap(id, normalized, input, deadline)?;
+                    let reply = adapter.reply(false);
+                    let NativeExit::Code(code) = reply.exit else {
+                        return Err(rejected("sdk_callback_signal"));
+                    };
+                    return Ok(json!({"code":code,"stdout":reply.stdout,"stderr":reply.stderr}));
+                }
+                result => result?,
+            };
+            let handle: EventHandle =
+                serde_json::from_value(opened).map_err(|_| rejected("sdk_event_invalid"))?;
             let invoked = self.invoke_event_step(
                 &handle.event_id,
                 id,
