@@ -62,15 +62,16 @@ cosh-ng, os-skills, ws-ckpt, anolisa, SkillFS, or ktuner.
 ./tests/run-all-tests.sh --filter memory
 ```
 
-The script currently skips work when prerequisites are missing. It skips
-agent-sec-core Python tests without `uv`, skips its sandbox e2e test when
-`/usr/local/bin/linux-sandbox` is absent, skips AgentSight without `cargo`,
-and skips tokenless only when neither `make` nor `cargo` is available. It also
-skips agent-memory outside Linux or when `cargo` is unavailable. It still
-prints a success line after these skips,
-so a zero exit status does not prove that every test ran. The agent-sec-core
-e2e invocation also depends on its current working-directory layout. Use the
-component Makefiles for a reliable local gate.
+With `--filter sec`, the runner checks two prerequisites independently. Without
+`uv`, it skips the agent-sec-core Python suite. It still runs the sandbox e2e
+script if it finds `linux-sandbox` in `/usr/bin`, on `PATH`, or in the legacy
+`/usr/local/bin` location. The runner locates the e2e script relative to the
+repository, not the directory you invoke it from.
+
+AgentSight is skipped without `cargo`, tokenless when neither `make` nor
+`cargo` is available, and agent-memory outside Linux or without `cargo`.
+Check the skip messages: the runner prints a success line even when both
+`sec` checks were skipped. Use the component Makefiles for a reliable local gate.
 
 For a pull request, select the rows in the component matrix that correspond to
 the changed files and run their build, lint, and test commands. Add platform,

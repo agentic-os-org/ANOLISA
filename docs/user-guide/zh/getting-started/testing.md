@@ -51,13 +51,14 @@ ws-ckpt、anolisa、SkillFS 或 ktuner。
 ./tests/run-all-tests.sh --filter memory
 ```
 
-当前脚本在前置条件缺失时会跳过测试。没有 `uv` 时会跳过 agent-sec-core 的 Python
-测试，没有 `/usr/local/bin/linux-sandbox` 时会跳过其 sandbox e2e，没有 `cargo` 时
-会跳过 AgentSight。只有 `make` 和 `cargo` 都不存在时才会跳过 tokenless。在非 Linux
-系统或没有 `cargo` 时会跳过 agent-memory。即使出现这些跳过，脚本仍会打印成功
-信息，因此退出码为 0 不能证明
-所有测试都已运行。agent-sec-core 的 e2e 调用还依赖当前工作目录布局，可靠的本地
-门禁应使用组件 Makefile。
+使用 `--filter sec` 时，脚本分别检查两项前置条件。没有 `uv` 时会跳过 agent-sec-core
+的 Python 测试；只要能在 `/usr/bin`、`PATH` 或旧版安装目录 `/usr/local/bin` 找到
+`linux-sandbox`，仍会运行 sandbox e2e 脚本。脚本按仓库位置定位 e2e 测试入口，
+不要求从仓库根目录启动。
+
+没有 `cargo` 时会跳过 AgentSight；`make` 和 `cargo` 都不存在时会跳过 tokenless；
+在非 Linux 系统或没有 `cargo` 时会跳过 agent-memory。请留意跳过测试的提示：
+即使 `sec` 的两项检查都被跳过，脚本仍会打印成功信息。本地验收应使用组件 Makefile。
 
 PR 应根据变更文件选择组件矩阵中的对应行，运行相应的构建、lint 和测试命令。变更
 涉及的平台、集成、smoke、前端或文档时，还要补充相应检查。聚合脚本适合作为快速
