@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import itertools
 import json
@@ -104,7 +105,13 @@ class _ExitedProcess:
 
 
 class _NoReadySelector(_FakeSelector):
-    """Fake selector that never reports readiness, to drive the read deadline."""
+    """Fake selector that never reports readiness, to drive the read deadline.
+
+    ``select()`` returns immediately instead of blocking for ``timeout``, so
+    capture()'s read loop hot-spins. Only pair it with a mocked clock that
+    reaches the deadline; against a real clock it burns a core for the whole
+    budget (RUN_TIMEOUT_SECONDS by default).
+    """
 
     def select(self, timeout: float = 1.0) -> list[tuple[_FakeSelectorKey, int]]:
         return []
@@ -476,8 +483,10 @@ class TestCaptureCtestDeadline(unittest.TestCase):
                         timeout_seconds=timeout_seconds,
                     )
             self.assertIn(f"exceeded {timeout_seconds}s", str(ctx.exception))
-            # started, loop-top check, final remaining check.
-            self.assertEqual(clock.time.call_count, 3)
+            # started, loop-top check, final remaining check. An extra loop
+            # iteration (e.g. a stray stderr byte) reads the clock again, so
+            # only assert a floor, not an exact count.
+            self.assertGreaterEqual(clock.time.call_count, 3)
             cleanup.assert_called_once()
             self.assertFalse((root / "capture" / "capture.json").exists())
 
@@ -564,6 +573,17 @@ class TestCaptureCtestDeadline(unittest.TestCase):
             self.assertEqual((capture_dir / "stdout.txt").read_bytes(), b"")
             self.assertEqual((capture_dir / "stderr.txt").read_bytes(), b"")
             self.assertTrue((capture_dir / "capture.json").exists())
+            raw = json.loads(
+                (capture_dir / "raw_bytes.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(raw, {"command": ["python", "-c", "pass"], "exit_code": 0})
+            self.assertEqual(
+                record["sha256"]["observed"],
+                hashlib.sha256((capture_dir / "observed.txt").read_bytes()).hexdigest(),
+            )
+            self.assertEqual(
+                record["sha256"]["stderr"], hashlib.sha256(b"").hexdigest()
+            )
 
     def test_child_output_is_recorded_with_level_triggered_selector(self) -> None:
         # A real selector keeps reporting a registered pipe until EOF. With an
