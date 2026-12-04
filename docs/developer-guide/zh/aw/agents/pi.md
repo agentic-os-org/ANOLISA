@@ -4,6 +4,8 @@
 
 从 `src/aw` 运行源码示例；先按[接入教程](../integration.md)构建 AW。
 
+受管与 SDK Worker 可在当前扩展运行器分发 `session_before_compact` 时观察 `compact.before`。手动压缩、达到阈值和上下文溢出各次回调均分配独立操作标识，原生扩展保留取消和自定义摘要的决定权。更换扩展运行器时应通过工厂新建受管会话。直接编辑历史和轮次扩展写入的压缩条目会跳过该回调。
+
 ## 启动 Pi SDK worker
 
 高代码 Pi 应用使用 `adapter: pi`、公开 Coding Agent/Core SDK 与 Node.js >=22.19.0。

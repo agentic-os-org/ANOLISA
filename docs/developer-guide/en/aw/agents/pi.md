@@ -4,6 +4,8 @@
 
 Run source examples from `src/aw`; build AW with the [integration tutorial](../integration.md) first.
 
+Managed and SDK workers can observe `compact.before` when the installed extension runner dispatches `session_before_compact`. Manual, threshold and overflow callbacks each receive a fresh operation ID. Native extensions keep their cancellation and custom summary decisions. Use a fresh managed session when replacing the runner. Direct history edits and compaction entries returned by turn extensions bypass this callback.
+
 ## Start a Pi SDK worker
 
 For a high-code Pi application, use `adapter: pi` with the public Coding Agent/Core

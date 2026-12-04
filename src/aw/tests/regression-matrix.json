@@ -1801,6 +1801,11 @@
             "pi-submission-faults"
           ]
         },
+        "compact.before": {
+          "observe": [
+            "pi-lifecycle-hooks"
+          ]
+        },
         "session.start": {
           "observe": [
             "pi-lifecycle-hooks",

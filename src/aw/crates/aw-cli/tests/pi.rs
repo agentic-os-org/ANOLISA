@@ -59,6 +59,40 @@ fn events(fixture: &Fixture) -> Vec<Value> {
         .collect()
 }
 #[test]
+fn pre_compact_observers_preserve_native_cancellation_after_a_provider_error() {
+    let f = Fixture::new();
+    let mut document = setup(&f);
+    f.compact_observers(&mut document);
+    fs::write(
+        f.root.join("app.mjs"),
+        r#"
+export function createSession({ sdk }) {
+  const session = new sdk.AgentSession();
+  session.extensionRunner.hasHandlers = () => false;
+  session.extensionRunner.emit = async () => ({ cancel: true });
+  return { session };
+}
+export async function run(session) {
+  const runner = session.extensionRunner;
+  if (!runner.hasHandlers("session_before_compact")) throw Error("missing callback");
+  console.log(JSON.stringify(await runner.emit({
+    type: "session_before_compact", reason: "overflow", preparation: "private",
+  })));
+}
+"#,
+    )
+    .unwrap();
+    let service = Service::start(&f, &document);
+    assert_eq!(f.successful(launch(&f)), json!({"cancel":true}));
+    let events = f.compact_events();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0], events[1]);
+    assert_eq!(events[0]["compaction"]["trigger"], "automatic");
+    assert_eq!(events[0]["native"], json!({}));
+    service.released(&f);
+}
+
+#[test]
 fn factory_tool_cwd_must_match_the_binding_even_when_session_storage_matches() {
     for entry in [
         "export function run() { throw Error('unexpected run'); }",
