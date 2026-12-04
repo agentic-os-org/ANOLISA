@@ -18,7 +18,7 @@ check_settings_round_trip() {
     label=$1
     output=$2
     expected=$3
-    entry="$(printf '%s\n' "$output" | grep -m1 -o '{.*}' || true)"
+    entry="$(printf '%s\n' "$output" | grep -a -m1 -o '{.*}' || true)"
     if [ -z "$entry" ]; then
         fail "$label: the installer printed no settings entry to round-trip"
         return
@@ -365,6 +365,21 @@ case "$tilde_rm_out" in
     *)
         pass "uninstall does not mistake the tilde override for an absent mod" ;;
 esac
+unset TOKENLESS_CMD_MODS_DIR
+
+# JSON requires every C0 character to be escaped, and POSIX allows all of them
+# in a directory name. The install succeeds either way, so an unescaped byte
+# only ever shows up as an entry the host cannot parse.
+CONTROL_DIR="$SANDBOX/$(printf 'back\010space')/mods"
+export TOKENLESS_CMD_MODS_DIR="$CONTROL_DIR"
+control_out="$(bash "$INSTALL_SH" 2>&1)" && control_rc=0 || control_rc=$?
+if [ "$control_rc" -eq 0 ] && [ -L "$CONTROL_DIR/tokenless.ts" ]; then
+    pass "installer creates the link under a path holding a control character"
+else
+    fail "installer did not create the control-character override link (rc=$control_rc)"
+fi
+check_settings_round_trip "control-character override" "$control_out" "$CONTROL_DIR/tokenless.ts"
+bash "$UNINSTALL_SH" >/dev/null
 unset TOKENLESS_CMD_MODS_DIR
 
 # Without an override the link lands where the host scans it, so nothing warns.

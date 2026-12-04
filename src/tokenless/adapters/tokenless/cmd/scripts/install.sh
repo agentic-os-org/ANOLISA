@@ -60,14 +60,38 @@ shell_quote() {
 # The settings entry below is pasted into JSON, so the path has to be a valid
 # JSON string: a quote or a backslash in an install path would otherwise
 # produce an entry the host cannot parse, while the install itself still looks
-# like it succeeded.
+# like it succeeded. Every C0 character has to be escaped too -- POSIX allows
+# all of them in a directory name -- so the whole U+0000-U+001F range is
+# covered, not just the three that are easy to type.
 json_string() {
-    local escaped=${1//\\/\\\\}
-    escaped=${escaped//\"/\\\"}
-    escaped=${escaped//$'\t'/\\t}
-    escaped=${escaped//$'\n'/\\n}
-    escaped=${escaped//$'\r'/\\r}
-    printf '%s' "$escaped"
+    local rest=$1 out='' char code esc
+    while [ -n "$rest" ]; do
+        char=${rest:0:1}
+        rest=${rest:1}
+        case $char in
+            \\) out+='\\' ;;
+            '"') out+='\"' ;;
+            *)
+                # bash's printf reads a leading quote as "the next character,
+                # numerically"; anything outside C0 -- including every byte of
+                # a multibyte character -- is valid JSON as it stands.
+                printf -v code '%d' "'$char" 2>/dev/null || code=32
+                if [ "$code" -lt 32 ] 2>/dev/null; then
+                    case $code in
+                        8) out+='\b' ;;
+                        9) out+='\t' ;;
+                        10) out+='\n' ;;
+                        12) out+='\f' ;;
+                        13) out+='\r' ;;
+                        *) printf -v esc '\\u%04x' "$code"; out+=$esc ;;
+                    esac
+                else
+                    out+=$char
+                fi
+                ;;
+        esac
+    done
+    printf '%s' "$out"
 }
 
 warn_when_not_host_scanned() {
