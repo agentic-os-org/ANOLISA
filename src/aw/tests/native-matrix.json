@@ -7287,8 +7287,20 @@
       "mode": "automated",
       "versions": {},
       "npm_fixture": "crates/aw-cli/tests/fixtures/deepseek-harness",
-      "boundary": "Published DeepSeek Harness 0.2.1-rc.5 headless CLI, actual plugin loader and model/tool loop with real AW sec-core and Tokenless Providers/CLI. User text is scanned at agent/pre-step; prompt denial and scanner failure prevent model requests. Web, SDK and stock ACP startup confirm four-Hook readiness. The presenter-equipped Cordis profile and its application-owned ACP 1.4.0 client verify single-use permission.request and tool.before ask for top-level Bash, with lossless snapshots and native denial. The cooperative ACP profile verifies PID attachment, session start, per-turn working directories and Tokenless delivery. Stock ACP and unattended headless do not advertise ask. Strict tool output requires the verified rc.5 tools registry. Model, tool bodies, scanner and RTK execution are deterministic fixtures; no hosted model acceptance. Tool input PII blocks execution; tool output PII can be replaced for successful single-text root results. A native foreground bash case verifies coordinated masking after Cordis re-renders a platform value replacement. Divergent text and scanner failure withhold the complete result under strict policy. A directly booted Cordis ToolRuntime attaches by SDK PID and delivers the same checked value to the caller and observer. An exact-build Node preload awaits security.violation after finalization and before Agent-loop Session commit; finalizer-added PII is withheld from the model and CLI output, and safe finalized text survives. Same-process tools/result observers receive the raw result before this gate; nested programmatic values and native value replacements retain native content. The Skill tool exposes only a name before execution, and direct /skill injection bypasses tool Hooks; resolved Skill checking is not claimed.",
+      "boundary": "The pinned compaction engine and managed Cordis plugin report manual and overflow attempts to a local callback recorder with an offline summary model. Published DeepSeek Harness 0.2.1-rc.5 headless CLI, actual plugin loader and model/tool loop with real AW sec-core and Tokenless Providers/CLI. User text is scanned at agent/pre-step; prompt denial and scanner failure prevent model requests. Web, SDK and stock ACP startup confirm four-Hook readiness. The presenter-equipped Cordis profile and its application-owned ACP 1.4.0 client verify single-use permission.request and tool.before ask for top-level Bash, with lossless snapshots and native denial. The cooperative ACP profile verifies PID attachment, session start, per-turn working directories and Tokenless delivery. Stock ACP and unattended headless do not advertise ask. Strict tool output requires the verified rc.5 tools registry. Model, tool bodies, scanner and RTK execution are deterministic fixtures; no hosted model acceptance. Tool input PII blocks execution; tool output PII can be replaced for successful single-text root results. A native foreground bash case verifies coordinated masking after Cordis re-renders a platform value replacement. Divergent text and scanner failure withhold the complete result under strict policy. A directly booted Cordis ToolRuntime attaches by SDK PID and delivers the same checked value to the caller and observer. An exact-build Node preload awaits security.violation after finalization and before Agent-loop Session commit; finalizer-added PII is withheld from the model and CLI output, and safe finalized text survives. Same-process tools/result observers receive the raw result before this gate; nested programmatic values and native value replacements retain native content. The Skill tool exposes only a name before execution, and direct /skill injection bypasses tool Hooks; resolved Skill checking is not claimed.",
       "cases": [
+        {
+          "name": "native-compaction",
+          "argv": [
+            "node",
+            "--test-reporter=tap",
+            "crates/aw-cli/tests/fixtures/deepseek-harness/compaction.mjs",
+            "{npm}"
+          ],
+          "timeout_seconds": 60,
+          "report": "tap",
+          "tests": 2
+        },
         {
           "name": "headless",
           "argv": [

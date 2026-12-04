@@ -3,9 +3,20 @@ import test from "node:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { evaluate, installTools } from "../../../../crates/aw-adapter/native/deepseek-harness/hooks.mjs";
+import { compactObservation, evaluate, installTools } from "../../../../crates/aw-adapter/native/deepseek-harness/hooks.mjs";
 import { parseDirective } from "../../../../crates/aw-adapter/native/deepseek-harness/callback.mjs";
 import { apply as applyPlugin } from "../../../../crates/aw-adapter/native/deepseek-harness/plugin.mjs";
+
+test("compaction preserves the native transaction and only its owning turn", () => {
+  const data = { compactionId: "op", sourceCommandId: "private", turn: null };
+  assert.deepEqual(compactObservation("s", data), {
+    seam: "compaction/start", session_id: "s", compaction: { id: "op", trigger: "manual" },
+  });
+  assert.deepEqual(compactObservation("s", { ...data, turn: 0 }), {
+    seam: "compaction/start", session_id: "s", turn_id: "0",
+    compaction: { id: "op", trigger: "automatic" },
+  });
+});
 
 test("only an admitted replacement can change both matching bash texts", () => {
   const hook = { event: "tool.after", step: "mask", on_error: "withhold_result" };

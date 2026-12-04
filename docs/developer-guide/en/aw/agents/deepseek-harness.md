@@ -8,6 +8,8 @@ whether to observe, block, or replace a result. DSH retains its model,
 credentials, tool permissions, and profile configuration. Native headless and ACP tool calls
 have been verified on Linux with DSH 0.2.1-rc.5 and Node 24.15.0.
 
+Managed DSH 0.2.1-rc.5 can observe `compact.before` when the native session appends `compaction/start` before summarization. A standalone `compaction/prune` emits no observation. AW forwards the transaction ID and any owning turn. Idle compaction is manual and turn-owned compaction is automatic. Observation uses the bounded lifecycle queue, so summarization may start before a Provider finishes. The marker does not expose the selected messages, so this event carries metadata only. The cooperative ACP bridge lacks this session listener.
+
 ## Prepare and configure
 
 Build AW using the [integration guide](../integration.md), then install and
