@@ -169,6 +169,16 @@ pub trait PapRepository: Send + Sync {
         Err(PapError::Unavailable)
     }
 
+    /// Withdraw obsolete file members and queue their Bindings without admitting new work.
+    /// # Errors
+    /// Reports a changed assignment or storage failure.
+    fn withdraw_superseded_files(
+        &self,
+        _expected: &PreparedScope,
+    ) -> Result<Vec<asc_policy_repository::BindingIntentReceipt>, PapError> {
+        Err(PapError::Unavailable)
+    }
+
     /// Reads an assignment, including deletion intent.
     /// # Errors
     /// Returns not-found or storage failures.

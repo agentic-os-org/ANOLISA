@@ -4,7 +4,8 @@
 mod reconciliation;
 use asc_foundation_types::{ResourceId, Revision};
 use asc_policy_types::binding::{BindingStatus, BindingView};
-use asc_policy_types::target::{Presence, TargetRef};
+use asc_policy_types::policy::DeploymentBackend;
+use asc_policy_types::target::{Failure, Presence, TargetRef};
 pub use reconciliation::{apply_binding_write, write_digest};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -35,6 +36,27 @@ pub struct BindingStateSnapshot {
     #[serde(default = "initial_status_version")]
     pub status_version: i64,
     pub deployments: Vec<Deployment>,
+}
+
+impl BindingStateSnapshot {
+    /// Targets that can be withdrawn without admitting or retiring this Binding.
+    pub fn withdrawal_targets(&self) -> impl Iterator<Item = &TargetRef> {
+        let spec = &self.binding.spec;
+        let status = &self.binding.status;
+        let file_apply_failed = status.phase == BindingStatus::ApplyFailed
+            && spec
+                .policy
+                .deployment
+                .as_ref()
+                .is_some_and(|selection| selection.backend == DeploymentBackend::ActPlane);
+        let error = status.error.as_ref().filter(|_| file_apply_failed);
+        let superseded = error.is_some_and(|e| e.code == Failure::FILE_REVISION_SUPERSEDED);
+        let queue_rejected = error.is_some_and(Failure::is_queue_rejection);
+        self.deployments
+            .iter()
+            .filter(move |d| superseded || (queue_rejected && d.revision < spec.binding_revision))
+            .map(|d| &d.target)
+    }
 }
 
 const fn initial_status_version() -> i64 {

@@ -343,6 +343,7 @@ impl GatewayService {
         &self,
         inner: &mut Inner,
         updates: &Publication,
+        sources: &[(ResourceId, Revision)],
     ) -> Result<(), GatewayError> {
         // Check every affected target before modifying any credentials, listeners or routes.
         let mut new_listeners = 0;
@@ -383,7 +384,14 @@ impl GatewayService {
                 "gateway listener capacity exhausted",
             ));
         }
-        Ok(())
+        self.repository
+            .validate_automatic_scopes(updates, sources)
+            .map_err(|error| match error {
+                asc_pap::PapError::InvalidScope(reason) => {
+                    GatewayError::invalid(reason.to_string())
+                }
+                other => other.into(),
+            })
     }
 
     pub(crate) fn publish_candidate(
@@ -401,25 +409,27 @@ impl GatewayService {
                 GatewayErrorKind::Conflict,
             )?;
             let id = ScopeId::new(resource.as_str())?;
-            if update.candidate.is_some()
+            if update
+                .candidate
+                .as_ref()
+                .is_some_and(|candidate| !candidate.has_superseded_policy(sources))
                 && update.expected == update.candidate
                 && !inner.waiting_for_validation.contains(&id)
                 && inner.state.scopes.contains_key(&id)
+                && self
+                    .repository
+                    .automatic_source_revisions()
+                    .map_err(|error| self.fail_closed(&mut inner, error.into()))?
+                    == sources
             {
                 return Ok(());
             }
         }
-        self.validate_publication(&mut inner, updates)?;
-        // A deterministic PAP rejection must leave the currently serving host untouched.
-        // This preview releases the DB transaction before any proxy or routing work.
-        self.repository
-            .validate_automatic_scopes(updates, sources)
-            .map_err(|error| match error {
-                asc_pap::PapError::InvalidScope(reason) => {
-                    GatewayError::invalid(reason.to_string())
-                }
-                other => other.into(),
-            })?;
+        if let Err(error) = self.validate_publication(&mut inner, updates, sources) {
+            self.withdraw_superseded_listeners(&mut inner, updates)
+                .map_err(|failure| self.fail_closed(&mut inner, failure))?;
+            return Err(error);
+        }
         inner.publishing = updates.clone();
         let result = (|| {
             for next in updates
@@ -481,6 +491,37 @@ impl GatewayService {
             }
             error
         })
+    }
+
+    fn withdraw_superseded_listeners(
+        &self,
+        inner: &mut Inner,
+        updates: &Publication,
+    ) -> Result<(), GatewayError> {
+        // A rejected transfer may involve multiple listeners. Fence all obsolete
+        // canonical plans before publishing any change to the host.
+        let current = self.repository.automatic_source_revisions()?;
+        let mut fenced = false;
+        for id in updates.keys() {
+            let scope = match self.repository.get_scope(id) {
+                Ok(scope) => scope,
+                Err(asc_pap::PapError::NotFound) => continue,
+                Err(error) => return Err(error.into()),
+            };
+            if scope.automatic_backend()
+                == Some(asc_policy_types::policy::DeploymentBackend::Gateway)
+                && scope.has_superseded_policy(&current)
+            {
+                fenced = true;
+                inner
+                    .waiting_for_validation
+                    .insert(ScopeId::new(id.as_str())?);
+            }
+        }
+        if fenced && inner.state.enabled {
+            self.apply(inner, None)?;
+        }
+        Ok(())
     }
 
     /// Durably projects an active assignment using its registered fakes without starting agents.
@@ -618,8 +659,7 @@ impl GatewayService {
     pub fn revoke_scope(&self, scope: &PreparedScope) -> Result<(), GatewayError> {
         let mut inner = self.lock();
         if scope.automatic_backend().is_some() && scope.status == ScopeStatus::Active {
-            // An explicit grant deletion must withdraw the old listener even if
-            // an unrelated unsupported rule prevents publishing its replacement.
+            // A superseded or deleted Policy closes the old listener on failed admission.
             let result = (|| {
                 self.canonical(scope)?;
                 inner

@@ -169,34 +169,27 @@ impl ReconciliationRuntime {
                                 next_recovery = retry_at(now, DELETE_RECOVERY_INTERVAL);
                             }
                         }
-                        let mut scan_failed = false;
-                        if recover_deletions {
-                            for candidate in &batch {
-                                if candidate.status == BindingStatus::DeleteFailed
-                                    && let Err(error) = retry_failed_deletion(repository.as_ref(), &candidate.id)
-                                {
-                                    tracing::warn!(target: "asc_process_diagnostic", binding_id = %candidate.id, %error, "cannot requeue Binding deletion");
-                                    scan_failed = true;
-                                }
-                            }
-                        }
-                        queue.state.lock().unwrap().scan_failed = scan_failed;
-                        let end = batch.len() < config.scan_batch;
-                        cursor = if end {
+                        cursor = if batch.len() < config.scan_batch {
                             None
                         } else {
                             batch.last().map(|c| c.id.clone())
                         };
-                        let candidates = batch
-                            .into_iter()
-                            .filter(|candidate| {
-                                candidate.status.is_reconciling()
-                                    || matches!(
-                                        candidate.status,
-                                        BindingStatus::PendingApply | BindingStatus::PendingDelete
-                                    )
-                            })
-                            .map(|candidate| (candidate.id, None));
+                        let mut scan_failed = false;
+                        let candidates = batch.into_iter().filter_map(|candidate| {
+                            let runnable = match candidate.status {
+                                BindingStatus::PendingApply | BindingStatus::PendingDelete => true,
+                                BindingStatus::ApplyFailed | BindingStatus::DeleteFailed if recover_deletions => {
+                                    recover_withdrawal(repository.as_ref(), &candidate.id).unwrap_or_else(|error| {
+                                        tracing::warn!(target: "asc_process_diagnostic", binding_id = %candidate.id, %error, "cannot recover Binding withdrawal");
+                                        scan_failed = true;
+                                        false
+                                    })
+                                }
+                                status => status.is_reconciling(),
+                            };
+                            runnable.then_some((candidate.id, None))
+                        }).collect::<Vec<_>>();
+                        queue.state.lock().unwrap().scan_failed = scan_failed;
                         queue.discover_many(candidates, clock.now_ms());
                     }
                     Err(_) => queue.state.lock().unwrap().scan_failed = true,
@@ -277,30 +270,48 @@ impl ReconciliationRuntime {
         }
     }
 }
-// A deleted source no longer owns a discovery worker; the persisted Binding still owns cleanup.
-fn retry_failed_deletion(
+// The persisted Binding owns withdrawal even if discovery cannot verify the process again.
+fn recover_withdrawal(
     repository: &dyn BindingStateRepository,
     id: &ResourceId,
-) -> Result<(), StoreError> {
+) -> Result<bool, StoreError> {
     let Some(snapshot) = repository.get_binding_state(id)? else {
-        return Ok(());
+        return Ok(false);
     };
+    if snapshot.withdrawal_targets().next().is_some() {
+        return Ok(true);
+    }
     let mut status = snapshot.binding.status.clone();
-    if status.phase == BindingStatus::DeleteFailed
-        && snapshot.binding.spec.policy.deployment.is_some()
-        && status.error.as_ref().is_some_and(Failure::is_recoverable)
-    {
+    let Some(selection) = &snapshot.binding.spec.policy.deployment else {
+        return Ok(false);
+    };
+    // File replacement withdraws every old target before registering any current target.
+    // Retire a failed Binding with only old targets; discovery admits its replacement.
+    let cleanup_pending = match status.phase {
+        BindingStatus::DeleteFailed => true,
+        BindingStatus::ApplyFailed => {
+            selection.backend == asc_policy_types::policy::DeploymentBackend::ActPlane
+                && !snapshot.deployments.is_empty()
+                && snapshot
+                    .deployments
+                    .iter()
+                    .all(|d| d.revision < snapshot.binding.spec.binding_revision)
+        }
+        _ => false,
+    };
+    if cleanup_pending && status.error.as_ref().is_some_and(Failure::is_recoverable) {
         status.phase = BindingStatus::PendingDelete;
         status.error = None;
-        repository.compare_exchange_binding_state(
+        let result = repository.compare_exchange_binding_state(
             &snapshot,
             &BindingStateWrite::patch(ReconciliationPatch {
                 status: Some(status),
                 deployments: None,
             }),
         )?;
+        return Ok(result != WriteResult::Conflict);
     }
-    Ok(())
+    Ok(false)
 }
 
 impl Drop for ReconciliationRuntime {

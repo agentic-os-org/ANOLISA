@@ -1,12 +1,15 @@
 //! Exercise production route composition with `SQLite` and bounded scripted PEP clients.
 
 use super::*;
+use asc_foundation_types::{ResourceId, Revision};
 use asc_pap::PapRepository;
 use asc_pcp::{DeploymentReport, Observation, PreparedApply, Presence, TargetRef};
+use asc_policy_repository::BindingIntentReceipt;
 use asc_policy_repository_sqlite::SqlitePolicyRepository;
 use asc_policy_types::binding::BindingStatus;
 use asc_policy_types::policy::CredentialBinding;
 use asc_policy_types::scope::{PreparedScope, ProcessMatcher, ScopeSelector, ScopeStatus};
+use asc_policy_types::{authoring::PolicySource, cedar::CedarPolicySource};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 fn fixture() -> serde_json::Value {
@@ -393,6 +396,370 @@ fn lua_rejects_a_retained_agentsight_selection_for_a_new_binding() {
             .code,
         "LUA_LSM_INCOMPATIBLE_SELECTION"
     );
+}
+
+fn exhaust_file_cleanup_budget(
+    core: &BindingReconciler,
+    id: &asc_foundation_types::ResourceId,
+    file: &Client,
+    clock: &TestClock,
+) {
+    let mut schedule = AttemptSchedule::default();
+    file.fail_delete.store(true, Ordering::SeqCst);
+    assert_eq!(
+        core.reconcile(id, &mut schedule).unwrap(),
+        Disposition::RetryAt { at: 100 }
+    );
+    clock.0.store(100, Ordering::SeqCst);
+    file.fail_delete.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        core.reconcile(id, &mut schedule).unwrap(),
+        Disposition::Failed { .. }
+    ));
+    let failed = file.repository.get_binding_state(id).unwrap().unwrap();
+    assert_eq!(failed.binding.status.phase, BindingStatus::ApplyFailed);
+    assert_eq!(failed.deployments.len(), 1);
+    assert_eq!(
+        failed.deployments[0].revision,
+        file.binding.binding_revision
+    );
+}
+
+fn file_policy(path: &str) -> PolicySource {
+    PolicySource::Cedar(CedarPolicySource {
+        schema: asc_policy_cedar::schema::embedded_reference(),
+        text: format!(
+            r#"forbid(principal, action == SecCore::Action::"file.write", resource is SecCore::File)
+            when {{ principal has agentType && principal.agentType == "qoder" &&
+                    principal has ownerUid && principal.ownerUid == 1000 }}
+            when {{ resource.path == "{path}" && context.input.operation == SecCore::WriteOperation::"delete" }};"#
+        ),
+    })
+}
+
+fn file_reconciler(
+    repo: &Arc<SqlitePolicyRepository>,
+    binding: &PreparedBinding,
+) -> (Arc<Client>, Arc<TestClock>, Arc<BindingReconciler>) {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let file = client("agentsight", repo, binding, &calls);
+    let clock = Arc::new(TestClock::default());
+    let core = Arc::new(
+        BindingReconciler::new(
+            repo.clone(),
+            Arc::new(|binding: &PreparedBinding| AgentSightTranslator.translate(binding)),
+            BTreeMap::from([("agentsight".into(), factory(file.clone()))]),
+            "agentsight".into(),
+            clock.clone(),
+            RetryPolicy {
+                max_attempts: 2,
+                base_delay_ms: 100,
+                max_delay_ms: 100,
+            },
+        )
+        .unwrap()
+        .with_route_planner(|binding| route_plans(binding, FilePolicyBackend::AgentSight)),
+    );
+    (file, clock, core)
+}
+
+struct FileUpdate {
+    repo: Arc<SqlitePolicyRepository>,
+    pap: asc_pap::PapService<SqlitePolicyRepository>,
+    binding: PreparedBinding,
+    core: Arc<BindingReconciler>,
+    file: Arc<Client>,
+    clock: Arc<TestClock>,
+}
+
+impl FileUpdate {
+    fn installed() -> Self {
+        let repo = Arc::new(SqlitePolicyRepository::temporary().unwrap());
+        let backend = FilePolicyBackend::AgentSight;
+        let pap = automatic_file_service(repo.clone(), backend);
+        pap.create_policy("file", &file_policy("/work/data"))
+            .unwrap();
+        pap.recover_scopes().unwrap();
+        let scope = pap.list_scopes(1, 0).unwrap().items.pop().unwrap();
+        assert_eq!(scope.owner_uid, Some(1000));
+        let seed: PreparedBinding = serde_json::from_value(fixture()["binding"].clone()).unwrap();
+        let process = seed.scope.process;
+        let binding = repo
+            .sync_observed_scope_instances(
+                &scope.scope_id,
+                std::slice::from_ref(&process),
+                &BTreeMap::from([(process.clone(), 1000)]),
+                repo.automatic_scope_generation(&scope.scope_id).unwrap(),
+            )
+            .unwrap()
+            .remove(0)
+            .binding
+            .spec;
+        let (file, clock, core) = file_reconciler(&repo, &binding);
+        assert_eq!(
+            core.reconcile(&binding.binding_id, &mut AttemptSchedule::default())
+                .unwrap(),
+            Disposition::Completed
+        );
+
+        Self {
+            repo,
+            pap,
+            binding,
+            core,
+            file,
+            clock,
+        }
+    }
+
+    fn replace(&self) -> Revision {
+        let revised = self
+            .pap
+            .update_policy(
+                &self.binding.policy.policy_id,
+                "file",
+                &file_policy("/work/revised"),
+            )
+            .unwrap();
+        self.pap.sweep_deleting_scopes().unwrap();
+        revised.revision
+    }
+
+    fn observe(&self, uid: Option<u32>) -> Vec<BindingIntentReceipt> {
+        let scope = &self.binding.scope;
+        let uids = uid
+            .map(|uid| (scope.process.clone(), uid))
+            .into_iter()
+            .collect();
+        self.repo
+            .sync_observed_scope_instances(
+                &scope.scope_id,
+                std::slice::from_ref(&scope.process),
+                &uids,
+                self.repo
+                    .automatic_scope_generation(&scope.scope_id)
+                    .unwrap(),
+            )
+            .unwrap()
+    }
+
+    fn wait_for_cleanup(&self) {
+        use std::time::{Duration, Instant};
+        let runtime = ReconciliationRuntime::start(
+            self.repo.clone(),
+            self.core.clone(),
+            RuntimeConfig {
+                workers: 1,
+                tick_interval: Duration::from_millis(1),
+                ..RuntimeConfig::default()
+            },
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while self
+            .repo
+            .get_binding_state(&self.binding.binding_id)
+            .unwrap()
+            .is_some_and(|snapshot| !snapshot.deployments.is_empty())
+        {
+            assert!(
+                Instant::now() < deadline,
+                "old deployment was never withdrawn"
+            );
+            self.clock.0.fetch_add(30_000, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        runtime.shutdown().unwrap();
+    }
+}
+
+#[test]
+fn exhausted_file_cleanup_recovers_without_uid_and_waits_for_readmission() {
+    let update = FileUpdate::installed();
+    let id = &update.binding.binding_id;
+    let revised = update.replace();
+    let replacement = update.observe(None).remove(0).binding.spec;
+    assert_eq!(&replacement.binding_id, id);
+    assert_eq!(replacement.policy.revision, revised);
+    exhaust_file_cleanup_budget(&update.core, id, &update.file, &update.clock);
+    assert!(update.observe(None).is_empty());
+    update.wait_for_cleanup();
+    assert!(update.repo.get_binding_state(id).unwrap().is_none());
+    assert_eq!(
+        &*update.file.calls.lock().unwrap(),
+        &[
+            "agentsight:prepare",
+            "agentsight:create",
+            "agentsight:delete",
+            "agentsight:delete",
+            "agentsight:delete"
+        ]
+    );
+    assert!(update.observe(None).is_empty());
+    let readmitted = update.observe(Some(1000)).remove(0).binding;
+    assert_eq!(readmitted.spec.policy.revision, revised);
+    assert_eq!(readmitted.status.phase, BindingStatus::PendingApply);
+}
+
+#[test]
+fn supported_file_update_withdraws_without_an_observation() {
+    let update = FileUpdate::installed();
+    let id = &update.binding.binding_id;
+    update
+        .pap
+        .create_policy("sibling", &file_policy("/work/data"))
+        .unwrap();
+    update.pap.recover_scopes().unwrap();
+    let sibling = update.observe(Some(1000)).remove(0).binding.spec;
+    let (_, _, sibling_core) = file_reconciler(&update.repo, &sibling);
+    assert_eq!(
+        sibling_core
+            .reconcile(&sibling.binding_id, &mut AttemptSchedule::default())
+            .unwrap(),
+        Disposition::Completed
+    );
+    let unchanged = update
+        .repo
+        .get_binding_state(&sibling.binding_id)
+        .unwrap()
+        .unwrap();
+    let revised = update.replace();
+
+    // A manual retry or a restart cannot replay the superseded pinned snapshot.
+    assert!(
+        update
+            .repo
+            .retry_scope(&sibling.scope.scope_id)
+            .unwrap()
+            .is_empty()
+    );
+
+    update.file.fail_delete.store(true, Ordering::SeqCst);
+    update.wait_for_cleanup();
+    let saved = update.repo.get_binding_state(id).unwrap().unwrap();
+    assert!(saved.deployments.is_empty());
+    assert_eq!(
+        saved.binding.spec.policy.revision,
+        update.binding.policy.revision
+    );
+    assert_eq!(saved.binding.status.phase, BindingStatus::ApplyFailed);
+    assert_eq!(
+        saved.binding.status.error.unwrap().code,
+        Failure::FILE_REVISION_SUPERSEDED
+    );
+    assert_eq!(
+        update
+            .repo
+            .get_binding_state(&sibling.binding_id)
+            .unwrap()
+            .unwrap(),
+        unchanged
+    );
+    assert_eq!(
+        &*update.file.calls.lock().unwrap(),
+        &[
+            "agentsight:prepare",
+            "agentsight:create",
+            "agentsight:delete",
+            "agentsight:delete"
+        ]
+    );
+    let admitted = update.observe(Some(1000)).remove(0).binding;
+    assert_eq!(admitted.spec.policy.revision, revised);
+    assert_eq!(&admitted.spec.binding_id, id);
+    assert_eq!(admitted.status.phase, BindingStatus::PendingApply);
+}
+
+#[test]
+fn restart_fences_a_ready_file_binding_from_before_revision_withdrawal() {
+    use asc_policy_repository::{BindingStateWrite, WriteResult};
+    let update = FileUpdate::installed();
+    let id = &update.binding.binding_id;
+    let serving = update.repo.get_binding_state(id).unwrap().unwrap();
+    update.replace();
+    let fenced = update.repo.get_binding_state(id).unwrap().unwrap();
+    assert_eq!(
+        fenced.binding.status.error.as_ref().unwrap().code,
+        Failure::FILE_REVISION_SUPERSEDED
+    );
+    let old_status = BindingStateWrite::new(serving.clone());
+    assert_eq!(
+        update
+            .repo
+            .compare_exchange_binding_state(&serving, &old_status)
+            .unwrap(),
+        WriteResult::Conflict
+    );
+
+    // Recreate the state persisted by older daemons: the Scope advanced but the Binding did not.
+    assert!(matches!(
+        update
+            .repo
+            .compare_exchange_binding_state(&fenced, &old_status)
+            .unwrap(),
+        WriteResult::Applied(_)
+    ));
+    automatic_file_service(update.repo.clone(), FilePolicyBackend::AgentSight)
+        .recover_scopes()
+        .unwrap();
+    update.wait_for_cleanup();
+    let restored = update.repo.get_binding_state(id).unwrap().unwrap();
+    assert_eq!(restored.binding.status, fenced.binding.status);
+    assert!(restored.deployments.is_empty());
+}
+
+#[test]
+fn queue_rejection_withdraws_only_old_file_targets_and_keeps_the_binding() {
+    use asc_pap::{BindingReconcileEnqueuer, EnqueueError, PapError, ScopeBindingSink};
+    struct FullQueue;
+    impl BindingReconcileEnqueuer for FullQueue {
+        fn check_ready(&self) -> Result<(), PapError> {
+            Ok(())
+        }
+        fn enqueue(&self, _: &ResourceId) -> Result<(), EnqueueError> {
+            Err(EnqueueError::Full)
+        }
+    }
+    let update = FileUpdate::installed();
+    let revised = update.replace();
+    let scope = &update.binding.scope;
+    let pap = automatic_file_service(update.repo.clone(), FilePolicyBackend::AgentSight)
+        .with_reconcile_enqueuer(Arc::new(FullQueue));
+    pap.sync_observed_instances(
+        &scope.scope_id,
+        std::slice::from_ref(&scope.process),
+        &BTreeMap::new(),
+        update
+            .repo
+            .automatic_scope_generation(&scope.scope_id)
+            .unwrap(),
+    )
+    .unwrap();
+    let id = &update.binding.binding_id;
+    let failed = update.repo.get_binding_state(id).unwrap().unwrap();
+    assert_eq!(failed.binding.spec.policy.revision, revised);
+    assert_eq!(
+        failed.binding.status.error.as_ref().unwrap().code,
+        "RECONCILE_QUEUE_FULL"
+    );
+    assert_eq!(failed.deployments[0].presence, Presence::Present);
+    update.wait_for_cleanup();
+    let cleaned = update.repo.get_binding_state(id).unwrap().unwrap();
+    assert_eq!(cleaned.binding, failed.binding);
+    assert!(cleaned.deployments.is_empty());
+    assert_eq!(
+        &*update.file.calls.lock().unwrap(),
+        &[
+            "agentsight:prepare",
+            "agentsight:create",
+            "agentsight:delete"
+        ]
+    );
+    assert!(update.observe(None).is_empty());
+    let retry = update.observe(Some(1000)).remove(0).binding;
+    assert_eq!(&retry.spec.binding_id, id);
+    assert_eq!(retry.spec.policy.revision, revised);
+    assert_eq!(retry.status.phase, BindingStatus::PendingApply);
 }
 
 #[test]

@@ -531,12 +531,11 @@ PAP 按每条语句的主体条件决定部署位置。
 混合策略可同时下发给文件后端和 Gateway。每个 ActPlane enforcer 同时支持一条生效的 Binding。
 
 相同进程目标的自动文件策略共用一个 Scope。daemon 按 Policy ID 独立检查文件规则。
-某个版本编译失败时，该策略之前已通过检查的版本会继续生效。同一 Scope 中的其他策略仍可下发、
+新修订已保存但编译失败时，daemon 在协调时撤销旧修订。同一 Scope 中的其他策略仍可下发、
 更新或撤回。即使另一条策略在 `policy get` 中报告编译失败，删除文件策略仍会撤回它的 Binding。
 
 一个自动文件 Scope 最多容纳 32 个 Policy。新增策略会使 Scope 超限时，可以在这些策略的
-`policy get` 结果中看到容量错误。此时删除已生效的策略仍会撤回它的 Binding，其他已生效策略
-继续执行。剩余候选策略都能放入该 Scope 后，daemon 会自动下发等待中的策略。
+`policy get` 结果中看到容量错误。此时更新或删除已生效的策略仍会撤回它的旧修订，未变更的策略继续执行。剩余候选策略都能放入该 Scope 后，daemon 会自动下发等待中的策略。
 
 需要对所有 Sandbox 请求生效的通用文件规则写作 `principal is SecCore::Subject`。
 Sandbox 请求通过 `context.agent.agentType` 提供已知的 Agent 类别，省略进程 UID。
@@ -585,8 +584,7 @@ root 拥有的 `/etc/agent-sec/agent-types.json` 中。
 `policy get` 有自动分配结果时会返回 `automaticDiagnostics`，按策略修订列出规划状态、
 原因和可用的 `scopeId`。用 Scope ID 查询 Binding，可以查看每个进程的实际安装结果。
 进程发现无法验证主体条件时，诊断会标出相应语句和后端。更新凭据策略后，
-用 `gateway status` 核对正在服务的修订。候选准入被拒时，旧修订仍可能提供凭据服务。
-需要在候选失败期间撤销授权时，删除它的来源 Policy，再到 Gateway 确认撤销结果。
+用 `gateway status` 核对正在服务的修订。若新修订准入失败，Gateway 撤下依赖旧修订的 Scope 路由，待当前计划通过准入后恢复。
 
 JSON 源码封装在文件内指定 schema，使用 `--language json` 导入：
 
@@ -624,7 +622,7 @@ Cedar `forbid` 子集。`file.read` 的精确文件目标要求 AgentSight 报�
 Scope 覆盖所有 UID 时，可在 `policy get` 中查询限定了 UID 的跳过项。
 选中的文件视图包含不支持的禁令时，计划也会被拒绝。
 
-文件策略的新修订编译失败时，自动 Scope 保留上一次通过校验的修订。源码可重新加载为内存 PST，SQLite 不保存 AST/PST。
+更新失败时，可查看当前修订的诊断和 Binding 状态。SQLite 保存源码，daemon 可据此在内存中重建 PST。
 升级前请备份数据库。回滚到无法读取已保存的 Cedar 修订或自动快照中 `skipped` 字段的旧版 daemon 时，恢复与该版本匹配的备份。
 深层嵌套源码导致 SDK 栈溢出的已知限制仍未解决，应使用管理员审阅的策略，避免不可信生成输入。
 
@@ -674,7 +672,10 @@ Binding 和各路由的 `error.code` 由 1 至 96 个 ASCII 大写字母、数�
 
 应用从 `PENDING_APPLY` 经 `APPLYING` 到 `READY`。永久或预算耗尽的失败显示为
 `APPLY_FAILED`/`DELETE_FAILED`，原因在 `status.error`；查询命令仍成功退出。
-Binding 进入 `APPLY_FAILED` 前已下发的策略可能继续生效，直到删除该 Binding 时清理。
+Binding 进入 `APPLY_FAILED` 时，本修订已成功安装的目标可能仍生效。自动文件 Scope 为同一 Policy ID 发布新修订后，旧 Binding 显示
+`FILE_REVISION_SUPERSEDED`，直到进程发现更新或退役该 Binding。即使没有新的进程观测，daemon 也会撤下旧目标。
+如果新修订已通过准入，但队列已满或停止，后台只清理旧目标，并保留 Binding ID 供重试。
+如果只剩旧目标且可恢复的后端删除故障耗尽本轮重试，daemon 会在后台继续清理，待后端确认目标已撤下后删除该 Binding。后续进程观测可以新建 Binding。有 UID 限制的策略要求这次观测读到匹配的 UID。
 进程退出或 selector 失配与 Scope 删除使用同一清理路径。部署结果不确定时，责任保留到
 确认目标不存在。daemon 在后台重试可恢复的部署和撤回故障。
 
