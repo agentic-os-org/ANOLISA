@@ -11,10 +11,12 @@ from contextvars import ContextVar
 from functools import wraps
 from types import MethodType
 
-from agentscope.message import ToolResultState
+from agentscope.message import TextBlock, ToolResultState
 from agentscope.tool import ToolChunk, ToolResponse
 
-from .aw_resident import ResidentFailure, ResidentMiddleware, current_call, frozen, settle
+from .aw_resident import (
+    DispatchArgumentsRejected, ResidentFailure, ResidentMiddleware, current_call, frozen, settle,
+)
 
 
 current_parse = ContextVar("aw_qwenpaw_native_parser", default=None)
@@ -104,9 +106,7 @@ def bind_toolkit(agent):
             if call is not None:
                 call.check()
                 if frozen(arguments) != call.arguments:
-                    call.failure = True
-                    call.owner.failed = True
-                    raise ResidentFailure("AW native effective arguments changed after authorization")
+                    call.reject_arguments()
                 call.native_input_checked = True
             return arguments
         checked_input._aw_dispatch_guard = True
@@ -122,7 +122,7 @@ def bind_toolkit(agent):
                     and call.owner.agent.toolkit is agent.toolkit and tool_call.id == call.call.id)
             if owns:
                 await call.owner.scope.validate()
-                call.check(tool_call)
+                call.check(tool_call, dispatch=True)
             stream = toolkit_call(tool_call, state)
             first = True
             try:
@@ -153,7 +153,7 @@ def bind_agent(agent):
     @wraps(original)
     async def checked(tool_call):
         call = invocation()
-        call.check(tool_call)
+        call.check(tool_call, dispatch=True)
         stream = original(tool_call)
         try:
             async for item in stream:
@@ -294,12 +294,18 @@ def bind_coordinator(coordinator):
         private = replace(entry, final_response=entry.final_response.model_copy(deep=True),
                           stream=StreamGate(entry.stream, strict))
 
+        def rejected_response():
+            return ToolResponse(id=call.call.id, state=ToolResultState.ERROR, content=[
+                TextBlock(text=DispatchArgumentsRejected.message),
+            ])
+
         async def guarded(**kwargs):
-            call.check(kwargs["tool_call"])
-            stream = next_handler(**kwargs)
+            stream = None
             terminal = None
             terminal_chunk = None
             try:
+                call.check(kwargs["tool_call"], dispatch=True)
+                stream = next_handler(**kwargs)
                 async for item in stream:
                     call.check(kwargs["tool_call"])
                     if terminal is not None or (terminal_chunk is not None and not isinstance(item, ToolResponse)):
@@ -312,13 +318,20 @@ def bind_coordinator(coordinator):
                         terminal_chunk = item
                     else:
                         yield item
+            except DispatchArgumentsRejected:
+                if not call.arguments_rejected:
+                    call.failure = call.owner.failed = True
+                    raise
+                terminal_chunk = None
+                terminal = rejected_response()
             except BaseException:
                 call.failure = True
                 call.owner.failed = True
                 raise ResidentFailure("AW native tool or result processing failed") from None
             finally:
                 try:
-                    await settle(stream.aclose(), stage="tool_stream_close")
+                    if stream is not None:
+                        await settle(stream.aclose(), stage="tool_stream_close")
                 except BaseException:
                     call.failure = True
                     call.owner.failed = True
@@ -331,13 +344,23 @@ def bind_coordinator(coordinator):
                 yield terminal
 
         try:
-            call.check(tool_call)
-            await original["_run_tool_with_hooks"](guarded, tool_call, private)
+            try:
+                call.check(tool_call, dispatch=True)
+            except DispatchArgumentsRejected:
+                if not call.arguments_rejected:
+                    raise
+            else:
+                await original["_run_tool_with_hooks"](guarded, tool_call, private)
             # Native shields after_call and may swallow cancellation. Join its
             # real task before adopting a response or declaring the stream done.
             if call.hooks:
                 await settle(asyncio.gather(*call.hooks), stage="hook_join")
             call.check()
+            # Native middleware can consume a denial or replace its result. Only
+            # publish the fixed error through the configured output policy.
+            if call.arguments_rejected and private.final_response.state != ToolResultState.INTERRUPTED:
+                private.final_response = rejected_response()
+                private.end_state = "error"
             response = ToolResponse.model_validate(
                 call.owner.lease.redact(private.final_response.model_dump(mode="json"))
             )

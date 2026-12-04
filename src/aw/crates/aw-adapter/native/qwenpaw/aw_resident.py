@@ -26,6 +26,12 @@ class ResidentFailure(RuntimeError):
     """Fail closed at the verified native dispatch and delivery boundaries."""
 
 
+class DispatchArgumentsRejected(ResidentFailure):
+    """The registered tool was stopped before dispatch with different arguments."""
+
+    message = "Tool arguments changed after authorization. The tool was not executed."
+
+
 current_call: ContextVar[Any] = ContextVar("aw_qwenpaw_invocation", default=None)
 
 
@@ -124,6 +130,7 @@ class Invocation:
     hooks: set[asyncio.Task] = field(default_factory=set)
     native_done: bool = False
     native_input_checked: bool = False
+    arguments_rejected: bool = False
     offloaded: bool = False
     foreground_done: bool = False
     background_done: bool = False
@@ -166,17 +173,31 @@ class Invocation:
                     if getattr(self.coordinator_stream, "ag_frame", False) is None:
                         self.coordinator_closed = True
 
-    def check(self, call: Any = None) -> None:
+    def reject_arguments(self):
+        # Keep the invocation denied even if native middleware catches the error.
+        self.arguments_rejected = True
+        raise DispatchArgumentsRejected(DispatchArgumentsRejected.message)
+
+    def check(self, call: Any = None, *, dispatch: bool = False) -> None:
         self.owner.check()
         if self.failure or self.owner.active.get(self.identity) is not self:
             raise ResidentFailure("AW invocation is failed or retired")
-        if call is not None and (
-            call.id != self.call.id or call.name != self.call.name
-            or frozen(json.loads(call.input)) != self.arguments
-        ):
-            self.failure = True
-            self.owner.failed = True
-            raise ResidentFailure("AW native invocation identity or arguments changed")
+        if call is None:
+            return
+        if call.id == self.call.id and call.name == self.call.name:
+            if self.arguments_rejected:
+                self.reject_arguments()
+            try:
+                matches = frozen(json.loads(call.input)) == self.arguments
+            except (TypeError, ValueError, RecursionError):
+                matches = False
+            if matches:
+                return
+            if dispatch and not self.native_input_checked:
+                self.reject_arguments()
+        self.failure = True
+        self.owner.failed = True
+        raise ResidentFailure("AW native invocation identity or arguments changed")
 
     def payload(self, event: str, response: Any = None) -> dict[str, Any]:
         result = {
@@ -609,7 +630,7 @@ class ResidentMiddleware(MiddlewareBase):
         if terminal is not None:
             if invocation.failure or self.failed:
                 raise ResidentFailure("AW rejected unverified native delivery")
-            if self.withhold(call) and not invocation.offloaded:
+            if not invocation.offloaded and (invocation.arguments_rejected or self.withhold(call)):
                 # Agent events consume chunks; publish only the reviewed final body.
                 yield ToolChunk.model_validate({**terminal.model_dump(mode="json"), "is_last": True})
             yield terminal

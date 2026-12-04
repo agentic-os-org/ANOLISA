@@ -82,12 +82,16 @@ class ReviewResidentTests(NativeFixture):
                     mw.scope.invoke = invoke
                     parser = _toolkit._json_loads_with_repair
                     try:
-                        with self.assertRaises(ResidentFailure):
-                            await self.request(mw, agent, [self.call()])
+                        if mutation == "schema":
+                            _, rejected = await self.request(mw, agent, [self.call()])
+                            self.assertEqual(rejected.state.value, "error")
+                        else:
+                            with self.assertRaises(ResidentFailure):
+                                await self.request(mw, agent, [self.call()])
                     finally:
                         _toolkit._json_loads_with_repair = parser
                     self.assertEqual(seen, [])
-                    self.assertTrue(mw.failed)
+                    self.assertEqual(mw.failed, mutation != "schema")
                     self.assertTrue(mw.scope.closed)
         finally:
             try:
