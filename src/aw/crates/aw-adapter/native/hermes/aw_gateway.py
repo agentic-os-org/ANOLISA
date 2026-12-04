@@ -335,14 +335,13 @@ def register(ctx: Any, load: Any, *, gateway_config: str | None = None) -> Calla
             response = _spawn(spec, json.dumps(payload, ensure_ascii=False))
             if response["returncode"] != 0 or response["error"] or response["timed_out"]:
                 raise ValueError("AW result replacement command failed")
-            reply = json.loads(response["stdout"]) if response["stdout"].strip() else {}
-            replacement = reply.get("aw_replacement")
-            if not isinstance(replacement, str):
-                raise ValueError("AW result replacement is missing")
-            return replacement
-        except (Exception, SystemExit) as error:
-            print(f"AW Hermes Gateway result replacement failed: {error}", file=sys.stderr)
-            return None
+            return aw_result.replacement(json.loads(response["stdout"]))
+        except (Exception, SystemExit):
+            print("AW Hermes Gateway result replacement failed", file=sys.stderr)
+            if binding is None:
+                return aw_result.WITHHELD
+            hook, _ = binding.replacement
+            return aw_result.WITHHELD if aw_result.selects(hook, values.get("tool_name")) else None
         finally:
             try:
                 key = _identity(values, binding) if binding is not None else None

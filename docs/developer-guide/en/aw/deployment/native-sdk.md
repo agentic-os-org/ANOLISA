@@ -95,11 +95,22 @@ observation and blocking, plus tool-after observation and `replace_result`.
 A replacement step uses `on_error: report` and runs last after the observation
 steps. All steps receive the original tool result. The adapter returns
 `hookSpecificOutput.updatedToolOutput` on `PostToolUse` for a supported text
-slot and preserves the rest of the tool result. `PostToolUseFailure` provides error details for observation
-and has no replacement slot. A Provider error is surfaced to the application
-and requests a native Query stop. This stop does not establish that Qoder
-withheld an unchecked result. For `withhold_result` or a final-result gate, use
-a verified managed entrypoint.
+slot and preserves the rest of the tool result. If the Service confirms and
+audits a recoverable failure of the selected replacement Provider, AW returns
+a fixed error message in place of the entire result, including metadata. The
+tool has already run. The Query can use another tool without replaying it.
+A failed report-only observer leaves subsequent checks in place.
+`PostToolUseFailure` has no replacement slot. If its check fails and AW cannot
+safely deliver a result, the bridge requests a Query stop and reports the error.
+A stop request alone cannot guarantee withholding. For `withhold_result` or a
+final-result gate, use a verified managed entrypoint.
+
+When no checks are configured for a tool phase, auxiliary observation can
+reach its size or callback count limit. AW records an audit gap and lets the
+tool continue after verifying its identity. An oversized callback outside
+all configured selectors can also continue when the Service verifies the
+correlation, checks any managed invocation and finds no existing event. Matching
+checks and transport frame limits still apply.
 
 After native application readiness, deployment prepares sec-core in the background
 and runs under the application user:
@@ -707,9 +718,11 @@ Already adopted input/result changes remain part of the native task.
 
 Pass `AbortSignal` to `instance.task({signal})` or `task.invoke`. User cancellation
 remains cancellation. Protocol mismatch, malformed input, configuration rejection,
-remote deadline errors and Provider failures remain errors. Qoder before-hook
-failures deny the tool; post-hook Provider failures stop the Query and are also
-available as `integration.failure`. Transport fallback leaves the Query running.
+and remote deadline errors remain errors. Qoder before-hook failures deny the
+tool. The [public Qoder bridge](#configuration-driven-qoder-integration) handles
+recoverable Post failures per call. Other Post failures request a Query stop
+and set `integration.failure`. Losing the AW Service in `native_fallback`
+leaves native output unchanged, so use `required` when this is unacceptable.
 Check `integration.failure` after consumption to surface policy execution errors.
 
 When the Service remains reachable, failed or cancelled callback RPCs drain

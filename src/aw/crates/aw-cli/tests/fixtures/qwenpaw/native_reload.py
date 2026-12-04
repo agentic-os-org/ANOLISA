@@ -217,6 +217,117 @@ class ReloadTests(unittest.IsolatedAsyncioTestCase):
             await self.rpc("release_instance", instance_id=self.instance)
             self.assertEqual((await self.rpc("status"))["bindings"], 0)
 
+    async def test_reload_protects_only_selected_results_through_native_delivery(self):
+        from unittest.mock import patch
+
+        observer = json.loads(self.candidate.read_text())
+        policy = copy.deepcopy(observer)
+        provider = self.root / "result.py"
+        provider.write_text("""import json, sys
+from pathlib import Path
+request = json.load(sys.stdin)
+reply = dict(api_version="aw-provider/v1alpha1", request_id=request["request_id"], status="ok")
+if request["method"] == "describe":
+    reply["operations"] = [dict(name="record", events=["tool.after"], effects=["replace_result"])]
+elif request["method"] == "invoke":
+    mode = request["event"]["tool"]["input"]["mode"]
+    with Path(__file__).with_suffix(".calls").open("a") as calls:
+        print(mode, file=calls)
+    if mode == "fail":
+        sys.exit(1)
+    reply["input_digest"] = request["input_digest"]
+    reply["effects"] = [] if mode == "clean" else [dict(type="replace_result", text="reviewed")]
+print(json.dumps(reply))
+""")
+        source = policy["spec"]["providers"]["observe"]
+        source["protocol"] = "aw-provider/v1alpha1"
+        source["transport"]["argv"] = [sys.executable, str(provider)]
+        policy["spec"]["events"] = {"tool.after": {
+            "enabled": True, "match": {"tools": ["native:qwenpaw:*"]},
+            "steps": [{"id": "mask", "provider": "observe", "operation": "record",
+                       "effects": ["replace_result"], "on_error": "report",
+                       "match": {"tools": ["native:qwenpaw:tool"]}}],
+        }}
+
+        async def native(tool_call):
+            mode = json.loads(tool_call.input)["mode"]
+            yield ToolChunk(content=[TextBlock(text="unchecked partial")], is_last=False)
+            if mode == "interrupted":
+                yield ToolChunk(content=[TextBlock(text="unchecked interruption")],
+                                state=ToolResultState.INTERRUPTED, is_last=True)
+                return
+            if mode in ("fail", "chunk-only"):
+                yield ToolChunk(content=[TextBlock(text="unchecked error")],
+                                state=ToolResultState.ERROR, is_last=True)
+            if mode != "chunk-only":
+                yield ToolResponse(content=[TextBlock(text="clean" if mode == "clean" else "unchecked final")])
+
+        agent = SimpleNamespace(_acting_middlewares=[self.middleware], _acting_impl=native,
+                                state=SimpleNamespace(session_id="session"))
+
+        async def call(key, mode, name="tool"):
+            block = ToolCallBlock(id=key, name=name, input=json.dumps({"mode": mode}))
+            return [item async for item in Agent._acting(agent, block)]
+
+        def withheld(items):
+            self.assertEqual([type(item) for item in items], [ToolChunk, ToolResponse])
+            self.assertNotIn("unchecked", str(items))
+            for item in items:
+                self.assertEqual(item.state, ToolResultState.ERROR)
+                self.assertIn("withheld", item.content[0].text)
+
+        self.candidate.write_text(json.dumps(policy))
+        code, _, err = await self.update()
+        self.assertEqual(code, 0, err)
+        await self.middleware.lifecycle("request_start", "protected")
+        withheld(await call("one", "fail"))
+        self.assertEqual([i.content[0].text for i in await call("two", "replace")],
+                         ["reviewed", "reviewed"])
+        self.assertEqual([i.content[0].text for i in await call("three", "clean")], ["clean", "clean"])
+        self.assertEqual([i.content[0].text for i in await call("four", "replace", "other")],
+                         ["unchecked partial", "unchecked final"])
+        withheld(await call("five", "chunk-only"))
+        withheld(await call("interrupted", "interrupted"))
+        invoke = MODULE.AwToolMiddleware._invoke
+
+        async def unavailable(middleware, payload):
+            if payload["event"] == "tool.after":
+                raise TimeoutError()
+            return await invoke(middleware, payload)
+
+        with patch.object(MODULE.AwToolMiddleware, "_invoke", unavailable):
+            withheld(await call("six", "replace"))
+
+        async def empty_reply(middleware, payload):
+            if payload["event"] == "tool.after":
+                return 0, b"", b""
+            return await invoke(middleware, payload)
+
+        with patch.object(MODULE.AwToolMiddleware, "_invoke", empty_reply):
+            withheld(await call("empty", "replace"))
+            self.assertEqual([i.content[0].text for i in await call("other", "replace", "other")],
+                             ["unchecked partial", "unchecked final"])
+        coordinator = ToolCoordinator(default_timeout_secs=10, cancel_grace_period_secs=0.1)
+        agent._acting_middlewares.insert(0, ToolCoordinatorMiddleware(coordinator))
+        try:
+            withheld(await call("coordinated", "fail"))
+        finally:
+            agent._acting_middlewares.pop(0)
+            await coordinator.shutdown()
+        self.assertEqual(provider.with_suffix(".calls").read_text().splitlines(), ["fail", "replace", "clean", "fail"])
+        await self.middleware.lifecycle("request_end", "protected")
+        observer["spec"]["events"] = {"tool.after": {"enabled": True, "steps": [
+            {"id": "observe", "provider": "observe", "native": {}, "on_error": "report"},
+        ]}}
+        self.candidate.write_text(json.dumps(observer))
+        code, _, err = await self.update()
+        self.assertEqual(code, 0, err)
+        await self.middleware.lifecycle("request_start", "ordinary")
+        self.assertEqual([i.content[0].text for i in await call("seven", "replace")],
+                         ["unchecked partial", "unchecked final"])
+        await self.middleware.lifecycle("request_end", "ordinary")
+        await self.rpc("release_instance", instance_id=self.instance)
+
     async def test_reply_early_close_retains_busy(self):
         await self.exercise(tool=False, early_close=True)
 

@@ -420,13 +420,18 @@ impl PreparedLaunch for Prepared {
             let budget = self.budget(event)?;
             for step in &selected {
                 let mut hook = json!({"event":event, "step":step.step_id,
-                    "on_error":step.on_error, "timeout":budget.div_ceil(1000) + 4, "replace_result":step.replaces_result});
-                if context.steps.iter().any(|admitted| {
-                    admitted.event == event
-                        && admitted.step_id == step.step_id
-                        && super::sdk_tools::checks_skill_tool(admitted, "hermes", "skill_view")
-                }) {
-                    hook["skill_check"] = json!(true);
+                    "on_error":step.on_error, "timeout":budget.div_ceil(1000) + 4, "replace_result":false});
+                if let Some(admitted) = context
+                    .steps
+                    .iter()
+                    .find(|admitted| admitted.event == event && admitted.step_id == step.step_id)
+                {
+                    if event == "tool.after" {
+                        crate::reload::ResultPolicy::from(admitted).write_flat(&mut hook);
+                    }
+                    if super::sdk_tools::checks_skill_tool(admitted, "hermes", "skill_view") {
+                        hook["skill_check"] = json!(true);
+                    }
                 }
                 let callbacks = if event == "input.submit" {
                     &mut submissions

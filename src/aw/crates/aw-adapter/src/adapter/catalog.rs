@@ -13,13 +13,41 @@ const CATALOG_VERSION: &str = "catalog";
 /// Placeholder entrypoint used when projecting static default profiles.
 const CATALOG_ENTRYPOINT: &str = "default-profile";
 
+/// Native disposition for an unverified post-tool replacement.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResultDelivery {
+    None,
+    Withheld,
+    Codex,
+    Qoder,
+}
+
+/// Point at which a reloadable bridge needs result selectors.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReloadSelection {
+    None,
+    Step,
+    ToolStart,
+}
+
 pub(crate) struct Profile {
+    pub result: ResultDelivery,
+    pub additional_failure_events: &'static [&'static str],
+    pub reload_selection: ReloadSelection,
     pub name: &'static str,
     pub adapter: &'static dyn Adapter,
     pub events: &'static [(&'static str, &'static [&'static str])],
 }
 
+pub(crate) fn profile(name: &str) -> Option<&'static Profile> {
+    PROFILES.iter().find(|profile| profile.name == name)
+}
+
 impl Profile {
+    pub(crate) fn owns_result_failure(&self, event: &str) -> bool {
+        event == "tool.after" && self.result != ResultDelivery::None
+    }
+
     pub fn capabilities(&self, version: &str, entrypoint: &str) -> Capabilities {
         Capabilities {
             post_permission: self.adapter.post_permission(entrypoint),
@@ -74,6 +102,9 @@ pub fn coverage_cells(
 
 pub(crate) const SDK: Profile = Profile {
     name: "sdk",
+    result: ResultDelivery::None,
+    additional_failure_events: &[],
+    reload_selection: ReloadSelection::None,
     adapter: &super::super::adapters::sdk::Sdk,
     events: aw_contracts::deployment::SDK_EVENTS,
 };
@@ -81,6 +112,9 @@ pub(crate) const SDK: Profile = Profile {
 // Qoder command Hooks receive parsed arguments and return to native permissions on timeout.
 pub(crate) const QODER: Profile = Profile {
     name: "qoder",
+    result: ResultDelivery::None,
+    additional_failure_events: &[],
+    reload_selection: ReloadSelection::None,
     adapter: &super::super::qoder::Qoder { startup: false },
     events: &[
         ("session.start", &["observe"]),
@@ -93,6 +127,9 @@ pub(crate) const QODER: Profile = Profile {
 
 pub(crate) const QODER_SDK: Profile = Profile {
     name: "qoder-sdk",
+    result: ResultDelivery::Qoder,
+    additional_failure_events: &[],
+    reload_selection: ReloadSelection::None,
     adapter: &super::super::adapters::qoder_sdk::QoderSdk,
     events: &[
         ("session.start", &["observe"]),
@@ -105,6 +142,9 @@ pub(crate) const QODER_SDK: Profile = Profile {
 
 pub(crate) const OPENCLAW: Profile = Profile {
     name: "openclaw",
+    result: ResultDelivery::None,
+    additional_failure_events: &[],
+    reload_selection: ReloadSelection::None,
     adapter: &super::super::adapters::openclaw::OpenClaw,
     events: &[
         ("session.start", &["observe"]),
@@ -118,6 +158,9 @@ pub(crate) const OPENCLAW: Profile = Profile {
 
 pub(crate) const DEEPSEEK: Profile = Profile {
     name: "deepseek-harness",
+    result: ResultDelivery::Withheld,
+    additional_failure_events: &["tool.before"],
+    reload_selection: ReloadSelection::None,
     adapter: &super::super::adapters::deepseek::DeepSeek,
     events: &[
         ("session.start", &["observe"]),
@@ -131,6 +174,9 @@ pub(crate) const DEEPSEEK: Profile = Profile {
 
 pub(crate) const HERMES: Profile = Profile {
     name: "hermes",
+    result: ResultDelivery::Withheld,
+    additional_failure_events: &["input.submit"],
+    reload_selection: ReloadSelection::Step,
     adapter: &super::super::adapters::hermes::Hermes,
     events: &[
         ("session.start", &["observe"]),
@@ -144,6 +190,9 @@ pub(crate) const HERMES: Profile = Profile {
 
 pub(crate) const QWENPAW: Profile = Profile {
     name: "qwenpaw",
+    result: ResultDelivery::Withheld,
+    additional_failure_events: &[],
+    reload_selection: ReloadSelection::ToolStart,
     adapter: &super::super::adapters::qwenpaw::QwenPaw,
     events: &[
         ("session.start", &["observe"]),
@@ -156,6 +205,9 @@ pub(crate) const QWENPAW: Profile = Profile {
 
 pub(crate) const PI: Profile = Profile {
     name: "pi",
+    result: ResultDelivery::Withheld,
+    additional_failure_events: &["tool.before"],
+    reload_selection: ReloadSelection::None,
     adapter: &super::super::adapters::pi::Pi,
     events: &[
         ("session.start", &["observe"]),
@@ -169,6 +221,9 @@ pub(crate) const PI: Profile = Profile {
 
 pub(crate) const CLAUDE_SDK: Profile = Profile {
     name: "claude-sdk",
+    result: ResultDelivery::None,
+    additional_failure_events: &["input.submit", "turn.stop"],
+    reload_selection: ReloadSelection::None,
     adapter: &super::super::adapters::claude_sdk::ClaudeSdk,
     events: &[
         ("session.start", &["observe"]),
@@ -182,6 +237,9 @@ pub(crate) const CLAUDE_SDK: Profile = Profile {
 
 pub(crate) const AGENTSCOPE: Profile = Profile {
     name: "agentscope",
+    result: ResultDelivery::None,
+    additional_failure_events: &[],
+    reload_selection: ReloadSelection::None,
     adapter: &super::super::adapters::agentscope::AgentScope,
     events: &[
         ("session.start", &["observe"]),
@@ -194,6 +252,9 @@ pub(crate) const AGENTSCOPE: Profile = Profile {
 
 pub(crate) const CODEX: Profile = Profile {
     name: "codex",
+    result: ResultDelivery::Codex,
+    additional_failure_events: &[],
+    reload_selection: ReloadSelection::None,
     adapter: &super::super::adapters::codex::Codex,
     events: &[
         ("session.start", &["observe"]),
@@ -214,6 +275,29 @@ mod tests {
     use aw_contracts::source::{CapabilityStatus, HookAuthority, SourceKind, HOOK_EVENTS};
     use serde_json::Value;
     use std::collections::{BTreeMap, BTreeSet};
+
+    #[test]
+    fn callback_decisions_belong_to_admitted_events() {
+        use crate::callback::{propagate_failure, supports_sdk_observer_report};
+
+        for profile in PROFILES {
+            let declares = |name| profile.events.iter().any(|(event, _)| *event == name);
+            for &event in profile.additional_failure_events {
+                assert!(declares(event), "{} {event}", profile.name);
+                assert!(propagate_failure(profile.name, event));
+                assert!(!supports_sdk_observer_report(profile.name, event));
+            }
+            if profile.reload_selection != ReloadSelection::None {
+                assert!(profile.result == ResultDelivery::Withheld);
+            }
+            if profile.result != ResultDelivery::None {
+                assert!(declares("tool.after"));
+                assert!(propagate_failure(profile.name, "tool.after"));
+                assert!(supports_sdk_observer_report(profile.name, "tool.after"));
+            }
+        }
+        assert!(!propagate_failure("unknown", "tool.after"));
+    }
 
     fn regression_matrix_events(matrix: &Value) -> BTreeMap<&str, BTreeMap<&str, BTreeSet<&str>>> {
         matrix["agents"]

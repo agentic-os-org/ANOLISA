@@ -33,6 +33,9 @@ Bearer 密钥的环境变量名。五项 Provider 设置须归属 `model_provide
 哈希可按新 HOME 的路径生成信任条目。每个 worker 都检查实际生效的配置层，各 HOME
 使用独立的实例身份与清单结果。
 
+协作 worker 无法精确表示结果中的数字时，命中正式步骤会拒绝回调。仅命中影子步骤时保留原生交付，
+并向标准错误输出写入诊断。Service 不接收舍入后的数据，该事件没有评估记录。
+
 绑定记录的入口为 `app-server-gateway`。stdio 转发器接受整数请求 ID，
 最多保留 128 个待响应请求和 1024 个线程 ID，单帧上限 4 MiB。转发器允许创建新线程，从原生响应中
 登记线程 ID，拒绝能够恢复其他配置或注入 Hook 的请求。未知请求收到协议错误；
@@ -55,9 +58,11 @@ Code Mode 特性的实际状态，并要求 PostToolUse 只有 AW 处理器。�
 按已加载的线程 ID 调用 `hooks/list`，核对创建线程时的策略修订。原生 shell 使用隔离
 环境；回调客户端在发送凭据和输入前验证私有套接字 inode 及 Linux 对端 UID。
 
-AW 只在关闭 Code Mode、没有其他 PostToolUse Hook 时准入这一 Hook 路径；最终替换步骤
-支持按需配置 `on_error: withhold_result`（Provider 失败或结果缺少可投影文本时扣留）或
-`on_error: report`（记录失败审计并放行原结果）。Codex 仍在 Hook 前捕获和记录
+命中替换步骤后，如果检查失败，`report` 和 `withhold_result` 都向模型返回
+`AW result withheld`。工具已经执行，模型可以继续调用下一个工具。检查成功且只返回观测时保留原结果。
+配置 `withhold_result` 时，缺少可投影文本的命中结果也会暂扣。
+PostToolUse 最多接收 4 MiB，用于识别超过 1 MiB 事件上限的无关结果。命中的检查仍受事件上限约束。
+受管 worker 仍需完成绑定才能接收新线程。Codex 仍在 Hook 前捕获和记录
 部分原结果，原生 Hook 命令失败时也可能交付原文；完整结果保护需要另行验证交付门禁。
 
 凭证协作模式下，控制器移除自己的 Bash PostToolUse，在带鉴权的 Responses 网关调用

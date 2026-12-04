@@ -33,6 +33,7 @@ pub(crate) struct Codex;
 pub(super) fn sdk_routes(source: &str) -> aw_core::routes::RouteOptions<'_> {
     aw_core::routes::RouteOptions {
         events: EVENTS,
+        include_tool_selectors: true,
         skill_check: aw_core::routes::SkillCheck::Unsupported,
         ..super::sdk_tools::sdk_worker_observed(source)
     }
@@ -48,7 +49,6 @@ pub(super) fn approval_routes(source: &str) -> aw_core::routes::RouteOptions<'_>
             "tool.after",
             "turn.stop",
         ],
-        include_tool_selectors: true,
         ..sdk_routes(source)
     }
 }
@@ -454,7 +454,13 @@ fn routes(
             return Err("Codex SessionEnd requires an event budget of at most 1000 ms".into());
         }
         chains[event] = json!({"budget_ms":budget,"steps":selected.iter()
-            .map(|s| json!({"id":s.step_id,"on_error":s.on_error})).collect::<Vec<_>>()});
+            .map(|s| {
+                let mut hook = json!({"id":s.step_id,"on_error":s.on_error});
+                if let Some(step) = steps.iter().find(|step| event == "tool.after" && step.event == event && step.step_id == s.step_id) {
+                    hook["result_policy"] = json!(crate::reload::ResultPolicy::from(step));
+                }
+                hook
+            }).collect::<Vec<_>>()});
         events.insert(
             event.into(),
             HookEvent {

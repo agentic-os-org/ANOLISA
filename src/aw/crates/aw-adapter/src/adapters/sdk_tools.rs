@@ -544,9 +544,8 @@ mod tests {
                 .map(|h| h["step"].as_str().unwrap())
                 .collect();
             assert_eq!(actual_steps, expected_steps, "{adapter}");
-            assert_eq!(
+            assert!(
                 policy["hooks"][0].get("replace_result").is_some(),
-                adapter != "pi",
                 "{adapter}"
             );
             assert_eq!(

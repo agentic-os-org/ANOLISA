@@ -15,5 +15,6 @@ for (const file of ["index.mjs", "approvals.mjs"]) {
   await writeFile(new URL(file, dist), entry);
 }
 for (const file of ["deepseek-harness/hooks.mjs", "deepseek-harness/callback.mjs",
+  "deepseek-harness/tool-hooks.mjs", "shared/tool-hooks.mjs",
   "deepseek-harness/result-preload.mjs", "shared/js-runtime/module-patch.mjs"])
   await copyFile(new URL("../../../crates/aw-adapter/native/" + file, root), new URL("native/" + file, dist));

@@ -100,3 +100,91 @@ test("the companion requires an exact frozen Bash call, absolute cwd and a singl
   assert.match(hooks.guard(exec), /no longer covers/);
   hooks.dispose();
 });
+
+test("post-only replacement scopes checks and failures to the selected call", async () => {
+  const handlers = new Map();
+  const slot = { current: null };
+  const ctx = {
+    tools: { [Symbol.for("aw.deepseek.resultGate")]: slot, guard: () => () => {} },
+    on(name, handler) { handlers.set(name, handler); return () => handlers.delete(name); },
+  };
+  const hook = { event: "tool.after", step: "mask", on_error: "report", replace_result: true,
+    event_tools: ["native:deepseek-harness:*"], step_tools: ["bash"] };
+  const seen = [];
+  const binding = { hooks: [hook], replacement_step: "mask", invoke(step, payload) {
+    seen.push(payload.tool_call.name);
+    if (seen.length === 1) throw Error("fixture transport failure");
+    if (seen.length === 2) return { block: true };
+    if (seen.length === 3)
+      return parseDirective(Buffer.from('{"aw_withheld":true}'), step, payload, "mask");
+    return {};
+  } };
+  const dispose = installTools(ctx, () => binding, { resultGate: true, cooperative: true });
+  const native = { isError: false, content: [{ type: "text", text: "fixture" }], value: "fixture" };
+  const call = async name => {
+    const exec = { token: Symbol(), name, callId: "call", agent: { id: "session" },
+      arguments: { text: name === "write" ? "x".repeat(1024 * 1024) : "small" } };
+    await handlers.get("tools/pre-execute")(exec, () => {});
+    const result = await slot.current.after(exec, native);
+    handlers.get("tools/result")(exec, result);
+    return result;
+  };
+  try {
+    for (let i = 0; i < 3; i++) {
+      const result = await call("bash");
+      assert.equal(result.isError, true);
+      assert.equal(result.value, undefined);
+      assert.equal(result.content[0].text, "AW withheld the tool result");
+      assert.equal(await call("write"), native);
+    }
+    assert.equal(await call("bash"), native);
+    assert.deepEqual(seen, ["bash", "bash", "bash", "bash"]);
+  } finally { dispose(); }
+});
+
+test("a selected observer retains the full event order without inheriting an unrelated replacement", async () => {
+  const hooks = [
+    { event: "tool.after", step: "observe", on_error: "report", step_tools: ["write"] },
+    { event: "tool.after", step: "mask", on_error: "report", replace_result: true, step_tools: ["bash"] },
+  ];
+  const seen = [];
+  const outcome = await evaluate({ hooks, replacement_step: "mask", invoke(hook) {
+    seen.push(hook.step);
+    throw Error("fixture transport failure");
+  } }, "tool.after", { tool_call: { name: "write" } });
+  assert.deepEqual(seen, ["observe", "mask"]);
+  assert.deepEqual(outcome, {});
+});
+
+test("shadow selection opens the event without extending a before denial", async () => {
+  const calls = [];
+  const binding = {
+    hooks: [{ event: "tool.before", step: "guard", on_error: "block", step_tools: ["bash"],
+      shadow: { event_tools: ["*"], step_tools: ["file_read"], only: false } }],
+    async invoke(_, payload) { calls.push(payload.tool_call.name); throw Error("unavailable"); },
+  };
+  const check = name => evaluate(binding, "tool.before", { tool_call: { name } });
+  assert.deepEqual(await check("other"), {});
+  assert.deepEqual(await check("file_read"), {});
+  assert.equal((await check("bash")).block, true);
+  assert.deepEqual(calls, ["file_read", "bash"]);
+});
+
+test("diagnostics expose bounded failure categories and never change delivery", async t => {
+  const log = t.mock.method(process.stderr, "write", () => true);
+  const hook = { event: "tool.after", step: "mask", on_error: "report" };
+  for (const [error, cause] of [
+    [Error("callback_timeout"), "timeout"],
+    [Error("native_input_limit"), "input_limit"],
+    [Error("invalid_replacement_slot"), "invalid_reply"],
+    [new SyntaxError("private-fixture"), "invalid_json"],
+    [Error("callback_exit_1 private-fixture"), "unknown"],
+    [{ get message() { throw Error("private-fixture"); } }, "unknown"],
+  ]) {
+    const binding = { hooks: [hook], replacement_step: "mask", invoke() { throw error; } };
+    assert.deepEqual(await evaluate(binding, hook.event, { tool_call: { name: "bash" } }), { aw_withheld: true });
+    const line = log.mock.calls.at(-1).arguments[0];
+    assert.ok(line.includes(`cause=${cause};`));
+    assert.doesNotMatch(line, /private-fixture/);
+  }
+});

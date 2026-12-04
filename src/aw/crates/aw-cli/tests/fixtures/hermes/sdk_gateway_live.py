@@ -99,6 +99,11 @@ def test_gateway(aw, env, root, work, config, output, requests, model_url, *, li
                 last = await submit()
                 await wait_for(lambda: any("AW result withheld" in str(group) for group in requests[prior:]))
                 assert marker.read_text() == "HERMES_TOOL_OK" * 2
+                (root / "fault").unlink()
+                prior = len(requests)
+                recovered = await submit()
+                await wait_for(lambda: any("MODEL_VISIBLE_REPLACEMENT" in str(group) for group in requests[prior:]))
+                assert marker.read_text() == "HERMES_TOOL_OK" * 3
                 assert "HERMES_TOOL_OK" not in json.dumps(requests)
                 if lifecycle:
                     def names(session):
@@ -106,7 +111,7 @@ def test_gateway(aw, env, root, work, config, output, requests, model_url, *, li
                                 if (row := json.loads(line))["session_id"] == session["session_id"]
                                 and row["name"] in ("session.start", "turn.stop", "session.end")]
 
-                    for session in (first, last):
+                    for session in (first, last, recovered):
                         await wait_for(lambda: "turn.stop" in names(session))
                         assert names(session) == ["session.start", "turn.stop"], names(session)
                         await rpc("session.detach", session_id=session["session_id"],

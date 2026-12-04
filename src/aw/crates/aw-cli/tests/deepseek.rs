@@ -1,6 +1,9 @@
 //! Profile launcher contracts without an installed framework or model credentials.
 #![cfg(target_os = "linux")]
 #[allow(dead_code)]
+#[path = "regression/tool_scope.rs"]
+mod scope;
+#[allow(dead_code)]
 #[path = "launcher/support.rs"]
 mod support;
 
@@ -200,12 +203,16 @@ fn invalid_release_or_profile_fails_before_service_start() {
 
 #[test]
 fn cordis_bridge_attaches_by_pid_and_adopts_each_task_result() {
-    for mode in ["replace", "error-after"] {
+    for (mode, action) in [
+        ("replace", "withhold_result"),
+        ("error-after", "withhold_result"),
+        ("error-after", "report"),
+    ] {
         let f = Fixture::new();
         let mut document = setup(&f, mode);
         document["spec"]["events"]["session.start"] = json!({"enabled":true, "steps":[
             {"id":"start","provider":"policy","operation":"start","effects":["observe"],"on_error":"report"}]});
-        document["spec"]["events"]["tool.after"]["steps"][0]["on_error"] = json!("withhold_result");
+        document["spec"]["events"]["tool.after"]["steps"][0]["on_error"] = json!(action);
         let service = Service::start(&f, &document);
         fs::set_permissions(f.root.join("aw.json"), fs::Permissions::from_mode(0o600)).unwrap();
         let mut descriptor = f.command();
@@ -242,5 +249,36 @@ fn cordis_bridge_attaches_by_pid_and_adopts_each_task_result() {
             String::from_utf8_lossy(&output.stderr)
         );
         service.released(&f);
+    }
+}
+
+#[test]
+fn shadow_match_opens_event_without_replacing_result() {
+    let f = Fixture::new();
+    let report = scope::mixed_shadow(
+        &f,
+        &mut setup(&f, "allow"),
+        launch(&f, "allow"),
+        "bash",
+        "file_read",
+    );
+    assert_eq!(report["executed"], true);
+    assert_eq!(report["result"]["content"][0]["text"], "original");
+}
+
+#[test]
+fn oversized_shadow_failure_only_denies_a_matching_guard() {
+    for (guard, allowed) in [("file_read", true), ("bash", false)] {
+        let f = Fixture::new();
+        assert_eq!(
+            scope::oversized_before(
+                &f,
+                &mut setup(&f, "allow"),
+                launch(&f, "allow"),
+                "bash",
+                guard
+            ),
+            allowed
+        );
     }
 }

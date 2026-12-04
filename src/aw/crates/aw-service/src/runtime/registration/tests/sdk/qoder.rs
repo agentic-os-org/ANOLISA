@@ -122,7 +122,17 @@ fn qoder_after_observer_fault_does_not_skip_result_check() {
     let observed = invoke("observe", "one").unwrap();
     assert_eq!(observed["code"], 0);
     assert!(!observed["stderr"].as_array().unwrap().is_empty());
-    code(invoke("replace", "one"), "sdk_step_failed");
+    let withheld = invoke("replace", "one").unwrap();
+    assert_eq!(withheld["code"], 0);
+    let stdout: Vec<u8> = serde_json::from_value(withheld["stdout"].clone()).unwrap();
+    let reply: Value = serde_json::from_slice(&stdout).unwrap();
+    assert_eq!(
+        reply,
+        json!({"hookSpecificOutput":{
+            "hookEventName":"PostToolUse",
+            "updatedToolOutput":"AW could not check the tool output. The tool already ran. Its result was withheld."
+        }})
+    );
     fs::remove_file(dir.join("fail")).unwrap();
     assert_eq!(invoke("observe", "two").unwrap()["code"], 0);
     assert_eq!(invoke("replace", "two").unwrap()["code"], 0);
