@@ -7,6 +7,23 @@ COMPONENT="${ANOLISA_COMPONENT:-tokenless}"
 ADAPTER_DIR="${ANOLISA_ADAPTER_DIR:-$(cd "$(dirname "$0")/../.." && pwd)}"
 MOD_SOURCE="$ADAPTER_DIR/cmd/tokenless.ts"
 MODS_DIR="${TOKENLESS_CMD_MODS_DIR:-${COMMANDCODE_HOME:-$HOME/.commandcode}/mods}"
+
+# The same normalization install.sh and detect.sh apply. Without it the three
+# scripts disagree about where an override lives: a literal "~" or a relative
+# TOKENLESS_CMD_MODS_DIR makes install create the link at one path while this
+# script looks at the raw value, reports the mod as already absent, and leaves
+# the link behind.
+tilde="~"
+case "$MODS_DIR" in
+    /*) ;;
+    "$tilde") MODS_DIR="$HOME" ;;
+    "$tilde"/*) MODS_DIR="$HOME${MODS_DIR#"$tilde"}" ;;
+    *) MODS_DIR="$(pwd)/$MODS_DIR" ;;
+esac
+if [ -d "$MODS_DIR" ]; then
+    MODS_DIR="$(cd "$MODS_DIR" && pwd)"
+fi
+
 MOD_LINK="$MODS_DIR/tokenless.ts"
 
 is_managed_link() {

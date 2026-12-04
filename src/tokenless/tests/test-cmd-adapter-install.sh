@@ -330,6 +330,43 @@ case "$relative_out" in
 esac
 unset TOKENLESS_CMD_MODS_DIR
 
+# install.sh, detect.sh and uninstall.sh have to agree on where an override
+# lives. A literal ~ arriving through the environment is not expanded by the
+# assignment, so a script that kept the raw value looked somewhere else: the
+# install succeeded, detect reported the mod ready, and uninstall declared it
+# already absent while leaving the link on disk.
+TILDE_DIR_NAME="tilde mods"
+# The unexpanded tilde is the point of the case: that is how the value reaches
+# the three scripts from a user's environment.
+# shellcheck disable=SC2088
+export TOKENLESS_CMD_MODS_DIR="~/$TILDE_DIR_NAME"
+TILDE_LINK="$FAKE_HOME/$TILDE_DIR_NAME/tokenless.ts"
+tilde_out="$(bash "$INSTALL_SH" 2>&1)" && tilde_rc=0 || tilde_rc=$?
+if [ "$tilde_rc" -eq 0 ] && [ -L "$TILDE_LINK" ]; then
+    pass "installer expands a literal tilde override into \$HOME"
+else
+    fail "installer did not create the tilde override link (rc=$tilde_rc)"
+fi
+check_settings_round_trip "tilde override" "$tilde_out" "$TILDE_LINK"
+if bash "$DETECT_SH" >/dev/null 2>&1; then
+    pass "detect reports the tilde override as installed"
+else
+    fail "detect did not report the tilde override as installed"
+fi
+tilde_rm_out="$(bash "$UNINSTALL_SH" 2>&1)" && tilde_rm_rc=0 || tilde_rm_rc=$?
+if [ "$tilde_rm_rc" -eq 0 ] && [ ! -e "$TILDE_LINK" ] && [ ! -L "$TILDE_LINK" ]; then
+    pass "uninstall removes the link install created from the same tilde override"
+else
+    fail "uninstall left the tilde override link in place (rc=$tilde_rm_rc): $tilde_rm_out"
+fi
+case "$tilde_rm_out" in
+    *"already absent"*)
+        fail "uninstall reported an installed tilde override as already absent" ;;
+    *)
+        pass "uninstall does not mistake the tilde override for an absent mod" ;;
+esac
+unset TOKENLESS_CMD_MODS_DIR
+
 # Without an override the link lands where the host scans it, so nothing warns.
 host_out="$(bash "$INSTALL_SH" 2>&1)" && host_rc=0 || host_rc=$?
 if [ "$host_rc" -eq 0 ] && [ -L "$MOD_LINK" ]; then
