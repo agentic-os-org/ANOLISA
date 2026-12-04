@@ -28,11 +28,16 @@ pub(super) fn is_browser_snapshot(scan: &str) -> bool {
 /// merely quoting diff text in a node name is not rejected; the compressor
 /// parsers keep a contains-based guard for diffs with a command preamble.
 fn looks_like_diff(scan: &str) -> bool {
+    if super::diff::has_git_preamble(scan) {
+        return true;
+    }
     scan.lines()
-        .map(str::trim)
+        .map(|l| super::diff::strip_leading_sgr(l.trim()))
         .find(|l| !l.is_empty())
         .is_some_and(|first| {
             first.starts_with("diff --git ")
+                || first.starts_with("diff --cc ")
+                || first.starts_with("diff --combined ")
                 || first.starts_with("--- ")
                 || first.starts_with("+++ ")
                 || first.starts_with("@@ ")

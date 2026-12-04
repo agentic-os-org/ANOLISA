@@ -786,6 +786,323 @@ fn diff_stash_failure_degrades_to_unchanged_and_counts_one_error() {
     assert_eq!(run.stash_writes, Some(0));
 }
 
+#[test]
+fn colored_diff_runs_stage1_lossless_without_recovery_and_uses_one_token_threshold() {
+    // Only ANSI cleanup runs (no excess context to crop), saving fewer than 16
+    // tokens so this also pins the 1-token threshold for Stage 1 lossless diffs.
+    let input = "\x1b[1mdiff --git a/f b/f\x1b[m\n\
+        \x1b[1mindex 123..456 100644\x1b[m\n\
+        \x1b[1m--- a/f\x1b[m\n\
+        \x1b[1m+++ b/f\x1b[m\n\
+        \x1b[36m@@ -1,2 +1,2 @@\x1b[m\n \
+        context\n\
+        \x1b[31m-old\x1b[m\n\
+        \x1b[32m+new\x1b[m\n";
+    for mode in 0..3 {
+        let concrete = Arc::new(CountingStore::default());
+        let store: Arc<dyn StashStore> = concrete.clone();
+        let mut config = build_log_config();
+        config.diff_compression_enabled = true;
+        config.min_input_chars = 0;
+        let mut req = request(input);
+        match mode {
+            0 => req.capabilities.recovery = tokenless_protocol::RecoveryMethod::None,
+            1 => config.stash_enabled = false,
+            2 => {}
+            _ => unreachable!(),
+        }
+        let run = PostToolPipeline::run(&req, &config, if mode == 2 { None } else { Some(&store) });
+        assert_eq!(
+            run.response.disposition,
+            Disposition::Applied,
+            "mode {mode}"
+        );
+        assert_eq!(
+            run.response.applied_operations,
+            [AppliedOperation::TerminalCleanup],
+            "mode {mode}"
+        );
+        assert_eq!(run.response.recoverability, Recoverability::Lossless);
+        assert!(run.response.stash_keys.is_empty());
+        assert!(!run.response.output.contains('\x1b'));
+        assert!(run.response.before_tokens > run.response.after_tokens);
+        assert!(run.response.before_tokens - run.response.after_tokens < 16);
+        assert_eq!(concrete.stash_calls.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[test]
+fn diff_error_fact_guard_falls_back_to_stage1_lossless_and_rolls_back_stage2_stash() {
+    // Diagnostic line sits in far-away unchanged context so Stage 2 cropping
+    // omits it and triggers `fact_guard::verify`. With ANSI codes present, the
+    // pipeline must roll back the Stage 2 Stash write and apply Stage 1 cleanup.
+    let mut colored = String::from(
+        "\x1b[1m--- old/lib.rs\x1b[0m\n\
+         \x1b[1m+++ new/lib.rs\x1b[0m\n\
+         \x1b[36m@@ -1,12 +1,12 @@\x1b[0m\n \
+         error[E0308]: mismatched types in context line\n",
+    );
+    for _ in 0..9 {
+        colored.push_str(&format!(" {}\n", "x".repeat(80)));
+    }
+    colored.push_str("\x1b[31m-old_val\x1b[0m\n\x1b[32m+new_val\x1b[0m\n tail\n");
+
+    let concrete = Arc::new(CountingStore::default());
+    let store: Arc<dyn StashStore> = concrete.clone();
+    let mut config = build_log_config();
+    config.diff_compression_enabled = true;
+    let mut req = request(&colored);
+    req.status = ToolResultStatus::Error;
+    req.exit_code = Some(1);
+
+    let run = PostToolPipeline::run(&req, &config, Some(&store));
+    assert_eq!(run.response.disposition, Disposition::Applied);
+    assert_eq!(
+        run.response.applied_operations,
+        [AppliedOperation::TerminalCleanup]
+    );
+    assert_eq!(run.response.recoverability, Recoverability::Lossless);
+    assert!(run.response.stash_keys.is_empty());
+    assert!(run.fact_guard_violation.is_none());
+    assert!(!run.response.output.contains('\x1b'));
+    assert!(
+        run.response
+            .output
+            .contains("error[E0308]: mismatched types in context line")
+    );
+    assert_eq!(concrete.stash_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(concrete.delete_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(concrete.len(), 0);
+    assert_eq!(run.stash_writes, Some(0));
+
+    // Without ANSI (no Stage 1 lossless change), the same fact_guard violation
+    // rolls back Stage 2 Stash and falls back to raw input with violation recorded.
+    let uncolored = tokenless_compressors::clean_terminal(&colored);
+    let concrete_plain = Arc::new(CountingStore::default());
+    let store_plain: Arc<dyn StashStore> = concrete_plain.clone();
+    let mut req_plain = request(&uncolored);
+    req_plain.status = ToolResultStatus::Error;
+    req_plain.exit_code = Some(1);
+
+    let run_plain = PostToolPipeline::run(&req_plain, &config, Some(&store_plain));
+    assert_eq!(run_plain.response.disposition, Disposition::NoSavings);
+    assert_eq!(run_plain.response.output, uncolored);
+    assert!(run_plain.response.applied_operations.is_empty());
+    assert!(run_plain.response.stash_keys.is_empty());
+    assert_eq!(
+        run_plain.fact_guard_violation,
+        Some(super::super::FactViolation::DiagnosticCode)
+    );
+    assert_eq!(concrete_plain.stash_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(concrete_plain.delete_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(concrete_plain.len(), 0);
+}
+
+#[test]
+fn bare_diff_u_exit_code_1_and_git_show_compress_through_pipeline() {
+    let bare = format!(
+        "--- old/app.rs\t2026-12-03 10:00:00\n\
+         +++ new/app.rs\t2026-12-03 10:01:00\n\
+         @@ -1,12 +1,12 @@\n{}-old\n+new\n tail\n",
+        format!(" {}\n", "y".repeat(80)).repeat(10)
+    );
+    let concrete = Arc::new(CountingStore::default());
+    let store: Arc<dyn StashStore> = concrete.clone();
+    let mut config = build_log_config();
+    config.diff_compression_enabled = true;
+    let mut req = request(&bare);
+    req.status = ToolResultStatus::Error;
+    req.exit_code = Some(1);
+
+    let run = PostToolPipeline::run(&req, &config, Some(&store));
+    assert_eq!(run.response.disposition, Disposition::Applied);
+    assert_eq!(
+        run.response.applied_operations,
+        [AppliedOperation::DiffReduction]
+    );
+    assert_eq!(run.response.recoverability, Recoverability::Retrievable);
+    assert!(run.fact_guard_violation.is_none());
+    assert_eq!(run.response.stash_keys.len(), 1);
+    assert_eq!(concrete.len(), 1);
+
+    let git_show = format!(
+        "commit 585fbdb91234567890abcdef1234567890abcdef\n\
+         Author: Alice <alice@example.com>\n\
+         Date:   Thu Dec 3 14:00:00 2026 +0800\n\n\
+             feat: update app\n\n\
+         diff --git a/app.rs b/app.rs\n\
+         index 123..456 100644\n\
+         --- a/app.rs\n\
+         +++ b/app.rs\n\
+         @@ -1,12 +1,12 @@\n{}-old\n+new\n tail\n",
+        format!(" {}\n", "z".repeat(80)).repeat(10)
+    );
+    let req_show = request(&git_show);
+    let run_show = PostToolPipeline::run(&req_show, &config, Some(&store));
+    assert_eq!(run_show.response.disposition, Disposition::Applied);
+    assert_eq!(
+        run_show.response.applied_operations,
+        [AppliedOperation::DiffReduction]
+    );
+    assert!(run_show.response.output.contains("feat: update app"));
+    assert!(run_show.response.output.contains("@@ -9,4 +9,4 @@"));
+}
+
+#[test]
+fn diff_stage1_preserves_literal_sgr_bytes_in_changed_lines_without_recovery() {
+    let mut config = build_log_config();
+    config.diff_compression_enabled = true;
+    config.min_input_chars = 0;
+
+    // Uncolored Git `--color=never` with literal SGR stays untouched, while
+    // unambiguous colored Git (`--ws-error-highlight=none` with zero residual
+    // SGR) cleans losslessly to `--color=never` in Stage 1.
+    let git_never_literal = concat!(
+        "diff --git a/dev/null b/-\n",
+        "new file mode 100644\n",
+        "index 0000000..1234567\n",
+        "--- /dev/null\n",
+        "+++ b/-\n",
+        "@@ -0,0 +1,2 @@\n",
+        "+red: \x1b[31mhello\x1b[0m\n",
+        "+plain\n",
+    );
+    let mut req_never = request(git_never_literal);
+    req_never.capabilities.recovery = tokenless_protocol::RecoveryMethod::None;
+    let run_never = PostToolPipeline::run(&req_never, &config, None);
+    assert_eq!(run_never.response.output, git_never_literal);
+    assert!(run_never.response.applied_operations.is_empty());
+
+    let git_plain_never = concat!(
+        "diff --git a/dev/null b/-\n",
+        "new file mode 100644\n",
+        "index 0000000..1234567\n",
+        "--- /dev/null\n",
+        "+++ b/-\n",
+        "@@ -0,0 +1,2 @@\n",
+        "+first\n",
+        "+plain\n",
+    );
+    let git_plain_always = concat!(
+        "\x1b[1mdiff --git a/dev/null b/-\x1b[m\n",
+        "\x1b[1mnew file mode 100644\x1b[m\n",
+        "\x1b[1mindex 0000000..1234567\x1b[m\n",
+        "\x1b[1m--- /dev/null\x1b[m\n",
+        "\x1b[1m+++ b/-\x1b[m\n",
+        "\x1b[36m@@ -0,0 +1,2 @@\x1b[m\n",
+        "\x1b[32m+first\x1b[m\n",
+        "\x1b[32m+plain\x1b[m\n",
+    );
+    let mut req_always = request(git_plain_always);
+    req_always.capabilities.recovery = tokenless_protocol::RecoveryMethod::None;
+    let run_always = PostToolPipeline::run(&req_always, &config, None);
+    assert_eq!(run_always.response.disposition, Disposition::Applied);
+    assert_eq!(
+        run_always.response.applied_operations,
+        [AppliedOperation::TerminalCleanup]
+    );
+    assert_eq!(run_always.response.recoverability, Recoverability::Lossless);
+    assert_eq!(run_always.response.output, git_plain_never);
+
+    // Colored Git diffs that retain residual SGR after outer framing cleanup
+    // (sign-split, trailing-whitespace highlight, custom `color.diff.*`, or
+    // literal escapes inside payload) pass through intact without recovery.
+    let git_ambiguous = concat!(
+        "\x1b[1mdiff --git a/dev/null b/-\x1b[m\n",
+        "\x1b[1mnew file mode 100644\x1b[m\n",
+        "\x1b[1mindex 0000000..1234567\x1b[m\n",
+        "\x1b[1m--- /dev/null\x1b[m\n",
+        "\x1b[1m+++ b/-\x1b[m\n",
+        "\x1b[36m@@ -0,0 +1,2 @@\x1b[m\n",
+        "+\x1b[mnormal_color_add\x1b[m\n",
+        "\x1b[32m+new \x1b[m\x1b[41m \x1b[m\n",
+    );
+    let mut req_ambiguous = request(git_ambiguous);
+    req_ambiguous.capabilities.recovery = tokenless_protocol::RecoveryMethod::None;
+    let run_ambiguous = PostToolPipeline::run(&req_ambiguous, &config, None);
+    assert_eq!(run_ambiguous.response.disposition, Disposition::NoSavings);
+    assert!(run_ambiguous.response.applied_operations.is_empty());
+    assert_eq!(run_ambiguous.response.output, git_ambiguous);
+
+    // GNU `diff -u --color=always` vs `--color=never`: trailing `\x1b[m` on
+    // context lines and col-0 `\x1b[0m\x1b[32m` on `+` lines stay intact.
+    let gnu_never = concat!(
+        "--- a.txt\t2026-12-04 03:00:00 +0000\n",
+        "+++ b.txt\t2026-12-04 03:01:00 +0000\n",
+        "@@ -1,2 +1,2 @@\n",
+        " ctx\x1b[m\n",
+        "-old\n",
+        "+\x1b[0m\x1b[32mnew\n",
+    );
+    let gnu_always = concat!(
+        "\x1b[1m--- a.txt\t2026-12-04 03:00:00 +0000\x1b[0m\n",
+        "\x1b[1m+++ b.txt\t2026-12-04 03:01:00 +0000\x1b[0m\n",
+        "\x1b[36m@@ -1,2 +1,2 @@\x1b[0m\n",
+        " ctx\x1b[m\n",
+        "\x1b[31m-old\x1b[0m\n",
+        "\x1b[32m+\x1b[0m\x1b[32mnew\x1b[0m\n",
+    );
+    let mut req_gnu = request(gnu_always);
+    req_gnu.capabilities.recovery = tokenless_protocol::RecoveryMethod::None;
+    let run_gnu = PostToolPipeline::run(&req_gnu, &config, None);
+    assert_eq!(run_gnu.response.disposition, Disposition::Applied);
+    assert_eq!(
+        run_gnu.response.applied_operations,
+        [AppliedOperation::TerminalCleanup]
+    );
+    assert_eq!(run_gnu.response.recoverability, Recoverability::Lossless);
+    assert_eq!(run_gnu.response.output, gnu_never);
+
+    // Stage 2 with Shell recovery also fails open unchanged when residual SGR
+    // remains after uniform `+` sign-split cleanup (custom `color.diff.new=normal`,
+    // CRLF trailing-whitespace highlights, or `--ws-error-highlight=all`).
+    let concrete = Arc::new(CountingStore::default());
+    let store: Arc<dyn StashStore> = concrete.clone();
+    let mut base_u40 = String::from(
+        "\x1b[1mdiff --git a/f.txt b/f.txt\x1b[m\n\
+         \x1b[1mindex 1111111..2222222 100644\x1b[m\n\
+         \x1b[1m--- a/f.txt\x1b[m\n\
+         \x1b[1m+++ b/f.txt\x1b[m\n\
+         \x1b[36m@@ -1,40 +1,40 @@\x1b[m\n",
+    );
+    for i in 1..=19 {
+        base_u40.push_str(&format!(" line_{i:02}_xxxxxxxxxxxxxxxxxxxx\x1b[m\n"));
+    }
+    let mut normal_u40 = base_u40.clone();
+    normal_u40.push_str("\x1b[31m-old\x1b[m\n+\x1b[mnew payload\x1b[m\n");
+    let mut crlf_u40 = base_u40.clone();
+    crlf_u40
+        .push_str("\x1b[31m-old\r\x1b[m\n\x1b[32m+\x1b[m\x1b[32mnew\x1b[m\x1b[41m   \r\x1b[m\n");
+    for i in 21..=40 {
+        let ctx = format!(" line_{i:02}_xxxxxxxxxxxxxxxxxxxx\x1b[m\n");
+        normal_u40.push_str(&ctx);
+        crlf_u40.push_str(&ctx);
+    }
+    let mut ws_all = String::from(
+        "\x1b[1mdiff --git a/w.txt b/w.txt\x1b[m\n\
+         \x1b[1mindex 1111111..2222222 100644\x1b[m\n\
+         \x1b[1m--- a/w.txt\x1b[m\n\
+         \x1b[1m+++ b/w.txt\x1b[m\n\
+         \x1b[36m@@ -1,40 +1,40 @@\x1b[m\n",
+    );
+    for i in 1..=19 {
+        ws_all.push_str(&format!(" \x1b[mline_{i:02}_xxxxxxxxxxxxxxxxxxxx\x1b[m\n"));
+    }
+    ws_all.push_str("\x1b[31m-\x1b[m\x1b[31mold\x1b[m\n\x1b[32m+\x1b[m\x1b[32mnew\x1b[m\n");
+    for i in 21..=40 {
+        ws_all.push_str(&format!(" \x1b[mline_{i:02}_xxxxxxxxxxxxxxxxxxxx\x1b[m\n"));
+    }
+    for case in [&normal_u40, &crlf_u40, &ws_all] {
+        let req_s2 = request(case);
+        let run_s2 = PostToolPipeline::run(&req_s2, &config, Some(&store));
+        assert_eq!(run_s2.response.disposition, Disposition::NoSavings);
+        assert!(run_s2.response.applied_operations.is_empty());
+        assert!(run_s2.response.stash_keys.is_empty());
+        assert_eq!(run_s2.response.output, *case);
+    }
+    assert_eq!(concrete.len(), 0);
+}
+
 const MAVEN_LOG: &str = include_str!(
     "../../../../tokenless-compressors/tests/fixtures/build_logs/maven/jsoup_batch.txt"
 );
