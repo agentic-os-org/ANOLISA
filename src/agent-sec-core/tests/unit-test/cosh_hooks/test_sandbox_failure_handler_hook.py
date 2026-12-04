@@ -1,8 +1,13 @@
 """Unit tests for cosh-extension/hooks/sandbox-failure-handler.py."""
 
+import json
+import os
+import subprocess
+import sys
 from itertools import product
 from pathlib import Path
 
+import pytest
 from standalone_hook_test_loader import load_standalone_hook
 
 _COSH_EXTENSION_DIR = Path(__file__).resolve().parents[2] / ".." / "cosh-extension"
@@ -73,3 +78,101 @@ class TestExtractOriginalCommandRoundtrip:
                 command = "rm -rf " + "".join(combo)
                 extracted = _roundtrip(command)
                 assert extracted == command, (command, extracted)
+
+
+def _clean_hook_env(**overrides: str) -> dict[str, str]:
+    """Return a subprocess env isolated from ambient sandbox-hook toggles."""
+    env = os.environ.copy()
+    env.pop("AGENT_SEC_COSH_SANDBOX_ALL_SHELL", None)
+    env.pop("COSH_HOOK_EMPTY_OUTPUT_POLICY", None)
+    env.update(overrides)
+    return env
+
+
+class TestNonObjectPayloads:
+    @pytest.mark.parametrize(
+        "payload",
+        ["null", "[1, 2, 3]", '"str"', "42"],
+        ids=["null", "array", "string", "number"],
+    )
+    def test_failure_handler_non_object_stdin_returns_empty_json(self, payload: str):
+        proc = subprocess.run(
+            [sys.executable, str(_HOOKS_DIR / "sandbox-failure-handler.py")],
+            input=payload,
+            capture_output=True,
+            text=True,
+            env=_clean_hook_env(),
+            timeout=10,
+            check=False,
+        )
+        assert proc.returncode == 0, f"stderr: {proc.stderr}"
+        assert json.loads(proc.stdout) == {}
+
+    def test_failure_handler_invalid_utf8_stdin_returns_empty_json(self):
+        proc = subprocess.run(
+            [sys.executable, str(_HOOKS_DIR / "sandbox-failure-handler.py")],
+            input=b"\xff\xfe",
+            capture_output=True,
+            env=_clean_hook_env(),
+            timeout=10,
+            check=False,
+        )
+        assert proc.returncode == 0, f"stderr: {proc.stderr!r}"
+        assert json.loads(proc.stdout.decode("utf-8")) == {}
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {
+                "tool_name": "Bash",
+                "tool_input": "not-a-dict",
+                "error": "Permission denied",
+            },
+            {"tool_name": "Bash", "tool_input": None, "error": 123},
+            {"tool_name": "Bash", "tool_input": {"command": ["ls"]}, "error": None},
+        ],
+        ids=["str_tool_input", "null_tool_input", "list_command"],
+    )
+    def test_failure_handler_malformed_fields_returns_empty_json(self, payload: dict):
+        proc = subprocess.run(
+            [sys.executable, str(_HOOKS_DIR / "sandbox-failure-handler.py")],
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            env=_clean_hook_env(),
+            timeout=10,
+            check=False,
+        )
+        assert proc.returncode == 0, f"stderr: {proc.stderr}"
+        assert json.loads(proc.stdout) == {}
+
+    @pytest.mark.parametrize(
+        "error_value",
+        [None, 123, ["permission denied"], ""],
+        ids=["null_error", "int_error", "list_error", "empty_error"],
+    )
+    def test_failure_handler_non_string_error_on_sandbox_cmd_emits_clean_reason(
+        self, error_value: object
+    ):
+        sandboxed_cmd = sandbox_guard.build_sandbox_command(
+            "rm -rf build", "/tmp", "restricted"
+        )
+        payload = {
+            "tool_name": "run_shell_command",
+            "tool_input": {"command": sandboxed_cmd},
+            "error": error_value,
+        }
+        proc = subprocess.run(
+            [sys.executable, str(_HOOKS_DIR / "sandbox-failure-handler.py")],
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            env=_clean_hook_env(),
+            timeout=10,
+            check=False,
+        )
+        assert proc.returncode == 0, f"stderr: {proc.stderr}"
+        output = json.loads(proc.stdout)
+        req = output["hookSpecificOutput"]["sandbox_bypass_request"]
+        assert req["original_command"] == "rm -rf build"
+        assert req["reason"] == "沙箱执行失败"
