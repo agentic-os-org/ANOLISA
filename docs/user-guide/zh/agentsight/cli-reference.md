@@ -742,11 +742,13 @@ Dashboard 的 Skill 指标页展示的是同一批数字，其热度图也支持
 
 ## 在本地批量导出 ATIF
 
-从源码仓库的 `src/agentsight` 目录运行：
+先用模拟会话试跑，无需提供自己的聊天记录。示例中的 `lookup_tile` 是记录里的工具调用，无需安装这个工具。从源码仓库的 `src/agentsight` 目录运行：
 
 ```bash
-python3 scripts/batch-analyze.py --file session.jsonl --export-atif ./atif-export --min-steps 1
+python3 scripts/batch-analyze.py --file examples/batch-export/session.jsonl --export-atif ./atif-export --min-steps 1
 ```
+
+打开标准输出中 `_atif_file` 指向的文件。在 `steps` 中，这次工具调用及其返回值 `blue` 位于同一步，下一步是助手的最终回复。要查看其他会话，将示例路径替换为自己的 JSONL 文件。
 
 `--export-atif DIRECTORY` 保存转换后的文档，不启动分析器，也不发起模型请求。
 它与 `--dim` 互斥，并拒绝 `--binary`。文件选择沿用分析模式：`--file`、可重复的
