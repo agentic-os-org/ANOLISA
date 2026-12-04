@@ -154,3 +154,27 @@ fn qoder_submission_checks_native_identity_and_failure_actions() {
         }
     }
 }
+
+#[test]
+fn pre_compact_dispatches_once_without_a_synthetic_turn() {
+    let fixture = Fixture::new();
+    let mut document = fixture.document();
+    fixture.compact_observers(&mut document);
+    let service = Service::start(&fixture, &document);
+    let report = fixture.successful(fixture.launch(&["--scenario", "compact"], None));
+    let commands = hooks(&report, "PreCompact");
+    assert_eq!(commands.len(), 1);
+    assert_eq!(commands[0]["status"], 0);
+    let events = fixture.compact_events();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0], events[1]);
+    let event = &events[0];
+    assert_eq!(event["name"], "compact.before");
+    assert_eq!(event["session_id"], "fixture-session");
+    assert!(event.get("turn_id").is_none());
+    assert_eq!(event["compaction"]["trigger"], "manual");
+    assert_eq!(event["native"], json!({}));
+    assert!(event.get("compaction_context").is_none());
+    assert!(!event.to_string().contains("private"));
+    service.released(&fixture);
+}

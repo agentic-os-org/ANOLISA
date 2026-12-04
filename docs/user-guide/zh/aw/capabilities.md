@@ -134,7 +134,7 @@ Qoder SDK 1.0.57 / Worker 1.1.81 在 Linux arm64/x64 上支持单次前台 Bash 
 
 | 入口 | 生命周期接点 |
 | --- | --- |
-| Qoder CLI | 普通托管启动和通过 `aw instance setup` 预装的 Hook 均可向 Provider 投递原生 `SessionStart` 和 `SessionEnd` 观测。预装 Hook 会在注册前检查服务是否支持会话 Hook。升级 AW 后，若服务仍运行旧版本，请先用匹配的 AW 版本重启服务，再启动 Qoder。当前固定版本的 Stop 回调缺少轮次 ID。显式 `aw run --reloadable` 和运行中 TUI 挂接使用这两个边界确认就绪和清理状态。 |
+| Qoder CLI | 1.1.64 和 1.1.91 的固定策略受管 TUI 还可观察 `compact.before`。 普通托管启动和通过 `aw instance setup` 预装的 Hook 均可向 Provider 投递原生 `SessionStart` 和 `SessionEnd` 观测。预装 Hook 会在注册前检查服务是否支持会话 Hook。升级 AW 后，若服务仍运行旧版本，请先用匹配的 AW 版本重启服务，再启动 Qoder。当前固定版本的 Stop 回调缺少轮次 ID。显式 `aw run --reloadable` 和运行中 TUI 挂接使用这两个边界确认就绪和清理状态。 |
 | Qoder SDK | 普通托管 Query 观察原生会话开始和结束。应用自行安装的公开 Hook bridge 观察会话开始。受限 reloadable 模式及精确最终结果 profile 暂不覆盖这些接点。 |
 | Claude SDK | Python 前台及常驻工厂在 SDK 活跃轮次的原生 `Stop` 接点执行检查。阻断时将 Provider 原因交给 Claude 请求继续。消费端收到带原生会话 ID 的 SDK `init` 消息时记录会话开始，确认断开后记录会话结束。这些接点适用于 Python SDK profile。同一原生控制请求 ID 的 Stop 重送复用当前轮次决策。阻断后收到新请求 ID 时重新执行策略。 |
 | QwenPaw、AgentScope | 普通回复观察原生 `ReplyEndEvent`，保留中断、迭代耗尽等原因。继续已挂起的回复沿用原生回复 ID。两种 Adapter 均在每个原生会话 ID 的首次已准入 `on_reply` 观察会话开始。 |
