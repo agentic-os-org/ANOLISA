@@ -49,6 +49,10 @@ cat response.json | tokenless compress-response
   原文，而统计把更小的预测候选记为 `after_text`。所以 Dry-run 记录的 `after_chars` 与
   `after_tokens` 描述的是预测节省，而不是实际写出的字节（见[最小有效 Payload](#最小有效-payload)）。
 
+Stash 无法打开或无法保存被截断的内容时，`compress-schema` 和 `compress-response`
+会向 stderr 报告错误，并保留完整的 JSON 数据。无损压紧能节省 Token 时输出压紧后的
+JSON，否则输出原文。传入 `--no-stash` 可允许截断后无法检索。
+
 ### 最小有效 Payload
 
 `compress-schema` 和 `compress-response` 没有固定的最小输入大小。对于每个通过输入
@@ -565,7 +569,7 @@ tokenless stats diff --session <session-id> \
 | `--sort saved\|time` | Session 总览 | 默认按节省量降序，也可按时间从新到旧 |
 | `-U, --context <n>` | 内容差异 | 每处变化周围的未变化行数，默认 `3` |
 | `--no-color` | 文本输出 | 关闭 ANSI 颜色 |
-| `--json` | 所有范围 | 输出 schema `1.0` JSON 和结构化 diff hunks |
+| `--json` | 所有范围 | 输出 schema `1.0` JSON。Session 总览只包含指标。record 和 tool-use 报告可包含结构化 diff hunk。 |
 
 任一端内容不可用或超过 1 MiB 时不生成内容差异，渲染的 hunk 最多 500 行。单记录和 tool-use 差异可能包含存储的源文本，使用共享终端或收集输出时注意敏感信息。完整说明见[效果度量](measuring-savings.md)和[配置与数据隐私](configuration-and-privacy.md)。
 
@@ -596,6 +600,9 @@ tokenless stats compact --json
 - CLI 错误写入 stderr，并以非零状态退出。
 - Hook/Plugin 通常捕获错误并透传原始响应。
 - 无压缩收益不是错误；CLI 会输出原文。
-- Stash 写入失败时压缩可能继续，但相关截断内容无法取回。
+- Stash 数据库无法打开或保存被截断的内容时，`compress-schema` 和
+  `compress-response` 会报告错误并保留完整的 JSON 数据。
+- 使用 `--no-stash` 时，两个命令都可能截断内容，且无法检索被截断的部分。
+  参阅[通用输入规则](#通用输入规则)。
 
 遇到输入、数据库或 Adapter 错误时，参阅[故障排查](troubleshooting.md)。

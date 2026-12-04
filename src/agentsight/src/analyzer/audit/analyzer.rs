@@ -98,7 +98,12 @@ impl AuditAnalyzer {
         // below already treats it as a source.
         let model = request_json
             .as_ref()
-            .and_then(|json| json.get("model")?.as_str().map(|s| s.to_string()))
+            .and_then(|json| {
+                json.get("model")?
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+            })
             .or_else(|| {
                 crate::analyzer::message::MessageParser::gemini_model_from_path(&http_record.path)
                     .map(|s| s.to_string())

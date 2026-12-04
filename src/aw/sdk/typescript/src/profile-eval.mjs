@@ -378,11 +378,23 @@ function validateTarget(target, profile) {
       target.stream?.buffer === true,
       "The target requires a buffered stream",
     );
-  if (Object.hasOwn(target, "code_sha256") || profile.origin === "custom")
+  if (Object.hasOwn(target, "code_sha256") || profile.origin === "custom") {
+    const pins = target.code_sha256;
+    let digests = [pins];
+    if (isPlainObject(pins)) {
+      const keys = Object.keys(pins);
+      check(keys.length >= 1 && keys.length <= 32, "Invalid release fingerprint count");
+      check(
+        keys.every((key) => key.length <= 128 && matches(key, NUMERIC_VERSION)),
+        "Invalid fingerprint release",
+      );
+      digests = Object.values(pins);
+    }
     check(
-      matches(target.code_sha256, /^[a-f0-9]{64}$/),
+      digests.every((digest) => matches(digest, /^[a-f0-9]{64}$/)),
       "Invalid or missing code_sha256",
     );
+  }
 }
 
 function freeze(value) {
@@ -512,9 +524,9 @@ export function readField(
   throw new AwError("source_invalid_payload");
 }
 
-export function replaceField(binding, context, replacement, root) {
+export function replaceField(binding, context, replacement, root, rawJson) {
   const encoded =
-    binding.codec === "json_string" ? JSON.stringify(replacement) : replacement;
+    binding.codec === "json_string" ? (rawJson ?? JSON.stringify(replacement)) : replacement;
   if (binding.codec === "text" && typeof encoded !== "string")
     throw new AwError(
       root === "arg"

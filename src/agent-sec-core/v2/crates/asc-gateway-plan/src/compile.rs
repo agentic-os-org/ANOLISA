@@ -57,6 +57,7 @@ pub fn compile_scope(scope: &PreparedScope) -> Result<Plan, PlanError> {
                 continue;
             }
         };
+        let has_grant = !authored.is_empty();
         let translated = policy_rules(
             &policy.policy_id,
             policy.revision,
@@ -67,7 +68,7 @@ pub fn compile_scope(scope: &PreparedScope) -> Result<Plan, PlanError> {
         for rule in &translated {
             credentials.insert(rule.matcher.credential_id.clone());
         }
-        if translated.is_empty() {
+        if !has_grant {
             continue;
         }
         policies.push(PolicySource {
@@ -135,18 +136,18 @@ fn policy_rules(
     authored: Vec<asc_policy_cedar::http::CredentialRule>,
     selected_only: bool,
 ) -> Result<Vec<Rule>, PlanError> {
-    let bindings = resolve_bindings(credential_bindings, &authored, selected_only)?;
+    let mut bindings = resolve_bindings(credential_bindings, &authored, selected_only)?;
     authored
         .into_iter()
-        .enumerate()
-        .map(|(rule_index, rule)| {
-            let credential = bindings
-                .get(rule.rule_id.as_str())
-                .ok_or(PlanError::Invalid {
-                    field: "credentialBindings",
-                    reason: "missing persisted binding for Cedar rule identity",
-                })?
-                .clone();
+        .filter(|rule| !rule.methods.is_empty())
+        .map(|rule| {
+            let (rule_index, credential) =
+                bindings
+                    .remove(rule.rule_id.as_str())
+                    .ok_or(PlanError::Invalid {
+                        field: "credentialBindings",
+                        reason: "missing persisted binding for Cedar rule identity",
+                    })?;
             Ok(Rule {
                 source: RuleSource {
                     policy_id: policy_id.clone(),

@@ -238,7 +238,15 @@ pub(super) fn expression(
                 vec![]
             };
             for value in values {
-                let next = equality(right, value, negate)?;
+                let mut next = equality(right, value, negate)?;
+                if operation_field(right)
+                    && !negate
+                    && let Some(origin) = origins.next()
+                {
+                    for branch in &mut next {
+                        branch.origins.push(origin);
+                    }
+                }
                 result = if negate {
                     and(result, &next)?
                 } else {

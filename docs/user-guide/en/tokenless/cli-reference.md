@@ -51,6 +51,11 @@ cat response.json | tokenless compress-response
   `after_text`. A dry-run record's `after_chars` and `after_tokens` therefore describe a predicted
   saving, not the bytes emitted (see [Minimum useful payload](#minimum-useful-payload)).
 
+If Stash cannot open or save a removed payload, `compress-schema` and
+`compress-response` report the error on stderr and keep the complete JSON data.
+They emit lossless compaction when it saves tokens and otherwise return the
+original input. Pass `--no-stash` to allow truncation without retrieval.
+
 ### Minimum useful payload
 
 `compress-schema` and `compress-response` have no fixed minimum input size. For
@@ -610,7 +615,7 @@ tokenless stats diff --session <session-id> \
 | `--sort saved\|time` | Session overview | Largest saving first by default, or newest first |
 | `-U, --context <n>` | Content diff | Unchanged lines around changes, default `3` |
 | `--no-color` | Text output | Disables ANSI colors |
-| `--json` | Any scope | Emits schema `1.0` JSON with structured diff hunks |
+| `--json` | Any scope | Emits schema `1.0` JSON. Session overviews contain only metrics. Record and tool-use reports can include structured diff hunks. |
 
 Content diffing is omitted when either endpoint is unavailable or exceeds 1 MiB, and rendered hunks stop after 500 lines. Take care when using a shared terminal or collecting output because record and tool-use diffs can contain stored source text. See [Measuring savings](measuring-savings.md) and [Configuration and data privacy](configuration-and-privacy.md).
 
@@ -641,6 +646,9 @@ tokenless stats compact --json
 - CLI errors are written to stderr and return a non-zero exit status.
 - Hooks and plugins normally catch errors and pass through the original response.
 - No compression savings is not an error; the CLI returns the original.
-- Compression may continue after a Stash write failure, but the related truncated content cannot be retrieved.
+- If the Stash database cannot open or save a removed payload, `compress-schema`
+  and `compress-response` report the error and keep the complete JSON data.
+- With `--no-stash`, either command may truncate without retrieval. See
+  [Common input rules](#common-input-rules).
 
 See [Troubleshooting](troubleshooting.md) for input, database, and adapter errors.

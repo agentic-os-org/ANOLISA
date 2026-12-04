@@ -173,7 +173,7 @@ async fn requested_and_reserved_output_tokens(
         .expect("turn completes");
 
     let capability =
-        crate::compaction::ModelCapability::resolve(&compaction, session_token_limit, model);
+        crate::compaction::ModelCapability::resolve(&compaction, session_token_limit, model, None);
     let budget = crate::compaction::ContextBudget::compute(capability, 1_000, &compaction);
     let sent = configs.lock().unwrap();
     assert_eq!(sent.len(), 1, "exactly one provider request per turn");
@@ -1072,6 +1072,141 @@ async fn public_approval_is_fatal_and_skips_the_rest_of_the_batch() {
     let protocol = String::from_utf8(output).unwrap();
     assert!(!protocol.contains("control_request"), "{protocol}");
     assert!(protocol.contains("approval-second"), "{protocol}");
+}
+
+struct FailingTool {
+    name: &'static str,
+    response: Result<ToolResult, String>,
+}
+
+#[async_trait]
+impl Tool for FailingTool {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn description(&self) -> &str {
+        "test tool that returns an error"
+    }
+
+    fn parameters_schema(&self) -> serde_json::Value {
+        serde_json::json!({ "type": "object" })
+    }
+
+    fn kind(&self) -> ToolKind {
+        ToolKind::ShellExec
+    }
+
+    async fn invoke(
+        &self,
+        _params: serde_json::Value,
+        _ctx: &ToolContext,
+    ) -> Result<ToolResult, String> {
+        self.response.clone()
+    }
+}
+
+#[tokio::test]
+async fn execute_tool_applies_the_same_budget_to_both_error_forms() {
+    let short_error = "tool failed".to_string();
+    let at_budget = format!("{}\n", "x".repeat(24)).repeat(1_000);
+    let byte_head = "x".repeat(24_999);
+    let line_head = format!("{}line", "line\n".repeat(999));
+    let cases = [
+        ("short error", short_error.clone(), short_error),
+        ("at both limits", at_budget.clone(), at_budget),
+        (
+            "over the byte limit across a UTF-8 character",
+            format!("{byte_head}é"),
+            format!("{byte_head}\n\n[output truncated: 25001 bytes / 1 lines → 24999 bytes]"),
+        ),
+        (
+            "over the line limit",
+            format!("{line_head}\nextra"),
+            format!("{line_head}\n\n[output truncated: 5005 bytes / 1001 lines → 4999 bytes]"),
+        ),
+    ];
+
+    for (case, input, expected) in cases {
+        let mut tools = ToolRegistry::new();
+        tools.register(Box::new(FailingTool {
+            name: "invoke_error",
+            response: Err(input.clone()),
+        }));
+        tools.register(Box::new(FailingTool {
+            name: "returned_error",
+            response: Ok(ToolResult::error(input)),
+        }));
+        let mut core = CoshCore::new_legacy(
+            CoreConfig::default(),
+            Box::new(MockProvider::text_only("unused")),
+            tools,
+        );
+        let ctx = ToolContext::new(
+            core.cwd(),
+            core.session_id.clone(),
+            core.project_root.clone(),
+        );
+
+        let returned_error = core
+            .execute_tool("returned_error", serde_json::json!({}), &ctx)
+            .await;
+        let invoke_error = core
+            .execute_tool("invoke_error", serde_json::json!({}), &ctx)
+            .await;
+
+        assert!(returned_error.is_error && invoke_error.is_error, "{case}");
+        assert!(
+            invoke_error.output == returned_error.output,
+            "{case}: Err returned {} bytes, Ok returned {} bytes",
+            invoke_error.output.len(),
+            returned_error.output.len()
+        );
+        assert!(
+            returned_error.output == expected,
+            "{case}: unexpected output ({} bytes, expected {})",
+            returned_error.output.len(),
+            expected.len()
+        );
+    }
+}
+
+#[tokio::test]
+async fn execute_tool_records_marked_public_cleanup_failure() -> Result<(), &'static str> {
+    let error = "tool failed";
+    let mut tools = ToolRegistry::new();
+    tools.register(Box::new(FailingTool {
+        name: "invoke_error",
+        response: Err(error.to_string()),
+    }));
+    let mut core = CoshCore::new_with_profile(
+        CoreConfig::default(),
+        Box::new(MockProvider::text_only("unused")),
+        tools,
+        crate::cli::ExecutionProfile::PublicHeadlessV1,
+    );
+    let ctx = ToolContext::with_runtime(
+        core.cwd(),
+        core.session_id.clone(),
+        core.project_root.clone(),
+        core.workspace.clone(),
+        core.tool_runtime_context(),
+    );
+    let cleanup_failure = ctx
+        .cleanup_failure()
+        .ok_or("public cleanup status missing")?;
+
+    for (failed, expected_code) in [(false, None), (true, Some("cleanup_failed"))] {
+        cleanup_failure.store(failed, Ordering::SeqCst);
+        let result = core
+            .execute_tool("invoke_error", serde_json::json!({}), &ctx)
+            .await;
+
+        assert!(result.is_error);
+        assert_eq!(result.output, error);
+        assert_eq!(core.public_failure_code(), expected_code);
+    }
+    Ok(())
 }
 
 #[test]
@@ -2679,7 +2814,7 @@ async fn assert_control_wait_batch_interrupt(name: &str, arguments: &str, subtyp
             .as_text()
             .contains("was not executed: an earlier tool call"));
     }
-    assert!(crate::compaction::has_new_compactable_prefix(&core.messages, 1, 0).is_ok());
+    assert!(crate::compaction::has_new_compactable_prefix(&core.messages, 1, 0, false).is_ok());
     let requests: Vec<_> = protocol
         .iter()
         .filter(|message| message["type"] == "control_request")
@@ -2781,14 +2916,7 @@ async fn control_wait_trial_native_question_interrupt_records_both_stops() {
         "trial-question",
         CONTROL_WAIT_QUESTION,
     ));
-    let context = serde_json::from_value(serde_json::json!({
-        "schema_version": 1,
-        "shell_session_id": "trial-question",
-        "intent": "user_initiated",
-        "auto_use_allowed": true
-    }))
-    .unwrap();
-    let (provider, access) = provider_access::wrap_with_check(inner, context, Arc::new(|| true));
+    let (provider, access) = provider_access::wrap_with_check(inner, true, Arc::new(|| true));
     let mut core = CoshCore::new_legacy(
         CoreConfig::default(),
         provider,
@@ -2855,7 +2983,7 @@ async fn control_wait_last_tool_interrupt_allows_next_request() {
         .unwrap()
         .contains("Provider continued."));
     assert_eq!(
-        crate::compaction::has_new_compactable_prefix(&core.messages, 1, 0),
+        crate::compaction::has_new_compactable_prefix(&core.messages, 1, 0, false),
         Ok(true),
     );
 }
@@ -2981,7 +3109,154 @@ async fn control_wait_approval_interrupt_keeps_loop_warning_after_all_results() 
             crate::compaction::CANCELLED_RUN_MARKER,
         ]
     );
-    assert!(crate::compaction::has_new_compactable_prefix(&core.messages, 1, 0).is_ok());
+    assert!(crate::compaction::has_new_compactable_prefix(&core.messages, 1, 0, false).is_ok());
+}
+
+#[tokio::test]
+async fn tool_loop_warns_only_once_after_a_complete_batch() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut tools = ToolRegistry::new();
+    tools.register(Box::new(CountingMcpTool {
+        calls: Arc::clone(&calls),
+    }));
+    let name = "mcp__remote__search";
+    let requests = [
+        ("first", name, r#"{"query":"first"}"#),
+        ("second", name, r#"{"query":"first"}"#),
+        ("third", name, r#"{"query":"first"}"#),
+        ("fourth", name, r#"{"query":"second"}"#),
+        ("fifth", name, r#"{"query":"second"}"#),
+        ("sixth", name, r#"{"query":"second"}"#),
+    ];
+    let mut core = control_wait_core(control_wait_tool_events(&requests), tools);
+
+    core.handle_user_message("Search", &mut empty_reader().await, &mut Vec::new())
+        .await
+        .unwrap();
+
+    assert_eq!(calls.load(Ordering::SeqCst), requests.len());
+    assert_eq!(
+        core.messages[2..2 + requests.len()]
+            .iter()
+            .map(|message| message.tool_call_id.as_deref().unwrap())
+            .collect::<Vec<_>>(),
+        requests.map(|(id, _, _)| id),
+    );
+    let remaining = &core.messages[2 + requests.len()..];
+    assert_eq!(remaining.len(), 2);
+    assert_eq!(remaining[0].role, "system");
+    assert_eq!(remaining[0].content.as_text(), LoopDetector::loop_warning());
+    assert_eq!(remaining[1].role, "assistant");
+    assert_eq!(
+        crate::compaction::has_new_compactable_prefix(&core.messages, 1, 0, false),
+        Ok(false),
+    );
+}
+
+#[tokio::test]
+async fn tool_loop_tracks_batches_within_each_user_request() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut tools = ToolRegistry::new();
+    tools.register(Box::new(CountingMcpTool {
+        calls: Arc::clone(&calls),
+    }));
+    let batches = [
+        &[&["first-1", "first-2"][..]][..],
+        &[
+            &["second-1"][..],
+            &["second-2", "second-3"][..],
+            &["second-4"][..],
+        ][..],
+        &[&["third-1", "third-2", "third-3"][..]][..],
+    ];
+    let mut responses = Vec::new();
+    for request in batches {
+        for batch in request {
+            let calls = batch
+                .iter()
+                .map(|&id| (id, "mcp__remote__search", r#"{"query":"repeat"}"#))
+                .collect::<Vec<_>>();
+            responses.push(control_wait_tool_events(&calls));
+        }
+        responses.push(vec![
+            GenerateEvent::TextDelta("Search finished.".to_string()),
+            GenerateEvent::MessageEnd,
+        ]);
+    }
+    let mut config = CoreConfig::default();
+    config.agent.approval_mode = ApprovalMode::Trust;
+    let mut core = CoshCore::new_legacy(config, Box::new(MockProvider::new(responses)), tools);
+    core.audit = CoreAuditRecorder::test_capture(&core.session_id);
+
+    for (prompt, expected) in [
+        ("First search", &[][..]),
+        ("Second search", &["second-3"][..]),
+        ("Third search", &["third-3"][..]),
+    ] {
+        let start = core.messages.len();
+        let outcome = core
+            .handle_user_message(prompt, &mut empty_reader().await, &mut Vec::new())
+            .await
+            .unwrap();
+        assert_eq!(outcome, AgentTurnOutcome::Completed);
+        let warnings_after = core.messages[start..]
+            .windows(2)
+            .filter(|pair| pair[1].content.as_text() == LoopDetector::loop_warning())
+            .map(|pair| pair[0].tool_call_id.as_deref().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(warnings_after, expected, "{prompt}");
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 9);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn tool_loop_interactive_question_breaks_streak() {
+    const SEARCH: &str = "mcp__remote__search";
+    const ARGUMENTS: &str = r#"{"query":"repeat"}"#;
+    const ANSWER: &str = concat!(
+        r#"{"type":"control_response","response":{"subtype":"success","request_id":"req-0","response":{"answer":"main"}}}"#,
+        "\n",
+    );
+
+    for (with_question, expected_warnings) in [(false, 1), (true, 0)] {
+        let searches = Arc::new(AtomicUsize::new(0));
+        let mut tools = ToolRegistry::with_defaults_for_test();
+        tools.register(Box::new(CountingMcpTool {
+            calls: Arc::clone(&searches),
+        }));
+        let mut calls = vec![("first", SEARCH, ARGUMENTS), ("second", SEARCH, ARGUMENTS)];
+        if with_question {
+            calls.push(("question", "ask_user_question", CONTROL_WAIT_QUESTION));
+        }
+        calls.extend([("third", SEARCH, ARGUMENTS), ("fourth", SEARCH, ARGUMENTS)]);
+        let mut core = control_wait_core(control_wait_tool_events(&calls), tools);
+
+        if with_question {
+            respond_after_control_request(&mut core, "ask_user", ANSWER).await;
+            let answer = core
+                .messages
+                .iter()
+                .find(|message| message.tool_call_id.as_deref() == Some("question"))
+                .expect("question tool result");
+            assert!(answer.content.as_text().contains("main"), "{answer:?}");
+        } else {
+            let outcome = core
+                .handle_user_message("Search", &mut empty_reader().await, &mut Vec::new())
+                .await
+                .unwrap();
+            assert_eq!(outcome, AgentTurnOutcome::Completed);
+        }
+
+        assert_eq!(searches.load(Ordering::SeqCst), 4);
+        assert_eq!(core.metrics.api_requests, 2);
+        let warnings = core
+            .messages
+            .iter()
+            .filter(|message| message.content.as_text() == LoopDetector::loop_warning())
+            .count();
+        assert_eq!(warnings, expected_warnings, "with_question={with_question}");
+    }
 }
 
 #[cfg(unix)]

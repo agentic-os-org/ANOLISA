@@ -18,6 +18,7 @@ use asc_policy_types::{
     policy::{DeploymentBackend, PreparedPolicy},
     process_discovery::ProcessIdentity,
     scope::{PreparedScope, ScopeSelector, ScopeStatus},
+    target::{Failure, FailureKind},
 };
 use rusqlite::{OptionalExtension, params};
 use std::collections::BTreeSet;
@@ -254,6 +255,61 @@ impl PapRepository for SqlitePolicyRepository {
         })
         .map_err(RepositoryError::pap)
     }
+    fn withdraw_superseded_files(
+        &self,
+        expected: &PreparedScope,
+    ) -> Result<Vec<BindingIntentReceipt>, PapError> {
+        self.access(true, |tx| {
+            let key = &expected.scope_id;
+            let row = read_scope(tx, key)?.ok_or(PapError::NotFound)?;
+            let mut scope = row.scope;
+            if &scope != expected
+                || scope.status != ScopeStatus::Active
+                || scope.automatic_backend() != Some(DeploymentBackend::ActPlane)
+            {
+                return Err(PapError::Conflict.into());
+            }
+            let mut obsolete = BTreeSet::new();
+            for policy in &scope.policy_snapshots {
+                let head = read_policy(tx, &policy.policy_id)?.and_then(|s| s.current);
+                if head.is_none_or(|head| head.revision != policy.revision) {
+                    obsolete.insert(policy.policy_id.clone());
+                }
+            }
+            scope
+                .policy_snapshots
+                .retain(|p| !obsolete.contains(&p.policy_id));
+            if scope.policy_snapshots.is_empty() {
+                tx.execute(
+                    "UPDATE scopes SET phase='DELETING' WHERE scope_id=?1",
+                    [key.as_str()],
+                )?;
+            } else if !obsolete.is_empty() {
+                let generation = row
+                    .generation
+                    .and_then(|n| n.checked_add(1))
+                    .ok_or(StoreError::Corrupt)?;
+                crate::records::replace_scope_assignment(tx, &scope, generation)?;
+            }
+            let mut changed = Vec::new();
+            for id in binding_ids(tx, key)? {
+                let mut binding = read_binding(tx, &id)?.ok_or(StoreError::Corrupt)?;
+                // A restart can interrupt delivery after the Scope advanced but before
+                // discovery updated its Bindings. Only an exact current member may stay.
+                let assigned = &binding.binding.spec.policy;
+                let current = scope
+                    .policy_snapshots
+                    .iter()
+                    .any(|p| p.policy_id == assigned.policy_id && p.revision == assigned.revision);
+                if !current && retire(&mut binding)? {
+                    save_binding(tx, &binding)?;
+                    changed.push(receipt(&binding));
+                }
+            }
+            Ok(changed)
+        })
+        .map_err(RepositoryError::pap)
+    }
     fn get_scope(&self, key: &ResourceId) -> Result<PreparedScope, PapError> {
         self.access(false, |tx| {
             Ok(read_scope(tx, key)?.ok_or(PapError::NotFound)?.scope)
@@ -438,7 +494,8 @@ impl PapRepository for SqlitePolicyRepository {
                     binding.binding.spec.policy.policy_id.clone(),
                     binding.binding.spec.scope.process.clone(),
                 ));
-                let changed_binding = reconcile_existing(&mut binding, &scope.scope, instances)?;
+                let changed_binding =
+                    reconcile_existing(&mut binding, &scope.scope, instances, uids)?;
                 if changed_binding {
                     save_binding(tx, &binding)?;
                     changed.push(receipt(&binding));
@@ -496,7 +553,16 @@ impl PapRepository for SqlitePolicyRepository {
             for key in binding_ids(tx, key)? {
                 let mut binding = read_binding(tx, &key)?.ok_or(StoreError::Corrupt)?;
                 let phase = match binding.binding.status.phase {
-                    BindingStatus::ApplyFailed => BindingStatus::PendingApply,
+                    BindingStatus::ApplyFailed
+                        if binding
+                            .binding
+                            .status
+                            .error
+                            .as_ref()
+                            .is_none_or(|e| e.code != Failure::FILE_REVISION_SUPERSEDED) =>
+                    {
+                        BindingStatus::PendingApply
+                    }
                     BindingStatus::DeleteFailed => BindingStatus::PendingDelete,
                     _ => continue,
                 };
@@ -667,14 +733,35 @@ fn apply_automatic_scopes(
         {
             return Err(PapError::Conflict.into());
         }
-        check_originals(tx, candidate, current.as_ref().map(|row| &row.scope))?;
+        check_originals(tx, candidate)?;
         if let Some(row) = current {
+            if candidate.automatic_backend() == Some(DeploymentBackend::ActPlane) {
+                // Also repair Bindings left behind by earlier versions at startup.
+                fence_superseded_file_revisions(tx, candidate)?;
+            }
             if row.scope != *candidate {
                 let generation = row
                     .generation
                     .and_then(|n| n.checked_add(1))
                     .ok_or(StoreError::Corrupt)?;
                 crate::records::replace_scope_assignment(tx, candidate, generation)?;
+                if candidate.automatic_backend() == Some(DeploymentBackend::ActPlane) {
+                    // Withdrawal of a removed member needs no new process observation.
+                    for old in &row.scope.policy_snapshots {
+                        if !candidate
+                            .policy_snapshots
+                            .iter()
+                            .any(|p| p.policy_id == old.policy_id)
+                        {
+                            tx.execute(
+                                "UPDATE bindings SET phase='PENDING_DELETE',error_json=NULL,
+                                 status_version=status_version+1 WHERE scope_id=?1 AND policy_id=?2
+                                 AND phase IN ('PENDING_APPLY','APPLYING','READY','APPLY_FAILED')",
+                                params![id.as_str(), old.policy_id.as_str()],
+                            )?;
+                        }
+                    }
+                }
             }
         } else {
             insert_scope(tx, candidate)?;
@@ -703,10 +790,34 @@ fn apply_automatic_scopes(
     }
     Ok(())
 }
+fn fence_superseded_file_revisions(
+    tx: &rusqlite::Transaction<'_>,
+    scope: &PreparedScope,
+) -> Result<(), RepositoryError> {
+    let error = encode(&Failure::new(
+        FailureKind::Rejected,
+        Failure::FILE_REVISION_SUPERSEDED,
+    ))?;
+    // Fence old completions while preserving identity for the next process observation.
+    let mut fence = tx.prepare_cached(
+        "UPDATE bindings SET phase='APPLY_FAILED',error_json=?4,status_version=status_version+1
+         WHERE scope_id=?1 AND policy_id=?2 AND json_extract(spec_json,'$.policy.revision')<>?3
+         AND phase IN ('PENDING_APPLY','APPLYING','READY','APPLY_FAILED') AND error_json IS NOT ?4",
+    )?;
+    for member in &scope.policy_snapshots {
+        fence.execute(params![
+            scope.scope_id.as_str(),
+            member.policy_id.as_str(),
+            member.revision.get(),
+            error
+        ])?;
+    }
+    Ok(())
+}
+
 fn check_originals(
     tx: &rusqlite::Transaction<'_>,
     candidate: &PreparedScope,
-    serving: Option<&PreparedScope>,
 ) -> Result<(), RepositoryError> {
     for projected in &candidate.policy_snapshots {
         if !asc_pap::is_automatic_source(projected) {
@@ -715,13 +826,7 @@ fn check_originals(
         let mut original = projected.clone();
         original.deployment = None;
         let head = read_policy(tx, &original.policy_id)?.and_then(|state| state.current);
-        // A failed file update can keep the exact serving projection while its siblings change.
-        let retained = candidate.automatic_backend() == Some(DeploymentBackend::ActPlane)
-            && head
-                .as_ref()
-                .is_some_and(|p| p.revision > original.revision)
-            && serving.is_some_and(|scope| scope.policy_snapshots.contains(projected));
-        if head.as_ref() != Some(&original) && !retained {
+        if head.as_ref() != Some(&original) {
             return Err(PapError::ReferencedPolicyRevisionNotFound.into());
         }
     }
@@ -798,6 +903,7 @@ fn reconcile_existing(
     binding: &mut BindingStateSnapshot,
     scope: &PreparedScope,
     instances: &[ProcessIdentity],
+    uids: &std::collections::BTreeMap<ProcessIdentity, u32>,
 ) -> Result<bool, RepositoryError> {
     let Some(policy) = scope
         .policy_snapshots
@@ -828,14 +934,20 @@ fn reconcile_existing(
             .map_err(|_| PapError::RevisionExhausted)?;
         binding.binding.spec.policy = policy.clone();
         binding.binding.status.deployments.clear();
-    } else if !(backend == asc_policy_types::policy::DeploymentBackend::ActPlane
-        && binding.binding.status.phase == BindingStatus::ApplyFailed
-        && binding
+    } else if binding.binding.status.phase != BindingStatus::ApplyFailed
+        || scope
+            .owner_uid
+            .is_some_and(|uid| uids.get(&binding.binding.spec.scope.process) != Some(&uid))
+        || !binding
             .binding
             .status
             .error
             .as_ref()
-            .is_some_and(|failure| failure.code == "AGENTSIGHT_BINDING_CONFLICT"))
+            .is_some_and(|failure| {
+                failure.is_recoverable()
+                    || (backend == DeploymentBackend::ActPlane
+                        && failure.code == "AGENTSIGHT_BINDING_CONFLICT")
+            })
     {
         return Ok(false);
     }

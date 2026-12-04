@@ -1,6 +1,8 @@
 //! QwenPaw App middleware; the native runtime owns tool scheduling.
 
+mod approvals;
 mod probe;
+pub(crate) use approvals::{approval_capabilities, approval_routes, validate_approvals};
 
 use crate::{
     adapter::{
@@ -139,6 +141,17 @@ impl Drop for OwnedPlugin {
 }
 
 impl Adapter for QwenPaw {
+    fn validate_approval_scope(
+        &self,
+        requirements: &[aw_config::requirements::HookRequirement<'_>],
+    ) -> Result<()> {
+        let prompts = crate::deployment::prompt_counts("qwenpaw", requirements);
+        if prompts.values().any(|count| *count > 1) {
+            return Err("QwenPaw approval routes must select disjoint tools".into());
+        }
+        Ok(())
+    }
+
     fn prepare(
         &self,
         input: LaunchInput,
@@ -487,7 +500,9 @@ fn normalize(binding: &NativeContext, event: &str, native: &Value) -> Result<Val
     if event == "input.submit" && native["event"] == event {
         return super::submission::normalize(binding, native, "qwenpaw", "input_text");
     }
-    if !matches!(event, "tool.before" | "tool.after") || native["event"] != event {
+    if !matches!(event, "permission.request" | "tool.before" | "tool.after")
+        || native["event"] != event
+    {
         return Err("QwenPaw callback event does not match the binding".into());
     }
     let session = identifier(&native["session_id"], "session_id")?;
@@ -512,14 +527,16 @@ fn normalize(binding: &NativeContext, event: &str, native: &Value) -> Result<Val
     if event == "tool.after" && !native["tool_response"].is_object() {
         return Err("QwenPaw tool.after requires a native tool_response object".into());
     }
-    Ok(json!({
+    let mut normalized = json!({
         "name": event,
         "agent": {"adapter": "qwenpaw", "binding_id": binding.target, "instance_id": binding.instance_id},
         "session_id": session,
         "tool": {"name": tool, "native_name": tool, "call_id": call, "input": input,
             "result": native.get("tool_response").cloned().unwrap_or(Value::Null)},
         "native": native,
-    }))
+    });
+    approvals::snapshot(event, native, &mut normalized)?;
+    Ok(normalized)
 }
 
 #[cfg(test)]

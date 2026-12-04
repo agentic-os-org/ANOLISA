@@ -788,7 +788,7 @@ fn is_skill_complete(
     }
     // The configured ceiling, not the default: the completeness probe must
     // refuse exactly the manifests the mount's reads and listings refuse.
-    match skillfs_core::parser::parse_skill_file_with_limit(&skill_md, max_skill_size) {
+    match skillfs_core::parser::parse_managed_manifest(source_root, &skill_md, max_skill_size) {
         Ok(entry) => !entry.parse_status.is_error(),
         Err(_) => false,
     }

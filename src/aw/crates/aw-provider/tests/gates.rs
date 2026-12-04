@@ -2,6 +2,7 @@
 
 use aw_provider::{EventGate, GateKind, MutationSlot, Protocol, Reply, VERSION};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 fn bytes(value: &Value) -> Vec<u8> {
     serde_json::to_vec(value).unwrap()
@@ -52,7 +53,7 @@ fn turn_stop_event() -> Value {
 
 #[test]
 fn gate_classification_covers_implemented_hooks_and_matches_config_rules() {
-    assert_eq!(EventGate::ALL.len(), 7);
+    assert_eq!(EventGate::ALL.len(), 11);
     for (event, kind, has_tool, native_hook, effects, actions) in [
         (
             "session.start",
@@ -79,6 +80,30 @@ fn gate_classification_covers_implemented_hooks_and_matches_config_rules() {
             &["report", "block"][..],
         ),
         (
+            "compact.before",
+            GateKind::Decision,
+            false,
+            false,
+            &["observe", "block"][..],
+            &["report", "block"][..],
+        ),
+        (
+            "compact.after",
+            GateKind::Lifecycle,
+            false,
+            false,
+            &["observe"][..],
+            &["report"][..],
+        ),
+        (
+            "model.before_request",
+            GateKind::Decision,
+            false,
+            false,
+            &["observe", "block"][..],
+            &["report", "block"][..],
+        ),
+        (
             "turn.stop",
             GateKind::Decision,
             false,
@@ -95,11 +120,19 @@ fn gate_classification_covers_implemented_hooks_and_matches_config_rules() {
             &["report", "block"][..],
         ),
         (
+            "permission.request",
+            GateKind::Decision,
+            true,
+            false,
+            &["observe", "block", "ask"][..],
+            &["report", "block"][..],
+        ),
+        (
             "tool.before",
             GateKind::Mutation(MutationSlot::PreToolInput),
             true,
             true,
-            &["observe", "block", "replace_input"][..],
+            &["observe", "block", "ask", "replace_input"][..],
             &["report", "block"][..],
         ),
         (
@@ -137,12 +170,8 @@ fn gate_classification_covers_implemented_hooks_and_matches_config_rules() {
     }
 
     for unimplemented in [
-        "permission.request",
-        "compact.before",
-        "compact.after",
         "subagent.start",
         "subagent.stop",
-        "model.before_request",
         "runtime.observed",
         "runtime.exited",
         "coverage.changed",
@@ -394,7 +423,7 @@ fn unimplemented_vocabulary_events_remain_describable_but_not_invocable() {
         "status": "ok",
         "operations": [{
             "name": "future",
-            "events": ["session.start", "turn.stop", "session.end", "model.before_request"],
+            "events": ["session.start", "turn.stop", "session.end", "runtime.observed"],
             "effects": ["observe", "block"]
         }]
     });
@@ -403,11 +432,7 @@ fn unimplemented_vocabulary_events_remain_describable_but_not_invocable() {
         Ok(Reply::Description(_))
     ));
 
-    for unimplemented in [
-        "model.before_request",
-        "permission.request",
-        "runtime.observed",
-    ] {
+    for unimplemented in ["subagent.stop", "runtime.observed"] {
         let ev = json!({
             "name": unimplemented,
             "agent": {"adapter": "qoder", "binding_id": "work", "instance_id": null},
@@ -418,5 +443,137 @@ fn unimplemented_vocabulary_events_remain_describable_but_not_invocable() {
         assert!(protocol
             .bind_invocation(envelope(ev, json!(["observe"])))
             .is_err());
+    }
+}
+
+#[test]
+fn model_api_families_are_canonical_on_both_sides_of_the_wire() {
+    let protocol = Protocol::new().unwrap();
+    let vectors: Vec<Value> =
+        serde_json::from_str(include_str!("fixtures/model-compaction.json")).unwrap();
+    let mut event = vectors[0].clone();
+    for (api, admitted) in [
+        ("responses", true),
+        ("chat-completions", true),
+        ("anthropic-messages", true),
+        ("openai-responses", false),
+        ("openai-completions", false),
+        ("vendor-custom", false),
+    ] {
+        event["model_request"]["api"] = json!(api);
+        assert_eq!(protocol.validate_event(&event).is_ok(), admitted, "{api}");
+        let mut wire = envelope(event.clone(), json!(["observe"]));
+        assert_eq!(
+            protocol.bind_invocation(wire.clone()).is_ok(),
+            admitted,
+            "{api}"
+        );
+        // Supply a matching digest even for aliases to test the Provider's own schema.
+        wire["input_digest"] = json!(format!("sha256:{:x}", Sha256::digest(bytes(&wire))));
+        assert_eq!(
+            protocol.parse_request(&bytes(&wire)).is_ok(),
+            admitted,
+            "{api}"
+        );
+    }
+}
+
+#[test]
+fn model_and_compaction_metadata_bind_identity_and_limit_authority() {
+    let protocol = Protocol::new().unwrap();
+    let vectors: Vec<Value> =
+        serde_json::from_str(include_str!("fixtures/model-compaction.json")).unwrap();
+
+    for event in &vectors {
+        protocol.validate_event(event).unwrap();
+        let permits_block = event["name"] != "compact.after";
+        let effects = if permits_block {
+            json!(["observe", "block"])
+        } else {
+            json!(["observe"])
+        };
+        let request = protocol
+            .bind_invocation(envelope(event.clone(), effects))
+            .unwrap();
+        protocol.parse_request(&bytes(request.as_value())).unwrap();
+        let reply = response(
+            &request.as_value()["input_digest"],
+            json!([{"type":"block"}]),
+        );
+        assert_eq!(
+            protocol.check_response(&request, &bytes(&reply)).is_ok(),
+            permits_block
+        );
+
+        let mut invalid = event.clone();
+        invalid["agent"]["instance_id"] = Value::Null;
+        assert!(protocol.validate_event(&invalid).is_err());
+        invalid = event.clone();
+        invalid["native"]["messages"] = json!(["private history"]);
+        assert!(protocol.validate_event(&invalid).is_err());
+        let (payload, identity) = if event["name"] == "model.before_request" {
+            ("model_request", "request_id")
+        } else {
+            ("compaction", "id")
+        };
+        invalid = event.clone();
+        invalid[payload].as_object_mut().unwrap().remove(identity);
+        assert!(protocol.validate_event(&invalid).is_err());
+        invalid = event.clone();
+        invalid[payload]["body"] = json!({"private":"request"});
+        assert!(protocol.validate_event(&invalid).is_err());
+
+        let mut rebound = request.as_value().clone();
+        rebound["event"][payload][identity] = json!("another-operation");
+        assert!(protocol.parse_request(&bytes(&rebound)).is_err());
+        for name in ["session.start", "turn.stop", "input.submit", "tool.before"] {
+            let mut misplaced = event.clone();
+            misplaced["name"] = json!(name);
+            assert!(protocol.validate_event(&misplaced).is_err());
+        }
+    }
+
+    let mut retry = vectors[0].clone();
+    retry["model_request"]["attempt"] = json!(2);
+    let bind = |event: &Value| {
+        protocol
+            .bind_invocation(envelope(event.clone(), json!(["observe"])))
+            .unwrap()
+    };
+    assert_ne!(
+        bind(&retry).as_value()["input_digest"],
+        bind(&vectors[0]).as_value()["input_digest"]
+    );
+    for (field, value) in [
+        ("attempt", json!(0)),
+        ("api", json!("https://host/")),
+        ("body_sha256", json!("short")),
+        ("model", json!("")),
+    ] {
+        let mut invalid = retry.clone();
+        invalid["model_request"][field] = value;
+        assert!(protocol.validate_event(&invalid).is_err(), "{field}");
+    }
+
+    let mut turnless = vectors[0].clone();
+    turnless.as_object_mut().unwrap().remove("turn_id");
+    let bound = bind(&turnless);
+    protocol.parse_request(&bytes(bound.as_value())).unwrap();
+    for field in ["session_id", "model_request"] {
+        let mut invalid = turnless.clone();
+        invalid.as_object_mut().unwrap().remove(field);
+        assert!(protocol.validate_event(&invalid).is_err(), "{field}");
+    }
+    turnless["session_id"] = Value::Null;
+    assert!(protocol.validate_event(&turnless).is_err());
+    for event in vectors
+        .iter()
+        .filter(|event| event.get("compaction").is_some())
+    {
+        let mut during_turn = event.clone();
+        during_turn["turn_id"] = json!("turn-1");
+        protocol.validate_event(&during_turn).unwrap();
+        during_turn["compaction"]["trigger"] = json!("failed");
+        assert!(protocol.validate_event(&during_turn).is_err());
     }
 }

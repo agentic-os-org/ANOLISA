@@ -1,5 +1,8 @@
 import pytest
-from agent_sec_cli.code_scanner.errors import ErrRuleValidation
+from agent_sec_cli.code_scanner.errors import (
+    ErrRuleRefResolve,
+    ErrRuleValidation,
+)
 from agent_sec_cli.code_scanner.models import Language, Severity
 from agent_sec_cli.code_scanner.rules import rule_loader
 from agent_sec_cli.code_scanner.rules.rule_loader import load_rules
@@ -79,3 +82,44 @@ def test_empty_rule_file_is_skipped(tmp_path, monkeypatch) -> None:
     _write_bash_rule(tmp_path, "empty.yaml", "")
     monkeypatch.setattr(rule_loader, "_RULES_DIR", tmp_path)
     assert rule_loader.load_rules(Language.BASH) == []
+
+
+@pytest.mark.parametrize(
+    ("name", "ref_value"),
+    [
+        ("list-ref.yaml", "[a, b]"),
+        ("dict-ref.yaml", "{a: b}"),
+        ("int-ref.yaml", "5"),
+    ],
+)
+def test_non_string_shared_ref_raises_ref_error(
+    tmp_path, monkeypatch, name, ref_value
+) -> None:
+    """A non-string target_regexes_ref must raise ErrRuleRefResolve, not TypeError."""
+    content = (
+        "rule_id: x\ncwe_id: CWE-1\ndesc_en: d\ndesc_zh: d\n"
+        f"regex: foo\nseverity: warn\ntarget_regexes_ref: {ref_value}\n"
+    )
+    _write_bash_rule(tmp_path, name, content)
+    monkeypatch.setattr(rule_loader, "_RULES_DIR", tmp_path)
+    with pytest.raises(ErrRuleRefResolve, match=name.removesuffix(".yaml")):
+        rule_loader.load_rules(Language.BASH)
+
+
+def test_valid_shared_ref_still_resolves(tmp_path, monkeypatch) -> None:
+    """A string reference to a shared definition still populates target_regexes."""
+    lang_dir = tmp_path / "bash"
+    lang_dir.mkdir()
+    (lang_dir / "_shared.yaml").write_text(
+        "my_regexes:\n  - foo\n  - bar\n", encoding="utf-8"
+    )
+    _write_bash_rule(
+        tmp_path,
+        "ok.yaml",
+        "rule_id: x\ncwe_id: CWE-1\ndesc_en: d\ndesc_zh: d\n"
+        "regex: foo\nseverity: warn\ntarget_regexes_ref: my_regexes\n",
+    )
+    monkeypatch.setattr(rule_loader, "_RULES_DIR", tmp_path)
+    rules = rule_loader.load_rules(Language.BASH)
+    assert len(rules) == 1
+    assert rules[0].target_regexes == ["foo", "bar"]

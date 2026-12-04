@@ -6,7 +6,7 @@
 `anolisa-aw-sdk` Python 核心包。两个核心包提供连接传输、`Instance`、`Task`、`Admission`、
 `TaskScope`、部署 Descriptor 加载、协作式控制与通用语言级 Source Runtime
 （`@anolisa/aw-sdk/sources` 与 `aw_sdk.sources`）。各框架专属集成作为独立可选适配包分发
-（`@anolisa/aw-sdk-qoder`、`@anolisa/aw-sdk-pi`、`@anolisa/aw-sdk-deepseek-harness`、`anolisa-aw-sdk-qwenpaw`、
+（`@anolisa/aw-sdk-qoder`、`@anolisa/aw-sdk-pi`、`@anolisa/aw-sdk-deepseek-harness`、`@anolisa/aw-sdk-openclaw`、`anolisa-aw-sdk-qwenpaw`、
 `anolisa-aw-sdk-claude`），不再物理捆绑在核心包内。要求 Linux，Node 包要求 Node.js 22+。
 AW 与 Provider 分别安装。当前交付源码构建候选，registry 发布沿 AW 发行流程。
 
@@ -15,7 +15,7 @@ AW 应与语言包采用同一候选源码版本构建。未提供 `aw-sdk/v1` �
 
 核心 npm 包还提供两个 CLI 网关子路径 `./codex-gateway` 和 `./codex-worker`。
 它们使用 Node 标准库和 Python 标准库的生命周期脚本与已安装的 Codex CLI 通信。
-应用显式导入对应子路径时才会加载网关代码，发行包总数仍为七个。
+应用显式导入对应子路径时才会加载网关代码，发行包共八个。
 
 ## 候选包结构与选型
 
@@ -188,7 +188,7 @@ spec:
 
 | Profile | 已验证客户端 | 受保护方法 |
 | --- | --- | --- |
-| `mcp.client.python` | CPython 3.11 上的 `mcp` 2.3.0 | `mcp.client.session.ClientSession.call_tool` |
+| `mcp.client.python` | CPython 3.11 上的 `mcp` 1.26.0、1.29.1、1.30.0 和 2.3.0 | `mcp.client.session.ClientSession.call_tool` |
 | `mcp.client.ts` | Node.js ESM 加载的 `@modelcontextprotocol/sdk` 1.32.2 | `@modelcontextprotocol/sdk/client/index.js` 导出的 `Client.prototype.callTool` |
 
 准入调用前会核对包版本和方法指纹。Python 指纹取决于解释器字节码。Node.js Profile 固定了 ESM 导出方法的指纹，
@@ -304,6 +304,8 @@ Descriptor、配置及其父目录须由可信部署方控制。摘要用于发�
 `descriptorFile`／`descriptor_file`，确保对应 AW 可执行文件可用后重启。
 
 ## 通用应用接入
+
+Linux 文件工具和子进程创建的接入方式见[自定义 SDK 工具的线程归属](../providers/sec-core.md#自定义-sdk-工具的线程归属)。
 
 在 `aw.yaml` 中配置名为 `app`、`adapter: sdk` 的目标并保留应用普通 `argv`（应用自行启动，`aw run` 不启动 `adapter: sdk`）：
 
@@ -509,10 +511,11 @@ Service 在有序步骤间持续使用同一事件截止时间。
 在应用目录安装核心候选 tarball，并按需仅安装实际使用的可选框架适配包：
 
 ```bash
-npm install /absolute/artifacts/anolisa-aw-sdk-0.2.2.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-0.2.3.tgz
 # 可选框架适配包（按需安装）：
-npm install /absolute/artifacts/anolisa-aw-sdk-qoder-0.2.2.tgz
-npm install /absolute/artifacts/anolisa-aw-sdk-pi-0.2.2.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-qoder-0.2.3.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-pi-0.2.3.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-deepseek-harness-0.2.3.tgz
 ```
 
 使用应用用户持有的私有目录中的绝对 socket 路径。同用户运行 AW，完整配置中设置

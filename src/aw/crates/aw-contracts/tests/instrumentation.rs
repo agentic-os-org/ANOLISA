@@ -648,41 +648,5 @@ fn js_module_package_prefix_214_215_boundary_matches_between_schema_and_rust() {
     }
 }
 
-#[test]
-fn production_mcp_profiles_pin_the_reviewed_async_client_methods() {
-    use aw_contracts::instrumentation::{builtin, CallShape, Origin};
-    for (id, package, version, module, method) in [
-        (
-            "mcp.client.python",
-            "mcp",
-            "==2.3.0",
-            "mcp.client.session",
-            "ClientSession.call_tool",
-        ),
-        (
-            "mcp.client.ts",
-            "@modelcontextprotocol/sdk",
-            "==1.32.2",
-            "@modelcontextprotocol/sdk/client/index.js",
-            "Client.prototype.callTool",
-        ),
-    ] {
-        let profile = builtin::select([id]).unwrap()[0];
-        assert_eq!(profile.origin(), Origin::Builtin);
-        assert_eq!(profile.package().name(), package);
-        assert_eq!(profile.package().versions(), version);
-        let [target] = profile.targets() else {
-            panic!("one MCP client method per profile")
-        };
-        assert_eq!(
-            (target.module(), target.qualname(), target.call()),
-            (module, method, CallShape::Async)
-        );
-        assert!(target.code_sha256().is_some());
-        assert_eq!(
-            target.field("result").unwrap().path(),
-            Some("result.content.0.text")
-        );
-    }
-    assert!(builtin::select(["mcp.client.python", "mcp.client.ts"]).is_err());
-}
+#[path = "instrumentation/releases.rs"]
+mod releases;

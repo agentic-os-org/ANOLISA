@@ -38,7 +38,7 @@ const CLI_TOOL_DECLARATION_RESERVE: u64 = 2_048;
 /// [`compact_session`] validates this against the freshly loaded session
 /// *before* any provider work, so a stale recommendation never spends a model
 /// call or rewrites a context that already moved on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExpectedRevision {
     /// Session store generation captured when the recommendation was emitted.
     pub generation: u64,
@@ -49,6 +49,7 @@ pub struct ExpectedRevision {
     /// rejected by sanitization does not make an in-flight recommendation
     /// look stale.
     pub projection_revision: u64,
+    ecs_auto_context: Option<(u64, Option<u64>, String)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -288,6 +289,15 @@ pub async fn compact_session(
         if session.compaction_revision != expected.projection_revision {
             return Err(CompactionError::Conflict);
         }
+        match (&expected.ecs_auto_context, session.ecs_auto_history_tokens) {
+            (Some((history, prefix, digest)), Some(current))
+                if *history == current
+                    && *prefix == session.ecs_auto_prefix_tokens
+                    && session.model == crate::auth::trial_policy::MODEL
+                    && *digest == source_digest(&session.messages) => {}
+            (None, None) => {}
+            _ => return Err(CompactionError::Conflict),
+        }
     }
 
     // 1b. Reserve the next revision from the durable clock before any provider
@@ -304,12 +314,26 @@ pub async fn compact_session(
         session.model.clone()
     };
 
-    let capability = ModelCapability::resolve(policy, config.agent.session_token_limit, &model);
+    let capability = ModelCapability::resolve(
+        policy,
+        config.agent.session_token_limit,
+        &model,
+        Some(provider),
+    );
     let budget = ContextBudget::compute(capability, prefix_tokens, policy);
 
     let effective_before = effective_messages(&session.messages, session.compaction.as_ref());
     let estimated_before = estimate_messages_tokens(&effective_before);
     let tokens_before = measure_history(provider_reported_history, estimated_before);
+    let mut preservation = trigger.preservation(policy.preserve_recent_runs);
+    if trigger == CompactionTrigger::Auto {
+        if let Some(history_tokens) = session.ecs_auto_history_tokens {
+            if !policy.auto || !budget.over_trigger(history_tokens) {
+                return Err(CompactionError::NothingToCompact);
+            }
+            preservation = PreservationPolicy::RecentCompletedRuns(policy.preserve_recent_runs);
+        }
+    }
 
     // 2. Choose a safe prefix over the complete transcript.
     let previous_cut = session
@@ -319,7 +343,7 @@ pub async fn compact_session(
         .unwrap_or(0);
     let cut = select_compacted_through_after(
         &session.messages,
-        trigger.preservation(policy.preserve_recent_runs),
+        preservation,
         budget.target_tokens,
         previous_cut,
     )?
@@ -389,6 +413,9 @@ pub async fn compact_session(
     // this session's durable clock. Advance the clock with the projection.
     current.compaction_revision = candidate.revision;
     current.compaction = Some(candidate.clone());
+    if current.ecs_auto_history_tokens.is_some() {
+        current.ecs_auto_history_tokens = Some(estimated_after);
+    }
     match store.persist(&mut current) {
         Ok(()) => {}
         Err(SessionError::Conflict { .. }) => return Err(CompactionError::Conflict),
@@ -451,7 +478,12 @@ pub(crate) async fn compact_in_memory(
         .ok_or(CompactionError::NothingToCompact)?;
     // Emergency compaction shares the exact model-aware input budget used by
     // the manual/automatic engine path, so the three triggers cannot drift.
-    let capability = ModelCapability::resolve(policy, config.agent.session_token_limit, model);
+    let capability = ModelCapability::resolve(
+        policy,
+        config.agent.session_token_limit,
+        model,
+        Some(provider),
+    );
     let (cut, input) = bounded_cut_and_input(
         messages,
         previous,
@@ -564,6 +596,12 @@ pub(crate) fn cli_prefix_tokens(config: &CoreConfig, workspace: &std::path::Path
     estimate_text_tokens(&system_prompt) + CLI_TOOL_DECLARATION_RESERVE
 }
 
+pub(crate) fn ecs_auto_prefix_tokens(config: &CoreConfig, session: &PersistedSession) -> u64 {
+    session.ecs_auto_prefix_tokens.unwrap_or_else(|| {
+        cli_prefix_tokens(config, std::path::Path::new(&session.workspace_scope))
+    })
+}
+
 #[derive(Debug, Serialize)]
 struct CompactCliEnvelope<'a> {
     ok: bool,
@@ -636,7 +674,7 @@ async fn compact_cli_inner(
     // Anything else (auto missing a bound, only one bound, or a manual run
     // carrying an expected bound) is a typed invalid_request. Leaving expected
     // unbound would let an automatic run compact without revision binding.
-    let (trigger, expected) = match (
+    let (trigger, mut expected) = match (
         args.auto_compact,
         args.expect_generation,
         args.expect_revision,
@@ -647,6 +685,7 @@ async fn compact_cli_inner(
             Some(ExpectedRevision {
                 generation,
                 projection_revision,
+                ecs_auto_context: None,
             }),
         ),
         _ => {
@@ -658,17 +697,6 @@ async fn compact_cli_inner(
         }
     };
 
-    let resolved = config.resolve_provider();
-    if resolved.provider_type == "aliyun" && resolved.auth_source.as_deref() == Some("ecs_identity")
-    {
-        return Err(CompactionError::Access(ProviderFailure {
-            code: "EcsTrialInteractionRequired".to_string(),
-            kind: ProviderFailureKind::Other,
-            dispatch: DispatchState::NotDispatched,
-            request_id: None,
-        }));
-    }
-
     let workspace = args
         .workspace
         .as_deref()
@@ -678,13 +706,35 @@ async fn compact_cli_inner(
         });
     let store = SessionStore::for_workspace(&config.session.persist_dir, &workspace)
         .map_err(CompactionError::Session)?;
-    if crate::needs_auth(config) {
-        return Err(CompactionError::Provider(
-            "provider credentials are not configured; run /auth first".to_string(),
-        ));
-    }
-    let provider = crate::create_provider(config);
-    let prefix_tokens = cli_prefix_tokens(config, &workspace);
+    let mut ecs_prefix_tokens = None;
+    let provider = if let Some(expected) = expected.as_mut() {
+        let session = store.load(&session_id).map_err(CompactionError::Session)?;
+        if let Some(history_tokens) = session.ecs_auto_history_tokens {
+            if session.generation != expected.generation
+                || session.compaction_revision != expected.projection_revision
+            {
+                return Err(CompactionError::Conflict);
+            }
+            if !config.session.compaction.enabled || !config.session.compaction.auto {
+                return Err(CompactionError::Disabled);
+            }
+            if std::env::var("COSH_INTERNAL_ALLOW_ECS_AUTO_COMPACTION").as_deref() != Ok("1") {
+                return Err(ecs_compaction_failure("EcsTrialDisabled"));
+            }
+            ecs_prefix_tokens = Some(ecs_auto_prefix_tokens(config, &session));
+            expected.ecs_auto_context = Some((
+                history_tokens,
+                session.ecs_auto_prefix_tokens,
+                source_digest(&session.messages),
+            ));
+            ecs_auto_compaction_provider(config, &session).await?
+        } else {
+            configured_compaction_provider(config)?
+        }
+    } else {
+        configured_compaction_provider(config)?
+    };
+    let prefix_tokens = ecs_prefix_tokens.unwrap_or_else(|| cli_prefix_tokens(config, &workspace));
     let (report, _updated) = compact_session(
         &store,
         &session_id,
@@ -697,6 +747,51 @@ async fn compact_cli_inner(
     )
     .await?;
     Ok(report)
+}
+
+async fn ecs_auto_compaction_provider(
+    config: &CoreConfig,
+    session: &PersistedSession,
+) -> Result<Box<dyn ContentGenerator>, CompactionError> {
+    if session.model != crate::auth::trial_policy::MODEL
+        || session.auth_generation.is_some()
+        || session.auth_domain.is_some()
+    {
+        return Err(ecs_compaction_failure("EcsTrialInteractionRequired"));
+    }
+    let provider = crate::headless::ecs_auto_compactor(config)
+        .ok_or_else(|| ecs_compaction_failure("EcsTrialInteractionRequired"))?;
+    match tokio::task::spawn_blocking(crate::auth::trial_preferences::load).await {
+        Ok(Ok(true)) => Ok(Box::new(provider)),
+        Ok(Ok(false)) => Err(ecs_compaction_failure("EcsTrialDisabled")),
+        Ok(Err(error)) => Err(ecs_compaction_failure(error.code())),
+        Err(_) => Err(ecs_compaction_failure("trial_preferences_worker")),
+    }
+}
+
+fn configured_compaction_provider(
+    config: &CoreConfig,
+) -> Result<Box<dyn ContentGenerator>, CompactionError> {
+    let resolved = config.resolve_provider();
+    if resolved.provider_type == "aliyun" && resolved.auth_source.as_deref() == Some("ecs_identity")
+    {
+        return Err(ecs_compaction_failure("EcsTrialInteractionRequired"));
+    }
+    if crate::needs_auth(config) {
+        return Err(CompactionError::Provider(
+            "provider credentials are not configured; run /auth first".to_string(),
+        ));
+    }
+    Ok(crate::create_provider(config))
+}
+
+fn ecs_compaction_failure(code: &str) -> CompactionError {
+    CompactionError::Access(ProviderFailure {
+        code: code.to_string(),
+        kind: ProviderFailureKind::Other,
+        dispatch: DispatchState::NotDispatched,
+        request_id: None,
+    })
 }
 
 fn now_ms() -> u64 {

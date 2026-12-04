@@ -193,14 +193,14 @@ class ResultTests(NativeFixture):
                 self.assertEqual(directive, {"action": "block", "message": reason})
 
     def test_sdk_session_start_requires_inline_dispatch(self):
-        from aw_hermes_plugin.aw_sdk_attach import create_attachment
+        from aw_hermes_plugin.aw_sdk_attach import SdkAttachment
 
         ctx = self.context(self.manager())
         ctx.register_hook = Mock()
         wiring = {"endpoint": "/unused", "target": "hermes", "session_start_enabled": True}
 
         async def attach():
-            return create_attachment(ctx, Mock(), [], "", "", "hermes", 1000)
+            return SdkAttachment(ctx, Mock(), "", "", "hermes", 1000)
 
         with patch("aw_hermes_plugin.aw_sdk_attach.load_descriptor", return_value=wiring):
             with self.assertRaisesRegex(ValueError, "plugins.hook_callback_timeout"):
@@ -238,6 +238,10 @@ class ResultTests(NativeFixture):
         task = SimpleNamespace(routes={"hooks": [hook]}, cwd=ctx.session_cwd(), invoke_native=invoke)
         turns = {session: Mock() for session in ("one", "two")}
         for session, turn in turns.items():
+            turn.session = session
+            turn.binding = None
+            turn.workspace.return_value = str(Path.cwd())
+            turn.owner.lifecycle_events.return_value = {"session.start"}
             turn.resolve.return_value = aw_sdk_attach.SdkBinding(owner, task, session)
         with (patch.object(aw_sdk_attach, "SdkAttachment", return_value=owner),
               patch.object(aw_gateway, "_attachment", None),
@@ -258,6 +262,79 @@ class ResultTests(NativeFixture):
                 for session in turns
             ])
 
+    def test_zero_tool_turn_checks_current_routes_before_opening_a_task(self):
+        from aw_hermes_plugin import aw_gateway, aw_sdk_attach
+        from aw_hermes_plugin.aw_gateway_lifecycle import GatewayLifecycle
+
+        async def attach():
+            return aw_sdk_attach.SdkAttachment(
+                SimpleNamespace(session_cwd=lambda: str(self.root)), Mock(), "", "", "hermes", 1000)
+
+        with patch.object(aw_sdk_attach, "load_descriptor",
+                          return_value={"endpoint": "/unused", "target": "hermes"}):
+            owner = asyncio.run(attach())
+        owner.call = lambda fn, *args, timeout: asyncio.run(fn(*args))
+        handle = {"key": {"request_id": "gateway"}}
+        routes = {"hooks": [{"event": "tool.before"}]}
+        owner.instance.connection = {"identity": {}, "handle": handle, "routes": routes}
+        owner.instance._registration = AsyncMock(return_value={
+            "state": "ready", "handle": handle, "routes": routes})
+        turn = aw_sdk_attach.SdkTurn(owner, "session", "request", "admission")
+        hooks = dict(GatewayLifecycle().hooks())
+        with (patch.dict(aw_gateway._deferred, {"session": turn}),
+              patch.object(turn, "resolve") as resolve,
+              patch.object(aw_sdk_attach.SdkTurn, "admit") as admit):
+            def complete():
+                hooks["on_session_end"](session_id="session", turn_id="turn", turn_exit_reason="completed")
+
+            hooks["on_session_start"](session_id="session")
+            complete()
+            hooks["on_session_finalize"](session_id="session")
+            resolve.assert_not_called()
+            admit.assert_not_called()
+
+            # An idle update adds a terminal observer to the same registration.
+            owner.instance._registration.return_value["routes"] = {"hooks": [{"event": "turn.stop"}]}
+            resolve.return_value.observers = {"turn.stop"}
+            complete()
+            resolve.assert_called_once()
+            resolve.return_value.observe.assert_called_once_with("turn.stop", {
+                "hook_event_name": "on_session_end", "session_id": "session", "cwd": str(self.root),
+                "turn_id": "turn", "reason": "completed"})
+            owner.instance._registration.assert_awaited_with({}, {"action": "query", "key": handle["key"]})
+            hooks["on_session_finalize"](session_id="session")
+            admit.assert_not_called()
+
+    def test_end_only_sdk_finalizes_in_the_recorded_workspace(self):
+        from aw_hermes_plugin import aw_gateway, aw_sdk_attach
+        from aw_hermes_plugin.aw_gateway_lifecycle import GatewayLifecycle
+
+        workspace = str(self.root)
+        owner = SimpleNamespace(ctx=SimpleNamespace(session_cwd=lambda: workspace),
+                                failed=Mock(is_set=lambda: False),
+                                lifecycle_events=lambda: {"session.end"})
+        hooks = dict(GatewayLifecycle().hooks())
+        for session, terminal in [("completed", {"turn_id": "t", "turn_exit_reason": "completed"}),
+                                  ("interrupted", {})]:
+            with self.subTest(session=session):
+                turn = aw_sdk_attach.SdkTurn(owner, session, "request", "admission")
+                binding = Mock()
+                def admit(closing, make_binding, workspace=None):
+                    self.assertEqual(workspace, str(self.root))
+                    closing.binding = binding
+
+                with (patch.dict(aw_gateway._deferred, {session: turn}),
+                      patch.object(turn, "resolve") as resolve):
+                    hooks["on_session_start"](session_id=session)
+                    hooks["on_session_end"](session_id=session, **terminal)
+                    resolve.assert_not_called()
+                with patch.object(aw_sdk_attach.SdkTurn, "admit", admit):
+                    hooks["on_session_finalize"](session_id=session, reason="closed")
+                    hooks["on_session_finalize"](session_id=session, reason="closed")
+                binding.observe.assert_called_once_with("session.end", {
+                    "hook_event_name": "on_session_finalize", "session_id": session,
+                    "cwd": workspace, "reason": "closed"})
+
     def test_sdk_model_switch_rebuild_reports_one_session_start(self):
         from agent.conversation_loop import _restore_or_build_system_prompt
         from aw_hermes_plugin import aw_gateway, aw_sdk_attach
@@ -265,12 +342,16 @@ class ResultTests(NativeFixture):
         (self.home / "config.yaml").write_text("plugins:\n  hook_callback_timeout: 0\n")
         manager = self.manager()
         ctx = self.context(manager)
-        owner = Mock()
-        owner.instance.capabilities = {"events": {"session.start": ["observe"]}}
-        with patch.object(aw_sdk_attach, "SdkAttachment", return_value=owner):
-            aw_sdk_attach.create_attachment(ctx, Mock(), [], "", "", "hermes", 1000)
+        from aw_hermes_plugin.aw_gateway_lifecycle import GatewayLifecycle
+        for name, fn in GatewayLifecycle().hooks():
+            ctx.register_hook(name, fn)
 
-        first, resumed = Mock(), Mock()
+        first, resumed = Mock(session="same"), Mock(session="same")
+        for turn in (first, resumed):
+            turn.resolve.return_value.observers = {"session.start"}
+            turn.binding = None
+            turn.workspace.return_value = str(Path.cwd())
+            turn.owner.lifecycle_events.return_value = {"session.start"}
         agent = SimpleNamespace(session_id="same", model="model-a", platform="cli",
                                 tools=[], _session_db=Mock())
         agent._build_system_prompt = lambda _: f"Hermes\n\nModel: {agent.model}"
@@ -284,13 +365,15 @@ class ResultTests(NativeFixture):
 
         self.assertEqual([c.kwargs["model"] for c in dispatch.call_args_list
                           if c.args == ("on_session_start",)], ["model-a", "model-b"])
-        first.resolve.return_value.observe_start.assert_called_once_with(agent.session_id)
+        first.resolve.return_value.observe.assert_called_once()
+        event, native = first.resolve.return_value.observe.call_args.args
+        self.assertEqual((event, native["session_id"]), ("session.start", agent.session_id))
         resumed.resolve.assert_not_called()
 
     def test_sdk_before_budget_must_fit_hermes_callback_timeout(self):
         from aw_hermes_plugin.aw_sdk_attach import SdkAttachment
 
-        owner = SimpleNamespace(verify_hooks=Mock(), turns_installed=lambda: True,
+        owner = SimpleNamespace(interactive=False, verify_hooks=Mock(), turns_installed=lambda: True, wait_ms=3000,
                                 instance=SimpleNamespace(capabilities={"events": ["tool.before", "tool.after"]}))
         def installed(event, budget):
             return SdkAttachment.callbacks_installed(owner, {"hooks": [{"event": event, "budget_ms": budget}]})
@@ -300,8 +383,102 @@ class ResultTests(NativeFixture):
             self.assertFalse(installed("tool.before", 25001))
             self.assertFalse(installed("tool.before", 45000))
             self.assertTrue(installed("tool.after", 55000))
+            timeout.return_value = 8.001
+            self.assertTrue(installed("tool.before", 3001))
+            self.assertFalse(installed("tool.before", 3002))
             timeout.return_value = 0
             self.assertTrue(installed("tool.before", 55000))
+
+    def test_sdk_before_budget_includes_each_approval_window(self):
+        from aw_hermes_plugin.aw_approval import valid_routes
+        hook = {"event": "tool.before", "ask": True, "event_tools": ["native:hermes:terminal"]}
+        routes = {"hooks": [hook, hook], "events": {"tool.before": {
+            "budget_ms": 1000, "approval_timeout_ms": 12000}}}
+        self.assertTrue(valid_routes(routes, 30))
+        self.assertFalse(valid_routes(routes, 29.9))
+        self.assertTrue(valid_routes(routes, 0))
+        hook["event_tools"] = ["*"]
+        self.assertFalse(valid_routes(routes, 0))
+
+    def test_sdk_native_approval_timeout_covers_permission_budget(self):
+        from aw_hermes_plugin.aw_approval import valid_routes
+        routes = {"hooks": [{"event": "permission.request", "event_tools": ["native:hermes:terminal"]}],
+                  "events": {"permission.request": {"budget_ms": 5000, "approval_timeout_ms": 60000}}}
+        with patch("tools.approval_context._get_approval_timeout", return_value=69):
+            self.assertFalse(valid_routes(routes, 0))
+        with patch("tools.approval_context._get_approval_timeout", return_value=70):
+            self.assertTrue(valid_routes(routes, 0))
+
+    def test_identical_native_waiters_reprompt_after_exact_once(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from queue import Queue
+        from threading import Event
+        from tools import approval, approval_gateway_wait as gateway
+
+        first_session = "native-overlap"
+        data = {"command": "printf approval", "description": "test", "pattern_keys": ["fixture"]}
+        deliveries, following = Queue(), Event()
+        original = gateway._await_coalesced_leader
+
+        def follow(*args):
+            following.set()
+            return original(*args)
+
+        with (patch.object(gateway, "_await_coalesced_leader", side_effect=follow),
+              patch.object(gateway._ctx, "_get_approval_timeout", return_value=5),
+              ThreadPoolExecutor(max_workers=2) as workers):
+            first = workers.submit(gateway._await_gateway_decision, first_session, deliveries.put, data)
+            first_id = deliveries.get(timeout=3)["request_id"]
+            second = workers.submit(gateway._await_gateway_decision, first_session, deliveries.put, data)
+            self.assertTrue(following.wait(3))
+            self.assertEqual(approval.resolve_gateway_approval("another", "once", request_id=first_id), 0)
+            self.assertEqual(approval.resolve_gateway_approval(first_session, "once", request_id=first_id), 1)
+            second_id = deliveries.get(timeout=3)["request_id"]
+            self.assertNotEqual(first_id, second_id)
+            self.assertEqual(approval.resolve_gateway_approval(first_session, "once", request_id=first_id), 0)
+            self.assertEqual(approval.resolve_gateway_approval(first_session, "deny", request_id=second_id), 1)
+            self.assertEqual([first.result(3)["choice"], second.result(3)["choice"]], ["once", "deny"])
+        self.assertIsNone(approval.get_pending_gateway_approval(first_session))
+
+    def test_sdk_registration_reserves_turn_stop_admission_and_sequential_hook_time(self):
+        from aw_hermes_plugin.aw_sdk_attach import SdkAttachment
+
+        async def attach():
+            return SdkAttachment(None, Mock(), "", "", "hermes", 3000)
+
+        with (patch("aw_hermes_plugin.aw_sdk_attach.load_descriptor",
+                    return_value={"endpoint": "/unused", "target": "hermes"}),
+              patch("hermes_cli.plugins._resolve_hook_callback_timeout", return_value=30) as timeout):
+            owner = asyncio.run(attach())
+            owner.turns_installed = lambda: True
+            self.assertEqual(owner.instance.callback_windows,
+                             {"tool.before": {"max_hook_budget_ms": 25000},
+                              "turn.stop": {"available_ms": 22000, "per_hook_overhead_ms": 5000}})
+            hook = {"event": "turn.stop", "budget_ms": 6000}
+            routes = {"hooks": [hook, hook]}
+            self.assertTrue(owner.callbacks_installed(routes))
+            hook["budget_ms"] += 1
+            self.assertFalse(owner.callbacks_installed(routes))
+            timeout.return_value = 0
+            self.assertEqual(asyncio.run(attach()).instance.callback_windows, {})
+            self.assertTrue(owner.callbacks_installed(routes))
+
+    def test_sdk_mixed_routes_keep_independent_pre_tool_and_shared_turn_budgets(self):
+        from aw_hermes_plugin.aw_sdk_attach import SdkAttachment
+
+        owner = SimpleNamespace(interactive=False, verify_hooks=Mock(), turns_installed=lambda: True, wait_ms=3000,
+                                instance=SimpleNamespace(capabilities={"events": ["tool.before", "turn.stop"]}))
+        before = {"event": "tool.before", "budget_ms": 25000}
+        stop = {"event": "turn.stop", "budget_ms": 1000}
+        routes = {"hooks": [before, before, stop]}
+        with patch("hermes_cli.plugins._resolve_hook_callback_timeout", return_value=30):
+            self.assertTrue(SdkAttachment.callbacks_installed(owner, routes))
+            before["budget_ms"] = 25001
+            self.assertFalse(SdkAttachment.callbacks_installed(owner, routes))
+            before["budget_ms"], stop["budget_ms"] = 25000, 17001
+            self.assertFalse(SdkAttachment.callbacks_installed(owner, routes))
+            stop["budget_ms"] = 17000
+            self.assertTrue(SdkAttachment.callbacks_installed(owner, routes))
 
     def test_sdk_release_failure_preserves_turn_and_retries_at_close(self):
         from aw_hermes_plugin import aw_sdk_attach

@@ -65,15 +65,13 @@ Startup restores discovery and pending or interrupted reconciliation from SQLite
 A same-boot daemon restart preserves Ready Bindings, their deployment receipts
 and terminal failures. Interrupted apply/delete operations follow the existing retry budget.
 
-The Rust `agent-sec-cli` exposes 12 Policy, Scope and Binding administration commands through
+The Rust `agent-sec-cli` exposes nine Policy, Scope and Binding administration commands through
 an explicit daemon socket. Its Cargo package and source directory remain `asc-cli`;
 the executable target is `agent-sec-cli`. See the [CLI reference](../../../docs/user-guide/en/agent-sec-core/policy-cli.md)
 and [lifecycle acceptance criteria](../docs/design/POLICY_SCOPE_BINDING_CONTRACT_zh.md#6-可执行验收).
 
 `agent-sec-cli inject-credential --builtin github` adds an unreleased root-only
-shortcut for fake generation and Policy/Scope creation from the packaged Cedar
-template. It leaves the template and existing manual commands unchanged, never
-enables the gateway, and returns only IDs, file paths and status. See the
+shortcut for publishing a credential Policy for the selected Agent type and owner UID. See the
 [credential injection reference](../../../docs/user-guide/en/agent-sec-core/policy-cli.md#built-in-credential-injection-unreleased-v2).
 
 The Rust CLI also provides local sandbox execution:
@@ -118,6 +116,25 @@ The current crates are:
 - `asc-pep-runtime`: command and path preparation, strict sandbox execution and
   installation-handshake supervision, plus upper-PEP authorization, approval and
   receipt handling for embedding applications.
+- `asc-landlock`: compile Cedar file rules and enforce them with Landlock
+  before the Linux `agent-sec-cli landlock` command starts the target.
+  The launcher probes the host ABI and selects the supported filesystem rights.
+  ABI 2 adds `REFER`, ABI 3 adds `TRUNCATE`, and ABI 5 adds device `IOCTL_DEV`.
+  Strict projection requires ABI 3 and rejects unenforceable file restrictions.
+  `--best-effort` also supports ABI 1–2 and reports the missing truncation control
+  and, on ABI 1, the restriction on cross-directory renames and hard links.
+  Both modes require complete installation of the selected kernel rules.
+  POSIX permissions and other LSMs govern metadata operations such as `chmod` and `chown`.
+
+  `agent-sec-cli landlock --check --policy policy.cedar -- PROGRAM` rehearses rule
+  installation and writes one JSON report to stdout without executing `PROGRAM`.
+  Check exits nonzero on rejection. `agent-sec-cli landlock --status-fd FD --policy policy.cedar -- PROGRAM`
+  emits the same versioned report on a separate inherited pipe that the caller
+  drains during launch. Each line is one JSON record. Read until EOF to receive
+  any subsequent exec failure. The target's exit status is passed through. In the
+  report, `projected` lists candidate allowances, `diagnostics` records Cedar
+  statement outcomes, and `installation` records whether the kernel installed
+  those rules. An `error.stage` identifies preparation, installation, or exec failure.
 - `asc-pdp-runtime`: OS request evaluation over a combined Cedar policy set, advice
   handling and five-state decisions within the requested permissions.
   PAP supplies revision-pinned Sandbox statement selections to the daemon.
@@ -153,7 +170,7 @@ The current crates are:
   atomic lifecycle writes, status CAS, durable write receipts and recovery scans.
   Tests use its `test-support` feature for isolated temporary on-disk databases.
 - `asc-daemon-protocol`: strict request/response contracts and an explicit
-  allowlist for 12 Policy, Scope, and Binding administration methods.
+  allowlist for nine Policy, Scope, and Binding administration methods.
 - `asc-daemon-handler`: inbound protocol adapter that decodes daemon requests,
   applies server-owned authorization, routes PAP methods, and projects protocol
   responses through the application port.
@@ -467,22 +484,19 @@ rejection path remain independent of PAP and its repository.
 
 ## PAP RPC contract
 
-The closed inventory has 12 methods: Policy create/update/get/list/delete; Scope
-create/get/list/delete/retry; Binding get/list. Scope update and Binding mutation
-methods return `unknown_method`. Scope requests no longer accept a revision.
-Success uses `{requestId,result}` and failure uses `{requestId,error}`. Results
-are `PreparedPolicy`, `PreparedScope`, `BindingView`, `{items,total}` lists, or
-`ScopeDeletion {scopeId,completed}` for deletion.
+The daemon exposes five Policy operations (create, update, get, list and delete)
+and two queries (get and list) each for Scopes and Bindings. Scope and Binding
+write methods return `unknown_method`. Success uses `{requestId,result}` and
+failure uses `{requestId,error}`.
 
 Exact inputs/results are frozen in `asc-daemon-protocol/tests/fixtures/pap-methods.json`.
-The stateful `pap-crud-e2e.json` fixture covers assignment admission, template
-changes, saved snapshots, queries and deletion. Rust CLI/UDS/bootstrap tests and
+The stateful `pap-crud-e2e.json` fixture covers Policy creation, updates, queries and deletion. Rust CLI/UDS/bootstrap tests and
 `tests/v2/e2e/test_policy_cli_e2e.py` exercise the public surface. Real procfs to
 PAP/runtime/Adapter component tests use a scripted Client.
 `tests/v2/e2e/test_policy_delivery_e2e.py` additionally runs real CLI and daemon
 processes through SQLite, discovery, the Adapter and the production Client to an
 HTTP mock at `127.0.0.1:7396`. It reuses the Binding/template and AgentSight wire
-fixtures, checks delivery of the Scope's saved revision after a template update,
+fixtures, checks automatic deployment of the published revision,
 then verifies remote deletion and local Scope/Binding cleanup. Run it in the root
 E2E environment with that port available; an existing token file is preserved,
 and only a token created by the test is removed. The existing
@@ -502,15 +516,11 @@ with SQLite storage. Policies retain a stable ID and only their current
 complete record. Changed content advances a never-reused revision; identical content
 is idempotent. Deletion retains the allocation head. Old revisions are not queryable.
 
-Scope creation receives `policyTemplates: [{policyId,policyRevision}]` and stores
-full server-resolved `policySnapshots`. The repository verifies all snapshots under
-the same transaction as Policy mutation. Concurrent update/deletion either follows successful
-admission or causes it to fail; it never substitutes a newer revision. Existing
-Scopes and future matching instances keep their saved snapshots after Policy changes.
-A Scope has no revision, and its selector/policies cannot be updated.
+The daemon derives Scopes from deployable Cedar statements and configured Agent
+types. Each Scope stores the admitted Policy snapshots. Source Policy updates
+and withdrawals drive reconciliation.
 
-Name/path selectors continuously match processes; PID selection pins its first
-observed instance. Cgroup assignment is unsupported. Discovery submits complete
+Discovery submits complete
 known instance sets to PAP, which deduplicates and writes real Binding intents.
 Unreadable processes remain selected; only confirmed exit or mismatch retires them.
 Each Binding contains one Policy snapshot plus Scope provenance and a process
@@ -528,12 +538,7 @@ Binding after confirmed cleanup also removes the Scope and its snapshots. A dele
 Scope with no Bindings is removed when discovery stops. Active Scopes remain when
 process exit leaves them without Bindings.
 
-`scope delete` returns `completed:false` while cleanup remains; `completed:true`
-means the Scope was removed. Repeating it does not reset retry budgets. Completed
-deletion succeeds even after restart; deleting an absent Scope also reports completion. Other Scopes
-and the source Policy are unaffected. `scope retry` resets only failed
-owned Bindings (`APPLY_FAILED`/`DELETE_FAILED`) to pending, preserving deployment
-responsibility. Queries remain successful even when status reports failure.
+The daemon retries recoverable deployment and cleanup failures. Scope and Binding queries remain available while cleanup is pending.
 
 Bindings start at internal `bindingRevision:1`. Scope/instance lifecycle drives
 `PENDING_APPLY` -> `APPLYING` -> `READY` and `PENDING_DELETE` -> `DELETING` -> removal.

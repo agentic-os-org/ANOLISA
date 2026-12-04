@@ -39,6 +39,16 @@ pub(super) fn run(options: Options) -> crate::cli::Result<crate::cli::Exit> {
             .iter()
             .any(|event| event.event == "input.submit");
         let profile = aw_adapter::deployment::profile(name, input_enabled)?;
+        if profile
+            .capabilities
+            .events
+            .values()
+            .flatten()
+            .any(|e| e == "ask")
+        {
+            aw_adapter::select(&profile.capabilities.adapter)?
+                .validate_approval_scope(&requirements)?;
+        }
         let required = profile.requires_service || requirements.iter().any(|event| event.required);
         let availability = if required {
             Availability::Required

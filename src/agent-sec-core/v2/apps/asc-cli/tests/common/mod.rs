@@ -79,63 +79,35 @@ pub fn args_for(request: &Value, directory: &Path, socket: &Path) -> Vec<OsStrin
         .map(Into::into)
         .collect();
     for (field, value) in request["params"].as_object().unwrap() {
-        match field.as_str() {
-            "template" => {
-                let path = directory.join("template with spaces.json");
-                std::fs::write(&path, serde_json::to_vec(value).unwrap()).unwrap();
-                args.extend([
-                    OsString::from("--language"),
-                    "json".into(),
-                    "--file".into(),
-                    path.into_os_string(),
-                ]);
-            }
-            "policyTemplates" => {
-                assert_eq!(value.as_array().unwrap().len(), 1);
-                args.extend([
-                    "--policy-id".into(),
-                    value[0]["policyId"].as_str().unwrap().into(),
-                    "--policy-revision".into(),
-                    value[0]["policyRevision"].to_string().into(),
-                ]);
-            }
-            "selector" => {
-                if value["kind"] == "process" {
-                    let matcher = &value["match"];
-                    let (flag, input) = if matcher["processName"].is_string() {
-                        ("--process-name", &matcher["processName"])
-                    } else {
-                        ("--executable", &matcher["executable"])
-                    };
-                    args.extend([flag.into(), input.as_str().unwrap().into()]);
-                    continue;
-                }
-                assert_eq!(value["kind"], "pid", "unsupported CLI selector: {value}");
-                args.extend(["--pid".into(), value["pid"].to_string().into()]);
-            }
-            _ => {
-                let option = match field.as_str() {
-                    "policyName" => "--name",
-                    "policyId" => "--policy-id",
-                    "policyRevision" => "--policy-revision",
-                    "scopeId" => "--scope-id",
-                    "scopeRevision" => "--scope-revision",
-                    "bindingId" => "--binding-id",
-                    "revision" => "--revision",
-                    "limit" => "--limit",
-                    "offset" => "--offset",
-                    "id" => match resource {
-                        "policy" => "--policy-id",
-                        "scope" => "--scope-id",
-                        _ => "--binding-id",
-                    },
-                    _ => panic!("unknown fixture field {field}"),
-                };
-                let value = value
-                    .as_str()
-                    .map_or_else(|| value.to_string(), str::to_owned);
-                args.extend([option.into(), value.into()]);
-            }
+        if field == "template" {
+            let path = directory.join("template with spaces.json");
+            std::fs::write(&path, serde_json::to_vec(value).unwrap()).unwrap();
+            args.extend([
+                OsString::from("--language"),
+                "json".into(),
+                "--file".into(),
+                path.into_os_string(),
+            ]);
+        } else {
+            let option = match field.as_str() {
+                "policyName" => "--name",
+                "policyId" => "--policy-id",
+                "scopeId" => "--scope-id",
+                "bindingId" => "--binding-id",
+                "revision" => "--revision",
+                "limit" => "--limit",
+                "offset" => "--offset",
+                "id" => match resource {
+                    "policy" => "--policy-id",
+                    "scope" => "--scope-id",
+                    _ => "--binding-id",
+                },
+                _ => panic!("unknown fixture field {field}"),
+            };
+            let value = value
+                .as_str()
+                .map_or_else(|| value.to_string(), str::to_owned);
+            args.extend([option.into(), value.into()]);
         }
     }
     args

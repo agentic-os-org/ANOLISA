@@ -104,6 +104,8 @@ pub struct CoreConfig {
 pub(crate) struct PublicHeadlessConfig {
     pub config: CoreConfig,
     pub allow_host_exec: bool,
+    pub mcp: McpConfig,
+    pub skill_system_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -989,7 +991,11 @@ impl CoreConfig {
         user_path: &Path,
         trusted_system_uid: u32,
     ) -> Result<PublicHeadlessConfig, String> {
-        let system = read_public_system_config(system_path, trusted_system_uid)?;
+        let system = read_public_config::<PublicSystemConfig>(
+            system_path,
+            "system config",
+            Some(trusted_system_uid),
+        )?;
         let allow_host_exec = system
             .as_ref()
             .and_then(|layer| layer.headless.as_ref())
@@ -1002,7 +1008,7 @@ impl CoreConfig {
             apply_user_layer(&mut system_snapshot, &system.config);
             config.system_ai = system_snapshot.ai;
         }
-        if let Some(user) = read_partial_config(user_path) {
+        if let Some(user) = read_public_config(user_path, "user config", None)? {
             apply_user_layer(&mut config, &user);
             let mut user_snapshot = CoreConfig::default();
             apply_user_layer(&mut user_snapshot, &user);
@@ -1011,12 +1017,15 @@ impl CoreConfig {
         }
         config.session.compaction.sanitize_ratios();
         config.apply_env_overrides();
+        let skill_system_paths = std::mem::take(&mut config.skills.system_paths);
         config.apply_bare_isolation();
-        config.mcp = McpConfig::default();
+        let mcp = std::mem::take(&mut config.mcp);
         config.agent.allowed_tools.clear();
         Ok(PublicHeadlessConfig {
             config,
             allow_host_exec,
+            mcp,
+            skill_system_paths,
         })
     }
 
@@ -1202,32 +1211,45 @@ impl CoreConfig {
     }
 }
 
-fn read_public_system_config(
+fn read_public_config<T: serde::de::DeserializeOwned>(
     path: &Path,
-    trusted_uid: u32,
-) -> Result<Option<PublicSystemConfig>, String> {
-    let metadata = match std::fs::metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(format!("cannot inspect system config: {error}")),
+    label: &str,
+    trusted_uid: Option<u32>,
+) -> Result<Option<T>, String> {
+    const MAX_PUBLIC_CONFIG_BYTES: u64 = 1024 * 1024;
+    let cannot_read = |error| format!("cannot read {label}: {error}");
+    let Some(file) = crate::paths::open_optional_regular_file(path).map_err(cannot_read)? else {
+        return Ok(None);
     };
-    if !metadata.is_file() {
-        return Err("system config is not a regular file".to_string());
-    }
     #[cfg(unix)]
-    {
+    if let Some(trusted_uid) = trusted_uid {
         use std::os::unix::fs::MetadataExt;
+        let metadata = file.metadata().map_err(cannot_read)?;
         if metadata.uid() != trusted_uid || metadata.mode() & 0o022 != 0 {
             return Err("system config ownership or permissions are unsafe".to_string());
         }
     }
     #[cfg(not(unix))]
     let _ = trusted_uid;
-    let content = std::fs::read_to_string(path)
-        .map_err(|error| format!("cannot read system config: {error}"))?;
-    toml::from_str::<PublicSystemConfig>(&content)
-        .map(Some)
-        .map_err(|error| format!("invalid system config: {error}"))
+    let bytes =
+        crate::paths::read_bounded_file(file, MAX_PUBLIC_CONFIG_BYTES).map_err(cannot_read)?;
+    let content = std::str::from_utf8(&bytes).map_err(|_| format!("invalid UTF-8 in {label}"))?;
+    toml::from_str(content).map(Some).map_err(|error| {
+        // The formatted TOML error can include the offending configuration text.
+        let prefix = error.span().and_then(|span| content.get(..span.start));
+        let Some(prefix) = prefix else {
+            return format!("invalid {label}");
+        };
+        let line = prefix.bytes().filter(|&byte| byte == b'\n').count() + 1;
+        let column = prefix
+            .rsplit('\n')
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .count()
+            + 1;
+        format!("invalid {label} at line {line}, column {column}")
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -1577,6 +1599,16 @@ mod tests {
         assert!(config.session.auto_persist);
         assert!(config.hooks.enabled);
         assert_eq!(config.hooks.enabled_override, None);
+    }
+
+    #[test]
+    fn public_config_parse_error_reports_location_without_source_text() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("config.toml");
+        std::fs::write(&path, "[ai]\napi_key = 'fixture-value' trailing\n").unwrap();
+
+        let error = read_public_config::<CoreConfig>(&path, "user config", None).unwrap_err();
+        assert_eq!(error, "invalid user config at line 2, column 27");
     }
 
     #[test]

@@ -1,3 +1,5 @@
+use std::ffi::OsString;
+
 use clap::{Parser, Subcommand};
 
 use crate::config::ApprovalMode;
@@ -60,6 +62,7 @@ pub(crate) enum PublicOutput {
     #[default]
     Text,
     Json,
+    Jsonl,
 }
 
 #[derive(clap::ValueEnum, Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -160,7 +163,7 @@ pub struct CliArgs {
     #[arg(long)]
     pub headless: bool,
 
-    /// Public headless result format.
+    /// Public headless output format.
     #[arg(long, value_enum)]
     pub output: Option<PublicOutput>,
 
@@ -172,9 +175,25 @@ pub struct CliArgs {
     #[arg(long, value_enum)]
     pub exec: Option<PublicExec>,
 
+    /// Retain bounded, truncated command output for this Headless task.
+    #[arg(long, requires = "exec")]
+    pub retain_command_output: bool,
+
+    /// Enable a configured MCP server for this public headless task. Repeat to enable more.
+    #[arg(long, value_name = "SERVER", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    pub mcp: Vec<String>,
+
+    /// Load a named Skill for this public headless task. Repeat to load more.
+    #[arg(long, value_name = "NAME", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    pub skill: Vec<String>,
+
     /// Public headless provider-generation limit.
-    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=50))]
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     pub max_turns: Option<u32>,
+
+    /// Public headless cumulative tool-call limit.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    pub max_tool_calls: Option<u32>,
 
     /// Public headless wall-clock limit in seconds or minutes.
     #[arg(long, value_name = "DURATION")]
@@ -294,12 +313,35 @@ pub struct CliArgs {
     pub prompt: Option<String>,
 }
 
+pub(crate) fn requests_public_jsonl(mut args: impl Iterator<Item = OsString>) -> bool {
+    if args.next().is_none_or(|arg| arg != "--headless")
+        || args
+            .next()
+            .is_none_or(|arg| arg != "--execution-profile=public-headless-v1")
+    {
+        return false;
+    }
+    let mut args = args.take_while(|arg| arg != "--").peekable();
+    while let Some(arg) = args.next() {
+        if arg == "--output=jsonl"
+            || (arg == "--output" && args.peek().is_some_and(|value| value == "jsonl"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 impl CliArgs {
     pub(crate) fn has_public_headless_options(&self) -> bool {
         self.output.is_some()
             || self.file_tools.is_some()
             || self.exec.is_some()
+            || self.retain_command_output
+            || !self.mcp.is_empty()
+            || !self.skill.is_empty()
             || self.max_turns.is_some()
+            || self.max_tool_calls.is_some()
             || self.timeout.is_some()
     }
 

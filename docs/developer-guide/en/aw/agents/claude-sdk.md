@@ -330,6 +330,61 @@ factory admits `input.submit` (when configured), `tool.before` with
 `replace_input` and `tool.after` with `replace_result`. The final tool-result
 security boundary uses the separate foreground entrypoint.
 
+With the `claude-resident-hooks` profile, a native Bash pre-tool
+check with `on_error: block` can fail after the Provider starts. If the Service records the failure
+and confirms cleanup and ownership, Bash does not run and the model receives
+one tool error. The same client can continue with Bash and managed MCP calls
+in relay or direct mode. A failure before the Provider starts, a malformed
+native pre-tool reply, or unconfirmed cleanup or ownership stops the client.
+
+## Single-use Bash approvals
+
+A cooperative Python worker can present one Bash decision at a time per call on
+the resident Messages relay. Install Claude Agent SDK 0.2.88 with its bundled
+CLI 2.1.161 and the core and Claude AW wheels. Start the worker in its own
+process group as described above. Compile the descriptor with
+`--profile claude-resident-approvals` and pass a host presenter to the factory.
+
+```python
+from aw_sdk.claude import ResidentClaude
+from claude_agent_sdk import ClaudeAgentOptions
+
+async def present(request, cancel_event):
+    # The application supplies this authenticated UI and withdraws it on cancellation.
+    return await application.confirm_once(request, cancel_event)
+
+worker = ResidentClaude.from_config(
+    config_file, target="claude", descriptor_file=descriptor_file,
+    on_approval_requested=present,
+)
+worker.listen()
+client = worker.create_client(ClaudeAgentOptions(
+    cwd=workspace, tools=["Bash"], setting_sources=[], permission_mode="default",
+))
+```
+
+Return `allow_once`, `reject_once` or `cancelled`. Display
+`toolCall.rawInputJson` verbatim with `toolCall.cwd` and scope the reply to
+the session and request ID. Enable `permission.request` to handle native
+`can_use_tool` prompts. For commands already allowed by native rules, configure
+a `tool.before` Provider that returns `ask`. The Service applies the event's
+`approval_timeout_ms`. A native permission denial still stops an approved pre-tool call.
+
+The profile accepts foreground native Bash with the default permission mode,
+the SDK hooks and a verified client working directory. The factory disables native
+background tasks and rejects `run_in_background: true` before presentation. It rejects competing
+hooks, additional tool configurations, overlapping Bash execution in one session,
+missing streamed argument text, lossy CLI numbers and a changed directory.
+Independent clients can await different answers concurrently. If an application
+supplies its own `can_use_tool`, its denial remains effective. Use the ordinary
+`claude-resident-hooks` profile for unattended workers. A policy requiring
+approval fails admission there.
+
+The pinned permission callback can adopt `updated_input` on prompted calls.
+Auto-allowed calls skip this callback, so this approval profile offers no
+post-permission replacement. Direct transport, managed CLI launch, TypeScript
+and MCP tool approvals are outside this profile.
+
 ## Check user text before submission
 
 Use [the Claude submission configuration](../../../../../src/aw/crates/aw-service/examples/aw.claude-submission.yaml)

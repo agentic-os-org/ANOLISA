@@ -54,7 +54,10 @@ def unscored_cells(evals, runs, seen_runs):
     manifests = set()
     for root in roots:
         manifests.update(
-            glob.glob(f"{root}/**/out/repeat-*/arm-*/selection.json", recursive=True)
+            glob.glob(
+                f"{glob.escape(root)}/**/out/repeat-*/arm-*/selection.json",
+                recursive=True,
+            )
         )
     for path in sorted(manifests):
         arm_dir = os.path.dirname(path)
@@ -110,7 +113,10 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
     out = []
     seen_runs = set()
     for path in sorted(
-        glob.glob(f"{evals}/**/repeat-*-arm-*/evaluate/*.json", recursive=True)
+        glob.glob(
+            f"{glob.escape(evals)}/**/repeat-*-arm-*/evaluate/*.json",
+            recursive=True,
+        )
     ):
         if f"{os.sep}logs{os.sep}" in path:
             continue
@@ -326,7 +332,7 @@ def main():
             for iid, n in fail_counter.most_common(20)
         ],
     }
-    os.makedirs(os.path.dirname(args.out), exist_ok=True)
+    os.makedirs(os.path.dirname(args.out) or os.curdir, exist_ok=True)
     with open(args.out, "w") as fh:
         fh.write(json.dumps(doc, indent=2) + "\n")
     print(f"wrote {args.out}")

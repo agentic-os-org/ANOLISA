@@ -51,7 +51,7 @@ class StreamLifetimes:
             self.deadline.get() or asyncio.get_running_loop().time() + _CLEANUP_TIMEOUT
         )
 
-    def retain(self, job, *, stream=False):
+    def retain(self, job, *, stream=False, consume_error=True):
         """Keep the mapping and Task alive until the stream has finished."""
         self.check_process()
         retained = self.stream_tasks if stream else self.jobs
@@ -62,7 +62,7 @@ class StreamLifetimes:
             retained.add(job)
 
         def finished(done):
-            if not done.cancelled():
+            if consume_error and not done.cancelled():
                 done.exception()
             with self.lock:
                 retained.discard(done)
@@ -173,8 +173,11 @@ class StreamLifetimes:
 
 
 class _Steps:
-    def __init__(self, stream, carrier, slot, *, track=False, context=None):
+    def __init__(
+        self, stream, carrier, slot, *, track=False, context=None, enter=nullcontext
+    ):
         self.stream, self.carrier, self.slot = stream, carrier, slot
+        self.enter = enter
         self.tracked = track
         self.owners = carrier._streams.owners.get() if track else ()
         # A generator may create ContextVar tokens across a yield. Resume it in
@@ -214,7 +217,7 @@ class GeneratorSteps(_Steps, Generator):
             raise StopIteration
         self.check_pull()
         try:
-            with self.carrier._scope(self.slot):
+            with self.enter(), self.carrier._scope(self.slot):
                 return self.invoke(name, *args)
         except StopIteration:
             self.discard()
@@ -231,7 +234,7 @@ class GeneratorSteps(_Steps, Generator):
 
     def close(self):
         if not self.closed:
-            with self.carrier._scope(self.slot):
+            with self.enter(), self.carrier._scope(self.slot):
                 result = self.invoke("close")
             self.discard()
             return result
@@ -245,7 +248,9 @@ class AsyncGeneratorSteps(_Steps, AsyncGenerator):
         super().__init__(stream, carrier, slot, **options)
 
         def advance(name, args):
-            return carrier._await_in(slot, None, lambda: getattr(stream, name)(*args))
+            return carrier._await_in(
+                slot, None, nullcontext, lambda: getattr(stream, name)(*args)
+            )
 
         self.driver = StreamTask(
             carrier._streams,

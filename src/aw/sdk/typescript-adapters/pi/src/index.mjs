@@ -10,6 +10,8 @@ import {
 } from "../../../../crates/aw-adapter/native/pi/entrypoint.mjs";
 import { runWorker } from "../../../../crates/aw-adapter/native/pi/resident.mjs";
 import {
+  approvalRelease,
+  piApprovalProfile,
   piProfile,
   strictOutputRelease,
   workerBinding,
@@ -25,6 +27,7 @@ export async function runPiWorker({
   executable = "aw",
   attachTimeoutMs = 5000,
   automatic = false,
+  onApprovalRequested,
 }) {
   if (
     typeof application !== "string" ||
@@ -48,10 +51,14 @@ export async function runPiWorker({
     descriptorFile,
     target,
     executable,
-    profile: piProfile,
+    profile: onApprovalRequested ? piApprovalProfile : piProfile,
     requiresService: true,
   });
   const installed = packages(application);
+  if (onApprovalRequested !== undefined &&
+      (typeof onApprovalRequested !== "function" || !approvalRelease(installed)))
+    throw new AwError("pi_approval_profile_unavailable");
+  if (onApprovalRequested) await import("../../../../crates/aw-adapter/native/pi/responses.mjs");
   const strictOutput = strictOutputRelease(installed);
   const { worker, sdk, core } = await loadWorker(
     application,
@@ -62,6 +69,7 @@ export async function runPiWorker({
   const binding = workerBinding({
     worker,
     inputEnabled: configured.inputEnabled,
+    interactive: Boolean(onApprovalRequested),
     strictOutput,
   });
   const instance = new Instance({
@@ -69,6 +77,7 @@ export async function runPiWorker({
     target: configured.target,
     availability: configured.availability,
     capabilities: binding.capabilities,
+    onApprovalRequested,
     // Give Task release and event cleanup the same bound as the native bridge.
     timeoutMs: 6000,
     reconnectMs: 100,

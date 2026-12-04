@@ -1,9 +1,9 @@
 """Attribute trusted Python tool execution to AW sessions on Linux (TID ABI v1)."""
 
 import asyncio
-from collections.abc import AsyncGenerator, Generator
+from collections.abc import AsyncGenerator, AsyncIterator, Generator, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 import ctypes
 import errno
@@ -32,6 +32,7 @@ from aw_sdk._tid_map import (
     store,
 )
 from aw_sdk._tid_streams import AsyncGeneratorSteps, GeneratorSteps, StreamLifetimes
+from aw_sdk.client import Task
 from aw_sdk.transport import AwError
 
 __all__ = [
@@ -58,11 +59,11 @@ class SessionSlotResolver:
         with self._lock, os.fdopen(
             open_private(self.path, os.O_RDONLY), "rb"
         ) as source:
-            info = os.fstat(source.fileno())
-            stamp = (info.st_dev, info.st_ino, info.st_ctime_ns)
-            if stamp != self._snapshot or session_id not in self._rows:
+            # Rapid atomic replacements can reuse both an inode and its ctime.
+            snapshot = source.read()
+            if snapshot != self._snapshot:
                 try:
-                    registry = json.load(source)
+                    registry = json.loads(snapshot)
                     if registry["version"] != "aw-sec-session-registry/v1alpha1":
                         raise ValueError()
                     rows = {}
@@ -77,13 +78,14 @@ class SessionSlotResolver:
                             or not 0 < slot < limit
                             or slot in used
                             or type(row["active"]) is not bool
+                            or type(row.get("pending", False)) is not bool
                         ):
                             raise ValueError()
                         used.add(slot)
                         rows[key] = row
                 except (KeyError, AttributeError, TypeError, ValueError) as error:
                     raise AwError("invalid_session_registry") from error
-                self._rows, self._snapshot = rows, stamp
+                self._rows, self._snapshot = rows, snapshot
             return self._rows.get(session_id)
 
     def has_binding(
@@ -126,7 +128,7 @@ class SessionSlotResolver:
         cwd: str | None = None,
     ) -> int:
         row = self._row(session_id)
-        if not row or not row["active"]:
+        if not row or not row["active"] or row.get("pending"):
             raise AwError("tid_carrier_session_unbound")
         for field, expected in (
             ("cwd", cwd),
@@ -228,6 +230,69 @@ class TidCarrier:
         """Bind the calling context for one admitted request."""
         return self.bind_request(session_id)()
 
+    def _tool_request(self, task: Task, session_id: str, session_epoch: str):
+        self._check()
+        if not isinstance(task, Task) or not task._active_scope():
+            raise AwError("tid_carrier_session_unacknowledged")
+        identity = dict(
+            cwd=task.cwd,
+            adapter=task.instance.capabilities.get("adapter"),
+            binding_id=task.instance.target,
+            instance_id=task.binding.get("instance_id"),
+            session_epoch=session_epoch,
+        )
+        if any(not isinstance(v, str) or not v.strip() for v in (session_id, *identity.values())):
+            raise AwError("tid_carrier_binding_mismatch")
+        try:
+            bound = self.bind_request(session_id, **identity)
+        except FileNotFoundError as error:
+            raise AwError("tid_carrier_session_unbound") from error
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            self.install_executor()
+        return bound()
+
+    def run_tool(
+        self, task: Task, session_id: str, session_epoch: str, function: Callable,
+        /, *args: Any, **kwargs: Any,
+    ) -> Any:
+        """Run one eager tool on the Scope that registered the session.
+
+        Await an async function's result. Admission runs when execution begins.
+        Keep the Scope and carrier open through completion of all tool work.
+        An active registry row proves identity only, not kernel policy readiness.
+        """
+        call = function if inspect.isroutine(function) else getattr(function, "__call__", None)
+        if not callable(function) or any(
+            inspect.isgeneratorfunction(fn) or inspect.isasyncgenfunction(fn)
+            for fn in (function, call)
+        ):
+            raise AwError("tid_carrier_unsupported_tool")
+
+        def eager(result):
+            if inspect.isawaitable(result) or isinstance(result, (Iterator, AsyncIterator)):
+                if inspect.iscoroutine(result):
+                    result.close()
+                raise AwError("tid_carrier_unsupported_tool")
+            return result
+
+        if inspect.iscoroutinefunction(function) or inspect.iscoroutinefunction(call):
+
+            async def run():
+                with self._tool_request(task, session_id, session_epoch):
+                    slot = self._session()
+                    result = await self._await(slot, function, *args, **kwargs)
+                    with self._scope(slot):
+                        return eager(result)
+
+            return run()
+
+        with self._tool_request(task, session_id, session_epoch), self._scope(self._session()):
+            return eager(function(*args, **kwargs))
+
     def _register(self) -> int:
         tid = threading.get_native_id()
         index = tid % SLOTS
@@ -293,10 +358,10 @@ class TidCarrier:
         return slot
 
     def _await(self, slot, invoke, /, *args, **kwargs):
-        return self._await_in(slot, None, invoke, *args, **kwargs)
+        return self._await_in(slot, None, nullcontext, invoke, *args, **kwargs)
 
     @coroutine
-    def _await_in(self, slot, context, invoke, /, *args, **kwargs):
+    def _await_in(self, slot, context, enter, invoke, /, *args, **kwargs):
         # Python's await protocol also accepts a plain iterator from __await__.
         # Enter that method, including any synchronous setup, inside a tool step.
         def drive():
@@ -304,7 +369,11 @@ class TidCarrier:
             iterator = value if inspect.isgenerator(value) else value.__await__()
             return (yield from iterator)
 
-        return (yield from GeneratorSteps(drive(), self, slot, context=context))
+        return (
+            yield from GeneratorSteps(
+                drive(), self, slot, context=context, enter=enter
+            )
+        )
 
     def _async_generator(self, factory):
         async def stream_steps(*args, **kwargs):
@@ -414,11 +483,80 @@ class TidCarrier:
         """Propagate actual tool submissions on the current asyncio loop."""
         self._check()
         loop = asyncio.get_running_loop()
-        if loop in self._loops:
-            return
         original = loop.run_in_executor
-        if getattr(original, "_aw_tid_carrier", None) is not None:
-            raise AwError("tid_carrier_executor_in_use")
+        prior_factory = loop.get_task_factory()
+        for hook in (original, prior_factory):
+            owner = getattr(hook, "_aw_tid_carrier", None)
+            if owner is not None and owner is not self:
+                raise AwError("tid_carrier_executor_in_use")
+        if loop in self._loops:
+            _, submit, _, factory = self._loops[loop]
+            if original is not submit or prior_factory is not factory:
+                raise AwError("tid_carrier_executor_in_use")
+            return
+
+        @contextmanager
+        def bound(slot, owners):
+            token = self._request.set(slot)
+            try:
+                with self._streams.activate(owners):
+                    yield
+            finally:
+                self._request.reset(token)
+
+        def create(target_loop, coro, kwargs):
+            if prior_factory is not None:
+                return prior_factory(target_loop, coro, **kwargs)
+            return asyncio.Task(coro, loop=target_loop, **kwargs)
+
+        def task_factory(target_loop, coro, **kwargs):
+            slot = getattr(self._local, "slot", 0)
+            if not slot:
+                return create(target_loop, coro, kwargs)
+            if not asyncio.iscoroutine(coro):
+                with self._scope(0):
+                    return create(target_loop, coro, kwargs)
+
+            owners = self._streams.owners.get()
+            started = False
+
+            def step():
+                return bound(slot, owners)
+
+            async def child():
+                nonlocal started
+                started = True
+                result = await self._await_in(slot, None, step, lambda: coro)
+                # A Task returns its coroutine's value after exactly one await.
+                if inspect.isawaitable(result):
+                    return result
+                with step():
+                    return self._result(result, slot)
+
+            def close_unstarted(_task=None):
+                # Cancellation before the first step leaves the input untouched.
+                # Its close can run a finalizer if the caller primed it.
+                if not started:
+                    with step(), self._scope(slot):
+                        wrapped.close()
+                        close = getattr(coro, "close", None)
+                        if callable(close):
+                            close()
+
+            wrapped = child()
+            try:
+                self._streams.check()
+                with self._scope(0):
+                    task = create(target_loop, wrapped, kwargs)
+            except BaseException:
+                close_unstarted()
+                raise
+            if task.done():
+                close_unstarted()
+            else:
+                task.add_done_callback(close_unstarted)
+            self._streams.retain(task, consume_error=False)
+            return task
 
         def submit(executor, function, *args):
             slot = getattr(self._local, "slot", 0)
@@ -431,24 +569,21 @@ class TidCarrier:
             owners = self._streams.owners.get()
 
             def worker():
-                token = self._request.set(slot)
-                try:
-                    with self._streams.activate(owners), self._scope(slot):
-                        self._streams.check()
-                        return function(*args)
-                finally:
-                    self._request.reset(token)
+                with bound(slot, owners), self._scope(slot):
+                    self._streams.check()
+                    return function(*args)
 
             # Pool threads may be created lazily here. Start them as Harness;
             # only the submitted job belongs to this session.
             with self._scope(0):
                 return original(executor, worker)
 
-        submit._aw_tid_carrier = self
+        task_factory._aw_tid_carrier = submit._aw_tid_carrier = self
         with self._lock:
             self._check()
-            self._loops[loop] = (original, submit)
+            loop.set_task_factory(task_factory)
             loop.run_in_executor = submit
+            self._loops[loop] = (original, submit, prior_factory, task_factory)
 
     def close(self) -> None:
         if os.getpid() != self._tgid:
@@ -458,9 +593,11 @@ class TidCarrier:
                 return
             if self._active or self._streams.jobs or self._streams.stream_tasks:
                 raise AwError("tid_carrier_busy")
-            for loop, (original, installed) in self._loops.items():
-                if loop.run_in_executor is installed:
+            for loop, (original, submit, prior_factory, factory) in self._loops.items():
+                if loop.run_in_executor is submit:
                     loop.run_in_executor = original
+                if loop.get_task_factory() is factory:
+                    loop.set_task_factory(prior_factory)
             self._loops.clear()
             for index in self._threads:
                 store(self._base + index * STRIDE, 0, 3)

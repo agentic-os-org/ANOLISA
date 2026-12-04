@@ -5,6 +5,8 @@ import os
 from pathlib import Path
 
 import pytest
+
+# isort: split
 from agent_sec_cli.security_events.sqlite_maintenance import (
     run_sqlite_maintenance_if_due,
 )
@@ -106,6 +108,29 @@ def test_sqlite_maintenance_treats_invalid_marker_as_due(tmp_path: Path) -> None
 
     assert calls == ["run"]
     assert float(marker_path.read_text(encoding="utf-8").strip()) == 100.0
+
+
+@pytest.mark.parametrize("marker", ["NaN", "nan", "inf", "-inf", "infinity"])
+def test_sqlite_maintenance_recovers_nonfinite_marker(
+    tmp_path: Path, marker: str
+) -> None:
+    db_path = tmp_path / "events.db"
+    marker_path = Path(f"{db_path}.maintenance")
+    marker_path.write_text(marker, encoding="utf-8")
+    calls: list[str] = []
+
+    def maintenance() -> None:
+        calls.append("run")
+
+    assert run_sqlite_maintenance_if_due(
+        db_path, maintenance, interval_seconds=10, now=100.0
+    )
+    assert calls == ["run"]
+    assert float(marker_path.read_text(encoding="utf-8")) == 100.0
+    assert not run_sqlite_maintenance_if_due(
+        db_path, maintenance, interval_seconds=10, now=109.0
+    )
+    assert calls == ["run"]
 
 
 def test_sqlite_maintenance_cleans_up_temp_marker_on_failure(tmp_path: Path) -> None:

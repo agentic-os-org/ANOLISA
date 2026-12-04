@@ -157,7 +157,7 @@ def test_zero_baseline_verdict_uses_direction(key: str, opt: float, expected: st
 def test_ci_artifact_contract() -> None:
     from check_resource_limits import EXPECTED_SETTINGS
 
-    workflow = (REPO / ".github/workflows/ci.yaml").read_text(encoding="utf-8")
+    workflow = (REPO / ".github/workflows/ci-agentsight.yaml").read_text(encoding="utf-8")
     assert "run/metrics-report.html" in workflow
     assert "Warn on missing resource HTML report" in workflow
     assert "::warning::resource HTML report missing" in workflow
@@ -171,9 +171,7 @@ def test_ci_artifact_contract() -> None:
         "${{ github.run_id }}-${{ github.run_attempt }}" in workflow
     )
     assert 'echo "RESOURCE_OUTPUT=$RUNNER_TEMP' not in workflow
-    resource_job = workflow.split("test-agentsight-resource:", 1)[1].split(
-        "\n  test-tokenless:", 1
-    )[0]
+    resource_job = workflow.split("  test-agentsight-resource:\n", 1)[1]
     assert "group: ${{ github.repository }}-agentsight-resource-kernel66" in resource_job
     assert "cancel-in-progress: false" in resource_job
     assert f"--duration {EXPECTED_SETTINGS['duration']}" in resource_job

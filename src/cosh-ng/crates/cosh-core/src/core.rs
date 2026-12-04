@@ -40,7 +40,7 @@ use crate::truncator::OutputTruncator;
 use self::tool_execution::{
     hash_bytes, hash_json, invalid_arguments_exhausted_error, invalid_arguments_message,
     json_shape, parse_in_band_question, parse_tool_arguments, InBandQuestion,
-    InvalidArgumentStreak, MAX_INVALID_ARGUMENT_ATTEMPTS,
+    InvalidArgumentStreak, IN_BAND_MARKER, MAX_INVALID_ARGUMENT_ATTEMPTS,
 };
 
 mod extensions;
@@ -97,7 +97,6 @@ pub struct CoshCore {
     public: Option<PublicHeadlessRuntime>,
     request_counter: AtomicU32,
     truncator: OutputTruncator,
-    loop_detector: LoopDetector,
     /// Control capabilities the attached client declared at `initialize`.
     ///
     /// Defaults to "no capabilities" (headless or legacy clients), which
@@ -180,6 +179,10 @@ impl CoshCore {
         self.public
             .as_ref()
             .and_then(PublicHeadlessRuntime::terminal_code)
+    }
+
+    pub(crate) fn is_public_headless(&self) -> bool {
+        self.execution_profile.is_public_headless()
     }
 
     pub(crate) fn public_cleanup_failed(&self) -> bool {
@@ -365,12 +368,16 @@ impl CoshCore {
 
     fn build_system_prompt(&self, skill_summaries: &[(String, String)]) -> String {
         if self.execution_profile.is_public_headless() {
-            ContextBuilder::build_system_prompt_without_context(
+            let mut prompt = ContextBuilder::build_system_prompt_without_context(
                 &self.cwd(),
                 &self.tool_names(),
                 self.config.agent.approval_mode.label(),
                 self.config.ai.output_language.as_deref(),
-            )
+            );
+            if let Some(public) = &self.public {
+                public.append_skill_context(&mut prompt);
+            }
+            prompt
         } else {
             ContextBuilder::build_system_prompt_with_extensions(
                 &self.cwd(),
@@ -413,6 +420,12 @@ impl CoshCore {
     }
 
     fn classify_tool_grant(&self, tool_name: &str, params: &serde_json::Value) -> Outcome {
+        if self.execution_profile.is_public_headless()
+            && self.compaction.task_results_enabled()
+            && tool_name == crate::compaction::READ_TOOL_RESULT
+        {
+            return Outcome::Allow;
+        }
         let tool = match self.tools.get(tool_name) {
             Some(t) => t,
             None => return Outcome::Deny,
@@ -422,6 +435,14 @@ impl CoshCore {
             return match tool.kind() {
                 ToolKind::ReadOnly | ToolKind::FileEdit => Outcome::Allow,
                 ToolKind::ShellExec if tool_name == "run_command" => Outcome::Allow,
+                ToolKind::Mcp
+                    if self
+                        .public
+                        .as_ref()
+                        .is_some_and(|public| public.mcp_enabled) =>
+                {
+                    Outcome::Allow
+                }
                 _ => Outcome::RequireApproval,
             };
         }
@@ -674,7 +695,10 @@ impl CoshCore {
                 .push(Message::system(&format!("[Hook context] {ctx}")));
         }
 
-        let tool_decls = self.tools.declarations();
+        let mut tool_decls = self.tools.declarations();
+        if self.compaction.task_results_enabled() {
+            tool_decls.push(crate::compaction::read_tool_result_declaration());
+        }
         let skill_summaries = self.tools.skill_summaries().await;
         // One resolver drives both sides of the output accounting: the cap this
         // request may spend and the `O` the compaction budget reserves for it.
@@ -684,6 +708,7 @@ impl CoshCore {
             &self.config.session.compaction,
             self.config.agent.session_token_limit,
             &self.model,
+            Some(self.provider.as_ref()),
         );
         let generate_config = GenerateConfig {
             model: self.model.clone(),
@@ -711,6 +736,7 @@ impl CoshCore {
         // tool call on the *next* turn, so a per-turn counter would never see two
         // attempts in a row.
         let mut invalid_arguments = InvalidArgumentStreak::default();
+        let mut loop_detector = LoopDetector::new();
 
         for _turn in 0..max_turns {
             self.admit_auth_generation()?;
@@ -885,6 +911,7 @@ impl CoshCore {
             };
 
             let mut text_buf = String::new();
+            let mut streamed_text_bytes = 0;
             let mut tool_calls: Vec<PendingToolCall> = Vec::new();
             let mut usage_info: Option<(u32, u32, u32)> = None;
             let mut block_index: u32 = 0;
@@ -900,6 +927,7 @@ impl CoshCore {
                 self.tools.supports_ask_user_question() && !self.execution_profile.is_brokered();
 
             let mut stream_started = false;
+            let mut progress_error = None;
 
             while let Some(event) =
                 provider_access::drive(trial_access.as_ref(), stream.next(), reader, writer).await
@@ -949,8 +977,20 @@ impl CoshCore {
                             text_block_started = true;
                         }
                         text_buf.push_str(&delta);
+                        if let Err(code) = self
+                            .emit_public_text(
+                                &text_buf,
+                                &mut streamed_text_bytes,
+                                false,
+                                tool_calls.is_empty(),
+                            )
+                            .await
+                        {
+                            progress_error = Some(code);
+                            break;
+                        }
                         if !suppress_stream_text && !tool_call_seen {
-                            if in_band_questions_enabled && text_buf.contains("COSH_QUESTION:") {
+                            if in_band_questions_enabled && text_buf.contains(IN_BAND_MARKER) {
                                 suppress_stream_text = true;
                             } else {
                                 self.emit(
@@ -1030,6 +1070,18 @@ impl CoshCore {
                         self.metrics.tokens_cached += cached_tokens as u64;
                     }
                     GenerateEvent::MessageEnd => {
+                        if let Err(code) = self
+                            .emit_public_text(
+                                &text_buf,
+                                &mut streamed_text_bytes,
+                                true,
+                                tool_calls.is_empty(),
+                            )
+                            .await
+                        {
+                            progress_error = Some(code);
+                            break;
+                        }
                         self.metrics.api_latency_ms += api_start.elapsed().as_millis() as u64;
                         message_end_seen = true;
                         break;
@@ -1089,6 +1141,19 @@ impl CoshCore {
                 }
             }
             drop(stream);
+            if let Some(code) = progress_error {
+                self.audit.record_provider_terminal(
+                    provider_scope,
+                    &resolved_provider.provider_type,
+                    &provider_data,
+                    AuditOutcomeStatus::Failed,
+                    code,
+                    api_start.elapsed().as_millis() as u64,
+                );
+                self.audit
+                    .record_turn_terminal(turn_scope, AuditOutcomeStatus::Failed, Some(code));
+                return Err(code.to_string());
+            }
             if !message_end_seen {
                 self.audit.record_provider_terminal(
                     provider_scope,
@@ -1170,7 +1235,7 @@ impl CoshCore {
             }
             let emit_visible_text = tool_calls.is_empty()
                 && !text_buf.is_empty()
-                && !(in_band_questions_enabled && text_buf.contains("COSH_QUESTION:"));
+                && !(in_band_questions_enabled && text_buf.contains(IN_BAND_MARKER));
             let _ = block_index;
             self.emit(writer, &OutputMessage::stream_message_stop());
 
@@ -1332,7 +1397,7 @@ impl CoshCore {
             // this batch is fully answered.
             let mut fatal_turn: Option<FatalTurn> = None;
 
-            let mut loop_warnings = 0;
+            let mut loop_detected = false;
 
             for tc in &tool_calls {
                 provider_access::drive(
@@ -1372,9 +1437,12 @@ impl CoshCore {
                 }
 
                 if let Some(public) = &mut self.public {
-                    if public.tool_calls >= 30 {
+                    if public.tool_calls >= public.max_tool_calls {
                         fatal_turn = Some(FatalTurn::new(
-                            "agent exceeded the 30-call task tool budget".to_string(),
+                            format!(
+                                "agent exceeded the {}-call task tool budget",
+                                public.max_tool_calls
+                            ),
                             "max_tool_calls",
                         ));
                         self.skip_unexecuted_tool_call(
@@ -1409,6 +1477,7 @@ impl CoshCore {
                 if tc.name == ask_user_question::TOOL_NAME
                     && self.tools.supports_ask_user_question()
                 {
+                    loop_detector.clear();
                     let dispatched = self
                         .dispatch_ask_user_tool_call(
                             tool_scope,
@@ -1454,9 +1523,11 @@ impl CoshCore {
                 let params = match parsed_params {
                     Ok(params) => {
                         invalid_arguments.clear();
+                        loop_detected |= loop_detector.record_action(&tc.name, &params);
                         params
                     }
                     Err(parse_error) => {
+                        loop_detector.clear();
                         // Executing a tool with `null` parameters used to look like
                         // a call with every field absent; fail the call instead so
                         // the model can re-issue it.
@@ -1654,10 +1725,18 @@ impl CoshCore {
                     Outcome::Allow => {
                         self.audit
                             .record_tool_execution_started(tool_scope, &tc.name, &tool_data)?;
-                        let result = self.execute_tool(&tc.name, params, &ctx).await;
-                        self.emit_provider_native_tool_result(writer, &tc.id, &result);
-                        tool_result_already_emitted = true;
-                        result
+                        match self.emit_public_tool(&tc.name, None).await {
+                            Ok(()) => {
+                                let result = self.execute_tool(&tc.name, params, &ctx).await;
+                                self.emit_provider_native_tool_result(writer, &tc.id, &result);
+                                tool_result_already_emitted = true;
+                                result
+                            }
+                            Err(code) => {
+                                fatal_turn = Some(FatalTurn::new(code.to_string(), code));
+                                ToolResult::error("public progress could not be delivered")
+                            }
+                        }
                     }
                     Outcome::RequireApproval => {
                         let hook_requires_approval =
@@ -2064,19 +2143,28 @@ impl CoshCore {
                     tool_start.elapsed().as_millis() as u64,
                     result.output.len() as u64,
                 );
+                if outcome == Outcome::Allow {
+                    self.compaction.record_task_result(
+                        self.messages.len(),
+                        &tc.name,
+                        &params_for_post_hook,
+                    );
+                }
                 self.messages.push(Message::tool_result(
                     &tc.id,
                     &result.output,
                     result.is_error,
                 ));
-
-                if self.loop_detector.record_action(&tc.name, &tc.arguments) {
-                    loop_warnings += 1;
+                if outcome == Outcome::Allow && fatal_turn.is_none() {
+                    if let Err(code) = self.emit_public_tool(&tc.name, Some(result.is_error)).await
+                    {
+                        fatal_turn = Some(FatalTurn::new(code.to_string(), code));
+                    }
                 }
             }
 
             // The tool results must stay together for history compaction.
-            for _ in 0..loop_warnings {
+            if loop_detected {
                 self.messages
                     .push(Message::system(LoopDetector::loop_warning()));
             }
@@ -2167,6 +2255,14 @@ impl CoshCore {
         params: serde_json::Value,
         ctx: &ToolContext,
     ) -> ToolResult {
+        if self.execution_profile.is_public_headless()
+            && name == crate::compaction::READ_TOOL_RESULT
+        {
+            return self
+                .compaction
+                .read_task_result(&self.messages, &params)
+                .await;
+        }
         let is_workspace_write = self.execution_profile.writes_workspace()
             && name == "write_file"
             && self.tools.get(name).map(|tool| tool.kind()) == Some(ToolKind::FileEdit);
@@ -2175,22 +2271,61 @@ impl CoshCore {
                 "tool {name} cannot execute inside cosh-core under the gateway brokered profile"
             ));
         }
-        let result = match self.tools.get(name) {
-            Some(tool) => match tool.invoke(params, ctx).await {
-                Ok(r) => r,
-                Err(error) => {
-                    if let Some(public) = &mut self.public {
-                        if public.cleanup_failed() {
-                            public.terminal = Some(PublicTerminalReason::CleanupFailed);
-                        }
-                    }
-                    return ToolResult::error(error);
-                }
-            },
+        let mut command_capture = None;
+        let invoked = match self.tools.get(name) {
+            Some(_)
+                if name == "run_command"
+                    && self
+                        .public
+                        .as_ref()
+                        .is_some_and(|public| public.retain_command_output) =>
+            {
+                crate::tool::shell::run_public_command(params, ctx, true)
+                    .await
+                    .map(|output| {
+                        command_capture =
+                            Some((output.complete, output.exit_code, output.filtered));
+                        output.result
+                    })
+            }
+            Some(tool) => tool.invoke(params, ctx).await,
             None => return ToolResult::error(format!("Unknown tool: {name}")),
         };
+        let result = match invoked {
+            Ok(result) => result,
+            Err(error) => {
+                if let Some(public) = &mut self.public {
+                    if public.cleanup_failed() {
+                        public.terminal = Some(PublicTerminalReason::CleanupFailed);
+                    }
+                }
+                ToolResult::error(error)
+            }
+        };
 
-        let (output, _truncated) = self.truncator.truncate(&result.output);
+        let (mut output, truncated) = self.truncator.truncate(&result.output);
+        if let Some((complete, exit_code, filtered)) = command_capture.filter(|_| truncated) {
+            use std::fmt::Write as _;
+            let _ = write!(output, "\n[exit code: {}]", exit_code.unwrap_or(-1));
+            let retained = if complete {
+                self.compaction
+                    .retain_filtered_task_result(result.output)
+                    .await
+            } else {
+                Err("command output was not captured completely")
+            };
+            match retained {
+                Ok(id) => {
+                    let _ = write!(output, "\n[Retained output result_id: {id}. Use read_tool_result with tail=true for the end.]");
+                    if filtered {
+                        output.push_str("\n[Retained output contains redacted text]");
+                    }
+                }
+                Err(reason) => {
+                    let _ = write!(output, "\n[Command output not retained: {reason}]");
+                }
+            }
+        }
         ToolResult {
             output,
             is_error: result.is_error,

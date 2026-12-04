@@ -163,7 +163,11 @@ impl Runtime {
         if !(lifecycle
             || matches!(
                 event,
-                "input.submit" | "tool.before" | "tool.after" | "security.violation"
+                "permission.request"
+                    | "input.submit"
+                    | "tool.before"
+                    | "tool.after"
+                    | "security.violation"
             ))
             || session.is_empty()
             || call.is_empty()
@@ -377,6 +381,7 @@ impl Runtime {
 
     pub(super) fn open_hook(
         self: &Arc<Self>,
+        peer: Option<&super::process::Process>,
         instance_id: String,
         mut value: Value,
         native_input: Vec<u8>,
@@ -405,7 +410,7 @@ impl Runtime {
                 .and_then(Option::as_ref)
                 .filter(|instance| !instance.closing)
                 .ok_or_else(|| rejected("unknown_instance"))?;
-            self.event_execution(instance, &instance_id, &value)?;
+            self.event_execution(instance, &instance_id, &value, peer)?;
             if lifecycle {
                 super::lifecycle::verify(instance, &instance_id, &value, &native_input)?;
             }
@@ -556,8 +561,7 @@ impl Runtime {
         let handle = self.open(
             instance_id,
             value,
-            Some(native_input),
-            None,
+            super::EventInput::Native(native_input, peer),
             deadline,
             cancelled,
         )?;

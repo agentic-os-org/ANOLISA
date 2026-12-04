@@ -27,13 +27,42 @@ pub(super) struct Reload {
     pending_bridge: Option<u32>,
     process_audit: Option<String>,
     bridge_audit: Option<String>,
+    session_hooks: BTreeMap<String, SessionHook>,
     requests: BTreeMap<String, u64>,
     tools: BTreeMap<String, u64>,
     next_claim: u64,
     pub(super) preparation_cancelled: Option<Arc<AtomicBool>>,
 }
 
+struct SessionHook {
+    // Each event worker pins this lease until its Provider work and audit have settled.
+    workers: Arc<()>,
+    owner: Process,
+    generation: u64,
+}
+
 impl Reload {
+    fn reap_session_hooks(&mut self) {
+        self.session_hooks.retain(|_, lease| {
+            Arc::strong_count(&lease.workers) > 1 || lease.owner.check().is_ok()
+        });
+    }
+
+    fn next_generation(&self) -> Result<u64> {
+        self.next_claim
+            .checked_add(1)
+            .ok_or_else(|| rejected("lifecycle_identity_exhausted"))
+    }
+
+    fn admits_callback(&self, session_hook: bool) -> bool {
+        self.ready
+            && if session_hook {
+                !self.session_hooks.is_empty()
+            } else {
+                !self.requests.is_empty() || !self.tools.is_empty()
+            }
+    }
+
     pub(super) fn admit_scope(&self, pid: u32) -> Result<()> {
         if !self.resident || !self.ready || self.requests.is_empty() {
             return Err(rejected("request_not_admitted"));
@@ -81,6 +110,7 @@ impl Runtime {
             pending_bridge: None,
             process_audit: None,
             bridge_audit: None,
+            session_hooks: BTreeMap::new(),
             requests: BTreeMap::new(),
             tools: BTreeMap::new(),
             next_claim: 0,
@@ -179,10 +209,7 @@ impl Runtime {
                 if tool && state.requests.is_empty() {
                     return Err(rejected("request_not_admitted"));
                 }
-                let generation = state
-                    .next_claim
-                    .checked_add(1)
-                    .ok_or_else(|| rejected("lifecycle_identity_exhausted"))?;
+                let generation = state.next_generation()?;
                 let claims = if tool {
                     &mut state.tools
                 } else {
@@ -214,8 +241,79 @@ impl Runtime {
         Ok(json!({"policy_revision":instance.host.revision(),"ready":state.ready}))
     }
 
+    pub(crate) fn session_hook(
+        &self,
+        id: &str,
+        key: String,
+        finish: bool,
+        peer: &Process,
+        deadline: Instant,
+    ) -> Result<Value> {
+        if key.is_empty() || key.len() > 512 || key.chars().any(char::is_control) {
+            return Err(rejected("lifecycle_identity"));
+        }
+        loop {
+            let mut instances = self
+                .instances
+                .lock()
+                .map_err(|_| rejected("state_poisoned"))?;
+            let instance = instance(&mut instances, id)?;
+            if !self.native_root(id)? || instance.host.capabilities().adapter != "qoder" {
+                return Err(rejected("unsupported"));
+            }
+            self.check_scope_cleanup(id)?;
+            let state = instance
+                .reload
+                .as_mut()
+                .filter(|s| s.ready)
+                .ok_or_else(|| rejected("bridge_not_ready"))?;
+            state
+                .process
+                .as_ref()
+                .ok_or_else(|| rejected("process_not_associated"))?
+                .caller(peer)?;
+            if finish {
+                let lease = state
+                    .session_hooks
+                    .get(&key)
+                    .ok_or_else(|| rejected("lifecycle_identity"))?;
+                lease.owner.same_process(peer)?;
+                if Arc::strong_count(&lease.workers) > 1 {
+                    drop(instances);
+                    if Instant::now() >= deadline {
+                        return Err(rejected("session_hook_draining"));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    continue;
+                }
+                state.session_hooks.remove(&key);
+            } else {
+                state.reap_session_hooks();
+                if state.session_hooks.len() >= 64 || state.session_hooks.contains_key(&key) {
+                    return Err(rejected("busy"));
+                }
+                let generation = state.next_generation()?;
+                state.session_hooks.insert(
+                    key,
+                    SessionHook {
+                        workers: Arc::new(()),
+                        owner: peer.clone().watch()?,
+                        generation,
+                    },
+                );
+                state.next_claim = generation;
+            }
+            return Ok(json!({}));
+        }
+    }
+
     // The caller holds the instance gate shared with lifecycle and activation.
-    pub(super) fn execution_admission(&self, instance: &Instance, id: &str) -> Result<()> {
+    pub(super) fn execution_admission(
+        &self,
+        instance: &Instance,
+        id: &str,
+        session_hook: bool,
+    ) -> Result<()> {
         self.check_scope_owner(id)?;
         if self.native_root(id)? {
             let state = instance
@@ -227,7 +325,7 @@ impl Runtime {
                 .as_ref()
                 .ok_or_else(|| rejected("process_not_associated"))?
                 .check()?;
-            if !state.ready || (state.requests.is_empty() && state.tools.is_empty()) {
+            if !state.admits_callback(session_hook) {
                 return Err(rejected("request_not_admitted"));
             }
         }
@@ -240,13 +338,14 @@ impl Runtime {
             .lock()
             .map_err(|_| rejected("state_poisoned"))?;
         let instance = instance(&mut instances, id)?;
-        self.execution_admission(instance, id)?;
+        let session_hook = matches!(event, "session.start" | "session.end");
+        self.execution_admission(instance, id, session_hook)?;
         if !instance.hermes_gateway() || !self.gateway_scope(id)? {
             let state = instance
                 .reload
                 .as_ref()
                 .ok_or_else(|| rejected("unsupported"))?;
-            if !state.ready || (state.requests.is_empty() && state.tools.is_empty()) {
+            if !state.admits_callback(session_hook) {
                 return Err(rejected("request_not_admitted"));
             }
             state
@@ -287,10 +386,11 @@ impl Runtime {
         })).collect()))
     }
 
-    pub(super) fn idle(&self, instance: &Instance, id: &str) -> Result<()> {
+    pub(super) fn idle(&self, instance: &mut Instance, id: &str) -> Result<()> {
+        let gateway = instance.hermes_gateway();
         let state = instance
             .reload
-            .as_ref()
+            .as_mut()
             .ok_or_else(|| rejected("unsupported"))?;
         state
             .process
@@ -300,10 +400,12 @@ impl Runtime {
         if state.resident || self.native_root(id)? {
             self.check_scope_cleanup(id)?;
         }
-        if state.resident || instance.hermes_gateway() {
+        if state.resident || gateway {
             self.no_scope_children(id)?;
         }
+        state.reap_session_hooks();
         if !state.ready
+            || !state.session_hooks.is_empty()
             || !state.requests.is_empty()
             || !state.tools.is_empty()
             || self
@@ -463,8 +565,13 @@ impl Runtime {
             .and_then(|owner| owner.sdk);
         super::sdk::validate_availability(&candidate, &target, sdk)?;
         if resident {
-            aw_adapter::reload::validate_resident(candidate.as_value(), &target, &capabilities)
-                .map_err(|_| rejected("native_policy_unsupported"))?;
+            let routes =
+                aw_adapter::reload::resident_candidate_routes(&candidate, &target, &capabilities)
+                    .map_err(|_| rejected("native_policy_unsupported"))?;
+            let owners = self.owners.lock().map_err(|_| rejected("state_poisoned"))?;
+            if let Some(owner) = owners.get(id) {
+                super::sdk::validate_callback_windows(&routes, &owner.callback_windows)?;
+            }
         } else {
             aw_adapter::reload::validate(candidate.as_value(), &target, &capabilities)
                 .map_err(|_| rejected("native_policy_unsupported"))?;

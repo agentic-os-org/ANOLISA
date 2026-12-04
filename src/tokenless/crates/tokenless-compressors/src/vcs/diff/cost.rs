@@ -161,12 +161,17 @@ pub(super) fn optimize(
     costs: &[Metrics],
 ) -> (String, Metrics) {
     let [old_start, old_count, new_start, new_count] = coordinates;
-    let mut old = vec![old_start + usize::from(old_count == 0)];
-    let mut new = vec![new_start + usize::from(new_count == 0)];
-    // Each prefix vector starts with one value and only grows.
+    let mut old_pos = old_start + usize::from(old_count == 0);
+    let mut new_pos = new_start + usize::from(new_count == 0);
+    let mut old = Vec::with_capacity(units.len() + 1);
+    let mut new = Vec::with_capacity(units.len() + 1);
+    old.push(old_pos);
+    new.push(new_pos);
     for &(a, _) in units {
-        old.push(old.last().unwrap() + usize::from(lines[a].starts_with([' ', '-'])));
-        new.push(new.last().unwrap() + usize::from(lines[a].starts_with([' ', '+'])));
+        old_pos += usize::from(lines[a].starts_with([' ', '-']));
+        new_pos += usize::from(lines[a].starts_with([' ', '+']));
+        old.push(old_pos);
+        new.push(new_pos);
     }
     let mut windows = Vec::new();
     let mut i = 0;

@@ -251,11 +251,22 @@ fn unsupported_conditions_reject_the_whole_policy_including_later_statements() {
     let supported = rule(
         r#"context.input.operation == SecCore::WriteOperation::"delete" && resource.path == "/safe""#,
     );
-    for condition in [
-        r#"context.input.operation == SecCore::WriteOperation::"delete" && context.input.program == "/usr/bin/rm" && resource.path == "/a""#,
+    for disjoint in [
         r#"context.input.operation == SecCore::WriteOperation::"rename" && resource.path == "/a""#,
         r#"context.input.operation == SecCore::WriteOperation::"create" && resource.path == "/a""#,
         r#"context.input.operation == SecCore::WriteOperation::"setattr" && context.input has mode && context.input.mode == 0 && resource.path == "/a""#,
+    ] {
+        assert!(matches!(
+            AgentSightTranslator.translate(&binding(&rule(disjoint))).unwrap(),
+            TranslationOutcome::Rejected(error) if error.code == "CEDAR_RULE_0_UNSUPPORTED_OPERATION"
+        ));
+        assert_eq!(
+            translate(&format!("{supported}{}", rule(disjoint))),
+            translate(&supported)
+        );
+    }
+    for condition in [
+        r#"context.input.operation == SecCore::WriteOperation::"delete" && context.input.program == "/usr/bin/rm" && resource.path == "/a""#,
         r#"context.input.operation == SecCore::WriteOperation::"write" && resource.path like "/workspace/*""#,
         r#"context.input.operation == SecCore::WriteOperation::"write" && resource.path like "/workspace/*.log""#,
         r#"context.input.operation == SecCore::WriteOperation::"write" && resource.path == "relative""#,
@@ -485,8 +496,14 @@ fn mixed_permit_preserves_plan_and_records_source_statement() {
     else {
         panic!("expected file plan")
     };
+    assert_eq!(
+        AgentSightTranslator
+            .translate(&binding(&format!("{permit}{forbid}")))
+            .unwrap(),
+        TranslationOutcome::Translated(expected.clone())
+    );
     let TranslationOutcome::Partial(plan, skipped) = AgentSightTranslator
-        .translate(&binding(&format!("{permit}{forbid}")))
+        .translate(&binding(&format!("{file_permit}{forbid}")))
         .unwrap()
     else {
         panic!("expected partial translation")

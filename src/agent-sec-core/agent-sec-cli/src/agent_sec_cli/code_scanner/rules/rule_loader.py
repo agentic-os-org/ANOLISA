@@ -36,7 +36,7 @@ def _resolve_refs(data: Dict[str, Any], shared: Dict[str, Any], rule_name: str) 
     ref_key = data.pop("target_regexes_ref", None)
     if ref_key is None:
         return
-    if ref_key not in shared:
+    if not isinstance(ref_key, str) or ref_key not in shared:
         raise ErrRuleRefResolve(rule_name)
     data["target_regexes"] = shared[ref_key]
 

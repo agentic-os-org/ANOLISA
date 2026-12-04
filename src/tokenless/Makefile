@@ -310,6 +310,13 @@ test-integration: test-hook-parity test-claude-code-detect test-stale-helper-cle
 test-headroom-pipeline-worker:
 	python3 tests/test_headroom_pipeline_worker_protocol.py
 
+.PHONY: test-benchmark-l3-worker
+L3_TEST_PYTHON ?= python3
+test-benchmark-l3-worker:
+	$(L3_TEST_PYTHON) benchmark/l3-scenario/tests/test_headroom_ccr_evidence.py
+
+test-integration: test-benchmark-l3-worker
+
 # Keep this standalone entry free of Rust/plugin builds. CI runs the shared
 # suites through test-integration and only the installer through test-adapters.
 test-qwenwork: test-qwenwork-hooks test-qwenwork-install
@@ -416,6 +423,7 @@ test-adapters: build-openclaw-plugin build-dsh-plugin test-npm-package
 		'bash tests/test-qoder-adapter-install.sh' \
 		'bash tests/test-claude-code-adapter-install.sh' \
 		'bash tests/test-codex-adapter-install.sh' \
+		'python3 tests/test_uninstall_path.py' \
 		'python3 tests/test_qwencode_install.py' \
 		'bash tests/test-opencode-adapter-install.sh' \
 		'node tests/test-opencode-plugin.mjs' \
@@ -477,6 +485,7 @@ test: test-install-methods
 
 test-install-script:
 	@echo "==> Testing standalone install/uninstall scripts..."
+	@python3 tests/test_uninstall_path.py
 	@bash tests/test-install-script.sh
 
 test-install-docs:

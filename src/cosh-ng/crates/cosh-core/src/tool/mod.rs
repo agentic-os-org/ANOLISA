@@ -279,6 +279,9 @@ pub trait Tool: Send + Sync {
     fn description(&self) -> &str;
     fn parameters_schema(&self) -> Value;
     fn kind(&self) -> ToolKind;
+    fn mcp_server_name(&self) -> Option<&str> {
+        None
+    }
     async fn invoke(&self, params: Value, ctx: &ToolContext) -> Result<ToolResult, String>;
 }
 

@@ -20,6 +20,7 @@ A curated collection of operational skills for AI Agents, covering system admini
 
 ### AI Tools
 - **install-claude-code** — Install and configure Claude Code IDE
+- **install-hermes** — Install and configure Hermes Agent (providers, messaging platforms, web UI)
 - **install-qwenpaw** — Deploy QwenPaw AI assistant with DingTalk integration
 - **install-openclaw** — Install and configure OpenClaw
 - **install-tokenless** — Install and configure Tokenless (LLM token optimization)
@@ -29,10 +30,14 @@ A curated collection of operational skills for AI Agents, covering system admini
 ### System Admin
 - **alinux-admin** — ALinux 4 system management (systemd, SSH, firewalld, NetworkManager)
 - **backup-restore** — System backup and restore
+- **ktuner** — Kernel parameter auto-tuning (analyze, apply, rollback)
 - **storage-resize** — Alibaba Cloud disk expansion (XFS/EXT4/Btrfs)
 
 ### DevOps
+- **docker-admin** — Single-host Docker/Podman runtime administration (diagnostics, logs, safe cleanup, compose lifecycle)
 - **kernel-dev** — ALinux 4 kernel development automation (SRPM & upstream)
+- **mysql-admin** — MySQL/MariaDB instance administration (processlist and lock diagnostics, slow query and index audit, backup governance, replication health)
+- **redis-admin** — Redis/Valkey instance administration (diagnostics, memory and eviction, persistence and fork health, read-only replication)
 - **sysom-agentsight** — System diagnostics tool
 - **sysom-diagnosis** — SysOM diagnostics and tuning
 
@@ -42,7 +47,10 @@ A curated collection of operational skills for AI Agents, covering system admini
 ### Security
 - **alinux-cve-query** — Query Alibaba Cloud Linux CVE vulnerability info
 
-### Other
+### Others
+- **anolisa-guide** — ANOLISA components usage, configuration, and billing guide
+- **anolisa-register** — Manage ANOLISA registration and data upload status
+- **clawhub-skill-mng** — Search, install, update, and manage agent skills
 - **cosh-guide** - Copilot Shell user guide
 
 ## Removed Skills

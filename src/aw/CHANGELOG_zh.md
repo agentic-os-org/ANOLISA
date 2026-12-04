@@ -2,6 +2,70 @@
 
 [English](CHANGELOG.md)
 
+## [0.2.3] - 2026-12-02
+
+### 新增
+
+- **AW**：更新至 v0.2.3，补齐 DeepSeek Harness（`@anolisa/aw-sdk-deepseek-harness`、
+  `deepseek-cordis-hooks`）、应用持有 Codex Gateway worker（`@anolisa/aw-sdk/codex-worker`、
+  `codex-gateway-hooks`）及冻结 Hermes Gateway（`aw_hermes`、`hermes-installed-sdk`）的协作式
+  PID 挂接，并以 `aw-sdk-candidate/v3` 同源交付七个双语言离线 SDK 包，支持多框架运行时先原生启动再执行
+  `aw connect --sdk-pid` 接入
+  （[#10728](https://github.com/agentic-os-org/ANOLISA/pull/10728)、
+  [#10729](https://github.com/agentic-os-org/ANOLISA/pull/10729)、
+  [#10730](https://github.com/agentic-os-org/ANOLISA/pull/10730)、
+  [#10801](https://github.com/agentic-os-org/ANOLISA/pull/10801)、
+  [#10803](https://github.com/agentic-os-org/ANOLISA/pull/10803)、
+  [#11102](https://github.com/agentic-os-org/ANOLISA/pull/11102)、
+  [#11110](https://github.com/agentic-os-org/ANOLISA/pull/11110)）。
+- **AW**：更新至 v0.2.3，新增 `sdk.profiles` 运行时埋点配置（`aw-hook-source/v1`、
+  `application-hooks` Descriptor）及内置 `mcp.client.python`、`mcp.client.ts` Profile，
+  支持 Python 与 TypeScript MCP 客户端完成输入改写与 Pydantic／对象工具结果脱敏，并在原生框架适配内自动避免重复拦截
+  （[#10597](https://github.com/agentic-os-org/ANOLISA/pull/10597)、
+  [#10784](https://github.com/agentic-os-org/ANOLISA/pull/10784)、
+  [#10785](https://github.com/agentic-os-org/ANOLISA/pull/10785)、
+  [#10889](https://github.com/agentic-os-org/ANOLISA/pull/10889)、
+  [#11079](https://github.com/agentic-os-org/ANOLISA/pull/11079)）。
+- **AW**：更新至 v0.2.3，打通 QwenPaw、Hermes SDK、DeepSeek Cordis、AgentScope 与 Codex
+  的 `session.start`／`session.end` 会话生命周期观测，新增 `aw update --pid` 按进程热更新策略、
+  16-Hook 覆盖视图、OpenClaw Gateway `input.submit` 检查以及单次 `permission.request` 审批契约
+  （[#10593](https://github.com/agentic-os-org/ANOLISA/pull/10593)、
+  [#10813](https://github.com/agentic-os-org/ANOLISA/pull/10813)、
+  [#11013](https://github.com/agentic-os-org/ANOLISA/pull/11013)、
+  [#11142](https://github.com/agentic-os-org/ANOLISA/pull/11142)、
+  [#11149](https://github.com/agentic-os-org/ANOLISA/pull/11149)、
+  [#11150](https://github.com/agentic-os-org/ANOLISA/pull/11150)、
+  [#11153](https://github.com/agentic-os-org/ANOLISA/pull/11153)、
+  [#11157](https://github.com/agentic-os-org/ANOLISA/pull/11157)）。
+- **AW**：更新至 v0.2.3，在 `aw-provider-sec-core` 新增 `bind_session` 会话槽位注册表，配套可选
+  Python 线程归属信标（`aw_sdk.tid_carrier`）、QwenPaw 治理工具与 MCP Driver 执行叶子节点绑定，
+  以及 Pi 会话工作目录（`event.cwd`）前置交接，供安全后端隔离同进程并发会话
+  （[#10782](https://github.com/agentic-os-org/ANOLISA/pull/10782)、
+  [#11132](https://github.com/agentic-os-org/ANOLISA/pull/11132)、
+  [#11223](https://github.com/agentic-os-org/ANOLISA/pull/11223)）。
+- **AW**：更新至 v0.2.3，新增常驻 Claude SDK 直连传输与 `claude_sdk.allow_plaintext_http_hosts`
+  配置，支持已挂接 Claude worker 访问显式授权的内部明文 HTTP 模型网关
+  （[#10706](https://github.com/agentic-os-org/ANOLISA/pull/10706)、
+  [#10834](https://github.com/agentic-os-org/ANOLISA/pull/10834)）。
+
+### 修复
+
+- **AW**：更新至 v0.2.3，同步脱敏 Pi 工具结果中镜像一致的 `content[0].text` 与
+  `structuredContent.output` 文本槽，并在扣留结果时移除分歧结构化字段
+  （[#11103](https://github.com/agentic-os-org/ANOLISA/pull/11103)）。
+- **AW**：更新至 v0.2.3，支持跨不同 `tokenless` 二进制与封装脚本动态协商 Protocol v2 能力，保持原生命令改写与无损结果视图跨版本兼容
+  （[#11007](https://github.com/agentic-os-org/ANOLISA/pull/11007)）。
+- **AW**：更新至 v0.2.3，为本地 Claude 模型中继自动绕过环境 HTTP 代理、正确处理跨块 SSE 帧边界，并将非对象或异常工具入参透传至原生 Claude 校验而不中断会话
+  （[#10715](https://github.com/agentic-os-org/ANOLISA/pull/10715)、
+  [#10760](https://github.com/agentic-os-org/ANOLISA/pull/10760)、
+  [#10817](https://github.com/agentic-os-org/ANOLISA/pull/10817)）。
+- **AW**：更新至 v0.2.3，修复 shadow 预检忽略 `mode: off`、`PATH` 查找未核对可执行权限、符号链接 Python 虚拟环境父目录规范化、配置路径尾斜杠校验，以及断连 RPC 回复槽位与端点文件锁释放问题
+  （[#10652](https://github.com/agentic-os-org/ANOLISA/pull/10652)、
+  [#10695](https://github.com/agentic-os-org/ANOLISA/pull/10695)、
+  [#10766](https://github.com/agentic-os-org/ANOLISA/pull/10766)、
+  [#10842](https://github.com/agentic-os-org/ANOLISA/pull/10842)、
+  [#11031](https://github.com/agentic-os-org/ANOLISA/pull/11031)）。
+
 ## [0.2.2] - 2026-11-25
 
 ### 新增

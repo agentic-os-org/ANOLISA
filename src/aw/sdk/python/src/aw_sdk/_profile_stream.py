@@ -79,11 +79,11 @@ class _SyncStream(_StreamContext):
             return context.run(method, *args)
         finally:
             if self.stream.gi_frame is None:
-                self.source._settle_stream(self.request, self)
-                self.context = None
-            self.lock.release()
-            if self.request.ended and self.stream.gi_frame is not None:
-                self.source._loop.call_soon_threadsafe(self.schedule_close)
+                self._settle_locked()
+            else:
+                self.lock.release()
+                if self.request.ended:
+                    self.source._loop.call_soon_threadsafe(self.schedule_close)
 
     def close(self) -> None:
         if not self.lock.acquire(blocking=False):
@@ -102,9 +102,19 @@ class _SyncStream(_StreamContext):
                 raise
             error = failure
         finally:
-            self.source._settle_stream(self.request, self, error)
-            self.context = None
+            self._settle_locked(error)
+
+    def _settle_locked(self, error: BaseException | None = None) -> None:
+        self.context = None
+        with self.source._lock:
+            # A drained request can immediately close this iterator again.
             self.lock.release()
+            if self not in self.request.sync_streams:
+                return
+            self.request.sync_streams.remove(self)
+            if error is not None and self.request.cleanup_error is None:
+                self.request.cleanup_error = error
+            self.source._check_drained(self.request)
 
     def _close_abandoned(self) -> None:
         with self.source._lock:

@@ -3,67 +3,23 @@
 import asyncio
 from collections.abc import AsyncGenerator, Generator
 from concurrent.futures import ThreadPoolExecutor
-from contextvars import ContextVar
+from contextvars import Context, ContextVar
 import errno
 from functools import wraps
 import inspect
 import json
-import mmap
 import os
-from pathlib import Path
-import struct
 import subprocess
 import sys
-import tempfile
 import threading
-import unittest
 from unittest.mock import patch
 
+from tid_carrier_fixture import CarrierCase
 from aw_sdk import AwError
-from aw_sdk.tid_carrier import SessionSlotResolver, TidCarrier, SLOTS, STRIDE
+from aw_sdk.tid_carrier import TidCarrier
 
 
-class CarrierTests(unittest.IsolatedAsyncioTestCase):
-    def setUp(self):
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.path = root / "table"
-        self.registry = root / "registry"
-        self.registry.write_text(
-            json.dumps(
-                {
-                    "version": "aw-sec-session-registry/v1alpha1",
-                    "next_slot": 3,
-                    "sessions": {
-                        k: {"slot": i, "active": True}
-                        for i, k in enumerate(("a", "b"), 1)
-                    },
-                }
-            )
-        )
-        self.registry.chmod(0o600)
-        self.path.write_bytes(bytes(SLOTS * STRIDE))
-        self.path.chmod(0o600)
-        with self.path.open("rb") as file:
-            self.view = self.enterContext(
-                mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ)
-            )
-        self.resolver = SessionSlotResolver(self.registry)
-        self.carrier = TidCarrier.from_mmap_file(
-            self.path, self.resolver, translate_eperm=True
-        )
-        self.addCleanup(self.carrier.close)
-
-    def row(self):
-        tid = threading.get_native_id()
-        return struct.unpack_from("=QQ", self.view, tid % SLOTS * STRIDE)
-
-    def check(self, slot):
-        owner, state = self.row()
-        self.assertEqual(state, (slot << 32) | int(bool(slot)))
-        if slot:
-            self.assertEqual(owner, (os.getpid() << 32) | threading.get_native_id())
-        return slot
-
+class CarrierTests(CarrierCase):
     def test_only_an_issued_wrapper_is_idempotent(self):
         original = self.carrier.wrap(lambda: self.check(1))
 
@@ -79,307 +35,17 @@ class CarrierTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(wrapper(), 1)
         self.check(0)
 
-    async def test_asyncio_timeout_spans_generator_yields(self):
-        for mode in ("native", "wrap", "manage"):
-            with self.subTest(mode=mode):
-                tasks = []
-                slot = int(mode == "wrap")
-
-                async def source():
-                    try:
-                        async with asyncio.timeout(0.03):
-                            tasks.append(asyncio.current_task())
-                            yield self.check(slot)
-                            tasks.append(asyncio.current_task())
-                            await asyncio.sleep(0.10)
-                            yield "late"
-                    finally:
-                        tasks.append(asyncio.current_task())
-                        self.check(slot)
-
-                with self.carrier.request("a"):
-                    if mode == "wrap":
-                        stream = self.carrier.wrap(source)()
-                    elif mode == "manage":
-                        stream = self.carrier.manage_stream(source())
-                    else:
-                        stream = source()
-                    try:
-                        self.assertEqual(await anext(stream), slot)
-                        self.check(0)
-                        with self.assertRaises(TimeoutError):
-                            await anext(stream)
-                    finally:
-                        await stream.aclose()
-                self.assertGreaterEqual(len(tasks), 2)
-                self.assertEqual(len(set(tasks)), 1)
-                self.check(0)
-
-    async def test_parked_timeout_preserves_the_next_protocol_operation(self):
-        for mode in ("wrap", "manage"):
-            for operation in ("anext", "asend", "athrow", "aclose"):
-                with self.subTest(mode=mode, operation=operation):
-                    await self._resume_after_timeout(mode, operation)
-
-    async def _resume_after_timeout(self, mode, operation):
-        seen = []
-        expired = asyncio.timeout(None)
-        error = ValueError("from consumer")
-        slot = int(mode == "wrap")
-
-        async def source():
-            try:
-                async with expired:
-                    try:
-                        seen.append((yield self.check(slot)))
-                    except ValueError as caught:
-                        seen.append(caught)
-                    except GeneratorExit:
-                        seen.append("close")
-                        await asyncio.sleep(0)
-                        raise
-                    await asyncio.sleep(0)
-            except TimeoutError:
-                self.check(slot)
-                seen.append("timeout")
-                if operation != "aclose":
-                    yield "recovered"
-            finally:
-                self.check(slot)
-                seen.append("finished")
-
-        with self.carrier.request("a"):
-            stream = (
-                self.carrier.wrap(source)()
-                if mode == "wrap"
-                else self.carrier.manage_stream(source())
-            )
-            try:
-                self.assertEqual(await anext(stream), slot)
-                expired.reschedule(asyncio.get_running_loop().time())
-                # Run the timer callback and the parked Task it wakes.
-                await asyncio.sleep(0)
-                await asyncio.sleep(0)
-                self.assertTrue(expired.expired())
-                self.assertEqual(seen, [])
-                self.check(0)
-                if operation == "aclose":
-                    await stream.aclose()
-                    expected = "close"
-                else:
-                    if operation == "asend":
-                        value, expected = await stream.asend(42), 42
-                    elif operation == "athrow":
-                        value, expected = await stream.athrow(error), error
-                    else:
-                        value, expected = await anext(stream), None
-                    self.assertEqual(value, "recovered")
-                    with self.assertRaises(StopAsyncIteration):
-                        await anext(stream)
-                self.assertEqual(seen, [expected, "timeout", "finished"])
-                self.check(0)
-            finally:
-                await stream.aclose()
-
-    async def test_protocol_and_close_share_a_task_across_consumers(self):
-        for managed in (False, True):
-            with self.subTest(managed=managed):
-                tasks = []
-
-                def record():
-                    tasks.append(asyncio.current_task())
-                    self.check(int(not managed))
-
-                async def source():
-                    record()
-                    try:
-                        value = yield 1
-                        record()
-                        try:
-                            yield value
-                        except ValueError:
-                            record()
-                            yield 3
-                    finally:
-                        record()
-
-                with self.carrier.request("a"):
-                    stream = (
-                        self.carrier.manage_stream(source())
-                        if managed
-                        else self.carrier.wrap(source)()
-                    )
-                    try:
-                        self.assertEqual(await asyncio.create_task(anext(stream)), 1)
-                        self.assertEqual(await asyncio.create_task(stream.asend(2)), 2)
-                        self.assertEqual(
-                            await asyncio.create_task(stream.athrow(ValueError())), 3
-                        )
-                    finally:
-                        await asyncio.create_task(stream.aclose())
-                    self.assertEqual(len(tasks), 4)
-                    self.assertEqual(len(set(tasks)), 1)
-                    self.check(0)
-
-    async def test_abandoned_returned_stream_finalizes_on_its_owner(self):
-        finalized = asyncio.Event()
-        owners = []
-        timer = asyncio.timeout(None)
-
-        async def source():
-            owners.append(asyncio.current_task())
-            try:
-                async with timer:
-                    yield self.check(1)
-            finally:
-                owners.append(asyncio.current_task())
-                self.check(1)
-                finalized.set()
-
-        with self.carrier.request("a"):
-            stream = self.carrier.wrap(lambda: source())()
-            with self.assertRaises(TypeError):
-                await stream.asend("before start")
-            self.assertEqual(await anext(stream), 1)
-        self.check(0)
-        with self.assertRaisesRegex(AwError, "busy"):
-            self.carrier.close()
-        timer.reschedule(asyncio.get_running_loop().time())
-        await asyncio.sleep(0)
-        await asyncio.sleep(0)
-        self.assertFalse(finalized.is_set())
-        del stream
-        await asyncio.wait_for(finalized.wait(), 1)
-        await asyncio.wait_for(owners[0], 1)
-        self.assertEqual(owners, [owners[0], owners[0]])
-        self.check(0)
-
-    async def test_cancellation_joins_an_orphan_finalizer(self):
-        closing, release = asyncio.Event(), asyncio.Event()
-        local = ContextVar("fixture", default=0)
-        final = []
-
-        async def inner():
-            token = local.set(42)
-            try:
-                yield self.check(1)
-            finally:
-                closing.set()
-                await release.wait()
-                final.append((self.check(1), local.get()))
-                local.reset(token)
-
-        tool = self.carrier.wrap(lambda: inner())
-
-        async def outer():
-            stream = tool()
-            yield await anext(stream)
-
-        with self.carrier.request("a"):
-            stream = self.carrier.manage_stream(outer())
-            await anext(stream)
-            cleanup = asyncio.create_task(stream.aclose())
-            await asyncio.wait_for(closing.wait(), 2)
-            cleanup.cancel()
-            await asyncio.sleep(0)
-            self.assertFalse(cleanup.done())
-            self.check(0)
-            release.set()
-            with self.assertRaises(asyncio.CancelledError):
-                await asyncio.wait_for(cleanup, 2)
-            self.assertEqual(final, [(1, 42)])
-            self.assertEqual(local.get(), 0)
-
-    async def test_stuck_finalizer_fences_dispatch_and_retains_the_mapping(self):
-        closing, release, finished = (asyncio.Event() for _ in range(3))
-        final = []
-
-        async def inner():
-            try:
-                yield self.check(1)
-            finally:
-                closing.set()
-                await release.wait()
-                final.append(self.check(1))
-                finished.set()
-
-        tool = self.carrier.wrap(lambda: inner())
-
-        async def public():
-            stream = tool()
-            yield await anext(stream)
-
-        with self.carrier.request("a"), patch(
-            "aw_sdk._tid_streams._CLEANUP_TIMEOUT", 0.05
-        ):
-            stream = self.carrier.manage_stream(public())
-            await anext(stream)
-            cleanup = asyncio.create_task(stream.aclose())
-            try:
-                await asyncio.wait_for(closing.wait(), 1)
-                cleanup.cancel()
-                with self.assertRaisesRegex(AwError, "cleanup_timeout"):
-                    await asyncio.wait_for(cleanup, 1)
-                self.assertFalse(finished.is_set())
-                self.check(0)
-                for action in (self.carrier.close, self.carrier.release_thread):
-                    with self.assertRaisesRegex(AwError, "tid_carrier_busy"):
-                        action()
-                with self.assertRaisesRegex(AwError, "cleanup_fenced"):
-                    self.carrier.wrap(lambda: self.fail("fenced tool ran"))()
-            finally:
-                release.set()
-            await asyncio.wait_for(finished.wait(), 1)
-            async with asyncio.timeout(1):
-                while self.carrier._streams.jobs:
-                    await asyncio.sleep(0)
-            self.assertEqual(final, [1])
-            self.check(0)
-            self.carrier.close()
-            self.assertEqual(self.row(), (0, 0))
-
-    async def test_cancelled_public_pull_bounds_inline_finalization(self):
-        await self._cancel_stuck_pull(managed=True)
-
-    async def test_cancelled_direct_pull_bounds_inline_finalization(self):
-        await self._cancel_stuck_pull(managed=False)
-
-    async def _cancel_stuck_pull(self, *, managed):
-        pulling, release, finished = (asyncio.Event() for _ in range(3))
-
-        @self.carrier.wrap
-        async def tool():
-            try:
-                pulling.set()
-                await asyncio.Future()
-                yield
-            finally:
-                await release.wait()
-                self.check(2)
-                finished.set()
-
-        with self.carrier.request("b"), patch(
-            "aw_sdk._tid_streams._CLEANUP_TIMEOUT", 0.05
-        ):
-            stream = tool()
-            if managed:
-                stream = self.carrier.manage_stream(stream)
-            pull = asyncio.create_task(anext(stream))
-            try:
-                await asyncio.wait_for(pulling.wait(), 1)
-                pull.cancel()
-                with self.assertRaisesRegex(AwError, "cleanup_timeout"):
-                    await asyncio.wait_for(pull, 1)
-                self.check(0)
-                with self.assertRaisesRegex(AwError, "tid_carrier_busy"):
-                    self.carrier.close()
-            finally:
-                release.set()
-            await asyncio.wait_for(finished.wait(), 1)
-            async with asyncio.timeout(1):
-                while self.carrier._streams.jobs:
-                    await asyncio.sleep(0)
-            self.check(0)
+    def test_revocation_with_reused_inode_and_ctime(self):
+        data = json.loads(self.registry.read_bytes())
+        with patch("os.fstat", return_value=self.registry.stat()):
+            self.assertEqual(self.resolver.resolve("a"), 1)
+            data["sessions"]["a"]["active"] = False
+            replacement = self.registry.with_suffix(".new")
+            replacement.write_text(json.dumps(data))
+            replacement.chmod(0o600)
+            replacement.replace(self.registry)
+            with self.assertRaisesRegex(AwError, "tid_carrier_session_unbound"):
+                self.resolver.resolve("a")
 
     def test_cold_import(self):
         subprocess.run(
@@ -403,7 +69,7 @@ class CarrierTests(unittest.IsolatedAsyncioTestCase):
         resume = asyncio.Event()
 
         @self.carrier.wrap
-        async def tool(slot):
+        async def tool(slot, *, context="", enter="", invoke=""):
             self.check(slot)
             entered[slot - 1].set()
             await resume.wait()
@@ -411,10 +77,14 @@ class CarrierTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.to_thread(self.check, slot)
             await asyncio.get_running_loop().run_in_executor(pool, self.check, slot)
             self.check(slot)
+            return context, enter, invoke
 
         async def request(session, slot):
             with self.carrier.request(session):
-                await tool(slot=slot)
+                self.assertEqual(
+                    await tool(slot=slot, context="c", enter="e", invoke="i"),
+                    ("c", "e", "i"),
+                )
                 self.check(0)
 
         tasks = [
@@ -690,3 +360,251 @@ class CarrierTests(unittest.IsolatedAsyncioTestCase):
         link.symlink_to(self.path)
         with self.assertRaises(OSError):
             TidCarrier.from_mmap_file(link, self.resolver)
+
+    async def test_child_tasks_inherit_the_active_step(self):
+        self.carrier.install_executor()
+        marker = ContextVar("marker", default="unset")
+
+        async def child(slot):
+            self.check(slot)
+            await asyncio.sleep(0)
+            self.assertEqual(await asyncio.to_thread(self.check, slot), slot)
+            self.check(slot)
+            return marker.get()
+
+        @self.carrier.wrap
+        async def tool(slot):
+            self.assertEqual(
+                await asyncio.gather(child(slot), child(slot)), ["parent"] * 2
+            )
+            async with asyncio.TaskGroup() as group:
+                task = group.create_task(child(slot), name="child", context=Context())
+            self.assertEqual((task.get_name(), task.result()), ("child", "unset"))
+            await asyncio.wait_for(asyncio.create_task(child(slot)), timeout=1)
+
+        async def request(session, slot):
+            marker.set("parent")
+            with self.carrier.request(session):
+                await asyncio.gather(tool(slot), child(0))
+            self.check(0)
+
+        await asyncio.gather(request("a", 1), request("b", 2))
+
+    async def test_child_task_result_preserves_awaitable_identity(self):
+        loop = asyncio.get_running_loop()
+        factories = [None]
+        if hasattr(asyncio, "eager_task_factory"):
+            factories.append(asyncio.eager_task_factory)
+
+        async def identity(value):
+            self.check(1)
+            return value
+
+        async def tool():
+            future = loop.create_future()
+            with self.assertRaises(TypeError):
+                asyncio.create_task(future)
+            task = asyncio.create_task(asyncio.sleep(0))
+            returned = await asyncio.create_task(identity(future))
+            self.assertIs(returned, future)
+            self.assertFalse(returned.done())
+            self.assertTrue(returned.cancel())
+            self.assertTrue(future.cancelled())
+            returned = await asyncio.create_task(identity(task))
+            self.assertIs(returned, task)
+            await returned
+            self.assertTrue(task.done())
+
+        for factory in factories:
+            with self.subTest(factory=factory):
+                loop.set_task_factory(factory)
+                carrier = TidCarrier.from_mmap_file(self.path, self.resolver)
+                try:
+                    carrier.install_executor()
+                    with carrier.request("a"):
+                        await carrier.wrap(tool)()
+                finally:
+                    carrier.close()
+                    loop.set_task_factory(None)
+
+    async def test_child_lifetime_and_factory_delegation(self):
+        loop = asyncio.get_running_loop()
+        original = loop.run_in_executor
+        created = []
+        reject = False
+
+        def prior(loop, coro, **kwargs):
+            nonlocal reject
+            self.check(0)
+            if reject:
+                reject = False
+                raise ValueError("factory rejected task")
+            created.append(coro)
+            if asyncio.isfuture(coro):
+                return coro
+            return asyncio.Task(coro, loop=loop, **kwargs)
+
+        loop.set_task_factory(prior)
+        self.addCleanup(loop.set_task_factory, None)
+        self.carrier.install_executor()
+        installed = loop.get_task_factory()
+        self.carrier.install_executor()
+        self.assertIs(installed, loop.get_task_factory())
+        harness = asyncio.sleep(0)
+        await loop.create_task(harness)
+        self.assertIs(created.pop(), harness)
+
+        async def detached():
+            await asyncio.sleep(0)
+            self.carrier.wrap(lambda: self.check(1))()
+            return (self.check(1) for _ in range(1))
+
+        @self.carrier.wrap
+        async def launch(coro):
+            return [loop.create_task(coro, context=Context())]
+
+        with self.carrier.request("a"):
+            (task,) = await launch(detached())
+            with self.assertRaisesRegex(AwError, "tid_carrier_busy"):
+                self.carrier.close()
+            result = await task
+            self.assertEqual(list(result), [1])
+
+            cancelled = detached()
+            (task,) = await launch(cancelled)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            self.assertIsNone(cancelled.cr_frame)
+
+            finalized = []
+
+            async def primed():
+                try:
+                    await asyncio.sleep(0)
+                finally:
+                    finalized.append(self.check(1))
+
+            coroutine = primed()
+            coroutine.send(None)
+            (task,) = await launch(coroutine)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            self.assertEqual(finalized, [1])
+
+            future = loop.create_future()
+            (accepted,) = await launch(future)
+            self.assertIs(accepted, future)
+            self.assertIs(created.pop(), future)
+            future.cancel()
+            with self.assertRaises(TypeError):
+                await launch(42)
+            reject = True
+            declined = detached()
+            with self.assertRaisesRegex(ValueError, "factory rejected task"):
+                await launch(declined)
+            self.assertIsNone(declined.cr_frame)
+
+        self.carrier.close()
+        self.assertIs(loop.get_task_factory(), prior)
+        self.assertEqual(loop.run_in_executor, original)
+
+    async def test_foreign_loop_hooks_and_replacement(self):
+        loop = asyncio.get_running_loop()
+        original = loop.run_in_executor
+
+        def foreign(*args, **kwargs):
+            self.fail("foreign hook executed")
+
+        foreign._aw_tid_carrier = object()
+        for hook in ("factory", "executor"):
+            with self.subTest(hook=hook):
+                if hook == "factory":
+                    loop.set_task_factory(foreign)
+                else:
+                    loop.run_in_executor = foreign
+                try:
+                    with self.assertRaisesRegex(AwError, "tid_carrier_executor_in_use"):
+                        self.carrier.install_executor()
+                    self.assertFalse(self.carrier._loops)
+                finally:
+                    loop.set_task_factory(None)
+                    loop.run_in_executor = original
+
+        def application_hook(*args, **kwargs):
+            self.fail("application hook executed during ownership check")
+
+        for hook in ("factory", "executor"):
+            with self.subTest(replaced=hook):
+                carrier = TidCarrier.from_mmap_file(self.path, self.resolver)
+                try:
+                    carrier.install_executor()
+                    if hook == "factory":
+                        loop.set_task_factory(application_hook)
+                    else:
+                        loop.run_in_executor = application_hook
+                    with self.assertRaisesRegex(AwError, "tid_carrier_executor_in_use"):
+                        carrier.install_executor()
+                    carrier.close()
+                    self.assertIs(
+                        loop.get_task_factory(),
+                        application_hook if hook == "factory" else None,
+                    )
+                    self.assertIs(
+                        loop.run_in_executor,
+                        application_hook if hook == "executor" else original,
+                    )
+                finally:
+                    carrier.close()
+                    loop.set_task_factory(None)
+                    loop.run_in_executor = original
+        self.carrier.install_executor()
+        loop.set_task_factory(foreign)
+        loop.run_in_executor = foreign
+        try:
+            self.carrier.close()
+            self.assertIs(loop.get_task_factory(), foreign)
+            self.assertIs(loop.run_in_executor, foreign)
+        finally:
+            loop.set_task_factory(None)
+            loop.run_in_executor = original
+
+    async def test_shared_context_child_task_isolation(self):
+        loop = asyncio.get_running_loop()
+        self.carrier.install_executor()
+        shared = Context()
+        app_var = ContextVar("app_var", default="init")
+        entered_a, entered_b = asyncio.Event(), asyncio.Event()
+        release_a, release_b = asyncio.Event(), asyncio.Event()
+
+        async def child(slot, entered, release, tag):
+            self.check(slot)
+            app_var.set(tag)
+            entered.set()
+            await release.wait()
+            self.check(slot)
+            self.carrier.wrap(lambda: self.check(slot))()
+            await asyncio.to_thread(self.check, slot)
+            return app_var.get()
+
+        @self.carrier.wrap
+        async def spawn(coro):
+            return loop.create_task(coro, context=shared)
+
+        with self.carrier.request("a"):
+            task_a = await spawn(child(1, entered_a, release_a, "from-a"))
+        await entered_a.wait()
+        self.assertEqual(shared.get(self.carrier._request, 0), 0)
+        self.assertEqual(await loop.create_task(asyncio.to_thread(self.check, 0), context=shared), 0)
+        with self.carrier.request("b"):
+            task_b = await spawn(child(2, entered_b, release_b, "from-b"))
+        await entered_b.wait()
+        self.assertEqual(shared.get(self.carrier._request, 0), 0)
+        release_a.set()
+        self.assertEqual(await task_a, "from-b")
+        self.assertEqual(shared.get(self.carrier._request, 0), 0)
+        release_b.set()
+        self.assertEqual(await task_b, "from-b")
+        self.assertEqual(shared.get(self.carrier._request, 0), 0)
+        self.assertEqual(shared.get(self.carrier._streams.owners, ()), ())

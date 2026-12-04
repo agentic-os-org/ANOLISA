@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use tracing::{info, warn};
 
@@ -53,6 +53,7 @@ const NON_UTF8_NAME_ERROR: &str = "directory name is not valid UTF-8";
 #[derive(Debug)]
 pub struct SkillStore {
     skills: HashMap<String, SkillEntry>,
+    source_roots: Vec<PathBuf>,
     /// Category name → category metadata (from `_category.yaml`)
     pub categories: HashMap<String, CategoryMeta>,
     /// Skill name → category name (empty string = uncategorized)
@@ -64,9 +65,26 @@ impl SkillStore {
     pub fn new() -> Self {
         Self {
             skills: HashMap::new(),
+            source_roots: Vec::new(),
             categories: HashMap::new(),
             skill_categories: HashMap::new(),
         }
+    }
+
+    /// Record an operator-selected source root when loading or merging its skills.
+    pub fn register_source_root(&mut self, root: &Path) {
+        if !self.source_roots.iter().any(|known| known == root) {
+            self.source_roots.push(root.to_owned());
+        }
+    }
+
+    /// Select the most specific configured backing root containing a stored path.
+    pub fn source_root_for(&self, path: &Path) -> Option<&Path> {
+        self.source_roots
+            .iter()
+            .map(PathBuf::as_path)
+            .filter(|root| path.starts_with(root))
+            .max_by_key(|root| root.as_os_str().len())
     }
 
     /// Load all skills from a source directory (initial scan).
@@ -98,6 +116,7 @@ impl SkillStore {
             }
         };
 
+        self.register_source_root(source);
         for entry in entries {
             let entry = match entry {
                 Ok(e) => e,
@@ -128,7 +147,14 @@ impl SkillStore {
                 }
             };
             if has_manifest {
-                self.load_discovered_skill(&path, "", config, &mut loaded_count, &mut errors);
+                self.load_discovered_skill(
+                    source,
+                    &path,
+                    "",
+                    config,
+                    &mut loaded_count,
+                    &mut errors,
+                );
                 continue;
             }
 
@@ -169,12 +195,13 @@ impl SkillStore {
                     break;
                 };
                 if !found_category {
-                    let meta = load_category_meta(&path, category, config.max_skill_size);
+                    let meta = load_category_meta(source, &path, category, config.max_skill_size);
                     self.categories.insert(category.to_owned(), meta);
                     found_category = true;
                 }
                 if !is_hidden(&child) {
                     self.load_discovered_skill(
+                        source,
                         &child,
                         category,
                         config,
@@ -342,6 +369,7 @@ impl SkillStore {
     /// Load a directory whose regular manifest has already been discovered.
     fn load_discovered_skill(
         &mut self,
+        source: &Path,
         path: &Path,
         cat_name: &str,
         config: &ParseConfig,
@@ -361,7 +389,7 @@ impl SkillStore {
         };
         let skill_md = path.join("SKILL.md");
 
-        match parser::parse_skill_file_with_limit(&skill_md, config.max_skill_size) {
+        match parser::parse_managed_manifest(source, &skill_md, config.max_skill_size) {
             Ok(mut entry) => {
                 adopt_directory_name(&mut entry, name);
                 info!(name, category = %cat_name, "loaded skill");
@@ -653,8 +681,8 @@ pub fn adopt_directory_name(entry: &mut SkillEntry, dir_name: &str) {
 /// The file lives in the same source tree as the SKILL.md files, so the read
 /// is bounded by the same `ParseConfig` limit; a file that is not a regular
 /// file or is over the limit is treated as absent.
-fn load_category_meta(dir: &Path, cat_name: &str, max_size: usize) -> CategoryMeta {
-    if let Some(content) = read_category_yaml(&dir.join("_category.yaml"), max_size) {
+fn load_category_meta(source: &Path, dir: &Path, cat_name: &str, max_size: usize) -> CategoryMeta {
+    if let Some(content) = read_category_yaml(source, &dir.join("_category.yaml"), max_size) {
         if let Ok(meta) = serde_yaml::from_str::<CategoryMeta>(&content) {
             return meta;
         }
@@ -671,20 +699,12 @@ fn load_category_meta(dir: &Path, cat_name: &str, max_size: usize) -> CategoryMe
 /// before the handle's own type is checked. A stat length is only a snapshot
 /// (the file can grow after it, and a FIFO reports 0), so the read itself is
 /// capped at `max_size + 1` bytes and an extra byte means over the limit.
-fn read_category_yaml(path: &Path, max_size: usize) -> Option<String> {
+fn read_category_yaml(source: &Path, path: &Path, max_size: usize) -> Option<String> {
     use std::io::Read;
 
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK);
-    }
-    let file = options.open(path).ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
-    }
+    let file = crate::backing::BackingPath::new(source, path)
+        .open_regular_file()
+        .ok()?;
     let mut raw = Vec::new();
     file.take(max_size as u64 + 1).read_to_end(&mut raw).ok()?;
     if raw.len() > max_size {
@@ -1026,6 +1046,30 @@ mod tests {
         // (name only, empty description) applies.
         assert_eq!(meta.name, "team");
         assert_eq!(meta.description, "");
+    }
+
+    #[test]
+    fn linked_category_metadata_uses_the_default_category() {
+        let tmp = tempfile::tempdir().unwrap();
+        let team = tmp.path().join("team");
+        std::fs::create_dir_all(team.join("notes")).unwrap();
+        std::fs::write(team.join("notes/SKILL.md"), "Team notes").unwrap();
+        std::fs::write(
+            team.join("draft.yaml"),
+            "name: draft\ndescription: local draft\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("draft.yaml", team.join("_category.yaml")).unwrap();
+
+        let mut store = SkillStore::new();
+        assert!(
+            store
+                .load_from_directory(tmp.path(), &ParseConfig::default())
+                .is_empty()
+        );
+        assert!(store.get("notes").is_some());
+        assert_eq!(store.categories["team"].name, "team");
+        assert!(store.categories["team"].description.is_empty());
     }
 
     #[cfg(unix)]

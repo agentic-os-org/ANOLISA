@@ -178,10 +178,10 @@ fn native_factory_lifecycle_requires_confirmation_and_task_scopes() {
             .map(|()| json!({})),
         "registration_requires_scope",
     );
-    let instances = f.runtime.instances.lock().unwrap();
+    let mut instances = f.runtime.instances.lock().unwrap();
     code(
         f.runtime
-            .idle(instances.get(id).unwrap().as_ref().unwrap(), id)
+            .idle(instances.get_mut(id).unwrap().as_mut().unwrap(), id)
             .map(|()| json!({})),
         "busy",
     );
@@ -189,11 +189,10 @@ fn native_factory_lifecycle_requires_confirmation_and_task_scopes() {
     f.call(RegistrationCommand::Release { handle: h }).unwrap();
 }
 
-#[test]
-fn native_roots_require_ready_and_cannot_open_sdk_scopes() {
+fn registered_native(adapter: &str, version: &str, entrypoint: &str) -> (Fixture, Value) {
     let mut f = Fixture::new();
     let mut document: Value = serde_json::from_slice(&f.runtime.bytes).unwrap();
-    document["spec"]["agents"]["target"]["adapter"] = json!("openclaw");
+    document["spec"]["agents"]["target"]["adapter"] = json!(adapter);
     f.runtime = Runtime::new(
         serde_json::to_vec(&document).unwrap(),
         &f.directory.path().join("native-audit"),
@@ -202,10 +201,62 @@ fn native_roots_require_ready_and_cannot_open_sdk_scopes() {
     .unwrap();
     let mut command = serde_json::to_value(f.command("native")).unwrap();
     command["action"] = json!("register_native");
-    command["capabilities"]["adapter"] = json!("openclaw");
-    command["capabilities"]["version"] = json!("2026.9.6");
-    command["capabilities"]["entrypoint"] = json!("gateway");
+    command["capabilities"]["adapter"] = json!(adapter);
+    command["capabilities"]["version"] = json!(version);
+    command["capabilities"]["entrypoint"] = json!(entrypoint);
     let snapshot = f.call(serde_json::from_value(command).unwrap()).unwrap();
+    (f, snapshot)
+}
+
+#[test]
+fn session_event_admission_requires_the_reserved_callback_process() {
+    let (f, snapshot) = registered_native("qoder", "1.1.86", "print");
+    let handle = handle(&snapshot);
+    let id = &handle.binding.instance_id;
+    let pid = std::process::id();
+    f.runtime.enable_reload(id).unwrap();
+    f.call(RegistrationCommand::Ready {
+        handle: handle.clone(),
+        policy_revision: snapshot["policy_revision"].as_str().unwrap().into(),
+    })
+    .unwrap();
+    f.runtime.associate_process(id, pid).unwrap();
+    f.runtime
+        .lifecycle(id, pid, crate::LifecyclePhase::Ready, "")
+        .unwrap();
+    let mut child = std::process::Command::new("/bin/sleep")
+        .arg("10")
+        .spawn()
+        .unwrap();
+    let owner = Process::read(child.id()).unwrap();
+    let host = Process::read(pid).unwrap();
+    for name in ["session.start", "session.end"] {
+        let key = aw_adapter::reload::session_hook_key(name, "session").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        f.runtime
+            .session_hook(id, key.clone(), false, &owner, deadline)
+            .unwrap();
+        {
+            let instances = f.runtime.instances.lock().unwrap();
+            let instance = instances[id].as_ref().unwrap();
+            let event = json!({"name":name,"session_id":"session"});
+            let admitted = |peer| f.runtime.event_execution(instance, id, &event, peer);
+            assert!(admitted(Some(&host)).is_err());
+            assert!(admitted(None).is_err());
+            assert!(admitted(Some(&owner)).unwrap().is_some());
+        }
+        f.runtime
+            .session_hook(id, key, true, &owner, deadline)
+            .unwrap();
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    f.call(RegistrationCommand::Release { handle }).unwrap();
+}
+
+#[test]
+fn native_roots_require_ready_and_cannot_open_sdk_scopes() {
+    let (f, snapshot) = registered_native("openclaw", "2026.9.6", "gateway");
     let h = handle(&snapshot);
     let id = &h.binding.instance_id;
     let pid = std::process::id();

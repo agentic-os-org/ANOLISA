@@ -210,36 +210,14 @@ def test_failed_file_policy_does_not_block_sibling_withdrawal(
 def _assignment(
     daemon: "DaemonHandle", source: Path, pid: int, cedar: str
 ) -> Iterator[dict[str, Any]]:
-    source.write_text(
-        json.dumps(
-            {
-                "language": "cedar",
-                "content": {
-                    "schema": {"schemaId": "seccore.system", "revision": 3},
-                    "text": cedar,
-                },
-            }
-        )
+    targeted = cedar.replace(
+        ") when {",
+        ') when { principal has agentType && principal.agentType == "cosh" } when {',
     )
+    assert targeted != cedar
+    source.write_text(targeted)
     policy = daemon.request(
-        "policy",
-        "create",
-        "--name",
-        str(uuid.uuid4()),
-        "--language",
-        "json",
-        "--file",
-        str(source),
-    )
-    scope = daemon.request(
-        "scope",
-        "create",
-        "--pid",
-        str(pid),
-        "--policy-id",
-        policy["policyId"],
-        "--policy-revision",
-        "1",
+        "policy", "create", "--name", source.stem, "--file", str(source)
     )
     try:
         listing = _wait_for(
@@ -247,9 +225,13 @@ def _assignment(
             lambda value: value["total"] == 1
             and value["items"][0]["status"]["phase"] in {"READY", "APPLY_FAILED"},
         )
-        yield listing["items"][0]
+        (binding,) = listing["items"]
+        assert binding["spec"]["scope"]["process"]["pid"] == pid
+        yield binding
     finally:
-        daemon.request("scope", "delete", "--scope-id", scope["scopeId"])
+        daemon.request(
+            "policy", "delete", "--policy-id", policy["policyId"], "--revision", "1"
+        )
         _wait_for(
             lambda: daemon.request("binding", "list"), lambda value: value["total"] == 0
         )
@@ -289,7 +271,14 @@ def test_mixed_permit_and_file_denials_on_a_live_kernel(
     )
     daemon = start_daemon()
     with subprocess.Popen(
-        [sys.executable, "-u", "-c", _WORKER, str(protected)],
+        [
+            sys.executable,
+            "-u",
+            "-c",
+            _WORKER,
+            str(protected),
+            os.environ.get("ASC_TEST_PROCESS_NAME", "cosh"),
+        ],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         text=True,
@@ -361,7 +350,14 @@ def test_directory_read_policy_on_a_live_kernel(
     source = tmp_path / "policy.json"
     denied = errno.EPERM
     with subprocess.Popen(
-        [sys.executable, "-u", "-c", _WORKER, str(existing)],
+        [
+            sys.executable,
+            "-u",
+            "-c",
+            _WORKER,
+            str(existing),
+            os.environ.get("ASC_TEST_PROCESS_NAME", "cosh"),
+        ],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         text=True,
@@ -525,7 +521,7 @@ if role == "root":
     Path("/proc/self/comm").write_text(os.environ.get("ASC_TEST_PROCESS_NAME", "cosh"))
     spawn("early")
 (work / (role + ".ready")).touch()
-signal = work / ("probe-manual" if role == "manual" else "probe")
+signal = work / "probe"
 for _ in range(900):
     if signal.exists():
         break
@@ -534,7 +530,7 @@ else:
     sys.exit(1)
 if role == "root":
     spawn("late")
-protected, control = ("unrestricted", "secret") if role == "manual" else ("secret", "unrestricted")
+protected, control = "secret", "unrestricted"
 try:
     (work / protected).read_bytes()
 except OSError as error:
@@ -575,10 +571,9 @@ def test_automatic_file_scope_covers_existing_and_future_children(
     )
     with (
         subprocess.Popen([sys.executable, worker, tmp_path, "root"]) as process,
-        subprocess.Popen([sys.executable, worker, tmp_path, "manual"]) as manual,
+        subprocess.Popen([sys.executable, worker, tmp_path, "outside"]) as outside,
     ):
         policy = None
-        manual_scope = None
         try:
             _wait_for(lambda: (tmp_path / "early.ready").exists(), bool)
             policy = daemon.request(
@@ -613,48 +608,25 @@ def test_automatic_file_scope_covers_existing_and_future_children(
                 lambda: daemon.request("binding", "list")["items"],
                 lambda items: not items,
             )
-            manual_scope = daemon.request(
-                "scope",
-                "create",
-                "--pid",
-                str(manual.pid),
-                "--policy-id",
-                policy["policyId"],
-                "--policy-revision",
-                str(policy["revision"]),
-            )
-            bindings = _wait_for(
-                lambda: daemon.request("binding", "list")["items"],
-                lambda items: len(items) == 1
-                and items[0]["status"]["phase"] in {"READY", "APPLY_FAILED"},
-            )
-            assert bindings[0]["status"]["phase"] == "READY", bindings
-            (manual_receipt,) = _sight("bindings")["bindings"]
-            assert manual_receipt["state"] == "enforced", manual_receipt
-            assert manual_receipt["request"]["root_pid"] == manual.pid
-            (tmp_path / "probe-manual").touch()
-            assert manual.wait(timeout=15) == 0
+            assert outside.wait(timeout=15) == 0
             reads = {
                 role: {
                     "protected_errno": int((tmp_path / f"{role}.result").read_text()),
                     "control": (tmp_path / f"{role}.control").read_text(),
                 }
-                for role in ("root", "early", "late", "manual")
+                for role in ("root", "early", "late", "outside")
             }
             print(f"ActPlane {receipt['state']}, process reads: {json.dumps(reads)}")
             for role, result in reads.items():
                 assert result == {
-                    "protected_errno": errno.EPERM,
-                    "control": "test" if role == "manual" else "ordinary",
+                    "protected_errno": 0 if role == "outside" else errno.EPERM,
+                    "control": "ordinary",
                 }
             assert secret.read_bytes() == b"test"
         finally:
             (tmp_path / "probe").touch()
-            (tmp_path / "probe-manual").touch()
             process.wait(timeout=15)
-            manual.wait(timeout=15)
-            if manual_scope is not None:
-                daemon.request("scope", "delete", "--scope-id", manual_scope["scopeId"])
+            outside.wait(timeout=15)
             if policy is not None:
                 daemon.request(
                     "policy",

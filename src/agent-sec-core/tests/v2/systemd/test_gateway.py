@@ -28,9 +28,12 @@ import subprocess
 import tempfile
 import threading
 import time
+from functools import partial
 from pathlib import Path
 
 import pytest
+
+from tests.v2.automatic import wait_scope, wait_withdrawn
 
 AGENT = "asc-e2e"
 OTHER_AGENT = "asc-e2e-other"
@@ -297,14 +300,46 @@ def wait_status(cli, ready, timeout=30):
         status = gateway(cli, "status", check=False)
         if isinstance(status, dict):
             assert set(status) == {"enabled", "ready", "scopes"}
-            assert all(
-                set(scope) == {"scopeId", "bindings"} for scope in status["scopes"]
-            )
+            for scope in status["scopes"]:
+                assert set(scope) == {"scopeId", "bindings", "automatic"}
+                publication = scope["automatic"]
+                if publication["state"] == "unavailable":
+                    assert set(publication) == {"state"}
+                else:
+                    assert publication["state"] == "serving"
+                    assert set(publication) == {
+                        "state",
+                        "generation",
+                        "canInject",
+                        "routedBindings",
+                        "policies",
+                    }
+                    assert set(publication["routedBindings"]) <= set(scope["bindings"])
+                    assert all(
+                        set(source) == {"policyId", "policyRevision"}
+                        for source in publication["policies"]
+                    )
             if ready(status):
                 return
         if time.monotonic() > deadline:
             raise AssertionError(f"gateway status not ready: {status}")
         time.sleep(0.2)
+
+
+def wait_serving(cli, scope_id, policy, pid):
+    source = {"policyId": policy["policyId"], "policyRevision": policy["revision"]}
+    (binding,) = wait_bindings(cli, scope_id, [pid], policy=policy)
+    wait_status(
+        cli,
+        lambda status: any(
+            scope["scopeId"] == scope_id
+            and scope["automatic"]["state"] == "serving"
+            and scope["automatic"]["canInject"]
+            and binding["spec"]["bindingId"] in scope["automatic"]["routedBindings"]
+            and source in scope["automatic"]["policies"]
+            for scope in status["scopes"]
+        ),
+    )
 
 
 def wait_loaded(cli, *, after_generation=None):
@@ -483,6 +518,34 @@ def _unit_exec_start():
     return " ".join(parts).removeprefix("ExecStart=")
 
 
+def wait_daemon_status(cli):
+    # Type=simple can finish restarting before the daemon binds its socket.
+    deadline = time.monotonic() + 15
+    while True:
+        result = command(cli, "gateway", "status", check=False)
+        if (
+            result.returncode == 0
+            or "daemon connection unavailable" not in result.stderr
+        ):
+            break
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.1)
+    assert result.returncode == 0, (
+        "start the daemon service with --enable-gateway before Gateway acceptance: "
+        + result.stderr
+    )
+    return json.loads(result.stdout)
+
+
+def restart_test_unit(cli, unit):
+    # Repeated intentional restarts can exhaust the packaged five-start budget.
+    command("systemctl", "reset-failed", unit)
+    command("systemctl", "restart", unit)
+    if unit == DAEMON_UNIT:
+        wait_daemon_status(cli)
+
+
 @pytest.fixture
 def host():
     user = os.environ.get("ASC_GATEWAY_E2E_USER")
@@ -492,19 +555,44 @@ def host():
         pytest.fail("requires root and PID 1 systemd")
     cli = shutil.which("agent-sec-cli")
     assert cli is not None, "agent-sec-cli must be installed or built and on PATH"
-    result = command(cli, "gateway", "status", check=False)
-    assert result.returncode == 0, (
-        "start the daemon service with --enable-gateway before Gateway acceptance: "
-        + result.stderr
-    )
-    status = json.loads(result.stdout)
+    status = wait_daemon_status(cli)
     # Global import/retirement must never modify operator Scopes or an active key.
     assert not status["enabled"] and not status["scopes"], "requires an unused gateway"
     assert gateway(cli, "key", "list") == {
         "pairids": []
     }, "requires a host without active managed credentials"
     assert pwd.getpwnam(user).pw_uid != 0
-    return cli, user
+    # Mount a test mapping only inside the daemon unit. Operator configuration is never rewritten.
+    drop_in = Path(f"/run/systemd/system/{DAEMON_UNIT}.d/asc-e2e-types.conf")
+    drop_in.parent.mkdir(parents=True, exist_ok=True)
+    with (
+        tempfile.TemporaryDirectory(prefix="asc-gw-types-", dir="/run") as directory,
+        contextlib.ExitStack() as files,
+    ):
+        config = Path(directory) / "agent-types.json"
+        installed = Path("/etc/agent-sec/agent-types.json")
+        if not installed.exists():
+            # systemd creates an empty bind destination that would outlive the test.
+            with installed.open("x") as placeholder:
+                files.callback(installed.unlink)
+                placeholder.write("{}\n")
+        mappings = json.loads(installed.read_text())
+        for name in (AGENT, OTHER_AGENT, "asc-e2e-empty"):
+            assert name not in mappings, f"test agent type already configured: {name}"
+            mappings[name] = {"processName": name}
+        config.write_text(json.dumps(mappings))
+        config.chmod(0o600)
+        with drop_in.open("x") as unit:
+            unit.write(f"[Service]\nBindReadOnlyPaths={config}:{installed}\n")
+        try:
+            command("systemctl", "daemon-reload")
+            restart_test_unit(cli, DAEMON_UNIT)
+            yield cli, user
+        finally:
+            drop_in.unlink()
+            files.close()
+            command("systemctl", "daemon-reload")
+            restart_test_unit(cli, DAEMON_UNIT)
 
 
 @pytest.fixture
@@ -575,7 +663,7 @@ def agent_environment(ca, fake):
     }
 
 
-def render_policy(template, real_file, fake_file):
+def render_policy(template, real_file, fake_file, agent_type=None, uid=None):
     """Render raw Cedar with protected daemon-host absolute token-file paths."""
     source = template.read_text()
     for annotation, original, path in (
@@ -589,6 +677,13 @@ def render_policy(template, real_file, fake_file):
         marker = f"@{annotation}({json.dumps(original)})"
         assert marker in source
         source = source.replace(marker, f"@{annotation}({json.dumps(str(path))})")
+    if agent_type is not None:
+        assert uid is not None and uid > 0
+        source = source.replace(
+            "when {",
+            f"when {{ principal has agentType && principal.agentType == {json.dumps(agent_type)} "
+            f"&& principal has ownerUid && principal.ownerUid == {uid} }}\nwhen {{",
+        )
     return source
 
 
@@ -631,7 +726,7 @@ def published_snapshot():
     return path, snapshot
 
 
-def wait_bindings(cli, scope_id, pids, timeout=45):
+def wait_bindings(cli, scope_id, pids, timeout=45, *, policy=None):
     """Waits for real discovery/reconciliation, not a manually attached cgroup."""
     deadline = time.monotonic() + timeout
     while True:
@@ -640,6 +735,13 @@ def wait_bindings(cli, scope_id, pids, timeout=45):
             item
             for item in listing["items"]
             if item["spec"]["scope"]["scopeId"] == scope_id
+            and (
+                policy is None
+                or (
+                    item["spec"]["policy"]["policyId"] == policy["policyId"]
+                    and item["spec"]["policy"]["revision"] == policy["revision"]
+                )
+            )
         ]
         ready = {
             item["spec"]["scope"]["process"]["pid"]
@@ -654,18 +756,41 @@ def wait_bindings(cli, scope_id, pids, timeout=45):
         time.sleep(0.2)
 
 
-def delete_scope(cli, scope_id):
-    deadline = time.monotonic() + 45
-    while True:
-        result = cli_json(cli, "scope", "delete", "--scope-id", scope_id)
-        if result["completed"]:
-            break
-        assert time.monotonic() < deadline, f"Scope cleanup stalled: {scope_id}"
-        time.sleep(0.2)
+def withdraw_policy(cli, policy, scope_id=None):
+    removed = cli_json(
+        cli,
+        "policy",
+        "delete",
+        "--policy-id",
+        policy["policyId"],
+        "--revision",
+        str(policy["revision"]),
+        check=False,
+    )
+    if isinstance(removed, subprocess.CompletedProcess):
+        assert (
+            json.loads(removed.stderr)["error"]["code"] == "not_found"
+        ), removed.stderr
+    if scope_id is None:
+        return
+    wait_withdrawn(partial(cli_json, cli), scope_id)
     wait_status(
         cli,
         lambda status: scope_id not in {entry["scopeId"] for entry in status["scopes"]},
     )
+
+
+@contextlib.contextmanager
+def agent_executables(names):
+    # /run can be mounted noexec while credential sources still need its protected paths.
+    with tempfile.TemporaryDirectory(prefix="asc-gw-bin-", dir="/var/tmp") as directory:
+        root = Path(directory)
+        root.chmod(0o755)
+        for name in names:
+            executable = root / name
+            shutil.copyfile(Path(shutil.which("python3")).resolve(), executable)
+            executable.chmod(0o755)
+        yield root
 
 
 @contextlib.contextmanager
@@ -675,20 +800,23 @@ def protected_token(cli, user, agents=(AGENT,), foreign_user=None, shared_pair=F
     assert template.is_file(), f"installed GitHub policy asset is missing: {template}"
     alphabet = string.ascii_letters + string.digits
     real = "ghp_" + "".join(secrets.choice(alphabet) for _ in range(36))
-    domains, scopes, policies = {}, {}, []
-    with tempfile.TemporaryDirectory(prefix="asc-gw-workers-", dir="/run") as directory:
+    domains, scope_by_policy, policies = {}, {}, []
+    names = (*agents, OTHER_AGENT) if foreign_user else agents
+    with (
+        tempfile.TemporaryDirectory(prefix="asc-gw-workers-", dir="/run") as directory,
+        agent_executables(names) as binaries,
+    ):
         root = Path(directory).resolve(strict=True)
         root.chmod(0o755)
         secret_file = root / "github-real"
         secret_file.write_text(real + "\n")
         secret_file.chmod(0o600)
         try:
-            names = (*agents, OTHER_AGENT) if foreign_user else agents
             preparations = {}
             for name in names:
                 owner = foreign_user if foreign_user and name == OTHER_AGENT else user
                 if shared_pair and policies:
-                    policy, fake_file, envelope = preparations[names[0]][2:]
+                    fake_file = preparations[names[0]][3]
                 else:
                     fake_file = root / f"{name}-fake"
                     generated = command(
@@ -705,41 +833,42 @@ def protected_token(cli, user, agents=(AGENT,), foreign_user=None, shared_pair=F
                     assert fake not in generated.stdout + generated.stderr
                     assert len(fake) == len(real) and fake.startswith("ghp_")
                     assert sum(a != b for a, b in zip(real, fake)) * 5 >= len(real) * 4
-                    envelope = root / f"{name}-policy.cedar"
-                    envelope.write_text(render_policy(template, secret_file, fake_file))
-                    envelope.chmod(0o644)
-                    policy = cli_json(
-                        cli,
-                        "policy",
-                        "create",
-                        "--name",
-                        f"asc-gateway-e2e-{name}",
-                        "--file",
-                        str(envelope),
+                envelope = root / f"{name}-policy.cedar"
+                envelope.write_text(
+                    render_policy(
+                        template,
+                        secret_file,
+                        fake_file,
+                        name,
+                        pwd.getpwnam(owner).pw_uid,
                     )
-                    policies.append(policy)
-                    encoded = json.dumps(policy)
-                    assert real not in encoded and fake not in encoded
-                    assert pair_id(policy) in gateway(cli, "key", "list")["pairids"]
-                executable = root / name
-                shutil.copyfile(Path(shutil.which("python3")).resolve(), executable)
-                executable.chmod(0o755)
-                scope = cli_json(
-                    cli,
-                    "scope",
-                    "create",
-                    "--executable",
-                    str(executable),
-                    "--owner-uid",
-                    str(pwd.getpwnam(owner).pw_uid),
-                    "--policy-id",
-                    policy["policyId"],
-                    "--policy-revision",
-                    str(policy["revision"]),
                 )
-                scopes[name] = scope["scopeId"]
-                preparations[name] = (owner, executable, policy, fake_file, envelope)
-                assert scope["policySnapshots"] == [policy]
+                envelope.chmod(0o644)
+                policy = cli_json(
+                    cli,
+                    "policy",
+                    "create",
+                    "--name",
+                    f"asc-gateway-e2e-{name}",
+                    "--file",
+                    str(envelope),
+                )
+                policies.append(policy)
+                encoded = json.dumps(policy)
+                assert (
+                    real not in encoded and fake_file.read_text().strip() not in encoded
+                )
+                assert pair_id(policy) in gateway(cli, "key", "list")["pairids"]
+                scope = wait_scope(partial(cli_json, cli), policy)
+                scope_by_policy[policy["policyId"]] = scope["scopeId"]
+                preparations[name] = (
+                    owner,
+                    binaries / name,
+                    policy,
+                    fake_file,
+                    envelope,
+                )
+                assert scope["ownerUid"] == pwd.getpwnam(owner).pw_uid
                 denied = public_ca(cli, owner, check=False)
                 assert denied.returncode != 0
                 assert "unavailable" in (denied.stdout + denied.stderr)
@@ -749,7 +878,7 @@ def protected_token(cli, user, agents=(AGENT,), foreign_user=None, shared_pair=F
             ca = gateway(cli, "ca")
             for name, preparation in preparations.items():
                 owner, executable, policy, fake_file, envelope = preparation
-                scope_id = scopes[name]
+                scope_id = scope_by_policy[policy["policyId"]]
                 assert public_ca(cli, owner) == ca
                 fake = fake_file.read_text().rstrip("\n")
                 grant = agent_environment(ca, fake)
@@ -758,7 +887,7 @@ def protected_token(cli, user, agents=(AGENT,), foreign_user=None, shared_pair=F
                 domain.policy, domain.envelope = policy, envelope
                 domain.real_file, domain.fake_file = secret_file, fake_file
                 domains[name] = domain
-                wait_bindings(cli, scope_id, [domain.ready["pid"]])
+                wait_serving(cli, scope_id, policy, domain.ready["pid"])
                 for snapshot in (False, True):
                     probe = domain.request(probe=True, refresh=False, snapshot=snapshot)
                     assert "/agentsec.slice/" in probe["cgroup"]
@@ -787,20 +916,15 @@ def protected_token(cli, user, agents=(AGENT,), foreign_user=None, shared_pair=F
             # Cleanup every resource even if an earlier cleanup fails.
             with contextlib.ExitStack() as cleanup:
                 cleanup.callback(gateway, cli, "disable")
+                for identity in {pair_id(policy) for policy in policies}:
+                    cleanup.callback(gateway, cli, "key", "remove", identity)
                 for policy in policies:
-                    cleanup.callback(gateway, cli, "key", "remove", pair_id(policy))
                     cleanup.callback(
-                        cli_json,
+                        withdraw_policy,
                         cli,
-                        "policy",
-                        "delete",
-                        "--policy-id",
-                        policy["policyId"],
-                        "--revision",
-                        str(policy["revision"]),
+                        policy,
+                        scope_by_policy.get(policy["policyId"]),
                     )
-                for scope_id in scopes.values():
-                    cleanup.callback(delete_scope, cli, scope_id)
                 for domain in domains.values():
                     cleanup.callback(domain.close)
     assert gateway(cli, "status")["scopes"] == []
@@ -907,7 +1031,14 @@ def test_agent_sees_only_a_fake_inside_its_domain(host, upstream):
                 "--file",
                 str(agent.envelope),
             ],
-            ["scope", "delete", "--scope-id", agent.scope_id],
+            [
+                "policy",
+                "delete",
+                "--policy-id",
+                agent.policy["policyId"],
+                "--revision",
+                "1",
+            ],
         ):
             denied = agent.execute([cli, *args], refresh=False)
             assert denied.returncode != 0, args
@@ -916,7 +1047,16 @@ def test_agent_sees_only_a_fake_inside_its_domain(host, upstream):
             public = caller.execute([cli, "gateway", "ca"], refresh=False)
             assert public.returncode == 0 and json.loads(public.stdout) == ca
             denied = caller.execute(
-                [cli, "scope", "delete", "--scope-id", target.scope_id], refresh=False
+                [
+                    cli,
+                    "policy",
+                    "delete",
+                    "--policy-id",
+                    target.policy["policyId"],
+                    "--revision",
+                    "1",
+                ],
+                refresh=False,
             )
             assert denied.returncode != 0
             assert "permission_denied" in (denied.stdout + denied.stderr)
@@ -974,8 +1114,58 @@ def test_rest_requests_carry_the_real_token_upstream(host, upstream):
     assert not any(fake in str(record) for record in seen)
 
 
+def test_withdrawing_one_policy_keeps_the_shared_listener_serving(host, upstream):
+    cli, user = host
+    seen = upstream["seen"]
+    with protected_token(cli, user) as (real, domains):
+        agent = domains[AGENT]
+        fake = fake_of(agent)
+        extra = agent.envelope.with_name("second-host.cedar")
+        extra.write_text(
+            agent.envelope.read_text()
+            .replace('"api.github.com"', '"example.com"')
+            .replace('"github.com"', '"git.example.com"')
+        )
+        second = cli_json(
+            cli, "policy", "create", "--name", "second-host", "--file", str(extra)
+        )
+        try:
+            wait_serving(cli, agent.scope_id, second, agent.ready["pid"])
+            assert (
+                curl(agent, "https://example.com/user")["authorization"]
+                == f"Bearer {fake}"
+            )
+            assert seen[-1][1:] == ("example.com", "GET", "/user", f"Bearer {real}")
+        finally:
+            withdraw_policy(cli, second)
+        wait_status(
+            cli,
+            lambda status: any(
+                entry["scopeId"] == agent.scope_id
+                and entry["automatic"].get("policies")
+                == [
+                    {
+                        "policyId": agent.policy["policyId"],
+                        "policyRevision": agent.policy["revision"],
+                    }
+                ]
+                for entry in status["scopes"]
+            ),
+        )
+        before = len(seen)
+        assert (
+            curl(agent, "https://example.com/user")["error"] == "credential_not_allowed"
+        )
+        assert len(seen) == before
+        assert (
+            curl(agent, "https://api.github.com/user")["authorization"]
+            == f"Bearer {fake}"
+        )
+        assert seen[-1][1:] == ("api.github.com", "GET", "/user", f"Bearer {real}")
+
+
 def test_inject_credential_shortcut_carries_the_real_token_upstream(host, upstream):
-    """One command replaces generate-fake, render, policy create and scope create."""
+    """Publish a targeted policy through the packaged one-step credential command."""
     cli, user = host
     seen = upstream["seen"]
     template = Path("/usr/share/anolisa/sec-core/gateway/github.cedar")
@@ -985,15 +1175,15 @@ def test_inject_credential_shortcut_carries_the_real_token_upstream(host, upstre
     alphabet = string.ascii_letters + string.digits
     real = "ghp_" + "".join(secrets.choice(alphabet) for _ in range(36))
     owner = pwd.getpwnam(user)
-    with tempfile.TemporaryDirectory(prefix="asc-gw-inject-", dir="/run") as directory:
+    with (
+        tempfile.TemporaryDirectory(prefix="asc-gw-inject-", dir="/run") as directory,
+        agent_executables([AGENT]) as binaries,
+    ):
         root = Path(directory).resolve(strict=True)
         root.chmod(0o755)
         secret_file = root / "github-real"
         secret_file.write_text(real + "\n")
         secret_file.chmod(0o600)
-        executable = root / AGENT
-        shutil.copyfile(Path(shutil.which("python3")).resolve(), executable)
-        executable.chmod(0o755)
         output = root / "out"
         output.mkdir(mode=0o700)
         os.chown(output, owner.pw_uid, owner.pw_gid)
@@ -1005,8 +1195,8 @@ def test_inject_credential_shortcut_carries_the_real_token_upstream(host, upstre
             str(secret_file),
             "--owner",
             user,
-            "--executable",
-            str(executable),
+            "--agent-type",
+            AGENT,
             "--output-dir",
             str(output),
         )
@@ -1020,9 +1210,9 @@ def test_inject_credential_shortcut_carries_the_real_token_upstream(host, upstre
             assert preview["dryRun"] and preview["rules"] == 8
             assert not Path(preview["fakeTokenFile"]).exists()
             invalid_args = list(arguments)
-            invalid_args[invalid_args.index("--executable") + 1] = "relative-agent"
+            invalid_args[invalid_args.index("--agent-type") + 1] = ""
             invalid = command(cli, *invalid_args, check=False)
-            assert invalid.returncode == 1 and not invalid.stdout
+            assert invalid.returncode != 0 and not invalid.stdout
             assert cli_json(cli, "policy", "list")["total"] == policies_before
             assert gateway(cli, "key", "list")["pairids"] == []
             created = command(cli, *arguments)
@@ -1031,23 +1221,23 @@ def test_inject_credential_shortcut_carries_the_real_token_upstream(host, upstre
             cleanup.callback(gateway, cli, "disable")
             for pair in result["pairIds"]:
                 cleanup.callback(gateway, cli, "key", "remove", pair)
-            cleanup.callback(
-                cli_json,
-                cli,
-                "policy",
-                "delete",
-                "--policy-id",
-                result["policyId"],
-                "--revision",
-                str(result["policyRevision"]),
-            )
-            cleanup.callback(delete_scope, cli, result["scopeId"])
+            source = {
+                "policyId": result["policyId"],
+                "revision": result["policyRevision"],
+            }
+            scope_id = None
+            cleanup.callback(lambda: withdraw_policy(cli, source, scope_id))
+            assert result["scopeId"] is None and result["bindings"] is None
+            scope_id = wait_scope(partial(cli_json, cli), source)["scopeId"]
             assert result["gateway"] == {
                 "enabled": False,
                 "ready": False,
                 "caBundlePath": None,
             }
-            assert result["teardown"][0].endswith(result["scopeId"])
+            assert (
+                len(result["teardown"]) == 1
+                and "policy delete" in result["teardown"][0]
+            )
             fake_file = Path(result["fakeTokenFile"])
             assert fake_file.parent == output
             metadata = fake_file.stat()
@@ -1075,17 +1265,17 @@ def test_inject_credential_shortcut_carries_the_real_token_upstream(host, upstre
             # A second injection for the same owner and selector is refused before any write.
             repeated = command(cli, *arguments, check=False)
             assert repeated.returncode == 1 and repeated.stdout == ""
-            assert "already injects" in repeated.stderr
+            assert "already requests" in repeated.stderr
             assert sorted(output.iterdir()) == [fake_file]
 
             assert gateway(cli, "enable") == {}
             wait_loaded(cli)
             ca = gateway(cli, "ca")
             agent = Agent(
-                cli, user, result["scopeId"], executable, agent_environment(ca, fake)
+                cli, user, scope_id, binaries / AGENT, agent_environment(ca, fake)
             )
             cleanup.callback(agent.close)
-            wait_bindings(cli, result["scopeId"], [agent.ready["pid"]])
+            wait_serving(cli, scope_id, policy, agent.ready["pid"])
             echoed = curl(agent, "https://api.github.com/user")
             assert seen[-1] == (
                 "https",
@@ -1176,7 +1366,7 @@ def test_misused_credentials_are_rejected_before_the_upstream(host, upstream):
             (curl(other, api, token=fake), "subject_mismatch"),
         ]
         # Distinct explicit pairs may share a real, but not each other's Scope authority.
-        delete_scope(cli, agent.scope_id)
+        withdraw_policy(cli, agent.policy, agent.scope_id)
         cases.append((curl(other, api, token=fake), "retired_credential"))
         public = agent.request(argv=[cli, "gateway", "ca"])
         assert public["returncode"] == 0
@@ -1283,6 +1473,8 @@ def test_conflicting_import_and_global_retirement_apply_to_every_scope(host, ups
             assert replay["credentialBindings"] == agent.policy["credentialBindings"]
             assert pair_id(replay) == identity
             assert gateway(cli, "key", "list") == {"pairids": [identity]}
+            withdraw_policy(cli, replay)
+            policies.remove(replay)
             # A new source forces file import; the same fake cannot bind a new real.
             conflicting_real = root / "conflicting-real"
             conflicting_real.write_text(replacement + "\n")
@@ -1307,7 +1499,7 @@ def test_conflicting_import_and_global_retirement_apply_to_every_scope(host, ups
             # File mutation cannot alter execution or restart recovery.
             for unit in (None, DAEMON_UNIT, UNIT):
                 if unit is not None:
-                    command("systemctl", "restart", unit)
+                    restart_test_unit(cli, unit)
                     wait_loaded(cli)
                 for domain in domains.values():
                     wait_bindings(cli, domain.scope_id, [domain.ready["pid"]])
@@ -1315,7 +1507,7 @@ def test_conflicting_import_and_global_retirement_apply_to_every_scope(host, ups
                     echoed = curl(domain, "https://api.github.com/user")
                     assert seen[-1][4] == f"Bearer {real}"
                     assert echoed["authorization"] == f"Bearer {fake}"
-            delete_scope(cli, agent.scope_id)
+            withdraw_policy(cli, agent.policy, agent.scope_id)
             survivor = domains[OTHER_AGENT]
             assert gateway(cli, "key", "list") == {"pairids": [identity]}
             assert (
@@ -1443,29 +1635,31 @@ def test_empty_scope_deletion_retires_the_last_shared_pair(host, upstream):
         with tempfile.TemporaryDirectory(
             prefix="asc-gw-empty-", dir="/run"
         ) as directory:
-            empty = cli_json(
-                cli,
-                "scope",
-                "create",
-                "--executable",
-                str(Path(directory) / "never-started"),
-                "--owner-uid",
-                str(pwd.getpwnam(user).pw_uid),
-                "--policy-id",
-                policy["policyId"],
-                "--policy-revision",
-                str(policy["revision"]),
+            source = Path(directory) / "empty.cedar"
+            source.write_text(
+                render_policy(
+                    Path("/usr/share/anolisa/sec-core/gateway/github.cedar"),
+                    agent.real_file,
+                    agent.fake_file,
+                    "asc-e2e-empty",
+                    pwd.getpwnam(user).pw_uid,
+                )
             )
+            empty_policy = cli_json(
+                cli, "policy", "create", "--name", "empty-target", "--file", str(source)
+            )
+            scope_id = None
             try:
+                empty = wait_scope(partial(cli_json, cli), empty_policy)
                 scope_id = empty["scopeId"]
                 wait_bindings(cli, scope_id, [])
-                assert empty["policySnapshots"] == [policy]
+                assert pair_id(empty_policy) == identity
                 assert public_ca(cli, user) == gateway(cli, "ca")
                 agent.close()
                 wait_bindings(cli, agent.scope_id, [])
                 # Zero instances do not revoke; the final Active Scope owns retirement.
                 assert identity in gateway(cli, "key", "list")["pairids"]
-                delete_scope(cli, agent.scope_id)
+                withdraw_policy(cli, agent.policy, agent.scope_id)
                 assert identity in gateway(cli, "key", "list")["pairids"]
                 before = len(upstream["seen"])
                 assert curl(other, "https://api.github.com/user", token=fake) == {
@@ -1473,13 +1667,13 @@ def test_empty_scope_deletion_retires_the_last_shared_pair(host, upstream):
                     "source": "agent-sec-gateway",
                 }
                 assert len(upstream["seen"]) == before
-                delete_scope(cli, scope_id)
+                withdraw_policy(cli, empty_policy, scope_id)
                 assert gateway(cli, "key", "list") == {
                     "pairids": [pair_id(other.policy)]
                 }
                 for unit in (None, DAEMON_UNIT, UNIT):
                     if unit is not None:
-                        command("systemctl", "restart", unit)
+                        restart_test_unit(cli, unit)
                         wait_loaded(cli)
                         wait_bindings(cli, other.scope_id, [other.ready["pid"]])
                     _, snapshot = published_snapshot()
@@ -1511,7 +1705,7 @@ def test_empty_scope_deletion_retires_the_last_shared_pair(host, upstream):
                 assert rejected.returncode != 0 and rejected.stdout == ""
                 assert identity not in gateway(cli, "key", "list")["pairids"]
             finally:
-                delete_scope(cli, empty["scopeId"])
+                withdraw_policy(cli, empty_policy, scope_id)
 
 
 def test_credential_survives_daemon_and_gateway_restarts(host, upstream):
@@ -1544,7 +1738,7 @@ def test_credential_survives_daemon_and_gateway_restarts(host, upstream):
             previous = json.loads((RUNTIME / "status" / "health.json").read_text())[
                 "loadedGeneration"
             ]
-            command("systemctl", "restart", unit)
+            restart_test_unit(cli, unit)
             # Daemon recovery must publish anew, not merely expose the proxy's old health.
             wait_loaded(cli, after_generation=previous if unit == DAEMON_UNIT else None)
             wait_bindings(cli, agent.scope_id, [agent.ready["pid"]])

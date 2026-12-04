@@ -3,7 +3,7 @@
 import asyncio
 import os
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 from weakref import WeakSet
 
 from aw_sdk import Instance
@@ -34,19 +34,22 @@ class ResidentClaude:
         executable: str = "aw",
         attach_timeout_ms: int = 5000,
         reconnect_ms: int = 1000,
+        on_approval_requested: Callable | None = None,
     ) -> "ResidentClaude":
         """Select wiring from a trusted descriptor or AW's offline configuration parser."""
         from aw_sdk.configuration import load_configuration
-        from aw_sdk_claude._native.aw_sdk_scope import PROFILE
+        from aw_sdk_claude._native.aw_sdk_scope import APPROVAL_PROFILE, PROFILE
 
         wiring = load_configuration(
             config_file,
-            PROFILE,
+            APPROVAL_PROFILE if on_approval_requested is not None else PROFILE,
             target,
             executable,
             descriptor_file=descriptor_file,
             requires_service=True,
         )
+        if on_approval_requested is not None and wiring.get("model_transport", "relay") != "relay":
+            raise ValueError("Claude approvals require the resident Messages relay")
         worker = cls(
             endpoint=wiring["endpoint"],
             target=wiring["target"],
@@ -54,6 +57,7 @@ class ResidentClaude:
             input_enabled=wiring["input_enabled"],
             attach_timeout_ms=attach_timeout_ms,
             reconnect_ms=reconnect_ms,
+            on_approval_requested=on_approval_requested,
         )
         worker._model_transport = wiring.get("model_transport", "relay")
         worker._http_hosts = wiring.get("allow_plaintext_http_hosts", [])
@@ -68,6 +72,7 @@ class ResidentClaude:
         input_enabled: bool = True,
         attach_timeout_ms: int = 5000,
         reconnect_ms: int = 1000,
+        on_approval_requested: Callable | None = None,
     ) -> None:
         from aw_sdk_claude._native.aw_sdk_scope import capabilities, validate_routes
 
@@ -82,14 +87,19 @@ class ResidentClaude:
         self._http_hosts: list[str] = []
         self._clients: WeakSet["ManagedClient"] = WeakSet()
         self._closing: asyncio.Task | None = None
+        if on_approval_requested is not None:
+            from aw_sdk_claude._native.aw_approvals import verify_release
+
+            verify_release()
         self.instance = Instance(
             endpoint=endpoint,
             target=target,
             config=Path(config).read_text() if config is not None else None,
-            capabilities=capabilities(input_enabled),
+            capabilities=capabilities(input_enabled, on_approval_requested is not None),
             availability="required",
             install=validate_routes,
             reconnect_ms=reconnect_ms,
+            on_approval_requested=on_approval_requested,
         )
 
     def _check_owner(self) -> None:

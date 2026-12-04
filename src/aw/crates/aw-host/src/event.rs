@@ -36,7 +36,8 @@ pub struct Event<'a> {
     native_input: Option<Vec<u8>>,
     pub(super) gate: EventGate,
     pub(super) id: String,
-    pub(super) deadline: Instant,
+    deadline: Instant,
+    approval_wait_ns: std::sync::atomic::AtomicU64,
     pub(super) cancelled: &'a AtomicBool,
     claimed: Mutex<BTreeSet<String>>,
     callback: Mutex<Option<(Value, Vec<u8>)>>,
@@ -155,6 +156,7 @@ impl Host {
             gate,
             id: identifier()?,
             deadline,
+            approval_wait_ns: Default::default(),
             cancelled,
             claimed: Mutex::new(BTreeSet::new()),
             callback: Mutex::new(None),
@@ -208,6 +210,22 @@ impl<'a> Event<'a> {
     /// # Errors
     /// Rejects out-of-order claims, unsupported events, invalid bounds or replay.
     pub fn input_view(&self, input: Value, native_input: Vec<u8>) -> Result<(), Error> {
+        let raw = self.value["tool"]
+            .get("raw_input_json")
+            .map(|_| input.to_string());
+        self.input_view_json(input, native_input, raw.as_deref())
+    }
+
+    /// Installs a checked rewrite with its exact Provider argument text.
+    ///
+    /// # Errors
+    /// Rejects mismatched text and invalid or repeated rewrite claims.
+    pub fn input_view_json(
+        &self,
+        input: Value,
+        native_input: Vec<u8>,
+        raw: Option<&str>,
+    ) -> Result<(), Error> {
         let callbacks = self.callback_steps();
         let claimed = self
             .claimed
@@ -241,12 +259,18 @@ impl<'a> Event<'a> {
             return Err(Error::Invalid("input was already replaced"));
         }
         let mut value = self.value.clone();
+        if let Some(text) = raw {
+            if serde_json::from_str::<Value>(text).ok().as_ref() != Some(&input) {
+                return Err(Error::Invalid("invalid revised input snapshot"));
+            }
+            value["tool"]["raw_input_json"] = Value::String(text.into());
+        }
         value["tool"]["input"] = input;
         value["native"] = serde_json::from_slice(&native_input)
             .map_err(|_| Error::Invalid("invalid revised native input"))?;
-        let candidate = self
-            .host
-            .hook_event(value, native_input, self.deadline, self.cancelled)?;
+        let candidate =
+            self.host
+                .hook_event(value, native_input, self.deadline(), self.cancelled)?;
         self.host.protocol.validate_event(&candidate.value)?;
         *callback = Some((
             candidate.value,
@@ -275,7 +299,7 @@ impl<'a> Event<'a> {
         }
         let candidate = self
             .host
-            .hook_event(value, input, self.deadline, self.cancelled)?;
+            .hook_event(value, input, self.deadline(), self.cancelled)?;
         let mut bound = candidate.value.clone();
         bound["native"] = self.value["native"].clone();
         for field in ["result", "result_projection"] {
@@ -321,6 +345,18 @@ impl<'a> Event<'a> {
     /// Absolute event deadline shared by serial and parallel calls.
     pub fn deadline(&self) -> Instant {
         self.deadline
+            + Duration::from_nanos(
+                self.approval_wait_ns
+                    .load(std::sync::atomic::Ordering::Acquire),
+            )
+    }
+
+    /// Exclude a completed human approval wait from the retained evaluation budget.
+    pub fn resume_after_approval(&self, elapsed: Duration) {
+        self.approval_wait_ns.fetch_add(
+            elapsed.as_nanos() as u64,
+            std::sync::atomic::Ordering::Release,
+        );
     }
 
     /// Execution gate contract bound to this event.
@@ -375,7 +411,7 @@ impl<'a> Event<'a> {
         self.invoke_with_environment(
             step_id,
             None,
-            deadline.min(self.deadline),
+            deadline.min(self.deadline()),
             Some(project_result),
         )
     }
@@ -391,7 +427,7 @@ impl<'a> Event<'a> {
     /// Returns a selection error for unknown/already claimed steps. All call failures,
     /// including pre-spawn cancellation/deadline, are recorded inside the invocation.
     pub fn invoke(&self, step_id: &str) -> Result<Invocation, Error> {
-        self.invoke_with_environment(step_id, None, self.deadline, None)
+        self.invoke_with_environment(step_id, None, self.deadline(), None)
     }
 
     /// Execute a step with the complete environment observed by its native callback.
@@ -410,7 +446,7 @@ impl<'a> Event<'a> {
         step_id: &str,
         environment: &BTreeMap<OsString, OsString>,
     ) -> Result<Invocation, Error> {
-        self.invoke_with_environment(step_id, Some(environment), self.deadline, None)
+        self.invoke_with_environment(step_id, Some(environment), self.deadline(), None)
     }
 
     fn invoke_with_environment(

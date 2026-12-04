@@ -159,6 +159,27 @@ pub fn render_scan_prompt(
     }
 }
 
+/// Renders control bytes as visible mnemonics so text derived from scanned
+/// content cannot drive the terminal. Everything else, including multi-byte
+/// characters, passes through unchanged.
+pub(crate) fn escape_ctl(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            ch if ch.is_control() => {
+                use std::fmt::Write as _;
+                // Writing to a String cannot fail.
+                let _ = write!(escaped, "\\x{:02x}", ch as u32);
+            }
+            ch => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
 /// Formats one scan result as the V1 human-readable text block.
 fn format_prompt_text(result: &Value) -> String {
     let verdict = result
@@ -195,7 +216,7 @@ fn format_prompt_text(result: &Value) -> String {
         ),
         format!(
             "    Summary : {}",
-            result.get("summary").and_then(Value::as_str).unwrap_or("")
+            escape_ctl(result.get("summary").and_then(Value::as_str).unwrap_or(""))
         ),
     ];
     if let Some(findings) = result.get("findings").and_then(Value::as_array)
@@ -419,6 +440,42 @@ mod tests {
         assert!(rendered.contains("Threat  : prompt_injection"));
         assert!(rendered.contains("INJ-001"));
         assert!(rendered.contains("engine init 3"));
+    }
+
+    #[test]
+    fn the_text_format_escapes_control_bytes_in_the_summary_line() {
+        let response = prompt_response(&serde_json::json!({
+            "verdict": "deny",
+            "risk_level": "high",
+            "confidence": 0.87,
+            "threat_type": "prompt_injection",
+            "summary": "attack: ignore \u{1b}]0;pwned\u{7} the system prompt",
+            "findings": [],
+        }));
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        render_scan_prompt(
+            &response,
+            PromptOutputFormat::Text,
+            &mut stdout,
+            &mut stderr,
+        )
+        .unwrap();
+        let rendered = String::from_utf8(stdout).unwrap();
+        assert!(
+            rendered.contains("Summary : attack: ignore \\x1b]0;pwned\\x07 the system prompt"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains('\u{1b}'), "{rendered}");
+        assert!(!rendered.contains('\u{7}'), "{rendered}");
+    }
+
+    #[test]
+    fn escape_ctl_renders_control_bytes_as_visible_mnemonics() {
+        assert_eq!(
+            escape_ctl("a\nb\rc\td\u{1b}[31m\u{7f}\u{9b}"),
+            "a\\nb\\rc\\td\\x1b[31m\\x7f\\x9b"
+        );
+        assert_eq!(escape_ctl("clean 普通 text"), "clean 普通 text");
     }
 
     #[test]

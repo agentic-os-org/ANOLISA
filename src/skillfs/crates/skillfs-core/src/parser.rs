@@ -90,7 +90,27 @@ pub fn parse_skill_file(path: &Path) -> Result<SkillEntry, ParseError> {
 
 /// Parse from file with explicit size limit.
 pub fn parse_skill_file_with_limit(path: &Path, max_size: usize) -> Result<SkillEntry, ParseError> {
-    let file = std::fs::File::open(path)?;
+    parse_open_skill_file(path, std::fs::File::open(path)?, max_size)
+}
+
+/// Parse a managed manifest from its selected source or snapshot.
+pub fn parse_managed_manifest(
+    root: &Path,
+    path: &Path,
+    max_size: usize,
+) -> Result<SkillEntry, ParseError> {
+    parse_open_skill_file(
+        path,
+        crate::backing::BackingPath::new(root, path).open_regular_file()?,
+        max_size,
+    )
+}
+
+fn parse_open_skill_file(
+    path: &Path,
+    file: std::fs::File,
+    max_size: usize,
+) -> Result<SkillEntry, ParseError> {
     let file_meta = file.metadata()?;
     let size = file_meta.len() as usize;
     if size > max_size {
@@ -366,6 +386,7 @@ fn split_sections(
     let mut current_name: Option<String> = None;
     let mut current_content = String::new();
     let mut open_fence: Option<Fence> = None;
+    let mut open_comment: Option<usize> = None;
     let mut list_indents: Vec<usize> = Vec::new();
     let mut in_paragraph = false;
 
@@ -384,6 +405,18 @@ fn split_sections(
             }
         }
 
+        if let Some(container_indent) = open_comment {
+            if !trimmed.is_empty() && indent < container_indent {
+                // Leaving a list item also ends its HTML comment block.
+                open_comment = None;
+            } else {
+                if trimmed.contains("-->") {
+                    open_comment = None;
+                }
+                continue;
+            }
+        }
+
         if trimmed.is_empty() {
             in_paragraph = false;
             if current_name.is_some() {
@@ -393,11 +426,18 @@ fn split_sections(
             continue;
         }
 
+        let continuing_paragraph = in_paragraph;
         while list_indents.last().is_some_and(|&col| indent < col) {
             list_indents.pop();
             in_paragraph = false;
         }
         let mut container_indent = list_indents.last().copied().unwrap_or(0);
+
+        // Indented code cannot interrupt a paragraph, including a lazy
+        // continuation that dedents from a nested list item.
+        if !continuing_paragraph && indent >= container_indent.saturating_add(4) {
+            continue;
+        }
 
         if indent <= container_indent.saturating_add(3) {
             if let Some((marker, len)) = fence_open(trimmed) {
@@ -406,6 +446,11 @@ fn split_sections(
                     len,
                     container_indent,
                 });
+                in_paragraph = false;
+                continue;
+            }
+            if trimmed.starts_with("<!--") {
+                open_comment = (!trimmed.contains("-->")).then_some(container_indent);
                 in_paragraph = false;
                 continue;
             }
@@ -468,12 +513,16 @@ fn split_sections(
                 in_paragraph = false;
                 continue;
             }
+            if line[idx..].starts_with("<!--") {
+                open_comment = (!line[idx..].contains("-->")).then_some(container_indent);
+                in_paragraph = false;
+                continue;
+            }
         }
 
         if !pushed_any {
-            in_paragraph = !(is_thematic_break(trimmed)
-                || (indent <= container_indent.saturating_add(3)
-                    && atx_heading_level(trimmed).is_some()));
+            in_paragraph = !(indent <= container_indent.saturating_add(3)
+                && (is_thematic_break(trimmed) || atx_heading_level(trimmed).is_some()));
         }
 
         if current_name.is_some() {

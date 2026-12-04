@@ -23,7 +23,7 @@ use asc_policy_repository_sqlite::SqlitePolicyRepository;
 use asc_policy_types::authoring::PolicySource;
 use asc_policy_types::binding::{BindingStatus, BindingView, PreparedBinding};
 use asc_policy_types::policy::{PolicyDetails, PreparedPolicy};
-use asc_policy_types::scope::{PreparedScope, ScopeDeletion, ScopeSelector};
+use asc_policy_types::scope::PreparedScope;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::UnixStream;
@@ -32,18 +32,6 @@ use uuid::Uuid;
 mod support;
 
 static DIRECTORY_ID: AtomicU64 = AtomicU64::new(0);
-
-struct UnavailableReconciliation;
-
-impl asc_pap::BindingReconcileEnqueuer for UnavailableReconciliation {
-    fn check_ready(&self) -> Result<(), asc_pap::PapError> {
-        Err(asc_pap::PapError::Unavailable)
-    }
-
-    fn enqueue(&self, _: &ResourceId) -> Result<(), asc_pap::EnqueueError> {
-        Err(asc_pap::EnqueueError::Stopped)
-    }
-}
 
 struct RunningPapDaemon {
     directory: PathBuf,
@@ -240,20 +228,6 @@ impl PolicyAdministration for RecordingAdministration {
         Ok(self.policy())
     }
 
-    fn create_scope_assignment(
-        &self,
-        principal: &Principal,
-        _selector: &asc_policy_types::scope::ScopeSelector,
-        _policies: &[asc_policy_types::scope::PolicyReference],
-        owner_uid: Option<u32>,
-    ) -> Result<PreparedScope, PolicyAdministrationError> {
-        if owner_uid.is_some() {
-            return Err(PolicyAdministrationError::Unavailable);
-        }
-        self.record(principal, "policy.scopes.create")?;
-        Ok(self.scope())
-    }
-
     fn get_scope(
         &self,
         principal: &Principal,
@@ -273,18 +247,6 @@ impl PolicyAdministration for RecordingAdministration {
         Ok(ResourcePage {
             items: vec![self.scope()],
             total: 1,
-        })
-    }
-
-    fn delete_scope(
-        &self,
-        principal: &Principal,
-        _id: &ResourceId,
-    ) -> Result<ScopeDeletion, PolicyAdministrationError> {
-        self.record(principal, "policy.scopes.delete")?;
-        Ok(ScopeDeletion {
-            scope_id: self.scope().scope_id,
-            completed: false,
         })
     }
 
@@ -308,15 +270,6 @@ impl PolicyAdministration for RecordingAdministration {
             items: vec![self.binding.clone()],
             total: 1,
         })
-    }
-
-    fn retry_scope(
-        &self,
-        principal: &Principal,
-        _: &ResourceId,
-    ) -> Result<PreparedScope, PolicyAdministrationError> {
-        self.record(principal, "policy.scopes.retry")?;
-        Ok(self.scope())
     }
 }
 
@@ -358,7 +311,6 @@ fn all_frozen_methods_route_once_and_return_domain_values_directly() {
         let expected = match fixture["resultType"].as_str().unwrap() {
             "PreparedPolicy" => expected_policy.clone(),
             "PreparedScope" => expected_scope.clone(),
-            "ScopeDeletion" => json!({"scopeId":expected_scope["scopeId"],"completed":false}),
             "BindingView" => expected_binding.clone(),
             "ListResult<PreparedPolicy>" => {
                 json!({"items": [expected_policy.clone()], "total": 1})
@@ -560,9 +512,6 @@ enum ParamKind {
     Revision,
     String,
     PolicyTemplate,
-    ScopeSelector,
-    PolicyReferences,
-    OwnerUid,
     Limit,
     Offset,
 }
@@ -611,10 +560,7 @@ fn method_param_specs(method: &str) -> Vec<ParamSpec> {
             },
         ],
         "policy.templates.get" | "policy.templates.delete" => vec![id("id"), revision("revision")],
-        "policy.scopes.get"
-        | "policy.scopes.delete"
-        | "policy.scopes.retry"
-        | "policy.bindings.get" => vec![id("id")],
+        "policy.scopes.get" | "policy.bindings.get" => vec![id("id")],
         "policy.templates.list" | "policy.scopes.list" | "policy.bindings.list" => vec![
             ParamSpec {
                 name: "limit",
@@ -624,23 +570,6 @@ fn method_param_specs(method: &str) -> Vec<ParamSpec> {
             ParamSpec {
                 name: "offset",
                 kind: ParamKind::Offset,
-                required: false,
-            },
-        ],
-        "policy.scopes.create" => vec![
-            ParamSpec {
-                name: "selector",
-                kind: ParamKind::ScopeSelector,
-                required: true,
-            },
-            ParamSpec {
-                name: "policyTemplates",
-                kind: ParamKind::PolicyReferences,
-                required: false,
-            },
-            ParamSpec {
-                name: "ownerUid",
-                kind: ParamKind::OwnerUid,
                 required: false,
             },
         ],
@@ -727,23 +656,6 @@ fn invalid_param_values(kind: ParamKind) -> Vec<(&'static str, Value, &'static s
             Value::Null,
             "invalid type: null, expected struct PolicyTemplate",
         )],
-        ParamKind::PolicyReferences => vec![
-            (
-                "null",
-                Value::Null,
-                "invalid type: null, expected a sequence",
-            ),
-            (
-                "object",
-                json!({}),
-                "invalid type: map, expected a sequence",
-            ),
-        ],
-        ParamKind::ScopeSelector => vec![(
-            "wrong type",
-            Value::Null,
-            "invalid type: null, expected internally tagged enum ScopeSelector",
-        )],
         ParamKind::Limit => vec![
             ("zero", json!(0), "limit must be between 1 and 1000"),
             (
@@ -773,10 +685,6 @@ fn invalid_param_values(kind: ParamKind) -> Vec<(&'static str, Value, &'static s
             ),
             ("null", Value::Null, "invalid type: null, expected u32"),
         ],
-        ParamKind::OwnerUid => invalid_param_values(ParamKind::Offset)
-            .into_iter()
-            .filter(|(label, _, _)| *label != "null")
-            .collect(),
         ParamKind::Offset => vec![
             (
                 "negative",
@@ -1187,9 +1095,7 @@ async fn real_uds_accepts_domain_and_pagination_boundary_values() {
         json!({"method": "policy.templates.delete", "params": {
             "id": maximum_id, "revision": u32::MAX
         }}),
-        json!({"method": "policy.scopes.retry", "params":{"id":maximum_id}}),
         json!({"method": "policy.scopes.get", "params":{"id":"a-_.:0"}}),
-        json!({"method": "policy.scopes.delete", "params":{"id":maximum_id}}),
         json!({"method": "policy.bindings.get", "params": {"id": maximum_id}}),
     ];
     for request in boundary_requests {
@@ -1201,7 +1107,7 @@ async fn real_uds_accepts_domain_and_pagination_boundary_values() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn real_uds_explains_manual_operations_on_automatic_assignments() {
+async fn real_uds_exposes_automatic_assignments_as_read_only() {
     let pap = PapService::new(Arc::new(SqlitePolicyRepository::temporary().unwrap()))
         .with_scope_discovery(Arc::new(Discovery))
         .with_automatic_scopes(
@@ -1218,7 +1124,7 @@ async fn real_uds_explains_manual_operations_on_automatic_assignments() {
         "schema":{"schemaId":"seccore.system","revision":3},
         "text":r#"forbid(principal is SecCore::Subject, action == SecCore::Action::"file.read", resource is SecCore::File) when {principal has agentType && principal.agentType == "qoder"} when {resource.path == "/secret"};"#
     }})).unwrap();
-    let policy = pap.create_policy("file", &source).unwrap();
+    pap.create_policy("file", &source).unwrap();
     pap.recover_scopes().unwrap();
     let scope = pap.list_scopes(10, 0).unwrap().items.remove(0);
     let daemon = RunningPapDaemon::start_with_application(
@@ -1227,100 +1133,24 @@ async fn real_uds_explains_manual_operations_on_automatic_assignments() {
         pap,
     )
     .await;
-    for (request, detail) in [
-        (
-            json!({"method":"policy.scopes.create","params":{
-                "selector":ScopeSelector::Pid { pid:42 },
-                "policyTemplates":[{"policyId":policy.policy_id,"policyRevision":policy.revision}]
-            }}),
-            "has no bare file or HTTP statement for manual assignment",
-        ),
-        (
-            json!({"method":"policy.scopes.delete","params":{"id":scope.scope_id}}),
-            "change or delete the source Policy",
-        ),
-    ] {
-        let response = support::request_json(&daemon.socket_path, &request).await;
-        assert_eq!(response["error"]["code"], "invalid_argument", "{response}");
-        assert!(
-            response["error"]["message"]
-                .as_str()
-                .unwrap()
-                .contains(detail),
-            "{response}"
-        );
-    }
-    daemon.stop().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[allow(
-    clippy::too_many_lines,
-    reason = "the stateful CRUD error sequence must retain its captured resource identities"
-)]
-async fn real_uds_distinguishes_stale_references_and_closed_scope_admission() {
-    let repository = Arc::new(SqlitePolicyRepository::temporary().unwrap());
-    let pap = PapService::new(repository.clone()).with_scope_discovery(Arc::new(Discovery));
-    let original = pap
-        .create_policy("v1", &file_policy(vec!["/a".into()]))
-        .unwrap();
-    let scope = pap
-        .create_scope_assignment(
-            &ScopeSelector::Pid { pid: 4242 },
-            &[asc_policy_types::scope::PolicyReference {
-                policy_id: original.policy_id.clone(),
-                policy_revision: original.revision,
-            }],
-            None,
-        )
-        .unwrap();
-    let instance = RecordingAdministration::new().binding.spec.scope.process;
-    asc_pap::ScopeBindingSink::sync_instances(
-        &pap,
-        &scope.scope_id,
-        std::slice::from_ref(&instance),
-    )
-    .unwrap();
-    let binding = pap.list_bindings(10, 0).unwrap().items.remove(0);
-    let current = pap
-        .update_policy(&original.policy_id, "v2", &original.template)
-        .unwrap();
-    let daemon = RunningPapDaemon::start_with_application(
-        PrincipalRole::PolicyAdministrator,
-        4 * 1024 * 1024,
-        pap.clone(),
-    )
-    .await;
-    let stale = support::request_json(&daemon.socket_path, &json!({"method":"policy.scopes.create", "params":{"selector":scope.selector,"policyTemplates":[{"policyId":original.policy_id,"policyRevision":1}]}})).await;
-    assert_eq!(stale["error"]["code"], "not_found");
-    pap.delete_policy_revision(&current.policy_id, current.revision)
-        .unwrap();
-    assert_eq!(
-        pap.get_scope(&scope.scope_id).unwrap().policy_snapshots,
-        vec![original]
-    );
-    let deleted = support::request_json(
-        &daemon.socket_path,
-        &json!({"method":"policy.scopes.delete","params":{"id":scope.scope_id}}),
-    )
-    .await;
-    assert_eq!(deleted["result"]["completed"], false);
-    assert!(asc_pap::ScopeBindingSink::sync_instances(&pap, &scope.scope_id, &[instance]).is_err());
     let get = support::request_json(
         &daemon.socket_path,
-        &json!({"method":"policy.bindings.get","params":{"id":binding.spec.binding_id}}),
+        &json!({"method":"policy.scopes.get","params":{"id":scope.scope_id}}),
     )
     .await;
-    assert_eq!(get["result"]["status"]["phase"], "PENDING_DELETE");
+    assert_eq!(get["result"], serde_json::to_value(scope).unwrap());
     for method in [
+        "policy.scopes.create",
         "policy.scopes.update",
+        "policy.scopes.delete",
+        "policy.scopes.retry",
         "policy.bindings.create",
         "policy.bindings.update",
         "policy.bindings.delete",
     ] {
         let response =
             support::request_json(&daemon.socket_path, &json!({"method":method,"params":{}})).await;
-        assert_eq!(response["error"]["code"], "unknown_method");
+        assert_eq!(response["error"]["code"], "unknown_method", "{response}");
     }
     daemon.stop().await;
 }
@@ -1363,24 +1193,17 @@ async fn real_uds_scheduling_rejection_and_get_list_match_frozen_wire() {
         let pap = PapService::new(repo)
             .with_reconcile_enqueuer(Arc::new(Reject(reason)))
             .with_scope_discovery(Arc::new(Discovery));
+        if case["operation"] == "delete" {
+            pap.delete_scope(&spec.scope.scope_id).unwrap();
+        } else {
+            pap.retry_scope(&spec.scope.scope_id).unwrap();
+        }
         let daemon = RunningPapDaemon::start_with_application(
             PrincipalRole::PolicyAdministrator,
             4 * 1024 * 1024,
             pap,
         )
         .await;
-        let operation = case["operation"].as_str().unwrap();
-        let method = if operation == "delete" {
-            "policy.scopes.delete"
-        } else {
-            "policy.scopes.retry"
-        };
-        let response = support::request_json(
-            &daemon.socket_path,
-            &json!({"method":method,"params":{"id":spec.scope.scope_id}}),
-        )
-        .await;
-        assert!(response.get("error").is_none(), "{response}");
         let get = format!(
             "{}\n",
             json!({"method":"policy.bindings.get", "params":{"id":spec.binding_id}})
@@ -1397,42 +1220,12 @@ async fn real_uds_scheduling_rejection_and_get_list_match_frozen_wire() {
     }
 }
 
-#[tokio::test]
-async fn unavailable_preflight_returns_wire_error_without_creating_binding() {
-    let repo = Arc::new(SqlitePolicyRepository::temporary().unwrap());
-    let pap = PapService::new(repo)
-        .with_reconcile_enqueuer(Arc::new(UnavailableReconciliation))
-        .with_scope_discovery(Arc::new(Discovery));
-    let policy = pap
-        .create_policy("file", &file_policy(vec!["/protected".into()]))
-        .unwrap();
-    let daemon = RunningPapDaemon::start_with_application(
-        PrincipalRole::PolicyAdministrator,
-        4 * 1024 * 1024,
-        pap,
-    )
-    .await;
-    let response = support::request_json(&daemon.socket_path, &json!({"method":"policy.scopes.create","params":{"selector":{"kind":"pid","pid":4242},"policyTemplates":[{"policyId":policy.policy_id,"policyRevision":policy.revision}]}})).await;
-    assert_eq!(
-        response["error"],
-        json!({"code":"unavailable", "message":"reconciliation runtime is unavailable"})
-    );
-    assert!(response.get("result").is_none());
-    let response = uds_request(
-        &daemon.socket_path,
-        b"{\"method\":\"policy.bindings.list\",\"params\":{}}\n",
-    )
-    .await;
-    assert_eq!(response["result"], json!({"items":[], "total":0}));
-    daemon.stop().await;
-}
-
 #[test]
 #[allow(
     clippy::too_many_lines,
     reason = "the authorization sequence preserves captured policy and scope identities across permitted and denied mutations"
 )]
-fn credential_administration_requires_authenticated_root_and_scope_owner_is_not_authority() {
+fn credential_policy_mutations_require_authenticated_root() {
     struct Execution(Arc<AtomicU64>);
     impl asc_pap::CredentialRegistration for Execution {
         fn register(
@@ -1571,51 +1364,12 @@ when {{ resource.host == "api.github.com" && context.input.scheme == "https" }};
         call(1000, "policy.templates.get", json!({"id":id,"revision":1}))["result"],
         created["result"]
     );
-    let selector = json!({"kind":"process","match":{"processName":"agent"}});
-    let refs = json!([{"policyId":id,"policyRevision":1}]);
-    assert_eq!(
-        call(
-            0,
-            "policy.scopes.create",
-            json!({"selector":selector,"policyTemplates":refs})
-        )["error"]["code"],
-        "invalid_argument"
-    );
-    assert_eq!(
-        call(
-            1000,
-            "policy.scopes.create",
-            json!({"selector":selector,"policyTemplates":refs,"ownerUid":1000})
-        )["error"]["code"],
-        "permission_denied"
-    );
-    let scope = call(
-        0,
-        "policy.scopes.create",
-        json!({"selector":selector,"policyTemplates":refs,"ownerUid":1000}),
-    );
-    let scope_id = scope["result"]["scopeId"].as_str().unwrap();
-    assert_eq!(scope["result"]["ownerUid"], 1000);
     let downgraded = call(
         0,
         "policy.templates.update",
         json!({"policyId":id,"policyName":"file now","template":file}),
     );
     assert!(downgraded.get("result").is_some());
-    assert_eq!(
-        call(1000, "policy.scopes.get", json!({"id":scope_id}))["result"]["policySnapshots"],
-        json!([created["result"]])
-    );
-    for method in ["policy.scopes.delete", "policy.scopes.retry"] {
-        assert_eq!(
-            call(1000, method, json!({"id":scope_id}))["error"]["code"],
-            "permission_denied"
-        );
-    }
-    assert_eq!(
-        call(0, "policy.scopes.delete", json!({"id":scope_id}))["result"]["completed"],
-        true
-    );
     assert!(
         call(
             0,
@@ -1638,22 +1392,6 @@ when {{ resource.host == "api.github.com" && context.input.scheme == "https" }};
             json!({"policyId":file_id,"policyName":"credential","template":template})
         )["error"]["code"],
         "permission_denied"
-    );
-    let scope = call(
-        1000,
-        "policy.scopes.create",
-        json!({"selector":{"kind":"pid","pid":4242},"policyTemplates":[{"policyId":file_id,"policyRevision":1}]}),
-    );
-    assert!(scope["result"].get("ownerUid").is_none());
-    let file_scope = scope["result"]["scopeId"].as_str().unwrap();
-    assert!(
-        call(1000, "policy.scopes.retry", json!({"id":file_scope}))
-            .get("result")
-            .is_some()
-    );
-    assert_eq!(
-        call(1000, "policy.scopes.delete", json!({"id":file_scope}))["result"]["completed"],
-        true
     );
     assert!(
         call(

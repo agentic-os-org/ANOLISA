@@ -275,6 +275,9 @@ Tokenless comparison, and the full interaction timeline — system preamble, eac
 and results. **Download JSON** exports the trajectory; **Import JSON** replays one captured
 elsewhere.
 
+If the captured export returns a server error, the viewer opens the same session from the
+collected logs when a valid copy is available. Otherwise it displays the original export error.
+
 ![Trajectory Viewer for one session](../../../images/agentsight/en/dashboard-session-trajectory.png)
 
 This is the page to open when you need to know exactly what the Agent sent and received.

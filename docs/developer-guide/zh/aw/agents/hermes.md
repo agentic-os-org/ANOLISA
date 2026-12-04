@@ -38,12 +38,55 @@ connect 备份配置后安装 AW 插件，报告 `backup` 和 `displaced` 路径
 | 预算 | 事件最多 55000 ms，并须满足原生回调期限 |
 
 before 阻断后，其他原生回调仍可运行；after 可观察失败或被阻断的尝试。
-AW 绑定的 Gateway 轮次内及进程内工具执行期间，强制插件重载会被拒绝。已提交的上下文压缩会延续该轮的 AW 绑定，保护后续工具调用。空策略仍须安装插件，运行时注册零个工具回调。
+AW 绑定的 Gateway 轮次内及进程内工具执行期间，强制插件重载会被拒绝。已提交的上下文压缩会延续该轮的 AW 绑定，保护后续工具调用。空策略仍须安装插件，运行时执行的 AW 工具步骤为零。
 Gateway 在认领已准入轮次时建立绑定，原生执行返回后释放，包括自动 unknown 结算。人工处理的 unknown admission 在下一次认领或注销时释放绑定。CLI 退出时，AW 等待 queued、started 和 unknown admission 全部结算且会话关闭，再释放 launch 文件和服务实例。信号或 drain 故障阻止注销时，AW 报告并保留实例与 launch 目录。处理 admission 期间保持 AW 服务和 Hermes Gateway 可用；目录中的私有 `hermes-sessions.json` 列出待对账会话。进程强杀无法完成握手。
 对于 `0.23.1`，连接或升级插件后重启已运行的 Gateway；Gateway 未确认 AW 会话绑定时，
 CLI 会拒绝提交轮次。`transform_tool_result` 在模型收到工具结果前执行替换。
-Gateway 确认绑定前会检查原生 Hook 注册表中的四个桥接回调；空策略也执行此检查。
+Gateway 确认绑定前会检查原生 Hook 注册表中的七个桥接回调，覆盖工具、上下文压缩与会话生命周期。空策略也执行此检查。
 固定的 0.23.1 修订支持在 `tool.after` 配置 `on_error: withhold_result`。AW 在 Hermes 写入工具历史前检查最终结果，严格检查失败时模型只会收到 `AW result withheld`。 应用自行启动 API 时可按 PID 挂接，见[Hermes SDK 挂接](../deployment/python-sdk.md#hermes-gateway-工作进程)。
+
+## 观察 Gateway 会话
+
+Hermes 0.23.1 由 Gateway 工作进程执行受管 CLI 的对话。受管 CLI、独立原生
+Gateway 和 SDK Gateway 支持以下三个观察事件。
+
+| AW 事件 | Hermes 回调 | 触发条件 |
+| --- | --- | --- |
+| `session.start` | `on_session_start` | 受保护会话首次启动，无工具调用的轮次也可触发。切换模型并重建提示词时沿用同一会话。 |
+| `turn.stop` | `on_session_end` | 一轮执行结束，回调带有原生轮次 ID 和退出原因。 |
+| `session.end` | `on_session_finalize` | Hermes 完成会话终结，例如最后一个客户端关闭会话且待处理轮次均已结束。 |
+
+独立原生 Gateway 在启动时启用所需的生命周期事件。工作目录 Scope 会读取这些事件当前生效的策略，包括更新后的观察步骤。会话终结可能晚于轮次 Scope 关闭，此时插件在已记录的会话工作目录中打开短期 Scope 来执行终结回调。受管 CLI 等待已登记的会话结束观察回调完成，再释放启动绑定。等待超时后，AW 保留绑定和启动文件，供后续清理。
+
+SDK Gateway 使用 `hermes-installed-native-hooks` 描述符。观察会话开始时设置
+`plugins.hook_callback_timeout: 0`，允许首次回调等待 PID 挂接。SDK
+源码核验使用受保护的 Hermes 源码树和独立的依赖环境。原生回调超时为正数时，常驻策略的 `turn.stop` 需预留挂接等待时间和 5 秒 Task 准备时间，再为每个观察步骤预留事件预算和 5 秒。每个 `tool.before` 步骤单独校验，其预算需在原生超时内留出 5 秒用于清理。AW 在激活前拒绝超出注册时限的更新。修改原生超时设置后需重启 SDK 工作进程。
+
+## 终端单次审批
+
+Hermes 0.23.1 的独立进程内 Gateway 可将本地前台 `terminal` 调用交给宿主审批。
+使用固定源码 `3b421578588243f920886e6fe79a6faa87ea026e` 的冻结部署，按上文安装原生插件和 Python SDK，再生成审批描述文件。
+
+```sh
+aw config descriptor --config /absolute/aw.yaml --agent hermes \
+  --profile hermes-gateway-approvals > /absolute/hermes-descriptor.json
+```
+
+在事件或审批步骤的工具选择器中指定 `native:hermes:terminal`。原生危险命令使用 Hermes 内置审批通道，启用 `permission.request` 并设置 `steps: []`；策略审批在 `tool.before` 配置声明 `ask`、`on_error: block` 的 Provider 步骤。各事件可设置 `approval_timeout_ms`。若 Hermes 的 `plugins.hook_callback_timeout` 有限，它必须覆盖前置事件预算、每个可询问步骤的审批等待时间及五秒回调收尾时间。启用原生审批时，Hermes 的 `approvals.timeout`（秒）须覆盖 `permission.request` 的事件预算、审批等待时间及五秒收尾时间。准入时会检查这两个期限。
+
+在 Gateway 事件循环内安装宿主回调，再开放应用 API。应用实现的 `confirm_terminal` 展示完整请求，返回 `allow_once`、`reject_once` 或 `cancelled`，收到取消信号时关闭对应提示。
+
+```python
+from aw_sdk.hermes import listen
+
+control = listen(runner, config_file="/absolute/aw.yaml",
+                 descriptor_file="/absolute/hermes-descriptor.json",
+                 on_approval_requested=confirm_terminal)
+```
+
+宿主收到原生工具调用 ID、实际绝对工作目录、原因和 `toolCall.rawInputJson` 中的原始参数文本。可直接显示文本，也可用 `json.loads(raw, parse_float=Decimal)` 读取。桥接层在展示前核对 Hermes 的执行值。整数 `9007199254740993`、小数 `1000.5` 和 Unicode 键可完整保留。Hermes 会将 `1.0000000000000001` 解析成 `1.0`，因此该调用在展示前被阻断，工具执行次数为零。重复键和无法核实的工作目录也会阻断。
+
+一次原生答复只结算一个待处理请求 ID。拒绝、撤销、超时和原生拒绝都阻止执行。相同命令再次调用时独立审批。此配置适用于本地前台终端。无人值守的 `aw run` 在准入时拒绝要求 `ask` 的策略。终端参数改写维持 `post_permission: false`。
 
 ## 原生 Gateway 启动与后台挂接
 
@@ -52,6 +95,7 @@ Gateway 确认绑定前会检查原生 Hook 注册表中的四个桥接回调；
 目标保留 `chat --cli` argv 供 Adapter 识别，配置需要的工具事件。
 Gateway 配置要求 `gateway.multiplex_profiles: false`、在本进程执行工具，
 并将 `plugins.hook_callback_timeout` 设为至少 60 秒或零（无限制）。
+启动策略启用 `session.start` 或 `turn.stop` 时，正超时需在 60 秒基础上加上 `AW_HERMES_GATEWAY_WAIT_MS` 指定的等待时间。默认等候 3 秒，因此至少需要 63 秒。Hermes 同步执行会话最终关闭回调。
 插件沿用 Gateway 的启动 profile。每轮工具调用在会话的工作目录中打开 AW Scope，
 继承 Gateway 当前生效的策略。空闲时更新策略后，各工作目录的后续轮次均使用新策略。
 此入口在准入时拒绝 AW Skill 检查策略。目录型 Skill 检查使用本地 chat 入口。

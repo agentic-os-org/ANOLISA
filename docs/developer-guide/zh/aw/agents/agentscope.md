@@ -231,3 +231,40 @@ aw update --config current.yaml --instance INSTANCE --policy next.yaml
 为 `native:agentscope:Skill` 启用 `check_skill`。AW 解析 Toolkit 实际选择的
 对象，保留原生重名优先级，并固定受检对象直到本次调用结束。AgentScope 2.0.6
 会跳过 BOM manifest；直接读文件与自动注入上下文需要独立的策略接点。
+
+## 应用自管工厂的单次工具审批
+
+AgentScope 2.0.6 可安装独立适配包和配套 AW Python SDK。使用运行中 Service 的配置生成部署描述文件。在源码检出目录执行：
+
+```sh
+python -m pip install ./src/aw/sdk/python ./src/aw/sdk/python-adapters/agentscope
+aw config descriptor --config /srv/app/aw.yaml --agent agentscope \
+  --profile agentscope-factory-approvals > /srv/app/agentscope.json
+chmod 600 /srv/app/agentscope.json
+```
+
+为原生确认启用 `permission.request` 并选择工具。需要策略触发提问时，在 `tool.before` 配置声明 `ask` 效果的 Provider 步骤。事件级 `approval_timeout_ms` 限制等待答复的时间。接收请求前在工厂安装业务审批回调：
+
+```python
+from aw_sdk_agentscope import approval_agent
+
+def tool_directory(tool):
+    if tool is report_tool:
+        return report_tool.directory  # 工具实际使用的绝对目录。
+    if tool is echo_tool:
+        return None  # Echo 与目录无关。
+    raise ValueError("无法确定工具执行目录")
+
+async with approval_agent(
+    config_file="/srv/app/aw.yaml", descriptor_file="/srv/app/agentscope.json",
+    on_approval_requested=present, tool_cwd=tool_directory,
+    name="assistant", system_prompt=prompt, model=model, toolkit=toolkit,
+) as agent:
+    await agent.reply(message)
+```
+
+应用提供原生 Agent 参数及 `present(request, cancel_event)`。回调展示 `request["toolCall"]["rawInputJson"]` 和 `cwd`，返回 `allow_once`、`reject_once` 或 `cancelled`，收到取消信号时撤回界面。工厂为 `RequireUserConfirmEvent` 中命中策略的每个调用分别请求决定，通过各自的 `ConfirmResult` 恢复，无持久授权。未选中的原生确认继续交给应用事件流处理。应用通过对应回复的 `UserConfirmResultEvent` 恢复执行。工厂会保留同一回复中尚未完成的各个调用的参数原文。恢复时的原生否决仍然生效。
+
+主模型及配置的备用模型均须使用内置 `OpenAIChatModel(stream=False)`。其 Chat Completions 解析器将 HTTP 响应中的 `function.arguments` 字符串直接交给 `ToolCallBlock.input`。工厂独占模型调用中间件，从本次模型响应记录调用 ID、工具名和参数原文，在展示和分发前逐项核对。流式模型、自定义模型类和会先解析参数对象的入口（如非流式 `AnthropicChatModel`）均在准入时拒绝。
+
+已验范围为静态本地工具清单、标准 Toolkit 和实现 `ToolBase.call` 的本地工具，工厂负责回复和 acting 中间件。活跃工具组包含 MCP 客户端或动态技能加载器时，原生分发可能在重新查找工具期间挂起，命中审批策略的调用会被拒绝。执行前再次核对工具对象、原始 JSON 和有效目录。目录未知、需要修复的 JSON、重复键和会被 Python 舍入的小数都会阻止执行。`9007199254740993`、`1000.5` 及 Unicode 键均保留原值。共享 AW 协议接受 −2⁶³ 至 2⁶⁴−1（含端点）的整数，超出范围会在提问前拒绝。状态注入、工具中间件、MCP 与外部分发未纳入此配置，`post_permission` 保持 `false`。默认受管工厂沿用既有能力，在准入阶段拒绝审批策略。

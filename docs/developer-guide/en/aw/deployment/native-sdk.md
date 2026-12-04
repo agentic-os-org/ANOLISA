@@ -8,7 +8,7 @@ Both core packages provide connection transport, `Instance`, `Task`, `Admission`
 `TaskScope`, Deployment Descriptor loading, cooperative control, and the
 framework-free language-level Source Runtime (`@anolisa/aw-sdk/sources` and
 `aw_sdk.sources`). Framework-specific integrations ship as separate optional
-adapter packages (`@anolisa/aw-sdk-qoder`, `@anolisa/aw-sdk-pi`, `@anolisa/aw-sdk-deepseek-harness`,
+adapter packages (`@anolisa/aw-sdk-qoder`, `@anolisa/aw-sdk-pi`, `@anolisa/aw-sdk-deepseek-harness`, `@anolisa/aw-sdk-openclaw`,
 `anolisa-aw-sdk-qwenpaw`, and `anolisa-aw-sdk-claude`) rather than being bundled
 into the core packages. Linux is required; the Node packages need Node.js 22+.
 Install AW and Providers separately. These source-built candidate packages await
@@ -22,7 +22,7 @@ The core npm package also ships two explicit CLI-gateway subpaths,
 `./codex-gateway` and `./codex-worker`. They use the Node standard library and
 a Python standard-library lifecycle shim to communicate with the installed
 Codex CLI. Importing the SDK root loads neither subpath. Both fit in the
-existing seven-package distribution.
+eight-package distribution.
 
 ## Package layout (7 candidate packages)
 
@@ -236,7 +236,7 @@ spec:
 
 | Profile | Verified client | Protected method |
 | --- | --- | --- |
-| `mcp.client.python` | `mcp` 2.3.0 on CPython 3.11 | `mcp.client.session.ClientSession.call_tool` |
+| `mcp.client.python` | `mcp` 1.26.0, 1.29.1, 1.30.0, and 2.3.0 on CPython 3.11 | `mcp.client.session.ClientSession.call_tool` |
 | `mcp.client.ts` | `@modelcontextprotocol/sdk` 1.32.2, Node.js ESM | `Client.prototype.callTool` from `@modelcontextprotocol/sdk/client/index.js` |
 
 AW checks the package version and the client method fingerprint before admitting
@@ -385,6 +385,8 @@ To return to offline CLI loading, omit `descriptorFile` / `descriptor_file` and
 restart with the corresponding AW executable available.
 
 ## Framework-free integration
+
+For Linux file tools and child creation, see [custom SDK tool attribution](../providers/sec-core.md#attribute-custom-sdk-tools).
 
 Configure a target named `app` with `adapter: sdk` and the application's ordinary
 `argv` (the application starts itself; `aw run` does not launch `adapter: sdk`):
@@ -641,10 +643,11 @@ Install the core candidate tarball (and only the optional framework adapter
 tarball your application uses) in the application directory:
 
 ```bash
-npm install /absolute/artifacts/anolisa-aw-sdk-0.2.2.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-0.2.3.tgz
 # Optional framework adapters (install only when needed):
-npm install /absolute/artifacts/anolisa-aw-sdk-qoder-0.2.2.tgz
-npm install /absolute/artifacts/anolisa-aw-sdk-pi-0.2.2.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-qoder-0.2.3.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-pi-0.2.3.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-deepseek-harness-0.2.3.tgz
 ```
 
 Use an absolute socket path in a private directory owned by the application

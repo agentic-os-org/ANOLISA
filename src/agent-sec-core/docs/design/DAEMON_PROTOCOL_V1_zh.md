@@ -1012,33 +1012,20 @@ server frame proof。普通 V2 请求仍由原 closed envelope 解析，不接�
 [Policy/Scope/Binding 生命周期契约](POLICY_SCOPE_BINDING_CONTRACT_zh.md)。本节替代第 6.11
 节及 SCOPE-CR-001 中 Scope revision、引用阻止模板更新/删除和手动 Binding CRUD 语义。
 
-当前公开 12 个 PAP 方法：`policy.templates.{create,update,get,list,delete}`、
-`policy.scopes.{create,get,list,delete,retry}`、`policy.bindings.{get,list}`。
-Scope update、Binding mutation 返回 `unknown_method`；Scope revision 参数拒绝。
+当前 PAP 有 9 个公开方法。`policy.templates.{create,update,get,list,delete}` 管理 Policy；
+`policy.scopes.{get,list}` 和 `policy.bindings.{get,list}` 查询派生的部署记录。
+所有 Scope、Binding 写方法返回 `unknown_method`。
 
-```json
-{"method":"policy.scopes.create","params":{"selector":{"kind":"process","match":{"processName":"openclaw"}},"policyTemplates":[{"policyId":"policy-one","policyRevision":1}]}}
-```
-
-`policyTemplates` 对全部 selector 均必填，1–32 个不同 Policy；服务端解析并在提交锁内
-核对精确 current revision。并发更新/删除导致该版本不可用时返回 `not_found`，不替换版本。
-Scope 返回 `scopeId`、`selector`、`policySnapshots`（完整 PreparedPolicy）和 `status:ACTIVE`；
-没有 revision，不可 update。模板更新/删除不影响该 Scope 或未来实例。
+daemon 根据 Cedar 主体和主机映射确定目标。发布、更新或删除来源 Policy 驱动部署。
+`policy.scopes.get` 接收 `{"id":"scope-id"}`，返回进程选择条件、策略快照和状态。
 
 `match` 必须且只能包含 `processName`、`executable` 或 `cmdlineArg`。名称精确匹配
 `/proc/PID/comm`（1–15 bytes），路径精确匹配 `/proc/PID/exe` 的规范化绝对路径；
 `cmdlineArg` 为规范化绝对路径，`/proc/PID/cmdline` 按 NUL 切分后任一参数逐字节相等即命中，
 不解析符号链接、不推断参数位置。单进程 cmdline 最多读取 64 KiB，被截断的末尾参数不参与
 匹配。均不做 glob/子串/前缀匹配。
-PID selector 固定首次观察到的实例；当前拒绝 cgroup assignment。未配置发现、调度不可用或
-32 个 discovery jobs 容量耗尽时返回 unavailable。
-
-Scope get/delete/retry 参数均为 `{"id":"scope-id"}`。删除关闭准入、停止发现并清理所属
-Binding，返回 `{"scopeId":"scope-id","completed":false}`，完成时 completed 为 true。
-未完成 Scope 为 `DELETING`；重复 delete 不重置预算。全部 Binding 删除成功后，已停止
-discovery 的 Scope 及其快照随之删除；无 Binding 时停止 discovery 后直接删除 Scope。
-`scope retry` 返回 Scope 快照，仅重试所属终态失败 Binding。Binding 查询包含单策略快照、
-Scope 来源和固定进程身份，不包含完整 Scope 或 scopeRevision。
+删除来源 Policy 后，daemon 按原 Binding 记录撤回对应部署。同组其他策略可以继续使用该 Scope。
+daemon 在后台重试可恢复的部署或撤回故障，保留尚未完成的清理责任。
 
 编码后 Policy/Scope 单记录上限 1 MiB，列表条目预算 3 MiB。`total` 是分页前总数，
 下页 offset 按实际 items 数推进。方法/字段/错误由 `pap-methods.json`、
@@ -1116,7 +1103,7 @@ Cedar HTTP 网关六个方法的清单、
   为批准的纯本地入口（默认 auto），没有 RPC、不登记或授权。未知启发式明确失败，
   以 O_EXCL 创建 0600 输出，不打印 Token；不是 daemon 失联 fallback。
 - `agent-sec-cli inject-credential --builtin github ...` 是 root 一步入口，不新增 RPC：
-  依次调用既有 `policy.scopes.list`、`policy.templates.create`、`policy.scopes.create`，
+  通过 `policy.templates.list` 检查重复目标，用 `policy.templates.create` 发布带 Agent 类别和 UID 的凭据授权，
   可选 `policy.bindings.list`，以及 `gateway.status`/`gateway.ca`；不调用 `gateway.enable`。
   模板读取、fake 生成和文件交付在 CLI 本地完成，见
   [网关设计 §2.2](V2_SECRET_GATEWAY_DESIGN_zh.md#22-scope-准备与发现)。
@@ -1146,8 +1133,10 @@ Binding 内嵌 Policy、pinnedScope、Store/Plan/投影及旧注解模式均明�
   enabled、cgroup v2 检查通过、代理 unit active、loaded generation 与内部当前 generation
   匹配、CA 可用。已启用时每次查询重新只读检查 cgroup，失败返回 `ready=false`，不改变状态。
   网关 ready 不替代实例 Binding `READY` 与引流完成的等待。
-- `ScopeStatusView`：`{scopeId, bindings}`。bindings 为绑定责任 ID 数组；空数组不代表 Scope
-  无授权，其 fake/plan 可先于进程准备。
+- `ScopeStatusView` 包含 `scopeId` 和持久化挂接记录 `bindings`。自动 Scope 另带
+  `automatic`。其 `state` 为 `unavailable` 或 `serving`。服务中返回 `generation`、
+  `canInject`、仍提供凭据规则的 `policies`（`policyId` 和 `policyRevision`），以及
+  最近一次成功安装的 nft 路由所覆盖的根进程 Binding ID（`routedBindings`）。
 - remove 成功结果：`{pairid}`，值为 opaque pair ID。
 - list 成功结果：`{pairids: string[]}`，只列 active opaque pair IDs，不输出秘密或摘要。
 - CA 查询：仅 `{caBundlePath: string}`，为各 Scope 共用的公开 CA bundle 绝对路径。

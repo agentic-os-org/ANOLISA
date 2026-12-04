@@ -11,7 +11,8 @@ use asc_file_policy::{
 };
 use asc_policy_types::{cedar::CedarPolicySource, target::TranslationRejection};
 use cedar_policy::pst::{
-    ActionConstraint, Clause, Effect, PrincipalConstraint, ResourceConstraint,
+    ActionConstraint, Clause, Effect, EntityUID, PrincipalConstraint, ResourceConstraint,
+    StaticPolicy,
 };
 
 pub use expressions::FileRule;
@@ -46,14 +47,45 @@ pub fn select_operations(
     if let crate::deployment::Placement::Unassigned(reason) = placement(rule) {
         return SelectedStatement::Unsupported(reason);
     }
+    if file_operations(&rule.syntax.body().action) == Ok(0) {
+        return SelectedStatement::Unsupported(
+            "file protection supports file.read and file.write".into(),
+        );
+    }
     if !rule.may_match(&["file.write"], "SecCore::File") {
         return SelectedStatement::Whole;
     }
-    match input.select_operations(&["write", "delete"]) {
+    match write_projection(&rule.syntax, only_file_write(&rule.syntax)).into() {
         SelectedStatement::Unrelated => SelectedStatement::Unsupported(
             "ActPlane supports only ordinary write and delete for file.write".into(),
         ),
         selected => selected,
+    }
+}
+
+// The embedded schema has no action groups. An explicit list is a union of exact actions.
+fn file_operations(action: &ActionConstraint) -> Result<u8> {
+    let operations = |id: &EntityUID| match (id.ty.to_string().as_str(), id.eid.as_str()) {
+        ("SecCore::Action", "file.read") => READ,
+        ("SecCore::Action", "file.write") => WRITE_OPERATIONS,
+        _ => 0,
+    };
+    match action {
+        ActionConstraint::Eq(id) => Ok(operations(id)),
+        ActionConstraint::In(ids) => Ok(ids.iter().map(operations).fold(0, |all, bits| all | bits)),
+        ActionConstraint::Any => Err("UNSUPPORTED_ACTION"),
+    }
+}
+
+pub(crate) fn only_file_write(rule: &StaticPolicy) -> bool {
+    file_operations(&rule.body().action) == Ok(WRITE_OPERATIONS)
+}
+
+fn write_projection(rule: &StaticPolicy, only_write: bool) -> crate::selection::WriteProjection {
+    if only_write {
+        crate::selection::project_write(rule, &["write", "delete"])
+    } else {
+        crate::selection::WriteProjection::Undetermined
     }
 }
 
@@ -94,9 +126,33 @@ pub fn translate_with_origins(
     origin_count: usize,
     mut record: impl FnMut(usize, &FileProtectionTarget),
 ) -> std::result::Result<FilePlan, TranslationRejection> {
+    translate_with_targets(
+        policies,
+        lower_target,
+        origin_count,
+        |_, origins, target| {
+            for &origin in origins {
+                record(origin, target);
+            }
+        },
+    )
+}
+
+/// Reports each lowered target with its source statement and operation origins before merging.
+/// The reported targets contribute to a plan only if the complete translation succeeds.
+///
+/// # Errors
+/// Returns the same extraction and target-lowering errors as [`translate_pst`].
+pub fn translate_with_targets(
+    policies: &cedar_policy::pst::PolicySet,
+    lower_target: fn(&FileRule) -> Result<Option<FileProtectionTarget>>,
+    origin_count: usize,
+    mut record: impl FnMut(&cedar_policy::pst::PolicyID, &[usize], &FileProtectionTarget),
+) -> std::result::Result<FilePlan, TranslationRejection> {
     let mut origins = 0..origin_count;
     let mut targets = Vec::new();
     let mut patterned = Vec::new();
+    let mut first_disjoint = None;
     for (index, (id, policy)) in policies.policies.iter().enumerate() {
         // Projection retains statement identities when HTTP rules precede file rules.
         let index = id
@@ -104,12 +160,26 @@ pub fn translate_with_origins(
             .strip_prefix("policy")
             .and_then(|position| position.parse::<usize>().ok())
             .unwrap_or(index);
+        let rule_error = |code| reject(&format!("CEDAR_RULE_{index}_{code}"));
+        let operations = file_operations(&policy.body().action).map_err(rule_error)?;
+        if operations == 0 {
+            first_disjoint.get_or_insert((index, "UNSUPPORTED_ACTION"));
+            continue;
+        }
+        // Manual and archived bindings can carry the original, unprojected statements.
+        let projection = write_projection(policy, operations == WRITE_OPERATIONS);
+        let policy = match &projection {
+            crate::selection::WriteProjection::Unrelated => {
+                first_disjoint.get_or_insert((index, "UNSUPPORTED_OPERATION"));
+                continue;
+            }
+            crate::selection::WriteProjection::Fragment { policy, .. } => policy.as_ref(),
+            _ => policy,
+        };
         let translated = (|| {
-            for branch in extract_rule(policy.body(), &mut origins)? {
+            for branch in extract_rule(policy.body(), operations, &mut origins)? {
                 if let Some(mut item) = lower_target(&branch)? {
-                    for &index in &branch.origins {
-                        record(index, &item);
-                    }
+                    record(id, &branch.origins, &item);
                     // Identical scopes may share operation bits. Different exclusions
                     // on the same root are rejected by the structured intent.
                     item.exclusions.sort_by(|a, b| a.path.cmp(&b.path));
@@ -126,9 +196,12 @@ pub fn translate_with_origins(
             }
             Ok(())
         })();
-        translated.map_err(|code| reject(&format!("CEDAR_RULE_{index}_{code}")))?;
+        translated.map_err(rule_error)?;
     }
     if targets.is_empty() && patterned.is_empty() {
+        if let Some((index, code)) = first_disjoint {
+            return Err(reject(&format!("CEDAR_RULE_{index}_{code}")));
+        }
         return Err(reject("CEDAR_EMPTY_EFFECTIVE_POLICY"));
     }
     targets.sort_by(|a, b| a.path.cmp(&b.path));
@@ -149,6 +222,7 @@ pub fn translate_with_origins(
 
 fn extract_rule(
     body: &cedar_policy::pst::Template,
+    operations: u8,
     origins: &mut std::ops::Range<usize>,
 ) -> Result<Vec<FileRule>> {
     // The embedded schema only allows Subject principals for file actions.
@@ -167,23 +241,6 @@ fn extract_rule(
     if body.effect != Effect::Forbid {
         return Err("UNSUPPORTED_EFFECT");
     }
-    let all_actions = |name: &str| {
-        let matches = |id: &cedar_policy::pst::EntityUID| {
-            id.ty.to_string() == "SecCore::Action" && id.eid == name
-        };
-        match &body.action {
-            ActionConstraint::Eq(id) => matches(id),
-            ActionConstraint::In(ids) => !ids.is_empty() && ids.iter().all(matches),
-            ActionConstraint::Any => false,
-        }
-    };
-    let operations = if all_actions("file.write") {
-        WRITE_OPERATIONS
-    } else if all_actions("file.read") {
-        READ
-    } else {
-        return Err("UNSUPPORTED_ACTION");
-    };
     match &body.resource {
         ResourceConstraint::Any => {}
         ResourceConstraint::Is(ty) if ty.to_string() == "SecCore::File" => {}

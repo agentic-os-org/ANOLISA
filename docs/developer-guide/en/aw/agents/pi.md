@@ -122,6 +122,67 @@ result, including its details and structured output, and Pi delivers an error
 message. Under `report`, the original result reaches the caller. Targets
 without strict routes retain native streaming.
 
+## Single-use Bash approvals
+
+Application-owned workers can request a single decision for Pi's built-in `bash`
+on matching Coding Agent/Core versions **0.84.2, 1.3.0 and 1.5.2**. Install the
+matching AW core and Pi adapter packages and configure the structured Provider
+that implements your confirmation and optional sandbox launcher operations.
+Under `spec.events`, select Bash and place the launcher last:
+
+```yaml
+tool.before:
+  enabled: true
+  required: true
+  match: { tools: ["native:pi:bash"] }
+  approval_timeout_ms: 30000
+  steps:
+    - { id: confirm, provider: policy, operation: confirm, effects: [ask], on_error: block }
+    - { id: wrap, provider: policy, operation: wrap, effects: [replace_input], on_error: block }
+```
+
+The `confirm` operation can return `ask`. Omit `wrap` to execute the approved
+original command. For a deployment descriptor, run:
+
+```bash
+aw config descriptor --config /opt/app/aw.yaml --agent pi \
+  --profile pi-worker-approvals > /opt/app/pi-approvals.json
+```
+
+Supply your application's approval UI when starting the SDK worker:
+
+```javascript
+import { runPiWorker } from "@anolisa/aw-sdk-pi";
+import { confirmToolCall } from "./approval-ui.mjs";
+
+await runPiWorker({
+  application: "/opt/app/worker.mjs",
+  configFile: "/opt/app/aw.yaml",
+  descriptorFile: "/opt/app/pi-approvals.json",
+  onApprovalRequested: (request, signal) => confirmToolCall(request, signal),
+});
+```
+
+Display the session, native tool call ID, absolute working directory and verbatim
+`request.toolCall.rawInputJson`. Return `allow_once`, `reject_once` or `cancelled`,
+and dismiss the prompt when `signal` aborts. The native permission callback
+can veto the original command before AW presents it. After approval, the
+configured launcher can supply the arguments for that same execution.
+
+Use a model with the `openai-responses` API. Start the worker before importing
+Pi's Responses module. AW verifies the installed parser and compares its final
+argument string with the complete streamed text and validated Bash input.
+Other transports and missing or inconsistent final text block approval.
+Descriptor compilation and worker registration require every approval step
+to select only Bash. If the policy also replaces input, put `replace_input`
+after `ask` as the final step. Duplicate JSON member names at any depth,
+including equivalent escaped spellings, stop the call before presentation.
+Missing text, numeric precision loss, changed
+calls, tool overrides, cancellation and expiry prevent execution. An unattended
+worker rejects policies requiring `ask` during admission. On these releases
+`tool_call` extensions own their permission dialogs. The approval profile
+covers policy-triggered `tool.before`; it exposes no `permission.request` route.
+
 ## Native startup and idle policy updates
 
 A native Node host can prepare AW once at startup, then run the existing

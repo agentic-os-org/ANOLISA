@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Added the `mysql-admin` skill for MySQL/MariaDB instance administration:
+  processlist and lock-wait diagnostics, deadlock analysis, connection
+  watermark checks, slow query and index audit with read-only-first rules,
+  backup/restore governance with binlog positions, and replication and
+  tablespace health checks. (#7980)
+- `redis-admin` skill: read-only diagnostics, memory and eviction
+  governance, persistence and fork health, and replication observation
+  for running Redis/Valkey instances
+  ([#7984](https://github.com/agentic-os-org/ANOLISA/issues/7984)).
+- Added the `docker-admin` skill for single-host Docker/Podman runtime
+  administration: container diagnostics, bounded log reading, disk cleanup
+  with list-before-delete and named-volume protection, and idempotent
+  compose lifecycle operations. (#3529)
+
 ## [0.8.1] - 2026-11-26
 
 ### Fixed

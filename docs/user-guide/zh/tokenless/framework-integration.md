@@ -506,6 +506,19 @@ middleware 不返回替换内容也是如此。过大的 `details` 也可能被�
 `selective-claw.db`；该环境变量未设置时使用 `~/.openclaw`。将插件的 `enabled` 选项设为
 `false` 时，不打开数据库，也不注册上下文引擎或召回工具。
 
+上下文引擎保留完整的最近轮次，并用连续的较新历史摘要填充剩余的本地估算 Token 预算。
+预算允许时，省略轮次范围会附带 `expand_turn` 标记；无法容纳标记时，宿主日志仍会记录
+省略范围，原始归档消息保持可用。如果最近轮次本身超过预算，组装会抛出插件入口导出的
+`TokenBudgetExceededError`（`RangeError` 的子类）。宿主可以读取 `requiredTokens`、
+`tokenBudget`、`freshTailTurnCount` 和 `freshTailMessageCount`，减少近期输入或提高预算后
+重试。工具调用和工具结果载荷不会为了满足预算而被截断。
+
+宿主预算缺失、非有限或非正时，沿用 128,000 Token 的默认值。无法容纳省略标记时，
+模型看不到省略范围；宿主日志不保证模型会发现或恢复缺失上下文。归档召回的编号和
+缓存行为不变。预算只约束插件成功返回的本地估算，不包括宿主追加的消息或提供方的
+实际 Token 计数。OpenClaw 2026.5.22 会捕获组装失败并继续使用原始流水线消息，
+因此插件拒绝不等于宿主限制了整个请求。
+
 #### Selective-Claw 归档写入失败
 
 Selective-Claw 将每次首次导入或历史对齐批次的消息写入放在同一个 SQLite 保存点中。
@@ -607,7 +620,7 @@ Extension 在新的 Qwen Code 会话中加载。重启后执行一次工具调�
 时才运行 pip，所以离线主机可先用 `pip install` 把 wheel 装进 QwenPaw 的 Python 环境；同样的规则意味着已装过的旧版
 wheel 不会被 `plugin install` 升级。因此安装脚本会通过 `qwenpaw` 命令背后的解释器确认 `anolisa_tokenless`
 可导入且具备插件需要的 SDK 接口，没有 wheel 匹配当前平台（`requirements.txt` 列出 Linux x86_64、Linux aarch64
-和 macOS arm64）时安装失败。插件本身也会拒绝在旧版 wheel 上注册并在日志中给出所需的 release，而不是在第一次模型
+以及 macOS arm64 和 x86_64）时安装失败。插件本身也会拒绝在旧版 wheel 上注册并在日志中给出所需的 release，而不是在第一次模型
 调用时报错。插件需要 Tokenless 0.8.0 引入的恢复入口。请在 QwenPaw 的 Python 环境中安装与插件 Release 匹配的
 SDK Wheel；0.7.14 Wheel 不提供这些 API。工作目录与 QwenPaw 本身的解析一致：`QWENPAW_WORKING_DIR`，否则 `COPAW_WORKING_DIR`，否则已存在的
 `~/.copaw`，否则 `~/.qwenpaw`。没有 `qwenpaw` 命令时安装脚本打印提示并以 0 退出，`make setup` 在未安装 QwenPaw
@@ -615,9 +628,7 @@ SDK Wheel；0.7.14 Wheel 不提供这些 API。工作目录与 QwenPaw 本身的
 
 正在运行的 QwenPaw 会热加载插件；否则启动 QwenPaw 即可。Schema 压缩和 `tokenless_retrieve` 工具从下一次
 模型调用开始生效；命令重写发生在 QwenPaw 的审批步骤之后，因此已批准的 `execute_shell_command` 会执行改写后的
-命令。只有 QwenPaw 内置工具会被分类：`execute_shell_command` 为命令输出，`read_file`、`recall_history`、`view_image`、
-`view_video` 为文件内容，其余内置工具为 API 响应；Skill、MCP 工具以及后续 QwenPaw 版本新增的工具原样
-透传。QwenPaw 自己的工具结果裁剪在 Tokenless 之后运行，且保留结果头部（最近两条工具结果 50000 字节，更早的 3000
+命令。工具分类与其他 Tokenless 宿主适配器一致：`execute_shell_command` 为命令输出（启用 PreTool RTK 改写），显式的文件读取、媒体查看与上下文回溯内置工具（`read_file`、`migration_compat_read_file`、`recall_context`、`recall_history`、`recall_history_python`、`view_image`、`view_video`、`view_audio`）作为文件内容原样透传，`tokenless_retrieve` 跳过 PostTool 压缩，其余所有工具（其他内置工具、MCP 工具、Skill、自定义插件工具以及后续 QwenPaw 版本新增的工具）默认按 API 响应压缩且不启用 PreTool RTK 改写（纯文本与源码在 Core 中仍原样透传）。QwenPaw 自己的工具结果裁剪在 Tokenless 之后运行，且保留结果头部（最近两条工具结果 50000 字节，更早的 3000
 字节，溢出部分写入 `tool_results/`），因此压缩结果末尾的恢复指令只在结果未超出该预算时可见；被省略的内容仍可用
 `tokenless retrieve` 从 Stash 取回。统计记录默认按 QwenPaw 工作区写入 `<workspace>/.tokenless`。可在 QwenPaw 环境中设置绝对路径 `TOKENLESS_DATA_DIR` 覆盖此位置；相对路径会被拒绝。运行 `tokenless stats list --data-dir` 时指向实际使用的目录。
 

@@ -1,0 +1,149 @@
+# Copyright 2026 Alibaba Cloud
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Regression tests for validate_mcp.py merge/check robustness and private staging.
+
+Covers three defects in src/os-skills/ai/setup-mcp/scripts/validate_mcp.py:
+1. merge() crashed with AttributeError when an existing config had a non-object
+   `mcp` field (e.g. null, list, string) and the input JSON also carried `mcp`.
+2. check() raised an unhandled OSError traceback when given a directory or
+   unreadable path instead of emitting a clean `ERROR:` diagnostic and exit 1.
+3. merge() wrote secrets to a predictable `<target>.tmp` path with umask-default
+   permissions before calling chmod, exposing a pre-chmod window and following a
+   pre-existing `<target>.tmp` file/symlink.
+"""
+
+import importlib.util
+import io
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+SCRIPT = (
+    Path(__file__).resolve().parents[1]
+    / "ai"
+    / "setup-mcp"
+    / "scripts"
+    / "validate_mcp.py"
+)
+
+
+def _run(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [sys.executable, str(SCRIPT), *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+
+
+def _load_module():
+    spec = importlib.util.spec_from_file_location("validate_mcp_hardening", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+class TestValidateMcpHardening(unittest.TestCase):
+    def test_merge_resets_non_object_existing_mcp_without_traceback(self) -> None:
+        payload = json.dumps(
+            {
+                "mcpServers": {"fresh": {"command": "npx"}},
+                "mcp": {"timeout": 30},
+            }
+        )
+        for bad_mcp in (None, ["corrupt"], "invalid", 42, True):
+            with self.subTest(bad_mcp=bad_mcp):
+                with tempfile.TemporaryDirectory() as tmp:
+                    target = Path(tmp) / "mcp.json"
+                    target.write_text(
+                        json.dumps({"theme": "dark", "mcp": bad_mcp}),
+                        encoding="utf-8",
+                    )
+                    res = _run(payload, "--merge", str(target))
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                    self.assertNotIn("Traceback", res.stderr)
+                    self.assertIn("WARNING:", res.stderr)
+                    merged = json.loads(target.read_text(encoding="utf-8"))
+                    self.assertEqual(merged["theme"], "dark")
+                    self.assertEqual(merged["mcp"], {"timeout": 30})
+                    self.assertEqual(
+                        merged["mcpServers"], {"fresh": {"command": "npx"}}
+                    )
+
+    def test_check_reports_clean_error_on_directory_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            res = _run("--check", tmp)
+            self.assertEqual(res.returncode, 1, res.stderr)
+            self.assertIn("ERROR: Cannot read", res.stderr)
+            self.assertNotIn("Traceback", res.stderr)
+
+    def test_merge_ignores_preexisting_fixed_tmp_file_and_uses_unique_staging(
+        self,
+    ) -> None:
+        payload = json.dumps({"mcpServers": {"s": {"command": "npx"}}})
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "mcp.json"
+            decoy_tmp = Path(tmp) / "mcp.json.tmp"
+            decoy_tmp.write_text("unrelated-content", encoding="utf-8")
+
+            res = _run(payload, "--merge", str(target))
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(
+                json.loads(target.read_text(encoding="utf-8")),
+                {"mcpServers": {"s": {"command": "npx"}}},
+            )
+            # Predictable `<target>.tmp` must neither be overwritten nor deleted.
+            self.assertTrue(decoy_tmp.exists())
+            self.assertEqual(
+                decoy_tmp.read_text(encoding="utf-8"), "unrelated-content"
+            )
+
+    @unittest.skipUnless(os.name == "posix", "POSIX file modes are required")
+    def test_merge_creates_staging_file_private_before_writing_secrets(self) -> None:
+        module = _load_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "mcp.json"
+            observed_modes: list[int] = []
+            real_dump = module.json.dump
+
+            def spy_dump(obj, fp, *args, **kwargs):
+                observed_modes.append(stat.S_IMODE(os.fstat(fp.fileno()).st_mode))
+                return real_dump(obj, fp, *args, **kwargs)
+
+            old_umask = os.umask(0o022)
+            try:
+                with mock.patch.object(module.json, "dump", side_effect=spy_dump):
+                    with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                        module.merge(
+                            '{"mcpServers": {"s": {"command": "npx", "env": {"TOKEN": "secret"}}}}',
+                            str(target),
+                        )
+            finally:
+                os.umask(old_umask)
+
+            self.assertEqual(observed_modes, [0o600])
+            self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
+
+
+if __name__ == "__main__":
+    unittest.main()

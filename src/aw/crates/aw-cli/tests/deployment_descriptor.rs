@@ -251,6 +251,11 @@ fn hermes_frozen_gateway_admits_strict_tools_offline() {
             "effects":["observe","replace_result"],"on_error":"withhold_result"
         }]
     });
+    for event in ["session.start", "turn.stop", "session.end"] {
+        document["spec"]["events"][event] = json!({"enabled": true, "required": true,
+            "steps": [{"id": "record", "provider": "policy", "operation": "record",
+                       "effects": ["observe"], "on_error": "report"}]});
+    }
     let profile = "hermes-installed-native-hooks";
     let output = invoke(directory.path(), &document, profile);
     assert!(

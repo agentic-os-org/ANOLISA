@@ -8,6 +8,7 @@ import {
 import {
   _resetCliMock,
   _setCliMock,
+  recordOpenClawObservability,
   type CliResult,
 } from "../../src/utils.js";
 
@@ -872,6 +873,246 @@ describe("observability", () => {
     assert.match(log, /source_hook=before_tool_call/);
     assert.match(log, /record_hook=before_tool_call/);
     assert.match(log, /Error: spawn failed/);
+  });
+
+  it("skips scan-pii for null sensitive metrics and preserves null on scan failure", async () => {
+    let scanCalls = 0;
+    _setCliMock(async (args, opts) => {
+      const offset = args[0] === "--trace-context" ? 2 : 0;
+      if (args[offset] === "scan-pii") {
+        scanCalls++;
+        return { exitCode: 2, stdout: "", stderr: "daemon unavailable" };
+      }
+      capturedStdin = opts.stdin;
+      return { exitCode: 0, stdout: "", stderr: "" };
+    });
+    const { api, hooks } = createMockApi();
+    observability.register(api);
+    const hook = hooks.find((item) => item.hookName === "after_tool_call");
+    assert.ok(hook);
+
+    hook.handler(
+      {
+        runId: "run-null",
+        sessionId: "session-null",
+        toolCallId: "tool-null",
+        result: null,
+        durationMs: 12,
+      },
+      { sessionId: "session-null", runId: "run-null" },
+    );
+    await flushObservabilityWork();
+
+    assert.equal(scanCalls, 0);
+    assert.ok(capturedStdin);
+    const payload = JSON.parse(capturedStdin);
+    assert.equal("result" in payload.metrics, true);
+    assert.equal(payload.metrics.result, null);
+    assert.equal(payload.metrics.duration_ms, 12);
+  });
+
+  it("omits undefined sensitive metrics without invoking scan-pii and always passes string stdin", async () => {
+    const scanInputs: Array<string | undefined> = [];
+    _setCliMock(async (args, opts) => {
+      const offset = args[0] === "--trace-context" ? 2 : 0;
+      if (args[offset] === "scan-pii") {
+        scanInputs.push(opts.stdin);
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ redacted_text: opts.stdin ?? "" }),
+          stderr: "",
+        };
+      }
+      capturedStdin = opts.stdin;
+      return { exitCode: 0, stdout: "", stderr: "" };
+    });
+
+    await recordOpenClawObservability({
+      hook: "before_tool_call",
+      observedAt: "2026-05-18T00:00:00Z",
+      metadata: { sessionId: "session-undef", runId: "run-undef", toolCallId: "tool-undef" },
+      metrics: {
+        tool_name: "exec",
+        prompt: undefined,
+        parameters: (() => "fn") as unknown,
+      },
+    });
+
+    assert.equal(scanInputs.length, 1);
+    assert.equal(typeof scanInputs[0], "string");
+    assert.ok(capturedStdin);
+    const payload = JSON.parse(capturedStdin);
+    assert.equal("prompt" in payload.metrics, false);
+    assert.equal(payload.metrics.tool_name, "exec");
+  });
+
+  it("deduplicates concurrent scan-pii calls for identical sensitive fields in one record", async () => {
+    let scanCalls = 0;
+    _setCliMock(async (args, opts) => {
+      const offset = args[0] === "--trace-context" ? 2 : 0;
+      if (args[offset] === "scan-pii") {
+        scanCalls++;
+        const text = (opts.stdin ?? "").replace("alice@example.com", "a***@example.com");
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ redacted_text: text }),
+          stderr: "",
+        };
+      }
+      capturedStdin = opts.stdin;
+      return { exitCode: 0, stdout: "", stderr: "" };
+    });
+    const { api, hooks } = createMockApi();
+    observability.register(api);
+    const hook = hooks.find((item) => item.hookName === "llm_input");
+    assert.ok(hook);
+
+    hook.handler(
+      {
+        provider: "openai",
+        model: "gpt-5.4",
+        prompt: "Contact alice@example.com",
+        userInput: "Contact alice@example.com",
+      },
+      { sessionId: "session-dedup", runId: "run-dedup" },
+    );
+    await flushObservabilityWork();
+
+    assert.equal(scanCalls, 1);
+    assert.ok(capturedStdin);
+    const payload = JSON.parse(capturedStdin);
+    assert.equal(payload.metrics.prompt, "Contact a***@example.com");
+    assert.equal(payload.metrics.user_input, "Contact a***@example.com");
+  });
+
+  it("caches failed scan-pii results across duplicate sensitive fields and preserves string vs json types", async () => {
+    let scanCalls = 0;
+    _setCliMock(async (args, opts) => {
+      const offset = args[0] === "--trace-context" ? 2 : 0;
+      if (args[offset] === "scan-pii") {
+        scanCalls++;
+        return { exitCode: 124, stdout: "", stderr: "timed out" };
+      }
+      capturedStdin = opts.stdin;
+      return { exitCode: 0, stdout: "", stderr: "" };
+    });
+
+    await recordOpenClawObservability({
+      hook: "before_agent_run",
+      observedAt: "2026-05-18T00:00:00Z",
+      metadata: { sessionId: "session-fail-dedup", runId: "run-fail-dedup" },
+      metrics: {
+        prompt: "secret@example.com",
+        user_input: "secret@example.com",
+        model_id: "gpt-5.4",
+      },
+    });
+
+    assert.equal(scanCalls, 1);
+    assert.ok(capturedStdin);
+    const failedPayload = JSON.parse(capturedStdin);
+    assert.equal("prompt" in failedPayload.metrics, false);
+    assert.equal("user_input" in failedPayload.metrics, false);
+    assert.equal(failedPayload.metrics.model_id, "gpt-5.4");
+
+    scanCalls = 0;
+    capturedStdin = undefined;
+    _setCliMock(async (args, opts) => {
+      const offset = args[0] === "--trace-context" ? 2 : 0;
+      if (args[offset] === "scan-pii") {
+        scanCalls++;
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ redacted_text: opts.stdin ?? "" }),
+          stderr: "",
+        };
+      }
+      capturedStdin = opts.stdin;
+      return { exitCode: 0, stdout: "", stderr: "" };
+    });
+
+    await recordOpenClawObservability({
+      hook: "after_tool_call",
+      observedAt: "2026-05-18T00:00:00Z",
+      metadata: { sessionId: "session-types", runId: "run-types", toolCallId: "tool-types" },
+      metrics: {
+        error: "123",
+        result: 123,
+      },
+    });
+
+    assert.equal(scanCalls, 1);
+    assert.ok(capturedStdin);
+    const typedPayload = JSON.parse(capturedStdin);
+    assert.strictEqual(typedPayload.metrics.error, "123");
+    assert.strictEqual(typedPayload.metrics.result, 123);
+  });
+
+  it("drops an unstringifiable sensitive metric and still records sibling metrics", async () => {
+    let scanCalls = 0;
+    let recordCalls = 0;
+    let lastRecordStdin: string | undefined;
+    _setCliMock(async (args, opts) => {
+      const offset = args[0] === "--trace-context" ? 2 : 0;
+      if (args[offset] === "scan-pii") {
+        scanCalls++;
+        if (opts.stdin === undefined) {
+          return { exitCode: 124, stdout: "", stderr: "timed out" };
+        }
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ redacted_text: opts.stdin }),
+          stderr: "",
+        };
+      }
+      if (args[offset] === "observability" && args[offset + 1] === "record") {
+        recordCalls++;
+        lastRecordStdin = opts.stdin;
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    });
+
+    const nullProtoUndefinedJson = Object.assign(Object.create(null), {
+      toJSON: () => undefined,
+    });
+    const res1 = await recordOpenClawObservability({
+      hook: "after_tool_call",
+      observedAt: "2026-05-18T00:00:00Z",
+      metadata: { sessionId: "session-unstr-1", runId: "run-unstr-1", toolCallId: "tool-unstr-1" },
+      metrics: {
+        result: nullProtoUndefinedJson,
+        duration_ms: 12,
+      },
+    });
+
+    assert.equal(res1.exitCode, 0);
+    assert.equal(scanCalls, 0);
+    assert.equal(recordCalls, 1);
+    assert.ok(lastRecordStdin);
+    const payload1 = JSON.parse(lastRecordStdin);
+    assert.equal("result" in payload1.metrics, false);
+    assert.equal(payload1.metrics.duration_ms, 12);
+
+    const circularNullProto: Record<string, unknown> = Object.create(null);
+    circularNullProto.self = circularNullProto;
+    lastRecordStdin = undefined;
+    const res2 = await recordOpenClawObservability({
+      hook: "after_tool_call",
+      observedAt: "2026-05-18T00:00:01Z",
+      metadata: { sessionId: "session-unstr-2", runId: "run-unstr-2", toolCallId: "tool-unstr-2" },
+      metrics: {
+        result: circularNullProto,
+        duration_ms: 25,
+      },
+    });
+
+    assert.equal(res2.exitCode, 0);
+    assert.equal(scanCalls, 0);
+    assert.equal(recordCalls, 2);
+    assert.ok(lastRecordStdin);
+    const payload2 = JSON.parse(lastRecordStdin);
+    assert.equal("result" in payload2.metrics, false);
+    assert.equal(payload2.metrics.duration_ms, 25);
   });
 
 });

@@ -5,6 +5,7 @@ use std::sync::Arc;
 use tokio::sync::OnceCell;
 
 use crate::auth::trial_policy::{self, ProviderIntent, TrialDecision};
+use crate::config::CoreConfig;
 use crate::core::{provider_access, CoshCore};
 use crate::protocol::{ecs_trial::TrialIntent, EcsTrialContext};
 use crate::provider::{
@@ -107,6 +108,7 @@ fn apply_policy(
         engine.trial_access.take().is_some() || engine.trial_identity_provider.is_some();
     let context = context.filter(|context| capable && context.valid());
     let resolved = engine.config.resolve_provider();
+    let control_input = !engine.is_public_headless();
     let oauth = crate::auth::oauth::effective(&engine.config);
     if let crate::auth::oauth::SourceState::Unavailable(error) = oauth {
         engine.oauth_provider = None;
@@ -132,7 +134,7 @@ fn apply_policy(
                 },
             );
         }
-        if let Some(context) = context {
+        if context.is_some() {
             let (generation, domain) = crate::auth::oauth::current_binding(&engine.config)
                 .map_err(|error| error.code())?
                 .ok_or("OAuthLoginRequired")?;
@@ -150,7 +152,7 @@ fn apply_policy(
                 return Err("Cosh.OAuth.GenerationChanged");
             }
             engine.oauth_provider = Some((generation, domain, Arc::clone(&provider)));
-            let (provider, access) = provider_access::wrap(provider, context);
+            let (provider, access) = provider_access::wrap(provider, control_input);
             engine.provider = provider;
             engine.trial_access = Some(access);
             return Ok(Prepared::Trial);
@@ -200,14 +202,7 @@ fn apply_policy(
             Err(code)
         }
         TrialDecision::EcsIdentity => {
-            let selected_name = engine.config.ai.active_provider.as_deref().or_else(|| {
-                (engine.config.ai.providers.len() == 1)
-                    .then(|| engine.config.ai.providers.keys().next().map(String::as_str))
-                    .flatten()
-            });
-            let resolved = selected_name
-                .map(|name| engine.config.resolve_named_provider(name))
-                .unwrap_or(resolved);
+            let resolved = resolve_ecs_provider(&engine.config);
             engine.model = trial_policy::MODEL.to_string();
             engine.extra_params = resolved.extra_params;
             let endpoint = resolved.sysom_endpoint;
@@ -216,24 +211,51 @@ fn apply_policy(
                 .as_ref()
                 .filter(|(previous, _)| previous == &endpoint)
                 .map(|(_, provider)| Arc::clone(provider));
-            let provider = cached.unwrap_or_else(|| {
-                Arc::new(IdentifiedProvider {
-                    inner: Arc::new(
-                        crate::provider::sysom::SysomProvider::from_ecs_identity_with_admission(
-                            &endpoint,
-                            Arc::new(|| crate::auth::trial_preferences::load().unwrap_or(false)),
-                        ),
-                    ),
-                    identified: OnceCell::new(),
-                })
-            });
+            let provider = cached.unwrap_or_else(|| Arc::new(ecs_identity_provider(&endpoint)));
             engine.trial_identity_provider = Some((endpoint, Arc::clone(&provider)));
-            let (provider, access) =
-                provider_access::wrap(provider, context.ok_or("ModelNotConfigured")?);
+            let (provider, access) = provider_access::wrap(provider, control_input);
             engine.provider = provider;
             engine.trial_access = Some(access);
             Ok(Prepared::Trial)
         }
+    }
+}
+
+fn resolve_ecs_provider(config: &CoreConfig) -> crate::config::ResolvedProvider {
+    let selected_name = config.ai.active_provider.as_deref().or_else(|| {
+        (config.ai.providers.len() == 1)
+            .then(|| config.ai.providers.keys().next().map(String::as_str))
+            .flatten()
+    });
+    selected_name.map_or_else(
+        || config.resolve_provider(),
+        |name| config.resolve_named_provider(name),
+    )
+}
+
+pub(crate) fn ecs_auto_selected(config: &CoreConfig) -> bool {
+    trial_policy::decide(config, &ProviderIntent::from_env(), true, true, true)
+        == TrialDecision::EcsIdentity
+        && matches!(
+            crate::auth::oauth::effective(config),
+            crate::auth::oauth::SourceState::NotSelected
+        )
+}
+
+pub(crate) fn ecs_auto_compactor(config: &CoreConfig) -> Option<impl ContentGenerator> {
+    ecs_auto_selected(config)
+        .then(|| ecs_identity_provider(&resolve_ecs_provider(config).sysom_endpoint))
+}
+
+fn ecs_identity_provider(endpoint: &str) -> IdentifiedProvider {
+    IdentifiedProvider {
+        inner: Arc::new(
+            crate::provider::sysom::SysomProvider::from_ecs_identity_with_admission(
+                endpoint,
+                Arc::new(|| crate::auth::trial_preferences::load().unwrap_or(false)),
+            ),
+        ),
+        identified: OnceCell::new(),
     }
 }
 
@@ -263,6 +285,10 @@ fn classify_identity_probe(
 
 #[async_trait::async_trait]
 impl ContentGenerator for IdentifiedProvider {
+    fn model_context_window(&self, model: &str) -> Option<u64> {
+        self.inner.model_context_window(model)
+    }
+
     async fn generate(
         &self,
         messages: &[Message],
@@ -305,6 +331,58 @@ mod tests {
             "intent":"user_initiated","auto_use_allowed":allowed
         }))
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn ecs_auto_uses_the_service_context_window_for_an_active_run() {
+        let mut core = CoshCore::new_legacy(
+            CoreConfig::default(),
+            Box::new(MockProvider::history_echo()),
+            ToolRegistry::new(),
+        );
+        core.model = "auto".into();
+        let messages = [crate::provider::Message::user(&"测".repeat(24_000))];
+
+        async fn preflight(
+            core: &CoshCore,
+            messages: &[crate::provider::Message],
+        ) -> Result<(), String> {
+            crate::compaction::run_context_preflight(
+                &mut crate::compaction::CompactionRuntime::default(),
+                messages,
+                core.provider.as_ref(),
+                &core.model,
+                &core.config,
+                4_713,
+                &mut Vec::new(),
+            )
+            .await
+        }
+
+        let error = preflight(&core, &messages).await.unwrap_err();
+        assert!(error.starts_with("context_limit:"));
+        assert_eq!(
+            super::apply_policy(
+                &mut core,
+                true,
+                Some(context(true)),
+                &ProviderIntent::default(),
+                true,
+            ),
+            Ok(super::Prepared::Trial)
+        );
+        let capability = crate::compaction::ModelCapability::resolve(
+            &core.config.session.compaction,
+            core.config.agent.session_token_limit,
+            &core.model,
+            Some(core.provider.as_ref()),
+        );
+        assert_eq!(capability.context_window, 1_000_000);
+        assert_eq!(preflight(&core, &messages).await, Ok(()));
+
+        core.config.session.compaction.model_context_window = Some(32_768);
+        let error = preflight(&core, &messages).await.unwrap_err();
+        assert!(error.starts_with("context_limit:"));
     }
 
     #[tokio::test]

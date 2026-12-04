@@ -16,7 +16,7 @@ use asc_policy_types::identifiers::{ResourceId, Revision};
 use asc_policy_types::scope::{PolicyReference, PreparedScope, ScopeStatus};
 use serde::Serialize;
 
-use crate::binding::RouteFault;
+use crate::binding::{AttachmentUse, RouteFault};
 use crate::files::Owner;
 use crate::host::{GatewayAccount, Host};
 use crate::nft::{self, Redirect};
@@ -103,7 +103,10 @@ pub enum AutomaticPublication {
         /// The published listener has at least one usable credential rule.
         #[serde(rename = "canInject")]
         can_inject: bool,
-        /// Source revisions that define this listener.
+        /// Bindings whose verified root cgroup was routed to this listener.
+        #[serde(rename = "routedBindings")]
+        routed_bindings: Vec<ResourceId>,
+        /// Source revisions with credential rules still served by this listener.
         policies: Vec<PolicyReference>,
     },
 }
@@ -137,6 +140,8 @@ pub(crate) struct Inner {
     store: Option<CredentialStore>,
     /// Execution pins are rebuilt from canonical Bindings on recovery, never from PID alone.
     pub(crate) pins: BTreeMap<ResourceId, Vec<ProcessIdentity>>,
+    /// Confirmed by the last successful nft transaction; never restored from disk.
+    routed_bindings: BTreeSet<ResourceId>,
 }
 /// Serialized execution service. PAP remains the sole authorization authority.
 pub struct GatewayService {
@@ -194,6 +199,7 @@ impl GatewayService {
                 state,
                 store: None,
                 pins: BTreeMap::new(),
+                routed_bindings: BTreeSet::new(),
             }),
         })
     }
@@ -211,6 +217,7 @@ impl GatewayService {
         &self,
         id: &ResourceId,
         expected: Option<&PreparedScope>,
+        on_change: GatewayErrorKind,
     ) -> Result<(), GatewayError> {
         match self.repository.get_scope(id) {
             Ok(current) if Some(&current) == expected && current.status == ScopeStatus::Active => {
@@ -218,21 +225,21 @@ impl GatewayService {
             }
             Err(asc_pap::PapError::NotFound) if expected.is_none() => Ok(()),
             Ok(_) | Err(asc_pap::PapError::NotFound) => Err(GatewayError::new(
-                GatewayErrorKind::Conflict,
-                "serving Scope changed during publication",
+                on_change,
+                format!("serving Scope {id} changed during publication"),
             )),
             Err(error) => Err(error.into()),
         }
     }
 
     fn check_publication(&self, inner: &Inner, scope: &PreparedScope) -> Result<(), GatewayError> {
-        if let Some(update) = inner.publishing.get(&scope.scope_id)
-            && update.candidate.as_ref() == Some(scope)
-        {
-            self.expected_scope(&scope.scope_id, update.expected.as_ref())
-        } else {
-            self.canonical(scope)
-        }
+        let expected = inner
+            .publishing
+            .get(&scope.scope_id)
+            .filter(|update| update.candidate.as_ref() == Some(scope))
+            .map_or(Some(scope), |update| update.expected.as_ref());
+        // PAP can retire a Scope while an unrelated Binding is recomputing host routes.
+        self.expected_scope(&scope.scope_id, expected, GatewayErrorKind::Unavailable)
     }
 
     /// Compiles the pinned assignment and validates its nonroot owner without PID discovery.
@@ -336,11 +343,12 @@ impl GatewayService {
         &self,
         inner: &mut Inner,
         updates: &Publication,
+        sources: &[(ResourceId, Revision)],
     ) -> Result<(), GatewayError> {
         // Check every affected target before modifying any credentials, listeners or routes.
         let mut new_listeners = 0;
         for (id, update) in updates {
-            self.expected_scope(id, update.expected.as_ref())?;
+            self.expected_scope(id, update.expected.as_ref(), GatewayErrorKind::Conflict)?;
             if let Some(next) = &update.candidate {
                 next.validate()
                     .map_err(|error| GatewayError::invalid(error.to_string()))?;
@@ -376,7 +384,14 @@ impl GatewayService {
                 "gateway listener capacity exhausted",
             ));
         }
-        Ok(())
+        self.repository
+            .validate_automatic_scopes(updates, sources)
+            .map_err(|error| match error {
+                asc_pap::PapError::InvalidScope(reason) => {
+                    GatewayError::invalid(reason.to_string())
+                }
+                other => other.into(),
+            })
     }
 
     pub(crate) fn publish_candidate(
@@ -388,27 +403,33 @@ impl GatewayService {
         if updates.len() == 1
             && let Some((resource, update)) = updates.first_key_value()
         {
-            self.expected_scope(resource, update.expected.as_ref())?;
+            self.expected_scope(
+                resource,
+                update.expected.as_ref(),
+                GatewayErrorKind::Conflict,
+            )?;
             let id = ScopeId::new(resource.as_str())?;
-            if update.candidate.is_some()
+            if update
+                .candidate
+                .as_ref()
+                .is_some_and(|candidate| !candidate.has_superseded_policy(sources))
                 && update.expected == update.candidate
                 && !inner.waiting_for_validation.contains(&id)
                 && inner.state.scopes.contains_key(&id)
+                && self
+                    .repository
+                    .automatic_source_revisions()
+                    .map_err(|error| self.fail_closed(&mut inner, error.into()))?
+                    == sources
             {
                 return Ok(());
             }
         }
-        self.validate_publication(&mut inner, updates)?;
-        // A deterministic PAP rejection must leave the currently serving host untouched.
-        // This preview releases the DB transaction before any proxy or routing work.
-        self.repository
-            .validate_automatic_scopes(updates, sources)
-            .map_err(|error| match error {
-                asc_pap::PapError::InvalidScope(reason) => {
-                    GatewayError::invalid(reason.to_string())
-                }
-                other => other.into(),
-            })?;
+        if let Err(error) = self.validate_publication(&mut inner, updates, sources) {
+            self.withdraw_superseded_listeners(&mut inner, updates)
+                .map_err(|failure| self.fail_closed(&mut inner, failure))?;
+            return Err(error);
+        }
         inner.publishing = updates.clone();
         let result = (|| {
             for next in updates
@@ -433,7 +454,7 @@ impl GatewayService {
             }
         }
         result.map_err(|error| {
-            let (error, withdrawn) = withdraw_on_failure(&self.config, self.host.as_ref(), error);
+            let (error, withdrawn) = self.withdraw_runtime(&mut inner, error);
             if withdrawn {
                 // A listener reserved for a failed first publication has no PAP cleanup owner.
                 let mut cleaned = inner.state.clone();
@@ -472,6 +493,37 @@ impl GatewayService {
         })
     }
 
+    fn withdraw_superseded_listeners(
+        &self,
+        inner: &mut Inner,
+        updates: &Publication,
+    ) -> Result<(), GatewayError> {
+        // A rejected transfer may involve multiple listeners. Fence all obsolete
+        // canonical plans before publishing any change to the host.
+        let current = self.repository.automatic_source_revisions()?;
+        let mut fenced = false;
+        for id in updates.keys() {
+            let scope = match self.repository.get_scope(id) {
+                Ok(scope) => scope,
+                Err(asc_pap::PapError::NotFound) => continue,
+                Err(error) => return Err(error.into()),
+            };
+            if scope.automatic_backend()
+                == Some(asc_policy_types::policy::DeploymentBackend::Gateway)
+                && scope.has_superseded_policy(&current)
+            {
+                fenced = true;
+                inner
+                    .waiting_for_validation
+                    .insert(ScopeId::new(id.as_str())?);
+            }
+        }
+        if fenced && inner.state.enabled {
+            self.apply(inner, None)?;
+        }
+        Ok(())
+    }
+
     /// Durably projects an active assignment using its registered fakes without starting agents.
     /// Disabled gateways can prepare; credentials remain unavailable until CA/generation readiness.
     /// Startup recovery of an admitted Scope uses [`Self::restore_scope`] instead.
@@ -484,7 +536,7 @@ impl GatewayService {
             .canonical(scope)
             .and_then(|()| self.sync_credential_scopes(&mut inner))
             .and_then(|()| self.prepare_locked(&mut inner, scope))
-            .map_err(|error| self.fail_closed(error))?;
+            .map_err(|error| self.fail_closed(&mut inner, error))?;
         self.verify_issued_fakes(&mut inner, scope, &plan)?;
         self.publish_prepared(&mut inner, scope)
     }
@@ -501,7 +553,7 @@ impl GatewayService {
         self.canonical(scope)
             .and_then(|()| self.sync_credential_scopes(&mut inner))
             .and_then(|()| self.prepare_locked(&mut inner, scope))
-            .map_err(|error| self.fail_closed(error))?;
+            .map_err(|error| self.fail_closed(&mut inner, error))?;
         self.publish_prepared(&mut inner, scope)
     }
 
@@ -512,10 +564,10 @@ impl GatewayService {
     ) -> Result<(), GatewayError> {
         if inner.state.enabled {
             self.apply(inner, None)
-                .map_err(|error| self.fail_closed(error))?;
+                .map_err(|error| self.fail_closed(inner, error))?;
         }
         self.canonical(scope)
-            .map_err(|error| self.fail_closed(error))
+            .map_err(|error| self.fail_closed(inner, error))
     }
     /// A retired credential assignment keeps its tombstone, so preparation must reject
     /// the Scope instead of reporting success without a fake.
@@ -597,7 +649,7 @@ impl GatewayService {
             }
         }
         self.check_publication(inner, scope)
-            .map_err(|error| self.fail_closed(error))?;
+            .map_err(|error| self.fail_closed(inner, error))?;
         Ok(plan)
     }
     /// Withdraws every fake and route after PAP has durably closed Scope admission.
@@ -607,8 +659,7 @@ impl GatewayService {
     pub fn revoke_scope(&self, scope: &PreparedScope) -> Result<(), GatewayError> {
         let mut inner = self.lock();
         if scope.automatic_backend().is_some() && scope.status == ScopeStatus::Active {
-            // An explicit grant deletion must withdraw the old listener even if
-            // an unrelated unsupported rule prevents publishing its replacement.
+            // A superseded or deleted Policy closes the old listener on failed admission.
             let result = (|| {
                 self.canonical(scope)?;
                 inner
@@ -619,7 +670,7 @@ impl GatewayService {
                 }
                 Ok(())
             })();
-            return result.map_err(|error| self.fail_closed(error));
+            return result.map_err(|error| self.fail_closed(&mut inner, error));
         }
         // Deletion admission is already closed: even the first canonical read failure
         // must withdraw the previously published authorization.
@@ -631,7 +682,7 @@ impl GatewayService {
             }
             Ok(())
         })();
-        result.map_err(|error| self.fail_closed(error))
+        result.map_err(|error| self.fail_closed(&mut inner, error))
     }
     fn revoke_locked(&self, inner: &mut Inner, scope: &PreparedScope) -> Result<(), GatewayError> {
         let current = self.repository.get_scope(&scope.scope_id)?;
@@ -711,11 +762,12 @@ impl GatewayService {
             if !inner.waiting_for_validation.is_empty() {
                 // A previous proxy and its nft rules can outlive the daemon.
                 self.host.apply_nft(&nft::render_delete())?;
+                inner.routed_bindings.clear();
                 self.host.stop_unit(&self.config.unit)?;
             }
             self.recover_locked(&mut inner)
         })();
-        result.map_err(|error| self.fail_closed(error))
+        result.map_err(|error| self.fail_closed(&mut inner, error))
     }
     fn canonical_assignments(
         &self,
@@ -856,7 +908,7 @@ impl GatewayService {
                     "disabled intent was not persisted ({persist}); retry gateway disable before restart"
                 )),
             };
-            return Err(self.fail_closed(error));
+            return Err(self.fail_closed(&mut inner, error));
         }
         Ok(())
     }
@@ -867,6 +919,7 @@ impl GatewayService {
     pub fn disable(&self) -> Result<(), GatewayError> {
         let mut inner = self.lock();
         self.host.apply_nft(&nft::render_delete())?;
+        inner.routed_bindings.clear();
         self.host.stop_unit(&self.config.unit)?;
         let cleanup = self.runtime(None).remove_except_ca();
         // A stopped proxy must not be re-enabled on restart just because file cleanup failed.
@@ -896,11 +949,7 @@ impl GatewayService {
                 let serving = status.ready
                     && !domain.revoked
                     && !inner.waiting_for_validation.contains(&scope.scope_id);
-                scope.automatic = Some(self.automatic_publication(
-                    &scope.scope_id,
-                    serving,
-                    inner.state.generation,
-                ));
+                scope.automatic = Some(self.automatic_publication(scope, serving, &inner));
             }
         }
         status
@@ -908,19 +957,33 @@ impl GatewayService {
 
     fn automatic_publication(
         &self,
-        id: &ScopeId,
+        scope: &ScopeStatusView,
         serving: bool,
-        generation: u64,
+        inner: &Inner,
     ) -> AutomaticPublication {
+        let id = &scope.scope_id;
+        let generation = inner.state.generation;
         if serving {
             match self.runtime(None).published_plan(id, generation) {
                 Ok(Some(plan)) => {
                     return AutomaticPublication::Serving {
                         generation,
                         can_inject: !plan.credentials.is_empty() && !plan.rules.is_empty(),
+                        routed_bindings: scope
+                            .bindings
+                            .iter()
+                            .filter(|id| inner.routed_bindings.contains(*id))
+                            .cloned()
+                            .collect(),
                         policies: plan
                             .policies
                             .into_iter()
+                            .filter(|source| {
+                                plan.rules.iter().any(|rule| {
+                                    rule.source.policy_id == source.id
+                                        && rule.source.policy_revision == source.revision
+                                })
+                            })
                             .map(|source| PolicyReference {
                                 policy_id: source.id,
                                 policy_revision: source.revision,
@@ -947,10 +1010,10 @@ impl GatewayService {
         let mut inner = self.lock();
         self.store(&mut inner, false)?
             .remove(&credential)
-            .map_err(|error| self.fail_closed(error.into()))?;
+            .map_err(|error| self.fail_closed(&mut inner, error.into()))?;
         if inner.state.enabled {
             self.apply(&mut inner, None)
-                .map_err(|error| self.fail_closed(error))?;
+                .map_err(|error| self.fail_closed(&mut inner, error))?;
         }
         Ok(KeyOutcome { credential })
     }
@@ -1175,7 +1238,7 @@ impl GatewayService {
         runtime.await_generation(generation, self.config.load_timeout)?;
         for (scope, _) in plans.values() {
             self.check_publication(inner, scope)
-                .map_err(|error| self.fail_closed(error))?;
+                .map_err(|error| self.fail_closed(inner, error))?;
         }
         if let Some(sources) = sources {
             self.check_source_revisions(sources)?;
@@ -1186,7 +1249,7 @@ impl GatewayService {
     }
     pub(crate) fn route(
         &self,
-        inner: &Inner,
+        inner: &mut Inner,
         plans: &BTreeMap<ScopeId, (PreparedScope, Plan)>,
     ) -> Result<BTreeMap<ResourceId, GatewayError>, GatewayError> {
         let mut withheld = BTreeMap::new();
@@ -1209,7 +1272,7 @@ impl GatewayService {
                     Err(asc_pap::PapError::NotFound) => continue,
                     Err(error) => return Err(error.into()),
                 };
-                if !Self::attachment_eligible(&snapshot, scope, attachment)? {
+                if !Self::attachment_eligible(&snapshot, scope, attachment, AttachmentUse::Route)? {
                     continue;
                 }
                 if let Err(fault) = self.check_pinned(inner, binding_id, attachment, domain.uid)? {
@@ -1233,7 +1296,7 @@ impl GatewayService {
                     withheld.insert(binding_id.clone(), error);
                     continue;
                 }
-                accepted.push((binding_id, attachment.cgroup.as_str()));
+                accepted.push((binding_id, id, attachment.cgroup.as_str()));
                 for path in attachment.cgroups() {
                     if self.host.cgroup_exists(path) {
                         routes.insert(path.to_owned(), (id, domain.port));
@@ -1244,7 +1307,8 @@ impl GatewayService {
         routes.retain(|path, _| !denied.contains(path));
         // A Binding that verified before another found an invalid member in its root cgroup
         // has lost its own route, so it must not be reported as deployed either.
-        for (binding_id, root) in accepted {
+        let mut routed_bindings = BTreeSet::new();
+        for (binding_id, scope, root) in accepted {
             if denied.contains(root) {
                 withheld.insert(
                     binding_id.clone(),
@@ -1253,6 +1317,8 @@ impl GatewayService {
                         "Binding root cgroup holds an invalid member",
                     ),
                 );
+            } else if routes.get(root).is_some_and(|(owner, _)| *owner == scope) {
+                routed_bindings.insert(binding_id.clone());
             }
         }
         for (scope, _) in plans.values() {
@@ -1269,12 +1335,27 @@ impl GatewayService {
         self.host.apply_nft(&nft::render(&redirects))?;
         for (scope, _) in plans.values() {
             self.check_publication(inner, scope)
-                .map_err(|error| self.fail_closed(error))?;
+                .map_err(|error| self.fail_closed(inner, error))?;
         }
+        inner.routed_bindings = routed_bindings;
         Ok(withheld)
     }
-    pub(crate) fn fail_closed(&self, error: GatewayError) -> GatewayError {
-        withdraw_on_failure(&self.config, self.host.as_ref(), error).0
+    pub(crate) fn fail_closed(&self, inner: &mut Inner, error: GatewayError) -> GatewayError {
+        self.withdraw_runtime(inner, error).0
+    }
+
+    fn withdraw_runtime(&self, inner: &mut Inner, error: GatewayError) -> (GatewayError, bool) {
+        inner.routed_bindings.clear();
+        // Stopping the shared proxy invalidates every automatic listener until PAP republishes it.
+        inner.waiting_for_validation.extend(
+            inner
+                .state
+                .scopes
+                .iter()
+                .filter(|(_, domain)| domain.automatic)
+                .map(|(id, _)| id.clone()),
+        );
+        withdraw_on_failure(&self.config, self.host.as_ref(), error)
     }
     fn status_of(&self, state: &State) -> GatewayStatus {
         let ready = state.enabled
@@ -1369,7 +1450,7 @@ impl asc_pap::CredentialRegistration for GatewayService {
     ) -> Result<Vec<asc_policy_types::policy::CredentialBinding>, asc_pap::PapError> {
         use sha2::{Digest as _, Sha256};
 
-        let rules = asc_policy_cedar::http::compile(source)
+        let rules = asc_policy_cedar::http::registrations(source)
             .map_err(|error| asc_pap::PapError::InvalidCedar(error.diagnostic()))?;
         let source_bytes =
             serde_json::to_vec(source).map_err(|_| asc_pap::PapError::Persistence)?;
@@ -1410,7 +1491,7 @@ impl asc_pap::CredentialRegistration for GatewayService {
         };
         if inner.state.enabled {
             self.apply(&mut inner, None).map_err(|error| {
-                self.fail_closed(error);
+                self.fail_closed(&mut inner, error);
                 asc_pap::PapError::Unavailable
             })?;
         }

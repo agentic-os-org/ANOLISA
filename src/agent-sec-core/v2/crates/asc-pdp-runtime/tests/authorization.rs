@@ -204,9 +204,8 @@ fn selected_fragments_drive_sandbox_decisions_without_losing_path_or_subject() {
         forbid(principal is SecCore::Subject, action == SecCore::Action::"file.write", resource is SecCore::File)
         when { principal has agentType && principal.agentType == "qoder" }
         when { resource.path == "/work/reports" || resource.path like "/work/reports/*" }
-        when { context.input.operation == SecCore::WriteOperation::"write" ||
-               context.input.operation == SecCore::WriteOperation::"delete" ||
-               context.input.operation == SecCore::WriteOperation::"rename" };
+        when { [SecCore::WriteOperation::"rename", SecCore::WriteOperation::"write",
+                SecCore::WriteOperation::"delete"].contains(context.input.operation) };
         forbid(principal is SecCore::Subject, action == SecCore::Action::"file.write", resource is SecCore::File)
         when { (context.input.operation == SecCore::WriteOperation::"write" && resource.path == "/work/A") ||
                (context.input.operation == SecCore::WriteOperation::"delete" && resource.path == "/work/B") };
@@ -240,6 +239,7 @@ fn selected_fragments_drive_sandbox_decisions_without_losing_path_or_subject() {
     };
     assert_eq!(branches.len(), 1);
     assert_eq!(branches[0].operation, "write");
+    assert_eq!(branches[0].set_index, Some(1));
     assert!(cedar.contains("qoder") && cedar.contains("/work/reports"));
     assert!(!cedar.contains(r#""delete""#) && !cedar.contains(r#""rename""#));
     assert!(matches!(choice("policy5"), SelectedStatement::Unrelated));

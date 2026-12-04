@@ -2,6 +2,88 @@
 
 [中文版](CHANGELOG_zh.md)
 
+## [0.2.3] - 2026-12-02
+
+### Added
+
+- **AW**: Updated to v0.2.3, add cooperative PID attachment across DeepSeek
+  Harness (`@anolisa/aw-sdk-deepseek-harness`, `deepseek-cordis-hooks`),
+  application-owned Codex gateway workers (`@anolisa/aw-sdk/codex-worker`,
+  `codex-gateway-hooks`), and frozen Hermes Gateways (`aw_hermes`,
+  `hermes-installed-sdk`), shipping seven release-matched SDK packages under
+  `aw-sdk-candidate/v3` so multi-framework runtimes can start natively before
+  `aw connect --sdk-pid`
+  ([#10728](https://github.com/agentic-os-org/ANOLISA/pull/10728),
+  [#10729](https://github.com/agentic-os-org/ANOLISA/pull/10729),
+  [#10730](https://github.com/agentic-os-org/ANOLISA/pull/10730),
+  [#10801](https://github.com/agentic-os-org/ANOLISA/pull/10801),
+  [#10803](https://github.com/agentic-os-org/ANOLISA/pull/10803),
+  [#11102](https://github.com/agentic-os-org/ANOLISA/pull/11102),
+  [#11110](https://github.com/agentic-os-org/ANOLISA/pull/11110)).
+- **AW**: Updated to v0.2.3, add `sdk.profiles` runtime instrumentation
+  (`aw-hook-source/v1`, `application-hooks` descriptors) and built-in
+  `mcp.client.python` and `mcp.client.ts` profiles so Python and TypeScript MCP
+  clients can rewrite inputs and redact Pydantic or object tool results without
+  duplicate checks inside native Agent adapters
+  ([#10597](https://github.com/agentic-os-org/ANOLISA/pull/10597),
+  [#10784](https://github.com/agentic-os-org/ANOLISA/pull/10784),
+  [#10785](https://github.com/agentic-os-org/ANOLISA/pull/10785),
+  [#10889](https://github.com/agentic-os-org/ANOLISA/pull/10889),
+  [#11079](https://github.com/agentic-os-org/ANOLISA/pull/11079)).
+- **AW**: Updated to v0.2.3, unify `session.start` and `session.end` lifecycle
+  observations across QwenPaw, Hermes SDK, DeepSeek Cordis, AgentScope, and
+  Codex, add `aw update --pid` for per-process live policy updates, render
+  16-Hook adapter coverage, gate OpenClaw Gateway `input.submit`, and define
+  single-use `permission.request` approval contracts
+  ([#10593](https://github.com/agentic-os-org/ANOLISA/pull/10593),
+  [#10813](https://github.com/agentic-os-org/ANOLISA/pull/10813),
+  [#11013](https://github.com/agentic-os-org/ANOLISA/pull/11013),
+  [#11142](https://github.com/agentic-os-org/ANOLISA/pull/11142),
+  [#11149](https://github.com/agentic-os-org/ANOLISA/pull/11149),
+  [#11150](https://github.com/agentic-os-org/ANOLISA/pull/11150),
+  [#11153](https://github.com/agentic-os-org/ANOLISA/pull/11153),
+  [#11157](https://github.com/agentic-os-org/ANOLISA/pull/11157)).
+- **AW**: Updated to v0.2.3, add `bind_session` in `aw-provider-sec-core` with
+  opt-in Python thread attribution (`aw_sdk.tid_carrier`) and QwenPaw governed
+  tool and MCP Driver execution-leaf bindings, plus session `event.cwd`
+  pre-tool execution handoffs on Pi so security backends can isolate concurrent
+  sessions
+  ([#10782](https://github.com/agentic-os-org/ANOLISA/pull/10782),
+  [#11132](https://github.com/agentic-os-org/ANOLISA/pull/11132),
+  [#11223](https://github.com/agentic-os-org/ANOLISA/pull/11223)).
+- **AW**: Updated to v0.2.3, add direct resident Claude SDK transport and
+  `claude_sdk.allow_plaintext_http_hosts` so attached Claude workers can call
+  explicitly authorized internal HTTP model endpoints
+  ([#10706](https://github.com/agentic-os-org/ANOLISA/pull/10706),
+  [#10834](https://github.com/agentic-os-org/ANOLISA/pull/10834)).
+
+### Fixed
+
+- **AW**: Updated to v0.2.3, redact mirrored `content[0].text` and
+  `structuredContent.output` slots together on Pi tool results while stripping
+  divergent structured fields when withholding results
+  ([#11103](https://github.com/agentic-os-org/ANOLISA/pull/11103)).
+- **AW**: Updated to v0.2.3, negotiate Tokenless Protocol v2 capabilities across
+  installed binaries and wrapper scripts so native command rewrites and lossless
+  output views remain compatible across backend upgrades
+  ([#11007](https://github.com/agentic-os-org/ANOLISA/pull/11007)).
+- **AW**: Updated to v0.2.3, bypass ambient HTTP proxies for the local Claude
+  model relay, handle split SSE frame boundaries, and pass malformed or
+  non-object wire tool inputs to native Claude validation without aborting the
+  session
+  ([#10715](https://github.com/agentic-os-org/ANOLISA/pull/10715),
+  [#10760](https://github.com/agentic-os-org/ANOLISA/pull/10760),
+  [#10817](https://github.com/agentic-os-org/ANOLISA/pull/10817)).
+- **AW**: Updated to v0.2.3, honor `mode: off` during shadow preflight, check
+  execute permissions in `PATH` lookup, canonicalize parent directories for
+  symlinked Python virtual environments, reject trailing-slash directory config
+  paths, and release disconnected RPC reply slots and endpoint locks cleanly
+  ([#10652](https://github.com/agentic-os-org/ANOLISA/pull/10652),
+  [#10695](https://github.com/agentic-os-org/ANOLISA/pull/10695),
+  [#10766](https://github.com/agentic-os-org/ANOLISA/pull/10766),
+  [#10842](https://github.com/agentic-os-org/ANOLISA/pull/10842),
+  [#11031](https://github.com/agentic-os-org/ANOLISA/pull/11031)).
+
 ## [0.2.2] - 2026-11-25
 
 ### Added

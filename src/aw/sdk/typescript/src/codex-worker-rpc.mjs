@@ -94,7 +94,7 @@ export function writeFrame(stream, frame) {
   return writeLine(stream, line + "\n");
 }
 
-export function allowed(frame, cwd, provider, known) {
+export function allowed(frame, cwd, provider, known, interactive = false) {
   if (!only(frame, ["id", "method", "params", "jsonrpc"])) return false;
   const p = Object.hasOwn(frame, "params") ? frame.params : {};
   if (!record(p)) return false;
@@ -106,7 +106,7 @@ export function allowed(frame, cwd, provider, known) {
         && typeof p.clientInfo?.name === "string" && /^[a-zA-Z0-9_.-]+$/.test(p.clientInfo.name)
         && (p.capabilities === undefined || record(p.capabilities))
         && !(Array.isArray(p.capabilities?.optOutNotificationMethods) &&
-          p.capabilities.optOutNotificationMethods.includes("turn/completed"));
+          p.capabilities.optOutNotificationMethods.some(method => method === "turn/completed" || (interactive && method === "turn/started")));
     case "thread/start": {
       const config = Object.hasOwn(p, "config") ? p.config : {};
       return only(p, ["cwd", "model", "modelProvider", "ephemeral", "config", "developerInstructions"])
@@ -145,7 +145,7 @@ export function directCatalog(catalog) {
     catalog.models.every(model => record(model) && (model.tool_mode == null || model.tool_mode === "direct"));
 }
 
-export function verifyInventory(routes, inventory, settings, cwd, provider, aw, direct) {
+export function verifyInventory(routes, inventory, settings, cwd, provider, aw, direct, interactive = false) {
   const rows = inventory?.data;
   const config = settings?.config;
   if (rows?.length !== 1 || rows[0].cwd !== cwd || !Array.isArray(rows[0].errors) ||
@@ -161,6 +161,7 @@ export function verifyInventory(routes, inventory, settings, cwd, provider, aw, 
   ) || (features.hooks ?? features.codex_hooks) === false) throw new AwError("codex_worker_features_invalid");
 
   for (const event of Object.keys(routes.events)) {
+    if (interactive && event === "permission.request") continue;
     if (!Object.hasOwn(names, event)) throw new AwError("codex_worker_route_unsupported");
     const lifecycle = ["session.start", "turn.stop"].includes(event);
     const command = lifecycle
@@ -172,15 +173,15 @@ export function verifyInventory(routes, inventory, settings, cwd, provider, aw, 
     if (owned.length !== 1 || h.enabled !== true || h.async !== false || h.timeoutSec !== 60 ||
         h.matcher !== (["input.submit", "turn.stop"].includes(event) ? null : ".*") ||
         !["trusted", "managed"].includes(h.trustStatus)) throw new AwError(`codex_worker_hook_invalid:${event}`);
-    if (event === "tool.before" && routes.require_final_input && handlers.length !== 1)
+    if (event === "tool.before" && (routes.require_final_input || interactive) && handlers.length !== 1)
       throw new AwError("codex_worker_peer_pre_tool");
-    if (event === "tool.after" && protectsResults(routes) &&
+    if (event === "tool.after" && (interactive || protectsResults(routes)) &&
         (!direct || features.code_mode || features.code_mode_only || handlers.length !== 1))
       throw new AwError("codex_worker_result_gate_unavailable");
   }
 }
 
-export async function verifyLiveInventory(query, routes, { cwd, provider, aw, catalogPath }, threadId, revision) {
+export async function verifyLiveInventory(query, routes, { cwd, provider, aw, catalogPath, interactive }, threadId, revision) {
   if (revision !== undefined && revision !== routes.policy_revision)
     throw Error("Codex thread requires fresh admission after policy change");
   const [hooks, settings] = await Promise.all([
@@ -188,8 +189,8 @@ export async function verifyLiveInventory(query, routes, { cwd, provider, aw, ca
     query("config/read", { cwd, includeLayers: false }),
   ]);
   verifyInventory(routes, hooks, settings, cwd, provider, aw,
-    catalogPath && settings.config.model_catalog_json === catalogPath);
-  if (protectsResults(routes)) {
+    catalogPath && settings.config.model_catalog_json === catalogPath, interactive);
+  if (interactive || protectsResults(routes)) {
     const features = await query("experimentalFeature/list", { threadId, limit: 1000 });
     for (const name of ["code_mode", "code_mode_only"]) {
       if (features.nextCursor != null || features.data.find(f => f.name === name)?.enabled !== false)

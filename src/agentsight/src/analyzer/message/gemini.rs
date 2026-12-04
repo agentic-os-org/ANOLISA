@@ -462,7 +462,7 @@ pub struct GeminiUsageMetadata {
 /// carrying either as a finish reason would make the detector read the call as
 /// a normal stop (`other`) or a truncated stream. They keep the pre-existing
 /// empty-response behaviour instead of being recorded as a success.
-fn safety_prompt_block_reason(body: &serde_json::Value) -> Option<&str> {
+pub(crate) fn safety_prompt_block_reason(body: &serde_json::Value) -> Option<&str> {
     /// Gemini's `BlockReason` values that name a safety policy.
     const SAFETY_BLOCK_REASONS: &[&str] =
         &["SAFETY", "BLOCKLIST", "PROHIBITED_CONTENT", "IMAGE_SAFETY"];

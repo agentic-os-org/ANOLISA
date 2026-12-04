@@ -70,7 +70,7 @@ pub fn validate_policy_snapshot(
     use asc_policy_types::{Validate, authoring::PolicySource};
     policy.validate().map_err(PapError::InvalidPolicy)?;
     let rules = match &policy.template {
-        PolicySource::Cedar(source) => asc_policy_cedar::http::compile(source)?,
+        PolicySource::Cedar(source) => asc_policy_cedar::http::registrations(source)?,
         PolicySource::SecCore(source) if source.uses_credentials() => {
             return Err(PapError::InvalidCedar(
                 "native credential snapshots are unsupported".into(),
@@ -210,7 +210,8 @@ pub trait CredentialRegistration: Send + Sync {
 /// Operations must be idempotent across retries and restart. Release is called only
 /// after discovery termination and all Binding cleanup have been durably confirmed.
 pub trait ScopeExecution: Send + Sync {
-    /// Publish the candidate and compare-and-swap the serving snapshot under the Gateway lock.
+    /// Publish the candidate and compare-and-swap its snapshot under the Gateway lock.
+    /// On rejection, fence any affected route whose saved Policy revisions are obsolete.
     /// # Errors
     /// Returns admission, publication, or source revision errors.
     fn publish_automatic(

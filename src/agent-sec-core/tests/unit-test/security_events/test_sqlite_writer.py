@@ -481,6 +481,34 @@ class TestSqliteEventWriter:
         conn.close()
         assert count_after < 10
 
+    def test_close_prunes_expired_events_after_nan_marker(self, db_path: str) -> None:
+        marker_path = Path(f"{db_path}.maintenance")
+        marker_path.write_text("NaN", encoding="utf-8")
+        writer = SqliteEventWriter(path=db_path, max_age_days=30)
+        writer.write(
+            SecurityEvent(
+                event_type="old_event",
+                category="test",
+                timestamp="2001-01-01T00:00:00+00:00",
+                details={},
+            )
+        )
+
+        conn = sqlite3.connect(db_path)
+        try:
+            assert (
+                conn.execute("SELECT COUNT(*) FROM security_events").fetchone()[0] == 1
+            )
+            writer.close()
+            assert (
+                conn.execute("SELECT COUNT(*) FROM security_events").fetchone()[0] == 0
+            )
+        finally:
+            conn.close()
+            writer.close()
+
+        assert float(marker_path.read_text(encoding="utf-8")) > 0
+
     def test_corruption_detection_and_rebuild(self, db_path: str) -> None:
         writer = SqliteEventWriter(path=db_path)
         writer.write(_make_event())

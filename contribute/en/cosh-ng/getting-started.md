@@ -23,6 +23,27 @@ Do not install packages, change services, or run mutating `cosh-cli` commands on
 the development host. Use unit tests, mocks, `--dry-run`, or an explicitly
 isolated environment.
 
+### Build the portable RPM
+
+Use a native x86_64 or aarch64 Linux builder with glibc 2.17, GCC, RPM build
+tools, GNU tar, and Rust/Cargo. The toolchain used for the original build is
+Rust 1.97.1. The source checkout must include the [glibc compatibility fix for
+the Linux Hook snapshot](https://github.com/agentic-os-org/ANOLISA/pull/10630).
+Cargo uses `Cargo.lock` and needs registry access or a complete local dependency
+cache or vendor configuration.
+
+```bash
+make -C src/cosh-ng rpm-portable RPM_OUT=/absolute/path/to/output
+```
+
+The output contains the binary RPM and its source archive. The default output
+directory is `src/cosh-ng/target/portable-rpm`. The builder checks the RPM's
+symbol requirements against glibc 2.17 before copying the output files.
+`Version` comes from the workspace manifest. Increment `portable_release` in
+the spec when publishing a package built from changed inputs at the same version.
+The RPM release omits the distribution suffix so the same build can serve each
+supported distribution for its architecture.
+
 ## 2. Understand the runtime boundary
 
 There are five crates but three user-facing processes:

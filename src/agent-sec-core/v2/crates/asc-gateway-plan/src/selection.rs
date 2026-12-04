@@ -14,12 +14,15 @@ pub const SELECTOR: DeploymentSelector = DeploymentSelector {
 
 fn select(input: &ValidatedStatement<'_>) -> Selection {
     let selected = match place(input.rule) {
+        Placement::Ignore
+            if input.rule.credential_rule.is_some() && input.rule.bare_principal() =>
+        {
+            asc_policy_cedar::http::select_methods(input.rule)
+        }
         Placement::Ignore => SelectedStatement::Unrelated,
         Placement::Unassigned(reason) => SelectedStatement::Unsupported(reason),
-        Placement::Bind(_) => SelectedStatement::Whole,
-        // The full restriction is required for Scope admission. Selection alone
-        // cannot promise that the resulting combination can be installed.
-        Placement::Include(_) => SelectedStatement::Undetermined,
+        Placement::Bind(_) => asc_policy_cedar::http::select_methods(input.rule),
+        Placement::Include(_) => asc_policy_cedar::http::select_restriction(input.rule),
     };
     input.selection(selected)
 }

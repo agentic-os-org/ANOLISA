@@ -101,6 +101,7 @@ class _State:
 class _Agent:
     name: str
     state: _State
+    toolkit: object = None
 
 
 _CURRENT_STATE: list = [None]
@@ -646,32 +647,166 @@ class PluginTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RuntimeError):
             await _collect(self.middleware.on_acting(self.agent, {"tool_call": call}, next_handler))
 
-    async def test_registered_origins_and_unregistered_tools_pass_through(self) -> None:
-        origins = {}
-        recoveries = set()
+    async def test_passthrough_exceptions_and_default_api_response_routing(self) -> None:
+        seen = {}
+
+        async def pre_tool(_request):
+            raise AssertionError("pre_tool must not run outside execute_shell_command")
 
         async def post_tool(request):
-            origins[request.tool_name] = request.content_origin
-            recoveries.add(request.capabilities.recovery)
+            seen[request.tool_name] = request
             return _post_response(request.content)
 
+        self.sdk.pre_tool = pre_tool
         self.sdk.post_tool = post_tool
 
-        for name in ("read_file", "grep_search", "mcp__weather__lookup"):
+        passthrough_tools = (
+            "read_file",
+            "migration_compat_read_file",
+            "recall_context",
+            "recall_history",
+            "recall_history_python",
+            "view_image",
+            "view_video",
+            "view_audio",
+        )
+        default_api_tools = (
+            "grep_search",
+            "web_fetch",
+            "review__echo",
+            "mcp__weather__lookup",
+            "custom_plugin_tool",
+        )
+
+        for name in passthrough_tools + default_api_tools:
             call = _Call(id=f"call-{name}", name=name, input="{}")
 
             async def next_handler(**kwargs):
                 self.assertIs(kwargs["tool_call"], call)
                 yield _ToolResponse(content=[_TextBlock(text="payload")])
 
-            items = await _collect(self.middleware.on_acting(self.agent, {"tool_call": call}, next_handler))
+            items = await _collect(
+                self.middleware.on_acting(self.agent, {"tool_call": call}, next_handler)
+            )
             self.assertEqual(items[0].content, [_TextBlock(text="payload")])
 
+        for name in passthrough_tools:
+            req = seen[name]
+            self.assertEqual(req.content_origin, core.ContentOrigin.FILE_CONTENT, name)
+            self.assertIsNone(req.command, name)
+            self.assertEqual(req.output_optimization, core.OutputOptimization.NONE, name)
+            self.assertEqual(
+                req.capabilities.recovery,
+                core.RecoveryMethod.tool("tokenless_retrieve"),
+                name,
+            )
+
+        for name in default_api_tools:
+            req = seen[name]
+            self.assertEqual(req.content_origin, core.ContentOrigin.API_RESPONSE, name)
+            self.assertIsNone(req.command, name)
+            self.assertEqual(req.output_optimization, core.OutputOptimization.NONE, name)
+            self.assertEqual(
+                req.capabilities.recovery,
+                core.RecoveryMethod.tool("tokenless_retrieve"),
+                name,
+            )
+
+    async def test_classification_never_touches_agent_toolkit(self) -> None:
+        origins = {}
+
+        async def post_tool(request):
+            origins[request.tool_name] = request.content_origin
+            return _post_response(request.content)
+
+        class _ExplodingToolkit:
+            @property
+            def tool_groups(self):
+                raise AssertionError("on_acting must not inspect toolkit.tool_groups")
+
+            async def check_tool_available(self, _name, _groups):
+                raise AssertionError("on_acting must not call toolkit.check_tool_available")
+
+            async def get_tool(self, _name):
+                raise AssertionError("on_acting must not call toolkit.get_tool")
+
+        self.sdk.post_tool = post_tool
+        self.agent.toolkit = _ExplodingToolkit()
+
+        for name in ("read_file", "review__echo", "mcp__weather__lookup", "custom_plugin_tool"):
+            call = _Call(id=f"call-{name}", name=name, input="{}")
+
+            async def next_handler(**_kwargs):
+                yield _ToolResponse(content=[_TextBlock(text="payload")])
+
+            await _collect(
+                self.middleware.on_acting(self.agent, {"tool_call": call}, next_handler)
+            )
+
         self.assertEqual(origins["read_file"], core.ContentOrigin.FILE_CONTENT)
-        self.assertEqual(origins["grep_search"], core.ContentOrigin.API_RESPONSE)
-        # Unregistered tools take the passthrough origin, never a compressible one.
-        self.assertEqual(origins["mcp__weather__lookup"], core.ContentOrigin.FILE_CONTENT)
-        self.assertEqual(recoveries, {core.RecoveryMethod.tool("tokenless_retrieve")})
+        self.assertEqual(origins["review__echo"], core.ContentOrigin.API_RESPONSE)
+        self.assertEqual(origins["mcp__weather__lookup"], core.ContentOrigin.API_RESPONSE)
+        self.assertEqual(origins["custom_plugin_tool"], core.ContentOrigin.API_RESPONSE)
+
+    async def test_unlisted_tool_multiblock_and_error_responses_preserve_protocol_semantics(
+        self,
+    ) -> None:
+        seen = []
+
+        async def post_tool(request):
+            seen.append(request)
+            if request.status is core.ToolResultStatus.SUCCESS:
+                return _post_response(f"compact:{request.content}")
+            return _post_response(request.content)
+
+        self.sdk.post_tool = post_tool
+
+        ok_call = _Call(id="call-ok", name="playwright__browser_snapshot", input="{}")
+        ok_resp = _ToolResponse(
+            content=[_TextBlock(text="snapshot"), _DataBlock(data=b"png"), _TextBlock(text="tail")]
+        )
+
+        async def ok_handler(**_kwargs):
+            yield ok_resp
+
+        ok_items = await _collect(
+            self.middleware.on_acting(self.agent, {"tool_call": ok_call}, ok_handler)
+        )
+        self.assertEqual(
+            ok_items[0].content,
+            [
+                _TextBlock(text="compact:snapshot"),
+                _DataBlock(data=b"png"),
+                _TextBlock(text="compact:tail"),
+            ],
+        )
+        self.assertEqual(
+            [(r.content_origin, r.status, r.capabilities.recovery) for r in seen],
+            [
+                (
+                    core.ContentOrigin.API_RESPONSE,
+                    core.ToolResultStatus.SUCCESS,
+                    core.RecoveryMethod.tool("tokenless_retrieve"),
+                )
+            ]
+            * 2,
+        )
+
+        seen.clear()
+        err_call = _Call(id="call-err", name="playwright__browser_snapshot", input="{}")
+        err_resp = _ToolResponse(content=[_TextBlock(text="timeout")], state=_ResultState.ERROR)
+
+        async def err_handler(**_kwargs):
+            yield err_resp
+
+        err_items = await _collect(
+            self.middleware.on_acting(self.agent, {"tool_call": err_call}, err_handler)
+        )
+        self.assertIs(err_items[0], err_resp)
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0].content_origin, core.ContentOrigin.API_RESPONSE)
+        self.assertEqual(seen[0].status, core.ToolResultStatus.ERROR)
+        self.assertEqual(seen[0].capabilities.recovery, core.RecoveryMethod())
 
     async def test_error_status_maps_and_additional_context_is_appended(self) -> None:
         seen = []

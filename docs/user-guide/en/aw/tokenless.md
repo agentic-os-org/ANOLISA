@@ -17,7 +17,7 @@ Prepare the AW CLI, `AW_HOME` and `AW_QODER` using [installation](installation.m
 then install the bridge into its own extension prefix:
 
 ```bash
-export AW_VERSION=0.2.2
+export AW_VERSION=0.2.3
 export AW_TOKENLESS_BUNDLE="aw-provider-tokenless-$AW_VERSION-linux-$(uname -m)"
 tar -xzf "$AW_TOKENLESS_BUNDLE.tar.gz"
 export AW_EXTENSION_PREFIX="$HOME/.local/lib/aw/extensions"
@@ -64,6 +64,10 @@ for Qoder and block-and-retry for OpenClaw. With security, use
 
 Providers already installed by RPM or another owner may instead be configured
 through absolute `transport.argv` in YAML.
+
+## Compress DeepSeek Harness results
+
+Copy the [DeepSeek Harness post-tool example](../../../../src/aw/crates/aw-service/examples/aw.deepseek-tokenless-post.yaml) into your AW configuration directory and set the paths to DSH, the installed Provider, the Tokenless CLI and both state directories. The example runs the original command once and compresses eligible text before the next model request. You can use it with `aw run --config "$AW_CONFIG" --agent dsh -- "Review this repository"` or attach to a DSH ACP process that loads the AW plugin at startup. Follow the [native ACP setup](../../../developer-guide/en/aw/agents/deepseek-harness.md#connect-to-a-native-acp-process) for the descriptor, profile patch and PID connection.
 
 ## Runtime behavior
 

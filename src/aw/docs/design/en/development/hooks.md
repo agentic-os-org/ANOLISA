@@ -130,9 +130,9 @@ must not enter Service, Core or Host to add a new Agent.
 A `tool.before` plan admits at most one enforcing `replace_input` step. All enforcing
 steps on that event must fail closed. A first logical rewrite can also declare
 `observe`. Host binds its candidate arguments to the current invocation, and
-Service publishes them only after the remaining checks succeed. A rewrite
-following another check, or one that also declares `block`, must be last and
-requires an entrypoint that adopts execution arguments after native permission.
+Service publishes them only after the remaining checks succeed. A rewrite following
+any earlier step, including approval, must be last and requires verified
+post-permission adoption. The same rule applies if the rewrite also declares `block`.
 Both forms preserve the invocation identity, claims and budget. Native denial
 stops execution. A Tokenless retry suggestion starts a new invocation.
 
@@ -208,3 +208,108 @@ real SDK/CLI adoption checks explicit and pinned; describe which native seam
 was exercised. A callback transport test does not certify native adoption.
 Do not substitute ignored, opt-in or credential-dependent tests for a required
 matrix case. Package acceptance separately covers the real Tokenless binary.
+
+## Single-use tool approval
+
+An SDK instance installs a presenter with TypeScript `onApprovalRequested(request, signal)`
+or Python `on_approval_requested(request, cancel_event)`. A presenter can answer
+`allow_once`, `reject_once`, or `cancelled`, or return the correlated response.
+Only a presenter-equipped source can advertise `ask` on its admitted events.
+A native prompt emits `permission.request` after its policy checks. A Provider
+can interrupt `tool.before` with an `ask` effect. Default framework profiles
+omit interactive approval. TypeScript ProfileSource
+supports presentation on asynchronous targets.
+
+The Service authenticates the registered owner process. Its `approval_next`
+RPC delivers requests for the instance and its child tasks, and returns IDs
+of withdrawn requests so the presenter can cancel its UI. The owner submits
+`approval_reply`. The execution caller retains the hook and sends
+`approval_poll` with the original input text and directory until resolution.
+A pending step returns `approval_pending` (the request ID) and `event_id`.
+Poll with those IDs, `instance_id`, `raw_input_json` and an explicit `cwd`.
+After an initial logical rewrite, the prompt displays the held Provider
+replacement while the caller continues checking its original arguments.
+A final allow can return the `replace_input` directive with `replacement_json`,
+the exact Provider argument text for adoption at a JSON-string boundary.
+The Service requires each raw number in the original or rewritten input to
+equal its value in the normalized tool arguments. Integer fields preserve
+exact signed or unsigned 64-bit values. A floating-point value must represent
+the raw decimal exactly. For example, `-0`, `1.0`, `1e2` and `1000.5` can
+reach the presenter unchanged. If `1.0000000000000001` rounds to `1.0`,
+the Service rejects the call before presenting that snapshot.
+The SDKs poll every 40 ms with a two-second RPC limit. A bridge must renew
+the three-second caller lease while its native call is live. The Service
+enforces the independent monotonic approval expiry.
+Closing the hook, losing the caller lease or closing the scope withdraws the
+request. The private journal correlates decisions by request ID and digest.
+
+The Service allocates a fresh `requestId` and holds the native call under
+its `instanceId`, `sessionId`, admitted `configRevision` and exclusive Unix
+millisecond deadline `expiresAtMs`. The request carries the event, `toolCallId`,
+tool `name`, and the complete logical native input captured once as JSON text
+in `rawInputJson`. A native string includes its JSON quotes. The required `cwd`
+holds the effective absolute directory, or explicit `null` for directory-independent
+tools. An unknown required directory prevents admission. Include `nativeName`,
+structured `requestedPermissions`, machine-readable `reasonCode` and human-readable
+`reason` when available. The permission map admits up to 16 categories with
+32 distinct strings of up to 512 characters each per category. The complete
+canonical AW envelope, including the input snapshot, must fit within 4 MiB.
+The response contains only `version`, `requestId` and
+`decision`, one of `allow_once`, `reject_once` or `cancelled`.
+[Request schema](../../../../crates/aw-contracts/schemas/approval-request-v1alpha1.schema.json) ·
+[Response schema](../../../../crates/aw-contracts/schemas/approval-response-v1alpha1.schema.json)
+
+The host presents the complete logical call, directory, permissions and reason
+to the authorized user. Hosts MUST display `rawInputJson` verbatim or decode
+and render its numbers losslessly. For example, `9007199254740993` and
+`1.0000000000000001` must retain their exact values. JavaScript and TypeScript
+can render the numeric source tokens from a `JSON.parse` reviver's
+`context.source`. Python can retain integers as `int` and decode decimals with
+`json.loads(snapshot, parse_float=Decimal)`. Keep the input private. The Service may hash the original
+request for audit. Hosts and ACP bridges correlate replies without hashing.
+
+- **Host to ACP client.** Project the session ID, tool call ID, tool name as
+  the title, and decoded `rawInput` into `session/request_permission`. The ACP
+  tool call's text content carries the effective `cwd` (including null), any
+  native name, permissions and reason fields, and the verbatim input snapshot.
+  Use this text for approval display: the structured `rawInput` view can round
+  decimals. An effective directory also appears in `locations`. Associate the
+  RPC with the pending AW request.
+  ACP v1 permits automatic selection under client settings. Both manual and
+  automatic choices return the same `selected` result. Production hosts MUST
+  enable this route only with a trusted client configured to display the full
+  snapshot losslessly and require an authorized user to choose manually for
+  each request. If the host cannot verify these conditions, it MUST keep the
+  route disabled.
+  Offer one allow-once and one reject-once option. Map the selected offered ID
+  to its decision, or forward cancellation. Reject ambiguous or unoffered IDs.
+- **Native ACP Agent to AW.** Retain the Agent's original option IDs. Require
+  unique IDs and exactly one option of each single-use kind. Withhold persistent
+  choices such as “allow for this session.” Map the AW decision to the original
+  single-use ID inside the ACP selected outcome, or return the ACP cancelled
+  outcome. Optional ACP `_meta` carries no approval authority.
+  [ACP v1 tool permissions](https://agentclientprotocol.com/protocol/v1/tool-calls#requesting-permission)
+
+TypeScript exposes `toAcpPermissionRequest`, `resolveAcpPermissionResponse`
+and `SingleUseAcpOptions.fromNative(options).response(decision)`. Python exposes
+`to_acp_permission_request`, `resolve_acp_permission_response` and
+`SingleUseAcpOptions.from_native(options).response(decision)`. Python's
+structured input uses `Decimal` for decimals. Select a decimal-aware encoder
+when sending that projection on a JSON transport. Independent owners can run
+`presentApprovals` or `present_approvals` against their registered instance.
+
+At resumption the Service authenticates the answering session, checks the
+pending request ID and deadline, and consumes the request once. The execution
+owner verifies that the held call's logical input and `cwd` still match the
+snapshot taken before the wait. A changed or lost call, denial, cancellation or
+expiry ends the operation. After `allow_once`, subsequent admitted `tool.before`
+steps in the same turn may apply a terminal `replace_input` only on an entrypoint
+with verified post-permission adoption. Native permission checks see the original
+command and can veto execution. A generic profile can put a pure logical rewrite
+first and approval second. The presenter and the native target then receive the
+same revised arguments. The Service releases those arguments only after approval.
+A presenter includes in-flight request IDs in each poll. The Service reoffers an
+unanswered request missing from that list, including after a lost poll reply.
+Event-level tool selectors also apply to the native permission prompt.
+Audit the decision, native adoption and tool result separately.
+[Sandbox resumption requirements](https://github.com/agentic-os-org/ANOLISA/issues/10744)

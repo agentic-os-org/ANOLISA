@@ -79,6 +79,16 @@ fn persist(repo: &SqlitePolicyRepository, target: TargetRef) -> BindingStateSnap
         }),
     )
     .unwrap();
+    // An old manual assignment outlives its source and still owns the remote cleanup.
+    let source = &saved.binding.spec.policy;
+    repo.delete_policy_revision(&source.policy_id, source.revision)
+        .unwrap();
+    let retained = repo.get_scope(&fixture.scope.scope_id).unwrap();
+    assert_eq!(retained.status, ScopeStatus::Active);
+    assert_eq!(
+        retained.policy_snapshots.as_slice(),
+        std::slice::from_ref(source)
+    );
     repo.begin_scope_delete(&fixture.scope.scope_id).unwrap();
     repo.finish_scope_discovery(&fixture.scope.scope_id)
         .unwrap();
@@ -139,6 +149,12 @@ fn reopened_cleanup_rejects_endpoint_change_and_retries_original_endpoint() {
         .reconcile(binding_id, &mut AttemptSchedule::default())
         .unwrap();
     server.join().unwrap();
+    drop(repo);
+    let repo = Arc::new(SqlitePolicyRepository::open(&path).unwrap());
+    asc_pap::PapService::new(repo.clone())
+        .recover_scopes()
+        .unwrap();
+    assert_eq!(repo.list_policies(1, 0).unwrap().total, 0);
     assert!(repo.get_binding_state(binding_id).unwrap().is_none());
     assert_eq!(
         repo.get_scope(&before.binding.spec.scope.scope_id),

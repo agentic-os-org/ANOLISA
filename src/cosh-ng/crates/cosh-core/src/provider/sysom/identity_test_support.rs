@@ -3,12 +3,12 @@ use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Mutex, Semaphore};
 
-pub(super) struct Fixture {
-    pub(super) endpoint: String,
+pub(crate) struct Fixture {
+    pub(crate) endpoint: String,
     pub(super) exchange_code: Arc<Mutex<String>>,
     pub(super) model_response: Arc<Mutex<String>>,
     pub(super) metadata_response: Arc<Mutex<Option<String>>>,
-    pub(super) requests: Arc<Mutex<Vec<String>>>,
+    pub(crate) requests: Arc<Mutex<Vec<String>>>,
     pub(super) exchange_gate: Arc<Semaphore>,
     pub(super) challenge_gate: Arc<Semaphore>,
     pub(super) proof_gate: Arc<Semaphore>,
@@ -18,7 +18,7 @@ pub(super) struct Fixture {
 }
 
 impl Fixture {
-    pub(super) async fn start(exchange_code: &str, gated: bool) -> Self {
+    pub(crate) async fn start(exchange_code: &str, gated: bool) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -126,6 +126,10 @@ impl Fixture {
                         }
                     } else if path.ends_with("/api/token") {
                         "imds-token-canary".into()
+                    } else if path.ends_with("/instance-id") {
+                        "i-test".into()
+                    } else if path.ends_with("/zone-id") {
+                        "cn-hangzhou-a".into()
                     } else if path.ends_with("/document") {
                         "{\n \"instance-id\": \"i-test\"\n}\n".into()
                     } else if path.starts_with("/latest/dynamic/instance-identity/pkcs7?") {
@@ -166,17 +170,22 @@ impl Fixture {
             )
             .await
     }
-    pub(super) async fn provider(&self) -> super::SysomProvider {
+    pub(crate) async fn with_endpoints<F: std::future::Future>(&self, future: F) -> F::Output {
         super::ecs_metadata::TEST_ENDPOINT
             .scope(
                 self.endpoint.clone(),
-                TEST_ENDPOINT.scope(self.endpoint.clone(), async {
-                    let provider = super::SysomProvider::from_ecs_identity(&self.endpoint);
-                    let _ = provider.instance_id.set(Some("i-test".into()));
-                    provider
-                }),
+                TEST_ENDPOINT.scope(self.endpoint.clone(), future),
             )
             .await
+    }
+
+    pub(super) async fn provider(&self) -> super::SysomProvider {
+        self.with_endpoints(async {
+            let provider = super::SysomProvider::from_ecs_identity(&self.endpoint);
+            let _ = provider.instance_id.set(Some("i-test".into()));
+            provider
+        })
+        .await
     }
     pub(super) async fn provider_with_admission(
         &self,

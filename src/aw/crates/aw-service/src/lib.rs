@@ -21,10 +21,10 @@ pub use endpoint::connect_same_user;
 pub use runtime::process::Process as ProcessIdentity;
 pub use server::Server;
 pub use wire::{
-    Availability, Binding, Capabilities, EventHandle, Identity, LifecyclePhase, Operation,
-    RegistrationCommand, RegistrationHandle, RegistrationKey, RegistrationOwner,
+    Availability, Binding, CallbackWindow, Capabilities, EventHandle, Identity, LifecyclePhase,
+    Operation, RegistrationCommand, RegistrationHandle, RegistrationKey, RegistrationOwner,
     RegistrationRequest, Request, Response, ResultStatus, RunOutcome, SdkControl, SdkIntent,
-    REGISTRATION_VERSION, SDK_CONTROL_VERSION, SDK_VERSION, VERSION,
+    REGISTRATION_VERSION, SDK_CONTROL_VERSION, SDK_VERSION, SESSION_HOOK_VERSION, VERSION,
 };
 
 /// Maximum applicable enabled steps across all events in one service binding.

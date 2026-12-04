@@ -26,9 +26,8 @@ fn qoder_fragment_compiles_with_operation_specific_deviations() {
             forbid(principal is SecCore::Subject,action == SecCore::Action::"file.write",resource is SecCore::File)
             when { principal has agentType && principal.agentType == "qoder" }
             when { resource.path == "/work/reports" || resource.path like "/work/reports/*" }
-            when { context.input.operation == SecCore::WriteOperation::"write" ||
-                   context.input.operation == SecCore::WriteOperation::"delete" ||
-                   context.input.operation == SecCore::WriteOperation::"rename" };"#
+            when { [SecCore::WriteOperation::"write", SecCore::WriteOperation::"rename",
+                    SecCore::WriteOperation::"delete"].contains(context.input.operation) };"#
                 .into(),
     };
     let validated = ValidatedPolicy::parse(&source).unwrap();
@@ -43,6 +42,10 @@ fn qoder_fragment_compiles_with_operation_specific_deviations() {
     };
     let operations: Vec<_> = branches.iter().map(|b| b.operation.as_str()).collect();
     assert_eq!(operations, ["write", "delete"]);
+    assert_eq!(
+        (branches[0].set_index, branches[1].set_index),
+        (Some(0), Some(2))
+    );
     assert!(cedar.contains("qoder") && !cedar.contains("rename"));
     assert!(cedar.contains(r#"@id("reports")"#));
     assert_eq!(selected.deviations.len(), 2);

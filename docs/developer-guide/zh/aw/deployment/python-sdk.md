@@ -74,10 +74,10 @@ asyncio.run(main())
 在应用环境安装核心 wheel，并按需仅安装实际使用的可选框架适配 wheel：
 
 ```bash
-python3 -m pip install /absolute/artifacts/anolisa_aw_sdk-0.2.2-py3-none-any.whl
+python3 -m pip install /absolute/artifacts/anolisa_aw_sdk-0.2.3-py3-none-any.whl
 # 可选框架适配包（按需安装）：
-python3 -m pip install /absolute/artifacts/anolisa_aw_sdk_qwenpaw-0.2.2-py3-none-any.whl
-python3 -m pip install /absolute/artifacts/anolisa_aw_sdk_claude-0.2.2-py3-none-any.whl
+python3 -m pip install /absolute/artifacts/anolisa_aw_sdk_qwenpaw-0.2.3-py3-none-any.whl
+python3 -m pip install /absolute/artifacts/anolisa_aw_sdk_claude-0.2.3-py3-none-any.whl
 ```
 
 顶层 `aw_sdk` 导入不加载任何 Agent 框架，核心 wheel 也不包含框架私有适配源码。`Instance` 接受绝对 `endpoint`、配置中的
@@ -171,9 +171,9 @@ finally:
     carrier.close()  # 等待所有工具流和已提交任务结束后关闭。
 ```
 
-线程归属表依赖 Linux `libatomic.so.1` 提供无锁 64 位原子操作。QwenPaw 在工具分发前解析活跃槽号，包装实际执行的工具函数，包括实例重写的方法和后续添加的装饰器。工具可返回等待后生成的同步或异步生成器。同步调用、协程恢复、生成器迭代及清理完成时都会恢复先前状态，框架在让出执行权后看到的线程状态为零。每个异步流在同一 asyncio Task 上恢复执行并最终清理，流内的超时可以跨越 `yield` 生效。关闭 Toolkit 对外返回的迭代器，或退出工具调用、回复时，插件在原槽号下关闭仍未耗尽的内部工具流。异步流清理共用 60 秒的事件循环期限。若清理仍在等待，调用方收到 `tid_carrier_cleanup_timeout`，后续工具分发返回 `tid_carrier_cleanup_fenced`。清理结束前，载体保留映射和线程槽位。等待清理完成后关闭载体，再重启工作进程。此期限要求事件循环能够继续调度。活跃线程槽位冲突时也会拒绝执行。`translate_eperm=True` 将工具抛出的 `EPERM` 转为 `AwError("tid_carrier_policy_denied")`，使用环境变量的插件默认启用该转换。
+线程归属表依赖 Linux `libatomic.so.1` 提供无锁 64 位原子操作。QwenPaw 在工具分发前解析活跃槽号，包装实际执行的工具函数或经核验的 MCP Driver 执行叶子方法（含实例重写的方法和后续添加的装饰器），原生治理与 Driver 审批流程保持 Harness 身份。工具可返回等待后生成的同步或异步生成器。同步调用、协程恢复、生成器迭代及清理完成时都会恢复先前状态，框架在让出执行权后看到的线程状态为零。每个异步流在同一 asyncio Task 上恢复执行并最终清理，流内的超时可以跨越 `yield` 生效。关闭 Toolkit 对外返回的迭代器，或退出工具调用、回复时，插件在原槽号下关闭仍未耗尽的内部工具流。异步流清理共用 60 秒的事件循环期限。若清理仍在等待，调用方收到 `tid_carrier_cleanup_timeout`，后续工具分发返回 `tid_carrier_cleanup_fenced`。清理结束前，载体保留映射和线程槽位。等待清理完成后关闭载体，再重启工作进程。此期限要求事件循环能够继续调度。活跃线程槽位冲突时也会拒绝执行。`translate_eperm=True` 将工具抛出的 `EPERM` 转为 `AwError("tid_carrier_policy_denied")`，使用环境变量的插件默认启用该转换。
 
-工具通过 `asyncio.to_thread` 或 `run_in_executor` 提交到默认线程池或显式线程池的任务会继承归属。独立调度的 asyncio 任务和 C 扩展回调需要单独的执行边界。fork 子进程通过内核任务继承获得归属。Python 映射使用 `MADV_DONTFORK`，子进程调用会被拒绝。共享表要求进程内的生产者可信。插件关闭前应等待请求和工作线程中的任务结束。在事件循环清理异步生成器前，使用 `aclose()` 显式关闭尚未耗尽的工具流。生产者异常退出后，需要等待继承归属的任务结束，再更换共享表并启动新生产者。
+执行中的工具创建 asyncio 子 Task 时，`install_executor()` 会记录当前会话槽号。子 Task 每次恢复执行时按单步绑定该槽号，即使多个任务共享显式 `contextvars.Context` 也不会跨挂起点泄漏 AW 上下文变量。工具或其子 Task 通过 `asyncio.to_thread` 或 `run_in_executor` 提交到默认或显式线程池的任务也继承该槽号。Harness 创建的 Task 保持 Harness 身份。独立调度的回调（包括 C 扩展回调）需要单独的执行边界。如果应用替换了事件循环上的任一钩子，下次安装会返回 `tid_carrier_executor_in_use`。fork 子进程通过内核任务继承获得归属。Python 映射使用 `MADV_DONTFORK`，子进程调用会被拒绝。共享表要求进程内的生产者可信。插件关闭前应等待请求、子 Task 和线程池任务结束。在事件循环清理异步生成器前，使用 `aclose()` 显式关闭尚未耗尽的工具流。生产者异常退出后，需要等待继承归属的任务结束，再更换共享表并启动新生产者。
 
 ## 异步生命周期与可用性
 
@@ -313,7 +313,7 @@ aw connect --config /srv/hermes/aw.yaml --sdk-pid "$WORKER_PID" --timeout-ms 300
 ```
 
 启用 `session.start` 时，先在 Hermes 配置中设置 `plugins.hook_callback_timeout: 0`，再挂接 SDK Worker。Hermes 0.23.1 会在各自的调用线程上执行回调，并发启动的会话都能到达 AW。
-SDK Worker 首次收到受保护会话的 `on_session_start` 时，在会话工作目录中打开本轮 AW Task 并调用观察步骤，无工具调用的轮次也可触发。Worker 在本次挂接期间记住该会话 ID，同一会话切换模型并重建提示词时只保留首次上报。关闭该事件时，由本轮首次工具调用打开 Task。
+SDK Worker 首次收到受保护会话的 `on_session_start` 时，在会话工作目录中打开本轮 AW Task 并调用观察步骤，无工具调用的轮次也可触发。Worker 在本次挂接期间记住该会话 ID，同一会话切换模型并重建提示词时只保留首次上报。纯工具策略由本轮首次工具调用打开 Task，无工具轮次不会打开 Task。订阅 `turn.stop` 后，轮次完成时可以打开 Task。订阅 `session.end` 后，即使首轮中断，最终关闭时也可在已记录的工作目录中执行观察步骤。
 挂接超时会阻断工具派发。仅配置工具 Hook 且启用 `tool.before` 时，将 Hermes 的 `plugins.hook_callback_timeout`
 设为至少覆盖 AW 事件预算加 5 秒清理时间，或设为 0 表示不限时。此 profile 支持工具前的 `observe`、`block` 和工具后的
 `observe`、`replace_result`。配置 `on_error: withhold_result` 后，结果检查失败会向模型历史写入

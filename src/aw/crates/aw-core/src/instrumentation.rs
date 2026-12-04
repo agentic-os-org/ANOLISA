@@ -2,7 +2,7 @@
 
 use crate::admission::{AdapterCapabilities, AdmissionError};
 use aw_contracts::{
-    deployment::{InstrumentationBinding, SDK_ENTRYPOINT, SDK_EVENTS, SDK_PROTOCOL},
+    deployment::{sdk_effects, InstrumentationBinding, SDK_ENTRYPOINT, SDK_PROTOCOL},
     instrumentation::{Codec, InstrumentationProfile, Runtime},
     source::{FailureAction, HookAuthority, HookEffect, HookPointCapability, SourceCapability},
     Error,
@@ -25,7 +25,8 @@ pub fn source(
     let mut hooks = BTreeMap::<String, HookPointCapability>::new();
     for profile in profiles {
         if profile.targets().iter().any(|target| {
-            (target.hooks().contains_key("turn.stop") && target.field("output").is_some())
+            (target.hooks().contains_key("permission.request") && target.field("input").is_none())
+                || (target.hooks().contains_key("turn.stop") && target.field("output").is_some())
                 || (profile.runtime() == Runtime::Python
                     && target.field("input").and_then(|field| field.codec()) == Some(Codec::Text))
         }) {
@@ -35,13 +36,9 @@ pub fn source(
         }
         let capability = profile.source_capability(adapter, SDK_ENTRYPOINT)?;
         for (event, hook) in capability.hooks() {
-            let (_, allowed) =
-                SDK_EVENTS
-                    .iter()
-                    .find(|(name, _)| *name == event)
-                    .ok_or(Error::Invariant(
-                        "profile event is outside the SDK instrumentation surface",
-                    ))?;
+            let allowed = sdk_effects(event).ok_or(Error::Invariant(
+                "profile event is outside the SDK instrumentation surface",
+            ))?;
             let mut projected = hook.clone();
             projected
                 .effects

@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,33 +18,16 @@ pub async fn run_listener(
     state: Arc<DaemonState>,
     cancel: CancellationToken,
 ) -> anyhow::Result<()> {
-    // 1. Clean up residual socket file
-    let _ = std::fs::remove_file(&state.socket_path);
-
-    // 2. Ensure socket parent directory exists
-    if let Some(parent) = state.socket_path.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .context("Failed to create socket parent directory")?;
-    }
-
-    // 3. Bind the Unix listener
-    let listener = UnixListener::bind(&state.socket_path).context("Failed to bind Unix socket")?;
-    info!("Listening on {:?}", state.socket_path);
-
-    // 4. Set socket permissions to 0o666
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&state.socket_path, std::fs::Permissions::from_mode(0o666))
-        .context("Failed to set socket permissions")?;
-
-    // 5. Accept loop
+    let listener = bind_socket(&state.socket_path).await?;
     let mut join_set = JoinSet::new();
+    let mut retry_delay = Duration::from_millis(50);
 
     loop {
         tokio::select! {
             result = listener.accept() => {
                 match result {
                     Ok((stream, _addr)) => {
+                        retry_delay = Duration::from_millis(50);
                         let state = Arc::clone(&state);
                         join_set.spawn(async move {
                             if let Err(e) = handle_connection(stream, state).await {
@@ -52,7 +36,13 @@ pub async fn run_listener(
                         });
                     }
                     Err(e) => {
-                        error!("Accept error: {}", e);
+                        error!("Accept error: {}; retrying in {:?}", e, retry_delay);
+                        // Resource exhaustion can persist until an existing connection
+                        // closes. Back off without delaying a shutdown request.
+                        if !wait_before_retry(retry_delay, &cancel).await {
+                            break;
+                        }
+                        retry_delay = (retry_delay * 2).min(Duration::from_secs(1));
                     }
                 }
             }
@@ -62,16 +52,11 @@ pub async fn run_listener(
             }
         }
 
-        // Reap finished connections. JoinSet holds each task's handle and output
-        // slot until it is joined, so without this the set grows by one entry per
-        // CLI invocation and is only released at shutdown. try_join_next never
-        // awaits, so reaping cannot delay the next accept; a join_next branch in
-        // the select! above would instead need a second mutable borrow of
-        // join_set while the accept arm still spawns into it.
+        // Join finished tasks even when accepts fail, so their handles do not
+        // accumulate while waiting for resources to become available.
         while join_set.try_join_next().is_some() {}
     }
 
-    // 7. Wait for in-flight tasks to complete (with timeout)
     info!("Waiting for in-flight connections to complete...");
     let drain = async { while join_set.join_next().await.is_some() {} };
     if tokio::time::timeout(Duration::from_secs(10), drain)
@@ -82,10 +67,137 @@ pub async fn run_listener(
         join_set.abort_all();
     }
 
-    // Clean up socket file
     let _ = std::fs::remove_file(&state.socket_path);
     info!("Listener shut down");
     Ok(())
+}
+
+async fn wait_before_retry(delay: Duration, cancel: &CancellationToken) -> bool {
+    tokio::select! {
+        _ = tokio::time::sleep(delay) => true,
+        _ = cancel.cancelled() => false,
+    }
+}
+
+async fn bind_socket(socket_path: &Path) -> anyhow::Result<UnixListener> {
+    // 1. Clean up residual socket file
+    let _ = std::fs::remove_file(socket_path);
+
+    // 2. Ensure socket parent directory exists
+    if let Some(parent) = socket_path.parent() {
+        tokio::fs::create_dir_all(parent).await.with_context(|| {
+            format!(
+                "Failed to create parent directory for socket {:?}",
+                socket_path
+            )
+        })?;
+    }
+
+    // 3. Bind the Unix listener
+    let listener = UnixListener::bind(socket_path)
+        .with_context(|| format!("Failed to bind Unix socket {:?}", socket_path))?;
+
+    // 4. Set socket permissions to 0o666
+    use std::os::unix::fs::PermissionsExt;
+    if let Err(e) = std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o666)) {
+        let _ = std::fs::remove_file(socket_path);
+        return Err(e)
+            .with_context(|| format!("Failed to set socket permissions for {:?}", socket_path));
+    }
+    info!("Listening on {:?}", socket_path);
+    Ok(listener)
+}
+
+#[cfg(test)]
+mod listener_startup_tests {
+    use super::*;
+
+    fn test_state(dir: &Path, socket_path: std::path::PathBuf) -> Arc<DaemonState> {
+        let config = ws_ckpt_common::DaemonConfig {
+            socket_path,
+            ..Default::default()
+        };
+        let backend = Arc::new(crate::backends::btrfs_loop::BtrfsLoopBackend::new(
+            dir.join("data"),
+            dir.join("test.img"),
+        ));
+        Arc::new(DaemonState::new(config, backend, dir.join("state")))
+    }
+
+    #[tokio::test]
+    async fn bind_failures_propagate_without_waiting_for_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let occupied = dir.path().join("occupied.sock");
+        std::fs::create_dir(&occupied).unwrap();
+        let too_long = dir.path().join("s".repeat(120));
+
+        for path in [occupied.clone(), too_long] {
+            let cancel = CancellationToken::new();
+            let state = test_state(dir.path(), path.clone());
+            let task = tokio::spawn(run_listener(state, cancel.clone()));
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                crate::supervise_listener(task, cancel.clone(), std::future::pending()),
+            )
+            .await
+            .expect("listener failure should stop supervision");
+            let error = format!("{:#}", result.unwrap_err());
+            assert!(error.contains("Failed to bind Unix socket"), "{error}");
+            assert!(error.contains(path.to_str().unwrap()), "{error}");
+            assert!(cancel.is_cancelled());
+        }
+        assert!(occupied.is_dir());
+    }
+
+    #[tokio::test]
+    async fn valid_socket_accepts_connections() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ws.sock");
+        let cancel = CancellationToken::new();
+        let listener = tokio::spawn(run_listener(
+            test_state(dir.path(), path.clone()),
+            cancel.clone(),
+        ));
+        let client = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(client) = tokio::net::UnixStream::connect(&path).await {
+                    break client;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("socket should become available");
+        drop(client);
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(2), listener)
+            .await
+            .expect("listener should stop")
+            .unwrap()
+            .unwrap();
+        assert!(!path.exists());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_wait_is_delayed_and_can_be_cancelled() {
+        let cancel = CancellationToken::new();
+        let task_cancel = cancel.clone();
+        let retry =
+            tokio::spawn(
+                async move { wait_before_retry(Duration::from_secs(1), &task_cancel).await },
+            );
+        tokio::task::yield_now().await;
+        assert!(!retry.is_finished());
+        cancel.cancel();
+        assert!(!retry.await.unwrap());
+
+        let cancel = CancellationToken::new();
+        let retry =
+            tokio::spawn(async move { wait_before_retry(Duration::from_secs(1), &cancel).await });
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(retry.await.unwrap());
+    }
 }
 
 async fn handle_connection(

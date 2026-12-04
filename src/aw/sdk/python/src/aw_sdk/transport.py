@@ -9,7 +9,11 @@ import socket
 import stat
 import struct
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
+from uuid import uuid4
+
+if TYPE_CHECKING:
+    from aw_sdk.client import Instance
 
 SERVICE = "aw-service/v1alpha7"
 SDK = "aw-sdk/v1"
@@ -31,6 +35,23 @@ class AwError(RuntimeError):
 
 def same_identity(left: dict | None, right: dict | None) -> bool:
     return bool(left and right and left == right)
+
+
+def register_sdk_command(instance: "Instance") -> dict:
+    """Build a new registration and the owner key used to recover its response."""
+    ticks = Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()[19]
+    return {
+        "action": "register_sdk",
+        "sdk_version": SDK,
+        "availability": instance.availability,
+        "key": {"request_id": str(uuid4()), "owner": {"pid": os.getpid(), "start_ticks": ticks}},
+        "target": instance.target,
+        "capabilities": instance.capabilities,
+        "cwd": instance.cwd,
+        "environment": instance.environment,
+        **({"callback_windows": instance.callback_windows} if instance.callback_windows else {}),
+        **({"config": instance.config} if instance.config is not None else {}),
+    }
 
 
 async def rpc(
@@ -92,7 +113,7 @@ async def rpc(
             ):
                 raise AwError("invalid_response")
             if identity is not None and not same_identity(identity, received):
-                if operation.get("method") == "release_instance":
+                if operation.get("method") in ("release_instance", "approval_next"):
                     raise AwError("stale_service")
                 raise AwError("ECONNRESET", unavailable=True)
             remote_error = response.get("error")

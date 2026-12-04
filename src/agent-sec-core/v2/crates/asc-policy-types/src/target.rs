@@ -90,6 +90,36 @@ pub struct Failure {
 }
 
 impl Failure {
+    /// The pinned file policy has been replaced; only withdrawal is allowed.
+    pub const FILE_REVISION_SUPERSEDED: &str = "FILE_REVISION_SUPERSEDED";
+
+    /// The queue declined the notification before a backend attempt started.
+    #[must_use]
+    pub fn is_queue_rejection(&self) -> bool {
+        matches!(
+            self.code.as_str(),
+            "RECONCILE_QUEUE_FULL" | "RECONCILE_QUEUE_STOPPED"
+        )
+    }
+
+    /// Whether a new reconciliation budget can succeed without changing the Policy.
+    #[must_use]
+    pub fn is_recoverable(&self) -> bool {
+        let code = self.code.as_str();
+        self.kind == FailureKind::Retryable
+            || self.is_queue_rejection()
+            || matches!(
+                code,
+                "RECONCILE_RETRY_EXHAUSTED"
+                    // The same persisted target can succeed after the operator repairs the host.
+                    | "AGENTSIGHT_AUTHENTICATION_FAILED"
+                    | "AGENTSIGHT_ENDPOINT_MISMATCH"
+                    | "AGENTSIGHT_INVALID_BASE_URL"
+            )
+            // The kernel interface or local state directory can become writable again.
+            || (code.starts_with("LUA_LSM_") && code.ends_with("_PERMISSION_DENIED"))
+    }
+
     pub fn new(kind: FailureKind, code: &str) -> Self {
         Self {
             kind,

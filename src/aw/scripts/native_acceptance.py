@@ -184,6 +184,11 @@ def setup(row: dict, work: Path, commands: Commands) -> dict[str, str]:
                 ["uv", "pip", "install", "--python", str(python), *row["requirements"]],
                 AW,
             )
+    if row["versions"].get("agentscope") == "2.0.6":
+        commands.run(
+            ["uv", "pip", "install", "--python", str(python), "./sdk/python",
+             "./sdk/python-adapters/agentscope"], AW,
+        )
     if "qwenpaw" in row.get("versions", {}):
         commands.run(
             [str(python), "-m", "pip", "install", "--no-index", "--no-deps",

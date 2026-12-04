@@ -7,6 +7,7 @@ import { Instance } from "../../../typescript/src/client.mjs";
 import { installSessionBridge } from "../../../../crates/aw-adapter/native/pi/bridge.mjs";
 import { runPiWorker } from "../src/index.mjs";
 import {
+  approvalRelease,
   piProfile,
   strictOutputRelease,
   workerBinding,
@@ -122,6 +123,11 @@ test("strict output follows the release range shared with managed launch", () =>
 });
 
 test("worker capabilities follow the seams the loaded worker provides", () => {
+  for (const version of ["0.84.2", "1.3.0", "1.5.2"]) {
+    assert(approvalRelease({ version, coreVersion: version }));
+    assert(!approvalRelease({ version, coreVersion: "1.5.1" }));
+  }
+  assert(!approvalRelease({ version: "1.4.0", coreVersion: "1.4.0" }));
   const runWorker = { runWorker() {} };
   const strict = workerBinding({ worker: runWorker, inputEnabled: true, strictOutput: true });
   assert.deepEqual(

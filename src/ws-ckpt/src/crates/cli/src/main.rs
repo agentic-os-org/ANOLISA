@@ -1975,7 +1975,10 @@ async fn handle_global_config_view(format: OutputFormat) -> Result<()> {
     try_reload_daemon_for_view(None).await;
     let path = std::path::Path::new(CONFIG_FILE_PATH);
     let fc = load_config_file(path).map_err(|e| anyhow::anyhow!("Failed to read config: {}", e))?;
+    render_global_config_file(&fc, format)
+}
 
+fn render_global_config_file(fc: &ws_ckpt_common::FileConfig, format: OutputFormat) -> Result<()> {
     let auto_cleanup = fc.auto_cleanup.unwrap_or(DEFAULT_AUTO_CLEANUP);
     let keep = fc
         .auto_cleanup_keep
@@ -2217,81 +2220,59 @@ async fn handle_global_config_update(
         CONFIG_FILE_PATH
     ));
 
-    // Try to notify running daemon. Only the global cfg changed — no need
-    // to walk every per-ws policy.toml. The reply carries the post-reload
-    // ConfigReport so JSON mode can emit the landed state on stdout
-    // without a follow-up `Config` round-trip.
-    let mut reloaded_config: Option<ws_ckpt_common::ConfigReport> = None;
-    let mut daemon_file: Option<ws_ckpt_common::FileConfig> = None;
-    let mut reload_error: Option<String> = None;
-    match send_request_to_daemon(&Request::ReloadGlobalConfig).await {
-        Ok(Response::ReloadConfigOk { config, file }) => {
-            status_sink(format_args!(
-                "\x1b[32m\u{2713} Daemon reloaded configuration\x1b[0m"
-            ));
-            reloaded_config = Some(config);
-            daemon_file = file;
-        }
-        Ok(Response::Error { message, .. }) => {
-            reload_error = Some(format!("daemon reload failed: {}", message));
-        }
-        Err(_) => {
-            status_sink(format_args!(
-                "\x1b[33m\u{26a0} Daemon not running, changes will take effect on next start\x1b[0m"
-            ));
-        }
-        _ => {}
-    }
-
-    // The daemon reloads CONFIG_FILE_PATH as *it* sees it. When CLI and daemon
-    // do not share that path — k8s sidecar puts them in separate container
-    // filesystems — the reload succeeds against an absent file, the daemon
-    // falls back to built-in defaults, and the policy silently never applies.
-    // Compare the file the daemon parsed against the one just written so that
-    // case surfaces as a failure instead of a green checkmark. Comparing files
-    // rather than effective values also covers the bootstrap-only image
-    // settings, which no post-reload runtime view can confirm.
-    if let Some(landed) = &daemon_file {
-        let unlanded = unlanded_global_settings(&fc, landed);
-        if !unlanded.is_empty() {
-            reload_error = Some(format!(
-                "daemon did not load the settings written to {}:\n  {}\n\
-                 The daemon reloads its own view of that path — if it runs in a \
-                 separate container or mount namespace, {} must be on a volume \
-                 shared with this CLI.",
-                CONFIG_FILE_PATH,
-                unlanded.join("\n  "),
-                CONFIG_FILE_PATH
-            ));
-        }
-    }
-
-    // Only advise a restart once the file is known to have reached the daemon;
-    // otherwise the restart would reload the same unseen file.
-    if has_img_settings && reload_error.is_none() && reloaded_config.is_some() {
+    let reply = send_request_to_daemon(&Request::ReloadGlobalConfig).await;
+    confirm_global_reload(&fc, reply, format)?;
+    status_sink(format_args!(
+        "\x1b[32m\u{2713} Daemon reloaded configuration\x1b[0m"
+    ));
+    if has_img_settings {
         status_sink(format_args!(
             "\x1b[33m\u{26a0} Note: btrfs-loop image settings (img-size, img-max-percent) require daemon restart to take effect.\x1b[0m"
         ));
     }
+    Ok(())
+}
 
-    // JSON mode emits the post-update state on stdout so callers don't need
-    // a follow-up read. Prefer the daemon's freshly-reloaded ConfigReport
-    // (single source of truth); fall back to a local view only if the
-    // daemon wasn't reachable.
+fn confirm_global_reload(
+    saved: &ws_ckpt_common::FileConfig,
+    reply: Result<Response>,
+    format: OutputFormat,
+) -> Result<()> {
+    // main sends the staged JSON to stderr on error. Keep the saved settings
+    // available for diagnostics without issuing a second reload to read them.
     if format == OutputFormat::Json {
-        match reloaded_config {
-            Some(cr) => {
-                let json = config_report_to_global_json(&cr);
-                emit_json(serde_json::to_value(&json)?);
+        match &reply {
+            Ok(Response::ReloadConfigOk { config, .. }) => {
+                emit_json(serde_json::to_value(config_report_to_global_json(config))?);
             }
-            None => handle_global_config_view(format).await?,
+            _ => render_global_config_file(saved, format)?,
         }
     }
 
-    if let Some(err) = reload_error {
-        anyhow::bail!("{}", err);
+    let landed = match reply
+        .context("could not confirm the daemon reloaded the saved global configuration")?
+    {
+        Response::ReloadConfigOk {
+            file: Some(file), ..
+        } => file,
+        Response::ReloadConfigOk { file: None, .. } => {
+            anyhow::bail!("daemon did not confirm reading the global configuration file")
+        }
+        Response::Error { message, .. } => anyhow::bail!("daemon reload failed: {message}"),
+        _ => anyhow::bail!("unexpected response to global configuration reload"),
+    };
+    let unlanded = unlanded_global_settings(saved, &landed);
+    if !unlanded.is_empty() {
+        anyhow::bail!(
+            "daemon did not load the settings written to {}:\n  {}\n\
+             The daemon reloads its own view of that path — if it runs in a \
+             separate container or mount namespace, {} must be on a volume \
+             shared with this CLI.",
+            CONFIG_FILE_PATH,
+            unlanded.join("\n  "),
+            CONFIG_FILE_PATH
+        );
     }
-
     Ok(())
 }
 
@@ -4680,6 +4661,69 @@ mod tests {
                 ..Default::default()
             },
             ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn global_reload_fails_if_peer_reads_request_then_disconnects() {
+        let (mut client, mut peer) = UnixStream::pair().unwrap();
+        let frame = encode_frame(&Request::ReloadGlobalConfig).unwrap();
+        let disconnect = async move {
+            let length = peer.read_u32_le().await.unwrap();
+            let mut payload = vec![0; length as usize];
+            peer.read_exact(&mut payload).await.unwrap();
+            assert!(matches!(
+                decode_payload(&payload).unwrap(),
+                Request::ReloadGlobalConfig
+            ));
+        };
+        let (reply, ()) = tokio::join!(exchange_frame(&mut client, &frame), disconnect);
+        let saved = img_config(Some(47), None);
+        let err = confirm_global_reload(&saved, reply, OutputFormat::Json).unwrap_err();
+        assert!(format!("{err:#}").contains("failed to read response length"));
+        assert_eq!(take_json_output().unwrap()["img_size_gb"], 47);
+    }
+
+    #[test]
+    fn global_reload_requires_the_daemons_copy_of_the_saved_file() {
+        let saved = img_config(Some(47), None);
+        let ack = |file| {
+            Ok(Response::ReloadConfigOk {
+                config: ws_ckpt_common::ConfigReport {
+                    mount_path: "/mnt/ckpt".into(),
+                    socket_path: "/run/ckpt.sock".into(),
+                    log_level: "info".into(),
+                    auto_cleanup: false,
+                    auto_cleanup_keep: CleanupRetention::Count(20),
+                    auto_cleanup_interval_secs: 600,
+                    health_check_interval_secs: 60,
+                    // The live image size takes effect only at the next bootstrap.
+                    img_size: 30,
+                    img_max_percent: 40.0,
+                },
+                file,
+            })
+        };
+        confirm_global_reload(&saved, ack(Some(saved.clone())), OutputFormat::Json).unwrap();
+        assert_eq!(take_json_output().unwrap()["img_size_gb"], 30);
+
+        for (reply, expected) in [
+            (ack(None), "did not confirm reading"),
+            (ack(Some(img_config(Some(30), None))), "img-size"),
+            (
+                Ok(Response::CleanupOk { removed: vec![] }),
+                "unexpected response",
+            ),
+            (
+                Ok(Response::Error {
+                    code: ErrorCode::InternalError,
+                    message: "cannot read config".into(),
+                }),
+                "cannot read config",
+            ),
+        ] {
+            let err = confirm_global_reload(&saved, reply, OutputFormat::Text).unwrap_err();
+            assert!(err.to_string().contains(expected), "{err:#}");
         }
     }
 

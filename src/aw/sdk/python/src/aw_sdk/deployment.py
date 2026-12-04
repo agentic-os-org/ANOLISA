@@ -192,7 +192,8 @@ SDK_EVENTS = {
     "turn.stop": {"observe", "block"},
     "session.end": {"observe"},
     "input.submit": {"observe", "block"},
-    "tool.before": {"observe", "block", "replace_input"},
+    "tool.before": {"observe", "block", "ask", "replace_input"},
+    "permission.request": {"observe", "block", "ask"},
     "tool.after": {"observe", "replace_result"},
 }
 
@@ -242,6 +243,7 @@ def load_descriptor(
     target: str | None,
     *,
     requires_service: bool = False,
+    include_configuration: bool = False,
 ) -> dict:
     """Use deployment-owned files only; runtime admission remains Service-owned."""
     encoded, mode = _read_file(descriptor_file)
@@ -309,12 +311,11 @@ def load_descriptor(
         raise AwError("sdk_descriptor_read_only_required")
     if target is not None and target != value["target"]:
         raise AwError("sdk_descriptor_target_mismatch")
-    if (
-        hashlib.sha256(read_file(config_file)).hexdigest()
-        != value["configuration_sha256"]
-    ):
+    configuration = read_file(config_file)
+    if hashlib.sha256(configuration).hexdigest() != value["configuration_sha256"]:
         raise AwError("sdk_descriptor_stale")
     return {
+        **({"configuration": configuration.decode("utf-8")} if include_configuration else {}),
         **hints,
         **({"session_start_enabled": True} if value.get("observe_session_start") else {}),
         "target": value["target"],

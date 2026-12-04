@@ -12,6 +12,8 @@ mod policy_generator;
 mod policy_summary;
 mod policy_validation;
 mod spec;
+mod task_normalization;
+mod task_render;
 
 pub use intent_extraction::{
     CommandInput, DRAFT_VERSION, INTENT_BUDGET, IntentError, MAX_COMMAND_BYTES, MAX_CWD_BYTES,
@@ -21,12 +23,14 @@ pub use intent_extraction::{
 pub use policy_generator::{
     CANDIDATE_VERSION, COVERAGE_NOTE, CandidatePolicy, CommandPolicyOutcome, HUMAN_GATE_NOTE,
     LAUNCH_VIEW_NOTE, MAX_CANDIDATE_BYTES, MAX_PROPOSAL_TTL, ProposalContext, ProposalError,
-    ProposalOutcome, RUNTIME_VIEW_NOTE, propose_command, propose_task,
+    ProposalOutcome, RUNTIME_VIEW_NOTE, propose_command, propose_task, propose_task_for_agent,
 };
 pub use policy_summary::{ActionCategory, PathScope, Permission, PolicySummary, summarize};
 pub use policy_validation::{
     Artifact, CEDAR_SCHEMA, HumanGate, MAX_POLICY_BYTES, PolicyError, confirmation_gaps,
-    human_gates, launch_view_gaps, prepare_policy, prepare_task_policy, requirement_coverage,
-    runtime_view_gaps,
+    human_gates, launch_view_gaps, prepare_policy, prepare_task_candidate,
+    prepare_task_candidate_with_source, prepare_task_policy, requirement_coverage,
+    runtime_view_gaps, validate_task_agent_type,
 };
 pub use spec::{IntentSpec, SPEC_VERSION, SpecError, compile_spec};
+pub use task_render::render_task_policy;

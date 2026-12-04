@@ -91,7 +91,7 @@
               "$ref": "#/$defs/toolEvent"
             },
             "permission.request": {
-              "$ref": "#/$defs/event"
+              "$ref": "#/$defs/permissionEvent"
             },
             "compact.before": {
               "$ref": "#/$defs/event"
@@ -296,7 +296,9 @@
           "description": "Builtin instrumentation for an SDK application. Native frameworks skip MCP client profiles and reject other profile IDs.",
           "type": "object",
           "additionalProperties": false,
-          "required": ["profiles"],
+          "required": [
+            "profiles"
+          ],
           "properties": {
             "profiles": {
               "type": "array",
@@ -307,7 +309,9 @@
                 "type": "string",
                 "minLength": 1,
                 "maxLength": 128,
-                "not": { "pattern": "[^a-zA-Z0-9._-]" }
+                "not": {
+                  "pattern": "[^a-zA-Z0-9._-]"
+                }
               }
             }
           }
@@ -449,7 +453,10 @@
           "properties": {
             "model_transport": {
               "type": "string",
-              "enum": ["relay", "direct"]
+              "enum": [
+                "relay",
+                "direct"
+              ]
             },
             "allow_plaintext_http_hosts": {
               "type": "array",
@@ -660,6 +667,12 @@
         },
         "guard": {
           "const": "security.violation"
+        },
+        "approval_timeout_ms": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 300000,
+          "default": 60000
         }
       }
     },
@@ -902,6 +915,43 @@
         }
       },
       "description": "Ordered native source reference. The Adapter owns interpretation, precedence, path resolution and update semantics. Never put credentials or literal option values in references."
+    },
+    "permissionEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "enabled",
+        "steps"
+      ],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "required": {
+          "type": "boolean",
+          "default": false
+        },
+        "budget_ms": {
+          "$ref": "#/$defs/positive"
+        },
+        "steps": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/step"
+          },
+          "minItems": 0,
+          "maxItems": 128
+        },
+        "match": {
+          "$ref": "#/$defs/toolMatch"
+        },
+        "approval_timeout_ms": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 300000,
+          "default": 60000
+        }
+      }
     }
   }
 }

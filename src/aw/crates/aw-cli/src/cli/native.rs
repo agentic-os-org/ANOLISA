@@ -143,6 +143,8 @@ pub(super) fn prepare_with(
         let executable = fs::read_link(format!("/proc/{pid}/exe"))?;
         let timeout = args.required("--gateway-hook-timeout")?.parse()?;
         aw_adapter::prepare_hermes_gateway(input, &executable, revision, timeout)?
+    } else if name == "qoder" {
+        aw_adapter::attachment::bootstrap::prepare(input, &super::run::CANCELLED)?
     } else {
         aw_adapter::select(name)?.prepare(input, &super::run::CANCELLED)?
     };
@@ -173,6 +175,12 @@ pub(super) fn prepare_with(
             (service.client.clone(), service.paths.socket.clone())
         }
     };
+    if name == "qoder"
+        && client.call(Operation::Status, deadline)?["session_hook_protocol"]
+            != aw_service::SESSION_HOOK_VERSION
+    {
+        return Err("Qoder startup requires a service with session hook support; restart the service with the matching AW build".into());
+    }
     super::connection::remember(&configuration, &socket, &client, deadline)?;
     let state_dir = socket.parent().ok_or("native service directory missing")?;
     let request_id = fs::read_to_string("/proc/sys/kernel/random/uuid")?

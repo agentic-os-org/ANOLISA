@@ -96,7 +96,7 @@ PAP API contract 修正、Binding 状态、持久化、Adapter/Client、Reconcil
 本节是旧可变 Binding spec 的内部状态机和原公开 CRUD 基线。新 Assignment 模型不
 从用户接收 Binding UPDATE/DELETE；Apply 来自发现，Delete 来自 Scope/实例生命周期。
 保留内部 revision/status 条件写、Apply 期间删除和清理责任；Scope 本身无 revision。
-失败后的显式重试由 `policy.scopes.retry` / `scope retry` 承接，仅重试所属终态失败。
+自动分配发生可恢复的终态失败时，daemon 重新调度部署或清理。
 
 ### 3.1 spec 与操作的关系
 

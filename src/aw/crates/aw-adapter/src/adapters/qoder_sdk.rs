@@ -11,6 +11,7 @@ use aw_core::admission::{AdapterCapabilities, AdmittedStep};
 use serde_json::{json, Value};
 use std::{fs, path::PathBuf, time::Duration};
 
+pub(crate) mod approval;
 mod assets;
 
 #[cfg(test)]
@@ -33,6 +34,10 @@ struct Sdk {
 }
 
 impl Adapter for QoderSdk {
+    fn post_permission(&self, entrypoint: &str) -> bool {
+        entrypoint == approval::ENTRY
+    }
+
     fn prepare(
         &self,
         input: LaunchInput,
@@ -148,6 +153,12 @@ impl Adapter for QoderSdk {
                 return Err("Qoder submit callback differs from its binding".into());
             }
             return super::submission::normalize(binding, native, "qoder-sdk", "prompt");
+        }
+        if native.get("raw_input_json").is_some()
+            && (native["tool_input"].get("dir_path").is_some()
+                || native["tool_input"]["pty"] == true)
+        {
+            return Err("Qoder approval requires the Query directory and foreground Bash".into());
         }
         super::sdk_tools::normalize_tools(binding, event, native, "qoder-sdk")
     }

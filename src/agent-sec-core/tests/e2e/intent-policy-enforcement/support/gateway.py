@@ -15,8 +15,16 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 
-from support.common import FIXTURES, checking, delete_policy, require, section
+from support.common import (
+    FIXTURES,
+    SHARED_ROW,
+    checking,
+    delete_policy,
+    require,
+    section,
+)
 
+AGENT_TYPES = Path("/etc/agent-sec/agent-types.json")
 GITHUB_HOST = "api.github.com"
 HTTP_SCHEMA = {"schemaId": "seccore.system", "revision": 3}
 TOKEN_SOURCES = ("auto", "prompt")
@@ -111,6 +119,17 @@ def credential_hint() -> str:
 
 def preflight(cli, source: str) -> None:
     section("Gateway 环境与服务预检")
+    with checking("Gateway probe Agent type mapping"):
+        require(
+            AGENT_TYPES.is_file(),
+            "Missing test agent type configuration in /etc/agent-sec/agent-types.json",
+        )
+        mapping = json.loads(AGENT_TYPES.read_text())
+        require(
+            mapping.get("asc-gateway-probe")
+            == {"cmdlineArg": str(SHARED_ROW / "gateway-probe.py")},
+            "Configure asc-gateway-probe with the exact Gateway probe script path and restart the daemon",
+        )
     with checking("Gateway 服务账号：agent-sec-gw", progress=False):
         try:
             pwd.getpwnam("agent-sec-gw")
@@ -129,6 +148,10 @@ def preflight(cli, source: str) -> None:
         print(f"  [INFO] nft={executable}", flush=True)
     with checking("Gateway 状态接口：查询 gateway status"):
         status = cli("gateway", "status")
+        require(
+            not cli("gateway", "key", "list")["pairids"],
+            "Use a dedicated Gateway with no active managed credentials before this acceptance run",
+        )
         for key in ("enabled", "ready"):
             value = status.get(key)
             print(
@@ -245,10 +268,12 @@ def client_files(row: Path, bundle: Path, fake: bytes, uid: int, gid: int) -> No
         os.chown(path, uid, gid)
 
 
-def policy_text(directory: Path) -> str:
+def policy_text(directory: Path, uid: int) -> str:
     template = (FIXTURES / "gateway.cedar.in").read_text()
-    return template.replace("{real_file}", str(directory / "real")).replace(
-        "{fake_file}", str(directory / "fake")
+    return (
+        template.replace("{owner_uid}", str(uid))
+        .replace("{real_file}", str(directory / "real"))
+        .replace("{fake_file}", str(directory / "fake"))
     )
 
 
@@ -313,7 +338,6 @@ class CredentialLease:
         self.reused = set()
         self.selector = None
         self.uid = None
-        self.scope_uncertain = False
         cleanup.callback(self.close)
 
     def prepare_publication(self, path: Path, name: str) -> None:
@@ -386,25 +410,16 @@ class CredentialLease:
             not self.reused,
             "Gateway policy reused existing credentials; use a dedicated test credential",
         )
-        # 在 RPC 前记录选择器；响应丢失或中断后仍能找回已提交的 Scope。
         self.selector = str(script)
         self.uid = uid
-        self.scope_uncertain = True
-        scope = self.cli(
-            "scope",
-            "create",
-            "--cmdline-arg",
-            self.selector,
-            "--owner-uid",
-            str(uid),
-            "--policy-id",
-            self.policy,
-            "--policy-revision",
-            "1",
-        )["scopeId"]
-        self.scope_uncertain = False
-        print(f"  Scope {scope} for {self.policy}", flush=True)
-        return scope
+        for _ in range(30):
+            for scope in all_items(self.cli, "scope"):
+                if scope["status"] == "ACTIVE" and self.owns_scope(scope):
+                    return scope["scopeId"]
+            time.sleep(1)
+        raise RuntimeError(
+            "Automatic Gateway Scope for this Policy, probe and owner was not published"
+        )
 
     def owns_scope(self, scope: dict) -> bool:
         return (
@@ -439,47 +454,39 @@ class CredentialLease:
             raise
 
     def retire(self) -> None:
-        try:
-            with checking("本轮 Scope 收敛与持久凭据回收"):
-                # 不把 scope delete 的接收回执当成异步 Binding 已清理的证明。
-                for attempt in range(30):
-                    scopes = all_items(self.cli, "scope")
-                    owned = [scope for scope in scopes if self.owns_scope(scope)]
-                    if not owned:
-                        if self.scope_uncertain and attempt < 29:
-                            time.sleep(1)
-                            continue
-                        break
-                    self.scope_uncertain = False
-                    for scope in owned:
-                        self.cli("scope", "delete", "--scope-id", scope["scopeId"])
-                    if attempt == 29:
-                        raise RuntimeError(
-                            f"Scope teardown incomplete; retry cleanup for pair IDs {sorted(self.pairs)}"
-                        )
-                    time.sleep(1)
-                referenced = {
-                    pair
+        self.policy_cleanup.close()
+        with checking("本轮 Scope 收敛与持久凭据回收"):
+            for attempt in range(30):
+                scopes = all_items(self.cli, "scope")
+                if not any(
+                    p["policyId"] == self.policy and p["revision"] == 1
                     for scope in scopes
-                    for policy in scope["policySnapshots"]
-                    for pair in pair_ids(policy)
-                }
-                for policy in all_items(self.cli, "policy"):
-                    if (policy["policyId"], policy["revision"]) != (self.policy, 1):
-                        referenced.update(pair_ids(policy))
-                active = set(self.cli("gateway", "key", "list")["pairids"])
-                for pair in sorted(self.pairs & active):
-                    if pair in referenced:
-                        print(f"  [INFO] 保留仍被其他资源引用的凭据 {pair}", flush=True)
-                        continue
-                    self.cli("gateway", "key", "remove", pair)
-                remaining = set(self.cli("gateway", "key", "list")["pairids"])
-                require(
-                    not (remaining & (self.pairs - referenced)),
-                    f"Credential retirement incomplete for pair IDs {sorted(self.pairs - referenced)}",
-                )
-        finally:
-            self.policy_cleanup.close()
+                    for p in scope["policySnapshots"]
+                ):
+                    break
+                if attempt == 29:
+                    raise RuntimeError("Automatic Scope teardown incomplete")
+                time.sleep(1)
+            referenced = {
+                pair
+                for scope in scopes
+                for policy in scope["policySnapshots"]
+                for pair in pair_ids(policy)
+            }
+            for policy in all_items(self.cli, "policy"):
+                if (policy["policyId"], policy["revision"]) != (self.policy, 1):
+                    referenced.update(pair_ids(policy))
+            active = set(self.cli("gateway", "key", "list")["pairids"])
+            for pair in sorted(self.pairs & active):
+                if pair in referenced:
+                    print(f"  [INFO] 保留仍被其他资源引用的凭据 {pair}", flush=True)
+                    continue
+                self.cli("gateway", "key", "remove", pair)
+            remaining = set(self.cli("gateway", "key", "list")["pairids"])
+            require(
+                not (remaining & (self.pairs - referenced)),
+                f"Credential retirement incomplete for pair IDs {sorted(self.pairs - referenced)}",
+            )
 
 
 def packets(scope: str) -> int:

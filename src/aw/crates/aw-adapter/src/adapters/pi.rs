@@ -23,6 +23,28 @@ struct Prepared {
 }
 
 impl Adapter for Pi {
+    fn validate_approval_scope(
+        &self,
+        requirements: &[aw_config::requirements::HookRequirement<'_>],
+    ) -> Result<()> {
+        // Native permission must see the original arguments before AW asks.
+        for req in requirements.iter().filter(|req| req.event == "tool.before") {
+            if let Some(ask) = req
+                .steps
+                .iter()
+                .position(|step| step.effects.contains(&"ask"))
+            {
+                if req.steps[..ask]
+                    .iter()
+                    .any(|step| step.effects.contains(&"replace_input"))
+                {
+                    return Err("Pi input replacement must follow approval".into());
+                }
+            }
+        }
+        crate::deployment::require_approval_tool("pi", "bash", requirements)
+    }
+
     fn post_permission(&self, entrypoint: &str) -> bool {
         entrypoint == "sdk"
     }
@@ -121,10 +143,21 @@ impl Adapter for Pi {
         {
             return Err("Pi tool.after requires a result and isError".into());
         }
-        Ok(
-            json!({"name":event,"agent":{"adapter":"pi","binding_id":binding.target,"instance_id":binding.instance_id},
-            "session_id":session,"tool":{"name":tool,"native_name":tool,"call_id":call,"input":native["tool_call"]["input"],"result":native.get("tool_response").cloned().unwrap_or(Value::Null)},"native":native}),
-        )
+        let mut normalized = json!({"name":event,"agent":{"adapter":"pi","binding_id":binding.target,"instance_id":binding.instance_id},
+            "session_id":session,"tool":{"name":tool,"native_name":tool,"call_id":call,"input":native["tool_call"]["input"],"result":native.get("tool_response").cloned().unwrap_or(Value::Null)},"native":native});
+        if let Some(raw) = native.get("raw_input_json") {
+            if event != "tool.before"
+                || tool != "bash"
+                || native["tool_call"]["id"] != call
+                || !binding.cwd.is_absolute()
+                || native["cwd"] != json!(binding.cwd)
+            {
+                return Err("Pi approval does not match the admitted Bash call".into());
+            }
+            normalized["tool"]["raw_input_json"] = raw.clone();
+            normalized["tool"]["cwd"] = json!(binding.cwd);
+        }
+        Ok(normalized)
     }
     fn reply(&self, blocked: bool) -> HookOutput {
         HookOutput {
@@ -149,6 +182,19 @@ pub(crate) fn paired_output(result: &Value) -> bool {
         && block["type"] == "text"
         && block["text"].is_string()
         && block["text"] == result["structuredContent"]["output"]
+}
+
+pub(super) fn validate_approvals(caps: &Capabilities) -> Result<()> {
+    if caps.events.contains_key("permission.request")
+        || caps.events.iter().any(|(event, effects)| {
+            effects.iter().any(|effect| effect == "ask")
+                && (event != "tool.before"
+                    || caps.version != crate::deployment::PI_APPROVAL_VERSION)
+        })
+    {
+        return Err("unsupported Pi approval profile".into());
+    }
+    Ok(())
 }
 
 fn strict_output_release(sdk: &str, core: &str) -> bool {
@@ -302,6 +348,37 @@ pub(crate) fn routes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn approval_binds_the_opt_in_profile_and_original_bash_call() {
+        let profile = crate::deployment::profile("pi-worker-approvals", true).unwrap();
+        let mut caps = profile.capabilities;
+        assert!(caps.post_permission && caps.events["tool.before"].iter().any(|e| e == "ask"));
+        assert!(validate_approvals(&caps).is_ok());
+        caps.version = "worker-hooks/v1".into();
+        assert!(validate_approvals(&caps).is_err());
+
+        let binding = NativeContext {
+            target: "pi".into(),
+            instance_id: "task".into(),
+            cwd: "/work".into(),
+        };
+        let call = "1fc3478f-a4bd-4ab3-9a3e-738542873ada";
+        let raw = r#"{ "command":"pwd" }"#;
+        let input = json!({"event":"tool.before", "session_id":"s", "invocation_id":call,
+            "tool_call":{"id":call,"name":"bash","input":{"command":"pwd"}}, "raw_input_json":raw,"cwd":"/work"});
+        let event = Pi.normalize(&binding, "tool.before", &input).unwrap();
+        assert_eq!(event["tool"]["raw_input_json"], raw);
+        for (pointer, changed) in [
+            ("/cwd", "/other"),
+            ("/tool_call/id", "other"),
+            ("/tool_call/name", "read"),
+        ] {
+            let mut native = input.clone();
+            *native.pointer_mut(pointer).unwrap() = json!(changed);
+            assert!(Pi.normalize(&binding, "tool.before", &native).is_err());
+        }
+    }
 
     #[test]
     fn lifecycle_observes_the_native_turn_reason_without_a_tool() {

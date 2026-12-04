@@ -260,6 +260,47 @@ fn symlink_and_orphaned_sidecars_are_not_treated_as_absent_databases() {
 }
 
 #[test]
+fn explicit_path_rejects_orphaned_sidecars_before_initializing_state() {
+    for sidecars in [
+        &["policy-state.db-wal"][..],
+        &["policy-state.db-shm"][..],
+        &["policy-state.db-wal", "policy-state.db-shm"][..],
+    ] {
+        let (_root, primary, _fallback) = fixture();
+        for name in sidecars {
+            let sidecar = primary.with_file_name(name);
+            std::fs::write(&sidecar, format!("retained {name}")).unwrap();
+            std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let snapshot = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| {
+                    let sidecar = primary.with_file_name(name);
+                    let metadata = std::fs::metadata(&sidecar).unwrap();
+                    (metadata.ino(), std::fs::read(&sidecar).unwrap())
+                })
+                .collect::<Vec<_>>()
+        };
+        let before = snapshot(sidecars);
+        let error = select_policy_database_path(&primary, None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(&primary.with_file_name(sidecars[0]).display().to_string()),
+            "{error}"
+        );
+        assert!(
+            error.contains("SQLite sidecar exists without policy-state.db"),
+            "{error}"
+        );
+        assert!(!primary.exists());
+        assert!(!primary.with_file_name("policy-state.lock").exists());
+        assert_eq!(snapshot(sidecars), before);
+    }
+}
+
+#[test]
 fn corrupt_or_locked_selected_database_never_initializes_the_fallback() {
     for locked in [true, false] {
         let (_root, primary, fallback) = fixture();

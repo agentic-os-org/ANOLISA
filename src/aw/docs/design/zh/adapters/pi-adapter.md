@@ -12,6 +12,10 @@ Pi Adapter 支持公开的 Coding Agent/Core SDK
 安装条件见 Pi 接入指南；其他版本需保留 Agent/AgentSession 与工具生命周期接口。
 原生 Pi CLI 不在这个合同内。
 
+协作式 `pi-worker-approvals` Profile 将 Responses 流式和最终 Bash 参数原文与模型调用、Pi 校验后的参数核对。
+内建工具身份和原生权限检查通过后，才进入共享 Service 审批等待。执行 Scope 在轮询期间
+以及采纳末步启动器参数前复核调用。接入方式见[内建 Bash 单次审批](../../../../../../docs/developer-guide/zh/aw/agents/pi.md#内建-bash-单次审批)。
+
 ## 工厂与生命周期
 
 `spec.agents.<target>.argv` 为 `[node, /absolute/application.mjs, ...arguments]`。

@@ -51,6 +51,7 @@ impl ModelProvider for FakeClient {
         let input: Value = serde_json::from_str(input).unwrap();
         assert_eq!(input.as_object().unwrap().len(), 1);
         assert_eq!(input["task"].as_object().unwrap().len(), 2);
+        assert!(input["task"]["text"].as_str().unwrap().starts_with("[L1] "));
         assert!(input.get("paths").is_none());
         assert!(deadline.saturating_duration_since(Instant::now()) <= INTENT_BUDGET);
         std::thread::sleep(self.delay);
@@ -211,7 +212,15 @@ fn dashscope_exact_file_protection_fixture() {
         ProposalOutcome::Candidate { candidate } => {
             assert_eq!(
                 candidate.policy_text(),
-                serde_json::to_value(candidate).unwrap()["draft"]["policy"]
+                asc_intent::prepare_task_candidate_with_source(
+                    serde_json::to_value(candidate).unwrap()["draft"]["policy"]
+                        .as_str()
+                        .unwrap(),
+                    None,
+                    &input.text,
+                )
+                .unwrap()
+                .text
             );
         }
         ProposalOutcome::NeedsClarification { reasons, .. } => assert!(!reasons.is_empty()),

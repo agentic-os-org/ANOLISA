@@ -21,7 +21,7 @@ from uuid import uuid4
 from aw_sdk._profile_eval import CallFields
 from aw_sdk._profile_patch import Seam
 from aw_sdk._profile_stream import _RequestAsyncStream, _RequestStream
-from aw_sdk._source_helpers import tool_executed, validate_identity
+from aw_sdk._source_helpers import matches_tool, tool_executed, validate_identity
 from aw_sdk._source_mutation import (
     _serialize_input_projection,
     apply_tool_result,
@@ -125,18 +125,6 @@ async def _reject_deferred(value: Any) -> None:
     raise AwError("source_target_call_shape_mismatch")
 
 
-def _matches_tool(selectors: list[str], name: str) -> bool:
-    # Semantic SDK callbacks use the same normalized and native tool name.
-    return any(
-        (
-            selector in ("native:sdk:*", f"native:sdk:{name}")
-            if selector.startswith("native:")
-            else selector in ("*", name)
-        )
-        for selector in selectors
-    )
-
-
 class Invocation:
     """One logical call, with immutable identity and a single tool correlation ID."""
 
@@ -208,7 +196,10 @@ class Invocation:
                     )
 
         self.audit_after = "tool.after" in self.hooks and self.session._observe_after()
-        if "tool.before" not in self.hooks and not self.audit_after:
+        if (
+            not {"tool.before", "permission.request"}.intersection(self.hooks)
+            and not self.audit_after
+        ):
             return
 
         self.tool_name = validate_identity(self._field("tool_name"))
@@ -217,8 +208,8 @@ class Invocation:
                 hook
                 for hook in self.session.task.routes["hooks"]
                 if hook["event"] == "tool.after"
-                and _matches_tool(hook.get("event_tools", ["*"]), self.tool_name)
-                and _matches_tool(hook.get("step_tools", ["*"]), self.tool_name)
+                and matches_tool(hook.get("event_tools", ["*"]), self.tool_name)
+                and matches_tool(hook.get("step_tools", ["*"]), self.tool_name)
             ]
             self.withhold_on_error = any(
                 hook.get("on_error") == "withhold_result" for hook in after
@@ -230,23 +221,43 @@ class Invocation:
         self.call_id = (
             str(uuid4()) if mapped_id is None else validate_identity(mapped_id)
         )
-        if "tool.before" in self.hooks:
+        if {"tool.before", "permission.request"}.intersection(self.hooks):
             self.fields.isolate_input(self.bindings["input"])
         if "input" in self.bindings:
             self.tool_input = self._input()
+        binding = self.bindings.get("input")
+        raw = (self.fields.read(binding, raw=True)
+               if binding and binding.get("codec") == "json_string" else None)
+
+        def verify() -> None:
+            if raw is not None and self.fields.read(binding, raw=True) != raw:
+                raise AwError("source_input_mutated")
+            if _serialize_input_projection(self._input()) != _serialize_input_projection(
+                self.tool_input
+            ):
+                raise AwError("source_input_mutated")
+            if self._field("tool_name") != self.tool_name:
+                raise AwError("source_input_mutated")
+
+        def options(event: str) -> dict:
+            if self.session.task.routes.get("events", {}).get(event, {}).get("approval_timeout_ms"):
+                return {"raw_input_json": raw, "verify_native": verify}
+            return {"raw_input_json": raw} if raw is not None else {}
+
+        if "permission.request" in self.hooks:
+            await self.session.permission_request(
+                self.tool_name, self.tool_input, call_id=self.call_id, session_id=self.session_id,
+                **options("permission.request"),
+            )
+            verify()
         if "tool.before" in self.hooks:
             _, effective, decision = await self.session.before_tool(
-                self.tool_name,
-                self.tool_input,
-                call_id=self.call_id,
-                session_id=self.session_id,
+                self.tool_name, self.tool_input, call_id=self.call_id, session_id=self.session_id,
+                **options("tool.before"),
             )
-            if _serialize_input_projection(
-                self._input()
-            ) != _serialize_input_projection(self.tool_input):
-                raise AwError("source_input_mutated")
+            verify()
             if "updated_input" in decision:
-                self.fields.write_input(self.bindings["input"], effective)
+                self.fields.write_input(self.bindings["input"], effective, decision.get("updated_input_json"))
                 if _serialize_input_projection(
                     self._input()
                 ) != _serialize_input_projection(effective):

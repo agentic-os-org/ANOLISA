@@ -8,7 +8,7 @@ use tokenless_ccr::{InMemoryStore, StashStore, StashWrite};
 use tokenless_compressors::{
     BrowserSnapshotCompressor, BuildLogCompressor, BuildLogMode, BuildLogOperation, HtmlExtractor,
     JsonCompressionConfig, JsonCompressionContext, JsonCompressor, JsonError, JsonOperation,
-    SearchResultsCompressor, TabularCompressor, TabularOperation,
+    SearchResultsCompressor, TabularCompressor, TabularOperation, vcs,
 };
 use tokenless_protocol::{
     AppliedOperation, BYTE_ESTIMATOR_ID, ContentOrigin, ContentType, Disposition, PostToolRequest,
@@ -223,7 +223,7 @@ impl PostToolPipeline {
             // PostTool call as `RuntimeError::Pipeline`.
             let mut stash_errors = 0;
             let rendered = if let Some(store) = attached_store
-                && let Some(view) = super::diff::render(&request.content)
+                && let Some(view) = vcs::diff::render(&request.content)
             {
                 match store.stash(&request.content) {
                     Ok(write) => Some((view, write)),
