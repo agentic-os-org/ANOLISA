@@ -263,11 +263,12 @@ test-claude-code-detect:
 # tests/test_hook_utils_categories.py guards the import of the shared
 # hook_utils: tool_categories.json is read at module import time, so a shape
 # the loader cannot consume -- a JSON null, a non-string "tools" entry, a null
-# "thresholds" mapping, a directory sitting at the JSON path -- used to abort
-# every lifecycle hook importing the module instead of falling back to the
-# built-in safe categories. The suite is stdlib-only: it copies hook_utils.py
-# into a mktemp sandbox beside a generated JSON and imports it in a fresh
-# interpreter, so it needs no build output and finishes in about a second.
+# "thresholds" mapping, a directory sitting at the JSON path, a document
+# nested past the interpreter recursion limit -- used to abort every lifecycle
+# hook importing the module instead of falling back to the built-in safe
+# categories. The suite is stdlib-only: it copies hook_utils.py into a mktemp
+# sandbox beside a generated JSON and imports it in a fresh interpreter, so it
+# needs no build output and finishes in about a second.
 test-integration: test-hook-parity test-claude-code-detect test-stale-helper-cleanup test-hook-scripts \
                   test-qwenwork-hooks test-headroom-pipeline-worker
 	@echo "==> Testing hook integration (Python)..."

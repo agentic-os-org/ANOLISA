@@ -13,7 +13,10 @@ escaped and exited 1 before any hook reached its pass-through handling:
   ``set()``;
 - a ``thresholds`` mapping that is ``null`` -> ``AttributeError`` on ``.get``;
 - any read failure other than FileNotFoundError, for example a directory sitting
-  at the JSON path -> ``IsADirectoryError``.
+  at the JSON path -> ``IsADirectoryError``;
+- a document nested past the interpreter recursion limit -> ``RecursionError``
+  from the decoder, a ``RuntimeError`` rather than the ``ValueError`` the
+  handler enumerated.
 
 Each case copies the real ``hook_utils.py`` into a sandbox directory beside a
 generated ``tool_categories.json`` and imports it in a fresh interpreter, which
@@ -21,9 +24,13 @@ is the only way to exercise import-time behaviour. Unavailable or malformed
 category data must import cleanly, keep the existing stderr diagnostic, and
 expose the built-in safe categories and default thresholds; valid custom tool
 names and threshold overrides must be unchanged. Invalid UTF-8 stays covered as
-the regression control for the decode path that already fell back.
+the regression control for the decode path that already fell back. The
+last-resort branch behind the enumerated handler cannot be reached from a file
+alone, so it is pinned in process against the loader itself.
 """
 
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -50,6 +57,14 @@ SAFE_SKIP_NAMES = ("Read", "Grep", "Glob")
 SAFE_SHELL_NAMES = ("Bash", "Shell")
 
 WARNING_PREFIX = "Warning: Failed to load tool_categories.json:"
+
+# Nesting depth for the decode case that trips the interpreter recursion limit.
+# json.load recurses once per nesting level, and how much nesting a CPython
+# tolerates before raising differs per version -- 3.8 gives up just under its
+# limit, 3.12 only past several times it -- so the depth is derived from the
+# limit instead of hardcoded, with enough slack that the extra frames this
+# suite spends reaching the decoder cannot change the outcome.
+DEEP_NESTING_DEPTH = sys.getrecursionlimit() * 50
 
 # A tool name no configuration in this suite defines, so get_thresholds() takes
 # its Layer 3 branch for it.
@@ -169,6 +184,31 @@ def malformed_cases() -> list:
             "Layer layer_1_skip missing 'tools' field",
         ),
     ]
+
+
+def deep_nesting_payload() -> str:
+    """Return a tool_categories.json nested past the recursion limit."""
+    return (
+        '{"layer_1_skip": '
+        + "[" * DEEP_NESTING_DEPTH
+        + "]" * DEEP_NESTING_DEPTH
+        + "}"
+    )
+
+
+def deep_nesting_warning(payload: str) -> str:
+    """Return the diagnostic *payload* produces on this interpreter.
+
+    Which failure an over-deep document produces is interpreter behaviour, so
+    the expectation is derived the way the loader meets it: a RecursionError
+    out of the decoder, or the shape rejection that follows on an interpreter
+    that manages to decode the nesting at all. Both must end in the fallback.
+    """
+    try:
+        json.loads(payload)
+    except RecursionError:
+        return "maximum recursion depth"
+    return "Layer layer_1_skip must be a dict"
 
 
 class ImportProbe:
@@ -295,6 +335,18 @@ class MalformedCategoryTest(CategoryImportTest):
         sandbox = self.make_sandbox()
         self.write_categories_bytes(sandbox, b'{"layer_1_skip": ')
         self.assert_falls_back(self.import_categories(sandbox), "Expecting value")
+
+    def test_deeply_nested_json_falls_back(self):
+        # json.load's recursive scanner raises RecursionError -- a RuntimeError,
+        # so not one of the ValueError subclasses the handler enumerated -- once
+        # the document is nested past the interpreter recursion limit. It used to
+        # escape the loader and abort the import of every hook sharing it.
+        sandbox = self.make_sandbox()
+        payload = deep_nesting_payload()
+        self.write_categories_bytes(sandbox, payload.encode("utf-8"))
+        self.assert_falls_back(
+            self.import_categories(sandbox), deep_nesting_warning(payload)
+        )
 
 
 class ValidCategoryTest(CategoryImportTest):
@@ -426,6 +478,66 @@ class ValidatorTest(unittest.TestCase):
             self.assertIn(name, safe["layer_2_shell"]["tools"])
         # No thresholds: the module-level readers apply their own defaults.
         self.assertNotIn("thresholds", safe["layer_3_api"])
+
+
+class LoaderContractTest(unittest.TestCase):
+    """The loader itself falls back instead of raising, whatever the failure."""
+
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, str(COMMON_HOOKS))
+        sys.modules.pop("hook_utils", None)
+        import hook_utils
+
+        cls.hook_utils = hook_utils
+
+    @classmethod
+    def tearDownClass(cls):
+        sys.path.pop(0)
+        sys.modules.pop("hook_utils", None)
+
+    def load_with_decode_error(self, error: Exception):
+        """Call the loader with json.load made to raise *error*."""
+
+        class RaisingJson:
+            @staticmethod
+            def load(_handle):
+                raise error
+
+        real_json = self.hook_utils.json
+        self.hook_utils.json = RaisingJson
+        stderr = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(stderr):
+                categories = self.hook_utils._load_tool_categories()
+        finally:
+            self.hook_utils.json = real_json
+        return categories, stderr.getvalue()
+
+    def assert_safe_fallback(self, categories: dict, stderr: str, fragment: str):
+        self.assertEqual(categories, self.hook_utils._safe_tool_categories())
+        self.assertIn(WARNING_PREFIX, stderr)
+        self.assertIn(fragment, stderr)
+
+    def test_recursion_error_from_the_decoder_falls_back(self):
+        # The sandbox case above reaches this through a real over-deep file; this
+        # one pins the class the handler names, so the fallback does not depend
+        # on how much nesting a given interpreter happens to decode.
+        categories, stderr = self.load_with_decode_error(
+            RecursionError("maximum recursion depth exceeded while decoding")
+        )
+        self.assert_safe_fallback(categories, stderr, "maximum recursion depth")
+
+    def test_unforeseen_decode_error_falls_back(self):
+        # The enumerated handler cannot list a failure nobody has met yet, so a
+        # last-resort branch keeps the loader's "must never raise" contract true
+        # and still reports the class it caught.
+        categories, stderr = self.load_with_decode_error(
+            ArithmeticError("unenumerated decoder failure")
+        )
+        self.assert_safe_fallback(
+            categories, stderr, "ArithmeticError: unenumerated decoder failure"
+        )
 
 
 if __name__ == "__main__":
