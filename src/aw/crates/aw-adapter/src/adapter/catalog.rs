@@ -247,6 +247,7 @@ pub(crate) const AGENTSCOPE: Profile = Profile {
     reload_selection: ReloadSelection::None,
     adapter: &super::super::adapters::agentscope::AgentScope,
     events: &[
+        ("compact.before", &["observe"]),
         ("session.start", &["observe"]),
         ("turn.stop", &["observe"]),
         ("input.submit", &["observe", "block"]),

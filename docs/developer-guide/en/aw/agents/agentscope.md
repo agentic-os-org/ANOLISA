@@ -6,6 +6,24 @@ Run source examples from `src/aw`; build AW with the [integration tutorial](../i
 
 ## Start AgentScope SDK
 
+The managed 2.0.6 factory observes `compact.before` when AgentScope selects a
+nonempty history prefix, before summary generation. An empty first split can
+retry with a smaller reserve. Only the selected prefix triggers observation.
+The trigger is `unknown` because the split carries no caller intent. Direct
+`compress_context()` calls omit the turn ID and require selection at launch.
+Inside a reply AW uses the native `reply_id` and the current policy snapshot.
+Both paths apply the private execution lease's redactor before delivery.
+A redaction failure skips delivery. The separate approval factory does not
+expose this Hook.
+
+Set `include_compaction_context: true` on the structured Provider binding to
+receive the selected prefix in `compaction_context.messages` with scope
+`selected`. This excludes the reserved tail and the summary instructions.
+An unencodable selection or one exceeding 4,096 messages or the 256 KiB
+snapshot budget in compact UTF-8 JSON produces metadata alone. AW checks the
+budget again after redaction. If the redacted snapshot exceeds the limit,
+all observers receive only the attempt metadata. Observation cannot veto compaction.
+
 The verified standalone baseline is AgentScope 2.0.6; QwenPaw's verified runtime
 uses AgentScope 2.0.10. Other releases can use the same public factory and middleware
 contract. `argv` selects the SDK environment's Python and a `.py` application or

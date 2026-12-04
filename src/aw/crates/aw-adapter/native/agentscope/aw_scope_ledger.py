@@ -12,6 +12,9 @@ from typing import Any
 from uuid import uuid4
 
 
+COMPACTION_CONTEXT_BYTES = 256 * 1024
+
+
 class CallbackFailure(RuntimeError):
     """A fixed adapter failure code, separate from a native policy denial."""
 
@@ -525,6 +528,14 @@ class AwTaskScope:
         from aw_execution import public_value
 
         payload = public_value(payload)
+        if hook.get("event") == "compact.before" and "compaction_context" in payload:
+            # A lease can expand the selected prefix. Keep the public metadata
+            # deliverable even when the Host would reject the whole event.
+            context = json.dumps(payload["compaction_context"], ensure_ascii=False,
+                                 allow_nan=False, separators=(",", ":"))
+            if len(context.encode("utf-8")) > COMPACTION_CONTEXT_BYTES:
+                payload = payload.copy()
+                del payload["compaction_context"]
         return await self._command(
             "invoke",
             {"scope": self.handle, "native_input": json.dumps(payload)},
