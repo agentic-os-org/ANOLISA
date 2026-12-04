@@ -1,7 +1,7 @@
 //! Maps typed OS requests into schema-checked Cedar request and entity data.
 
 use asc_daemon_protocol::authorization::OsAuthorizationRequest;
-use cedar_policy::{Context, Entities, EntityUid, Request, Schema};
+use cedar_policy::{Context, Entities, EntityId, EntityTypeName, EntityUid, Request, Schema};
 use serde_json::{Value, json};
 
 use crate::PdpError;
@@ -129,9 +129,11 @@ fn query(
 }
 
 fn uid(kind: &str, id: &str) -> Result<EntityUid, PdpError> {
-    let quoted =
-        serde_json::to_string(id).map_err(|error| PdpError::Evaluation(error.to_string()))?;
-    format!("SecCore::{kind}::{quoted}")
+    let type_name: EntityTypeName = format!("SecCore::{kind}")
         .parse()
-        .map_err(|error: cedar_policy::ParseErrors| PdpError::Evaluation(error.to_string()))
+        .map_err(|error: cedar_policy::ParseErrors| PdpError::Evaluation(error.to_string()))?;
+    Ok(EntityUid::from_type_name_and_id(
+        type_name,
+        EntityId::new(id),
+    ))
 }
