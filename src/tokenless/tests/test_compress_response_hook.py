@@ -10,6 +10,7 @@ Validates the PostToolUse hook output contract:
 - Hardened permissions on the cached `claude --version` probe.
 - A `claude --version` probe that cannot answer fails open.
 - A corrupt or incomplete cached probe reads as a miss and is rebuilt.
+- A version string that cannot be a version parses as none, never raises.
 
 Uses subprocess to invoke the hook with a mock tokenless binary,
 avoiding Python version issues with the hook_utils module.
@@ -1171,23 +1172,45 @@ class TestClaudeVersionProbeFailure(unittest.TestCase):
 class TestClaudeVersionCacheCorruption(unittest.TestCase):
     """A corrupt or incomplete cached probe must read as a cache miss.
 
-    `~/.tokenless/.claude-version` is written by a hook process that the host
-    can kill mid-write, so a half record — the cache key with no version after
-    it — is an ordinary deployment state, not an exotic one. Treating that as
-    an answer pins "version unknown" for the lifetime of the claude binary:
-    every later tool call declares no replacement capability and compression
-    stays off until the CLI changes or the user removes the cache by hand.
-    Undecodable bytes are worse still — they raised `UnicodeDecodeError` out of
-    the hook, failing the tool call itself.
+    `~/.tokenless/.claude-version` is written by a hook process the host can
+    kill mid-write, and the file itself can be truncated or scribbled on by
+    anything else sharing that HOME, so a damaged record is an ordinary
+    deployment state rather than an exotic one. Every shape below must fall
+    through to the bounded live probe, and a probe that parses must rebuild
+    the cache:
 
-    Both shapes must instead fall through to the bounded live probe, and a
-    probe that parses must rebuild the cache. A valid hit stays a hit (no
-    probe), and a probe that cannot answer still fails open without pinning a
-    verdict, exactly as `TestClaudeVersionProbeFailure` requires.
+    - a key with no version after it, or a version with no digits — trusting
+      either pins "version unknown" for the lifetime of the claude binary, so
+      every later tool call declares no replacement capability and compression
+      stays off until the CLI changes or the cache is removed by hand;
+    - bytes that are not UTF-8 at all — they raised `UnicodeDecodeError` out
+      of the hook, failing the tool call itself;
+    - a matching key whose *version* bytes are not UTF-8 — lenient decoding
+      keeps the intact prefix, which parses as a plausible but wrong version;
+      below the replacement threshold that is the same pin as above, only
+      silent, because a "hit" never re-probes to correct it;
+    - a matching key whose version is numerically absurd — the integer
+      conversion raised `ValueError` under Python 3.11+'s digit limit, so the
+      hook exited 1 before it could probe or answer.
+
+    A valid hit stays a hit (no probe), and a probe that cannot answer still
+    fails open without pinning a verdict, exactly as
+    `TestClaudeVersionProbeFailure` requires.
     """
 
     # One entry per way a cache write can end up unusable.
-    CORRUPT_CACHE_MODES = ("undecodable", "key-only", "non-version")
+    CORRUPT_CACHE_MODES = (
+        "undecodable",
+        "key-only",
+        "non-version",
+        "key-plus-undecodable-version",
+        "key-plus-oversized-version",
+    )
+
+    # A numeric component past Python 3.11+'s default str→int conversion
+    # limit (4300 digits), so it is unusable whether or not the running
+    # interpreter enforces that limit.
+    OVERSIZED_VERSION = b"2.1." + b"9" * 4301
 
     @classmethod
     def _corrupt_bytes(cls, mode: str, cache_key: str) -> bytes:
@@ -1197,6 +1220,13 @@ class TestClaudeVersionCacheCorruption(unittest.TestCase):
             return f"{cache_key}\n".encode()
         if mode == "non-version":
             return f"{cache_key}\nClaude Code (no version)\n".encode()
+        if mode == "key-plus-undecodable-version":
+            # The key matches, so only the version line is damaged. Decoded
+            # leniently its intact prefix still parses — as 2.1.12, below the
+            # replacement threshold — which reads as a hit and never re-probes.
+            return f"{cache_key}\n".encode() + b"2.1.12\xff"
+        if mode == "key-plus-oversized-version":
+            return f"{cache_key}\n".encode() + cls.OVERSIZED_VERSION
         raise ValueError(f"Unknown mode: {mode}")
 
     @staticmethod
@@ -1305,6 +1335,48 @@ class TestClaudeVersionCacheCorruption(unittest.TestCase):
                                 "a failed probe must not pin a verdict in the cache")
                         finally:
                             shutil.rmtree(isolated_home, ignore_errors=True)
+
+
+@unittest.skipIf(_needs_py39, "hook_utils requires Python 3.9+")
+class TestVersionStringParsing(unittest.TestCase):
+    """`parse_version` answers a tuple or None — it never raises.
+
+    Its callers are hooks on the tool-call critical path with no error channel
+    of their own, and both inputs they hand it — the version cache and
+    `claude --version` stdout — are bytes a host can truncate or corrupt. A
+    numeric component long enough to trip Python 3.11+'s str→int conversion
+    limit used to raise `ValueError` out of the parser, killing the hook
+    instead of reporting "no version"; a component too long to be a version is
+    now just no version, on every interpreter.
+    """
+
+    ABSURD_COMPONENT = "9" * 5000
+
+    def test_version_strings_still_parse(self) -> None:
+        hook_utils = TestBinaryFallbackPaths._hook_utils()
+        for text, expected in (
+            ("2.1.121", (2, 1, 121)),
+            ("2.1.210", (2, 1, 210)),
+            ("Claude Code 2.1.210 (Claude Code)", (2, 1, 210)),
+            ("0.35.0", (0, 35, 0)),
+            ("1.2.3.4", (1, 2, 3)),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(hook_utils.parse_version(text), expected)
+
+    def test_unusable_version_strings_are_none_not_exceptions(self) -> None:
+        hook_utils = TestBinaryFallbackPaths._hook_utils()
+        absurd = self.ABSURD_COMPONENT
+        for text in (
+            "",
+            "no version here",
+            "2.1.",
+            f"2.1.{absurd}",
+            f"{absurd}.0.0",
+            f"2.{absurd}.0",
+        ):
+            with self.subTest(text=text[:24]):
+                self.assertIsNone(hook_utils.parse_version(text))
 
 
 @unittest.skipIf(_needs_py39, "hook_utils requires Python 3.9+")
