@@ -32,8 +32,12 @@ def load_config_workspaces(config_file: Path) -> dict:
                 config = json.load(f)
             agents = config.get("agents", {})
             for agent in agents.get("list", []):
+                if not isinstance(agent, dict):
+                    continue
                 agent_id = agent.get("id", "")
                 workspace = agent.get("workspace", "")
+                if not isinstance(agent_id, str) or not isinstance(workspace, str):
+                    continue
                 if agent_id and workspace:
                     workspaces[agent_id] = workspace
         except Exception as e:
@@ -455,4 +459,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
