@@ -23,14 +23,6 @@ from .aw_submission import SubmissionDenied, check_submission
 from .aw_skill import skill_context
 
 
-def withheld_response(call_id):
-    return ToolResponse(
-        id=call_id, state=ToolResultState.ERROR,
-        content=[TextBlock(text="AW withheld the tool result because output processing failed. "
-                                "Check whether the operation completed before retrying.")],
-    )
-
-
 class ResidentFailure(RuntimeError):
     """Fail closed at the verified native dispatch and delivery boundaries."""
 
@@ -570,6 +562,7 @@ class ResidentMiddleware(MiddlewareBase):
                 return ToolResponse(id=invocation.call.id, state=ToolResultState.DENIED,
                                     content=[TextBlock(text="AW could not check the large input. The tool was not executed.")])
             if event == "tool.after" and self.withhold(invocation.call):
+                from .plugin import withheld_response
                 return withheld_response(invocation.call.id)
             return response
         if event == "tool.after":

@@ -4691,7 +4691,7 @@
           ],
           "timeout_seconds": 180,
           "report": "unittest",
-          "tests": 7
+          "tests": 8
         },
         {
           "name": "app-reload",
@@ -4770,7 +4770,7 @@
           ],
           "timeout_seconds": 180,
           "report": "unittest",
-          "tests": 86
+          "tests": 88
         },
         {
           "name": "resident-service",
@@ -7212,6 +7212,8 @@
                   "long",
                   "replace",
                   "replace-failure",
+                  "replace-report-failure",
+                  "replace-mcp-unmatched",
                   "replace-peer",
                   "replace-code-mode",
                   "replace-apply",
@@ -7333,6 +7335,8 @@
                   "long",
                   "replace",
                   "replace-failure",
+                  "replace-report-failure",
+                  "replace-mcp-unmatched",
                   "replace-peer",
                   "replace-code-mode",
                   "replace-apply",

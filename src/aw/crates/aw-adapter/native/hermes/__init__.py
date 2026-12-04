@@ -11,6 +11,7 @@ import tempfile
 from typing import Any
 
 
+from . import aw_result
 from .aw_gateway_lifecycle import LIFECYCLE_EVENTS, observe_command, payload
 
 EVENTS = {**LIFECYCLE_EVENTS, "tool.before": "pre_tool_call", "tool.after": "post_tool_call"}
@@ -145,7 +146,6 @@ def register(ctx: Any) -> None:
     for event, callback in callbacks:
         ctx.register_hook(event, callback)
     if launch.get("final_result"):
-        from . import aw_result
 
         def final(ids, name, args, result, outcome):
             payload = aw_result.payload(launch["cwd"], ids, name, args, result, outcome)
@@ -216,13 +216,10 @@ def _replacement_callback(launch: dict[str, Any], hook: dict[str, Any]) -> Any:
             completed = subprocess.run(argv, input=json.dumps(payload).encode(),
                 capture_output=True, timeout=hook["timeout"], check=False)
             if completed.returncode != 0:
-                print("AW Hermes result replacement failed; original result retained", file=sys.stderr)
-                return None
-            reply = json.loads(completed.stdout) if completed.stdout.strip() else {}
-            replacement = reply.get("aw_replacement")
-            return replacement if isinstance(replacement, str) else None
+                raise ValueError("AW replacement unavailable")
+            return aw_result.replacement(json.loads(completed.stdout))
         except (OSError, subprocess.TimeoutExpired, ValueError, TypeError):
-            print("AW Hermes result replacement failed; original result retained", file=sys.stderr)
-            return None
+            print("AW Hermes result replacement failed", file=sys.stderr)
+            return aw_result.WITHHELD if aw_result.selects(hook, tool_name) else None
 
     return callback

@@ -55,12 +55,14 @@ class Model:
                 command = "sleep 1.2; printf AW_LONG_DONE"
             if self.mode == "worker-shell-environment":
                 command = 'test -z "${AW_CODEX_WORKER_NONCE+x}${AW_CODEX_CONFIG+x}" && printf ISOLATED'
-            if self.mode == "gateway-provider-failure":
-                command = "printf AW_SCAN_UNAVAILABLE"
+            if self.mode in ("gateway-provider-failure", "recover-after-failure"):
+                command = "printf AW_SCAN_%s UNAVAILABLE"
             if self.mode == "replace-gateway":
                 command = "printf 'left sample-%s sample-%s right\\n' credential pii"
             if self.mode == "replace-parallel":
                 command = "printf AW_SECRET_A"
+        elif self.mode == "recover-after-failure" and self.calls == 1:
+            command = "printf sample-pii"
         elif self.mode == "retry" and self.calls == 1:
             command = "printf CANDIDATE > AW_MUST_NOT_EXIST"
         if self.mode == "replace-apply" and self.calls == 0:
@@ -72,7 +74,7 @@ class Model:
             self.calls += 1
             item = {"type": "function_call", "id": "fc_1", "call_id": "call_1",
                     "namespace": "mcp__fixture", "name": "echo",
-                    "arguments": json.dumps({"value": "ok"})}
+                    "arguments": json.dumps({"value": "large" if self.mode == "replace-mcp-large" else "ok"})}
         elif command is not None:
             self.calls += 1
             item = {"type": "function_call", "id": f"fc_{self.calls}", "call_id": f"call_{self.calls}",

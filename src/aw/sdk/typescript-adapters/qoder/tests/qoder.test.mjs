@@ -85,7 +85,7 @@ test("Provider and native identity failures deny, while lost transport stays neu
   );
 });
 
-test("post-tool Provider failure stops the Query and does not become fallback", async () => {
+test("unhandled post-tool callback errors still request a Query stop", async () => {
   const task = scope(async () => {
     throw Error("sdk_step_failed");
   });

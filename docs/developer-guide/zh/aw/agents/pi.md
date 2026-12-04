@@ -76,7 +76,7 @@ target/debug/aw service stop --config /absolute/aw.pi.yaml
 Tokenless 使用[共享优化示例](https://github.com/agentic-os-org/ANOLISA/blob/main/providers/tokenless/examples/aw.yaml)中的 Pi SDK 目标。
 安全检查位于 `pre_tool` 之前，观察器/自定义 Hook 位于最后 `post_tool` 替换之前。
 重试理由进入模型，建议命令只能通过新工具调用执行。PostTool 替换成功结果的唯一
-文本块并保留 SDK metadata；report 故障保留原结果。原生 Hook 不能提供替换。
+文本块并保留 SDK metadata。即使配置 `report`，替换失败也会返回工具错误，模型可继续当前轮。原生 Hook 不能提供替换。
 AW 每次生成 invocation UUID 配对，原工具 ID 保留于 `native`，提前拒绝时关闭事件。
 精确 callback、身份、取消、容量与可
 复现的 SDK 验收见 [Adapter 合同](https://github.com/agentic-os-org/ANOLISA/blob/main/src/aw/docs/design/zh/adapters/pi-adapter.md)。
@@ -85,8 +85,8 @@ AW 每次生成 invocation UUID 配对，原工具 ID 保留于 `native`，提�
 严格输出检查使用 sec-core `scan_tool_output`，并设置
 `on_error: withhold_result`。两个 Pi 包须为同一正式版，处于 0.84.2–1.5.2 的闭区间。
 后续新版本需重新完成 AW 严格输出验收才能准入。
-配置任一严格 after 路由后，
-目标全部工具的中间更新被抑制，订阅者和模型只收到采用后的最终结果。AW 交付 Provider 实际检查的独立 JSON 快照，
+在提供 `Agent.processEvents` 的版本中，对命中严格检查或替换步骤的工具，AW 抑制中间更新，订阅者和模型只收到最终结果。
+其他工具保留原生流式更新。严格检查交付 Provider 实际检查的独立 JSON 快照，
 其中包含原生 after 回调的生效值及元数据。例如，带条目的原生 `Map` 序列化为 `{}`，
 订阅者收到空对象。工具需要保留具名元数据时，应返回普通 JSON 对象。原生 after 回调若只覆盖 content，Pi 会移除旧的
 结构化输出。扫描故障后，同一会话可以继续处理下一条输入。
@@ -96,9 +96,8 @@ AW 每次生成 invocation UUID 配对，原工具 ID 保留于 `native`，提�
 时，替换成功后也交付这份快照，工具随后修改元数据不会改变订阅者收到的结果。例如，sec-core 的
 `output_mode: mask` 可以只遮盖命令输出中的敏感片段。只有一个文本块的工具
 沿用单字段替换。两处文本不同时，AW 只将文本块标为可替换。如果 sec-core
-在文本块以外仍检出敏感数据，`withhold_result` 会丢弃包含 details 和结构化输出
-在内的整份结果，由 Pi 返回错误消息。使用 `report` 时，AW 会将原结果交给调用方。
-未配置严格路由的目标保留原生流式更新。
+无法安全替换结果，Pi 丢弃包含 details 和结构化输出在内的整份结果，仅向当前调用返回错误。
+纯观察步骤的 `report` 故障保留原生交付。
 
 ## 内建 Bash 单次审批
 

@@ -23,6 +23,45 @@ pub struct Step {
     pub id: String,
     /// Existing report/block failure policy.
     pub on_error: String,
+    /// Result policy for native bridges that must handle local transport failures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_policy: Option<ResultPolicy>,
+}
+
+/// Immutable selectors used when a native result cannot reach the normal Host checks.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResultPolicy {
+    event_tools: Vec<String>,
+    step_tools: Vec<String>,
+    /// Whether a failed check leaves the model without a verified replacement.
+    pub replaces_result: bool,
+}
+
+impl From<&AdmittedStep> for ResultPolicy {
+    fn from(step: &AdmittedStep) -> Self {
+        Self {
+            event_tools: step.event_tools.clone(),
+            step_tools: step.step_tools.clone(),
+            replaces_result: step.execution.replaces_result(),
+        }
+    }
+}
+
+impl ResultPolicy {
+    /// Only a known, unrelated tool can be excluded locally.
+    pub fn selects(&self, adapter: &str, name: &str) -> bool {
+        name.trim().is_empty()
+            || name.len() > 512
+            || (adapter == "hermes" && name == "tool_call")
+            || aw_core::admission::matches_tool_selectors(
+                &self.event_tools,
+                &self.step_tools,
+                Some(adapter),
+                Some(name),
+                Some(name),
+            )
+    }
 }
 
 /// Adapter-selected scheduling for one native event under an immutable policy.
@@ -247,6 +286,15 @@ pub fn plan(document: &Value, target: &str, steps: &[AdmittedStep], event: &str)
                 group
                     .into_iter()
                     .map(|step| Step {
+                        result_policy: steps
+                            .iter()
+                            .find(|admitted| {
+                                matches!(adapter, "hermes" | "qwenpaw")
+                                    && event == "tool.after"
+                                    && admitted.event == event
+                                    && admitted.step_id == step.id
+                            })
+                            .map(ResultPolicy::from),
                         id: step.id,
                         on_error: step.on_error,
                     })

@@ -24,7 +24,7 @@ export async function createSession({ sdk }) {
 export async function run(session) {
   const context = {
     toolCall: { id: "call-1", name: "test" },
-    args: { command: "fixture" },
+    args: { ...(process.env.LARGE_TOOL_INPUT && { padding: "x".repeat(600000) }), command: "fixture" },
     result: { content: [{ type: "text", text: "original" }], details: {} },
     isError: false,
   };
@@ -33,6 +33,12 @@ export async function run(session) {
   if (!denied?.block) {
     writeFileSync(join(process.env.FAKE_ROOT, "side-effect"), "yes");
     result = await session.agent.afterToolCall(context);
+  }
+  if (process.env.WAIT_FOR_SHADOW) {
+    const { statSync } = await import("node:fs");
+    const deadline = Date.now() + 5000;
+    while (!statSync(process.env.WAIT_FOR_SHADOW, { throwIfNoEntry: false })?.size && Date.now() < deadline)
+      await new Promise(resolve => setTimeout(resolve, 10));
   }
   console.log(JSON.stringify({ denied: denied?.block === true, result, expected: nativeResult }));
 }

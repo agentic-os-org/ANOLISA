@@ -237,8 +237,18 @@ fn native_replacement_returns_feedback_to_codex() {
             json!({"continue":false,"reason":"AW_REDACTED_RESULT"}),
             None,
         ),
-        ("report", "replace-mcp-failure", json!({}), Some("report")),
-        ("report", "replace-failure", json!({}), Some("report")),
+        (
+            "report",
+            "replace-mcp-failure",
+            json!({"continue":false,"reason":"AW result withheld"}),
+            Some("report"),
+        ),
+        (
+            "report",
+            "replace-failure",
+            json!({"continue":false,"reason":"AW result withheld"}),
+            Some("report"),
+        ),
         ("report", "replace-media", json!({}), None),
     ] {
         let f = Fixture::new();

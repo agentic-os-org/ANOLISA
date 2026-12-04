@@ -126,6 +126,12 @@ print(json.dumps(reply))
                         blocked(&adapter, &output),
                         "{adapter}/{verdict}/{step}: {output:?}"
                     );
+                    if matches!(adapter.as_str(), "pi" | "deepseek-harness") && verdict == "deny" {
+                        assert!(
+                            output.status.success(),
+                            "an explicit denial must retain its directive"
+                        );
+                    }
                     assert!(!text.contains("rewritten"));
                     break;
                 } else if verdict == "allow" {

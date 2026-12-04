@@ -17,6 +17,7 @@ export interface Hook {
   post_permission?: boolean;
   event_tools?: string[];
   step_tools?: string[];
+  shadow?: { event_tools: string[]; step_tools: string[]; only: boolean };
   replace_result?: boolean;
   skill_check?: boolean;
 }

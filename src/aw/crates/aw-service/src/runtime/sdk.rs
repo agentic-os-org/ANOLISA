@@ -230,31 +230,20 @@ impl Runtime {
                 value["kind"] == "native" && value.get("input_replacement").is_none()
             });
             let result = invoked.and_then(|value| {
-                // The audited observer fault must not skip a later approval or result check.
-                if report_observer
-                    && value["failure_action"] == "report"
-                    && aw_adapter::callback::recoverable_provider_fault(&value)
-                {
-                    diagnostics.extend_from_slice(b"AW observer failed; see the instance audit\n");
-                    return Ok(adapter.reply(false));
-                }
-                let withheld = aw_adapter::callback::unprojected_result(
-                    &adapter_id,
-                    &on_error,
-                    replacement_step.as_deref() == Some(step),
+                aw_adapter::callback::StepDelivery {
+                    on_error: &on_error,
+                    replaces_result: replacement_step.as_deref() == Some(step),
                     has_projection,
-                    &value,
-                );
-                aw_adapter::callback::response(
+                    report_observer,
+                }
+                .reply(
                     adapter,
-                    event,
-                    &on_error,
-                    value,
                     &adapter_id,
+                    event,
                     &native,
+                    value,
                     &mut diagnostics,
                 )
-                .map(|output| withheld.unwrap_or(output))
                 .map_err(|error| match error {
                     aw_adapter::Error::ProviderCheckFailed => rejected("sdk_provider_check_failed"),
                     _ => rejected("sdk_step_failed"),

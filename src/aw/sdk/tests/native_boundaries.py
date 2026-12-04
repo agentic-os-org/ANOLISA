@@ -9,6 +9,39 @@ from pathlib import Path
 from native_app_config import ready, request
 
 
+def verify_replacement_failure(root: Path, port: int, payload: dict) -> None:
+    """An executed tool gets a safe error, then the same turn can continue."""
+    marker = root / "work/count"
+    source = root / "work/raw.txt"
+    (root / "tool-call-id.txt").write_text("failed-replacement")
+    (root / "tool-call.json").write_text(json.dumps({
+        "name": "execute_shell_command",
+        "arguments": {"command": f"echo once >> {marker} && cat {source}", "timeout": 5},
+    }))
+    followup = root / "followup-tool.json"
+    followup.write_text(json.dumps({"name": "read_file", "arguments": {"file_path": str(marker)}}))
+    history = root / "model-requests.jsonl"
+    offset = history.stat().st_size
+    failure = root / "fail"
+    failure.touch()
+    try:
+        events = request(port, "console/chat", {**payload, "session_id": "failed-replacement"})
+    finally:
+        failure.unlink()
+        followup.unlink()
+    assert marker.read_text().splitlines() == ["once"]
+    context = history.read_bytes()[offset:]
+    assert b"SYNTHETIC_RAW_SECRET" not in events + context
+    _, retry, last = [json.loads(line)["tool_results"] for line in context.splitlines()]
+    assert "AW withheld the tool result" in str(retry[0]["content"])
+    assert "once" in str(last[-1]["content"])
+    frames = [json.loads(line[6:]) for line in events.splitlines() if line.startswith(b"data: {")]
+    final, = [f for f in frames if f.get("object") == "response" and f.get("status") == "completed"]
+    assert final["output"][-1]["content"][0]["text"] == "AW acceptance complete."
+    states = [m["content"][0]["data"]["state"] for m in final["output"] if m["type"] == "plugin_call_output"]
+    assert states == ["error", "success"]
+
+
 def verify_native_attachment(root: Path, port: int, payload: dict) -> None:
     source = root / "report.zip"
     with ZipFile(source, "w") as archive:

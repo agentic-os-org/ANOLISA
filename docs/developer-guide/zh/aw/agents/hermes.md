@@ -43,7 +43,7 @@ Gateway 在认领已准入轮次时建立绑定，原生执行返回后释放，
 对于 `0.23.1`，连接或升级插件后重启已运行的 Gateway；Gateway 未确认 AW 会话绑定时，
 CLI 会拒绝提交轮次。`transform_tool_result` 在模型收到工具结果前执行替换。
 Gateway 确认绑定前会检查原生 Hook 注册表中的七个桥接回调，覆盖工具、上下文压缩与会话生命周期。空策略也执行此检查。
-固定的 0.23.1 修订支持在 `tool.after` 配置 `on_error: withhold_result`。AW 在 Hermes 写入工具历史前检查最终结果，严格检查失败时模型只会收到 `AW result withheld`。 应用自行启动 API 时可按 PID 挂接，见[Hermes SDK 挂接](../deployment/python-sdk.md#hermes-gateway-工作进程)。
+在固定的 0.23.1 修订上，SDK 和严格 `tool.after` 路由在 Hermes 写入工具历史前检查最终结果，普通 CLI 替换沿用原生结果转换。命中替换步骤后，如果检查失败，`report` 和 `withhold_result` 都向模型返回 `AW result withheld`。工具已经执行，模型可以继续本轮。应用自行启动 API 时可按 PID 挂接，见[Hermes SDK 挂接](../deployment/python-sdk.md#hermes-gateway-工作进程)。
 
 ## 观察 Gateway 会话
 
