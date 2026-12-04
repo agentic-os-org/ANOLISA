@@ -172,6 +172,10 @@ def _skill_roots(cwd: str) -> list[Path]:
     - Repo level: every .agents/skills/ from project root down to cwd
     - User level: $CODEX_HOME/skills/ and $HOME/.agents/skills/
     - System level: /etc/codex/skills/
+
+    ANOLISA data roots (/usr/share/anolisa/skills, /usr/local/share/anolisa/skills,
+    $XDG_DATA_HOME/anolisa/skills) are intentionally absent: Codex never loads
+    skills from them, so a $skill-name mention can never resolve there.
     """
     cwd_path = Path(cwd).resolve()
     project_root = _find_project_root(cwd_path)
