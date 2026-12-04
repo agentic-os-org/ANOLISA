@@ -72,9 +72,17 @@ export function valueToText(value: unknown): string {
     return value;
   }
   try {
-    return JSON.stringify(value);
+    const serialized = JSON.stringify(value);
+    if (typeof serialized === "string") {
+      return serialized;
+    }
   } catch {
+    // Fall through to safe string coercion below.
+  }
+  try {
     return String(value);
+  } catch {
+    return "";
   }
 }
 
