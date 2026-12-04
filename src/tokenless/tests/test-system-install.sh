@@ -274,6 +274,50 @@ for target in install-core uninstall; do
     done
 done
 
+# Unmanaged stale symlinks for both rtk and toon must be retired symmetrically
+# across non-namespaced (AWPRJ=""), custom LIBEXECDIR, and orphaned user-lib layouts.
+for target in install-core uninstall; do
+    plain="$TMP/stale-plain-toon-$target"
+    mkdir -p "$plain/usr/local/bin" "$plain/usr/local/libexec/tokenless"
+    printf 'stale toon\n' > "$plain/usr/local/libexec/tokenless/toon"
+    ln -s /usr/local/libexec/tokenless/toon "$plain/usr/local/bin/toon"
+    env -u PREFIX make -s -C "$SOURCE" "$target" \
+        BIN_DIR="$TMP/bin" DESTDIR="$plain" INSTALL_PROFILE=system PREFIX=/usr/local AWPRJ=
+    test ! -L "$plain/usr/local/bin/toon"
+    test ! -e "$plain/usr/local/libexec/tokenless"
+
+    custom="$TMP/stale-custom-toon-$target"
+    mkdir -p "$custom/opt/bin" "$custom/opt/custom-helpers"
+    printf 'stale toon\n' > "$custom/opt/custom-helpers/toon"
+    ln -s /opt/custom-helpers/toon "$custom/opt/bin/toon"
+    ln -s /opt/foreign/rtk "$custom/opt/bin/rtk"
+    env -u AWPRJ -u PREFIX make -s -C "$SOURCE" "$target" \
+        BIN_DIR="$TMP/bin" DESTDIR="$custom" INSTALL_PROFILE=system PREFIX=/opt \
+        BINDIR=/opt/bin LIBEXECDIR=/opt/custom-helpers
+    test ! -L "$custom/opt/bin/toon"
+    test ! -e "$custom/opt/custom-helpers/toon"
+    test "$(readlink "$custom/opt/bin/rtk")" = "/opt/foreign/rtk"
+
+    foreign_toon="$TMP/foreign-toon-$target"
+    mkdir -p "$foreign_toon/opt/bin"
+    ln -s /opt/foreign/toon "$foreign_toon/opt/bin/toon"
+    env -u AWPRJ -u PREFIX make -s -C "$SOURCE" "$target" \
+        BIN_DIR="$TMP/bin" DESTDIR="$foreign_toon" INSTALL_PROFILE=system PREFIX=/opt \
+        BINDIR=/opt/bin LIBEXECDIR=/opt/custom-helpers
+    test "$(readlink "$foreign_toon/opt/bin/toon")" = "/opt/foreign/toon"
+
+    orphan="$TMP/orphan-user-rtk-$target"
+    orphan_bin="$orphan$user_prefix/bin"
+    orphan_helpers="$orphan$user_prefix/lib/anolisa/libexec/tokenless"
+    mkdir -p "$orphan_bin" "$orphan_helpers"
+    ln -s "../lib/anolisa/libexec/tokenless/rtk" "$orphan_bin/rtk"
+    ln -s "../lib/anolisa/libexec/tokenless/toon" "$orphan_bin/toon"
+    env -u AWPRJ -u PREFIX make -s -C "$SOURCE" "$target" \
+        BIN_DIR="$TMP/bin" DESTDIR="$orphan" INSTALL_PROFILE=user HOME="$TMP/user-home"
+    test ! -L "$orphan_bin/rtk"
+    test ! -L "$orphan_bin/toon"
+done
+
 # A link that escapes DESTDIR must not use a component record outside the stage.
 outside="$TMP/outside-stage"
 mkdir -p "$outside/libexec/anolisa/tokenless" "$outside/share/anolisa/components/tokenless"
