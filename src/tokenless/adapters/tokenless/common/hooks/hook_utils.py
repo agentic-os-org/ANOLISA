@@ -190,11 +190,12 @@ def _validate_tool_categories(data: object) -> dict:
 def _load_tool_categories() -> dict:
     """Load tool categories from the unified JSON file, validating its shapes.
 
-    Anything unusable -- an unreadable path, malformed JSON, or a shape this
-    module cannot consume -- falls back to the built-in safe categories. The
-    loader runs while a host agent imports a lifecycle hook, so it must never
-    raise: an escaping exception aborts every hook that shares this module
-    rather than one malformed request.
+    Anything unusable -- an unreadable path, malformed JSON, nesting deeper than
+    the interpreter recursion limit, or a shape this module cannot consume --
+    falls back to the built-in safe categories. The loader runs while a host
+    agent imports a lifecycle hook, so it must never raise: an escaping
+    exception aborts every hook that shares this module rather than one
+    malformed request.
     """
     try:
         # The encoding is pinned so the JSON's non-ASCII prose decodes the same
@@ -203,12 +204,25 @@ def _load_tool_categories() -> dict:
         with open(_TOOL_CATEGORIES_PATH, "r", encoding="utf-8") as f:
             data = json.load(f)
         return _validate_tool_categories(data)
-    except (OSError, ValueError, TypeError, AttributeError) as e:
+    except (OSError, ValueError, TypeError, AttributeError, RecursionError) as e:
         # OSError covers every read failure (missing file, a directory sitting
         # at the path, permissions), ValueError covers malformed JSON, invalid
         # UTF-8 and the rejected shapes above; TypeError and AttributeError stay
         # in the net for shapes the validator does not yet describe.
+        # RecursionError is what json.load's recursive scanner raises once the
+        # nesting depth passes the interpreter recursion limit. It subclasses
+        # RuntimeError, so it is not a ValueError and has to be named here.
         print(f"Warning: Failed to load tool_categories.json: {e}", file=sys.stderr)
+        return _safe_tool_categories()
+    except Exception as e:
+        # Last-resort net for the contract above: an unforeseen failure while
+        # reading this one file degrades compression instead of aborting every
+        # hook that imports this module. The class name joins the diagnostic
+        # because str() alone is empty for some exceptions.
+        print(
+            f"Warning: Failed to load tool_categories.json: {type(e).__name__}: {e}",
+            file=sys.stderr,
+        )
         return _safe_tool_categories()
 
 
