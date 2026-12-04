@@ -25,6 +25,7 @@ SCRIPTS_DIR = (
 SETUP_SH = SCRIPTS_DIR / "setup.sh"
 VERIFY_ENV_SH = SCRIPTS_DIR / "verify-env.sh"
 INSTALL_DEPS_SH = SCRIPTS_DIR / "install-deps.sh"
+CHECK_ENV_SH = SCRIPTS_DIR / "check-env.sh"
 
 KERNEL_VER = "6.6.102-5.3.1.alnx4.x86_64"
 REAL_TOOLS = ("grep", "cut", "head", "readlink", "ls", "wc", "mktemp", "cat", "rm")
@@ -223,6 +224,25 @@ class TestKernelDevBuildDirSymlink(unittest.TestCase):
 
         self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
         self.assertIn("Kernel build directory verified", proc.stdout)
+
+    def test_check_env_fails_on_dangling_build_symlink(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bindir = _prepare_root(root, "dangling")
+            proc = _run_redirected(CHECK_ENV_SH, root, bindir, self.bash)
+
+        self.assertNotEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+        self.assertNotIn("All dependencies are installed", proc.stdout)
+        self.assertIn("broken symlink", proc.stdout.lower())
+
+    def test_check_env_passes_on_valid_build_symlink(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bindir = _prepare_root(root, "valid_symlink")
+            proc = _run_redirected(CHECK_ENV_SH, root, bindir, self.bash)
+
+        self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+        self.assertIn("All dependencies are installed", proc.stdout)
 
 
 if __name__ == "__main__":
