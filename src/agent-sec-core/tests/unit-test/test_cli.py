@@ -604,6 +604,8 @@ def test_events_summary_forwards_session_and_run_filters():
     assert result.output == "No security events recorded.\n\n"
     assert reader.query.call_args.kwargs["session_id"] == "session-abc"
     assert reader.query.call_args.kwargs["run_id"] == "run-abc"
+    assert reader.query.call_count == 1
+    assert reader.query.call_args.kwargs["limit"] is None
 
 
 @pytest.mark.parametrize(

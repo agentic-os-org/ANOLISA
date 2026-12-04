@@ -602,8 +602,7 @@ def events(
             run_id=run_id,
             since=resolved_since,
             until=resolved_until,
-            limit=10000,
-            offset=0,
+            limit=None,
         )
         time_label = (
             f"last {_format_summary_hours(summary_hours)} hours"

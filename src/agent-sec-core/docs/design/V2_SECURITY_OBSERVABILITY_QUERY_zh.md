@@ -74,7 +74,8 @@ fixtures 同步改为完整集聚合。此兼容性变更记录见对应 PR 的�
 `--offset` 的聚合结果会变化，默认 offset 0 与普通列表分页不变。
 
 `--summary` 与 `sec.summary` 不是同一输出：前者保留 V1 安全态势文本，后者是 dashboard
-聚合数据。V1 文本摘要最多读取 10,000 条；迁移先保留此上限，不宣称它是无限量全库分析。
+聚合数据。V1 文本摘要扫描所有匹配记录，跳过无法解码的记录，并将可解码事件保留在内存中以生成摘要。
+V2 的文本摘要仍最多读取 10,000 条匹配事件。
 Report 统计 LLM 次数、请求/响应字节数、工具次数，以及按 category/result 的安全事件数量；
 不得将 result 的 succeeded/failed 改称检测 verdict 的 pass/deny。
 Report/review 只能在 daemon 已授权的结果上聚合或展示；完整报告必须遍历所需分页，

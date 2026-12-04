@@ -54,10 +54,10 @@ class SqliteEventReader:
         since: str | None = None,
         until: str | None = None,
         verdict: str | None = None,
-        limit: int = 1000,
+        limit: int | None = 1000,
         offset: int = 0,
     ) -> list[SecurityEvent]:
-        """Query security events with optional filters."""
+        """Query security events with optional filters and no cap when limit is None."""
         return self._repository.query(
             event_type=event_type,
             category=category,
