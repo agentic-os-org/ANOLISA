@@ -39,6 +39,7 @@
         "required": ["before", "after"],
         "properties": {
           "input.submit": { "$ref": "#/properties/hooks/properties/before" },
+          "compact.before": { "$ref": "#/$defs/lifecycle" },
           "session.start": { "$ref": "#/$defs/lifecycle" },
           "turn.stop": { "$ref": "#/$defs/lifecycle" },
           "session.end": { "$ref": "#/$defs/lifecycle" },

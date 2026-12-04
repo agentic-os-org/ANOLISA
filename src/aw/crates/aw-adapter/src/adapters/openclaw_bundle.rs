@@ -1,4 +1,4 @@
-//! Exact published OpenClaw modules required by the final result checkpoints.
+//! Exact published OpenClaw modules required by the native checkpoints.
 
 use crate::read_file;
 use serde_json::Value;
@@ -207,4 +207,35 @@ pub(super) fn verified_bundle(command: &aw_exec::CommandSpec, version: &str) -> 
         }
     }
     true
+}
+
+/// Only the published direct coordinator and client selection pair share this boundary.
+pub(super) fn verified_compaction(command: &aw_exec::CommandSpec) -> bool {
+    let Some(root) = command
+        .args
+        .first()
+        .and_then(|entry| Path::new(entry).parent())
+    else {
+        return false;
+    };
+    let Ok(root) = root.canonicalize() else {
+        return false;
+    };
+    [
+        (
+            "compact-lmmQAHsq.mjs",
+            "ea05e2d13ba20eb901da20ff5157ef78eed778b94df63b721fdda352752520bc",
+        ),
+        (
+            "resource-loader-v8341X6T.mjs",
+            "6c560f0d721601c1fe84f297f26f23e82e0bc6d29c5da05126a75b2b92719083",
+        ),
+    ]
+    .into_iter()
+    .all(|(module, digest)| {
+        let path = root.join("dist").join(module);
+        path.canonicalize().ok().as_deref() == Some(path.as_path())
+            && read_file(&path, 1024 * 1024)
+                .is_ok_and(|bytes| format!("{:x}", Sha256::digest(bytes)) == digest)
+    })
 }

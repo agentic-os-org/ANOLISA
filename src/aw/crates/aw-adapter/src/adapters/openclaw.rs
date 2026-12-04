@@ -7,7 +7,7 @@ use super::super::{
     },
     read_file, Exit, Result,
 };
-use super::openclaw_bundle::verified_bundle;
+use super::openclaw_bundle::{verified_bundle, verified_compaction};
 use aw_core::admission::{AdapterCapabilities as Capabilities, AdmittedStep};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -133,6 +133,7 @@ impl Adapter for OpenClaw {
         }
         if crate::callback::lifecycle(name) {
             let hook = match name {
+                "compact.before" => "session_before_compact",
                 "session.start" => "session_start",
                 "turn.stop" => "before_agent_finalize",
                 _ => "session_end",
@@ -247,8 +248,13 @@ impl PreparedLaunch for Prepared {
                 capabilities.events.remove(name);
             }
         }
-        if !self.bundle_verified || self.version != "2026.9.6" || self.input.options.reloadable {
+        let fixed_gateway =
+            self.bundle_verified && self.version == "2026.9.6" && !self.input.options.reloadable;
+        if !fixed_gateway {
             capabilities.events.remove("input.submit");
+        }
+        if !fixed_gateway || !verified_compaction(&self.input.command) {
+            capabilities.events.remove("compact.before");
         }
         if self.bundle_verified
             && !self.input.options.reloadable
@@ -302,6 +308,7 @@ impl PreparedLaunch for Prepared {
         let mut hooks = json!({"before":[],"after":[]});
         let mut events = BTreeMap::new();
         for name in [
+            "compact.before",
             "session.start",
             "input.submit",
             "tool.before",
@@ -409,18 +416,30 @@ impl PreparedLaunch for Prepared {
             .environment
             .insert("NODE_DISABLE_COMPILE_CACHE".into(), "1".into());
         let provider_environment = command.environment.clone();
-        if events.contains_key("security.violation") {
+        if events.contains_key("security.violation") || events.contains_key("compact.before") {
             fs::create_dir_all(context.files.directory().join("shared/js-runtime"))?;
             context.files.write(
                 "shared/js-runtime/module-patch.mjs",
                 include_bytes!("../../native/shared/js-runtime/module-patch.mjs"),
             )?;
+            if events.contains_key("security.violation") {
+                context.files.write(
+                    "openclaw-plugin/final-preload.mjs",
+                    include_bytes!("../../native/openclaw/final-preload.mjs"),
+                )?;
+            }
+            if events.contains_key("compact.before") {
+                context.files.write(
+                    "openclaw-plugin/compact-preload.mjs",
+                    include_bytes!("../../native/openclaw/compact-preload.mjs"),
+                )?;
+            }
             let preload = context.files.write(
-                "openclaw-plugin/final-preload.mjs",
-                include_bytes!("../../native/openclaw/final-preload.mjs"),
+                "openclaw-plugin/bootstrap.mjs",
+                include_bytes!("../../native/openclaw/bootstrap.mjs"),
             )?;
             let url = reqwest::Url::from_file_path(preload)
-                .map_err(|_| "OpenClaw final preload path is not a file URL")?;
+                .map_err(|_| "OpenClaw preload path is not a file URL")?;
             let mut options = command
                 .environment
                 .get(OsStr::new("NODE_OPTIONS"))

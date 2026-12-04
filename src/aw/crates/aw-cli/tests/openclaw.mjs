@@ -9,7 +9,7 @@ const plugin = { register: (api, getRunner) => register(api, result => structure
 
 const binary = fileURLToPath(new URL('./fixtures/openclaw/client.mjs', import.meta.url));
 
-function setup(t, before = [], after = [], middleware = true, final = [], submissions = [], getRunner) {
+function setup(t, before = [], after = [], middleware = true, final = [], submissions = [], getRunner, compactions = []) {
   globalThis[Symbol.for('aw.openclaw.streamPatched')] = true;
   const root = mkdtempSync(join(tmpdir(), 'aw-openclaw-plugin-'));
   t.after(() => rmSync(root, { recursive: true }));
@@ -22,7 +22,7 @@ function setup(t, before = [], after = [], middleware = true, final = [], submis
     pluginConfig: {
       binary, binding: root, ready: { path: join(root, 'ready.json'), token: 'test-token' },
       hooks: { before: before.map(entry), after: after.map(entry), final: final.map(entry),
-        'input.submit': submissions.map(entry) },
+        'compact.before': compactions.map(entry), 'input.submit': submissions.map(entry) },
     },
     registerAgentToolResultMiddleware: middleware ? callback => middlewares.push(callback) : undefined,
     on: (name, callback, options) => callbacks.push({ name, callback, options }),
@@ -33,6 +33,53 @@ function setup(t, before = [], after = [], middleware = true, final = [], submis
   return { root, api, warnings, callbacks, middlewares, rows: () => readFileSync(join(root, 'calls.jsonl'), 'utf8')
     .trim().split('\n').map(line => JSON.parse(line)) };
 }
+
+test('only nonempty direct-client selections report once across fallback sessions', async t => {
+  const f = setup(t, [], [], true, [], [], undefined, ['block', 'next']);
+  assert(!f.callbacks.some(row => row.name === 'before_compaction'));
+  const observer = globalThis[Symbol.for('aw.openclaw.compact')];
+  const first = {};
+  const request = {};
+  const history = { messagesToSummarize: [{ role: 'user', content: 'private' }] };
+  await observer.selected({}, history);
+  observer.bindClient(first, request, '', 'manual');
+  await observer.selected(first, history);
+  observer.bindClient(first, request, 'session', 'overflow', 'native-turn');
+  await observer.selected(first, { messagesToSummarize: [], turnPrefixMessages: [] });
+  assert.equal(existsSync(join(f.root, 'calls.jsonl')), false);
+  await observer.selected(first, history);
+  const retry = {};
+  observer.bindClient(retry, request, 'session', 'overflow', 'native-turn');
+  await observer.selected(retry, history);
+  const cases = [
+    ['manual', 'outside-turn', 'manual'],
+    ['budget', undefined, 'automatic'],
+    ['budget', '   ', 'automatic'],
+    ['timeout_recovery', 'native-turn', 'automatic', 'native-turn'],
+    ['unrecognized', 'unconfirmed', 'unknown'],
+  ];
+  for (const [trigger, runId] of cases) {
+    observer.bindClient(retry, {}, 'session', trigger, runId);
+    await observer.selected(retry, { turnPrefixMessages: history.messagesToSummarize });
+  }
+  const rows = f.rows().filter(row => row.phase === 'start');
+  const expected = [['automatic', 'native-turn'], ...cases.map(([, , trigger, turn]) => [trigger, turn])];
+  const ids = new Set();
+  assert.equal(rows.length, 2 * expected.length);
+  for (const [index, [trigger, turn]] of expected.entries()) {
+    const pair = rows.slice(index * 2, index * 2 + 2);
+    assert.deepEqual(pair.map(row => row.step), ['block', 'next']);
+    const id = pair[0].received.compaction.id;
+    assert.ok(id);
+    ids.add(id);
+    for (const { event, received } of pair) {
+      assert.equal(event, 'compact.before');
+      assert.deepEqual(received, { hook: 'session_before_compact', session_id: 'session',
+        compaction: { id, trigger }, ...(turn ? { turn_id: turn } : {}) });
+    }
+  }
+  assert.equal(ids.size, expected.length);
+});
 
 test('input decisions stop at the first block and forward only the prompt and its identities', async t => {
   const f = setup(t, [], [], true, [], ['first', 'block', 'unreached']);

@@ -1743,6 +1743,11 @@
             "final-replacement"
           ]
         },
+        "compact.before": {
+          "observe": [
+            "openclaw-lifecycle-hooks"
+          ]
+        },
         "session.start": {
           "observe": [
             "openclaw-lifecycle-hooks"

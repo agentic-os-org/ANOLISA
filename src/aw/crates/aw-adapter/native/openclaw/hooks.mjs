@@ -20,7 +20,8 @@ const lifecycleHooks = {
 
 function invokeEvent(api, handler, phase, event, context, completion, signal, close = false) {
   const config = api.pluginConfig;
-  const envelopeHook = phase === 'input.submit' ? 'before_agent_run' : lifecycleHooks[phase];
+  const envelopeHook = phase === 'compact.before' ? 'session_before_compact'
+    : phase === 'input.submit' ? 'before_agent_run' : lifecycleHooks[phase];
   const awEvent = envelopeHook ? phase : phase === 'final' ? 'security.violation' : `tool.${phase}`;
   let input;
   try {
@@ -501,13 +502,51 @@ export function register(api, sanitizeToolResult, getRunner) {
     api.on('gateway_stop', () => decisions.clear());
     count += submissions.length;
   }
+  const compactions = config.hooks['compact.before'] ?? [];
+  if (compactions.length) {
+    // The direct coordinator allocates one prepared runtime per request.
+    // Thinking retries create new sessions and model fallbacks copy params,
+    // but both retain this same owner. Never group by a session or run ID.
+    const clients = new WeakMap();
+    const observed = new WeakSet();
+    const key = Symbol.for('aw.openclaw.compact');
+    const observer = {
+      bindClient(session, owner, sessionId, trigger, runId) {
+        if (!owner || typeof owner !== 'object' || typeof sessionId !== 'string' || !sessionId.trim()) return;
+        clients.set(session, { owner, sessionId, trigger, runId });
+      },
+      async selected(session, preparation) {
+        const client = clients.get(session);
+        if (!client || observed.has(client.owner)) return;
+        const { messagesToSummarize, turnPrefixMessages } = preparation;
+        if (!messagesToSummarize?.length && !turnPrefixMessages?.length) return;
+        observed.add(client.owner);
+        const trigger = client.trigger === 'manual' ? 'manual'
+          : ['budget', 'overflow', 'timeout_recovery'].includes(client.trigger) ? 'automatic' : 'unknown';
+        const report = { session_id: client.sessionId, compaction: { id: randomUUID(), trigger } };
+        if (trigger === 'automatic' && typeof client.runId === 'string' && client.runId.trim())
+          report.turn_id = client.runId;
+        for (const handler of compactions) {
+          try { await invokeEvent(api, handler, 'compact.before', report); }
+          catch (error) { failure(api, handler, 'compact.before', error); }
+        }
+      },
+    };
+    globalThis[key] = observer;
+    api.on('gateway_stop', () => {
+      if (globalThis[key] === observer) delete globalThis[key];
+    });
+    count += compactions.length;
+  }
   for (const [event, native] of Object.entries(lifecycleHooks)) {
     const handlers = config.hooks[event];
     if (!handlers?.length) continue;
     api.on(native, async (payload, context) => {
       const sessionId = payload.sessionId ?? context.sessionId;
       if (typeof sessionId !== 'string' || !sessionId ||
-          (payload.sessionId && context.sessionId && payload.sessionId !== context.sessionId)) return;
+          (payload.sessionId && context.sessionId && payload.sessionId !== context.sessionId)) {
+        return;
+      }
       const report = { session_id: sessionId };
       if (event === 'turn.stop') {
         const turn = payload.turnId ?? payload.runId ?? context.runId;
