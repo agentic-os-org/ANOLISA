@@ -6,9 +6,9 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use tokenless_ccr::{InMemoryStore, StashStore, StashWrite};
 use tokenless_compressors::{
-    BrowserSnapshotCompressor, BuildLogCompressor, BuildLogMode, BuildLogOperation, HtmlExtractor,
-    JsonCompressionConfig, JsonCompressionContext, JsonCompressor, JsonError, JsonOperation,
-    SearchResultsCompressor, TabularCompressor, TabularOperation, vcs,
+    BrowserSnapshotCompressor, BuildLogCompressor, BuildLogMode, BuildLogOperation, DiffCompressor,
+    DiffOperation, HtmlExtractor, JsonCompressionConfig, JsonCompressionContext, JsonCompressor,
+    JsonError, JsonOperation, SearchResultsCompressor, TabularCompressor, TabularOperation,
 };
 use tokenless_protocol::{
     AppliedOperation, BYTE_ESTIMATOR_ID, ContentOrigin, ContentType, Disposition, PostToolRequest,
@@ -130,10 +130,11 @@ impl PostToolPipeline {
             ContentOrigin::CommandOutput | ContentOrigin::FileRead
         );
         // On error status (`is_error`), restrict compression to domains whose
-        // transforms are lossless (`Diff`, `Search` path sharing) or error-aware
-        // (`BuildLog` in `DiagnosticFailure` mode, `JSON`); `HTML`, `BrowserSnapshot`,
-        // `Tabular`, and `Mixed` stay excluded via `!is_error`, with
-        // `FactInvariantGuard` at arbitration serving as the universal backstop.
+        // transforms are lossless (`Search` path sharing, Stage 1 `Diff`) or
+        // error-aware (`BuildLog` in `DiagnosticFailure` mode, `JSON`, Stage 2
+        // `Diff` with Stage 1 fallback); `HTML`, `BrowserSnapshot`, `Tabular`,
+        // and `Mixed` stay excluded via `!is_error`, with `FactInvariantGuard`
+        // at arbitration serving as the universal backstop.
         let diff_candidate = config.diff_compression_enabled
             && !protect_search_output
             && content_type == ContentType::Diff
@@ -214,50 +215,26 @@ impl PostToolPipeline {
             } else {
                 None
             };
-        let candidate = if diff_candidate {
-            // A failed stash write is a backend failure, not a compressor
-            // failure: degrade to the unchanged candidate and count the
-            // error so the lifecycle surfaces `RuntimeError::StashWrite`,
-            // the taxonomy the JSON, build-log and tabular domains already
-            // use for failed stash writes, instead of failing the whole
-            // PostTool call as `RuntimeError::Pipeline`.
-            let mut stash_errors = 0;
-            let rendered = if let Some(store) = attached_store
-                && let Some(view) = vcs::diff::render(&request.content)
-            {
-                match store.stash(&request.content) {
-                    Ok(write) => Some((view, write)),
-                    Err(_) => {
-                        stash_errors = 1;
-                        None
-                    }
-                }
-            } else {
-                None
-            };
-            match rendered {
-                Some((view, write)) => {
-                    let hint = tokenless_ccr::recovery_instruction(
-                        &write.key,
-                        &request.capabilities.recovery,
-                    );
-                    DomainCandidate {
-                        output: format!("{hint}\n{view}"),
-                        operations: vec![AppliedOperation::DiffReduction],
-                        recoverability: tokenless_compressors::Recoverability::Retrievable,
-                        stash_writes: vec![write],
-                        stash_errors: 0,
-                        unrecoverable_truncations: None,
-                    }
-                }
-                None => DomainCandidate {
-                    output: request.content.clone(),
-                    operations: Vec::new(),
-                    recoverability: tokenless_compressors::Recoverability::Lossless,
-                    stash_writes: Vec::new(),
-                    stash_errors,
-                    unrecoverable_truncations: None,
-                },
+        let mut candidate = if diff_candidate {
+            // Stage 1 lossless cleanup runs even without Stash/recovery; Stage 2
+            // context cropping writes through `attached_store` and degrades to
+            // Stage 1 / unchanged while counting any Stash write error.
+            let outcome = DiffCompressor.compress_with_recovery(
+                &request.content,
+                attached_store,
+                &request.capabilities.recovery,
+            );
+            DomainCandidate {
+                output: outcome.output,
+                operations: diff_operations(&outcome.operations),
+                recoverability: outcome.recoverability,
+                stash_writes: outcome.stash_writes,
+                stash_errors: outcome.metrics.stash_errors,
+                unrecoverable_truncations: None,
+                lossless_fallback: outcome.lossless_fallback.map(|fallback| LosslessFallback {
+                    output: fallback.output,
+                    operations: diff_operations(&fallback.operations),
+                }),
             }
         } else if html_candidate {
             // Same contract as the diff branch: the stash backend, not the
@@ -289,6 +266,7 @@ impl PostToolPipeline {
                         stash_writes: vec![write],
                         stash_errors: 0,
                         unrecoverable_truncations: None,
+                        lossless_fallback: None,
                     }
                 }
                 None => DomainCandidate {
@@ -298,6 +276,7 @@ impl PostToolPipeline {
                     stash_writes: Vec::new(),
                     stash_errors,
                     unrecoverable_truncations: None,
+                    lossless_fallback: None,
                 },
             }
         } else if browser_snapshot_candidate {
@@ -330,6 +309,7 @@ impl PostToolPipeline {
                         stash_writes: vec![write],
                         stash_errors: 0,
                         unrecoverable_truncations: None,
+                        lossless_fallback: None,
                     }
                 }
                 None => DomainCandidate {
@@ -339,6 +319,7 @@ impl PostToolPipeline {
                     stash_writes: Vec::new(),
                     stash_errors,
                     unrecoverable_truncations: None,
+                    lossless_fallback: None,
                 },
             }
         } else if json_candidate {
@@ -379,6 +360,7 @@ impl PostToolPipeline {
                     .operations
                     .contains(&JsonOperation::Truncation)
                     .then_some(outcome.metrics.unrecoverable_truncations),
+                lossless_fallback: None,
             }
         } else if build_log_candidate {
             let mode = if is_error {
@@ -399,6 +381,7 @@ impl PostToolPipeline {
                 stash_writes: outcome.stash_writes,
                 stash_errors: outcome.metrics.stash_errors,
                 unrecoverable_truncations: None,
+                lossless_fallback: None,
             }
         } else if search_candidate {
             let output = SearchResultsCompressor.compress(&request.content);
@@ -413,6 +396,7 @@ impl PostToolPipeline {
                 stash_writes: Vec::new(),
                 stash_errors: 0,
                 unrecoverable_truncations: None,
+                lossless_fallback: None,
             }
         } else if tabular_candidate {
             let outcome = TabularCompressor.compress(&request.content);
@@ -430,6 +414,7 @@ impl PostToolPipeline {
                 stash_writes: outcome.stash_writes,
                 stash_errors: outcome.metrics.stash_errors,
                 unrecoverable_truncations: None,
+                lossless_fallback: None,
             }
         } else {
             // Mixed-content regions. Region recognition ran inside
@@ -455,20 +440,42 @@ impl PostToolPipeline {
                     stash_writes: outcome.stash_writes,
                     stash_errors: outcome.stash_errors,
                     unrecoverable_truncations: outcome.unrecoverable_truncations,
+                    lossless_fallback: None,
                 },
                 None => return passthrough(request, before_tokens, content_type),
             }
         };
 
         let mut ledger = StashLedger::default();
-        for write in candidate.stash_writes {
+        for write in std::mem::take(&mut candidate.stash_writes) {
             ledger.record(write);
         }
-        let fact_guard_violation = if is_error && !candidate.operations.is_empty() {
+        let mut fact_guard_violation = if is_error && !candidate.operations.is_empty() {
             super::fact_guard::verify(&request.content, &candidate.output).err()
         } else {
             None
         };
+        let mut fallback_from_violation = None;
+        if let Some(violation) = fact_guard_violation
+            && let Some(fallback) = candidate.lossless_fallback.take()
+        {
+            // Roll back rejected Stage 2 Stash writes before evaluating the
+            // Stage 1 lossless fallback candidate with zero Stash writes.
+            ledger.rollback(attached_store);
+            match super::fact_guard::verify(&request.content, &fallback.output) {
+                Ok(()) => {
+                    fallback_from_violation = Some(violation);
+                    fact_guard_violation = None;
+                    candidate.output = fallback.output;
+                    candidate.operations = fallback.operations;
+                    candidate.recoverability = tokenless_compressors::Recoverability::Lossless;
+                    candidate.unrecoverable_truncations = None;
+                }
+                Err(fallback_violation) => {
+                    fact_guard_violation = Some(fallback_violation);
+                }
+            }
+        }
         let verdict = if fact_guard_violation.is_some() {
             Verdict::Reject(Disposition::NoSavings)
         } else {
@@ -476,8 +483,13 @@ impl PostToolPipeline {
                 original: &request.content,
                 candidate: &candidate.output,
                 has_operations: !candidate.operations.is_empty(),
-                // Reject marginal Diff, HTML, and snapshot estimates after including wrapper and recovery text.
-                min_token_savings: if diff_candidate || html_candidate || browser_snapshot_candidate
+                // Reject marginal retrievable Diff, HTML, and snapshot estimates
+                // after including wrapper and recovery text; Stage 1 lossless
+                // diffs have no wrapper overhead and use the 1-token threshold.
+                min_token_savings: if (diff_candidate
+                    && candidate.recoverability != tokenless_compressors::Recoverability::Lossless)
+                    || html_candidate
+                    || browser_snapshot_candidate
                 {
                     16
                 } else {
@@ -489,6 +501,9 @@ impl PostToolPipeline {
                 timed_out: started.elapsed() > config.timeout,
             })
         };
+        if matches!(verdict, Verdict::Reject(_)) && fact_guard_violation.is_none() {
+            fact_guard_violation = fallback_from_violation;
+        }
 
         let store = attached_store;
         let (output, disposition, stash_keys) = match verdict {
@@ -562,6 +577,11 @@ impl PostToolPipeline {
     }
 }
 
+struct LosslessFallback {
+    output: String,
+    operations: Vec<AppliedOperation>,
+}
+
 struct DomainCandidate {
     output: String,
     operations: Vec<AppliedOperation>,
@@ -569,6 +589,7 @@ struct DomainCandidate {
     stash_writes: Vec<StashWrite>,
     stash_errors: usize,
     unrecoverable_truncations: Option<usize>,
+    lossless_fallback: Option<LosslessFallback>,
 }
 
 fn is_wrapped_structured_json(content: &str) -> bool {
@@ -612,6 +633,16 @@ pub(super) fn json_operations(operations: &[JsonOperation]) -> Vec<AppliedOperat
             // an embedded fragment from a rendered page.
             JsonOperation::EmbeddedHtml => AppliedOperation::HtmlExtraction,
             JsonOperation::Toon => AppliedOperation::Toon,
+        })
+        .collect()
+}
+
+fn diff_operations(operations: &[DiffOperation]) -> Vec<AppliedOperation> {
+    operations
+        .iter()
+        .map(|operation| match operation {
+            DiffOperation::TerminalCleanup => AppliedOperation::TerminalCleanup,
+            DiffOperation::Reduction => AppliedOperation::DiffReduction,
         })
         .collect()
 }

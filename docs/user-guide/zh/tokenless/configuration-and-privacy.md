@@ -78,12 +78,12 @@ tokenless stats disable
 
 执行这些命令后，环境变量覆盖仍然优先。例如 `TOKENLESS_STATS_ENABLED=0 tokenless stats enable` 会把文件保存为 `true`，但带有该环境变量的进程仍会关闭统计。
 
-## 可选 Git Diff 上下文裁剪
+## 可选 Git Diff 压缩
 
-Git Diff 裁剪默认开启。在 Tokenless 或宿主 Agent 继承的环境中设置
+Git Diff 压缩默认开启。在 Tokenless 或宿主 Agent 继承的环境中设置
 `TOKENLESS_DIFF_COMPRESSION_ENABLED=0` 关闭。未设置或空值保留默认开启；
 `1`、`true`、`yes`（不区分大小写）表示启用，其他非空值表示关闭。此开关独立于总压缩开关，
-不是 `config.json` 字段。启用裁剪后，设置 `TOKENLESS_COMPRESSION_ENABLED=0`
+不是 `config.json` 字段。启用压缩后，设置 `TOKENLESS_COMPRESSION_ENABLED=0`
 会测量候选，但仍返回原文。
 
 Rust 使用 `RuntimeConfig.diff_compression_enabled`；Python 使用
@@ -91,20 +91,38 @@ Rust 使用 `RuntimeConfig.diff_compression_enabled`；Python 使用
 的同名参数关闭。两者默认 true。`TokenlessConfig` 继承环境默认值，QwenPaw 和 AgentScope
 也适用；显式参数优先。直接调用原生 Runtime 时采用其显式构造配置。
 
-压缩器处理成功命令输出中收到的完整普通 Git Diff，需要文本替换能力、可用的
-Stash 和支持的恢复方式。保留全部增删行、元信息，以及修改附近两行可用上下文。
-在每个 hunk 内，如果拆分增加的头部开销更大，可以多留上下文。仅在字符数减少、
-且计入说明和恢复指令后至少节省 16 个估算 token 时采用。此估算不调用运行时
- tokenizer，不能保证对所有模型 tokenizer 都减少 token。
+压缩器处理命令输出（含满足错误压缩门槛的非零退出输出，如 `diff -u` 退出码 `1`）或
+shell 文件读取中收到的完整 Git Diff（含 `git show`、`git log -p` 以及标准内联
+`git format-patch`，支持 `To:`/`Cc:` 邮件头与 `--base` 尾部标记）与裸 unified
+`diff -u`/`diff -ru`，同时兼容 `diff.suppressBlankEmpty=true` 产生的空上下文行；
+MIME 附件模式（`--attach`）或自定义非版本号 `--signature` 的 `format-patch` 输出
+原样透传。压缩器需要文本替换能力。Stage 1 仅按生成工具（Git 与裸 unified diff）无损剥离
+无歧义的外围 ANSI SGR 展示帧（`terminal_cleanup`、`lossless`），保留代码正文内所有字面
+转义序列，不写 Stash、最小净省门槛为 1 个估算 token，因此在无恢复能力或禁用 Stash 时仍可
+对无歧义带色 Diff（如裸 `diff -u --color=always`、纯删除带色 Git Diff 或
+`--ws-error-highlight=none` 产物）生效；若带色 Git Diff 在外围帧清理后仍残留任何 SGR 序列（如 `+` sign-split、自定义
+`color.diff.*`、尾随空格高亮或带色 Git Diff 正文内的字面转义），Stage 1
+整份原样透传，避免输出半清理补丁。Stage 2 需要可用的 Stash 与受支持的恢复方式：除清理外围帧、`commit`/`tag` 前言中的
+彩色 `--stat` 直方图及全 hunk 一致的 Git 默认 `+` sign-split 展示帧外（若清理后仍残留无法
+解释的 SGR，如自定义 `color.diff.*`、`--ws-error-highlight=all` 或尾随空格/CRLF 高亮，则
+整份原样透传），还按代价裁剪远端上下文，保留全部增删行、提交头与提交说明、元信息、合并段（`diff --cc`/
+`diff --combined`，含 `--combined-all-paths`）、子模块，以及修改附近两行可用上下文。在
+每个 hunk 内，如果拆分增加的头部开销更大，可以多留上下文。Stage 2 仅在字符数减少、且计入
+说明和恢复指令后至少节省 16 个估算 token（若 Stage 1 已产生无损清理候选，则需较 Stage 1 再净省至
+少 16 个 token）时采用。此估算不调用运行时 tokenizer，不能保证对所有模型 tokenizer 都减少
+token。
 
-采用后的操作名为 `diff_reduction`，恢复等级是 `retrievable`，而非 `lossless`：
-可见输出省略了部分未修改上下文。原文仍在 Stash 时，可按输出中的 shell 或工具
-指令取回收到的原始内容；恢复需要额外工具调用。文件内容结果和仍由 RTK 持有的输出
-直接透传。只有完整回执确认字节未变，Core 才解除 RTK 所有权；回退仍要求宿主声明恢复能力。
-Common Hook、Hermes 和 OpenClaw 为 RTK 结果声明无恢复能力，其回退不能使用 Diff 缩减。
-启用此功能不改变 RTK 命令重写。不支持或不完整的 Diff 透传。
-重命名、二进制摘要等特殊文件段保留收到的字节；编码二进制补丁整份透传。
-Tokenless 不读取宿主持久化输出文件以补全被截断的 Diff，也不改变宿主截断上限。
+Stage 1 上报 `terminal_cleanup` 且恢复等级为 `lossless`；Stage 2 按实际操作上报
+`terminal_cleanup`（清理了 ANSI）与 `diff_reduction`（裁剪了未修改上下文），恢复等级均为
+`retrievable`。原文仍在 Stash 时，可按输出中的 shell 或工具指令取回
+收到的原始内容；恢复需要额外工具调用。在错误状态调用中，若事实不变量守卫拒绝 Stage 2
+候选，会自动回滚 Stage 2 的 Stash 写入并优先回退至可用的 Stage 1 无损候选。文件内容
+结果和仍由 RTK 持有的输出直接透传。只有完整回执确认字节未变，Core 才解除 RTK 所有权；
+回退执行 Stage 2 上下文裁剪仍要求宿主声明恢复能力。Common Hook、Hermes 和 OpenClaw
+为 RTK 结果声明无恢复能力，其回退不能使用 Stage 2 Diff 缩减。启用此功能不改变 RTK
+命令重写。不支持或不完整的 Diff 原样透传（即使包含 ANSI 序列）。重命名、合并 Diff、
+子模块和二进制摘要等特殊文件段保留收到的字节；编码二进制补丁整份透传。Tokenless 不读
+取宿主持久化输出文件以补全被截断的 Diff，也不改变宿主截断上限。
 
 有限样本已验证局部压缩及原文恢复，尚未证实稳定的 Agent 整轮 token 收益，
 因此该功能保持可选启用。
@@ -303,7 +321,7 @@ token 仲裁；没有区域发生变化、未产生暂存 Stash 写入且没有 
 | `TOKENLESS_STATS_DB` | 覆盖统计数据库路径 | 必须位于真实用户 home 或选定的数据目录下 |
 | `TOKENLESS_STASH_DB` | 覆盖 Stash 数据库路径 | 必须位于真实用户 home 或选定的数据目录下 |
 | `TOKENLESS_SLS_PATH` | 覆盖 SLS JSONL 路径 | 必须位于 `/var/log/` 或 `/tmp/` 下 |
-| `TOKENLESS_DIFF_COMPRESSION_ENABLED` | 启用 Git Diff 上下文裁剪 | 默认开启；`0` 关闭；显式 SDK 参数优先 |
+| `TOKENLESS_DIFF_COMPRESSION_ENABLED` | 启用 Git Diff 压缩（Stage 1 无损 ANSI 清理与 Stage 2 上下文裁剪） | 默认开启；`0` 关闭；显式 SDK 参数优先 |
 | `TOKENLESS_HTML_EXTRACTION_ENABLED` | HTML 页面转写开关，包括 JSON 值中的 HTML | 默认开启；`1`、`true`、`yes` 开启，其他非空值关闭；不覆盖 SDK 参数 |
 | `TOKENLESS_BROWSER_SNAPSHOT_ENABLED` | 浏览器快照重编码开关（Playwright MCP 快照；chrome-devtools-mcp 快照仅识别并直通） | 默认开启；`1`、`true`、`yes` 开启，其他非空值关闭；不覆盖 SDK 参数 |
 | `TOKENLESS_MIXED_CONTENT_ENABLED` | 混合内容区域压缩开关 | 默认关闭；`1`、`true`、`yes` 启用；不覆盖 SDK 参数 |
