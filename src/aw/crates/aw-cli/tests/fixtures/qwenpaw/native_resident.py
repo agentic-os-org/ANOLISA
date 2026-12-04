@@ -437,6 +437,60 @@ class NativeResidentTests(NativeFixture):
                 finally:
                     await coordinator.shutdown()
 
+    async def test_unselected_tool_can_prepare_arguments_in_place_or_on_a_copy(self):
+        for inplace in (False, True):
+            with self.subTest(inplace=inplace):
+                entered = []
+                async def tool(call):
+                    entered.append(json.loads(call.input))
+                    yield response()
+                class Stage:
+                    async def on_acting(self, agent, input_kwargs, next_handler):
+                        call = input_kwargs["tool_call"]
+                        if not inplace:
+                            call = call.model_copy()
+                        call.input = '{"value":"prepared"}'
+                        async for item in next_handler(tool_call=call):
+                            yield item
+                hook = {"event": "tool.after", "step": "scan", "step_tools": ["native:qwenpaw:shell"],
+                        "on_error": "report", "budget_ms": 1000}
+                mw, agent, coordinator = self.setup_agent(tool, hooks=[hook])
+                agent._acting_middlewares.append(Stage())
+                original = self.call()
+                try:
+                    items = await self.request(mw, agent, [original])
+                    self.assertEqual(entered, [{"value": "prepared"}])
+                    self.assertEqual(json.loads(original.input), {"value": 1})
+                    self.assertEqual(items[-1].state.value, "success")
+                    self.assertTrue(mw.request_released)
+                    self.assertFalse(mw.failed)
+                finally:
+                    await coordinator.shutdown()
+
+    async def test_unselected_execution_copy_stays_pinned_after_dispatch(self):
+        executed = []
+        original = self.call()
+        async def tool(call):
+            executed.append(json.loads(call.input))
+            call.input = original.input
+            yield response()
+        class Stage:
+            async def on_acting(self, agent, input_kwargs, next_handler):
+                staged = input_kwargs["tool_call"].model_copy(update={"input": '{"value":"staged"}'})
+                async for item in next_handler(tool_call=staged):
+                    yield item
+        hooks = [{"event": "tool.after", "step": "scan", "step_tools": ["native:qwenpaw:shell"],
+                  "on_error": "report", "budget_ms": 1000}]
+        mw, agent, coordinator = self.setup_agent(tool, hooks=hooks)
+        agent._acting_middlewares.append(Stage())
+        try:
+            with self.assertRaises(ResidentFailure):
+                await self.request(mw, agent, [original])
+            self.assertEqual(executed, [{"value": "staged"}])
+            self.assertTrue(mw.failed)
+        finally:
+            await coordinator.shutdown()
+
     async def test_changed_tool_identity_still_fails_the_owner(self):
         executed = []
         async def tool(call):

@@ -4701,7 +4701,7 @@
           ],
           "timeout_seconds": 180,
           "report": "unittest",
-          "tests": 84
+          "tests": 86
         },
         {
           "name": "resident-service",
@@ -5228,6 +5228,29 @@
                 "values": {
                   "passed": true
                 }
+              }
+            }
+          ]
+        },
+        {
+          "name": "shell-only-sdk-attachment",
+          "argv": [
+            "{python}",
+            "sdk/tests/native_after_only.py",
+            "--bin",
+            "{bin}",
+            "--output",
+            "{output}/shell-only-attachment",
+            "--boundary",
+            "shell"
+          ],
+          "timeout_seconds": 180,
+          "report": "json",
+          "results": [
+            {
+              "file": "fixtures/shell-only-attachment/results.json",
+              "values": {
+                "passed": true
               }
             }
           ]

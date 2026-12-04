@@ -98,14 +98,15 @@ def bind_toolkit(agent):
     if not getattr(parser, "_aw_dispatch_guard", False):
         @wraps(parser)
         def checked_input(raw, schema=None):
-            call = current_parse.get()
+            guard = current_parse.get()
             # Consume the dispatch guard before the native tool body can call
             # another Toolkit with its own arguments in this same task.
             current_parse.set(None)
             arguments = parser(raw, schema)
-            if call is not None:
+            if guard is not None:
+                call, expected = guard
                 call.check()
-                if frozen(arguments) != call.arguments:
+                if frozen(arguments) != expected:
                     call.reject_arguments()
                 call.native_input_checked = True
             return arguments
@@ -122,12 +123,12 @@ def bind_toolkit(agent):
                     and call.owner.agent.toolkit is agent.toolkit and tool_call.id == call.call.id)
             if owns:
                 await call.owner.scope.validate()
-                call.check(tool_call, dispatch=True)
+                expected = call.check(tool_call, dispatch=True)
             stream = toolkit_call(tool_call, state)
             first = True
             try:
                 while True:
-                    token = current_parse.set(call if owns and first else None)
+                    token = current_parse.set((call, expected) if owns and first else None)
                     try:
                         item = await anext(stream)
                     except StopAsyncIteration:
@@ -153,12 +154,12 @@ def bind_agent(agent):
     @wraps(original)
     async def checked(tool_call):
         call = invocation()
-        call.check(tool_call, dispatch=True)
+        expected = call.check(tool_call, dispatch=True)
         stream = original(tool_call)
         try:
             async for item in stream:
                 try:
-                    call.check(tool_call)
+                    call.check(tool_call, expected=expected)
                 except ResidentFailure:
                     # Toolkit catches parser errors and yields its final response
                     # from finally. Exhaust that owned stream without delivery;
@@ -304,10 +305,15 @@ def bind_coordinator(coordinator):
             terminal = None
             terminal_chunk = None
             try:
-                call.check(kwargs["tool_call"], dispatch=True)
+                outer_call = kwargs["tool_call"]
+                expected = call.check(outer_call, dispatch=True)
+                if call.owner.accepts_native_input(call):
+                    # Application middleware can stage arguments in place. Keep
+                    # the Coordinator's request separate from that execution copy.
+                    kwargs["tool_call"] = outer_call.model_copy(deep=True)
                 stream = next_handler(**kwargs)
                 async for item in stream:
-                    call.check(kwargs["tool_call"])
+                    call.check(outer_call, expected=expected)
                     if terminal is not None or (terminal_chunk is not None and not isinstance(item, ToolResponse)):
                         raise ResidentFailure("AW native output followed a terminal response")
                     # Redact before native Hooks, pruning and external observers.

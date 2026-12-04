@@ -2,9 +2,36 @@
 
 import argparse
 import json
+from urllib.parse import quote
+from zipfile import ZipFile
 from pathlib import Path
 
 from native_app_config import ready, request
+
+
+def verify_native_attachment(root: Path, port: int, payload: dict) -> None:
+    source = root / "report.zip"
+    with ZipFile(source, "w") as archive:
+        archive.writestr("report.txt", "attachment content")
+    staged = root / "home" / "session" / ".attachment-test" / source.name
+    staged.parent.mkdir(parents=True)
+    staged.write_bytes(source.read_bytes())
+    (root / "home/plugins/native-observer/attachment-path").write_text(str(staged))
+    (root / "tool-call.json").write_text(json.dumps({
+        "name": "send_file_to_user", "arguments": {"file_path": str(source)},
+    }))
+    for case in ("attachment-copy", "attachment-in-place"):
+        (root / "tool-call-id.txt").write_text(case)
+        if case == "attachment-in-place":
+            (root / "home/plugins/native-observer/stage-in-place").touch()
+        events = request(port, "console/chat", {**payload, "session_id": case})
+        frames = [json.loads(line[6:]) for line in events.splitlines() if line.startswith(b"data: {")]
+        final, = [f for f in frames if f.get("object") == "response" and f.get("status") == "completed"]
+        result, = [m["content"][0]["data"] for m in final["output"] if m["type"] == "plugin_call_output"]
+        assert result["name"] == "send_file_to_user" and result["state"] == "success", result
+        assert staged.as_uri() in json.dumps(result), result
+        assert request(port, "files/preview/" + quote(str(staged).lstrip("/"))) == source.read_bytes()
+        assert final["output"][-1]["content"][0]["text"] == "AW acceptance complete."
 
 
 def verify_rejected_attachment(root: Path, port: int, payload: dict) -> None:

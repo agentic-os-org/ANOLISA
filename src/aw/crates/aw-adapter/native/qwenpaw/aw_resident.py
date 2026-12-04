@@ -178,7 +178,7 @@ class Invocation:
         self.arguments_rejected = True
         raise DispatchArgumentsRejected(DispatchArgumentsRejected.message)
 
-    def check(self, call: Any = None, *, dispatch: bool = False) -> None:
+    def check(self, call: Any = None, *, dispatch: bool = False, expected: str | None = None) -> str | None:
         self.owner.check()
         if self.failure or self.owner.active.get(self.identity) is not self:
             raise ResidentFailure("AW invocation is failed or retired")
@@ -188,12 +188,15 @@ class Invocation:
             if self.arguments_rejected:
                 self.reject_arguments()
             try:
-                matches = frozen(json.loads(call.input)) == self.arguments
+                effective = frozen(json.loads(call.input))
             except (TypeError, ValueError, RecursionError):
-                matches = False
-            if matches:
-                return
+                effective = None
+            if effective == (self.arguments if expected is None else expected):
+                return effective
             if dispatch and not self.native_input_checked:
+                if effective is not None and self.owner.accepts_native_input(self):
+                    # Pin this layer's execution copy while the ledger keeps the model input.
+                    return effective
                 self.reject_arguments()
         self.failure = True
         self.owner.failed = True
@@ -495,6 +498,16 @@ class ResidentMiddleware(MiddlewareBase):
             return any(value in ("*", call.name, "native:qwenpaw:*", "native:qwenpaw:" + call.name)
                        for value in selectors)
         return matches(hook.get("event_tools", ["*"])) and matches(hook.get("step_tools", ["*"]))
+
+    def accepts_native_input(self, invocation):
+        # Private execution and MCP keep their independent argument bindings.
+        if self.private or getattr(invocation, "mcp_dispatch", None) is not None:
+            return False
+        hooks = self.config["hooks"]
+        if any(h["event"] == "tool.before" and h["step"] != "$aw.observe" for h in hooks):
+            return False
+        after = [h for h in hooks if h["event"] == "tool.after"]
+        return bool(after) and not any(self.selected(h, invocation.call) for h in after)
 
     def withhold(self, call):
         # A task-private redactor may need adjacent chunks to recognize a secret.

@@ -34,6 +34,13 @@ An identity change or an argument change detected after execution fails the owni
 Agent. Stale callbacks and retired scopes cannot dispatch. Nested Toolkit calls
 use their own arguments after the outer dispatch guard is consumed.
 
+With only tool-after policy steps, public native tools outside every configured
+tool selector may use arguments prepared by application middleware, such as a
+staged attachment path. The Coordinator passes a separate execution copy to
+application middleware, which can edit it in place. The ledger retains the original request. Each dispatch
+layer checks its own execution copy through delivery. Selected tools, MCP calls
+and private execution retain exact argument binding to the admitted call.
+
 A request scope stays alive while any tool is offloaded. Completion retires the
 invocation after the native stream, native Hooks and Coordinator cleanup finish.
 The final request release waits for its active invocations. Sequential completed

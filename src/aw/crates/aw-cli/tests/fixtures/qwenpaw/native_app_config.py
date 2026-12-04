@@ -98,8 +98,10 @@ class Observer(MiddlewareBase):
         call = input_kwargs["tool_call"]
         staged = Path(__file__).with_name("attachment-path")
         if call.name == "send_file_to_user" and staged.exists():
-            copy = call.model_copy(update={"input": json.dumps({"file_path": staged.read_text()})})
-            input_kwargs = {**input_kwargs, "tool_call": copy}
+            if not staged.with_name("stage-in-place").exists():
+                call = call.model_copy()
+            call.input = json.dumps({"file_path": staged.read_text()})
+            input_kwargs = {**input_kwargs, "tool_call": call}
         async for item in next_handler(**input_kwargs):
             yield item
         with Path("native-order.log").open("a") as output:
