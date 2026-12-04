@@ -2,7 +2,7 @@ use std::os::fd::AsFd;
 use std::path::Path;
 
 use crate::audit::AuditEntry;
-use crate::error::{MemoryError, Result};
+use crate::error::Result;
 use crate::ns::paths::{relative_to_mount, resolve_path};
 use crate::safe_fs;
 use crate::service::MemoryService;
