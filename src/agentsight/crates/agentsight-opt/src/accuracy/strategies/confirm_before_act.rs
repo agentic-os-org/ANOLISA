@@ -221,6 +221,7 @@ mod tests {
             cmd: cmd.into(),
             err: false,
             target: None,
+            extra_targets: Vec::new(),
             command: None,
             result_tokens: None,
         }
