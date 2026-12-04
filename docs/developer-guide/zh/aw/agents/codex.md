@@ -46,6 +46,12 @@ AW 在同一 Codex home 内串行安装。更新已有 Hook 文件时，将被�
 随后重新安装；修改 Hook 定义后需重新审查原生信任。
 发布前观察到取消时保持当前 Hook 不变；发布提交后，AW 会完成同步与恢复检查。
 
+Codex 0.163.0 和 0.166.0 的受管 `exec` 与本地 stdio `app-server` 支持观察 `compact.before`。
+在短策略中为 Provider 的压缩观察能力选择 `best_effort`，或为步骤配置 `effects: [observe]` 和
+`on_error: report`。重新执行 `aw connect`，在 Codex 中审查并信任新增的 `PreCompact` 命令。
+Codex 在生成摘要前按时限等待命令返回。观察步骤会收到会话、轮次、压缩操作 ID 和触发方式，
+不含历史正文和路径。观察失败时压缩继续。TUI 和网关 worker 暂未开放此事件。
+
 业务客户端使用本地 app-server stdio 时，将 `spec.agents.codex.argv` 设为
 `[/absolute/path/to/codex, app-server]`，由客户端以 stdio 子进程方式启动
 `aw run --config aw.yaml --agent codex`。新线程沿用启动目录和

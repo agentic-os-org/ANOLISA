@@ -242,6 +242,43 @@ fn session_end_requires_an_admitted_ephemeral_exec() {
 }
 
 #[test]
+fn pre_compact_requires_a_verified_launch() {
+    for args in [vec!["exec".into()], vec!["app-server".into()]] {
+        let launch = preflight::arguments(&args).unwrap();
+        assert!(launch.pre_compact("0.163.0"));
+        assert!(launch.pre_compact("0.166.0"));
+        assert!(!launch.pre_compact("0.165.0"));
+    }
+    assert!(!preflight::arguments(&[]).unwrap().pre_compact("0.166.0"));
+}
+
+#[test]
+fn pre_compact_keeps_the_native_turn_and_drops_private_fields() {
+    let context = crate::NativeContext {
+        cwd: "/work".into(),
+        target: "codex".into(),
+        instance_id: "instance".into(),
+    };
+    let mut native = crate::callback::pre_compact(
+        br#"{"hook_event_name":"PreCompact",
+        "session_id":"s","turn_id":"t","cwd":"/work","trigger":"manual",
+        "transcript_path":"/private"}"#,
+    )
+    .unwrap();
+    let event = super::Codex
+        .normalize(&context, "compact.before", &native)
+        .unwrap();
+    assert_eq!(event["session_id"], "s");
+    assert_eq!(event["turn_id"], "t");
+    assert_eq!(event["compaction"]["trigger"], "manual");
+    assert_eq!(event["native"], json!({}));
+    native["hook_event_name"] = json!("PostCompact");
+    assert!(super::Codex
+        .normalize(&context, "compact.before", &native)
+        .is_err());
+}
+
+#[test]
 fn native_lifecycle_uses_codex_session_and_turn_identity() {
     let context = crate::NativeContext {
         cwd: "/work".into(),

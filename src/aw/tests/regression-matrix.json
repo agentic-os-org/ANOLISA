@@ -1253,6 +1253,10 @@
       "target": "aw-cli/test/codex",
       "test": "native_launch_preserves_config_serializes_steps_and_cleans_instances"
     },
+    "codex-optional-pre-compact": {
+      "target": "aw-cli/test/codex",
+      "test": "compaction::optional_pre_compact_only_checks_inventory_on_supported_entrypoints"
+    },
     "codex-admission": {
       "target": "aw-cli/test/codex",
       "test": "untrusted_disabled_and_unsupported_launches_never_start_tools"
@@ -1376,6 +1380,10 @@
     "openclaw-lifecycle-hooks": {
       "target": "aw-adapter/lib/aw_adapter",
       "test": "adapters::openclaw::tests::lifecycle_callbacks_keep_session_and_end_reason"
+    },
+    "codex-pre-compact": {
+      "target": "aw-adapter/lib/aw_adapter",
+      "test": "adapters::codex::tests::pre_compact_keeps_the_native_turn_and_drops_private_fields"
     },
     "codex-lifecycle-hooks": {
       "target": "aw-adapter/lib/aw_adapter",
@@ -2372,6 +2380,7 @@
         "codex-interruption",
         "codex-capacity",
         "codex-submission",
+        "codex-pre-compact",
         "codex-lifecycle-hooks"
       ],
       "security": [
@@ -2385,7 +2394,8 @@
         "final-replacement"
       ],
       "admission": [
-        "codex-admission"
+        "codex-admission",
+        "codex-optional-pre-compact"
       ],
       "unsupported": {}
     },
