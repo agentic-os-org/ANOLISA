@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// How a source directory entered the candidate list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,11 +67,15 @@ pub struct OwnerMap {
     entries: BTreeMap<PathBuf, OwnerMapping>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct OwnerMapping {
     uid: u32,
     dev: u64,
     ino: u64,
+    /// The lexical absolute spelling(s) the administrator named, retained so
+    /// an ancestor retarget that changes the canonical path still identifies
+    /// the configured source.
+    names: Vec<PathBuf>,
 }
 
 impl OwnerMap {
@@ -100,9 +104,14 @@ impl OwnerMap {
             // The key is the canonical spelling, so a source named through an
             // equivalent spelling (relative, `..`, `.`) still finds its
             // mapping, and a replaced directory is detected instead of
-            // silently falling back to the filesystem uid.
+            // silently falling back to the filesystem uid. The lexical name
+            // is kept as well: an ancestor retarget changes the canonical
+            // path, but the configured spelling still identifies the source.
             let canonical = fs::canonicalize(&dir)
                 .map_err(|err| format!("--map-owner cannot resolve '{}': {err}", dir.display()))?;
+            let named = lexical_absolute(&dir).map_err(|err| {
+                format!("--map-owner cannot normalize '{}': {err}", dir.display())
+            })?;
             let target = fs::metadata(&canonical).map_err(|err| {
                 format!("--map-owner cannot stat '{}': {err}", canonical.display())
             })?;
@@ -110,6 +119,7 @@ impl OwnerMap {
                 uid,
                 dev: target.dev(),
                 ino: target.ino(),
+                names: vec![named],
             };
             for existing in entries.values() {
                 if existing.dev == mapping.dev
@@ -122,7 +132,21 @@ impl OwnerMap {
                     ));
                 }
             }
-            entries.insert(canonical, mapping);
+            if let Some(existing) = entries.get_mut(&canonical) {
+                if existing.uid != uid {
+                    return Err(format!(
+                        "--map-owner maps one directory to both uid {} and uid {uid}",
+                        existing.uid
+                    ));
+                }
+                for name in mapping.names {
+                    if !existing.names.contains(&name) {
+                        existing.names.push(name);
+                    }
+                }
+            } else {
+                entries.insert(canonical, mapping);
+            }
         }
         Ok(Self { entries })
     }
@@ -152,18 +176,54 @@ impl OwnerMap {
         // A mapping is bound to the canonical directory it named at parse
         // time, not to a spelling: an equivalent spelling of a replaced
         // directory still finds its entry and is rejected instead of
-        // silently defaulting to the filesystem uid.
+        // silently defaulting to the filesystem uid. An ancestor retarget
+        // changes the canonical path, so the originally named spelling is
+        // checked too: the configured source is still the path the
+        // administrator wrote, even when its parent now resolves elsewhere.
         let canonical = fs::canonicalize(dir)
             .map_err(|err| format!("cannot resolve '{}' for --map-owner: {err}", dir.display()))?;
-        if let Some(mapping) = self.entries.get(&canonical)
-            && (mapping.dev != dev || mapping.ino != ino)
-        {
-            return Err(
-                "changed identity since --map-owner was parsed — refusing to use".to_owned(),
-            );
+        let lexical = lexical_absolute(dir).map_err(|err| {
+            format!(
+                "cannot normalize '{}' for --map-owner: {err}",
+                dir.display()
+            )
+        })?;
+        for (recorded, mapping) in &self.entries {
+            let same_path = *recorded == canonical || mapping.names.contains(&lexical);
+            let changed_identity = mapping.dev != dev || mapping.ino != ino;
+            if same_path && changed_identity {
+                return Err(
+                    "changed identity since --map-owner was parsed — refusing to use".to_owned(),
+                );
+            }
         }
         Ok(matched)
     }
+}
+
+/// Builds an absolute path without resolving symlinks, folding `.` and `..`
+/// lexically so equivalent spellings compare equal.
+fn lexical_absolute(path: &Path) -> Result<PathBuf, std::io::Error> {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let mut clean = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            Component::Prefix(prefix) => clean.push(prefix.as_os_str()),
+            Component::RootDir => clean.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if clean.parent().is_some() {
+                    clean.pop();
+                }
+            }
+            Component::Normal(name) => clean.push(name),
+        }
+    }
+    Ok(clean)
 }
 
 /// Inputs of one discovery pass.
@@ -508,5 +568,41 @@ mod tests {
         let err = classify(&source_spelling, &SourceOrigin::Explicit, &map)
             .expect_err("a replaced mapped directory must not default to the uid");
         assert!(err.contains("changed identity"), "{err}");
+    }
+
+    /// The mapping is parsed on the original path, then an ancestor is
+    /// retargeted before discovery. The final directory itself is real, so
+    /// the held descriptor matches the replacement; only the retained named
+    /// spelling identifies it as the configured source that changed.
+    #[test]
+    fn an_ancestor_retarget_before_discovery_is_rejected() {
+        let temp = tempfile::tempdir().unwrap();
+        let restore = temp.path().join("restore");
+        let source = restore.join(".agent-sec-core");
+        fs::create_dir_all(&source).unwrap();
+        let decoy = temp.path().join("decoy");
+        fs::create_dir_all(decoy.join(".agent-sec-core")).unwrap();
+        let mapped_spelling = restore.join(".").join(".agent-sec-core");
+        let map =
+            OwnerMap::parse(&[format!("{}=1001", mapped_spelling.display())]).expect("owner map");
+
+        let moved = temp.path().join("restore-moved");
+        fs::rename(&restore, &moved).unwrap();
+        std::os::unix::fs::symlink(&decoy, &restore).unwrap();
+
+        let discovery = discover(&DiscoveryOptions {
+            explicit: vec![source.clone()],
+            owner_map: map,
+            homes_root: None,
+            tmp_root: None,
+            destination_dir: temp.path().join("dest"),
+        });
+        assert!(discovery.sources.is_empty());
+        assert_eq!(discovery.rejected.len(), 1);
+        assert!(
+            discovery.rejected[0].reason.contains("changed identity"),
+            "{}",
+            discovery.rejected[0].reason
+        );
     }
 }

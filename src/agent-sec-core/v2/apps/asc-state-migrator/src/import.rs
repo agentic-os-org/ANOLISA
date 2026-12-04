@@ -137,34 +137,58 @@ const EVENT_TRIGGER_NAMES: [&str; 2] = [
     "migrator_event_inserts_expire_update",
 ];
 
-/// Returns whether every provenance-expiry trigger is installed.
+/// Returns whether every provenance-expiry trigger is installed on the
+/// security-event table and still expires the event provenance.
 ///
 /// A business-table rebuild (`DROP`/`CREATE`, which is how the v2 writer
-/// repairs a lost table) drops these triggers with the old table. Their
-/// absence is the generation witness that the rows a journal names may no
-/// longer be the rows this run inserted, so preflight refuses instead of
-/// reinstalling them over stale markers.
+/// repairs a lost table) drops these triggers with the old table, and a
+/// maintenance rename moves them to the renamed table. Either way their
+/// absence from `security_events` is the generation witness that the rows a
+/// journal names may no longer be the rows this run inserted; preflight
+/// refuses instead of reinstalling them over stale markers.
 ///
 /// # Errors
 ///
 /// Propagates `rusqlite` failures.
 pub fn event_triggers_exist(conn: &Connection) -> Result<bool, KernelError> {
-    triggers_exist(conn, &EVENT_TRIGGER_NAMES)
+    triggers_exist(
+        conn,
+        &EVENT_TRIGGER_NAMES,
+        "security_events",
+        EVENT_PROVENANCE_TABLE,
+    )
 }
 
-/// Returns whether all named triggers are present in this database.
+/// Returns whether all named triggers are attached to the expected business
+/// table and still delete from the expected provenance table.
+///
+/// Checking only the name is not enough: `ALTER TABLE ... RENAME TO
+/// security_events_backup` preserves both trigger names but moves them to the
+/// backup table, so a repaired `security_events` would look protected while
+/// its ids are no longer expired with their rows.
 ///
 /// # Errors
 ///
 /// Propagates `rusqlite` failures.
-pub(crate) fn triggers_exist(conn: &Connection, names: &[&str]) -> Result<bool, KernelError> {
+pub(crate) fn triggers_exist(
+    conn: &Connection,
+    names: &[&str],
+    business_table: &str,
+    provenance_table: &str,
+) -> Result<bool, KernelError> {
+    let expires = format!("DELETE FROM {provenance_table}");
     for name in names {
-        let present: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = ?1)",
+        let trigger = conn.query_row(
+            "SELECT tbl_name, sql FROM sqlite_master WHERE type = 'trigger' AND name = ?1",
             [name],
-            |row| row.get(0),
-        )?;
-        if !present {
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+        );
+        let (attached, sql) = match trigger {
+            Ok(found) => found,
+            Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(false),
+            Err(err) => return Err(err.into()),
+        };
+        if attached != business_table || !sql.is_some_and(|sql| sql.contains(&expires)) {
             return Ok(false);
         }
     }
@@ -1104,14 +1128,25 @@ fn verify_run(
     store: &SqliteStore,
     observability_store: &SqliteStore,
 ) -> Result<RunVerification, crate::MigratorError> {
-    let event_provenance = required(store.with_connection(true, |conn| {
-        provenance_table_exists(conn, EVENT_PROVENANCE_TABLE)
+    // Verification uses the same generation witness as apply and rollback:
+    // the provenance table alone still holds stale ids after a business-table
+    // rebuild or rename, so the expiry triggers must remain attached to the
+    // expected table with their expiry body.
+    let event_generation = required(store.with_connection(true, |conn| {
+        if !provenance_table_exists(conn, EVENT_PROVENANCE_TABLE)? {
+            return Ok(false);
+        }
+        event_triggers_exist(conn)
     })?)?;
-    let observability_provenance = required(
-        observability_store.with_connection(true, crate::observability::provenance_exists)?,
-    )?;
+    let observability_generation =
+        required(observability_store.with_connection(true, |conn| {
+            if !crate::observability::provenance_exists(conn)? {
+                return Ok(false);
+            }
+            crate::observability::triggers_exist(conn)
+        })?)?;
     let (present, security_expected, security_verified) = if record.transactional {
-        if event_provenance {
+        if event_generation {
             let present = required(store.with_connection(true, |conn| {
                 count_owned_events(conn, &record.run_id).map_err(KernelError::from)
             })?)?;
@@ -1140,7 +1175,7 @@ fn verify_run(
     };
     let (observability_present, observability_expected_len, observability_verified) =
         if record.transactional {
-            if observability_provenance {
+            if observability_generation {
                 let present = required(observability_store.with_connection(true, |conn| {
                     crate::observability::count_owned_rows(conn, &record.run_id)
                 })?)?;

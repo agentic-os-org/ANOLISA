@@ -2597,6 +2597,16 @@ fn a_rebuilt_business_table_invalidates_the_recorded_ownership() {
     );
     drop(conn);
 
+    // Verification must reach the same conclusion as rollback: the surviving
+    // provenance table and a reused id cannot prove this run's ownership.
+    let verified = import::verify(&destination, None).unwrap();
+    assert_eq!(verified.runs.len(), 1);
+    assert!(
+        !verified.runs[0].provenance_verified,
+        "a rebuilt table without its expiry triggers is unverified"
+    );
+    assert!(!verified.runs[0].ok);
+
     let err = import::rollback(&destination, Some(&first.run_id), false)
         .expect_err("a rebuilt table no longer proves which rows the run inserted");
     assert!(err.to_string().contains("trigger"), "{err}");
@@ -2608,6 +2618,165 @@ fn a_rebuilt_business_table_invalidates_the_recorded_ownership() {
     assert_eq!(
         sqlite_count(&observability_destination, "observability_events"),
         1
+    );
+    assert!(
+        !journal::load(&journal::journal_path(&destination)).unwrap()[0].rolled_back,
+        "a refused rollback must not mark the run"
+    );
+}
+
+/// A maintenance rename moves the expiry triggers with the business table.
+/// Recreating the expected table name (the writer's schema repair) then
+/// leaves the trigger names present but attached to the backup, so name-only
+/// checks would trust stale provenance and delete unrelated live rows.
+#[test]
+#[allow(clippy::too_many_lines)] // Both streams' rename/repair evidence is checked in one scenario.
+fn a_renamed_business_table_cannot_reuse_its_ownership_binding() {
+    let home = tempfile::tempdir().unwrap();
+    let destination = home.path().join("dest/security-events.db");
+    fs::create_dir_all(destination.parent().unwrap()).unwrap();
+    let observability_destination = home.path().join("dest/observability.db");
+
+    let now = current_epoch();
+    let source = home.path().join("a/.agent-sec-core");
+    seed_observability_source(
+        &source,
+        1001,
+        &[(
+            "before_agent_run",
+            now,
+            "s-1",
+            "r-1",
+            "{\"user_input\":\"x\"}",
+            None,
+        )],
+        "",
+        true,
+    );
+    let options = discovery_for(&destination, std::slice::from_ref(&source));
+    let first = import::apply(
+        &scan_all(&options),
+        &[],
+        &destination,
+        &apply_options(Some(30), Some(7), false),
+    )
+    .unwrap();
+    assert_eq!(first.totals.imported, 1);
+    assert_eq!(first.totals.observability.imported, 1);
+
+    let security_conn = Connection::open(&destination).unwrap();
+    let security_schema: String = security_conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'security_events'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    security_conn
+        .execute_batch("ALTER TABLE security_events RENAME TO security_events_backup")
+        .unwrap();
+    security_conn.execute_batch(&security_schema).unwrap();
+
+    let observability_conn = Connection::open(&observability_destination).unwrap();
+    let observability_schema: String = observability_conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'observability_events'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    observability_conn
+        .execute_batch("ALTER TABLE observability_events RENAME TO observability_events_backup")
+        .unwrap();
+    observability_conn
+        .execute_batch(&observability_schema)
+        .unwrap();
+
+    for (conn, trigger, table) in [
+        (
+            &security_conn,
+            "migrator_event_inserts_expire_delete",
+            "security_events_backup",
+        ),
+        (
+            &observability_conn,
+            "migrator_observability_inserts_expire_delete",
+            "observability_events_backup",
+        ),
+    ] {
+        let attached: String = conn
+            .query_row(
+                "SELECT tbl_name FROM sqlite_master WHERE type = 'trigger' AND name = ?1",
+                [trigger],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(attached, table, "the rename moves the trigger with it");
+    }
+
+    // The real writers repair the missing tables and insert unrelated rows
+    // that reuse the imported ids.
+    let mut details = serde_json::Map::new();
+    details.insert(
+        "marker".to_owned(),
+        serde_json::Value::String("replacement".to_owned()),
+    );
+    let mut replacement = SecurityEvent::new("sandbox_prehook", "exec", details);
+    replacement.event_id = "e1".to_owned();
+    replacement.timestamp = iso_of(now);
+    replacement.pid = 4242;
+    replacement.uid = fixture_uid(1001);
+    assert!(
+        SecurityEventRepository
+            .insert_or_raise(&security_conn, &replacement)
+            .unwrap(),
+        "the live writer reuses the repaired security table"
+    );
+    let record = ObservabilityRecord::from_json_value(&serde_json::json!({
+        "hook": "before_agent_run",
+        "observedAt": iso_of(now),
+        "metadata": {"sessionId": "s-live", "runId": "r-live"},
+        "metrics": {"user_input": "live row"},
+    }))
+    .unwrap();
+    assert!(
+        ObservabilityEventRepository
+            .insert_or_raise(&observability_conn, &(record, fixture_uid(1001)))
+            .unwrap(),
+        "the live writer reuses the repaired observability table"
+    );
+    drop((security_conn, observability_conn));
+
+    let verified = import::verify(&destination, None).unwrap();
+    assert_eq!(verified.runs.len(), 1);
+    assert!(
+        !verified.runs[0].provenance_verified,
+        "triggers attached to a renamed backup do not prove the live table"
+    );
+    assert!(!verified.runs[0].ok);
+
+    let err = import::rollback(&destination, Some(&first.run_id), false)
+        .expect_err("rename-then-repair must not make the replacement look owned");
+    assert!(err.to_string().contains("trigger"), "{err}");
+    assert_eq!(
+        sqlite_count(&destination, "security_events"),
+        1,
+        "the live security replacement survives"
+    );
+    assert_eq!(
+        sqlite_count(&observability_destination, "observability_events"),
+        1,
+        "the live observability replacement survives"
+    );
+    assert_eq!(
+        sqlite_count(&destination, "security_events_backup"),
+        1,
+        "the imported row remains in the backup the rename created"
+    );
+    assert_eq!(
+        sqlite_count(&observability_destination, "observability_events_backup"),
+        1,
+        "the imported observability row remains in the backup"
     );
     assert!(
         !journal::load(&journal::journal_path(&destination)).unwrap()[0].rolled_back,

@@ -343,7 +343,8 @@ pub fn render_verify(report: &VerifyReport) -> String {
             let _ = writeln!(
                 out,
                 "  ownership unverified: the run predates transactional provenance or the \
-                 destination lost its provenance table"
+                 destination lost its provenance table or its expiry triggers, so the \
+                 recorded ids cannot be proven to belong to this run"
             );
         }
         for source in &run.sources {

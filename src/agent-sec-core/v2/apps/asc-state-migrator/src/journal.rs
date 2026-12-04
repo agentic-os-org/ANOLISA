@@ -1047,6 +1047,47 @@ mod tests {
         assert!(!records[0].rolled_back);
     }
 
+    /// Non-finite epochs are refused at the journal boundary itself, even
+    /// after a valid older run, so a caller that skipped the importer filter
+    /// cannot persist evidence that makes the whole journal unreadable.
+    #[test]
+    fn a_non_finite_epoch_is_refused_beside_a_valid_older_run() {
+        let (_temp, path) = temp_journal();
+        let mut journal = begin(&path, "r1");
+        journal.security_batch(&[event("e1")]).unwrap();
+        journal.observability_batch(&[observability(7)]).unwrap();
+        journal
+            .finish("2026-10-08T00:00:09Z", vec![], &RunTotals::default())
+            .unwrap();
+        drop(journal);
+
+        for (index, epoch) in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY]
+            .into_iter()
+            .enumerate()
+        {
+            let run_id = format!("bad{index}");
+            let mut journal = begin(&path, &run_id);
+            let mut row = observability(7 + i64::try_from(index).unwrap());
+            row.observed_at_epoch = epoch;
+            let err = journal
+                .observability_batch(&[row])
+                .expect_err("a non-finite epoch cannot round-trip through the journal");
+            assert!(err.to_string().contains("non-finite"), "{err}");
+            drop(journal);
+        }
+
+        let records = load(&path).unwrap();
+        assert_eq!(records.len(), 4);
+        assert_eq!(records[0].run_id, "r1");
+        assert_eq!(records[0].observability_inserts.len(), 1);
+        for record in &records[1..] {
+            assert!(
+                record.observability_inserts.is_empty(),
+                "the refused batch was never written"
+            );
+        }
+    }
+
     /// A crash after some batches commits leaves those rows owned by the run.
     #[test]
     fn an_unfinished_run_keeps_the_batches_it_journaled() {

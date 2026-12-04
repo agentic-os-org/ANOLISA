@@ -195,17 +195,24 @@ const TRIGGER_NAMES: [&str; 2] = [
     "migrator_observability_inserts_expire_update",
 ];
 
-/// Returns whether every provenance-expiry trigger is installed.
+/// Returns whether every provenance-expiry trigger is installed on the
+/// observability table and still expires the observability provenance.
 ///
-/// A business-table rebuild drops these triggers with the old table; preflight
-/// uses their absence as the witness that journaled row ids can no longer be
-/// trusted.
+/// A business-table rebuild drops these triggers with the old table, and a
+/// maintenance rename moves them to the renamed table; preflight and verify
+/// use their absence from `observability_events` as the witness that journaled
+/// row ids can no longer be trusted.
 ///
 /// # Errors
 ///
 /// Propagates `rusqlite` failures.
 pub fn triggers_exist(conn: &Connection) -> Result<bool, KernelError> {
-    crate::import::triggers_exist(conn, &TRIGGER_NAMES)
+    crate::import::triggers_exist(
+        conn,
+        &TRIGGER_NAMES,
+        "observability_events",
+        PROVENANCE_TABLE,
+    )
 }
 
 /// Returns whether the observability provenance table exists.
