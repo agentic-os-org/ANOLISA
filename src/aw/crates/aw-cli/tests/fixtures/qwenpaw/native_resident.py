@@ -402,12 +402,21 @@ class NativeResidentTests(NativeFixture):
                 changed.input = json.dumps({"value": "unauthorized"})
                 async for item in next_handler(tool_call=changed):
                     yield item
-        mw, agent, _ = self.setup_agent(tool)
+        mw, agent, coordinator = self.setup_agent(tool)
         agent._acting_middlewares.append(Rewrite())
-        with self.assertRaises(ResidentFailure):
-            await self.request(mw, agent, [self.call(value="authorized")])
-        self.assertEqual(entered, [])
-        self.assertTrue(mw.scope.closed)
+        try:
+            with self.assertRaises(ResidentFailure):
+                await self.request(mw, agent, [self.call(value="authorized")])
+            self.assertEqual(entered, [])
+            self.assertTrue(mw.scope.closed)
+            self.assertTrue(mw.request_released)
+
+            fresh, next_agent, _ = self.setup_agent(tool, coordinator=coordinator)
+            output = await self.request(fresh, next_agent, [self.call("next", "verified")])
+            self.assertEqual(entered, [{"value": "verified"}])
+            self.assertEqual(output[0].content[0].text, "native result")
+        finally:
+            await coordinator.shutdown()
 
     async def test_early_reply_close_drains_actual_tool_and_private_lease(self):
         entered, release = asyncio.Event(), asyncio.Event()

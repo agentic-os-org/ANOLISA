@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections import OrderedDict
 from copy import copy
 from dataclasses import replace
@@ -39,9 +40,13 @@ def track_hook(callback, call, *, after=False):
                     )
                     return await callback(response, *tail, **kwargs)
                 return await callback(*args, **kwargs)
-            except BaseException:
+            except BaseException as error:
                 call.failure = True
                 call.owner.failed = True
+                logging.getLogger(__name__).error(
+                    "AW native Hook failed stage=%s invocation=%s error=%s",
+                    "after_call" if after else "before_call", call.identity, type(error).__name__,
+                )
                 raise ResidentFailure("AW native Hook failed") from None
         task = asyncio.create_task(run())
         call.hooks.add(task)
@@ -132,7 +137,7 @@ def bind_toolkit(agent):
                     first = False
                     yield item
             finally:
-                await settle(stream.aclose())
+                await settle(stream.aclose(), stage="toolkit_close")
         guarded_toolkit._aw_parser_bound = True
         agent.toolkit.call_tool = guarded_toolkit
     agent._aw_managed_parser = _toolkit._json_loads_with_repair
@@ -161,11 +166,11 @@ def bind_agent(agent):
                     async def discard():
                         async for _ in stream:
                             pass
-                    await settle(discard())
+                    await settle(discard(), stage="tool_discard")
                     raise
                 yield item
         finally:
-            await settle(stream.aclose())
+            await settle(stream.aclose(), stage="tool_close")
 
     agent._acting_impl = checked
     agent._aw_managed_acting_impl = checked
@@ -192,9 +197,9 @@ def bind_agent(agent):
                                 if call.entry is not None and call.entry.background_task is not None]
                 for native_task in native_tasks:
                     native_task.cancel()
-                await settle(asyncio.gather(*native_tasks, return_exceptions=True))
-                await settle(asyncio.gather(task, return_exceptions=True))
-            await settle(middleware.reply_stream.aclose())
+                await settle(asyncio.gather(*native_tasks, return_exceptions=True), stage="native_join")
+                await settle(asyncio.gather(task, return_exceptions=True), stage="reply_join")
+            await settle(middleware.reply_stream.aclose(), stage="reply_close")
 
     @wraps(reply_stream)
     async def owned_reply_stream(*args, **kwargs):
@@ -204,23 +209,23 @@ def bind_agent(agent):
                 yield item
         finally:
             try:
-                await settle(close_request())
+                await settle(close_request(), stage="request_close")
             finally:
-                await settle(stream.aclose())
+                await settle(stream.aclose(), stage="reply_stream_close")
 
     @wraps(reply)
     async def owned_reply(*args, **kwargs):
         try:
             return await reply(*args, **kwargs)
         finally:
-            await settle(close_request())
+            await settle(close_request(), stage="request_close")
 
     @wraps(close)
     async def owned_close(*args, **kwargs):
         try:
-            await settle(close_request())
+            await settle(close_request(), stage="request_close")
         finally:
-            await settle(close(*args, **kwargs))
+            await settle(close(*args, **kwargs), stage="agent_close")
 
     agent.close = owned_close
     agent.reply_stream = owned_reply_stream
@@ -275,7 +280,7 @@ def bind_coordinator(coordinator):
                 yield item
         finally:
             try:
-                await settle(call.close_coordinator())
+                await settle(call.close_coordinator(), stage="coordinator_close")
             finally:
                 if not call.offloaded and call.native_done:
                     pending_results.pop(call.identity, None)
@@ -313,7 +318,7 @@ def bind_coordinator(coordinator):
                 raise ResidentFailure("AW native tool or result processing failed") from None
             finally:
                 try:
-                    await settle(stream.aclose())
+                    await settle(stream.aclose(), stage="tool_stream_close")
                 except BaseException:
                     call.failure = True
                     call.owner.failed = True
@@ -331,7 +336,7 @@ def bind_coordinator(coordinator):
             # Native shields after_call and may swallow cancellation. Join its
             # real task before adopting a response or declaring the stream done.
             if call.hooks:
-                await settle(asyncio.gather(*call.hooks))
+                await settle(asyncio.gather(*call.hooks), stage="hook_join")
             call.check()
             response = ToolResponse.model_validate(
                 call.owner.lease.redact(private.final_response.model_dump(mode="json"))
@@ -348,7 +353,7 @@ def bind_coordinator(coordinator):
             # guards reject output after native cleanup has been joined.
         finally:
             if call.hooks:
-                await settle(asyncio.gather(*call.hooks, return_exceptions=True))
+                await settle(asyncio.gather(*call.hooks, return_exceptions=True), stage="hook_drain")
             call.hooks.clear()
             call.native_done = True
             await entry.stream.close()
@@ -452,7 +457,7 @@ def bind_coordinator(coordinator):
                         self._entries.pop(entry.ctx.tool_call_id)
                     call.background_done = True
                 if call is not None and call.native_done and call.foreground_done:
-                    await settle(call.owner.retire(call))
+                    await settle(call.owner.retire(call), stage="invocation_retire")
             finally:
                 supervisors.discard(task)
 
@@ -464,7 +469,7 @@ def bind_coordinator(coordinator):
             tasks.extend(supervisors)
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
-        await settle(drain(), timeout=10)
+        await settle(drain(), timeout=10, stage="coordinator_shutdown")
 
     for name, method in (("execute", execute), ("_run_tool_with_hooks", run), ("_begin_offload", offload),
                          ("_finalize_completed", finalize), ("_supervise", supervise),

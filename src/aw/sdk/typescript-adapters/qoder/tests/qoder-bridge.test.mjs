@@ -186,6 +186,14 @@ test(
       await observed;
       assert(session.closed);
       assert(!f.calls.includes("tool"));
+      await f.attach();
+      const followUp = bridge.query({ prompt: "tool" });
+      const messages = await Array.fromAsync(followUp);
+      assert.deepEqual(
+        messages.map((message) => message.type),
+        ["model", "result"],
+      );
+      assert.deepEqual(f.calls.slice(-2), ["model", "tool"]);
     } finally {
       await f.close();
     }
