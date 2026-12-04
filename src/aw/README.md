@@ -62,7 +62,7 @@ Tool result replacement is limited to authorized slots, and native Agent permiss
 | `deepseek-harness` | ✓ | ✓ | × | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | ✓ | ✓ | × | ✓ | ✓ | × |
 | `hermes` | ✓ | ✓ | ✓ | ✓ | ✓ | × | ✓ | ✓ | × | × | × | × | ✓ | ✓ | ✓ | × |
 | `openclaw` | ✓ | ✓ | × | ✓ | ✓ | × | ✓ | ✓ | × | × | × | × | ✓ | ✓ | ✓ | × |
-| `pi` | ✓ | ✓ | ✓ | ✓ | ✓ | × | ✓ | ✓ | × | × | × | × | ✓ | ✓ | ✓ | × |
+| `pi` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | × | × | ✓ | ✓ | ✓ | × |
 | `qoder` | ✓ | ✓ | ✓ | ✓ | ✓ | × | ✓ | ✓ | × | × | × | × | ✓ | ✓ | × | × |
 | `qoder-sdk` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | × | × | ✓ | ✓ | × | × |
 | `qwenpaw` | ✓ | ✓ | ✓ | ✓ | ✓ | × | ✓ | ✓ | × | × | × | × | × | ✓ | ✓ | × |
@@ -103,7 +103,7 @@ Generated from [tests/regression-matrix.json](tests/regression-matrix.json); it 
 | `deepseek-harness` | o | o b | o b | o rr | × | o | × | × | × | o | × | × | o b |
 | `hermes` | o | o b | o b ri | o rr | × | × | × | × | × | o | o | × | × |
 | `openclaw` | o | o b | o b | o rr | × | × | × | × | × | o | o | × | × |
-| `pi` | o | o b | o b ri | o rr | × | × | × | × | × | o | o | × | × |
+| `pi` | o | o b | o b ri | o rr | × | o | × | × | × | o | o | × | × |
 | `qoder` | o | o b | o b ri | o rr | × | × | × | × | × | × | o | × | × |
 | `qoder-sdk` | o | o b | o b ri | o rr | × | o | × | × | × | × | o | × | × |
 | `qwenpaw` | o | o b | o b ri | o rr | × | × | × | × | × | o | × | × | × |

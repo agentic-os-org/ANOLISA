@@ -4,6 +4,10 @@
 
 Run source examples from `src/aw`; build AW with the [integration tutorial](../integration.md) first.
 
+Managed and SDK workers can observe `compact.before` when the installed extension runner dispatches `session_before_compact`. Manual, threshold and overflow callbacks each receive a fresh operation ID. Native extensions keep their cancellation and custom summary decisions. Use a fresh managed session when replacing the runner. Direct history edits and compaction entries returned by turn extensions bypass this callback. In a resident worker, manual compaction leaves the session open for the next prompt. With input checks enabled, AW verifies Pi’s native rendering of the summary and rejects altered user content. Calling `session.abort()` during compaction still cancels the task.
+
+AW waits for observers within the event budget before calling native extensions. The default event contains metadata only. Set `include_compaction_context: true` on the authorized Provider binding to receive Pi's `messagesToSummarize` followed by `turnPrefixMessages` in `compaction_context.messages`. This snapshot excludes retained branch entries and the separate previous summary. Empty, non-serializable or oversized selections (over 4,096 messages or 256 KiB of encoded context) yield metadata only. A later cancellation can leave the original history unchanged.
+
 ## Start a Pi SDK worker
 
 For a high-code Pi application, use `adapter: pi` with the public Coding Agent/Core

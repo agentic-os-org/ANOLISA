@@ -291,6 +291,10 @@ impl PreparedLaunch for Prepared {
                 include_bytes!("../../native/pi/routes.mjs").as_slice(),
             ),
             (
+                "compaction.mjs",
+                include_bytes!("../../native/pi/compaction.mjs").as_slice(),
+            ),
+            (
                 "producer.mjs",
                 include_bytes!("../../native/pi/producer.mjs").as_slice(),
             ),
@@ -331,6 +335,7 @@ impl PreparedLaunch for Prepared {
 pub(crate) const fn route_options() -> aw_core::routes::RouteOptions<'static> {
     aw_core::routes::RouteOptions {
         events: &[
+            "compact.before",
             "session.start",
             "input.submit",
             "tool.before",
@@ -405,6 +410,11 @@ mod tests {
             instance_id: "instance".into(),
             cwd: "/work".into(),
         };
+        let compact = json!({"event":"compact.before","session_id":"session",
+            "compaction":{"id":"operation","trigger":"automatic"}});
+        let value = Pi.normalize(&binding, "compact.before", &compact).unwrap();
+        assert_eq!(value["compaction"], compact["compaction"]);
+        assert_eq!(value["native"], json!({}));
         for (event, reason) in [
             ("session.start", Value::Null),
             ("turn.stop", json!("aborted")),

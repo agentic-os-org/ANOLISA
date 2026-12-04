@@ -4,6 +4,10 @@
 
 从 `src/aw` 运行源码示例；先按[接入教程](../integration.md)构建 AW。
 
+受管与 SDK Worker 可在当前扩展运行器分发 `session_before_compact` 时观察 `compact.before`。手动压缩、达到阈值和上下文溢出各次回调均分配独立操作标识，原生扩展保留取消和自定义摘要的决定权。更换扩展运行器时应通过工厂新建受管会话。直接编辑历史和轮次扩展写入的压缩条目会跳过该回调。 常驻 Worker 手动压缩后可继续提交输入。启用输入检查时，AW 按 Pi 原生规则校验摘要渲染，拒绝用户内容被改写。压缩期间主动调用 `session.abort()` 仍会取消任务。
+
+AW 在事件预算内等待观察步骤结束，再调用原生扩展。默认只发送元数据。在获授权的 Provider 绑定上设置 `include_compaction_context: true` 后，`compaction_context.messages` 依次包含 Pi 的 `messagesToSummarize` 与 `turnPrefixMessages`，不包含保留的分支记录和单独存放的前次摘要。选段为空、无法序列化、超过 4096 条消息或编码后上下文超过 256 KiB 时仅传递元数据。后续取消压缩时，原始历史可能保持不变。
+
 ## 启动 Pi SDK worker
 
 高代码 Pi 应用使用 `adapter: pi`、公开 Coding Agent/Core SDK 与 Node.js >=22.19.0。

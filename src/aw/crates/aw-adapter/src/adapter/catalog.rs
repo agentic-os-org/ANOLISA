@@ -213,6 +213,7 @@ pub(crate) const PI: Profile = Profile {
     reload_selection: ReloadSelection::None,
     adapter: &super::super::adapters::pi::Pi,
     events: &[
+        ("compact.before", &["observe"]),
         ("session.start", &["observe"]),
         ("turn.stop", &["observe"]),
         ("session.end", &["observe"]),

@@ -2876,7 +2876,7 @@
         "legacy": "crates/aw-cli/tests/fixtures/pi/legacy",
         "latest": "crates/aw-cli/tests/fixtures/pi/latest"
       },
-      "boundary": "Published Coding Agent/Core SDK 0.84.2, 1.3.0 and 1.5.2 public factories and tool loop, including real Tokenless; deterministic model stream and scanner/RTK fixtures. Managed model-produced identities, one persistent session with 1,280 calls over five executions (768 in one execution), active-state reclamation, RSS/FD/thread samples and cleanup. Text input.submit uses the real sec-core Provider, a controlled scanner CLI and local HTTP model, covering denial recovery, faults, alternate ingress, cancellation and rejection of input/context/before_provider_request extension transformations before model dispatch. Direct transformContext/convertToLlm user-content rewrites and onPayload mutations are rejected; unchanged callbacks retain native dispatch. Strict output admits matching stable 0.84.2\u20131.5.2 pairs; the pinned baselines verify the Agent.processEvents boundary, suppressing partial tool updates target-wide and adopting safe final results before early listeners and HTTP model requests. Controlled scanner faults withhold the full result and allow the next prompt; cancellation and native callback faults retain task failure and cleanup. Application-owned runPiWorker attach starts from a compiled pi-worker-hooks descriptor without the offline parser and repeats the input and strict-output suites on all three pinned releases. Native startup retains configured-Hook observation with unverified source identity and unknown coverage; each acknowledged task owns and drains its own observation state. Same-call replace_input is covered by the shared service regression; native adopter cases verify revised arguments without granting approval. Presenter-equipped SDK workers verify single-use built-in Bash approval and post-permission launcher adoption on the three pinned pairs, including original-input native veto, lossless argument capture, cancellation and duplicate replies.",
+      "boundary": "Pi 1.3.0 resident manual compaction, extension cancellation, subsequent prompts and task abort with and without input.submit use the actual SDK and Scope with a local stream and substituted command transport. Published Coding Agent/Core SDK 0.84.2, 1.3.0 and 1.5.2 public factories and tool loop, including real Tokenless; deterministic model stream and scanner/RTK fixtures. Managed model-produced identities, one persistent session with 1,280 calls over five executions (768 in one execution), active-state reclamation, RSS/FD/thread samples and cleanup. Text input.submit uses the real sec-core Provider, a controlled scanner CLI and local HTTP model, covering denial recovery, faults, alternate ingress, cancellation and rejection of input/context/before_provider_request extension transformations before model dispatch. Direct transformContext/convertToLlm user-content rewrites and onPayload mutations are rejected; unchanged callbacks retain native dispatch. Strict output admits matching stable 0.84.2\u20131.5.2 pairs; the pinned baselines verify the Agent.processEvents boundary, suppressing partial tool updates target-wide and adopting safe final results before early listeners and HTTP model requests. Controlled scanner faults withhold the full result and allow the next prompt; cancellation and native callback faults retain task failure and cleanup. Application-owned runPiWorker attach starts from a compiled pi-worker-hooks descriptor without the offline parser and repeats the input and strict-output suites on all three pinned releases. Native startup retains configured-Hook observation with unverified source identity and unknown coverage; each acknowledged task owns and drains its own observation state. Same-call replace_input is covered by the shared service regression; native adopter cases verify revised arguments without granting approval. Presenter-equipped SDK workers verify single-use built-in Bash approval and post-permission launcher adoption on the three pinned pairs, including original-input native veto, lossless argument capture, cancellation and duplicate replies.",
       "cases": [
         {
           "name": "public-factory",
@@ -4277,6 +4277,29 @@
                 "values": {
                   "status": "passed"
                 }
+              }
+            }
+          ]
+        },
+        {
+          "name": "resident-compaction",
+          "argv": [
+            "node",
+            "crates/aw-cli/tests/fixtures/pi/compaction.mjs",
+            "{npm}",
+            "{output}/pi-compaction/result.json"
+          ],
+          "timeout_seconds": 60,
+          "report": "json",
+          "results": [
+            {
+              "file": "fixtures/pi-compaction/result.json",
+              "values": { "version": "1.3.0", "passed": true },
+              "cases": {
+                "at": "cases",
+                "key": "name",
+                "names": ["compact-only", "with-input"],
+                "values": { "attempts": 3, "prompts": 6, "closes": 1 }
               }
             }
           ]
