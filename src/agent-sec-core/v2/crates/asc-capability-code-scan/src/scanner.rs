@@ -449,11 +449,17 @@ mod tests {
 
     #[test]
     fn valid_command_positions_keep_the_python_finding() {
-        // Control-flow bodies and wrapper option values are executable
-        // positions; the Python finding and verdict must survive there.
+        // Control-flow bodies, branches and wrapper option values are
+        // executable positions; the Python finding and verdict must survive.
         for code in [
             r#"if true; then /usr/bin/python3 -c "pickle.loads(data)"; fi"#,
             r#"sudo -u root /usr/bin/python3 -c "pickle.loads(data)""#,
+            r#"if false; then :; else /usr/bin/python3 -c "pickle.loads(data)"; fi"#,
+            r#"true && /usr/bin/python3 -c "pickle.loads(data)""#,
+            r#"false || /usr/bin/python3 -c "pickle.loads(data)""#,
+            r#"case x in a) /usr/bin/python3 -c "pickle.loads(data)" ;; esac"#,
+            r#"env -u FOO /usr/bin/python3 -c "pickle.loads(data)""#,
+            r#"command /usr/bin/python3 -c "pickle.loads(data)""#,
         ] {
             let result = scan(code, Language::Bash, None, "regex");
             assert!(result.ok, "{code}: {}", result.summary);
@@ -466,6 +472,27 @@ mod tests {
                 "{code}: {:?}",
                 result.findings
             );
+        }
+    }
+
+    #[test]
+    fn query_modes_do_not_reach_rule_packs() {
+        // A query wrapper prints its operands; it never executes them, so the
+        // inner Python text must not be scanned as Python.
+        for code in [
+            r#"sudo -l /usr/bin/python3 -c "pickle.loads(data)""#,
+            r#"sudo -l python3 -c "pickle.loads(data)""#,
+            r#"sudo --help python3 -c "pickle.loads(data)""#,
+            r#"command -v python3 -c "pickle.loads(data)""#,
+        ] {
+            let result = scan(
+                code,
+                Language::Bash,
+                Some(&["py-unsafe-deserialization".to_owned()]),
+                "regex",
+            );
+            assert!(result.ok, "{code}: {}", result.summary);
+            assert!(result.findings.is_empty(), "{code}: {:?}", result.findings);
         }
     }
 

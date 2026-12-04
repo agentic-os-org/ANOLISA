@@ -8,6 +8,7 @@ import pytest  # noqa: F401  (used by pytest parametrize, keep for linting)
 from agent_sec_cli.code_scanner.engine.code_extractor import (
     extract_inline_code,
     extract_inline_payloads,
+    extract_inline_report,
 )
 from agent_sec_cli.code_scanner.models import Language
 from standalone_hook_test_loader import load_standalone_hook
@@ -600,8 +601,16 @@ class TestExtractInlineCode:
         for command in (
             'sudo -u root /usr/bin/python3 -c "print(1)"',
             'sudo -n /usr/bin/python3 -c "print(1)"',
+            'sudo -u root -n /usr/bin/python3 -c "print(1)"',
             'sudo -- /usr/bin/python3 -c "print(1)"',
-            'env FOO=bar /usr/bin/python3 -c "print(1)"',
+            'sudo --user=root /usr/bin/python3 -c "print(1)"',
+            "env FOO=bar /usr/bin/python3 -c 'print(1)'",
+            "env -u FOO /usr/bin/python3 -c 'print(1)'",
+            "env --unset=FOO /usr/bin/python3 -c 'print(1)'",
+            "command /usr/bin/python3 -c 'print(1)'",
+            "exec -a name /usr/bin/python3 -c 'print(1)'",
+            "time -p /usr/bin/python3 -c 'print(1)'",
+            "uv run --python 3.12 /usr/bin/python3 -c 'print(1)'",
         ):
             result = extract_inline_code(command)
             assert result is not None, command
@@ -609,21 +618,85 @@ class TestExtractInlineCode:
             assert code == "print(1)", command
             assert lang == Language.PYTHON, command
 
-    def test_overlapping_path_repetition_is_bounded(self) -> None:
-        """N10: a long path without an interpreter must fail fast, not
-        backtrack over exponentially many segment partitions."""
-        # These inputs used to make the overlapping `([^...]+/)+` group
-        # explore 2**n partitions on a nonmatching suffix.
+    def test_alternate_branches_are_executable_positions(self) -> None:
+        """N11: every branch separator and control-flow body executes."""
+        for command in (
+            'if false; then :; else /usr/bin/python3 -c "print(1)"; fi',
+            'true && /usr/bin/python3 -c "print(1)"',
+            'false || /usr/bin/python3 -c "print(1)"',
+            'case x in a) /usr/bin/python3 -c "print(1)" ;; esac',
+            'while false; do /usr/bin/python3 -c "print(1)"; done',
+            '{ /usr/bin/python3 -c "print(1)"; }',
+            '( /usr/bin/python3 -c "print(1)" )',
+        ):
+            assert extract_inline_payloads(command) == [
+                ("print(1)", Language.PYTHON)
+            ], command
+
+    def test_query_modes_are_not_extracted(self) -> None:
+        """N12: query wrappers do not execute their operands, so their text
+        must not reach a rule pack; the bare spelling is suppressed too."""
+        for command in (
+            'sudo -l /usr/bin/python3 -c "pickle.loads(data)"',
+            'sudo -l python3 -c "pickle.loads(data)"',
+            'sudo -V /usr/bin/python3 -c "pickle.loads(data)"',
+            'sudo --help /usr/bin/python3 -c "pickle.loads(data)"',
+            'command -v /usr/bin/python3 -c "print(1)"',
+            'command -v python3 -c "print(1)"',
+            "env -u FOO",
+            "sudo -n",
+        ):
+            assert extract_inline_payloads(command) == [], command
+
+    def test_operand_negatives_survive_after_tokenization(self) -> None:
+        """N13: operands, assignments and non-executable tokens stay negative."""
+        for command in (
+            'rm -rf -- /tmp/python3 -c "print(1)"',
+            'echo hello /usr/bin/python3 -c "print(1)"',
+            'x=/tmp/python3 -c "print(1)"',
+            "'/usr/bin/python3' -c 'print(1)'",
+            "/usr/bin/python3 -c print(1)",
+        ):
+            assert extract_inline_payloads(command) == [], command
+
+    def test_extraction_report_flags_incomplete_parse(self) -> None:
+        """N14: completed findings survive an unparsable tail, and the
+        incomplete flag makes that degradation observable."""
+        payloads, incomplete = extract_inline_report(
+            "sudo --unknown /usr/bin/python3 -c 'print(1)'"
+        )
+        assert payloads == []
+        assert incomplete is True
+        payloads, incomplete = extract_inline_report(
+            "/usr/bin/python3 -c 'print(1)'; /usr/bin/python3 -c 'print(2)"
+        )
+        assert payloads == [("print(1)", Language.PYTHON)]
+        assert incomplete is True
+        payloads, incomplete = extract_inline_report("/usr/bin/python3 -c 'print(1)'")
+        assert payloads == [("print(1)", Language.PYTHON)]
+        assert incomplete is False
+
+    def test_parser_work_is_bounded(self) -> None:
+        """N10: long option and path chains parse in one linear pass, with no
+        regex backtracking over segment partitions."""
+        # The historical overlapping `([^...]+/)+` group explored 2**n
+        # partitions on a nonmatching suffix.
         no_interpreter = "/".join(["x"] * 48)
         assert extract_inline_payloads(no_interpreter) == []
         trailing_segment = " " + "/".join(["a"] * 40) + " "
         assert extract_inline_payloads(trailing_segment) == []
-        # Absolute and relative recognition must survive the disjoint segments.
         long_path = "/".join(["x"] * 48) + "/python3 -c 'print(1)'"
         assert extract_inline_payloads(long_path) == [("print(1)", Language.PYTHON)]
         assert extract_inline_payloads("./python3 -c 'print(1)'") == [
             ("print(1)", Language.PYTHON)
         ]
+        # Wrapper arity is looked up per option, so a long chain stays linear
+        # and is still resolved correctly for both a hit and a miss.
+        chain = "sudo " + " ".join(["-u", "user"] * 500)
+        assert extract_inline_payloads(chain + " /usr/bin/python3 -c 'print(1)'") == [
+            ("print(1)", Language.PYTHON)
+        ]
+        assert extract_inline_payloads(chain + " run") == []
 
     # --- O. Escaped quote as sole content ---
 

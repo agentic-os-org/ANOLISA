@@ -251,15 +251,38 @@ def test_scan_mixed_call_keeps_later_python_finding() -> None:
     [
         'if true; then /usr/bin/python3 -c "pickle.loads(data)"; fi',
         'sudo -u root /usr/bin/python3 -c "pickle.loads(data)"',
+        'if false; then :; else /usr/bin/python3 -c "pickle.loads(data)"; fi',
+        'true && /usr/bin/python3 -c "pickle.loads(data)"',
+        'false || /usr/bin/python3 -c "pickle.loads(data)"',
+        'case x in a) /usr/bin/python3 -c "pickle.loads(data)" ;; esac',
+        "env -u FOO /usr/bin/python3 -c 'pickle.loads(data)'",
+        "command /usr/bin/python3 -c 'pickle.loads(data)'",
     ],
 )
 def test_scan_valid_command_positions_keep_python_finding(code: str) -> None:
-    """Control-flow bodies and wrapper option values are executable positions."""
+    """Control-flow bodies, branches and wrapper option values execute."""
     result = scan(code, Language.BASH)
     assert result.ok is True
     assert result.verdict == Verdict.WARN
     matched = [f for f in result.findings if f.rule_id == "py-unsafe-deserialization"]
     assert len(matched) == 1, f"{code}: {[f.rule_id for f in result.findings]}"
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        'sudo -l /usr/bin/python3 -c "pickle.loads(data)"',
+        'sudo -l python3 -c "pickle.loads(data)"',
+        'sudo --help python3 -c "pickle.loads(data)"',
+        'command -v python3 -c "pickle.loads(data)"',
+    ],
+)
+def test_scan_query_modes_do_not_reach_rule_packs(code: str) -> None:
+    """A query wrapper prints its operands; it never executes them, so the
+    inner Python text must not be scanned as Python."""
+    result = scan(code, Language.BASH, rules=["py-unsafe-deserialization"])
+    assert result.ok is True
+    assert result.findings == [], f"{code}: {[f.rule_id for f in result.findings]}"
 
 
 # -- DENY verdict path (no real DENY-severity rules exist yet) --
