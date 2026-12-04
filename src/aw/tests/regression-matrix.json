@@ -2270,6 +2270,11 @@
             "deepseek-final-check"
           ]
         },
+        "compact.before": {
+          "observe": [
+            "deepseek-harness-lifecycle-hooks"
+          ]
+        },
         "session.start": {
           "observe": [
             "deepseek-harness-lifecycle-hooks",
