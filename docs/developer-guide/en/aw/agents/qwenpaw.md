@@ -8,6 +8,14 @@ Run source examples from `src/aw`; build AW with the [integration tutorial](../i
 
 ## Start QwenPaw
 
+In a managed 2.2.2.post1 resident reply, Scroll reports `compact.before` once
+before folding eligible completed-turn tool results or summarizing a nonempty
+middle on automatic pressure. A pressure check alone stays silent. The built-in
+AgentScope strategy reports a nonempty history split before summarization with
+an unknown trigger. Both paths use the current native `reply_id` when available. Manual commands outside
+the reply, forced Scroll eviction, custom managers and independent SDK profiles
+are outside this coverage.
+
 The verified baseline is QwenPaw 2.2.2.post1 with AgentScope 2.0.10. Install QwenPaw
 with its compatible dependencies and initialize its model configuration through
 QwenPaw. AW records the installed version and checks the plugin, middleware and

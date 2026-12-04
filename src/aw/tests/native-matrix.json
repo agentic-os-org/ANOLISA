@@ -5100,7 +5100,7 @@
           ],
           "timeout_seconds": 180,
           "report": "unittest",
-          "tests": 91
+          "tests": 94
         },
         {
           "name": "resident-service",
@@ -5112,7 +5112,7 @@
           ],
           "timeout_seconds": 180,
           "report": "unittest",
-          "tests": 9
+          "tests": 10
         },
         {
           "name": "structured-mcp",

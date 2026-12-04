@@ -72,7 +72,34 @@ class NativeResidentServiceTests(ResidentPolicyTests, unittest.IsolatedAsyncioTe
                 skipped = {**steps[0], "id": "skipped", "provider": "skipped", "match": {"tools": ["native:qwenpaw:another"]}}
                 steps.insert(0, skipped)
         config = self.root / "aw.json"
-        config.write_text(json.dumps(document))
+        if self._testMethodName == "test_nonempty_split_reaches_the_provider_in_the_reply_scope":
+            hooks = {}
+            for event, rule in document["spec"]["events"].items():
+                step, = rule["steps"]
+                mode = "enforce" if step.pop("on_error") == "block" else "best_effort"
+                hooks[event] = [{**step, "mode": mode}]
+            document["spec"]["events"] = {}
+            manifest = {
+                "apiVersion": "aw-provider-capabilities/v1alpha1", "version": "1",
+                "capabilities": {"save_context": {
+                    "modes": ["best_effort"], "tool_class": "all",
+                    "bindings": [{"id": "before", "event": "compact.before",
+                                  "operation": "compact", "effects": ["observe"]}],
+                }},
+            }
+            binding = self.root / "aw.deployment.json"
+            binding.write_text(json.dumps({"apiVersion": "aw-deployment/v1alpha1",
+                                           "configuration": document, "capabilities": {"policy": manifest}}))
+            binding.chmod(0o600)
+            config.write_text(json.dumps({"apiVersion": "aw/v1alpha2",
+                                          "providers": {"policy": {"save_context": "best_effort"}},
+                                          "hooks": hooks}))
+            config.chmod(0o600)
+            (out, err), code = await self.command("config", "show", "--config", config)
+            self.assertEqual(code, 0, err.decode())
+            document = json.loads(out)
+        else:
+            config.write_text(json.dumps(document))
         log = native.OUTPUT / f"{self._testMethodName}.service.log"
         command = [str(self.binary), "service", "serve", "--config", str(config), "--state-dir", str(self.root / "s")]
         with log.open("wb") as stream:
@@ -90,7 +117,8 @@ class NativeResidentServiceTests(ResidentPolicyTests, unittest.IsolatedAsyncioTe
             await asyncio.sleep(0.02)
         binding = await self.rpc("bind", target="native", cwd=str(self.root), environment={}, capabilities={
             "adapter": "qwenpaw", "version": "2.2.2.post1", "entrypoint": "app",
-            "events": {"tool.before": ["observe", "block"], "tool.after": ["observe", "replace_result"]},
+            "events": {"tool.before": ["observe", "block"], "tool.after": ["observe", "replace_result"],
+                       "compact.before": ["observe"]},
             "failure_actions": {"tool.after": ["withhold_result"]},
         })
         self.parent = binding["instance_id"]
@@ -122,7 +150,7 @@ class NativeResidentServiceTests(ResidentPolicyTests, unittest.IsolatedAsyncioTe
                 await self.service.wait()
         self.assertFalse(self.socket.exists(), "service left its socket behind")
 
-    async def run_native(self, deny, reason="security policy denied the tool"):
+    async def run_native(self, deny, reason="security policy denied the tool", *, compact=False):
         executed, finalized = [], []
         async def tool(tool_call):
             try:
@@ -150,6 +178,35 @@ class NativeResidentServiceTests(ResidentPolicyTests, unittest.IsolatedAsyncioTe
         agent._reply = MethodType(native.Agent._reply, agent)
         native.bind_agent(agent)
         async def reply():
+            if compact:
+                from unittest.mock import AsyncMock
+                from agentscope.message import UserMsg
+
+                from agentscope.state import AgentState
+
+                agent.name = "fixture"
+                agent.state = AgentState(session_id="session", reply_id="native-reply")
+                agent.state.context.append(UserMsg("user", "private"))
+                agent._get_system_prompt = AsyncMock(return_value="private")
+                agent.model = SimpleNamespace(count_tokens=AsyncMock(return_value=1))
+                agent._split_context_for_compression = MethodType(
+                    native.Agent._split_context_for_compression, agent
+                )
+                agent._compress_context_middlewares = [mw]
+
+                async def split(**kwargs):
+                    await agent._split_context_for_compression(100, [])
+                    self.assertFalse((self.root / "compact.before-provider.json").exists())
+                    await agent._split_context_for_compression(0, [])
+
+                agent._compress_context_impl = split
+                await native.Agent.compress_context(agent)
+                event = json.loads((self.root / "compact.before-provider.json").read_text())
+                self.assertEqual(event["session_id"], "session")
+                self.assertEqual(event["turn_id"], "native-reply")
+                self.assertEqual(event["compaction"]["trigger"], "unknown")
+                self.assertEqual(event["native"], {})
+                self.assertNotIn("private", json.dumps(event))
             call = native.ToolCallBlock(id="original-native-id", name="tool", input=json.dumps({"deny": deny, "reason": reason}))
             async for item in native.Agent._acting(agent, call):
                 yield item
@@ -229,6 +286,9 @@ class NativeResidentServiceTests(ResidentPolicyTests, unittest.IsolatedAsyncioTe
 
     async def test_tokenless_retry_text_reaches_native_denial(self):
         await self.run_native(True, '[tokenless:rewrite] Retry this tool with arguments: {"command":"rtk git status"}')
+
+    async def test_nonempty_split_reaches_the_provider_in_the_reply_scope(self):
+        await self.run_native(False, compact=True)
 
     async def test_native_completion_drains_real_scope_and_provider_callbacks(self):
         await self.run_native(False)

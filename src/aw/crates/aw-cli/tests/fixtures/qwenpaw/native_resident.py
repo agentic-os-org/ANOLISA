@@ -678,6 +678,7 @@ class NativeResidentTests(NativeFixture):
             logger.removeHandler(handler)
 
 
+from native_resident_compaction import CompactionResidentTests
 from native_resident_review import ReviewResidentTests
 from native_resident_delivery import DeliveryResidentTests
 from native_resident_output import OutputResidentTests

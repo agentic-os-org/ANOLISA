@@ -1353,6 +1353,10 @@
       "target": "aw-cli/test/qwenpaw",
       "test": "resident::first_reply_observes_session_before_any_tool"
     },
+    "qwenpaw-compact": {
+      "target": "aw-adapter/lib/aw_adapter",
+      "test": "adapters::qwenpaw::tests::compact_projects_only_the_reply_session_and_attempt"
+    },
     "qwenpaw-lifecycle-hooks": {
       "target": "aw-adapter/lib/aw_adapter",
       "test": "adapters::qwenpaw::tests::turn_stop_retains_native_reply_identity_and_reason"
@@ -2065,6 +2069,11 @@
             "submit-service",
             "submit-qwenpaw",
             "prompt-failure"
+          ]
+        },
+        "compact.before": {
+          "observe": [
+            "qwenpaw-compact"
           ]
         },
         "turn.stop": {
