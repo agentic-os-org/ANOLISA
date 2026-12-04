@@ -2245,7 +2245,7 @@
       "npm_packages": [
         "openclaw@2026.9.6"
       ],
-      "boundary": "Official plugin loader, runtime-scoped result middleware, native policy aliases and Hook adoption. User input is checked once across a real model fallback. Isolated cron executes without invoking the input Provider. Native Gateway startup uses explicit private preload setup, real local-model tool turns, same-process idle policy updates and confirmed shutdown; no hosted model or messaging consumer. OpenClaw retains block-and-retry PreTool because earlier approval hooks can freeze arguments; the other Adapters cover same-call replace_input in the shared service regression.",
+      "boundary": "The 2026.9.6 Gateway runs the embedded client selection with an in-memory transcript, a simulated retry handoff and two real observers including a failure. Official plugin loader, runtime-scoped result middleware, native policy aliases and Hook adoption. User input is checked once across a real model fallback. Isolated cron executes without invoking the input Provider. Native Gateway startup uses explicit private preload setup, real local-model tool turns, same-process idle policy updates and confirmed shutdown; no hosted model or messaging consumer. OpenClaw retains block-and-retry PreTool because earlier approval hooks can freeze arguments; the other Adapters cover same-call replace_input in the shared service regression.",
       "cases": [
         {
           "name": "hooks",
@@ -2311,6 +2311,39 @@
           "timeout_seconds": 120,
           "report": "tap",
           "tests": 9
+        },
+        {
+          "name": "gateway-compaction",
+          "argv": [
+            "{python}",
+            "crates/aw-cli/tests/openclaw_gateway.py",
+            "--package",
+            "{npm}/node_modules/openclaw",
+            "--aw",
+            "{bin}/aw",
+            "--output",
+            "{output}/gateway-compaction"
+          ],
+          "timeout_seconds": 120,
+          "report": "json",
+          "results": [
+            {
+              "file": "fixtures/gateway-compaction/result.json",
+              "values": {
+                "status": "passed",
+                "model_calls": 0,
+                "proof/selections": 4,
+                "proof/compact_observers": 2,
+                "proof/compact_attempts": 3,
+                "proof/compact_calls": 6,
+                "proof/recovery_turn_calls": 2,
+                "bindings_after_exit": 0,
+                "port_closed": true,
+                "original_config_unchanged": true,
+                "persistent_profile_preserved": true
+              }
+            }
+          ]
         },
         {
           "name": "native-start",
