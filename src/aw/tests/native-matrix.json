@@ -52,7 +52,7 @@
           ],
           "timeout_seconds": 120,
           "report": "unittest",
-          "tests": 46
+          "tests": 49
         },
         {
           "name": "native",
@@ -355,7 +355,7 @@
           ],
           "timeout_seconds": 120,
           "report": "unittest",
-          "tests": 16
+          "tests": 20
         },
         {
           "name": "private-native",

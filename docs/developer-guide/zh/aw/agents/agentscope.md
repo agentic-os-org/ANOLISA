@@ -6,6 +6,19 @@
 
 ## 启动 AgentScope SDK
 
+受管的 2.0.6 工厂在 AgentScope 选定待压缩消息后、生成摘要前触发 `compact.before`。
+首次切分为空时，框架会缩小保留范围重试，只有非空切分触发通知。
+切分点无法区分调用来源，触发类型为 `unknown`。在回复之外直接调用
+`compress_context()` 时省略轮次 ID，需在启动时选中此事件。回复内沿用原生
+`reply_id` 和当前策略快照。两条路径都在投递前应用私有执行租约的脱敏规则，
+脱敏失败时跳过投递。独立审批工厂暂未接入此事件。
+
+在结构化 Provider 的部署绑定中配置 `include_compaction_context: true` 后，
+`compaction_context.messages` 携带选中的历史消息前缀，范围为 `selected`，
+不含保留的尾部消息或摘要指令。消息无法编码、超过 4,096 条或紧凑 UTF-8 JSON 快照超过 256 KiB 时仅报告元数据。
+AW 在脱敏后再次检查快照大小。若脱敏后的正文超过上限，所有观察者都只收到本次尝试的元数据。
+观察结果不影响原生压缩。
+
 独立 SDK 的已验证基线为 AgentScope 2.0.6，QwenPaw 的已验证运行时使用
 AgentScope 2.0.10。其他版本可通过相同的公共工厂与 middleware 合同接入。
 `argv` 指定 SDK 环境的 Python 和 `.py` 应用或 `-m MODULE`。AW 记录已安装版本，

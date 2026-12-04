@@ -1357,6 +1357,10 @@
       "target": "aw-adapter/lib/aw_adapter",
       "test": "adapters::qwenpaw::tests::turn_stop_retains_native_reply_identity_and_reason"
     },
+    "agentscope-compact": {
+      "target": "aw-adapter/lib/aw_adapter",
+      "test": "adapters::agentscope::tests::compact_keeps_attempt_identity_without_history"
+    },
     "agentscope-lifecycle-hooks": {
       "target": "aw-adapter/lib/aw_adapter",
       "test": "adapters::agentscope::tests::turn_stop_retains_native_reply_identity_and_reason"
@@ -1460,6 +1464,11 @@
             "submit-host",
             "submit-service",
             "submit-agentscope"
+          ]
+        },
+        "compact.before": {
+          "observe": [
+            "agentscope-compact"
           ]
         },
         "turn.stop": {
