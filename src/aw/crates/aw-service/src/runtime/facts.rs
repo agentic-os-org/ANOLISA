@@ -16,6 +16,7 @@ pub(super) struct NativeFacts {
     // None reserves an identity whose durable write has not completed, including failures.
     pub(super) claims: BTreeMap<(String, String, String), Option<String>>,
     pub(super) overflowed: bool,
+    pub(super) oversized: bool,
 }
 
 pub(crate) fn timestamp() -> Result<String> {
