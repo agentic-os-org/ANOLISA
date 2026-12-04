@@ -8,6 +8,7 @@ export const DEFAULT_SOURCE_EVENTS = Object.freeze([
   "tool.after",
 ]);
 const SUPPORTED_EVENTS = Object.freeze({
+  "compact.before": ["observe"],
   "session.start": ["observe"],
   "turn.stop": ["observe", "block"],
   "session.end": ["observe"],

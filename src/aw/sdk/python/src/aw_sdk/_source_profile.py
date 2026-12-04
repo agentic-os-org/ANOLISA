@@ -9,6 +9,7 @@ from aw_sdk.transport import AwError
 SOURCE_PROTOCOL = "aw-hook-source/v1"
 DEFAULT_MAX_STREAM_BYTES = 1024 * 1024
 SUPPORTED_EVENTS: dict[str, tuple[str, ...]] = {
+    "compact.before": ("observe",),
     "session.start": ("observe",),
     "turn.stop": ("observe", "block"),
     "session.end": ("observe",),

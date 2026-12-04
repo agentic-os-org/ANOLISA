@@ -6,6 +6,7 @@ const capabilities = {
   version: "aw-hook-source/v1",
   entrypoint: "application",
   events: {
+    "compact.before": ["observe"],
     "session.start": ["observe"],
     "turn.stop": ["observe", "block"],
     "session.end": ["observe"],
@@ -60,6 +61,7 @@ async function main() {
     await source.withSession({ sessionId: "restored" }, async (session) => {
       for (const sessionEpoch of ["first-open", "resumed"]) {
         await session.sessionStart({ sessionEpoch });
+        await session.compactBefore("manual", { id: sessionEpoch });
         await session.sessionEnd("owner_closed", { sessionEpoch });
         await assert.rejects(session.sessionEnd("owner_closed", { sessionEpoch }),
           error => ["native_event_closed", "step_unknown_or_claimed"].includes(error.code));
