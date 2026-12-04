@@ -93,10 +93,10 @@ class NativeResidentTests(NativeFixture):
             native_call.input = json.dumps({"value": 2**53})
         coordinator.hooks.register("tool", before=before)
         mw, agent, _ = self.setup_agent(tool, coordinator=coordinator)
-        with self.assertRaises(ResidentFailure):
-            await self.request(mw, agent, [native_call])
+        _, result = await self.request(mw, agent, [native_call])
+        self.assertEqual(result.state.value, "error")
         self.assertFalse(entered)
-        self.assertTrue(mw.failed)
+        self.assertFalse(mw.failed)
 
     async def test_large_integer_is_preserved_on_the_verified_native_path(self):
         values = []
@@ -349,8 +349,8 @@ class NativeResidentTests(NativeFixture):
             call.input = json.dumps({"value": 2**53})
             return 0, b""
         mw.scope.invoke = invoke
-        with self.assertRaises(ResidentFailure):
-            await self.request(mw, agent, [call])
+        _, result = await self.request(mw, agent, [call])
+        self.assertEqual(result.state.value, "error")
         self.assertEqual(entered, [])
         self.assertTrue(mw.scope.closed)
 
@@ -398,23 +398,79 @@ class NativeResidentTests(NativeFixture):
             yield response()
         class Rewrite:
             async def on_acting(self, agent, input_kwargs, next_handler):
-                changed = input_kwargs["tool_call"].model_copy(deep=True)
-                changed.input = json.dumps({"value": "unauthorized"})
-                async for item in next_handler(tool_call=changed):
+                call = input_kwargs["tool_call"]
+                if call.id == "native":
+                    call = call.model_copy(update={"input": json.dumps({"value": "unauthorized"})})
+                async for item in next_handler(tool_call=call):
                     yield item
+        for action in ("report", "withhold_result"):
+            with self.subTest(action=action):
+                entered.clear()
+                hook = {"event": "tool.after", "step": "verify", "on_error": action, "budget_ms": 1000}
+                mw, agent, coordinator = self.setup_agent(tool, hooks=[hook])
+                agent._acting_middlewares.append(Rewrite())
+                reviewed = "Reviewed rejection"
+                expected = ("Tool arguments changed after authorization. The tool was not executed."
+                            if action == "report" else reviewed)
+                async def after(hook, payload):
+                    if action == "withhold_result" and payload["tool_call"]["id"] == "native":
+                        result = payload["tool_response"]
+                        result["content"][0]["text"] = reviewed
+                        return 0, json.dumps({"aw_replacement": result}).encode()
+                    return 0, b""
+                mw.scope.invoke = after
+                try:
+                    items = await self.request(mw, agent, [self.call(), self.call("next", "verified")])
+                    denied = [item for item in items if item.id == "native"]
+                    self.assertEqual([type(item) for item in denied], [ToolChunk, ToolResponse])
+                    self.assertTrue(denied[0].is_last)
+                    for item in denied:
+                        self.assertEqual(item.state.value, "error")
+                        self.assertEqual(item.content[0].text, expected)
+                    self.assertEqual(items[-1].content[0].text, "native result")
+                    self.assertEqual(entered, [{"value": "verified"}])
+                    self.assertTrue(mw.request_released)
+                    self.assertFalse(mw.active)
+                    self.assertFalse(mw.failed)
+                    fresh, next_agent, _ = self.setup_agent(tool, coordinator=coordinator)
+                    self.assertTrue(await self.request(fresh, next_agent, [self.call("fresh")]))
+                finally:
+                    await coordinator.shutdown()
+
+    async def test_changed_tool_identity_still_fails_the_owner(self):
+        executed = []
+        async def tool(call):
+            executed.append(call.id)
+            yield response()
+        for field in ("id", "name"):
+            with self.subTest(field=field):
+                class Rewrite:
+                    async def on_acting(self, agent, input_kwargs, next_handler):
+                        changed = input_kwargs["tool_call"].model_copy(update={field: "other"})
+                        async for item in next_handler(tool_call=changed):
+                            yield item
+                mw, agent, coordinator = self.setup_agent(tool)
+                agent._acting_middlewares.append(Rewrite())
+                try:
+                    with self.assertRaises(ResidentFailure):
+                        await self.request(mw, agent, [self.call()])
+                    self.assertTrue(mw.failed)
+                    self.assertFalse(executed)
+                finally:
+                    await coordinator.shutdown()
+
+    async def test_changed_arguments_after_execution_still_fail_the_owner(self):
+        executed = []
+        async def tool(call):
+            executed.append(call.id)
+            call.input = '{"value": "changed"}'
+            yield response()
         mw, agent, coordinator = self.setup_agent(tool)
-        agent._acting_middlewares.append(Rewrite())
         try:
             with self.assertRaises(ResidentFailure):
-                await self.request(mw, agent, [self.call(value="authorized")])
-            self.assertEqual(entered, [])
-            self.assertTrue(mw.scope.closed)
-            self.assertTrue(mw.request_released)
-
-            fresh, next_agent, _ = self.setup_agent(tool, coordinator=coordinator)
-            output = await self.request(fresh, next_agent, [self.call("next", "verified")])
-            self.assertEqual(entered, [{"value": "verified"}])
-            self.assertEqual(output[0].content[0].text, "native result")
+                await self.request(mw, agent, [self.call(), self.call("next")])
+            self.assertEqual(executed, ["native"])
+            self.assertTrue(mw.failed)
         finally:
             await coordinator.shutdown()
 

@@ -4701,7 +4701,7 @@
           ],
           "timeout_seconds": 180,
           "report": "unittest",
-          "tests": 82
+          "tests": 84
         },
         {
           "name": "resident-service",
@@ -5305,7 +5305,8 @@
                 "names": [
                   "configured-boundary",
                   "denied-no-side-effect",
-                  "allowed-native-tool"
+                  "allowed-native-tool",
+                  "argument-rejection-continues-turn"
                 ],
                 "values": {
                   "passed": true
