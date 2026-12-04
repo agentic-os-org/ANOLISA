@@ -48,12 +48,22 @@ def _read_cached_claude_version(cache_key: str) -> tuple | None:
     integer conversion: this adapter and ``hook_utils`` are installed as
     separate files, so a stale helper must not be able to raise out of the
     hook either.
+
+    Reading bytes also gives up the newline translation the text-mode read used
+    to do for free, so it is redone here: the cache sits in a shared HOME and a
+    record rewritten with CRLF line endings is still the same record. Left
+    alone, the key keeps a trailing carriage return and a perfectly valid
+    cache misses forever — the same permanent loss of replacement, only
+    reached from the other direction. Translating after the decode keeps that
+    fix from costing anything: a payload that is not strict UTF-8 is still a
+    miss, never an answer.
     """
     try:
         with open(_CLAUDE_VERSION_CACHE, "rb") as f:
             record = f.read().decode("utf-8")
     except (OSError, UnicodeDecodeError):
         return None
+    record = record.replace("\r\n", "\n").replace("\r", "\n")
     key, _, ver_str = record.strip().partition("\n")
     if key != cache_key:
         return None
