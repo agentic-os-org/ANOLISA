@@ -244,6 +244,62 @@ function collectElements(node, predicate, out = []) {
   return out;
 }
 
+test('flame chart scopes step selection to cost and waste open row to waste', () => {
+  const driver = createHooksDriver();
+  const { default: TokenFlameChart } = loadPageModule('src/components/TokenFlameChart.tsx', {
+    '../i18n': { useI18n: () => ({ t: (k) => k }) },
+    '../utils/clipboard': { copyText: () => {} },
+  }, driver);
+  const mkCall = (id) => ({
+    step_id: id, time: `00:0${id}`, label: `s${id}`, system_prompt: 10, skill_definitions: 0,
+    tool_definitions: 0, user_messages: 20, assistant_messages: 10, tool_results: 0, injected_context: 0, output_tokens: 15,
+  });
+  const mkCost = (n) => ({ calls: Array.from({ length: n }, (_, i) => mkCall(i + 1)) });
+  const mkWaste = (tag) => ({ considered: 2, items: [0, 1].map((i) => ({
+    symptom: `${tag}-${i}`, subtype: `s${i}`, optimization: 'Cache', confidence: '高', evidence: `e${i}`,
+  })) });
+  const scrolls = [];
+  const renderChart = (cost, waste) => {
+    const out = driver.render(TokenFlameChart, { cost, waste, wasteState: 'done' });
+    driver.slots[1].value.current = { clientWidth: 100, scrollTo: ({ left }) => scrolls.push(left) };
+    out.effects[1]();
+    return {
+      detail: collectElements(out.element, (n) => n.type?.name === 'DetailPanel')[0],
+      hi: collectElements(out.element, (n) => n.type === 'rect' && n.props?.fill === 'rgba(59,130,246,.08)'),
+      circles: collectElements(out.element, (n) => n.type === 'circle'),
+      bars: collectElements(out.element, (n) => n.type === 'g' && typeof n.props?.onClick === 'function'),
+      wasteEl: collectElements(out.element, (n) => n.type?.name === 'WasteTable')[0],
+    };
+  };
+
+  const costA = mkCost(4), costB = mkCost(6), costC = mkCost(2);
+  let r = renderChart(costA, null);
+  assert.equal(r.detail.props.c.step_id, 4);
+  r.bars[0].props.onClick();
+  assert.equal(renderChart(costA, null).detail.props.c.step_id, 1);
+
+  r = renderChart(costB, null);
+  assert.equal(r.detail.props.c.step_id, 6);
+  assert.equal(r.hi.length, 1);
+  assert.equal(r.circles.findIndex((c) => c.props.r === 3.5), 5);
+
+  scrolls.length = 0;
+  r = renderChart(costC, mkWaste('A'));
+  assert.equal(r.detail.props.c.step_id, 2);
+  assert.equal(r.hi.length, 1);
+  assert.equal(r.circles.findIndex((c) => c.props.r === 3.5), 1);
+  assert.equal(scrolls[0], 6 + 289 + 289 / 2 - 50);
+
+  driver.slots.length = 0;
+  const WasteTable = r.wasteEl.type, wasteA = mkWaste('A'), wasteB = mkWaste('B');
+  let w = driver.render(WasteTable, { waste: wasteA, wasteState: 'done' }).element;
+  collectElements(w, (n) => n.type === 'tr' && typeof n.props?.onClick === 'function')[1].props.onClick();
+  w = driver.render(WasteTable, { waste: wasteA, wasteState: 'done' }).element;
+  assert.equal(collectElements(w, (n) => n.type?.name === 'WasteDetailRow')[0].props.it.symptom, 'A-1');
+  w = driver.render(WasteTable, { waste: wasteB, wasteState: 'done' }).element;
+  assert.equal(collectElements(w, (n) => n.type?.name === 'WasteDetailRow')[0].props.it.symptom, 'B-0');
+});
+
 // ─── Bug 3: model legend hides the series, it does not repaint it ────────────
 
 

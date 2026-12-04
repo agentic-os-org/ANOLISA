@@ -58,7 +58,12 @@ const Spinner: React.FC<{ size?: number }> = ({ size = 18 }) => (
 // ── 主组件 ────────────────────────────────────────────────────────────────────
 export default function TokenFlameChart({ cost, waste, wasteState }: { cost: CostStats; waste?: WasteReport | null; wasteState?: DimState }) {
   const calls = cost.calls ?? [];
-  const [selected, setSelected] = useState<number>(() => Math.max(0, calls.length - 1));
+  const [selection, setSelection] = useState<{ cost: CostStats; index: number }>(() => ({
+    cost,
+    index: Math.max(0, calls.length - 1),
+  }));
+  const rawSelected = selection.cost === cost ? selection.index : Math.max(0, calls.length - 1);
+  const selectedIdx = calls.length > 0 ? Math.min(Math.max(0, rawSelected), calls.length - 1) : 0;
   const { t } = useI18n();
 
   // 派生聚合（全部 hooks 必须在早退之前调用）
@@ -97,9 +102,9 @@ export default function TokenFlameChart({ cost, waste, wasteState }: { cost: Cos
     const el = containerRef.current;
     if (!el || calls.length === 0) return;
     const slot = Math.max(MIN_SLOT, Math.floor((containerW - PL - 16) / calls.length));
-    const target = PL + selected * slot + slot / 2 - el.clientWidth / 2;
+    const target = PL + selectedIdx * slot + slot / 2 - el.clientWidth / 2;
     el.scrollTo({ left: Math.max(0, target), behavior: 'smooth' });
-  }, [selected, containerW, calls.length]);
+  }, [cost, selectedIdx, containerW, calls.length]);
 
   // 空状态
   if (calls.length === 0) {
@@ -111,7 +116,7 @@ export default function TokenFlameChart({ cost, waste, wasteState }: { cost: Cos
     );
   }
 
-  const sel = calls[Math.min(selected, calls.length - 1)];
+  const sel = calls[selectedIdx];
 
   const { visCtx, maxCtx, maxOut } = derived;
   const n = calls.length;
@@ -141,7 +146,7 @@ export default function TokenFlameChart({ cost, waste, wasteState }: { cost: Cos
           value={fmtK(derived.peakVal)}
           sub={t('flame.summary.peakContextSub', { step: derived.peakIdx, time: calls[derived.peakIdx].time })}
           accent="#3b82f6"
-          onClick={() => setSelected(derived.peakIdx)}
+          onClick={() => setSelection({ cost, index: derived.peakIdx })}
         />
       </div>
 
@@ -195,7 +200,7 @@ export default function TokenFlameChart({ cost, waste, wasteState }: { cost: Cos
 
                 {calls.map((c, i) => {
                   const x = PL + i * SLOT + (SLOT - BARW) / 2;
-                  const isSel = i === selected;
+                  const isSel = i === selectedIdx;
                   // 上柱：从 baseline 向上堆叠
                   let yUp = baseY;
                   const upSegs = visCtx.map(cat => {
@@ -205,7 +210,7 @@ export default function TokenFlameChart({ cost, waste, wasteState }: { cost: Cos
                     return { cat, v, y: yUp, h };
                   });
                   return (
-                    <g key={i} onClick={() => setSelected(i)} style={{ cursor: 'pointer' }} opacity={isSel || selected < 0 ? 1 : 0.82}>
+                    <g key={i} onClick={() => setSelection({ cost, index: i })} style={{ cursor: 'pointer' }} opacity={isSel ? 1 : 0.82}>
                       {/* 选中背景高亮 */}
                       {isSel && <rect x={PL + i * SLOT} y={2} width={SLOT} height={svgH - H_X + 4} fill="rgba(59,130,246,.08)" />}
                       {/* 上柱段 */}
@@ -235,7 +240,7 @@ export default function TokenFlameChart({ cost, waste, wasteState }: { cost: Cos
                       {calls.map((c, i) => {
                         const cx = PL + i * SLOT + SLOT / 2;
                         const cy = baseY - c.output_tokens * outScale;
-                        return <circle key={i} cx={cx} cy={cy} r={i === selected ? 3.5 : 2} fill={OUTPUT_COLOR} stroke="#fff" strokeWidth={i === selected ? 1.2 : 0.6} opacity={i === selected ? 1 : 0.7} />;
+                        return <circle key={i} cx={cx} cy={cy} r={i === selectedIdx ? 3.5 : 2} fill={OUTPUT_COLOR} stroke="#fff" strokeWidth={i === selectedIdx ? 1.2 : 0.6} opacity={i === selectedIdx ? 1 : 0.7} />;
                       })}
                     </g>
                   );
@@ -359,7 +364,11 @@ function ExpCopyBtn({ text }: { text: string }) {
 }
 
 function WasteTable({ waste, wasteState }: { waste?: WasteReport | null; wasteState?: DimState }) {
-  const [open, setOpen] = useState<number | null>(0);
+  const [openState, setOpenState] = useState<{ waste: WasteReport | null | undefined; index: number | null }>(() => ({
+    waste,
+    index: 0,
+  }));
+  const open = openState.waste === waste ? openState.index : 0;
   const { t } = useI18n();
   // 加载中 / 失败 / 未分析态
   if (wasteState !== 'done' || !waste) {
@@ -417,7 +426,7 @@ function WasteTable({ waste, wasteState }: { waste?: WasteReport | null; wasteSt
                 <React.Fragment key={i}>
                   <tr
                     className={`cursor-pointer transition-colors ${isOpen ? 'bg-blue-50' : 'hover:bg-gray-50'}`}
-                    onClick={() => setOpen(isOpen ? null : i)}
+                    onClick={() => setOpenState({ waste, index: isOpen ? null : i })}
                   >
                     <td className="py-2.5 pr-3 text-gray-800">
                       <span className="text-gray-400 text-xs mr-1.5">{isOpen ? '▼' : '▶'}</span>
