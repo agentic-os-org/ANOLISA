@@ -158,6 +158,17 @@ export class SourceSession {
     });
   }
 
+  async compactBefore(trigger, { id = randomUUID(), context, contextRevision, sessionId, turnId, signal } = {}) {
+    if (!["manual", "automatic", "unknown"].includes(trigger))
+      throw new AwError("invalid_compaction_trigger");
+    const compaction = { id: validateIdentity(id), trigger };
+    if (contextRevision !== undefined) compaction.context_revision = validateIdentity(contextRevision);
+    const fields = { compaction };
+    if (context !== undefined) fields.compaction_context = context;
+    if (turnId !== undefined) fields.turn_id = validateIdentity(turnId);
+    await this._lifecycle("compact.before", fields, { sessionId, signal });
+  }
+
   async sessionStart(options = {}) {
     return this._lifecycle("session.start", {}, options);
   }

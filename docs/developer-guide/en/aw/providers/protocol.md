@@ -206,13 +206,32 @@ from an incomplete callback.
 
 ### Model sends and context compaction
 
-The three events below use the existing `spec.events` policy, Provider envelope and task binding. Each requires a concrete instance and session. A native profile must independently demonstrate the event and each requested effect before admission. Applications that own the final send can [enable model checks explicitly](../deployment/native-sdk.md#check-each-model-send) with `sdk/application`.
+The three events below use the existing `spec.events` policy, Provider envelope and task binding. Each requires a concrete instance and session. A native profile must independently demonstrate the event and each requested effect before admission. Applications that own the final send can [enable model checks explicitly](../deployment/native-sdk.md#check-each-model-send) with `sdk/application`. The [application SDK](../deployment/native-sdk.md#framework-free-integration) exposes `compact.before` for observation. Check the [capability matrix](../../../../user-guide/en/aw/capabilities.md) for each native entry.
 
 | Event | Private invocation metadata | Effects and adoption boundary |
 | --- | --- | --- |
 | `model.before_request` | `model_request` carries a session-unique logical `request_id`, one-based `attempt`, effective `model`, protocol family `api` (e.g. `responses`), and `body_sha256` (lowercase SHA-256 of the final encoded application body before transport compression). | `observe` inspects metadata. `block` stops this exact send before the transport receives it. The first send, retry and fallback each require their own decision; a changed body invalidates the previous one. |
-| `compact.before` | `compaction.id` identifies one session-local compaction attempt. `trigger` is `manual`, `automatic` or `unknown`. Optional `context_revision` names the active history before compaction. | `observe` records the start of actual compaction. A profile may declare `block` when native denial preserves the active history. |
+| `compact.before` | `compaction.id` identifies one session-local compaction attempt. `trigger` is `manual`, `automatic` or `unknown`. Optional `context_revision` names the active history before compaction. | `observe` observes a compaction attempt. A profile may declare `block` when native denial preserves the active history. |
 | `compact.after` | The same compaction identity and trigger, with the committed `context_revision` when available. Both phases may omit `turn_id` outside a turn. | `observe` only after the native runtime commits the new history. Cancellation, a failed summary or a no-op produces no committed event. A profile may expose either phase independently. |
+
+Once the runtime selects content to compact, the Source captures `compact.before` before the first fold or summary. Skip pressure checks, automatic triggers below threshold and empty selections. Omit `turn_id` for manual compaction outside a turn.
+
+Each attempt has one logical event. Delivery can fail. Reuse `compaction.id` across batches, internal retries and redelivery. Assign a fresh ID to each independent attempt, even within the same turn. Failure, cancellation or unchanged history leaves the captured event intact.
+
+The shared PreCompact command generates a fresh ID per invocation. Adapters using it must invoke it once per attempt.
+
+Each profile must state whether the native entry waits for Providers to finish within budget. With asynchronous delivery, a Provider may run after the new history commits. The default event carries metadata only.
+
+To share content with one structured Provider, the deployment owner sets
+`include_compaction_context: true` alongside its `protocol` and `transport`.
+The private Provider config and capability manifest cannot grant access.
+The Host omits `event.compaction_context` for other Providers. On
+`compact.before` a participating Source can supply `{"scope":"selected","messages":[{"role":"user","content":"example"}]}`.
+Scope `selected` covers the chosen messages and `history` covers the application's full active history.
+The snapshot holds 1–4096 JSON objects in native order, at most 256 KiB in compact JSON.
+Message fields follow the Source. Treat missing content as unavailable and avoid
+reading transcript paths. The lifecycle audit retains metadata only.
+See [compress2file](../../../../../providers/compress2file/README.md) for a runnable example.
 
 The Adapter maps native protocol identifiers to an AW API family before constructing the event. Use `responses` for OpenAI Responses, including Codex `wire_api="responses"` and Pi `api="openai-responses"`. Use `chat-completions` for OpenAI Chat Completions (Pi `openai-completions`) and `anthropic-messages` for the Anthropic Messages wire format (Pi `anthropic-messages`). A compatible custom endpoint uses the same family as its actual wire format. The shared request schema accepts only these three values. To introduce a wire protocol, add its public name to the schema before an Adapter advertises support.
 

@@ -52,10 +52,19 @@ from pathlib import Path
 r = json.load(sys.stdin)
 out = {'api_version':r['api_version'],'request_id':r['request_id'],'status':'ok'}
 if r['method'] == 'describe':
-    out['operations'] = [{'name':'check','events':['input.submit','tool.before','turn.stop','model.before_request'],'effects':['observe','block']}, {'name':'record','events':['tool.after','session.start','session.end'],'effects':['observe']}]
+    out['operations'] = [{'name':'check','events':['input.submit','tool.before','turn.stop','model.before_request'],'effects':['observe','block']}, {'name':'record','events':['tool.after','session.start','compact.before','session.end'],'effects':['observe']}]
 elif r['method'] == 'invoke':
     event = r['event']
     label = event['name']
+    if label == 'compact.before':
+        assert event['native'] == {} and 'turn_id' not in event
+        assert r['allowed_effects'] == ['observe']
+        if r['config'].get('metadata_only'):
+            assert 'compaction_context' not in event
+            label = 'metadata'
+        else:
+            assert event['compaction_context'] == dict(scope='history', messages=[dict(text='private-'+event['compaction']['id'])])
+        label += '/' + event['compaction']['id'] + '/' + event['compaction']['trigger']
     if 'session_epoch' in event['native']:
         label += '/' + event['session_id'] + '/' + event['native']['session_epoch']
         if label.startswith('session.end/'): label += '/' + event['native']['reason']
@@ -75,7 +84,7 @@ elif r['method'] == 'invoke':
 print(json.dumps(out))
 """)
     calls = root / "calls"
-    observations = {"tool.after", "session.start", "session.end"}
+    observations = {"compact.before", "tool.after", "session.start", "session.end"}
     config = {
         "apiVersion": "aw/v1alpha1",
         "kind": "AWConfiguration",
@@ -96,6 +105,7 @@ print(json.dumps(out))
                     "timeout_ms": 2000,
                     "max_output_bytes": 4096,
                     "config": {"calls": str(calls)},
+                    "include_compaction_context": True,
                 }
             },
             "events": {
@@ -114,7 +124,10 @@ print(json.dumps(out))
                         }
                     ],
                 }
-                for event in ["session.start", "model.before_request", "input.submit", "tool.before", "tool.after", "turn.stop", "session.end"]
+                for event in [
+                    "session.start", "compact.before", "model.before_request", "input.submit",
+                    "tool.before", "tool.after", "turn.stop", "session.end",
+                ]
             },
         },
     }
@@ -122,7 +135,15 @@ print(json.dumps(out))
         for event in config["spec"]["events"].values():
             event["steps"] = []
     else:
-        config["spec"]["events"]["model.before_request"]["steps"][0]["on_error"] = mode
+        spec = config["spec"]
+        spec["events"]["model.before_request"]["steps"][0]["on_error"] = mode
+        # A second observer shares the attempt but has no content grant.
+        observer = dict(spec["providers"]["policy"])
+        del observer["include_compaction_context"]
+        observer["config"] = {"calls": str(calls), "metadata_only": True}
+        spec["providers"]["metadata"] = observer
+        steps = spec["events"]["compact.before"]["steps"]
+        steps.append(dict(steps[0], id="metadata", provider="metadata"))
     path = root / "semantic.json"
     path.write_text(json.dumps(config))
     endpoint = state / "aw.sock"
@@ -172,8 +193,12 @@ print(json.dumps(out))
                 if empty
                 else [
                     "session.start/restored/first-open",
+                    "compact.before/first-open/manual",
+                    "metadata/first-open/manual",
                     "session.end/restored/first-open/owner_closed",
                     "session.start/restored/resumed",
+                    "compact.before/resumed/manual",
+                    "metadata/resumed/manual",
                     "session.end/restored/resumed/owner_closed",
                     model_call(1, allowed),
                     model_call(2, fault),
@@ -194,6 +219,7 @@ print(json.dumps(out))
                 for journal in state.rglob("*.jsonl"):
                     records = journal.read_text()
                     assert "测试" not in records
+                    assert "private-first-open" not in records
                     entries = [json.loads(line)["record"] for line in records.splitlines()]
                     event = entries[0].get("plan", {}).get("event", {})
                     if event.get("name") == "model.before_request":
@@ -235,7 +261,7 @@ def main() -> None:
         )
     (output / "result.json").write_text(
         json.dumps({"status": "passed", "packages": 2, "protocol": "aw-hook-source/v1",
-                    "lifecycle": ["session.start", "turn.stop", "session.end"]})
+                    "lifecycle": ["session.start", "compact.before", "turn.stop", "session.end"]})
     )
 
 

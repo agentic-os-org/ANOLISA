@@ -1313,6 +1313,10 @@
       "target": "aw-service/lib/aw_service",
       "test": "runtime::registration::tests::lifecycle::model_attempts_share_steps_but_never_replay_a_decision"
     },
+    "sdk-compaction": {
+      "target": "aw-service/lib/aw_service",
+      "test": "runtime::registration::tests::lifecycle::compaction_observes_each_attempt_once"
+    },
     "sdk-lifecycle-hooks": {
       "target": "aw-service/lib/aw_service",
       "test": "runtime::registration::tests::lifecycle::semantic_lifecycle_dispatch_retains_actual_reasons_and_scope_identity"
@@ -2385,6 +2389,11 @@
         "model.before_request": {
           "observe": ["sdk-model-attempts", "python-sdk-package", "typescript-sdk-package"],
           "block": ["sdk-model-attempts", "python-sdk-package", "typescript-sdk-package"]
+        },
+        "compact.before": {
+          "observe": [
+            "sdk-compaction"
+          ]
         },
         "input.submit": {
           "observe": [

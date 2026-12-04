@@ -9,6 +9,7 @@ from aw_sdk.transport import AwError
 SOURCE_PROTOCOL = "aw-hook-source/v1"
 DEFAULT_MAX_STREAM_BYTES = 1024 * 1024
 SUPPORTED_EVENTS: dict[str, tuple[str, ...]] = {
+    "compact.before": ("observe",),
     "session.start": ("observe",),
     "turn.stop": ("observe", "block"),
     "session.end": ("observe",),
@@ -18,6 +19,8 @@ SUPPORTED_EVENTS: dict[str, tuple[str, ...]] = {
     "tool.before": ("observe", "block"),
     "tool.after": ("observe",),
 }
+# Method calls alone cannot prove a model send or compaction selection.
+PROFILE_EVENTS = SUPPORTED_EVENTS.keys() - {"model.before_request", "compact.before"}
 DEFAULT_EVENTS: tuple[str, ...] = ("input.submit", "tool.before", "tool.after")
 
 

@@ -329,6 +329,8 @@ def check(*, daily: bool = False) -> None:
     run([sys.executable, "-B", "-m", "unittest", "discover", "-s",
          "providers/model-policy/tests"], REPO, timeout=30)
     run([sys.executable, "-B", "-m", "unittest", "discover", "-s",
+         "providers/compress2file/tests"], REPO, timeout=30)
+    run([sys.executable, "-B", "-m", "unittest", "discover", "-s",
          "distribution/packaging/aw/tests"], REPO, timeout=120)
     from check_native import load
 

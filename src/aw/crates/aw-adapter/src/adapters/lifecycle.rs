@@ -1,4 +1,4 @@
-//! Shared validation for lifecycle reasons supplied by an admitted producer.
+//! Normalize lifecycle metadata supplied by an admitted producer.
 
 use crate::{NativeContext, Result};
 use serde_json::{json, Value};
@@ -16,6 +16,34 @@ fn identity(value: &Value) -> Result<&str> {
     Ok(value)
 }
 
+// Validate before the Service reserves an operation or writes its audit metadata.
+pub(super) fn compaction(output: &mut Value, metadata: &Value, turn: Option<&Value>) -> Result<()> {
+    let operation = metadata.as_object().ok_or("missing compaction")?;
+    if operation
+        .keys()
+        .any(|key| !matches!(key.as_str(), "id" | "trigger" | "context_revision"))
+        || !matches!(
+            metadata["trigger"].as_str(),
+            Some("manual" | "automatic" | "unknown")
+        )
+    {
+        return Err("invalid compaction metadata".into());
+    }
+    identity(&metadata["id"])?;
+    if let Some(revision) = operation.get("context_revision") {
+        identity(revision)?;
+    }
+    if let Some(turn) = turn {
+        output["turn_id"] = json!(identity(turn)?);
+    }
+    if let Some(snapshot) = output["native"].get("compaction_context").cloned() {
+        output["compaction_context"] = snapshot;
+    }
+    output["compaction"] = metadata.clone();
+    output["native"] = json!({});
+    Ok(())
+}
+
 pub(crate) fn normalize(
     context: &NativeContext,
     adapter: &str,
@@ -27,6 +55,9 @@ pub(crate) fn normalize(
         "agent":{"adapter":adapter,"binding_id":context.target,"instance_id":context.instance_id},
         "native":native});
     match event {
+        "compact.before" => {
+            compaction(&mut output, &native["compaction"], native.get("turn_id"))?;
+        }
         "session.start" | "session.end" => {
             if let Some(epoch) = native.get("session_epoch") {
                 identity(epoch)?;
@@ -58,6 +89,7 @@ pub(crate) fn normalize(
 }
 
 pub(super) const SEMANTIC_SDK: &[&str] = &[
+    "compact.before",
     "permission.request",
     "session.start",
     "model.before_request",

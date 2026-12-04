@@ -226,6 +226,11 @@ pub fn explicit_hooks(document: &Value) -> bool {
     document["spec"]["execution"]["explicit_hooks"] == true
 }
 
+/// Only the deployment owner may grant a Provider access to compaction content.
+pub fn includes_compaction_context(document: &Value, provider: &str) -> bool {
+    document["spec"]["providers"][provider]["include_compaction_context"] == true
+}
+
 /// Finds the original configuration for a projected step.
 pub fn configured_step<'a>(document: &'a Value, event: &str, step_id: &str) -> Option<&'a Value> {
     document["spec"]["events"][event]["steps"]

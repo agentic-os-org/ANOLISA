@@ -171,13 +171,23 @@ Provider 错误产生协议错误，协议检查器不会将其转成成功的 `
 
 ### 模型发送与上下文压缩
 
-下列事件沿用 `spec.events` 策略、Provider 调用信封和任务绑定，要求提供实例与会话身份。每个原生 Profile 须分别证明接点与配置所需的效果才能通过准入。持有最终发送权的应用可通过 `sdk/application` [显式启用模型检查](../deployment/native-sdk.md#在模型发送前检查每次尝试)。
+下列事件沿用 `spec.events` 策略、Provider 调用信封和任务绑定，要求提供实例与会话身份。每个原生 Profile 须分别证明接点与配置所需的效果才能通过准入。持有最终发送权的应用可通过 `sdk/application` [显式启用模型检查](../deployment/native-sdk.md#在模型发送前检查每次尝试)。[应用 SDK](../deployment/native-sdk.md) 可观察 `compact.before`。各原生入口的支持范围见[能力表](../../../../user-guide/zh/aw/capabilities.md)。
 
 | 事件 | Provider 调用元数据 | 效果与原生采纳边界 |
 | --- | --- | --- |
 | `model.before_request` | `model_request` 包含会话内唯一的逻辑请求 `request_id`、从 1 开始的发送序号 `attempt`、实际 `model`、协议类别 `api`（如 `responses`）和 `body_sha256`（传输压缩前，最终编码正文的 SHA-256 小写十六进制值）。 | `observe` 读取元数据；`block` 在向传输层交付之前停止该次发送。首发、重试和模型切换分别检查，正文变化后先前决定失效。 |
-| `compact.before` | `compaction.id` 标识会话内的一次压缩尝试。`trigger` 取 `manual`、`automatic` 或 `unknown`。可选的 `context_revision` 指向压缩前活动历史。 | `observe` 记录实际开始的压缩。支持原生否决且否决后保留原历史的 Profile 可声明 `block`。 |
+| `compact.before` | `compaction.id` 标识会话内的一次压缩尝试。`trigger` 取 `manual`、`automatic` 或 `unknown`。可选的 `context_revision` 指向压缩前活动历史。 | `observe` 观察一次压缩尝试。支持原生否决且否决后保留原历史的 Profile 可声明 `block`。 |
 | `compact.after` | 沿用同一次压缩的身份和触发方式；能取得已提交历史版本时填写 `context_revision`。轮次外的压缩可省略 `turn_id`。 | 原生运行时提交新历史后才允许 `observe`。取消、摘要失败或历史未变时不产生提交事件。两个阶段可各自验收。 |
+
+运行时选定要压缩的内容后，Source 在首次折叠或生成摘要前采集一次 `compact.before`。仅检查压力、自动触发条件未满足或没有选中内容时跳过。轮次外手动压缩省略 `turn_id`。
+
+每次尝试对应一个逻辑事件，投递可能失败。分批处理、内部重试和重复投递沿用同一个 `compaction.id`。独立尝试即使在同一轮也使用新 ID。后续失败、取消或历史未变都保留已采集的事件。
+
+共享的 PreCompact 命令每次调用生成新 ID。使用该入口的 Adapter 须保证每次尝试只调用一次。
+
+各 Profile 须说明原生入口是否在预算内等待 Provider 完成。异步投递时，Provider 可能在新历史提交后才执行。默认只传元数据。
+
+部署者可在单个结构化 Provider 的 `protocol`、`transport` 同级配置 `include_compaction_context: true` 授权传递正文。Provider 私有配置和能力清单无权自行授权。Host 向其他 Provider 投递时移除 `event.compaction_context`。支持快照的 Source 可在 `compact.before` 发送 `{"scope":"selected","messages":[{"role":"user","content":"example"}]}`。`selected` 表示选中的消息，`history` 表示应用的全部活动历史。消息按原顺序排列，字段由 Source 定义，限 1 至 4096 个 JSON 对象，紧凑 JSON 序列化后最多 256 KiB。缺失时视为正文不可用，禁止跟随事件中的路径读取会话。生命周期审计仅保留元数据。完整用例见 [compress2file](../../../../../providers/compress2file/README_zh.md)。
 
 Adapter 在构造事件前将原生协议标识转换为 AW 的协议类别。OpenAI Responses 统一使用 `responses`，适用于 Codex 的 `wire_api="responses"` 和 Pi 的 `api="openai-responses"`。OpenAI Chat Completions 使用 `chat-completions`（Pi 为 `openai-completions`），Anthropic Messages 使用 `anthropic-messages`（Pi 同名）。兼容端点按实际传输协议归类。公共请求 Schema 只接受这三个值。接入新的传输协议时，先在 Schema 中加入公共名称，再由 Adapter 声明支持。
 

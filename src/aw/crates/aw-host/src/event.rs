@@ -567,6 +567,16 @@ impl<'a> Event<'a> {
                             .map(|(value, _)| value)
                             .unwrap_or(&self.value)
                             .clone();
+                        if self.gate.event() == "compact.before"
+                            && !aw_config::requirements::includes_compaction_context(
+                                self.host.configuration().as_value(),
+                                &step.provider,
+                            )
+                        {
+                            if let Some(fields) = event.as_object_mut() {
+                                fields.remove("compaction_context");
+                            }
+                        }
                         let shadow_result = shadow
                             && configured["effects"].as_array().is_some_and(|effects| {
                                 effects.iter().any(|effect| effect == "replace_result")

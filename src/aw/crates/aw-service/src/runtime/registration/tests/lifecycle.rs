@@ -160,7 +160,7 @@ fn lifecycle_scope(provider: Value, events: Value) -> (Fixture, RegistrationHand
         serde_json::to_value(super::sdk::command(&f, "lifecycle", Availability::Required)).unwrap();
     registration["capabilities"] = json!({
         "adapter":"sdk","version":"aw-hook-source/v1","entrypoint":"application",
-        "events":{"session.start":["observe"],"turn.stop":["observe","block"],"session.end":["observe"]}
+        "events":{"compact.before":["observe"],"session.start":["observe"],"turn.stop":["observe","block"],"session.end":["observe"]}
     });
     registration["capabilities"]["events"]["model.before_request"] = json!(["observe", "block"]);
     let ready = f
@@ -453,4 +453,54 @@ fn a_long_lived_scope_retires_more_than_one_thousand_stops_and_fences_replays() 
         })
         .count();
     assert_eq!(completed, 1027);
+}
+
+#[test]
+fn compaction_observes_each_attempt_once() {
+    let output = tempfile::NamedTempFile::new().unwrap();
+    let (f, h, id) = lifecycle_scope(
+        json!({
+            "transport":{"type":"stdio","location":"agent","argv":["/bin/sh","-c",
+                "cat >> \"$1\"; echo >> \"$1\"; printf invalid", "observe",output.path()]},
+            "timeout_ms":3000,"max_output_bytes":32
+        }),
+        json!({"compact.before":{"enabled":true,"steps":[
+            {"id":"observe","provider":"gate","effects":["observe"],"on_error":"report"}
+        ]}}),
+    );
+    let invoke = |session: &str, operation: &str| {
+        f.runtime.sdk_callback(
+            &id,
+            "compact.before",
+            "observe",
+            json!({
+                "api_version":"aw-hook-source/v1","event":"compact.before","session_id":session,
+                "compaction":{"id":operation,"trigger":"automatic"}
+            }),
+            false,
+            Instant::now() + Duration::from_secs(5),
+            None,
+        )
+    };
+    // Even malformed observer output is reported without vetoing compaction.
+    let first = invoke("a", "one").unwrap();
+    assert_eq!(first["code"], 0);
+    assert!(!first["stderr"].as_array().unwrap().is_empty());
+    assert!(invoke("a", "one").is_err());
+    assert_eq!(invoke("a", "two").unwrap()["code"], 0);
+    assert_eq!(invoke("b", "one").unwrap()["code"], 0);
+    let events: Vec<Value> = fs::read_to_string(output.path())
+        .unwrap()
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(events.len(), 3, "{events:?}");
+    assert_eq!(
+        events[0]["compaction"],
+        json!({"id":"one","trigger":"automatic"})
+    );
+    assert_eq!(events[0]["native"], json!({}));
+    assert_eq!(events[0]["agent"]["instance_id"], id);
+    f.call(RegistrationCommand::Release { handle: h }).unwrap();
 }

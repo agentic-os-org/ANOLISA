@@ -102,6 +102,59 @@ impl Fixture {
             "tool.before":{"enabled":true,"steps":[{"id":"check","provider":"policy","operation":"check","effects":["observe","block"],"on_error":"block"}]},
             "tool.after":{"enabled":true,"steps":[{"id":"record","provider":"policy","operation":"record","effects":["observe"],"on_error":"report"}]}});
     }
+    // Only the compaction integration binaries use this shared fixture.
+    #[allow(dead_code)]
+    pub fn compact_observers(&self, document: &mut Value) {
+        self.compact_policy(document, false);
+    }
+
+    #[allow(dead_code)]
+    pub fn compact_policy(&self, document: &mut Value, include_context: bool) {
+        let provider = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/provider.py");
+        let mut capabilities = json!({});
+        let mut policy = json!({"apiVersion":"aw/v1alpha2","providers":{}});
+        document["spec"]["events"] = json!({});
+        document["spec"]["providers"] = json!({});
+        for name in ["fault", "record"] {
+            let binding = &mut document["spec"]["providers"][name];
+            *binding = json!({"protocol":"aw-provider/v1alpha2",
+                "transport":{"type":"stdio","location":"agent","argv":[self.python,provider,self.root]},
+                "timeout_ms":2000,"max_output_bytes":4096,"config":{"fail_compact":name=="fault"}});
+            if name == "record" && include_context {
+                binding["include_compaction_context"] = json!(true);
+            }
+            capabilities[name] = json!({"apiVersion":"aw-provider-capabilities/v1alpha1","version":"1",
+                "capabilities":{"save_context":{"modes":["best_effort"],"tool_class":"all",
+                    "bindings":[{"id":"before","event":"compact.before","operation":"compact","effects":["observe"]}]}}});
+            policy["providers"][name] = json!({"save_context":"best_effort"});
+        }
+        let deployment = json!({"apiVersion":"aw-deployment/v1alpha1",
+            "configuration":document,"capabilities":capabilities});
+        fs::write(
+            self.root.join("aw.deployment.json"),
+            serde_json::to_vec(&deployment).unwrap(),
+        )
+        .unwrap();
+        *document = policy;
+    }
+
+    // Only the compaction integration binaries use this shared fixture.
+    #[allow(dead_code)]
+    pub fn compact_events(&self) -> Vec<Value> {
+        fs::read_dir(&self.root)
+            .unwrap()
+            .map(Result::unwrap)
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".call.json"))
+            .filter_map(|entry| {
+                let record: Value =
+                    serde_json::from_slice(&fs::read(entry.path()).unwrap()).unwrap();
+                let request = &record["request"];
+                (request["method"] == "invoke" && request["operation"] == "compact")
+                    .then(|| request["event"].clone())
+            })
+            .collect()
+    }
+
     pub fn save(&self, document: &Value) {
         fs::write(
             self.root.join("aw.json"),

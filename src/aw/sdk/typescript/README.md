@@ -40,7 +40,8 @@ available. The SDK checks a separate require entry when loaded. Both builds
 must match the pin if used. An ESM cycle can save a function reference during
 initialization. Calling it before the wrapper is installed fails immediately.
 
-The source supports `session.start`, `input.submit`, `tool.before`,
+Call `SourceSession.compactBefore` explicitly after selecting history for compaction.
+ProfileSource supports `session.start`, `input.submit`, `tool.before`,
 `tool.after`, `turn.stop`, and `session.end`. Negotiation uses the effects
 supported by all targets for an event and the existing SDK payload format.
 The SDK rejects a `turn.stop.output` mapping during probe because the SDK
