@@ -288,9 +288,7 @@ def test_non_string_verdict_fails_open_in_deny_mode(mock_cli, verdict: object) -
     ["", "allow", "unknown", "skipped", "DENY"],
     ids=["empty", "allow", "unknown", "skipped", "uppercase-deny"],
 )
-def test_unknown_string_verdict_fails_open_in_deny_mode(
-    mock_cli, verdict: str
-) -> None:
+def test_unknown_string_verdict_fails_open_in_deny_mode(mock_cli, verdict: str) -> None:
     env, _capture = mock_cli(
         output=json.dumps({"verdict": verdict}),
         extra={"PROMPT_SCANNER_MODE": "deny"},
