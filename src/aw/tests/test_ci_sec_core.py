@@ -380,7 +380,7 @@ class SecurityInventoryTests(GateFixture):
 
     def test_qoder_download_requires_reviewed_version_and_checksum(self):
         pins = load(AW)["agents"]["qoder"]
-        for key in ("qoder_cli", "qoder_reload_cli"):
+        for key in ("qoder_cli", "qoder_reload_cli", "qoder_compact_cli"):
             pin = pins[key]
             validate_pin(pin)
             for malformed in ([], {**pin, "downloads": {"x86_64": [], "aarch64": {}}}):

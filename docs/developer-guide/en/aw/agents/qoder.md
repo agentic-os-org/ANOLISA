@@ -25,6 +25,15 @@ selects the framework.
 
 The verified baseline is CLI 1.1.64. AW records the installed bare SemVer output. Integration requires `--settings`, literal `args` command Hooks, `PreToolUse`/`PostToolUse`, callback identity and exit-code-2 denial.
 
+Qoder CLI 1.1.64 and 1.1.91 support `compact.before` in the managed TUI
+with a fixed policy. Select a Provider's `best_effort` compaction observer
+or configure `effects: [observe]` with `on_error: report`. The native
+`PreCompact` command waits for the observers within one budget. They share
+an operation ID. Manual `/compact` supplies a session and trigger. AW omits
+transcript contents, paths and custom instructions. Observer failures leave
+compaction running. Print, pre-installed and reloadable entries do not
+advertise this event.
+
 `PostToolUse` and `PostToolUseFailure` both enter `tool.after`. Public audit
 records derive `resultStatus` from the native callback and its structured
 exit, signal or interruption fields; `resultDigest` covers the normalized

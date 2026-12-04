@@ -23,6 +23,12 @@ target/debug/aw run --config crates/aw-service/examples/aw.qoder.yaml --agent qo
 
 已验证基线为 CLI 1.1.64。AW 记录已安装 CLI 输出的裸 SemVer 版本号。接线依赖 `--settings`、字面 `args` 命令 Hook、`PreToolUse`/`PostToolUse`、回调身份和退出码 2 阻断。
 
+Qoder CLI 1.1.64 和 1.1.91 的固定策略受管 TUI 支持观察 `compact.before`。
+在短策略中为 Provider 的压缩观察能力选择 `best_effort`，或为步骤配置 `effects: [observe]` 和
+`on_error: report`。原生 `PreCompact` 命令在同一预算内等待各观察步骤，所有步骤共用一个压缩操作 ID。
+手动执行 `/compact` 时，Provider 可获得会话和触发方式，消息中不含历史正文、路径和自定义指令。
+观察失败时压缩继续。print、预装和可重载入口暂未开放此事件。
+
 `PostToolUse` 和 `PostToolUseFailure` 都进入 `tool.after`。公共审计的
 `resultStatus` 来自原生回调及其退出码、信号或中断字段，`resultDigest` 覆盖归一化结果。
 缺少结果元数据时，[审计导出](../reference/cli.md)保留 `projection_unavailable`，
