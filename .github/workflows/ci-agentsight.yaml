@@ -35,6 +35,8 @@ jobs:
         with:
           cache-bin: false
           workspaces: src/agentsight
+          # Share main's cache across PRs and avoid uploading PR-scoped build artifacts.
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
       - name: astral-sh/setup-uv
         uses: astral-sh/setup-uv@v8.0.0
