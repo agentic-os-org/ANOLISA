@@ -58,6 +58,10 @@ printf '{"global":{"entry":"%s/sdk.mjs","version":"1.0.57","worker_version":"1.1
             .prepare(self.input(evidence, reloadable), &AtomicBool::new(false))
             .unwrap();
         assert_eq!(prepared.capabilities().version, "1.0.57");
+        assert!(!prepared
+            .capabilities()
+            .events
+            .contains_key("compact.before"));
         let launch = self.root.path().join("launch");
         fs::create_dir(&launch).unwrap();
         let files = crate::test_support::Artifacts(launch);

@@ -35,6 +35,11 @@ export function query({ options }) {
     async streamInput() {},
     async next() { return { done: true }; },
     async fixture() {
+      if (options.hooks.PreCompact) {
+        for (const trigger of ["manual", "auto"])
+          if (await emit("PreCompact", { trigger, custom_instructions: "private", transcript_path: "/private", tool_use_id: undefined }))
+            throw new Error("observer blocked compaction");
+      }
       if (process.env.QODER_SUBMIT) {
         const denied = await emit("UserPromptSubmit");
         if (denied) return { denied: true, submit_denied: true };

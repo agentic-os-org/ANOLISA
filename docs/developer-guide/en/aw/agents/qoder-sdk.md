@@ -4,6 +4,14 @@
 
 For application-owned startup with explicit native fallback, see the [TypeScript SDK](../deployment/native-sdk.md).
 
+Managed SDK 1.0.56 with Worker 1.1.78 supports `compact.before` on ordinary
+Query routes. Select a Provider's `best_effort` compaction observer. Each
+`PreCompact` callback waits for its observers within budget and supplies
+the session, trigger and a fresh operation ID. AW omits transcript contents,
+paths and custom instructions. Observer failures leave compaction running.
+The public cooperative bridge, reloadable tool-only mode and final-result
+profile do not register this callback.
+
 ## Dependencies and factories
 
 Verified baseline: `@qoder-ai/qoder-agent-sdk@1.0.56` with bundled international Worker 1.1.78. Use Node.js 22+, install the SDK in the application directory and retain SDK authentication. AW accepts other SDK/Worker releases with the required native interfaces and records their actual versions. Package identity, the declared site, Hook dispatch, invocation identity and Query cleanup remain checked at launch and use.

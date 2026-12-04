@@ -4,6 +4,11 @@
 
 应用原生启动并显式选择故障回退时，使用 [TypeScript SDK](../deployment/native-sdk.md)。
 
+受管 SDK 1.0.56 搭配 Worker 1.1.78 时，普通 Query 路径可观察 `compact.before`。
+在短策略中为 Provider 的压缩观察能力选择 `best_effort`。每次 `PreCompact` 回调在时限内等待观察步骤，
+传递会话、触发方式和独立操作 ID，省略历史正文、路径和自定义指令。观察失败时压缩继续。
+公共协作桥、可重载工具模式和最终结果配置均未注册该回调。
+
 ## 依赖与工厂
 
 已验证基线为 `@qoder-ai/qoder-agent-sdk@1.0.56` 与 bundled Worker 1.1.78 国际版。使用 Node.js 22+，SDK 安装在应用目录，认证沿用 SDK 设置。具备所需原生接口的其他 SDK/Worker 版本也可接入，AW 记录实际版本，并在启动和使用时检查包身份、声明站点、Hook 分发、调用身份和 Query 收尾。

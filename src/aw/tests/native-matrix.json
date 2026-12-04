@@ -6035,7 +6035,8 @@
                   "permission-allow-aw-deny",
                   "native-goal-create-and-complete",
                   "worktree-callback-cwd",
-                  "native-producer-identity"
+                  "native-producer-identity",
+                  "manual-pre-compact"
                 ]
               }
             }

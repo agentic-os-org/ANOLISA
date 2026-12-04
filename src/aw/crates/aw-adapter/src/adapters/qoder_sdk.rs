@@ -129,11 +129,11 @@ impl Adapter for QoderSdk {
         }))
     }
     fn normalize(&self, binding: &NativeContext, event: &str, native: &Value) -> Result<Value> {
-        if matches!(event, "session.start" | "session.end") {
-            let name = if event == "session.start" {
-                "SessionStart"
-            } else {
-                "SessionEnd"
+        if matches!(event, "compact.before" | "session.start" | "session.end") {
+            let name = match event {
+                "compact.before" => "PreCompact",
+                "session.start" => "SessionStart",
+                _ => "SessionEnd",
             };
             if native["hook_event_name"] != name
                 || native["cwd"].as_str() != binding.cwd.to_str()
@@ -187,6 +187,14 @@ impl PreparedLaunch for Prepared {
             .into();
             capabilities.failure_actions.clear();
             return capabilities;
+        }
+        if self.input.options.reloadable
+            || self
+                .versions
+                .values()
+                .any(|sdk| sdk.version != "1.0.56" || sdk.worker_version != "1.1.78")
+        {
+            capabilities.events.remove("compact.before");
         }
         if self.input.options.reloadable {
             capabilities.events.remove("input.submit");
@@ -385,6 +393,17 @@ mod lifecycle_tests {
             instance_id: "instance".into(),
             cwd: "/work".into(),
         };
+        let mut compact = json!({"hook_event_name":"PreCompact","session_id":"session","cwd":"/work",
+            "compaction":{"id":"operation","trigger":"manual"}});
+        let event = QoderSdk
+            .normalize(&context, "compact.before", &compact)
+            .unwrap();
+        assert_eq!(event["compaction"], compact["compaction"]);
+        assert_eq!(event["native"], json!({}));
+        compact["hook_event_name"] = json!("PostCompact");
+        assert!(QoderSdk
+            .normalize(&context, "compact.before", &compact)
+            .is_err());
         let mut native = json!({"hook_event_name":"SessionStart","session_id":"session","cwd":"/work","source":"startup"});
         assert!(QoderSdk
             .normalize(&context, "session.start", &native)
