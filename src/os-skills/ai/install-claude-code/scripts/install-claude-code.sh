@@ -210,23 +210,51 @@ try_nvm_install() {
 
   # Install nvm
   export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"
-  if [[ ! -d "$NVM_DIR" ]]; then
+  local nvm_install_url="https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh"
+  if [[ ! -s "$NVM_DIR/nvm.sh" ]]; then
     info "Installing nvm..."
-    curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | bash
+    if command_exists curl; then
+      if ! curl -fsSL "$nvm_install_url" | bash; then
+        warn "nvm installer download or execution failed."
+        return 1
+      fi
+    else
+      if ! wget -qO- "$nvm_install_url" | bash; then
+        warn "nvm installer download or execution failed."
+        return 1
+      fi
+    fi
   fi
 
-  # Load nvm
-  # shellcheck disable=SC1091
-  [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"
+  # Load nvm and select Node.js LTS with nounset temporarily disabled: nvm.sh
+  # references unset variables internally and aborts under `set -u`.
+  local nounset_was_on=false
+  if [[ "$-" == *u* ]]; then
+    nounset_was_on=true
+    set +u
+  fi
 
-  if ! command_exists nvm; then
+  local nvm_rc=0
+  if [[ -s "$NVM_DIR/nvm.sh" ]]; then
+    # shellcheck disable=SC1091
+    . "$NVM_DIR/nvm.sh" || nvm_rc=$?
+  else
+    nvm_rc=1
+  fi
+
+  if [[ "$nvm_rc" -ne 0 ]] || ! command_exists nvm; then
+    [[ "$nounset_was_on" == true ]] && set -u
     warn "nvm installation did not load correctly."
     return 1
   fi
 
   info "Installing Node.js LTS via nvm..."
-  nvm install --lts
-  nvm use --lts
+  if ! nvm install --lts || ! nvm use --lts; then
+    [[ "$nounset_was_on" == true ]] && set -u
+    warn "nvm failed to install or activate Node.js LTS."
+    return 1
+  fi
+  [[ "$nounset_was_on" == true ]] && set -u
 
   if npm install -g @anthropic-ai/claude-code; then
     ok "Claude Code installed via nvm + npm."
