@@ -407,6 +407,14 @@ TypeScript 与异步 Python SDK 共用注册、Ready、Task/Scope、Provider 执
 - 每次请求开启一个独立会话（TypeScript 使用 `source.withSession(...)`／`source.session(...)`，
   Python 使用 `async with source.session(...)`），持有单一 `Admission` 与不可变 `Task`；
   缩小会话事件集合无法跳过已准入的 Task 路由（触发 `source_route_coverage_incomplete`）。
+- 观察压缩时，将 `compact.before` 加入 Source 事件列表，配置 `observe` 步骤和 `on_error: report`。
+  应用决定执行压缩后，在生成摘要或替换历史之前调用 TypeScript 的
+  `await session.compactBefore("automatic")` 或 Python 的
+  `await session.compact_before("automatic")`。手动触发填 `manual`，来源不明填 `unknown`。
+  SDK 默认每次生成操作 ID。原生已有 ID 时，可通过 TypeScript 的 `id` 或 Python 的
+  `operation_id` 传入。调用在事件预算内等待，Provider 无权否决压缩。应用应在回调处记录投递异常并继续压缩。
+  [Provider 事件](../providers/protocol.md)只携带本次尝试的元数据，`native` 为空对象。
+  压缩后续可能取消或失败，历史是否已更新需另行确认。
 - TypeScript 提供 `session.wrapInput`、`session.wrapTool`、`session.wrapInputStream`／
   `session.wrapToolStream` 与 `session.instrument`；Python 提供 `session.wrap_input`、
   `session.wrap_tool` 与 `session.instrument`。`input.submit` 与 `tool.before` 阻断时在

@@ -13,6 +13,7 @@ async def main() -> None:
         "version": "aw-hook-source/v1",
         "entrypoint": "application",
         "events": {
+            "compact.before": ["observe"],
             "session.start": ["observe"],
             "turn.stop": ["observe", "block"],
             "session.end": ["observe"],
@@ -45,6 +46,7 @@ async def main() -> None:
         async with source.session("restored") as session:
             for epoch in ("first-open", "resumed"):
                 await session.session_start(session_epoch=epoch)
+                await session.compact_before("manual", operation_id=epoch)
                 await session.session_end("owner_closed", session_epoch=epoch)
                 try:
                     await session.session_end("owner_closed", session_epoch=epoch)

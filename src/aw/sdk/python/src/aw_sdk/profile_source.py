@@ -79,7 +79,8 @@ class ProfileSource:
         documents = [parse_profile(item) for item in (profile, *_additional_profiles)]
         targets = [target for document in documents for target in document["targets"]]
         self._hooks = compile_hooks(targets)
-        if any(event not in SUPPORTED_EVENTS for event in self._hooks):
+        # A method call alone cannot distinguish compaction from a threshold check.
+        if "compact.before" in self._hooks or any(event not in SUPPORTED_EVENTS for event in self._hooks):
             raise AwError("semantic_event_unavailable")
         for document in documents:
             package = document["package"]
