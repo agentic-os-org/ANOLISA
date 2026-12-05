@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import sys
 from concurrent.futures import Future
@@ -225,6 +226,38 @@ class AwSubmissionAgent(Agent):
         self._aw_execution_factory = aw_execution_factory
         self._aw_busy = False
         self._aw_pid = os.getpid()
+
+    async def _split_context_for_compression(self, *args: Any, **kwargs: Any) -> Any:
+        split = await super()._split_context_for_compression(*args, **kwargs)
+        # AgentScope checks the threshold on every reasoning step. An empty
+        # split is retried with a smaller reserve before the summary is built.
+        owner = _turn.get()
+        if owner is not None and owner["agent"] is not self:
+            owner = None
+        config = owner["scope"].config if owner else self._aw_config
+        if any(h["event"] == "compact.before" for h in config["hooks"]) and split[0]:
+            try:
+                await self._observe_compaction(owner)
+            except Exception as error:
+                logging.getLogger(__name__).warning("AW compact.before failed: %s", type(error).__name__)
+        return split
+
+    async def _observe_compaction(self, owner: dict | None) -> None:
+        report = {"event": "compact.before", "session_id": self.state.session_id,
+                  "compaction": {"id": uuid4().hex, "trigger": "unknown"}}
+        if owner is not None:
+            report["turn_id"] = owner["id"]
+            scope = owner["scope"]
+        else:
+            # A direct compress_context() call has no reply or turn identity.
+            scope = await open_turn_scope(self._aw_config, self._aw_execution_factory)
+        try:
+            hooks = [h for h in scope.config["hooks"] if h["event"] == "compact.before"]
+            if hooks:
+                await _observe(scope, hooks, report)
+        finally:
+            if owner is None:
+                await close_turn_scope(scope)
 
     @asynccontextmanager
     async def _aw_reply(self) -> AsyncGenerator[None, None]:

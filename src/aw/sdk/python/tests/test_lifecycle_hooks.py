@@ -27,3 +27,29 @@ class LifecycleHooks(unittest.IsolatedAsyncioTestCase):
             ("turn.stop", {"session_id": "session", "turn_id": "turn", "reason": "timeout", "attempt_id": "retry"}),
             ("session.end", {"session_id": "session", "reason": "cancelled"}),
         ])
+
+    async def test_compaction_attempts(self) -> None:
+        from aw_sdk.transport import AwError
+
+        events = ["compact.before"]
+        self.assertEqual(source_capabilities(events)["events"][events[0]], ["observe"])
+
+        async def decide(event: str, payload: dict) -> dict:
+            return {"decision": "continue", "coverage": "checked"}
+
+        source, tasks = fake_source(decide, events=events)
+        async with source.session("session") as session:
+            self.assertIsNone(await session.compact_before(
+                "manual", operation_id="one", context_revision="r", turn_id="t"
+            ))
+            await session.compact_before("unknown")
+            await session.compact_before("unknown")
+            with self.assertRaises(AwError):
+                await session.compact_before("other")
+        calls = tasks[0].events
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[0], ("compact.before", {
+            "session_id": "session", "turn_id": "t",
+            "compaction": {"id": "one", "trigger": "manual", "context_revision": "r"},
+        }))
+        self.assertNotEqual(calls[1][1]["compaction"]["id"], calls[2][1]["compaction"]["id"])

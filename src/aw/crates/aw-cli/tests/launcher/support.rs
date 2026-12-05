@@ -102,6 +102,39 @@ impl Fixture {
             "tool.before":{"enabled":true,"steps":[{"id":"check","provider":"policy","operation":"check","effects":["observe","block"],"on_error":"block"}]},
             "tool.after":{"enabled":true,"steps":[{"id":"record","provider":"policy","operation":"record","effects":["observe"],"on_error":"report"}]}});
     }
+    // Only the compaction integration binaries use this shared fixture.
+    #[allow(dead_code)]
+    pub fn compact_observers(&self, document: &mut Value) {
+        let provider = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/provider.py");
+        for fail in [true, false] {
+            let name = if fail { "fault" } else { "record" };
+            document["spec"]["providers"][name] = json!({"protocol":"aw-provider/v1alpha1",
+                "transport":{"type":"stdio","location":"agent","argv":[self.python,provider,self.root]},
+                "timeout_ms":2000,"max_output_bytes":4096,"config":{"fail_compact":fail}});
+        }
+        document["spec"]["events"] = json!({"compact.before":{"enabled":true,"steps":[
+            {"id":"first","provider":"fault","operation":"compact","effects":["observe"],"on_error":"report"},
+            {"id":"last","provider":"record","operation":"compact","effects":["observe"],"on_error":"report"}
+        ]}});
+    }
+
+    // Only the compaction integration binaries use this shared fixture.
+    #[allow(dead_code)]
+    pub fn compact_events(&self) -> Vec<Value> {
+        fs::read_dir(&self.root)
+            .unwrap()
+            .map(Result::unwrap)
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".call.json"))
+            .filter_map(|entry| {
+                let record: Value =
+                    serde_json::from_slice(&fs::read(entry.path()).unwrap()).unwrap();
+                let request = &record["request"];
+                (request["method"] == "invoke" && request["operation"] == "compact")
+                    .then(|| request["event"].clone())
+            })
+            .collect()
+    }
+
     pub fn save(&self, document: &Value) {
         fs::write(
             self.root.join("aw.json"),

@@ -204,7 +204,13 @@ impl Runtime {
         if let Some(epoch) = value["native"].get("session_epoch") {
             metadata["session_epoch"] = epoch.clone();
         }
-        if *name != "session.start" {
+        if *name == "compact.before" {
+            metadata["compaction"] = value["compaction"].clone();
+            if let Some(turn) = value.get("turn_id") {
+                metadata["turn_id"] = turn.clone();
+            }
+        }
+        if matches!(name.as_str(), Some("session.end" | "turn.stop")) {
             metadata["reason"] = value["native"]["reason"].clone();
         }
         let owners = self.owners.lock().map_err(|_| rejected("state_poisoned"))?;

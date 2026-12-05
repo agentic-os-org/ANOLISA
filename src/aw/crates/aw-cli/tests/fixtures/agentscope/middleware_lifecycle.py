@@ -18,6 +18,73 @@ from middleware_support import MODULE, MiddlewareFixture
 
 
 class LifecycleTests(MiddlewareFixture):
+    async def test_compaction_skips_empty_splits_and_preserves_native_failure_handling(self) -> None:
+        from agentscope.agent import InjectionConfig
+        from agentscope.formatter import OpenAIChatFormatter
+        from agentscope.message import UserMsg
+        from agentscope.model import ChatModelBase
+        from agentscope.state import AgentState
+        from agentscope.tool import Toolkit
+        import aw_submission
+
+        calls = []
+
+        class Model(ChatModelBase):
+            pressure = False
+
+            async def __call__(self, *args, **kwargs):
+                raise AssertionError("unexpected model request")
+
+            async def count_tokens(self, *args, **kwargs):
+                # First pressure check crosses the threshold. Small subsequent
+                # counts force an empty split and a retry with zero reserve.
+                if self.pressure:
+                    self.pressure = False
+                    return self.context_size
+                return 1
+
+            async def generate_structured_output(self, **kwargs):
+                calls.append("summary")
+                return SimpleNamespace(finished_reason=None, content={"summary": "done"})
+
+        model = Model(None, "fixture", Model.Parameters(), stream=False)
+        model.formatter = OpenAIChatFormatter()
+        agent = aw_submission.AwSubmissionAgent(
+            name="fixture", system_prompt="fixture", model=model, toolkit=Toolkit(),
+            state=AgentState(session_id="session"), aw_config={"hooks": []},
+            injection_config=InjectionConfig(inject_runtime_state=False),
+        )
+        agent.context_config.summary_template = "{summary}"
+        agent.state.context.append(UserMsg("user", "private"))
+        scope = SimpleNamespace(config={"hooks": [{"event": "compact.before"}]})
+
+        async def observe(_scope, _hooks, report):
+            self.assertNotIn("private", json.dumps(report))
+            self.assertNotIn("turn_id", report)
+            calls.append(report["compaction"]["trigger"])
+            raise TimeoutError
+
+        with (
+            patch.object(aw_submission, "open_turn_scope", AsyncMock(return_value=scope)) as opened,
+            patch.object(aw_submission, "close_turn_scope", AsyncMock()) as closed,
+            patch.object(aw_submission, "_observe", observe),
+        ):
+            await agent.compress_context()
+            opened.assert_not_awaited()
+            model.pressure = True
+            await agent.compress_context()
+            opened.assert_not_awaited()
+            self.assertEqual(calls, ["summary"])
+            calls.clear()
+            agent.state.context.append(UserMsg("user", "private"))
+            agent._aw_config = scope.config
+            model.pressure = True
+            with self.assertLogs(level="WARNING"):
+                await agent.compress_context()
+            self.assertEqual(calls, ["unknown", "summary"])
+            self.assertEqual(agent.state.summary, "done")
+            closed.assert_awaited_once_with(scope)
+
     async def test_checked_input_reaches_the_native_tool_once(self) -> None:
         seen = []
         class Probe(MODULE.AwToolMiddleware):
