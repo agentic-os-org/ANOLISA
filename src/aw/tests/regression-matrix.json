@@ -1308,9 +1308,17 @@
       "target": "aw-adapter/lib/aw_adapter",
       "test": "adapters::sdk::tests::semantic_events_bind_server_identity_and_reject_private_fields"
     },
+    "sdk-compaction": {
+      "target": "aw-service/lib/aw_service",
+      "test": "runtime::registration::tests::lifecycle::compaction_observes_each_attempt_once"
+    },
     "sdk-lifecycle-hooks": {
       "target": "aw-service/lib/aw_service",
       "test": "runtime::registration::tests::lifecycle::semantic_lifecycle_dispatch_retains_actual_reasons_and_scope_identity"
+    },
+    "qoder-pre-compact": {
+      "target": "aw-adapter/lib/aw_adapter",
+      "test": "qoder::tests::pre_compact_dispatches_once_without_a_synthetic_turn"
     },
     "qoder-lifecycle-hooks": {
       "target": "aw-adapter/lib/aw_adapter",
@@ -1953,6 +1961,7 @@
         "service-expired-capacity",
         "service-expired-native-cleanup",
         "service-expired-handoff",
+        "qoder-pre-compact",
         "qoder-lifecycle-hooks"
       ],
       "security": [
@@ -2377,6 +2386,11 @@
     },
     "sdk": {
       "events": {
+        "compact.before": {
+          "observe": [
+            "sdk-compaction"
+          ]
+        },
         "input.submit": {
           "observe": [
             "typescript-sdk-package",
