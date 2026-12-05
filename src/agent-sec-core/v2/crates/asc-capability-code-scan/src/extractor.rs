@@ -6,6 +6,7 @@
 //! can load the right rule set before matching. The pattern, its group layout
 //! and the interpreter tables are those of V1.
 
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
 use fancy_regex::{Regex, RegexBuilder};
@@ -118,6 +119,134 @@ fn inline_regex() -> &'static Regex {
     })
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum BashQuote {
+    None,
+    Single,
+    Double,
+    AnsiC,
+}
+
+/// Removes POSIX Bash `\<LF>` / `\<CRLF>` line continuations outside single
+/// quotes and `#` comments before inline-interpreter extraction.
+///
+/// Single-quoted payloads stay literal (preserving Python `\<LF>` inside
+/// `'...'`), escape pairs (`\\<newline>`) are consumed atomically, ANSI-C
+/// `$'...'` quotes (including openers split across `\<LF>` / `\<CRLF>`) track
+/// escapes without desyncing following commands, and `#` comments terminate at
+/// literal newlines so subsequent lines remain scannable.
+///
+/// Known limitation: quote state is not tracked inside heredoc bodies (`<<EOF`),
+/// so an unmatched apostrophe inside a heredoc can prevent folding a later
+/// continuation (tracked for follow-up alongside heredoc-aware lexing).
+fn ansi_c_quote_body_start(command: &str, mut cursor: usize) -> Option<usize> {
+    while cursor < command.len() {
+        if command[cursor..].starts_with("\\\n") {
+            cursor += 2;
+        } else if command[cursor..].starts_with("\\\r\n") {
+            cursor += 3;
+        } else {
+            break;
+        }
+    }
+    command[cursor..].starts_with('\'').then_some(cursor + 1)
+}
+
+fn normalize_bash_continuations_for_extract(command: &str) -> Cow<'_, str> {
+    if !command.contains("\\\n") && !command.contains("\\\r\n") {
+        return Cow::Borrowed(command);
+    }
+
+    let mut result = String::with_capacity(command.len());
+    let mut quote = BashQuote::None;
+    let mut at_word_start = true;
+    let mut index = 0;
+
+    while index < command.len() {
+        let Some(ch) = command[index..].chars().next() else {
+            break;
+        };
+        let next_index = index + ch.len_utf8();
+
+        if quote == BashQuote::AnsiC {
+            if ch == '\\'
+                && let Some(escaped) = command[next_index..].chars().next()
+            {
+                let pair_end = next_index + escaped.len_utf8();
+                result.push_str(&command[index..pair_end]);
+                index = pair_end;
+                continue;
+            }
+            if ch == '\'' {
+                quote = BashQuote::None;
+            }
+            result.push(ch);
+            index = next_index;
+            continue;
+        }
+
+        if ch == '\\' && quote != BashQuote::Single && next_index < command.len() {
+            if command[next_index..].starts_with('\n') {
+                index = next_index + 1;
+                continue;
+            }
+            if command[next_index..].starts_with("\r\n") {
+                index = next_index + 2;
+                continue;
+            }
+            if let Some(escaped) = command[next_index..].chars().next() {
+                let pair_end = next_index + escaped.len_utf8();
+                result.push_str(&command[index..pair_end]);
+                at_word_start = false;
+                index = pair_end;
+                continue;
+            }
+        }
+
+        if quote == BashQuote::None && ch == '#' && at_word_start {
+            match command[index..].find('\n') {
+                None => {
+                    result.push_str(&command[index..]);
+                    break;
+                }
+                Some(rel) => {
+                    let line_end = index + rel + 1;
+                    result.push_str(&command[index..line_end]);
+                    at_word_start = true;
+                    index = line_end;
+                    continue;
+                }
+            }
+        }
+
+        if quote == BashQuote::None
+            && ch == '$'
+            && let Some(body_start) = ansi_c_quote_body_start(command, next_index)
+        {
+            quote = BashQuote::AnsiC;
+            result.push_str("$'");
+            at_word_start = false;
+            index = body_start;
+            continue;
+        }
+
+        if (quote == BashQuote::Single && ch == '\'') || (quote == BashQuote::Double && ch == '"') {
+            quote = BashQuote::None;
+        } else if quote == BashQuote::None {
+            if ch == '\'' {
+                quote = BashQuote::Single;
+            } else if ch == '"' {
+                quote = BashQuote::Double;
+            }
+            at_word_start = ch.is_whitespace() || matches!(ch, ';' | '|' | '&' | '(' | ')');
+        }
+        result.push(ch);
+        index = next_index;
+    }
+
+    Cow::Owned(result)
+}
+
 /// Extracts inline code from a shell command string.
 ///
 /// Returns the snippet and the language it should be scanned as, or `None` when
@@ -128,10 +257,14 @@ fn inline_regex() -> &'static Regex {
 ///
 /// Returns the first matching payload; the scanner also scans the complete Bash input.
 pub fn extract_inline_code(command: &str) -> Option<(String, Language)> {
+    let normalized = normalize_bash_continuations_for_extract(command);
     // The pattern is a fixed literal; a backtracking failure here would be a
     // catastrophic-input problem, and returning `None` degrades to scanning the
     // original command rather than propagating an error the caller cannot act on.
-    let captures = inline_regex().captures(command).ok().flatten()?;
+    let captures = inline_regex()
+        .captures(normalized.as_ref())
+        .ok()
+        .flatten()?;
     let interpreter = captures.get(1)?.as_str();
     let code = captures.get(3)?.as_str().to_owned();
     if SHELL_INTERPRETERS.contains(&interpreter) {
@@ -322,5 +455,99 @@ mod tests {
                 code.len()
             );
         }
+    }
+
+    #[test]
+    fn bash_continuations_do_not_bypass_inline_extraction() {
+        let cases = [
+            (
+                "python3 \\\n-c 'import os; os.system(\"id\")'",
+                "import os; os.system(\"id\")",
+                Language::Python,
+            ),
+            (
+                "py\\\nthon3 \\\r\n-c \"import os; os.sys\\\ntem('id')\"",
+                "import os; os.system('id')",
+                Language::Python,
+            ),
+            (
+                "uv \\\nrun --with pkg \\\npython3 -c 'print(1)'",
+                "print(1)",
+                Language::Python,
+            ),
+            (
+                "ba\\\nsh \\\n-c 'cat /etc/shadow'",
+                "cat /etc/shadow",
+                Language::Bash,
+            ),
+            (
+                "# note \\\npython3 \\\n-c 'open(\"/etc/shadow\")'",
+                "open(\"/etc/shadow\")",
+                Language::Python,
+            ),
+            (
+                "echo $'a\\'b'; python3 \\\n-c 'import os'",
+                "import os",
+                Language::Python,
+            ),
+            (
+                "echo $\\\n'a\\'b'; python3 \\\n-c 'import os'",
+                "import os",
+                Language::Python,
+            ),
+            (
+                "echo $\\\r\n'a\\'b'; python3 \\\r\n-c 'import os'",
+                "import os",
+                Language::Python,
+            ),
+            (
+                "python3 \\\r\n-c \"import os; os.sys\\\r\ntem('id')\"",
+                "import os; os.system('id')",
+                Language::Python,
+            ),
+            ("python3 -c\\\n 'print(1)'", "print(1)", Language::Python),
+            (
+                "python3 \\\n-c \"print('中\\\n文')\"",
+                "print('中文')",
+                Language::Python,
+            ),
+        ];
+        for (cmd, expected_code, expected_lang) in cases {
+            assert_eq!(
+                extract_inline_code(cmd),
+                Some((expected_code.to_owned(), expected_lang)),
+                "cmd={cmd:?}"
+            );
+        }
+        assert_eq!(
+            normalize_bash_continuations_for_extract("echo \\中\\\n文"),
+            "echo \\中文"
+        );
+        assert!(matches!(
+            normalize_bash_continuations_for_extract("python3 -c 'print(1)'"),
+            Cow::Borrowed(_)
+        ));
+    }
+
+    #[test]
+    fn single_quoted_continuations_stay_literal_in_inline_extraction() {
+        assert_eq!(
+            extract_inline_code("python3 \\\n-c 'x = 1 + \\\n2'"),
+            Some(("x = 1 + \\\n2".to_owned(), Language::Python))
+        );
+        assert_eq!(extract_inline_code("echo 'python3 \\\n-c \"ok\"'"), None);
+    }
+
+    #[test]
+    fn scan_detects_continuation_split_inline_python_payload() {
+        let result = crate::scan(
+            "python3 \\\n-c 'open(\"/etc/shadow\")'",
+            Language::Bash,
+            None,
+            "regex",
+        );
+        assert!(result.ok);
+        assert_eq!(result.language, Language::Python);
+        assert!(!result.findings.is_empty());
     }
 }
