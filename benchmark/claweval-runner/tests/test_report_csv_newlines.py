@@ -199,6 +199,45 @@ class TestReportCsvNewlines(unittest.TestCase):
         self.assertEqual(report["tasks"][0]["task_name"], 'Email, "calendar"')
         self.assertEqual(len(report["tasks"][0]["trials"]), 2)
 
+    def test_worker_failure_survives_both_reporting_commands(self) -> None:
+        data = json.loads(self.input_file.read_text(encoding="utf-8"))
+        data.append({"task_id": "T002", "error": "worker unavailable", "trials": []})
+        self.input_file.write_text(json.dumps(data), encoding="utf-8")
+        summary = self.root / "standalone.csv"
+        self.run_cli(
+            "summarize_results.py",
+            "--input",
+            str(self.input_file),
+            "--format",
+            "csv",
+            "--output",
+            str(summary),
+        )
+        self.run_cli(
+            "analyze.py",
+            "--trace-dir",
+            str(self.trace_dir),
+            "--output-dir",
+            str(self.output_base),
+            "--judge-model",
+            "fixture",
+            "--judge-api-key",
+            "unused",
+        )
+        for destination in (summary, self.run_output / "summary.csv"):
+            with destination.open(encoding="utf-8", newline="") as stream:
+                rows = list(csv.DictReader(stream))
+            self.assertEqual([row["Task ID"] for row in rows], ["T001", "", "T002"])
+            self.assertEqual([row["Trial"] for row in rows], ["#1", "#2", ""])
+            self.assertEqual(rows[-1]["Overall"], "ERROR")
+            self.assertEqual(rows[-1]["Task Score"], "")
+            self.assertEqual(rows[-1]["Failure Reason"], "worker unavailable")
+        report = json.loads((self.run_output / "report.json").read_text())
+        self.assertEqual(report["summary"]["total_tasks"], 2)
+        self.assertEqual(report["summary"]["total_trials"], 2)
+        self.assertEqual(report["tasks"][1]["trials"], [])
+        self.assertEqual(report["tasks"][1]["error"], "worker unavailable")
+
 
 if __name__ == "__main__":
     unittest.main()

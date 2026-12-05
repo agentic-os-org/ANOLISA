@@ -85,7 +85,7 @@ def build_table(
     # Sort tasks alphabetically by task_id
     sorted_data = sorted(data, key=lambda t: t["task_id"])
 
-    has_reports = bool(reports)
+    has_reports = bool(reports) or any(task.get("error") and not task.get("trials") for task in data)
 
     # Column headers
     trial_cols = [
@@ -116,14 +116,22 @@ def build_table(
 
     for task in sorted_data:
         task_id = task["task_id"]
-        task_name = task["task_name"]
-        difficulty = task["difficulty"]
+        task_name = task.get("task_name", "")
+        difficulty = task.get("difficulty", "")
         avg_score = task.get("avg_score")
         pass_at_1 = task.get("pass_at_1")
         pass_hat_k = task.get("pass_hat_k")
         avg_passed = task.get("avg_passed")
 
         trials = task.get("trials", [])
+        if not trials and task.get("error"):
+            # Native worker failures have no trial record. Retain the task
+            # and diagnostic without inventing a trial ID, score or usage.
+            row = [""] * len(header)
+            row[:3] = [task_id, task_name, difficulty]
+            row[header.index("Overall")] = "ERROR"
+            row[header.index("Failure Reason")] = str(task["error"])
+            rows.append(row)
         for i, trial in enumerate(trials, 1):
             trace_field = trial.get("trace", "")
             trace_basename = os.path.basename(trace_field) if trace_field else ""
