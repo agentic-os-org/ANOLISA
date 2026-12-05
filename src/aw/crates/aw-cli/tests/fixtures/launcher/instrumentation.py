@@ -247,9 +247,13 @@ def node(root: Path, env: dict[str, str]) -> list[str]:
         'exports.callTool = (name, args) => { if(args.command === "deny") throw Error("side effect"); return args.command; };'
     )
     sdk = root / "node_modules/@anolisa/aw-sdk"
-    (sdk / "dist").mkdir(parents=True)
+    sdk.mkdir(parents=True)
     shutil.copyfile(SDK / "typescript/package.json", sdk / "package.json")
-    shutil.copytree(SDK / "typescript/src", sdk / "dist", dirs_exist_ok=True)
+    subprocess.run(
+        ["node", SDK / "typescript/scripts/build.mjs", sdk / "dist"],
+        check=True,
+        timeout=30,
+    )
     preload = root / "app preload.cjs"
     preload.write_text("globalThis.appPreloaded = true;")
     env["NODE_OPTIONS"] = f'--require "{preload}"'

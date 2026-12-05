@@ -44,6 +44,22 @@ class AdmissionTests(unittest.IsolatedAsyncioTestCase):
         self.gates.append(gate)
         return gate
 
+    async def test_attachment_waits_once_and_recovers_on_a_new_task(self) -> None:
+        self.client = self.fixture.instance(availability="required", capabilities=self.client.capabilities)
+        with self.assertRaises(TimeoutError):
+            await self.gate(["input.submit"], timeout_ms=100).prepare_attached()
+        offline = self.gate(["input.submit"])
+        with self.assertRaisesRegex(AwError, "attachment_pending"):
+            await asyncio.wait_for(offline.prepare_attached(), 1)
+        self.assertIsNone(offline.task)
+        await self.fixture.start()
+        await self.client.connect()
+        with self.assertRaisesRegex(AwError, "admission_closed"):
+            await offline.prepare_attached()
+        fresh = self.gate(["input.submit"])
+        await fresh.prepare_attached()
+        self.assertFalse(fresh.fallback)
+
     async def test_input_waits_for_ready_and_freezes_one_shared_task(self) -> None:
         gate = self.gate(["input.submit", "tool.before", "tool.after"])
         first, second = asyncio.create_task(gate.prepare()), asyncio.create_task(gate.prepare())

@@ -146,6 +146,110 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(task.closed)
         self.assertIn(task, task.instance.tasks)
 
+    async def test_single_control_poll_failure_recovers_without_new_attachment(self) -> None:
+        await self.start()
+        instance = self.instance(availability="required", reconnect_ms=100)
+        instance.listen(automatic=True)
+        await self.until(lambda: instance.state == "ready")
+        original = instance.controller.call
+        failed = False
+
+        async def once(command):
+            nonlocal failed
+            if not failed and command["action"] == "poll":
+                failed = True
+                raise AwError("poll_failed")
+            return await original(command)
+
+        with patch.object(instance.controller, "call", once):
+            await self.until(lambda: failed and instance.last_error is None)
+            self.assertTrue(instance.controller.enabled)
+            await (await instance.task()).close()
+
+    async def test_attachment_release_loss_preserves_native_completion_and_recovers(self) -> None:
+        await self.start()
+        instance = self.instance(availability="required", reconnect_ms=100)
+        await instance.connect()
+        task = await instance.task()
+        release = asyncio.Event()
+        original = rpc
+
+        async def unavailable(endpoint, identity, operation, timeout_ms):
+            if operation["method"] == "release_instance" and not release.is_set():
+                raise AwError("private_fixture_text")
+            return await original(endpoint, identity, operation, timeout_ms)
+
+        with patch("aw_sdk.client.rpc", unavailable):
+            with self.assertLogs("aw_sdk.client", level="WARNING") as logs:
+                await task.close_attachment()
+            self.assertNotIn("private_fixture_text", str(logs.output))
+            self.assertFalse(task.closed)
+            with self.assertRaisesRegex(AwError, "task_closed"):
+                await task.call({"method": "status"})
+            later = await instance.task()
+            self.assertNotEqual(later.binding, task.binding)
+            release.set()
+            instance.start()
+            async with asyncio.timeout(3):
+                while not task.closed:
+                    await asyncio.sleep(0.01)
+            self.assertNotIn(task, instance.tasks)
+            self.assertFalse(later.closed)
+            await later.close()
+
+    async def test_cancelled_attachment_waiter_keeps_cancellation_and_release(self) -> None:
+        await self.start()
+        instance = self.instance(availability="required")
+        await instance.connect()
+        task = await instance.task()
+        entered, resume = asyncio.Event(), asyncio.Event()
+        original = task._release
+
+        async def delayed():
+            entered.set()
+            await resume.wait()
+            await original()
+
+        with patch.object(task, "_release", delayed):
+            waiter = asyncio.create_task(task.close_attachment())
+            await entered.wait()
+            waiter.cancel()
+            try:
+                with self.assertRaises(asyncio.CancelledError):
+                    await waiter
+            finally:
+                resume.set()
+            await instance.retry_release()
+        self.assertTrue(task.closed)
+        self.assertFalse(instance.tasks)
+
+    async def test_cancellation_during_event_cleanup_survives_a_failed_drain(self) -> None:
+        await self.start()
+        instance = self.instance(availability="required")
+        await instance.connect()
+        task = await instance.task()
+        entered, resume = asyncio.Event(), asyncio.Event()
+
+        async def delayed_close(*args):
+            entered.set()
+            await resume.wait()
+            raise RuntimeError("private cleanup detail")
+
+        with patch.object(task, "close_event", delayed_close), self.assertLogs("aw_sdk.client") as logs:
+            waiter = asyncio.create_task(task.abort_event({}, {}))
+            await asyncio.wait_for(entered.wait(), 2)
+            waiter.cancel()
+            await asyncio.sleep(0)
+            self.assertFalse(waiter.done())
+            waiter.cancel()
+            resume.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await waiter
+        self.assertNotIn("private cleanup detail", str(logs.output))
+        await task.close()
+        later = await instance.task()
+        await later.close()
+
     async def test_close_after_release_reply_loss(self) -> None:
         await self.start()
         instance = self.instance(availability="required")

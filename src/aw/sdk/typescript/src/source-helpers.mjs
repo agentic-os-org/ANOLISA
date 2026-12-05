@@ -2,18 +2,48 @@
 import { addAbortListener } from "node:events";
 import { types } from "node:util";
 import { AwError } from "./transport.mjs";
+import { matchesTool as matchesSelector } from "../../../crates/aw-adapter/native/shared/tool-hooks.mjs";
+export { enforcesTool, eventHooks, opensToolEvent, protectsResult, requiresBefore, selectsTool } from "../../../crates/aw-adapter/native/shared/tool-hooks.mjs";
 
 const MAX_DEPTH = 32;
 
 export function matchesTool(selectors, name, nativeName, adapter = "sdk") {
-  return (
-    selectors === undefined ||
-    selectors.some((selector) =>
-      selector.startsWith("native:")
-        ? selector === `native:${adapter}:*` || selector === `native:${adapter}:${nativeName ?? name}`
-        : selector === "*" || selector === name,
+  return selectors === undefined || matchesSelector(selectors, nativeName ?? name, adapter, name);
+}
+
+function isPlainRecord(value) {
+  if (value === null || typeof value !== "object" || Array.isArray(value))
+    return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+export function parseSdkDirective(event, directive) {
+  if (directive === undefined || directive === null) return ["none", undefined];
+  if (!isPlainRecord(directive)) throw new AwError("invalid_callback_response");
+  const keys = Object.keys(directive);
+  const kind = directive.type;
+  if (
+    event === "tool.before" &&
+    kind === "replace_input" &&
+    keys.length === 2 &&
+    Object.hasOwn(directive, "input")
+  ) {
+    if (!isPlainRecord(directive.input))
+      throw new AwError("invalid_callback_response");
+    return ["replace_input", directive.input];
+  }
+  if (event === "tool.after") {
+    if (kind === "withhold_result" && keys.length === 1)
+      return ["withhold", undefined];
+    if (
+      kind === "replace_result" &&
+      keys.length === 2 &&
+      Object.hasOwn(directive, "result")
     )
-  );
+      return ["replace_result", directive.result];
+  }
+  throw new AwError("invalid_callback_response");
 }
 
 export function validateIdentity(value) {

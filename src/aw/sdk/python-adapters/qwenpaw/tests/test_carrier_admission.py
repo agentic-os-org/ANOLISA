@@ -15,7 +15,7 @@ from aw_sdk_qwenpaw._carrier_admission import SessionAdmissions
 
 class AdmissionTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.instance = SimpleNamespace(connection=object(), target="app")
+        self.instance = SimpleNamespace(connection=object(), target="app", closed=False)
         self.path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "sessions"
         self.admissions = SessionAdmissions(
             self.instance, SimpleNamespace(resolver=SessionSlotResolver(self.path))
@@ -141,6 +141,8 @@ class AdmissionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_cancelled_release_is_shared_by_later_reply(self):
         releasing, finish = asyncio.Event(), asyncio.Event()
+        # Unblock teardown even if admission fails before the release starts.
+        self.addCleanup(finish.set)
 
         async def callback(operation, _timeout):
             payload = operation["native_input"]

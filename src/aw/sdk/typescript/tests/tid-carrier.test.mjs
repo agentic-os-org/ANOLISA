@@ -73,8 +73,11 @@ if (!isMainThread) {
   check(0);
 } else {
   test("trusted synchronous tools publish only on the executing Linux thread", async (t) => {
-    const root = mkdtempSync(join(tmpdir(), "aw-node-tid-"));
-    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const temp = mkdtempSync(join(tmpdir(), "aw-node-tid-"));
+    t.after(() => rmSync(temp, { recursive: true, force: true }));
+    // Keep the source layout so shared native helpers resolve as in a checkout.
+    symlinkSync(join(sdk, "../../crates"), join(temp, "crates"));
+    const root = join(temp, "sdk/typescript/src");
     build(root);
     const { check, index, instance, map, publish, registry, run, task, TidCarrier } = await fixture(root);
     const reset = () => writeFileSync(map, Buffer.alloc(1024 * 16), { mode: 0o600 });

@@ -534,3 +534,90 @@ test(
     }
   },
 );
+
+test("attached release retires an uncertain registration and recovers on the same Service", { timeout: 15000 }, async () => {
+  const server = await setup();
+  const client = instance(server.endpoint, { availability: "required", reconnectMs: 100 });
+  const admit = () => new Admission(client, { events: ["tool.before"], timeoutMs: 1500 });
+  try {
+    await server.start();
+    client.listen({ automatic: true });
+    const first = admit();
+    assert.ok(await first.prepareAttached());
+    assert.equal(first.attached, true);
+    await rename(server.endpoint, server.endpoint + ".offline");
+    try {
+      await first.closeAttached();
+      assert.equal(first.attached, false);
+      assert.notEqual(client.state, "ready");
+    } finally {
+      await rename(server.endpoint + ".offline", server.endpoint);
+    }
+    await until(() => client.state === "ready");
+    assert.equal(client.tasks.has(first.task), false);
+    const next = admit();
+    assert.ok(await next.prepareAttached());
+    assert.equal(next.attached, true);
+    assert.notEqual(next.task.connection, first.task.connection);
+    await next.closeAttached();
+  } finally {
+    await client.close();
+    await server.close();
+  }
+});
+
+test("only the admitted Task keeps its selectors after attachment loss", { timeout: 15000 }, async () => {
+  const server = await setup();
+  const client = instance(server.endpoint);
+  const admit = () => new Admission(client, { events: ["tool.before"] });
+  try {
+    await server.start();
+    await client.connect();
+    const first = admit();
+    const snapshot = await first.prepareAttached();
+    assert.ok(snapshot);
+    const sibling = admit();
+    assert.ok(await sibling.prepareAttached());
+    first.task.call = async () => undefined;
+    first.task.closeEvent = async () => { throw Error("fixture cleanup failure"); };
+    await assert.rejects(first.invoke(snapshot.hooks[0], payload()), { code: "invalid_callback_response" });
+    assert.equal(first.attached, false);
+    assert.equal(sibling.attached, true);
+    assert.equal(await first.prepareAttached(), snapshot);
+    await server.stop();
+    await sibling.invoke(snapshot.hooks[0], payload());
+    assert.equal(sibling.attached, false);
+    assert.equal(await sibling.prepareAttached(), sibling.routes);
+    const next = admit();
+    assert.equal(await next.prepareAttached(), undefined);
+    next.cancel();
+    await assert.rejects(next.prepareAttached(), { name: "AbortError" });
+    await Promise.all([first, sibling, next].map(a => a.closeAttached()));
+  } finally {
+    await client.closeAttached();
+    await server.close();
+  }
+});
+
+test("an already reclaimed child does not interrupt its sibling", { timeout: 15000 }, async () => {
+  const server = await setup();
+  const client = instance(server.endpoint, { availability: "required" });
+  try {
+    await server.start();
+    await client.connect();
+    const first = await client.task();
+    const sibling = await client.task();
+    await rpc(server.endpoint, first.connection.identity, {
+      method: "release_instance", instance_id: first.binding.instance_id,
+    }, 1000);
+    await assert.rejects(first.close());
+    assert.equal(client.state, "ready");
+    assert.equal((await sibling.invoke(sibling.routes.hooks[0], payload())).code, 0);
+    await sibling.close();
+    assert.equal(client.state, "unavailable");
+    assert.equal(await client.connect(), true);
+  } finally {
+    await client.close();
+    await server.close();
+  }
+});
