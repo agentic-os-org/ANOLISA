@@ -69,7 +69,7 @@ def verified_score(root, repeat, arm, selected, predictions_hash=None):
         or not set(resolved) <= selected
     ):
         raise ReportError("L4 评分任务与选定任务集不一致")
-    return len(resolved)
+    return sorted(resolved)
 
 
 def usage(arm, selected=None):
@@ -160,11 +160,13 @@ def load(path, input_index=1):
                 selected, finished = selected_ids(arm)
                 preds = arm / "run" / "preds.json"
                 prediction_doc, predictions_hash = read_predictions(preds)
-                resolved = verified_score(root, repeat, arm, selected, predictions_hash)
+                resolved_ids = verified_score(root, repeat, arm, selected, predictions_hash)
+                resolved = len(resolved_ids) if resolved_ids is not None else None
                 submitted = len(prediction_doc) if preds.is_file() or finished else None
                 no_predictions = finished and submitted == 0
                 if resolved is None and no_predictions and selected is not None:
                     resolved = 0
+                    resolved_ids = []
                 prompt, requests, meter_note = usage(arm, selected)
                 metadata_path = arm / "run" / "run_metadata.json"
                 meta = read_json(metadata_path) if metadata_path.is_file() else {}
@@ -214,6 +216,8 @@ def load(path, input_index=1):
                 )
                 row.source_run = digest(run_id) if identified else window_hash
                 row.input_hash = window_hash
+                if resolved_ids is not None:
+                    row.resolved_set_hash = digest(json.dumps(resolved_ids))
                 row.task = {
                     "selected": len(selected) if selected is not None else None,
                     "resolved": resolved,
