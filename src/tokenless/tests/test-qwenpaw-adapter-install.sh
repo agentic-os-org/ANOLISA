@@ -63,7 +63,26 @@ if [ "${1:-}" = "plugin" ] && [ "${2:-}" = "uninstall" ]; then
         echo "❌ Failed to uninstall plugin: simulated" >&2
         exit 0
     fi
-    rm -rf "$plugins/tokenless"
+    dst="$plugins/tokenless"
+    case "${QWENPAW_STUB_UNINSTALL_MODE:-}" in
+        live-link)
+            rm -- "$plugins/tokenless.loaded" "$dst"
+            ;;
+        offline-link)
+            [ -L "$dst" ]
+            echo "❌ Failed to uninstall plugin: Cannot call rmtree on a symbolic link" >&2
+            ;;
+        leftovers)
+            rm "$dst/plugin.json"
+            mkdir -p "$dst/__pycache__"
+            ;;
+        replace)
+            mv "$dst" "$plugins/previous"
+            mkdir "$dst"
+            printf 'replacement files\n' > "$dst/user-notes.txt"
+            ;;
+        *) rm -rf "$dst" ;;
+    esac
     exit 0
 fi
 
@@ -160,6 +179,7 @@ if run env QWENPAW_STUB_FAIL_INSTALL=1 bash "$INSTALL_SH" >/dev/null 2>&1; then
 else
     pass "installer fails when a failed reinstall leaves the previous bundle in place"
 fi
+cp "$ADAPTER_DIR/qwenpaw/plugin.py" "$PLUGIN_DST/plugin.py"
 run bash "$UNINSTALL_SH" >/dev/null || fail "failed to uninstall plugin before working-directory coverage"
 
 COPAW_ENV_DIR="$SANDBOX/copaw-env"
@@ -249,6 +269,7 @@ if [ "$?" -eq 1 ] && grep -q 'stale (' "$SANDBOX/detect-stale.out"; then
 else
     fail "detect did not report the stale bundle"
 fi
+cp "$ADAPTER_DIR/qwenpaw/plugin.py" "$PLUGIN_DST/plugin.py"
 run bash "$UNINSTALL_SH" >/dev/null || fail "failed to uninstall plugin after stale-detect coverage"
 
 run bash "$INSTALL_SH" >/dev/null || fail "failed to reinstall plugin for uninstall-failure coverage"
@@ -259,6 +280,220 @@ else
         || fail "uninstaller removed the directory although qwenpaw did not unload the plugin"
 fi
 run bash "$UNINSTALL_SH" >/dev/null || fail "failed to uninstall plugin after uninstall-failure coverage"
+
+run bash "$INSTALL_SH" >/dev/null || fail "failed to install plugin for CLI leftover coverage"
+if run env QWENPAW_STUB_UNINSTALL_MODE=leftovers bash "$UNINSTALL_SH" >/dev/null 2>&1 && \
+        [ ! -e "$PLUGIN_DST" ]; then
+    pass "uninstall clears leftovers after the CLI removed the owned manifest"
+else
+    fail "uninstall left an unregistered bundle behind"
+fi
+
+run bash "$INSTALL_SH" >/dev/null || fail "failed to install plugin for CLI replacement coverage"
+if run env QWENPAW_STUB_UNINSTALL_MODE=replace bash "$UNINSTALL_SH" >"$SANDBOX/uninstall-replaced.out" 2>&1 || \
+        ! grep -Fqx 'replacement files' "$PLUGIN_DST/user-notes.txt" || \
+        ! grep -q 'replaced' "$SANDBOX/uninstall-replaced.out"; then
+    fail "uninstall did not report and preserve the replacement directory"
+else
+    pass "uninstall preserves a directory replaced during CLI uninstall"
+fi
+rm -rf "$PLUGIN_DST" "${PLUGIN_DST%/*}/previous"
+
+for cli in "$QWENPAW_STUB" "$SANDBOX/missing-qwenpaw"; do
+    mkdir -p "$PLUGIN_DST"
+    printf '{"id":"tokenless","author":"Local User"}\n' > "$PLUGIN_DST/plugin.json"
+    printf 'user files\n' > "$PLUGIN_DST/user-notes.txt"
+    cli_calls="$(wc -l < "$STUB_LOG")"
+    if run env QWENPAW_BIN="$cli" bash "$UNINSTALL_SH" >/dev/null 2>&1 && \
+            [ -f "$PLUGIN_DST/user-notes.txt" ] && [ "$(wc -l < "$STUB_LOG")" = "$cli_calls" ]; then
+        pass "uninstall preserves a foreign same-name plugin with CLI path $cli"
+    else
+        fail "uninstall touched a foreign same-name plugin with CLI path $cli"
+    fi
+    rm -rf "$PLUGIN_DST"
+done
+
+cli_calls="$(wc -l < "$STUB_LOG")"
+ln -s "$ADAPTER_DIR/qwenpaw" "$PLUGIN_DST"
+if run env ANOLISA_DRY_RUN=1 QWENPAW_BIN="$SANDBOX/missing-qwenpaw" bash "$UNINSTALL_SH" >"$SANDBOX/uninstall-link-dry-run.out" && \
+        grep -Fqx "DRY-RUN: rm -- $PLUGIN_DST" "$SANDBOX/uninstall-link-dry-run.out" && [ -L "$PLUGIN_DST" ]; then
+    pass "dry-run previews unlinking the managed plugin and preserves the link"
+else
+    fail "dry-run did not preview unlinking the managed plugin"
+fi
+if run env QWENPAW_BIN="$SANDBOX/missing-qwenpaw" bash "$UNINSTALL_SH" >/dev/null && [ ! -L "$PLUGIN_DST" ] && \
+        [ -f "$ADAPTER_DIR/qwenpaw/plugin.json" ] && [ "$(wc -l < "$STUB_LOG")" = "$cli_calls" ]; then
+    pass "uninstall removes only the managed plugin symlink without invoking the CLI"
+else
+    fail "uninstall did not remove only the managed plugin symlink"
+fi
+rm -f "$PLUGIN_DST"
+
+mkdir "$SANDBOX/foreign-plugin"
+printf '{"id":"tokenless","author":"Local User"}\n' > "$SANDBOX/foreign-plugin/plugin.json"
+ln -s "$SANDBOX/foreign-plugin" "$PLUGIN_DST"
+if run bash "$UNINSTALL_SH" >/dev/null && [ -L "$PLUGIN_DST" ] && \
+        [ -f "$PLUGIN_DST/plugin.json" ] && [ "$(wc -l < "$STUB_LOG")" = "$cli_calls" ]; then
+    pass "uninstall preserves a symlink to a foreign plugin"
+else
+    fail "uninstall touched a symlink to a foreign plugin"
+fi
+rm -f "$PLUGIN_DST"
+ln -s "$SANDBOX/missing-plugin" "$PLUGIN_DST"
+if run bash "$UNINSTALL_SH" >"$SANDBOX/uninstall-broken-link.out" 2>&1 || \
+        ! [ -L "$PLUGIN_DST" ] || ! grep -q 'does not resolve to a directory' "$SANDBOX/uninstall-broken-link.out"; then
+    fail "uninstall did not report and preserve a broken plugin symlink"
+else
+    pass "uninstall reports a broken plugin symlink and leaves it in place"
+fi
+rm -f "$PLUGIN_DST"
+
+mkdir -p "$PLUGIN_DST"
+if run bash "$UNINSTALL_SH" >"$SANDBOX/uninstall-no-manifest.out" 2>&1 || \
+        ! [ -d "$PLUGIN_DST" ] || ! grep -q 'manifest is missing' "$SANDBOX/uninstall-no-manifest.out"; then
+    fail "uninstall did not report the missing manifest and preserve the directory"
+else
+    pass "uninstall names the missing manifest and preserves the directory"
+fi
+ln -s "$ADAPTER_DIR/qwenpaw/plugin.json" "$PLUGIN_DST/plugin.json"
+if run bash "$UNINSTALL_SH" >"$SANDBOX/uninstall-manifest-link.out" 2>&1 || \
+        ! [ -L "$PLUGIN_DST/plugin.json" ] || ! grep -q 'manifest is a symlink' "$SANDBOX/uninstall-manifest-link.out"; then
+    fail "uninstall did not report and preserve the symlinked manifest"
+else
+    pass "uninstall reports and preserves a symlinked plugin manifest"
+fi
+rm -f "$PLUGIN_DST/plugin.json"
+
+mkdir -p "$PLUGIN_DST"
+printf '{invalid json\n' > "$PLUGIN_DST/plugin.json"
+if run env QWENPAW_BIN="$SANDBOX/missing-qwenpaw" bash "$UNINSTALL_SH" >/dev/null 2>&1 || \
+        [ ! -f "$PLUGIN_DST/plugin.json" ]; then
+    fail "uninstall did not preserve the bundle with an unreadable identity"
+else
+    pass "uninstall preserves the bundle when its identity cannot be verified"
+fi
+rm -rf "$PLUGIN_DST"
+
+run bash "$INSTALL_SH" >/dev/null || fail "failed to install plugin for missing-interpreter coverage"
+if run env QWENPAW_PYTHON="$SANDBOX/missing-python" bash "$UNINSTALL_SH" >"$SANDBOX/uninstall-no-python.out" 2>&1 || \
+        ! [ -f "$PLUGIN_DST/plugin.json" ] || ! grep -q 'Set QWENPAW_PYTHON' "$SANDBOX/uninstall-no-python.out"; then
+    fail "uninstall did not report the unavailable interpreter and preserve the plugin"
+else
+    pass "uninstall reports how to configure an unavailable interpreter and preserves the plugin"
+fi
+run bash "$UNINSTALL_SH" >/dev/null || fail "failed to clean up after missing-interpreter coverage"
+
+python="$(command -v python3)"
+private_python="$SANDBOX/qwenpaw-python"
+cat > "$private_python" <<PYTHON_STUB
+#!/usr/bin/env bash
+printf '%s\n' "\$1" >> "$SANDBOX/qwenpaw-python.log"
+exec "$python" "\$@"
+PYTHON_STUB
+chmod +x "$private_python"
+private_cli="$SANDBOX/private-qwenpaw"
+printf '#!%s\n' "$private_python" > "$private_cli"
+printf '%s\n' "print('❌ Failed to uninstall plugin: Cannot call rmtree on a symbolic link')" >> "$private_cli"
+chmod +x "$private_cli"
+ln -s "$ADAPTER_DIR/qwenpaw" "$PLUGIN_DST"
+if run env QWENPAW_BIN="$private_cli" bash "$UNINSTALL_SH" >/dev/null && \
+        [ ! -L "$PLUGIN_DST" ] && grep -Fxq -- '-I' "$SANDBOX/qwenpaw-python.log"; then
+    pass "uninstall uses the Python interpreter from the QwenPaw CLI shebang"
+else
+    fail "uninstall did not use the QwenPaw CLI interpreter"
+fi
+rm -f "$PLUGIN_DST"
+
+run bash "$INSTALL_SH" >/dev/null || fail "failed to install plugin for manual-uninstall coverage"
+[ -f "$PLUGIN_DST/plugin.json" ] || fail "older-release test requires an installed manifest"
+sed 's/0\.0\.0-test/0.0.0-previous/' "$PLUGIN_DST/plugin.json" > "$SANDBOX/older-manifest.json"
+mv "$SANDBOX/older-manifest.json" "$PLUGIN_DST/plugin.json"
+grep -Fq '0.0.0-previous' "$PLUGIN_DST/plugin.json" || fail "older-release test did not rewrite the manifest version"
+if run env QWENPAW_BIN="$SANDBOX/missing-qwenpaw" bash "$UNINSTALL_SH" >/dev/null && \
+        [ ! -d "$PLUGIN_DST" ]; then
+    pass "manual uninstall removes a managed bundle from an older release"
+else
+    fail "manual uninstall did not remove a managed bundle from an older release"
+fi
+
+COMPONENT_UNINSTALL="$SCRIPT_DIR/../scripts/uninstall.sh"
+make_qwenpaw_receipt() {
+    receipt_adapters="$SANDBOX/$1/adapters"
+    receipt="$SANDBOX/$1/install-receipt"
+    mkdir -p "$receipt_adapters"
+    cp -R "$ADAPTER_DIR/qwenpaw" "$receipt_adapters/"
+    printf 'curl-installer:test\n' > "$receipt_adapters/.tokenless-owner"
+    printf 'schema=3\ninstall_id=test\nadapters_dir=%s\nadapters_dir_owner=curl-installer:test\n' \
+        "$receipt_adapters" > "$receipt"
+}
+
+make_qwenpaw_receipt derivative
+cp -R "$ADAPTER_DIR/qwenpaw" "$PLUGIN_DST"
+printf 'plugin = "manual derivative"\n' > "$PLUGIN_DST/plugin.py"
+printf 'user notes\n' > "$PLUGIN_DST/user-notes.txt"
+if run env QWENPAW_BIN="$SANDBOX/missing-qwenpaw" bash "$COMPONENT_UNINSTALL" --receipt "$receipt" >/dev/null && \
+        grep -Fqx 'plugin = "manual derivative"' "$PLUGIN_DST/plugin.py" && \
+        grep -Fqx 'user notes' "$PLUGIN_DST/user-notes.txt" && [ ! -e "$receipt" ]; then
+    pass "receipt uninstall preserves a derivative that retains the ANOLISA manifest"
+else
+    fail "receipt uninstall did not preserve the same-author derivative"
+fi
+rm -rf "$PLUGIN_DST"
+
+make_qwenpaw_receipt loaded-link
+ln -s "$receipt_adapters/qwenpaw" "$PLUGIN_DST"
+loaded_marker="${PLUGIN_DST%/*}/tokenless.loaded"
+printf 'loaded\n' > "$loaded_marker"
+if run env QWENPAW_STUB_FAIL_UNINSTALL=1 bash "$COMPONENT_UNINSTALL" --receipt "$receipt" >"$SANDBOX/live-refused.out" 2>&1 || \
+        ! [ -L "$PLUGIN_DST" ] || ! [ -f "$loaded_marker" ] || ! [ -f "$receipt" ] || \
+        ! [ -f "$receipt_adapters/qwenpaw/plugin.json" ] || ! grep -q 'Stop QwenPaw' "$SANDBOX/live-refused.out"; then
+    fail "receipt uninstall did not retain a loaded link and its target when QwenPaw refused"
+else
+    pass "receipt uninstall keeps a loaded link, its target and the receipt on CLI refusal"
+fi
+if run env QWENPAW_STUB_UNINSTALL_MODE=live-link bash "$COMPONENT_UNINSTALL" --receipt "$receipt" >/dev/null && \
+        [ ! -L "$PLUGIN_DST" ] && [ ! -e "$loaded_marker" ] && [ ! -e "$receipt_adapters" ] && [ ! -e "$receipt" ]; then
+    pass "retry unloads the live registration before removing the adapter tree and receipt"
+else
+    fail "retry did not unload the live registration"
+fi
+rm -f "$PLUGIN_DST" "$loaded_marker"
+
+make_qwenpaw_receipt stopped-link
+ln -s "$receipt_adapters/qwenpaw" "$PLUGIN_DST"
+if run env QWENPAW_STUB_UNINSTALL_MODE=offline-link bash "$COMPONENT_UNINSTALL" --receipt "$receipt" >/dev/null && \
+        [ ! -L "$PLUGIN_DST" ] && [ ! -e "$receipt_adapters" ] && [ ! -e "$receipt" ]; then
+    pass "receipt uninstall can unlink a stopped QwenPaw registration after the offline CLI rejects the link"
+else
+    fail "receipt uninstall left the offline registration behind"
+fi
+rm -f "$PLUGIN_DST"
+
+make_qwenpaw_receipt leftover-retry
+run bash "$INSTALL_SH" >/dev/null || fail "failed to install plugin for leftover retry coverage"
+real_rm="$(command -v rm)"
+cat > "$FAKE_HOME/.qwenpaw/bin/rm" <<'RM_STUB'
+#!/usr/bin/env bash
+if [[ "${!#}" == */.tokenless-uninstall.* ]]; then
+    exit 1
+fi
+exec "$QWENPAW_TEST_RM" "$@"
+RM_STUB
+chmod +x "$FAKE_HOME/.qwenpaw/bin/rm"
+if run env QWENPAW_TEST_RM="$real_rm" QWENPAW_STUB_UNINSTALL_MODE=leftovers \
+        bash "$COMPONENT_UNINSTALL" --receipt "$receipt" >"$SANDBOX/leftover-retry.out" 2>&1 || \
+        [ -e "$PLUGIN_DST" ] || ! [ -f "$receipt" ] || ! grep -q 'Remove the remaining files' "$SANDBOX/leftover-retry.out"; then
+    fail "receipt uninstall did not stage leftovers and preserve the receipt on cleanup failure"
+else
+    pass "a failed sweep leaves the leftovers outside the registered plugin path"
+fi
+"$real_rm" -- "$FAKE_HOME/.qwenpaw/bin/rm"
+if run bash "$COMPONENT_UNINSTALL" --receipt "$receipt" >/dev/null && \
+        [ ! -e "$receipt_adapters" ] && [ ! -e "$receipt" ]; then
+    pass "receipt uninstall can be retried after the CLI removed the manifest and the sweep failed"
+else
+    fail "uninstall could not be retried after the failed sweep"
+fi
 
 # The stub CLI has a bash shebang, so the installer cannot find QwenPaw's
 # Python and leaves the SDK unverified; QWENPAW_PYTHON plus a fake package
