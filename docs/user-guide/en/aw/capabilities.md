@@ -37,19 +37,19 @@ remain available for read-only mappings.
 ✓ Declared with contract coverage; × unsupported. Most Adapters replace authorized text slots while preserving native envelopes and failure status. Codex has a narrower model-text contract described below.
 
 <!-- aw-regression-matrix:start -->
-| Agent | `tool.before` / `observe` | `tool.before` / `block` | `tool.before` / `replace_input` | `tool.after` / `observe` | `tool.after` / `replace_result` | `input.submit` / `observe` | `input.submit` / `block` | `security.violation` / `observe` | `security.violation` / `block` | `session.end` / `observe` | `session.start` / `observe` | `turn.stop` / `observe` | `turn.stop` / `block` |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `agentscope` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | × | ✓ | ✓ | × |
-| `claude-sdk` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | ✓ | ✓ | ✓ | ✓ |
-| `codex` | ✓ | ✓ | × | ✓ | ✓ | ✓ | ✓ | × | × | × | ✓ | ✓ | × |
-| `deepseek-harness` | ✓ | ✓ | × | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | ✓ | ✓ | × |
-| `hermes` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | ✓ | ✓ | ✓ | × |
-| `openclaw` | ✓ | ✓ | × | ✓ | ✓ | ✓ | ✓ | × | × | ✓ | ✓ | ✓ | × |
-| `pi` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | ✓ | ✓ | ✓ | × |
-| `qoder` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | ✓ | ✓ | × | × |
-| `qoder-sdk` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | ✓ | ✓ | × | × |
-| `qwenpaw` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | × | ✓ | ✓ | × |
-| `sdk` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | ✓ | ✓ | ✓ | ✓ |
+| Agent | `tool.before` / `observe` | `tool.before` / `block` | `tool.before` / `replace_input` | `tool.after` / `observe` | `tool.after` / `replace_result` | `compact.before` / `observe` | `input.submit` / `observe` | `input.submit` / `block` | `security.violation` / `observe` | `security.violation` / `block` | `session.end` / `observe` | `session.start` / `observe` | `turn.stop` / `observe` | `turn.stop` / `block` |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `agentscope` | ✓ | ✓ | ✓ | ✓ | ✓ | × | ✓ | ✓ | × | × | × | ✓ | ✓ | × |
+| `claude-sdk` | ✓ | ✓ | ✓ | ✓ | ✓ | × | ✓ | ✓ | × | × | ✓ | ✓ | ✓ | ✓ |
+| `codex` | ✓ | ✓ | × | ✓ | ✓ | × | ✓ | ✓ | × | × | × | ✓ | ✓ | × |
+| `deepseek-harness` | ✓ | ✓ | × | ✓ | ✓ | × | ✓ | ✓ | ✓ | ✓ | × | ✓ | ✓ | × |
+| `hermes` | ✓ | ✓ | ✓ | ✓ | ✓ | × | ✓ | ✓ | × | × | ✓ | ✓ | ✓ | × |
+| `openclaw` | ✓ | ✓ | × | ✓ | ✓ | × | ✓ | ✓ | × | × | ✓ | ✓ | ✓ | × |
+| `pi` | ✓ | ✓ | ✓ | ✓ | ✓ | × | ✓ | ✓ | × | × | ✓ | ✓ | ✓ | × |
+| `qoder` | ✓ | ✓ | ✓ | ✓ | ✓ | × | ✓ | ✓ | × | × | ✓ | ✓ | × | × |
+| `qoder-sdk` | ✓ | ✓ | ✓ | ✓ | ✓ | × | ✓ | ✓ | × | × | ✓ | ✓ | × | × |
+| `qwenpaw` | ✓ | ✓ | ✓ | ✓ | ✓ | × | ✓ | ✓ | × | × | × | ✓ | ✓ | × |
+| `sdk` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | ✓ | ✓ | ✓ | ✓ |
 
 > `agentscope-factory-approvals` (2.0.6) · `OpenAIChatModel(stream=False), local Toolkit` · `permission.request / ask`, `tool.before / ask`
 
@@ -138,7 +138,7 @@ Generated from [tests/regression-matrix.json](../../../../src/aw/tests/regressio
 | `qoder` | o | o b | o b ri | o rr | × | × | × | × | × | × | o | × | × |
 | `qoder-sdk` | o | o b | o b ri | o rr | × | × | × | × | × | × | o | × | × |
 | `qwenpaw` | o | o b | o b ri | o rr | × | × | × | × | × | o | × | × | × |
-| `sdk` | o | o b | o b ri | o rr | × | × | × | × | × | o b | o | × | × |
+| `sdk` | o | o b | o b ri | o rr | × | o | × | × | × | o b | o | × | × |
 <!-- aw-hook-coverage:end -->
 
 ## Lifecycle boundaries
@@ -158,7 +158,7 @@ records the outcome of the policy step separately from the native result.
 | Hermes | Managed chat, dedicated native Gateways and SDK Gateways observe `session.start` on `on_session_start`, `turn.stop` on `on_session_end` with a turn ID, and `session.end` on `on_session_finalize`. A dedicated native Gateway selects lifecycle events at startup. Idle policy updates can change their observer steps. Reloadable local chat retains its tool and input boundaries. SDK session-start observation requires `plugins.hook_callback_timeout: 0`. |
 | Pi | Factory creation and disposal report the session. The native Agent's `turn_end` reports the model's stop reason, including errors and cancellation. |
 | OpenClaw | Verified bundle, ordinary Gateway. Native session hooks report start and end. The initial `before_agent_finalize` observes a stop request with a turn or run ID. |
-| Codex | Trusted commands observe `SessionStart` and the initial `Stop`. Codex 0.163.0 and 0.166.0 also report native `SessionEnd` for `exec --ephemeral`. Set `session.end.budget_ms` to 1–1000 ms to fit Codex’s three-second shutdown limit. Enable the desired events, run `aw connect` and review the new native Hook definitions. |
+| Codex | Managed `exec` and local stdio `app-server` on 0.163.0 and 0.166.0 also observe `compact.before`. Trusted commands observe `SessionStart` and the initial `Stop`. Codex 0.163.0 and 0.166.0 also report native `SessionEnd` for `exec --ephemeral`. Set `session.end.budget_ms` to 1–1000 ms to fit Codex’s three-second shutdown limit. Enable the desired events, run `aw connect` and review the new native Hook definitions. |
 | DeepSeek Harness | The Cordis SDK Bridge observes the first admitted Task per session ID. In managed launches the Agent creation callback and committed `turn/end` record report native lifecycle with the committed turn reason. The pinned headless runtime provides no session-end receipt during shutdown. |
 
 ### Observing a host-owned session close
@@ -201,7 +201,7 @@ Public Provider Hook status; see the matrix above for effects supported by each 
 | `tool.before` | Implemented |
 | `tool.after` | Implemented |
 | `permission.request` | Available on the interactive profiles listed above |
-| `compact.before` | Metadata contract defined; awaiting native profile verification. |
+| `compact.before` | The application SDK can observe an attempt before compaction. See the profile matrix for native coverage. |
 | `compact.after` | Metadata contract defined; awaiting native profile verification. |
 | `subagent.start` | Planned |
 | `subagent.stop` | Planned |

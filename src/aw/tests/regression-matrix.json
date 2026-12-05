@@ -1308,6 +1308,10 @@
       "target": "aw-adapter/lib/aw_adapter",
       "test": "adapters::sdk::tests::semantic_events_bind_server_identity_and_reject_private_fields"
     },
+    "sdk-compaction": {
+      "target": "aw-service/lib/aw_service",
+      "test": "runtime::registration::tests::lifecycle::compaction_observes_each_attempt_once"
+    },
     "sdk-lifecycle-hooks": {
       "target": "aw-service/lib/aw_service",
       "test": "runtime::registration::tests::lifecycle::semantic_lifecycle_dispatch_retains_actual_reasons_and_scope_identity"
@@ -1367,6 +1371,10 @@
     "openclaw-lifecycle-hooks": {
       "target": "aw-adapter/lib/aw_adapter",
       "test": "adapters::openclaw::tests::lifecycle_callbacks_keep_session_and_end_reason"
+    },
+    "codex-pre-compact": {
+      "target": "aw-adapter/lib/aw_adapter",
+      "test": "adapters::codex::tests::pre_compact_keeps_the_native_turn_and_drops_private_fields"
     },
     "codex-lifecycle-hooks": {
       "target": "aw-adapter/lib/aw_adapter",
@@ -2358,6 +2366,7 @@
         "codex-interruption",
         "codex-capacity",
         "codex-submission",
+        "codex-pre-compact",
         "codex-lifecycle-hooks"
       ],
       "security": [
@@ -2377,6 +2386,11 @@
     },
     "sdk": {
       "events": {
+        "compact.before": {
+          "observe": [
+            "sdk-compaction"
+          ]
+        },
         "input.submit": {
           "observe": [
             "typescript-sdk-package",

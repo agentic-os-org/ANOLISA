@@ -36,9 +36,12 @@ pub fn source(
         }
         let capability = profile.source_capability(adapter, SDK_ENTRYPOINT)?;
         for (event, hook) in capability.hooks() {
-            let allowed = sdk_effects(event).ok_or(Error::Invariant(
-                "profile event is outside the SDK instrumentation surface",
-            ))?;
+            // A method call alone cannot distinguish compaction from a threshold check.
+            let allowed = sdk_effects(event)
+                .filter(|_| event != "compact.before")
+                .ok_or(Error::Invariant(
+                    "profile event is outside the SDK instrumentation surface",
+                ))?;
             let mut projected = hook.clone();
             projected
                 .effects
