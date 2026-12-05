@@ -7,6 +7,27 @@ Coordinator interfaces, verified with QwenPaw `2.2.2.post1` / AgentScope `2.0.10
 `aw run` admits each Agent request into the shared SDK task scope. Native
 permissions, scheduling and model configuration remain owned by QwenPaw.
 
+## Application-owned attachment
+
+The [lifecycle contract](../architecture-boundaries.md#lifecycle-ownership)
+limits the configured public attachment to one request Scope. A tool-only
+request may start reasoning before attachment. The first protected boundary
+allows a bounded startup wait. After timeout or a successful attachment,
+unavailable requests return a local tool refusal until the controller reconnects.
+An enabled input check can still refuse an unchecked submission.
+
+Once a Task has a verified policy, loss of its remote watch, invocation ledger
+or callback leaves native cleanup in place. AW denies required checks that
+cannot run and hides unverified protected output, including intermediate
+chunks. Unrelated tools keep working under that snapshot. A fresh reply obtains
+its own policy. Failure to confirm remote release retires the drained Task
+from dispatch and leaves release with the SDK controller.
+
+The process-wide cleanup fence described below applies to managed execution
+and private credential ownership. Public SDK requests do not consult it.
+Native assembly, identity and drain checks still protect the affected resources.
+An Agent with live native work cannot reuse that work as a fresh request.
+
 ## Admission and identity
 
 The App startup receipt confirms plugin loading. Before an Agent is returned by
@@ -94,13 +115,15 @@ Explicit `withhold_result` still enforces strict delivery. A failed strict
 check can stop subsequent dispatch. Reloadable and native-command steps
 cannot request this action. `tool.after block` is invalid.
 Event and step selectors jointly determine which tools withhold streaming chunks.
-For registered calls, every configured callback reaches the Host so skipped
-steps advance ordered execution. If a matching strict check cannot be registered
+Public attachment can skip an entire tool event when no check or observation
+matches. Managed execution retains its registered callbacks. Once an event
+opens, every configured callback reaches the Host so skipped steps advance
+ordered execution. If a matching strict check cannot be registered
 because the input is too large, AW stops dispatch before execution. Transport failure before the Host confirms a skip retains the admitted
 failure action, including withholding; local stream selection does not waive it.
 Supported text replacements retain the response envelope, state and structured fields.
 
-Native application Hook, ownership and cleanup exceptions always fence the Agent.
+In managed execution, native application Hook, ownership and cleanup exceptions fence the Agent.
 This deliberately strengthens QwenPaw's log-and-continue behavior: an uncertain
 credential finalizer or original Hook cannot become a successful result through
 an exception-swallowing boundary. Other native Hooks retain their order and normal

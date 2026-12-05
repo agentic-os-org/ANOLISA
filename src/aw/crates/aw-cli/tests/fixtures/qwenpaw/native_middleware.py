@@ -40,12 +40,19 @@ class MiddlewareTests(unittest.IsolatedAsyncioTestCase):
         seen = []
         class Probe(MODULE.AwToolMiddleware):
             async def _invoke(self, payload):
+                if self.hook["step"] == "rewrite":
+                    return 0, b"{}", b""
                 return 0, b'{"aw_updated_input":{"command":"checked","timeout":7}}', b""
         async def tool(tool_call):
             seen.append(json.loads(tool_call.input))
             yield ToolResponse(content=[TextBlock(text="done")])
-        middleware = Probe({}, hook("tool.before", "last"))
-        output = [item async for item in Agent._acting(self.agent([middleware], tool), ToolCallBlock(id="call", name="bash", input='{"command":"original","timeout":7}'))]
+        # The Service publishes the accumulated rewrite on the final callback,
+        # even when that step's own selector does not match Bash.
+        middlewares = [
+            Probe({}, {**hook("tool.before", "rewrite"), "step_tools": ["bash"]}),
+            Probe({}, {**hook("tool.before", "last"), "step_tools": ["read"]}),
+        ]
+        output = [item async for item in Agent._acting(self.agent(middlewares, tool), ToolCallBlock(id="call", name="bash", input='{"command":"original","timeout":7}'))]
         self.assertEqual(seen, [{"command":"checked","timeout":7}])
         self.assertEqual(len(output), 1)
 

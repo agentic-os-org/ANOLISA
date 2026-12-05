@@ -71,7 +71,11 @@ class DeferredPlugin:
         )
         self.registered = True
         api.register_startup_hook("aw-sdk-listen", self.startup)
-        api.register_shutdown_hook("aw-sdk-close", self.instance.close)
+        api.register_shutdown_hook("aw-sdk-close", self.shutdown)
+
+    async def shutdown(self):
+        from .sdk import close_plugin
+        await close_plugin(self.instance)
 
     async def startup(self) -> None:
         # Listening does not connect, register or wait for either backend.

@@ -20,13 +20,49 @@ from agentscope.tool import ToolChunk, ToolResponse
 from .aw_skill import metadata as skill_metadata, skill_context, verify as verify_skill
 
 
-
 def withheld_response(call_id):
     return ToolResponse(
         id=call_id, state=ToolResultState.ERROR,
         content=[TextBlock(text="AW withheld the tool result because output processing failed. "
                                 "Check whether the operation completed before retrying.")],
     )
+
+
+def unavailable_tool(call_id):
+    return ToolResponse(
+        id=call_id, state=ToolResultState.DENIED,
+        content=[TextBlock(text="AW was not ready. The tool was not executed.")],
+    )
+
+
+def final_chunk(response):
+    """Stream the reviewed body once when the native chunks were suppressed."""
+    return ToolChunk.model_validate({**response.model_dump(mode="json"), "is_last": True})
+
+
+def selects_tool(hook, name):
+    names = {"*", "native:qwenpaw:*", "native:qwenpaw:" + name}
+    if not name.startswith("native:"):
+        names.add(name)
+    return all(names.intersection(hook.get(key, ["*"])) for key in ("event_tools", "step_tools"))
+
+
+def active_step(hook):
+    return hook.get("step") != "$aw.observe" and not hook.get("shadow", {}).get("only")
+
+
+def enforces_tool(hook, name):
+    return active_step(hook) and selects_tool(hook, name)
+
+
+def tool_event(hooks, event, name):
+    """Keep the full callback order when any active or shadow step opens the event."""
+    ordered = [h for h in hooks if h["event"] == event]
+    for hook in ordered:
+        shadow = hook.get("shadow", {})
+        if (not shadow.get("only") and selects_tool(hook, name)) or (shadow and selects_tool(shadow, name)):
+            return ordered
+    return []
 
 
 def validate_hooks(config: dict[str, Any]) -> None:
@@ -75,6 +111,50 @@ async def observe_session_start(started, session, hooks, scope):
                 "AW session.start step %s failed: %s", hook["step"], type(error).__name__
             )
 
+
+def adopt_reply(
+    hook: dict[str, Any], payload: dict[str, Any], reply: tuple[int, bytes, bytes]
+) -> ToolResponse | dict | None:
+    code, stdout, stderr = reply
+    # The last callback can deliver a rewrite from an earlier matching step.
+    # Only the Service knows the accumulated decision for this ordered event.
+    if not active_step(hook):
+        return None
+    if stderr:
+        sys.stderr.buffer.write(stderr)
+        sys.stderr.buffer.flush()
+    try:
+        directive = json.loads(stdout) if stdout.strip() else None
+    except (ValueError, UnicodeDecodeError):
+        directive = None
+    if isinstance(directive, dict) and (
+        directive.get("action") in ("ask", "approve")
+        or directive.get("decision") == "ask"
+    ):
+        raise CallbackFailure("unsupported_approval")
+    if code == 2 and hook["event"] == "tool.before":
+        reason = (stderr or stdout).decode(errors="replace").strip()
+        return ToolResponse(
+            state=ToolResultState.DENIED,
+            content=[TextBlock(text=reason or "Denied by AW")],
+        )
+    if code != 0:
+        raise CallbackFailure(f"native_exit_{code}")
+    if (hook["event"] == "tool.before" and isinstance(directive, dict)
+            and "aw_updated_input" in directive):
+        if set(directive) != {"aw_updated_input"} or not isinstance(directive["aw_updated_input"], dict):
+            raise CallbackFailure("invalid_input_replacement")
+        return directive
+    if hook["event"] == "tool.after" and directive == {"aw_withheld": True}:
+        return withheld_response(payload["tool_call"]["id"])
+    if hook["event"] == "tool.after" and isinstance(directive, dict) and "aw_replacement" in directive:
+        try:
+            return ToolResponse.model_validate(directive["aw_replacement"])
+        except (ValueError, TypeError) as error:
+            raise CallbackFailure("invalid_result_replacement") from error
+    if stdout.strip() and hook.get("replace_result"):
+        raise CallbackFailure("invalid_result_replacement")
+    return None
 
 class AwToolMiddleware(MiddlewareBase):
     """Observe completed native responses or deny entry with the AW exit-2 convention."""
@@ -125,7 +205,7 @@ class AwToolMiddleware(MiddlewareBase):
     async def _run(self, payload: dict[str, Any]) -> ToolResponse | None:
         payload = {**payload, **skill_metadata()}
         try:
-            result = await self._evaluate(payload)
+            result = adopt_reply(self.hook, payload, await self._invoke(payload))
             if self.hook["event"] == "tool.before" and (result is None or isinstance(result, dict)):
                 verify_skill()
             return result
@@ -135,6 +215,12 @@ class AwToolMiddleware(MiddlewareBase):
                 "AW %s step %s failed: %s; on_error=%s",
                 self.hook["event"], self.hook["step"], code, self.hook["on_error"],
             )
+            if not active_step(self.hook):
+                return None
+            # Managed transport failures retain the configured action until the
+            # Host confirms a skip. Public attachments isolate unrelated calls.
+            if self.config.get("deferred_plugin") and not selects_tool(self.hook, payload["tool_call"]["name"]):
+                return None
             if self.hook["event"] == "tool.after" and self.hook["on_error"] == "withhold_result":
                 raise CallbackFailure("strict_posttool_failed") from error
             if self.hook.get("replace_result"):
@@ -146,42 +232,6 @@ class AwToolMiddleware(MiddlewareBase):
                     content=[TextBlock(text="AW hook failed; configured failure action blocked the tool")],
                 )
             return None
-
-    async def _evaluate(self, payload: dict[str, Any]) -> ToolResponse | None:
-        code, stdout, stderr = await self._invoke(payload)
-        if stderr:
-            sys.stderr.buffer.write(stderr)
-            sys.stderr.buffer.flush()
-        try:
-            directive = json.loads(stdout) if stdout.strip() else None
-        except (ValueError, UnicodeDecodeError):
-            directive = None
-        if isinstance(directive, dict) and (
-            directive.get("action") in ("ask", "approve")
-            or directive.get("decision") == "ask"
-        ):
-            raise CallbackFailure("unsupported_approval")
-        if code == 2 and self.hook["event"] == "tool.before":
-            reason = (stderr or stdout).decode(errors="replace").strip()
-            return ToolResponse(
-                state=ToolResultState.DENIED,
-                content=[TextBlock(text=reason or "Denied by AW")],
-            )
-        if code != 0:
-            raise CallbackFailure(f"native_exit_{code}")
-        if (self.hook["event"] == "tool.before" and isinstance(directive, dict)
-                and "aw_updated_input" in directive):
-            if set(directive) != {"aw_updated_input"} or not isinstance(directive["aw_updated_input"], dict):
-                raise CallbackFailure("invalid_input_replacement")
-            return directive
-        if self.hook["event"] == "tool.after" and directive == {"aw_withheld": True}:
-            return withheld_response(payload["tool_call"]["id"])
-        if self.hook["event"] == "tool.after" and isinstance(directive, dict) and "aw_replacement" in directive:
-            try:
-                return ToolResponse.model_validate(directive["aw_replacement"])
-            except (ValueError, TypeError) as error:
-                raise CallbackFailure("invalid_result_replacement") from error
-        return None
 
     @skill_context
     async def on_acting(
@@ -328,7 +378,7 @@ class AwReloadMiddleware(MiddlewareBase):
                 await self.lifecycle("tool_end", key)
         if protected:
             response = response or withheld_response(call.id)
-            yield ToolChunk.model_validate({**response.model_dump(mode="json"), "is_last": True})
+            yield final_chunk(response)
         elif terminal_chunk is not None:
             yield terminal_chunk
         if response is not None:

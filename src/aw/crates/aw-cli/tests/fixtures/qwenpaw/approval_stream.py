@@ -28,7 +28,11 @@ async def exercise_reply(key, agent, bridge, message, requests, started, teardow
     task = bridge.task
     before = len(requests)
     await stream.aclose()
-    assert task.closed and bridge.reply_task is None
+    if key in ("stream-close", "tool-resume"):
+        assert task is None, key
+    else:
+        assert task.closed, key
+    assert bridge.reply_task is None and bridge.admission is None
     assert len(requests) == before, (key, requests)
     if key == "active-close":
         assert teardown == [True]
