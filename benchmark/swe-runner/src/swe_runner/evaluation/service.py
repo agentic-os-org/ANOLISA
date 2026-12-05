@@ -51,20 +51,29 @@ def _pushd(path: Path) -> Iterator[None]:
 # Instance-id helpers
 # ---------------------------------------------------------------------------
 
-def _get_instance_ids(preds_path: Path) -> list[str]:
-    """Read a predictions JSON file and return instance IDs with non-empty patches."""
-    if not preds_path.exists():
-        raise FileNotFoundError(f"Predictions file not found: {preds_path}")
 
-    with open(preds_path) as f:
+class PredictionInputError(ValueError):
+    """The predictions file is unreadable or cannot be evaluated."""
+
+
+def _get_instance_ids(preds_path: Path) -> list[str]:
+    """Read a predictions JSON file and return instance IDs with non-blank patches."""
+    with preds_path.open(encoding="utf-8") as f:
         data = json.load(f)
 
-    if not data:
-        return []
+    if not isinstance(data, dict):
+        raise PredictionInputError(f"Expected a JSON object keyed by instance ID in {preds_path}")
 
     instance_ids: list[str] = []
     for iid, pred in data.items():
-        if not pred.get("model_patch", ""):
+        if not isinstance(pred, dict):
+            raise PredictionInputError(f"Expected a prediction object for {iid!r} in {preds_path}")
+        if "model_patch" not in pred:
+            raise PredictionInputError(f"Missing model_patch for {iid!r} in {preds_path}")
+        patch = pred["model_patch"]
+        if patch is not None and not isinstance(patch, str):
+            raise PredictionInputError(f"Expected a string or null model_patch for {iid!r} in {preds_path}")
+        if patch is None or not patch.strip():
             logger.warning("EVAL_SKIP_EMPTY_PATCH instance=%s", iid)
             continue
         instance_ids.append(iid)
@@ -153,14 +162,17 @@ def run_evaluation(
     cache_level: str = "env",
     namespace: str | None = "swebench",
 ) -> None:
+    try:
+        instance_ids = _get_instance_ids(preds_path)
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise PredictionInputError(f"Could not read predictions from {preds_path}: {exc}") from exc
+    if not instance_ids:
+        raise PredictionInputError(f"No usable model_patch in {preds_path}. Generate predictions before evaluating.")
+
     from swebench import run_evaluation as swebench_run_evaluation
 
     _install_swebench_rootless_copy_patch()
     _ensure_docker_host_for_rootless_context()
-
-    instance_ids = _get_instance_ids(preds_path)
-    if not instance_ids:
-        logger.warning("EVAL_NO_VALID_PREDICTIONS preds_path=%s", preds_path)
 
     dataset_name = get_dataset_name(subset)
 

@@ -120,6 +120,17 @@ def test_evaluate_missing_predictions():
     assert result.exit_code == 1
 
 
+def test_evaluate_rejects_empty_predictions(tmp_path: Path) -> None:
+    predictions = tmp_path / "preds.json"
+    predictions.write_text("{}", encoding="utf-8")
+
+    result = runner.invoke(app, ["evaluate", "--predictions", str(predictions), "--output", str(tmp_path)])
+
+    assert result.exit_code == 1
+    assert "No usable model_patch" in result.output
+    assert "preds.json" in result.output
+
+
 def test_evaluate_registered():
     result = runner.invoke(app, ["--help"])
     assert result.exit_code == 0

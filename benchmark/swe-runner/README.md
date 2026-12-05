@@ -416,7 +416,9 @@ swe-runner evaluate \
 ```
 
 `evaluate --subset` accepts only the built-in aliases: `lite`, `verified`,
-`full`, and `multilingual`.
+`full`, and `multilingual`. Blank and null `model_patch` values are skipped.
+If no usable patch remains, `evaluate` reports an input error before calling
+the SWE-bench harness.
 
 To build evaluation images locally:
 

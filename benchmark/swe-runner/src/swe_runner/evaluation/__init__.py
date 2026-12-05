@@ -15,7 +15,13 @@
 """Patch evaluation module using SWE-bench standard evaluation."""
 
 from swe_runner.evaluation.models import EvalInstanceResult, EvalReport
-from swe_runner.evaluation.service import _get_instance_ids, generate_report_text, run_evaluation, save_report_json
+from swe_runner.evaluation.service import (
+    PredictionInputError,
+    _get_instance_ids,
+    generate_report_text,
+    run_evaluation,
+    save_report_json,
+)
 
 __all__ = [
     "run_evaluation",
@@ -23,5 +29,6 @@ __all__ = [
     "save_report_json",
     "_get_instance_ids",
     "EvalReport",
+    "PredictionInputError",
     "EvalInstanceResult",
 ]

@@ -13,9 +13,13 @@
 # limitations under the License.
 
 import json
+import sys
 from contextlib import suppress
 from pathlib import Path
+from types import ModuleType
+from unittest.mock import Mock
 
+import pytest
 from pytest_mock import MockerFixture
 
 from swe_runner.common.dataset_registry import get_dataset_name as _get_dataset_name
@@ -149,19 +153,43 @@ def test_generate_report_text() -> None:
     assert "RESOLVED_NO" in text
 
 
-def test_run_evaluation_empty_predictions(tmp_path: Path, mocker: MockerFixture) -> None:
+@pytest.mark.parametrize(
+    ("raw", "message"),
+    [
+        (b"{}", "No usable model_patch"),
+        (
+            b'{"blank": {"model_patch": ""}, "spaces": {"model_patch": "  \\n"}, "null": {"model_patch": null}}',
+            "No usable model_patch",
+        ),
+        (b"[", "Could not read predictions"),
+        (b"\xff", "Could not read predictions"),
+        (b"[]", "Expected a JSON object"),
+        (b'{"case": []}', "Expected a prediction object for 'case'"),
+        (b'{"case": {}}', "Missing model_patch for 'case'"),
+        (b'{"case": {"model_patch": 7}}', "Expected a string or null model_patch for 'case'"),
+    ],
+)
+def test_run_evaluation_rejects_unusable_predictions_before_backend(
+    tmp_path: Path, mocker: MockerFixture, raw: bytes, message: str
+) -> None:
     preds_file = tmp_path / "preds.json"
-    preds_file.write_text("{}")
+    preds_file.write_bytes(raw)
     output_dir = tmp_path / "output"
+    backend = Mock()
+    module = ModuleType("swebench")
+    vars(module)["run_evaluation"] = backend
+    mocker.patch.dict(sys.modules, {"swebench": module})
+    setup = mocker.patch("swe_runner.evaluation.service._install_swebench_rootless_copy_patch")
+    probe = mocker.patch("swe_runner.evaluation.service._ensure_docker_host_for_rootless_context")
 
-    mock_swebench = mocker.patch("swebench.run_evaluation", return_value=None)
+    with pytest.raises(ValueError, match=message) as error:
+        run_evaluation(preds_file, output_dir, run_id="preflight-test")
 
-    run_evaluation(preds_file, output_dir, run_id="empty-test")
-
-    mock_swebench.assert_called_once()
-    call_kwargs = mock_swebench.call_args[1]
-    assert call_kwargs["instance_ids"] == []
-    assert call_kwargs["predictions_path"] == str(preds_file)
+    assert str(preds_file) in str(error.value)
+    setup.assert_not_called()
+    probe.assert_not_called()
+    backend.assert_not_called()
+    assert not output_dir.exists()
 
 
 def test_run_evaluation_calls_swebench(tmp_path: Path, mocker: MockerFixture) -> None:
@@ -219,15 +247,18 @@ def test_run_evaluation_accepts_multilingual_subset(tmp_path: Path, mocker: Mock
 
 
 def test_run_evaluation_skips_empty_patches(tmp_path: Path, mocker: MockerFixture) -> None:
-    """Verify run_evaluation skips instances with empty patches."""
+    """Verify mixed inputs submit only IDs with a patch."""
     preds_file = tmp_path / "preds.json"
     preds_file.write_text(
         json.dumps(
             {
                 "i1": {"instance_id": "i1", "model_name_or_path": "cosh", "model_patch": "diff"},
                 "i2": {"instance_id": "i2", "model_name_or_path": "cosh", "model_patch": ""},
+                "i3": {"instance_id": "i3", "model_name_or_path": "cosh", "model_patch": "  \n"},
+                "i4": {"instance_id": "i4", "model_name_or_path": "cosh", "model_patch": None},
             }
-        )
+        ),
+        encoding="utf-8",
     )
     output_dir = tmp_path / "output"
 
