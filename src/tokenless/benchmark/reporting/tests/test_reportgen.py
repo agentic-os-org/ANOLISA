@@ -1302,3 +1302,37 @@ def test_latency_basis_is_explained_without_publishing_free_text(tmp_path, basis
     text = report(l2(path))
     assert explanation in text
     assert "unknown private value" not in text
+
+
+@pytest.mark.parametrize("conflict", [True, False])
+@pytest.mark.parametrize("unscored_first", [False, True], ids=["scored-only", "unscored-first"])
+def test_repeated_evaluation_compares_task_verdicts(tmp_path, conflict, unscored_first):
+    import shutil
+
+    first = l4_snapshot(tmp_path / "first", run_id="shared-run")
+    arm = first / "out/repeat-1/arm-b"
+    ids = ["fixture", "task-two", "task-three"]
+    save(arm / "selection.json", {"instance_ids": ids, "attempt_complete": True})
+    save(arm / "run/preds.json", {key: {"model_patch": "patch"} for key in ids})
+    second = tmp_path / "second"
+    shutil.copytree(first, second)
+    inputs = []
+    if unscored_first:
+        unscored = tmp_path / "unscored"
+        shutil.copytree(first, unscored)
+        inputs = ["--l4", str(unscored)]
+    score_l4_snapshot(first, ids[:2])
+    score_l4_snapshot(second, ids[1:] if conflict else list(reversed(ids[:2])))
+
+    for left, right in ((first, second), (second, first)):
+        options = parser().parse_args(
+            [*inputs, "--l4", str(left), "--l4", str(right), "--out", str(tmp_path / "published")]
+        )
+        if conflict:
+            with pytest.raises(ReportError, match="评分.*不一致") as error:
+                generate(options)
+            assert all(task_id not in str(error.value) for task_id in ids)
+        else:
+            documents = generate(options)
+            assert "66.7%" in documents["tokenless-report_zh.md"]
+            assert all("task-two" not in text for text in documents.values())
