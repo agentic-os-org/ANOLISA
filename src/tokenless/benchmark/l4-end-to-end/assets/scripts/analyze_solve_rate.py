@@ -46,6 +46,38 @@ def selected_task_ids(run_dir):
     return None
 
 
+def submitted_task_ids(run_dir):
+    preds_path = os.path.join(run_dir, "preds.json")
+    if not os.path.isfile(preds_path):
+        return None
+    try:
+        with open(preds_path, encoding="utf-8") as predictions:
+            preds = json.load(predictions)
+    except (OSError, json.JSONDecodeError):
+        return None
+    if isinstance(preds, dict):
+        ids = set()
+        for key, value in preds.items():
+            if (
+                isinstance(value, dict)
+                and isinstance(value.get("instance_id"), str)
+                and value["instance_id"]
+            ):
+                ids.add(value["instance_id"])
+            elif isinstance(key, str) and key:
+                ids.add(key)
+        return ids
+    if isinstance(preds, list):
+        return {
+            item["instance_id"]
+            for item in preds
+            if isinstance(item, dict)
+            and isinstance(item.get("instance_id"), str)
+            and item["instance_id"]
+        }
+    return None
+
+
 def unscored_cells(evals, runs, seen_runs):
     """保留没有评分报告的选定任务；尚未完成的尝试不能发布解决率。"""
     roots = {runs or evals}
@@ -109,6 +141,12 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
 
     Layout: ``<evals>/<host>/repeat-<n>-arm-<x>/evaluate/<model>.<run-id>.json``.
     The nested ``logs/`` copies are skipped: they are per-instance, not per-arm.
+
+    Per-cell ``evaluation_status`` values:
+    - ``"scored"``: SHA-bound report covers all submitted selected tasks.
+    - ``"incomplete"``: SHA-bound report exists, but submitted tasks lack verdicts.
+    - ``"unscored"``: no current evaluation report yet (or attempt unfinished).
+    - ``"no_predictions"``: finished attempt with zero submitted predictions.
     """
     out = []
     seen_runs = set()
@@ -171,14 +209,44 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
         if selected is None and not allow_legacy:
             raise SystemExit(f"selected task denominator is missing: {run_dir}")
         resolved = set(doc.get("resolved_ids") or [])
-        if selected is not None and not resolved <= selected:
+        error = set(doc.get("error_ids") or [])
+        empty_patch = set(doc.get("empty_patch_ids") or [])
+        reported_unresolved = set(doc.get("unresolved_ids") or [])
+        if selected is not None:
+            for field, ids in (
+                ("resolved", resolved),
+                ("error", error),
+                ("empty_patch", empty_patch),
+                ("unresolved", reported_unresolved),
+            ):
+                if not ids <= selected:
+                    raise SystemExit(
+                        f"evaluation {field} IDs are outside the selected task set: "
+                        f"{sorted(ids - selected)} in {path}"
+                    )
+        if resolved & error:
             raise SystemExit(
-                f"evaluation resolved IDs are outside the selected task set: {path}"
+                "evaluation report marks the same ID as both resolved and error: "
+                f"{sorted(resolved & error)} in {path}"
             )
+        if selected is not None:
+            submitted_ids = submitted_task_ids(run_dir)
+            if submitted_ids is not None:
+                # Only submitted predictions can lack a harness verdict; unsubmitted
+                # timeouts remain unresolved model failures.
+                submitted_selected = submitted_ids & selected
+                verdicted = resolved | reported_unresolved | empty_patch
+                unscored = (error & submitted_selected) | (
+                    submitted_selected - verdicted
+                )
+            else:
+                unscored = set(error)
+        else:
+            unscored = set(error)
         unresolved = (
-            selected - resolved
+            selected - resolved - unscored
             if selected is not None
-            else set(doc.get("unresolved_ids") or [])
+            else reported_unresolved - unscored
         )
         run_key = os.path.abspath(run_dir)
         if run_key in seen_runs:
@@ -189,8 +257,8 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
         out.append(
             {
                 "host": host,
-                "evaluation_status": "scored",
-                "unscored": [],
+                "evaluation_status": "incomplete" if unscored else "scored",
+                "unscored": sorted(unscored),
                 "selected": len(selected) if selected is not None else None,
                 "prediction_verification": "current"
                 if verified
@@ -201,8 +269,8 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
                 "completed": doc.get("completed_instances"),
                 "resolved": sorted(resolved),
                 "unresolved": sorted(unresolved),
-                "empty_patch": sorted(doc.get("empty_patch_ids") or []),
-                "error": sorted(doc.get("error_ids") or []),
+                "empty_patch": sorted(empty_patch),
+                "error": sorted(error),
             }
         )
     out.extend(unscored_cells(evals, runs, seen_runs))
@@ -322,7 +390,9 @@ def main():
         "prediction_verification": "legacy_unverified"
         if any(row["prediction_verification"] == "legacy_unverified" for row in reports)
         else "incomplete"
-        if any(row["evaluation_status"] == "unscored" for row in reports)
+        if any(
+            row["evaluation_status"] in {"unscored", "incomplete"} for row in reports
+        )
         else "current",
         "cells": reports,
         "per_repeat_arm": per_arm,
