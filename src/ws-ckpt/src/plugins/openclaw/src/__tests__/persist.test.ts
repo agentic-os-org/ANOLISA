@@ -1,9 +1,10 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
 vi.mock("node:fs");
 vi.mock("node:os", () => ({ default: { homedir: () => "/home/test" } }));
 
 import fs from "node:fs";
+import path from "node:path";
 import { loadPersistedConfig, persistConfig } from "../persist.js";
 
 const mockExistsSync = fs.existsSync as ReturnType<typeof vi.fn>;
@@ -18,7 +19,7 @@ beforeEach(() => {
   // resetAllMocks (not clearAllMocks): implementations installed by an
   // earlier test must not leak into the next one.
   vi.resetAllMocks();
-  delete process.env.OPENCLAW_STATE_DIR;
+  vi.stubEnv("OPENCLAW_STATE_DIR", undefined);
   // Deletion guards: cleanup may only ever remove the temp file the write
   // just created. A delete of anything else — e.g. the final config in a
   // future "clean up the corrupt config" edit — must fail the test instead
@@ -30,6 +31,10 @@ beforeEach(() => {
     if (typeof p === "string" && p.includes("ws-ckpt.json.tmp.")) return undefined;
     throw new Error(`unexpected rmSync: ${p}`);
   });
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
 });
 
 describe("loadPersistedConfig", () => {
@@ -91,33 +96,40 @@ describe("loadPersistedConfig", () => {
   });
 
   it("respects OPENCLAW_STATE_DIR env var", () => {
-    process.env.OPENCLAW_STATE_DIR = "/custom/dir";
+    vi.stubEnv("OPENCLAW_STATE_DIR", "/custom/dir");
     mockExistsSync.mockReturnValue(true);
     mockReadFileSync.mockReturnValue(JSON.stringify({ workspace: "/ws" }));
     loadPersistedConfig();
     expect(mockReadFileSync).toHaveBeenCalledWith(
-      expect.stringContaining("/custom/dir/ws-ckpt.json"),
+      path.join("/custom/dir", "ws-ckpt.json"),
       "utf-8"
     );
   });
 });
 
 describe("persistConfig", () => {
-  it("creates dir and writes file on happy path", () => {
-    mockExistsSync.mockReturnValue(false);
+  beforeEach(() => {
+    mockReadFileSync.mockImplementation(() => {
+      throw Object.assign(new Error("config does not exist"), { code: "ENOENT" });
+    });
+  });
+
+  it("creates the config when the first read returns ENOENT", () => {
     mockMkdirSync.mockReturnValue(undefined);
     mockWriteFileSync.mockReturnValue(undefined);
     mockRenameSync.mockReturnValue(undefined);
 
     const err = persistConfig({ autoCheckpoint: true });
     expect(err).toBe("");
-    expect(mockMkdirSync).toHaveBeenCalled();
-    expect(mockWriteFileSync).toHaveBeenCalled();
-    expect(mockRenameSync).toHaveBeenCalled();
+    const configPath = path.join("/home/test", ".openclaw", "ws-ckpt.json");
+    expect(mockExistsSync).not.toHaveBeenCalled();
+    expect(mockReadFileSync).toHaveBeenCalledWith(configPath, "utf-8");
+    expect(mockMkdirSync).toHaveBeenCalledWith(path.dirname(configPath), { recursive: true });
+    expect(JSON.parse(mockWriteFileSync.mock.calls[0][1] as string)).toEqual({ autoCheckpoint: true });
+    expect(mockRenameSync).toHaveBeenCalledWith(mockWriteFileSync.mock.calls[0][0], configPath);
   });
 
   it("merges with existing config", () => {
-    mockExistsSync.mockReturnValue(true);
     mockReadFileSync.mockReturnValue(JSON.stringify({ workspace: "/old" }));
     mockMkdirSync.mockReturnValue(undefined);
     mockWriteFileSync.mockReturnValue(undefined);
@@ -133,7 +145,6 @@ describe("persistConfig", () => {
   });
 
   it("starts fresh when existing file has invalid JSON", () => {
-    mockExistsSync.mockReturnValue(true);
     mockReadFileSync.mockReturnValue("{bad}");
     mockMkdirSync.mockReturnValue(undefined);
     mockWriteFileSync.mockReturnValue(undefined);
@@ -141,10 +152,26 @@ describe("persistConfig", () => {
 
     const err = persistConfig({ workspace: "/new" });
     expect(err).toBe("");
+    expect(JSON.parse(mockWriteFileSync.mock.calls[0][1] as string)).toEqual({ workspace: "/new" });
+    expect(mockRenameSync).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["EIO", "EACCES"])("returns %s read errors without modifying the config", (code: string) => {
+    mockExistsSync.mockReturnValue(false);
+    mockReadFileSync.mockImplementation(() => {
+      throw Object.assign(new Error(`read ${code}`), { code });
+    });
+
+    const err = persistConfig({ autoCheckpoint: true });
+    expect(err).toContain(`read ${code}`);
+    expect(mockReadFileSync).toHaveBeenCalledTimes(1);
+    expect(mockMkdirSync).not.toHaveBeenCalled();
+    expect(mockWriteFileSync).not.toHaveBeenCalled();
+    expect(mockRenameSync).not.toHaveBeenCalled();
+    expect(mockRmSync).not.toHaveBeenCalled();
   });
 
   it("starts fresh when existing file is array", () => {
-    mockExistsSync.mockReturnValue(true);
     mockReadFileSync.mockReturnValue("[1]");
     mockMkdirSync.mockReturnValue(undefined);
     mockWriteFileSync.mockReturnValue(undefined);
@@ -159,7 +186,6 @@ describe("persistConfig", () => {
   });
 
   it("returns error message on write failure", () => {
-    mockExistsSync.mockReturnValue(false);
     mockMkdirSync.mockReturnValue(undefined);
     mockWriteFileSync.mockImplementation(() => { throw new Error("disk full"); });
 
@@ -168,21 +194,19 @@ describe("persistConfig", () => {
   });
 
   it("respects OPENCLAW_STATE_DIR env var", () => {
-    process.env.OPENCLAW_STATE_DIR = "/custom";
-    mockExistsSync.mockReturnValue(false);
+    vi.stubEnv("OPENCLAW_STATE_DIR", "/custom");
     mockMkdirSync.mockReturnValue(undefined);
     mockWriteFileSync.mockReturnValue(undefined);
     mockRenameSync.mockReturnValue(undefined);
 
     persistConfig({ workspace: "/ws" });
     expect(mockRenameSync).toHaveBeenCalledWith(
-      expect.stringContaining("/custom/"),
-      expect.stringContaining("/custom/ws-ckpt.json")
+      expect.stringContaining(path.join("/custom", "ws-ckpt.json.tmp.")),
+      path.join("/custom", "ws-ckpt.json")
     );
   });
 
   it("removes only the temp file when the rename fails", () => {
-    mockExistsSync.mockReturnValue(false);
     mockMkdirSync.mockReturnValue(undefined);
     mockWriteFileSync.mockReturnValue(undefined);
     mockRenameSync.mockImplementation(() => { throw new Error("EISDIR"); });
@@ -199,7 +223,6 @@ describe("persistConfig", () => {
   });
 
   it("removes a partial temp file when the write fails", () => {
-    mockExistsSync.mockReturnValue(false);
     mockMkdirSync.mockReturnValue(undefined);
     mockWriteFileSync.mockImplementation(() => { throw new Error("ENOSPC"); });
 
@@ -214,18 +237,24 @@ describe("persistConfig", () => {
     expect(mockUnlinkSync).not.toHaveBeenCalled();
   });
 
-  it("cleanup after a successful rename is a force no-op on the temp path", () => {
-    mockExistsSync.mockReturnValue(false);
+  it("leaves the configuration alone after a successful rename", () => {
     mockMkdirSync.mockReturnValue(undefined);
     mockWriteFileSync.mockReturnValue(undefined);
     mockRenameSync.mockReturnValue(undefined);
 
     expect(persistConfig({ autoCheckpoint: true })).toBe("");
 
-    expect(mockRmSync).toHaveBeenCalledTimes(1);
-    const rmPath = mockRmSync.mock.calls[0][0] as string;
-    expect(rmPath).toBe(mockWriteFileSync.mock.calls[0][0] as string);
-    expect(mockRmSync.mock.calls[0][1]).toEqual({ force: true });
+    expect(mockRmSync).not.toHaveBeenCalled();
     expect(mockUnlinkSync).not.toHaveBeenCalled();
+  });
+
+  it("reports both the write and cleanup errors when both operations fail", () => {
+    mockWriteFileSync.mockImplementation(() => { throw new Error("disk full"); });
+    mockRmSync.mockImplementation(() => { throw new Error("permission denied"); });
+
+    expect(persistConfig({ autoCheckpoint: true }))
+      .toBe("disk full (temporary file cleanup failed: permission denied)");
+    expect(mockRenameSync).not.toHaveBeenCalled();
+    expect(mockRmSync).toHaveBeenCalledExactlyOnceWith(mockWriteFileSync.mock.calls[0][0], { force: true });
   });
 });
