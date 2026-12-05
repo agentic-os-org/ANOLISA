@@ -18,7 +18,7 @@ pub mod state;
 mod util;
 pub mod workspace_mgr;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -73,22 +73,27 @@ pub async fn run_daemon(config: DaemonConfig) -> anyhow::Result<()> {
     // 7. Re-establish symlinks lost during daemon restart
     util::ensure_symlinks(&state).await;
 
-    // 8. Apply seccomp-bpf syscall filter (after bootstrap, before listener)
-    #[cfg(target_os = "linux")]
-    if let Err(e) = seccomp::apply_seccomp_filter() {
-        tracing::warn!(
-            "Failed to apply seccomp filter: {:#}. Continuing without syscall filtering.",
-            e
-        );
-    }
+    serve_daemon(
+        state,
+        lockfile_holder,
+        &lockfile_path,
+        || {
+            #[cfg(target_os = "linux")]
+            {
+                seccomp::apply_seccomp_filter()
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                Ok(())
+            }
+        },
+        scheduler::start_scheduler,
+        register_shutdown_signals,
+    )
+    .await
+}
 
-    // 9. Start background scheduler
-    scheduler::start_scheduler(state.clone());
-
-    // 10. Create cancellation token
-    let cancel = CancellationToken::new();
-
-    // 11. Register signal handlers
+fn register_shutdown_signals() -> anyhow::Result<impl std::future::Future<Output = ()>> {
     let mut sigterm = signal(SignalKind::terminate())?;
     let mut sigint = signal(SignalKind::interrupt())?;
 
@@ -110,6 +115,55 @@ pub async fn run_daemon(config: DaemonConfig) -> anyhow::Result<()> {
         }
     }
 
+    Ok(async move {
+        tokio::select! {
+            _ = sigterm.recv() => info!("Received SIGTERM, shutting down..."),
+            _ = sigint.recv() => info!("Received SIGINT, shutting down..."),
+        }
+    })
+}
+
+async fn serve_daemon<F, S, R, H>(
+    state: Arc<state::DaemonState>,
+    lockfile_holder: lockfile::LockfileHolder,
+    lockfile_path: &Path,
+    apply_seccomp: F,
+    start_scheduler: S,
+    register_shutdown: R,
+) -> anyhow::Result<()>
+where
+    F: FnOnce() -> anyhow::Result<()>,
+    S: FnOnce(Arc<state::DaemonState>),
+    R: FnOnce() -> anyhow::Result<H>,
+    H: std::future::Future<Output = ()>,
+{
+    // 8. Apply seccomp-bpf syscall filter (after bootstrap, before scheduler and listener).
+    // Fail closed so the daemon never serves requests without syscall filtering.
+    if let Err(e) = apply_seccomp().context(
+        "Failed to apply seccomp filter; refusing to start daemon without syscall filtering",
+    ) {
+        tracing::error!("{:#}", e);
+        drop(lockfile_holder);
+        let _ = std::fs::remove_file(lockfile_path);
+        return Err(e);
+    }
+
+    // 9. Register signal / shutdown handlers before starting background services
+    let shutdown = match register_shutdown() {
+        Ok(shutdown) => shutdown,
+        Err(e) => {
+            drop(lockfile_holder);
+            let _ = std::fs::remove_file(lockfile_path);
+            return Err(e);
+        }
+    };
+
+    // 10. Start background scheduler
+    start_scheduler(Arc::clone(&state));
+
+    // 11. Create cancellation token
+    let cancel = CancellationToken::new();
+
     // 12. Spawn listener
     let listener_cancel = cancel.clone();
     let listener_state = Arc::clone(&state);
@@ -118,13 +172,7 @@ pub async fn run_daemon(config: DaemonConfig) -> anyhow::Result<()> {
 
     // A listener failure must stop the daemon as well as a shutdown signal.
     // Keep the result until after the normal state and lockfile cleanup.
-    let listener_result = supervise_listener(listener_handle, cancel, async {
-        tokio::select! {
-            _ = sigterm.recv() => info!("Received SIGTERM, shutting down..."),
-            _ = sigint.recv() => info!("Received SIGINT, shutting down..."),
-        }
-    })
-    .await;
+    let listener_result = supervise_listener(listener_handle, cancel, shutdown).await;
 
     // 15. Flush all workspace index.json files
     info!("Flushing workspace indexes...");
@@ -148,7 +196,7 @@ pub async fn run_daemon(config: DaemonConfig) -> anyhow::Result<()> {
 
     // 17. Remove lockfile (clean exit marker)
     drop(lockfile_holder);
-    let _ = std::fs::remove_file(&lockfile_path);
+    let _ = std::fs::remove_file(lockfile_path);
 
     info!("daemon shutdown complete");
     listener_result
@@ -222,5 +270,144 @@ mod listener_supervision_tests {
             .await
             .unwrap_err();
         assert!(format!("{error:#}").contains("listener panicked"));
+    }
+}
+
+#[cfg(test)]
+mod startup_seccomp_tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use super::*;
+
+    fn test_state(dir: &Path, socket_path: PathBuf) -> Arc<state::DaemonState> {
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let config = DaemonConfig {
+            socket_path,
+            ..Default::default()
+        };
+        let backend = Arc::new(crate::backends::btrfs_loop::BtrfsLoopBackend::new(
+            dir.join("data"),
+            dir.join("test.img"),
+        ));
+        Arc::new(state::DaemonState::new(config, backend, state_dir))
+    }
+
+    #[tokio::test]
+    async fn seccomp_install_failure_aborts_before_scheduler_and_listener() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket_path = dir.path().join("ws-ckpt.sock");
+        let lockfile_path = dir.path().join(LOCKFILE_NAME);
+        let lockfile_holder = lockfile::acquire(&lockfile_path).unwrap();
+        let state = test_state(dir.path(), socket_path.clone());
+
+        let scheduler_started = Arc::new(AtomicBool::new(false));
+        let shutdown_registered = Arc::new(AtomicBool::new(false));
+        let scheduler_flag = Arc::clone(&scheduler_started);
+        let shutdown_flag = Arc::clone(&shutdown_registered);
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            serve_daemon(
+                state,
+                lockfile_holder,
+                &lockfile_path,
+                || anyhow::bail!("simulated seccomp install error (ThreadSync)"),
+                move |_| {
+                    scheduler_flag.store(true, Ordering::SeqCst);
+                },
+                move || {
+                    shutdown_flag.store(true, Ordering::SeqCst);
+                    Ok(std::future::pending())
+                },
+            ),
+        )
+        .await
+        .expect("seccomp failure should abort startup without waiting");
+
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains("Failed to apply seccomp filter"), "{error}");
+        assert!(
+            error.contains("simulated seccomp install error (ThreadSync)"),
+            "{error}"
+        );
+        assert!(
+            !scheduler_started.load(Ordering::SeqCst),
+            "scheduler must not start when seccomp filter installation fails"
+        );
+        assert!(
+            !shutdown_registered.load(Ordering::SeqCst),
+            "signal handlers must not register when seccomp filter installation fails"
+        );
+        assert!(
+            !socket_path.exists(),
+            "listener socket must not be created when seccomp filter installation fails"
+        );
+        assert!(
+            tokio::net::UnixStream::connect(&socket_path).await.is_err(),
+            "listener socket must never become ready on seccomp install failure"
+        );
+        assert!(
+            !lockfile_path.exists(),
+            "lockfile must be cleaned up on fail-closed seccomp startup error"
+        );
+        // Verify lockfile was released and can be cleanly re-acquired.
+        let _reacquired = lockfile::acquire(&lockfile_path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn seccomp_install_success_starts_scheduler_and_listener_until_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket_path = dir.path().join("ws-ckpt.sock");
+        let lockfile_path = dir.path().join(LOCKFILE_NAME);
+        let lockfile_holder = lockfile::acquire(&lockfile_path).unwrap();
+        let state = test_state(dir.path(), socket_path.clone());
+
+        let scheduler_started = Arc::new(AtomicBool::new(false));
+        let scheduler_flag = Arc::clone(&scheduler_started);
+        let shutdown_notify = Arc::new(tokio::sync::Notify::new());
+        let shutdown_wait = Arc::clone(&shutdown_notify);
+        let lockfile_for_task = lockfile_path.clone();
+
+        let daemon_task = tokio::spawn(async move {
+            serve_daemon(
+                state,
+                lockfile_holder,
+                &lockfile_for_task,
+                || Ok(()),
+                move |_| {
+                    scheduler_flag.store(true, Ordering::SeqCst);
+                },
+                move || Ok(async move { shutdown_wait.notified().await }),
+            )
+            .await
+        });
+
+        let client = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(stream) = tokio::net::UnixStream::connect(&socket_path).await {
+                    break stream;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("listener socket should become ready when seccomp succeeds");
+
+        assert!(scheduler_started.load(Ordering::SeqCst));
+        assert!(lockfile_path.exists());
+
+        drop(client);
+        shutdown_notify.notify_one();
+
+        tokio::time::timeout(Duration::from_secs(2), daemon_task)
+            .await
+            .expect("daemon should exit cleanly on shutdown")
+            .expect("daemon task should not panic")
+            .expect("daemon should shut down without error");
+
+        assert!(!socket_path.exists());
+        assert!(!lockfile_path.exists());
     }
 }
