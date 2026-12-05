@@ -940,6 +940,49 @@ impl SkillFs {
             return;
         }
 
+        // Refuse untrusted directory renames that shift a skill directory
+        // carrying `.skill-meta` across skill-slot <-> passthrough depth
+        // boundaries (preventing relocation into a wrapper subtree and back).
+        let is_skill_slot = |pt: &PathType| {
+            matches!(
+                pt,
+                PathType::SkillDir { .. }
+                    | PathType::InboxSkillDir { .. }
+                    | PathType::NestedSkillDir { .. }
+            )
+        };
+        let is_passthrough_slot = |pt: &PathType| {
+            matches!(
+                pt,
+                PathType::Passthrough { .. }
+                    | PathType::InboxPassthrough { .. }
+                    | PathType::NestedPassthrough { .. }
+            )
+        };
+        let crosses_skill_meta_depth = (is_skill_slot(&old_path_type)
+            && is_passthrough_slot(&new_path_type))
+            || (is_passthrough_slot(&old_path_type) && is_skill_slot(&new_path_type));
+        if crosses_skill_meta_depth
+            && self.resolve_physical_path(&old_path).is_some_and(|p| {
+                std::fs::symlink_metadata(p.join(crate::security::SKILL_META_DIR)).is_ok()
+            })
+            && !self.evaluate_trusted_writer(req).is_allowed()
+        {
+            self.emit_op_event_with_detail(
+                req,
+                &old_path_type,
+                SkillEventKind::Rename,
+                SkillEventAction::Rejected,
+                Some(libc::EACCES),
+                None,
+                Some(format!(
+                    "class=skill_meta_depth_shift old={old_path} new={new_path}"
+                )),
+            );
+            reply.error(libc::EACCES);
+            return;
+        }
+
         // Passthrough labels can denote real directories as well as files.
         // Preserve directory moves while refusing non-directories in virtual
         // directory slots, with the errno used by create at the same slot.
