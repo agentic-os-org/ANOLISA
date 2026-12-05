@@ -20,7 +20,42 @@ if [ ! -f "$PLUGIN_SOURCE" ]; then
     exit 1
 fi
 
-CONFIG_HOME="${TOKENLESS_OPENCODE_CONFIG_DIR:-${OPENCODE_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/opencode}}"
+HOME_DIR="${HOME:-}"
+case "$HOME_DIR" in
+    /*) ;;
+    *) HOME_DIR="" ;;
+esac
+TOKENLESS_CONFIG_DIR="${TOKENLESS_OPENCODE_CONFIG_DIR:-}"
+case "$TOKENLESS_CONFIG_DIR" in
+    /*) ;;
+    *) TOKENLESS_CONFIG_DIR="" ;;
+esac
+OPENCODE_CONFIG_DIR_VALUE="${OPENCODE_CONFIG_DIR:-}"
+case "$OPENCODE_CONFIG_DIR_VALUE" in
+    /*) ;;
+    *) OPENCODE_CONFIG_DIR_VALUE="" ;;
+esac
+XDG_CONFIG_HOME_VALUE="${XDG_CONFIG_HOME:-}"
+case "$XDG_CONFIG_HOME_VALUE" in
+    /*) ;;
+    *) XDG_CONFIG_HOME_VALUE="" ;;
+esac
+
+if [ -z "$HOME_DIR" ] && [ -z "$TOKENLESS_CONFIG_DIR" ] &&
+        [ -z "$OPENCODE_CONFIG_DIR_VALUE" ] && [ -z "$XDG_CONFIG_HOME_VALUE" ]; then
+    echo "[${COMPONENT}] ERROR: cannot resolve the OpenCode config directory: set HOME, or an absolute TOKENLESS_OPENCODE_CONFIG_DIR / OPENCODE_CONFIG_DIR / XDG_CONFIG_HOME" >&2
+    exit 1
+fi
+
+if [ -n "$TOKENLESS_CONFIG_DIR" ]; then
+    CONFIG_HOME="$TOKENLESS_CONFIG_DIR"
+elif [ -n "$OPENCODE_CONFIG_DIR_VALUE" ]; then
+    CONFIG_HOME="$OPENCODE_CONFIG_DIR_VALUE"
+elif [ -n "$XDG_CONFIG_HOME_VALUE" ]; then
+    CONFIG_HOME="$XDG_CONFIG_HOME_VALUE/opencode"
+else
+    CONFIG_HOME="$HOME_DIR/.config/opencode"
+fi
 PLUGIN_DIR="$CONFIG_HOME/plugins"
 PLUGIN_LINK="$PLUGIN_DIR/tokenless.js"
 
