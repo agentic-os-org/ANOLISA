@@ -169,6 +169,7 @@ impl Aggregator {
                 Some(None)
             } else if self.http.accepts_response_bytes(event)
                 || self.http.accepts_compact_sse_bytes(event)
+                || self.http.accepts_compressed_sse_bytes(event)
             {
                 Some(self.http.process_raw_body_data(event))
             } else if captured_sse && self.http.accepts_unmatched_sse(event) {
@@ -251,7 +252,9 @@ impl Aggregator {
         if self.http.discard_retired_sse(event) {
             return Some(Vec::new());
         }
-        if !self.http.accepts_compact_sse_bytes(event) {
+        if !self.http.accepts_compact_sse_bytes(event)
+            && !self.http.accepts_compressed_sse_bytes(event)
+        {
             return None;
         }
         let complete = self.http.process_raw_body_data(event);
@@ -1482,5 +1485,100 @@ mod tests {
             );
             assert!(!aggregator.has_pending());
         }
+    }
+
+    #[test]
+    fn split_stored_gzip_sse_with_done_in_middle_read_waits_for_footer() {
+        use crate::parser::Parser;
+        use flate2::{Compression, write::GzEncoder};
+        use std::io::Write;
+
+        let plain =
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"stored-ok\"}}]}\n\ndata: [DONE]\n\n";
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::none());
+        encoder.write_all(plain).unwrap();
+        let gzip_body = encoder.finish().unwrap();
+
+        // Locate the stored plaintext inside the level-0 gzip frame so we
+        // split cleanly into [gzip+DEFLATE header] | [stored SSE with [DONE]] | [gzip footer].
+        let text_start = gzip_body
+            .windows(plain.len())
+            .position(|w| w == plain)
+            .expect("level-0 gzip stores plaintext verbatim");
+        let text_end = text_start + plain.len();
+        assert!(text_start > 0 && text_end < gzip_body.len());
+
+        let req_bytes = b"POST /v1/chat/completions HTTP/1.1\r\nHost: api.example\r\nContent-Length: 2\r\n\r\n{}";
+        let resp_headers = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nContent-Length: {}\r\n\r\n",
+            gzip_body.len(),
+            gzip_body.len()
+        );
+        let mut read1 = resp_headers.into_bytes();
+        read1.extend_from_slice(&gzip_body[..text_start]);
+        let read2 = &gzip_body[text_start..text_end];
+        let read3 = &gzip_body[text_end..];
+
+        let make_ev = |rw: i32, ts: u64, bytes: &[u8]| SslEvent {
+            source: 0,
+            timestamp_ns: ts,
+            delta_ns: 0,
+            pid: 7777,
+            tid: 1,
+            uid: 0,
+            len: bytes.len() as u32,
+            rw,
+            comm: "test".into(),
+            buf: bytes.to_vec(),
+            is_handshake: false,
+            ssl_ptr: 0x5555,
+        };
+
+        let parser = Parser::new();
+        let mut aggregator = Aggregator::new();
+        // Exercise the legacy raw-retained compressed SSE path (`retain_raw_sse = true`).
+        aggregator.set_compact_sse(false);
+
+        let req_ev = make_ev(1, 100, req_bytes);
+        assert!(
+            aggregator
+                .process_result(parser.parse_ssl_event(Rc::new(req_ev)))
+                .is_empty()
+        );
+
+        let ev1 = make_ev(0, 200, &read1);
+        assert!(
+            aggregator
+                .process_result(parser.parse_ssl_event(Rc::new(ev1)))
+                .is_empty()
+        );
+
+        // Stateless parser classifies read2 (verbatim stored SSE ending in [DONE])
+        // as SseEvent(s); Aggregator must route it through the active
+        // compressed buffer rather than completing early with zero events.
+        let ev2 = make_ev(0, 300, read2);
+        let parsed2 = parser.parse_ssl_event(Rc::new(ev2));
+        assert!(
+            parsed2
+                .messages
+                .iter()
+                .any(|m| matches!(m, ParsedMessage::SseEvent(_))),
+            "precondition: stateless parser classifies stored SSE block as SseEvent"
+        );
+        let mid_results = aggregator.process_result(parsed2);
+        assert!(
+            mid_results.is_empty(),
+            "middle compressed read must not complete before gzip footer arrives: {mid_results:?}"
+        );
+
+        let ev3 = make_ev(0, 400, read3);
+        let final_results = aggregator.process_result(parser.parse_ssl_event(Rc::new(ev3)));
+        let [AggregatedResult::SseComplete(pair)] = final_results.as_slice() else {
+            panic!("expected SseComplete after gzip footer, got {final_results:?}");
+        };
+        assert_eq!(pair.response.sse_event_count(), 2);
+        assert!(pair.response.sse_events[0].body_str().contains("stored-ok"));
+        assert_eq!(pair.response.sse_events[1].body_str(), "[DONE]");
+        assert_eq!(pair.response.sse_events[0].source_event().timestamp_ns, 400);
     }
 }
