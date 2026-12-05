@@ -41,10 +41,14 @@ from pathlib import Path
 r = json.load(sys.stdin)
 out = {'api_version':r['api_version'],'request_id':r['request_id'],'status':'ok'}
 if r['method'] == 'describe':
-    out['operations'] = [{'name':'check','events':['input.submit','tool.before','turn.stop'],'effects':['observe','block']}, {'name':'record','events':['tool.after','session.start','session.end'],'effects':['observe']}]
+    out['operations'] = [{'name':'check','events':['input.submit','tool.before','turn.stop'],'effects':['observe','block']}, {'name':'record','events':['tool.after','session.start','compact.before','session.end'],'effects':['observe']}]
 elif r['method'] == 'invoke':
     event = r['event']
     label = event['name']
+    if label == 'compact.before':
+        assert event['native'] == {} and 'turn_id' not in event
+        assert r['allowed_effects'] == ['observe']
+        label += '/' + event['compaction']['id'] + '/' + event['compaction']['trigger']
     if 'session_epoch' in event['native']:
         label += '/' + event['session_id'] + '/' + event['native']['session_epoch']
         if label.startswith('session.end/'): label += '/' + event['native']['reason']
@@ -56,7 +60,7 @@ elif r['method'] == 'invoke':
 print(json.dumps(out))
 """)
     calls = root / "calls"
-    observations = {"tool.after", "session.start", "session.end"}
+    observations = {"compact.before", "tool.after", "session.start", "session.end"}
     config = {
         "apiVersion": "aw/v1alpha1",
         "kind": "AWConfiguration",
@@ -95,7 +99,7 @@ print(json.dumps(out))
                         }
                     ],
                 }
-                for event in ["session.start", "input.submit", "tool.before", "tool.after", "turn.stop", "session.end"]
+                for event in ["compact.before", "session.start", "input.submit", "tool.before", "tool.after", "turn.stop", "session.end"]
             },
         },
     }
@@ -133,8 +137,10 @@ print(json.dumps(out))
                 if empty
                 else [
                     "session.start/restored/first-open",
+                    "compact.before/first-open/manual",
                     "session.end/restored/first-open/owner_closed",
                     "session.start/restored/resumed",
+                    "compact.before/resumed/manual",
                     "session.end/restored/resumed/owner_closed",
                     "session.start",
                     "input.submit",

@@ -33,7 +33,7 @@ Set `cooperative: true` on activation to wait for the existing
 `aw connect --sdk-pid` control path. Pass `descriptorFile` and `configFile` to
 bind through a trusted SDK deployment descriptor.
 
-The source supports `session.start`, `input.submit`, `tool.before`,
+The source supports `compact.before`, `session.start`, `input.submit`, `tool.before`,
 `tool.after`, `turn.stop`, and `session.end`. Negotiation uses the effects
 supported by all targets for an event and the existing SDK payload format.
 The SDK rejects a `turn.stop.output` mapping during probe because the SDK

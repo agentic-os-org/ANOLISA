@@ -120,6 +120,7 @@ pub(crate) const DEEPSEEK: Profile = Profile {
     name: "deepseek-harness",
     adapter: &super::super::adapters::deepseek::DeepSeek,
     events: &[
+        ("compact.before", &["observe"]),
         ("session.start", &["observe"]),
         ("turn.stop", &["observe"]),
         ("input.submit", &["observe", "block"]),
