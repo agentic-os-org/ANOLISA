@@ -14,6 +14,7 @@
 //! legacy file keep reading (and re-migrating) the v4 bytes forever.
 
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use anolisa_platform::fs_layout::{FsLayout, InstallMode as LayoutInstallMode};
@@ -247,13 +248,16 @@ impl StateStore {
     /// `uid` disambiguates the scope of a user-mode legacy file — the old
     /// format recorded only the mode, not whose user scope it was.
     pub fn load(path: &Path, uid: u32) -> Result<Self, StateError> {
-        if !path.exists() {
-            return Ok(Self::empty());
-        }
-        let content = fs::read_to_string(path).map_err(|source| StateError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
+        let content = match fs::read_to_string(path) {
+            Ok(content) => content,
+            Err(source) if source.kind() == ErrorKind::NotFound => return Ok(Self::empty()),
+            Err(source) => {
+                return Err(StateError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
+        };
         let probe: VersionProbe = toml::from_str(&content).map_err(|source| StateError::Parse {
             path: path.to_path_buf(),
             source,
