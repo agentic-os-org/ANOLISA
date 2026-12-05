@@ -8,6 +8,11 @@
 
 ## 启动 QwenPaw
 
+受管 2.2.2.post1 常驻回复可通过 `compact.before` 观测压缩。
+Scroll 自动压缩在首次折叠工具结果前通知。内置 AgentScope 策略选定非空消息后、
+生成摘要前通知，触发类型为 `unknown`。低于阈值的检查不发通知。
+回复外手动命令、Scroll 强制驱逐、自定义上下文管理器和独立 SDK 暂未覆盖。
+
 已验证基线为 QwenPaw 2.2.2.post1 与 AgentScope 2.0.10。安装 QwenPaw 及其兼容依赖，
 通过 QwenPaw 初始化模型配置。其他版本沿用插件、middleware 与原生任务生命周期接口检查，
 AW 记录已安装版本。示例

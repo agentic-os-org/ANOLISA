@@ -1308,6 +1308,10 @@
       "target": "aw-adapter/lib/aw_adapter",
       "test": "adapters::sdk::tests::semantic_events_bind_server_identity_and_reject_private_fields"
     },
+    "sdk-compaction": {
+      "target": "aw-service/lib/aw_service",
+      "test": "runtime::registration::tests::lifecycle::compaction_observes_each_attempt_once"
+    },
     "sdk-lifecycle-hooks": {
       "target": "aw-service/lib/aw_service",
       "test": "runtime::registration::tests::lifecycle::semantic_lifecycle_dispatch_retains_actual_reasons_and_scope_identity"
@@ -1331,6 +1335,10 @@
     "qwenpaw-session-start": {
       "target": "aw-cli/test/qwenpaw",
       "test": "resident::first_reply_observes_session_before_any_tool"
+    },
+    "qwenpaw-compact": {
+      "target": "aw-adapter/lib/aw_adapter",
+      "test": "adapters::qwenpaw::tests::compact_projects_only_the_reply_session_and_attempt"
     },
     "qwenpaw-lifecycle-hooks": {
       "target": "aw-adapter/lib/aw_adapter",
@@ -2018,6 +2026,11 @@
             "prompt-failure"
           ]
         },
+        "compact.before": {
+          "observe": [
+            "qwenpaw-compact"
+          ]
+        },
         "turn.stop": {
           "observe": [
             "qwenpaw-lifecycle-hooks"
@@ -2377,6 +2390,11 @@
     },
     "sdk": {
       "events": {
+        "compact.before": {
+          "observe": [
+            "sdk-compaction"
+          ]
+        },
         "input.submit": {
           "observe": [
             "typescript-sdk-package",

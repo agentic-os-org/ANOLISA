@@ -4,6 +4,57 @@ from native_resident_support import *
 
 
 class NativeResidentTests(NativeFixture):
+    async def test_scroll_pressure_observes_before_folding_and_restores_dispatch(self):
+        from unittest.mock import AsyncMock
+        from qwenpaw.agents.context.scroll.manager import ScrollContextManager
+
+        hooks = [{"event": "compact.before", "step": "observe", "on_error": "report"}]
+        middleware, agent, _ = self.setup_agent(None, hooks=hooks)
+        manager = ScrollContextManager(history=None, session_id="session")
+        agent._context_manager = manager
+        agent.context_config = SimpleNamespace(trigger_ratio=0.8)
+        agent.model = SimpleNamespace(context_size=10000)
+        agent._prepare_model_input = AsyncMock(return_value={})
+        manager._persist_guarded_async = AsyncMock(return_value=True)
+        manager._count_model_input_tokens = AsyncMock(side_effect=[100, 8000, 9000])
+        calls = []
+
+        async def fold(agent, *, tokens):
+            calls.append("fold")
+            return 1, 100
+
+        async def invoke(payload):
+            self.assertEqual(payload["session_id"], "session")
+            calls.append(payload["compaction"]["trigger"])
+            raise TimeoutError
+
+        manager._batch_fold_completed_tool_results = fold
+        middleware.evaluate = lambda *_: SimpleNamespace(_invoke=invoke)
+        middleware.agent, middleware.session = agent, "session"
+        agent._compress_context_middlewares = [middleware]
+
+        async def compress(**kwargs):
+            await manager.compress(agent, **kwargs)
+
+        agent._compress_context_impl = compress
+        await Agent.compress_context(agent)
+        await Agent.compress_context(agent)
+        self.assertEqual(calls, [])
+        with self.assertLogs(level="ERROR"):
+            await Agent.compress_context(agent)
+        self.assertEqual(calls, ["automatic", "fold"])
+        self.assertIs(manager._batch_fold_completed_tool_results, fold)
+
+        # An unrelated manager can use the same method name.
+        agent._context_manager = SimpleNamespace(_batch_fold_completed_tool_results=fold)
+
+        async def custom(**kwargs):
+            await agent._context_manager._batch_fold_completed_tool_results(agent, tokens=9000)
+
+        agent._compress_context_impl = custom
+        await Agent.compress_context(agent)
+        self.assertEqual(calls, ["automatic", "fold", "fold"])
+
     async def test_checked_input_reaches_native_coordinator_and_completion(self):
         executed, permissions, after = [], [], []
         async def tool(tool_call):
