@@ -93,7 +93,12 @@ DSH 0.2.1-rc.5 的 `tool.before` 支持 `observe` 和 `block`。模型产生的�
 需要最终结果阻断时，Provider 应检查 `security.violation` 收到的完整结果并在违规时
 返回 `block`；`on_error: block` 使检查故障也暂扣结果。`tool.after` 的替换只适用于
 成功的根调用单文本结果。rc.5 受管模式在 `finalizeContent` 后检查原生 bash 替换和
-严格扣留策略。其他受管替换在更早的 `tools/post-execute` 中执行。
+严格扣留策略。受保护调用收到原生 value 或 block 决定时，也要等结果成形后再检查。
+后处理或最终渲染失败时，rc.5 的发布 Hook 会暂扣未经检查的受保护结果，`report` 模式也遵守这一规则。
+原生取消和可核实的执行前拒绝仍可交付。更早的受管版本缺少这一发布入口。
+
+其他工具的普通受管替换在 `tools/post-execute` 中执行。若原生渲染还会追加内容，
+请配置 `security.violation` 检查最终结果。
 
 DSH 插件还注册原生 `tools.guard`：它在执行前同步复核 `tool.before` 已得到的决定，
 阻止其他插件绕过前置回调后放行工具，不会再次调用 Provider。AW 的
@@ -198,6 +203,12 @@ aw connect --config "$AW_CONFIG" --sdk-pid "$BRIDGE_PID" --timeout-ms 5000
 ```
 
 配置 `session.start` 观察步骤后，Bridge 在每个原生会话 ID 的首个 Task 准入后、执行 `work` 前调用观察步骤。后续 Task 复用该会话。缓存的 Cordis Agent 可能早于 Task 创建，因此 Bridge 记录的接点为 `bridge/runTask`，受管启动记录原生 `agent/created`。
+
+等待挂接超时后，未配置输入检查的轮次仍可继续文本对话。Task 缺少策略时，Bridge 在本地
+拒绝工具调用和需要输入检查的提交。已准入的轮次失联后沿用自己的选择器，未命中的工具
+继续执行。需要保护的调用会尽量在执行前被拒绝。若执行已开始，Bridge 暂扣未经检查的结果，
+向模型返回工具错误，不会重试工具。控制器在后台恢复连接，同一会话的下一轮即可取得新策略。
+释放故障不会覆盖原生轮次结果。
 
 用 `aw.runTask(sessionId, work, { cwd, signal })` 包装完整的异步运行。
 在 `work` 内提交受保护输入，等待工具和会话结束后再返回。多轮 Bridge 应覆盖

@@ -14,6 +14,19 @@ strict output acceptance covered all 24 published matching SDK pairs from
 Other releases must retain the Agent/AgentSession and tool lifecycle interfaces.
 The native Pi CLI is outside this contract.
 
+In an application-owned `runPiWorker`, the local prompt lifetime and the remote
+Task ledger are independent. A failed admission leaves the session without a
+policy. Tool calls then fail before execution, and configured input submission
+checks still gate prompts. A failed watch, registration or drain retires that
+attachment. An admitted session keeps its own selectors for unrelated calls.
+For a result-only policy the bridge tracks the native call identity and snapshots
+the effective arguments after native preparation. Approval and input policies retain
+their own argument checks.
+Release faults cannot replace completed replies or worker exceptions. Native
+cancellation and disposal retain their existing semantics. The next factory
+session can attach after recovery. A session spans multiple prompts, so the
+bridge never installs another revision midway through that session.
+
 The cooperative `pi-worker-approvals` profile verifies streamed and final Responses argument text
 against the model call and Pi's validated arguments. The existing built-in tool
 identity and native permission checks precede the shared Service approval wait.

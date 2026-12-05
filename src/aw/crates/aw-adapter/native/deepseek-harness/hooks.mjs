@@ -1,5 +1,5 @@
 /** Native Cordis bindings shared by managed launches and cooperative Bridges. */
-import { callbackFailure, matchesTool, selectsTool } from "./tool-hooks.mjs";
+import { callbackFailure, enforcesTool, eventHooks, matchesTool, opensToolEvent, protectsResult, requiresBefore, selectsTool } from "./tool-hooks.mjs";
 import { randomUUID } from "node:crypto";
 
 export function identity(value, label) {
@@ -47,35 +47,61 @@ export function selected(hook, name) {
   return selectsTool(hook, name, "deepseek-harness");
 }
 
-function protects(hook, name, replacementStep) {
-  return hook.event === "tool.after" && (hook.on_error === "withhold_result" || hook.step === replacementStep) &&
-    selected(hook, name);
+function protects(binding, name) {
+  return binding.hooks.some(hook => protectsResult(hook, name, "deepseek-harness", binding.replacement_step));
+}
+
+function strict(binding, name) {
+  return binding.hooks.some(hook => hook.on_error === "withhold_result" &&
+    protectsResult(hook, name, "deepseek-harness", binding.replacement_step));
+}
+
+function unavailable(binding, name) {
+  if (binding.unknown) return true;
+  if (!binding.available || binding.available()) return false;
+  return protects(binding, name) || binding.hooks.some(hook =>
+    requiresBefore(hook, name, "deepseek-harness")) || binding.selected?.(name);
+}
+
+function checkCancellation(binding, signal) {
+  signal?.throwIfAborted();
+  binding.signal?.throwIfAborted();
 }
 
 export async function evaluate(binding, event, payload, signal) {
-  const hooks = binding.hooks.filter(hook => hook.event === event);
+  checkCancellation(binding, signal);
   const name = payload.tool_call?.name;
-  // Once an event opens, the Service expects the complete ordered step list.
-  if (name && (event === "tool.before" || event === "tool.after") &&
-      !hooks.some(hook => (!hook.shadow?.only && selected(hook, name)) ||
-        (hook.shadow && selected(hook.shadow, name)))) return {};
+  const hooks = eventHooks(binding.hooks, event, name, "deepseek-harness");
   let withhold = false;
   for (const hook of hooks) {
     try {
       const directive = await binding.invoke(hook, { ...payload, event }, signal);
+      checkCancellation(binding, signal);
       if (event === "tool.after" && directive.block) throw Error("invalid_native_directive");
       if (directive.aw_withheld) withhold = true;
       if (directive.block || directive.aw_replacement)
         return withhold ? { aw_withheld: true } : directive;
     } catch (error) {
+      checkCancellation(binding, signal);
       process.stderr.write(`AW ${event}/${hook.step} failed; cause=${callbackFailure(error)}; on_error=${hook.on_error}\n`);
-      if (protects(hook, name, binding.replacement_step)) withhold = true;
-      if (event !== "tool.after" && (event !== "tool.before" || !name || selected(hook, name)) &&
+      if (protectsResult(hook, name, "deepseek-harness", binding.replacement_step)) withhold = true;
+      if (event !== "tool.after" && (event !== "tool.before" || !name || enforcesTool(hook, name, "deepseek-harness")) &&
           (hook.on_error === "block" || hook.ask && payload.raw_input_json !== undefined))
         return { block: true, reason: "AW hook failed; configured failure action blocked the event" };
     }
   }
   return withhold ? { aw_withheld: true } : {};
+}
+
+// The registry must publish exactly once to retire the execution. On cancellation
+// leave the native outcome intact until its publication gate selects a safe result.
+async function evaluateAfter(binding, payload, signal) {
+  try {
+    return await evaluate(binding, "tool.after", payload, signal);
+  } catch (error) {
+    if (signal?.aborted || binding.signal?.aborted) return undefined;
+    throw error;
+  }
 }
 
 export function observeSessionStart(binding, sessionId, fields, signal) {
@@ -96,12 +122,17 @@ export function installTools(ctx, binding, { inputEnabled, resultGate, completed
   if (approvals && !slot?.approvalDispatch)
     throw Error("AW requires the verified DeepSeek Bash dispatch gate");
   const active = new Map();
+  // Keep the original policy across disposal without retaining the invocation payload.
+  const admitted = new WeakMap();
   const disposers = [];
   if (inputEnabled)
     disposers.push(
       ctx.on(
         "agent/pre-step",
         async ({ agent, messages, turn, signal }, next) => {
+          const policy = binding(agent.id);
+          checkCancellation(policy, signal);
+          if (policy.unknown) return { kind: "reject" };
           for (const message of messages) {
             if (
               !Array.isArray(message.content) ||
@@ -113,7 +144,7 @@ export function installTools(ctx, binding, { inputEnabled, resultGate, completed
               return { kind: "reject" };
             }
             const directive = await evaluate(
-              binding(agent.id), "input.submit",
+              policy, "input.submit",
               {
                 event: "input.submit",
                 session_id: identity(agent.id, "session id"),
@@ -132,6 +163,7 @@ export function installTools(ctx, binding, { inputEnabled, resultGate, completed
               return { kind: "reject" };
             }
           }
+          checkCancellation(policy, signal);
           return next();
         },
         { prepend: true },
@@ -141,11 +173,29 @@ export function installTools(ctx, binding, { inputEnabled, resultGate, completed
     ctx.on(
       "tools/pre-execute",
       async (exec, next) => {
-        if (active.size >= 512 || active.has(exec.token))
+        if (active.size >= 512 || active.has(exec.token)) {
+          if (cooperative) return { kind: "deny", reason: "AW execution capacity exceeded" };
           throw Error("AW execution capacity exceeded");
-        const record = {
-          binding: binding(exec.agent?.id),
-          payload: {
+        }
+        const policy = binding(exec.agent?.id);
+        checkCancellation(policy, exec.signal);
+        const record = { binding: policy, name: exec.name, denied: "AW preparation did not complete" };
+        active.set(exec.token, record);
+        if (resultGate) admitted.set(exec, { binding: policy, name: exec.name });
+        if (unavailable(policy, exec.name)) {
+          record.denied = "AW tool policy unavailable";
+          return { kind: "deny", reason: record.denied };
+        }
+        // Keep the guard tied to the original tool without reading unrelated arguments.
+        if (cooperative && !policy.selected?.(exec.name) && !opensToolEvent(
+          policy.hooks.filter(h => h.event === "tool.before" || h.event === "tool.after"),
+          exec.name, "deepseek-harness",
+        )) {
+          record.denied = undefined;
+          return next();
+        }
+        try {
+          record.payload = {
             invocation_id: randomUUID(),
             session_id: identity(exec.agent?.id, "session id"),
             nested: exec.parent !== undefined,
@@ -154,16 +204,19 @@ export function installTools(ctx, binding, { inputEnabled, resultGate, completed
               name: identity(exec.name, "tool name"),
               input: exec.arguments,
             },
-          },
-          denied: "AW preparation did not complete",
-        };
-        active.set(exec.token, record);
-        await approvals?.prepare(exec, record);
+          };
+          await approvals?.prepare(exec, record);
+        } catch (error) {
+          checkCancellation(policy, exec.signal);
+          if (!cooperative) throw error;
+          return { kind: "deny", reason: record.denied };
+        }
         const directive = await evaluate(
           record.binding, "tool.before",
           { ...record.payload, event: "tool.before" },
           exec.signal,
         );
+        checkCancellation(policy, exec.signal);
         if (directive.block) {
           record.denied = directive.reason ?? "Blocked by AW policy";
           return { kind: "deny", reason: record.denied };
@@ -183,9 +236,15 @@ export function installTools(ctx, binding, { inputEnabled, resultGate, completed
   // also deny an outer plugin's allow that bypassed AW's pre-execute listener.
   disposers.push(
     ctx.tools.guard(
-      (exec) =>
-        active.get(exec.token)?.denied ??
-        (active.has(exec.token) ? approvals?.guard(exec) : "AW preparation was bypassed"),
+      (exec) => {
+        const record = active.get(exec.token);
+        if (!record) return "AW preparation was bypassed";
+        checkCancellation(record.binding, exec.signal);
+        if (record.denied) return record.denied;
+        if (record.name !== exec.name) return "AW tool identity changed";
+        if (unavailable(record.binding, exec.name)) return "AW tool policy unavailable";
+        return approvals?.guard(exec);
+      },
     ),
   );
   if (!cooperative) disposers.push(
@@ -195,10 +254,11 @@ export function installTools(ctx, binding, { inputEnabled, resultGate, completed
         const decision = await next();
         const record = active.get(exec.token);
         if (!record) return decision;
-        // Structured Bash and strict checks need the materialized result. Other
-        // managed tools keep their existing pre-finalizer replacement boundary.
-        if (resultGate && (exec.name === "bash" || record.binding.hooks.some(h =>
-          h.on_error === "withhold_result" && selected(h, exec.name))))
+        // Value and block decisions acquire their final text or error fields in
+        // native post-execute. Ordinary compression still precedes finalization.
+        if (resultGate && (exec.name === "bash" || strict(record.binding, exec.name) ||
+            (protects(record.binding, exec.name) &&
+              (Object.hasOwn(decision, "value") || decision.kind === "block"))))
           return decision;
         record.checkedInPost = true;
         // A value replacement requires native schema/render processing before its
@@ -213,13 +273,19 @@ export function installTools(ctx, binding, { inputEnabled, resultGate, completed
                   ? {}
                   : { content: decision.content }),
               };
-        const directive = await evaluate(
-          record.binding, "tool.after",
+        const directive = await evaluateAfter(
+          record.binding,
           { ...record.payload, event: "tool.after", tool_response: effective },
           exec.signal,
         );
-        if (directive.aw_withheld) return { kind: "block", feedback: withheld().content };
-        if (directive.aw_replacement && decision.kind === "accept")
+        if (directive?.aw_withheld || (!directive && protects(record.binding, exec.name))) {
+          // Keep a cancelled outcome until the gate can distinguish a native
+          // error from a successful result superseded by cancellation.
+          record.withheld = true;
+          if (!directive && resultGate) return decision;
+          return { kind: "block", feedback: withheld().content };
+        }
+        if (directive?.aw_replacement && decision.kind === "accept")
           return { ...decision, content: directive.aw_replacement.content };
         return decision;
       },
@@ -232,26 +298,39 @@ export function installTools(ctx, binding, { inputEnabled, resultGate, completed
     if (record) completed?.set(result, record);
   }));
   if (resultGate) {
-    // Native denial and cancellation can reach publication before pre-execute ran.
-    const skipped = (exec, result) => {
+    // Strict policies also cover native denials and cancellations. A reporting
+    // replacement can preserve a verified refusal or a fresh cancellation.
+    const failed = (policy, name, fallback) =>
+      strict(policy, name) ? withheld() : fallback?.() ?? withheld();
+    const skipped = (exec, result, fallback) => {
       try {
-        const policy = active.get(exec.token)?.binding ?? binding(exec.agent?.id, { forPublication: true });
-        return policy.hooks.some(hook => hook.on_error === "withhold_result" && selected(hook, exec.name))
-          ? withheld() : result;
+        const record = admitted.get(exec);
+        if (record && record.name !== exec.name) return withheld();
+        const policy = record?.binding ?? binding(exec.agent?.id, { forPublication: true });
+        if (policy.unknown) return fallback?.() ?? withheld();
+        return protects(policy, exec.name) ? failed(policy, exec.name, fallback) : result;
       } catch {
         // An unbound Bridge call has no admitted policy to authorize publication.
         return withheld();
       }
     };
     slot.current = {
-      dispatch: approvals?.dispatch,
-      async after(exec, result) {
+      dispatch(exec, tool) {
+        // Around listeners can suspend after the monotonic guard returns.
+        admitted.get(exec)?.binding.signal?.throwIfAborted();
+        approvals?.dispatch(exec, tool);
+      },
+      async after(exec, result, fallback) {
         const record = active.get(exec.token);
-        if (!record) return skipped(exec, result);
+        if (!record) return skipped(exec, result, fallback);
+        if (record.name !== exec.name) return withheld();
+        if (record.withheld) return failed(record.binding, exec.name, fallback);
+        if (!record.payload) return skipped(exec, result, fallback);
         if (record.checkedInPost) return result;
-        const directive = await evaluate(record.binding, "tool.after",
+        const directive = await evaluateAfter(record.binding,
           { ...record.payload, aw_result_gate: true, tool_response: result }, exec.signal);
-        if (directive.aw_withheld) return withheld();
+        if (!directive) return skipped(exec, result, fallback);
+        if (directive.aw_withheld) return failed(record.binding, exec.name, fallback);
         return directive.aw_replacement ?? result;
       },
       skipped,

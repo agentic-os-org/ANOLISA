@@ -460,9 +460,8 @@ def verify(state: Path, case: str, stdout: str) -> None:
         assert results[0]["result"]["content"] == [
             {"type": "text", "text": "native canonical value"}
         ]
-        assert not (
-            state / "tokenless.jsonl"
-        ).exists(), "unmaterialized native value reached compression"
+        assert len(requests) == 1
+        assert requests[0]["input"]["content"] == "native canonical value"
     elif case == "post-block":
         assert results[0]["result"]["isError"]
         assert results[0]["result"]["content"] == [{"type": "text", "text": "native post denial"}]

@@ -188,3 +188,91 @@ test("diagnostics expose bounded failure categories and never change delivery", 
     assert.doesNotMatch(line, /private-fixture/);
   }
 });
+
+test("a lost attachment denies protected dispatch and lets an unrelated tool finish", async () => {
+  const handlers = new Map();
+  const slot = { current: null };
+  let guard;
+  const ctx = {
+    tools: { [Symbol.for("aw.deepseek.resultGate")]: slot, guard(fn) { guard = fn; return () => {}; } },
+    on(name, fn) { handlers.set(name, fn); return () => handlers.delete(name); },
+  };
+  let live = true;
+  const binding = {
+    available: () => live, replacement_step: "mask",
+    hooks: [
+      { event: "tool.before", step: "shadow", on_error: "block", step_tools: ["*"],
+        shadow: { event_tools: ["*"], step_tools: ["write"], only: true } },
+      { event: "tool.after", step: "mask", on_error: "report", step_tools: ["bash"] },
+    ],
+    invoke() { throw Error("attachment lost"); },
+  };
+  const dispose = installTools(ctx, () => binding, { cooperative: true, resultGate: true });
+  const call = name => ({ token: Symbol(), callId: "id", name, agent: { id: "session" }, arguments: {} });
+  const before = exec => handlers.get("tools/pre-execute")(exec, () => {});
+  const result = { content: [{ type: "text", text: "unchecked" }] };
+  try {
+    const untouched = call("other");
+    Object.defineProperty(untouched, "arguments", { get() { throw Error("unexpected argument access"); } });
+    assert.equal(await before(untouched), undefined);
+    assert.equal(guard(untouched), undefined);
+    assert.equal(await slot.current.after(untouched, result), result);
+    untouched.name = "bash";
+    assert.match(guard(untouched), /identity/);
+    assert.equal((await slot.current.after(untouched, result)).isError, true);
+    const running = call("bash");
+    await before(running);
+    assert.equal(guard(running), undefined);
+    live = false;
+    assert.equal((await slot.current.after(running, result)).isError, true);
+    const blocked = call("bash");
+    assert.equal((await before(blocked)).kind, "deny");
+    assert.match(guard(blocked), /unavailable/);
+    const other = call("write");
+    assert.equal(await before(other), undefined);
+    assert.equal(guard(other), undefined);
+    assert.equal(await slot.current.after(other, result), result);
+  } finally { dispose(); }
+});
+
+test("execution and turn cancellation outrank hook failure actions and stop the event", async () => {
+  for (const outer of [false, true]) for (const event of ["tool.before", "tool.after"])
+    for (const on_error of ["report", event === "tool.before" ? "block" : "withhold_result"]) {
+      const caller = new AbortController();
+      const reason = Error("native cancellation");
+      const seen = [];
+      const binding = {
+        signal: outer ? caller.signal : undefined,
+        hooks: ["first", "second"].map(step => ({ event, on_error, step })),
+        invoke(hook) {
+          seen.push(hook.step);
+          caller.abort(reason);
+          throw Error("callback interrupted");
+        },
+      };
+      const run = () => evaluate(binding, event, { tool_call: { name: "bash" } },
+        outer ? undefined : caller.signal);
+      await assert.rejects(run, error => error === reason);
+      await assert.rejects(run, error => error === reason);
+      assert.deepEqual(seen, ["first"]);
+    }
+});
+
+test("a turn cancelled during a successful before callback never enters the next listener", async () => {
+  const handlers = new Map();
+  const caller = new AbortController();
+  const ctx = {
+    tools: { guard: () => () => {} },
+    on(name, fn) { handlers.set(name, fn); return () => handlers.delete(name); },
+  };
+  const dispose = installTools(ctx, () => ({
+    signal: caller.signal,
+    hooks: [{ event: "tool.before", on_error: "report", step: "observe" }],
+    invoke() { caller.abort(Error("turn ended")); return {}; },
+  }), { cooperative: true });
+  try {
+    const exec = { token: Symbol(), name: "bash", callId: "call", agent: { id: "session" }, arguments: {} };
+    await assert.rejects(handlers.get("tools/pre-execute")(exec, () => assert.fail("continued after cancellation")),
+      error => error === caller.signal.reason);
+  } finally { dispose(); }
+});

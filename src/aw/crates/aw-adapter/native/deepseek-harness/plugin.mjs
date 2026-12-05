@@ -2,6 +2,7 @@
 import { evaluate, identity, installTools, observeSessionStart, validatePolicy } from "./hooks.mjs";
 import { readFileSync, writeFileSync, renameSync, unlinkSync } from "node:fs";
 import { transport } from "./callback.mjs";
+import { callbackFailure } from "./tool-hooks.mjs";
 
 export const name = "aw-deepseek";
 export const inject = ["tools"];
@@ -68,7 +69,7 @@ export function apply(ctx) {
         }, exec.signal);
         return directive.block ? denied("AW final result security check blocked the result") : result;
       } catch (error) {
-        process.stderr.write(`AW final result gate: ${error.message}\n`);
+        process.stderr.write(`AW final result gate: ${callbackFailure(error)}\n`);
         return denied("AW final result security check failed");
       }
     };
