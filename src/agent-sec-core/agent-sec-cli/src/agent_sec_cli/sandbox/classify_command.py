@@ -340,7 +340,84 @@ class RuleEngine:
             if not found:
                 return False, ""
 
+        # predicate: 命名谓词，覆盖固定 token 无法穷举的等价写法
+        if "predicate" in rule:
+            if not _PREDICATES[rule["predicate"]](args):
+                return False, ""
+
         return True, reason
+
+
+def _rm_has_force(args: List[str]) -> bool:
+    """rm 是否带 force 选项：-f、合并短选项（-rf/-Rf/-vrf）、--force 及其缩写。"""
+    for arg in args:
+        if arg == "--":
+            break
+        if arg.startswith("--"):
+            name = arg[2:]
+            # --f/--fo/--for/--forc/--force；rm 的长选项里 f 开头的只有 --force
+            if name and "force".startswith(name):
+                return True
+        elif arg.startswith("-") and len(arg) > 1 and "f" in arg[1:]:
+            return True
+    return False
+
+
+def _is_sigkill_spec(spec: str) -> bool:
+    """信号说明符是否为 SIGKILL：9、KILL、SIGKILL（大小写不敏感）。"""
+    upper = spec.upper()
+    return upper in ("KILL", "SIGKILL") or (
+        upper.isascii() and upper.isdigit() and upper.lstrip("0") == "9"
+    )
+
+
+def _kill_sigkill_all(args: List[str]) -> bool:
+    """kill 是否以 SIGKILL 作用于 pid -1（所有进程）。
+
+    覆盖 procps /bin/kill 与 bash 内建的等价写法：-9、-KILL、-SIGKILL、
+    -s KILL、-sKILL、-n 9、--signal=KILL、--signal 9（含 --sig 等缩写），
+    以及 -- 之后的 -1。信号与 -1 的先后顺序不限。
+    """
+    sigkill = False
+    target_all = False
+    after_dashdash = False
+    skip_next = False
+    for i, arg in enumerate(args):
+        if skip_next:
+            skip_next = False
+            continue
+        if after_dashdash:
+            target_all = target_all or arg == "-1"
+            continue
+        if arg == "--":
+            after_dashdash = True
+        elif arg == "-1":
+            target_all = True
+        elif arg.startswith("--"):
+            name, eq, value = arg[2:].partition("=")
+            if name and "signal".startswith(name):
+                if eq:
+                    sigkill = sigkill or _is_sigkill_spec(value)
+                elif i + 1 < len(args):
+                    sigkill = sigkill or _is_sigkill_spec(args[i + 1])
+                    skip_next = True
+        elif arg.startswith("-") and len(arg) > 1:
+            body = arg[1:]
+            if _is_sigkill_spec(body):  # -9 -KILL -SIGKILL -kill
+                sigkill = True
+            elif body in ("s", "n"):  # -s KILL / -n 9
+                if i + 1 < len(args):
+                    sigkill = sigkill or _is_sigkill_spec(args[i + 1])
+                    skip_next = True
+            elif body[0] in ("s", "n"):  # -sKILL / -n9
+                sigkill = sigkill or _is_sigkill_spec(body[1:])
+    return sigkill and target_all
+
+
+_PREDICATES = {
+    "rm_force": _rm_has_force,
+    "kill_sigkill_all": _kill_sigkill_all,
+}
 
 
 class CommandClassifier:
