@@ -532,6 +532,48 @@ class RepositoryMetadataValidationTest(unittest.TestCase):
             "ci.yaml: missing declared output for component CI key 'not_a_real_ci_output'"
         )
 
+    def test_component_ci_output_accepts_quoted_github_output(self) -> None:
+        baseline = self.run_validator()
+        self.assertEqual(baseline.returncode, 0, baseline.stdout + baseline.stderr)
+        path = self.root / ".github/workflows/ci.yaml"
+        text = path.read_text(encoding="utf-8")
+        self.assertIn('          echo "ktuner=$KTUNER" >> $GITHUB_OUTPUT', text)
+        path.write_text(
+            text.replace(
+                '          echo "ktuner=$KTUNER" >> $GITHUB_OUTPUT',
+                '          echo "ktuner=$KTUNER" >> "$GITHUB_OUTPUT"',
+                1,
+            ),
+            encoding="utf-8",
+        )
+        result = self.run_validator()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, baseline.stdout)
+        self.assertEqual(result.stderr, "")
+        self.assertNotIn("missing emitted output", result.stderr)
+
+    def test_unknown_quoted_ci_output_is_rejected(self) -> None:
+        path = self.root / ".github/workflows/ci.yaml"
+        text = path.read_text(encoding="utf-8")
+        marker = '          echo "ktuner=$KTUNER" >> $GITHUB_OUTPUT'
+        self.assertIn(marker, text)
+        path.write_text(
+            text.replace(
+                marker,
+                marker + '\n          echo "bogus=$KTUNER" >> "$GITHUB_OUTPUT"',
+                1,
+            ),
+            encoding="utf-8",
+        )
+        self.assert_validation_error("ci.yaml: unknown emitted output 'bogus'")
+
+    def test_non_string_component_id_is_reported_without_crashing(self) -> None:
+        self.mutate_components(lambda document: document["components"][0].__setitem__("id", 7))
+        result = self.run_validator()
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("invalid component id: 7", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
     def test_ci_keys_must_route_to_their_components(self) -> None:
         def swap_ci_keys(document: dict[str, Any]) -> None:
             first, second = document["components"][:2]
