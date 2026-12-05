@@ -100,7 +100,8 @@ class TestCoshCodeScannerShapes:
             _CODE_PAYLOAD,
             json.dumps({"verdict": "warn", "findings": None}),
         )
-        assert _decision(proc)["decision"] == "ask"
+        # No usable description: allow instead of asking "Detected 0 issue(s)".
+        assert _decision(proc)["decision"] == "allow"
 
     def test_non_list_findings_does_not_crash(self, mock_cli):
         proc = mock_cli(
@@ -108,7 +109,7 @@ class TestCoshCodeScannerShapes:
             _CODE_PAYLOAD,
             json.dumps({"verdict": "warn", "findings": "oops"}),
         )
-        assert _decision(proc)["decision"] == "ask"
+        assert _decision(proc)["decision"] == "allow"
 
     def test_non_object_findings_are_skipped(self, mock_cli):
         proc = mock_cli(
