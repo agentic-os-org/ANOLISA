@@ -12,8 +12,8 @@ from typing import Any
 
 import pytest
 
-SINGLE_RUN = Path(__file__).parents[1] / "single_run"
-sys.path.insert(0, str(SINGLE_RUN))
+sys.path.insert(0, str(Path(__file__).parents[1] / "single_run"))
+
 import check_resource_limits
 from test_resource_report import artifacts, resource_report
 
@@ -213,7 +213,7 @@ def test_cli_exit_status_and_job_summary(
         [
             sys.executable,
             "-B",
-            str(SINGLE_RUN / "check_resource_limits.py"),
+            str(check_resource_limits.__file__),
             "--summary",
             str(report),
         ],
@@ -226,3 +226,30 @@ def test_cli_exit_status_and_job_summary(
     assert "Traceback" not in result.stderr
     assert f"Result: {'PASS' if case == 'pass' else 'FAIL'}" in result.stdout
     assert job_summary.read_text(encoding="utf-8") == "Existing summary\n" + result.stdout
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "error"),
+    [
+        (10**309, 310, "Missing or invalid load measurement window."),
+        (-(10**308), 10**308, "The measured load window must span 300 seconds."),
+        (2**53 + 1, float(2**53 + 300), "The measured load window must span 300 seconds."),
+        (10, 310, None),
+    ],
+    ids=["bound-overflows", "span-overflows", "mixed-rounding", "exact-duration"],
+)
+def test_extreme_measurement_window_job_summary(
+    tmp_path: Path, summary: dict[str, Any], start: int, end: float, error: str | None
+) -> None:
+    summary["runs"]["run"]["measurement_window"] = {"start": start, "end": end}
+    summary_path = tmp_path / "summary.json"
+    github_summary = tmp_path / "github-summary.md"
+    summary_path.write_text(json.dumps(summary), encoding="utf-8")
+    rc = check_resource_limits.main(
+        ["--summary", str(summary_path), "--github-summary", str(github_summary)]
+    )
+    assert rc == (0 if error is None else 1)
+    text = github_summary.read_text(encoding="utf-8")
+    assert f"Result: {'PASS' if error is None else 'FAIL'}" in text
+    if error is not None:
+        assert error in text
