@@ -183,11 +183,14 @@ def main():
                         }
                     )
             present[host] = sorted(cells)
-            common = (
-                set.intersection(*(set(c) for c in cells.values())) if cells else set()
+            # Compare every instance with valid observations in at least two
+            # repeats: excluding a corrupt row (e.g. aggregate_agrees=False) in
+            # one repeat must not discard valid observations from other repeats.
+            seen_instances = (
+                set.union(*(set(c) for c in cells.values())) if cells else set()
             )
-            for iid in sorted(common):
-                obs = [cells[r][iid] for r in sorted(cells)]
+            for iid in sorted(seen_instances):
+                obs = [cells[r][iid] for r in sorted(cells) if iid in cells[r]]
                 if len(obs) >= 2:
                     series.append(obs)
         coverage[arm] = present
