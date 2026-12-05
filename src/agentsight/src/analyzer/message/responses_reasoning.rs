@@ -17,6 +17,7 @@ pub(crate) struct ResponsesReasoningReplay {
     by_output_index: HashSet<(u64, ReasoningPart)>,
     saw_delta: bool,
     saw_identity_less_delta: bool,
+    saw_identity_less_closing: bool,
 }
 
 impl ResponsesReasoningReplay {
@@ -76,13 +77,41 @@ impl ResponsesReasoningReplay {
     ///
     /// Identity-less events retain the historical response-wide suppression,
     /// since there is no safe way to associate their deltas with one item.
+    #[allow(dead_code)]
     pub(crate) fn closing_item_text(&self, chunk: &Value) -> Option<String> {
         let item = chunk.get("item")?;
+        let output_index = chunk.get("output_index").and_then(Value::as_u64);
+        self.item_text(item, output_index)
+    }
+
+    /// Return closing text for a `response.output_item.done` reasoning item and
+    /// record any emitted parts so a trailing terminal `response.completed` /
+    /// `response.incomplete` event does not replay them.
+    pub(crate) fn take_closing_item_text(&mut self, chunk: &Value) -> Option<String> {
+        let item = chunk.get("item")?;
+        let output_index = chunk.get("output_index").and_then(Value::as_u64);
+        self.take_item_text(item, output_index, false)
+    }
+
+    /// Return reasoning text from an item inside `response.completed` /
+    /// `response.incomplete`'s `response.output[]` when neither deltas nor
+    /// `response.output_item.done` already delivered those parts.
+    pub(crate) fn take_terminal_item_text(
+        &mut self,
+        item: &Value,
+        output_index: Option<u64>,
+    ) -> Option<String> {
+        if self.saw_identity_less_closing {
+            return None;
+        }
+        self.take_item_text(item, output_index, true)
+    }
+
+    fn item_text(&self, item: &Value, output_index: Option<u64>) -> Option<String> {
         if item.get("type").and_then(Value::as_str) != Some("reasoning") {
             return None;
         }
         let item_id = nonempty_str(item.get("id"));
-        let output_index = chunk.get("output_index").and_then(Value::as_u64);
         let mut text = String::new();
         for (field, summary) in [("content", false), ("summary", true)] {
             if let Some(parts) = item.get(field).and_then(Value::as_array) {
@@ -102,6 +131,60 @@ impl ResponsesReasoningReplay {
             }
         }
         (!text.is_empty()).then_some(text)
+    }
+
+    fn take_item_text(
+        &mut self,
+        item: &Value,
+        output_index: Option<u64>,
+        terminal: bool,
+    ) -> Option<String> {
+        if item.get("type").and_then(Value::as_str) != Some("reasoning") {
+            return None;
+        }
+        let item_id = nonempty_str(item.get("id")).map(str::to_owned);
+        let mut text = String::new();
+        let mut emitted_parts = Vec::new();
+        for (field, summary) in [("content", false), ("summary", true)] {
+            if let Some(parts) = item.get(field).and_then(Value::as_array) {
+                for (position, part) in parts.iter().enumerate() {
+                    let position = position as u64;
+                    let key = if summary {
+                        ReasoningPart::Summary(position)
+                    } else {
+                        ReasoningPart::Content(position)
+                    };
+                    if !self.replays(item_id.as_deref(), output_index, key) {
+                        if let Some(part_text) = part.get("text").and_then(Value::as_str) {
+                            if !part_text.is_empty() {
+                                text.push_str(part_text);
+                                emitted_parts.push(key);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if emitted_parts.is_empty() {
+            return None;
+        }
+        let mut identified = false;
+        if let Some(id) = item_id {
+            for part in &emitted_parts {
+                self.by_item_id.insert((id.clone(), *part));
+            }
+            identified = true;
+        }
+        if let Some(index) = output_index {
+            for part in &emitted_parts {
+                self.by_output_index.insert((index, *part));
+            }
+            identified = true;
+        }
+        if !identified && !terminal {
+            self.saw_identity_less_closing = true;
+        }
+        Some(text)
     }
 
     fn replays(
@@ -204,5 +287,52 @@ mod tests {
             Some("first")
         );
         assert_eq!(replay.closing_item_text(&chunks[2]), None);
+    }
+
+    #[test]
+    fn take_closing_and_terminal_suppress_replays_without_hiding_distinct_items() {
+        let chunks = vec![
+            json!({"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_0","summary":[{"type":"summary_text","text":"first "}]}}),
+            json!({"type":"response.completed","response":{"output":[
+                {"type":"reasoning","id":"rs_0","summary":[{"type":"summary_text","text":"first "}]},
+                {"type":"reasoning","id":"rs_1","content":[{"type":"reasoning_text","text":"second"}]}
+            ]}}),
+        ];
+        let mut replay = ResponsesReasoningReplay::new(&chunks);
+        assert_eq!(
+            replay.take_closing_item_text(&chunks[0]).as_deref(),
+            Some("first ")
+        );
+        let output = chunks[1]["response"]["output"].as_array().unwrap();
+        assert_eq!(replay.take_terminal_item_text(&output[0], Some(0)), None);
+        assert_eq!(
+            replay
+                .take_terminal_item_text(&output[1], Some(1))
+                .as_deref(),
+            Some("second")
+        );
+        // Duplicate terminal event must not re-emit already recovered items.
+        assert_eq!(replay.take_terminal_item_text(&output[1], Some(1)), None);
+
+        // Identity-less closing items must still allow multiple distinct output_item.done
+        // items while suppressing a trailing terminal replay.
+        let idless = vec![
+            json!({"type":"response.output_item.done","item":{"type":"reasoning","summary":[{"type":"summary_text","text":"a"}]}}),
+            json!({"type":"response.output_item.done","item":{"type":"reasoning","summary":[{"type":"summary_text","text":"b"}]}}),
+            json!({"type":"response.completed","response":{"output":[{"type":"reasoning","summary":[{"type":"summary_text","text":"ab"}]}]}}),
+        ];
+        let mut replay = ResponsesReasoningReplay::new(&idless);
+        assert_eq!(
+            replay.take_closing_item_text(&idless[0]).as_deref(),
+            Some("a")
+        );
+        assert_eq!(
+            replay.take_closing_item_text(&idless[1]).as_deref(),
+            Some("b")
+        );
+        assert_eq!(
+            replay.take_terminal_item_text(&idless[2]["response"]["output"][0], Some(0)),
+            None
+        );
     }
 }

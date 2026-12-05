@@ -9,7 +9,7 @@
 use super::GenAIBuilder;
 use super::semantic::{InputMessage, LLMRequest, MessagePart, OutputMessage};
 use crate::analyzer::message::types::OpenAIChatMessage;
-use crate::analyzer::message::{ResponsesReasoningReplay, ResponsesToolCalls};
+use crate::analyzer::message::{OpenAIParser, ResponsesReasoningReplay, ResponsesToolCalls};
 use crate::analyzer::{HttpRecord, ParsedApiMessage};
 use std::collections::HashMap;
 
@@ -1274,91 +1274,23 @@ impl GenAIBuilder {
         Some((parts, finish_reason))
     }
 
-    /// Answer text of a finished `message` output item, or `None`.
-    ///
-    /// Mirrors `OpenAIParser::closing_message_item_text`: reasoning items
-    /// carry thinking rather than the answer and are skipped, and every
-    /// `text` part of a message item is concatenated in order.
-    fn closing_message_item_text(chunk: &serde_json::Value) -> Option<String> {
-        let item = chunk.get("item")?;
-        if item.get("type").and_then(|t| t.as_str()) == Some("reasoning") {
-            return None;
-        }
-        let parts = item.get("content")?.as_array()?;
-        let text: String = parts
-            .iter()
-            .filter_map(|part| part.get("text").and_then(|t| t.as_str()))
-            .collect();
-        (!text.is_empty()).then_some(text)
-    }
-
-    /// Refusal text of a finished `message` output item, or `None`.
-    ///
-    /// The answer a model declines to give is its own content part, typed
-    /// `refusal` and carrying the text in `refusal` rather than `text` — the
-    /// shape the non-streaming normalizer and the token extractor's
-    /// `read_output_item` read. A capture that attached after the refusal
-    /// deltas has this part as its only copy of the answer, so it is read
-    /// here as well; the deltas win over it, as they do for text.
-    fn closing_message_item_refusal(chunk: &serde_json::Value) -> Option<String> {
-        let item = chunk.get("item")?;
-        if item.get("type").and_then(|t| t.as_str()) == Some("reasoning") {
-            return None;
-        }
-        let parts = item.get("content")?.as_array()?;
-        let refusal: String = parts
-            .iter()
-            .filter(|part| part.get("type").and_then(|t| t.as_str()) == Some("refusal"))
-            .filter_map(|part| part.get("refusal").and_then(|r| r.as_str()))
-            .collect();
-        (!refusal.is_empty()).then_some(refusal)
-    }
-
-    /// Recover the complete output carried by a terminal Responses event.
-    ///
-    /// `response.completed` and `response.incomplete` carry the whole final
-    /// Response object, including `output[]`. A drained capture that attached
-    /// after the deltas has no other copy of the answer or of a tool call, so
-    /// read the same fields the per-event arms read. Deltas still win over
-    /// repeated text, and `ResponsesToolCalls::observe` merges a terminal item
-    /// into a call the delta path already registered.
-    fn observe_terminal_output(
+    /// Recover any unstreamed reasoning items carried by a terminal Responses
+    /// event (`response.completed` or `response.incomplete`).
+    fn observe_terminal_reasoning(
         resp: &serde_json::Value,
-        calls: &mut ResponsesToolCalls,
-        saw_text_delta: bool,
-        saw_refusal_delta: bool,
-        closing_text: &mut Option<String>,
-        closing_refusal: &mut Option<String>,
+        reasoning_replay: &mut ResponsesReasoningReplay,
+        reasoning_buf: &mut String,
     ) {
         let Some(output) = resp.get("output").and_then(|o| o.as_array()) else {
             return;
         };
         for (index, item) in output.iter().enumerate() {
-            match item.get("type").and_then(|t| t.as_str()) {
-                Some("message") => {
-                    let chunk = serde_json::json!({ "item": item });
-                    if !saw_text_delta
-                        && closing_text.is_none()
-                        && let Some(text) = Self::closing_message_item_text(&chunk)
-                    {
-                        *closing_text = Some(text);
-                    }
-                    if !saw_refusal_delta
-                        && closing_refusal.is_none()
-                        && let Some(refusal) = Self::closing_message_item_refusal(&chunk)
-                    {
-                        *closing_refusal = Some(refusal);
-                    }
+            if item.get("type").and_then(|t| t.as_str()) == Some("reasoning") {
+                if let Some(text) =
+                    reasoning_replay.take_terminal_item_text(item, Some(index as u64))
+                {
+                    reasoning_buf.push_str(&text);
                 }
-                Some("function_call" | "custom_tool_call" | "local_shell_call") => {
-                    let event = serde_json::json!({
-                        "type": "response.output_item.done",
-                        "output_index": index,
-                        "item": item,
-                    });
-                    calls.observe(&event);
-                }
-                _ => {}
             }
         }
     }
@@ -1379,8 +1311,9 @@ impl GenAIBuilder {
     /// stream lost its entire output (`output_messages = None`) while the same
     /// stream captured live kept it.
     ///
-    /// Shares the analyzer's per-item tool state so interleaved arguments and
-    /// done payloads stay attached to their own call. Incomplete calls survive
+    /// Shares the analyzer's per-item tool state and text channel accumulator
+    /// so interleaved arguments, done payloads, and multi-message terminal
+    /// snapshots stay aligned with live parsing. Incomplete calls survive
     /// without a per-call done event. A done event keyed by an identity no
     /// `output_item.added` carried (a capture that attached after the headers)
     /// cannot be routed by the item state; its complete arguments are still
@@ -1388,23 +1321,12 @@ impl GenAIBuilder {
     pub(super) fn merge_responses_sse_chunks(
         chunks: &[serde_json::Value],
     ) -> Option<(Vec<MessagePart>, Option<String>)> {
-        let mut text_buf = String::new();
-        // Whether a non-empty text delta arrived. Closing events repeat the
-        // deltas, so they are read only when this stays false — the same
-        // delta-wins rule as `aggregate_responses_sse_chunks`.
-        let mut saw_text_delta = false;
-        // Answer text carried by a closing event, kept aside until the whole
-        // stream is read: a delta captured later supersedes it.
-        let mut closing_text: Option<String> = None;
-        let reasoning_replay = ResponsesReasoningReplay::new(chunks);
+        let (text_buf, refusal_buf, saw_text_or_refusal) =
+            OpenAIParser::extract_responses_sse_text_channels(chunks);
+        let mut reasoning_replay = ResponsesReasoningReplay::new(chunks);
         let mut reasoning_buf = String::new();
-        // Whether a non-empty refusal delta arrived, and the refusal a closing
-        // message item carries, on the same delta-wins rule as the text above.
-        let mut saw_refusal_delta = false;
-        let mut closing_refusal: Option<String> = None;
-        let mut refusal_buf = String::new();
         let mut calls = ResponsesToolCalls::default();
-        let mut saw_responses_event = false;
+        let mut saw_responses_event = saw_text_or_refusal;
         // Done payloads the item router cannot attribute: the router matches a
         // done event by the item id / output index its `output_item.added`
         // carried, and a capture that started mid-stream can attach before
@@ -1429,30 +1351,6 @@ impl GenAIBuilder {
             calls.observe(chunk);
             let event_type = chunk.get("type").and_then(|t| t.as_str()).unwrap_or("");
             match event_type {
-                "response.output_text.delta" => {
-                    saw_responses_event = true;
-                    if let Some(delta) = chunk.get("delta").and_then(|d| d.as_str()) {
-                        if !delta.is_empty() {
-                            saw_text_delta = true;
-                        }
-                        text_buf.push_str(delta);
-                    }
-                }
-                // The closing event carries the finalized answer and repeats
-                // what the deltas delivered, so it is read only when no
-                // non-empty delta was captured: a capture that attached after
-                // the deltas has this event as its only copy of the text.
-                "response.output_text.done" => {
-                    if !saw_text_delta
-                        && let Some(text) = chunk
-                            .get("text")
-                            .and_then(|t| t.as_str())
-                            .filter(|text| !text.is_empty())
-                    {
-                        closing_text = Some(text.to_string());
-                        saw_responses_event = true;
-                    }
-                }
                 // Reasoning models stream their thinking as text deltas on the
                 // same event channel (qwen3-coder via dashscope sends
                 // reasoning_text, the o-series summary_text); both become a
@@ -1470,13 +1368,10 @@ impl GenAIBuilder {
                     saw_responses_event = true;
                     completed = true;
                     if let Some(resp) = chunk.get("response") {
-                        Self::observe_terminal_output(
+                        Self::observe_terminal_reasoning(
                             resp,
-                            &mut calls,
-                            saw_text_delta,
-                            saw_refusal_delta,
-                            &mut closing_text,
-                            &mut closing_refusal,
+                            &mut reasoning_replay,
+                            &mut reasoning_buf,
                         );
                     }
                 }
@@ -1504,24 +1399,6 @@ impl GenAIBuilder {
                         ));
                     }
                 }
-                "response.refusal.delta" => {
-                    saw_responses_event = true;
-                    if let Some(delta) = chunk.get("delta").and_then(|d| d.as_str()) {
-                        if !delta.is_empty() {
-                            saw_refusal_delta = true;
-                        }
-                        refusal_buf.push_str(delta);
-                    }
-                }
-                "response.refusal.done" => {
-                    // The done event carries the finalized text; the deltas
-                    // may be missing when capture started mid-stream.
-                    saw_responses_event = true;
-                    if let Some(refusal) = chunk.get("refusal").and_then(|r| r.as_str()) {
-                        refusal_buf.clear();
-                        refusal_buf.push_str(refusal);
-                    }
-                }
                 "response.output_item.done" => {
                     // A capture that started mid-stream may open with a done
                     // item instead of an added one; the item router recovers
@@ -1538,29 +1415,11 @@ impl GenAIBuilder {
                     ) {
                         saw_responses_event = true;
                     }
-                    // A finished `message` item carries the whole answer in
-                    // its `content[]` parts and is the only copy when capture
-                    // attached after the deltas were emitted. Same delta-wins
-                    // rule as `response.output_text.done` above.
-                    if !saw_text_delta && let Some(text) = Self::closing_message_item_text(chunk) {
-                        closing_text = Some(text);
-                        saw_responses_event = true;
-                    }
                     // A `reasoning` item carries the thinking the deltas
                     // streamed; a capture that attached after them has the
                     // item as its only copy. Every item is kept, in order.
-                    if let Some(text) = reasoning_replay.closing_item_text(chunk) {
+                    if let Some(text) = reasoning_replay.take_closing_item_text(chunk) {
                         reasoning_buf.push_str(&text);
-                        saw_responses_event = true;
-                    }
-                    // The answer a model declines to give rides a `refusal`
-                    // part of the same item instead of a `text` part, so it is
-                    // read separately; a capture that attached after the
-                    // refusal deltas has it as the only copy.
-                    if !saw_refusal_delta
-                        && let Some(refusal) = Self::closing_message_item_refusal(chunk)
-                    {
-                        closing_refusal = Some(refusal);
                         saw_responses_event = true;
                     }
                 }
@@ -1607,13 +1466,10 @@ impl GenAIBuilder {
                                 _ => {}
                             }
                         }
-                        Self::observe_terminal_output(
+                        Self::observe_terminal_reasoning(
                             resp,
-                            &mut calls,
-                            saw_text_delta,
-                            saw_refusal_delta,
-                            &mut closing_text,
-                            &mut closing_refusal,
+                            &mut reasoning_replay,
+                            &mut reasoning_buf,
                         );
                     }
                 }
@@ -1623,15 +1479,6 @@ impl GenAIBuilder {
 
         if !saw_responses_event {
             return None;
-        }
-
-        // Deltas win; a closing event supplies the answer only when no
-        // non-empty delta was captured.
-        if !saw_text_delta && let Some(text) = closing_text {
-            text_buf = text;
-        }
-        if !saw_refusal_delta && let Some(refusal) = closing_refusal {
-            refusal_buf = refusal;
         }
 
         let mut tool_parts: Vec<_> = calls
@@ -3985,5 +3832,127 @@ mod tests {
         assert!(
             matches!(&output.parts[0], MessagePart::Text { content } if content == "I can't help with that.")
         );
+    }
+
+    #[test]
+    fn test_responses_drain_recovers_terminal_reasoning_and_multiple_messages_without_duplication()
+    {
+        let terminal_only = r#"[
+            {
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_drain_1",
+                    "status": "completed",
+                    "output": [
+                        {
+                            "type": "reasoning",
+                            "id": "rs_1",
+                            "summary": [{"type": "summary_text", "text": "Plan step."}]
+                        },
+                        {
+                            "type": "message",
+                            "id": "msg_1",
+                            "content": [{"type": "output_text", "text": "First. "}]
+                        },
+                        {
+                            "type": "message",
+                            "id": "msg_2",
+                            "content": [{"type": "output_text", "text": "Second."}]
+                        },
+                        {
+                            "type": "function_call",
+                            "id": "fc_1",
+                            "call_id": "call_1",
+                            "name": "lookup",
+                            "arguments": "{\"id\":1}"
+                        }
+                    ]
+                }
+            }
+        ]"#;
+        let (parts, finish) = GenAIBuilder::extract_parts_from_sse_body(terminal_only)
+            .expect("terminal-only Responses drain must recover all parts");
+        assert_eq!(finish.as_deref(), Some("tool_calls"));
+        assert_eq!(parts.len(), 3);
+        assert!(matches!(
+            &parts[0],
+            MessagePart::Reasoning { content } if content == "Plan step."
+        ));
+        assert!(matches!(
+            &parts[1],
+            MessagePart::Text { content } if content == "First. Second."
+        ));
+        assert!(matches!(
+            &parts[2],
+            MessagePart::ToolCall { name, .. } if name == "lookup"
+        ));
+
+        // Partial deltas for item 0 + terminal snapshot containing items 0 and 1
+        // must keep item 1 without duplicating item 0.
+        let mixed = r#"[
+            {"type":"response.reasoning_summary_text.delta","item_id":"rs_1","output_index":0,"summary_index":0,"delta":"Step 1."},
+            {"type":"response.output_text.delta","item_id":"msg_1","output_index":1,"delta":"First. "},
+            {
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_drain_2",
+                    "status": "completed",
+                    "output": [
+                        {
+                            "type": "reasoning",
+                            "id": "rs_1",
+                            "summary": [
+                                {"type": "summary_text", "text": "Step 1."},
+                                {"type": "summary_text", "text": " Step 2."}
+                            ]
+                        },
+                        {
+                            "type": "message",
+                            "id": "msg_1",
+                            "content": [{"type": "output_text", "text": "First. "}]
+                        },
+                        {
+                            "type": "message",
+                            "id": "msg_2",
+                            "content": [{"type": "output_text", "text": "Second."}]
+                        }
+                    ]
+                }
+            }
+        ]"#;
+        let (parts, finish) = GenAIBuilder::extract_parts_from_sse_body(mixed)
+            .expect("mixed delta/terminal Responses drain must merge cleanly");
+        assert_eq!(finish.as_deref(), Some("stop"));
+        assert_eq!(parts.len(), 2);
+        assert!(matches!(
+            &parts[0],
+            MessagePart::Reasoning { content } if content == "Step 1. Step 2."
+        ));
+        assert!(matches!(
+            &parts[1],
+            MessagePart::Text { content } if content == "First. Second."
+        ));
+    }
+
+    #[test]
+    fn test_responses_sse_partial_refusal_delta_recovers_full_done_text() {
+        for partial in ["I can't", "with that."] {
+            let body = format!(
+                r#"[
+                    {{"type":"response.created","response":{{"id":"resp_r_mid","model":"gpt-5"}}}},
+                    {{"type":"response.refusal.delta","delta":"{partial}"}},
+                    {{"type":"response.refusal.done","refusal":"I can't help with that."}},
+                    {{"type":"response.completed","response":{{"id":"resp_r_mid","status":"completed"}}}}
+                ]"#
+            );
+            let (parts, finish) = GenAIBuilder::extract_parts_from_sse_body(&body)
+                .expect("partial refusal + refusal.done must recover full text");
+            assert_eq!(finish.as_deref(), Some("stop"));
+            assert_eq!(parts.len(), 1);
+            assert!(
+                matches!(&parts[0], MessagePart::Text { content } if content == "I can't help with that."),
+                "partial={partial:?} got {parts:?}"
+            );
+        }
     }
 }
