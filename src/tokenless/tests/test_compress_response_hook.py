@@ -1824,6 +1824,216 @@ class TestShellEnvelopeUnwrap(unittest.TestCase):
 
 
 @unittest.skipIf(_needs_py39, "hook_utils requires Python 3.9+")
+class TestQwenWorkExitCode(unittest.TestCase):
+    def setUp(self) -> None:
+        adapters = os.path.join(os.path.dirname(__file__), "..", "adapters", "tokenless")
+        hooks = os.path.join(adapters, "common", "hooks")
+        with mock.patch.object(sys, "path", [adapters, hooks, *sys.path]):
+            import hook_dispatch
+            from result_utils import post_tool_payload_fields
+
+            self.adapter = hook_dispatch.load_adapter("qwenwork")
+            self.payload_fields = post_tool_payload_fields
+
+    def test_data_exit_code_for_shell_response_shapes(self) -> None:
+        for key in ("exit_code", "exitCode", "returncode", "return_code"):
+            for raw in ("plain stdout", {"stdout": "ok"}, '{"stdout":"ok"}', ["output"]):
+                for code, expected, status in (
+                    (7, 7, "error"),
+                    (0, 0, "success"),
+                    (True, None, "success"),
+                    (False, None, "success"),
+                ):
+                    with self.subTest(key=key, raw=raw, code=repr(code)):
+                        data = {"tool_name": "Shell", "tool_response": raw, key: code}
+                        result = self.adapter.response(data)
+                        self.assertEqual((result.exit_code, result.status), (expected, status))
+                        self.assertEqual(self.payload_fields(result, data)[1], expected)
+
+    def test_envelope_exit_code_precedence_across_encodings(self) -> None:
+        for envelope, expected, status in (
+            ({"stdout": "ok", "exit_code": 0}, 0, "success"),
+            ({"stderr": "err", "returncode": 3}, 3, "error"),
+            ({"process": {"return_code": 4}}, 4, "error"),
+            ({"exitCode": 5, "exit_code": 0}, 0, "error"),
+            ({"exitCode": True, "return_code": 0}, 0, "error"),
+            ({"error": "failed", "exit_code": 0}, 0, "error"),
+        ):
+            with self.subTest(kind="dict", envelope=envelope):
+                data = {"tool_name": "Shell", "tool_response": envelope, "returncode": 7}
+                result = self.adapter.response(data)
+                self.assertEqual((result.exit_code, result.status), (expected, status))
+                self.assertEqual(self.payload_fields(result, data)[1], expected)
+            encoded = json.dumps(envelope)
+            for raw in (encoded, json.dumps(encoded)):
+                with self.subTest(kind="encoded_without_data_code", raw=raw):
+                    data = {"tool_name": "Shell", "tool_response": raw}
+                    result = self.adapter.response(data)
+                    self.assertEqual((result.exit_code, result.status), (expected, status))
+                    self.assertEqual(self.payload_fields(result, data)[1], expected)
+
+    def test_host_data_exit_code_beats_json_stdout_text(self) -> None:
+        data = {
+            "tool_name": "Shell",
+            "tool_response": json.dumps({"returncode": 0}),
+            "returncode": 7,
+        }
+        result = self.adapter.response(data)
+        self.assertEqual((result.exit_code, result.status), (7, "error"))
+        self.assertEqual(self.payload_fields(result, data)[1], 7)
+
+    def test_non_string_sibling_stream_preserves_native_output(self) -> None:
+        data = {
+            "tool_name": "Shell",
+            "tool_response": {
+                "stdout": "x" * 300,
+                "stderr": {"message": "failed"},
+                "returncode": 7,
+            },
+        }
+        result = self.adapter.response(data)
+        self.assertEqual((result.exit_code, result.status), (7, "error"))
+        self.assertIsNone(result.field)
+        self.assertFalse(result.replace_output)
+
+    def test_string_envelope_exit_codes_keep_error_status(self) -> None:
+        for key in ("exit_code", "exitCode"):
+            with self.subTest(key=key):
+                data = {"tool_name": "Shell", "tool_response": {"stdout": "ok", key: "7"}}
+                result = self.adapter.response(data)
+                self.assertEqual((result.exit_code, result.status), (None, "error"))
+
+    def test_status_precedence_and_non_shell_isolation(self) -> None:
+        for status, expected in (
+            ("interrupted", "interrupted"),
+            ("denied", "denied"),
+            ("ERROR", "error"),
+            ("INTERRUPTED", "interrupted"),
+        ):
+            with self.subTest(status=status):
+                data = {
+                    "tool_name": "Shell",
+                    "tool_response": {"stdout": "x" * 300},
+                    "returncode": 7,
+                    "status": status,
+                }
+                result = self.adapter.response(data)
+                self.assertEqual((result.exit_code, result.status), (7, expected))
+                self.assertEqual(result.replace_output, expected == "error")
+        for tool in ("Read", "mcp_call"):
+            with self.subTest(tool=tool):
+                result = self.adapter.response(
+                    {"tool_name": tool, "tool_response": "plain text", "returncode": 7}
+                )
+                self.assertEqual((result.exit_code, result.status), (None, "success"))
+
+    def test_shell_slot_preserves_exit_code_aliases(self) -> None:
+        stdout = "x" * 300
+        for key in ("exit_code", "exitCode", "returncode", "return_code"):
+            for code, status, composed in (
+                (0, "success", "short"),
+                (7, "error", "short\n[exit code: 7]"),
+                (-9, "error", "short\n[exit code: -9]"),
+            ):
+                with self.subTest(key=key, code=code):
+                    envelope = {"stdout": stdout, key: code}
+                    data = {"tool_name": "Shell", "tool_response": envelope}
+                    result = self.adapter.response(data)
+                    self.assertEqual(result.field, ("stdout", stdout))
+                    self.assertEqual((result.exit_code, result.status), (code, status))
+                    self.assertEqual(self.payload_fields(result, data), (stdout, code, True))
+                    reply = self.adapter.response_output(data, result, "short", "")
+                    self.assertEqual(reply["hookSpecificOutput"]["updatedToolOutput"], composed)
+            for invalid in (True, False, "7"):
+                with self.subTest(key=key, invalid=invalid):
+                    envelope = {"stdout": stdout, key: invalid}
+                    self.assertIsNone(self.adapter._replaceable_shell_slot(envelope, "success"))
+
+    def test_data_exit_code_is_composed_for_stdout_slot(self) -> None:
+        stdout = "x" * 300
+        for code in (7, -9):
+            with self.subTest(code=code):
+                data = {"tool_name": "Shell", "tool_response": {"stdout": stdout}, "returncode": code}
+                result = self.adapter.response(data)
+                self.assertEqual((result.status, result.exit_code), ("error", code))
+                self.assertEqual(result.field, ("stdout", stdout))
+                self.assertEqual(self.payload_fields(result, data), (stdout, code, True))
+                reply = self.adapter.response_output(data, result, "short", "")
+                self.assertEqual(
+                    reply["hookSpecificOutput"]["updatedToolOutput"], f"short\n[exit code: {code}]"
+                )
+
+    def test_stderr_slot_preserves_sibling_stdout_and_exit_code(self) -> None:
+        stderr = "e" * 300
+        for key in ("returncode", "return_code"):
+            with self.subTest(key=key):
+                data = {
+                    "tool_name": "Shell",
+                    "tool_response": {"stdout": "ok", "stderr": stderr, key: 7},
+                }
+                result = self.adapter.response(data)
+                self.assertEqual((result.status, result.exit_code), ("error", 7))
+                self.assertEqual(result.field, ("stderr", stderr))
+                self.assertEqual(self.payload_fields(result, data), (stderr, 7, True))
+                reply = self.adapter.response_output(data, result, "short", "")
+                self.assertEqual(
+                    reply["hookSpecificOutput"]["updatedToolOutput"], "[stdout]\nok\nshort\n[exit code: 7]"
+                )
+
+    def test_short_diff_can_be_replaced_on_error(self) -> None:
+        diff = "diff --git a/file b/file\n-old\n+new\n"
+        data = {"tool_name": "Shell", "tool_response": {"stdout": diff, "returncode": 1}}
+        result = self.adapter.response(data)
+        self.assertEqual((result.status, result.exit_code), ("error", 1))
+        self.assertEqual(result.field, ("stdout", diff))
+        self.assertEqual(self.payload_fields(result, data), (diff, 1, True))
+        reply = self.adapter.response_output(data, result, "short", "")
+        self.assertEqual(reply["hookSpecificOutput"]["updatedToolOutput"], "short\n[exit code: 1]")
+
+    def test_nested_process_exit_code_preserves_native_output(self) -> None:
+        data = {"tool_name": "Shell", "tool_response": {"process": {"returncode": 7}}}
+        result = self.adapter.response(data)
+        self.assertEqual((result.status, result.exit_code), ("error", 7))
+        self.assertIsNone(result.field)
+        self.assertFalse(result.replace_output)
+        self.assertEqual(self.payload_fields(result, data)[1:], (7, False))
+
+    def test_workspace_shell_exit_code_survives_prepare_input(self) -> None:
+        cwd = os.path.dirname(os.path.abspath(__file__))
+        for tool in (
+            "mcp__workspace__bash",
+            "mcp__qw-builtin__mcp_workspace_bash",
+            "mcp__qw-builtin__mcp__workspace__bash",
+        ):
+            with self.subTest(tool=tool), mock.patch.dict(
+                os.environ, {"QODER_PLUGIN_ROOT": "", "TOKENLESS_DATA_DIR": cwd}
+            ), mock.patch.multiple(
+                self.adapter, _QWENWORK_RECOVERY=None, _QWENWORK_SHELL_RECOVERY=False
+            ), mock.patch.object(self.adapter.hook_utils, "_OPTIMIZATION_STATE_DIR"):
+                data = self.adapter.prepare_input(
+                    {
+                        "cwd": cwd,
+                        "tool_name": tool,
+                        "tool_response": [{"type": "text", "text": "ok"}],
+                        "returncode": 7,
+                    }
+                )
+                self.assertEqual((data["tool_name"], data["tool_response"]), ("Bash", "ok"))
+                result = self.adapter.response(data)
+                self.assertEqual((result.status, result.exit_code), ("error", 7))
+                self.assertEqual(self.payload_fields(result, data), ("ok", 7, True))
+
+    def test_conflicting_shell_metadata_preserves_native_output(self) -> None:
+        for other, replaceable in ((0, True), (7, False), (False, False)):
+            with self.subTest(other=repr(other)):
+                envelope = {"stdout": "x" * 300, "returncode": other, "exit_code": 0}
+                data = {"tool_name": "Shell", "tool_response": envelope}
+                result = self.adapter.response(data)
+                self.assertEqual((result.exit_code, result.status), (0, "success"))
+                self.assertEqual(self.payload_fields(result, data)[1:], (0, replaceable))
+
+
+@unittest.skipIf(_needs_py39, "hook_utils requires Python 3.9+")
 class TestGrepEnvelopeUnwrap(unittest.TestCase):
     def test_claude_content_slot_is_replaced_without_changing_metadata(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
