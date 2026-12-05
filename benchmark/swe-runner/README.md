@@ -452,6 +452,12 @@ Analysis can run during recording and reads only numbered traces whose contents 
 been written and closed. On filesystems without hard links, run the same version of
 the recorder across concurrent writers so they share the same reservation protocol.
 
+`trace_model_summary.csv` groups executions by the reported model and includes distinct
+case counts, execution counts, total input/output tokens, and mean tokens/steps per execution.
+Counts show each model's case coverage; means weight executions equally. A session using
+multiple models stays in its reported model-combination group and is counted once. Traces
+without a recorded model use a blank model group.
+
 Analyze existing traces:
 
 ```bash
@@ -520,7 +526,8 @@ output/
     │   └── <instance_id>.csv
     ├── trace_metrics/
     │   └── trace_metrics.csv
-    └── trace_summary.csv
+    ├── trace_summary.csv
+    └── trace_model_summary.csv
 ```
 
 Important files:
@@ -544,6 +551,7 @@ directories are removed automatically.
 | `evaluate/*.json` | SWE-bench evaluation summary report |
 | `analyze-traces/trace_details/*.csv` | Per-trace basic metrics |
 | `analyze-traces/trace_summary.csv` | Per-instance summary metrics |
+| `analyze-traces/trace_model_summary.csv` | Token budgets and case coverage grouped by model |
 | `analyze-traces/trace_metrics/trace_metrics.csv` | Detailed trace, tool-call, and token metrics |
 
 ## Project Structure
