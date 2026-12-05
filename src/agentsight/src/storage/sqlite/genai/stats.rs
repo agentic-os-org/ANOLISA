@@ -214,6 +214,167 @@ mod latency_tests {
     }
 }
 
+#[cfg(test)]
+mod model_timeseries_tests {
+    use super::GenAISqliteStore;
+    use rusqlite::params;
+    use std::path::PathBuf;
+
+    fn temp_store(tag: &str) -> (GenAISqliteStore, PathBuf) {
+        let path = std::env::temp_dir().join(format!(
+            "agentsight_model_ts_{tag}_{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let store =
+            GenAISqliteStore::new_with_path(&path, crate::config::PeriodicStoragePolicy::default())
+                .unwrap();
+        (store, path)
+    }
+
+    fn insert_call(
+        store: &GenAISqliteStore,
+        call_id: &str,
+        start_ns: i64,
+        model: Option<&str>,
+        input_tokens: i64,
+        output_tokens: i64,
+        agent_name: &str,
+    ) {
+        let conn = store.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO genai_events
+             (event_type, status, call_id, start_timestamp_ns, end_timestamp_ns,
+              provider, model, input_tokens, output_tokens, input_tokens_includes_cache,
+              agent_name, event_json)
+             VALUES ('llm_call', 'complete', ?1, ?2, ?3, 'openai', ?4, ?5, ?6, 1, ?7, '{}')",
+            params![
+                call_id,
+                start_ns,
+                start_ns + 10,
+                model,
+                input_tokens,
+                output_tokens,
+                agent_name,
+            ],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn unifies_case_and_whitespace_variants_across_buckets() {
+        let (store, path) = temp_store("cross_bucket_case");
+        // 3 buckets over [1000, 4000): [1000,2000), [2000,3000), [3000,4000].
+        insert_call(&store, "c1", 1100, Some("gpt-4o"), 100, 10, "agent-a");
+        insert_call(&store, "c2", 2100, Some("GPT-4o"), 200, 20, "agent-a");
+        insert_call(&store, "c3", 3100, Some(" \tgpt-4o\n "), 300, 30, "agent-a");
+        insert_call(&store, "c4", 3200, Some("GPT-4O"), 400, 40, "agent-a");
+        // A single-casing model must keep its original spelling intact.
+        insert_call(
+            &store,
+            "c5",
+            1200,
+            Some("Claude-3.5-Sonnet"),
+            50,
+            5,
+            "agent-a",
+        );
+
+        for filter in [None, Some("agent-a"), Some("AGENT-A")] {
+            let rows = store.get_model_timeseries(1000, 4000, filter, 3).unwrap();
+            let gpt_rows: Vec<_> = rows
+                .iter()
+                .filter(|row| row.model.eq_ignore_ascii_case("gpt-4o"))
+                .collect();
+            assert_eq!(
+                gpt_rows.len(),
+                3,
+                "expected one merged row per bucket: {rows:?}"
+            );
+            let label = &gpt_rows[0].model;
+            assert!(
+                gpt_rows.iter().all(|row| &row.model == label),
+                "all buckets for the same model must share one canonical label: {gpt_rows:?}"
+            );
+            assert_eq!(
+                label, "GPT-4O",
+                "global MIN spelling must win deterministically"
+            );
+            assert_eq!(gpt_rows[0].total_tokens, 110);
+            assert_eq!(gpt_rows[1].total_tokens, 220);
+            assert_eq!(gpt_rows[2].total_tokens, 770);
+
+            let claude_rows: Vec<_> = rows
+                .iter()
+                .filter(|row| row.model == "Claude-3.5-Sonnet")
+                .collect();
+            assert_eq!(claude_rows.len(), 1);
+            assert_eq!(claude_rows[0].total_tokens, 55);
+        }
+
+        drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn collapses_null_blank_whitespace_and_unknown_cases_into_unknown() {
+        let (store, path) = temp_store("blank_unknown");
+        // Bucket 0: NULL + "" + " \t\n " + "UNKNOWN"
+        insert_call(&store, "u1", 100, None, 10, 1, "agent-u");
+        insert_call(&store, "u2", 120, Some(""), 20, 2, "agent-u");
+        insert_call(&store, "u3", 140, Some(" \t\r\n "), 30, 3, "agent-u");
+        insert_call(&store, "u4", 160, Some("UNKNOWN"), 40, 4, "agent-u");
+        // Bucket 1: literal "Unknown" with padding
+        insert_call(&store, "u5", 600, Some("  Unknown  "), 50, 5, "agent-u");
+
+        for filter in [None, Some("agent-u")] {
+            let rows = store.get_model_timeseries(100, 1100, filter, 2).unwrap();
+            assert_eq!(
+                rows.len(),
+                2,
+                "NULL, empty, whitespace, and UNKNOWN must collapse per bucket: {rows:?}"
+            );
+            assert_eq!(rows[0].model, "unknown");
+            assert_eq!(rows[0].total_tokens, 110);
+            assert_eq!(rows[1].model, "unknown");
+            assert_eq!(rows[1].total_tokens, 55);
+        }
+
+        drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn embedded_nul_models_use_consistent_grouping_within_and_across_buckets() {
+        let (store, path) = temp_store("embedded_nul");
+        // Bucket 0: foo\0a + FOO\0a (must merge) and FOO\0b (must stay distinct).
+        insert_call(&store, "n1", 100, Some("foo\0a"), 10, 0, "agent-n");
+        insert_call(&store, "n2", 110, Some("FOO\0a"), 20, 0, "agent-n");
+        insert_call(&store, "n3", 120, Some("FOO\0b"), 30, 0, "agent-n");
+        // Bucket 1: foo\0a (must match bucket 0's canonical label) and foo\0b (matches FOO\0b).
+        insert_call(&store, "n4", 600, Some("foo\0a"), 40, 0, "agent-n");
+        insert_call(&store, "n5", 610, Some("foo\0b"), 50, 0, "agent-n");
+
+        let rows = store.get_model_timeseries(100, 1100, None, 2).unwrap();
+        assert_eq!(
+            rows.len(),
+            4,
+            "two distinct NUL-suffixed series across 2 buckets: {rows:?}"
+        );
+        assert_eq!(rows[0].model, "FOO\0a");
+        assert_eq!(rows[0].total_tokens, 30);
+        assert_eq!(rows[1].model, "FOO\0b");
+        assert_eq!(rows[1].total_tokens, 30);
+        assert_eq!(rows[2].model, "FOO\0a");
+        assert_eq!(rows[2].total_tokens, 40);
+        assert_eq!(rows[3].model, "FOO\0b");
+        assert_eq!(rows[3].total_tokens, 50);
+
+        drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 /// One data-point in a per-model token time-series response
 #[derive(Debug, serde::Serialize)]
 pub struct ModelTimeseriesBucket {
@@ -572,48 +733,79 @@ impl GenAISqliteStore {
 
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
 
-        // Group on the *labelled* model, not the raw column: a NULL model and
-        // the literal `'unknown'` are the same series to every consumer (the
-        // dashboard keys the rows by this label and overwrites on collision),
-        // so grouping on the raw column returned two rows with the same
-        // `(bucket_start_ns, model)` key and one total was silently dropped.
-        // SQLite resolves the bare column here rather than the output alias,
-        // so the `COALESCE` has to be repeated in the `GROUP BY`. The group
-        // key also collates NOCASE, like every agent-attributed view (the
-        // filter one line up, `list_agent_names`, the latency grouping):
-        // different clients spell the same model with different case
-        // ("gpt-4o" / "GPT-4o"), and case-sensitive grouping split one model
-        // into two series that the dashboard keyed and rendered separately.
+        // Group on the *labelled*, trimmed model, not the raw column: a NULL,
+        // empty, or whitespace-only model and the literal `'unknown'` (in any
+        // case) are the same series to every consumer (the dashboard keys the
+        // rows by this label and overwrites on collision), and whitespace-padded
+        // or case-variant spellings ("gpt-4o" / "GPT-4o" / " gpt-4o ") must
+        // stay one series both within a bucket and across buckets. Grouping
+        // per `(bucket_idx, model COLLATE NOCASE)` alone still let bucket 0 emit
+        // `"GPT-4o"` while bucket 1 emitted `"gpt-4o"`, splitting one model into
+        // two dashboard lines. Canonicalize each case-insensitive group across
+        // the full query window using the stable `MIN` spelling (and lowercase
+        // `'unknown'` for any case of unknown).
         let sql: &str = if agent_name.is_some() {
             concat!(
-                "SELECT
-                MIN((start_timestamp_ns - ?1) / ?3, ?5 - 1)            AS bucket_idx,
-                ?1 + MIN((start_timestamp_ns - ?1) / ?3, ?5 - 1) * ?3  AS bucket_start_ns,
-                COALESCE(model, 'unknown')                 AS model,
-                COALESCE(SUM(COALESCE((",
+                "WITH bucketed AS (
+                 SELECT
+                     MIN((start_timestamp_ns - ?1) / ?3, ?5 - 1)            AS bucket_idx,
+                     ?1 + MIN((start_timestamp_ns - ?1) / ?3, ?5 - 1) * ?3  AS bucket_start_ns,
+                     LOWER(COALESCE(NULLIF(TRIM(model, char(9, 10, 13, 32)), ''), 'unknown')) AS model_key,
+                     MIN(COALESCE(NULLIF(TRIM(model, char(9, 10, 13, 32)), ''), 'unknown'))   AS model,
+                     COALESCE(SUM(COALESCE((",
                 billed_input_col!(),
                 "), 0) + COALESCE(output_tokens, 0)), 0) AS total_tokens
-             FROM genai_events
-             WHERE event_type = 'llm_call'
-               AND start_timestamp_ns BETWEEN ?1 AND ?2
-               AND COALESCE(NULLIF(TRIM(agent_name), ''), NULLIF(TRIM(process_name), '')) COLLATE NOCASE = ?4 COLLATE NOCASE
-             GROUP BY bucket_idx, COALESCE(model, 'unknown') COLLATE NOCASE
-             ORDER BY bucket_idx ASC"
+                  FROM genai_events
+                  WHERE event_type = 'llm_call'
+                    AND start_timestamp_ns BETWEEN ?1 AND ?2
+                    AND COALESCE(NULLIF(TRIM(agent_name), ''), NULLIF(TRIM(process_name), '')) COLLATE NOCASE = ?4 COLLATE NOCASE
+                  GROUP BY bucket_idx, LOWER(COALESCE(NULLIF(TRIM(model, char(9, 10, 13, 32)), ''), 'unknown'))
+                 ),
+                 canonical AS (
+                 SELECT
+                     model_key,
+                     CASE
+                         WHEN model_key = 'unknown' THEN 'unknown'
+                         ELSE MIN(model)
+                     END AS canonical_model
+                  FROM bucketed
+                  GROUP BY model_key
+                 )
+                 SELECT b.bucket_idx, b.bucket_start_ns, c.canonical_model AS model, b.total_tokens
+                 FROM bucketed b
+                 JOIN canonical c ON b.model_key = c.model_key
+                 ORDER BY b.bucket_idx ASC, c.canonical_model ASC"
             )
         } else {
             concat!(
-                "SELECT
-                MIN((start_timestamp_ns - ?1) / ?3, ?4 - 1)            AS bucket_idx,
-                ?1 + MIN((start_timestamp_ns - ?1) / ?3, ?4 - 1) * ?3  AS bucket_start_ns,
-                COALESCE(model, 'unknown')                 AS model,
-                COALESCE(SUM(COALESCE((",
+                "WITH bucketed AS (
+                 SELECT
+                     MIN((start_timestamp_ns - ?1) / ?3, ?4 - 1)            AS bucket_idx,
+                     ?1 + MIN((start_timestamp_ns - ?1) / ?3, ?4 - 1) * ?3  AS bucket_start_ns,
+                     LOWER(COALESCE(NULLIF(TRIM(model, char(9, 10, 13, 32)), ''), 'unknown')) AS model_key,
+                     MIN(COALESCE(NULLIF(TRIM(model, char(9, 10, 13, 32)), ''), 'unknown'))   AS model,
+                     COALESCE(SUM(COALESCE((",
                 billed_input_col!(),
                 "), 0) + COALESCE(output_tokens, 0)), 0) AS total_tokens
-             FROM genai_events
-             WHERE event_type = 'llm_call'
-               AND start_timestamp_ns BETWEEN ?1 AND ?2
-             GROUP BY bucket_idx, COALESCE(model, 'unknown') COLLATE NOCASE
-             ORDER BY bucket_idx ASC"
+                  FROM genai_events
+                  WHERE event_type = 'llm_call'
+                    AND start_timestamp_ns BETWEEN ?1 AND ?2
+                  GROUP BY bucket_idx, LOWER(COALESCE(NULLIF(TRIM(model, char(9, 10, 13, 32)), ''), 'unknown'))
+                 ),
+                 canonical AS (
+                 SELECT
+                     model_key,
+                     CASE
+                         WHEN model_key = 'unknown' THEN 'unknown'
+                         ELSE MIN(model)
+                     END AS canonical_model
+                  FROM bucketed
+                  GROUP BY model_key
+                 )
+                 SELECT b.bucket_idx, b.bucket_start_ns, c.canonical_model AS model, b.total_tokens
+                 FROM bucketed b
+                 JOIN canonical c ON b.model_key = c.model_key
+                 ORDER BY b.bucket_idx ASC, c.canonical_model ASC"
             )
         };
 
