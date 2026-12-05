@@ -297,12 +297,13 @@ print(json.dumps(r))
             (root / "model-requests.jsonl").read_bytes()
         )
         if a.boundary == "shell":
-            from native_boundaries import verify_native_attachment, verify_replacement_failure
+            from native_boundaries import verify_native_attachment, verify_replacement_failure, verify_service_loss
 
             assert b"REVIEWED_SAFE_BODY" in data and b"SYNTHETIC_RAW_SECRET" not in data
             model = (root / "model-requests.jsonl").read_bytes()
             assert b"REVIEWED_SAFE_BODY" in model and b"SYNTHETIC_RAW_SECRET" not in model
             verify_replacement_failure(root, ports[0], payload)
+            verify_service_loss(root, ports[0], payload)
             verify_native_attachment(root, ports[0], payload)
             (a.output / "results.json").write_text(json.dumps({"passed": True}))
             raise SystemExit(0)
