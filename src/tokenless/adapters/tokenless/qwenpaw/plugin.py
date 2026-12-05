@@ -251,7 +251,11 @@ class TokenlessMiddleware(MiddlewareBase):
                 attribution=Attribution(AGENT_ID, agent.state.session_id),
             )
         )
-        agent.state.middle_context[STATE_KEY] = {
+        middle_context = getattr(agent.state, "middle_context", None)
+        if middle_context is None:
+            middle_context = {}
+            agent.state.middle_context = middle_context
+        middle_context[STATE_KEY] = {
             "visible_markers": sorted(transformed.visible_markers),
             "agent_id": AGENT_ID,
             "data_dir": self.data_dir,
@@ -450,7 +454,8 @@ async def tokenless_retrieve(hash_or_marker: str) -> ToolChunk:
     from qwenpaw.config.context import get_current_agent_state
 
     state = get_current_agent_state()
-    saved = getattr(state, "middle_context", {}).get(STATE_KEY) if state else None
+    middle_context = getattr(state, "middle_context", None) if state else None
+    saved = middle_context.get(STATE_KEY) if middle_context is not None else None
     if not saved:
         return ToolChunk(
             content=[TextBlock(text="Tokenless has no marker state for this session")],

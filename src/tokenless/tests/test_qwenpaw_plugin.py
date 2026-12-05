@@ -918,6 +918,29 @@ class PluginTest(unittest.IsolatedAsyncioTestCase):
         chunk = await plugin.tokenless_retrieve("zzz")
         self.assertEqual(chunk.state, _ResultState.ERROR)
 
+        _CURRENT_STATE[0] = _State(session_id="session-3", middle_context=None)
+        chunk = await plugin.tokenless_retrieve("zzz")
+        self.assertEqual(chunk.state, _ResultState.ERROR)
+
+    async def test_on_model_call_initializes_none_middle_context(self) -> None:
+        async def before_model(_request):
+            return types.SimpleNamespace(visible_markers=frozenset({"m1"}), tools=[])
+
+        self.sdk.before_model = before_model
+        agent = _Agent(name="agent-1", state=_State(session_id="session-none", middle_context=None))
+
+        async def next_handler(**kwargs):
+            return kwargs
+
+        result = await self.middleware.on_model_call(
+            agent,
+            {"tools": [], "messages": []},
+            next_handler,
+        )
+        self.assertIsInstance(agent.state.middle_context, dict)
+        self.assertEqual(agent.state.middle_context[plugin.STATE_KEY]["visible_markers"], ["m1"])
+        self.assertEqual(len(result["tools"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
