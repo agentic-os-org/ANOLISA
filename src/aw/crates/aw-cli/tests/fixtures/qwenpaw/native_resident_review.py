@@ -7,6 +7,63 @@ from aw_resident_test import aw_resident
 
 
 class ReviewResidentTests(NativeFixture):
+    async def test_attachment_faults_stay_local_and_preserve_later_replies(self):
+        from unittest.mock import AsyncMock, Mock
+        with patch.object(sys, "path", [str(ROOT / "sdk/python/src"), *sys.path]):
+            from aw_resident_test import after_resident
+
+        for stage in ("register_invocation", "finish_invocation", "callback", "malformed", "capacity", "strict"):
+            with self.subTest(fault=stage):
+                fault = stage
+                executed = []
+                async def tool(call):
+                    executed.append(call.id)
+                    yield response("fixture body")
+
+                async def rpc(command):
+                    if command["method"] == fault:
+                        raise RuntimeError("private fixture error")
+                    return {"invocations_per_binding": 0 if fault == "capacity" else 8}
+
+                async def invoke(hook, payload):
+                    if fault == "callback":
+                        raise RuntimeError("private fixture error")
+                    return 0, b"invalid" if fault == "malformed" else b"", b""
+
+                hook = {"event": "tool.after", "step": "replace", "replace_result": True,
+                        "on_error": "withhold_result" if fault == "strict" else "report",
+                        "step_tools": ["tool"], "budget_ms": 1000}
+                watch = Mock(validate=AsyncMock(), policy_revision="revision")
+                task = Mock(routes={"hooks": [hook], "policy_revision": "revision"},
+                            binding={"instance_id": "fixture"}, call=rpc, invoke_native=invoke,
+                            watch_scope=AsyncMock(return_value=watch))
+                admission = Mock(task=task, prepare_attached=AsyncMock(), close=AsyncMock())
+                plugin = Mock(input_enabled=False, attach_timeout_ms=1000)
+                plugin.instance.capabilities = {"events": {"tool.after": ["replace_result"]}}
+                mw = after_resident.DeferredResident(
+                    {"deferred_plugin": plugin, "hooks": []}, PLUGIN.AwToolMiddleware, None
+                )
+                mw, agent, coordinator = self.setup_agent(tool, middleware=mw)
+                try:
+                    with patch.object(after_resident, "Admission", return_value=admission), patch.object(
+                        aw_resident, "cleanup_failed", True
+                    ):
+                        value = "x" * 1048576 if fault == "strict" else 1
+                        result = await self.request(mw, agent, [self.call(value=value)])
+                        self.assertNotIn("private fixture error", str(result))
+                        if fault in ("register_invocation", "callback", "malformed", "capacity", "strict"):
+                            self.assertNotIn("fixture body", str(result))
+                            self.assertNotEqual(result[-1].state.value, "success")
+                        self.assertEqual(executed, [] if fault in ("capacity", "strict") else ["native"])
+                        self.assertTrue(mw.request_released)
+                        self.assertFalse(mw.failed)
+                        fault = "healthy"
+                        later = await self.request(mw, agent, [self.call("later")])
+                        self.assertEqual(later[-1].state.value, "success")
+                        self.assertEqual(executed[-1], "later")
+                finally:
+                    await coordinator.shutdown()
+
     async def test_large_input_cannot_bypass_strict_result_policy(self):
         executed = []
         async def tool(call):

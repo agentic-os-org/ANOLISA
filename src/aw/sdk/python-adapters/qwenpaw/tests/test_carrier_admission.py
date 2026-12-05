@@ -15,7 +15,7 @@ from aw_sdk_qwenpaw._carrier_admission import SessionAdmissions
 
 class AdmissionTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.instance = SimpleNamespace(connection=object(), target="app")
+        self.instance = SimpleNamespace(connection=object(), target="app", _releases={})
         self.path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "sessions"
         self.admissions = SessionAdmissions(
             self.instance, SimpleNamespace(resolver=SessionSlotResolver(self.path))

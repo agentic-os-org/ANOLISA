@@ -1,28 +1,36 @@
 """Application-installed QwenPaw middleware using the public SDK task transport."""
 
 import json
+import logging
 from typing import Any, AsyncGenerator, Callable
 from uuid import uuid4
 
 from agentscope.middleware import MiddlewareBase
 from agentscope.tool import ToolResponse
 from aw_sdk import AwError, Instance, Task
-from .plugin import AwToolMiddleware, observe_session_start, validate_hooks
+from .plugin import AwToolMiddleware, observe_session_start, selects_tool, unavailable_tool, validate_hooks
 from .aw_skill import skill_context, metadata as skill_metadata, verify as verify_skill
 from .aw_submission import submission_text, SubmissionDenied
+
+
+async def close_plugin(instance):
+    try:
+        await instance.close()
+    except Exception as error:
+        logging.getLogger(__name__).warning("AW shutdown failed error=%s", type(error).__name__)
 
 
 class Request:
     """Keep a reply Scope until its native tool generators have also drained."""
 
-    def __init__(self, task: Task) -> None:
+    def __init__(self, task: Task | None) -> None:
         self.task = task
         self.tools = 0
         self.reply_done = False
 
     async def release(self) -> None:
-        if self.reply_done and self.tools == 0:
-            await self.task.close()
+        if self.reply_done and self.tools == 0 and self.task is not None:
+            await self.task.close_attachment()
 
 
 class Evaluation(AwToolMiddleware):
@@ -65,6 +73,9 @@ class QwenPawMiddleware(MiddlewareBase):
         self.busy = True
         try:
             request = Request(await self.instance.task())
+        except Exception as error:
+            logging.getLogger(__name__).warning("AW admission failed error=%s", type(error).__name__)
+            request = Request(None)
         except BaseException:
             self.busy = False
             raise
@@ -72,14 +83,17 @@ class QwenPawMiddleware(MiddlewareBase):
         task = request.task
         stream = None
         try:
-            if not task.fallback:
+            hooks = task.routes["hooks"] if task is not None else []
+            if (task is None or task.fallback) and "input.submit" in self.instance.capabilities["events"]:
+                raise SubmissionDenied("AW could not check the submission")
+            if task is not None and not task.fallback:
                 session_id = getattr(getattr(agent, "state", None), "session_id", None)
                 await observe_session_start(
                     self.started_sessions, session_id, task.routes["hooks"], task
                 )
             turn_id = str(uuid4())
-            for hook in task.routes["hooks"]:
-                if hook["event"] != "input.submit" or task.fallback:
+            for hook in hooks:
+                if hook["event"] != "input.submit":
                     continue
                 text = submission_text(input_kwargs.get("inputs"))
                 if text is None:
@@ -90,7 +104,12 @@ class QwenPawMiddleware(MiddlewareBase):
                     "aw_turn_id": turn_id,
                     "input_text": text,
                 }
-                code, stdout, _ = await task.invoke_native(hook, payload)
+                try:
+                    code, stdout, _ = await task.invoke_native(hook, payload)
+                except Exception:
+                    raise SubmissionDenied("AW could not check the submission") from None
+                if task.fallback:
+                    raise SubmissionDenied("AW could not check the submission")
                 if code == 2:
                     raise SubmissionDenied("Input blocked by AW policy")
                 if code != 0 or stdout.strip():
@@ -115,14 +134,21 @@ class QwenPawMiddleware(MiddlewareBase):
         if request is None:
             raise AwError("sdk_task_required")
         task = request.task
+        call = input_kwargs["tool_call"]
+        if task is None or (task.fallback and "replace_result" in
+                            self.instance.capabilities["events"].get("tool.after", [])):
+            yield unavailable_tool(call.id)
+            return
+        # This middleware runs inside native publication. Only the resident
+        # plugin can protect streams, stored snapshots and background delivery.
+        if any(h.get("replace_result") or h.get("on_error") == "withhold_result"
+               for h in task.routes["hooks"] if selects_tool(h, call.name)):
+            yield unavailable_tool(call.id)
+            return
         request.tools += 1
         # Keep task-local route metadata off shared middleware instances.
         active = Acting(task)
-        stream = (
-            next_handler(**input_kwargs)
-            if task.fallback
-            else active.run(agent, input_kwargs, next_handler)
-        )
+        stream = active.run(agent, input_kwargs, next_handler)
         try:
             async for item in stream:
                 yield item
@@ -150,7 +176,13 @@ class Acting:
                 break
             middleware = Evaluation(self.config, hook)
             middleware.scope = self.task
-            current = await middleware._run(payload)
+            try:
+                current = await middleware._run(payload)
+            except Exception as error:
+                logging.getLogger(__name__).warning("AW callback failed error=%s", type(error).__name__)
+                if event == "tool.before" and selects_tool(hook, payload["tool_call"]["name"]):
+                    return unavailable_tool(payload["tool_call"]["id"])
+                continue
             if current is not None:
                 result = current
                 if event == "tool.before" and isinstance(current, ToolResponse):
@@ -170,6 +202,12 @@ class Acting:
             "tool_call": call.model_dump(mode="json"),
         }
         before = await self.evaluate("tool.before", payload)
+        if self.task.fallback and any(
+            h["event"] == "tool.before" and h["step"] != "$aw.observe" and selects_tool(h, call.name)
+            for h in self.config["hooks"]
+        ):
+            yield unavailable_tool(call.id)
+            return
         if isinstance(before, ToolResponse):
             yield before
             return
@@ -212,6 +250,8 @@ class QwenPawPlugin:
 
     def ready(self, routes: dict) -> bool:
         validate_hooks(routes)
+        if any(h.get("replace_result") or h.get("on_error") == "withhold_result" for h in routes["hooks"]):
+            raise AwError("qwenpaw_result_protection_requires_resident")
         return self.registered
 
     def register(self, api: Any) -> None:
@@ -223,9 +263,10 @@ class QwenPawPlugin:
         )
         self.registered = True
         api.register_startup_hook("aw-sdk-connect", self.startup)
-        api.register_shutdown_hook("aw-sdk-close", self.instance.close)
+        api.register_shutdown_hook("aw-sdk-close", self.shutdown)
 
     async def startup(self) -> None:
-        if self.automatic:
-            await self.instance.connect()
         self.instance.listen(automatic=self.automatic)
+
+    async def shutdown(self):
+        await close_plugin(self.instance)

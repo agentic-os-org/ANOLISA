@@ -53,8 +53,9 @@ chunk to the native Agent, which produces tool output events before consuming th
 terminal result. Ordinary text is preserved; sensitive text uses the replacement.
 Failed checks and cancellation do not publish unverified content. Tools without
 withholding keep native streaming; background output retains the callback boundary above.
-Native Hook or lifecycle failures fence the Agent even when AW steps use `report`;
-restart the failed Agent after correcting the cause. Cleanup timeout or uncertain finish/release acknowledgement fences
+For public side attachment, see [Python SDK recovery](../deployment/python-sdk.md).
+For managed launches, native Hook or lifecycle failures fence the Agent even when AW steps use `report`.
+Restart the failed Agent after correcting the cause. Cleanup timeout or uncertain finish/release acknowledgement fences
 new requests process-wide and requires a worker restart. Credentials remain owned
 until native work is confirmed drained. Shutdown shares one ten-second budget
 with nested cleanup, including cancellation. Event budgets must be
