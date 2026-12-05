@@ -331,3 +331,43 @@ class TestTextAttachmentRouting:
 
         assert not mock_httpx.post.called
         assert mock_popen.called
+
+
+class TestHttpRequestErrorDiagnostics:
+    """Non-timeout httpx.RequestError must record diagnostics without KeyError."""
+
+    def test_request_error_formats_read_s_and_sets_agent_error(self, tmp_path):
+        import json
+        import httpx
+        from ce_runner import agent as agent_mod
+
+        cfg = tmp_path / "openclaw.json"
+        cfg.write_text(json.dumps({"gateway": {"port": 18789, "auth": {"token": "tok"}}}), encoding="utf-8")
+        img = tmp_path / "shot.png"
+        img.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+        class FailingClient:
+            def __init__(self, *_a, **_kw):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def stream(self, *_a, **_kw):
+                raise httpx.ConnectError("connection refused")
+
+        with patch.object(agent_mod, "OPENCLAW_CONFIG", str(cfg)), \
+             patch.object(agent_mod.httpx, "Client", FailingClient):
+            out = agent_mod._run_first_turn_via_api(
+                "describe image", [str(img)], [], timeout=10,
+                agent_id=None, task_dir=str(tmp_path),
+            )
+
+        assert out == ""
+        err = agent_mod.last_agent_error()
+        assert "http_error:" in err
+        assert "ConnectError" in err
+        assert "read_s=" in err
