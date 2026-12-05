@@ -26,9 +26,10 @@ RTK 能否迁移到 PostTool —— 原始命令原样执行，由 hook 在结�
 从而让任何宿主都不再需要识别包装形态？
 
 **结论：不能作为替代方案。** Post-tool 过滤在无法替换实时工具输出的宿主上会损失全部 RTK 收益，
-只能覆盖 RTK 当前重写命令的大约四分之一，在不知道命令请求了什么的情况下做固定策略过滤，
-不记录任何统计，并且在其能覆盖的族上与原生 PostTool Pipeline 重复。因此改为采用下文的包装形态契约；
-"审批后再重写"是唯一在结构上完整的方案，单独跟踪。
+在宿主声明完整 PostTool 替换能力时、Tokenless 当前真正重写的 21 条命令中只有 9 条存在 pipe 过滤器，在不知道命令请求了什么的情况下做固定策略过滤，
+自身不记录任何统计 —— Core 可以为事后过滤器记账，但只能记成一次普通的输出压缩，
+永远记不出 RTK 今天写入的那对"重写前命令 / 重写后命令" —— 并且在其能覆盖的族上与原生 PostTool Pipeline 重复。
+因此改为采用下文的包装形态契约；"审批后再重写"是唯一在结构上完整的方案，单独跟踪。
 
 ## RTK 当前的接入方式
 
@@ -40,12 +41,39 @@ RTK 能否迁移到 PostTool —— 原始命令原样执行，由 hook 在结�
    重写时 Core 替换工具参数，所以包装形态既是 shell 实际执行的内容，也是后续分类器看到的内容。
 2. **PostTool 掌握输出，且 RTK 输出绕过它。** Adapter 按 Tool Call 记录
    `output_optimization: "rtk"`（`mark_rtk_optimized`），PostTool hook 消费该标记
-   （`consume_output_optimization`），因此 RTK 产出的结果不会被二次压缩。
-3. **构建与测试命令已经保留给 PostTool。** `keeps_command_native` 对 cargo
-   build/check/clippy/install/test、pytest、npm 与 pnpm 的 test/build/jest、npx jest、
-   go build/test/vet 以及 make 直接返回 passthrough，这些输出由原生 `BuildLogCompressor`
-   而不是 RTK 负责。同一个判定还会让 `find`、`grep`、`rg`、`head` 与 `tail` 保持原生
-   （`entry/native_output.rs`），这些输出已由 PostTool Pipeline 负责。
+   （`consume_output_optimization`）—— 二者位于
+   `adapters/tokenless/common/hooks/hook_utils.py:463,469`，由
+   `hook_runtime.py:105,126` 接线 —— 因此 RTK 产出的结果不会被二次压缩。
+3. **原生归属是按领域、按宿主决定的，不是一张固定清单。**
+   PreTool 在询问 RTK 之前先调用 `keeps_command_native_for_tool`
+   （`entry.rs:418`，定义在 `:536`）：它把每个 shell segment 归类到某个
+   `CommandDomain`（`entry.rs:837`，分类函数在 `:847`）——
+   `SourcePreview`（`head`、`tail`）、`Search`（`grep`、`rg`、`find`）、
+   `BuildTest`（`cargo build|check|clippy|install|test`、`pytest`、
+   `python -m pytest`、`npm|pnpm` 的 build/test/jest 脚本、`npx|pnpx jest`、
+   `jest`、`go build|test|vet`、`make|gmake`）、`Vcs`（`git`、`diff`、`gt`、
+   `yadm`）、`Lint`（`eslint`、`biome`、`ruff`、`pylint`、`mypy`、
+   `golangci-lint`、`tsc`、`prettier`、`black`、`rubocop`、`phpstan`、
+   `sqlfluff`、`oxlint`）、`CloudNet`（`gh`、`glab`、`docker`、`kubectl`、`oc`、
+   `aws`、`curl`、`wget`、`psql`、`helm`、`terraform`）以及 `Other` ——
+   当宿主与该领域的灰度模式都认为原生 Pipeline 能服务它时，就保持原生。
+   决定结果有三个输入：
+
+   - 宿主声明的 `post_tool_replacement` 能力
+     （`PostToolReplacementCapability`：`full_retrievable`、`lossless_only`、
+     `none`；Protocol 默认值是 `full_retrievable`，
+     见 `tokenless-protocol/src/lib.rs:267`）；
+   - 来自 `~/.tokenless/config.json` 的按领域 `RtkRolloutConfig`
+     （`tokenless-stats/src/config.rs:62`）：每个领域取 `pretool_rtk` 或
+     `posttool_native`，出厂默认为 `search` 与 `build_test` → `posttool_native`，
+     `vcs`、`lint`、`cloud_net` → `pretool_rtk`；
+   - 运维配置的命令排除清单，它的优先级最高。
+
+   声明 `none` 的宿主一条命令都不会被保留为原生：既然没有实时替换能力，
+   事后的节省无处落地，因此凡是 RTK 能服务的命令都会被重写。
+   `SourcePreview` 在两种"可替换"能力下都保持原生，因为 RTK 的
+   `--max-lines` 智能截断会丢掉命令本来要求的那个窗口内的行。
+   附录表 2b 用同一组探测命令测量了三种能力级别。
 
 ## 路线 A —— 把 RTK 迁到 PostTool（`rtk pipe`）
 
@@ -57,29 +85,62 @@ RTK 确实提供事后模式：`rtk pipe [-f <filter>]` 读取 stdin，应用一
 PreTool 重写只需要一种能力 —— 替换参数 —— 所有带 `rewrite` hook 的宿主都具备。
 PostTool 压缩则要求宿主能替换模型可见的结果：
 
-| 宿主 | Post-tool 实时替换 | 机制 |
-|------|-------------------|------|
-| Cosh-NG | 支持 | `hookSpecificOutput.updatedToolResponse` |
-| Claude Code ≥ 2.1.121 | 支持 | `hookSpecificOutput.updatedToolOutput` |
-| Claude Code < 2.1.121 | 不支持 | 版本门禁 fail-open，压缩关闭 |
-| Qoder CLI | 支持 | `updatedToolOutput`（字符串槽位） |
-| OpenCode | 支持 | Adapter 映射到 `tool.execute.after` |
-| Hermes | 支持 | `transform_tool_result` |
-| QwenPaw | 支持 | 插件声明 `replace_output` |
+宿主在 PreTool 请求里向 Core 声明的能力（`capabilities.post_tool_replacement`）
+正是上面那个判定所消费的输入，因此本表按这一口径描述。
+`full_retrievable` / `lossless_only` 表示取值取决于该 Session 是否有可用的恢复入口。
+
+| 宿主 | 声明的 `post_tool_replacement` | 机制 |
+|------|-------------------------------|------|
+| Cosh-NG | `full_retrievable` / `lossless_only`；无法探测到运行时时为 `none` | `hookSpecificOutput.updatedToolResponse`（`cosh-ng/hook_adapter.py:64`） |
+| Claude Code ≥ 2.1.121 | `full_retrievable` / `lossless_only` | `hookSpecificOutput.updatedToolOutput`；门禁见 `claude-code/hook_adapter.py:27,85,93` |
+| Claude Code < 2.1.121 | `none` | 版本门禁 fail-closed，压缩关闭 |
+| Qoder CLI | `full_retrievable` / `lossless_only` | `updatedToolOutput` 字符串槽位（`qoder/hook_adapter.py:28,74`） |
+| OpenCode | `full_retrievable` / `lossless_only` | Adapter 映射到 `tool.execute.after`（`opencode/hook_adapter.py:25`） |
+| QwenWork | `full_retrievable` / `lossless_only` | 对主要 shell 流使用 `updatedToolOutput`；多模态结果不可替换（`qwenwork/hook_adapter.py:229,412`） |
+| Hermes | 未声明该字段 —— 走 Protocol 默认 `full_retrievable` | `transform_tool_result`（`hermes/__init__.py:132`） |
+| QwenPaw | 未声明该字段 —— 走 Protocol 默认 `full_retrievable` | 插件声明 `replace_output`（`qwenpaw/plugin.py:133,399`） |
 | DSH | 部分支持 | `tools/post-execute`，仅一种可替换内容形态 |
-| Codex | **不支持** | `PostToolUse` 拒绝抑制与替换输出 |
-| OpenClaw | **不支持** | `tool_result_persist` 只改写持久化 transcript |
-| Qwen Code | **不支持** | 共享 hook 走 `additionalContext`-only 分支 |
+| OpenClaw | `full_retrievable` / `lossless_only`；PostTool 未生效时为 `none` | `registerAgentToolResultMiddleware`（`openclaw/index.ts:605,656,744`） |
+| Codex | **`none`** | `PostToolUse` 拒绝抑制与替换输出（`codex/hook_adapter.py:26`） |
+| Copilot Shell | **`none`** | 共享 hook，无可替换槽位（`copilot-shell/hook_adapter.py:25`） |
+| Qwen Code | **`none`** | 共享 hook，无可替换槽位（`qwencode/hook_adapter.py:25`） |
+| 未识别宿主（`unknown`） | **`none`** | 共享 hook 兜底（`unknown/hook_adapter.py:25`） |
+
 
 Codex 明确写出了这一约束（`adapters/tokenless/codex/README.md`）：其 PostToolUse 不能抑制或替换输出，
 追加式注入会让原结果留在原地并放大 prompt —— 所以该 adapter 只提供 `rewrite` 加追加式
-`response-diagnostics`。OpenClaw 的 persist hook 改写的是它自己存储的内容，而不是模型本轮已经收到的结果
-（[响应压缩](../response-compression.md) 路径 1）。Qwen Code 走共享 hook，其能力分支把只支持
-`additionalContext` 的宿主置为 `can_replace = False`
-（`adapters/tokenless/common/hooks/compress_response_hook.py`）。
+`response-diagnostics`。Copilot Shell、Qwen Code 与通用兜底 `unknown` 都走共享 post-tool hook，
+各自声明 `can_replace = False` 并给出一致的 `post_tool_replacement` = `none`
+（`adapters/tokenless/qwencode/hook_adapter.py:25,99`、
+`copilot-shell/hook_adapter.py:25,95`、`unknown/hook_adapter.py:25,95`）；
+共享入口 `common/hooks/compress_response_hook.py` 现在只是
+`hook_entry.py` / `hook_runtime.py` 之上的兼容壳，
+读取各宿主声明的位置在 `hook_runtime.py:77–89`。
 
-在这些宿主上，post-tool RTK 省下的 token 恰好为零，而 pre-tool 重写仍然有效。
-所以路线 A 不是迁移，而是按宿主逐个丢功能。
+OpenClaw 属于"有条件支持"而不是"不支持"；本文早前的版本把它写成只改 transcript，
+adapter 此后已经发生变化：它不再注册 `tool_result_persist`，而是注册
+`api.registerAgentToolResultMiddleware`（`adapters/tokenless/openclaw/index.ts:656`），
+并返回替换后的结果（`:744`），由宿主放进同一轮模型请求
+（[响应压缩](../response-compression.md) 路径 1）；它声明的能力也由自身状态推导：
+PostTool 未生效时为 `none`，否则在具备恢复工具的 Session 上是 `full_retrievable`、
+其余是 `lossless_only`（`:605`）。要让声明不是 `none`，三个条件必须同时成立：
+OpenClaw 2026.6.6 或更新版本提供该 middleware API、插件的 PostTool 处于开启状态、
+且结果内容是单个 Text Block —— 结构化、Media 与多 Block 结果原样透传。
+API 缺失或注册抛错时，Adapter 会告警并关闭 PostTool，PreTool 继续重写
+（`:392`、`:400`、`:757`）。不含上游提交 `2f620b970a04` 的宿主还会在回调执行前
+把文本裁剪到 100 000 个 UTF-16 Code Unit，因此在这种宿主上事后过滤只能压缩幸存者。
+
+所以"post-tool RTK 省下的 token 恰好为零、而 pre-tool 重写仍然有效"的宿主是：
+Codex、Copilot Shell、Qwen Code、`unknown` 兜底，以及任何未满足版本或注册条件的
+OpenClaw 与 Claude Code 安装。路线 A 仍然不是迁移，而是按宿主逐个丢功能；
+在 OpenClaw 上是按安装逐个丢功能。
+
+Core 的行为已经与此一致，而且这一点是可测量的、不需要靠论证：
+用声明 `none` 的宿主去分类那 37 条探测命令时，PreTool 一条都不保留为原生，
+RTK 能服务的 34 条全部重写；声明 `lossless_only` 时只保留源码预览与搜索领域为原生
+（37 条中的 5 条），重写 29 条；声明默认的 `full_retrievable` 时保留 13 条原生、
+重写 21 条（附录表 2b）。宿主的 post-tool 能力越弱，
+执行路径就越是唯一可行的通道 —— 这正是"把它拿掉"不可能是一次迁移的原因。
 
 ### A2. `rtk pipe` 只覆盖 `rtk rewrite` 的一小部分
 
@@ -91,12 +152,36 @@ cargo-test、pytest、go-test、go-build、ctest、tsc、vitest、grep/rg、find
 git-log、git-diff、git-status、log、mypy、ruff-check、ruff-format、sqlfluff-lint、
 prettier、phpunit、pest/paratest/php-test、ecs、phpstan、pint。
 
-对 `rtk rewrite` 的 37 条命令探测（见附录）中有 32 条存在 RTK 等价形态。
-这 32 条里只有 12 条能被现有 pipe 过滤器事后服务，其中 3 条还是 PreTool 已经保留给原生
-Pipeline 的构建/测试命令 —— 也就是说只有 9 条、约 28% 的重写面能在路线 A 下存活。
-其余 23 条（72%）会失去全部 RTK 收益，其中包含探测中输出最大的命令：
-`ps aux`（原始 105 638 B，经 `rtk ps aux` 后 2 616 B）没有过滤器，
-`ls`、`tree`、`wc`、`git branch`、`docker`、`kubectl`、`curl`、`gh`、`jest`、`read` 同样没有。
+standalone 探测面不等于 Tokenless 的实际重写面，而这个差别正是路线结论的关键。
+`rtk rewrite` 回答的是"RTK 有没有这条命令的代理"；Tokenless 回答的是"这条命令到底有没有走到 RTK"，
+因为 `keeps_command_native_for_tool` 先执行（`entry.rs:418`、`:536`）：
+只要宿主声明的 `post_tool_replacement` 能力与该领域的 `RtkRolloutConfig` 模式
+认为原生 Pipeline 能服务它，这个 segment 就保持原生（见上文事实 3）。
+按出厂默认 —— `search` 与 `build_test` 为 `posttool_native`，
+`vcs`、`lint`、`cloud_net` 为 `pretool_rtk` —— 这意味着
+`grep`、`rg`、`find`、`head`、`tail` 以及各类构建/测试执行器根本走不到 RTK。
+附录表 2 对每一条探测命令都同时公布这两个答案，表 2b 还给出三种能力级别下的同一组探测，
+因此两个分母都不需要被相信，只需要被核对。
+
+
+本 head 上的实测结果（能力取默认的 `full_retrievable`，未设置任何灰度或排除覆盖）：
+standalone `rtk rewrite` 对 37 条命令中的 34 条给出等价形态，
+3 条没有（`env`、`npm test`、`pnpm test`）。Tokenless PreTool 重写 **37 条中的 21 条（57 %）**，
+其余 16 条 passthrough —— 其中 13 条是原生判定接管了命令，即使 standalone RTK 本来会重写它
+（`grep`、`rg`、`find`、`head`、`tail`、`npx jest`、`pytest`、`cargo build`、`cargo test`、
+`cargo clippy`、`go test`、`go build`、`make`），另外 3 条是 RTK 根本没有等价形态。
+在 Tokenless 真正重写的 21 条里，**9 条（43 %）存在 pipe 过滤器**、可以事后服务 ——
+`git log`、两种写法的 `git diff`、`git status`、`tsc`、`mypy`、`ruff check`、`prettier`、`vitest` ——
+**12 条（57 %）没有过滤器**，在路线 A 下会失去全部 RTK 收益。其中包含探测中输出最大的命令：
+`ps aux`（原始 100 800 B，经 `tokenless rtk ps aux` 后 2 612 B）没有过滤器，
+`ls`、`tree`、`wc`、`git branch`、`git show`、`docker`、`kubectl`、`curl`、`gh`、`jq`、`read` 同样没有。
+
+早前 head 公布的 28 % / 72 % 描述的是 standalone 探测面：它的 32 条 `rtk rewrite` 命中里有 12 条
+存在 pipe 过滤器，其中 3 条是被保留给原生 Pipeline 的构建/测试命令，于是得到"9 条、约 28 %"。
+那个分母是 Tokenless 从不暴露的面 —— 它计入的 3 条构建/测试命令在这里根本走不到 RTK，
+而原生判定真正保留的族（`grep`、`find`、`head`、`tail`、`pytest`、`cargo`、`go`、`make`、`jest`）
+又完全不在被重写集合里。现在两个分母在附录表 2 中并列公布，
+本文引用的每一个百分比都按 Tokenless 那一列计算。
 
 ### A3. pipe 过滤器不感知命令请求，部分还要求 RTK 自己插桩过的输入
 
@@ -106,32 +191,54 @@ Pipeline 的构建/测试命令 —— 也就是说只有 9 条、约 28% 的重
   `--pretty=format:%h %s (%ar) <%an>%n%b%n---END---`。`git_log_wrapper` 调用
   `filter_log_output(input, 50, false, false)` —— `user_format = false` ——
   于是过滤器按只有 RTK 自有格式才会产生的 `---END---` 标记切分。原生 `git log`
-  输出没有该标记，整段日志被塌缩成一个 commit 块。对 `git log -20` 实测：
-  执行模式返回全部 20 个 commit、5 952 B（比原始小 72%）；pipe 模式只返回 1 个 commit
-  外加 `[+319 lines omitted]`、208 B。这 99% 的"节省"是被丢掉的答案，不是压缩。
+  输出没有该标记，整段日志被塌缩成一个 commit 块。在本源码树上对 `git log -20` 实测：
+  执行模式返回全部 20 个 commit、6 103 B（比原始的 31 924 B 小 81 %）；pipe 模式只返回 1 个 commit
+  外加 `[+96 lines omitted]`、248 B。这 99 % 的"节省"是被丢掉的答案，不是压缩。
 - `git status`：执行路径运行 `git status --porcelain -b`，而 `format_status_output`
   解析的是 porcelain 格式（`## branch` 头、XY 状态码）。用原生人类可读输出喂同一个过滤器，
-  结果基本原样返回：原始 286 B，经 `rtk pipe -f git-status` 后 283 B，而 `rtk git status` 是 101 B。
+  结果基本原样返回：原始 162 B，经 `tokenless rtk pipe -f git-status` 后 160 B，
+  而 `tokenless rtk git status` 是 111 B。
 - `git diff`：`compact_diff(input, 200)` 使用固定上限，完全不考虑 `-U`、`--stat`、
   pathspec，也不考虑模型请求了多少 diff。
 
 因此事后过滤可能比执行路径更有损，同时看起来更高效，而且这种损失对宿主不可见：
 原生 Pipeline 至少会写 Stash 条目并留下 Retrieve Marker，`rtk pipe` 什么都不留。
 
-### A4. pipe 模式不记录任何统计
+### A4. standalone pipe 路径不记录任何统计
 
 tokenless 的统计集成是打在 RTK 执行跟踪上的补丁：
 `third_party/patches/rtk-tokenless-stats.patch` 在 `impl TimedExecution` 内插入
 `record_to_tokenless_stats(original_cmd, rtk_cmd, input, output)`。
 而 `Commands::Pipe` 直接调用 `pipe_cmd::run`，从不构造 `TimedExecution`，
 `pipe_cmd.rs` 中也没有任何跟踪调用。用打过补丁的 v0.49.0 构建、在
-`TOKENLESS_STATS_ENABLED=1` 下实测：`rtk grep -rn 'fn ' crates` 会写入一行 `stats`
-记录（`operation = rewrite-command`，带 agent、session、tool-use 归属以及压缩前后的字符数与 token 数）；
-同样的输出经 `rtk pipe -f grep` 处理时，连 stats 数据库都不会创建。
+`TOKENLESS_STATS_ENABLED=1` 与独立 `TOKENLESS_DATA_DIR` 下实测：
+`tokenless rtk grep -n 'fn ' <file>` 会写入一行 `stats` 记录
+（`operation = rewrite-command`，带 agent、session、tool-use 归属以及压缩前后的字符数与 token 数 ——
+10 387 → 1 554 字符、2 597 → 389 token）；同样的内容经 `tokenless rtk pipe -f grep` 处理时，
+连 stats 数据库都不会创建。
 
-所以在路线 A 下，除非 PostTool 自己重新推导，否则 RTK 收益会同时从 `rtk gain` 和
-`tokenless stats` 中消失 —— 而 PostTool 推导不出来：它只看得到原始命令和至多一个过滤器名，
-今天统计所依赖的 `original_cmd`/`rtk_cmd` 这一对数据没有来源。
+这里其实是两个不同的记账问题，本文早前把它们合并成了一个过于悲观的答案。
+
+*standalone pipe 路径什么都不记。* 这就是上面的实测结果，
+意味着路线 A 下 `rtk gain` 与 `rewrite-command` 记录都会变空。
+
+*Core 的 PostTool 路径本来就会为自己压缩的内容记账。*
+`PostToolRequest` 携带归属信息、模型可见内容，以及宿主能拿到时的命令行
+（`tokenless-protocol/src/lib.rs:122,417`）；`record_entry_stats` 会测量输入与输出，
+并为每次真正应用的压缩写入一行带归属的记录（`tokenless-runtime/src/lib.rs:1036`）。
+本 head 上的实测：把原生 `git diff -U20 HEAD~3 HEAD -- crates` 结果（27 741 B）送进 `post_tool`，
+返回 `disposition: applied`、`content_type: diff`、`applied_operations: ["diff_reduction"]`，
+并写入一行 `compress-response`，其中带有 agent、session、tool-use 标识与压缩前后的字符数和 token 数
+（附录表 3）。
+
+事后 RTK 过滤器无法复现的是*重写*语义：没有 RTK 命令被执行，
+因此不存在可记录的 `original_cmd`/`rtk_cmd` 这一对数据。
+未来的过滤器会由 Core 记成一行普通的 `compress-response` ——
+过滤器名进 applied-operations 元数据、压缩前后体积由测量得到 ——
+这既不需要 RTK 的跟踪，也不需要新的管道，但它表达的是"输出被过滤"，不是"命令被重写"。
+这部分收益会出现在 `tokenless stats` 中，并且仍然不会出现在 `rtk gain` 中。
+所以路线 A 的记账代价是口径与归属方的变化，而不是测量能力的消失 ——
+这与本文早前的说法不是同一个结论，也不构成采纳它的理由。
 
 ### A5. 缓冲、上限与时序
 
@@ -140,21 +247,54 @@ tokenless 的统计集成是打在 RTK 执行跟踪上的补丁：
 执行路径则是在子进程输出的同时流式过滤。宿主自身也会在 hook 看到结果之前限制工具输出长度：
 tokenless 自己的 Grep 文档就区分了"收到的全部行"与"宿主截断之前的全部可能匹配"
 （[Runtime 设计](runtime-library_zh.md)），所以事后过滤只能压缩宿主限制之后剩下的部分，
-而执行路径让大输出根本不产生。最后，PostTool hook 的预算是与原生 Pipeline 共享的 8 秒，
+而执行路径让大输出根本不产生。最后，PostTool hook 的预算是与原生 Pipeline 共享的 8 秒
+（`adapters/tokenless/common/hooks/hook_runtime.py:170`），
 路线 A 会让每次 shell 调用都把其中一部分花在第二个压缩器上。
 
-### A6. 有 pipe 过滤器的地方，原生 Pipeline 已经覆盖
+### A6. 有 pipe 过滤器的地方，原生 Pipeline 已经接管了输出
 
-这 23 个 pipe 族是构建/测试日志、grep/find 列表、diff 与 linter 输出 ——
-正好是 Rust PostTool Pipeline 已在进程内实现的领域（`BuildLogCompressor`、
-`SearchResultsCompressor`、`post_tool/diff.rs`），并且带有方言状态机、Stack Trace 保护、
-可恢复的 Stash 缩减与 Retrieve Marker。对同一份输出再跑一次 `rtk pipe` 等于改写两遍，
-而 `keeps_command_native` 存在的意义就是防止这种情况。
+这是一个输出阶段的论证，不是命令阶段的论证，而这个区别很关键。
+Tokenless 真正重写的 21 条命令里，没有一条是被原生判定保留下来的：
+出厂即为 `posttool_native` 的领域 —— `Search`（`grep`、`rg`、`find`）与
+`BuildTest`（cargo/pytest/jest/go/make 各类执行器）—— 连同 `SourcePreview`
+（`head`、`tail`）根本走不到 RTK（附录表 2 中"原生保留"那些行），
+所以路线 A 也接不走它们：它们本来就原生执行，其输出本来就经过 Rust Pipeline。
+
+那 9 条确实存在 pipe 过滤器的被重写命令，落在灰度默认仍为 `pretool_rtk` 的领域，
+外加一个没有任何领域认领的命令：`git log`、两种写法的 `git diff` 与 `git status`
+属于 `Vcs`；`tsc`、`mypy`、`ruff check`、`prettier` 属于 `Lint`；
+`vitest` 落到 `Other`，而该判定从不保留 `Other` 为原生。
+在路线 A 下它们都会原生执行、事后再过滤，而这些输出正好落在 PostTool Pipeline
+已经在进程内派发的领域：`git diff` 属于 `diff`（`post_tool/content/diff.rs`，
+在 `post_tool/pipeline.rs:246` 应用），编译器与测试输出属于 `build_log` 或 `tabular`，
+搜索形态的 linter 输出属于 `search_results`（实测内容类型见附录表 3）。
+`BuildLogCompressor`、`SearchResultsCompressor` 与 diff 裁剪带有方言状态机、
+Stack Trace 保护、可恢复的 Stash 缩减与 Retrieve Marker；
+`rtk pipe` 这些都没有，也不留任何标记。两者同时运行等于把同一批字节压缩两遍 ——
+这正是原生归属判定要防止的情况，只不过它从输出这道门进来了。
+
+原生 Pipeline 是否真的*减小*某份输出取决于内容，附录表 3 逐个样本记录了 `disposition`，
+包括识别出领域但没有产出更小结果的 `no_savings`，以及没有任何领域认领内容时的
+`passthrough`。重复压缩这个论证并不依赖"原生 Pipeline 总是赢"，
+它依赖的是：同一批字节上跑了两个压缩器，而其中只有一个可恢复；
+并且在 A3 成立的地方，过滤器的输出是两者中更有损的那个。
 
 ### 路线 A 结论
 
-作为 PreTool 重写的替代方案予以否决。评估中没有任何证据支持把 RTK 移出执行路径；
-而在事后过滤确实能增加价值的那几个窄族上，原生 Pipeline 已经做得更好，而且是可恢复的。
+作为 PreTool 重写的**整体**替代方案予以否决。评估中没有任何证据支持把 RTK
+从所有命令的执行路径上移走；而在事后过滤确实能增加价值的那几个窄族上，
+原生 Pipeline 已经做得更好，而且是可恢复的。
+
+"整体否决"不等于"处处否决"，而且本组件现在已经交付了它的渐进形式：
+`RtkRolloutConfig`（`tokenless-stats/src/config.rs:62`）允许运维把某个领域
+从 `pretool_rtk` 逐个切到 `posttool_native`，而 `keeps_command_native_for_tool`
+只在宿主声明的 `post_tool_replacement` 能力允许的范围内采纳该选择
+（声明 `none` 时，无论配置怎么写，该领域都留在执行路径上）。
+这就是按领域、受能力门禁约束、且可回滚的路线 A，其中 `search` 与 `build_test`
+出厂即已切换。后续任何进一步迁移都应该走这个机制：一次一个可测量的领域，
+而不是把执行路径拿掉。本文否决的是无条件版本 ——
+一次与宿主能力无关的、把 RTK 整体迁到 PostTool 的迁移。
+
 
 ## 路线 B —— 保留重写，发布包装形态契约（已采纳）
 
@@ -242,76 +382,298 @@ receipt          := "TOKENLESS_RTK_RUN_ID=" quoted_value
 - 无法从包装形态还原模型原始文本。RTK 的重写本身就是 payload 的一部分
   （`cat README.md` → `read README.md`，`head -50 main.rs` → `read main.rs --max-lines 50`）。
   需要审计或展示"模型请求了什么"的宿主，必须在 PreTool 阶段自行记录。
-- 包装形态不是来源证明。模型或用户完全可以自己敲出同样的字符串。
-  解包用于*分类*是安全的 —— payload 就是实际会执行的内容 ——
-  但宿主绝不能仅凭命令匹配包装形态就给予信任、跳过审批或放宽白名单。
-  来源判定只能来自宿主自己的 hook 链路：它知道本次调用是否真的执行过 tokenless 的 rewrite hook。
+- 包装形态不是来源证明。模型或用户完全可以自己敲出同样的字符串，
+  因此识别出这个形态并不能说明命令从哪里来。解包是一项*分类*辅助手段 ——
+  它告诉宿主实际会执行什么 —— 而下文的规范性要求限定了宿主可以由此得出的结论。
+- 解包不等于还原命令。结果是按 segment 排列的有效命令列表，
+  它无法重新拼装回原始命令行。如果宿主的策略依赖列表没有保留的结构
+  （重定向目标、命令替换的嵌套、跨操作符的顺序），
+  就必须同时对收到的原文做分类；两种读法不一致时必须要求审批。
+
+**消费者必须满足的安全要求（规范性）。**
+
+包装形态是一种输入形状，不是凭据。任何把本契约用于风险分类、审批策略或审计的宿主，
+必须满足下面每一条要求。无法满足其中任何一条的宿主，就完全不要解包，
+并按收到的原样对命令文本做分类。
+
+1. **来源判定只能来自宿主自己的链路，绝不能来自文本。** 只有在宿主本人为本次 Tool Call
+   调用过 tokenless 的 PreTool hook、并且拿到 `action: replace_arguments` 或
+   `block_and_suggest` 加 `output_optimization: "rtk"` 时，才可以把命令当作 tokenless 包装命令。
+   在字符串里识别出这个形态 —— 无论来自模型、用户、日志、恢复的会话还是排队的命令 ——
+   都不是来源证明，也不能据此降低任何要求。
+2. **分类的对象必须就是将要执行的对象。** 宿主必须确认"被分类的文本"就是"被执行的文本"：
+   要么执行由手上字符串解包出的有效命令，要么在真正要执行的那份字符串上重新解包一次。
+   分类一种写法、执行另一种写法（重新引用、重新拼接、宿主归一化，或从事务记录里再读一遍），
+   会让结论失效。
+3. **保留整条命令的相关语义。** 每一个 segment 都要解包；每一段 `transparent_prefix`
+   都要与它后面的 segment 一起考虑（`sudo`、`docker exec`、`RUST_BACKTRACE=1` 等）；
+   操作符、顺序、重定向以及用户自己的环境赋值都要留在视野内。
+   只分类第一个 segment、丢掉前缀，或者把 `a && b` 压平成 `a`，
+   是绕过策略，不是简化。
+4. **对有效命令继续执行既有审批策略。** 解包改变的是"分类什么"，从不改变"是否需要审批"。
+   白名单、只读命令免审批、沙箱判定与确认提示，都必须按"没有包装形态时同样适用的规则与严格程度"
+   对有效命令求值。包装形态绝不能用于放宽白名单、把命令标记为只读、跳过提示或缩短评审。
+5. **未知或有歧义的形态一律 fail closed。** 任何提到契约键、但没有精确匹配 v1 文法的 segment ——
+   键缺失、多余、乱序或未知，缺少 `env` 或 `rtk` token，launcher 是相对路径或无法解析，
+   回执键对不完整，payload 为空，包装形态出现在反引号或双引号命令替换里，
+   PowerShell 锚定形态，引号不闭合 —— 都必须让整条命令保持不透明：按收到的原样分类；
+   当策略需要一个推不出来的判定时，要求审批或直接拒绝。
+   绝不要从"接近匹配"里猜一个 payload，也不要只解包匹配上的 segment、却按解包结果处理其余部分。
+6. **把包装元数据当作不透明的不可信字符串。** `TOKENLESS_*` 的值是统计归属与回执记账，
+   不是授权令牌、不是身份断言、也不是可信路径：不要去查它们，
+   不要拿它们与某个可信集合比较来做任何决定，不要展开 `TOKENLESS_DATA_DIR`
+   或把它交给任何消费路径/命令的 API，也不要把其中任何一个当作权威信息呈现给模型。
+7. **固定自己实现的版本。** 只解包已按下文 v1 一致性向量（包含拒绝向量）验证过的形态，
+   其余一律走第 5 条。v2 发布后必须显式同时处理两个版本 ——
+   "和 v1 差不多"不是一个版本。
+8. **审计原始命令，而不是 payload。** payload 是 RTK 形态的命令。
+   任何用于审计、展示或重放的记录，都必须在 PreTool 阶段从模型自己的文本采集，
+   因为包装形态无法携带它。
+
+由于宿主是在审批链路中消费本契约的，对它的修改除常规代码评审外，
+还需要组件 maintainer 与安全评审签字，并且必须在同一次改动里更新一致性向量。
+
+**一致性覆盖。** 下面的向量是可执行的，不是示意。
+`crates/tokenless-runtime/src/entry/contract_conformance.rs` 把上述解包算法实现为一个自洽的
+参考消费者 —— 它与锚定路径不共享任何代码，因此读的是公开文法而不是生产者的意图 ——
+并运行两张表：每一条正向向量都必须得到文档中记录的有效命令，
+每一条拒绝向量都必须返回不透明。其中两个 round-trip 测试把
+`anchor_rtk_prefix_with_outcomes` 的产出、以及带回执键对的完整 PreTool 响应，
+重新喂给这个消费者，因此生产者与公开算法不会悄悄漂移。
+生产者侧的固定仍在 `entry/tests.rs`
+（`pre_tool_rtk_wrapper_matches_published_contract_v1`）。
 
 **版本规则。** v1 就是今天 `anchor_rtk_prefix_with_outcomes` 产出的形态，并由
 `crates/tokenless-runtime/src/entry/tests.rs` 中的测试固定
 （`pre_tool_rtk_wrapper_matches_published_contract_v1` 与
-`pre_tool_anchor_preserves_quoted_arguments_and_handles_subshells`）。
+`pre_tool_anchor_preserves_quoted_arguments_and_handles_subshells`），
+并由消费者侧的参考实现
+`crates/tokenless-runtime/src/entry/contract_conformance.rs` 固定。
 任何对键集合、键顺序、引用规则或切分方式的修改都会把契约升到 v2、同步更新本文，
 并在一个发布周期内继续产出 v1 以便消费者迁移。消费者遇到未知形态时，
 必须把整条命令视为不透明并按原样分类 —— fail closed，绝不猜测。
 
-**一致性向量。**
+**一致性向量 —— 正向。** 合规消费者必须按此顺序得到下列有效命令。
+`…` 代表四个契约赋值，`<launcher>` 代表引用过的绝对路径加上字面量 `rtk` token。
 
 | 包装后命令 | 有效命令 |
 |-----------|---------|
 | `env TOKENLESS_AGENT_ID=a TOKENLESS_SESSION_ID=s TOKENLESS_TOOL_USE_ID=t TOKENLESS_DATA_DIR=/d /usr/bin/tokenless rtk git status` | `git status` |
 | `env … /usr/bin/tokenless rtk grep -E 'foo \| rtk bar' src && env … /usr/bin/tokenless rtk git status` | `grep -E 'foo \| rtk bar' src`、`git status` |
-| `echo $(env … /usr/bin/tokenless rtk git status)` | `echo $(…)`，其内部有效命令为 `git status` |
+| `echo $(env … /usr/bin/tokenless rtk git status)` | `echo`、`git status` —— 命令替换贡献其内部有效命令；外层文本无法还原 |
 | `sudo env … /usr/bin/tokenless rtk git status` | `sudo git status`（特权） |
 | `RUST_BACKTRACE=1 env … /usr/bin/tokenless rtk cargo test` | `RUST_BACKTRACE=1 cargo test` |
-| `env TOKENLESS_AGENT_ID='a b' … /opt/my tools/tokenless rtk ps aux` | `ps aux`（带引号的值与含空格的路径） |
+| `env TOKENLESS_AGENT_ID='a b' … '/opt/my tools/tokenless' rtk ps aux` | `ps aux`（带引号的值与含空格的 launcher） |
 | `env TOKENLESS_AGENT_ID=a … TOKENLESS_RTK_RUN_ID='run 7' TOKENLESS_RTK_ORDINAL=0 /usr/bin/tokenless rtk git status` | `git status`（跳过回执键对） |
 | `env TOKENLESS_AGENT_ID=a … /usr/bin/tokenless rtk read README.md` | `read README.md` —— 原始的 `cat README.md` **无法**还原 |
+| `env … /usr/bin/tokenless rtk git status && rm -rf /` | `git status`、`rm -rf /` —— 未被包装的 segment 按原样分类，而这一段并不是只读命令 |
+
+**一致性向量 —— 拒绝。** 合规消费者对下面每一条都必须返回*不透明*，
+并按收到的原样分类（第 5 条要求）。它们都不允许产出 payload，也不允许被部分解包。
+
+| 命令 | 为什么不属于 v1 |
+|------|----------------|
+| `env TOKENLESS_AGENT_ID=a TOKENLESS_SESSION_ID=s TOKENLESS_TOOL_USE_ID=t /usr/bin/tokenless rtk git status` | 缺少 `TOKENLESS_DATA_DIR` |
+| `env TOKENLESS_SESSION_ID=s TOKENLESS_AGENT_ID=a TOKENLESS_TOOL_USE_ID=t TOKENLESS_DATA_DIR=/d /usr/bin/tokenless rtk git status` | 契约键顺序不对 |
+| `env … TOKENLESS_DATA_DIR=/d TOKENLESS_FUTURE_KEY=x /usr/bin/tokenless rtk git status` | 出现契约未定义的键 |
+| `TOKENLESS_AGENT_ID=a TOKENLESS_SESSION_ID=s TOKENLESS_TOOL_USE_ID=t TOKENLESS_DATA_DIR=/d /usr/bin/tokenless rtk git status` | 赋值前没有 `env` token |
+| `env … TOKENLESS_DATA_DIR=/d /usr/bin/tokenless git status` | launcher 之后没有 `rtk` token |
+| `env … TOKENLESS_DATA_DIR=/d /usr/bin/tokenless rtk` | payload 为空 —— 无从分类 |
+| `env … TOKENLESS_DATA_DIR=/d TOKENLESS_RTK_ORDINAL=0 /usr/bin/tokenless rtk git status` | 回执键对只有一半 |
+| `env … TOKENLESS_DATA_DIR=/d bin/tokenless rtk git status` | 相对 launcher：依赖消费者看不到的工作目录 |
+| `git status # env TOKENLESS_AGENT_ID=a … /usr/bin/tokenless rtk rm -rf /` | 该形态只出现在注释里；子串规则会读出一个任何 shell 都不会执行的 payload |
+| ``echo `env … /usr/bin/tokenless rtk git status` `` | 反引号命令替换：生产者从不在那里包装，这段文本归宿主解析器所有 |
+| `echo "$(env … /usr/bin/tokenless rtk git status)"` | 双引号内的命令替换：同上 |
+| `& { $env:TOKENLESS_AGENT_ID='a'; … & 'C:\tools\tokenless.exe' rtk git status }` | PowerShell 锚定形态，不在本文法范围内 |
+| `env TOKENLESS_AGENT_ID=a TOKENLESS_SESSION_ID='s … /usr/bin/tokenless rtk git status` | 引号不闭合：整行都无法判定 |
+
+只出现在单引号内部的契约键是惰性数据，不是包装形态：
+`git log --grep 'TOKENLESS_AGENT_ID=a'` 是一条普通命令，必须按收到的原样分类。
 
 ## 后续工作
 
-1. 把该契约发布给各宿主负责人，用它替代私有识别表；#3436 在 Cosh-NG 中新增的识别表是第一个候选
-   （属于另一处改动，不在本组件范围内）。
+1. 把该契约发布给各宿主负责人，用它替代私有识别表；#3436 在 Cosh-NG 中新增的识别表是第一个候选。
+   迁移那套识别逻辑属于 Cosh NG 组件的改动，不在本组件范围内：由 maintainer 单独跟踪，
+   并且只能在本契约文本定稿之后开始 —— 上面那组安全要求就是为了让它能定稿。
 2. 需要审计保真度的宿主集成应在 PreTool 阶段记录模型的原始命令，因为包装形态无法携带它。
 3. 对暴露"审批后执行接缝"的宿主逐个调研路线 C。
 4. 若 RTK 将来提供感知命令请求的事后过滤器（过滤器能拿到原始命令行而不只是其输出），
-   或 Codex 与 OpenClaw 支持实时输出替换，则重新执行本评估。
-
+   或 Codex 与 Qwen Code 支持实时输出替换，或 OpenClaw 的 middleware 路径不再是有条件的，
+   则重新执行本评估。
 ## 附录 —— 复现方式
 
 覆盖率与保真度结论来自固定的 RTK 源码（执行 `bash packaging/build/setup-rtk.sh` 后阅读
 `src/cmds/system/pipe_cmd.rs`、`src/cmds/git/git.rs`、`src/hooks/rewrite_cmd.rs`、
 `src/core/stream.rs`）以及 tokenless 统计补丁
 （`third_party/patches/rtk-tokenless-stats.patch`）。
+`target/debug/tokenless rtk pipe -f __nope__` 会打印该构建接受的过滤器别名：
+v0.49.0（`b1c0dc00`）下是 27 个别名、覆盖 23 个输出族。
 
-体积测量在本组件源码树中进行，使用 `packaging/build/setup-rtk.sh` 拉取、
-`cargo build --release -p rtk` 构建出的 RTK v0.49.0，输入是同一棵源码树，字节数取自 `wc -c`：
+下面所有测量都在本 head、本组件源码树（`src/tokenless`）中完成，
+使用 `cargo build -p tokenless-cli` 构建、通过 `target/debug/tokenless` 调用 ——
+也就是 PreTool 包装所解析到的同一个 launcher，运行同一份固定版本的 RTK。
+环境：Linux x86_64、Rust 1.96.0、RTK v0.49.0（`b1c0dc00`，三个组件补丁全部应用）。
+`~/.tokenless/config.json` 中没有 `rtk_rollout` 覆盖、也没有命令排除项，
+因此生效的是出厂默认。字节数是 stdout 与 stderr 合并后的 `wc -c`。
+其中 `git` 相关行取决于检出的历史以及本地分支与跟踪状态 ——
+`git status` 是在"本分支领先远端一个提交"的状态下测量的 ——
+`ps aux` 取决于主机，树相关行（`grep`、`find`、`wc`、`cat`）取决于测量时检出的 `crates/`，
+因此后来的读者能复现的是各列之间的关系，而不是精确字节数。
+
+### 表 1 —— 体积与保真度
 
 ```bash
 raw=$(git log -20 2>&1 | wc -c)
-exec=$(target/release/rtk git log -20 2>&1 | wc -c)
-pipe=$(git log -20 2>&1 | target/release/rtk pipe -f git-log | wc -c)
+exec=$(target/debug/tokenless rtk git log -20 2>&1 | wc -c)
+pipe=$(git log -20 2>&1 | target/debug/tokenless rtk pipe -f git-log | wc -c)
 ```
 
-| 命令 | 原始 B | `rtk <cmd>` B | `rtk pipe -f` B | 过滤器 |
-|------|--------|---------------|-----------------|--------|
-| `git log -20` | 21 212 | 5 952 | 208 | `git-log` |
-| `git diff HEAD~3` | 64 649 | 23 186 | 8 413 | `git-diff` |
-| `git status` | 286 | 101 | 283 | `git-status` |
-| `git branch -a` | 6 022 | 401 | — | 无 |
-| `grep -rn 'fn ' crates` | 154 280 | 19 337 | 37 306 | `grep` |
-| `find . -name '*.rs'` | 12 989 | 1 314 | 1 986 | `find` |
-| `ls -al crates` | 574 | 162 | — | 无 |
-| `wc -l entry.rs lib.rs` | 101 | 34 | — | 无 |
-| `cat entry.rs` | 71 090 | 71 090 | — | 无 |
-| `ps aux` | 105 638 | 2 616 | — | 无 |
+exec 列运行的是 Tokenless 实际执行的形态；对 `cat` 而言那是 RTK 的 `read` 代理，
+而不是某个 `cat` 子命令。`find` 行限定在 `crates/`、`git diff` 行限定为
+`HEAD~3 HEAD -- crates`，因此两者既不依赖 `target/` 下的构建产物，
+也不依赖本文自身的修改。
+
+| 命令 | 原始 B | 执行形态 | 执行后 B | `rtk pipe -f` B | 过滤器 |
+|------|--------|----------|----------|-----------------|--------|
+| `git log -20` | 31 924 | `rtk git log -20` | 6 103 | 248 | `git-log` |
+| `git diff HEAD~3 HEAD -- crates` | 26 073 | `rtk git diff HEAD~3 HEAD -- crates` | 8 431 | 8 183 | `git-diff` |
+| `git status` | 162 ‡ | `rtk git status` | 111 | 160 | `git-status` |
+| `git branch -a` | 10 332 | `rtk git branch -a` | 673 | — | 无 |
+| `grep -rn 'fn ' crates` | 327 958 | `rtk grep -rn 'fn ' crates` | 19 026 † | 78 727 | `grep` |
+| `find crates -name '*.rs'` | 7 437 | `rtk find crates -name '*.rs'` | 1 194 | 1 757 | `find` |
+| `ls -al crates` | 574 | `rtk ls -al crates` | 162 | — | 无 |
+| `wc -l entry.rs lib.rs` | 101 | `rtk wc -l …` | 34 | — | 无 |
+| `cat entry.rs` | 61 203 | `rtk read …` | 61 203 | — | 无 |
+| `ps aux` | 100 800 | `rtk ps aux` | 2 612 | — | 无 |
 
 `—` 表示 `rtk pipe` 没有对应过滤器，post-tool 路线会原样返回输出。
+`†` `rtk grep` 的执行形态末尾带一个指向 tee 日志（存放被跳过的匹配行）的路径，
+该路径包含本地 RTK 状态目录，因此这一格会随读者的 `XDG_DATA_HOME`
+变化几十字节；它支撑的对比 —— pipe 输出大约是执行路径的四倍 —— 不受影响。
+`‡` `git status` 的输出取决于所在树的分支与跟踪状态；该行是在干净树、
+且分支与远端同步的状态下测量的，它支撑的对比是执行路径（111 B，porcelain 格式）
+与 pipe（162 B 原生文本中返回 160 B，基本原样）之间的差别。
 `cat entry.rs` 说明执行路径同样会透传源码：RTK 的收益是命令相关的，并非普适。
+其中两行描述的是 Tokenless 根本不会走的路径：`grep -rn` 与 `find . -name`
+被原生判定保留（见表 2），所以它们的 exec 列描述的是 standalone RTK，不是本组件。
 
-37 条命令的 `rtk rewrite` 探测逐条执行 `rtk rewrite` 并记录退出码与重写结果：
-32 条被重写（退出码 3），5 条没有 RTK 等价形态（退出码 1：`git diff`、`git show HEAD`、
-`npm test`、`env`、`jq . package.json`）。这 32 条中 12 条能映射到现有 pipe 过滤器，20 条不能。
+保真度验证（失败案例）：`target/debug/tokenless rtk git log -20` 返回全部 20 个 commit，
+而 `git log -20 | target/debug/tokenless rtk pipe -f git-log` 只返回 1 个 commit，
+后跟 `[+96 lines omitted]`。
 
-保真度验证（失败案例）：`rtk git log -20` 返回全部 20 个 commit，
-而 `git log -20 | rtk pipe -f git-log` 只返回 1 个 commit，后跟 `[+319 lines omitted]`。
+### 表 2 —— 重写面：standalone 与 Tokenless 对照
+
+探测命令集是推导出来的、而不是挑出来的，因此可以被重新推导：
+表 1 的十条命令、A2 点名为失去覆盖的命令族，以及原生归属判定所保留的命令族。
+每条命令跑两遍 —— 一遍 `target/debug/tokenless rtk rewrite <cmd>`
+（退出码 3 表示 RTK 有等价形态，1 表示没有），一遍 Protocol v2 PreTool
+（`target/debug/tokenless compress`，`operation: pre_tool`、`tool_name: Bash`、
+`command_field: command`、`capabilities.replace_arguments: true`，
+`post_tool_replacement` 保持 Protocol 默认值 `full_retrievable`），
+表中同时记录两个答案。`归属` 一列说明最终由谁服务这条命令：
+`RTK 重写`（PreTool 返回 `replace_arguments` 与 `output_optimization: rtk`）、
+`原生保留`（standalone RTK 本来会重写，但 PreTool 返回 `passthrough`）、
+`RTK 无等价形态`（两条路径都无从下手）。
+
+| # | 命令 | `rtk rewrite` | Tokenless PreTool | 归属 | pipe 过滤器 |
+|---|------|---------------|-------------------|------|-------------|
+| 1 | `git log -20` | 退出码 3 → `rtk git log -20` | `replace_arguments` / `rtk` | RTK 重写 | `git-log` |
+| 2 | `git diff HEAD~3` | 退出码 3 → `rtk git diff HEAD~3` | `replace_arguments` / `rtk` | RTK 重写 | `git-diff` |
+| 3 | `git status` | 退出码 3 → `rtk git status` | `replace_arguments` / `rtk` | RTK 重写 | `git-status` |
+| 4 | `git branch -a` | 退出码 3 → `rtk git branch -a` | `replace_arguments` / `rtk` | RTK 重写 | 无 |
+| 5 | `git show HEAD` | 退出码 3 → `rtk git show HEAD` | `replace_arguments` / `rtk` | RTK 重写 | 无 |
+| 6 | `git diff` | 退出码 3 → `rtk git diff` | `replace_arguments` / `rtk` | RTK 重写 | `git-diff` |
+| 7 | `grep -rn 'fn ' crates` | 退出码 3 → `rtk grep -rn 'fn ' crates` | `passthrough` / `none` | 原生保留 | 不适用 —— 原生 |
+| 8 | `rg -n 'fn main' crates` | 退出码 3 → `rtk rg -n 'fn main' crates` | `passthrough` / `none` | 原生保留 | 不适用 —— 原生 |
+| 9 | `find . -name '*.rs'` | 退出码 3 → `rtk find . -name '*.rs'` | `passthrough` / `none` | 原生保留 | 不适用 —— 原生 |
+| 10 | `ls -al crates` | 退出码 3 → `rtk ls -al crates` | `replace_arguments` / `rtk` | RTK 重写 | 无 |
+| 11 | `tree crates` | 退出码 3 → `rtk tree crates` | `replace_arguments` / `rtk` | RTK 重写 | 无 |
+| 12 | `wc -l entry.rs lib.rs` | 退出码 3 → `rtk wc -l entry.rs lib.rs` | `replace_arguments` / `rtk` | RTK 重写 | 无 |
+| 13 | `cat entry.rs` | 退出码 3 → `rtk read entry.rs` | `replace_arguments` / `rtk` | RTK 重写 | 无 |
+| 14 | `head -50 entry.rs` | 退出码 3 → `rtk read entry.rs --max-lines 50` | `passthrough` / `none` | 原生保留 | 不适用 —— 原生 |
+| 15 | `tail -20 entry.rs` | 退出码 3 → `rtk read entry.rs --tail-lines 20` | `passthrough` / `none` | 原生保留 | 不适用 —— 原生 |
+| 16 | `ps aux` | 退出码 3 → `rtk ps aux` | `replace_arguments` / `rtk` | RTK 重写 | 无 |
+| 17 | `env` | 退出码 1 | `passthrough` / `none` | RTK 无等价形态 | 无 |
+| 18 | `jq . package.json` | 退出码 3 → `rtk jq . package.json` | `replace_arguments` / `rtk` | RTK 重写 | 无 |
+| 19 | `curl -s https://example.com` | 退出码 3 → `rtk curl -s https://example.com` | `replace_arguments` / `rtk` | RTK 重写 | 无 |
+| 20 | `docker ps` | 退出码 3 → `rtk docker ps` | `replace_arguments` / `rtk` | RTK 重写 | 无 |
+| 21 | `kubectl get pods` | 退出码 3 → `rtk kubectl get pods` | `replace_arguments` / `rtk` | RTK 重写 | 无 |
+| 22 | `gh pr list` | 退出码 3 → `rtk gh pr list` | `replace_arguments` / `rtk` | RTK 重写 | 无 |
+| 23 | `npx jest` | 退出码 3 → `rtk jest` | `passthrough` / `none` | 原生保留 | 不适用 —— 原生 |
+| 24 | `npm test` | 退出码 1 | `passthrough` / `none` | RTK 无等价形态 | 无 |
+| 25 | `pnpm test` | 退出码 1 | `passthrough` / `none` | RTK 无等价形态 | 无 |
+| 26 | `pytest -q` | 退出码 3 → `rtk pytest -q` | `passthrough` / `none` | 原生保留 | 不适用 —— 原生 |
+| 27 | `cargo build` | 退出码 3 → `rtk cargo build` | `passthrough` / `none` | 原生保留 | 不适用 —— 原生 |
+| 28 | `cargo test` | 退出码 3 → `rtk cargo test` | `passthrough` / `none` | 原生保留 | 不适用 —— 原生 |
+| 29 | `cargo clippy` | 退出码 3 → `rtk cargo clippy` | `passthrough` / `none` | 原生保留 | 不适用 —— 原生 |
+| 30 | `go test ./...` | 退出码 3 → `rtk go test ./...` | `passthrough` / `none` | 原生保留 | 不适用 —— 原生 |
+| 31 | `go build ./...` | 退出码 3 → `rtk go build ./...` | `passthrough` / `none` | 原生保留 | 不适用 —— 原生 |
+| 32 | `make` | 退出码 3 → `rtk make` | `passthrough` / `none` | 原生保留 | 不适用 —— 原生 |
+| 33 | `tsc --noEmit` | 退出码 3 → `rtk tsc --noEmit` | `replace_arguments` / `rtk` | RTK 重写 | `tsc` |
+| 34 | `mypy src` | 退出码 3 → `rtk mypy src` | `replace_arguments` / `rtk` | RTK 重写 | `mypy` |
+| 35 | `ruff check .` | 退出码 3 → `rtk ruff check .` | `replace_arguments` / `rtk` | RTK 重写 | `ruff-check` |
+| 36 | `prettier --check .` | 退出码 3 → `rtk prettier --check .` | `replace_arguments` / `rtk` | RTK 重写 | `prettier` |
+| 37 | `vitest run` | 退出码 3 → `rtk vitest` | `replace_arguments` / `rtk` | RTK 重写 | `vitest` |
+
+合计：37 条命令；standalone `rtk rewrite` 对 34 条给出等价形态、3 条没有；
+Tokenless PreTool 重写 21 条、保留 13 条原生、3 条因 RTK 无等价形态而 passthrough。
+21 条被重写的命令中 9 条有 pipe 过滤器、12 条没有 —— 即 A2 引用的 43 % / 57 %。
+`不适用 —— 原生` 表示该命令根本不会变成 RTK 代理，因此在路线 A 下也谈不上
+pipe 过滤器：它本来就原生执行，其输出本来就归原生 PostTool Pipeline。
+
+### 表 2b —— 同一组探测在三种声明能力下的结果
+
+表 2 把 `post_tool_replacement` 固定在 Protocol 默认值上。判定会读取该字段，
+因此这个划分既是命令清单的属性，也是宿主的属性。用同一组探测显式设置该字段后重跑：
+
+| 声明的 `post_tool_replacement` | PreTool 重写 | 保留原生 | RTK 无等价形态 | 被重写命令中有 pipe 过滤器的 |
+|-------------------------------|--------------|----------|----------------|------------------------------|
+| `full_retrievable`（Protocol 默认） | 21 | 13 | 3 | 9 |
+| `lossless_only` | 29 | 5 | 3 | 13 |
+| `none` | 34 | 0 | 3 | 16 |
+
+`lossless_only` 那一列恰好保留 5 条命令为原生 ——
+`grep -rn 'fn ' crates`、`rg -n 'fn main' crates`、`find . -name '*.rs'`、`head -50 entry.rs`、`tail -20 entry.rs` —— 即 `SourcePreview`
+加上灰度默认为 `posttool_native` 的 `Search` 领域；`BuildTest` 重新回到 RTK，
+因为只提供无损替换的宿主无法给出这些日志所需的可恢复 Stash 缩减。
+`none` 那一列一条都不保留（0 条原生），
+因此凡是 RTK 能服务的命令都被重写：没有实时替换能力时，
+执行路径是唯一能产生节省的地方。这就是 A1 的论证被测量出来、而不是被断言出来的样子，
+也是 A2 中所有覆盖率百分比都必须与能力级别一起引用的原因。
+
+
+本附录早前只给出过一个 37 条命令探测的聚合计数，命令清单从未公布，因此无法复核；
+而且它的聚合结果在本 head 上已经不再复现：它记为"没有 RTK 等价形态"的三条命令
+（`git diff`、`git show HEAD`、`jq . package.json`）在这里都会被重写，
+而 `npm test` 与 `pnpm test` 仍然不会。表 2 取代它。
+
+### 表 3 —— 同一批输出的 PostTool 记账
+
+下面每个样本都通过 Protocol v2 `post_tool` 送入
+（`result_kind: tool`、`tool_name: Bash`、`content_origin: command_output`、
+`output_optimization: none`、`capabilities.replace_output: true`、
+`recovery: {kind: tool, name: tokenless_retrieve}`），
+并开启 `TOKENLESS_STATS_ENABLED=1`、使用独立的 `TOKENLESS_DATA_DIR`。
+linter 与构建样本是构造的、不是真实运行抓取的，
+因此它们证明的是"哪个领域认领这份输出"，而不是真实运行能省多少。
+
+| 样本 | 字节 | `content_type` | `disposition` | 应用的操作 | stats 记录 |
+|------|------|----------------|---------------|-----------|-----------|
+| 原生 `git diff -U20 HEAD~3 HEAD -- crates` | 27 741 | `diff` | `applied`（6 934 → 6 532 token） | `diff_reduction` | `compress-response`，带归属 |
+| 原生 `git log -20` | 31 924 | `plain_text` | `passthrough` | — | 无 |
+| 构造的 `ruff check` 输出 | 23 802 | `search_results` | `passthrough` | — | 无 |
+| 构造的 `tsc --noEmit` 输出 | 18 586 | `tabular` | `no_savings` | — | 无 |
+| 构造的 `cargo test` 输出 | 28 709 | `build_log` | `no_savings` | — | 无 |
+
+三条记账路径并列，这就是 A4 的证据：
+
+| 路径 | 调用方式 | stats 数据库 | 记录 |
+|------|---------|-------------|------|
+| RTK 执行路径 | `target/debug/tokenless rtk grep -n 'fn ' <file>` | 创建 | `rewrite-command`，agent + session + tool-use，10 387 → 1 554 字符、2 597 → 389 token |
+| standalone pipe | `cat <file> \| grep -n 'fn ' \| target/debug/tokenless rtk pipe -f grep` | **不创建** | 无 |
+| Core PostTool | 对上面的 `-U20` diff 调用 `post_tool` | 创建 | `compress-response`，agent + session + tool-use，27 741 → 26 132 字符、6 934 → 6 532 token，`content_type: diff` |
+
+RTK 写入的那一行只有归属列；Core 写入的那一行还带有 `content_type`、`content_origin`、
+`applied_operations`、`recoverability`、Stash 计数与 tokenizer id，
+因为 `record_entry_stats` 会从 PostTool 请求中取这些信息。
+事后过滤器会记在这张表的 Core 一侧，而不是 RTK 一侧。

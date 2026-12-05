@@ -1702,4 +1702,6 @@ pub fn response_operation(outcome: &EntryOutcome) -> Operation {
 }
 
 #[cfg(test)]
+mod contract_conformance;
+#[cfg(test)]
 mod tests;
