@@ -164,7 +164,7 @@ def scope(event_name: str, event: dict, actual: str, repo: Path = REPO,
         (path.startswith(("src/aw/", "providers/", "distribution/packaging/aw/"))
          or path == "distribution/Makefile"
          or path in {".github/workflows/aw-ci.yml", ".github/workflows/aw-integration.yml",
-                     ".github/workflows/aw-release.yml"})
+                     ".github/workflows/aw-before-release.yml", ".github/workflows/aw-release.yml"})
         for path in changed
     )
 

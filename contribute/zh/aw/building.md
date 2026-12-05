@@ -94,11 +94,59 @@ python3 -m pip install setuptools==68.1.2 wheel==0.42.0
 python3 -m pip wheel --no-build-isolation --no-deps src/aw/sdk/python --wheel-dir src/aw/target/sdk-package
 ```
 
+## 手动发布前验收
+
+在 **Actions → before release → Run workflow** 选择待测分支或标签和场景。
+运行摘要列出实际提交和各框架结果。测试同学可在功能变更后或打标签前手动运行。
+版本 PR 和标签发布各自独立运行。
+
+选择 `all` 验收六个框架，选择 `offline` 验收五个本地框架，也可以只复测一个框架。
+
+### 工具输出脱敏
+
+默认场景 `tool-after` 核对 sec-core Provider 调用和下游结果。普通文本须原样保留，合成卡号须替换为
+`[REDACTED_CARD:1111]`，两侧文本须完整保留。
+
+五个框架在断网容器中使用本地模型端点。Qoder 使用已有的
+`QODER_PERSONAL_ACCESS_TOKEN` Actions Secret 在线运行，核对原生工具结果和模型复述。
+勾选 `token_plan` 后，工作流还会把各本地框架已通过校验的合成掩码文本交给阿里云
+Token Plan 复述。API Key 存入 `TOKEN_PLAN` Actions Secret。
+
+### 冷启动配对测试
+
+选择 `cold-start` 和配对次数。默认两对，交换原生与 AW 的启动顺序。需要更多样本时可选八对。
+Qoder 需要独立登录。冷启动无需 Token Plan。跨提交比较时建议使用同一台空闲 runner。
+
+每次用新容器启动应用，限 1 CPU、2 GiB 内存，宿主页缓存可保留。
+镜像准备和安装完成后，从应用进程启动开始计时。AW 组使用 release 构建和脱敏场景同一份工具策略，
+提前启动 AW 与 sec-core 服务，在应用就绪后按 PID 挂载。
+
+摘要以毫秒展示应用就绪、AW 挂载、从启动到首会话就绪的耗时中位数。
+增量先在每对内用 AW 耗时减去原生耗时，再取中位数，正值表示额外等待。
+下载 `aw-cold-start` 产物可查看运行顺序、计时终点和逐次数据。配对缺失会导致任务失败，耗时仅作观察。
+
+| 框架 | 应用就绪 | 首会话就绪 |
+|---|---|---|
+| Pi | Worker 就绪 | Agent 会话创建完成 |
+| DeepSeek Harness | Cordis 就绪 | Agent 创建并进入任务 |
+| Codex | app-server 初始化完成 | 线程创建完成 |
+| Hermes | Gateway 就绪 | 会话创建完成 |
+| QwenPaw | 插件接口首次成功响应。随后等待 AW 插件加载的时间单列在 JSON 的 `pre_attach_wait_ms` | 首次聊天请求到达本地模型 |
+| Qoder | WarmQuery 返回 | 可提交请求，AW 组包含 admission 准备 |
+
+### Runner 配置
+
+维护者在仓库变量 `AW_SDK_REPOSITORY` 中填写 ACR 私库路径，省略协议、标签和摘要。
+工作流固定镜像摘要。通过 `AW_BEFORE_RELEASE_RUNNER` 选择可信的 Linux x86_64 runner，
+默认标签为 `anolisa-k8s-general-ci-x64`。runner 需要 Docker、私库只读拉取权限、Rustup
+及原生编译工具。使用凭据时选择可信分支或标签。
+
 ## GitHub Release
 
-在 `main` 的待发布提交上推送 `aw/vX.Y.Z`。标签工作流检查提交已进入 `main` 且标签与包版本一致，
-构建三个 Linux x86_64 归档并验证安装，再组装配套的六个 SDK 包并核验包收据与校验和。
-工作流安装待发布的 wheel 和 npm 包，并使用已核验的 core 归档中的 AW 程序运行 SDK 协议测试。
+在 `main` 的待发布提交上推送 `aw/vX.Y.Z`。标签工作流检查提交归属和包版本，
+构建三个 Linux x86_64 归档和配套 SDK，核验包收据与校验和。工作流在临时目录安装 AW 和两个
+Provider，检查安装记录、可执行文件和示例配置，再用安装后的 AW 验证 wheel 和 npm 包的 SDK 协议。
+夜间任务覆盖后端集成。
 `release` 环境审批通过后，GitHub 发布已验证的产物，附带 `SHA256SUMS` 和 `sdk-candidate.json`。
 
 如需预览发版包，在打标签前为 `main` 上的待发布提交手动运行 **Release / AW**。预览产物保留 28 天。

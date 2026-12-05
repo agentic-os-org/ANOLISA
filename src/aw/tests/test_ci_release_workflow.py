@@ -1,4 +1,4 @@
-"""Verify the package-only release gate and exact release assets."""
+"""Verify manual acceptance and exact release assets."""
 
 import hashlib
 import io
@@ -19,19 +19,27 @@ class ReleaseWorkflowTests(unittest.TestCase):
     def test_release_uses_its_own_tested_archives_before_publication(self) -> None:
         release = (WORKFLOWS / "aw-release.yml").read_text()
         self.assertNotIn("./.github/workflows/aw-ci.yml", release)
-        self.assertIn("  integration:\n    needs: candidate\n", release)
-        self.assertIn("packages_only: true", release)
-        self.assertIn("  assets:\n    needs: [candidate, integration]\n    runs-on:", release)
+        self.assertNotIn("aw-integration.yml", release)
+        self.assertNotIn("aw-before-release.yml", release)
+        self.assertIn('COMPONENTS="core sec-core tokenless"', release)
+        self.assertIn('make -C distribution aw-packages VERSION="$VERSION"', release)
         self.assertIn("git merge-base --is-ancestor", release)
         self.assertIn('test "$GITHUB_REF_NAME" = "aw/v$version"', release)
-        self.assertIn("artifact-ids: ${{ needs.integration.outputs.archive_id || 'missing-archive-id' }}", release)
         assets = release.split("\n  assets:\n", 1)[1]
-        self.assertIn("ref: ${{ env.CANDIDATE }}", assets)
+        self.assertIn("ref: ${{ github.sha }}", assets)
         verify = assets.index("verify_release_assets.py")
-        contract = assets.index('release_contract.py "$runtime/aw" assets/sdk-candidate.json')
+        contract = assets.index('release_contract.py "$aw" assets/sdk-candidate.json')
         self.assertLess(verify, contract)
         self.assertLess(contract, assets.index("actions/upload-artifact"))
-        self.assertIn('tar -xOf "assets/$bundle.tar.gz" "$bundle/bin/aw"', assets[verify:contract])
+        smoke = assets[verify:contract]
+        self.assertIn('make -C "$runtime/aw-core-$suffix" install PREFIX="$runtime/core"', smoke)
+        self.assertIn('aw="$runtime/core/bin/aw"', smoke)
+        self.assertIn("for provider in sec-core tokenless", smoke)
+        self.assertIn('tar -xzf "assets/$bundle.tar.gz"', smoke)
+        self.assertIn('"$aw" install --prefix "$prefix" --bundle "$runtime/$bundle"', smoke)
+        self.assertIn('"$aw" config validate', smoke)
+        self.assertIn('"$aw" list --installed', smoke)
+        self.assertIn('["aw-provider-sec-core", "aw-provider-tokenless"]', smoke)
         self.assertNotIn("QODER_PERSONAL_ACCESS_TOKEN", release)
 
         publish = (WORKFLOWS / "release.yaml").read_text()

@@ -11,6 +11,7 @@ on:
       - 'distribution/Makefile'
       - '.github/workflows/aw-ci.yml'
       - '.github/workflows/aw-integration.yml'
+      - '.github/workflows/aw-before-release.yml'
       - '.github/workflows/aw-release.yml'
   pull_request:
     paths:
@@ -21,6 +22,7 @@ on:
       - 'distribution/packaging/aw/**'
       - 'distribution/Makefile'
       - '.github/workflows/aw-integration.yml'
+      - '.github/workflows/aw-before-release.yml'
       - '.github/workflows/aw-release.yml'
   merge_group:
   workflow_call:

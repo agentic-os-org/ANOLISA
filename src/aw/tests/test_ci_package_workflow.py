@@ -49,7 +49,7 @@ class PackageSelectionTests(GateFixture):
         provenance.write_text("{}")
         (binary / "cp").symlink_to(shutil.which("cp"))
         release = (AW.parents[1] / ".github/workflows/aw-release.yml").read_text()
-        self.assertIn("release_version: ${{ needs.candidate.outputs.version }}", release)
+        self.assertIn('echo "VERSION=$version" >> "$GITHUB_ENV"', release)
         self.assertIn("RELEASE_VERSION: ${{ inputs.release_version }}", step)
         for version in ("", "3.2.1"):
             with self.subTest(release_version=version):
