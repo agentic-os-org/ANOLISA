@@ -86,7 +86,9 @@ impl Framing {
             });
         }
         match response.headers.get("content-length") {
-            Some(length) => Ok(Self::Length(length.trim().parse()?)),
+            Some(length) => super::HttpConnectionAggregator::parse_content_length(length)
+                .map(Self::Length)
+                .ok_or_else(|| anyhow::anyhow!("invalid Content-Length header: {length}")),
             None => Ok(Self::CloseDelimited),
         }
     }

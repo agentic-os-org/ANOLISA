@@ -155,8 +155,14 @@ impl HttpParser {
         for header in headers {
             let key = header.name.to_lowercase();
             let value = String::from_utf8_lossy(header.value).into_owned();
-            // Content codings form an ordered list even across separate field lines.
-            if key == "content-encoding" {
+            // Content codings, transfer codings, and repeated Content-Length
+            // fields form comma-separated lists across separate header lines
+            // (RFC 9110 §5.3 / RFC 9112 §6.3); overwriting would silently drop
+            // earlier codings or hide conflicting Content-Length values.
+            if matches!(
+                key.as_str(),
+                "content-encoding" | "transfer-encoding" | "content-length"
+            ) {
                 if let Some(existing) = parsed.get_mut(&key) {
                     existing.push_str(", ");
                     existing.push_str(&value);
@@ -540,5 +546,22 @@ mod tests {
             }
             _ => panic!("Expected Response"),
         }
+    }
+
+    #[test]
+    fn test_repeated_framing_headers_are_preserved_as_lists() {
+        let data = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 10\r\nContent-Length: 20\r\nTransfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let parser = HttpParser::new();
+        let ParsedHttpMessage::Response(resp) = parser.parse(make_ssl_event(data)).unwrap() else {
+            panic!("Expected Response");
+        };
+        assert_eq!(
+            resp.headers.get("content-length").map(String::as_str),
+            Some("10, 20")
+        );
+        assert_eq!(
+            resp.headers.get("transfer-encoding").map(String::as_str),
+            Some("gzip, chunked")
+        );
     }
 }

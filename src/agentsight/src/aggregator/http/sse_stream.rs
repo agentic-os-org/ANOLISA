@@ -97,7 +97,16 @@ impl Lines {
 
 impl SseStream {
     pub(crate) fn new(response: &ParsedResponse, limit: usize) -> io::Result<Self> {
-        let body = response.body();
+        let chunks = super::HttpConnectionAggregator::is_chunked_response(response);
+        // RFC 9112 §6.3: Transfer-Encoding overrides Content-Length, repeated
+        // identical decimal Content-Length values share one length, and invalid
+        // or conflicting Content-Length headers fail framing immediately.
+        let remaining = super::HttpConnectionAggregator::response_content_length_checked(response)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        let body = match remaining {
+            Some(expected) => &response.body()[..response.body().len().min(expected)],
+            None => response.body(),
+        };
         let encoding = response.content_encoding().or_else(|| {
             if body.starts_with(&[0x1f, 0x8b]) {
                 Some("gzip")
@@ -107,14 +116,6 @@ impl SseStream {
                 None
             }
         });
-        let chunks = response
-            .headers
-            .get("transfer-encoding")
-            .is_some_and(|value| {
-                value
-                    .split(',')
-                    .any(|value| value.trim().eq_ignore_ascii_case("chunked"))
-            });
         Ok(Self {
             source: response.source_event.metadata_only(),
             chunks: chunks.then(ChunkStream::default),
@@ -128,23 +129,20 @@ impl SseStream {
                 at_start: true,
                 done: false,
             },
-            remaining: (!chunks)
-                .then(|| {
-                    response
-                        .headers
-                        .get("content-length")
-                        .and_then(|value| value.parse().ok())
-                })
-                .flatten(),
+            remaining,
             last_timestamp_ns: response.source_event.timestamp_ns,
         })
     }
 
     pub(crate) fn feed(&mut self, bytes: &[u8], source: &SslEvent) -> io::Result<()> {
         self.last_timestamp_ns = source.timestamp_ns;
-        if let Some(remaining) = self.remaining.as_mut() {
-            *remaining = remaining.saturating_sub(bytes.len());
-        }
+        let bytes = if let Some(remaining) = self.remaining.as_mut() {
+            let take = bytes.len().min(*remaining);
+            *remaining -= take;
+            &bytes[..take]
+        } else {
+            bytes
+        };
         let Self {
             chunks,
             decoder,
@@ -159,10 +157,12 @@ impl SseStream {
                 Ok(())
             })
         };
-        if let Some(chunks) = chunks {
-            chunks.feed(bytes, &mut consume)?;
-        } else {
-            consume(bytes)?;
+        if !bytes.is_empty() {
+            if let Some(chunks) = chunks {
+                chunks.feed(bytes, &mut consume)?;
+            } else {
+                consume(bytes)?;
+            }
         }
         if self.chunks.as_ref().is_some_and(ChunkStream::done) || self.remaining == Some(0) {
             self.finish(source)?;
@@ -229,5 +229,151 @@ impl SseStream {
         drop(pending);
         let count = reducer.count;
         (reducer.into_events(), count, last_timestamp_ns)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::{Compression, write::GzEncoder};
+    use std::collections::HashMap;
+    use std::io::Write;
+    use std::rc::Rc;
+
+    fn ssl_event(ts: u64, bytes: &[u8]) -> Rc<SslEvent> {
+        Rc::new(SslEvent {
+            source: 0,
+            timestamp_ns: ts,
+            delta_ns: 0,
+            pid: 4242,
+            tid: 1,
+            uid: 0,
+            len: bytes.len() as u32,
+            rw: 0,
+            comm: "fixture".into(),
+            buf: bytes.to_vec(),
+            is_handshake: false,
+            ssl_ptr: 0x1000,
+        })
+    }
+
+    fn gzip_bytes(plain: &[u8]) -> Vec<u8> {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(plain).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn content_length_with_whitespace_clamps_trailing_pipelined_gzip_bytes() {
+        let plain = b"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]";
+        let compressed = gzip_bytes(plain);
+        let split = compressed.len() / 2;
+
+        let mut headers = HashMap::new();
+        headers.insert("content-type".into(), "text/event-stream".into());
+        headers.insert("content-encoding".into(), "gzip".into());
+        headers.insert("content-length".into(), format!("  {}  ", compressed.len()));
+        let first = ssl_event(1_000, &compressed[..split]);
+        let response = ParsedResponse {
+            version: 11,
+            status_code: 200,
+            reason: "OK".into(),
+            headers,
+            body_offset: 0,
+            body_len: split,
+            source_event: Rc::clone(&first),
+        };
+
+        let mut stream = SseStream::new(&response, 64 * 1024).unwrap();
+        stream.retain_raw_events();
+        stream.feed(response.body(), &first).unwrap();
+        assert!(!stream.done(), "half body must not finish");
+
+        let mut tail = compressed[split..].to_vec();
+        tail.extend_from_slice(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        let second = ssl_event(2_500, &tail);
+        stream.feed(&tail, &second).unwrap();
+        assert!(stream.done(), "trimmed Content-Length must complete stream");
+
+        let (events, count, ts) = stream.into_events();
+        assert_eq!(count, 2);
+        assert_eq!(ts, 2_500);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1].body_str(), "[DONE]");
+    }
+
+    #[test]
+    fn content_length_zero_does_not_sniff_or_consume_pipelined_bytes() {
+        let trailing = b"\x1f\x8bnot-a-body";
+        let event = ssl_event(1_000, trailing);
+        let response = ParsedResponse {
+            version: 11,
+            status_code: 200,
+            reason: "OK".into(),
+            headers: HashMap::from([
+                ("content-type".into(), "text/event-stream".into()),
+                ("content-length".into(), "0".into()),
+            ]),
+            body_offset: 0,
+            body_len: trailing.len(),
+            source_event: Rc::clone(&event),
+        };
+
+        let mut stream = SseStream::new(&response, 64 * 1024).unwrap();
+        stream.feed(response.body(), &event).unwrap();
+        assert!(stream.done());
+        let (events, count, _) = stream.into_events();
+        assert_eq!(count, 0);
+        assert!(events.is_empty());
+    }
+
+    #[test]
+    fn non_chunked_transfer_encoding_overrides_content_length() {
+        let body = b"data: hello\n\n";
+        let event = ssl_event(1_000, body);
+        let response = ParsedResponse {
+            version: 11,
+            status_code: 200,
+            reason: "OK".into(),
+            headers: HashMap::from([
+                ("content-type".into(), "text/event-stream".into()),
+                ("transfer-encoding".into(), "identity".into()),
+                ("content-length".into(), "4".into()),
+            ]),
+            body_offset: 0,
+            body_len: body.len(),
+            source_event: Rc::clone(&event),
+        };
+
+        let mut stream = SseStream::new(&response, 64 * 1024).unwrap();
+        stream.retain_raw_events();
+        stream.feed(response.body(), &event).unwrap();
+        assert!(
+            !stream.done(),
+            "Transfer-Encoding must override Content-Length per RFC 9112"
+        );
+        let (events, _, _) = stream.into_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].body_str(), "hello");
+    }
+
+    #[test]
+    fn conflicting_content_length_returns_invalid_data_error() {
+        let body = b"data: [DONE]\n\n";
+        let event = ssl_event(1_000, body);
+        let response = ParsedResponse {
+            version: 11,
+            status_code: 200,
+            reason: "OK".into(),
+            headers: HashMap::from([
+                ("content-type".into(), "text/event-stream".into()),
+                ("content-length".into(), "64, 65".into()),
+            ]),
+            body_offset: 0,
+            body_len: body.len(),
+            source_event: event,
+        };
+        let err = SseStream::new(&response, 64 * 1024).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }
