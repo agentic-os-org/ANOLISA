@@ -6,6 +6,7 @@
 //! command segments and additionally requires a target hit positioned after the
 //! main hit within the same segment.
 
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
 use fancy_regex::{Regex, RegexBuilder};
@@ -36,6 +37,116 @@ fn segment_separator() -> &'static Regex {
         // The pattern is a fixed, valid literal, so compilation cannot fail.
         Regex::new(r"[;\n|]|&&").expect("segment separator is a valid regex")
     })
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum BashQuote {
+    None,
+    Single,
+    Double,
+    AnsiC,
+}
+
+/// Removes POSIX Bash `\<newline>` (`\n` and `\r\n`) continuations outside
+/// single quotes and `#` comments, matching V1's `_normalize_bash_continuations`.
+///
+/// Deliberate conservative trade-off (preferring false positives over
+/// rule-bypass gaps): `#` comments stop at the literal newline even when
+/// ending with `\<newline>`, keeping the following line active so a command
+/// cannot hide behind a comment continuation. ANSI-C `$'...'` quotes are
+/// tracked with escape-pair handling so `\'` inside `$'...'` cannot desync
+/// quote state for subsequent commands.
+fn normalize_bash_continuations(code: &str) -> Cow<'_, str> {
+    if !code.contains("\\\n") && !code.contains("\\\r\n") {
+        return Cow::Borrowed(code);
+    }
+
+    let mut result = String::with_capacity(code.len());
+    let mut quote = BashQuote::None;
+    let mut at_word_start = true;
+    let mut index = 0;
+
+    while index < code.len() {
+        let Some(ch) = code[index..].chars().next() else {
+            break;
+        };
+        let next_index = index + ch.len_utf8();
+
+        if quote == BashQuote::AnsiC {
+            if ch == '\\'
+                && let Some(escaped) = code[next_index..].chars().next()
+            {
+                let pair_end = next_index + escaped.len_utf8();
+                result.push_str(&code[index..pair_end]);
+                index = pair_end;
+                continue;
+            }
+            if ch == '\'' {
+                quote = BashQuote::None;
+            }
+            result.push(ch);
+            index = next_index;
+            continue;
+        }
+
+        if ch == '\\' && quote != BashQuote::Single && next_index < code.len() {
+            if code[next_index..].starts_with('\n') {
+                index = next_index + 1;
+                continue;
+            }
+            if code[next_index..].starts_with("\r\n") {
+                index = next_index + 2;
+                continue;
+            }
+            // Consume the escape pair together so its second character stays literal.
+            if let Some(escaped) = code[next_index..].chars().next() {
+                let pair_end = next_index + escaped.len_utf8();
+                result.push_str(&code[index..pair_end]);
+                at_word_start = false;
+                index = pair_end;
+                continue;
+            }
+        }
+
+        if quote == BashQuote::None && ch == '#' && at_word_start {
+            match code[index..].find('\n') {
+                None => {
+                    result.push_str(&code[index..]);
+                    break;
+                }
+                Some(rel) => {
+                    let line_end = index + rel + 1;
+                    result.push_str(&code[index..line_end]);
+                    at_word_start = true;
+                    index = line_end;
+                    continue;
+                }
+            }
+        }
+
+        if quote == BashQuote::None && ch == '$' && code[next_index..].starts_with('\'') {
+            quote = BashQuote::AnsiC;
+            result.push_str("$'");
+            at_word_start = false;
+            index = next_index + 1;
+            continue;
+        }
+
+        if (quote == BashQuote::Single && ch == '\'') || (quote == BashQuote::Double && ch == '"') {
+            quote = BashQuote::None;
+        } else if quote == BashQuote::None {
+            if ch == '\'' {
+                quote = BashQuote::Single;
+            } else if ch == '"' {
+                quote = BashQuote::Double;
+            }
+            at_word_start = ch.is_whitespace() || matches!(ch, ';' | '|' | '&' | '(' | ')');
+        }
+        result.push(ch);
+        index = next_index;
+    }
+
+    Cow::Owned(result)
 }
 
 /// Collapses newlines inside parentheses into spaces.
@@ -122,11 +233,16 @@ fn match_with_targets(
     main: &Regex,
     target_patterns: &[Regex],
     language: Language,
+    bash_normalized: bool,
 ) -> Result<Vec<String>, CodeScanError> {
-    let normalized;
+    let normalized_py;
+    let normalized_bash;
     let code = if language == Language::Python {
-        normalized = normalize_python_parens(code);
-        normalized.as_str()
+        normalized_py = normalize_python_parens(code);
+        normalized_py.as_str()
+    } else if language == Language::Bash && !bash_normalized {
+        normalized_bash = normalize_bash_continuations(code);
+        normalized_bash.as_ref()
     } else {
         code
     };
@@ -187,7 +303,19 @@ pub(crate) fn run_regex_rules_for_inputs(
     rules: &[RuleDefinition],
     language: Language,
 ) -> Result<Vec<Finding>, CodeScanError> {
-    let input_len = inputs.iter().map(|code| code.len()).max().unwrap_or(0);
+    let normalized_inputs: Vec<Cow<'_, str>> = if language == Language::Bash {
+        inputs
+            .iter()
+            .map(|code| normalize_bash_continuations(code))
+            .collect()
+    } else {
+        inputs.iter().map(|code| Cow::Borrowed(*code)).collect()
+    };
+    let input_len = normalized_inputs
+        .iter()
+        .map(|code| code.len())
+        .max()
+        .unwrap_or(0);
     let mut findings = Vec::new();
     for rule in rules {
         let pattern = compile(&rule.regex, &rule.rule_id, input_len)?;
@@ -213,7 +341,8 @@ pub(crate) fn run_regex_rules_for_inputs(
         };
         let mut evidence = Vec::new();
         // Match independently: joining calls could manufacture a shell pipeline.
-        for code in inputs {
+        for code in &normalized_inputs {
+            let code = code.as_ref();
             if targets.is_empty() {
                 if let Some(matches) = prefilter
                     .as_ref()
@@ -227,7 +356,13 @@ pub(crate) fn run_regex_rules_for_inputs(
                     evidence.push(text.as_str().to_owned());
                 }
             } else {
-                evidence.extend(match_with_targets(code, &pattern, &targets, language)?);
+                evidence.extend(match_with_targets(
+                    code,
+                    &pattern,
+                    &targets,
+                    language,
+                    language == Language::Bash,
+                )?);
             }
         }
         if evidence.is_empty() {
@@ -363,5 +498,153 @@ mod tests {
             run_regex_rules("x", &rules, Language::Bash),
             Err(CodeScanError::RegexCompile("broken".to_owned()))
         );
+    }
+
+    #[test]
+    fn normalize_bash_continuations_matches_v1_vectors() {
+        let cases = [
+            ("printf \\\nfixture", "printf fixture"),
+            ("printf \\\r\nfixture", "printf fixture"),
+            ("pri\\\nntf fixture", "printf fixture"),
+            ("\"foo\\\nbar\"", "\"foobar\""),
+            ("\"foo\\\r\nbar\"", "\"foobar\""),
+            (
+                "echo foo\\\\\nprintf fixture",
+                "echo foo\\\\\nprintf fixture",
+            ),
+            (
+                "echo foo\\\\\r\nprintf fixture",
+                "echo foo\\\\\r\nprintf fixture",
+            ),
+            ("foo\\\\\\\nbar", "foo\\\\bar"),
+            ("'foo\\\nbar'", "'foo\\\nbar'"),
+            ("'foo\\\r\nbar'", "'foo\\\r\nbar'"),
+            ("\\'foo\\\nbar", "\\'foobar"),
+            ("\"foo\\\"\\\nbar\"", "\"foo\\\"bar\""),
+            ("# note \\\nprintf fixture", "# note \\\nprintf fixture"),
+            (
+                "echo x;# 'note \\\r\nprintf \\\nfixture",
+                "echo x;# 'note \\\r\nprintf fixture",
+            ),
+            (
+                "echo \\\n# note \\\nprintf fixture",
+                "echo # note \\\nprintf fixture",
+            ),
+            ("echo foo\\\n#bar\\\nbaz", "echo foo#barbaz"),
+            ("echo \\ #foo\\\nbar", "echo \\ #foobar"),
+            ("\"# foo\\\nbar\"", "\"# foobar\""),
+            ("\\#foo\\\nbar", "\\#foobar"),
+            ("# note \\\n# tail", "# note \\\n# tail"),
+            ("foo\\\n#tail", "foo#tail"),
+            ("foo\\\n #tail", "foo #tail"),
+            ("foo\\\nbar\\", "foobar\\"),
+            // Multibyte UTF-8 escape pair stays intact without panicking.
+            ("echo \\中\\\n文", "echo \\中文"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                normalize_bash_continuations(input),
+                expected,
+                "input={input:?}"
+            );
+        }
+        assert!(matches!(
+            normalize_bash_continuations("plain echo hello"),
+            Cow::Borrowed(_)
+        ));
+    }
+
+    #[test]
+    fn normalize_bash_continuations_handles_ansi_c_quotes_and_scale() {
+        let cases = [
+            (
+                "echo $'a\\'b'; printf \\\nfixture",
+                "echo $'a\\'b'; printf fixture",
+            ),
+            (
+                "echo $'a\\\\'; printf \\\nfixture",
+                "echo $'a\\\\'; printf fixture",
+            ),
+            (
+                "echo $'a\\'b\\\nc'; printf \\\nfixture",
+                "echo $'a\\'b\\\nc'; printf fixture",
+            ),
+            (
+                "echo \\$'a'; printf \\\nfixture",
+                "echo \\$'a'; printf fixture",
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                normalize_bash_continuations(input),
+                expected,
+                "input={input:?}"
+            );
+        }
+        let repeated = format!("{}fixture", "\\\n".repeat(10_000));
+        assert_eq!(normalize_bash_continuations(&repeated), "fixture");
+    }
+
+    #[test]
+    fn bash_continuation_rules_and_target_segments_match_v1() {
+        let mut target_rule = plain_rule("printf-fixture", r"\bprintf\b", Severity::Warn);
+        target_rule.target_regexes = Some(vec![r"\bfixture\b".to_owned()]);
+        let main = compile(&target_rule.regex, &target_rule.rule_id, 64).unwrap();
+        let targets = [compile(r"\bfixture\b", &target_rule.rule_id, 64).unwrap()];
+
+        assert_eq!(
+            match_with_targets("printf \\\nfixture", &main, &targets, Language::Bash, false)
+                .unwrap(),
+            vec!["printf fixture"]
+        );
+        for separate in [
+            "printf \\\\\nfixture",
+            "printf 'foo\\\nfixture'",
+            "printf # note \\\nfixture",
+        ] {
+            assert!(
+                match_with_targets(separate, &main, &targets, Language::Bash, false)
+                    .unwrap()
+                    .is_empty(),
+                "expected empty evidence for {separate:?}"
+            );
+        }
+
+        let shipped = crate::rules::load_rules(Language::Bash).unwrap();
+        let shipped_cases = [
+            (
+                "printf \"%s\" \"ssh-keygen \\\n-t dsa\"",
+                "shell-ssh-keygen-weak",
+                "ssh-keygen -t dsa",
+            ),
+            (
+                "printf \"%s\" \"cd \\\n/boot/\"",
+                "shell-cd-sensitive-dir",
+                "printf \"%s\" \"cd /boot/\"",
+            ),
+            (
+                "printf \"%s\" \"c\\\nd /boot/\"",
+                "shell-cd-sensitive-dir",
+                "printf \"%s\" \"cd /boot/\"",
+            ),
+            (
+                "printf \"%s\" \"cd \\\r\n/boot/\"",
+                "shell-cd-sensitive-dir",
+                "printf \"%s\" \"cd /boot/\"",
+            ),
+        ];
+        for (code, rule_id, expected_evidence) in shipped_cases {
+            let findings = run_regex_rules(code, &shipped, Language::Bash).unwrap();
+            let matched: Vec<&[String]> = findings
+                .iter()
+                .filter(|f| f.rule_id == rule_id)
+                .map(|f| f.evidence.as_slice())
+                .collect();
+            assert_eq!(
+                matched,
+                vec![&[expected_evidence.to_owned()][..]],
+                "code={code:?}"
+            );
+        }
     }
 }
