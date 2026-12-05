@@ -58,7 +58,7 @@ compress_value(value, depth)
 
 ### Build Log 领域
 
-`BuildLogCompressor` 识别 Cargo/rustc、pytest、unittest/Django、npm/Jest、pnpm、Go、Make/C，
+`BuildLogCompressor` 识别 Cargo/rustc、pytest、unittest/Django、npm/Jest、Vitest、pnpm、Go、Make/C，
 以及具有明确 Shell 边界、带编号进度词和稳定重复模板的通用日志。检测只采样首尾各 100 行、
 每端最多 32 KiB，不依赖请求中的 command；证据不足时透传。pnpm 需要完整完成行加配套进度、
 完整通知或依赖区段，或者至少三条完整进度加 `Packages:` 行；孤立关键词、加号或框线不足以识别。
@@ -93,8 +93,15 @@ pnpm 只处理完整 LF 记录。CRLF、裸 CR、TAB、OSC、光标控制或残�
 
 其他方言仍保护 Diagnostic、Summary、Phase、Unknown 以及 Python、JavaScript、Java、Rust、Go
 和 .NET Stack Trace。Cargo 编译及成功测试进度、pytest verbose/quiet 进度、unittest/Django
-以 `... ok` 结束的单行测试记录可缩减；失败、跳过、测试汇总、数据库准备、多行描述、npm Warning
+以 `... ok` 结束的单行测试记录可缩减；除 Vitest 外，失败、跳过、测试汇总、数据库准备、多行描述、npm Warning
 与 Make 目录边界保持可见。不会为了压缩而修改命令参数或宿主成功/失败状态。
+
+- **Vitest 专属规则与契约例外**：
+  - **检测与围栏隔离**：只处理未位于 Markdown 围栏内、首非空行（跳过 `$ ` / `> ` / `exit code:` / xtrace 前置行后）匹配 Vitest 头部的完整 LF 记录，且需在首尾 100 行 / 32 KiB 采样窗内（遵循 `\0` 跨窗围栏守卫）具备 `RUN  v...`/`DEV  v...` 横幅、结构化 `Test Files`/`Tests`/`Duration (transform ...)` 汇总或至少两行计数文件行等强证据；CRLF、孤立横幅、单行记录及围栏片段不路由到 Vitest，围栏内 Vitest 失败树亦不会向 Jest 或 Generic 回退提供证据或被缩减。
+  - **可缩减行（契约例外：`↓` 跳过行可恢复省略）**：与通用方言“跳过保持可见”不同，Vitest 将以 `✓ ` 或 `↓ ` 开头的纯通过/跳过行（包括 `✓`/`↓ <path> (N test[s] [| K skipped/todo]) [<dur>]` 文件行，以及 `✓`/`↓ <path> > <test>` 或已在 Vitest 上下文中的缩进 `✓`/`↓ <test>` 树/verbose 行，支持 `|tag|` / `[tag]` 项目标签）统一归入 `RoutineFamily::VitestPass` 并写入 Stash 可恢复省略；文件行与 verbose 行分属相邻子段，切换时自动断段，超过 `4096` 字节或含控制字符的行保持原样并切断当前段。
+  - **强制原样保留的锚点**：`stderr | ` / `stdout | ` 块、`⎯⎯⎯ Failed/Unhandled/Error` 与 `FAIL  ` 失败报告、`❯` / `×` 失败文件行、显式诊断行（`×`/`✕`/`✗`/`❯`/`→`/`FAIL `/`⎯⎯⎯`/`- Expected`/`+ Received`/`AssertionError`/`Serialized Error:`/`Error:`/`TypeError:`/`ReferenceError:`/`SyntaxError:`/`RangeError:`/`WARN `/`Warning:`/`DEPRECATED`）、`RUN`/`DEV` 横幅与阶段行、`Test Files`/`Tests`/`Snapshots`/`Errors`/`Start at`/`Duration`/`Transform` 与 `exit code:`/`exit status:` 汇总尾注，以及 `BuildLogMode::DiagnosticFailure` 下的失败锚点与含异常名或 `file:line` 风险的通过描述行均原样保留。
+  - **四态分段机与退出边界**：规划器维护 `Normal`、`Stdio`、`FailedFile`、`FailureReport` 四个状态。`FailureReport` 仅在缩进 `≤ 1` 空格的汇总尾注或 `RUN`/`DEV` 横幅处退出，内部空行与缩进 diff 上下文（如 `"  exit code: 1"`）保持为 `Diagnostic`；`Stdio` 保留内部空行与任意看似用例行的控制台输出，仅在失败横幅、`FAIL  ` 头、带 `(N tests)` 计数的 `❯`/`×` 失败文件行、`RUN`/`DEV` 横幅或缩进 `≤ 1` 空格的汇总尾注处退出；`FailedFile` 保留内部空行及失败文件树内嵌项，仅在另一条通过文件行或上述结构边界处退出。
+  - **无无损布局编辑**：Vitest 不产生任何无损布局替换，仅依赖可恢复进度省略；因此 `recovery: none`、无可用 `StashStore` 或 Stash 写入失败时节省率为 0（除已有 SGR 清理外原样透传）。单块输出二次压缩幂等；若单次日志超过共享 `MAX_OMISSION_BLOCKS = 24` 上限，首次压缩仅保留净收益最高的 24 段，其余段保持未压缩（二次压缩可继续处理剩余满 9 行的区段，而已插入标记的区段不会被二次折叠）。
 
 遗漏区间按净节省 Token 与字节排序，单次最多保留净收益最高的 **Top-24** 段（`MAX_OMISSION_BLOCKS = 24`）；单行超过 `64 KiB` 时仅关闭当前活动作用域而不中止整份日志的其余段落。每个保留的遗漏区间在计入真实恢复提示后必须同时减少字符、UTF-8 字节与估算 Token，不用布局收益补贴省略开销。无 Stash 或 `recovery: none` 时仍可返回布局候选且零写入。
 省略不划算或写入失败时，压缩器返回布局候选及全部 tentative writes/错误计数；但 Runtime 入口

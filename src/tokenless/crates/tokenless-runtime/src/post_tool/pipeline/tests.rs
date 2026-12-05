@@ -2124,3 +2124,425 @@ fn triple_arbitration_rejects_utf8_byte_expansion_even_when_chars_and_tokens_dro
         super::super::arbitration::Verdict::Reject(Disposition::NoSavings)
     );
 }
+
+fn vitest_passing_fixture() -> String {
+    let mut out = String::from(" RUN  v3.2.4 /workspace/app\n\n");
+    for idx in 1..=45 {
+        out.push_str(&format!(
+            " ✓ packages/app/src/feature_{idx:02}.test.ts ({} tests) {}ms\n",
+            4 + (idx % 10),
+            12 + (idx % 75)
+        ));
+    }
+    out.push_str(
+        "\n Test Files  45 passed (45)\n\
+              Tests  360 passed (360)\n\
+           Start at  10:14:22\n\
+           Duration  2.14s (transform 280ms, setup 0ms, collect 980ms, tests 760ms, environment 0ms, prepare 340ms)\n",
+    );
+    out
+}
+
+fn vitest_mixed_failure_fixture() -> String {
+    let mut out = String::from(concat!(
+        "$ pnpm test\n",
+        "> app@1.0.0 test /workspace/app\n",
+        "> vitest run\n",
+        "\n",
+        " RUN  v3.2.4 /workspace/app\n\n",
+    ));
+    for idx in 1..=20 {
+        out.push_str(&format!(
+            " ✓ packages/app/src/feature_{idx:02}.test.ts (8 tests) {}ms\n",
+            10 + idx
+        ));
+    }
+    out.push_str(concat!(
+        "stderr | src/auth/session.test.ts > session > rejects expired token\n",
+        "Warning: token clock skew exceeded tolerance (42ms)\n",
+        "\n",
+        " ❯ src/auth/session.test.ts (5 tests | 1 failed) 34ms\n",
+        "   ✓ session > accepts valid token 4ms\n",
+        "   × session > rejects expired token 18ms\n",
+        "     → expected 200 to be 401 // Object.is equality\n",
+    ));
+    for idx in 21..=40 {
+        out.push_str(&format!(
+            " ✓ packages/app/src/feature_{idx:02}.test.ts (8 tests) {}ms\n",
+            10 + idx
+        ));
+    }
+    out.push_str(concat!(
+        "\n⎯⎯⎯⎯⎯⎯⎯ Failed Tests 1 ⎯⎯⎯⎯⎯⎯⎯\n",
+        "\n",
+        " FAIL  src/auth/session.test.ts > session > rejects expired token\n",
+        "AssertionError: expected 200 to be 401 // Object.is equality\n",
+        "\n",
+        "- Expected\n",
+        "+ Received\n",
+        "\n",
+        "- 401\n",
+        "+ 200\n",
+        "\n",
+        " ❯ src/auth/session.test.ts:42:21\n",
+        "     41|   expect(res.status).toBe(401)\n",
+        "     42|                     ^\n",
+        "    at verifyToken (src/auth/verify.ts:18:11)\n",
+        "\n",
+        "⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/1]⎯\n",
+        "\n",
+        " Test Files  1 failed | 40 passed (41)\n",
+        "      Tests  1 failed | 324 passed (325)\n",
+        "   Start at  10:14:22\n",
+        "   Duration  2.41s (transform 310ms, setup 0ms, collect 1.12s, tests 845ms, environment 0ms, prepare 420ms)\n",
+    ));
+    out
+}
+
+#[test]
+fn vitest_post_tool_compacts_passing_run_and_recovers_from_stash() {
+    let input = vitest_passing_fixture();
+    for origin in [ContentOrigin::CommandOutput, ContentOrigin::FileRead] {
+        let concrete = Arc::new(CountingStore::default());
+        let store: Arc<dyn StashStore> = concrete.clone();
+        let mut req = request(&input);
+        req.content_origin = origin;
+        req.command = Some("pnpm test".to_owned());
+        let run = PostToolPipeline::run(&req, &build_log_config(), Some(&store));
+        assert_eq!(run.response.disposition, Disposition::Applied);
+        assert_eq!(run.response.content_type, Some(ContentType::BuildLog));
+        assert_eq!(run.response.recoverability, Recoverability::Retrievable);
+        assert_eq!(
+            run.response.applied_operations,
+            [AppliedOperation::BuildLogReduction]
+        );
+        assert!(run.response.after_tokens * 2 < run.response.before_tokens);
+        assert_eq!(run.response.stash_keys.len(), 1);
+        assert!(
+            run.response
+                .output
+                .contains("41 passing test lines omitted.")
+        );
+        assert!(run.response.output.contains("Test Files  45 passed (45)"));
+        let stashed = concrete
+            .retrieve(&run.response.stash_keys[0])
+            .unwrap()
+            .unwrap();
+        assert_eq!(stashed.lines().count(), 41);
+        assert_eq!(concrete.len(), 1);
+    }
+}
+
+#[test]
+fn vitest_post_tool_failure_passes_fact_guard_and_retains_all_diagnostics() {
+    let input = vitest_mixed_failure_fixture();
+    let concrete = Arc::new(CountingStore::default());
+    let store: Arc<dyn StashStore> = concrete.clone();
+    let mut req = request(&input);
+    req.status = ToolResultStatus::Error;
+    req.exit_code = Some(1);
+    req.command = Some("pnpm test".to_owned());
+
+    let run = PostToolPipeline::run(&req, &build_log_config(), Some(&store));
+    assert_eq!(run.response.disposition, Disposition::Applied);
+    assert_eq!(run.response.content_type, Some(ContentType::BuildLog));
+    assert_eq!(run.response.recoverability, Recoverability::Retrievable);
+    assert_eq!(run.fact_guard_violation, None);
+    assert!(run.response.after_tokens < run.response.before_tokens);
+    assert_eq!(run.response.stash_keys.len(), 2);
+    for required in [
+        "stderr | src/auth/session.test.ts > session > rejects expired token",
+        "Warning: token clock skew exceeded tolerance (42ms)",
+        "❯ src/auth/session.test.ts (5 tests | 1 failed) 34ms",
+        "× session > rejects expired token 18ms",
+        "FAIL  src/auth/session.test.ts > session > rejects expired token",
+        "AssertionError: expected 200 to be 401 // Object.is equality",
+        "- Expected",
+        "+ Received",
+        "❯ src/auth/session.test.ts:42:21",
+        "at verifyToken (src/auth/verify.ts:18:11)",
+        "Test Files  1 failed | 40 passed (41)",
+        "Duration  2.41s",
+    ] {
+        assert!(
+            run.response.output.contains(required),
+            "PostTool Vitest error output dropped diagnostic: {required}"
+        );
+    }
+
+    // Without recovery or on hard execution exit (127), PostTool passes through unchanged.
+    let mut no_rec = request(&input);
+    no_rec.capabilities.recovery = tokenless_protocol::RecoveryMethod::None;
+    let no_rec_run = PostToolPipeline::run(&no_rec, &build_log_config(), Some(&store));
+    assert_eq!(no_rec_run.response.output, input);
+    assert!(no_rec_run.response.stash_keys.is_empty());
+
+    let mut hard_err = request(&input);
+    hard_err.status = ToolResultStatus::Error;
+    hard_err.exit_code = Some(127);
+    let hard_run = PostToolPipeline::run(&hard_err, &build_log_config(), Some(&store));
+    assert_eq!(hard_run.response.output, input);
+    assert!(hard_run.response.stash_keys.is_empty());
+}
+
+#[test]
+fn vitest_post_tool_preserves_multiline_stderr_with_blank_lines() {
+    let mut stderr_block = String::from(concat!(
+        "stderr | multiline.test.js > prints a test report before a failing assertion\n",
+        "Nested test report:\n",
+        "\n",
+    ));
+    for idx in 0..12 {
+        stderr_block.push_str(&format!(
+            " ✓ reports/child_{idx:02}.test.ts (4 tests) 12ms\n"
+        ));
+    }
+    let failure_tail = concat!(
+        "\n",
+        " ❯ multiline.test.js (1 test | 1 failed) 18ms\n",
+        "   × prints a test report before a failing assertion 14ms\n",
+        "     → expected 1 to be 2 // Object.is equality\n",
+        "\n",
+        "⎯⎯⎯⎯⎯⎯⎯ Failed Tests 1 ⎯⎯⎯⎯⎯⎯⎯\n\n",
+        " FAIL  multiline.test.js > prints a test report before a failing assertion\n",
+        "AssertionError: expected 1 to be 2 // Object.is equality\n",
+        "- Expected\n",
+        "+ Received\n",
+        "- 2\n",
+        "+ 1\n",
+        " ❯ multiline.test.js:6:13\n",
+        "⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/1]⎯\n\n",
+        " Test Files  1 failed (1)\n",
+        "      Tests  1 failed (1)\n",
+        "   Start at  10:14:22\n",
+        "   Duration  210ms\n",
+    );
+    let standalone = format!(" RUN  v3.2.7 /workspace/repro\n\n{stderr_block}{failure_tail}");
+
+    let concrete = Arc::new(CountingStore::default());
+    let store: Arc<dyn StashStore> = concrete.clone();
+    let mut req = request(&standalone);
+    req.status = ToolResultStatus::Error;
+    req.exit_code = Some(1);
+    req.command = Some("vitest run".to_owned());
+
+    let run = PostToolPipeline::run(&req, &build_log_config(), Some(&store));
+    assert_eq!(run.response.output, standalone);
+    assert!(run.response.stash_keys.is_empty());
+    for idx in 0..12 {
+        assert!(
+            run.response
+                .output
+                .contains(&format!(" ✓ reports/child_{idx:02}.test.ts (4 tests) 12ms"))
+        );
+    }
+    assert!(!run.response.output.contains("passing test lines omitted."));
+
+    // Even when surrounding passing files DO compact under DiagnosticFailure,
+    // all 12 multiline stderr rows after the internal blank line stay verbatim.
+    let mut mixed = String::from(" RUN  v3.2.7 /workspace/repro\n\n");
+    for idx in 1..=12 {
+        mixed.push_str(&format!(
+            " ✓ packages/app/src/pre_{idx:02}.test.ts (8 tests) 12ms\n"
+        ));
+    }
+    mixed.push_str(&stderr_block);
+    mixed.push_str(
+        "\n ❯ multiline.test.js (1 test | 1 failed) 18ms\n\
+           × prints a test report before a failing assertion 14ms\n\
+             → expected 1 to be 2 // Object.is equality\n",
+    );
+    for idx in 1..=12 {
+        mixed.push_str(&format!(
+            " ✓ packages/app/src/post_{idx:02}.test.ts (8 tests) 12ms\n"
+        ));
+    }
+    mixed.push_str(
+        "\n⎯⎯⎯⎯⎯⎯⎯ Failed Tests 1 ⎯⎯⎯⎯⎯⎯⎯\n\n\
+         FAIL  multiline.test.js > prints a test report before a failing assertion\n\
+         AssertionError: expected 1 to be 2 // Object.is equality\n\
+         ⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/1]⎯\n\n\
+         Test Files  1 failed | 24 passed (25)\n\
+              Tests  1 failed | 192 passed (193)\n",
+    );
+
+    let concrete2 = Arc::new(CountingStore::default());
+    let store2: Arc<dyn StashStore> = concrete2.clone();
+    let mut req2 = request(&mixed);
+    req2.status = ToolResultStatus::Error;
+    req2.exit_code = Some(1);
+    req2.command = Some("vitest run".to_owned());
+
+    let run2 = PostToolPipeline::run(&req2, &build_log_config(), Some(&store2));
+    assert_eq!(run2.response.disposition, Disposition::Applied);
+    assert_eq!(run2.fact_guard_violation, None);
+    let stderr_start = run2
+        .response
+        .output
+        .find("stderr | multiline.test.js")
+        .unwrap();
+    let failed_row = run2.response.output.find(" ❯ multiline.test.js").unwrap();
+    assert!(
+        !run2.response.output[stderr_start..failed_row].contains("passing test lines omitted.")
+    );
+    for idx in 0..12 {
+        assert!(
+            run2.response
+                .output
+                .contains(&format!(" ✓ reports/child_{idx:02}.test.ts (4 tests) 12ms"))
+        );
+    }
+}
+
+#[test]
+fn vitest_post_tool_passes_through_fenced_failing_vitest_tree() {
+    let mut input = String::from(concat!(
+        "# Captured Vitest example\n",
+        "```text\n",
+        " RUN  v3.2.7 /workspace/repro\n\n",
+        " ❯ tree.test.js (13 tests | 1 failed) 18ms\n",
+    ));
+    for idx in 0..12 {
+        input.push_str(&format!(
+            "   ✓ ordinary passing test case {idx} with descriptive title 1ms\n"
+        ));
+    }
+    input.push_str(concat!(
+        "   × failing case 4ms\n",
+        "     → expected true to be false\n\n",
+        "⎯⎯⎯⎯⎯⎯⎯ Failed Tests 1 ⎯⎯⎯⎯⎯⎯⎯\n\n",
+        " FAIL  tree.test.js > failing case\n",
+        "AssertionError: expected true to be false\n",
+        " ❯ tree.test.js:5:37\n\n",
+        "⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/1]⎯\n\n",
+        " Test Files  1 failed (1)\n",
+        "      Tests  1 failed | 12 passed (13)\n",
+        "   Duration  140ms\n",
+        "```\n",
+    ));
+
+    let concrete = Arc::new(CountingStore::default());
+    let store: Arc<dyn StashStore> = concrete.clone();
+    let mut req = request(&input);
+    req.content_origin = ContentOrigin::FileRead;
+    req.status = ToolResultStatus::Success;
+
+    let run = PostToolPipeline::run(&req, &build_log_config(), Some(&store));
+    assert_eq!(run.response.disposition, Disposition::Passthrough);
+    assert_eq!(run.response.output, input);
+    assert!(run.response.stash_keys.is_empty());
+}
+
+#[test]
+fn vitest_post_tool_preserves_spaced_path_and_spaced_project_failing_trees() {
+    let build_capture = |header: &str| {
+        let mut out = format!(" RUN  v3.2.7 /workspace/repro\n\n{header}\n");
+        for idx in 1..=14 {
+            out.push_str(&format!("   ✓ suite > passing case {idx} 1ms\n"));
+        }
+        out.push_str(concat!(
+            "   × suite > the failing case 5ms\n",
+            "     → expected 1 to be 2 // Object.is equality\n\n",
+            "⎯⎯⎯⎯⎯⎯⎯ Failed Tests 1 ⎯⎯⎯⎯⎯⎯⎯\n\n",
+            " FAIL  failing case\n",
+            "AssertionError: expected 1 to be 2 // Object.is equality\n",
+            "- Expected\n",
+            "+ Received\n",
+            "- 2\n",
+            "+ 1\n",
+            "⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/1]⎯\n\n",
+            " Test Files  1 failed (1)\n",
+            "      Tests  1 failed | 14 passed (15)\n",
+            "   Start at  10:14:22\n",
+            "   Duration  140ms\n",
+        ));
+        out
+    };
+
+    let spaced_path =
+        build_capture(" ❯ space dir/nested/spaced.test.js (15 tests | 1 failed) 12ms");
+    let spaced_project =
+        build_capture(" ❯ |unit tests| proj/tagged.test.js (15 tests | 1 failed) 14ms");
+
+    for capture in [&spaced_path, &spaced_project] {
+        let concrete = Arc::new(CountingStore::default());
+        let store: Arc<dyn StashStore> = concrete.clone();
+        let mut req = request(capture);
+        req.status = ToolResultStatus::Error;
+        req.exit_code = Some(1);
+        req.command = Some("vitest run".to_owned());
+
+        let run = PostToolPipeline::run(&req, &build_log_config(), Some(&store));
+        assert_eq!(run.response.disposition, Disposition::NoSavings);
+        assert_eq!(run.response.output, *capture);
+        assert!(run.response.stash_keys.is_empty());
+        assert_eq!(run.fact_guard_violation, None);
+    }
+
+    // With surrounding passing runs that DO compact, every nested row of both
+    // spaced failing file trees remains verbatim and passes FactInvariantGuard.
+    let mut mixed = String::from(" RUN  v3.2.7 /workspace/repro\n\n");
+    for idx in 1..=12 {
+        mixed.push_str(&format!(
+            " ✓ space dir/nested/pre_{idx:02}.test.js (4 tests) 8ms\n"
+        ));
+    }
+    mixed.push_str(" ❯ space dir/nested/spaced.test.js (15 tests | 1 failed) 12ms\n");
+    for idx in 1..=14 {
+        mixed.push_str(&format!("   ✓ spaced suite > passing case {idx} 1ms\n"));
+    }
+    mixed.push_str(concat!(
+        "   × spaced suite > the failing case 5ms\n",
+        "     → expected 1 to be 2 // Object.is equality\n",
+    ));
+    for idx in 1..=12 {
+        mixed.push_str(&format!(
+            " ✓ |unit tests| proj/post_{idx:02}.test.js (4 tests) 9ms\n"
+        ));
+    }
+    mixed.push_str(" ❯ |unit tests| proj/tagged.test.js (15 tests | 1 failed) 14ms\n");
+    for idx in 1..=14 {
+        mixed.push_str(&format!("   ✓ tagged suite > passing case {idx} 1ms\n"));
+    }
+    mixed.push_str(concat!(
+        "   × tagged suite > the failing case 5ms\n",
+        "     → expected 1 to be 2 // Object.is equality\n\n",
+        "⎯⎯⎯⎯⎯⎯⎯ Failed Tests 2 ⎯⎯⎯⎯⎯⎯⎯\n",
+        " Test Files  2 failed | 24 passed (26)\n",
+        "      Tests  2 failed | 124 passed (126)\n",
+    ));
+
+    let concrete = Arc::new(CountingStore::default());
+    let store: Arc<dyn StashStore> = concrete.clone();
+    let mut req = request(&mixed);
+    req.status = ToolResultStatus::Error;
+    req.exit_code = Some(1);
+    req.command = Some("vitest run".to_owned());
+
+    let run = PostToolPipeline::run(&req, &build_log_config(), Some(&store));
+    assert_eq!(run.response.disposition, Disposition::Applied);
+    assert_eq!(run.fact_guard_violation, None);
+    assert_eq!(run.response.stash_keys.len(), 2);
+    for idx in 1..=14 {
+        assert!(
+            run.response
+                .output
+                .contains(&format!("   ✓ spaced suite > passing case {idx} 1ms"))
+        );
+        assert!(
+            run.response
+                .output
+                .contains(&format!("   ✓ tagged suite > passing case {idx} 1ms"))
+        );
+    }
+    assert!(
+        run.response
+            .output
+            .contains("   × spaced suite > the failing case 5ms")
+    );
+    assert!(
+        run.response
+            .output
+            .contains("   × tagged suite > the failing case 5ms")
+    );
+}

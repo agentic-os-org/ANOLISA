@@ -1,6 +1,7 @@
 use super::*;
 
 mod pnpm;
+mod vitest;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -768,6 +769,7 @@ fn build_steps_respects_diagnostic_mask_and_retains_protected_ranges() {
         DetectedRoute::Stage1(Stage1Selection::BuildSteps),
         &lines,
         &diagnostic_mask,
+        BuildLogMode::Success,
     );
     assert_eq!(plan.layouts.len(), 2);
     assert_eq!((plan.layouts[0].start, plan.layouts[0].end), (0, 4));
@@ -779,6 +781,7 @@ fn build_steps_respects_diagnostic_mask_and_retains_protected_ranges() {
         DetectedRoute::Stage1(Stage1Selection::BuildSteps),
         &lines,
         &masked_diag,
+        BuildLogMode::Success,
     );
     assert_eq!(masked_plan.layouts.len(), 1);
     assert_eq!(
@@ -1463,4 +1466,140 @@ make: Leaving directory '/work'\n";
     );
     assert_eq!(make_out.recoverability, crate::Recoverability::Retrievable);
     assert_eq!(make_out.stash_writes.len(), 1);
+}
+
+#[test]
+fn fenced_scored_and_generic_logs_pass_through_and_ignore_fenced_blocks() {
+    let fenced_cargo = format!("# Cargo build example\n```text\n{}```\n", cargo_log(30));
+
+    let mut pytest_v = String::from("===== test session starts =====\n");
+    for idx in 0..45 {
+        pytest_v.push_str(&format!(
+            "tests/test_suite_{idx:03}.py::test_case PASSED [{:>3}%]\n",
+            (idx + 1) * 100 / 45
+        ));
+    }
+    pytest_v.push_str("===== 45 passed in 0.42s =====\n");
+    let fenced_pytest = format!("# Pytest verbose example\n```text\n{pytest_v}```\n");
+
+    let mut jest_log = String::from("PASS src/alpha.test.ts\n");
+    for idx in 0..25 {
+        jest_log.push_str(&format!("  ✓ handles case {idx:03} (2 ms)\n"));
+    }
+    jest_log.push_str(concat!(
+        "Test Suites: 1 passed, 1 total\n",
+        "Tests:       25 passed, 25 total\n",
+        "Snapshots:   0 total\n",
+        "Time:        0.84 s\n",
+    ));
+    let fenced_jest = format!("# Jest example\n```text\n{jest_log}```\n");
+
+    let generic_progress = (1..=30)
+        .map(|i| format!("Processing bundle asset {i} of 30 for deployment\n"))
+        .collect::<String>();
+    let fenced_generic = format!(
+        "# Generic output example\n```text\n$ bundle-assets\n{generic_progress}exit code: 0\n```\n"
+    );
+
+    // (a) Fully fenced scored/Generic logs must never trigger detect_scored_format/detect_generic.
+    for fenced_doc in [&fenced_cargo, &fenced_pytest, &fenced_jest, &fenced_generic] {
+        assert!(
+            !BuildLogCompressor::detect(fenced_doc),
+            "fenced log falsely detected:\n{fenced_doc}"
+        );
+        assert!(
+            detect_log(fenced_doc).route.is_none(),
+            "fenced log routed to {:?}:\n{fenced_doc}",
+            detect_log(fenced_doc).route
+        );
+        let store = InMemoryStore::new();
+        let outcome = BuildLogCompressor.compress_with_recovery(
+            fenced_doc,
+            Some(&store),
+            &RecoveryMethod::Shell,
+        );
+        assert_eq!(outcome.output, *fenced_doc);
+        assert!(outcome.operations.is_empty());
+        assert!(outcome.stash_writes.is_empty());
+    }
+
+    // (b) Unfenced-leading scored/Generic routes must never omit lines inside later Markdown fences.
+    let mixed_cargo = format!(
+        "$ cargo test\nrunning 1 test\ntest smoke::ok ... ok\ntest result: ok. 1 passed; 0 failed; finished in 0.01s\n\n```text\n{}```\n",
+        cargo_test_log(25)
+    );
+    assert!(matches!(
+        detect_log(&mixed_cargo).route,
+        Some(DetectedRoute::Scored(BuildLogFormat::Cargo))
+    ));
+    let cargo_store = InMemoryStore::new();
+    let cargo_out = BuildLogCompressor.compress_with_recovery(
+        &mixed_cargo,
+        Some(&cargo_store),
+        &RecoveryMethod::Shell,
+    );
+    assert_eq!(cargo_out.output, mixed_cargo);
+    assert_eq!(cargo_out.metrics.omitted_blocks, 0);
+    assert!(cargo_out.stash_writes.is_empty());
+
+    let mixed_jest = format!(
+        "PASS src/smoke.test.ts\nTest Suites: 1 passed, 1 total\nTests:       1 passed, 1 total\n\n```text\n{jest_log}```\n"
+    );
+    assert!(matches!(
+        detect_log(&mixed_jest).route,
+        Some(DetectedRoute::Scored(BuildLogFormat::Jest))
+    ));
+    let jest_store = InMemoryStore::new();
+    let jest_out = BuildLogCompressor.compress_with_recovery(
+        &mixed_jest,
+        Some(&jest_store),
+        &RecoveryMethod::Shell,
+    );
+    assert_eq!(jest_out.output, mixed_jest);
+    assert_eq!(jest_out.metrics.omitted_blocks, 0);
+    assert!(jest_out.stash_writes.is_empty());
+
+    let fenced_cargo_block = format!("```text\n{}```\n", cargo_log(25));
+    let mixed_reducible_cargo = format!("{}\n{fenced_cargo_block}", cargo_log(25));
+    let mixed_store = InMemoryStore::new();
+    let mixed_out = BuildLogCompressor.compress_with_recovery(
+        &mixed_reducible_cargo,
+        Some(&mixed_store),
+        &RecoveryMethod::Shell,
+    );
+    assert_eq!(mixed_out.metrics.omitted_blocks, 1);
+    assert!(mixed_out.output.contains(&fenced_cargo_block));
+    let restored = replace_marker_line(
+        &mixed_out.output,
+        &mixed_out.stash_writes[0].key,
+        &mixed_store
+            .retrieve(&mixed_out.stash_writes[0].key)
+            .unwrap()
+            .unwrap(),
+    );
+    assert_eq!(restored, mixed_reducible_cargo);
+
+    let fenced_generic_block = format!("```text\n{generic_progress}```\n");
+    let mixed_generic = format!("$ bundle-assets\n{generic_progress}\n{fenced_generic_block}");
+    assert!(matches!(
+        detect_log(&mixed_generic).route,
+        Some(DetectedRoute::Scored(BuildLogFormat::Generic))
+    ));
+    let generic_store = InMemoryStore::new();
+    let generic_out = BuildLogCompressor.compress_with_recovery(
+        &mixed_generic,
+        Some(&generic_store),
+        &RecoveryMethod::Shell,
+    );
+    assert_eq!(generic_out.metrics.omitted_blocks, 1);
+    assert!(generic_out.output.contains(&fenced_generic_block));
+    let generic_restored = replace_marker_line(
+        &generic_out.output,
+        &generic_out.stash_writes[0].key,
+        &generic_store
+            .retrieve(&generic_out.stash_writes[0].key)
+            .unwrap()
+            .unwrap(),
+    );
+    assert_eq!(generic_restored, mixed_generic);
 }
