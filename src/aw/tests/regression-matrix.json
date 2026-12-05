@@ -1308,6 +1308,10 @@
       "target": "aw-adapter/lib/aw_adapter",
       "test": "adapters::sdk::tests::semantic_events_bind_server_identity_and_reject_private_fields"
     },
+    "sdk-compaction": {
+      "target": "aw-service/lib/aw_service",
+      "test": "runtime::registration::tests::lifecycle::compaction_observes_each_attempt_once"
+    },
     "sdk-lifecycle-hooks": {
       "target": "aw-service/lib/aw_service",
       "test": "runtime::registration::tests::lifecycle::semantic_lifecycle_dispatch_retains_actual_reasons_and_scope_identity"
@@ -1351,6 +1355,10 @@
     "deepseek-harness-lifecycle-hooks": {
       "target": "aw-adapter/lib/aw_adapter",
       "test": "adapters::deepseek::tests::lifecycle_preserves_the_committed_turn_reason"
+    },
+    "hermes-compact": {
+      "target": "aw-adapter/lib/aw_adapter",
+      "test": "adapters::hermes::tests::lifecycle::compact_requires_summary_dispatch_and_projects_only_metadata"
     },
     "hermes-lifecycle-hooks": {
       "target": "aw-adapter/lib/aw_adapter",
@@ -1634,6 +1642,11 @@
           "observe": [
             "hermes-lifecycle-hooks",
             "shared-session-start-policy"
+          ]
+        },
+        "compact.before": {
+          "observe": [
+            "hermes-compact"
           ]
         },
         "turn.stop": {
@@ -2377,6 +2390,11 @@
     },
     "sdk": {
       "events": {
+        "compact.before": {
+          "observe": [
+            "sdk-compaction"
+          ]
+        },
         "input.submit": {
           "observe": [
             "typescript-sdk-package",

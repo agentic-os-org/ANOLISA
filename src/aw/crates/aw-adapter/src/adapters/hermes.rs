@@ -348,6 +348,9 @@ impl PreparedLaunch for Prepared {
                 .failure_actions
                 .insert("tool.after".into(), vec!["withhold_result".into()]);
         }
+        if self.gateway || self.revision != VERIFIED_GATEWAY || self.input.options.reloadable {
+            capabilities.events.remove("compact.before");
+        }
         if self.gateway {
             capabilities.events.remove("input.submit");
         }
@@ -387,6 +390,7 @@ impl PreparedLaunch for Prepared {
             "tool.before",
             "tool.after",
             "turn.stop",
+            "compact.before",
             "session.end",
         ] {
             if !self.native_steps(steps, event).is_empty() {
@@ -411,6 +415,7 @@ impl PreparedLaunch for Prepared {
             "tool.before",
             "tool.after",
             "turn.stop",
+            "compact.before",
             "session.end",
         ] {
             let selected = self.native_steps(context.steps, event);
@@ -538,7 +543,10 @@ impl PreparedLaunch for Prepared {
                 path: ready,
                 token,
                 adapter: "hermes".into(),
-                hooks: hooks.len(),
+                hooks: hooks
+                    .iter()
+                    .filter(|h| h["event"] != "compact.before")
+                    .count(),
                 timeout: Duration::from_secs(30),
             }),
         })
@@ -583,6 +591,7 @@ fn identifier<'a>(value: &'a Value, label: &str) -> Result<&'a str> {
 fn event_name(event: &str) -> Result<&'static str> {
     match event {
         "session.start" => Ok("on_session_start"),
+        "compact.before" => Ok("summary_dispatch"),
         "turn.stop" => Ok("on_session_end"),
         "session.end" => Ok("on_session_finalize"),
         "input.submit" => Ok("AWInputSubmit"),

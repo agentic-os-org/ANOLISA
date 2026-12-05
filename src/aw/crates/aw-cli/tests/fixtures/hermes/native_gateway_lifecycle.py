@@ -13,6 +13,37 @@ from native_support import NativeFixture
 class GatewayLifecycleTests(NativeFixture):
     bind_gateway = GatewayTests.bind_gateway
 
+    def test_summary_observes_only_the_bound_attempt_before_native_dispatch(self):
+        from agent import conversation_compression as compression
+
+        hooks, _ = self.bind_gateway([("compact.before", "observe")])
+        seed = {"session_id": "other", "attempt_id": "attempt", "trigger_source": "overflow"}
+        agent = SimpleNamespace(context_compressor=SimpleNamespace(_compression_telemetry_seed=seed))
+
+        def summarize(messages, **kwargs):
+            if seed["session_id"] in ("session", "rotated"):
+                rows = self.trace.read_text().splitlines()
+                self.assertEqual(len(rows), 2 if seed["session_id"] == "rotated" else 1)
+                report = json.loads(rows[-1])["payload"]
+                self.assertEqual(report["session_id"], seed["session_id"])
+                self.assertEqual(report["compaction"], {"id": "attempt", "trigger": "automatic"})
+                self.assertNotIn("private", json.dumps(report))
+            return messages
+
+        for session in ("missing", "other", "session", "rotated"):
+            if session == "rotated":
+                hooks["post_compaction"](old_session_id="session", session_id=session)
+            agent.session_id = session
+            agent.context_compressor._compression_telemetry_seed = None if session == "missing" else seed
+            seed["session_id"] = session
+            result = compression._run_summary_dispatch(
+                agent, ["private"], summarize, {}, commit_fence=None,
+                attempt_generation=1, hard_cancel_event=None,
+            )
+            self.assertEqual(result, ["private"])
+            if session == "other":
+                self.assertFalse(self.trace.exists())
+
     def test_gateway_prime_rejects_zero_native_hooks(self):
         self.bind_gateway([("tool.before", "block"), ("tool.after", "observe")],
                           prime_only=True, missing_hook="*")

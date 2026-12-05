@@ -4,6 +4,13 @@
 
 ## Prepare
 
+The pinned 0.23.1 managed chat uses its internal Gateway to observe `compact.before` on an active
+bound session before Hermes dispatches its summary. AW forwards the native
+attempt ID and maps overflow to automatic compression. The observation cannot
+veto the summary. This integration covers fixed launch policies. SDK attachment,
+reloadable policies and compression paths that bypass summary dispatch remain
+outside its scope.
+
 The in-process baseline is commit `952c941e741e922a9be8fc403c8944c6e96318bb`.
 Hermes `0.23.1` is pinned at commit `3b421578588243f920886e6fe79a6faa87ea026e`
 in the native acceptance matrix. Its CLI chat turns run in the internal Gateway; AW binds that
