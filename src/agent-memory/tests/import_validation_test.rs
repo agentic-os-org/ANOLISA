@@ -331,6 +331,72 @@ fn overwrite_stops_when_backup_cannot_be_persisted() {
 }
 
 #[test]
+fn overwrite_cleanup_failure_stops_import_and_returns_the_backup() {
+    if nix::unistd::geteuid().is_root() {
+        eprintln!("SKIP: root bypasses directory write permissions");
+        return;
+    }
+    let (_tmp, svc) = setup();
+    std::fs::remove_file(svc.mount.root.join("README.md")).unwrap();
+    for name in ["left", "right"] {
+        svc.write(&format!("history/{name}/old.md"), "old memory", false)
+            .unwrap();
+    }
+    // Lock the directory visited second so the failure follows one unlink
+    // regardless of the filesystem's directory enumeration order.
+    let history = svc.mount.root.join("history");
+    let mut dirs = std::fs::read_dir(history).unwrap();
+    let removed = dirs.next().unwrap().unwrap().path().join("old.md");
+    let directory = dirs.next().unwrap().unwrap().path();
+    let old = directory.join("old.md");
+    let failed_path = old.strip_prefix(&svc.mount.root).unwrap().to_str().unwrap();
+    let permissions = std::fs::metadata(&directory).unwrap().permissions();
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let result = memory_import(
+        &svc,
+        &archive(&entry("notes/new.md")),
+        ImportStrategy::Overwrite,
+        false,
+    );
+    std::fs::set_permissions(&directory, permissions).unwrap();
+
+    let error = result.expect_err("an incomplete clear must fail the import");
+    let message = error.to_string();
+    assert!(message.contains(failed_path), "{message}");
+    assert!(message.contains("Existing files removed: 1."), "{message}");
+    assert!(!message.contains("old memory"), "{message}");
+    assert!(!svc.mount.root.join("notes/new.md").exists());
+    assert!(!removed.exists());
+    assert_eq!(std::fs::read(&old).unwrap(), b"old memory");
+
+    let log = std::fs::read_to_string(svc.mount.meta_dir.join("audit.log")).unwrap();
+    let imports: Vec<serde_json::Value> = log
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|row| row["tool"] == "mem_import")
+        .collect();
+    assert_eq!(imports.len(), 1, "{imports:?}");
+    assert_eq!(imports[0]["ok"], false);
+    assert_eq!(imports[0]["path"], failed_path);
+    let audit_error = imports[0]["error"].as_str().unwrap();
+    assert!(
+        audit_error.contains("Existing files removed: 1."),
+        "{audit_error}"
+    );
+    assert!(!audit_error.contains("old memory"), "{audit_error}");
+
+    let (_, backup) = message.split_once("\nBackup: ").unwrap();
+    let saved = std::fs::read_to_string(backup).unwrap();
+    let (_restore_tmp, restore) = setup();
+    memory_import(&restore, &saved, ImportStrategy::SkipExisting, false).unwrap();
+    let restored = restore
+        .mount
+        .root
+        .join(removed.strip_prefix(&svc.mount.root).unwrap());
+    assert_eq!(std::fs::read(restored).unwrap(), b"old memory");
+}
+
+#[test]
 fn overwrite_preserves_file_ancestors_excluded_from_the_wipe() {
     for ancestor in ["notes/data.txt", ".github/old.md"] {
         let (_tmp, svc) = setup();
