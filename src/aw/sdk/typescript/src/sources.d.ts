@@ -11,6 +11,7 @@ import type {
 import { AwError } from "./index.js";
 
 export type SourceEvent =
+  | "compact.before"
   | "session.start"
   | "input.submit"
   | "permission.request"
@@ -353,6 +354,10 @@ export class SourceSession {
   /** Aborts on session close. Pass to cancellable native stream reads. */
   readonly signal: AbortSignal;
   prepare(signal?: AbortSignal): Promise<void>;
+  /** Notify observers once the application has selected a compaction attempt. */
+  compactBefore(trigger: "manual" | "automatic" | "unknown", options?: {
+    id?: string; contextRevision?: string; sessionId?: string; turnId?: string; signal?: AbortSignal;
+  }): Promise<void>;
   sessionStart(options?: { sessionId?: string; sessionEpoch?: string; signal?: AbortSignal }): Promise<SemanticDecision>;
   /** Return the stop decision for adoption at the app's native boundary. */
   turnStop(

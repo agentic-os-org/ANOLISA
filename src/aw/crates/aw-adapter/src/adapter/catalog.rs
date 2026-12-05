@@ -95,6 +95,7 @@ pub(crate) const QODER_SDK: Profile = Profile {
     name: "qoder-sdk",
     adapter: &super::super::adapters::qoder_sdk::QoderSdk,
     events: &[
+        ("compact.before", &["observe"]),
         ("session.start", &["observe"]),
         ("session.end", &["observe"]),
         ("input.submit", &["observe", "block"]),

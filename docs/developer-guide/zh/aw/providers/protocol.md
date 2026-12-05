@@ -142,7 +142,7 @@ Provider 错误产生协议错误，协议检查器不会将其转成成功的 `
 
 ### 模型发送与上下文压缩
 
-下列事件沿用 `spec.events` 策略、Provider 调用信封和任务绑定，要求提供实例与会话身份。每个原生 Profile 须分别证明接点与配置所需的效果才能通过准入。当前内置 Profile 均未声明这三个点位。
+下列事件沿用 `spec.events` 策略、Provider 调用信封和任务绑定，要求提供实例与会话身份。每个原生 Profile 须分别证明接点与配置所需的效果才能通过准入。[应用 SDK](../deployment/native-sdk.md) 可观察 `compact.before`。各原生入口的支持范围见[能力表](../../../../user-guide/zh/aw/capabilities.md)。
 
 | 事件 | Provider 调用元数据 | 效果与原生采纳边界 |
 | --- | --- | --- |
