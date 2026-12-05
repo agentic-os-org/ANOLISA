@@ -81,10 +81,22 @@ One AW command invokes its admitted steps in order through Service, Host and
 Provider. A before block exits with Codex's native denial status; an allow leaves
 native approval intact. Codex 0.163.0 and 0.166.0 can turn a PostToolUse `continue:false`
 reason into ordinary model-visible text. AW admits this Hook behavior
-only with Code Mode disabled and no peer PostToolUse Hooks. The final replacement
-step supports configurable `on_error: withhold_result` (withholding on Provider
-failure or unsupported projection) or `on_error: report` (auditing failures and
-delivering the original result).
+only with Code Mode disabled and no peer PostToolUse Hooks. If a selected replacement fails, both
+`report` and `withhold_result` deliver `AW result withheld` to the model. The
+tool has already run. The model can continue with the next call. A successful
+observation retains the native result. With `withhold_result`, a selected result
+without a supported projection is also withheld.
+PostToolUse accepts up to 4 MiB to identify unrelated results that exceed the
+1 MiB event limit. Selected checks retain the event limit.
+
+When attachment is unavailable, the cooperative worker can continue a conversation
+with a verified direct-tool catalog and an exclusive, trusted PreToolUse handler.
+That handler denies tools until a later turn obtains a current policy. Configured
+input checks still reject unchecked prompts. If the worker loses its connection
+during an admitted turn, it uses only that turn's immutable selectors. It denies
+affected tools before execution where possible and withholds protected results
+already produced. Lifecycle observation and release failures leave native turn
+completion intact. A worker that cannot verify its native veto refuses admission.
 Codex still captures and logs some original results before the Hook, and native
 Hook command failures may expose the original; complete result enforcement
 needs an independently verified result-delivery boundary.

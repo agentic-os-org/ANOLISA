@@ -5,12 +5,12 @@ import { AwError } from "./transport.mjs";
 
 const MAX_DEPTH = 32;
 
-export function matchesTool(selectors, name, nativeName) {
+export function matchesTool(selectors, name, nativeName, adapter = "sdk") {
   return (
     selectors === undefined ||
     selectors.some((selector) =>
       selector.startsWith("native:")
-        ? selector === "native:sdk:*" || selector === `native:sdk:${nativeName ?? name}`
+        ? selector === `native:${adapter}:*` || selector === `native:${adapter}:${nativeName ?? name}`
         : selector === "*" || selector === name,
     )
   );

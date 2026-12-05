@@ -1,15 +1,11 @@
 /** Bind the rc.5 committed call to its frozen ToolExecution and native approval. */
 import { isAbsolute, sep } from "node:path";
+import { matches } from "../../../../crates/aw-adapter/native/deepseek-harness/hooks.mjs";
 import { AwError, checkNativeApprovalInput, SingleUseAcpOptions } from "../../../typescript/src/client.mjs";
 
 const bashDispatch = Symbol.for("aw.deepseek.bashDispatch");
 const cancelled = () => ({ outcome: { outcome: "cancelled" } });
 const key = (session, call) => JSON.stringify([session, call]);
-function matches(selectors, name) {
-  return selectors?.some((value) =>
-    ["*", name, "native:deepseek-harness:*", `native:deepseek-harness:${name}`].includes(value),
-  );
-}
 
 export function createApprovals(mode) {
   const pending = new Map();

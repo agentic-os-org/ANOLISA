@@ -4,6 +4,7 @@ import asyncio
 from copy import deepcopy
 import json
 import inspect
+import logging
 import os
 from pathlib import Path
 from typing import Any, Callable
@@ -51,11 +52,13 @@ class Instance:
         self.environment = dict(os.environ if environment is None else environment)
         self.config, self.timeout_ms, self.reconnect_ms = config, timeout_ms, reconnect_ms
         self.state = "detached"
+        self.wait_for_attach = True
         self.last_error: Exception | None = None
         self.connection: dict | None = None
         self.pending: dict | None = None
         self.retired: dict | None = None
         self.tasks: set[Task] = set()
+        self._releases: dict[Task, None] = {}
         self._connecting: asyncio.Task | None = None
         self._loop: asyncio.Task | None = None
         self.closed = False
@@ -250,10 +253,15 @@ class Instance:
         if self._loop is None or self._loop.done():
             self._loop = asyncio.create_task(self._reconnect())
 
+    async def retry_release(self) -> None:
+        if self._releases:
+            await next(iter(self._releases)).close_attachment()
+
     async def _reconnect(self) -> None:
         while not self.closed:
             try:
                 await self.connect()
+                await self.retry_release()
             except Exception as error:
                 self.last_error = error
                 if not isinstance(error, AwError) or not error.unavailable:
@@ -307,10 +315,7 @@ class Instance:
             await task.open(install=install)
             return task
         except BaseException:
-            try:
-                await task.close()
-            except Exception as cleanup_error:
-                self.last_error = cleanup_error
+            await task.close_attachment()
             raise
 
     async def close(self) -> None:
@@ -368,7 +373,7 @@ class Task:
         self.watch: ScopeWatch | None = None
 
     async def call(self, operation: dict, timeout_ms: int | None = None) -> dict | None:
-        if self.closed or self._closing:
+        if self.closed or self._closing or self in self.instance._releases:
             raise AwError("task_closed")
         if self.fallback:
             return None
@@ -468,7 +473,7 @@ class Task:
         try:
             cleanup.result()
         except Exception as error:
-            self.instance.last_error = error
+            logging.getLogger(__name__).warning("AW event cleanup failed error=%s", type(error).__name__)
 
     async def close_event(self, hook: dict, payload: dict) -> None:
         """Drain an interrupted event using its original Scope and correlation."""
@@ -491,7 +496,7 @@ class Task:
     async def _invoke_step_raw(
         self, hook: dict, payload: dict, check_snapshot: Callable | None = None
     ) -> tuple[int, bytes, bytes, Any]:
-        if self.closed or self._closing:
+        if self.closed or self._closing or self in self.instance._releases:
             raise AwError("task_closed")
         if self.fallback:
             return 0, b"", b"", None
@@ -544,7 +549,7 @@ class Task:
 
     async def emit(self, event: str, payload: dict, *, verify_native: Callable | None = None, string_binding: bool = False) -> dict[str, Any]:
         """Emit at an installed boundary; caller adopts block, rewrites and withholding."""
-        if self.closed or self._closing:
+        if self.closed or self._closing or self in self.instance._releases:
             raise AwError("task_closed")
         if self.instance.capabilities.get("adapter") != "sdk":
             raise AwError("semantic_profile_required")
@@ -639,6 +644,22 @@ class Task:
             if closing.done() and self._closing is closing:
                 self._closing = None
 
+    async def close_attachment(self) -> None:
+        """Retire drained attachment work without overriding native completion."""
+        try:
+            await self.close()
+        except Exception as error:
+            if self not in self.instance._releases:
+                logging.getLogger(__name__).warning("AW release pending error=%s", type(error).__name__)
+        finally:
+            if not self.closed:
+                self.environment.clear()
+                if self.watch is not None and self.watch.closed:
+                    self.watch = None
+                # Rotate uncertain releases fairly. Only the original identity can retry.
+                self.instance._releases.pop(self, None)
+                self.instance._releases[self] = None
+
     async def _release(self) -> None:
         if self.watch is not None:
             await self.watch.close()
@@ -668,6 +689,7 @@ class Task:
                     raise
         self.closed = True
         self.instance.tasks.discard(self)
+        self.instance._releases.pop(self, None)
 
     async def __aenter__(self) -> "Task":
         return self

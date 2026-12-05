@@ -71,13 +71,17 @@ async function exercise(prepared) {
     const prompt = text => agent.request(methods.agent.session.prompt, {
       sessionId, prompt: [{ type: "text", text }],
     });
-    await assert.rejects(prompt("Read the fixture before attachment."), error => {
-      assert.equal(error.code, -32603);
-      assert.match(error.message, /turn failed/, JSON.stringify({ message: error.message, data: error.data }));
-      return true;
-    });
-    for (const path of [join(sessionCwd, "bash-count"), join(state, "model.jsonl"),
-      join(state, "tools.jsonl"), join(state, "tokenless.jsonl")]) assert.equal(existsSync(path), false);
+    const unattached = await prompt("Read the fixture before attachment.");
+    assert.equal(unattached.stopReason, "end_turn");
+    const denied = await records(join(state, "tools.jsonl"));
+    assert.equal(denied.length, 1);
+    assert.equal(denied[0].result.isError, true);
+    assert.match(JSON.stringify(denied[0].result), /AW tool policy unavailable/);
+    const initial = await records(join(state, "model.jsonl"));
+    assert.equal(initial.length, 2);
+    assert.match(JSON.stringify(initial[1]), /AW tool policy unavailable/);
+    for (const path of [join(sessionCwd, "bash-count"), join(state, "tokenless.jsonl")])
+      assert.equal(existsSync(path), false);
     const attachment = JSON.parse((await connect("5000")).stdout).result;
     assert.equal(attachment.state, "completed");
     assert.equal(attachment.handle.key.owner.pid, child.pid);
@@ -93,17 +97,17 @@ async function exercise(prepared) {
     assert.equal(starts[0].session_id, sessionId);
     assert.equal(starts[0].cwd, sessionCwd);
     const models = await records(join(state, "model.jsonl"));
-    const tools = await records(join(state, "tools.jsonl"));
+    const tools = (await records(join(state, "tools.jsonl"))).slice(1);
     const posts = await records(join(state, "tokenless.jsonl"));
-    assert.equal(models.length, 4);
+    assert.equal(models.length, 6);
     assert.deepEqual(models[0], []);
     assert.equal(tools.length, 2);
     assert.equal(posts.length, 2);
     for (const [i, post] of posts.entries()) {
       const call = tools[i];
-      const received = models[i * 2 + 1].filter(message => message.toolCallId === call.id);
+      const received = models[i * 2 + 3].filter(message => message.toolCallId === call.id);
       assert.equal(received.length, 1);
-      assert.equal(call.id, `call-${i * 2 + 1}`);
+      assert.equal(call.id, `call-${i * 2 + 3}`);
       assert.equal(call.result.isError, false);
       assert.deepEqual(call.args, { command: "printf x >> bash-count && cat sample.json", description: "Read the compression fixture" });
       assert.equal(await readFile(join(directories[i], "bash-count"), "utf8"), "x");
@@ -118,9 +122,9 @@ async function exercise(prepared) {
     }
     reports.push({
       case: "prepared-acp-pid-model-result", passed: true, attach_state: attachment.state,
-      before_attach: { prompt: "rejected", model_requests: 0, native_bash: 0 },
+      before_attach: { prompt: "end_turn", model_requests: 2, native_bash: 0 },
       session_starts: starts.length, distinct_directories: new Set(posts.map(post => post.cwd)).size,
-      turns: 2, native_bash: tools.length, post_tool: posts.length, pre_tool: 0, model_requests: models.length,
+      turns: 2, native_bash: tools.length, post_tool: posts.length, pre_tool: 0, model_requests: models.length - initial.length,
       original_bytes: Buffer.byteLength(sample), model_tool_bytes: posts.map(post => Buffer.byteLength(post.result.output)),
       applied_operations: posts.map(post => post.result.applied_operations),
     });

@@ -216,6 +216,16 @@ aw connect --config "$AW_CONFIG" --sdk-pid "$BRIDGE_PID" --timeout-ms 5000
 
 With a configured `session.start` observer, the first admitted Task for each native session ID invokes the observer before `work`. Later Tasks for that ID reuse the session. The Bridge records `bridge/runTask` as the seam because a cached Cordis agent can predate Task admission. Managed launches observe `agent/created`.
 
+If attachment times out, a turn without configured input checks can continue
+as text. Until a Task has a policy, the Bridge denies tool calls locally and
+rejects submissions that require input checks. After a connection loss, an
+admitted turn keeps its own selectors. Unrelated tools continue. A protected
+call is denied before dispatch when possible. An unchecked result becomes a
+tool error if execution already started. The Bridge never retries the tool.
+The controller handles recovery in the background. The next turn can adopt
+a fresh policy in the same session. A release fault cannot replace the native
+turn outcome.
+
 Wrap the full asynchronous run in
 `aw.runTask(sessionId, work, { cwd, signal })`. Start the protected input
 inside `work` and await tool completion and session settlement before returning.
@@ -239,8 +249,13 @@ contexts. Both fields receive the verified masked text. Configure
 `tool.after` with `on_error: withhold_result` to deliver a fixed error if a
 scan fails, a sensitive result has divergent fields, or strict verification
 cannot finish. The error contains no original value, metadata or contexts.
-With `on_error: report`, a Provider fault can deliver the original result.
-The tool may already have performed its external action.
+AW checks the event and step tool selectors before sending a callback.
+Events with no matching steps open no Service journal. If any step matches,
+the Service records the full ordered event, including skipped steps.
+A matching replacement failure returns a fixed tool error even under `report`.
+The model can call another tool in the same turn. The tool may already have
+performed its external action. Report-only observer failures preserve native
+delivery.
 
 ## Single-use Bash approvals
 

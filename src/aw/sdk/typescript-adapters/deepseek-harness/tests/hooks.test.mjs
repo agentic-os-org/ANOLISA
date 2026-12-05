@@ -100,3 +100,92 @@ test("the companion requires an exact frozen Bash call, absolute cwd and a singl
   assert.match(hooks.guard(exec), /no longer covers/);
   hooks.dispose();
 });
+
+test("post-only replacement scopes checks and failures to the selected call", async () => {
+  const handlers = new Map();
+  const slot = { current: null };
+  const ctx = {
+    tools: { [Symbol.for("aw.deepseek.resultGate")]: slot, guard: () => () => {} },
+    on(name, handler) { handlers.set(name, handler); return () => handlers.delete(name); },
+  };
+  const hook = { event: "tool.after", step: "mask", on_error: "report", replace_result: true,
+    event_tools: ["native:deepseek-harness:*"], step_tools: ["bash"] };
+  const seen = [];
+  const binding = { hooks: [hook], replacement_step: "mask", invoke(step, payload) {
+    seen.push(payload.tool_call.name);
+    if (seen.length === 1) throw Error("fixture transport failure");
+    if (seen.length === 2) return { block: true };
+    if (seen.length === 3)
+      return parseDirective(Buffer.from('{"aw_withheld":true}'), step, payload, "mask");
+    return {};
+  } };
+  const dispose = installTools(ctx, () => binding, { resultGate: true, cooperative: true });
+  const native = { isError: false, content: [{ type: "text", text: "fixture" }], value: "fixture" };
+  const call = async name => {
+    const exec = { token: Symbol(), name, callId: "call", agent: { id: "session" },
+      arguments: { text: name === "write" ? "x".repeat(1024 * 1024) : "small" } };
+    await handlers.get("tools/pre-execute")(exec, () => {});
+    const result = await slot.current.after(exec, native);
+    handlers.get("tools/result")(exec, result);
+    return result;
+  };
+  try {
+    for (let i = 0; i < 3; i++) {
+      const result = await call("bash");
+      assert.equal(result.isError, true);
+      assert.equal(result.value, undefined);
+      assert.equal(result.content[0].text, "AW withheld the tool result");
+      assert.equal(await call("write"), native);
+    }
+    assert.equal(await call("bash"), native);
+    assert.deepEqual(seen, ["bash", "bash", "bash", "bash"]);
+  } finally { dispose(); }
+});
+
+test("a selected observer retains the full event order without inheriting an unrelated replacement", async () => {
+  const hooks = [
+    { event: "tool.after", step: "observe", on_error: "report", step_tools: ["write"] },
+    { event: "tool.after", step: "mask", on_error: "report", replace_result: true, step_tools: ["bash"] },
+  ];
+  const seen = [];
+  const outcome = await evaluate({ hooks, replacement_step: "mask", invoke(hook) {
+    seen.push(hook.step);
+    throw Error("fixture transport failure");
+  } }, "tool.after", { tool_call: { name: "write" } });
+  assert.deepEqual(seen, ["observe", "mask"]);
+  assert.deepEqual(outcome, {});
+});
+
+test("a lost attachment denies protected dispatch and lets an unrelated tool finish", async () => {
+  const handlers = new Map();
+  const slot = { current: null };
+  let guard;
+  const ctx = {
+    tools: { [Symbol.for("aw.deepseek.resultGate")]: slot, guard(fn) { guard = fn; return () => {}; } },
+    on(name, fn) { handlers.set(name, fn); return () => handlers.delete(name); },
+  };
+  let live = true;
+  const binding = {
+    available: () => live, replacement_step: "mask",
+    hooks: [{ event: "tool.after", step: "mask", on_error: "report", step_tools: ["bash"] }],
+    invoke() { throw Error("attachment lost"); },
+  };
+  const dispose = installTools(ctx, () => binding, { cooperative: true, resultGate: true });
+  const call = name => ({ token: Symbol(), callId: "id", name, agent: { id: "session" }, arguments: {} });
+  const before = exec => handlers.get("tools/pre-execute")(exec, () => {});
+  const result = { content: [{ type: "text", text: "unchecked" }] };
+  try {
+    const running = call("bash");
+    await before(running);
+    assert.equal(guard(running), undefined);
+    live = false;
+    assert.equal((await slot.current.after(running, result)).isError, true);
+    const blocked = call("bash");
+    assert.equal((await before(blocked)).kind, "deny");
+    assert.match(guard(blocked), /unavailable/);
+    const other = call("write");
+    await before(other);
+    assert.equal(guard(other), undefined);
+    assert.equal(await slot.current.after(other, result), result);
+  } finally { dispose(); }
+});

@@ -7,6 +7,27 @@ Coordinator interfaces, verified with QwenPaw `2.2.2.post1` / AgentScope `2.0.10
 `aw run` admits each Agent request into the shared SDK task scope. Native
 permissions, scheduling and model configuration remain owned by QwenPaw.
 
+## Application-owned attachment
+
+The [lifecycle contract](../architecture-boundaries.md#lifecycle-ownership)
+limits the configured public attachment to one request Scope. A tool-only
+request may start reasoning before attachment. The first protected boundary
+allows a bounded startup wait. After timeout or a successful attachment,
+unavailable requests return a local tool refusal until the controller reconnects.
+An enabled input check can still refuse an unchecked submission.
+
+Once a Task has a verified policy, loss of its remote watch, invocation ledger
+or callback leaves native cleanup in place. AW denies required checks that
+cannot run and hides unverified protected output, including intermediate
+chunks. Unrelated tools keep working under that snapshot. A fresh reply obtains
+its own policy. Failure to confirm remote release retires the drained Task
+from dispatch and leaves release with the SDK controller.
+
+The process-wide cleanup fence described below applies to managed execution
+and private credential ownership. Public SDK requests do not consult it.
+Native assembly, identity and drain checks still protect the affected resources.
+An Agent with live native work cannot reuse that work as a fresh request.
+
 ## Admission and identity
 
 The App startup receipt confirms plugin loading. Before an Agent is returned by
@@ -34,12 +55,14 @@ An identity change or an argument change detected after execution fails the owni
 Agent. Stale callbacks and retired scopes cannot dispatch. Nested Toolkit calls
 use their own arguments after the outer dispatch guard is consumed.
 
-With only tool-after policy steps, public native tools outside every configured
-tool selector may use arguments prepared by application middleware, such as a
-staged attachment path. The Coordinator passes a separate execution copy to
-application middleware, which can edit it in place. The ledger retains the original request. Each dispatch
-layer checks its own execution copy through delivery. Selected tools, MCP calls
-and private execution retain exact argument binding to the admitted call.
+When no configured pre-tool step selects a public native call, application
+middleware may prepare an execution copy for an after-tool policy. AW binds
+the prepared arguments immediately before dispatch and uses them for the
+result check. The Coordinator retains its original request. A selected
+precondition, MCP binding or private execution still pins the admitted input.
+If input exceeds the registration limit, AW denies a required input check
+locally. An ordinary post-only call can run, with its result withheld if a
+selected output check cannot be performed.
 
 A request scope stays alive while any tool is offloaded. Completion retires the
 invocation after the native stream, native Hooks and Coordinator cleanup finish.
@@ -80,15 +103,21 @@ Normal request closure preserves offloaded work until
 its original callbacks complete. Offload and completion callback exceptions are
 sanitized before native logging and mark the owning request as failed.
 
-`on_error: report` reports AW callback transport, size and Provider failures and
-preserves the original result. Structured Provider and boolean Hook after steps
-may use `on_error: withhold_result`: the prepared ordinary resident adapter declares
-that failure action to shared admission, the Host records it on failure, and the
-native boundary rejects final delivery and subsequent dispatch. `tool.after block`
-is invalid; reloadable and native-command steps cannot request withholding.
+For an audited Provider failure under `on_error: report`, an SDK observer
+records the failure and processing continues. A failed result replacement
+discards the unchecked response and delivers a fixed tool error to the model
+and foreground stream. The next tool can run in the same reply. During lazy
+SDK attachment, a timeout before task admission returns a tool error without
+dispatch. Cancellation, uncertain ownership and cleanup failures keep their
+existing isolation boundaries.
+
+Explicit `withhold_result` still enforces strict delivery. A failed strict
+check can stop subsequent dispatch. Reloadable and native-command steps
+cannot request this action. `tool.after block` is invalid.
 Event and step selectors jointly determine which tools withhold streaming chunks.
-Every configured callback still reaches the Host so skipped steps advance ordered
-execution. Transport failure before the Host confirms a skip retains the admitted
+For registered calls, every configured callback reaches the Host so skipped
+steps advance ordered execution. If a matching strict check cannot be registered
+because the input is too large, AW stops dispatch before execution. Transport failure before the Host confirms a skip retains the admitted
 failure action, including withholding; local stream selection does not waive it.
 Supported text replacements retain the response envelope, state and structured fields.
 

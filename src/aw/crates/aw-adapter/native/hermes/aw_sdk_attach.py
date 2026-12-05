@@ -5,7 +5,7 @@ import json
 import logging
 from decimal import Decimal
 from pathlib import Path
-from threading import Event, get_ident
+from threading import get_ident
 
 from aw_sdk import Admission, Instance
 from aw_sdk.deployment import load_descriptor
@@ -45,7 +45,6 @@ class SdkAttachment:
         self.wait_ms = timeout_ms
         self.loop = asyncio.get_running_loop()
         self.thread = get_ident()
-        self.failed = Event()
         events = {"tool.before": ["observe", "block"], "tool.after": ["observe", "replace_result"]}
         if self.interactive:
             events["tool.before"].append("ask")
@@ -133,7 +132,10 @@ class SdkAttachment:
     async def close(self):
         if not self.idle():
             raise RuntimeError("Hermes Gateway still has active turns")
-        await self.instance.close()
+        try:
+            await self.instance.close()
+        except Exception:
+            logging.getLogger(__name__).warning("AW Hermes attachment shutdown was not confirmed")
 
 
 class SdkTurn(Turn):
@@ -148,16 +150,18 @@ class SdkTurn(Turn):
                                timeout_ms=wait_ms, cwd=cwd,
                                install=self.owner.callbacks_installed)
         try:
-            self.owner.call(self.scope.prepare, timeout=(wait_ms + _CALLBACK_GRACE_MS) / 1000)
-        except Exception as error:
-            raise RuntimeError("AW Hermes turn could not be admitted") from error
+            self.owner.call(self.scope.prepare_attached, timeout=(wait_ms + _CALLBACK_GRACE_MS) / 1000)
+        except Exception:
+            raise RuntimeError("AW Hermes turn could not be admitted") from None
         self.binding = SdkBinding(self.owner, self.scope.task, self.session)
 
     def finish(self):
-        with self.lock:
-            self.finished = True
-            if self.scope is not None:
-                self.owner.call(self.scope.close, timeout=10)
+        self.seal()
+        if self.scope is not None:
+            async def close():
+                await self.scope.close(attachment=True)
+
+            self.owner.call(close, timeout=10)
 
 
 class SdkBinding:
@@ -171,6 +175,10 @@ class SdkBinding:
         self.observers = {hook["event"] for hook in task.routes["hooks"]}
         self.before = [(hook, None) for hook in task.routes["hooks"] if hook["event"] == "tool.before"]
 
+        # Synthesized metadata collection must not pin native middleware arguments.
+        self.before_observer = None
+        if len(self.before) == 1 and self.before[0][0].get("step") == "$aw.observe":
+            self.before_observer, _ = self.before.pop()
         self.permission = [hook for hook in task.routes["hooks"] if hook["event"] == "permission.request"]
         self.interactive = bool(self.permission or any(hook.get("ask") for hook, _ in self.before))
         if self.interactive:
@@ -181,6 +189,22 @@ class SdkBinding:
         cwd = self.owner.ctx.session_cwd()
         if not cwd or not Path(cwd).is_absolute() or Path(cwd).resolve(strict=True) != Path(self.cwd):
             raise ValueError("Hermes Gateway session workspace changed")
+
+    def observe_before(self, values):
+        try:
+            self.check()
+            self.invoke(self.before_observer, None, "pre_tool_call", values)
+        except Exception:
+            logging.getLogger(__name__).warning("AW Hermes tool observation unavailable")
+
+    def check_tool(self, name):
+        protected = any(hook["event"] == "tool.after"
+                        and (hook.get("replace_result") or hook.get("on_error") == "withhold_result")
+                        and aw_result.selects(hook, name) for hook in self.task.routes["hooks"])
+        if protected:
+            if not self.task._active_scope():
+                raise RuntimeError("AW Hermes tool result check is unavailable")
+            aw_result.check_delivery()
 
     def observe(self, event, payload):
         for hook in self.task.routes["hooks"]:
@@ -232,7 +256,7 @@ class SdkBinding:
             if code or reply != {}:
                 raise ValueError("unexpected AW before-tool reply")
         except Exception:
-            if hook["on_error"] == "block" or hook.get("ask"):
+            if hook.get("ask") or (hook["on_error"] == "block" and aw_result.selects(hook, values["tool_name"])):
                 raise
         finally:
             # Provider report failures may continue only with an intact binding.

@@ -38,6 +38,35 @@ export class Admission {
   get fallback() {
     return this.task?.fallback ?? false;
   }
+  /** Only the current, acknowledged Task can authorize new attached work. */
+  get attached() {
+    return !this.controller.signal.aborted && Boolean(this.task?._activeScope());
+  }
+  /** An absent snapshot must be handled at the native protection boundary. */
+  async prepareAttached(signal) {
+    signal?.throwIfAborted();
+    this.controller.signal.throwIfAborted();
+    // After the first bounded wait, let the controller recover in the
+    // background. Never change the snapshot of an already started Task.
+    if (!this.preparing && this.instance.attachmentUnavailable && this.instance.state !== "ready")
+      this.skippedAttachment = true;
+    if (this.skippedAttachment) return undefined;
+    try {
+      await this.prepare(signal);
+    } catch {
+      signal?.throwIfAborted();
+      this.controller.signal.throwIfAborted();
+      this.instance.attachmentUnavailable = true;
+      process.stderr.write("AW attachment unavailable for this task\n");
+      return undefined;
+    }
+    signal?.throwIfAborted();
+    this.controller.signal.throwIfAborted();
+    const task = this.task;
+    if (this.attached || (task.acknowledgementDeferred && !task.fallback && !task.connectionError))
+      this.attachedRoutes = task.routes;
+    return this.attachedRoutes;
+  }
   get routes() {
     return this.task?.routes ?? this.initial;
   }
@@ -104,6 +133,11 @@ export class Admission {
   }
   cancel() {
     this.controller.abort();
+  }
+  /** Native work has its own outcome, including its own cancellation. */
+  async closeAttached() {
+    try { await this.close(); }
+    catch { process.stderr.write("AW attached task release failed\n"); }
   }
   close() {
     this.closing ??= (async () => {

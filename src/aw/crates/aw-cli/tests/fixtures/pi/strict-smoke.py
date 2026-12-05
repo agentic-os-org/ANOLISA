@@ -33,6 +33,8 @@ def main():
                  'tool-error', 'native-error', 'cancel', 'after-metadata', 'after-extra',
                  'mutation-content', 'mutation-metadata', 'mutation-extra', 'mutation-after',
                  'after-structured', 'structured-replacement']
+    if args.sdk_bridge:
+        scenarios.append('disconnect')
     if args.result_shapes:
         scenarios = ['paired-strict', 'paired-report', 'single-strict',
                      'divergent-strict', 'divergent-report']
@@ -51,7 +53,7 @@ def main():
                     body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
                     requests.append(body)
                     encoded = json.dumps(body)
-                    if 'PRIVATE_OUTPUT_SECRET' in encoded and scenario != 'divergent-report':
+                    if 'PRIVATE_OUTPUT_SECRET' in encoded:
                         forbidden.append(body)
                         self.send_error(500, 'rejected input reached model')
                         return
@@ -79,7 +81,7 @@ def main():
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             env = {key: value for key, value in os.environ.items() if not key.startswith('AW_')}
-            env.update(FAKE_ROOT=str(root), HOME=str(root), PI_TEST_ROOT=str(root),
+            env.update(PI_TEST_AW=str(args.aw.resolve()), FAKE_ROOT=str(root), HOME=str(root), PI_TEST_ROOT=str(root),
                        PI_STRICT_CASE=scenario, PI_MODEL_URL=f'http://127.0.0.1:{server.server_port}/v1')
             config = {'apiVersion': 'aw/v1alpha1', 'kind': 'AWConfiguration', 'metadata': {'name': 'pi-strict'}, 'spec': {
                 'daemon': {'startup': 'on_demand', 'endpoint': 'auto', 'state_dir': str(root / 'state')},
@@ -113,9 +115,8 @@ def main():
                 if args.result_shapes:
                     assert len(requests) == 2, (scenario, requests)
                     model_output = json.dumps(requests[-1]['input'][-1])
-                    expected = {'divergent-report': 'prefix PRIVATE_OUTPUT_SECRET suffix',
-                                'divergent-strict': 'withheld by policy'}
-                    assert expected.get(scenario, 'prefix [MASKED] suffix') in model_output, model_output
+                    expected = 'withheld by policy' if scenario.startswith('divergent') else 'prefix [MASKED] suffix'
+                    assert expected in model_output, model_output
                     if scenario.startswith('divergent'):
                         records = [json.loads(line)['record'] for path in (root / 'state/journal').glob('*.jsonl')
                                    for line in path.read_text().splitlines()]

@@ -2032,7 +2032,7 @@
           ],
           "timeout_seconds": 180,
           "report": "unittest",
-          "tests": 106
+          "tests": 110
         },
         {
           "name": "gateway-live",
@@ -3625,7 +3625,8 @@
                   "mutation-extra",
                   "mutation-after",
                   "after-structured",
-                  "structured-replacement"
+                  "structured-replacement",
+                  "disconnect"
                 ],
                 "values": {
                   "status": "passed"
@@ -3725,7 +3726,8 @@
                   "mutation-extra",
                   "mutation-after",
                   "after-structured",
-                  "structured-replacement"
+                  "structured-replacement",
+                  "disconnect"
                 ],
                 "values": {
                   "status": "passed"
@@ -3825,7 +3827,8 @@
                   "mutation-extra",
                   "mutation-after",
                   "after-structured",
-                  "structured-replacement"
+                  "structured-replacement",
+                  "disconnect"
                 ],
                 "values": {
                   "status": "passed"
@@ -4770,7 +4773,7 @@
           ],
           "timeout_seconds": 180,
           "report": "unittest",
-          "tests": 86
+          "tests": 89
         },
         {
           "name": "resident-service",
@@ -7212,6 +7215,8 @@
                   "long",
                   "replace",
                   "replace-failure",
+                  "replace-report-failure",
+                  "replace-mcp-unmatched",
                   "replace-peer",
                   "replace-code-mode",
                   "replace-apply",
@@ -7333,6 +7338,8 @@
                   "long",
                   "replace",
                   "replace-failure",
+                  "replace-report-failure",
+                  "replace-mcp-unmatched",
                   "replace-peer",
                   "replace-code-mode",
                   "replace-apply",

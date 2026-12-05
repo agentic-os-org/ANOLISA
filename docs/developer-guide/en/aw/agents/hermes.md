@@ -48,7 +48,7 @@ For `0.23.1`, restart an already running Gateway after connecting or upgrading t
 The CLI refuses to submit a turn if its Gateway cannot confirm the AW session binding.
 The Gateway checks that its seven bridge callbacks for tools, compaction and session lifecycle are active in the native Hook registry
 before confirming, including when the policy has zero tool steps.
-For the pinned 0.23.1 revision, `tool.after` with `on_error: withhold_result` checks the final result before Hermes commits it to history. A failed strict check supplies `AW result withheld` to the model. The application-owned API also supports [Hermes SDK attachment](../deployment/python-sdk.md#hermes-gateway-workers).
+On the pinned 0.23.1 revision, the SDK and strict `tool.after` routes check results before Hermes commits them to history. Ordinary CLI replacement uses the native result transform. If a selected replacement fails, both `report` and `withhold_result` return `AW result withheld` to the model. The tool has already run and the model can continue. The application-owned API also supports [Hermes SDK attachment](../deployment/python-sdk.md#hermes-gateway-workers).
 
 ## Observe a Gateway conversation
 

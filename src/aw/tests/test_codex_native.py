@@ -88,6 +88,9 @@ def document(aw, codex, state, mode, evidence):
     if mode.startswith("replace"):
         policy["spec"]["events"]["tool.after"]["steps"][0]["effects"] = ["observe", "replace_result"]
         policy["spec"]["events"]["tool.after"]["steps"][0]["on_error"] = "withhold_result"
+    if mode in ("replace-report-failure", "replace-mcp-unmatched"):
+        step = policy["spec"]["events"]["tool.after"]["steps"][0]
+        step.update(on_error="report", match={"tools": ["native:codex:Bash"]})
     return policy
 
 
@@ -154,7 +157,7 @@ def case(args, mode):
         home, workspace, state = root / "native", root / "work", root / "state"
         home.mkdir(mode=0o700)
         workspace.mkdir()
-        model = Model(evidence, mode)
+        model = Model(evidence, "replace-mcp-large" if mode == "replace-mcp-unmatched" else mode)
         port = model.server.server_port
         (evidence / "model.json").write_text(json.dumps({"pid": os.getpid(), "port": port,
             "deadline_seconds": 40, "stop": "owned server.shutdown/server_close in finally"}))
@@ -166,11 +169,11 @@ def case(args, mode):
                   '[model_providers.fixture]\nname="fixture"\nwire_api="responses"\n'
                   f'base_url="http://127.0.0.1:{port}/v1"\nrequires_openai_auth=false\nsupports_websockets=false\n'
                   f'[features]\ncode_mode={str(mode == "replace-code-mode").lower()}\n')
-        if mode in ("replace-mcp", "replace-mcp-default", "replace-mcp-large", "replace-media"):
+        if mode in ("replace-mcp", "replace-mcp-default", "replace-mcp-large", "replace-mcp-unmatched", "replace-media"):
             mcp_args = [str(Path(__file__).with_name("codex_mcp.py"))]
             if mode == "replace-media":
                 mcp_args.append("media")
-            if mode == "replace-mcp-large":
+            if mode in ("replace-mcp-large", "replace-mcp-unmatched"):
                 mcp_args.append("large")
             if mode == "replace-mcp-default":
                 mcp_args.append("default-success")
@@ -274,6 +277,8 @@ def case(args, mode):
                 if mode in ("replace-mcp", "replace-mcp-default"):
                     assert after[0]["event"]["tool"]["name"] == "mcp__fixture__echo"
                     assert "AW_MCP_ORIGINAL" not in json.dumps(model.requests)
+                if mode == "replace-mcp-unmatched":
+                    assert "AW_MCP_ORIGINAL" in outputs and not after
                 if mode == "replace-mcp-large":
                     assert model.outputs == ["AW result withheld"], model.outputs
                     assert "AW_MCP_ORIGINAL" not in json.dumps(model.requests)
@@ -294,7 +299,7 @@ def case(args, mode):
                                  for event in after}
                     assert "AW_SECRET_A" in originals["call_1"] and "AW_SECRET_B" in originals["call_2"]
                     assert len(after) == 2
-                if mode == "replace-failure":
+                if mode in ("replace-failure", "replace-report-failure"):
                     assert model.outputs == ["AW result withheld"], model.outputs
                     assert [item["output"] for request in model.requests[1:]
                             for item in request["input"] if item.get("type") == "function_call_output"] == model.outputs
@@ -351,7 +356,7 @@ def main():
     version = subprocess.check_output([args.codex, "--version"], text=True, timeout=5).strip()
     assert version == f"codex-cli {args.expected_version}", version
     results = []
-    for mode in ("untrusted", "disabled", "prompt-deny", "allow", "session-end", "session-end-persistent", "deny", "offline", "retry", "native-deny", "native-rewrite", "native-rewrite-deny", "native-rewrite-required", "after-failure", "long", "replace", "replace-failure", "replace-peer", "replace-code-mode", "replace-apply", "replace-mcp", "replace-mcp-default", "replace-mcp-large", "replace-media", "replace-long", "replace-parallel"):
+    for mode in ("untrusted", "disabled", "prompt-deny", "allow", "session-end", "session-end-persistent", "deny", "offline", "retry", "native-deny", "native-rewrite", "native-rewrite-deny", "native-rewrite-required", "after-failure", "long", "replace", "replace-failure", "replace-report-failure", "replace-mcp-unmatched", "replace-peer", "replace-code-mode", "replace-apply", "replace-mcp", "replace-mcp-default", "replace-mcp-large", "replace-media", "replace-long", "replace-parallel"):
         results.append(case(args, mode))
         print(f"Codex native {mode}: passed", flush=True)
     (args.output / "result.json").write_text(json.dumps({"version": version, "results": results}, indent=2))

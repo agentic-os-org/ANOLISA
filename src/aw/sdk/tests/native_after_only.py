@@ -297,11 +297,13 @@ print(json.dumps(r))
             (root / "model-requests.jsonl").read_bytes()
         )
         if a.boundary == "shell":
-            from native_boundaries import verify_native_attachment
+            from native_boundaries import verify_native_attachment, verify_replacement_failure, verify_service_loss
 
             assert b"REVIEWED_SAFE_BODY" in data and b"SYNTHETIC_RAW_SECRET" not in data
             model = (root / "model-requests.jsonl").read_bytes()
             assert b"REVIEWED_SAFE_BODY" in model and b"SYNTHETIC_RAW_SECRET" not in model
+            verify_replacement_failure(root, ports[0], payload)
+            verify_service_loss(root, ports[0], payload)
             verify_native_attachment(root, ports[0], payload)
             (a.output / "results.json").write_text(json.dumps({"passed": True}))
             raise SystemExit(0)
@@ -380,6 +382,7 @@ print(json.dumps(r))
         started = time.monotonic()
         missing = request(ports[0], "console/chat", payload)
         assert not marker.exists() and time.monotonic() - started < 10 and ready(ports[0])
+        assert b"The tool was not executed" in missing and b"AW acceptance complete." in missing
         (a.output / "not-ready.sse").write_bytes(missing)
         cases.append({"name": "not-ready", "passed": True})
         assert all(path.read_bytes() == contents for path, contents in preserved.items())

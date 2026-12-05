@@ -5,11 +5,10 @@ export const hookEnvironment = (environment) => {
   return copy;
 };
 
-export function queryIterator(object, close, integration) {
+export function queryIterator(object, close) {
   const iterator = (async function* () {
     try {
       for await (const message of object) yield message;
-      if (integration?.failure) throw integration.failure;
     } finally {
       await close();
     }

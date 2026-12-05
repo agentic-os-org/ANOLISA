@@ -21,6 +21,26 @@ from .aw_skill import metadata as skill_metadata, skill_context, verify as verif
 
 
 
+def withheld_response(call_id):
+    return ToolResponse(
+        id=call_id, state=ToolResultState.ERROR,
+        content=[TextBlock(text="AW withheld the tool result because output processing failed. "
+                                "Check whether the operation completed before retrying.")],
+    )
+
+
+def unavailable_tool(call_id):
+    return ToolResponse(
+        id=call_id, state=ToolResultState.DENIED,
+        content=[TextBlock(text="AW was not ready. The tool was not executed.")],
+    )
+
+
+def selects_tool(hook, name):
+    names = {"*", name, "native:qwenpaw:*", "native:qwenpaw:" + name}
+    return all(names.intersection(hook.get(key, ["*"])) for key in ("event_tools", "step_tools"))
+
+
 def validate_hooks(config: dict[str, Any]) -> None:
     """Apply the same native route contract at launch and task handoff."""
     if not isinstance(config.get("hooks"), list):
@@ -129,6 +149,9 @@ class AwToolMiddleware(MiddlewareBase):
             )
             if self.hook["event"] == "tool.after" and self.hook["on_error"] == "withhold_result":
                 raise CallbackFailure("strict_posttool_failed") from error
+            if self.hook.get("replace_result"):
+                # An unconfirmed callback cannot authorize publication of the original.
+                raise CallbackFailure("unconfirmed_result_replacement") from error
             if self.hook["event"] == "tool.before" and self.hook["on_error"] == "block":
                 return ToolResponse(
                     state=ToolResultState.DENIED,
@@ -163,11 +186,15 @@ class AwToolMiddleware(MiddlewareBase):
             if set(directive) != {"aw_updated_input"} or not isinstance(directive["aw_updated_input"], dict):
                 raise CallbackFailure("invalid_input_replacement")
             return directive
+        if self.hook["event"] == "tool.after" and directive == {"aw_withheld": True}:
+            return withheld_response(payload["tool_call"]["id"])
         if self.hook["event"] == "tool.after" and isinstance(directive, dict) and "aw_replacement" in directive:
             try:
                 return ToolResponse.model_validate(directive["aw_replacement"])
             except (ValueError, TypeError) as error:
                 raise CallbackFailure("invalid_result_replacement") from error
+        if stdout.strip() and self.hook.get("replace_result"):
+            raise CallbackFailure("invalid_result_replacement")
         return None
 
     @skill_context

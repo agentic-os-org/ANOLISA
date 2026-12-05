@@ -137,6 +137,14 @@ test(
       await cli("disconnect", "--sdk-instance", first.applicationId);
       await until(() => first.state === "detached");
       assert.equal(second.state, "ready");
+      const poll = second.controller.poll.bind(second.controller);
+      let attempts = 0;
+      second.controller.poll = async () => {
+        if (++attempts === 1) throw Error("fixture control failure");
+        return poll();
+      };
+      await until(() => attempts >= 2 && !second.controller.pollFailed);
+      assert.equal(second.lastError, undefined);
       const retained = await second.task();
       await stop();
       await until(() => retained.fallback);

@@ -75,11 +75,10 @@ Codex 可能在 AW 检查原始输入后执行其他 Hook 改写的参数。若�
 已有 PreToolUse Hook 可改写实际执行参数；AW 的检查仅对应原始输入。
 PostToolUse 记录完成事件。Codex 0.163.0 和 0.166.0 已验收示例中最后的
 `scan_tool_output` 步骤：检测到输出 PII 时返回 `replace_result`，替换普通模型请求中的文本。
-该步骤默认示例配置 `on_error: withhold_result`，在 Provider 失败或 Hook 结果缺少受支持的
-文本投影时返回固定 withheld 文本；也可按需配置 `on_error: report`，仅记录失败审计并放行原结果。
-工具未命中该步骤的 `match.tools` 时，AW 跳过此步骤，原样放行结果，也不调用该 Provider。
-已绑定的 PostToolUse Hook 在回调准备失败时仍会交付 withheld；超过 1 MiB 的 Hook 输入会在进入
-Provider 扫描前触发这一处理。
+命中替换步骤后，如果检查失败，`report` 和 `withhold_result` 都返回 `AW result withheld`。
+工具已执行，模型可以继续本轮。使用 `withhold_result` 时，缺少受支持文本投影的命中结果也会暂扣。
+PostToolUse 最多接收 4 MiB，用于识别未命中 `match.tools` 的结果。这些结果原样交付，无需调用该 Provider。
+命中的结果仍受 1 MiB 事件上限约束。已绑定的 Hook 无法确定结果身份或收到超过 4 MiB 的回调时会暂扣结果。
 启用替换时，启动准入拒绝 Code Mode 和其他 PostToolUse Hook。示例已设置
 `pii.output_mode: replace_result`；sec-core 对命中的 PII 交付固定 withheld 文本，
 当前不按字段保留原始结果结构。
@@ -215,7 +214,7 @@ aw connect --config aw.yaml --sdk-pid "$WORKER_PID"
 ```
 
 挂接成功后命令返回应用 ID。worker 在创建线程前核对工作目录的 Hook 清单，并在每轮开始前
-核对已加载线程的实际清单。新线程从 `thread/start` 到首次 `turn/completed` 期间占用 Task。
+核对已加载线程的实际清单。已挂接的新线程从 `thread/start` 到首次 `turn/completed` 期间占用 Task。
 停在首轮之前会使断开操作返回忙碌；完成一轮或关闭 worker 即可释放。后续轮次另开 Task。
 AW 策略修订变化后需要新建线程。
 
@@ -226,7 +225,10 @@ AW 策略修订变化后需要新建线程。
 aw disconnect --config aw.yaml --sdk-instance "$APPLICATION_ID"
 ```
 
-断开后 worker 继续提供本地 IPC，后续受保护请求需要重新挂接。关闭客户端标准输入或
+断开后，如果 worker 能核验直接工具模式和独占、可信的 PreToolUse，仍可继续对话。
+在新轮次成功挂接前，worker 拒绝工具调用。配置输入检查时，未经检查的提示词也会被拒绝。
+无法核验原生拒绝能力时，worker 拒绝准入。重新挂接后提交新轮次，AW 不会重试工具。
+关闭客户端标准输入或
 等待 `worker.close()` 即可回收 app-server。worker 接受整数请求 ID，新线程和模型
 出口沿用上文的约束。累计创建 1024 个线程或处理 1024 个配置了路由的原生回调后，
 更换 worker。

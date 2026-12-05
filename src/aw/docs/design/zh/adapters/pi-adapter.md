@@ -12,6 +12,12 @@ Pi Adapter 支持公开的 Coding Agent/Core SDK
 安装条件见 Pi 接入指南；其他版本需保留 Agent/AgentSession 与工具生命周期接口。
 原生 Pi CLI 不在这个合同内。
 
+应用自持的 `runPiWorker` 分开管理本地提示的执行期与远端 Task 调用记录。准入失败时，
+会话没有可用策略，工具调用在执行前被拒绝，已配置的输入检查仍约束提示提交。监测、
+登记或清理失败时，Bridge 停用该挂接。已准入会话沿用自己的选择器，未命中的工具仍可执行。
+释放故障不会覆盖已完成的回复或 Worker 原生异常。原生取消和释放沿用原有语义。
+恢复连接后，工厂新建的会话可以重新挂接。同一会话可能包含多轮提示，Bridge 在会话内保持策略版本不变。
+
 协作式 `pi-worker-approvals` Profile 将 Responses 流式和最终 Bash 参数原文与模型调用、Pi 校验后的参数核对。
 内建工具身份和原生权限检查通过后，才进入共享 Service 审批等待。执行 Scope 在轮询期间
 以及采纳末步启动器参数前复核调用。接入方式见[内建 Bash 单次审批](../../../../../../docs/developer-guide/zh/aw/agents/pi.md#内建-bash-单次审批)。
@@ -82,7 +88,7 @@ Pi 跳过工具执行与 after。未知工具、参数校验失败、提前取�
 
 原 after callback 先执行。AW 按 Pi 的 nullish 字段合并语义观察其替换结果，包含
 图片归一化、`isError` 与 `structuredContent`。原回调仅覆盖 content 时，Pi 会删除旧的
-结构化输出。原 callback 异常继续遵循 SDK 错误行为。
+结构化输出。原生回调异常只影响当前工具。Bridge 在 Pi 继续前释放已登记的调用，受保护结果使用固定错误消息。
 `block` 可携带 Provider 给出的重试理由。Pi 将拒绝结果加入下一次模型上下文。模型重试
 会发起新调用，重新通过 before 检查与原生权限检查。
 
@@ -95,8 +101,7 @@ AW after 支持 `observe` 和 `replace_result`。步骤按配置顺序处理同�
 
 替换成功后，Bridge 在订阅者收到最终事件前，将完整、独立的 JSON 结果写入 Pi 的最终
 结果对象。`report` 模式成功替换时也采用该快照，工具随后修改原对象不会改变交付的
-元数据。Pi 沿用已有的工具结果消息。Tokenless 跳过媒体、多块及失败结果。report 故障保留原
-SDK callback 返回值，观察与压缩均不能回滚工具副作用。
+元数据。Pi 沿用已有的工具结果消息。Tokenless 跳过媒体、多块及失败结果。观察与压缩均不能回滚工具副作用。
 
 每次准备读取当前 `sessionManager.getSessionId()`，不使用 Agent 的 provider cache
 `sessionId`。每次准备生成新的 UUID v4 `invocation_id`，作为全部 before/after 步骤的
@@ -107,12 +112,19 @@ after 的取消路径。保留 Pi 顺序准备、并行执行的调度：after �
 旧任务 worker 每实例保留最多 1024 个关联（含已关闭的 before/after）。常驻工厂使用
 模型产生身份、活动状态回收和可配置并发预算，见[长期会话](resident-sdk.md)。在最后配置步骤之前拒绝会显式关闭
 事件，不运行剩余步骤，包含 `on_error:block` 下原生非法 JSON、非零/信号退出及
-执行故障。关闭失败会报告，且不会把拒绝变成允许。受管 `tool.after` 步骤在
-`on_error: report` 下 Provider 调用失败时收到中性回复：审计已记录该故障，
-未检查的原始结果保留，同一会话可继续下一次 prompt。
-`on_error: withhold_result` 下，已审计的 Provider 执行、超时和回复故障通过 SDK 原生
-错误路径丢弃完整结果，模型与订阅者收到 `AW post-tool check failed; result withheld by policy`，
-同一会话可继续下一次 prompt。before 故障、block 故障、取消、身份与清理失败仍停止任务。SDK 取消或本地传输上限可能在 helper
+执行故障。关闭失败会报告，且不会把拒绝变成允许。
+
+Bridge 在登记参数前同时检查事件和步骤的工具选择器。没有步骤命中的事件
+不会在 Service 创建审计记录。只要有步骤命中，Service 就按原顺序处理整个事件，
+并记录各步骤的跳过情况。两个工具事件都未命中时，
+Bridge 在本地核对模型调用与完成事件的身份，工具参数无需发送给 Service。
+仅命中后置步骤时，即使参数超过登记上限，工具也可执行。需要检查或替换的结果会被暂扣。
+若执行前就需要检查超限参数，Bridge 拒绝本次调用。
+
+命中的替换步骤失败时，即使配置 `report`，Pi 也会丢弃整份结果并返回固定工具错误。
+模型可以继续当前轮，同一会话也可处理下一轮。纯观察步骤的 `report` 故障保留原生交付。
+取消、调用身份异常和无法确认的清理失败仍按原有范围传播。
+SDK 取消或本地传输上限可能在 helper
 确认关闭前终止它；已打开事件随后在原截止时间或 binding release 时终结，不延长
 预算。这与已等待完成的策略拒绝路径不同。
 
@@ -122,9 +134,9 @@ after 的取消路径。保留 Pi 顺序准备、并行执行的调度：after �
 Agent 订阅者前完成检查。此路由要求两个 Pi 包版本相同且为正式版，处于
 0.84.2–1.5.2 闭区间。24 个已发布配对均通过针对 `Agent.processEvents` 交付边界的
 原生最终事件用例；预发布版、混装版本和后续新版本须另行验收后才能启用严格输出。
-目标包含任一严格 after 路由时，AW 抑制该目标全部
-`tool_execution_update`，包括路由选择器范围外的工具。原生最终事件携带采用后的
-结果，不重放中间 chunk。未配置严格 after 路由的目标保留原生流及 Tokenless report 行为。
+在提供 `Agent.processEvents` 的 Pi 版本中，对命中严格检查或替换步骤的工具，
+AW 抑制 `tool_execution_update`，只交付最终结果。
+其他工具保留原生流式更新。
 
 调用 Provider 前，AW 将原生 after 回调覆盖后的生效结果保存为独立的 JSON 快照。
 严格检查放行原文时，也在分发前将完整受检快照写入 Pi 新建的最终结果对象，覆盖 nullish 回退及 Pi
@@ -133,8 +145,8 @@ Agent 订阅者前完成检查。此路由要求两个 Pi 包版本相同且为�
 
 PII 检查沿用上述替换流程，并保留受检的原生状态与元数据。检查失败或保留字段包含
 敏感数据时，SDK 错误路径丢弃整个原结果并提供固定占位文本。私有 `aw_withheld`
-回复只由已审计的 Provider 故障产生，原生 Hook 无法伪造。协议、身份、取消和清理
-故障继续沿用受管任务的失败处理。
+回复只由已审计的 Provider 故障产生，原生 Hook 无法伪造。调用身份异常、取消和无法确认的清理
+失败仍会停止受管任务。
 
 ## Callback 协议与验证
 

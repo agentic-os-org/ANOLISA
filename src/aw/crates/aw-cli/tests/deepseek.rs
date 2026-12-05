@@ -200,12 +200,16 @@ fn invalid_release_or_profile_fails_before_service_start() {
 
 #[test]
 fn cordis_bridge_attaches_by_pid_and_adopts_each_task_result() {
-    for mode in ["replace", "error-after"] {
+    for (mode, action) in [
+        ("replace", "withhold_result"),
+        ("error-after", "withhold_result"),
+        ("error-after", "report"),
+    ] {
         let f = Fixture::new();
         let mut document = setup(&f, mode);
         document["spec"]["events"]["session.start"] = json!({"enabled":true, "steps":[
             {"id":"start","provider":"policy","operation":"start","effects":["observe"],"on_error":"report"}]});
-        document["spec"]["events"]["tool.after"]["steps"][0]["on_error"] = json!("withhold_result");
+        document["spec"]["events"]["tool.after"]["steps"][0]["on_error"] = json!(action);
         let service = Service::start(&f, &document);
         fs::set_permissions(f.root.join("aw.json"), fs::Permissions::from_mode(0o600)).unwrap();
         let mut descriptor = f.command();

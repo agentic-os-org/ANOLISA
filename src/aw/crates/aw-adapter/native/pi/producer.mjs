@@ -52,7 +52,12 @@ export function modelProducer(scope, captureArguments) {
                 }
               }
               return final;
-            } catch (error) { scope.failed = true; throw error; }
+            } catch (error) {
+              // A rejected native model response belongs to this prompt.
+              // The attached bridge still checks each call against its own source.
+              if (scope.attached === undefined) scope.failed = true;
+              throw error;
+            }
           })();
           return completion;
         };

@@ -115,10 +115,7 @@ test(
     const f = await fixture();
     try {
       const bridge = await f.bridge();
-      await assert.rejects(async () => {
-        for await (const _ of bridge.query({ prompt: "tool" })) {
-        }
-      });
+      await Array.fromAsync(bridge.query({ prompt: "tool" }));
       assert.deepEqual(f.calls, ["model", "denied"]);
       await writeFile(f.root + "/deny", "deny");
       await f.attach();
@@ -132,7 +129,7 @@ test(
 );
 
 test(
-  "optional no-attach task falls back once and preserves native hooks",
+  "unknown routes deny the tool locally and preserve native hooks",
   { timeout: 8000 },
   async () => {
     const f = await fixture(false);
@@ -162,7 +159,7 @@ test(
         "fallback must not wait for attachment",
       );
       assert.equal(native, 1);
-      assert.deepEqual(f.calls, ["model", "tool"]);
+      assert.deepEqual(f.calls, ["model", "denied"]);
     } finally {
       await f.close();
     }
@@ -332,10 +329,7 @@ test("explicit required availability also waits with optional policy", async () 
   const f = await fixture(false);
   try {
     const bridge = await f.bridge({ availability: "required" });
-    await assert.rejects(async () => {
-      for await (const _ of bridge.query({ prompt: "tool" })) {
-      }
-    });
+    await Array.fromAsync(bridge.query({ prompt: "tool" }));
     assert.deepEqual(f.calls, ["model", "denied"]);
   } finally {
     await f.close();
@@ -343,7 +337,7 @@ test("explicit required availability also waits with optional policy", async () 
 });
 
 test(
-  "default fallback keeps active and new Queries native after AW loss",
+  "an unprotected active result stays native and a new Query needs its own routes",
   { timeout: 10000 },
   async () => {
     const f = await fixture(false);
@@ -385,13 +379,13 @@ test(
         const session = bridge.query({ prompt: "tool", options: { hooks } });
         const messages = [];
         for await (const message of session) messages.push(message.type);
-        assert.deepEqual(messages, ["model", "result"]);
+        assert.deepEqual(messages, index ? ["model"] : ["model", "result"]);
         assert(session.closed);
       }
       assert.equal(beforeCount, 2);
-      assert.equal(afterCount, 2);
+      assert.equal(afterCount, 1);
       assert.equal(bridge.state, "unavailable");
-      assert.deepEqual(f.calls, ["model", "tool", "model", "tool"]);
+      assert.deepEqual(f.calls, ["model", "tool", "model", "denied"]);
     } finally {
       await f.close();
     }
@@ -414,9 +408,7 @@ for (const failure of ["denial", "provider error"]) {
         for await (const _ of bridge.query({ prompt: "tool" })) {
         }
       };
-      if (failure === "provider error")
-        await assert.rejects(consume, /sdk_step_failed/);
-      else await consume();
+      await consume();
       assert.deepEqual(f.calls, ["model", "denied"]);
       assert.equal(bridge.state, "ready");
     } finally {
@@ -507,3 +499,34 @@ test(
     }
   },
 );
+
+test("AW release failure preserves native completion, iterator errors and the next Query", async (t) => {
+  const f = await fixture(false);
+  t.after(() => f.close());
+  const original = Task.prototype.close;
+  let failures = 2;
+  t.mock.method(Task.prototype, "close", async function () {
+    await original.call(this);
+    if (failures > 0) {
+      failures--;
+      throw new Error("private cleanup detail");
+    }
+  });
+  const nativeError = new Error("native iterator failure");
+  const bridge = await f.bridge({
+    query: ({ options, prompt }) => ({
+      async close() {},
+      async *[Symbol.asyncIterator]() {
+        const pre = options.hooks.PreToolUse.at(-1).hooks[0];
+        assert.deepEqual(await pre({ ...before, cwd: f.root + "/work" }, "call"), {});
+        if (prompt === "error") throw nativeError;
+        yield { type: "result" };
+      },
+    }),
+  });
+  await f.attach();
+  assert.deepEqual(await Array.fromAsync(bridge.query({ prompt: "first" })), [{ type: "result" }]);
+  await assert.rejects(Array.fromAsync(bridge.query({ prompt: "error" })), (e) => e === nativeError);
+  assert.equal(failures, 0);
+  assert.deepEqual(await Array.fromAsync(bridge.query({ prompt: "next" })), [{ type: "result" }]);
+});

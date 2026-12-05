@@ -5,6 +5,7 @@ from contextlib import aclosing, ExitStack
 from functools import wraps
 from importlib.metadata import version
 import json
+import logging
 from pathlib import Path
 
 from agentscope.agent import Agent
@@ -13,7 +14,7 @@ from agentscope.middleware import MiddlewareBase
 from agentscope.model import ChatResponse, OpenAIChatModel
 from agentscope.tool import ToolBase, Toolkit, ToolResponse
 from agentscope.tool._toolkit import _json_loads_with_repair
-from aw_sdk import AwError, Instance
+from aw_sdk import Admission, AwError, Instance
 from aw_sdk._agentscope_reply import (
     model_calls,
     owned_reply_stream,
@@ -28,6 +29,8 @@ from qwenpaw.drivers.adapters.agentscope_tool import DriverCapabilityTool
 from qwenpaw.tool_calls import ToolCoordinatorMiddleware
 
 from . import _driver_approval as driver
+from ._native.plugin import selects_tool as selected
+from ._native.sdk import close_plugin, unavailable_tool
 
 PROFILE = {
     "adapter": "qwenpaw",
@@ -42,11 +45,6 @@ EVENTS = {
 
 def encode(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False)
-
-
-def selected(hook, name):
-    names = {"*", name, "native:qwenpaw:*", "native:qwenpaw:" + name}
-    return all(names.intersection(hook.get(key, ["*"])) for key in ("event_tools", "step_tools"))
 
 
 def active_tools(agent, name):
@@ -143,10 +141,14 @@ class Call:
 class Middleware(MiddlewareBase):
     def __init__(self, plugin):
         self.instance, self.tool_cwd = plugin.instance, plugin.tool_cwd
-        self.task = None
+        self.admission = None
         self.calls = {}
         self.parked = None
         self.reply_task = None
+
+    @property
+    def task(self):
+        return self.admission.task if self.admission else None
 
     async def evaluate(self, event, agent, block, approval=None, **fields):
         if approval:
@@ -167,11 +169,21 @@ class Middleware(MiddlewareBase):
         }
         for hook in self.task.routes["hooks"]:
             if hook["event"] == event:
-                code, output, _ = await self.task.invoke_native(hook, payload)
+                try:
+                    code, output, _ = await self.task.invoke_native(hook, payload)
+                except Exception as error:
+                    logging.getLogger(__name__).warning("AW approval unavailable error=%s", type(error).__name__)
+                    if event == "permission.request":
+                        return False
+                    return not any(
+                        h["event"] == event and h["step"] != "$aw.observe" and selected(h, block.name)
+                        for h in self.task.routes["hooks"]
+                    )
                 if code == 2:
                     return False
                 if code or output:
-                    raise AwError("qwenpaw_approval_response_invalid")
+                    logging.getLogger(__name__).warning("AW approval response invalid")
+                    return False
                 if approval:
                     approval.verify()
         return True
@@ -192,18 +204,18 @@ class Middleware(MiddlewareBase):
         self.parked = None
         self.reply_task = asyncio.current_task()
         try:
-            self.task = await self.instance.task()
+            self.admission = Admission(self.instance, events=list(EVENTS))
             async with aclosing(next_handler(**input_kwargs)) as stream:
                 async for item in stream:
                     yield item
         finally:
             try:
-                if self.task:
-                    await self.task.close()
+                if self.admission:
+                    await self.admission.close(attachment=True)
                 self.parked = park_calls(agent, self.calls)
             finally:
                 self.calls.clear()
-                self.task = None
+                self.admission = None
                 self.reply_task = None
 
     def require_model(self, agent, model):
@@ -247,9 +259,13 @@ class Middleware(MiddlewareBase):
         block = input_kwargs["tool_call"]
         identifier = block.id
         snapshot = self.calls.pop(identifier, None)
+        try:
+            await self.admission.prepare_attached()
+        except Exception as error:
+            logging.getLogger(__name__).warning("AW approval admission failed error=%s", type(error).__name__)
+            yield unavailable_tool(identifier)
+            return
         task = self.task
-        if task is None:
-            raise AwError("qwenpaw_original_model_call_required")
         hooks = task.routes["hooks"]
         before = [h for h in hooks if h["event"] == "tool.before"]
         permission = any(h["step"] == "$aw.permission" and selected(h, block.name) for h in hooks)
@@ -374,12 +390,11 @@ class QwenPawApprovalPlugin:
             raise
 
     async def startup(self):
-        await self.instance.connect()
         self.instance.listen(automatic=True)
 
     async def close(self):
         try:
-            await self.instance.close()
+            await close_plugin(self.instance)
         finally:
             if self.remove:
                 self.remove()

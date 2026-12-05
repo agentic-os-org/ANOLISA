@@ -15,7 +15,7 @@ export function installNativeTurns(ctx, runTask) {
         return record.end.promise;
       }, { signal, cwd });
     } catch (error) {
-      // Admission errors belong to pre-step. Release errors prevent session reuse.
+      // Preserve native pre-step and turn failures at their original boundary.
       if (record.end) throw error;
       record.ready.reject(error);
     }
@@ -26,8 +26,8 @@ export function installNativeTurns(ctx, runTask) {
       if (record.end) record.end.resolve();
       else record.controller.abort();
       record.closing = record.done.then(() => turns.delete(record.session.id));
-      record.closing.catch(error => {
-        process.stderr.write(`AW DeepSeek turn release failed: ${error.message}\n`);
+      record.closing.catch(() => {
+        process.stderr.write("AW DeepSeek turn release failed\n");
       });
     }
     return record.closing;

@@ -106,3 +106,17 @@ test(
     assert((await settled).every((result) => result.status === "rejected"));
   },
 );
+
+test("an attachment timeout is paid once and cancellation keeps its native reason", async () => {
+  const { instance } = fixture();
+  const admit = () => new Admission(instance, { events: ["tool.before"], timeoutMs: 100 });
+  const first = admit();
+  assert.equal(await first.prepareAttached(), undefined);
+  const next = admit();
+  assert.equal(await next.prepareAttached(), undefined);
+  assert.equal(next.preparing, undefined);
+  const reason = Error("native cancellation");
+  await assert.rejects(next.prepareAttached(AbortSignal.abort(reason)), error => error === reason);
+  await first.closeAttached();
+  await next.closeAttached();
+});

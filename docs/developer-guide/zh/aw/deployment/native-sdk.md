@@ -69,16 +69,31 @@ await aw.close();
 
 将 `spec.daemon.endpoint` 或 `spec.daemon.state_dir` 设置为私有目录中的绝对路径；
 两项同时为 `auto` 时，本接入模块拒绝初始化。配置只有一个 `qoder-sdk` 目标时自动选择，
-多个目标时传入 `target`。接入模块默认采用 `availability: "native_fallback"`，AW 失联后
-原生 Query、Hook、工具和模型继续运行。该目标适用的每个启用事件设置 `required: false`；AW 可达时，
-`on_error: block` 和明确拒绝仍然生效。该目标适用的启用事件要求 required 时，回退模式拒绝初始化。
-需要在 AW 失联时停止受保护操作，可显式传入 `availability: "required"`。
+多个目标时传入 `target`。接入模块默认采用 `availability: "native_fallback"`，
+要求该目标适用的每个启用事件设置 `required: false`。存在必需事件时，显式选择
+`availability: "required"`。配置无效或可用性冲突时，安装失败。
+
+首次回调无法取得策略快照时，AW 拒绝本次工具调用或需要检查的输入。没有输入检查时，
+纯文本回复可以继续。已准入的 Query 在失联后保留自身的选择器，拒绝需要阻断检查或
+结果替换的工具，放行无关工具。重新挂接后，新 Query 可以取得新策略。AW 不重放工具。
+
 可用性属于 SDK 生命周期选项，策略统一留在文件中。`qoder-public-hooks` 支持已配置输入和工具前的
 观察与阻断，以及工具后的观察与 `replace_result`。替换步骤使用 `on_error: report`，排在观察步骤之后。
 所有步骤接收原始工具结果。Adapter 在 `PostToolUse` 中通过 `hookSpecificOutput.updatedToolOutput`
-替换受支持的文本槽，保留结果的其他字段。`PostToolUseFailure` 提供错误详情供观察，缺少可替换的结果槽。Provider 出错时，接入层向应用
-传递错误并请求停止 Query。停止请求无法证明 Qoder 已扣留未经检查的结果。需要 `withhold_result`
-或最终结果检查时，使用已验收的受管入口。
+替换受支持的文本槽，保留结果的其他字段。命中的替换 Provider 发生可恢复故障时，
+Service 确认并审计故障后，AW 用固定错误提示替换整份结果，包括元数据。工具已经执行，
+当前 Query 可以继续调用其他工具。仅观察且配置为 `report` 的步骤失败后，后续检查继续执行。
+工具执行后失联时，接入层同样会替换整份未经检查的受保护成功结果。
+AW 清理失败保留原生完成、取消和迭代异常。
+
+**失败输出限制**。受保护的 `PostToolUseFailure` 检查不可用时，接入层返回
+`decision: "block"`。Worker 1.1.78 会替换工具返回的错误结果。工具直接抛出异常时，
+Worker 在回调后仍会重新抛出原异常。工具自身必须对异常脱敏。可能抛出敏感内容的工具
+需要额外验证输出保护，无法保证时应避免使用公开 Hook 接入。
+
+工具某个阶段没有配置检查时，辅助观察达到大小或次数上限，AW 核实调用身份后记录审计缺口，
+工具继续执行。超限回调未命中任何工具选择器时，Service 核实关联身份及受管调用参数，
+并确认没有已有事件占用该调用后，也允许继续。命中的检查和传输帧大小限制仍然生效。
 
 业务原生就绪后，部署方后台准备 sec-core，并以应用用户执行：
 
@@ -89,7 +104,7 @@ aw connect --config /absolute/aw.yaml --sdk-pid APPLICATION_PID --timeout-ms 100
 设置 `daemon.startup: on_demand` 时，命令启动或复用 AW。PID 对应已安装接入模块的 Node
 应用。接入层只为各自启用的事件安装 `SessionStart` 和 `UserPromptSubmit`。两项都关闭时，
 模型推理可与挂接并行，首次 `PreToolUse` 固定 Task 策略。required 准入最多等待
-`attachTimeoutMs`，默认 5000 ms。回退模式可在 AW 不可用时继续原生运行。只配置工具后策略时，
+`attachTimeoutMs`，默认 5000 ms。可选模式在策略未知时可立即拒绝工具。只配置工具后策略时，
 仍使用内部工具前观察关联调用。准入后的每个 Query 持有一个 Scope。
 
 目标启用 `session.start` 时，新生成的 `qoder-public-hooks` Descriptor 包含可选的
@@ -560,10 +575,10 @@ Ready 记录应用对路由安装的确认；后续每个 Query 是否实际安�
 Provider 调用。已经采用的输入／结果改写继续保留。
 
 可向 `instance.task({signal})` 或 `task.invoke` 传入 `AbortSignal`，用户取消继续传播。
-协议不匹配、输入无效、配置拒绝、远端期限错误与 Provider 失败继续报错。
-Qoder before Hook 失败拒绝工具，post Hook 的 Provider 失败停止 Query，并保存在
-`integration.failure`。传输回退保持 Query 运行。消费结束后检查 `integration.failure`，
-向业务暴露策略执行错误。
+协议不匹配、输入无效、配置拒绝与远端期限错误继续报错。Qoder before Hook 失败拒绝工具。
+[Qoder 公开桥接](#按配置接入-qoder)按单次调用处理 post Hook 故障。
+底层 `integration.failure` 提供固定的回调故障提示。接入层保留 Query 的原生生命周期，
+迭代结束时不会再次抛出该提示。
 
 Service 仍可达时，回调 RPC 失败或取消会先清理该事件，再传播错误。原生代码在有序步骤之间提前结束时，
 调用 `await task.closeEvent(hook, originalPayload)`。清理使用原 Scope 和独立的有界请求，

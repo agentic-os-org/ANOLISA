@@ -14,6 +14,16 @@ strict output acceptance covered all 24 published matching SDK pairs from
 Other releases must retain the Agent/AgentSession and tool lifecycle interfaces.
 The native Pi CLI is outside this contract.
 
+In an application-owned `runPiWorker`, the local prompt lifetime and the remote
+Task ledger are independent. A failed admission leaves the session without a
+policy. Tool calls then fail before execution, and configured input submission
+checks still gate prompts. A failed watch, registration or drain retires that
+attachment. An admitted session keeps its own selectors for unrelated calls.
+Release faults cannot replace completed replies or worker exceptions. Native
+cancellation and disposal retain their existing semantics. The next factory
+session can attach after recovery. A session spans multiple prompts, so the
+bridge never installs another revision midway through that session.
+
 The cooperative `pi-worker-approvals` profile verifies streamed and final Responses argument text
 against the model call and Pi's validated arguments. The existing built-in tool
 identity and native permission checks precede the shared Service approval wait.
@@ -114,8 +124,8 @@ The original after callback runs first. AW observes its field-by-field replaceme
 using Pi's nullish merge semantics, including image normalization, `isError`,
 and `structuredContent`. A content override without structured output drops
 the stale structured field.
-Native callback exceptions keep the SDK's error behavior; strict output uses a
-generic error message to avoid exposing unchecked callback data.
+A native callback failure rejects one call. The bridge retires any registered
+invocation before Pi continues. Protected results use a fixed error message.
 
 AW after supports `observe` and `replace_result`. Steps execute in configuration
 order against the same effective native result: observers and custom Hooks precede
@@ -131,8 +141,8 @@ On successful replacement, the bridge installs the complete detached JSON result
 on Pi's final event before subscribers receive it, including under `report`.
 This preserves checked metadata even when the tool mutates its original result
 during the scan. Pi uses the existing tool result message. Tokenless skips media,
-multiple blocks and unsuccessful results. Report-mode failures keep the original
-SDK callback result; neither observation nor compression rolls back tool effects.
+multiple blocks and unsuccessful results. Observation and compression cannot
+roll back a tool that has already executed.
 
 Each preparation reads the current `sessionManager.getSessionId()`, not the
 Agent's provider-cache `sessionId`. Each preparation creates a fresh UUID v4 `invocation_id`, used as the normalized
@@ -150,16 +160,22 @@ use model-produced identity, active-state reclamation and configurable concurren
 budgets; see [long sessions](resident-sdk.md). A denial before the final configured step explicitly
 closes the event without running remaining steps, including native invalid JSON,
 nonzero/signal exits and execution failures under `on_error:block`. A failure to
-close is reported and never changes a denial into an allow. A managed
-`tool.after` step whose Provider invocation fails under `on_error: report`
-receives a neutral reply: the audit already records the fault, the unchecked
-original result is kept, and the same session continues with its next prompt.
-Under `on_error: withhold_result`, audited Provider execution, timeout and
-response faults discard the complete result through the native SDK error path;
-the model and subscribers receive `AW post-tool check failed; result withheld by policy`, and
-the next prompt can use the same session. Before-tool faults, block faults,
-cancellation, identity and cleanup failures keep stopping the task. SDK cancellation or a
-local transport limit may terminate the helper before it can acknowledge close;
+close is reported and never changes a denial into an allow.
+
+The bridge checks both event and step selectors before registering arguments.
+An event with no matching steps opens no Service journal. If any step matches,
+the Service receives the complete event in order and records individual skips.
+When neither tool event applies, it keeps local model and completion identity
+and lets the native tool run without sending its arguments to the Service.
+If only the after event applies and arguments exceed the registration limit,
+the tool can still execute. A required result check then withholds the output.
+An oversized input that needs a before check blocks that call before execution.
+
+A failed matching replacement discards the whole result even under `report`.
+Pi returns a fixed tool error and can continue the same prompt or start another
+one in the session. A report-only observer fault preserves native delivery.
+Cancellation, invalid execution identity and unconfirmed cleanup still propagate.
+SDK cancellation or a local transport limit may terminate the helper before it can acknowledge close;
 any already opened event then reaches its original deadline or binding release,
 without extending its budget. This differs from an awaited policy denial.
 
@@ -171,11 +187,9 @@ Pi packages at the same stable version from 0.84.2 through 1.5.2, inclusive.
 All 24 published pairs passed the focused native final-event suite for the
 `Agent.processEvents` delivery boundary. Prereleases, mixed package versions
 and later releases cannot activate strict output until separately accepted.
-AW suppresses `tool_execution_update` for the entire target whenever any strict
-after route is configured, including tools outside that route's selectors. The
-native final event contains the adopted result; AW does not replay partial chunks.
-Targets without a strict after route retain native streaming and report-mode
-Tokenless behavior.
+On Pi versions with `Agent.processEvents`, AW suppresses `tool_execution_update`
+for calls selected by a strict check or a replacement. Other tools retain native streaming. The final event delivers the
+adopted result without replaying intermediate chunks.
 
 Before invoking Providers, AW takes a detached JSON snapshot of the effective
 result after native callback overrides. Even when a strict check approves the
@@ -189,8 +203,8 @@ PII risk uses the existing validated text replacement and preserves native statu
 and metadata. If inspection fails or the retained envelope contains sensitive
 fields, the SDK error path discards the entire original result and supplies the
 fixed placeholder. The private `aw_withheld` reply comes only from an audited
-Provider fault; native Hooks cannot forge it. Protocol, identity, cancellation and
-cleanup failures retain their managed task failure behavior.
+Provider fault; native Hooks cannot forge it. Invalid execution identity, cancellation and
+unconfirmed cleanup still stop managed execution.
 
 ## Callback protocol and verification
 

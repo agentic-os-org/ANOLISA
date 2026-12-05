@@ -18,6 +18,10 @@ export function validatePolicy(config) {
       (hook) =>
         !["session.start", "input.submit", "tool.before", "permission.request", "tool.after", "security.violation", "turn.stop"].includes(hook.event) ||
         !hook.step ||
+        (hook.replace_result !== undefined && hook.replace_result !==
+          (hook.event === "tool.after" && hook.step === config.replacement_step)) ||
+        [hook.event_tools, hook.step_tools].some(selectors => selectors !== undefined &&
+          (!Array.isArray(selectors) || !selectors.length || selectors.some(s => typeof s !== "string"))) ||
         !(["block", "report"].includes(hook.on_error) ||
           (hook.event === "tool.after" && hook.on_error === "withhold_result")) ||
         !Number.isInteger(hook.budget_ms) ||
@@ -34,17 +38,45 @@ export function validatePolicy(config) {
     throw Error("AW replacement must be the final after step");
 }
 
+export function matches(selectors, name) {
+  return selectors?.some(value =>
+    ["*", name, "native:deepseek-harness:*", `native:deepseek-harness:${name}`].includes(value));
+}
+
+function selected(hook, name) {
+  return (!hook.event_tools || matches(hook.event_tools, name)) &&
+    (!hook.step_tools || matches(hook.step_tools, name));
+}
+
+function protects(hook, name, replacementStep) {
+  return hook.event === "tool.after" && (hook.on_error === "withhold_result" || hook.step === replacementStep) &&
+    selected(hook, name);
+}
+
+function unavailable(binding, name) {
+  if (binding.unknown) return true;
+  if (!binding.available || binding.available()) return false;
+  return binding.hooks.some(hook => protects(hook, name, binding.replacement_step) ||
+    (hook.event === "tool.before" && hook.step !== "$aw.observe" && selected(hook, name))) || binding.selected?.(name);
+}
+
 export async function evaluate(binding, event, payload, signal) {
+  const hooks = binding.hooks.filter(hook => hook.event === event);
+  const name = payload.tool_call?.name;
+  // Once an event opens, the Service expects the complete ordered step list.
+  if (name && (event === "tool.before" || event === "tool.after") &&
+      !hooks.some(hook => selected(hook, name))) return {};
   let withhold = false;
-  for (const hook of binding.hooks.filter(hook => hook.event === event)) {
+  for (const hook of hooks) {
     try {
       const directive = await binding.invoke(hook, { ...payload, event }, signal);
+      if (event === "tool.after" && directive.block) throw Error("invalid_native_directive");
       if (directive.aw_withheld) withhold = true;
       if (directive.block || directive.aw_replacement)
         return withhold ? { aw_withheld: true } : directive;
-    } catch (error) {
-      process.stderr.write(`AW ${event}/${hook.step}: ${error.message}; on_error=${hook.on_error}\n`);
-      if (hook.on_error === "withhold_result") withhold = true;
+    } catch {
+      process.stderr.write(`AW ${event}/${hook.step} failed; on_error=${hook.on_error}\n`);
+      if (protects(hook, name, binding.replacement_step)) withhold = true;
       if (event !== "tool.after" && (hook.on_error === "block" || hook.ask && payload.raw_input_json !== undefined))
         return { block: true, reason: "AW hook failed; configured failure action blocked the event" };
     }
@@ -76,6 +108,7 @@ export function installTools(ctx, binding, { inputEnabled, resultGate, completed
       ctx.on(
         "agent/pre-step",
         async ({ agent, messages, turn, signal }, next) => {
+          if (binding(agent.id).unknown) return { kind: "reject" };
           for (const message of messages) {
             if (
               !Array.isArray(message.content) ||
@@ -132,6 +165,10 @@ export function installTools(ctx, binding, { inputEnabled, resultGate, completed
           denied: "AW preparation did not complete",
         };
         active.set(exec.token, record);
+        if (unavailable(record.binding, exec.name)) {
+          record.denied = "AW tool policy unavailable";
+          return { kind: "deny", reason: record.denied };
+        }
         await approvals?.prepare(exec, record);
         const directive = await evaluate(
           record.binding, "tool.before",
@@ -157,9 +194,13 @@ export function installTools(ctx, binding, { inputEnabled, resultGate, completed
   // also deny an outer plugin's allow that bypassed AW's pre-execute listener.
   disposers.push(
     ctx.tools.guard(
-      (exec) =>
-        active.get(exec.token)?.denied ??
-        (active.has(exec.token) ? approvals?.guard(exec) : "AW preparation was bypassed"),
+      (exec) => {
+        const record = active.get(exec.token);
+        if (!record) return "AW preparation was bypassed";
+        if (record.denied) return record.denied;
+        if (unavailable(record.binding, exec.name)) return "AW tool policy unavailable";
+        return approvals?.guard(exec);
+      },
     ),
   );
   if (!cooperative) disposers.push(
@@ -169,9 +210,10 @@ export function installTools(ctx, binding, { inputEnabled, resultGate, completed
         const decision = await next();
         const record = active.get(exec.token);
         if (!record) return decision;
-        // Preserve the ordinary single-slot Hook. Strict routes and structured
-        // bash need the actual result after Cordis renders the final decision.
-        if (resultGate && (exec.name === "bash" || record.binding.hooks.some(h => h.on_error === "withhold_result")))
+        // Structured Bash and strict checks need the materialized result. Other
+        // managed tools keep their existing pre-finalizer replacement boundary.
+        if (resultGate && (exec.name === "bash" || record.binding.hooks.some(h =>
+          h.on_error === "withhold_result" && selected(h, exec.name))))
           return decision;
         record.checkedInPost = true;
         // A value replacement requires native schema/render processing before its
@@ -191,6 +233,7 @@ export function installTools(ctx, binding, { inputEnabled, resultGate, completed
           { ...record.payload, event: "tool.after", tool_response: effective },
           exec.signal,
         );
+        if (directive.aw_withheld) return { kind: "block", feedback: withheld().content };
         if (directive.aw_replacement && decision.kind === "accept")
           return { ...decision, content: directive.aw_replacement.content };
         return decision;
@@ -208,7 +251,8 @@ export function installTools(ctx, binding, { inputEnabled, resultGate, completed
     const skipped = (exec, result) => {
       try {
         const policy = active.get(exec.token)?.binding ?? binding(exec.agent?.id, { forPublication: true });
-        return policy.hooks.some(hook => hook.on_error === "withhold_result") ? withheld() : result;
+        return policy.hooks.some(hook => hook.on_error === "withhold_result" && selected(hook, exec.name))
+          ? withheld() : result;
       } catch {
         // An unbound Bridge call has no admitted policy to authorize publication.
         return withheld();

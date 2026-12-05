@@ -12,6 +12,7 @@ import re
 from typing import Any
 from uuid import uuid4
 
+from agentscope.message import TextBlock, ToolResultState
 from agentscope.middleware import MiddlewareBase
 from agentscope._utils._common import _json_loads_with_repair
 from agentscope.tool import ToolChunk, ToolResponse, _toolkit
@@ -20,14 +21,15 @@ from .aw_private import clear_execution, current_execution, public_execution, va
 from .aw_scope import Scope
 from .aw_submission import SubmissionDenied, check_submission
 from .aw_skill import skill_context
+from .plugin import selects_tool, unavailable_tool, withheld_response
 
 
 class ResidentFailure(RuntimeError):
     """Fail closed at the verified native dispatch and delivery boundaries."""
 
 
-class DispatchArgumentsRejected(ResidentFailure):
-    """The registered tool was stopped before dispatch with different arguments."""
+class DispatchRejected(ResidentFailure):
+    """A fixed refusal can be delivered because native dispatch has not started."""
 
     message = "Tool arguments changed after authorization. The tool was not executed."
 
@@ -124,13 +126,14 @@ async def settle(
 class Invocation:
     owner: Any
     call: Any
-    sequence: int
+    sequence: int | None
     arguments: str
     identity: str = field(default_factory=lambda: str(uuid4()))
     hooks: set[asyncio.Task] = field(default_factory=set)
     native_done: bool = False
+    local_only: bool = False
     native_input_checked: bool = False
-    arguments_rejected: bool = False
+    rejection: str | None = None
     offloaded: bool = False
     foreground_done: bool = False
     background_done: bool = False
@@ -173,10 +176,10 @@ class Invocation:
                     if getattr(self.coordinator_stream, "ag_frame", False) is None:
                         self.coordinator_closed = True
 
-    def reject_arguments(self):
+    def reject_dispatch(self, reason=DispatchRejected.message):
         # Keep the invocation denied even if native middleware catches the error.
-        self.arguments_rejected = True
-        raise DispatchArgumentsRejected(DispatchArgumentsRejected.message)
+        self.rejection = self.rejection or reason
+        raise DispatchRejected(self.rejection)
 
     def check(self, call: Any = None, *, dispatch: bool = False, expected: str | None = None) -> str | None:
         self.owner.check()
@@ -185,8 +188,8 @@ class Invocation:
         if call is None:
             return
         if call.id == self.call.id and call.name == self.call.name:
-            if self.arguments_rejected:
-                self.reject_arguments()
+            if self.rejection:
+                self.reject_dispatch()
             try:
                 effective = frozen(json.loads(call.input))
             except (TypeError, ValueError, RecursionError):
@@ -195,9 +198,8 @@ class Invocation:
                 return effective
             if dispatch and not self.native_input_checked:
                 if effective is not None and self.owner.accepts_native_input(self):
-                    # Pin this layer's execution copy while the ledger keeps the model input.
                     return effective
-                self.reject_arguments()
+                self.reject_dispatch()
         self.failure = True
         self.owner.failed = True
         raise ResidentFailure("AW native invocation identity or arguments changed")
@@ -255,8 +257,14 @@ class ResidentMiddleware(MiddlewareBase):
     def create_scope(self, config):
         return Scope(config)
 
+    isolated_attachment = False
+
+    def check_worker(self):
+        if not self.isolated_attachment:
+            check_cleanup()
+
     def check(self) -> None:
-        check_cleanup()
+        self.check_worker()
         self.scope.check()
         if self.failed or self.agent is None:
             raise ResidentFailure("AW Agent admission or native execution failed")
@@ -291,10 +299,10 @@ class ResidentMiddleware(MiddlewareBase):
         return stream
 
     async def _on_reply(self, agent, input_kwargs, next_handler):
-        check_cleanup()
+        self.check_worker()
         self.reply_task = asyncio.current_task()
         if self.opened:
-            if not self.request_released or self.failed:
+            if not self.request_released or (self.failed and (not self.isolated_attachment or self.active)):
                 raise ResidentFailure("AW previous request has not completed cleanup")
             reply_stream = self.reply_stream
             self.__init__(self.root_config, self.evaluate, self.context)
@@ -493,33 +501,77 @@ class ResidentMiddleware(MiddlewareBase):
                     raise
             self.request_released = True
 
-    def selected(self, hook, call):
-        def matches(selectors):
-            return any(value in ("*", call.name, "native:qwenpaw:*", "native:qwenpaw:" + call.name)
-                       for value in selectors)
-        return matches(hook.get("event_tools", ["*"])) and matches(hook.get("step_tools", ["*"]))
+    def checks_input(self, call):
+        return any(h["event"] == "tool.before" and h["step"] != "$aw.observe"
+                   and selects_tool(h, call.name) for h in self.config["hooks"])
 
     def accepts_native_input(self, invocation):
         # Private execution and MCP keep their independent argument bindings.
         if self.private or getattr(invocation, "mcp_dispatch", None) is not None:
             return False
-        hooks = self.config["hooks"]
-        if any(h["event"] == "tool.before" and h["step"] != "$aw.observe" for h in hooks):
-            return False
-        after = [h for h in hooks if h["event"] == "tool.after"]
-        return bool(after) and not any(self.selected(h, invocation.call) for h in after)
+        return (invocation.sequence is None and not invocation.local_only
+                and any(h["event"] == "tool.after" for h in self.config["hooks"])
+                and not self.checks_input(invocation.call))
+
+    async def register(self, invocation, arguments, tool=None):
+        # Serialize issuance, including deferred registration after native staging.
+        # Publish the sequence only on acknowledgement so cancellation can retire it.
+        async with self.issuing:
+            self.check()
+            sequence = self.sequence + 1
+            if tool is not None and getattr(tool, "is_mcp", False):
+                from .aw_mcp import bind_mcp_invocation
+                bind_mcp_invocation(tool, invocation, sequence)
+            invocation.payload("tool.before")
+            # Registration bounds the compact JSON input, including field names.
+            if len(json.dumps(arguments, ensure_ascii=False, separators=(",", ":")).encode()) > 1024 * 1024:
+                logging.getLogger(__name__).warning("AW invocation input exceeds the registration limit")
+                invocation.local_only = True
+            else:
+                registered = await self.scope.register(sequence, invocation.identity, invocation.call.name, arguments)
+                invocation.local_only = registered is False
+            if invocation.local_only:
+                return
+            self.sequence = invocation.sequence = sequence
+
+    async def prepare_dispatch(self, invocation, effective):
+        if invocation.sequence is not None or invocation.local_only:
+            return
+        # No selected precondition was evaluated. Bind the actual execution copy
+        # before dispatch, keeping the Coordinator's original request unchanged.
+        invocation.call.input = invocation.arguments = effective
+        await settle(self.register(invocation, json.loads(effective)), stage="invocation_register")
+        denied = await self.hooks(invocation, "tool.before")
+        if denied is not None and invocation.local_only:
+            invocation.reject_dispatch("AW could not verify the required check. The tool was not executed.")
+        if denied is not None or invocation.updated_input is not None:
+            raise ResidentFailure("Unexpected decision on an unselected native input")
 
     def withhold(self, call):
         # A task-private redactor may need adjacent chunks to recognize a secret.
         # Withhold native/UI chunks and redact the accumulated response instead.
         return self.private or any(h["event"] == "tool.after"
                                    and (h["on_error"] == "withhold_result" or h.get("replace_result", False))
-                                   and self.selected(h, call)
+                                   and selects_tool(h, call.name)
                                    for h in self.config["hooks"])
 
     async def hooks(self, invocation, event, response=None):
         invocation.check()
         hooks = [h for h in self.config["hooks"] if h["event"] == event]
+        if invocation.local_only:
+            strict = any(h["event"] == "tool.after" and h["on_error"] == "withhold_result"
+                         and selects_tool(h, invocation.call.name) for h in self.config["hooks"])
+            if strict and not self.isolated_attachment:
+                raise ResidentFailure("AW cannot register a required result check")
+            if event == "tool.before" and (
+                strict or self.private or getattr(invocation, "mcp_dispatch", None) is not None
+                or self.checks_input(invocation.call)
+            ):
+                return ToolResponse(id=invocation.call.id, state=ToolResultState.DENIED,
+                                    content=[TextBlock(text="AW could not check the input. The tool was not executed.")])
+            if event == "tool.after" and not invocation.rejection and self.withhold(invocation.call):
+                return withheld_response(invocation.call.id)
+            return response
         if event == "tool.after":
             hooks.reverse()
         for hook in hooks:
@@ -552,7 +604,8 @@ class ResidentMiddleware(MiddlewareBase):
             await invocation.close_coordinator()
             if not invocation.drained():
                 raise ResidentFailure("AW retirement preceded confirmed native drain")
-            await self.scope.finish(invocation.sequence, invocation.identity)
+            if invocation.sequence is not None:
+                await self.scope.finish(invocation.sequence, invocation.identity)
             invocation.retired = True
             del self.active[invocation.identity]
         except BaseException as error:
@@ -571,40 +624,32 @@ class ResidentMiddleware(MiddlewareBase):
         # Freeze the native parser's effective input before policy/registration.
         # Native dispatch reparses this canonical input under an exact guard.
         call.input = frozen(arguments)
-        async with self.issuing:
-            self.check()
-            if len(self.active) >= self.scope.invocation_limit:
-                raise ResidentFailure("AW active invocation capacity exceeded")
-            self.sequence += 1
-            invocation = Invocation(self, call.model_copy(deep=True), self.sequence, frozen(arguments))
-            if getattr(tool, "is_mcp", False):
-                from .aw_mcp import bind_mcp_invocation
-                bind_mcp_invocation(tool, invocation)
-            invocation.payload("tool.before")
-            self.active[invocation.identity] = invocation
-            try:
-                await settle(
-                    self.scope.register(invocation.sequence, invocation.identity, call.name,
-                                        json.loads(invocation.payload("tool.before")["tool_call"]["input"])),
-                    stage="invocation_register",
-                )
-            except BaseException:
-                self.failed = True
-                self.active.pop(invocation.identity)
-                raise
+        self.check()
+        if len(self.active) >= self.scope.invocation_limit:
+            if self.isolated_attachment:
+                yield unavailable_tool(call.id)
+                return
+            raise ResidentFailure("AW active invocation capacity exceeded")
+        invocation = Invocation(self, call.model_copy(deep=True), None, frozen(arguments))
+        self.active[invocation.identity] = invocation
         stream = None
         terminal = None
         try:
-            denied = await self.hooks(invocation, "tool.before")
+            deferred = not getattr(tool, "is_mcp", False) and self.accepts_native_input(invocation)
+            denied = None
+            if deferred:
+                invocation.payload("tool.before")
+            else:
+                await settle(self.register(invocation, arguments, tool), stage="invocation_register")
+                denied = await self.hooks(invocation, "tool.before")
             updated = invocation.updated_input
             if denied is None and updated is not None:
                 call.input = frozen(updated)
                 invocation.call.input = call.input
                 invocation.arguments = frozen(updated)
             if denied is not None:
-                response = await self.hooks(invocation, "tool.after", denied)
+                terminal = denied if invocation.local_only else await self.hooks(invocation, "tool.after", denied)
                 invocation.native_done = True
-                terminal = response
             else:
                 stream = next_handler(**input_kwargs)
                 while True:
@@ -643,7 +688,7 @@ class ResidentMiddleware(MiddlewareBase):
         if terminal is not None:
             if invocation.failure or self.failed:
                 raise ResidentFailure("AW rejected unverified native delivery")
-            if not invocation.offloaded and (invocation.arguments_rejected or self.withhold(call)):
+            if not invocation.offloaded and (invocation.rejection or self.withhold(call)):
                 # Agent events consume chunks; publish only the reviewed final body.
                 yield ToolChunk.model_validate({**terminal.model_dump(mode="json"), "is_last": True})
             yield terminal

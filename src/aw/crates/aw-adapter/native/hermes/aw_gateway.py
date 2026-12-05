@@ -250,7 +250,9 @@ def register(ctx: Any, load: Any, *, gateway_config: str | None = None) -> Calla
 
     def pre(**values: Any) -> dict | None:
         try:
-            binding = _bound(values)
+            binding = aw_result.tool_binding(_bound, values, values.get("tool_name"))
+            if getattr(binding, "before_observer", None) is not None:
+                binding.observe_before(values)
             if binding is None or not binding.before:
                 return None
             binding.check()
@@ -335,14 +337,13 @@ def register(ctx: Any, load: Any, *, gateway_config: str | None = None) -> Calla
             response = _spawn(spec, json.dumps(payload, ensure_ascii=False))
             if response["returncode"] != 0 or response["error"] or response["timed_out"]:
                 raise ValueError("AW result replacement command failed")
-            reply = json.loads(response["stdout"]) if response["stdout"].strip() else {}
-            replacement = reply.get("aw_replacement")
-            if not isinstance(replacement, str):
-                raise ValueError("AW result replacement is missing")
-            return replacement
-        except (Exception, SystemExit) as error:
-            print(f"AW Hermes Gateway result replacement failed: {error}", file=sys.stderr)
-            return None
+            return aw_result.replacement(json.loads(response["stdout"]))
+        except (Exception, SystemExit):
+            print("AW Hermes Gateway result replacement failed", file=sys.stderr)
+            if binding is None:
+                return aw_result.WITHHELD
+            hook, _ = binding.replacement
+            return aw_result.WITHHELD if aw_result.selects(hook, values.get("tool_name")) else None
         finally:
             try:
                 key = _identity(values, binding) if binding is not None else None
@@ -507,7 +508,7 @@ def _install_guards(binding: Binding | None) -> None:
 
     def directives(tool_name: str, arguments: dict, **ids: Any) -> tuple[str | None, dict | None]:
         try:
-            binding = _bound(ids)
+            binding = aw_result.tool_binding(_bound, ids, tool_name)
             if binding is None or not binding.before:
                 return original_directives(tool_name, arguments, **ids)
             if not _json_native(arguments):
@@ -530,7 +531,7 @@ def _install_guards(binding: Binding | None) -> None:
     def handle(function_name: str, function_args: dict, *args: Any, **kwargs: Any) -> Any:
         values = signature.bind_partial(function_name, function_args, *args, **kwargs).arguments
         try:
-            binding = _bound(values)
+            binding = aw_result.tool_binding(_bound, values, function_name)
         except (ValueError, RuntimeError) as error:
             return tool_error(str(error))
         if binding is None or not binding.before:
@@ -578,7 +579,7 @@ def _install_guards(binding: Binding | None) -> None:
 
     def execution(tool_name: str, arguments: dict, next_call: Any, **context: Any) -> Any:
         try:
-            binding = _bound(context)
+            binding = aw_result.tool_binding(_bound, context, tool_name)
         except (ValueError, RuntimeError) as error:
             return tool_error(str(error))
         if binding is None or not binding.before:
@@ -620,7 +621,7 @@ def _install_guards(binding: Binding | None) -> None:
             try:
                 ids = inline_tool_executors.tool_hook_ids(
                     agent, context.effective_task_id, context.tool_call_id)
-                binding = _bound(ids)
+                binding = aw_result.tool_binding(_bound, ids, _name)
             except (Exception, SystemExit) as error:
                 print(f"AW Hermes inline dispatch failed: {error}", file=sys.stderr)
                 return tool_error("AW Hermes tool check is unavailable")

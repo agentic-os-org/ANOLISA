@@ -260,6 +260,45 @@ test(
     }
     assert.deepEqual(listened, [{ automatic: false }, { automatic: true }]);
 
+    // No Task snapshot exists yet. Pi can still finish text after a local
+    // refusal, and a second prompt must not abort the worker.
+    document.spec.events = {};
+    await writeFile(configFile, JSON.stringify(document));
+    await compile("pi-worker-hooks");
+    const offline = `${root}/worker-offline.mjs`;
+    await writeFile(offline, `
+      import assert from "node:assert/strict";
+      import { Agent } from "@earendil-works/pi-agent-core";
+      export function createSession({ sdk, cwd }) {
+        const agent = Object.assign(new Agent(), {
+          subscribe: () => () => {},
+          abort: () => assert.fail("unexpected native abort"),
+          streamFunction: () => ({ result: () => ({
+            stopReason: "toolUse", content: [{ type: "toolCall", name: "bash", arguments: {} }],
+          }) }),
+        });
+        const session = Object.assign(new sdk.AgentSession(), {
+          agent, abort() {}, dispose() {},
+          sessionManager: { getCwd: () => cwd, getSessionId: () => "session" },
+          extensionRunner: { createContext: () => ({ cwd }) },
+          async prompt() {
+            const stream = await agent.streamFunction();
+            const [toolCall] = (await stream.result()).content;
+            assert.equal((await agent.beforeToolCall({ toolCall, args: {} })).block, true);
+            return "done";
+          },
+        });
+        return { session };
+      }
+      export async function runWorker({ withSession }) {
+        await withSession({}, async session => {
+          assert.equal(await session.prompt(), "done");
+          assert.equal(await session.prompt(), "done");
+        });
+      }
+    `);
+    await runPiWorker({ ...options, application: offline, attachTimeoutMs: 100 });
+
     // Stub crash preservation on close failure.
     await writeFile(
       application,
@@ -273,12 +312,8 @@ test(
       throw new Error("secondary_close_failure");
     };
     try {
-      await assert.rejects(runPiWorker(options), (error) => {
-        assert.ok(error instanceof AggregateError);
-        assert.equal(error.cause?.message, "primary_worker_crash");
-        assert.equal(error.errors[1]?.message, "secondary_close_failure");
-        return true;
-      });
+      await assert.rejects(runPiWorker(options), /^Error: primary_worker_crash$/);
+      await runPiWorker({ ...options, application: okApplication });
     } finally {
       Instance.prototype.close = originalClose;
     }

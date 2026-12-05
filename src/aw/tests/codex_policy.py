@@ -22,7 +22,7 @@ elif request["method"] == "invoke":
         stream.write(json.dumps(request) + "\n")
     op = request["operation"]
     command = request["event"]["tool"]["input"].get("command", "") if op in ("scan", "retry", "record") else ""
-    if mode == "offline" or (mode in ("after-failure", "replace-failure") and op == "record"):
+    if mode == "offline" or (mode in ("after-failure", "replace-failure", "replace-report-failure") and op == "record"):
         sys.exit(1)
     reply["input_digest"] = request["input_digest"]
     reply["effects"] = [{"type": "observe", "reason_code": "observed"}]

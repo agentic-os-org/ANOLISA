@@ -15,7 +15,7 @@ from agentscope.message import TextBlock, ToolResultState
 from agentscope.tool import ToolChunk, ToolResponse
 
 from .aw_resident import (
-    DispatchArgumentsRejected, ResidentFailure, ResidentMiddleware, current_call, frozen, settle,
+    DispatchRejected, ResidentFailure, ResidentMiddleware, current_call, frozen, settle,
 )
 
 
@@ -107,7 +107,7 @@ def bind_toolkit(agent):
                 call, expected = guard
                 call.check()
                 if frozen(arguments) != expected:
-                    call.reject_arguments()
+                    call.reject_dispatch()
                 call.native_input_checked = True
             return arguments
         checked_input._aw_dispatch_guard = True
@@ -155,6 +155,7 @@ def bind_agent(agent):
     async def checked(tool_call):
         call = invocation()
         expected = call.check(tool_call, dispatch=True)
+        await call.owner.prepare_dispatch(call, expected)
         stream = original(tool_call)
         try:
             async for item in stream:
@@ -297,7 +298,7 @@ def bind_coordinator(coordinator):
 
         def rejected_response():
             return ToolResponse(id=call.call.id, state=ToolResultState.ERROR, content=[
-                TextBlock(text=DispatchArgumentsRejected.message),
+                TextBlock(text=call.rejection),
             ])
 
         async def guarded(**kwargs):
@@ -324,8 +325,8 @@ def bind_coordinator(coordinator):
                         terminal_chunk = item
                     else:
                         yield item
-            except DispatchArgumentsRejected:
-                if not call.arguments_rejected:
+            except DispatchRejected:
+                if not call.rejection:
                     call.failure = call.owner.failed = True
                     raise
                 terminal_chunk = None
@@ -352,8 +353,8 @@ def bind_coordinator(coordinator):
         try:
             try:
                 call.check(tool_call, dispatch=True)
-            except DispatchArgumentsRejected:
-                if not call.arguments_rejected:
+            except DispatchRejected:
+                if not call.rejection:
                     raise
             else:
                 await original["_run_tool_with_hooks"](guarded, tool_call, private)
@@ -364,12 +365,14 @@ def bind_coordinator(coordinator):
             call.check()
             # Native middleware can consume a denial or replace its result. Only
             # publish the fixed error through the configured output policy.
-            if call.arguments_rejected and private.final_response.state != ToolResultState.INTERRUPTED:
+            if call.rejection and private.final_response.state != ToolResultState.INTERRUPTED:
                 private.final_response = rejected_response()
                 private.end_state = "error"
             response = ToolResponse.model_validate(
                 call.owner.lease.redact(private.final_response.model_dump(mode="json"))
             )
+            # Native middleware may return a result without dispatching the tool.
+            await call.owner.prepare_dispatch(call, call.arguments)
             response = await call.owner.hooks(call, "tool.after", response)
             # HTTP reads hot entries too. Keep the result private until native
             # scheduling chooses foreground finalization or background delivery.

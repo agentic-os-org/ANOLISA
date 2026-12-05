@@ -70,9 +70,8 @@ pub fn drained(service: &Service) {
     }
 }
 
-/// Check ordered durable claims, successful skip metadata and terminal state.
-pub fn audit(fixture: &Fixture, event: &str, expected: &[(&str, bool)], terminal: &str) {
-    let journals: Vec<Vec<Value>> = fs::read_dir(fixture.root.join("state/journal"))
+fn event_journals(fixture: &Fixture, event: &str) -> Vec<Vec<Value>> {
+    fs::read_dir(fixture.root.join("state/journal"))
         .unwrap()
         .filter(|entry| {
             entry
@@ -92,7 +91,17 @@ pub fn audit(fixture: &Fixture, event: &str, expected: &[(&str, bool)], terminal
         .filter(|records: &Vec<Value>| {
             records[0]["plan"]["kind"] == "event" && records[0]["plan"]["event"]["name"] == event
         })
-        .collect();
+        .collect()
+}
+
+/// Verify that local selection skipped the entire event before opening a journal.
+pub fn assert_unopened(fixture: &Fixture, event: &str) {
+    assert!(event_journals(fixture, event).is_empty(), "{event}");
+}
+
+/// Check ordered durable claims, successful skip metadata and terminal state.
+pub fn audit(fixture: &Fixture, event: &str, expected: &[(&str, bool)], terminal: &str) {
+    let journals = event_journals(fixture, event);
     assert_eq!(journals.len(), 1, "{event}: {journals:?}");
     let records = &journals[0];
     let started: Vec<&str> = records
