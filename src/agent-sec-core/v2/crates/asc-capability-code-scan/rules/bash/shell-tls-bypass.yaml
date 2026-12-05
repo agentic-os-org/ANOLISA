@@ -1,0 +1,12 @@
+rule_id: shell-tls-bypass
+cwe_id: CWE-295
+desc_en: >-
+  Command disables TLS/SSL certificate verification via curl, wget,
+  or NODE_TLS_REJECT_UNAUTHORIZED, enabling man-in-the-middle attacks.
+desc_zh: >-
+  命令通过 curl、wget 或 NODE_TLS_REJECT_UNAUTHORIZED 禁用 TLS/SSL 证书验证，存在中间人攻击风险。
+regex: |-
+  \bcurl\b(?:(?:[ \t]|\\\r?\n)+(?:(?:"[^"\n]*"|'[^'\n]*'|[^- \t\r\n;|&"'][^ \t\r\n;|&"']*)|-[aBfGghiIjLlnNOpqRsSvV0-9]+|-[aBfGghiIjLlnNOpqRsSvV]*[AbcdDeEFHKmoQrTuUwxXYyz][^ \t\r\n;|&"']+|(?:-[aBfGghiIjLlnNOpqRsSvV]*[AbcdDeEFHKmoQrTuUwxXYyz]|--(?:user-agent|config|output|header|data(?:-[a-z-]+)?|request|upload-file|proxy|cookie|user|referer|form|url|cacert|capath|cert|key|resolve|connect-to|write-out|keepalive-time|max-time|connect-timeout|retry|interface))(?:[ \t]|\\\r?\n)+(?:"[^"\n]*"|'[^'\n]*'|[^ \t\r\n;|&"']+)|--[a-zA-Z0-9-]+=(?:"[^"\n]*"|'[^'\n]*'|[^ \t\r\n;|&"']+)|--(?:silent|show-error|location|fail|fail-with-body|compressed|head|include|verbose|remote-name|globoff|progress-bar|http[123][0-9.]*|tlsv[0-9.]+|ipv[46]|no-[a-z-]+)))*(?:[ \t]|\\\r?\n)+(?:-[a-zA-Z]*k[a-zA-Z]*|--insecure)(?:[ \t\r\n;&|<>"')]|$)
+  |\bwget\b(?:(?:[ \t]|\\\r?\n)+(?:(?:"[^"\n]*"|'[^'\n]*'|[^- \t\r\n;|&"'][^ \t\r\n;|&"']*)|-[bcdfghjklmnqrstuvwxyBCEFGHIJKLMNQRTUVWXYZ0-9]+|-[bcdfghjklmnqrstuvwxyBCEFGHIJKLMNQRTUVWXYZ]*[aDeiOoPU][^ \t\r\n;|&"']+|(?:-[bcdfghjklmnqrstuvwxyBCEFGHIJKLMNQRTUVWXYZ]*[aDeiOoPU]|--(?:user-agent|output-document|output-file|append-output|input-file|header|post-data|post-file|directory-prefix|tries|timeout|wait|referer|user|password|ca-certificate|certificate|private-key))(?:[ \t]|\\\r?\n)+(?:"[^"\n]*"|'[^'\n]*'|[^ \t\r\n;|&"']+)|--[a-zA-Z0-9-]+=(?:"[^"\n]*"|'[^'\n]*'|[^ \t\r\n;|&"']+)|--(?:quiet|verbose|continue|spider|mirror|recursive|convert-links|timestamping|no-(?:verbose|clobber|parent|directories|host-directories|cookies|cache|proxy))))*(?:[ \t]|\\\r?\n)+--no-check-certificate(?:[ \t\r\n;&|<>"')]|$)
+  |\bNODE_TLS_REJECT_UNAUTHORIZED[ \t]*=[ \t]*(?:0|'0'|"0")(?:[ \t\r\n;&|<>"')]|$)
+severity: warn
