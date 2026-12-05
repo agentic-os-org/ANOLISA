@@ -1,12 +1,17 @@
 /** Published Pi SDK output boundary, including listeners installed before AW. */
 import assert from 'node:assert/strict';
-import { existsSync, writeFileSync } from 'node:fs';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { existsSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createSession as nativeSession } from './submission-native.mjs';
 
 const secret = 'PRIVATE_OUTPUT_SECRET';
 const observed = [];
 const root = process.env.PI_TEST_ROOT;
+const socket = join(root, 'state', 'aw.sock');
+const offline = socket + '.offline';
+let executions = 0;
 function mutateDuringScan(result, mode) {
   const deadline = Date.now() + 3000;
   const timer = setInterval(() => {
@@ -29,9 +34,14 @@ export async function createSession(options) {
   const agent = result.session.agent;
   const tool = agent.state.tools.find(tool => tool.name === 'test');
   tool.execute = async (_id, _args, signal, onUpdate) => {
+    executions++;
     onUpdate?.({ content: [{ type: 'text', text: 'PRIVATE_OUTPUT_' }], details: {} });
     onUpdate?.({ content: [{ type: 'text', text: 'SECRET' }], details: {} });
     const mode = existsSync(join(root, 'recover')) ? 'clean' : process.env.PI_STRICT_CASE;
+    if (mode === 'disconnect') {
+      renameSync(socket, offline);
+      return { content: [{ type: 'text', text: secret }], details: { retained: secret } };
+    }
     if (mode === 'tool-error') throw new Error(secret);
     const output = { content: [{ type: 'text', text: ['risk', 'structured-replacement'].includes(mode) ? secret : 'checked clean' }],
       details: { retained: mode === 'metadata' ? secret : true },
@@ -91,10 +101,21 @@ export async function runWorker({ withSession }) {
       // A completed scan failure keeps this same task usable.
       writeFileSync(join(root, 'recover'), 'yes');
       await session.prompt('second');
+      if (process.env.PI_STRICT_CASE === 'disconnect') {
+        assert.equal(executions, 1);
+        assert.equal(session.agent.state.messages.at(-1).content[0].text, 'OK');
+        assert(JSON.stringify(first).includes('withheld by policy'));
+      }
     });
   } catch (error) {
     assert.equal(process.env.PI_STRICT_CASE, 'cancel', error.message);
     assert(!error.message.includes(secret));
+  } finally {
+    if (existsSync(offline)) renameSync(offline, socket);
+  }
+  if (process.env.PI_STRICT_CASE === 'disconnect') {
+    await promisify(execFile)(process.env.PI_TEST_AW, ['connect', '--config', join(root, 'aw.json'),
+      '--sdk-pid', String(process.pid), '--timeout-ms', '5000'], { timeout: 8000 });
   }
   writeFileSync(join(root, 'recover'), 'yes');
   await withSession({ cwd: root }, session => session.prompt('fresh task'));

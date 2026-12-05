@@ -53,6 +53,13 @@ function protects(hook, name, replacementStep) {
     selected(hook, name);
 }
 
+function unavailable(binding, name) {
+  if (binding.unknown) return true;
+  if (!binding.available || binding.available()) return false;
+  return binding.hooks.some(hook => protects(hook, name, binding.replacement_step) ||
+    (hook.event === "tool.before" && hook.step !== "$aw.observe" && selected(hook, name))) || binding.selected?.(name);
+}
+
 export async function evaluate(binding, event, payload, signal) {
   const hooks = binding.hooks.filter(hook => hook.event === event);
   const name = payload.tool_call?.name;
@@ -101,6 +108,7 @@ export function installTools(ctx, binding, { inputEnabled, resultGate, completed
       ctx.on(
         "agent/pre-step",
         async ({ agent, messages, turn, signal }, next) => {
+          if (binding(agent.id).unknown) return { kind: "reject" };
           for (const message of messages) {
             if (
               !Array.isArray(message.content) ||
@@ -157,6 +165,10 @@ export function installTools(ctx, binding, { inputEnabled, resultGate, completed
           denied: "AW preparation did not complete",
         };
         active.set(exec.token, record);
+        if (unavailable(record.binding, exec.name)) {
+          record.denied = "AW tool policy unavailable";
+          return { kind: "deny", reason: record.denied };
+        }
         await approvals?.prepare(exec, record);
         const directive = await evaluate(
           record.binding, "tool.before",
@@ -182,9 +194,13 @@ export function installTools(ctx, binding, { inputEnabled, resultGate, completed
   // also deny an outer plugin's allow that bypassed AW's pre-execute listener.
   disposers.push(
     ctx.tools.guard(
-      (exec) =>
-        active.get(exec.token)?.denied ??
-        (active.has(exec.token) ? approvals?.guard(exec) : "AW preparation was bypassed"),
+      (exec) => {
+        const record = active.get(exec.token);
+        if (!record) return "AW preparation was bypassed";
+        if (record.denied) return record.denied;
+        if (unavailable(record.binding, exec.name)) return "AW tool policy unavailable";
+        return approvals?.guard(exec);
+      },
     ),
   );
   if (!cooperative) disposers.push(

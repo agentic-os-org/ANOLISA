@@ -206,8 +206,9 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
   const protects = (hook) => hook.on_error === "withhold_result" || hook.step === config.replacement_step;
   const protectsTool = name => afterRoutes.some(hook => protects(hook) && selected(hook, name));
   const strict = afterRoutes.some(hook => hook.on_error === "withhold_result");
+  const cooperative = scope?.attached !== undefined;
   const previousEvents = agent.processEvents;
-  if (strict && typeof previousEvents !== "function")
+  if (strict && !cooperative && typeof previousEvents !== "function")
     throw new Error("AW strict Pi output requires the native event dispatch seam");
   const evaluate = async (routes, payload, signal, rewrite = false, verify) => {
     let withhold = false;
@@ -237,6 +238,7 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
           if (protects(hook) && selected(hook, payload.tool_call.name)) withhold = true;
           continue;
         }
+        if (cooperative && hook.step === "$aw.observe") continue;
         if (scope) throw new Error("AW managed task stopped after a callback failure");
         if (hook.event === "tool.before" && hook.on_error === "block") {
           return {
@@ -267,6 +269,14 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
     config.scope?.checkExecution();
     const raw = producer?.claim(context);
     const toolName = identifier(context.toolCall.name, "tool name");
+    const checkBefore = beforeRoutes.some(hook => selected(hook, toolName));
+    const checkAfter = afterRoutes.some(hook => selected(hook, toolName));
+    const protectedResult = protectsTool(toolName);
+    const needsPolicy = protectedResult || beforeRoutes.some(hook =>
+      hook.step !== "$aw.observe" && selected(hook, toolName));
+    if (scope?.unknownPolicy || (scope?.attached === false && needsPolicy) ||
+        (cooperative && protectedResult && typeof previousEvents !== "function"))
+      return { block: true, reason: "AW tool policy unavailable" };
     const rewrite = inputRoute && selected(inputRoute, toolName);
     const postPermission = rewrite && inputRoute.post_permission === true;
     const approval = askRoutes.some(hook => selected(hook, toolName));
@@ -304,12 +314,16 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
     if (active.size >= (config.scope?.invocationLimit ?? 512))
       throw new Error("AW Pi in-flight tool capacity exceeded");
     // A selected event must submit its complete ordered step list to the Service.
-    const checkBefore = beforeRoutes.some(hook => selected(hook, toolName));
-    const checkAfter = afterRoutes.some(hook => selected(hook, toolName));
-    if (!checkBefore && !checkAfter) {
-      if (scope) await scope.validate();
+    const unchecked = () => {
+      if (needsPolicy) return { block: true, reason: "AW tool policy unavailable" };
       active.set(call, { object: context.toolCall, name: toolName });
       return original;
+    };
+    // Native permission may have awaited while the attachment was retired.
+    if (scope?.attached === false) return unchecked();
+    if (!checkBefore && !checkAfter) {
+      if (scope && !cooperative) await scope.validate();
+      return unchecked();
     }
     let encoded;
     try { encoded = JSON.stringify(wireInput ?? context.args); }
@@ -319,6 +333,7 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
       // before the Service can accept it. A post-only check can fail at delivery.
       if (checkBefore) return { block: true, reason: "AW could not encode bounded tool arguments" };
       if (scope) await scope.validate();
+      if (scope?.attached === false) return unchecked();
       active.set(call, { object: context.toolCall, name: toolName, checkAfter });
       return original;
     }
@@ -327,8 +342,16 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
       session_id: sessionId,
       tool_call: { id: call, name: toolName, input: wireInput ?? JSON.parse(encoded) },
     };
-    if (config.scope)
-      await config.scope.register(identity.invocation_id, identity.tool_call.name, identity.tool_call.input);
+    if (scope) {
+      try { await scope.register(identity.invocation_id, identity.tool_call.name, identity.tool_call.input); }
+      catch (error) {
+        if (!cooperative) throw error;
+        signal?.throwIfAborted();
+        scope.checkExecution();
+        scope.retire();
+        return unchecked();
+      }
+    }
     const denied = await evaluate(
       checkBefore ? beforeRoutes : [],
       { ...identity, event: "tool.before", ...(approval && { raw_input_json: raw, cwd }) },
@@ -357,6 +380,8 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
       }
     }
     if (config.scope && !approval) await config.scope.validate();
+    if (scope?.attached === false && needsPolicy)
+      return { block: true, reason: "AW tool policy unavailable" };
     active.set(call, { identity, object: context.toolCall, name: toolName, checkAfter });
     return original;
   };
@@ -443,19 +468,26 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
     return original;
   };
   if (config.scope) {
-    const guarded = (callback) => async (context, signal) => {
+    const guarded = (callback, preparing) => async (context, signal) => {
       try { return await callback(context, signal); }
       catch (error) {
         if (error instanceof NativeCallbackFailure) throw error.cause;
+        if (cooperative && !(error instanceof WithheldResult)) {
+          signal?.throwIfAborted();
+          scope.checkExecution();
+          scope.retire();
+          if (preparing) return { block: true, reason: "AW tool preparation failed" };
+          throw new WithheldResult();
+        }
         if (!(error instanceof WithheldResult)) { config.scope.failed = true; agent.abort(); }
         throw error;
       }
     };
-    before = guarded(before);
+    before = guarded(before, true);
     after = guarded(after);
   }
   let managed = true;
-  const gateResults = strict || (config.replacement_step != null && typeof previousEvents === "function");
+  const gateResults = (strict || config.replacement_step != null) && typeof previousEvents === "function";
   const events = gateResults ? async function (event) {
     if (managed && event.type === "tool_execution_update") {
       const name = active.get(event.toolCallId)?.name ?? event.toolName;
@@ -514,8 +546,8 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
         const directive = await invoke(config, hook, payload);
         if (Object.keys(directive).length)
           throw new Error("Lifecycle observation returned a directive");
-      } catch (error) {
-        process.stderr.write(`AW ${event}/${hook.step} failed: ${error.message}\n`);
+      } catch {
+        process.stderr.write(`AW ${event}/${hook.step} failed\n`);
       }
     }
   }
@@ -558,10 +590,10 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
         for (const hook of hooks) {
           let directive;
           try { directive = await invoke(config, hook, payload, signal); }
-          catch (error) {
+          catch {
             scope.checkExecution();
             if (signal.aborted) throw new Error("AW input check cancelled");
-            process.stderr.write(`AW input.submit/${hook.step} failed: ${error.message}; on_error=${hook.on_error}\n`);
+            process.stderr.write(`AW input.submit/${hook.step} failed; on_error=${hook.on_error}\n`);
             if (hook.on_error === "block") throw new Error("AW input check failed; submission blocked");
             continue;
           }
@@ -579,7 +611,8 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
             if (reply.code !== 0 || reply.stdout.length)
               throw new Error("AW input event cleanup failed");
           } catch (error) {
-            scope.failed = true;
+            if (cooperative) scope.retire();
+            else scope.failed = true;
             throw error;
           }
         }

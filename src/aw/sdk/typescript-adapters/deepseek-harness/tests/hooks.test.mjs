@@ -155,3 +155,37 @@ test("a selected observer retains the full event order without inheriting an unr
   assert.deepEqual(seen, ["observe", "mask"]);
   assert.deepEqual(outcome, {});
 });
+
+test("a lost attachment denies protected dispatch and lets an unrelated tool finish", async () => {
+  const handlers = new Map();
+  const slot = { current: null };
+  let guard;
+  const ctx = {
+    tools: { [Symbol.for("aw.deepseek.resultGate")]: slot, guard(fn) { guard = fn; return () => {}; } },
+    on(name, fn) { handlers.set(name, fn); return () => handlers.delete(name); },
+  };
+  let live = true;
+  const binding = {
+    available: () => live, replacement_step: "mask",
+    hooks: [{ event: "tool.after", step: "mask", on_error: "report", step_tools: ["bash"] }],
+    invoke() { throw Error("attachment lost"); },
+  };
+  const dispose = installTools(ctx, () => binding, { cooperative: true, resultGate: true });
+  const call = name => ({ token: Symbol(), callId: "id", name, agent: { id: "session" }, arguments: {} });
+  const before = exec => handlers.get("tools/pre-execute")(exec, () => {});
+  const result = { content: [{ type: "text", text: "unchecked" }] };
+  try {
+    const running = call("bash");
+    await before(running);
+    assert.equal(guard(running), undefined);
+    live = false;
+    assert.equal((await slot.current.after(running, result)).isError, true);
+    const blocked = call("bash");
+    assert.equal((await before(blocked)).kind, "deny");
+    assert.match(guard(blocked), /unavailable/);
+    const other = call("write");
+    await before(other);
+    assert.equal(guard(other), undefined);
+    assert.equal(await slot.current.after(other, result), result);
+  } finally { dispose(); }
+});

@@ -75,13 +75,17 @@ export async function runWorker(app, sdk, core, args, {
         { deferAcknowledgement: Boolean(startup.resident_policy_reload) });
       if (startup.resident_policy_reload) {
         const snapshot = await scope.policy();
-        if (!snapshot || !/^[a-f0-9]{64}$/.test(snapshot.policy_revision))
-          throw new Error("AW resident policy handoff is malformed");
-        policy = validateRoutes({ ...startup, hooks: snapshot.hooks,
-          replacement_step: snapshot.events?.["tool.after"]?.replacement_step ?? null });
-        if (policy.hooks.some(hook => hook.on_error === "withhold_result") &&
-            startup.strict_output_supported !== true)
-          throw new Error("AW strict Pi output requires a verified SDK pair");
+        if (!snapshot && scope.unknownPolicy) {
+          policy = startup;
+        } else {
+          if (!snapshot || !/^[a-f0-9]{64}$/.test(snapshot.policy_revision))
+            throw new Error("AW resident policy handoff is malformed");
+          policy = validateRoutes({ ...startup, hooks: snapshot.hooks,
+            replacement_step: snapshot.events?.["tool.after"]?.replacement_step ?? null });
+          if (policy.hooks.some(hook => hook.on_error === "withhold_result") &&
+              startup.strict_output_supported !== true)
+            throw new Error("AW strict Pi output requires a verified SDK pair");
+        }
       }
       if (typeof app.run === "function" && policy.hooks.some(hook => hook.event === "input.submit"))
         throw new Error("AW Pi input.submit requires the runWorker factory");
@@ -133,6 +137,10 @@ export async function runWorker(app, sdk, core, args, {
       Object.defineProperty(session, "prompt", { value: (...arguments_) => {
         const execute = async () => {
           scope.check();
+          if (scope.unknownPolicy && scope.inputEnabled) {
+            arguments_[1]?.preflightResult?.(false);
+            throw new Error("AW input policy unavailable");
+          }
           if (record.pending) throw new Error("One AW Pi session permits one active prompt");
           const skill = skillChecks && expandsSkill(...arguments_);
           boundary?.validate(arguments_[0], arguments_[1], skill);

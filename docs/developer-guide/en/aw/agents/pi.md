@@ -123,6 +123,22 @@ cannot safely replace the result, Pi discards the full result, including details
 and structured output. Only the failed call receives a tool error. A report-only
 observer failure preserves native delivery.
 
+## Application-owned worker availability
+
+`runPiWorker` binds one AW Task to each session created by the worker factory.
+If the first attachment wait expires, the worker keeps serving text. Without a
+current policy the bridge denies tools locally and rejects submissions when
+input checking is configured. The controller continues discovery in the
+background.
+
+If an admitted session loses AW, unrelated tools keep working. A tool that
+needs a pre-check or a protected result receives a local error. If execution
+already started, the bridge withholds unchecked output and never retries the
+tool. Protected calls also require the native event dispatch hook so partial
+output can be suppressed. Once connected again, create a fresh session in the
+same worker to adopt the new policy. An existing session keeps its original
+policy boundary across prompts.
+
 ## Single-use Bash approvals
 
 Application-owned workers can request a single decision for Pi's built-in `bash`

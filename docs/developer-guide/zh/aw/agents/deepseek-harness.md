@@ -199,6 +199,12 @@ aw connect --config "$AW_CONFIG" --sdk-pid "$BRIDGE_PID" --timeout-ms 5000
 
 配置 `session.start` 观察步骤后，Bridge 在每个原生会话 ID 的首个 Task 准入后、执行 `work` 前调用观察步骤。后续 Task 复用该会话。缓存的 Cordis Agent 可能早于 Task 创建，因此 Bridge 记录的接点为 `bridge/runTask`，受管启动记录原生 `agent/created`。
 
+等待挂接超时后，未配置输入检查的轮次仍可继续文本对话。Task 缺少策略时，Bridge 在本地
+拒绝工具调用和需要输入检查的提交。已准入的轮次失联后沿用自己的选择器，未命中的工具
+继续执行。需要保护的调用会尽量在执行前被拒绝。若执行已开始，Bridge 暂扣未经检查的结果，
+向模型返回工具错误，不会重试工具。控制器在后台恢复连接，同一会话的下一轮即可取得新策略。
+释放故障不会覆盖原生轮次结果。
+
 用 `aw.runTask(sessionId, work, { cwd, signal })` 包装完整的异步运行。
 在 `work` 内提交受保护输入，等待工具和会话结束后再返回。多轮 Bridge 应覆盖
 `followup()`、`whenIdle()` 和子任务收尾。SDK 等待 AW 挂接的期限由
