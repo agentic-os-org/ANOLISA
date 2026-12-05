@@ -216,67 +216,134 @@ impl ResponsesToolCalls {
             }
             Some("response.output_item.done") => {
                 let Some(item) = item else { return };
-                if !matches!(
-                    item.get("type").and_then(|v| v.as_str()),
-                    Some("function_call" | "custom_tool_call" | "local_shell_call")
-                ) {
-                    return;
+                self.observe_done_item(index, item);
+            }
+            Some("response.completed" | "response.incomplete") => {
+                if let Some(output) = event
+                    .get("response")
+                    .and_then(|resp| resp.get("output"))
+                    .and_then(|out| out.as_array())
+                {
+                    self.observe_output_array(output);
                 }
-                let call_id = item.get("call_id").and_then(|v| v.as_str()).unwrap_or("");
-                let name = response_item_call_name(item);
-                let arguments = response_item_call_arguments(item);
-                if let Some(p) = position {
-                    // The done item is authoritative: it supersedes whatever
-                    // partial deltas the capture caught, and fills identity
-                    // fields the added event may have carried empty.
-                    let call = &mut self.calls[p];
-                    if !call_id.is_empty() {
-                        call.id = call_id.to_owned();
-                    }
-                    if !name.is_empty() {
-                        call.name = name;
-                    }
-                    if !arguments.is_empty() {
-                        call.arguments = arguments;
-                    }
-                    call.done = true;
-                    // After a completed item, an unidentified follow-up event
-                    // belongs to a new call, matching the arguments-done path.
-                    if !identified {
-                        self.current = None;
-                    }
-                    return;
+            }
+            None => {
+                if let Some(output) = event.get("output").and_then(|out| out.as_array()) {
+                    self.observe_output_array(output);
                 }
-                // No known call and no identity to anchor one: nothing to
-                // update and nothing safe to register.
-                if !identified {
-                    return;
-                }
-                // A capture that started mid-stream missed the added event,
-                // so the done item is the only complete record of the call.
-                // Recover it — unless this identity contradicts an existing
-                // call, which cannot be ordered safely.
-                if self.calls.iter().any(|call| {
-                    index.is_some_and(|i| call.index == Some(i))
-                        || item_id.is_some_and(|id| call.item_id.as_deref() == Some(id))
-                }) {
-                    return;
-                }
-                if self.calls.len() >= MAX_TOOL_CALL_SLOTS as usize {
-                    self.current = None;
-                    return;
-                }
-                self.calls.push(ResponseToolCall {
-                    index,
-                    item_id: item_id.map(str::to_owned),
-                    id: call_id.to_owned(),
-                    name,
-                    arguments,
-                    done: true,
-                });
             }
             _ => {}
         }
+    }
+
+    fn observe_output_array(&mut self, output: &[serde_json::Value]) {
+        for (index, item) in output.iter().enumerate() {
+            if matches!(
+                item.get("type").and_then(|v| v.as_str()),
+                Some("function_call" | "custom_tool_call" | "local_shell_call")
+            ) {
+                self.observe_done_item(Some(index as u64), item);
+            }
+        }
+    }
+
+    fn observe_done_item(&mut self, index: Option<u64>, item: &serde_json::Value) {
+        if !matches!(
+            item.get("type").and_then(|v| v.as_str()),
+            Some("function_call" | "custom_tool_call" | "local_shell_call")
+        ) {
+            return;
+        }
+        let item_id = item.get("id").and_then(|v| v.as_str());
+        let identified = index.is_some() || item_id.is_some();
+        let position = if identified {
+            self.calls.iter().position(|call| {
+                let matches = index.is_some_and(|i| call.index == Some(i))
+                    || item_id.is_some_and(|id| call.item_id.as_deref() == Some(id));
+                let conflict = index.zip(call.index).is_some_and(|(a, b)| a != b)
+                    || item_id
+                        .zip(call.item_id.as_deref())
+                        .is_some_and(|(a, b)| a != b);
+                matches && !conflict
+            })
+        } else {
+            self.current
+        };
+        let call_id = item.get("call_id").and_then(|v| v.as_str()).unwrap_or("");
+        let name = response_item_call_name(item);
+        let arguments = response_item_call_arguments(item);
+        if let Some(p) = position {
+            // The done item is authoritative: it supersedes whatever
+            // partial deltas the capture caught, and fills identity
+            // fields the added event may have carried empty.
+            let call = &mut self.calls[p];
+            if !call_id.is_empty() {
+                call.id = call_id.to_owned();
+            }
+            if !name.is_empty() {
+                call.name = name;
+            }
+            if !arguments.is_empty() {
+                call.arguments = arguments;
+            }
+            call.done = true;
+            // After a completed item, an unidentified follow-up event
+            // belongs to a new call, matching the arguments-done path.
+            if !identified {
+                self.current = None;
+            }
+            return;
+        }
+        // No known call and no identity to anchor one: nothing to
+        // update and nothing safe to register.
+        if !identified {
+            return;
+        }
+        // A capture that started mid-stream missed the added event,
+        // so the done item is the only complete record of the call.
+        // Recover it — unless this identity contradicts an existing
+        // call, which cannot be ordered safely.
+        if self.calls.iter().any(|call| {
+            index.is_some_and(|i| call.index == Some(i))
+                || item_id.is_some_and(|id| call.item_id.as_deref() == Some(id))
+        }) {
+            return;
+        }
+        if self.calls.len() >= MAX_TOOL_CALL_SLOTS as usize {
+            self.current = None;
+            return;
+        }
+        self.calls.push(ResponseToolCall {
+            index,
+            item_id: item_id.map(str::to_owned),
+            id: call_id.to_owned(),
+            name,
+            arguments,
+            done: true,
+        });
+    }
+
+    /// Whether the tracker already holds a slot matching `(item_id, output_index)`
+    /// (or an active current call when both identifiers are absent).
+    pub(crate) fn has_call(&self, item_id: Option<&str>, output_index: Option<u64>) -> bool {
+        let item_id = item_id.filter(|id| !id.is_empty());
+        if item_id.is_some() || output_index.is_some() {
+            self.calls.iter().any(|call| {
+                let matches = output_index.is_some_and(|i| call.index == Some(i))
+                    || item_id.is_some_and(|id| call.item_id.as_deref() == Some(id));
+                let conflict = output_index.zip(call.index).is_some_and(|(a, b)| a != b)
+                    || item_id
+                        .zip(call.item_id.as_deref())
+                        .is_some_and(|(a, b)| a != b);
+                matches && !conflict
+            })
+        } else {
+            self.current.is_some()
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.calls.is_empty()
     }
 
     /// Emit every known call once, in output-item arrival order.
@@ -285,6 +352,182 @@ impl ResponsesToolCalls {
             .into_iter()
             .filter(|call| !call.name.is_empty())
             .map(|call| (call.id, call.name, call.arguments))
+    }
+}
+
+struct ResponsesTextSlot {
+    item_id: Option<String>,
+    output_index: Option<u64>,
+    seq: usize,
+    delta_text: String,
+    saw_delta: bool,
+    closing_text: String,
+}
+
+/// Per-item accumulator for one Responses text channel (assistant answer text
+/// or refusal) across streaming deltas, `*.done`, `output_item.done`, and
+/// terminal `response.completed` / `response.incomplete` snapshots.
+///
+/// Keyed deltas only suppress closing copies of their own output item, so a
+/// delta for message A never hides message B from the terminal snapshot. When
+/// a closing event (`*.done`, `output_item.done`, or terminal `output[]`)
+/// strictly extends a slot's captured deltas as a prefix or suffix — for
+/// instance when capture attached mid-stream and caught only partial refusal
+/// or text deltas — the fuller closing copy supersedes the partial deltas
+/// without duplicating complete streams or truncating multi-part items. Final
+/// output is ordered stably by `output_index` (falling back to arrival order),
+/// so a late-arriving terminal `[A, B]` still emits `AB` even when
+/// `output_item.done` for `B` was observed first. Identity-less deltas retain
+/// conservative response-wide suppression (with the same superset recovery
+/// guard) so they never duplicate.
+#[derive(Default)]
+struct ResponsesChannelAccumulator {
+    slots: Vec<ResponsesTextSlot>,
+    next_seq: usize,
+    all_deltas_in_order: String,
+    saw_any_delta: bool,
+    saw_unkeyed_delta: bool,
+    unkeyed_closing_text: Option<String>,
+}
+
+fn closing_supersedes_deltas(delta_text: &str, closing_text: &str) -> bool {
+    !closing_text.is_empty()
+        && closing_text.len() > delta_text.len()
+        && (closing_text.starts_with(delta_text) || closing_text.ends_with(delta_text))
+}
+
+impl ResponsesChannelAccumulator {
+    fn find_slot_index(&self, item_id: Option<&str>, output_index: Option<u64>) -> Option<usize> {
+        self.slots.iter().position(|slot| {
+            let matches = item_id.is_some_and(|wanted| slot.item_id.as_deref() == Some(wanted))
+                || output_index.is_some_and(|wanted| slot.output_index == Some(wanted));
+            let conflict = item_id
+                .zip(slot.item_id.as_deref())
+                .is_some_and(|(a, b)| a != b)
+                || output_index
+                    .zip(slot.output_index)
+                    .is_some_and(|(a, b)| a != b);
+            matches && !conflict
+        })
+    }
+
+    fn note_delta(&mut self, item_id: Option<&str>, output_index: Option<u64>, delta: &str) {
+        if delta.is_empty() {
+            return;
+        }
+        self.saw_any_delta = true;
+        self.all_deltas_in_order.push_str(delta);
+
+        let item_id = item_id.filter(|id| !id.is_empty());
+        if item_id.is_none() && output_index.is_none() {
+            self.saw_unkeyed_delta = true;
+            return;
+        }
+        if let Some(pos) = self.find_slot_index(item_id, output_index) {
+            let slot = &mut self.slots[pos];
+            if slot.item_id.is_none() {
+                slot.item_id = item_id.map(str::to_owned);
+            }
+            if slot.output_index.is_none() {
+                slot.output_index = output_index;
+            }
+            slot.saw_delta = true;
+            slot.delta_text.push_str(delta);
+            return;
+        }
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.slots.push(ResponsesTextSlot {
+            item_id: item_id.map(str::to_owned),
+            output_index,
+            seq,
+            delta_text: delta.to_owned(),
+            saw_delta: true,
+            closing_text: String::new(),
+        });
+    }
+
+    fn record_closing(&mut self, item_id: Option<&str>, output_index: Option<u64>, text: String) {
+        if text.is_empty() {
+            return;
+        }
+        let item_id = item_id.filter(|id| !id.is_empty());
+        if item_id.is_some() || output_index.is_some() {
+            if let Some(pos) = self.find_slot_index(item_id, output_index) {
+                let slot = &mut self.slots[pos];
+                if slot.item_id.is_none() {
+                    slot.item_id = item_id.map(str::to_owned);
+                }
+                if slot.output_index.is_none() {
+                    slot.output_index = output_index;
+                }
+                slot.closing_text = text;
+                return;
+            }
+            let seq = self.next_seq;
+            self.next_seq += 1;
+            self.slots.push(ResponsesTextSlot {
+                item_id: item_id.map(str::to_owned),
+                output_index,
+                seq,
+                delta_text: String::new(),
+                saw_delta: false,
+                closing_text: text,
+            });
+        } else {
+            self.unkeyed_closing_text = Some(text);
+        }
+    }
+
+    fn into_string(mut self) -> String {
+        if self.saw_unkeyed_delta {
+            let mut best_closing: Option<String> = None;
+            if let Some(closing) = self.unkeyed_closing_text
+                && closing_supersedes_deltas(&self.all_deltas_in_order, &closing)
+            {
+                best_closing = Some(closing);
+            }
+            if !self.slots.is_empty() {
+                self.slots
+                    .sort_by_key(|slot| (slot.output_index.unwrap_or(u64::MAX), slot.seq));
+                let slots_closing: String = self
+                    .slots
+                    .into_iter()
+                    .map(|slot| slot.closing_text)
+                    .collect();
+                if closing_supersedes_deltas(&self.all_deltas_in_order, &slots_closing)
+                    && best_closing
+                        .as_ref()
+                        .is_none_or(|prev| slots_closing.len() > prev.len())
+                {
+                    best_closing = Some(slots_closing);
+                }
+            }
+            return best_closing.unwrap_or(self.all_deltas_in_order);
+        }
+        if self.slots.is_empty() {
+            return if self.saw_any_delta {
+                String::new()
+            } else {
+                self.unkeyed_closing_text.unwrap_or_default()
+            };
+        }
+        self.slots
+            .sort_by_key(|slot| (slot.output_index.unwrap_or(u64::MAX), slot.seq));
+        let mut out = String::new();
+        for slot in self.slots {
+            if slot.saw_delta && !closing_supersedes_deltas(&slot.delta_text, &slot.closing_text) {
+                out.push_str(&slot.delta_text);
+            } else {
+                out.push_str(&slot.closing_text);
+            }
+        }
+        if let Some(closing) = self.unkeyed_closing_text
+            && closing_supersedes_deltas(&out, &closing)
+        {
+            return closing;
+        }
+        out
     }
 }
 
@@ -888,69 +1131,140 @@ impl OpenAIParser {
         (!refusal.is_empty()).then_some(refusal)
     }
 
-    /// Recover the complete output carried by a terminal `response.completed`
-    /// or `response.incomplete` event.
+    /// Reconstruct Responses API assistant text and refusal channels from SSE
+    /// chunks with per-item delta/closing deduplication and output-index order.
     ///
-    /// Those events carry the whole final Response object, including its
-    /// `output[]`. A capture that attached after the deltas has no other copy
-    /// of the answer or of a tool call, so read the same fields the
-    /// per-event arms read. Deltas still win over any repeated text, and
-    /// `ResponsesToolCalls::observe` merges a terminal item into the call a
-    /// delta path already registered instead of duplicating it.
-    fn observe_terminal_output(
+    /// Returns `(text, refusal, saw_responses_text_event)` so live parsing,
+    /// drain enrichment, and manual token counting share identical semantics.
+    pub(crate) fn extract_responses_sse_text_channels(
+        chunks: &[serde_json::Value],
+    ) -> (String, String, bool) {
+        let mut text = ResponsesChannelAccumulator::default();
+        let mut refusal = ResponsesChannelAccumulator::default();
+        let mut saw_event = false;
+
+        for chunk in chunks {
+            let event_type = chunk.get("type").and_then(|t| t.as_str()).unwrap_or("");
+            match event_type {
+                "response.output_text.delta" => {
+                    saw_event = true;
+                    if let Some(delta) = chunk.get("delta").and_then(|d| d.as_str()) {
+                        text.note_delta(
+                            chunk.get("item_id").and_then(|v| v.as_str()),
+                            chunk.get("output_index").and_then(|v| v.as_u64()),
+                            delta,
+                        );
+                    }
+                }
+                "response.output_text.done" => {
+                    if let Some(done_text) = chunk
+                        .get("text")
+                        .and_then(|t| t.as_str())
+                        .filter(|s| !s.is_empty())
+                    {
+                        saw_event = true;
+                        text.record_closing(
+                            chunk.get("item_id").and_then(|v| v.as_str()),
+                            chunk.get("output_index").and_then(|v| v.as_u64()),
+                            done_text.to_string(),
+                        );
+                    }
+                }
+                "response.refusal.delta" => {
+                    saw_event = true;
+                    if let Some(delta) = chunk.get("delta").and_then(|d| d.as_str()) {
+                        refusal.note_delta(
+                            chunk.get("item_id").and_then(|v| v.as_str()),
+                            chunk.get("output_index").and_then(|v| v.as_u64()),
+                            delta,
+                        );
+                    }
+                }
+                "response.refusal.done" => {
+                    saw_event = true;
+                    if let Some(done_refusal) = chunk
+                        .get("refusal")
+                        .and_then(|r| r.as_str())
+                        .filter(|s| !s.is_empty())
+                    {
+                        refusal.record_closing(
+                            chunk.get("item_id").and_then(|v| v.as_str()),
+                            chunk.get("output_index").and_then(|v| v.as_u64()),
+                            done_refusal.to_string(),
+                        );
+                    }
+                }
+                "response.output_item.done" => {
+                    let item_id = chunk
+                        .get("item")
+                        .and_then(|item| item.get("id"))
+                        .and_then(|v| v.as_str());
+                    let output_index = chunk.get("output_index").and_then(|v| v.as_u64());
+                    if let Some(item_text) = Self::closing_message_item_text(chunk) {
+                        saw_event = true;
+                        text.record_closing(item_id, output_index, item_text);
+                    }
+                    if let Some(item_refusal) = Self::closing_message_item_refusal(chunk) {
+                        saw_event = true;
+                        refusal.record_closing(item_id, output_index, item_refusal);
+                    }
+                }
+                "response.completed" | "response.incomplete" => {
+                    if let Some(output) = chunk
+                        .get("response")
+                        .and_then(|resp| resp.get("output"))
+                        .and_then(|o| o.as_array())
+                    {
+                        for (index, item) in output.iter().enumerate() {
+                            if item.get("type").and_then(|t| t.as_str()) != Some("message") {
+                                continue;
+                            }
+                            let output_index = Some(index as u64);
+                            let item_id = item.get("id").and_then(|v| v.as_str());
+                            let synthetic = serde_json::json!({ "item": item });
+                            if let Some(item_text) = Self::closing_message_item_text(&synthetic) {
+                                text.record_closing(item_id, output_index, item_text);
+                            }
+                            if let Some(item_refusal) =
+                                Self::closing_message_item_refusal(&synthetic)
+                            {
+                                refusal.record_closing(item_id, output_index, item_refusal);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        (text.into_string(), refusal.into_string(), saw_event)
+    }
+
+    /// Recover any unstreamed reasoning items carried by a terminal
+    /// `response.completed` or `response.incomplete` event.
+    fn observe_terminal_reasoning(
         resp: &serde_json::Value,
-        calls: &mut ResponsesToolCalls,
-        saw_text_delta: bool,
-        saw_refusal_delta: bool,
-        closing_text: &mut Option<String>,
-        closing_refusal: &mut Option<String>,
+        reasoning_replay: &mut ResponsesReasoningReplay,
+        reasoning_buf: &mut String,
     ) {
         let Some(output) = resp.get("output").and_then(|o| o.as_array()) else {
             return;
         };
         for (index, item) in output.iter().enumerate() {
-            match item.get("type").and_then(|t| t.as_str()) {
-                Some("message") => {
-                    let chunk = serde_json::json!({ "item": item });
-                    if !saw_text_delta
-                        && closing_text.is_none()
-                        && let Some(text) = Self::closing_message_item_text(&chunk)
-                    {
-                        *closing_text = Some(text);
-                    }
-                    if !saw_refusal_delta
-                        && closing_refusal.is_none()
-                        && let Some(refusal) = Self::closing_message_item_refusal(&chunk)
-                    {
-                        *closing_refusal = Some(refusal);
-                    }
+            if item.get("type").and_then(|t| t.as_str()) == Some("reasoning") {
+                if let Some(text) =
+                    reasoning_replay.take_terminal_item_text(item, Some(index as u64))
+                {
+                    reasoning_buf.push_str(&text);
                 }
-                Some("function_call" | "custom_tool_call" | "local_shell_call") => {
-                    let event = serde_json::json!({
-                        "type": "response.output_item.done",
-                        "output_index": index,
-                        "item": item,
-                    });
-                    calls.observe(&event);
-                }
-                _ => {}
             }
         }
     }
 
     fn aggregate_responses_sse_chunks(chunks: &[serde_json::Value]) -> Option<OpenAIResponse> {
-        let mut content_buf = String::new();
-        let mut saw_text_delta = false;
-        // Answer text carried by a closing event, kept aside until the whole
-        // stream is read: a delta captured later supersedes it.
-        let mut closing_text: Option<String> = None;
-        let reasoning_replay = ResponsesReasoningReplay::new(chunks);
+        let (content_buf, refusal_buf, _) = Self::extract_responses_sse_text_channels(chunks);
+        let mut reasoning_replay = ResponsesReasoningReplay::new(chunks);
         let mut reasoning_buf = String::new();
-        let mut saw_refusal_delta = false;
-        // The refusal carried by the closing message item, kept aside on the
-        // same delta-wins rule as the text above: the deltas repeat it.
-        let mut closing_refusal: Option<String> = None;
-        let mut refusal_buf = String::new();
         let mut calls = ResponsesToolCalls::default();
         let mut model = String::new();
         let mut resp_id = String::new();
@@ -968,42 +1282,9 @@ impl OpenAIParser {
             calls.observe(chunk);
             let event_type = chunk.get("type").and_then(|t| t.as_str()).unwrap_or("");
             match event_type {
-                "response.output_text.delta" => {
-                    if let Some(delta) = chunk.get("delta").and_then(|d| d.as_str()) {
-                        if !delta.is_empty() {
-                            saw_text_delta = true;
-                        }
-                        content_buf.push_str(delta);
-                    }
-                }
-                // The closing events carry the finalized answer and repeat
-                // what the deltas delivered, so they are read only when no
-                // non-empty delta was captured: a capture that attached after
-                // the deltas, or whose delta events were dropped, has these
-                // events as its only copy of the text. The drain path applies
-                // the same delta-wins rule in `merge_response_output_text`.
-                // Both of them repeat the same answer, so the second one
-                // replaces the first rather than appending to it.
-                "response.output_text.done" => {
-                    if !saw_text_delta {
-                        if let Some(text) = chunk.get("text").and_then(|t| t.as_str()) {
-                            closing_text = Some(text.to_string());
-                        }
-                    }
-                }
                 "response.output_item.done" => {
-                    if !saw_text_delta {
-                        if let Some(text) = Self::closing_message_item_text(chunk) {
-                            closing_text = Some(text);
-                        }
-                    }
-                    if let Some(text) = reasoning_replay.closing_item_text(chunk) {
+                    if let Some(text) = reasoning_replay.take_closing_item_text(chunk) {
                         reasoning_buf.push_str(&text);
-                    }
-                    if !saw_refusal_delta {
-                        if let Some(refusal) = Self::closing_message_item_refusal(chunk) {
-                            closing_refusal = Some(refusal);
-                        }
                     }
                 }
                 // Reasoning models stream their thinking as text deltas on
@@ -1014,22 +1295,6 @@ impl OpenAIParser {
                 "response.reasoning_text.delta" | "response.reasoning_summary_text.delta" => {
                     if let Some(delta) = chunk.get("delta").and_then(|d| d.as_str()) {
                         reasoning_buf.push_str(delta);
-                    }
-                }
-                "response.refusal.delta" => {
-                    if let Some(delta) = chunk.get("delta").and_then(|d| d.as_str()) {
-                        if !delta.is_empty() {
-                            saw_refusal_delta = true;
-                        }
-                        refusal_buf.push_str(delta);
-                    }
-                }
-                "response.refusal.done" => {
-                    // The done event carries the finalized text; the deltas
-                    // may be missing when capture started mid-stream.
-                    if let Some(refusal) = chunk.get("refusal").and_then(|r| r.as_str()) {
-                        refusal_buf.clear();
-                        refusal_buf.push_str(refusal);
                     }
                 }
                 "response.completed" => {
@@ -1052,13 +1317,10 @@ impl OpenAIParser {
                                 "total_tokens": u.get("total_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
                             })
                         });
-                        Self::observe_terminal_output(
+                        Self::observe_terminal_reasoning(
                             resp,
-                            &mut calls,
-                            saw_text_delta,
-                            saw_refusal_delta,
-                            &mut closing_text,
-                            &mut closing_refusal,
+                            &mut reasoning_replay,
+                            &mut reasoning_buf,
                         );
                     }
                 }
@@ -1097,13 +1359,10 @@ impl OpenAIParser {
                                 _ => {}
                             }
                         }
-                        Self::observe_terminal_output(
+                        Self::observe_terminal_reasoning(
                             resp,
-                            &mut calls,
-                            saw_text_delta,
-                            saw_refusal_delta,
-                            &mut closing_text,
-                            &mut closing_refusal,
+                            &mut reasoning_replay,
+                            &mut reasoning_buf,
                         );
                     }
                 }
@@ -1119,17 +1378,6 @@ impl OpenAIParser {
                     }
                 }
                 _ => {}
-            }
-        }
-
-        if content_buf.is_empty() {
-            if let Some(text) = closing_text {
-                content_buf = text;
-            }
-        }
-        if refusal_buf.is_empty() {
-            if let Some(refusal) = closing_refusal {
-                refusal_buf = refusal;
             }
         }
 
@@ -4289,6 +4537,282 @@ mod tests {
             resp.choices[0].finish_reason.as_deref(),
             Some("content_filter"),
             "the last choice's finish reason is decisive, not the first"
+        );
+    }
+
+    #[test]
+    fn responses_terminal_event_recovers_reasoning_without_duplicating_prior_events() {
+        // Late-attached capture with only `response.completed` must recover reasoning
+        // (both content and summary) alongside message text and tool calls.
+        let terminal_only = serde_json::json!([
+            {
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_term_1",
+                    "model": "o4-mini",
+                    "status": "completed",
+                    "output": [
+                        {
+                            "type": "reasoning",
+                            "id": "rs_1",
+                            "content": [{"type": "reasoning_text", "text": "Check policy. "}],
+                            "summary": [{"type": "summary_text", "text": "Policy checked."}]
+                        },
+                        {
+                            "type": "message",
+                            "id": "msg_1",
+                            "content": [{"type": "output_text", "text": "All set."}]
+                        },
+                        {
+                            "type": "function_call",
+                            "id": "fc_1",
+                            "call_id": "call_1",
+                            "name": "bash",
+                            "arguments": "{\"cmd\":\"ls\"}"
+                        }
+                    ]
+                }
+            }
+        ]);
+        let resp = OpenAIParser::parse_response(&terminal_only).expect("terminal event parses");
+        let msg = &resp.choices[0].message;
+        assert_eq!(
+            msg.reasoning_content.as_deref(),
+            Some("Check policy. Policy checked.")
+        );
+        assert!(matches!(
+            msg.content.as_ref(),
+            Some(OpenAIContent::Text(text)) if text == "All set."
+        ));
+        let calls = msg.tool_calls.as_ref().expect("tool calls recovered");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["function"]["name"], "bash");
+
+        // Full stream carrying deltas + output_item.done + response.completed must not
+        // double-count reasoning, text, or tool calls.
+        let full_stream = serde_json::json!([
+            {"type": "response.reasoning_summary_text.delta", "item_id": "rs_1", "output_index": 0, "summary_index": 0, "delta": "Step 1."},
+            {"type": "response.output_item.done", "output_index": 0, "item": {
+                "type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": "Step 1."}]
+            }},
+            {"type": "response.output_text.delta", "item_id": "msg_1", "output_index": 1, "delta": "Done."},
+            {"type": "response.output_item.done", "output_index": 1, "item": {
+                "type": "message", "id": "msg_1", "content": [{"type": "output_text", "text": "Done."}]
+            }},
+            {"type": "response.completed", "response": {
+                "id": "resp_full_1",
+                "model": "o4-mini",
+                "status": "completed",
+                "output": [
+                    {"type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": "Step 1."}]},
+                    {"type": "message", "id": "msg_1", "content": [{"type": "output_text", "text": "Done."}]}
+                ]
+            }}
+        ]);
+        let resp = OpenAIParser::parse_response(&full_stream).expect("full stream parses");
+        assert_eq!(
+            resp.choices[0].message.reasoning_content.as_deref(),
+            Some("Step 1.")
+        );
+        assert!(matches!(
+            resp.choices[0].message.content.as_ref(),
+            Some(OpenAIContent::Text(text)) if text == "Done."
+        ));
+    }
+
+    #[test]
+    fn responses_closing_events_preserve_distinct_messages_and_dedup_same_item() {
+        let chunks = serde_json::json!([
+            {
+                "type": "response.output_text.done",
+                "item_id": "msg_1",
+                "output_index": 0,
+                "text": "First. "
+            },
+            {
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": {
+                    "type": "message",
+                    "id": "msg_1",
+                    "content": [{"type": "output_text", "text": "First. "}]
+                }
+            },
+            {
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_multi",
+                    "model": "gpt-5",
+                    "status": "completed",
+                    "output": [
+                        {
+                            "type": "message",
+                            "id": "msg_1",
+                            "content": [{"type": "output_text", "text": "First. "}]
+                        },
+                        {
+                            "type": "message",
+                            "id": "msg_2",
+                            "content": [{"type": "output_text", "text": "Second."}]
+                        }
+                    ]
+                }
+            }
+        ]);
+        let resp = OpenAIParser::parse_response(&chunks).expect("multi-message stream parses");
+        assert!(matches!(
+            resp.choices[0].message.content.as_ref(),
+            Some(OpenAIContent::Text(text)) if text == "First. Second."
+        ));
+    }
+
+    #[test]
+    fn responses_delta_for_one_message_still_recovers_other_terminal_messages_in_order() {
+        let mixed = serde_json::json!([
+            {
+                "type": "response.output_text.delta",
+                "item_id": "msg_a",
+                "output_index": 0,
+                "delta": "Alpha. "
+            },
+            {
+                "type": "response.refusal.delta",
+                "item_id": "msg_r1",
+                "output_index": 2,
+                "delta": "Refusal 1. "
+            },
+            {
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_mixed",
+                    "model": "gpt-5",
+                    "status": "completed",
+                    "output": [
+                        {
+                            "type": "message",
+                            "id": "msg_a",
+                            "content": [{"type": "output_text", "text": "Alpha. "}]
+                        },
+                        {
+                            "type": "message",
+                            "id": "msg_b",
+                            "content": [{"type": "output_text", "text": "Beta."}]
+                        },
+                        {
+                            "type": "message",
+                            "id": "msg_r1",
+                            "content": [{"type": "refusal", "refusal": "Refusal 1. "}]
+                        },
+                        {
+                            "type": "message",
+                            "id": "msg_r2",
+                            "content": [{"type": "refusal", "refusal": "Refusal 2."}]
+                        }
+                    ]
+                }
+            }
+        ]);
+        let resp = OpenAIParser::parse_response(&mixed).expect("mixed delta/terminal parses");
+        assert!(matches!(
+            resp.choices[0].message.content.as_ref(),
+            Some(OpenAIContent::Text(text)) if text == "Alpha. Beta."
+        ));
+        assert_eq!(
+            resp.choices[0].message.refusal.as_deref(),
+            Some("Refusal 1. Refusal 2.")
+        );
+
+        // Closing-only capture where `output_item.done` for B arrives before
+        // the terminal snapshot `[A, B]` must still render `AB`, not `BA`.
+        let out_of_order = serde_json::json!([
+            {
+                "type": "response.output_item.done",
+                "item": {
+                    "type": "message",
+                    "id": "msg_b",
+                    "content": [{"type": "output_text", "text": "Beta."}]
+                }
+            },
+            {
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_ooo",
+                    "model": "gpt-5",
+                    "status": "completed",
+                    "output": [
+                        {
+                            "type": "message",
+                            "id": "msg_a",
+                            "content": [{"type": "output_text", "text": "Alpha. "}]
+                        },
+                        {
+                            "type": "message",
+                            "id": "msg_b",
+                            "content": [{"type": "output_text", "text": "Beta."}]
+                        }
+                    ]
+                }
+            }
+        ]);
+        let resp =
+            OpenAIParser::parse_response(&out_of_order).expect("out-of-order closing parses");
+        assert!(matches!(
+            resp.choices[0].message.content.as_ref(),
+            Some(OpenAIContent::Text(text)) if text == "Alpha. Beta."
+        ));
+    }
+
+    #[test]
+    fn test_aggregate_responses_sse_partial_deltas_superseded_by_closing_done() {
+        // Keyed mid-stream partial refusal deltas (missed prefix on msg_1,
+        // dropped tail on msg_2) must recover the finalized text from
+        // `response.refusal.done` in `output_index` order.
+        let keyed = serde_json::json!([
+            {"type": "response.created", "response": {"id": "resp_r_mid", "model": "gpt-5"}},
+            {"type": "response.refusal.delta", "item_id": "msg_1", "output_index": 0, "delta": "with that. "},
+            {"type": "response.refusal.done", "item_id": "msg_1", "output_index": 0, "refusal": "I can't help with that. "},
+            {"type": "response.refusal.delta", "item_id": "msg_2", "output_index": 1, "delta": "Please try"},
+            {"type": "response.refusal.done", "item_id": "msg_2", "output_index": 1, "refusal": "Please try another request."},
+            {"type": "response.completed", "response": {"id": "resp_r_mid", "model": "gpt-5", "status": "completed"}}
+        ]);
+        let resp = OpenAIParser::parse_response(&keyed).expect("keyed partial refusal parses");
+        assert_eq!(
+            resp.choices[0].message.refusal.as_deref(),
+            Some("I can't help with that. Please try another request.")
+        );
+
+        // Unkeyed partial refusal deltas (both prefix and suffix) + unkeyed
+        // `response.refusal.done` must also recover the full refusal.
+        for partial in ["I can't", "with that."] {
+            let unkeyed = serde_json::json!([
+                {"type": "response.created", "response": {"id": "resp_r_unkeyed", "model": "gpt-5"}},
+                {"type": "response.refusal.delta", "delta": partial},
+                {"type": "response.refusal.done", "refusal": "I can't help with that."},
+                {"type": "response.completed", "response": {"id": "resp_r_unkeyed", "model": "gpt-5", "status": "completed"}}
+            ]);
+            let resp =
+                OpenAIParser::parse_response(&unkeyed).expect("unkeyed partial refusal parses");
+            assert_eq!(
+                resp.choices[0].message.refusal.as_deref(),
+                Some("I can't help with that."),
+                "partial={partial:?}"
+            );
+        }
+
+        // Shorter single-part `refusal.done` must not clobber already-streamed
+        // multi-part deltas on the same item when `output_item.done` is absent.
+        let multi_part = serde_json::json!([
+            {"type": "response.created", "response": {"id": "resp_r_mp", "model": "gpt-5"}},
+            {"type": "response.refusal.delta", "item_id": "msg_1", "output_index": 0, "delta": "Part A. "},
+            {"type": "response.refusal.done", "item_id": "msg_1", "output_index": 0, "refusal": "Part A. "},
+            {"type": "response.refusal.delta", "item_id": "msg_1", "output_index": 0, "delta": "Part B."},
+            {"type": "response.refusal.done", "item_id": "msg_1", "output_index": 0, "refusal": "Part B."},
+            {"type": "response.completed", "response": {"id": "resp_r_mp", "model": "gpt-5", "status": "completed"}}
+        ]);
+        let resp = OpenAIParser::parse_response(&multi_part).expect("multi-part refusal parses");
+        assert_eq!(
+            resp.choices[0].message.refusal.as_deref(),
+            Some("Part A. Part B.")
         );
     }
 }

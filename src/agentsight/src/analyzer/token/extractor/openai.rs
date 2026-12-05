@@ -2,7 +2,7 @@
 
 use super::super::data::{MessageTokenData, ResponseTokenData, TokenData};
 use super::utils::extract_model_from_json;
-use crate::analyzer::message::ResponsesReasoningReplay;
+use crate::analyzer::message::{OpenAIParser, ResponsesReasoningReplay, ResponsesToolCalls};
 use serde_json::Value;
 
 /// Extract token data from OpenAI format JSON
@@ -18,9 +18,17 @@ pub fn extract_token_data(
 
     // Extract from request
     if let Some(req) = request_json {
-        // Extract messages
-        if let Some(messages) = req.get("messages").and_then(|m| m.as_array()) {
-            for msg in messages {
+        // Extract messages across Chat Completions (`messages`), Responses API
+        // (`input` + `instructions`), DashScope native, Gemini, and `/v1/completions`.
+        if let Some((messages, instructions)) = crate::parser::llm::extract_messages_view(req) {
+            if let Some(inst) = instructions.filter(|text| !text.is_empty()) {
+                token_data.request_messages.push(MessageTokenData {
+                    role: "system".to_string(),
+                    content: inst,
+                });
+                has_content = true;
+            }
+            for msg in &messages {
                 if let Some((role, content)) = extract_message(msg) {
                     token_data
                         .request_messages
@@ -443,7 +451,30 @@ pub fn extract_response_content(
                     }
                 }
             }
+            // Terminal Responses events carry the full `response.output[]`
+            // snapshot (answer, refusal, reasoning, and tool calls).
+            "response.completed" | "response.incomplete" => {
+                if let Some(output) = resp
+                    .get("response")
+                    .and_then(|response| response.get("output"))
+                    .and_then(Value::as_array)
+                {
+                    let (answer, thinking, calls) = extract_responses_output_items(output);
+                    if !answer.is_empty() || !thinking.is_empty() || !calls.is_empty() {
+                        return Some((answer, (!thinking.is_empty()).then_some(thinking), calls));
+                    }
+                }
+            }
             _ => {}
+        }
+    }
+
+    // Non-streaming OpenAI Responses API bodies carry their output items in a
+    // top-level `output` array (disjoint from DashScope native's `output` object).
+    if let Some(output) = resp.get("output").and_then(Value::as_array) {
+        let (answer, thinking, calls) = extract_responses_output_items(output);
+        if !answer.is_empty() || !thinking.is_empty() || !calls.is_empty() {
+            return Some((answer, (!thinking.is_empty()).then_some(thinking), calls));
         }
     }
 
@@ -605,51 +636,100 @@ pub fn extract_response_content(
 /// repeats are missing, which keeps late-joined captures (only the closing
 /// events present) working.
 pub(crate) fn merge_response_output_text(chunks: &[Value]) -> (String, String, Vec<String>) {
-    // An empty delta carries no text, so it must not suppress the closing
-    // event's full-text fallback.
-    let saw_delta = |kind: &str| {
-        chunks.iter().any(|chunk| {
-            chunk.get("type").and_then(|t| t.as_str()) == Some(kind)
-                && chunk
-                    .get("delta")
-                    .and_then(|d| d.as_str())
-                    .is_some_and(|delta| !delta.is_empty())
-        })
-    };
-    let saw_text_delta = saw_delta("response.output_text.delta");
-    let reasoning_replay = ResponsesReasoningReplay::new(chunks);
-    // A refusal is the call's answer too, and it repeats the same way: the
-    // `response.refusal.done` event closes the deltas, so it is read only
-    // when no refusal delta was captured.
-    let saw_refusal_delta = saw_delta("response.refusal.delta");
-    let repeats_delivered_text = |chunk: &Value| -> bool {
-        match chunk.get("type").and_then(|t| t.as_str()) {
-            Some("response.output_text.done") => saw_text_delta,
-            Some("response.refusal.done") => saw_refusal_delta,
-            Some("response.output_item.done") => {
-                if chunk.get("item").is_some_and(is_reasoning_item) {
-                    false
-                } else {
-                    // A message item repeats its refusal part too.
-                    saw_text_delta || saw_refusal_delta
-                }
-            }
-            _ => false,
-        }
-    };
+    let (responses_text, responses_refusal, _) =
+        OpenAIParser::extract_responses_sse_text_channels(chunks);
+    let mut reasoning_replay = ResponsesReasoningReplay::new(chunks);
+    let mut responses_calls = ResponsesToolCalls::default();
+    let mut orphan_responses_arg_deltas: Vec<(Option<String>, Option<u64>, String)> = Vec::new();
 
     let mut content = String::new();
     let mut reasoning = String::new();
     let mut tool_calls = Vec::new();
-    // A snapshot's tool calls are whole and repeat with every snapshot chunk,
-    // so the last one's calls are kept aside and used only when no delta
-    // fragment carried any — the same delta-wins rule the closing Responses
-    // events follow.
+    // A snapshot's tool calls (e.g. `choices[].message.tool_calls`) are whole
+    // and repeat what deltas delivered, so they are kept aside and used only
+    // when no delta fragment carried any.
     let mut snapshot_tool_calls: Vec<String> = Vec::new();
     for chunk in chunks {
-        if repeats_delivered_text(chunk) {
-            continue;
+        match chunk.get("type").and_then(Value::as_str) {
+            Some(
+                "response.output_text.delta"
+                | "response.output_text.done"
+                | "response.refusal.delta"
+                | "response.refusal.done",
+            ) => {
+                continue;
+            }
+            Some(
+                "response.output_item.added"
+                | "response.function_call_arguments.done"
+                | "response.custom_tool_call_input.done",
+            ) => {
+                responses_calls.observe(chunk);
+                continue;
+            }
+            Some(
+                "response.function_call_arguments.delta" | "response.custom_tool_call_input.delta",
+            ) => {
+                let item_id = chunk.get("item_id").and_then(Value::as_str);
+                let output_index = chunk.get("output_index").and_then(Value::as_u64);
+                if !responses_calls.has_call(item_id, output_index) {
+                    if let Some(delta) = chunk
+                        .get("delta")
+                        .and_then(Value::as_str)
+                        .filter(|delta| !delta.is_empty())
+                    {
+                        orphan_responses_arg_deltas.push((
+                            item_id.map(str::to_owned),
+                            output_index,
+                            delta.to_owned(),
+                        ));
+                    }
+                }
+                responses_calls.observe(chunk);
+                continue;
+            }
+            Some("response.output_item.done") => {
+                responses_calls.observe(chunk);
+                if let Some(item) = chunk.get("item") {
+                    if is_reasoning_item(item) {
+                        if let Some(text) = reasoning_replay.take_closing_item_text(chunk) {
+                            reasoning.push_str(&text);
+                        }
+                    }
+                }
+                continue;
+            }
+            Some("response.completed" | "response.incomplete") => {
+                responses_calls.observe(chunk);
+                if let Some(output) = chunk
+                    .get("response")
+                    .and_then(|response| response.get("output"))
+                    .and_then(Value::as_array)
+                {
+                    for (index, item) in output.iter().enumerate() {
+                        if item.get("type").and_then(Value::as_str) == Some("reasoning") {
+                            if let Some(text) =
+                                reasoning_replay.take_terminal_item_text(item, Some(index as u64))
+                            {
+                                reasoning.push_str(&text);
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            None if chunk.get("output").is_some_and(Value::is_array) => {
+                responses_calls.observe(chunk);
+                if let Some(output) = chunk.get("output").and_then(Value::as_array) {
+                    let (answer, thinking, _) = extract_responses_output_items(output);
+                    content.push_str(&answer);
+                    reasoning.push_str(&thinking);
+                }
+                continue;
+            }
+            _ => {}
         }
+
         // A choice carrying `message` instead of `delta` speaks in cumulative
         // snapshots: each frame repeats the answer so far rather than an
         // increment (SysOM's Copilot stream sends nothing else, and an
@@ -658,37 +738,19 @@ pub(crate) fn merge_response_output_text(chunks: &[Value]) -> (String, String, V
         // N times; accumulate it the way the SSE merger does — replace when
         // the snapshot extends what we have.
         let snapshot = carries_message_snapshot(chunk);
-        // A closing event replays the complete answer, and `output_text.done`
-        // and the message in `output_item.done` repeat each other when no
-        // delta was captured. Treat it as a replacement rather than another
-        // fragment so the same answer is not appended twice.
-        let closing = is_closing_response_event(chunk);
-        // Reasoning items are the exception: an agentic response interleaves
-        // one with each call it precedes, so several closing items carry
-        // different thinking rather than a repeat of one another.
-        let closing_reasoning = closing && chunk.get("item").is_some_and(is_reasoning_item);
         if let Some((chunk_content, chunk_reasoning, chunk_tool_calls)) =
             extract_response_content(Some(chunk))
         {
             if !chunk_content.is_empty() {
-                if closing {
-                    content = chunk_content;
-                } else if snapshot {
+                if snapshot {
                     accumulate_text(&mut content, &chunk_content);
                 } else {
                     content.push_str(&chunk_content);
                 }
             }
-            let chunk_reasoning = if closing_reasoning {
-                reasoning_replay.closing_item_text(chunk)
-            } else {
-                chunk_reasoning
-            };
             if let Some(reasoning_chunk) = chunk_reasoning {
                 if !reasoning_chunk.is_empty() {
-                    if closing && !closing_reasoning {
-                        reasoning = reasoning_chunk;
-                    } else if snapshot {
+                    if snapshot {
                         accumulate_text(&mut reasoning, &reasoning_chunk);
                     } else {
                         reasoning.push_str(&reasoning_chunk);
@@ -706,11 +768,66 @@ pub(crate) fn merge_response_output_text(chunks: &[Value]) -> (String, String, V
             }
         }
     }
+    content.push_str(&responses_text);
+    content.push_str(&responses_refusal);
+    for (item_id, output_index, delta) in orphan_responses_arg_deltas {
+        let covered = if item_id.is_some() || output_index.is_some() {
+            responses_calls.has_call(item_id.as_deref(), output_index)
+        } else {
+            !responses_calls.is_empty()
+        };
+        if !covered {
+            tool_calls.push(delta);
+        }
+    }
+    for (_, name, arguments) in responses_calls.into_calls() {
+        tool_calls.push(format!("{name}: {arguments}"));
+    }
     if tool_calls.is_empty() {
         tool_calls = snapshot_tool_calls;
     }
 
     (content, reasoning, tool_calls)
+}
+
+fn format_responses_tool_call_item(item: &Value) -> Option<String> {
+    match item.get("type").and_then(Value::as_str) {
+        Some("function_call" | "custom_tool_call") => {
+            let name = item.get("name").and_then(Value::as_str).unwrap_or("");
+            let arguments = item
+                .get("arguments")
+                .or_else(|| item.get("input"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            (!name.is_empty() || !arguments.is_empty()).then(|| format!("{name}: {arguments}"))
+        }
+        Some("local_shell_call") => {
+            let name = item.get("name").and_then(Value::as_str).unwrap_or("shell");
+            item.get("action").map(|action| format!("{name}: {action}"))
+        }
+        _ => None,
+    }
+}
+
+fn extract_responses_output_items(output: &[Value]) -> (String, String, Vec<String>) {
+    let mut answer = String::new();
+    let mut thinking = String::new();
+    let mut calls = Vec::new();
+    for item in output {
+        match item.get("type").and_then(Value::as_str) {
+            Some("message" | "reasoning") => {
+                let (item_answer, item_thinking) = read_output_item(item);
+                answer.push_str(&item_answer);
+                thinking.push_str(&item_thinking);
+            }
+            _ => {
+                if let Some(call) = format_responses_tool_call_item(item) {
+                    calls.push(call);
+                }
+            }
+        }
+    }
+    (answer, thinking, calls)
 }
 
 /// Read a finished output item as `(answer text, thinking text)`.
@@ -766,15 +883,6 @@ fn accumulate_native_text(buf: &mut String, text: &str) {
 /// Whether an `output_item` payload is a reasoning item.
 fn is_reasoning_item(item: &Value) -> bool {
     item.get("type").and_then(Value::as_str) == Some("reasoning")
-}
-
-/// Whether a chunk is a Responses closing event that carries the complete
-/// answer rather than an incremental delta.
-fn is_closing_response_event(chunk: &Value) -> bool {
-    matches!(
-        chunk.get("type").and_then(Value::as_str),
-        Some("response.output_text.done" | "response.refusal.done" | "response.output_item.done")
-    )
 }
 
 /// Returns the message or delta object of a choice, treating an explicit
@@ -937,6 +1045,11 @@ pub(crate) fn merge_response_tool_calls(chunks: &[Value]) -> Vec<String> {
         {
             continue;
         }
+        // Non-streaming OpenAI Responses payloads (`output: [...]`) are already
+        // observed by `ResponsesToolCalls::observe` above.
+        if chunk.get("output").is_some_and(Value::is_array) {
+            continue;
+        }
         // The native envelope repeats its answer per chunk, so its calls are
         // folded by slot instead of appended: an appended copy per chunk
         // counted one call several times.
@@ -1072,8 +1185,29 @@ fn collect_gemini_call_slots(chunk: &Value, slots: &mut std::collections::BTreeM
     }
 }
 
-/// Extract role and content from OpenAI message JSON
+/// Extract role and content from OpenAI / Responses message JSON
 fn extract_message(msg: &Value) -> Option<(String, String)> {
+    // Handle Responses API non-message `input` items (`function_call`,
+    // `custom_tool_call`, `local_shell_call`, and their `*_output` replies).
+    if msg.get("role").is_none() {
+        match msg.get("type").and_then(Value::as_str) {
+            Some("function_call" | "custom_tool_call" | "local_shell_call") => {
+                return format_responses_tool_call_item(msg)
+                    .map(|call| ("assistant".to_string(), call));
+            }
+            Some(
+                "function_call_output" | "custom_tool_call_output" | "local_shell_call_output",
+            ) => {
+                let output = match msg.get("output") {
+                    Some(Value::String(s)) => s.clone(),
+                    Some(v) if !v.is_null() => v.to_string(),
+                    _ => String::new(),
+                };
+                return (!output.is_empty()).then(|| ("tool".to_string(), output));
+            }
+            _ => return None,
+        }
+    }
     let role = msg.get("role").and_then(|r| r.as_str())?;
     let mut content = extract_content(msg.get("content")).unwrap_or_default();
     // A replayed conversation keeps the assistant's tool request as a
@@ -1084,7 +1218,11 @@ fn extract_message(msg: &Value) -> Option<(String, String)> {
         for call in calls {
             if let Some(func) = call.get("function") {
                 let name = func.get("name").and_then(|n| n.as_str()).unwrap_or("");
-                let arguments = func.get("arguments").and_then(|a| a.as_str()).unwrap_or("");
+                let arguments = match func.get("arguments") {
+                    Some(Value::String(text)) => text.clone(),
+                    Some(value) if !value.is_null() => value.to_string(),
+                    _ => String::new(),
+                };
                 if !name.is_empty() {
                     if !content.is_empty() {
                         content.push('\n');
@@ -1115,12 +1253,12 @@ fn extract_content(content: Option<&Value>) -> Option<String> {
         Value::Array(parts) => {
             let text: String = parts
                 .iter()
-                .filter_map(|p| {
-                    if p.get("type").and_then(|t| t.as_str()) == Some("text") {
+                .filter_map(|p| match p.get("type").and_then(|t| t.as_str()) {
+                    Some("text" | "input_text" | "output_text") => {
                         p.get("text").and_then(|t| t.as_str())
-                    } else {
-                        None
                     }
+                    Some("refusal") => p.get("refusal").and_then(|r| r.as_str()),
+                    _ => None,
                 })
                 .collect::<Vec<_>>()
                 .join("");
@@ -2593,5 +2731,248 @@ mod tests {
         let (_, _, tool_calls) =
             extract_response_content(Some(&plain)).expect("the call name still extracts");
         assert_eq!(tool_calls, vec!["lookup: ".to_string()]);
+    }
+
+    #[test]
+    fn responses_terminal_and_nonstreaming_extract_content_reasoning_and_tool_calls() {
+        let incomplete = serde_json::json!({
+            "type": "response.incomplete",
+            "response": {
+                "id": "resp_inc_1",
+                "status": "incomplete",
+                "output": [
+                    {
+                        "type": "reasoning",
+                        "id": "rs_1",
+                        "content": [{"type": "reasoning_text", "text": "Think "}],
+                        "summary": [{"type": "summary_text", "text": "Plan"}]
+                    },
+                    {
+                        "type": "message",
+                        "id": "msg_1",
+                        "content": [{"type": "output_text", "text": "Partial"}]
+                    },
+                    {
+                        "type": "function_call",
+                        "id": "fc_1",
+                        "call_id": "call_1",
+                        "name": "bash",
+                        "arguments": "{\"cmd\":\"ls\"}"
+                    },
+                    {
+                        "type": "local_shell_call",
+                        "id": "sh_1",
+                        "call_id": "call_2",
+                        "action": {"type": "exec", "command": ["pwd"]}
+                    }
+                ]
+            }
+        });
+        let (content, reasoning, calls) =
+            extract_response_content(Some(&incomplete)).expect("terminal event extracts");
+        assert_eq!(content, "Partial");
+        assert_eq!(reasoning.as_deref(), Some("Think Plan"));
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0], r#"bash: {"cmd":"ls"}"#);
+        assert!(calls[1].starts_with("shell: "));
+
+        // Non-streaming Responses JSON (top-level `output` array).
+        let non_streaming = serde_json::json!({
+            "id": "resp_ns_1",
+            "object": "response",
+            "model": "gpt-5",
+            "output": [
+                {
+                    "type": "reasoning",
+                    "summary": [{"type": "summary_text", "text": "Reason"}]
+                },
+                {
+                    "type": "message",
+                    "content": [
+                        {"type": "output_text", "text": "Hello "},
+                        {"type": "refusal", "refusal": "declined"}
+                    ]
+                },
+                {
+                    "type": "custom_tool_call",
+                    "id": "ctc_1",
+                    "call_id": "call_3",
+                    "name": "apply_patch",
+                    "input": "*** Begin Patch"
+                }
+            ]
+        });
+        let (content, reasoning, calls) =
+            extract_response_content(Some(&non_streaming)).expect("non-streaming body extracts");
+        assert_eq!(content, "Hello declined");
+        assert_eq!(reasoning.as_deref(), Some("Reason"));
+        assert_eq!(calls, vec!["apply_patch: *** Begin Patch"]);
+        // Non-streaming Responses passed through `merge_response_tool_calls` must emit once.
+        assert_eq!(
+            merge_response_tool_calls(&[non_streaming]),
+            vec!["apply_patch: *** Begin Patch"]
+        );
+    }
+
+    #[test]
+    fn merge_response_output_recovers_terminal_and_dedups_complete_streams() {
+        let terminal_only = vec![serde_json::json!({
+            "type": "response.completed",
+            "response": {
+                "status": "completed",
+                "output": [
+                    {"type": "reasoning", "id": "rs_0", "summary": [{"type": "summary_text", "text": "Step 1"}]},
+                    {"type": "message", "id": "msg_1", "content": [{"type": "output_text", "text": "Part 1. "}]},
+                    {"type": "message", "id": "msg_2", "content": [{"type": "output_text", "text": "Part 2."}]},
+                    {"type": "function_call", "id": "fc_1", "call_id": "c1", "name": "read", "arguments": "{}"}
+                ]
+            }
+        })];
+        let (content, reasoning, calls) = merge_response_output_text(&terminal_only);
+        assert_eq!(content, "Part 1. Part 2.");
+        assert_eq!(reasoning, "Step 1");
+        assert_eq!(calls, vec!["read: {}"]);
+        assert_eq!(merge_response_tool_calls(&terminal_only), vec!["read: {}"]);
+
+        // Complete stream with deltas + output_item.done + response.completed must count once.
+        let complete = vec![
+            serde_json::json!({"type": "response.reasoning_summary_text.delta", "item_id": "rs_0", "output_index": 0, "summary_index": 0, "delta": "Step 1"}),
+            serde_json::json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "reasoning", "id": "rs_0", "summary": [{"type": "summary_text", "text": "Step 1"}]}}),
+            serde_json::json!({"type": "response.output_text.delta", "item_id": "msg_1", "output_index": 1, "delta": "Answer"}),
+            serde_json::json!({"type": "response.output_text.done", "item_id": "msg_1", "output_index": 1, "text": "Answer"}),
+            serde_json::json!({"type": "response.output_item.done", "output_index": 1, "item": {"type": "message", "id": "msg_1", "content": [{"type": "output_text", "text": "Answer"}]}}),
+            serde_json::json!({"type": "response.output_item.added", "output_index": 2, "item": {"type": "function_call", "id": "fc_1", "call_id": "c1", "name": "read", "arguments": ""}}),
+            serde_json::json!({"type": "response.function_call_arguments.delta", "item_id": "fc_1", "output_index": 2, "delta": "{}"}),
+            serde_json::json!({"type": "response.output_item.done", "output_index": 2, "item": {"type": "function_call", "id": "fc_1", "call_id": "c1", "name": "read", "arguments": "{}"}}),
+            serde_json::json!({
+                "type": "response.completed",
+                "response": {
+                    "status": "completed",
+                    "output": [
+                        {"type": "reasoning", "id": "rs_0", "summary": [{"type": "summary_text", "text": "Step 1"}]},
+                        {"type": "message", "id": "msg_1", "content": [{"type": "output_text", "text": "Answer"}]},
+                        {"type": "function_call", "id": "fc_1", "call_id": "c1", "name": "read", "arguments": "{}"}
+                    ]
+                }
+            }),
+        ];
+        let (content, reasoning, calls) = merge_response_output_text(&complete);
+        assert_eq!(content, "Answer");
+        assert_eq!(reasoning, "Step 1");
+        assert_eq!(calls, vec!["read: {}"]);
+        assert_eq!(merge_response_tool_calls(&complete), vec!["read: {}"]);
+    }
+
+    #[test]
+    fn merge_response_output_text_merges_partial_tool_announcement_and_sibling_terminal_items() {
+        let chunks = vec![
+            serde_json::json!({
+                "type": "response.output_text.delta",
+                "item_id": "msg_a",
+                "output_index": 0,
+                "delta": "First. "
+            }),
+            serde_json::json!({
+                "type": "response.output_item.added",
+                "output_index": 2,
+                "item": {
+                    "type": "function_call",
+                    "id": "fc_a",
+                    "call_id": "call_a",
+                    "name": "search",
+                    "arguments": ""
+                }
+            }),
+            serde_json::json!({
+                "type": "response.completed",
+                "response": {
+                    "status": "completed",
+                    "output": [
+                        {
+                            "type": "message",
+                            "id": "msg_a",
+                            "content": [{"type": "output_text", "text": "First. "}]
+                        },
+                        {
+                            "type": "message",
+                            "id": "msg_b",
+                            "content": [{"type": "output_text", "text": "Second."}]
+                        },
+                        {
+                            "type": "function_call",
+                            "id": "fc_a",
+                            "call_id": "call_a",
+                            "name": "search",
+                            "arguments": "{\"q\":\"rust\"}"
+                        },
+                        {
+                            "type": "function_call",
+                            "id": "fc_b",
+                            "call_id": "call_b",
+                            "name": "read",
+                            "arguments": "{\"path\":\"lib.rs\"}"
+                        }
+                    ]
+                }
+            }),
+        ];
+        let (content, reasoning, calls) = merge_response_output_text(&chunks);
+        assert_eq!(content, "First. Second.");
+        assert!(reasoning.is_empty());
+        assert_eq!(
+            calls,
+            vec!["search: {\"q\":\"rust\"}", "read: {\"path\":\"lib.rs\"}"]
+        );
+    }
+
+    #[test]
+    fn extract_token_data_reads_responses_request_and_nonstreaming_response() {
+        let request = serde_json::json!({
+            "model": "gpt-5",
+            "instructions": "Be concise.",
+            "input": [
+                {"role": "user", "content": [{"type": "input_text", "text": "Check files"}]},
+                {"type": "function_call", "call_id": "c1", "name": "ls", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "c1", "output": "a.rs"}
+            ],
+            "tools": [{"type": "function", "name": "ls"}]
+        });
+        let response = serde_json::json!({
+            "id": "resp_1",
+            "object": "response",
+            "model": "gpt-5",
+            "output": [
+                {"type": "reasoning", "summary": [{"type": "summary_text", "text": "Found a.rs"}]},
+                {"type": "message", "content": [{"type": "output_text", "text": "Only a.rs exists."}]}
+            ]
+        });
+        let data = extract_token_data(Some(&request), Some(&response))
+            .expect("Responses request + response must extract");
+        assert_eq!(data.model, "gpt-5");
+        assert_eq!(data.request_messages.len(), 4);
+        assert_eq!(data.request_messages[0].role, "system");
+        assert_eq!(data.request_messages[0].content, "Be concise.");
+        assert_eq!(data.request_messages[1].content, "Check files");
+        assert_eq!(data.request_messages[2].role, "assistant");
+        assert_eq!(data.request_messages[2].content, "ls: {}");
+        assert_eq!(data.request_messages[3].role, "tool");
+        assert_eq!(data.request_messages[3].content, "a.rs");
+        assert_eq!(data.tools.len(), 1);
+        assert_eq!(data.reasoning_content.as_deref(), Some("Found a.rs"));
+        assert_eq!(data.response_content[0].content, "Only a.rs exists.");
+    }
+
+    #[test]
+    fn merge_response_output_text_recovers_full_refusal_after_partial_delta() {
+        for partial in ["I can't", "with that."] {
+            let chunks = vec![
+                serde_json::json!({"type": "response.refusal.delta", "item_id": "msg_1", "output_index": 0, "delta": partial}),
+                serde_json::json!({"type": "response.refusal.done", "item_id": "msg_1", "output_index": 0, "refusal": "I can't help with that."}),
+            ];
+            let (content, reasoning, tool_calls) = merge_response_output_text(&chunks);
+            assert_eq!(content, "I can't help with that.", "partial={partial:?}");
+            assert!(reasoning.is_empty());
+            assert!(tool_calls.is_empty());
+        }
     }
 }
