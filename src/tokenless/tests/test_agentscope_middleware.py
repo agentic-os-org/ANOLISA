@@ -737,6 +737,85 @@ class MiddlewareTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(_v2._marker_state(st, sm), frozenset({marker}))
                 self.assertEqual(_v2._agent_state(st, sa), "agent-ro")
 
+    async def test_model_call_and_retrieve_preserve_latest_state_with_populated_readonly_context(
+        self,
+    ) -> None:
+        from types import MappingProxyType
+
+        stale_marker = "0123456789abcdef01234567"
+        fresh_marker = "fedcba9876543210fedcba98"
+        marker_sets = iter((frozenset(), frozenset({fresh_marker})))
+
+        async def before_model(request):
+            return core.BeforeModelResponse(
+                tools=request.tools,
+                visible_markers=next(marker_sets),
+            )
+
+        async def next_handler(**_kwargs):
+            return "model-response"
+
+        self.middleware.sdk.before_model = before_model
+        input_kwargs = {
+            "messages": [],
+            "tools": [self.middleware._retrieve_declaration.as_function_tool()],
+            "tool_choice": None,
+            "current_model": object(),
+        }
+
+        # Turn 1: populated read-only MappingProxyType forces session-cache ownership.
+        self.agent.name = "current-name"
+        self.agent.state = _State(
+            "session-ro-populated",
+            middle_context=MappingProxyType(
+                {
+                    "anolisa_tokenless": {
+                        "visible_markers": [stale_marker],
+                        "agent_id": "previous-name",
+                    }
+                }
+            ),
+        )
+        await self.middleware.on_model_call(self.agent, input_kwargs, next_handler)
+
+        observed = []
+
+        async def retrieve(request):
+            observed.append(request)
+            return core.RetrieveResponse(hash=request.hash_or_marker, payload="ok")
+
+        self.middleware.sdk.retrieve = retrieve
+        await self.middleware.retrieve_tool.call(stale_marker, self.agent.state)
+        self.assertEqual(observed[-1].visible_markers, frozenset())
+        self.assertEqual(observed[-1].attribution.agent_id, "current-name")
+
+        # Turn 2: transition to mutable middle_context transfers ownership and clears
+        # stale session-cache entries.
+        self.agent.name = "mutable-name"
+        self.agent.state = _State("session-ro-populated", middle_context={})
+        await self.middleware.on_model_call(self.agent, input_kwargs, next_handler)
+        self.assertNotIn("session-ro-populated", self.middleware._session_markers)
+        self.assertNotIn("session-ro-populated", self.middleware._session_agents)
+        await self.middleware.retrieve_tool.call(fresh_marker, self.agent.state)
+        self.assertEqual(observed[-1].visible_markers, frozenset({fresh_marker}))
+        self.assertEqual(observed[-1].attribution.agent_id, "mutable-name")
+
+        # Restored populated read-only context with no session-cache entry still reads cleanly.
+        restored_state = _State(
+            "session-ro-restored",
+            middle_context=MappingProxyType(
+                {
+                    "anolisa_tokenless": {
+                        "visible_markers": [fresh_marker],
+                        "agent_id": "restored-agent",
+                    }
+                }
+            ),
+        )
+        await self.middleware.retrieve_tool.call(fresh_marker, restored_state)
+        self.assertEqual(observed[-1].visible_markers, frozenset({fresh_marker}))
+        self.assertEqual(observed[-1].attribution.agent_id, "restored-agent")
+
     async def test_retrieve_response_bypasses_post_tool(self) -> None:
         async def post_tool(_request):
             raise AssertionError("Retrieve output reached PostTool")

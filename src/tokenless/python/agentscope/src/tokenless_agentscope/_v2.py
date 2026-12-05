@@ -64,6 +64,46 @@ def _session_id_from_state(state: Any) -> str:
     return session_id if isinstance(session_id, str) and session_id else ""
 
 
+def _markers_from_middle_context(middle_context: Any) -> frozenset[str] | None:
+    if not isinstance(middle_context, Mapping):
+        return None
+    entry = middle_context.get(_STATE_KEY)
+    if not isinstance(entry, Mapping) or "visible_markers" not in entry:
+        return None
+    values = entry["visible_markers"]
+    if isinstance(values, Iterable) and not isinstance(values, (str, bytes, bytearray)):
+        markers: list[str] = []
+        dropped = False
+        for item in values:
+            if isinstance(item, str):
+                markers.append(item)
+            else:
+                dropped = True
+        if dropped:
+            _warn_state_once(
+                "non_str_visible_markers",
+                "tokenless: ignored non-string entries in middle_context visible_markers",
+            )
+        return frozenset(markers)
+    _warn_state_once(
+        "invalid_visible_markers",
+        "tokenless: ignoring malformed visible_markers (%s); falling back to session state",
+        type(values).__name__,
+    )
+    return None
+
+
+def _agent_from_middle_context(middle_context: Any) -> str | None:
+    if not isinstance(middle_context, Mapping):
+        return None
+    entry = middle_context.get(_STATE_KEY)
+    if isinstance(entry, Mapping):
+        agent_id = entry.get("agent_id")
+        if isinstance(agent_id, str) and agent_id:
+            return agent_id
+    return None
+
+
 def _marker_state(
     state: Any,
     session_markers: dict[str, frozenset[str]],
@@ -72,31 +112,18 @@ def _marker_state(
 ) -> frozenset[str]:
     sid = _session_id_from_state(state) if session_id is None else session_id
     middle_context = getattr(state, "middle_context", None)
-    if isinstance(middle_context, Mapping):
-        entry = middle_context.get(_STATE_KEY)
-        if isinstance(entry, Mapping) and "visible_markers" in entry:
-            values = entry["visible_markers"]
-            if isinstance(values, Iterable) and not isinstance(values, (str, bytes, bytearray)):
-                markers: list[str] = []
-                dropped = False
-                for item in values:
-                    if isinstance(item, str):
-                        markers.append(item)
-                    else:
-                        dropped = True
-                if dropped:
-                    _warn_state_once(
-                        "non_str_visible_markers",
-                        "tokenless: ignored non-string entries in middle_context visible_markers",
-                    )
-                return frozenset(markers)
-            _warn_state_once(
-                "invalid_visible_markers",
-                "tokenless: ignoring malformed visible_markers (%s); falling back to session state",
-                type(values).__name__,
-            )
+    if isinstance(middle_context, MutableMapping):
+        context_markers = _markers_from_middle_context(middle_context)
+        if context_markers is not None:
+            return context_markers
+        if sid and sid in session_markers:
+            return session_markers[sid]
+        return frozenset()
     if sid and sid in session_markers:
         return session_markers[sid]
+    context_markers = _markers_from_middle_context(middle_context)
+    if context_markers is not None:
+        return context_markers
     return frozenset()
 
 
@@ -108,15 +135,20 @@ def _agent_state(
 ) -> str:
     sid = _session_id_from_state(state) if session_id is None else session_id
     middle_context = getattr(state, "middle_context", None)
-    if isinstance(middle_context, Mapping):
-        entry = middle_context.get(_STATE_KEY)
-        if isinstance(entry, Mapping):
-            agent_id = entry.get("agent_id")
-            if isinstance(agent_id, str) and agent_id:
-                return agent_id
-    fallback = session_agents.get(sid) if sid else None
-    if isinstance(fallback, str) and fallback:
-        return fallback
+    if isinstance(middle_context, MutableMapping):
+        context_agent = _agent_from_middle_context(middle_context)
+        if context_agent is not None:
+            return context_agent
+        fallback = session_agents.get(sid) if sid else None
+        if isinstance(fallback, str) and fallback:
+            return fallback
+    else:
+        fallback = session_agents.get(sid) if sid else None
+        if isinstance(fallback, str) and fallback:
+            return fallback
+        context_agent = _agent_from_middle_context(middle_context)
+        if context_agent is not None:
+            return context_agent
     _warn_state_once(
         "default_agent_id",
         "tokenless: missing agent_id in state for session %r; falling back to %r",
@@ -133,12 +165,16 @@ def _set_marker_state(
     session_markers: dict[str, frozenset[str]],
     session_agents: dict[str, str],
 ) -> None:
+    sid = _session_id_from_state(state)
     middle_context = getattr(state, "middle_context", None)
     if isinstance(middle_context, MutableMapping):
         middle_context[_STATE_KEY] = {
             "visible_markers": sorted(markers),
             "agent_id": agent_id,
         }
+        if sid:
+            session_markers.pop(sid, None)
+            session_agents.pop(sid, None)
         return
     if middle_context is not None:
         _warn_state_once(
@@ -146,7 +182,6 @@ def _set_marker_state(
             "tokenless: middle_context (%s) is not mutable; storing marker state in session cache",
             type(middle_context).__name__,
         )
-    sid = _session_id_from_state(state)
     if sid:
         session_markers[sid] = markers
         session_agents[sid] = agent_id
