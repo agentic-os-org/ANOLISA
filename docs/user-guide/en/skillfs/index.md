@@ -373,6 +373,57 @@ multiple secondary views simultaneously. Later views marked `default = true`
 remain secondary. With no default view, explicitly assigned secondary skills
 stay secondary and unassigned skills remain in the effective default.
 
+#### Check which source wins for a duplicate skill
+
+To verify source precedence on disk without creating a mountpoint or starting a
+FUSE session, create a temporary Linux directory with two sources that each
+provide `demo/SKILL.md`, write a mount configuration using absolute paths, and
+compare the JSON output before and after reversing `sources`:
+
+```bash
+tmp=$(mktemp -d)
+mkdir -p "$tmp/source-a/demo" "$tmp/source-b/demo"
+
+cat > "$tmp/source-a/demo/SKILL.md" <<'EOF'
+---
+name: demo
+description: Demo skill from source A
+---
+Body from source A.
+EOF
+
+cat > "$tmp/source-b/demo/SKILL.md" <<'EOF'
+---
+name: demo
+description: Demo skill from source B
+---
+Body from source B.
+EOF
+
+cat > "$tmp/mount.toml" <<EOF
+mountpoint = "$tmp/mnt"
+sources = ["$tmp/source-a", "$tmp/source-b"]
+EOF
+
+skillfs explain --config "$tmp/mount.toml" --skill demo --format json
+
+cat > "$tmp/mount.toml" <<EOF
+mountpoint = "$tmp/mnt"
+sources = ["$tmp/source-b", "$tmp/source-a"]
+EOF
+
+skillfs explain --config "$tmp/mount.toml" --skill demo --format json
+rm -rf "$tmp"
+```
+
+Both commands exit `0` with `status: "complete"` and
+`selection_status: "discovered"`. In the first report,
+`skills[0].selected.source` is the canonical path to `"$tmp/source-a"` and
+`skills[0].shadowed[0].source` is the canonical path to `"$tmp/source-b"` (with
+their corresponding `SKILL.md` paths in `path`). After reversing `sources`,
+`skills[0].selected.source` and `skills[0].shadowed[0].source` exchange places:
+`"$tmp/source-b"` wins and `"$tmp/source-a"` moves into `shadowed[0]`.
+
 #### Inspect the running mount
 
 For a Linux `--managed` mount with at least two distinct configured sources,
