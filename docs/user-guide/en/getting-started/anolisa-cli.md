@@ -373,6 +373,12 @@ anolisa bug
 
 `--level` is an alias for `--severity`.
 
+A missing central log produces an empty result. `anolisa logs` reports log-access
+errors; `--limit 0` returns no records without reading the file. `anolisa bug`
+reports an error when its own scope's log cannot be read. For a component in
+another scope, it marks the recent logs unavailable and continues the report.
+Log reads preserve the source file and its permissions.
+
 `--since` accepts an inclusive RFC3339 lower bound. Time-zone offsets and
 fractional seconds are compared as instants: `2026-10-01T08:30:00+08:00` and
 `2026-10-01T00:30:00Z` select the same time window. `--limit` keeps the most recent
