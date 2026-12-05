@@ -43,7 +43,12 @@ fn assert_failed_export_audit(svc: &MemoryService, path: &str) {
     assert_eq!(exports.len(), 1, "{exports:?}");
     assert_eq!(exports[0]["ok"], false);
     assert_eq!(exports[0]["path"], path);
-    assert!(exports[0]["error"].as_str().unwrap().contains(path));
+    let message = exports[0]["error"].as_str().unwrap();
+    assert!(message.contains(path));
+    assert!(
+        !message.contains(svc.mount.root.to_str().unwrap()),
+        "export audit contains an absolute store path: {message}"
+    );
 }
 
 #[test]
@@ -99,6 +104,10 @@ fn export_reports_unreadable_subtree_when_not_root() {
         matches!(&error, MemoryError::Io(e) if e.kind() == std::io::ErrorKind::PermissionDenied)
     );
     assert!(error.to_string().contains("notes/private"), "{error}");
+    assert!(
+        !error.to_string().contains(svc.mount.root.to_str().unwrap()),
+        "export error contains an absolute store path: {error}"
+    );
     assert_failed_export_audit(&svc, "notes/private");
 }
 
@@ -140,6 +149,10 @@ fn missing_mount_root_is_not_an_empty_export() {
     assert!(
         error.to_string().contains("mount root is missing '.'"),
         "{error}"
+    );
+    assert!(
+        !error.to_string().contains(svc.mount.root.to_str().unwrap()),
+        "export error contains an absolute store path: {error}"
     );
     assert!(
         !svc.mount.root.exists(),
