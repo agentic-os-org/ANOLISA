@@ -138,13 +138,22 @@ def trace_totals(path: Path) -> dict:
 
 def find_pairs(run_dir: Path):
     sess_dir = run_dir / "sessions"
-    if not sess_dir.is_dir():
-        return []
+    sessions = {
+        path.name.removesuffix(".session.jsonl"): path
+        for path in sess_dir.glob("*.session.jsonl")
+    }
     pairs = []
-    for sess in sorted(sess_dir.glob("*.session.jsonl")):
-        stem = sess.name[: -len(".session.jsonl")]
+    for stem, session in sessions.items():
         trace = run_dir / f"{stem}.jsonl"
-        pairs.append((stem, sess, trace if trace.exists() else None))
+        pairs.append((stem, session, trace if trace.is_file() else None))
+    # Conversion writes trace_start first. Other JSONL files at the run
+    # root (logs, timers) do not represent trials with a missing archive.
+    for trace in run_dir.glob("*.jsonl"):
+        if trace.stem not in sessions and trace.is_file():
+            first = next(_iter_jsonl_records(trace), {})
+            if first.get("type") == "trace_start":
+                pairs.append((trace.stem, None, trace))
+    pairs.sort(key=lambda pair: pair[0])
     return pairs
 
 
@@ -176,6 +185,7 @@ def main():
         "total_pairs": 0,
         "matched": 0,
         "missing_trace": 0,
+        "missing_session": 0,
         "insufficient_evidence": 0,
         "input_mismatch": 0,
         "output_mismatch": 0,
@@ -192,6 +202,12 @@ def main():
             continue
         for stem, sess, trace in pairs:
             summary["total_pairs"] += 1
+            if sess is None:
+                summary["missing_session"] += 1
+                rows.append(
+                    (run_dir.name, stem, None, trace_totals(trace), "missing_session")
+                )
+                continue
             srow = session_totals(sess)
             if trace is None:
                 summary["missing_trace"] += 1
@@ -238,6 +254,11 @@ def main():
     if bad:
         print(f"\n=== {len(bad)} trials with discrepancies ===")
         for run, stem, s, t, why in bad:
+            if s is None:
+                print(
+                    f"  [{why}] {run}/{stem}  session=MISSING  trace(in={t['input']}, out={t['output']})"
+                )
+                continue
             si = s["input"]
             so = s["output"]
             sa = s["assistants"]
@@ -254,7 +275,7 @@ def main():
     if args.detail:
         print("\n=== All rows ===")
         for run, stem, s, t, why in rows:
-            print(f"  [{why}] {run}/{stem}  s_in={s['input']} s_out={s['output']} "
+            print(f"  [{why}] {run}/{stem}  s_in={(s or {}).get('input')} s_out={(s or {}).get('output')} "
                   f"t_in={(t or {}).get('input')} t_out={(t or {}).get('output')}")
 
     if args.csv:
@@ -271,8 +292,7 @@ def main():
             for run, stem, s, t, why in rows:
                 w.writerow([
                     run, stem, why,
-                    s["assistants"], s["input"], s["output"], s["total"],
-                    s["cache_read"], s["cache_write"],
+                    *((s or {}).get(k) for k in ("assistants", "input", "output", "total", "cache_read", "cache_write")),
                     (t or {}).get("assistants"), (t or {}).get("input"), (t or {}).get("output"),
                     (t or {}).get("end_input"), (t or {}).get("end_output"), (t or {}).get("end_total"),
                 ])
