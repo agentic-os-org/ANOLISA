@@ -266,6 +266,29 @@ pub(super) fn step_fence(open_fence: &mut Option<(u8, usize)>, line: &str) -> bo
     false
 }
 
+pub(super) fn unfenced_sample_lines(sample: &[String]) -> Vec<&str> {
+    let (head, tail) = match sample.iter().position(|line| line == "\0") {
+        Some(gap) => (&sample[..gap], Some(&sample[gap + 1..])),
+        None => (sample, None),
+    };
+    let head_fences = unfenced_runs(head);
+    let mut lines = Vec::new();
+    for run in head_fences.runs {
+        lines.extend(run.iter().map(String::as_str));
+    }
+    if let Some(tail) = tail
+        && !head_fences.unclosed
+    {
+        let tail_fences = unfenced_runs(tail);
+        if !tail_fences.saw_fence {
+            for run in tail_fences.runs {
+                lines.extend(run.iter().map(String::as_str));
+            }
+        }
+    }
+    lines
+}
+
 fn unfenced_runs(segment: &[String]) -> Unfenced<'_> {
     let mut runs = Vec::new();
     let mut saw_fence = false;
