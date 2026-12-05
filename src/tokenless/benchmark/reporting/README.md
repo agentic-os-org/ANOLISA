@@ -81,7 +81,11 @@ L4 compares raw-byte fingerprints of selection, metadata, predictions, instance
 usage and tool-result capture; relocating identical copies creates repeated
 observations of one input window, not additional task usage. Different windows
 remain distinct. For identical windows, validated scoring supersedes missing
-scoring independent of import order; contradictory validated counts are refused.
+scoring in any import order. The CLI exits with status 2 if two validated
+evaluations disagree on the number of resolved tasks or on which tasks were
+resolved, even when the counts agree. It compares the task sets using an
+internal fingerprint and omits task names from the error. If this happens,
+check both evaluations against the original results and rerun with the verified snapshot.
 The non-additive multi-window marker requires a producer-recorded run ID;
 without one, cross-collection association is unavailable and separate windows
 must not be assumed additive. Evidence-free arm directories are rejected;
