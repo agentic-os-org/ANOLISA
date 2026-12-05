@@ -169,7 +169,7 @@ display omits untrusted codes and payloads; callers control any diagnostic use.
 
 ### Model sends and context compaction
 
-The three events below use the existing `spec.events` policy, Provider envelope and task binding. Each requires a concrete instance and session. A native profile must independently demonstrate the event and each requested effect before admission. Current built-in profiles do not declare them.
+The three events below use the existing `spec.events` policy, Provider envelope and task binding. Each requires a concrete instance and session. A native profile must independently demonstrate the event and each requested effect before admission. The [application SDK](../deployment/native-sdk.md#framework-free-integration) exposes `compact.before` for observation. Check the [capability matrix](../../../../user-guide/en/aw/capabilities.md) for each native entry.
 
 | Event | Private invocation metadata | Effects and adoption boundary |
 | --- | --- | --- |

@@ -1308,6 +1308,10 @@
       "target": "aw-adapter/lib/aw_adapter",
       "test": "adapters::sdk::tests::semantic_events_bind_server_identity_and_reject_private_fields"
     },
+    "sdk-compaction": {
+      "target": "aw-service/lib/aw_service",
+      "test": "runtime::registration::tests::lifecycle::compaction_observes_each_attempt_once"
+    },
     "sdk-lifecycle-hooks": {
       "target": "aw-service/lib/aw_service",
       "test": "runtime::registration::tests::lifecycle::semantic_lifecycle_dispatch_retains_actual_reasons_and_scope_identity"
@@ -1323,6 +1327,10 @@
     "claude-resident-approvals": {
       "target": "aw-adapter/lib/aw_adapter",
       "test": "adapters::claude_sdk::tests::approvals_require_the_pinned_resident_profile"
+    },
+    "claude-sdk-compact": {
+      "target": "aw-adapter/lib/aw_adapter",
+      "test": "adapters::claude_sdk::tests::compact_projects_only_native_attempt_metadata"
     },
     "claude-sdk-lifecycle-hooks": {
       "target": "aw-adapter/lib/aw_adapter",
@@ -1517,6 +1525,11 @@
           "block": [
             "claude-submission",
             "claude-submission-cleanup"
+          ]
+        },
+        "compact.before": {
+          "observe": [
+            "claude-sdk-compact"
           ]
         },
         "turn.stop": {
@@ -2377,6 +2390,11 @@
     },
     "sdk": {
       "events": {
+        "compact.before": {
+          "observe": [
+            "sdk-compaction"
+          ]
+        },
         "input.submit": {
           "observe": [
             "typescript-sdk-package",

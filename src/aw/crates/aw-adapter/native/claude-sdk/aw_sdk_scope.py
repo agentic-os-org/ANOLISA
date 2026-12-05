@@ -19,6 +19,7 @@ APPROVAL_PROFILE = {**PROFILE, "version": "resident-approvals/0.2.88-2.1.161"}
 def capabilities(input_enabled: bool, interactive: bool = False) -> dict:
     """Capability ceiling installed by the resident Bridge for this worker."""
     events = {
+        "compact.before": ["observe"],
         "session.start": ["observe"],
         "turn.stop": ["observe", "block"],
         "session.end": ["observe"],
