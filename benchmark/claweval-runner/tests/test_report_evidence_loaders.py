@@ -172,3 +172,64 @@ def test_standalone_help_imports(entry):
     )
     assert result.returncode == 0, result.stderr
     assert "--trace-dir" in result.stdout
+
+
+@pytest.mark.parametrize("swap", [False, True])
+def test_generated_report_uses_declared_task_rubric(
+    reporter, tmp_path, monkeypatch, swap
+):
+    tasks = tmp_path / "tasks"
+    traces = tmp_path / "traces"
+    reports = tmp_path / "reports"
+    traces.mkdir()
+    for folder, identity, title in (
+        ("renamed", "calendar", "Check appointments"),
+        ("calendar" if swap else "other", "notes", "Search notes"),
+    ):
+        directory = tasks / folder
+        directory.mkdir(parents=True)
+        (directory / "task.yaml").write_text(
+            yaml.safe_dump(
+                {
+                    "task_id": identity,
+                    "task_name": title,
+                    "judge_rubric": title,
+                }
+            )
+        )
+    trace = traces / "calendar_ab12.jsonl"
+    trace.write_text(
+        json.dumps(
+            {
+                "type": "grading_result",
+                "task_id": "calendar",
+                "task_score": 0.25,
+                "passed": False,
+            }
+        )
+    )
+    captured = []
+
+    def classify(task_info, *args):
+        captured.append(task_info.get("judge_rubric", ""))
+        return {"category": "incomplete_response", "key_reason_zh": "incomplete"}
+
+    monkeypatch.setattr(reporter, "llm_classify_failure", classify)
+    if reporter.__name__.endswith("generate_trial_reports"):
+        _, report = reporter.process_one_trace(
+            str(trace),
+            {
+                "tasks_dir": str(tasks),
+                "judge_api_key": "unused",
+                "judge_base_url": "",
+                "judge_model_id": "fixture",
+            },
+        )
+    else:
+        reporter.generate_reports(
+            str(traces), str(tasks), str(reports), "unused", "", "fixture"
+        )
+        report = json.loads((reports / "calendar_ab12.json").read_text())
+    assert report["task_name"] == "Check appointments"
+    assert report["task_judge_rubric"] == "Check appointments"
+    assert captured == ["Check appointments"]

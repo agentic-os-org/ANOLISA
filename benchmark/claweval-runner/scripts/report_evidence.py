@@ -15,19 +15,46 @@
 """Common task and trace evidence for the standalone reporting scripts."""
 
 import json
-import os
+from pathlib import Path
 from typing import Any
 
 import yaml
 
 
-def load_task_info(task_id: str, tasks_dir: str) -> dict[str, Any]:
+def load_task_info(task_id: str, tasks_dir: str, *, selected: dict | None = None) -> dict[str, Any]:
     """Project task metadata while retaining the reports' fallback and limits."""
-    yaml_path = os.path.join(tasks_dir, task_id, "task.yaml")
-    if not os.path.exists(yaml_path):
+    if selected is not None:
+        return selected.get(task_id, {"task_id": task_id, "error": "task.yaml not found"})
+    yaml_path = Path(tasks_dir) / task_id / "task.yaml"
+    if not yaml_path.is_file():
         return {"task_id": task_id, "error": "task.yaml not found"}
-    with open(yaml_path) as file:
+    with yaml_path.open() as file:
         data = yaml.safe_load(file)
+    return project_task(task_id, data)
+
+
+def index_report_tasks(tasks_dir: str, task_ids: set[str]) -> dict:
+    """Index selected task definitions by the same declared ID used by the runner."""
+    selected = {}
+    for path in sorted(Path(tasks_dir).glob("*/task.yaml")):
+        try:
+            with path.open(encoding="utf-8") as stream:
+                data = yaml.safe_load(stream)
+        except yaml.YAMLError:
+            if path.parent.name in task_ids:
+                raise
+            continue
+        if not isinstance(data, dict):
+            continue
+        task_id = data.get("task_id", path.parent.name)
+        if isinstance(task_id, str) and task_id in task_ids:
+            if task_id in selected:
+                raise ValueError(f"Multiple task definitions declare {task_id!r}")
+            selected[task_id] = project_task(task_id, data)
+    return selected
+
+
+def project_task(task_id: str, data: dict) -> dict[str, Any]:
     return {
         "task_id": data.get("task_id", task_id),
         "task_name": data.get("task_name", ""),

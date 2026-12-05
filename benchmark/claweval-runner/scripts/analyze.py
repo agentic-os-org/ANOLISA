@@ -56,7 +56,7 @@ from report_formatting import (
 
 try:
     import yaml
-    from report_evidence import load_grading_result, load_task_info
+    from report_evidence import index_report_tasks, load_grading_result, load_task_info
 except ImportError:
     print("Error: pyyaml is required. Install with: pip install pyyaml", file=sys.stderr)
     sys.exit(1)
@@ -240,10 +240,11 @@ def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
     fail_count = 0
     error_count = 0
 
+    task_info_by_id = index_report_tasks(tasks_dir, {resolve_task_id(os.path.basename(p)) for p in trace_files})
     for i, trace_path in enumerate(trace_files, 1):
         trace_filename = os.path.basename(trace_path)
         task_id = resolve_task_id(trace_filename)
-        task_info = load_task_info(task_id, tasks_dir)
+        task_info = load_task_info(task_id, tasks_dir, selected=task_info_by_id)
         grading, trace_end = load_grading_result(trace_path)
 
         # Regrading rewrites a trace in place. Only the inputs used to build
