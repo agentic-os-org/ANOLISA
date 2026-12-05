@@ -131,6 +131,33 @@ class LaunchTests(unittest.TestCase):
         self.assertEqual(aw_result.select_result(steps[1:], payload, lambda _: b"invalid"), "original")
         self.assertEqual(aw_result.select_result(steps, payload, lambda _: b'{"aw_replacement":"safe"}'), "safe")
 
+    def test_shadow_result_opens_ordered_callbacks_without_replacement_authority(self):
+        from aw_hermes_launch import aw_result
+
+        hooks = [{"event": "tool.after", "on_error": "withhold_result", "step_tools": ["terminal"],
+                  "shadow": {"step_tools": ["read_file"], "only": False}},
+                 {"event": "tool.after", "on_error": "report", "step_tools": ["terminal"]}]
+        calls = []
+
+        def invoke(hook):
+            calls.append(hook)
+            return b'{"aw_withheld":true}'
+
+        payload = {"tool_name": "read_file", "extra": {"result": "original"}}
+        self.assertEqual(aw_result.select_result(hooks, payload, invoke), "original")
+        self.assertEqual(calls, hooks)
+        payload["tool_name"] = "write_file"
+        self.assertEqual(aw_result.select_result(hooks, payload, invoke), "original")
+        self.assertEqual(calls, hooks)
+
+        # Managed launches delegate shadow selection to the Service.
+        def report(hook):
+            calls.append(hook)
+            return b"{}"
+
+        self.assertEqual(aw_result.select_result(hooks, payload, report, managed=True), "original")
+        self.assertEqual(calls, hooks * 2)
+
     def test_shared_tool_selectors(self):
         from aw_hermes_launch import aw_result
 

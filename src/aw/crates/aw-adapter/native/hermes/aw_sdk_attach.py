@@ -5,7 +5,7 @@ import json
 import logging
 from decimal import Decimal
 from pathlib import Path
-from threading import Event, get_ident
+from threading import get_ident
 
 from aw_sdk import Admission, Instance
 from aw_sdk.deployment import load_descriptor
@@ -45,7 +45,6 @@ class SdkAttachment:
         self.wait_ms = timeout_ms
         self.loop = asyncio.get_running_loop()
         self.thread = get_ident()
-        self.failed = Event()
         events = {"tool.before": ["observe", "block"], "tool.after": ["observe", "replace_result"]}
         if self.interactive:
             events["tool.before"].append("ask")
@@ -133,7 +132,10 @@ class SdkAttachment:
     async def close(self):
         if not self.idle():
             raise RuntimeError("Hermes Gateway still has active turns")
-        await self.instance.close()
+        try:
+            await self.instance.close()
+        except Exception:
+            logging.getLogger(__name__).warning("AW Hermes attachment shutdown was not confirmed")
 
 
 class SdkTurn(Turn):
@@ -148,16 +150,18 @@ class SdkTurn(Turn):
                                timeout_ms=wait_ms, cwd=cwd,
                                install=self.owner.callbacks_installed)
         try:
-            self.owner.call(self.scope.prepare, timeout=(wait_ms + _CALLBACK_GRACE_MS) / 1000)
-        except Exception as error:
-            raise RuntimeError("AW Hermes turn could not be admitted") from error
+            self.owner.call(self.scope.prepare_attached, timeout=(wait_ms + _CALLBACK_GRACE_MS) / 1000)
+        except Exception:
+            raise RuntimeError("AW Hermes turn could not be admitted") from None
         self.binding = SdkBinding(self.owner, self.scope.task, self.session)
 
     def finish(self):
-        with self.lock:
-            self.finished = True
-            if self.scope is not None:
-                self.owner.call(self.scope.close, timeout=10)
+        self.seal()
+        if self.scope is not None:
+            async def close():
+                await self.scope.close(attachment=True)
+
+            self.owner.call(close, timeout=10)
 
 
 class SdkBinding:
@@ -175,12 +179,18 @@ class SdkBinding:
         self.interactive = bool(self.permission or any(hook.get("ask") for hook, _ in self.before))
         if self.interactive:
             # Freeze the original arguments even for a permission-only configuration.
-            self.before.insert(0, ({"event": "approval_binding"}, None))
+            self.before.insert(0, ({"event": "approval_binding", "step_tools": ["terminal"]}, None))
 
     def check(self):
         cwd = self.owner.ctx.session_cwd()
         if not cwd or not Path(cwd).is_absolute() or Path(cwd).resolve(strict=True) != Path(self.cwd):
             raise ValueError("Hermes Gateway session workspace changed")
+
+    def check_tool(self, name):
+        if aw_result.protects_result(self.task.routes["hooks"], name):
+            if not self.task._active_scope():
+                raise RuntimeError("AW Hermes tool result check is unavailable")
+            aw_result.check_delivery()
 
     def observe(self, event, payload):
         for hook in self.task.routes["hooks"]:
@@ -232,7 +242,7 @@ class SdkBinding:
             if code or reply != {}:
                 raise ValueError("unexpected AW before-tool reply")
         except Exception:
-            if hook["on_error"] == "block" or hook.get("ask"):
+            if (hook.get("ask") or hook["on_error"] == "block") and aw_result.enforces(hook, values["tool_name"]):
                 raise
         finally:
             # Provider report failures may continue only with an intact binding.
@@ -241,6 +251,14 @@ class SdkBinding:
         return None, {}
 
     def evaluate(self, payload):
+        try:
+            self.check()
+        except (OSError, ValueError):
+            if aw_result.protects_result(self.task.routes["hooks"], payload.get("tool_name")):
+                raise
+            logging.getLogger(__name__).warning("AW Hermes result observation unavailable")
+            return payload["extra"]["result"]
+
         def invoke(hook):
             code, stdout, _ = self.owner.call(self.task.invoke_native, hook, payload,
                                               timeout=_callback_timeout(hook))

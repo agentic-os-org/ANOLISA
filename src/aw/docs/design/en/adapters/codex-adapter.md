@@ -91,8 +91,22 @@ tool has already run. The model can continue with the next call. A successful
 observation retains the native result. With `withhold_result`, a selected result
 without a supported projection is also withheld.
 PostToolUse accepts up to 4 MiB to identify unrelated results that exceed the
-1 MiB event limit. Selected checks retain the event limit. The cooperative
-worker still requires attachment before it admits a thread.
+1 MiB event limit. Selected checks retain the event limit.
+The cooperative worker also reads PreToolUse frames up to 4 MiB for identification.
+With an admitted policy, it can pass unrelated calls through when arguments exceed
+1 MiB or contain numbers JavaScript cannot preserve exactly. Selected checks and
+approvals still require bounded, lossless input. Skipped observations record a gap.
+
+When attachment is unavailable, the cooperative worker can continue a conversation
+with a verified direct-tool catalog and an exclusive, trusted PreToolUse handler.
+That handler denies tools until a later turn obtains a current policy. Configured
+input checks still reject unchecked prompts. If the worker loses its connection
+during an admitted turn, it uses only that turn's immutable selectors. With a verified exclusive
+PostToolUse handler, a result-only policy leaves dispatch to Codex. If the
+Service cannot check the result, the local command withholds it. Required
+before checks and approvals can still deny the call. The Service bounds
+correlated events per Scope. Completed turns consume no later turn's budget. Lifecycle observation and release failures leave native turn
+completion intact. A worker that cannot verify its native veto refuses admission.
 Codex still captures and logs some original results before the Hook, and native
 Hook command failures may expose the original; complete result enforcement
 needs an independently verified result-delivery boundary.

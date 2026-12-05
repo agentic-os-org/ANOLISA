@@ -49,6 +49,8 @@ class Model:
             command = "printf AW_NATIVE_OUTPUT; printf AW_NATIVE_ERROR >&2; exit 7"
             if self.mode in ("deny", "retry", "offline", "native-deny", "native-rewrite", "native-rewrite-required"):
                 command = "printf ORIGINAL > AW_MUST_NOT_EXIST"
+            if self.mode == "lost-service":
+                command = "echo once >> AW_EXECUTED; printf sample-%s pii"
             if self.mode == "native-rewrite-deny":
                 command = "printf CANDIDATE > AW_MUST_NOT_EXIST"
             if self.mode in ("long", "replace-long"):
@@ -70,6 +72,13 @@ class Model:
             item = {"type": "custom_tool_call", "id": "fc_1", "call_id": "call_1",
                     "name": "apply_patch", "input":
                         "*** Begin Patch\n*** Add File: AW_PATCHED\n+created\n*** End Patch"}
+        elif self.mode == "lost-service" and self.calls in (1, 2):
+            # Exercise the frame size and exact-number boundaries independently.
+            arguments = ({"value": "large", "padding": "x" * 1048576} if self.calls == 1
+                         else {"value": "ok", "id": 9007199254740993})
+            self.calls += 1
+            item = {"type": "function_call", "id": f"fc_{self.calls}", "call_id": f"call_{self.calls}",
+                    "namespace": "mcp__fixture", "name": "echo", "arguments": json.dumps(arguments)}
         elif self.mode in ("replace-mcp", "replace-mcp-default", "replace-mcp-large", "replace-media") and self.calls == 0:
             self.calls += 1
             item = {"type": "function_call", "id": "fc_1", "call_id": "call_1",

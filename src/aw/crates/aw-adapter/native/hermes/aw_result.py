@@ -30,6 +30,28 @@ def remember_post(**values):
         ) if k in values}
 
 
+def tool_binding(resolve, values, name):
+    binding = resolve(values)
+    check = getattr(binding, "check_tool", None)
+    if check is not None:
+        check(name)
+    elif (binding is not None and binding.final_result and binding.scope != binding.launch["binding"]
+          and protects_result(binding.launch["hooks"], name)):
+        check_delivery()
+    return binding
+
+
+def check_delivery():
+    # A missing lifecycle observer does not affect the model-bound commit path.
+    from agent import tool_executor
+    from . import aw_gateway
+
+    installed = {name: wrapper for module, name, _, wrapper in aw_gateway._restores if module is tool_executor}
+    if "_commit_tool_result" not in installed or any(
+            getattr(tool_executor, name, None) is not wrapper for name, wrapper in installed.items()):
+        raise RuntimeError("AW Hermes tool result check is unavailable")
+
+
 def selects(hook, name):
     # A connector batch has no single trustworthy tool identity.
     if not isinstance(name, str) or not name.strip() or len(name.encode()) > 512 or name == "tool_call":
@@ -39,6 +61,52 @@ def selects(hook, name):
         names.add(name)
     return all(key not in hook or not names.isdisjoint(hook[key])
                for key in ("event_tools", "step_tools"))
+
+
+def enforces(hook, name):
+    return (hook.get("step") != "$aw.observe" and not hook.get("shadow", {}).get("only")
+            and selects(hook, name))
+
+
+def opens(hook, name):
+    shadow = hook.get("shadow")
+    return ((not (shadow and shadow.get("only")) and selects(hook, name))
+            or bool(shadow and selects(shadow, name)))
+
+
+def protects_result(hooks, name):
+    return any(hook["event"] == "tool.after"
+               and (hook.get("replace_result") or hook.get("on_error") == "withhold_result")
+               and enforces(hook, name) for hook in hooks)
+
+
+def guards_before(binding, name):
+    return binding is not None and any(
+        enforces(hook, name) for hook, _ in binding.before)
+
+
+def before_binding(resolve, values):
+    """Dispatch observation inline and return only bindings that must guard native arguments."""
+    name = values.get("tool_name")
+    binding = tool_binding(resolve, values, name)
+    if guards_before(binding, name):
+        binding.check()
+        return binding
+    if binding is not None and any(opens(hook, name) for hook, _ in binding.before):
+        try:
+            binding.check()
+            for hook, spec in binding.before:
+                binding.invoke(hook, spec, "pre_tool_call", values)
+        except Exception:
+            LOG.warning("AW Hermes tool observation unavailable")
+    return None
+
+
+def checked_input(response):
+    try:
+        return response["returncode"] == 0 and json.loads(response["stdout"]).get("aw_checked_input") is True
+    except (ValueError, TypeError, AttributeError):
+        return False
 
 
 def replacement(reply):
@@ -51,16 +119,21 @@ def replacement(reply):
     raise ValueError("invalid Hermes result directive")
 
 
-def select_result(hooks, payload, invoke):
+def select_result(hooks, payload, invoke, *, managed=False):
     result = payload["extra"]["result"]
     name = payload.get("tool_name")
+    hooks = [hook for hook in hooks if hook["event"] == "tool.after"]
+    # Managed launch records omit shadow selectors and may dispatch a reloaded policy.
+    # Only SDK Tasks carry complete, immutable selectors for local dispatch.
+    if not managed and not any(opens(hook, name) for hook in hooks):
+        return result
     withheld = False
     for hook in hooks:
-        if hook["event"] != "tool.after":
-            continue
         strict = hook["on_error"] == "withhold_result" or hook.get("replace_result", False)
         try:
             value = replacement(json.loads(invoke(hook)))
+            if not managed and not enforces(hook, name):
+                continue
             if value == WITHHELD:
                 withheld = True
             elif value is not None:
@@ -68,7 +141,7 @@ def select_result(hooks, payload, invoke):
         except Exception as error:
             LOG.warning("AW Hermes result check failed (%s), action=%s",
                         type(error).__name__, hook["on_error"])
-            withheld |= strict and selects(hook, name)
+            withheld |= strict and enforces(hook, name)
     return WITHHELD if withheld else result
 
 
@@ -80,7 +153,7 @@ def evaluate(launch, binding, payload):
             input=json.dumps(payload, allow_nan=False).encode(), capture_output=True,
             timeout=hook["timeout"], check=True).stdout
 
-    return select_result(launch["hooks"], payload, invoke)
+    return select_result(launch["hooks"], payload, invoke, managed=True)
 
 
 def install(evaluate_result):
@@ -153,6 +226,5 @@ def install_bound(resolve):
         binding = resolve(ids)
         if binding is None or not binding.final_result:
             return result
-        binding.check()
         return binding.evaluate(payload(binding.cwd, ids, name, args, result, outcome))
     return install(final)

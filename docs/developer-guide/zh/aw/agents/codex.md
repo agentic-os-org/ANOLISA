@@ -55,7 +55,7 @@ app-server 已通过提示词阻断、工具阻断和普通模型文本替换。
 和正式 app-server 中均设置 Codex 的远程控制禁用标记。Codex 0.166.0 在读取持久化状态前
 消耗该标记；正式进程报告远程控制已禁用。
 
-每个 Codex AW 实例最多累计保留 1024 条事件关联，已关闭事件仍占用容量。
+通过 `aw run` 启动的每个 Codex 实例最多累计保留 1024 条事件关联，已关闭事件仍占用容量。
 一次工具调用的 before 和 after Hook 各占一条；提示词 Hook 共用这份容量，
 启用提示词检查后会少于 512 对工具事件。在同一 app-server 内创建新线程不会重置计数。
 耗尽时 AW 返回 `native_event_limit`；`on_error: block` 会阻断后续提示词或工具操作，
@@ -214,7 +214,7 @@ aw connect --config aw.yaml --sdk-pid "$WORKER_PID"
 ```
 
 挂接成功后命令返回应用 ID。worker 在创建线程前核对工作目录的 Hook 清单，并在每轮开始前
-核对已加载线程的实际清单。新线程从 `thread/start` 到首次 `turn/completed` 期间占用 Task。
+核对已加载线程的实际清单。已挂接的新线程从 `thread/start` 到首次 `turn/completed` 期间占用 Task。
 停在首轮之前会使断开操作返回忙碌；完成一轮或关闭 worker 即可释放。后续轮次另开 Task。
 AW 策略修订变化后需要新建线程。
 
@@ -225,10 +225,19 @@ AW 策略修订变化后需要新建线程。
 aw disconnect --config aw.yaml --sdk-instance "$APPLICATION_ID"
 ```
 
-断开后 worker 继续提供本地 IPC，后续受保护请求需要重新挂接。关闭客户端标准输入或
+协作 worker 最多读取 4 MiB 的 PreToolUse 回调来识别工具。已有本轮策略时，
+即使参数超过 1 MiB 或包含 JavaScript 无法精确表示的数字，无关工具也可继续执行。
+命中的检查和审批仍要求参数不超过 1 MiB 且能无损表示。回调超过 4 MiB
+或无法识别工具时，本地拒绝本次调用。
+
+断开后，如果 worker 能核验直接工具模式和独占、可信的 PreToolUse，仍可继续对话。
+尚未取得策略的轮次会拒绝工具调用。已准入的轮次中途失联时，worker 沿用本轮选择条件。
+如果已核验独占 PostToolUse，仅配置后置处理的工具仍可执行，本地命令会暂扣未经检查的受保护结果。
+必需的前置检查和审批仍然生效。配置输入检查时，未经检查的提示词也会被拒绝。
+无法核验原生拒绝能力时，worker 拒绝准入。重新挂接后提交新轮次，AW 不会重试工具。
+关闭客户端标准输入或
 等待 `worker.close()` 即可回收 app-server。worker 接受整数请求 ID，新线程和模型
-出口沿用上文的约束。累计创建 1024 个线程或处理 1024 个配置了路由的原生回调后，
-更换 worker。
+出口沿用上文的约束。累计创建 1024 个线程后更换 worker。每轮的事件额度随该轮 Scope 释放。
 
 ## 单次工具审批
 

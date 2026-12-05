@@ -1,7 +1,7 @@
 // The authenticated Responses gateway holds the complete item before publishing it.
 // Native PreToolUse and app-server requests then identify the same single-use call.
 import { once } from "node:events";
-import { checkedReplacement } from "./source-helpers.mjs";
+import { checkedReplacement, enforcesTool, opensToolEvent } from "./source-helpers.mjs";
 import { isAbsolute } from "node:path";
 import { decodeJSON, record } from "./codex-worker-rpc.mjs";
 
@@ -46,8 +46,18 @@ async function evaluate(task, event, payload, signal) {
   const hooks = event === "tool.before"
     ? routes.filter(hook => (hook.step === "$aw.observe") === (payload.hook_event_name === "PreToolUse"))
     : routes;
+  if (event === "tool.before" && !opensToolEvent(hooks, payload.tool_name, "codex")) return "accept";
+  const guarded = event !== "tool.before" || hooks.some(hook => enforcesTool(hook, payload.tool_name, "codex"));
   for (const hook of hooks) {
-    const reply = await task.invokeSemantic(hook, payload, signal);
+    let reply;
+    try {
+      reply = await task.invokeSemantic(hook, payload, signal);
+    } catch (error) {
+      if (guarded) throw error;
+      process.stderr.write("AW Codex tool observation unavailable\n");
+      return "accept";
+    }
+    if (event === "tool.before" && !enforcesTool(hook, payload.tool_name, "codex")) continue;
     if (reply.code === 2) {
       if (hook !== hooks.at(-1)) await task.closeEvent(hook, payload);
       return reply.reasonCode === "approval_cancelled" ? "cancel" : "decline";

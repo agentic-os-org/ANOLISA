@@ -54,6 +54,20 @@ class GatewayAttachTests(NativeFixture):
         self.assertFalse(gateway_run(["gateway", "--accept-hooks", "status"]))
         self.assertFalse(gateway_run(["chat", "--query", "gateway run"]))
 
+    def test_only_a_failed_spawn_allows_another_registration(self):
+        owner = self.attach.Attachment("/config", None, Mock(), Mock())
+        child = Mock(returncode=1)
+        child.communicate.return_value = b"", b"private fixture"
+        with (patch.object(self.attach.subprocess, "Popen", side_effect=[FileNotFoundError(), child]) as spawn,
+              patch("aw_hermes_plugin.aw_identity.runtime_revision", return_value="pinned"),
+              self.assertLogs(level="ERROR") as logs):
+            for _ in range(3):
+                owner.start()
+                self.assertTrue(owner.settled.wait(3))
+                owner.thread.join(timeout=3)
+        self.assertEqual(spawn.call_count, 2)
+        self.assertNotIn("private fixture", str(logs.output))
+
     def test_native_registration_reserves_the_lifecycle_budget_before_ready(self):
         owner = self.attach.Attachment("/config", None, Mock(), Mock())
         owner.wait_ms = 60000
@@ -107,6 +121,32 @@ class GatewayAttachTests(NativeFixture):
         self.assertEqual([call.args[:2] for call in owner.workspace.call_args_list],
                          [("open", str(root)), ("activate", str(binding.scope)),
                           ("close", str(binding.scope))])
+
+    def test_failed_private_release_does_not_fence_the_next_turn(self):
+        owner = self.attach.Attachment(str(self.root / "aw.json"),
+                                       SimpleNamespace(session_cwd=lambda: str(self.root)), None, None)
+        owner.launch = "launch", {"binding": str(self.root / "root.json")}
+        owner.settled.set()
+        owner.workspace = Mock(side_effect=[b"first", b"", OSError("private fixture"),
+                                            b"second", b"", b"", b""])
+
+        def open_turn(request):
+            turn = self.attach.Turn(owner, "session", request, request)
+            binding = turn.resolve(lambda *_, **kw: SimpleNamespace(check=lambda: None, **kw))
+            return turn, Path(binding.scope)
+
+        first, retired = open_turn("one")
+        with self.assertLogs(level="WARNING") as logs:
+            first.finish()
+        self.assertNotIn("private fixture", str(logs.output))
+        second, current = open_turn("two")
+        self.assertNotEqual(retired, current)
+        self.assertEqual(current.read_bytes(), b"second")
+        self.assertEqual(retired.read_bytes(), b"first")
+        second.finish()
+        self.assertEqual(owner.workspace.call_args.args[:2], ("close", str(retired)))
+        self.assertFalse(retired.exists())
+        self.assertFalse(current.exists())
 
     def test_managed_rejection_passes_through_native_claim_settlement(self):
         from gateway import session_managed_worker

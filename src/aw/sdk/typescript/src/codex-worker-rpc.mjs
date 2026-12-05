@@ -181,7 +181,7 @@ export function verifyInventory(routes, inventory, settings, cwd, provider, aw, 
   }
 }
 
-export async function verifyLiveInventory(query, routes, { cwd, provider, aw, catalogPath, interactive }, threadId, revision) {
+export async function verifyLiveInventory(query, routes, { cwd, provider, aw, catalogPath, interactive, guardOnly }, threadId, revision) {
   if (revision !== undefined && revision !== routes.policy_revision)
     throw Error("Codex thread requires fresh admission after policy change");
   const [hooks, settings] = await Promise.all([
@@ -190,7 +190,9 @@ export async function verifyLiveInventory(query, routes, { cwd, provider, aw, ca
   ]);
   verifyInventory(routes, hooks, settings, cwd, provider, aw,
     catalogPath && settings.config.model_catalog_json === catalogPath, interactive);
-  if (interactive || protectsResults(routes)) {
+  if (guardOnly && (!catalogPath || settings.config.model_catalog_json !== catalogPath))
+    throw Error("Codex direct tool mode unverified");
+  if (interactive || guardOnly || protectsResults(routes)) {
     const features = await query("experimentalFeature/list", { threadId, limit: 1000 });
     for (const name of ["code_mode", "code_mode_only"]) {
       if (features.nextCursor != null || features.data.find(f => f.name === name)?.enabled !== false)

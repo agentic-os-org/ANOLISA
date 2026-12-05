@@ -355,6 +355,18 @@ tool has already run and the model can continue. A successful observation
 preserves the native result. An unrelated result can exceed the 1 MiB event
 limit without being withheld solely for that reason. The Gateway still needs
 an admitted binding before it can establish which steps apply.
+
+In an application-owned Gateway, the SDK's automatic before observation records
+metadata without freezing native arguments. A lost result check affects only
+tools selected by the current turn. Once native workers drain, the Gateway
+retires that turn's mapping before releasing its private scope. An uncertain
+release never authorizes a new call. SDK control retries release against the
+original identity. The native Gateway bridge can retry the previous workspace
+receipt when another turn drains. Root release drains remaining child scopes.
+If the native registration command cannot start, the next turn can try again.
+Once the command starts, a missing receipt leaves registration uncertain. This
+native plugin has no independent reattach API. Reconcile the registration and
+restart the Gateway to install a new attachment. SDK workers can reattach by PID.
 If Hermes combines multiple connector results in a single `tool_call`, a strict route withholds the aggregate because the history entry has no per-tool identity.
 
 Both the AW event deadline and Hermes' callback timeout apply. Launch refuses

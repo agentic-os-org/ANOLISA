@@ -58,7 +58,7 @@ fn connect(path: &Path, deadline: Instant) -> Result<UnixStream> {
 // delimits the bounded original payload; the leading reply byte is the exit code.
 pub(super) fn callback(path: &str, event: &str) -> Result<HookOutput> {
     let deadline = Instant::now() + Duration::from_secs(58);
-    let input = read_callback(event, deadline)?;
+    let input = read_callback(matches!(event, "tool.before" | "tool.after"), deadline)?;
     let mut socket = connect(Path::new(path), deadline)?;
     socket.set_write_timeout(Some(deadline.saturating_duration_since(Instant::now())))?;
     let nonce = std::env::var("AW_CODEX_WORKER_NONCE")?;

@@ -117,6 +117,7 @@ test("worker initializes one stdio child and refuses native approval requests", 
   t.after(() => rm(root, { recursive: true, force: true }));
   const configFile = root + "/aw.yaml", descriptorFile = root + "/descriptor", executable = root + "/app";
   await writeFile(configFile, "fixture", { mode: 0o600 });
+  await writeFile(root + "/models.json", JSON.stringify({ models: [{ tool_mode: "direct" }] }));
   await writeFile(descriptorFile, JSON.stringify({
     version: "aw-deployment/v1alpha1", configuration_sha256: createHash("sha256").update("fixture").digest("hex"),
     target: "local", profile: { adapter: "codex", version: "0.166.0", entrypoint: "gateway-worker" },
@@ -138,6 +139,15 @@ lines.on('line', line => {
     write({id:frame.id, result:{userAgent:'client/0.166.0 (fixture)'}});
   } else if (frame.method === 'initialized') {
     write({id:'approval', method:'item/commandExecution/requestApproval', params:{}});
+  } else if (frame.method === 'thread/start') {
+    const reject = () => write({id:frame.id, error:{code:-32602, message:'fixture rejects threads'}});
+    if (frame.id < 100 || fs.existsSync('release')) reject();
+    else {
+      // Keep the first native start pending until the relay rejects request 129.
+      const timer = setInterval(() => {
+        if (fs.existsSync('release')) { clearInterval(timer); reject(); }
+      }, 10);
+    }
   } else if (frame.id === 'approval') write({method:'fixture/rejected',params:frame.error});
 });
 `, { mode: 0o700 });
@@ -145,6 +155,7 @@ lines.on('line', line => {
   const worker = await startCodexWorker({
     cwd: root, port: 3123, gateway: { provider, name: "Fixture", envKey: "LOCAL_GATEWAY_KEY" },
     configFile, descriptorFile, executable, awExecutable: executable, input, output, attachTimeoutMs: 100,
+    modelCatalogFile: root + "/models.json",
   });
   t.after(() => worker.close());
   const replies = frames(output);
@@ -167,6 +178,7 @@ lines.on('line', line => {
   const limited = (await replies.next()).value;
   assert.equal(limited.id, 228);
   assert.equal(limited.error.message, "Outside AW fixed-thread contract");
+  await writeFile(root + "/release", "");
   for (let i = 0; i < 128; i++) assert.ok((await replies.next()).value.error);
   const descendant = Number(await readFile(root + "/descendant", "utf8"));
   await worker.close();
@@ -220,6 +232,25 @@ test("native approval requires the same gateway item, checked cwd and one PreToo
   assert.deepEqual(events, ["PreToolUse", "RequestApproval"]);
 });
 
+test("interactive tool selection preserves native identity checks for shadow and unrelated calls", async () => {
+  const { approvalGate } = await import("../src/codex-worker-approval.mjs");
+  const calls = [];
+  const hook = { event: "tool.before", step_tools: ["apply_patch"], shadow: { step_tools: ["native:codex:Bash"] } };
+  const task = {
+    routes: { events: { "tool.before": {} }, hooks: [hook] },
+    async invokeSemantic(route) { calls.push(route); return { code: 2 }; },
+  };
+  const thread = { turnId: "turn", active: true, admission: { task }, calls: new Map(), abort: new AbortController() };
+  const gate = approvalGate(new Map([["thread", thread]]), "/workspace");
+  const item = { type: "function_call", name: "exec_command", arguments: '{"cmd":"pwd"}' };
+  await gate.gateToolCall("thread", "turn", { ...item, call_id: "shadow" });
+  delete hook.shadow;
+  await gate.gateToolCall("thread", "turn", { ...item, call_id: "unrelated" });
+  assert.deepEqual(calls, [hook]);
+  await assert.rejects(gate.preTool({ hook_event_name: "PreToolUse", session_id: "thread", turn_id: "turn",
+    tool_use_id: "unrelated", tool_name: "Bash", tool_input: { command: "ls" }, cwd: "/workspace" }));
+});
+
 test("an early gateway item waits for the worker turn and retains its original input", async () => {
   const { approvalGate } = await import("../src/codex-worker-approval.mjs");
   const task = {
@@ -246,16 +277,19 @@ test("an early gateway item waits for the worker turn and retains its original i
   assert.equal(thread.calls.has("next"), false);
 });
 
-test("inexact shadow observations record a gap without extending enforcement", async t => {
-  const { checkInexactResult } = await import("../src/codex-worker.mjs");
+test("unrepresentable tool events preserve observation gaps, selected checks and approvals", async t => {
+  const { checkUnrepresentableTool } = await import("../src/codex-worker.mjs");
   const log = t.mock.method(process.stderr, "write", () => true);
   const shadow = { event_tools: ["*"], step_tools: ["native:codex:read"], only: false };
   const hooks = [{ step_tools: ["write"], shadow }];
-  checkInexactResult(hooks, "other");
+  checkUnrepresentableTool(hooks, "other");
   assert.equal(log.mock.callCount(), 0);
-  checkInexactResult(hooks, "read");
-  checkInexactResult([{ shadow: { ...shadow, only: true } }], "read");
+  checkUnrepresentableTool(hooks, "read");
+  checkUnrepresentableTool([{ shadow: { ...shadow, only: true } }], "read");
   assert.equal(log.mock.callCount(), 2);
   assert.match(log.mock.calls[0].arguments[0], /shadow evaluation skipped/);
-  assert.throws(() => checkInexactResult(hooks, "write"), /Unrepresentable/);
+  checkUnrepresentableTool([{ step: "$aw.observe" }], "read");
+  assert.match(log.mock.calls[2].arguments[0], /observation skipped/);
+  assert.throws(() => checkUnrepresentableTool(hooks, "write"), /Unrepresentable/);
+  assert.throws(() => checkUnrepresentableTool([], "read", true), /Unrepresentable/);
 });
