@@ -12,13 +12,16 @@
 //!
 //! **Production (recommended): `--trusted-writer-exe <PATH>`**
 //!
-//! Matches the FUSE caller's executable via `/proc/<tgid>/exe`
-//! readlink. The configured path is canonicalized at startup and its
-//! on-disk file identity `(dev, ino)` is pinned. Each request
-//! compares the resolved exe path and file identity against the
-//! pinned values, plus starttime for PID reuse defense. This is
-//! resistant to `prctl(PR_SET_NAME)` spoofing and same-basename
-//! binary substitution.
+//! Matches the FUSE caller's executable via `/proc/<tgid>/exe`.
+//! The configured path is canonicalized at startup and its on-disk
+//! file identity `(dev, ino)` is pinned. Each request compares the
+//! resolved exe path and the running image's `(dev, ino)` — obtained
+//! by statting `/proc/<tgid>/exe` directly rather than the resolved
+//! path string, to prevent mount-namespace bind-mount spoofing and
+//! path-replacement TOCTOU — against the pinned values, plus
+//! starttime bracketing for PID reuse defense. This is resistant to
+//! `prctl(PR_SET_NAME)` spoofing and same-basename binary
+//! substitution.
 //!
 //! **Compatibility (deprecated): `--trusted-writer <NAME>`**
 //!
@@ -287,28 +290,59 @@ impl LinuxProcCommResolver {
     }
 }
 
+/// Resolve executable display path and running-image `(dev, ino)` directly
+/// from a `/proc/<tgid>/exe`-shaped symlink.
+///
+/// The display path comes from `read_link`, while the file identity comes from
+/// statting `exe_link` itself (following the kernel procfs magic link directly
+/// to the running executable's inode) rather than statting the resolved path
+/// string in SkillFS's own mount namespace. Statting the path string allows an
+/// unprivileged caller in a private mount namespace (`unshare -Ur -m`) to
+/// bind-mount an attacker binary over the configured trusted executable path
+/// and trick SkillFS into statting the host's legitimate binary instead of the
+/// running image, and also opens a TOCTOU race against path replacement.
+#[cfg(target_os = "linux")]
+fn resolve_exe_from_link(exe_link: &Path) -> Option<(PathBuf, FileId)> {
+    use std::os::unix::fs::MetadataExt;
+
+    let exe_path = std::fs::read_link(exe_link).ok()?;
+    // Follow the procfs symlink directly to the running executable inode,
+    // never the resolved path string in our own mount namespace.
+    let meta = std::fs::metadata(exe_link).ok()?;
+    Some((
+        exe_path,
+        FileId {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        },
+    ))
+}
+
 impl ProcessIdentityResolver for LinuxProcCommResolver {
     #[cfg(target_os = "linux")]
     fn resolve_identity(&self, pid: u32) -> Option<ProcessIdentity> {
-        use std::os::unix::fs::MetadataExt;
         let tgid = read_tgid_from_status(&Self::status_path(pid))?;
+        let stat_path = Self::stat_path(tgid);
+        let starttime_before = read_starttime_from_stat(&stat_path);
         // comm is log-only in exe mode, and in comm mode an empty string
         // can never equal a configured name. A raw-byte comm (non-UTF-8
         // executable name, or a UTF-8 name the kernel truncated to 15
         // bytes mid-character) must not fail the whole identity lookup.
         let comm = read_comm_file(&Self::comm_path(tgid)).unwrap_or_default();
-        let starttime = read_starttime_from_stat(&Self::stat_path(tgid));
-        let exe_path = std::fs::read_link(Self::exe_symlink_path(tgid)).ok();
-        let exe_file_id = exe_path.as_ref().and_then(|p| {
-            let meta = std::fs::metadata(p).ok()?;
-            Some(FileId {
-                dev: meta.dev(),
-                ino: meta.ino(),
-            })
-        });
+        let (exe_path, exe_file_id) = match resolve_exe_from_link(&Self::exe_symlink_path(tgid)) {
+            Some((path, file_id)) => (Some(path), Some(file_id)),
+            None => (None, None),
+        };
+        let starttime_after = read_starttime_from_stat(&stat_path);
+        // Bracket `/proc/<tgid>/exe` collection with starttime reads so a PID
+        // reused mid-lookup fails closed instead of mixing attributes across
+        // two different processes.
+        if starttime_before != starttime_after {
+            return None;
+        }
         Some(ProcessIdentity {
             comm,
-            starttime,
+            starttime: starttime_before,
             exe_path,
             exe_file_id,
         })
@@ -1226,5 +1260,389 @@ PPid:\t1
 
         child.kill().ok();
         child.wait().ok();
+    }
+
+    /// Statting the symlink directly (instead of the path string returned by
+    /// `read_link`) follows the symlink's actual target inode. A relative
+    /// symlink whose target only exists next to the link — not relative to the
+    /// caller's working directory — proves `resolve_exe_from_link` stats
+    /// `exe_link` itself rather than re-resolving the raw readlink string.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resolve_exe_from_link_stats_symlink_not_resolved_path_string() {
+        use std::os::unix::fs::{MetadataExt, symlink};
+
+        let dir = tempfile::tempdir().unwrap();
+        let target_name = "skillfs_trusted_writer_rel_target_bin";
+        let real_target = dir.path().join(target_name);
+        std::fs::write(&real_target, b"real-image").unwrap();
+        let real_meta = std::fs::metadata(&real_target).unwrap();
+
+        let link = dir.path().join("exe");
+        symlink(target_name, &link).unwrap();
+
+        let (resolved_path, file_id) =
+            resolve_exe_from_link(&link).expect("statting exe_link directly must succeed");
+        assert_eq!(resolved_path, PathBuf::from(target_name));
+        assert_eq!(
+            file_id,
+            FileId {
+                dev: real_meta.dev(),
+                ino: real_meta.ino(),
+            }
+        );
+    }
+
+    /// Retries `op` transiently on `ETXTBSY` up to `timeout` while returning
+    /// any other error immediately without sleeping.
+    #[cfg(target_os = "linux")]
+    fn retry_on_etxtbsy<T, F>(timeout: std::time::Duration, mut op: F) -> std::io::Result<T>
+    where
+        F: FnMut() -> std::io::Result<T>,
+    {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match op() {
+                Ok(val) => return Ok(val),
+                Err(err)
+                    if err.raw_os_error() == Some(libc::ETXTBSY)
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    /// Spawns `command`, retrying transiently on `ETXTBSY` up to `timeout`
+    /// while failing immediately on any other error. Parallel test threads
+    /// calling `Command::spawn` can briefly inherit the writable fd opened by
+    /// `std::fs::copy`, causing `execve` to return `ETXTBSY` until that fork
+    /// execs or closes the descriptor.
+    #[cfg(target_os = "linux")]
+    fn spawn_with_etxtbsy_retry(
+        command: &mut std::process::Command,
+        timeout: std::time::Duration,
+    ) -> std::io::Result<std::process::Child> {
+        retry_on_etxtbsy(timeout, || command.spawn())
+    }
+
+    /// Deterministic unit test for `retry_on_etxtbsy`: transient `ETXTBSY`
+    /// recovers, persistent `ETXTBSY` stops at the bounded timeout, and any
+    /// other error fails immediately on the first attempt.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn retry_on_etxtbsy_retries_bounded_and_fails_fast_on_other_errors() {
+        use std::time::{Duration, Instant};
+
+        // Transient ETXTBSY recovers within budget.
+        let mut attempts = 0usize;
+        let val = retry_on_etxtbsy(Duration::from_secs(2), || {
+            attempts += 1;
+            if attempts < 3 {
+                Err(std::io::Error::from_raw_os_error(libc::ETXTBSY))
+            } else {
+                Ok(42usize)
+            }
+        })
+        .expect("transient ETXTBSY must recover");
+        assert_eq!(val, 42);
+        assert_eq!(attempts, 3);
+
+        // Persistent ETXTBSY fails with ETXTBSY once the bounded timeout expires.
+        let mut busy_attempts = 0usize;
+        let busy_err = retry_on_etxtbsy(Duration::from_millis(35), || {
+            busy_attempts += 1;
+            Err::<(), _>(std::io::Error::from_raw_os_error(libc::ETXTBSY))
+        })
+        .expect_err("persistent ETXTBSY must time out");
+        assert_eq!(busy_err.raw_os_error(), Some(libc::ETXTBSY));
+        assert!(busy_attempts >= 2);
+
+        // Non-ETXTBSY errors fail immediately without sleeping or retrying.
+        let mut other_attempts = 0usize;
+        let start = Instant::now();
+        let other_err = retry_on_etxtbsy(Duration::from_secs(2), || {
+            other_attempts += 1;
+            Err::<(), _>(std::io::Error::from_raw_os_error(libc::ENOENT))
+        })
+        .expect_err("non-ETXTBSY error must fail immediately");
+        assert_eq!(other_err.raw_os_error(), Some(libc::ENOENT));
+        assert_eq!(other_attempts, 1);
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "non-ETXTBSY error should not sleep for retry budget: {:?}",
+            start.elapsed()
+        );
+    }
+
+    /// Regression test for `spawn_with_etxtbsy_retry`: briefly holds and
+    /// releases a real writable fd on a copied binary, confirming bounded retry
+    /// recovers to run the `/proc/<tgid>/exe` inode assertion and that
+    /// non-`ETXTBSY` spawn errors still fail immediately.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn spawn_with_etxtbsy_retry_recovers_after_writable_fd_release() {
+        use std::os::unix::fs::MetadataExt;
+        use std::process::Stdio;
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin_path = dir.path().join("busy-writer-bin");
+        std::fs::copy("/bin/sleep", &bin_path).expect("copy sleep");
+        let bin_canon = std::fs::canonicalize(&bin_path).unwrap();
+        let meta = std::fs::metadata(&bin_canon).unwrap();
+        let expected_fid = FileId {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        };
+
+        // Hold a writable descriptor open to deterministically induce ETXTBSY.
+        let writer = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&bin_path)
+            .expect("open writable fd");
+
+        // Confirm the kernel returns ETXTBSY while the writable fd is open
+        // (all native Linux kernels do; WSL1 syscall translation omits it).
+        let mut busy_cmd = std::process::Command::new(&bin_path);
+        busy_cmd.arg("30").stdout(Stdio::null());
+        match spawn_with_etxtbsy_retry(&mut busy_cmd, Duration::from_millis(30)) {
+            Err(busy_err) => assert_eq!(busy_err.raw_os_error(), Some(libc::ETXTBSY)),
+            Ok(mut probe_child) => {
+                probe_child.kill().ok();
+                probe_child.wait().ok();
+                let wsl1 = std::fs::read_to_string("/proc/version")
+                    .is_ok_and(|v| v.contains("Microsoft") && !v.contains("WSL2"));
+                assert!(
+                    wsl1,
+                    "persistently writable binary must fail with ETXTBSY on Linux"
+                );
+            }
+        }
+
+        // Non-ETXTBSY errors must fail immediately without waiting for timeout.
+        let missing = dir.path().join("does-not-exist");
+        let mut missing_cmd = std::process::Command::new(&missing);
+        let start = Instant::now();
+        let missing_err = spawn_with_etxtbsy_retry(&mut missing_cmd, Duration::from_secs(2))
+            .expect_err("missing executable must fail immediately");
+        assert_eq!(missing_err.kind(), std::io::ErrorKind::NotFound);
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "non-ETXTBSY error should not sleep for retry budget: {:?}",
+            start.elapsed()
+        );
+
+        // Release the writable fd shortly after spawn starts; retry must recover.
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            drop(writer);
+        });
+
+        let mut cmd = std::process::Command::new(&bin_path);
+        cmd.arg("30").stdout(Stdio::null());
+        let mut child = spawn_with_etxtbsy_retry(&mut cmd, Duration::from_secs(2))
+            .expect("spawn must succeed after transient writable fd closes");
+        releaser.join().expect("releaser thread panicked");
+
+        let pid = child.id();
+        let exe_link = LinuxProcCommResolver::exe_symlink_path(pid);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if std::fs::read_link(&exe_link).ok().as_deref() == Some(bin_canon.as_path()) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "child never exec'ed");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        let resolver = LinuxProcCommResolver::new();
+        let identity = resolver.resolve_identity(pid);
+        child.kill().ok();
+        child.wait().ok();
+
+        let identity = identity.expect("running process identity must resolve");
+        assert_eq!(identity.exe_file_id, Some(expected_fid));
+    }
+
+    /// Replacing the on-disk binary after a process starts must not trick the
+    /// resolver into reporting the newly placed file's `(dev, ino)`: statting
+    /// `/proc/<tgid>/exe` directly follows the kernel's link to the actually
+    /// running image inode.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_resolver_reports_running_image_inode_after_path_replacement() {
+        use std::os::unix::fs::MetadataExt;
+        use std::process::Stdio;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin_path = dir.path().join("writer-bin");
+        let replacement_path = dir.path().join("replacement-bin");
+        std::fs::copy("/bin/sleep", &bin_path).expect("copy sleep");
+        std::fs::copy("/bin/sleep", &replacement_path).expect("copy replacement");
+
+        let running_meta = std::fs::metadata(&bin_path).unwrap();
+        let running_fid = FileId {
+            dev: running_meta.dev(),
+            ino: running_meta.ino(),
+        };
+        let replacement_meta = std::fs::metadata(&replacement_path).unwrap();
+        let replacement_fid = FileId {
+            dev: replacement_meta.dev(),
+            ino: replacement_meta.ino(),
+        };
+        assert_ne!(running_fid, replacement_fid);
+
+        let mut cmd = std::process::Command::new(&bin_path);
+        cmd.arg("30").stdout(Stdio::null());
+        let mut child = spawn_with_etxtbsy_retry(&mut cmd, std::time::Duration::from_secs(2))
+            .expect("spawn child");
+        let pid = child.id();
+
+        // Wait until the kernel has exec'ed `bin_path` before replacing it.
+        let exe_link = LinuxProcCommResolver::exe_symlink_path(pid);
+        let bin_canon = std::fs::canonicalize(&bin_path).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if std::fs::read_link(&exe_link).ok().as_deref() == Some(bin_canon.as_path()) {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "child never exec'ed");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        // Atomically swap a different inode onto the same path.
+        std::fs::rename(&replacement_path, &bin_path).expect("replace binary");
+
+        let resolver = LinuxProcCommResolver::new();
+        let identity = resolver.resolve_identity(pid);
+        child.kill().ok();
+        child.wait().ok();
+
+        let identity = identity.expect("running process identity must still resolve");
+        assert_eq!(
+            identity.exe_file_id,
+            Some(running_fid),
+            "resolver must stat /proc/<tgid>/exe (running inode), not the replaced path"
+        );
+        assert_ne!(identity.exe_file_id, Some(replacement_fid));
+
+        // Pinning the gate to the replacement binary must reject the running
+        // process started from the original inode.
+        let cfg = TrustedWriterConfig::with_executable(bin_canon, replacement_fid);
+        let decision = evaluate_exe_identity(&cfg, pid, &identity);
+        assert!(
+            !decision.is_allowed(),
+            "running image with old inode must be rejected when replacement is pinned: {decision:?}"
+        );
+    }
+
+    /// End-to-end mount-namespace bind-mount bypass regression: an
+    /// unprivileged child creates a user + mount namespace, bind-mounts an
+    /// attacker binary over the pinned trusted binary's canonical path, and
+    /// execs it. In the host namespace `readlink(/proc/<pid>/exe)` still
+    /// reports the trusted path string, but statting `/proc/<pid>/exe`
+    /// directly observes the attacker binary's `(dev, ino)` and denies the
+    /// request with `DeniedExecutableFileIdMismatch`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_resolver_rejects_unshare_mount_namespace_bind_mount_spoof() {
+        use std::os::unix::fs::MetadataExt;
+        use std::process::Stdio;
+
+        // Probe whether unprivileged user+mount namespaces are permitted in
+        // this environment (some containers/AppArmor profiles/WSL1 disable it).
+        let probe = std::process::Command::new("unshare")
+            .args(["-Ur", "-m", "true"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if !matches!(probe, Ok(status) if status.success()) {
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let trusted_bin = dir.path().join("trusted-ledger");
+        let attacker_bin = dir.path().join("attacker-bin");
+        std::fs::copy("/bin/sleep", &trusted_bin).expect("copy trusted");
+        std::fs::copy("/bin/sleep", &attacker_bin).expect("copy attacker");
+        let trusted_canon = std::fs::canonicalize(&trusted_bin).unwrap();
+        let trusted_meta = std::fs::metadata(&trusted_canon).unwrap();
+        let trusted_fid = FileId {
+            dev: trusted_meta.dev(),
+            ino: trusted_meta.ino(),
+        };
+        let attacker_meta = std::fs::metadata(&attacker_bin).unwrap();
+        let attacker_fid = FileId {
+            dev: attacker_meta.dev(),
+            ino: attacker_meta.ino(),
+        };
+        assert_ne!(trusted_fid, attacker_fid);
+
+        let ready_file = dir.path().join("ready.pid");
+        let mut child = std::process::Command::new("unshare")
+            .args([
+                "-Ur",
+                "-m",
+                "sh",
+                "-c",
+                "set -e; mount --bind \"$1\" \"$2\"; echo $$ > \"$3\"; i=0; while [ $i -lt 50 ]; do \"$2\" 0 2>/dev/null && break; i=$((i+1)); sleep 0.01; done; exec \"$2\" 30",
+                "sh",
+                attacker_bin.to_str().unwrap(),
+                trusted_canon.to_str().unwrap(),
+                ready_file.to_str().unwrap(),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn unshare child");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let pid = loop {
+            if let Ok(text) = std::fs::read_to_string(&ready_file) {
+                if let Ok(p) = text.trim().parse::<u32>() {
+                    let exe_link = LinuxProcCommResolver::exe_symlink_path(p);
+                    if std::fs::read_link(&exe_link).ok().as_deref()
+                        == Some(trusted_canon.as_path())
+                    {
+                        break p;
+                    }
+                }
+            }
+            if child.try_wait().ok().flatten().is_some() {
+                // Mount bind inside userns failed (e.g. restricted mount policy).
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "unshare child never exec'ed bind-mounted binary"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+
+        let resolver = LinuxProcCommResolver::new();
+        let identity = resolver.resolve_identity(pid);
+        let cfg = TrustedWriterConfig::with_executable(trusted_canon.clone(), trusted_fid);
+        let decision = evaluate_trusted_writer(&cfg, pid, &resolver);
+
+        child.kill().ok();
+        child.wait().ok();
+
+        let identity = identity.expect("host must resolve unshare child identity");
+        assert_eq!(identity.exe_path.as_deref(), Some(trusted_canon.as_path()));
+        assert_eq!(
+            identity.exe_file_id,
+            Some(attacker_fid),
+            "must observe attacker inode via /proc/<pid>/exe, not host trusted inode"
+        );
+        assert_eq!(
+            decision,
+            TrustedWriterDecision::DeniedExecutableFileIdMismatch {
+                expected: trusted_fid,
+                actual: attacker_fid,
+            }
+        );
     }
 }
