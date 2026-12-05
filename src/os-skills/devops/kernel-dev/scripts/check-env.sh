@@ -73,9 +73,12 @@ echo ""
 echo "Kernel Build Directory:"
 BUILD_DIR="/lib/modules/$KERNEL_VER/build"
 BUILD_DIR_MISSING=false
-if [ -L "$BUILD_DIR" ] || [ -d "$BUILD_DIR" ]; then
+if [ -d "$BUILD_DIR" ]; then
     REAL_PATH=$(readlink -f "$BUILD_DIR" 2>/dev/null || echo "$BUILD_DIR")
     echo -e "  ${GREEN}✓${NC} $BUILD_DIR -> $REAL_PATH"
+elif [ -L "$BUILD_DIR" ]; then
+    echo -e "  ${RED}✗${NC} $BUILD_DIR (broken symlink)"
+    BUILD_DIR_MISSING=true
 else
     echo -e "  ${RED}✗${NC} $BUILD_DIR (not found)"
     # The directory is not a package: it is what installing the kernel-devel
