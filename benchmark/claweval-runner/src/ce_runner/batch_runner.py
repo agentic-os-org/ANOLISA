@@ -766,7 +766,7 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
         task_results[tid]["trials"].append(entry["trial"])
 
     total_wall_time = 0.0
-    n_pass_at_1 = 0
+    tasks_with_pass = 0
     n_pass_hat_1 = 0
     n_errored = 0
     score_sum = 0.0
@@ -794,7 +794,7 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
             finished_tasks += 1
 
         if c > 0:
-            n_pass_at_1 += 1
+            tasks_with_pass += 1
         if c == n and n > 0:
             n_pass_hat_1 += 1
 
@@ -808,6 +808,13 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
 
     avg_score_final = score_sum / finished_tasks if finished_tasks > 0 else 0.0
 
+    # Average per-task single-draw estimates, giving each task equal weight.
+    mean_pass_at_1 = (
+        sum(task["pass_at_1"] for task in task_results.values()) / len(task_results)
+        if task_results
+        else None
+    )
+
     # ── Print summary ────────────────────────────────────────────────────
     log("=" * 60)
     log(f"BATCH COMPLETE -- {len(task_results)} tasks, {parallel} workers, {n_chunks} chunks")
@@ -815,7 +822,10 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
     log("")
     log(f"  Avg score: {avg_score_final:.3f}")
     log(f"  pass^{trials}: {n_pass_hat_1}/{len(task_results)}")
-    log(f"  pass@1: {n_pass_at_1}/{len(task_results)}")
+    if trials > 1:
+        estimate = f"{mean_pass_at_1:.1%}" if mean_pass_at_1 is not None else "N/A"
+        log(f"  pass@1: {estimate}")
+    log(f"  pass@{trials}: {tasks_with_pass}/{len(task_results)}")
     log(f"  Errored: {n_errored}/{len(task_results)}")
     log(f"  Total time: wall={total_wall_time:.2f}s")
     log("")
@@ -875,17 +885,22 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
     # ── Write batch_summary.json ─────────────────────────────────────────
     summary_file = os.path.join(trace_dir, "batch_summary.json")
     with open(summary_file, "w") as f:
-        json.dump({
-            "tasks": len(task_results),
-            "trials_per_task": trials,
-            "chunk_size": chunk_size,
-            "n_chunks": n_chunks,
-            f"pass_hat_{trials}": n_pass_hat_1,
-            f"pass_at_{trials}": n_pass_at_1,
-            "errored": n_errored,
-            "avg_score": round(avg_score_final, 4),
-            "total_wall_time_s": round(total_wall_time, 2),
-        }, f, indent=2)
+        json.dump(
+            {
+                "tasks": len(task_results),
+                "trials_per_task": trials,
+                "chunk_size": chunk_size,
+                "n_chunks": n_chunks,
+                f"pass_hat_{trials}": n_pass_hat_1,
+                f"pass_at_{trials}": tasks_with_pass,
+                "mean_pass_at_1": mean_pass_at_1,
+                "errored": n_errored,
+                "avg_score": round(avg_score_final, 4),
+                "total_wall_time_s": round(total_wall_time, 2),
+            },
+            f,
+            indent=2,
+        )
 
     log(f"Results: {results_file}")
 

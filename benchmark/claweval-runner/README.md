@@ -131,6 +131,12 @@ claw-eval/traces/openclaw_<YY-MM-DD-HH-MM>-<unique-suffix>/
 └── batch_summary.json     # Aggregate summary
 ```
 
+For repeated trials, the batch summary records `mean_pass_at_1` as the mean
+single-attempt pass probability across tasks. The existing `pass_at_N` field
+counts tasks with at least one passing trial among N attempts. For example, if
+two tasks pass one and two of their two trials, respectively, the single-attempt
+estimate is 75% while both tasks pass at least once.
+
 When regrading with `python -m ce_runner.grader_runner --trace TRACE --task-yaml TASK`,
 the task YAML must match the `task_id` in the trace header. A mismatch reports
 both IDs and preserves the trace. If a regrade fails without replacing the trace,
