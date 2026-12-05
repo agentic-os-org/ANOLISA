@@ -49,7 +49,7 @@ from pathlib import Path
 
 try:
     import yaml
-    from report_evidence import load_grading_result, load_task_info
+    from report_evidence import index_report_tasks, load_grading_result, load_task_info
 except ImportError:
     print("Error: pyyaml is required. Install with: pip install pyyaml", file=sys.stderr)
     sys.exit(1)
@@ -294,11 +294,13 @@ Do NOT include any other text or explanation. Only output the JSON."""
         return {"category": "other", "key_reason_zh": f"LLM error: {str(e)[:100]}"}
 
 
-def process_one_trace(trace_path: str, settings: dict) -> tuple:
+def process_one_trace(trace_path: str, settings: dict, task_info_by_id: dict | None = None) -> tuple:
     """Process a single trace file and return (filename, report)."""
     trace_filename = os.path.basename(trace_path)
     task_id = resolve_task_id(trace_filename)
-    task_info = load_task_info(task_id, settings["tasks_dir"])
+    if task_info_by_id is None:
+        task_info_by_id = index_report_tasks(settings["tasks_dir"], {task_id})
+    task_info = load_task_info(task_id, settings["tasks_dir"], selected=task_info_by_id)
     grading, trace_end = load_grading_result(trace_path)
 
     scores = grading.get("scores", {}) if grading else {}
@@ -386,8 +388,9 @@ def main():
     llm_ok = 0
     llm_err = 0
 
+    task_info_by_id = index_report_tasks(settings["tasks_dir"], {resolve_task_id(os.path.basename(p)) for p in trace_files})
     for i, trace_path in enumerate(trace_files, 1):
-        trace_filename, report = process_one_trace(trace_path, settings)
+        trace_filename, report = process_one_trace(trace_path, settings, task_info_by_id)
 
         if report["status"] == "succ":
             succ_count += 1
