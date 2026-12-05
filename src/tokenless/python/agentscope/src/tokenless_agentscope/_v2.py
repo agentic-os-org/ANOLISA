@@ -6,7 +6,7 @@ import hashlib
 import json
 import logging
 import os
-from collections.abc import AsyncGenerator, Callable, Mapping
+from collections.abc import AsyncGenerator, Callable, Iterable, Mapping, MutableMapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, ClassVar
@@ -47,22 +47,66 @@ _STATE_KEY = "anolisa_tokenless"
 
 
 _DEFAULT_AGENT_ID = "unknown"
+_NO_SESSION_STATE_ERROR = "Tokenless has no marker state for this session."
+_LOGGED_STATE_WARNINGS: set[str] = set()
 
 
-def _marker_state(state: Any, session_markers: dict[str, frozenset[str]]) -> frozenset[str]:
+def _warn_state_once(key: str, message: str, *args: Any) -> None:
+    if key in _LOGGED_STATE_WARNINGS:
+        logger.debug(message, *args)
+        return
+    _LOGGED_STATE_WARNINGS.add(key)
+    logger.warning(message, *args)
+
+
+def _session_id_from_state(state: Any) -> str:
+    session_id = getattr(state, "session_id", None)
+    return session_id if isinstance(session_id, str) and session_id else ""
+
+
+def _marker_state(
+    state: Any,
+    session_markers: dict[str, frozenset[str]],
+    *,
+    session_id: str | None = None,
+) -> frozenset[str]:
+    sid = _session_id_from_state(state) if session_id is None else session_id
     middle_context = getattr(state, "middle_context", None)
     if isinstance(middle_context, Mapping):
         entry = middle_context.get(_STATE_KEY)
-        if not isinstance(entry, Mapping):
-            return frozenset()
-        values = entry.get("visible_markers")
-        if not isinstance(values, (list, tuple, set, frozenset)):
-            return frozenset()
-        return frozenset(item for item in values if isinstance(item, str))
-    return session_markers.get(state.session_id, frozenset())
+        if isinstance(entry, Mapping) and "visible_markers" in entry:
+            values = entry["visible_markers"]
+            if isinstance(values, Iterable) and not isinstance(values, (str, bytes, bytearray)):
+                markers: list[str] = []
+                dropped = False
+                for item in values:
+                    if isinstance(item, str):
+                        markers.append(item)
+                    else:
+                        dropped = True
+                if dropped:
+                    _warn_state_once(
+                        "non_str_visible_markers",
+                        "tokenless: ignored non-string entries in middle_context visible_markers",
+                    )
+                return frozenset(markers)
+            _warn_state_once(
+                "invalid_visible_markers",
+                "tokenless: ignoring malformed visible_markers (%s); falling back to session state",
+                type(values).__name__,
+            )
+    if sid and sid in session_markers:
+        return session_markers[sid]
+    return frozenset()
 
 
-def _agent_state(state: Any, session_agents: dict[str, str]) -> str:
+def _agent_state(
+    state: Any,
+    session_agents: dict[str, str],
+    *,
+    session_id: str | None = None,
+) -> str:
+    sid = _session_id_from_state(state) if session_id is None else session_id
     middle_context = getattr(state, "middle_context", None)
     if isinstance(middle_context, Mapping):
         entry = middle_context.get(_STATE_KEY)
@@ -70,9 +114,15 @@ def _agent_state(state: Any, session_agents: dict[str, str]) -> str:
             agent_id = entry.get("agent_id")
             if isinstance(agent_id, str) and agent_id:
                 return agent_id
-    fallback = session_agents.get(getattr(state, "session_id", ""))
+    fallback = session_agents.get(sid) if sid else None
     if isinstance(fallback, str) and fallback:
         return fallback
+    _warn_state_once(
+        "default_agent_id",
+        "tokenless: missing agent_id in state for session %r; falling back to %r",
+        sid,
+        _DEFAULT_AGENT_ID,
+    )
     return _DEFAULT_AGENT_ID
 
 
@@ -84,14 +134,22 @@ def _set_marker_state(
     session_agents: dict[str, str],
 ) -> None:
     middle_context = getattr(state, "middle_context", None)
-    if middle_context is not None:
+    if isinstance(middle_context, MutableMapping):
         middle_context[_STATE_KEY] = {
             "visible_markers": sorted(markers),
             "agent_id": agent_id,
         }
-    else:
-        session_markers[state.session_id] = markers
-        session_agents[state.session_id] = agent_id
+        return
+    if middle_context is not None:
+        _warn_state_once(
+            "non_mutable_middle_context",
+            "tokenless: middle_context (%s) is not mutable; storing marker state in session cache",
+            type(middle_context).__name__,
+        )
+    sid = _session_id_from_state(state)
+    if sid:
+        session_markers[sid] = markers
+        session_agents[sid] = agent_id
 
 
 class _RetrieveToolMixin:
@@ -132,18 +190,43 @@ class _RetrieveToolMixin:
         )
 
     async def _retrieve(self, hash_or_marker: str, state: Any) -> ToolChunk:
-        attribution = Attribution(_agent_state(state, self._session_agents), state.session_id)
+        session_id = _session_id_from_state(state)
+        if not session_id:
+            _warn_state_once(
+                "missing_session_id",
+                "tokenless: retrieve called without a non-empty session_id",
+            )
+            return ToolChunk(
+                content=[TextBlock(text=_NO_SESSION_STATE_ERROR)],
+                state=ToolResultState.ERROR,
+            )
         try:
+            attribution = Attribution(
+                _agent_state(state, self._session_agents, session_id=session_id),
+                session_id,
+            )
+            visible_markers = _marker_state(
+                state, self._session_markers, session_id=session_id
+            )
             response = await self._sdk.retrieve(
                 RetrieveRequest(
                     hash_or_marker,
-                    _marker_state(state, self._session_markers),
+                    visible_markers,
                     attribution,
                 )
             )
         except TokenlessError as error:
             return ToolChunk(
                 content=[TextBlock(text=str(error))],
+                state=ToolResultState.ERROR,
+            )
+        except Exception as error:
+            logger.exception(
+                "tokenless: retrieve failed unexpectedly for session %r",
+                session_id,
+            )
+            return ToolChunk(
+                content=[TextBlock(text=f"Tokenless retrieve failed: {error}")],
                 state=ToolResultState.ERROR,
             )
         return ToolChunk(content=[TextBlock(text=response.payload)])

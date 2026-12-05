@@ -634,6 +634,109 @@ class MiddlewareTest(unittest.IsolatedAsyncioTestCase):
         result = await self.middleware.retrieve_tool.call(marker, state)
         self.assertEqual(result.content[0].text, "restored")
 
+    async def test_retrieve_returns_error_chunk_when_session_id_missing_or_empty(
+        self,
+    ) -> None:
+        marker = "0123456789abcdef01234567"
+        called = []
+
+        async def retrieve(request):
+            called.append(request)
+            return core.RetrieveResponse(hash=marker, payload="unexpected")
+
+        self.middleware.sdk.retrieve = retrieve
+
+        class _NoSessionState:
+            middle_context = {}
+
+        for label, state in (
+            ("empty_session_id", _State("", middle_context={})),
+            ("missing_session_id", _NoSessionState()),
+            ("non_str_session_id", _State(123, middle_context={})),
+        ):
+            with self.subTest(case=label):
+                result = await self.middleware.retrieve_tool.call(marker, state)
+                self.assertEqual(result.state, _ResultState.ERROR)
+                self.assertIn("no marker state", result.content[0].text.lower())
+        self.assertEqual(called, [])
+
+    async def test_retrieve_falls_back_to_session_markers_and_keeps_empty_entry_authoritative(
+        self,
+    ) -> None:
+        marker = "0123456789abcdef01234567"
+        self.middleware._session_markers["session-fallback"] = frozenset({marker})
+        self.middleware._session_agents["session-fallback"] = "agent-9"
+
+        # Empty middle_context without anolisa_tokenless key falls back symmetrically
+        state_missing_entry = _State("session-fallback", middle_context={})
+        seen = []
+
+        async def retrieve(request):
+            seen.append(request)
+            return core.RetrieveResponse(hash=marker, payload="restored")
+
+        self.middleware.sdk.retrieve = retrieve
+        res1 = await self.middleware.retrieve_tool.call(marker, state_missing_entry)
+        self.assertEqual(res1.content[0].text, "restored")
+        self.assertEqual(seen[-1].visible_markers, frozenset({marker}))
+        self.assertEqual(seen[-1].attribution.agent_id, "agent-9")
+
+        # Authoritative empty visible_markers=[] must NOT fall back to stale session_markers
+        state_empty_markers = _State(
+            "session-fallback",
+            middle_context={"anolisa_tokenless": {"visible_markers": [], "agent_id": "agent-9"}},
+        )
+        await self.middleware.retrieve_tool.call(marker, state_empty_markers)
+        self.assertEqual(seen[-1].visible_markers, frozenset())
+
+    async def test_retrieve_catches_unexpected_runtime_exception(self) -> None:
+        async def retrieve(_request):
+            raise RuntimeError("boom")
+
+        self.middleware.sdk.retrieve = retrieve
+        with self.assertLogs("tokenless_agentscope._v2", level="ERROR") as logs:
+            result = await self.middleware.retrieve_tool.call(
+                "0123456789abcdef01234567",
+                _State("session-err", middle_context={}),
+            )
+        self.assertTrue(any("retrieve failed unexpectedly" in line for line in logs.output))
+        self.assertEqual(result.state, _ResultState.ERROR)
+        self.assertIn("boom", result.content[0].text)
+
+    def test_state_helpers_handle_iterables_strings_and_non_mutable_middle_context(
+        self,
+    ) -> None:
+        from types import MappingProxyType
+        from tokenless_agentscope import _v2
+
+        marker = "0123456789abcdef01234567"
+        cases = (
+            ("string_not_split", {"visible_markers": marker}, frozenset()),
+            ("bytes_not_split", {"visible_markers": marker.encode()}, frozenset()),
+            ("mixed_types_filtered", {"visible_markers": [1, marker, None]}, frozenset({marker})),
+            ("dict_keys_iterable", {"visible_markers": {marker: True}.keys()}, frozenset({marker})),
+            ("generator_iterable", {"visible_markers": (m for m in [marker])}, frozenset({marker})),
+        )
+        for label, entry, expected in cases:
+            with self.subTest(case=label):
+                st = _State("s-tbl", middle_context={"anolisa_tokenless": entry})
+                self.assertEqual(_v2._marker_state(st, {}), expected)
+
+        # Write path falls back cleanly when middle_context is read-only or non-mapping
+        for label, mc in (
+            ("mappingproxy", MappingProxyType({})),
+            ("list_context", []),
+        ):
+            with self.subTest(write_case=label):
+                sm: dict[str, frozenset[str]] = {}
+                sa: dict[str, str] = {}
+                st = _State("s-ro", middle_context=mc)
+                _v2._set_marker_state(st, frozenset({marker}), "agent-ro", sm, sa)
+                self.assertEqual(sm["s-ro"], frozenset({marker}))
+                self.assertEqual(sa["s-ro"], "agent-ro")
+                self.assertEqual(_v2._marker_state(st, sm), frozenset({marker}))
+                self.assertEqual(_v2._agent_state(st, sa), "agent-ro")
+
     async def test_retrieve_response_bypasses_post_tool(self) -> None:
         async def post_tool(_request):
             raise AssertionError("Retrieve output reached PostTool")
