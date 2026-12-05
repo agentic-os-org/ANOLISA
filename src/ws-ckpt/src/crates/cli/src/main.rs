@@ -685,15 +685,24 @@ fn get_socket_path() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from(DEFAULT_SOCKET_PATH))
 }
 
-/// Clap value parser that rejects empty and whitespace-only workspace strings.
-/// Stricter than `NonEmptyStringValueParser`, which only rejects `""`.
+/// Reject blank workspace selectors and expand the caller's `.` and `..`.
 fn workspace_value_parser() -> impl TypedValueParser<Value = String> {
     StringValueParser::new().try_map(|s: String| {
         if s.trim().is_empty() {
-            Err("workspace argument must not be empty or whitespace")
-        } else {
-            Ok(s)
+            return Err("workspace argument must not be empty or whitespace".to_owned());
         }
+        if matches!(s.as_str(), "." | "..") {
+            // These refer to the CLI's physical working directory. Only resolve
+            // these two selectors: a named final symlink can be the registration.
+            let path = std::fs::canonicalize(&s).map_err(|error| {
+                format!("cannot resolve workspace {s:?} from current directory: {error}")
+            })?;
+            return path
+                .into_os_string()
+                .into_string()
+                .map_err(|_| "workspace path is not valid UTF-8".to_owned());
+        }
+        Ok(s)
     })
 }
 
@@ -937,8 +946,8 @@ fn handle_plugin_with_adapter_roots(action: PluginAction, adapter_roots: &[PathB
 /// the user-facing path is a symlink (e.g. `/tmp/test-ws -> /mnt/btrfs-workspace/ws-xxx`).
 /// The daemon registers the symlink path, so we must preserve it.
 ///
-/// Assumes the input has already been validated non-empty by
-/// `workspace_value_parser`; callers feeding raw strings should validate first.
+/// `workspace_value_parser` has already rejected blanks and expanded standalone
+/// `.` and `..` in the caller's directory.
 fn resolve_workspace_arg(workspace: &str) -> String {
     let path = std::path::Path::new(workspace);
     // If it looks like a workspace ID (no path separators), pass through unchanged
