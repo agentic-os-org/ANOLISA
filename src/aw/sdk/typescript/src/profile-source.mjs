@@ -30,6 +30,8 @@ const cleanupUnconfirmed = (cause) =>
   new AwError("source_cleanup_unconfirmed", { cause });
 
 function wireCapabilities(hooks, targets, onApprovalRequested) {
+  // A method call alone cannot distinguish compaction from a threshold check.
+  if (hooks["compact.before"]) throw new AwError("semantic_event_unavailable");
   const base = sourceCapabilities(Object.keys(hooks), {
     onApprovalRequested,
     replaceInput: hooks["tool.before"]?.effects.includes("replace_input"),
