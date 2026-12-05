@@ -37,6 +37,7 @@
 - **docker-admin** — 单机 Docker/Podman 容器运行时管理（诊断、日志、安全清理、compose 生命周期）
 - **kernel-dev** — ALinux 4 内核研发自动化（SRPM 和 Upstream 方式）
 - **mysql-admin** — MySQL/MariaDB 实例管理（processlist 与锁诊断、慢查询与索引审计、备份治理、复制健康检查）
+- **postgres-admin** — PostgreSQL 实例管理（服务健康、连接与锁诊断、WAL 与复制、检查点与膨胀巡检、安全配置预检）
 - **redis-admin** — Redis/Valkey 实例管理（诊断、内存与淘汰、持久化与 fork 健康、只读复制）
 - **sysom-agentsight** — 系统诊断工具
 - **sysom-diagnosis** — SysOM 诊断与调优

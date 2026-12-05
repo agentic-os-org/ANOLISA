@@ -72,6 +72,10 @@ name = "mysql-admin"
 source = "{datadir}/skills/mysql-admin/"
 
 [[adapters.openclaw.skills]]
+name = "postgres-admin"
+source = "{datadir}/skills/postgres-admin/"
+
+[[adapters.openclaw.skills]]
 name = "sysom-agentsight"
 source = "{datadir}/skills/sysom-agentsight/"
 
@@ -177,6 +181,10 @@ source = "{datadir}/skills/redis-admin/"
 [[adapters.hermes.skills]]
 name = "mysql-admin"
 source = "{datadir}/skills/mysql-admin/"
+
+[[adapters.hermes.skills]]
+name = "postgres-admin"
+source = "{datadir}/skills/postgres-admin/"
 
 [[adapters.hermes.skills]]
 name = "sysom-agentsight"
