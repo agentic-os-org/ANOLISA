@@ -127,13 +127,6 @@ const FAILURE_SIGNATURES: &[&str] = &[
 /// serves both rules.
 const EXCEPTION_MARKERS: &[&str] = &["java.lang.", "NullPointerException", "SQLException"];
 
-/// Commands whose whole purpose is to ask whether something exists. A non-zero
-/// exit from these is the answer, not a fault (spec B3).
-///
-/// `[` and `[[` are the POSIX and bash spellings of `test`, so they answer the
-/// same question and belong to the same list.
-const PROBE_COMMANDS: &[&str] = &["ls", "test", "[", "[[", "which", "stat", "pgrep", "ping"];
-
 /// Payload markers meaning the call never actually produced output (spec B8).
 const PLACEHOLDER_MARKERS: &[&str] = &["pending-post-tool-use"];
 
@@ -219,7 +212,7 @@ pub fn classify_call(call: &ToolCall, result: Option<&ObservationResult>) -> Cal
                 nested,
             );
         }
-        let status = if is_probe(call) {
+        let status = if is_expected_probe(call, Some(code)) {
             CallStatus::OkProbe
         } else {
             CallStatus::Failed
@@ -241,7 +234,7 @@ pub fn classify_call(call: &ToolCall, result: Option<&ObservationResult>) -> Cal
 
     // R4 — anchored signatures, still demotable to a probe result.
     if let Some(idx) = find_signature(&text) {
-        let status = if is_probe(call) {
+        let status = if is_expected_probe(call, None) {
             CallStatus::OkProbe
         } else {
             CallStatus::Failed
@@ -516,25 +509,27 @@ fn reported_exit_code(line: &str, offset: usize) -> Option<(i64, usize)> {
     None
 }
 
-/// Whether the call is an existence/availability probe.
+/// Whether the result is expected from an existence/availability probe (B3).
 ///
 /// Requires *every* chained segment to be a probe: one real command mixed in
 /// means a non-zero exit could have come from the real work.
-fn is_probe(call: &ToolCall) -> bool {
+fn is_expected_probe(call: &ToolCall, exit_code: Option<i64>) -> bool {
     let Some(command) = command_of(call) else {
         return false;
     };
     let segments = command_segments(&command);
+    // A chain's exit code does not identify which segment produced it.
+    let may_be_absent = segments.len() > 1 || exit_code.is_none_or(|code| code == 1);
     !segments.is_empty()
         && segments.iter().all(|segment| {
-            segment
-                .split_whitespace()
-                .next()
-                .map(|head| {
-                    let bare = head.rsplit('/').next().unwrap_or(head);
-                    PROBE_COMMANDS.contains(&bare)
-                })
-                .unwrap_or(false)
+            let Some(head) = segment.split_whitespace().next() else {
+                return false;
+            };
+            match head.rsplit('/').next().unwrap_or(head) {
+                "test" | "[" | "[[" | "pgrep" | "which" => may_be_absent,
+                "ls" | "stat" | "ping" => true,
+                _ => false,
+            }
         })
 }
 
