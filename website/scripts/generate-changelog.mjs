@@ -1,15 +1,19 @@
-import {readFile} from 'node:fs/promises';
+import {readdir, readFile} from 'node:fs/promises';
 import path from 'node:path';
-import {exists, repoRoot, stripCopilotShellNavigation, toPosix, walkFiles, writeGenerated} from './lib.mjs';
+import {exists, repoRoot, stripCopilotShellNavigation, toPosix, writeGenerated} from './lib.mjs';
 
 const componentChangelogs = [];
 for (const sourceRoot of ['src', 'distribution']) {
   const root = path.join(repoRoot, sourceRoot);
   if (!(await exists(root))) continue;
-  componentChangelogs.push(
-    ...(await walkFiles(root, (file) => path.basename(file) === 'CHANGELOG.md'))
-      .filter((file) => path.relative(root, file).split(path.sep).length === 2),
-  );
+  for (const component of await readdir(root, {withFileTypes: true})) {
+    if (!component.isDirectory()) continue;
+    const directory = path.join(root, component.name);
+    const entries = await readdir(directory, {withFileTypes: true});
+    if (entries.some((entry) => entry.name === 'CHANGELOG.md' && !entry.isDirectory())) {
+      componentChangelogs.push(path.join(directory, 'CHANGELOG.md'));
+    }
+  }
 }
 componentChangelogs.sort();
 const sourceLocaleLink = /^\[(?:中文版|English)\]\(CHANGELOG(?:_zh)?\.md\)\r?\n(?:\r?\n)?/m;
