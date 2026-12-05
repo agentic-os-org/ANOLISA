@@ -18,7 +18,7 @@ export function validateRoutes(config) {
     throw new Error("AW hooks must be an array");
   for (const hook of config.hooks) {
     if (
-      !["session.start", "input.submit", "tool.before", "tool.after", "turn.stop", "session.end"].includes(hook.event) ||
+      !["compact.before", "session.start", "input.submit", "tool.before", "tool.after", "turn.stop", "session.end"].includes(hook.event) ||
       typeof hook.step !== "string" ||
       !hook.step ||
       !["report", "block", "withhold_result"].includes(hook.on_error) ||
@@ -184,6 +184,10 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
   }
   if (agent[installed])
     throw new Error("AW Pi bridge already installed on this Agent");
+  const runner = session.extensionRunner;
+  if (config.hooks.some(hook => hook.event === "compact.before") &&
+      (typeof runner.hasHandlers !== "function" || typeof runner.emit !== "function"))
+    throw new Error("AW compact.before requires Pi extension dispatch");
   const previousBefore = agent.beforeToolCall;
   const previousAfter = agent.afterToolCall;
   const active = new Map();
@@ -465,6 +469,7 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
   }
   agent[installed] = true;
   const lifecycle = {
+    "compact.before": config.hooks.filter(hook => hook.event === "compact.before"),
     "session.start": config.hooks.filter(hook => hook.event === "session.start"),
     "turn.stop": config.hooks.filter(hook => hook.event === "turn.stop"),
     "session.end": config.hooks.filter(hook => hook.event === "session.end"),
@@ -487,6 +492,30 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
         process.stderr.write(`AW ${event}/${hook.step} failed: ${error.message}\n`);
       }
     }
+  }
+  let restoreCompact;
+  if (lifecycle["compact.before"].length) {
+    // Pi skips dispatch when no extension subscribes. Preserve the native
+    // handlers' cancellation and custom summary by returning their exact result.
+    const { hasHandlers, emit } = runner;
+    const handles = type => type === "session_before_compact" || hasHandlers.call(runner, type);
+    const dispatch = async (event, ...args) => {
+      if (event.type === "session_before_compact") {
+        const trigger = event.reason === "manual" ? "manual"
+          : ["threshold", "overflow"].includes(event.reason) ? "automatic" : "unknown";
+        await observeLifecycle("compact.before", {
+          session_id: session.sessionManager.getSessionId(),
+          compaction: { id: randomUUID(), trigger },
+        });
+      }
+      return emit.call(runner, event, ...args);
+    };
+    runner.hasHandlers = handles;
+    runner.emit = dispatch;
+    restoreCompact = () => {
+      if (runner.hasHandlers === handles) runner.hasHandlers = hasHandlers;
+      if (runner.emit === dispatch) runner.emit = emit;
+    };
   }
   // Immediate abort and native errors may skip afterToolCall; the completion event still closes state.
   const unsubscribe = agent.subscribe((event) => {
@@ -565,6 +594,7 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
       finally { active.clear(); checkedResults.clear(); producer?.clear(); }
     },
     dispose() {
+      restoreCompact?.();
       managed = false;
       if (agent.beforeToolCall === before)
         agent.beforeToolCall = previousBefore;

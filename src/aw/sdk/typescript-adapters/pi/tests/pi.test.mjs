@@ -19,6 +19,43 @@ const fixture = JSON.parse(
   await readFile(new URL("../../../tests/fixtures/deployment.json", import.meta.url)),
 );
 
+test("Pi observes each native pre-compaction dispatch and preserves extension decisions", async () => {
+  const calls = [];
+  const decision = { cancel: true };
+  const runner = {
+    createContext: () => ({ cwd: "/work" }),
+    hasHandlers: type => type === "other",
+    emit(event) { calls.push(event.type); return decision; },
+  };
+  const original = { ...runner };
+  const session = {
+    agent: { subscribe: () => () => {} }, extensionRunner: runner,
+    sessionManager: { getSessionId: () => "session" },
+  };
+  const scope = { async invoke(hook, payload) {
+    calls.push(payload);
+    throw new Error("observer unavailable");
+  } };
+  const hooks = [{ event: "compact.before", step: "record", on_error: "report", budget_ms: 1000 }];
+  const bridge = installSessionBridge(session, "/work", scope, { hooks });
+  try {
+    assert.ok(runner.hasHandlers("session_before_compact"));
+    assert.ok(runner.hasHandlers("other"));
+    for (const reason of ["manual", "threshold", "overflow"]) {
+      const event = { type: "session_before_compact", reason, preparation: "private" };
+      assert.equal(await runner.emit(event), decision);
+    }
+    assert.deepEqual(calls.filter(x => typeof x === "string"), Array(3).fill("session_before_compact"));
+    const reports = [calls[0], calls[2], calls[4]];
+    assert.deepEqual(reports.map(x => x.compaction.trigger), ["manual", "automatic", "automatic"]);
+    assert.equal(new Set(reports.map(x => x.compaction.id)).size, 3);
+    assert.ok(reports.every(x => x.session_id === "session" && !("preparation" in x)));
+  } finally {
+    bridge.dispose();
+  }
+  assert.deepEqual(runner, original);
+});
+
 test("a Pi session start reaches its admitted Scope without a tool", async () => {
   const observed = [];
   const scope = { async invoke(hook, payload) {
@@ -135,6 +172,7 @@ test("worker capabilities follow the seams the loaded worker provides", () => {
     { ...piProfile, post_permission: true, events: undefined, failure_actions: undefined },
   );
   assert.deepEqual(Object.keys(strict.capabilities.events).sort(), [
+    "compact.before",
     "input.submit",
     "session.end",
     "session.start",

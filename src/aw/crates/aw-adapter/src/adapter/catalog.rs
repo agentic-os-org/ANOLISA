@@ -158,6 +158,7 @@ pub(crate) const PI: Profile = Profile {
     name: "pi",
     adapter: &super::super::adapters::pi::Pi,
     events: &[
+        ("compact.before", &["observe"]),
         ("session.start", &["observe"]),
         ("turn.stop", &["observe"]),
         ("session.end", &["observe"]),

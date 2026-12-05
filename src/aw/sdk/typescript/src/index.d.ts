@@ -149,6 +149,11 @@ export class Task {
 }
 
 export interface SemanticLifecycle {
+  "compact.before": {
+    session_id: string;
+    turn_id?: string;
+    compaction: { id: string; trigger: "manual" | "automatic" | "unknown"; context_revision?: string };
+  };
   "session.start": { session_id: string; session_epoch?: string };
   "turn.stop": { session_id: string; turn_id: string; reason: string; attempt_id?: string };
   "session.end": { session_id: string; reason: string; session_epoch?: string };
