@@ -30,6 +30,14 @@ pub(crate) fn xattr_namespace(name: &std::ffi::OsStr) -> XattrNamespace {
     }
 }
 
+/// Returns `true` when `name` is SkillFS's reserved activation xattr
+/// (`user.agent_sec.skill_ledger.activation`), which untrusted callers must
+/// never forge or remove through FUSE `setxattr` / `removexattr`.
+pub(crate) fn is_protected_security_xattr(name: &std::ffi::OsStr) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    name.as_bytes() == crate::security::activation::ACTIVATION_XATTR.as_bytes()
+}
+
 /// Returns `true` for path types whose physical leaf can host an xattr in
 /// T3 — only ordinary passthrough leaves under a non-`skill-discover` skill
 /// qualify. Other path types are rejected before any libc work.
@@ -169,4 +177,22 @@ pub(crate) fn xattr_lremove(path: &Path, name: &std::ffi::OsStr) -> Result<(), i
         return Err(errno(&std::io::Error::last_os_error()));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+
+    use super::*;
+
+    #[test]
+    fn protected_security_xattr_matches_only_activation_xattr() {
+        assert!(is_protected_security_xattr(OsStr::new(
+            crate::security::activation::ACTIVATION_XATTR
+        )));
+        assert!(!is_protected_security_xattr(OsStr::new("user.comment")));
+        assert!(!is_protected_security_xattr(OsStr::new(
+            "user.agent_sec.other"
+        )));
+    }
 }

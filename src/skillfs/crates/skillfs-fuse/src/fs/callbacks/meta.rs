@@ -280,6 +280,14 @@ impl SkillFs {
                     reply.error(libc::ENOENT);
                     return;
                 }
+                let ipt = PathType::InboxPassthrough {
+                    skill_name: skill_name.clone(),
+                    relative_path: relative_path.clone(),
+                };
+                if self.is_trusted_skill_meta_access(&ipt, _req) == Some(false) {
+                    reply.error(libc::ENOENT);
+                    return;
+                }
                 let physical = self.inbox_skill_dir(&skill_name).join(&relative_path);
                 match self.backing_metadata(&physical) {
                     Ok(meta) => {
@@ -676,6 +684,14 @@ impl SkillFs {
                 relative_path,
             } => {
                 if !Self::is_inbox_skill_name_allowed(&skill_name) {
+                    reply.error(libc::ENOENT);
+                    return;
+                }
+                let ipt = PathType::InboxPassthrough {
+                    skill_name: skill_name.clone(),
+                    relative_path: relative_path.clone(),
+                };
+                if self.is_trusted_skill_meta_access(&ipt, _req) == Some(false) {
                     reply.error(libc::ENOENT);
                     return;
                 }

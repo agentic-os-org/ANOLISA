@@ -431,6 +431,7 @@ impl SkillFs {
                     reply.error(libc::ENOENT);
                     return;
                 }
+                let show_meta = self.should_show_skill_meta_in_listing(&skill_name, req);
                 let parent_ino = self
                     .inodes
                     .lookup_by_path("/.skillfs-inbox")
@@ -443,6 +444,9 @@ impl SkillFs {
                 match self.read_backing_dir(&phys_dir) {
                     Ok((_dir, dir_iter)) => {
                         for (entry, name) in dir_iter.flatten().filter_map(named_entry) {
+                            if name == SKILL_META_DIR && !show_meta {
+                                continue;
+                            }
                             let kind = dir_entry_file_type(&entry);
                             let entry_path = format!("{}/{}", path, name);
                             let entry_ino = self.inodes.readdir_ino(&entry_path);
@@ -464,6 +468,15 @@ impl SkillFs {
                     reply.error(libc::ENOENT);
                     return;
                 }
+                let ipt = PathType::InboxPassthrough {
+                    skill_name: skill_name.clone(),
+                    relative_path: relative_path.clone(),
+                };
+                if self.is_trusted_skill_meta_access(&ipt, req) == Some(false) {
+                    reply.error(libc::ENOENT);
+                    return;
+                }
+                let show_meta = self.should_show_skill_meta_in_listing(&skill_name, req);
                 let phys_dir = self.inbox_skill_dir(&skill_name).join(&relative_path);
                 let parent_ino = {
                     let parent_path = Path::new(&path)
@@ -479,6 +492,9 @@ impl SkillFs {
                 match self.read_backing_dir(&phys_dir) {
                     Ok((_dir, dir_iter)) => {
                         for (entry, name) in dir_iter.flatten().filter_map(named_entry) {
+                            if name == SKILL_META_DIR && !show_meta {
+                                continue;
+                            }
                             let kind = dir_entry_file_type(&entry);
                             let entry_path = format!("{}/{}", path, name);
                             let entry_ino = self.inodes.readdir_ino(&entry_path);
@@ -1140,6 +1156,7 @@ impl SkillFs {
                 if !Self::is_inbox_skill_name_allowed(skill_name) {
                     return reply.error(libc::ENOENT);
                 }
+                let show_meta = self.should_show_skill_meta_in_listing(skill_name, _req);
                 let parent_ino = self
                     .inodes
                     .lookup_by_path("/.skillfs-inbox")
@@ -1154,6 +1171,9 @@ impl SkillFs {
                         let mut phys_entries: Vec<_> = dir_iter.flatten().collect();
                         phys_entries.sort_by_key(|e| e.file_name());
                         for (entry, name) in phys_entries.into_iter().filter_map(named_entry) {
+                            if name == SKILL_META_DIR && !show_meta {
+                                continue;
+                            }
                             let kind = dir_entry_file_type(&entry);
                             let entry_path = format!("{}/{}", path, name);
                             let entry_ino = self.inodes.readdir_ino(&entry_path);
@@ -1172,6 +1192,14 @@ impl SkillFs {
                 if !Self::is_inbox_skill_name_allowed(skill_name) {
                     return reply.error(libc::ENOENT);
                 }
+                let ipt = PathType::InboxPassthrough {
+                    skill_name: skill_name.clone(),
+                    relative_path: relative_path.clone(),
+                };
+                if self.is_trusted_skill_meta_access(&ipt, _req) == Some(false) {
+                    return reply.error(libc::ENOENT);
+                }
+                let show_meta = self.should_show_skill_meta_in_listing(skill_name, _req);
                 let parent_ino = {
                     let parent_path = Path::new(&path)
                         .parent()
@@ -1189,6 +1217,9 @@ impl SkillFs {
                         let mut phys_entries: Vec<_> = dir_iter.flatten().collect();
                         phys_entries.sort_by_key(|e| e.file_name());
                         for (entry, name) in phys_entries.into_iter().filter_map(named_entry) {
+                            if name == SKILL_META_DIR && !show_meta {
+                                continue;
+                            }
                             let kind = dir_entry_file_type(&entry);
                             let entry_path = format!("{}/{}", path, name);
                             let entry_ino = self.inodes.readdir_ino(&entry_path);

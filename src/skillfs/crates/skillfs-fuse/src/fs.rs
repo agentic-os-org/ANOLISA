@@ -636,7 +636,9 @@ impl SkillFs {
             PathType::NestedSkillDir {
                 category,
                 skill_name,
-            } if self.hermes_is_top_level_skill(&category) => {
+            } if self.hermes_is_top_level_skill(&category)
+                || skill_name == crate::security::SKILL_META_DIR =>
+            {
                 if skill_name == "SKILL.md" {
                     PathType::SkillMd {
                         skill_name: category,
@@ -651,18 +653,26 @@ impl SkillFs {
             PathType::NestedSkillMd {
                 category,
                 skill_name,
-            } if self.hermes_is_top_level_skill(&category) => PathType::Passthrough {
-                skill_name: category,
-                relative_path: std::path::Path::new(&skill_name).join("SKILL.md"),
-            },
+            } if self.hermes_is_top_level_skill(&category)
+                || skill_name == crate::security::SKILL_META_DIR =>
+            {
+                PathType::Passthrough {
+                    skill_name: category,
+                    relative_path: std::path::Path::new(&skill_name).join("SKILL.md"),
+                }
+            }
             PathType::NestedPassthrough {
                 category,
                 skill_name,
                 relative_path,
-            } if self.hermes_is_top_level_skill(&category) => PathType::Passthrough {
-                skill_name: category,
-                relative_path: std::path::Path::new(&skill_name).join(relative_path),
-            },
+            } if self.hermes_is_top_level_skill(&category)
+                || skill_name == crate::security::SKILL_META_DIR =>
+            {
+                PathType::Passthrough {
+                    skill_name: category,
+                    relative_path: std::path::Path::new(&skill_name).join(relative_path),
+                }
+            }
             // A plain *file* directly under a category (e.g.
             // `apple/README.md`) is lexically labelled `NestedSkillDir`
             // even though it is not a directory. Rewrite it to
@@ -1087,5 +1097,57 @@ impl Filesystem for SkillFs {
 
     fn removexattr(&mut self, req: &Request, ino: u64, name: &std::ffi::OsStr, reply: ReplyEmpty) {
         self.removexattr_impl(req, ino, name, reply)
+    }
+}
+
+#[cfg(test)]
+mod hermes_skill_meta_parse_tests {
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    use parking_lot::RwLock;
+    use skillfs_core::store::SkillStore;
+
+    use super::SkillFs;
+    use crate::path::{PathType, SkillLayout};
+
+    #[test]
+    fn hermes_parse_fuse_path_keeps_skill_meta_protected_without_skill_md() {
+        let source = tempfile::tempdir().unwrap();
+        std::fs::write(source.path().join(".bundled_manifest"), "{}").unwrap();
+        let skill_dir = source.path().join("my-skill");
+        std::fs::create_dir_all(skill_dir.join(".skill-meta")).unwrap();
+        std::fs::write(skill_dir.join(".skill-meta/activation.json"), "{}").unwrap();
+        // Deliberately omit `my-skill/SKILL.md` (simulating `mv SKILL.md SKILL.md.bak`).
+
+        let fs = SkillFs::new(
+            source.path().join("mount"),
+            source.path().to_path_buf(),
+            Arc::new(RwLock::new(SkillStore::new())),
+            true,
+        )
+        .with_skill_layout(SkillLayout::Hermes);
+
+        assert_eq!(
+            fs.parse_fuse_path(Path::new("/my-skill/.skill-meta")),
+            PathType::Passthrough {
+                skill_name: "my-skill".to_string(),
+                relative_path: PathBuf::from(".skill-meta"),
+            }
+        );
+        assert_eq!(
+            fs.parse_fuse_path(Path::new("/my-skill/.skill-meta/activation.json")),
+            PathType::Passthrough {
+                skill_name: "my-skill".to_string(),
+                relative_path: PathBuf::from(".skill-meta/activation.json"),
+            }
+        );
+        assert_eq!(
+            fs.parse_fuse_path(Path::new("/my-skill/.skill-meta/SKILL.md")),
+            PathType::Passthrough {
+                skill_name: "my-skill".to_string(),
+                relative_path: PathBuf::from(".skill-meta/SKILL.md"),
+            }
+        );
     }
 }
