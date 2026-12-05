@@ -94,3 +94,32 @@ def test_optional_totals_unrelated_events_and_an_aborted_case(tmp_path: Path) ->
     assert report["totals"]["instances_without_aggregate"] == ["aborted"]
     assert report["totals"]["instances_with_disagreeing_aggregate"] == []
     assert report["instances"]["single"]["aggregate_agrees"] is True
+
+
+@pytest.mark.parametrize("other_session_billed", [True, False], ids=["billed", "unbilled"])
+def test_token_report_requires_one_billed_session(tmp_path: Path, other_session_billed: bool) -> None:
+    root = tmp_path / "profiles"
+    store = make_profile(root, "case-a", [])
+    if other_session_billed:
+        message = {"role": "assistant", "usage": {"input": 12, "output": 1, "cacheRead": 4}}
+    else:
+        message = {"role": "user", "content": "A session without a billed reply"}
+    with closing(sqlite3.connect(store)) as db, db:
+        db.execute(
+            "INSERT INTO transcript_events VALUES (?, ?, ?)", ("other-session", 3, json.dumps({"message": message}))
+        )
+    target = tmp_path / "report.json"
+
+    result = token_report(root, target)
+
+    if other_session_billed:
+        assert result.exit_code == 1, result.output
+        assert "multiple billed sessions" in result.output
+        assert not target.exists()
+    else:
+        assert result.exit_code == 0, result.output
+        report = json.loads(target.read_bytes())
+        assert report["totals"]["requests"] == 2
+        assert report["totals"]["prompt_tokens"] == 40
+        assert report["instances"]["case-a"]["session_id"] == "sample"
+        assert report["totals"]["instances_without_aggregate"] == ["case-a"]
