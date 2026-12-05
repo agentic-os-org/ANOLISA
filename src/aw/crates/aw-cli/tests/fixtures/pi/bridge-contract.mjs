@@ -594,3 +594,84 @@ test("Pi diagnoses the failed callback without publishing tool data", async t =>
   assert.match(stderr, /cause=child_exit/);
   assert.doesNotMatch(stderr, /private-fixture/);
 });
+
+test("loss during native permission denies that protected call but keeps unrelated tools available", async t => {
+  const scope = new Scope({});
+  scope.handle = {};
+  scope.invocationLimit = 8;
+  scope.attached = true;
+  const nativeFailure = Error("native permission failed");
+  const agent = {
+    abort: () => assert.fail("the attachment cannot cancel the native prompt"),
+    subscribe: () => () => {},
+    processEvents() {},
+    async beforeToolCall({ toolCall }) {
+      if (toolCall.name === "read") throw nativeFailure;
+      scope.attached = false;
+    },
+  };
+  const bridge = installSessionBridge(sessionFor(agent), process.cwd(), scope, {
+    hooks: [
+      { event: "tool.before", step: "audit", on_error: "report", budget_ms: 1000, step_tools: ["write"] },
+      { event: "tool.after", step: "mask", on_error: "report", budget_ms: 1000, step_tools: ["bash"] },
+    ],
+    replacement_step: "mask",
+  });
+  t.after(() => bridge.dispose());
+  scope.begin();
+  const failure = Error("native model failure");
+  const rejected = await bridge.model(() => ({ result: async () => { throw failure; } }))();
+  await assert.rejects(rejected.result(), error => error === failure);
+  await bridge.drain();
+  scope.begin();
+  const stream = await bridge.model(() => ({ result: () => ({
+    stopReason: "toolUse",
+    content: ["bash", "read", "write"].map(name => ({
+      type: "toolCall", name,
+      arguments: name === "read" ? { toJSON() { throw Error("unrelated arguments copied"); } } : {},
+    })),
+  }) }))();
+  const [bash, read, write] = (await stream.result()).content;
+  assert.equal((await agent.beforeToolCall({ toolCall: bash, args: {} })).block, true);
+  await assert.rejects(agent.beforeToolCall({ toolCall: read, args: {} }), error => error === nativeFailure);
+  const other = { toolCall: write, args: {} };
+  assert.equal(await agent.beforeToolCall(other), undefined);
+  await agent.afterToolCall(other);
+  await bridge.drain();
+  assert.equal(scope.failed, false);
+});
+
+test("an attached result policy binds the effective Pi arguments after native preparation", async t => {
+  const scope = new Scope({});
+  scope.handle = {};
+  scope.attached = true;
+  scope.invocationLimit = 8;
+  const seen = [];
+  scope.register = async (_id, name, args) => seen.push([name, args]);
+  scope.validate = scope.finish = async () => {};
+  scope.invoke = async (_hook, payload) => {
+    seen.push([payload.tool_call.name, payload.tool_call.input]);
+    return { code: 0, stdout: Buffer.from("{}") };
+  };
+  const agent = {
+    subscribe: () => () => {},
+    processEvents() {},
+    beforeToolCall({ args }) { args.path = "staged"; },
+  };
+  const bridge = installSessionBridge(sessionFor(agent), process.cwd(), scope, {
+    hooks: [{ event: "tool.after", step: "mask", on_error: "report", budget_ms: 1000 }],
+    replacement_step: "mask",
+  });
+  t.after(() => bridge.dispose());
+  scope.begin();
+  const stream = await bridge.model(() => ({ result: () => ({
+    stopReason: "toolUse", content: [{ type: "toolCall", name: "bash", arguments: { path: "original" } }],
+  }) }))();
+  const [toolCall] = (await stream.result()).content;
+  toolCall.arguments.path = "normalized";
+  const context = { toolCall, args: toolCall.arguments, result: { content: [] } };
+  assert.equal(await agent.beforeToolCall(context), undefined);
+  await agent.afterToolCall(context);
+  assert.deepEqual(seen, [["bash", { path: "staged" }], ["bash", { path: "staged" }]]);
+  await bridge.drain();
+});

@@ -33,6 +33,8 @@ def main():
                  'tool-error', 'native-error', 'cancel', 'after-metadata', 'after-extra',
                  'mutation-content', 'mutation-metadata', 'mutation-extra', 'mutation-after',
                  'after-structured', 'structured-replacement']
+    if args.sdk_bridge:
+        scenarios.append('disconnect')
     if args.result_shapes:
         scenarios = ['paired-strict', 'paired-report', 'single-strict',
                      'divergent-strict', 'divergent-report']
@@ -79,7 +81,7 @@ def main():
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             env = {key: value for key, value in os.environ.items() if not key.startswith('AW_')}
-            env.update(FAKE_ROOT=str(root), HOME=str(root), PI_TEST_ROOT=str(root),
+            env.update(PI_TEST_AW=str(args.aw.resolve()), FAKE_ROOT=str(root), HOME=str(root), PI_TEST_ROOT=str(root),
                        PI_STRICT_CASE=scenario, PI_MODEL_URL=f'http://127.0.0.1:{server.server_port}/v1')
             config = {'apiVersion': 'aw/v1alpha1', 'kind': 'AWConfiguration', 'metadata': {'name': 'pi-strict'}, 'spec': {
                 'daemon': {'startup': 'on_demand', 'endpoint': 'auto', 'state_dir': str(root / 'state')},

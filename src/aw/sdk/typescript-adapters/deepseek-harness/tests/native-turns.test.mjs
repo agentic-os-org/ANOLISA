@@ -156,3 +156,18 @@ test("a committed end cancels pending admission before the next turn", async () 
   assert.equal(await h.step(agent, 2), "entered");
   await h.dispose();
 });
+
+test("a committed cancellation releases the session for the next turn", async () => {
+  const h = harness(async (_id, work, { signal }) => {
+    await work();
+    signal.throwIfAborted();
+  });
+  const agent = nativeAgent("session");
+  const caller = new AbortController();
+  await h.step(agent, 1, { signal: caller.signal });
+  caller.abort(Error("turn cancelled"));
+  h.end(agent.session, 1, "aborted");
+  assert.equal(await h.step(agent, 2), "entered");
+  h.end(agent.session, 2);
+  await h.dispose();
+});

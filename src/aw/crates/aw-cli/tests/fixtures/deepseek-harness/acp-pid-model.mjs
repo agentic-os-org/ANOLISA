@@ -12,7 +12,7 @@ class Model extends LlmAdapter {
   async *stream({ messages }) {
     const tools = messages.filter(message => message.role === "tool");
     appendFileSync(join(process.env.AW_DSH_TEST_ROOT, "model.jsonl"), JSON.stringify(tools) + "\n");
-    if (++this.requests > 4) throw Error("Unexpected extra model request");
+    if (++this.requests > 6) throw Error("Unexpected extra model request");
     const first = this.requests % 2 === 1;
     const block = first
       ? { type: "tool-call", id: `call-${this.requests}`, name: "bash", arguments: JSON.stringify(args) }
@@ -30,8 +30,8 @@ export function apply(ctx) {
   const model = new Model();
   ctx.llm.registerAdapter(["deepseek-official"], model);
   ctx.on("system-prompt/assemble", async (_assembly, { agent, signal }, next) => {
-    // Move after the first Bash call so the next turn must refresh its Scope.
-    if (model.requests === 2)
+    // Move after the first admitted Bash call so the next turn must refresh its Scope.
+    if (model.requests === 4)
       await ctx.workingDirectory.set(agent, join(process.env.AW_DSH_TEST_ROOT, "changed"), signal);
     return next();
   });

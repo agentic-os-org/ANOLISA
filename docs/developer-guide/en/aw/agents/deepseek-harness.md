@@ -104,7 +104,14 @@ For final-result blocking, the Provider must inspect the complete
 `on_error: block` also withholds the result on a check failure. `tool.after`
 can replace only a successful root call's single-text result. Managed rc.5
 checks native bash replacements and strict routes after `finalizeContent`.
-Other managed replacements run during `tools/post-execute`, before the finalizer.
+For protected calls, native value and block decisions also need the materialized
+result. If post-processing or finalization fails, the verified rc.5 publication
+hook withholds unchecked results even in `report` mode. Native cancellation and
+verified pre-execution refusal can still reach the caller. Older managed builds
+lack this publication hook.
+
+Ordinary managed replacements for other tools run during `tools/post-execute`.
+Use `security.violation` to check content the native finalizer adds afterwards.
 
 The DSH plugin also registers native `tools.guard`. It synchronously rechecks
 the `tool.before` decision before execution and denies a call that another
@@ -215,6 +222,16 @@ aw connect --config "$AW_CONFIG" --sdk-pid "$BRIDGE_PID" --timeout-ms 5000
 ```
 
 With a configured `session.start` observer, the first admitted Task for each native session ID invokes the observer before `work`. Later Tasks for that ID reuse the session. The Bridge records `bridge/runTask` as the seam because a cached Cordis agent can predate Task admission. Managed launches observe `agent/created`.
+
+If attachment times out, a turn without configured input checks can continue
+as text. Until a Task has a policy, the Bridge denies tool calls locally and
+rejects submissions that require input checks. After a connection loss, an
+admitted turn keeps its own selectors. Unrelated tools continue. A protected
+call is denied before dispatch when possible. An unchecked result becomes a
+tool error if execution already started. The Bridge never retries the tool.
+The controller handles recovery in the background. The next turn can adopt
+a fresh policy in the same session. A release fault cannot replace the native
+turn outcome.
 
 Wrap the full asynchronous run in
 `aw.runTask(sessionId, work, { cwd, signal })`. Start the protected input

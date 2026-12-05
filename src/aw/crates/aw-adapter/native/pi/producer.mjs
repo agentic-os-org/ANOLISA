@@ -1,14 +1,14 @@
 /** Project model-produced identities without retaining completed native call history. */
 import { randomUUID } from "node:crypto";
 
-export function modelProducer(scope, captureArguments) {
+export function modelProducer(scope, captureArguments, bindArguments = () => true) {
   const pending = new Map();
   return {
     claim(context) {
       const source = pending.get(context.toolCall.id);
       if (!source || source.object !== context.toolCall ||
           source.name !== context.toolCall.name ||
-          source.arguments !== JSON.stringify(context.toolCall.arguments))
+          (source.arguments !== null && source.arguments !== JSON.stringify(context.toolCall.arguments)))
         throw new Error("AW rejected an unknown, duplicate or changed Pi model invocation");
       pending.delete(context.toolCall.id);
       return source.raw;
@@ -48,11 +48,17 @@ export function modelProducer(scope, captureArguments) {
                   const raw = argumentsByIndex.get(index)?.join("");
                   const verified = raw === message.content[index][Symbol.for("aw.pi.rawArguments")];
                   pending.set(call.id, { object: call, name: call.name,
-                    arguments: JSON.stringify(call.arguments), raw: verified ? raw : undefined });
+                    arguments: bindArguments(call.name) ? JSON.stringify(call.arguments) : null,
+                    raw: verified ? raw : undefined });
                 }
               }
               return final;
-            } catch (error) { scope.failed = true; throw error; }
+            } catch (error) {
+              // A rejected native model response belongs to this prompt.
+              // The attached bridge still checks each call against its own source.
+              if (scope.attached === undefined) scope.failed = true;
+              throw error;
+            }
           })();
           return completion;
         };

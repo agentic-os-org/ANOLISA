@@ -69,7 +69,7 @@ async function createBridge({
   const close = () => {
     closed = true;
     started.clear();
-    return closing ??= instance.close();
+    return closing ??= instance.closeAttached();
   };
   const bridge = {
     plugin: {
@@ -80,7 +80,8 @@ async function createBridge({
         const interactive = approvals?.install(ctx, id => closed ? null : sessions.get(id));
         const dispose = installTools(ctx, (sessionId, { forPublication = false } = {}) => {
           const binding = sessions.get(sessionId);
-          if (!binding || closed || (binding.signal?.aborted && !forPublication)) throw new AwError("deepseek_task_required");
+          if (!binding || closed) throw new AwError("deepseek_task_required");
+          if (!forPublication) binding.signal?.throwIfAborted();
           return binding;
         }, { inputEnabled: configured.inputEnabled, resultGate: true, cooperative: true, approvals: interactive });
         const drain = installTurns?.(ctx, bridge.runTask);
@@ -112,10 +113,13 @@ async function createBridge({
       });
       sessions.set(sessionId, null);
       try {
-        await admission.prepare(signal);
+        const snapshot = await admission.prepareAttached(signal);
         signal?.throwIfAborted();
-        const { hooks, events: routes } = admission.routes;
+        // A new turn cannot borrow a previous turn's selectors after a policy update.
+        const { hooks, events: routes } = snapshot ?? { hooks: [], events: {} };
         const binding = {
+          unknown: !snapshot,
+          available: () => admission.attached,
           hooks, signal, replacement_step: routes["tool.after"]?.replacement_step,
           ...(approvals && approvalBinding(hooks, routes)),
           async decide(snapshot, reason, requestSignal) {
@@ -126,11 +130,12 @@ async function createBridge({
             return "allow_once";
           },
           async invoke(hook, payload, executionSignal) {
-            if (closed || sessions.get(sessionId) !== binding) throw new AwError("deepseek_task_closed");
+            if (!admission.attached || closed || sessions.get(sessionId) !== binding) throw new AwError("deepseek_task_closed");
             const signals = [signal, executionSignal].filter(Boolean);
             const callback = admission.invoke(hook, payload, AbortSignal.any(signals));
             callbacks.add(callback);
             const result = await callback.finally(() => callbacks.delete(callback));
+            if (!admission.attached) throw new AwError("deepseek_task_unavailable");
             const { code, stdout, stderr, reasonCode, approvalDecision } = result;
             if (stderr.length) process.stderr.write(stderr);
             if (code === 2) return { block: true, cancelled: reasonCode !== "approval_rejected" };
@@ -146,13 +151,16 @@ async function createBridge({
           await observeSessionStart(binding, sessionId, { seam: "bridge/runTask" }, signal);
           signal?.throwIfAborted();
         }
-        return await work();
+        const result = await work();
+        // Cordis can complete a cancelled tool with a local error result.
+        signal?.throwIfAborted();
+        return result;
       } finally {
         sessions.set(sessionId, null);
         admission.cancel();
         // ACP may finish its client request before the native callback drains.
         await Promise.allSettled(callbacks);
-        try { await admission.close(); }
+        try { await admission.closeAttached(); }
         finally { sessions.delete(sessionId); }
       }
     },
