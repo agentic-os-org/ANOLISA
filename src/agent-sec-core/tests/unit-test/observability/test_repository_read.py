@@ -82,6 +82,9 @@ class _FakeResult:
     def all(self):
         return []
 
+    def scalars(self) -> "_FakeResult":
+        return self
+
 
 class _FakeSession:
     def __init__(self) -> None:
@@ -111,6 +114,63 @@ class _FakeStore:
 
 def _compiled_sql(statement) -> str:
     return str(statement.compile(compile_kwargs={"literal_binds": True})).lower()
+
+
+@pytest.mark.parametrize(
+    ("method", "args", "tie_breaker"),
+    [
+        ("list_sessions", (), "session_id"),
+        ("list_runs", ("session",), "run_id"),
+        ("list_events", ("session", "run"), "id"),
+    ],
+)
+def test_paginated_reads_order_by_a_unique_tie_breaker(
+    method: str, args: tuple[str, ...], tie_breaker: str
+) -> None:
+    store = _FakeStore()
+    repo = ObservabilityEventRepository(store)  # type: ignore[arg-type]
+
+    getattr(repo, method)(*args, limit=1, offset=1)
+
+    # Default scans can return ties in the desired order by chance. Require
+    # the query itself to define their order before applying pagination.
+    sql = " ".join(_compiled_sql(store.session.statements[0]).split())
+    order = sql.split(" order by ", 1)[1].split(" limit ", 1)[0]
+    assert order.endswith(f", observability_events.{tie_breaker} asc")
+
+
+def test_list_event_pages_keep_record_order_with_a_descending_id_index(
+    writer: ObservabilitySqliteWriter, db_path: str
+) -> None:
+    for call_id in ("call-z", "call-a", "call-m"):
+        _seed(
+            writer,
+            hook="before_llm_call",
+            metrics={"prompt": "shared timestamp"},
+            metadata_extra={"callId": call_id},
+        )
+    writer.close()
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("DROP INDEX idx_observability_session_run_observed_at_epoch")
+        conn.execute(
+            "CREATE INDEX idx_observability_reverse_ties ON observability_events "
+            "(session_id, run_id, observed_at_epoch, id DESC)"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    store, repo = _open_repository(db_path)
+    try:
+        calls = [
+            repo.list_events("session-A", "run-1", limit=1, offset=offset)[0].call_id
+            for offset in range(3)
+        ]
+    finally:
+        store.close()
+
+    assert calls == ["call-z", "call-a", "call-m"]
 
 
 # ---------------------------------------------------------------------------
