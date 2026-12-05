@@ -456,6 +456,41 @@ class TestEventsSummaryFlag:
     """Verify the --summary flag on the events command."""
 
     @_requires_v1
+    def test_summary_includes_matches_beyond_ten_thousand(self) -> None:
+        _write_security_event_row(
+            event_id="first-failure",
+            event_type="code_scan",
+            category="code_scan",
+            result="failed",
+            trace_id="large-trace",
+            details={},
+        )
+        db_path = Path(os.environ["AGENT_SEC_DATA_DIR"]) / "security-events.db"
+        with sqlite3.connect(db_path) as conn:
+            conn.executemany(
+                """INSERT INTO security_events
+                   (event_id, event_type, category, result, timestamp,
+                    timestamp_epoch, pid, uid, trace_id, details)
+                   SELECT ?, event_type, category, 'succeeded', timestamp,
+                          timestamp_epoch, pid, uid, trace_id, details
+                   FROM security_events WHERE event_id = 'first-failure'""",
+                ((f"later-{i}",) for i in range(10_000)),
+            )
+        _write_security_event_row(
+            event_id="unrelated",
+            event_type="code_scan",
+            category="code_scan",
+            result="failed",
+            trace_id="other-trace",
+            details={},
+        )
+        result = run_cli(
+            "events", "--summary", "--trace-id", "large-trace", "--since", "2026-06-09"
+        )
+        assert result.returncode == 0, result.stderr
+        assert "Total events: 10001  |  Failed: 1" in result.stdout
+
+    @_requires_v1
     def test_summary_happy_path(self):
         """--summary produces a human-readable posture report for harden + verify events."""
         run_cli("harden")

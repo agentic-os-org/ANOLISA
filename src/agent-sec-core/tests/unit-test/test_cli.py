@@ -606,6 +606,42 @@ def test_events_summary_forwards_session_and_run_filters():
     assert reader.query.call_args.kwargs["run_id"] == "run-abc"
 
 
+def test_events_summary_pages_through_every_matching_event(monkeypatch):
+    monkeypatch.setattr("agent_sec_cli.cli._SUMMARY_PAGE_SIZE", 2)
+    reader = Mock()
+    reader.query.side_effect = [
+        [
+            SecurityEvent(
+                event_type="code_scan",
+                category="code_scan",
+                result="failed",
+                details={},
+            ),
+            SecurityEvent(
+                event_type="code_scan",
+                category="code_scan",
+                result="succeeded",
+                details={},
+            ),
+        ],
+        [
+            SecurityEvent(
+                event_type="code_scan",
+                category="code_scan",
+                result="succeeded",
+                details={},
+            )
+        ],
+    ]
+
+    with patch("agent_sec_cli.cli.get_reader", return_value=reader):
+        result = CliRunner().invoke(app, ["events", "--summary"])
+
+    assert result.exit_code == 0
+    assert "Total events: 3  |  Failed: 1" in result.output
+    assert [call.kwargs["offset"] for call in reader.query.call_args_list] == [0, 2]
+
+
 @pytest.mark.parametrize(
     ("last_hours", "expected_label"),
     [
