@@ -1,13 +1,53 @@
 //! 采集器的增量状态投影，不读取对话正文或解析 ATIF。
 
 use anyhow::Result;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 use super::{TrajectoryRecord, TrajectoryStore};
 
+fn schema_and_backfill_ready(connection: &Connection) -> Result<bool> {
+    let schema_objects: i64 = connection.query_row(
+        "SELECT COUNT(*) FROM sqlite_master
+         WHERE (type = 'table' AND name = 'source_session_states')
+            OR (type = 'index' AND name = 'idx_source_session_state_age')",
+        [],
+        |row| row.get(0),
+    )?;
+    if schema_objects < 2 {
+        return Ok(false);
+    }
+    let needs_backfill: bool = connection.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM collected_trajectories c
+             WHERE c.source = 'hermes'
+               AND NOT EXISTS (
+                   SELECT 1 FROM source_session_states s
+                   WHERE s.session_id = c.session_id
+                     AND s.source = c.source
+                     AND s.file_path = c.file_path
+               )
+         )",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(!needs_backfill)
+}
+
 /// 增量状态独立于可裁剪的正文行；旧库只需增加表，不改写已有轨迹。
-pub(super) fn initialize(connection: &Connection) -> Result<()> {
-    connection.execute_batch(
+///
+/// Fast-paths without acquiring the SQLite writer lock once both the table and
+/// its retention index exist and no un-backfilled Hermes rows remain, so
+/// opening a writable store never contends with an active writer unnecessarily.
+pub(super) fn initialize(connection: &mut Connection) -> Result<()> {
+    if schema_and_backfill_ready(connection)? {
+        return Ok(());
+    }
+
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if schema_and_backfill_ready(&tx)? {
+        return Ok(());
+    }
+    tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS source_session_states (
              session_id TEXT NOT NULL,
              source TEXT NOT NULL,
@@ -23,6 +63,7 @@ pub(super) fn initialize(connection: &Connection) -> Result<()> {
          SELECT session_id, source, file_path, file_size, file_mtime_ns
              FROM collected_trajectories WHERE source = 'hermes';",
     )?;
+    tx.commit()?;
     Ok(())
 }
 
