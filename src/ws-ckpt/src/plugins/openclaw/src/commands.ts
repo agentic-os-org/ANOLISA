@@ -344,9 +344,10 @@ export async function runCrontab(
   const timeout = opts?.timeout ?? 10_000;
 
   if (opts?.input !== undefined) {
-    const tmpDir = mkdtempSync(join(tmpdir(), "ws-ckpt-cron-"));
-    const tmpFile = join(tmpDir, "crontab");
+    let tmpDir: string | undefined;
     try {
+      tmpDir = mkdtempSync(join(tmpdir(), "ws-ckpt-cron-"));
+      const tmpFile = join(tmpDir, "crontab");
       writeFileSync(tmpFile, opts.input, "utf-8");
       const { stdout, stderr } = await execFileAsync("crontab", [tmpFile], {
         timeout,
@@ -366,7 +367,10 @@ export async function runCrontab(
         stderr: err.stderr ?? err.message ?? "Unknown command error",
       };
     } finally {
-      try { unlinkSync(tmpFile); rmdirSync(tmpDir); } catch { /* cleanup best-effort */ }
+      if (tmpDir !== undefined) {
+        try { unlinkSync(join(tmpDir, "crontab")); } catch { /* file may not exist */ }
+        try { rmdirSync(tmpDir); } catch { /* cleanup best-effort */ }
+      }
     }
   }
 
