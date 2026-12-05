@@ -913,6 +913,52 @@ fn paging_applies_limit_and_offset_independently() {
 }
 
 #[test]
+fn equal_time_pages_are_stable_across_index_orders() {
+    let dir = TempDir::new().expect("temp dir");
+    let path = dir.path().join("observability.db");
+    let sink = sink(&path);
+    for (session, run) in [("b", "a"), ("a", "b"), ("a", "a"), ("a", "a")] {
+        let event = minimal(
+            ObservabilityHook::BeforeAgentRun,
+            at(1, 0),
+            ObservabilityMetadata::new(session, run),
+        );
+        sink.write_or_raise(&(event, 1000)).expect("insert");
+    }
+    sink.close(1000.0);
+
+    let conn = rusqlite::Connection::open(&path).expect("open database");
+    let repo = ObservabilityEventRepository;
+    let window = EpochWindow::default();
+    let check_pages = || {
+        for (offset, expected) in [(0, "a"), (1, "b")] {
+            let page = Page {
+                limit: Some(1),
+                offset,
+            };
+            let sessions = repo.list_sessions(&conn, window, page).expect("sessions");
+            let runs = repo.list_runs(&conn, "a", window, page).expect("runs");
+            let events = repo
+                .list_events(&conn, "a", "a", window, page)
+                .expect("events");
+            assert_eq!(sessions[0].session_id, expected);
+            assert_eq!(runs[0].run_id, expected);
+            assert_eq!(events[0].id, 3 + i64::from(offset));
+        }
+    };
+    check_pages();
+    // A different access path can visit equal timestamps in reverse order.
+    conn.execute_batch(
+        "DROP INDEX idx_observability_session_run_observed_at_epoch;
+         DROP INDEX idx_observability_session_observed_at_epoch;
+         CREATE INDEX reverse_ties ON observability_events
+             (session_id DESC, run_id DESC, observed_at_epoch, id DESC);",
+    )
+    .expect("change index order");
+    check_pages();
+}
+
+#[test]
 fn a_malformed_record_surfaces_without_disposing_the_connection() {
     let dir = TempDir::new().expect("temp dir");
     let path = dir.path().join("observability.db");
