@@ -372,6 +372,35 @@ describe("buildRecallQueries", () => {
     );
   });
 
+  it("preserves salient keywords when prompt begins with an oversized >1KB token", () => {
+    const oversizedBlob = "x".repeat(MAX_QUERY_BYTES + 128);
+    const prompt = `${oversizedBlob} how do we fix postgres failover codeword`;
+    const queries = buildRecallQueries(prompt);
+    const encoder = new TextEncoder();
+
+    assert.ok(queries.length >= 2, "should keep keyword and raw fallback candidates");
+    assert.ok(
+      queries[0].includes("postgres") && queries[0].includes("failover") && queries[0].includes("codeword"),
+      `expected salient trailing keywords in first candidate, got: ${queries[0]}`,
+    );
+    for (const q of queries) {
+      assert.ok(
+        encoder.encode(q).byteLength <= MAX_QUERY_BYTES,
+        "every candidate must stay within MAX_QUERY_BYTES",
+      );
+    }
+  });
+
+  it("truncates a prompt consisting solely of a single oversized token to byte limit", () => {
+    const singleOversized = "z".repeat(MAX_QUERY_BYTES + 200);
+    const queries = buildRecallQueries(singleOversized);
+    const encoder = new TextEncoder();
+    assert.ok(queries.length >= 1);
+    for (const q of queries) {
+      assert.ok(encoder.encode(q).byteLength <= MAX_QUERY_BYTES);
+    }
+  });
+
   it("exports MAX_RESULTS and RRF_K constants", () => {
     assert.equal(MAX_RESULTS, 5);
     assert.equal(RRF_K, 60);
