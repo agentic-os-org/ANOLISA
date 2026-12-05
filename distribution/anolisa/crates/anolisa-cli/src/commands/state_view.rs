@@ -45,6 +45,7 @@ pub(crate) struct ScopedStateRoot {
 #[derive(Debug, Clone)]
 pub(crate) struct UnavailableStateRoot {
     pub(crate) scope: StateScope,
+    pub(crate) prefix: Option<PathBuf>,
     pub(crate) state_path: PathBuf,
     pub(crate) reason: String,
 }
@@ -128,6 +129,7 @@ impl StateView {
                 Err(RootLoad::Warning(warning)) => {
                     unavailable_roots.push(UnavailableStateRoot {
                         scope: StateScope::System,
+                        prefix: Some(system_layout.prefix),
                         state_path: system_state_path,
                         reason: warning.clone(),
                     });
@@ -360,6 +362,7 @@ impl StateView {
                 Err(RootLoad::Warning(warning)) => {
                     unavailable_roots.push(UnavailableStateRoot {
                         scope: spec.scope,
+                        prefix: (spec.scope == StateScope::System).then(|| layout.prefix.clone()),
                         state_path,
                         reason: warning.clone(),
                     });
