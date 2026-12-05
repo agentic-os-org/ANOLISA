@@ -82,14 +82,49 @@ for helper in toon rtk; do
     done
 done
 
-# 4. Releases installed with an empty AWPRJ used a non-namespaced helper layout;
-#    its rtk link is Tokenless-owned as well.
-for target in install-helpers uninstall; do
-    dest="$TMP/rtk-$target-plain-legacy"
-    seed_destdir "$dest" rtk legacy /usr/libexec/tokenless/rtk
-    run_make "$target" "$dest"
-    [[ ! -e "$dest/bin/rtk" && ! -L "$dest/bin/rtk" ]] \
-        || fail "$target kept the non-namespaced legacy rtk symlink"
+# 4. All four Tokenless-owned helper symlink layouts must be retired
+#    symmetrically for both rtk and toon across install-helpers,
+#    uninstall-legacy (install.mk), and uninstall (install.sh).
+for helper in toon rtk; do
+    for target in install-helpers uninstall-legacy uninstall; do
+        # Non-namespaced (AWPRJ="") helper layout
+        dest="$TMP/$helper-$target-plain-legacy"
+        seed_destdir "$dest" "$helper" legacy "/usr/libexec/tokenless/$helper"
+        run_make "$target" "$dest"
+        [[ ! -e "$dest/bin/$helper" && ! -L "$dest/bin/$helper" ]] \
+            || fail "$target kept the non-namespaced legacy $helper symlink"
+
+        # Orphaned managed-user lib/anolisa/libexec/tokenless layout
+        dest="$TMP/$helper-$target-user-lib-legacy"
+        seed_destdir "$dest" "$helper" legacy "../lib/anolisa/libexec/tokenless/$helper"
+        run_make "$target" "$dest"
+        [[ ! -e "$dest/bin/$helper" && ! -L "$dest/bin/$helper" ]] \
+            || fail "$target kept the user-lib legacy $helper symlink"
+
+        # Custom LIBEXECDIR helper layout
+        dest="$TMP/$helper-$target-custom-libexec"
+        mkdir -p "$dest/bin" "$dest/opt/custom-helpers"
+        printf '#!/bin/sh\nexit 0\n' > "$dest/opt/custom-helpers/$helper"
+        ln -s "/opt/custom-helpers/$helper" "$dest/bin/$helper"
+        make -C "$ROOT" "$target" \
+            DESTDIR="$dest" \
+            BINDIR=/bin \
+            LIBEXECDIR=/opt/custom-helpers \
+            SHARE_DIR=/share/anolisa/adapters/tokenless \
+            COSH_EXTENSION_DIR=/extensions/tokenless \
+            >/dev/null
+        [[ ! -e "$dest/bin/$helper" && ! -L "$dest/bin/$helper" ]] \
+            || fail "$target kept the custom LIBEXECDIR $helper symlink"
+        [[ ! -e "$dest/opt/custom-helpers/$helper" ]] \
+            || fail "$target kept the custom LIBEXECDIR $helper helper"
+
+        # Foreign symlink preserved on uninstall-legacy too
+        dest="$TMP/$helper-$target-foreign-check"
+        seed_destdir "$dest" "$helper" foreign "/usr/libexec/anolisa/tokenless/$helper"
+        run_make "$target" "$dest"
+        [[ -L "$dest/bin/$helper" ]] \
+            || fail "$target removed a foreign $helper symlink"
+    done
 done
 
 echo "tokenless stale-helper cleanup tests passed"
