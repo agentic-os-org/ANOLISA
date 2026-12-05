@@ -23,7 +23,7 @@ export class TaskScope extends Scope {
   async reserve() {}
   async release() {}
 
-  async open(cwd, environment) {
+  async open(cwd, environment, { attached = false } = {}) {
     this.admission = new Admission(this.instance, {
       events: Object.keys(this.instance.options.capabilities.events),
       timeoutMs: this.timeoutMs,
@@ -31,7 +31,9 @@ export class TaskScope extends Scope {
       environment,
       deferAcknowledgement: true,
     });
-    await this.admission.prepare();
+    if (attached) {
+      if (!await this.admission.prepareAttached()) throw new AwError("attachment_unavailable");
+    } else await this.admission.prepare();
     this.task = this.admission.task;
     this.handle = this.task.binding;
     this.check();

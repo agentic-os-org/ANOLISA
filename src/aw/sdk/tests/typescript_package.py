@@ -41,7 +41,7 @@ def assert_core_tarball_boundary(artifact: Path) -> None:
         names = [member.name for member in archive.getmembers() if member.isfile()]
     expected = {"package/" + path for path in """
         README.md package.json examples/application.mjs examples/language-source.mjs
-        dist/LICENSE dist/native/shared/scope.mjs dist/native/shared/transport.mjs
+        dist/LICENSE dist/native/shared/scope.mjs dist/native/shared/transport.mjs dist/native/shared/tool-hooks.mjs
         dist/vendor/es-module-lexer/LICENSE dist/vendor/es-module-lexer/lexer.mjs
     """.split()}
     for stem in ("codex-gateway", "codex-worker", "configuration", "pi", "profile-preload",

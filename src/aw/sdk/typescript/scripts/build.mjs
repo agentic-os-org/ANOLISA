@@ -1,9 +1,13 @@
 /** Package the framework-free core SDK and shared Scope runtime helpers. */
 import { mkdir, copyFile, rm, readFile, writeFile } from "node:fs/promises";
+import { pathToFileURL } from "node:url";
+
 const root = new URL("../", import.meta.url);
-const output = new URL("dist/", root);
-await rm(output, { recursive: true, force: true });
-await mkdir(output, { recursive: true });
+// Isolated consumers build into a fresh directory without touching the shared dist.
+const destination = process.argv[2];
+const output = destination ? pathToFileURL(destination + "/") : new URL("dist/", root);
+if (!destination) await rm(output, { recursive: true, force: true });
+await mkdir(output);
 
 await mkdir(new URL("vendor/es-module-lexer/", output), { recursive: true });
 
@@ -24,7 +28,6 @@ for (const file of [
   "deployment.mjs",
   "transport.mjs",
   "control.mjs",
-  "source-helpers.mjs",
   "source-profile.mjs",
   "source-mutation.mjs",
   "sources.mjs",
@@ -67,17 +70,18 @@ for (const file of ["qoder.mjs", "pi.mjs"]) {
   await writeFile(new URL(file, output), packaged);
 }
 
-// TaskScope keeps only the shared Scope helper; framework bridges live in optional packages.
-await writeFile(
-  new URL("task-scope.mjs", output),
-  (await readFile(new URL("src/task-scope.mjs", root), "utf8")).replaceAll(
-    "../../../crates/aw-adapter/native/",
-    "./native/",
-  ),
-);
+// Both helpers use the same native contracts in source and installed packages.
+for (const file of ["task-scope.mjs", "source-helpers.mjs"])
+  await writeFile(
+    new URL(file, output),
+    (await readFile(new URL(`src/${file}`, root), "utf8")).replaceAll(
+      "../../../crates/aw-adapter/native/",
+      "./native/",
+    ),
+  );
 
 await mkdir(new URL("native/shared/", output), { recursive: true });
-for (const file of ["scope.mjs", "transport.mjs"])
+for (const file of ["scope.mjs", "transport.mjs", "tool-hooks.mjs"])
   await copyFile(
     new URL(`../../crates/aw-adapter/native/shared/${file}`, root),
     new URL(`native/shared/${file}`, output),

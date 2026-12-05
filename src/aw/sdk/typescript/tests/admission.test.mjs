@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { Admission } from "../src/admission.mjs";
+import { AwError } from "../src/transport.mjs";
+import { TaskScope } from "../src/task-scope.mjs";
 
 const deferred = () => Promise.withResolvers();
 function fixture(state = "detached") {
@@ -106,3 +108,69 @@ test(
     assert((await settled).every((result) => result.status === "rejected"));
   },
 );
+
+test("an attachment timeout is paid once and cancellation keeps its native reason", async () => {
+  const { instance } = fixture();
+  const admit = () => new Admission(instance, { events: ["tool.before"], timeoutMs: 100 });
+  const first = admit();
+  assert.equal(await first.prepareAttached(), undefined);
+  const next = admit();
+  assert.equal(await next.prepareAttached(), undefined);
+  assert.equal(next.preparing, undefined);
+  const reason = Error("native cancellation");
+  await assert.rejects(next.prepareAttached(AbortSignal.abort(reason)), error => error === reason);
+  await first.closeAttached();
+  await next.closeAttached();
+});
+
+test("optional input fallback leaves subsequent discovery to the controller", async () => {
+  const { instance, opened, task } = fixture();
+  instance.options.availability = "native_fallback";
+  instance.options.capabilities.events["input.submit"] = [];
+  const admit = () => new Admission(instance, { events: ["input.submit"], timeoutMs: 100 });
+  const first = admit(), next = admit();
+  opened.resolve({ ...task, fallback: true, _activeScope: () => false });
+  try {
+    assert.equal(await first.prepareAttached(), undefined);
+    assert.equal(first.fallback, true);
+    assert.equal(await next.prepareAttached(), undefined);
+    assert.equal(next.preparing, undefined);
+    instance.state = "ready";
+    assert.equal(await next.prepareAttached(), undefined);
+    assert.equal(next.task, undefined);
+  } finally {
+    await Promise.all([first.closeAttached(), next.closeAttached()]);
+  }
+});
+
+test("only transport loss and the readiness deadline permit attached fallback", async () => {
+  for (const error of [
+    new AwError("sdk_protocol_version"),
+    new AwError("sdk_not_ready"),
+    new AwError("ETIMEDOUT"),
+    new DOMException("unrelated cancellation", "AbortError"),
+    Object.assign(new Error("provider preparation failed"), { unavailable: true }),
+  ]) {
+    const { admission, instance, opened } = fixture("ready");
+    const waiting = admission.prepareAttached();
+    opened.reject(error);
+    await assert.rejects(waiting, value => value === error);
+    assert(!instance.attachmentUnavailable);
+    await admission.closeAttached();
+  }
+  const { admission, instance, opened } = fixture("ready");
+  const waiting = admission.prepareAttached();
+  opened.reject(new AwError("ECONNRESET", { transport: true }));
+  assert.equal(await waiting, undefined);
+  assert.equal(instance.attachmentUnavailable, true);
+  await admission.closeAttached();
+});
+
+test("background deployment errors supersede an earlier outage for new tasks", async () => {
+  const { instance } = fixture();
+  instance.attachmentUnavailable = true;
+  const error = instance.lastError = new AwError("sdk_protocol_version");
+  const scope = new TaskScope(instance, { timeoutMs: 100 });
+  await assert.rejects(scope.open(".", {}, { attached: true }), value => value === error);
+  await scope.admission.closeAttached();
+});

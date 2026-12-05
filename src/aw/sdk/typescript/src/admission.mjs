@@ -3,6 +3,12 @@ import { addAbortListener } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 import { AwError } from "./transport.mjs";
 
+function checkReadiness(instance) {
+  if (instance.closed) throw new AwError("instance_closed");
+  const error = instance.lastError;
+  if (error && !(error instanceof AwError && error.unavailable)) throw error;
+}
+
 export class Admission {
   constructor(
     instance,
@@ -38,6 +44,43 @@ export class Admission {
   get fallback() {
     return this.task?.fallback ?? false;
   }
+  /** Only the current, acknowledged Task can authorize new attached work. */
+  get attached() {
+    return !this.controller.signal.aborted && Boolean(this.task?._activeScope());
+  }
+  /** An absent snapshot must be handled at the native protection boundary. */
+  async prepareAttached(signal) {
+    signal?.throwIfAborted();
+    this.controller.signal.throwIfAborted();
+    // After the first bounded wait, let the controller recover in the
+    // background. Never change the snapshot of an already started Task.
+    if (!this.preparing && !this.skippedAttachment && this.instance.attachmentUnavailable &&
+        this.instance.state !== "ready" && !this.instance.confirming) {
+      checkReadiness(this.instance);
+      this.skippedAttachment = true;
+    }
+    if (this.skippedAttachment) return undefined;
+    try {
+      await this.prepare(signal);
+    } catch (error) {
+      signal?.throwIfAborted();
+      this.controller.signal.throwIfAborted();
+      if (!(error instanceof AwError && error.unavailable) &&
+          (!this.readinessTimeout || error !== this.readinessTimeout))
+        throw error;
+      this.instance.attachmentUnavailable = true;
+      process.stderr.write("AW attachment unavailable for this task\n");
+      return undefined;
+    }
+    signal?.throwIfAborted();
+    this.controller.signal.throwIfAborted();
+    const task = this.task;
+    if (this.attached || (task.acknowledgementDeferred && !task.fallback && !task.connectionError))
+      this.attachedRoutes = task.routes;
+    // Optional input admission can time out into a detached Task without throwing.
+    if (task.fallback) this.instance.attachmentUnavailable = true;
+    return this.attachedRoutes;
+  }
   get routes() {
     return this.task?.routes ?? this.initial;
   }
@@ -65,23 +108,19 @@ export class Admission {
     if (required || this.options.events.includes("input.submit")) {
       const deadline = AbortSignal.timeout(this.options.timeoutMs);
       const bounded = AbortSignal.any([this.controller.signal, deadline]);
-      try {
-        while (this.instance.state !== "ready") {
-          if (this.instance.closed) throw new AwError("instance_closed");
-          const error = this.instance.lastError;
-          if (error && !error.unavailable) throw error;
+      while (this.instance.state !== "ready") {
+        checkReadiness(this.instance);
+        try {
           await delay(10, undefined, { signal: bounded });
-        }
-      } catch (error) {
-        // Optional input checks still wait for preparation; only their deadline
-        // may fall back. Explicit errors and cancellation retain precedence.
-        if (
-          required ||
-          error.name !== "AbortError" ||
-          !deadline.aborted ||
-          this.controller.signal.aborted
-        )
+        } catch (error) {
+          this.controller.signal.throwIfAborted();
+          if (!deadline.aborted || error.cause !== deadline.reason) throw error;
+          checkReadiness(this.instance);
+          if (!required) break;
+          // Preserve prepare()'s AbortError while identifying our own deadline.
+          this.readinessTimeout = error;
           throw error;
+        }
       }
     }
     this.controller.signal.throwIfAborted();
@@ -104,6 +143,11 @@ export class Admission {
   }
   cancel() {
     this.controller.abort();
+  }
+  /** Native work has its own outcome, including its own cancellation. */
+  async closeAttached() {
+    try { await this.close(); }
+    catch { process.stderr.write("AW attached task release failed\n"); }
   }
   close() {
     this.closing ??= (async () => {
