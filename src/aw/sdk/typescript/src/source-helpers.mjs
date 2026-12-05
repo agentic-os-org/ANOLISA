@@ -253,7 +253,7 @@ export function findPrototypeDescriptor(target, name) {
   return undefined;
 }
 
-function withSignal(pending, signal, onSettled) {
+export function withSignal(pending, signal, onSettled) {
   return new Promise((resolve, reject) => {
     let detached = false;
     const listener = addAbortListener(signal, () => {
