@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -74,7 +75,9 @@ esac
         )
         self.cli.chmod(0o755)
 
-    def run_install(self, dry_run: bool) -> subprocess.CompletedProcess[str]:
+    def run_install(
+        self, dry_run: bool, *, preexec_fn=None, extra_env=None
+    ) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             ["bash", str(INSTALLER)],
             env={
@@ -87,12 +90,22 @@ esac
                 "TOKENLESS_VERSION": "1.2.3-test",
                 "ANOLISA_COMPONENT": "tokenless",
                 "ANOLISA_TARGET": "qwencode",
+                **(extra_env or {}),
             },
             capture_output=True,
             text=True,
             timeout=10,
             check=False,
+            preexec_fn=preexec_fn,
         )
+
+    def run_install_with_injection(self, source: str) -> subprocess.CompletedProcess[str]:
+        fault_dir = Path(tempfile.mkdtemp(prefix="fault-", dir=self.root))
+        (fault_dir / "sitecustomize.py").write_text(source, encoding="utf-8")
+        pythonpath = os.pathsep.join(
+            path for path in (str(fault_dir), os.environ.get("PYTHONPATH", "")) if path
+        )
+        return self.run_install(dry_run=False, extra_env={"PYTHONPATH": pythonpath})
 
     def test_dry_run_preserves_existing_extension_and_settings(self) -> None:
         self.manifest.write_text('{"name":"tokenless"}', encoding="utf-8")
@@ -386,6 +399,528 @@ esac
             timeout=10,
             check=False,
         )
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX file size limits")
+    def test_write_failure_preserves_settings_and_warns(self) -> None:
+        import resource
+
+        self.manifest.write_text('{"name":"tokenless"}', encoding="utf-8")
+        settings = json.loads(self.settings.read_text(encoding="utf-8"))
+        settings["user-settings"] = "important" * 3000
+        self.settings.write_text(json.dumps(settings), encoding="utf-8")
+        before = self.settings.read_bytes()
+        before_entries = set(self.settings.parent.iterdir())
+
+        def limit_file_size() -> None:
+            resource.setrlimit(resource.RLIMIT_FSIZE, (1024, 1024))
+
+        result = self.run_install(dry_run=False, preexec_fn=limit_file_size)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.installed.exists(), "extension should already be linked")
+        self.assertEqual(self.settings.read_bytes(), before)
+        self.assertEqual(set(self.settings.parent.iterdir()), before_entries)
+        self.assertIn("WARNING", result.stderr)
+        self.assertIn("hook", result.stderr)
+
+    def test_replace_failure_preserves_settings_and_removes_temporary_file(self) -> None:
+        self.manifest.write_text('{"name":"tokenless"}', encoding="utf-8")
+        before = self.settings.read_bytes()
+        before_entries = set(self.settings.parent.iterdir())
+        result = self.run_install_with_injection(
+            "import os\n"
+            "def fail_replace(*args, **kwargs):\n"
+            "    raise OSError('simulated replacement failure')\n"
+            "os.replace = fail_replace\n"
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.settings.read_bytes(), before)
+        self.assertEqual(set(self.settings.parent.iterdir()), before_entries)
+        self.assertIn("WARNING", result.stderr)
+        self.assertIn("simulated replacement failure", result.stderr)
+
+    def test_macos_acl_verdicts_fail_closed_before_writing(self) -> None:
+        self.manifest.write_text('{"name":"tokenless"}', encoding="utf-8")
+        before = self.settings.read_bytes()
+        original_inode = self.settings.stat().st_ino
+        before_entries = set(self.settings.parent.iterdir())
+        for verdict in ("source_acl", "inherited_acl", "inspection_error"):
+            with self.subTest(verdict=verdict):
+                result = self.run_install_with_injection(
+                    "import ctypes, errno, json, sys\n"
+                    f"verdict = {verdict!r}\n"
+                    "calls = 0\n"
+                    "class Function:\n"
+                    "    def __init__(self, func): self.func = func\n"
+                    "    def __call__(self, *args): return self.func(*args)\n"
+                    "def get_acl(fd):\n"
+                    "    global calls\n"
+                    "    calls += 1\n"
+                    "    if verdict == 'inspection_error':\n"
+                    "        ctypes.set_errno(errno.EACCES); return None\n"
+                    "    if verdict == 'source_acl' or calls == 2: return 1\n"
+                    "    ctypes.set_errno(errno.ENOENT); return None\n"
+                    "class Libc:\n"
+                    "    acl_get_fd = Function(get_acl)\n"
+                    "    acl_free = Function(lambda acl: 0)\n"
+                    "ctypes.CDLL = lambda *args, **kwargs: Libc()\n"
+                    "def forbid_dump(*args, **kwargs):\n"
+                    "    raise AssertionError('data written before ACL verdict')\n"
+                    "json.dump = forbid_dump\n"
+                    "sys.platform = 'darwin'\n"
+                )
+
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.settings.read_bytes(), before)
+                self.assertEqual(self.settings.stat().st_ino, original_inode)
+                self.assertEqual(set(self.settings.parent.iterdir()), before_entries)
+                self.assertIn("native macOS ACL", result.stderr)
+                self.assertIn("left unchanged", result.stderr)
+                self.assertNotIn("data written before ACL verdict", result.stderr)
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires native macOS ACLs")
+    def test_macos_settings_acl_is_preserved_without_replacement(self) -> None:
+        self.manifest.write_text('{"name":"tokenless"}', encoding="utf-8")
+        subprocess.run(
+            ["chmod", "+a", "everyone deny execute", str(self.settings)], check=True
+        )
+        before = self.settings.read_bytes()
+        original_inode = self.settings.stat().st_ino
+        acl_before = subprocess.check_output(["ls", "-le", str(self.settings)])
+        self.assertIn(b"deny execute", acl_before)
+
+        result = self.run_install(dry_run=False)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.settings.read_bytes(), before)
+        self.assertEqual(self.settings.stat().st_ino, original_inode)
+        self.assertEqual(
+            subprocess.check_output(["ls", "-le", str(self.settings)]), acl_before
+        )
+        self.assertIn("native macOS ACL", result.stderr)
+        self.assertIn("left unchanged", result.stderr)
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires native macOS ACLs")
+    def test_macos_inherited_acl_is_rejected_before_staging_data(self) -> None:
+        self.manifest.write_text('{"name":"tokenless"}', encoding="utf-8")
+        before = self.settings.read_bytes()
+        original_inode = self.settings.stat().st_ino
+        before_entries = set(self.settings.parent.iterdir())
+        subprocess.run(
+            ["chmod", "+a", "everyone allow read,file_inherit", str(self.settings.parent)],
+            check=True,
+        )
+        result = self.run_install_with_injection(
+            "import os\n"
+            "original_unlink = os.unlink\n"
+            "log = os.path.join(os.environ['QWEN_TEST_ROOT'], 'staged-size')\n"
+            "def unlink(path, *args, **kwargs):\n"
+            "    if os.path.basename(path).startswith('.settings.json.'):\n"
+            "        with open(log, 'w') as f: f.write(str(os.stat(path).st_size))\n"
+            "    return original_unlink(path, *args, **kwargs)\n"
+            "os.unlink = unlink\n"
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.settings.read_bytes(), before)
+        self.assertEqual(self.settings.stat().st_ino, original_inode)
+        self.assertEqual(set(self.settings.parent.iterdir()), before_entries)
+        self.assertEqual((self.root / "staged-size").read_text(), "0")
+        self.assertIn("native macOS ACL", result.stderr)
+        self.assertIn("left unchanged", result.stderr)
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX permissions")
+    def test_read_only_settings_are_preserved_with_warning(self) -> None:
+        self.manifest.write_text('{"name":"tokenless"}', encoding="utf-8")
+        self.settings.chmod(0o444)
+        if os.access(self.settings, os.W_OK):
+            self.skipTest("requires a user without write access to the settings file")
+        before = self.settings.read_bytes()
+        original_inode = self.settings.stat().st_ino
+        before_entries = set(self.settings.parent.iterdir())
+
+        result = self.run_install(dry_run=False)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.installed.exists())
+        self.assertEqual(self.settings.read_bytes(), before)
+        self.assertEqual(self.settings.stat().st_ino, original_inode)
+        self.assertEqual(self.settings.stat().st_mode & 0o777, 0o444)
+        self.assertEqual(set(self.settings.parent.iterdir()), before_entries)
+        self.assertIn("WARNING", result.stderr)
+        self.assertIn("left unchanged", result.stderr)
+        self.assertNotIn("Cleaned up tokenless hook entries", result.stdout)
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX symlinks and permissions")
+    def test_settings_symlink_and_target_permissions_are_preserved(self) -> None:
+        self.manifest.write_text('{"name":"tokenless"}', encoding="utf-8")
+        target = self.root / "shared-settings.json"
+        target.write_bytes(self.settings.read_bytes())
+        target.chmod(0o640)
+        if os.geteuid() == 0:
+            os.chown(target, -1, 65534)
+        original_owner = (target.stat().st_uid, target.stat().st_gid)
+        self.settings.unlink()
+        self.settings.symlink_to(target)
+
+        result = self.run_install(dry_run=False)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.settings.is_symlink())
+        self.assertEqual(target.stat().st_mode & 0o777, 0o640)
+        self.assertEqual((target.stat().st_uid, target.stat().st_gid), original_owner)
+        settings = json.loads(target.read_text(encoding="utf-8"))
+        self.assertEqual(settings["hooks"]["PostToolUse"], [{"hooks": [{"name": "user-hook"}]}])
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX hard links")
+    def test_hardlinked_settings_are_preserved_with_warning(self) -> None:
+        self.manifest.write_text('{"name":"tokenless"}', encoding="utf-8")
+        alias = self.root / "linked-settings.json"
+        os.link(self.settings, alias)
+        before = self.settings.read_bytes()
+
+        result = self.run_install(dry_run=False)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.settings.read_bytes(), before)
+        self.assertEqual(alias.read_bytes(), before)
+        self.assertTrue(os.path.samefile(self.settings, alias))
+        self.assertIn("WARNING", result.stderr)
+        self.assertIn("multiple hard links", result.stderr)
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX file ownership")
+    def test_owner_preservation_failure_explains_why_settings_are_unchanged(self) -> None:
+        self.manifest.write_text('{"name":"tokenless"}', encoding="utf-8")
+        before = self.settings.read_bytes()
+        before_entries = set(self.settings.parent.iterdir())
+        result = self.run_install_with_injection(
+            "import errno, os, stat\n"
+            "original_fstat = os.fstat\n"
+            "def other_owner(fd):\n"
+            "    current = original_fstat(fd)\n"
+            "    values = list(current)\n"
+            "    source = os.path.join(os.environ['HOME'], '.qwen', 'settings.json')\n"
+            "    if stat.S_ISREG(current.st_mode) and current.st_ino != os.stat(source).st_ino:\n"
+            "        values[4] = current.st_uid + 1\n"
+            "    return os.stat_result(values)\n"
+            "def deny_chown(*args):\n"
+            "    raise PermissionError(errno.EPERM, 'injected ownership denial')\n"
+            "os.fstat, os.fchown = other_owner, deny_chown\n"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.settings.read_bytes(), before)
+        self.assertEqual(set(self.settings.parent.iterdir()), before_entries)
+        self.assertIn("cannot preserve settings owner/group", result.stderr)
+        self.assertIn("left unchanged", result.stderr)
+
+    @unittest.skipUnless(hasattr(os, "setxattr"), "requires extended attribute support")
+    def test_settings_extended_attributes_are_preserved(self) -> None:
+        self.manifest.write_text('{"name":"tokenless"}', encoding="utf-8")
+        try:
+            os.setxattr(self.settings, "user.qwen-test", b"user-metadata")
+        except OSError as error:
+            self.skipTest(f"filesystem does not allow user extended attributes: {error}")
+
+        result = self.run_install(dry_run=False)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(os.getxattr(self.settings, "user.qwen-test"), b"user-metadata")
+        settings = json.loads(self.settings.read_text(encoding="utf-8"))
+        self.assertEqual(settings["hooks"]["PostToolUse"], [{"hooks": [{"name": "user-hook"}]}])
+
+    @unittest.skipUnless(hasattr(os, "setxattr"), "requires extended attribute APIs")
+    def test_settings_posix_acl_is_preserved(self) -> None:
+        import struct
+
+        self.manifest.write_text('{"name":"tokenless"}', encoding="utf-8")
+        # Linux POSIX ACL xattr with a named user and an explicit mask.
+        entries = [(1, 6, 0xFFFFFFFF), (2, 4, 12345), (4, 4, 0xFFFFFFFF),
+                   (16, 4, 0xFFFFFFFF), (32, 0, 0xFFFFFFFF)]
+        acl = struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *entry) for entry in entries)
+        try:
+            os.setxattr(self.settings, "system.posix_acl_access", acl)
+            original_acl = os.getxattr(self.settings, "system.posix_acl_access")
+        except OSError as error:
+            self.skipTest(f"filesystem does not allow POSIX ACLs: {error}")
+        original_mode = self.settings.stat().st_mode & 0o777
+
+        result = self.run_install(dry_run=False)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(os.getxattr(self.settings, "system.posix_acl_access"), original_acl)
+        self.assertEqual(self.settings.stat().st_mode & 0o777, original_mode)
+        settings = json.loads(self.settings.read_text(encoding="utf-8"))
+        self.assertEqual(settings["hooks"]["PostToolUse"], [{"hooks": [{"name": "user-hook"}]}])
+
+    @unittest.skipUnless(
+        hasattr(os, "setxattr") and os.name == "posix",
+        "requires POSIX extended attribute APIs",
+    )
+    def test_default_acl_never_grants_new_access_to_temporary_settings(self) -> None:
+        import struct
+
+        self.manifest.write_text('{"name":"tokenless"}', encoding="utf-8")
+        # A searchable shared directory grants a named user access by default,
+        # but the already-existing settings file has no named-user ACL.
+        self.root.chmod(0o755)
+        self.home.chmod(0o755)
+        self.settings.parent.chmod(0o755)
+        self.settings.chmod(0o640)
+        named_uid = 12345 if os.geteuid() != 12345 else 12346
+        entries = [
+            (1, 7, 0xFFFFFFFF),
+            (2, 4, named_uid),
+            (4, 7, 0xFFFFFFFF),
+            (16, 7, 0xFFFFFFFF),
+            (32, 0, 0xFFFFFFFF),
+        ]
+        default_acl = struct.pack("<I", 2) + b"".join(
+            struct.pack("<HHI", *entry) for entry in entries
+        )
+        try:
+            os.setxattr(self.settings.parent, "system.posix_acl_default", default_acl)
+        except OSError as error:
+            self.skipTest(f"filesystem does not allow POSIX default ACLs: {error}")
+        self.assertNotIn("system.posix_acl_access", os.listxattr(self.settings))
+
+        # Inspect the real inherited ACL after each permission-changing syscall.
+        # In particular this catches chmod temporarily enabling the named entry
+        # before the inherited ACL is removed, even if the final file is safe.
+        result = self.run_install_with_injection(
+            "import errno, os, struct, tempfile\n"
+            f"named_uid = {named_uid}\n"
+            "directory = os.path.join(os.environ['HOME'], '.qwen')\n"
+            "log = os.path.join(os.environ['QWEN_TEST_ROOT'], 'acl-observations')\n"
+            "def observe(event):\n"
+            "    for name in os.listdir(directory):\n"
+            "        if not name.startswith('.settings.json.'): continue\n"
+            "        path = os.path.join(directory, name)\n"
+            "        try:\n"
+            "            acl = os.getxattr(path, 'system.posix_acl_access')\n"
+            "        except OSError as error:\n"
+            "            if error.errno != errno.ENODATA: raise\n"
+            "            acl = b''\n"
+            "        entries = [struct.unpack_from('<HHI', acl, pos) "
+            "for pos in range(4, len(acl), 8)]\n"
+            "        named = [perm for tag, perm, uid in entries "
+            "if tag == 2 and uid == named_uid]\n"
+            "        mask = next((perm for tag, perm, uid in entries if tag == 16), 7)\n"
+            "        with open(log, 'a') as output:\n"
+            "            output.write('%s %d %d %d\\n' % "
+            "(event, bool(named), (named[0] & mask) if named else 0, "
+            "os.stat(path).st_mode & 7))\n"
+            "original_mkstemp = tempfile.mkstemp\n"
+            "def mkstemp(*args, **kwargs):\n"
+            "    result = original_mkstemp(*args, **kwargs); observe('create'); return result\n"
+            "tempfile.mkstemp = mkstemp\n"
+            "for name in ('fchmod', 'fchown', 'setxattr', 'removexattr'):\n"
+            "    original = getattr(os, name)\n"
+            "    def wrapper(*args, _original=original, _name=name, **kwargs):\n"
+            "        result = _original(*args, **kwargs); observe(_name); return result\n"
+            "    setattr(os, name, wrapper)\n"
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        observations = [
+            line.split()
+            for line in (self.root / "acl-observations").read_text().splitlines()
+        ]
+        self.assertTrue(
+            any(event == "create" and named == "1" for event, named, _, _ in observations)
+        )
+        self.assertTrue(any(event == "fchmod" for event, _, _, _ in observations))
+        self.assertTrue(
+            all(
+                effective == "0" and other == "0"
+                for _, _, effective, other in observations
+            ),
+            observations,
+        )
+        self.assertNotIn("system.posix_acl_access", os.listxattr(self.settings))
+        self.assertEqual(self.settings.stat().st_mode & 0o777, 0o640)
+        self.assertNotIn("WARNING", result.stderr)
+
+    @unittest.skipUnless(
+        os.name == "posix" and os.path.isdir("/proc/self/fd"),
+        "requires Linux file descriptors and POSIX identities",
+    )
+    def test_owner_without_read_permission_cannot_read_staged_settings(self) -> None:
+        if os.geteuid() != 0:
+            self.skipTest("requires root to set up and exercise another file owner")
+        self.manifest.write_text('{"name":"tokenless"}', encoding="utf-8")
+        self.root.chmod(0o711)
+        self.home.chmod(0o711)
+        self.settings.parent.chmod(0o711)
+        os.chown(self.settings, 65534, 65534)
+        self.settings.chmod(0)
+        result = self.run_install_with_injection(
+            "import os\n"
+            "original = os.fchown\n"
+            "log = os.path.join(os.environ['QWEN_TEST_ROOT'], 'owner-access')\n"
+            "def chown(fd, uid, gid):\n"
+            "    original(fd, uid, gid)\n"
+            "    target = os.readlink('/proc/self/fd/%d' % fd)\n"
+            "    read_end, write_end = os.pipe()\n"
+            "    child = os.fork()\n"
+            "    if child == 0:\n"
+            "        os.close(read_end)\n"
+            "        os.setgid(gid); os.setuid(uid)\n"
+            "        try:\n"
+            "            with open(target, 'rb') as file: file.read()\n"
+            "            answer = b'accessible'\n"
+            "        except PermissionError:\n"
+            "            answer = b'denied'\n"
+            "        os.write(write_end, answer); os._exit(0)\n"
+            "    os.close(write_end)\n"
+            "    answer = os.read(read_end, 100)\n"
+            "    os.close(read_end); os.waitpid(child, 0)\n"
+            "    with open(log, 'wb') as output: output.write(answer)\n"
+            "os.fchown = chown\n"
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.root / "owner-access").read_bytes(), b"denied")
+        self.assertEqual(self.settings.stat().st_uid, 65534)
+        self.assertEqual(self.settings.stat().st_mode & 0o777, 0)
+        self.assertNotIn("WARNING", result.stderr)
+
+    @unittest.skipUnless(hasattr(os, "setxattr"), "requires extended attribute APIs")
+    def test_denied_non_acl_attributes_do_not_prevent_cleanup(self) -> None:
+        self.manifest.write_text('{"name":"tokenless"}', encoding="utf-8")
+        before = self.settings.read_bytes()
+        for operation, denied in (
+            ("get-source", "security.denied"),
+            ("get-destination", "security.denied"),
+            ("set", "security.denied"),
+            ("remove", "security.extra"),
+        ):
+            with self.subTest(operation=operation):
+                self.settings.write_bytes(before)
+                ops = self.root / "xattr-ops"
+                ops.unlink(missing_ok=True)
+                result = self.run_install_with_injection(
+                    "import errno, os\n"
+                    f"fail_op, denied = {operation!r}, {denied!r}\n"
+                    "source = os.path.join(os.environ['HOME'], '.qwen', 'settings.json')\n"
+                    "log = os.path.join(os.environ['QWEN_TEST_ROOT'], 'xattr-ops')\n"
+                    "def record(operation, attr):\n"
+                    "    with open(log, 'a') as f: f.write(operation + ':' + attr + '\\n')\n"
+                    "    if (operation, attr) == (fail_op, denied):\n"
+                    "        raise PermissionError(errno.EPERM, 'injected permission denial')\n"
+                    "def list_attrs(path):\n"
+                    "    return ['security.denied', 'user.preserved'] if path == source "
+                    "else ['security.denied', 'security.extra']\n"
+                    "def get_attr(path, attr):\n"
+                    "    record('get-source' if path == source else 'get-destination', attr)\n"
+                    "    return b'value' if path == source else b'different'\n"
+                    "def set_attr(path, attr, value): record('set', attr)\n"
+                    "def remove_attr(path, attr): record('remove', attr)\n"
+                    "os.listxattr, os.getxattr = list_attrs, get_attr\n"
+                    "os.setxattr, os.removexattr = set_attr, remove_attr\n"
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                settings = json.loads(self.settings.read_text(encoding="utf-8"))
+                self.assertEqual(
+                    settings["hooks"]["PostToolUse"], [{"hooks": [{"name": "user-hook"}]}]
+                )
+                self.assertIn(f"{operation}:{denied}", ops.read_text())
+                self.assertIn("set:user.preserved", ops.read_text())
+                self.assertIn("WARNING", result.stderr)
+                self.assertIn(denied, result.stderr)
+
+    @unittest.skipUnless(hasattr(os, "setxattr"), "requires extended attribute APIs")
+    def test_denied_acl_preserves_original_settings(self) -> None:
+        self.manifest.write_text('{"name":"tokenless"}', encoding="utf-8")
+        before = self.settings.read_bytes()
+        before_entries = set(self.settings.parent.iterdir())
+        result = self.run_install_with_injection(
+            "import errno, os\n"
+            "source = os.path.join(os.environ['HOME'], '.qwen', 'settings.json')\n"
+            "os.listxattr = lambda path: ['system.posix_acl_access'] if path == source else []\n"
+            "os.getxattr = lambda path, attr: b'acl'\n"
+            "def deny_acl(path, attr, value):\n"
+            "    raise PermissionError(errno.EPERM, 'injected ACL denial')\n"
+            "os.setxattr = deny_acl\n"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.settings.read_bytes(), before)
+        self.assertEqual(set(self.settings.parent.iterdir()), before_entries)
+        self.assertIn("cannot preserve access control attribute", result.stderr)
+        self.assertIn("left unchanged", result.stderr)
+
+    def test_file_sync_failure_preserves_original_settings(self) -> None:
+        self.manifest.write_text('{"name":"tokenless"}', encoding="utf-8")
+        before = self.settings.read_bytes()
+        before_entries = set(self.settings.parent.iterdir())
+        result = self.run_install_with_injection(
+            "import os, stat\n"
+            "original_fsync = os.fsync\n"
+            "def fail_file_sync(fd):\n"
+            "    if stat.S_ISREG(os.fstat(fd).st_mode):\n"
+            "        raise OSError('injected file sync failure')\n"
+            "    return original_fsync(fd)\n"
+            "os.fsync = fail_file_sync\n"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.settings.read_bytes(), before)
+        self.assertEqual(set(self.settings.parent.iterdir()), before_entries)
+        self.assertIn("injected file sync failure", result.stderr)
+        self.assertIn("left unchanged", result.stderr)
+
+    def test_directory_sync_failure_reports_replacement(self) -> None:
+        self.manifest.write_text('{"name":"tokenless"}', encoding="utf-8")
+        before_entries = set(self.settings.parent.iterdir())
+        result = self.run_install_with_injection(
+            "import os, stat\n"
+            "original_fsync = os.fsync\n"
+            "def fail_directory_sync(fd):\n"
+            "    if stat.S_ISDIR(os.fstat(fd).st_mode):\n"
+            "        raise OSError('injected directory sync failure')\n"
+            "    return original_fsync(fd)\n"
+            "os.fsync = fail_directory_sync\n"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        settings = json.loads(self.settings.read_text(encoding="utf-8"))
+        self.assertEqual(settings["hooks"]["PostToolUse"], [{"hooks": [{"name": "user-hook"}]}])
+        self.assertEqual(set(self.settings.parent.iterdir()), before_entries)
+        self.assertIn("injected directory sync failure", result.stderr)
+        self.assertIn("were replaced", result.stderr)
+        self.assertNotIn("left unchanged", result.stderr)
+
+    def test_sync_order_is_file_replace_directory(self) -> None:
+        self.manifest.write_text('{"name":"tokenless"}', encoding="utf-8")
+        result = self.run_install_with_injection(
+            "import os, stat\n"
+            "original_sync, original_replace = os.fsync, os.replace\n"
+            "log = os.path.join(os.environ['QWEN_TEST_ROOT'], 'sync-ops')\n"
+            "def record(text):\n"
+            "    with open(log, 'a') as f: f.write(text + '\\n')\n"
+            "def sync(fd):\n"
+            "    record('directory' if stat.S_ISDIR(os.fstat(fd).st_mode) else 'file')\n"
+            "    return original_sync(fd)\n"
+            "def replace(*args, **kwargs):\n"
+            "    record('replace')\n"
+            "    return original_replace(*args, **kwargs)\n"
+            "os.fsync, os.replace = sync, replace\n"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            (self.root / "sync-ops").read_text().splitlines(),
+            ["file", "replace", "directory"],
+        )
+
+    def test_settings_without_hooks_are_not_rewritten_or_reported_as_error(self) -> None:
+        self.manifest.write_text('{"name":"tokenless"}', encoding="utf-8")
+        before = b'{"theme": "dark"}\n'
+        self.settings.write_bytes(before)
+
+        result = self.run_install(dry_run=False)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.settings.read_bytes(), before)
+        self.assertNotIn("WARNING", result.stderr)
+        self.assertNotIn("Cleaned up tokenless hook entries", result.stdout)
 
 
 if __name__ == "__main__":
