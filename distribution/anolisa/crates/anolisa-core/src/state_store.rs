@@ -247,13 +247,18 @@ impl StateStore {
     /// `uid` disambiguates the scope of a user-mode legacy file — the old
     /// format recorded only the mode, not whose user scope it was.
     pub fn load(path: &Path, uid: u32) -> Result<Self, StateError> {
-        if !path.exists() {
-            return Ok(Self::empty());
-        }
-        let content = fs::read_to_string(path).map_err(|source| StateError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
+        let content = match fs::read_to_string(path) {
+            Ok(content) => content,
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self::empty());
+            }
+            Err(source) => {
+                return Err(StateError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
+        };
         let probe: VersionProbe = toml::from_str(&content).map_err(|source| StateError::Parse {
             path: path.to_path_buf(),
             source,
@@ -686,6 +691,29 @@ source_repo = "anolisa"
         assert!(store.installations.is_empty());
         assert!(store.quarantined.is_empty());
         assert!(!store.migrated_from_legacy());
+    }
+
+    #[test]
+    fn non_directory_ancestor_returns_io_error() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let parent = tmp.path().join("not-a-directory");
+        fs::write(&parent, "preserve").expect("write ancestor");
+        let path = parent.join("installed.toml");
+
+        match StateStore::load(&path, 1000) {
+            Err(StateError::Io {
+                path: actual,
+                source,
+            }) => {
+                assert_eq!(actual, path);
+                assert_eq!(source.kind(), std::io::ErrorKind::NotADirectory);
+            }
+            other => panic!("expected an IO error, got {other:?}"),
+        }
+        assert_eq!(
+            fs::read_to_string(parent).expect("read ancestor"),
+            "preserve"
+        );
     }
 
     #[test]
