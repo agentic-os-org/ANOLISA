@@ -67,6 +67,7 @@ const MANAGED_ENV: &[&str] = &[
     "QWENPAW_HOME",
     "FAKE_QWENPAW_LOG",
     "FAKE_QWENPAW_FAIL",
+    "FAKE_QWENPAW_RACE_TARGET",
     "HERMES_BIN",
     "HERMES_HOME",
     "FAKE_HERMES_LOG",
@@ -4655,6 +4656,10 @@ if [ "$1" = plugin ] && [ "$2" = install ]; then
   rm -rf "$dst"
   mkdir -p "$plugins"
   cp -R "$3" "$dst"
+  if [ -n "$FAKE_QWENPAW_RACE_TARGET" ]; then
+    mkdir -p "$FAKE_QWENPAW_RACE_TARGET"
+    printf 'concurrent user data\n' > "$FAKE_QWENPAW_RACE_TARGET/user-data.txt"
+  fi
   exit 0
 fi
 if [ "$1" = plugin ] && [ "$2" = uninstall ]; then
@@ -4691,6 +4696,190 @@ fn stage_qwenpaw() -> World {
 }
 
 #[test]
+fn qwenpaw_enable_preserves_an_unowned_same_id_plugin() {
+    let guard = EnvGuard::acquire();
+    let world = stage_qwenpaw();
+    let fake = write_fake_qwenpaw(&world.prefix);
+    let (_log, plugin_dir) = apply_qwenpaw_env(&guard, &world, &fake);
+    std::fs::create_dir_all(&plugin_dir).expect("foreign plugin directory");
+    let foreign_manifest = br#"{"id":"tokenless","name":"Foreign plugin"}"#;
+    std::fs::write(plugin_dir.join("plugin.json"), foreign_manifest).expect("foreign manifest");
+    std::fs::write(plugin_dir.join("user-data.txt"), b"user data\n").expect("user data");
+
+    let result = world.manager().enable(COMPONENT, Some("qwenpaw"), false);
+
+    assert_eq!(
+        std::fs::read(plugin_dir.join("user-data.txt"))
+            .ok()
+            .as_deref(),
+        Some(&b"user data\n"[..]),
+        "enabling must not delete user files; enable succeeded: {}",
+        result.is_ok()
+    );
+    assert_eq!(
+        std::fs::read(plugin_dir.join("plugin.json"))
+            .ok()
+            .as_deref(),
+        Some(&foreign_manifest[..]),
+        "enabling must preserve the foreign manifest"
+    );
+    assert!(result.is_err(), "an unowned plugin must not be overwritten");
+}
+
+#[test]
+fn qwenpaw_enable_does_not_replace_a_concurrently_created_plugin() {
+    let guard = EnvGuard::acquire();
+    let world = stage_qwenpaw();
+    let fake = write_fake_qwenpaw(&world.prefix);
+    let (log, plugin_dir) = apply_qwenpaw_env(&guard, &world, &fake);
+    guard.set("FAKE_QWENPAW_RACE_TARGET", &plugin_dir);
+
+    let manager = world.manager();
+    manager
+        .enable(COMPONENT, Some("qwenpaw"), false)
+        .expect_err("a destination created during staging must win");
+    assert_eq!(
+        std::fs::read(plugin_dir.join("user-data.txt")).unwrap(),
+        b"concurrent user data\n"
+    );
+    let disabled = manager
+        .disable(COMPONENT, Some("qwenpaw"), false)
+        .expect("cleanup report");
+    assert!(
+        !disabled.report.cleanup_complete,
+        "do not claim a foreign destination after a failed enable"
+    );
+    assert_eq!(
+        std::fs::read(plugin_dir.join("user-data.txt")).unwrap(),
+        b"concurrent user data\n"
+    );
+    assert!(
+        !std::fs::read_to_string(log)
+            .unwrap()
+            .contains("plugin uninstall")
+    );
+}
+
+#[test]
+fn qwenpaw_enable_refuses_a_destination_symlink() {
+    let guard = EnvGuard::acquire();
+    let world = stage_qwenpaw();
+    let fake = write_fake_qwenpaw(&world.prefix);
+    let (_log, plugin_dir) = apply_qwenpaw_env(&guard, &world, &fake);
+    let foreign = world.prefix.join("foreign-plugin");
+    std::fs::create_dir_all(&foreign).unwrap();
+    std::fs::write(foreign.join("user-data.txt"), b"leave alone").unwrap();
+    std::fs::create_dir_all(plugin_dir.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&foreign, &plugin_dir).unwrap();
+    assert!(
+        world
+            .manager()
+            .enable(COMPONENT, Some("qwenpaw"), false)
+            .is_err()
+    );
+    assert_eq!(
+        std::fs::read(foreign.join("user-data.txt")).unwrap(),
+        b"leave alone"
+    );
+    assert!(
+        std::fs::symlink_metadata(&plugin_dir)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+}
+
+#[test]
+fn qwenpaw_reenable_and_disable_preserve_a_replaced_foreign_plugin() {
+    let guard = EnvGuard::acquire();
+    let world = stage_qwenpaw();
+    let fake = write_fake_qwenpaw(&world.prefix);
+    let (_log, plugin_dir) = apply_qwenpaw_env(&guard, &world, &fake);
+    let manager = world.manager();
+    manager
+        .enable(COMPONENT, Some("qwenpaw"), false)
+        .expect("enable");
+    std::fs::remove_dir_all(&plugin_dir).unwrap();
+    std::fs::create_dir(&plugin_dir).unwrap();
+    std::fs::write(plugin_dir.join("plugin.json"), br#"{"id":"tokenless"}"#).unwrap();
+    std::fs::write(plugin_dir.join("user-data.txt"), b"foreign").unwrap();
+    let status = manager.status(Some(COMPONENT)).expect("status");
+    assert_eq!(status.entries[0].report.summary, AdapterSummary::Degraded);
+    assert!(manager.enable(COMPONENT, Some("qwenpaw"), false).is_err());
+    let disabled = manager
+        .disable(COMPONENT, Some("qwenpaw"), false)
+        .expect("cleanup report");
+    assert!(!disabled.report.cleanup_complete);
+    assert_eq!(
+        std::fs::read(plugin_dir.join("user-data.txt")).unwrap(),
+        b"foreign"
+    );
+}
+
+#[test]
+fn qwenpaw_legacy_receipt_does_not_authorize_replacing_or_uninstalling() {
+    let guard = EnvGuard::acquire();
+    let world = stage_qwenpaw();
+    let fake = write_fake_qwenpaw(&world.prefix);
+    let (_log, plugin_dir) = apply_qwenpaw_env(&guard, &world, &fake);
+    let manager = world.manager();
+    manager
+        .enable(COMPONENT, Some("qwenpaw"), false)
+        .expect("enable");
+    std::fs::write(plugin_dir.join("user-data.txt"), b"keep me").unwrap();
+    let mut state = world.load_state();
+    let mut claim = state
+        .find_adapter_claim(COMPONENT, "qwenpaw")
+        .unwrap()
+        .clone();
+    let DriverPayload::QwenPaw(payload) = &mut claim.driver_payload else {
+        panic!("wrong driver")
+    };
+    payload.ownership_token = None;
+    state.upsert_adapter_claim(claim);
+    state
+        .save(&world.layout.state_dir.join("installed.toml"))
+        .unwrap();
+
+    assert!(manager.enable(COMPONENT, Some("qwenpaw"), false).is_err());
+    let disabled = manager
+        .disable(COMPONENT, Some("qwenpaw"), false)
+        .expect("cleanup report");
+    assert!(!disabled.report.cleanup_complete);
+    assert_eq!(
+        std::fs::read(plugin_dir.join("user-data.txt")).unwrap(),
+        b"keep me"
+    );
+}
+
+#[test]
+fn qwenpaw_reenable_does_not_abandon_an_existing_profile() {
+    let guard = EnvGuard::acquire();
+    let world = stage_qwenpaw();
+    let fake = write_fake_qwenpaw(&world.prefix);
+    let (_log, plugin_dir) = apply_qwenpaw_env(&guard, &world, &fake);
+    let manager = world.manager();
+    manager
+        .enable(COMPONENT, Some("qwenpaw"), false)
+        .expect("enable");
+    guard.set(
+        "QWENPAW_WORKING_DIR",
+        &world.user_home.join("other-profile"),
+    );
+    assert!(manager.enable(COMPONENT, Some("qwenpaw"), false).is_err());
+    assert!(plugin_dir.join("plugin.json").exists());
+    let state = world.load_state();
+    let claim = state.find_adapter_claim(COMPONENT, "qwenpaw").unwrap();
+    assert!(
+        claim
+            .resources
+            .iter()
+            .any(|resource| matches!(&resource.kind,
+        ClaimResourceKind::ExternalPath { path } if path == &plugin_dir))
+    );
+}
+
+#[test]
 fn qwenpaw_enable_status_disable_delegates_to_cli() {
     let guard = EnvGuard::acquire();
     let world = stage_qwenpaw();
@@ -4716,14 +4905,15 @@ fn qwenpaw_enable_status_disable_delegates_to_cli() {
     assert!(
         log_text
             .lines()
-            .any(|l| l == format!("plugin install {} --force", world.resource_root.display())),
+            .any(|l| l == format!("plugin install {}", world.resource_root.display())),
         "must hand the bundle root to the CLI: {log_text}"
     );
     assert!(
-        log_text
-            .lines()
-            .any(|l| l == format!("WORKING_DIR={}", world.user_home.join(".qwenpaw").display())),
-        "must pin the working directory: {log_text}"
+        log_text.lines().any(|l| l.starts_with(&format!(
+            "WORKING_DIR={}/plugins/.anolisa-qwenpaw-stage-",
+            world.user_home.join(".qwenpaw").display()
+        ))),
+        "must isolate the installer's working directory: {log_text}"
     );
     assert!(plugin_dir.join("plugin.json").is_file());
     assert!(plugin_dir.join("requirements.txt").is_file());
@@ -4792,7 +4982,96 @@ fn qwenpaw_enable_fails_closed_when_cli_exits_zero_without_installing() {
 }
 
 #[test]
-fn qwenpaw_reenable_reinstalls_with_force() {
+fn qwenpaw_disable_clears_a_never_published_failed_install() {
+    let guard = EnvGuard::acquire();
+    let world = stage_qwenpaw();
+    let fake = write_fake_qwenpaw(&world.prefix);
+    let (log, plugin_dir) = apply_qwenpaw_env(&guard, &world, &fake);
+    guard.set("FAKE_QWENPAW_FAIL", Path::new("install"));
+
+    let manager = world.manager();
+    manager
+        .enable(COMPONENT, Some("qwenpaw"), false)
+        .expect_err("initial staged install must fail");
+    assert!(!plugin_dir.exists());
+    let claim = world
+        .load_state()
+        .find_adapter_claim(COMPONENT, "qwenpaw")
+        .cloned()
+        .expect("the manager must persist its receipt before the attempted install");
+    assert!(matches!(
+        claim.driver_payload,
+        DriverPayload::QwenPaw(payload) if payload.never_published
+    ));
+    let log_before_disable = std::fs::read_to_string(&log).unwrap();
+    guard.set("QWENPAW_BIN", &world.prefix.join("no-such-qwenpaw"));
+
+    let disabled = manager
+        .disable(COMPONENT, Some("qwenpaw"), false)
+        .expect("disable after failed staging");
+    assert!(disabled.report.cleanup_complete);
+    assert!(disabled.claim_removed, "the failed receipt must be removed");
+    assert!(
+        world
+            .load_state()
+            .find_adapter_claim(COMPONENT, "qwenpaw")
+            .is_none()
+    );
+    assert!(!plugin_dir.exists());
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), log_before_disable);
+}
+
+#[test]
+fn qwenpaw_failed_retry_preserves_unknown_publication_history() {
+    let guard = EnvGuard::acquire();
+    let world = stage_qwenpaw();
+    let fake = write_fake_qwenpaw(&world.prefix);
+    let (log, plugin_dir) = apply_qwenpaw_env(&guard, &world, &fake);
+    let manager = world.manager();
+
+    manager
+        .enable(COMPONENT, Some("qwenpaw"), false)
+        .expect("initial publication");
+    let state_path = world.layout.state_dir.join("installed.toml");
+    let saved = std::fs::read_to_string(&state_path).unwrap();
+    assert!(saved.contains("never_published = false"));
+    // Older receipts carry no publication field; unknown must remain unsafe
+    // to clear even after another failed enable writes a new receipt.
+    let legacy = saved.replace("never_published = false\n", "");
+    assert!(legacy.len() < saved.len(), "the legacy field was removed");
+    std::fs::write(&state_path, legacy).unwrap();
+    std::fs::remove_dir_all(&plugin_dir).unwrap();
+    guard.set("FAKE_QWENPAW_FAIL", Path::new("install"));
+    manager
+        .enable(COMPONENT, Some("qwenpaw"), false)
+        .expect_err("retry fails before publication");
+
+    let claim = world
+        .load_state()
+        .find_adapter_claim(COMPONENT, "qwenpaw")
+        .cloned()
+        .unwrap();
+    let DriverPayload::QwenPaw(payload) = claim.driver_payload else {
+        panic!("expected a QwenPaw receipt");
+    };
+    assert!(!payload.never_published);
+    let before_disable = std::fs::read_to_string(&log).unwrap();
+    let disabled = manager
+        .disable(COMPONENT, Some("qwenpaw"), false)
+        .expect("disable report");
+    assert!(!disabled.report.cleanup_complete);
+    assert!(!disabled.claim_removed);
+    assert!(
+        world
+            .load_state()
+            .find_adapter_claim(COMPONENT, "qwenpaw")
+            .is_some()
+    );
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), before_disable);
+}
+
+#[test]
+fn qwenpaw_reenable_preserves_previous_plugin_in_backup() {
     let guard = EnvGuard::acquire();
     let world = stage_qwenpaw();
     let fake = write_fake_qwenpaw(&world.prefix);
@@ -4803,23 +5082,63 @@ fn qwenpaw_reenable_reinstalls_with_force() {
         .enable(COMPONENT, Some("qwenpaw"), false)
         .expect("first enable");
     std::fs::write(plugin_dir.join("stale"), b"x").expect("stale marker");
-    manager
+    let updated = manager
         .enable(COMPONENT, Some("qwenpaw"), false)
         .expect("second enable");
 
     let log_text = std::fs::read_to_string(&log).expect("qwenpaw log");
     let installs = log_text
         .lines()
-        .filter(|l| l.starts_with("plugin install ") && l.ends_with(" --force"))
+        .filter(|l| l.starts_with("plugin install ") && !l.ends_with(" --force"))
         .count();
     assert_eq!(
         installs, 2,
-        "every enable reinstalls with --force: {log_text}"
+        "every enable stages the bundle without --force: {log_text}"
     );
     assert!(
         !plugin_dir.join("stale").exists(),
         "re-enable replaces the installed tree"
     );
+    let parent = plugin_dir.parent().expect("plugin parent");
+    let backups: Vec<_> = std::fs::read_dir(parent)
+        .expect("read plugin directory")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(".anolisa-qwenpaw-backup-")
+        })
+        .collect();
+    assert_eq!(backups.len(), 1, "exactly one backup is retained");
+    assert_eq!(
+        std::fs::read(backups[0].join("tokenless/stale")).unwrap(),
+        b"x"
+    );
+    let EnableOutcome::Enabled(claim) = updated else {
+        panic!("expected enabled")
+    };
+    assert!(
+        claim
+            .notices
+            .iter()
+            .any(|notice| notice.text.contains(&backups[0].display().to_string())),
+        "the user must be told where the backup is"
+    );
+    let saved = backups[0].join("tokenless");
+    assert!(
+        claim
+            .resources
+            .iter()
+            .any(|resource| matches!(&resource.kind,
+        ClaimResourceKind::ExternalPath { path } if path == &saved)),
+        "the receipt retains the backup location for recovery"
+    );
+    let state = world.load_state();
+    assert!(state.find_adapter_claim(COMPONENT, "qwenpaw").unwrap().resources.iter()
+        .any(|resource| matches!(&resource.kind, ClaimResourceKind::ExternalPath { path } if path == &saved)),
+        "the recovery location survives process exit");
     let status = manager.status(Some(COMPONENT)).expect("status");
     assert_eq!(status.entries[0].report.summary, AdapterSummary::Healthy);
 }
@@ -4840,6 +5159,7 @@ fn qwenpaw_reenable_fails_closed_when_stale_bundle_remains() {
     // tree, whose manifest still carries the expected id.
     std::fs::write(plugin_dir.join("plugin.py"), b"plugin = 'previous'\n")
         .expect("stale plugin.py");
+    std::fs::write(plugin_dir.join("user-data.txt"), b"keep on failed upgrade").expect("user data");
     guard.set("FAKE_QWENPAW_FAIL", Path::new("install"));
 
     let err = manager
@@ -4850,12 +5170,16 @@ fn qwenpaw_reenable_fails_closed_when_stale_bundle_remains() {
         "unexpected error: {err:?}"
     );
     assert!(
-        err.to_string().contains("does not match the source bundle"),
-        "failure must name the stale file: {err}"
+        err.to_string().contains("simulated"),
+        "failure must surface the CLI error: {err}"
     );
     assert!(
         plugin_dir.join("plugin.json").is_file(),
         "the previous tree is left for QwenPaw"
+    );
+    assert_eq!(
+        std::fs::read(plugin_dir.join("user-data.txt")).unwrap(),
+        b"keep on failed upgrade"
     );
     let claim = world
         .load_state()
@@ -4993,7 +5317,7 @@ fn qwenpaw_dry_run_enable_writes_nothing() {
     let register = plan.register_command.expect("install command in plan");
     assert!(
         register.ends_with(&format!(
-            "qwenpaw plugin install {} --force",
+            "qwenpaw plugin install {}",
             world.resource_root.display()
         )),
         "plan must show the CLI invocation: {register}"
