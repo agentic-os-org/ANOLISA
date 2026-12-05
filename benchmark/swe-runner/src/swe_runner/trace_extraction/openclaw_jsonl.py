@@ -39,13 +39,46 @@ DEFAULT_OPENCLAW_PROFILES_DIR = Path("output/run/openclaw-profiles")
 _AGENT_SQLITE_GLOB = "agents/*/agent/openclaw-agent.sqlite"
 
 
+_LEGACY_BREAK = re.compile(r"[\v\f\x1c-\x1e\x85\u2028\u2029]")
+_DECODER = json.JSONDecoder()
+
+
+def _logical_records(physical_line: str) -> Iterable[str]:
+    """Recognize legacy record boundaries only outside a complete JSON value."""
+    text = physical_line.rstrip("\r\n")
+    if not _LEGACY_BREAK.search(text):
+        yield text
+        return
+    start = 0
+    while start < len(text):
+        boundary = _LEGACY_BREAK.search(text, start)
+        if boundary is None:
+            yield text[start:]
+            return
+        # If the separator is quoted string data, a JSON decoder can consume
+        # the whole value. Start past it before looking for a real delimiter.
+        pos = start
+        while pos < len(text) and text[pos] in " \t":
+            pos += 1
+        try:
+            _, end = _DECODER.raw_decode(text, pos)
+        except ValueError:
+            end = start
+        if end > boundary.start():
+            boundary = _LEGACY_BREAK.search(text, end)
+            if boundary is None:
+                yield text[start:]
+                return
+        yield text[start:boundary.start()]
+        start = boundary.end()
+
+
 def _iter_jsonl(path: Path) -> Generator[dict[str, Any], None, None]:
     """Yield decoded records without retaining the entire raw transcript."""
     line_number = 0
     with path.open("r", encoding="utf-8", errors="surrogateescape") as handle:
         for physical_line in handle:
-            # Preserve legacy splitlines boundaries and diagnostic numbering.
-            for raw_line in physical_line.splitlines():
+            for raw_line in _logical_records(physical_line):
                 line_number += 1
                 try:
                     line = raw_line.encode("utf-8", errors="surrogateescape").decode("utf-8").strip()
