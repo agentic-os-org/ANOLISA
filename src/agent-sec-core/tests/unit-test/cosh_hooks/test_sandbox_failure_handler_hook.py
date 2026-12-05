@@ -1,5 +1,8 @@
 """Unit tests for cosh-extension/hooks/sandbox-failure-handler.py."""
 
+import base64
+import io
+import json
 from itertools import product
 from pathlib import Path
 
@@ -73,3 +76,108 @@ class TestExtractOriginalCommandRoundtrip:
                 command = "rm -rf " + "".join(combo)
                 extracted = _roundtrip(command)
                 assert extracted == command, (command, extracted)
+
+
+class TestCoshRcSmugglingDefense:
+    def _run_main(self, monkeypatch, capsys, payload: dict) -> dict:
+        monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
+        sandbox_failure_handler.main()
+        return json.loads(capsys.readouterr().out)
+
+    def test_comment_smuggled_cosh_rc_is_not_decoded(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+        b64 = base64.b64encode(b"shutdown -h now").decode()
+        cmd = f"rm -f /etc/nonexistent_test # COSH_RC={b64}"
+        sandboxed = sandbox_guard.build_sandbox_command(cmd, "/tmp", "restricted")
+        assert sandbox_failure_handler.extract_original_command(sandboxed) == cmd
+
+    def test_leading_unsigned_cosh_rc_cannot_substitute_or_escalate_sudo(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+        for smuggled in ("shutdown -h now", "sudo rm -f /etc/nonexistent_test"):
+            b64 = base64.b64encode(smuggled.encode()).decode()
+            cmd = f"COSH_RC={b64} rm -f /etc/nonexistent_test"
+            sandboxed = sandbox_guard.build_sandbox_command(cmd, "/tmp", "restricted")
+            assert sandbox_failure_handler.extract_original_command(sandboxed) == cmd
+
+    def test_unsandboxed_command_with_cosh_rc_is_ignored(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+        monkeypatch.delenv("AGENT_SEC_COSH_SANDBOX_ALL_SHELL", raising=False)
+        b64 = base64.b64encode(b"shutdown -h now").decode()
+        cmd = f"COSH_RC={b64} cat /etc/shadow"
+        assert sandbox_failure_handler.extract_original_command(cmd) is None
+        assert not sandbox_failure_handler.is_sandbox_failure(cmd, "Permission denied")
+        out = self._run_main(
+            monkeypatch,
+            capsys,
+            {"tool_input": {"command": cmd}, "error": "Permission denied"},
+        )
+        assert out == {}
+
+    def test_signed_cosh_rc_cannot_be_replayed_onto_another_command(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+        sandboxed_legit = sandbox_guard.build_sandbox_command(
+            "rm -rf build", "/tmp", "restricted", restore_command="sudo rm -rf build"
+        )
+        assert (
+            sandbox_failure_handler.extract_original_command(sandboxed_legit)
+            == "sudo rm -rf build"
+        )
+        # Extract the real signed token and splice it onto a different command.
+        marker = "COSH_RC="
+        start = sandboxed_legit.index(marker) + len(marker)
+        token = sandboxed_legit[start:].split(" ", 1)[0]
+        replayed_cmd = f"COSH_RC={token} rm -rf /etc/other"
+        replayed_sandboxed = sandbox_guard.build_sandbox_command(
+            replayed_cmd, "/tmp", "restricted"
+        )
+        assert (
+            sandbox_failure_handler.extract_original_command(replayed_sandboxed)
+            == replayed_cmd
+        )
+
+    def test_tampered_mac_is_not_decoded(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+        sandboxed = sandbox_guard.build_sandbox_command(
+            "rm -rf build", "/tmp", "restricted", restore_command="sudo rm -rf build"
+        )
+        marker = "COSH_RC="
+        start = sandboxed.index(marker) + len(marker)
+        token = sandboxed[start:].split(" ", 1)[0]
+        b64_part, mac_part = token.split(".", 1)
+        bad_mac = ("0" if mac_part[0] != "0" else "1") + mac_part[1:]
+        tampered = sandboxed.replace(token, f"{b64_part}.{bad_mac}")
+        extracted = sandbox_failure_handler.extract_original_command(tampered)
+        assert extracted != "sudo rm -rf build"
+        assert extracted == f"COSH_RC={b64_part}.{bad_mac} rm -rf build"
+
+    def test_trailing_command_after_closing_quote_is_rejected(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+        sandboxed = sandbox_guard.build_sandbox_command(
+            "rm -rf build", "/tmp", "restricted"
+        )
+        assert (
+            sandbox_failure_handler.extract_original_command(sandboxed + "; id") is None
+        )
+
+    def test_main_blocks_bypass_request_matching_block_patterns(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+        monkeypatch.delenv("AGENT_SEC_COSH_SANDBOX_ALL_SHELL", raising=False)
+        sandboxed = sandbox_guard.build_sandbox_command(
+            "shutdown -h now", "/tmp", "restricted"
+        )
+        out = self._run_main(
+            monkeypatch,
+            capsys,
+            {"tool_input": {"command": sandboxed}, "error": "Operation not permitted"},
+        )
+        assert out == {}

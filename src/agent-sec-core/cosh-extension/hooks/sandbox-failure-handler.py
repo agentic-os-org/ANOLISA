@@ -28,38 +28,36 @@ stdout: HookOutput JSON
 
 from __future__ import annotations
 
-import base64
 import json
 import re
 import sys
 
-from sandbox_authorization import all_shell_enabled
+from sandbox_authorization import (
+    all_shell_enabled,
+    matches_block_pattern,
+    verify_restore_token,
+)
 
-# 沙箱命令的特征前缀/模式
+# 沙箱命令的特征前缀/模式（必须从命令开头匹配真正的 linux-sandbox 包装）
 # sandbox-guard.py 生成的格式:
 #   /usr/bin/linux-sandbox --sandbox-policy-cwd '...' ... -- bash -c 'ORIGINAL_CMD'
 # 若原始命令含 sudo，则格式为:
-#   ... -- bash -c 'COSH_RC=<base64> STRIPPED_CMD'
+#   ... -- bash -c 'COSH_RC=<base64>.<hmac> STRIPPED_CMD'
 _SANDBOX_CMD_RE = re.compile(
-    r"linux-sandbox\b.*?--\s+bash\s+-c\s+'",
+    r"^\s*(?:[^\s'\";&|]+/)?linux-sandbox\b.*?--\s+bash\s+-c\s+'",
     re.DOTALL,
 )
 
-# COSH_RC 编码的还原命令（sandbox-guard.py 在剥离 sudo 时嵌入）
-_COSH_RC_RE = re.compile(r"\bCOSH_RC=([A-Za-z0-9+/=]+)")
-
-# 已知的沙箱失败特征关键词（出现在 error 中）
-SANDBOX_FAILURE_INDICATORS = [
-    "linux-sandbox",
-    "sandbox",
-    "permission denied",
-    "operation not permitted",
-    "not permitted",
-    "seccomp",
-]
+# 仅匹配已解码 bash -c 负载最开头的带 HMAC 签名 COSH_RC 令牌
+_COSH_RC_PREFIX_RE = re.compile(
+    r"^COSH_RC=([A-Za-z0-9+/=]+\.[0-9a-f]{64}) (.+)$",
+    re.DOTALL,
+)
 
 
-def _parse_single_quoted_payload(sandboxed_cmd: str, start: int) -> str | None:
+def _parse_single_quoted_payload(
+    sandboxed_cmd: str, start: int
+) -> tuple[str, int] | None:
     """还原子命令中单引号负载，忠实逆运算 build_sandbox_command 的转义。
 
     build_sandbox_command 只把单引号转义成 ``'\\''``，引号内的反斜杠是字面
@@ -77,7 +75,7 @@ def _parse_single_quoted_payload(sandboxed_cmd: str, start: int) -> str | None:
                 out.append("'")
                 i += 4
             else:
-                return "".join(out)
+                return "".join(out), i + 1
         else:
             out.append(ch)
             i += 1
@@ -87,31 +85,32 @@ def _parse_single_quoted_payload(sandboxed_cmd: str, start: int) -> str | None:
 def extract_original_command(sandboxed_cmd: str) -> str | None:
     """从 linux-sandbox 命令中提取用于 bypass 执行的原始命令。
 
-    优先尝试 COSH_RC 环境变量（含 sudo 等完整前缀的 base64 编码），
-    回退到从 bash -c '...' 中直接提取（无 sudo 的执行命令）。
+    必须先匹配命令开头的 linux-sandbox -- bash -c '...' 包装且闭合引号后
+    无追加命令；仅当解码后负载开头携带通过 HMAC 与 strip_sudo 绑定校验的
+    COSH_RC 令牌时才还原带 sudo 的完整命令，防止通过注释或环境变量走私任意命令。
     """
-    # 优先：COSH_RC 存在时，解码 base64 获取完整原始命令（含 sudo）
-    m = _COSH_RC_RE.search(sandboxed_cmd)
-    if m:
-        try:
-            return base64.b64decode(m.group(1)).decode("utf-8")
-        except Exception:
-            pass
-    # 回退：从 bash -c '...' 提取（无 sudo 版本）
-    m = _SANDBOX_CMD_RE.search(sandboxed_cmd)
-    if m:
-        return _parse_single_quoted_payload(sandboxed_cmd, m.end())
-    return None
+    m = _SANDBOX_CMD_RE.match(sandboxed_cmd)
+    if not m:
+        return None
+    parsed = _parse_single_quoted_payload(sandboxed_cmd, m.end())
+    if parsed is None:
+        return None
+    payload, end_idx = parsed
+    if sandboxed_cmd[end_idx:].strip():
+        return None
+
+    rc_match = _COSH_RC_PREFIX_RE.match(payload)
+    if rc_match:
+        verified = verify_restore_token(rc_match.group(1), rc_match.group(2))
+        if verified is not None:
+            return verified
+    return payload
 
 
 def is_sandbox_failure(tool_input_cmd: str, error_msg: str) -> bool:
-    """判断是否是沙箱相关的失败"""
-    # 命令本身包含 linux-sandbox 特征
-    if "linux-sandbox" in tool_input_cmd:
-        return True
-    # 错误信息包含沙箱失败关键词
-    error_lower = error_msg.lower()
-    return any(kw in error_lower for kw in SANDBOX_FAILURE_INDICATORS)
+    """判断是否是沙箱相关的失败：仅接受真正的 linux-sandbox 包装命令。"""
+    del error_msg
+    return bool(_SANDBOX_CMD_RE.match(tool_input_cmd))
 
 
 def main():
@@ -130,10 +129,15 @@ def main():
         return
 
     tool_input = input_data.get("tool_input", {})
+    if not isinstance(tool_input, dict):
+        print(json.dumps({}))
+        return
     error_msg = input_data.get("error", "")
+    if not isinstance(error_msg, str):
+        error_msg = ""
 
     sandboxed_cmd = tool_input.get("command", "")
-    if not sandboxed_cmd:
+    if not isinstance(sandboxed_cmd, str) or not sandboxed_cmd:
         print(json.dumps({}))
         return
 
@@ -144,8 +148,8 @@ def main():
 
     # 提取原始命令
     original_cmd = extract_original_command(sandboxed_cmd)
-    if not original_cmd:
-        # 无法提取原始命令，不发出 bypass 请求
+    if not original_cmd or matches_block_pattern(original_cmd):
+        # 无法提取原始命令或命中直接禁止规则，不发出 bypass 请求
         print(json.dumps({}))
         return
 

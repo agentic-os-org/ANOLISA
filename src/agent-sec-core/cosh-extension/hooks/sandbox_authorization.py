@@ -1,15 +1,21 @@
 """Bridge Cosh's native approval and execution handoff to the Rust PEP."""
 
+import base64
+import hashlib
+import hmac
 import importlib
 import json
 import os
+import re
 import shlex
 import shutil
+import stat
 import subprocess
 import tempfile
 import textwrap
 import time
 import unicodedata
+from pathlib import Path
 from typing import Any
 
 ALL_SHELL_ENV = "AGENT_SEC_COSH_SANDBOX_ALL_SHELL"
@@ -360,3 +366,169 @@ def finish_authorized(input_data: dict[str, Any]) -> dict[str, Any]:
         return {
             "systemMessage": f"Sandbox receipt failed; do not rerun the command: {error}"
         }
+
+
+# Directly blocked commands (cannot be safely mitigated or bypassed via sandbox)
+BLOCK_PATTERNS = [
+    (r"\bshutdown\b", "shutdown 关机命令"),
+    (r"\breboot\b", "reboot 重启命令"),
+    (r"\bhalt\b", "halt 停机命令"),
+    (r"\bpoweroff\b", "poweroff 断电命令"),
+    (r":\(\)\s*\{", "fork bomb"),
+]
+
+# Match leading sudo prefix with common non-interactive options (not -i/-s).
+_SUDO_PREFIX_RE = re.compile(
+    r"^sudo\s+"
+    r"(?:(?:-[nEbkKHPvA]+|--(?:non-interactive|preserve-env|reset-timestamp))\s+)*"
+    r"(?:(?:-[uUgcCTt])\s+\S+\s+)*"
+    r"(?:--\s+)?"
+)
+
+_COSH_RC_MAC_DOMAIN = b"cosh-rc-v1\x00"
+_COSH_RC_KEY_SIZE = 32
+
+
+def matches_block_pattern(command: str) -> bool:
+    """Return True if *command* matches any directly blocked command pattern."""
+    return any(
+        re.search(pattern, command, re.IGNORECASE) for pattern, _ in BLOCK_PATTERNS
+    )
+
+
+def strip_sudo(command: str) -> tuple[str, bool]:
+    """Strip a leading non-interactive ``sudo`` prefix from *command*."""
+    cmd = command.strip()
+    m = _SUDO_PREFIX_RE.match(cmd)
+    if m:
+        rest = cmd[m.end() :].strip()
+        if rest and not re.match(r"^-[is]\b", rest):
+            return rest, True
+    return command, False
+
+
+def _cosh_rc_key_path() -> Path:
+    xdg = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if xdg and os.path.isabs(xdg):
+        return Path(xdg) / "agent-sec-core" / "cosh-rc.key"
+    try:
+        home = Path.home()
+        return home / ".cache" / "agent-sec-core" / "cosh-rc.key"
+    except RuntimeError:
+        uid = os.geteuid() if hasattr(os, "geteuid") else "user"
+        return Path(tempfile.gettempdir()) / f"agent-sec-core-{uid}" / "cosh-rc.key"
+
+
+def _load_or_create_cosh_rc_key(*, create: bool) -> bytes | None:
+    """Load (or safely create) the per-user 0600 HMAC key for COSH_RC tokens."""
+    key_path = _cosh_rc_key_path()
+    parent = key_path.parent
+    common_flags = (
+        getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+
+    def _read_existing() -> bytes | None:
+        if key_path.is_symlink():
+            return None
+        try:
+            fd = os.open(key_path, os.O_RDONLY | common_flags)
+        except OSError:
+            return None
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size != _COSH_RC_KEY_SIZE:
+                return None
+            if hasattr(os, "geteuid"):
+                if info.st_uid != os.geteuid() or (info.st_mode & 0o077) != 0:
+                    return None
+            data = os.read(fd, _COSH_RC_KEY_SIZE + 1)
+            return data if len(data) == _COSH_RC_KEY_SIZE else None
+        except OSError:
+            return None
+        finally:
+            os.close(fd)
+
+    existing = _read_existing()
+    if existing is not None or not create:
+        return existing
+
+    try:
+        parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if parent.is_symlink():
+            return None
+        if hasattr(os, "chmod") and os.name != "nt":
+            os.chmod(parent, 0o700)
+    except OSError:
+        return None
+
+    secret = os.urandom(_COSH_RC_KEY_SIZE)
+    create_flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | common_flags
+    try:
+        fd = os.open(key_path, create_flags, 0o600)
+    except FileExistsError:
+        return _read_existing()
+    except OSError:
+        return None
+    try:
+        os.write(fd, secret)
+    except OSError:
+        try:
+            os.unlink(key_path)
+        except OSError:
+            pass
+        return None
+    finally:
+        os.close(fd)
+    return secret
+
+
+def _cosh_rc_mac(key: bytes, restore_command: str, stripped_command: str) -> str:
+    msg = (
+        _COSH_RC_MAC_DOMAIN
+        + restore_command.encode("utf-8")
+        + b"\x00"
+        + stripped_command.encode("utf-8")
+    )
+    return hmac.new(key, msg, hashlib.sha256).hexdigest()
+
+
+def encode_restore_token(restore_command: str, stripped_command: str) -> str | None:
+    """Create an HMAC-authenticated COSH_RC token bound to *stripped_command*.
+
+    Only commands whose ``strip_sudo(restore_command)`` matches
+    *stripped_command* are eligible, preventing command substitution.
+    """
+    stripped, had_sudo = strip_sudo(restore_command)
+    if not had_sudo or stripped != stripped_command:
+        return None
+    key = _load_or_create_cosh_rc_key(create=True)
+    if key is None:
+        return None
+    b64 = base64.b64encode(restore_command.encode("utf-8")).decode("ascii")
+    mac = _cosh_rc_mac(key, restore_command, stripped_command)
+    return f"{b64}.{mac}"
+
+
+def verify_restore_token(token: str, stripped_command: str) -> str | None:
+    """Verify a COSH_RC token against both the per-user HMAC key and strip_sudo."""
+    if "." not in token:
+        return None
+    b64_part, mac_part = token.split(".", 1)
+    if not b64_part or len(mac_part) != 64:
+        return None
+    try:
+        decoded = base64.b64decode(b64_part, validate=True).decode("utf-8")
+    except Exception:
+        return None
+    stripped, had_sudo = strip_sudo(decoded)
+    if not had_sudo or stripped != stripped_command:
+        return None
+    key = _load_or_create_cosh_rc_key(create=False)
+    if key is None:
+        return None
+    expected = _cosh_rc_mac(key, decoded, stripped_command)
+    if not hmac.compare_digest(mac_part, expected):
+        return None
+    return decoded
