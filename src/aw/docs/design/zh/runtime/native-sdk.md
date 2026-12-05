@@ -91,6 +91,10 @@ SDK 控制消息与 `close: true` 的 `sdk_callback` 使用有界控制连接预
 新任务。取消、明确拒绝、配置／协议错误和 Provider 故障继续分别处理。状态机由语言客户端
 实现，Service 记录选定模式并检查策略兼容性。
 
+TypeScript 协作挂接时，CLI 可能先看到 Service 确认，SDK 随后才保存连接。
+在这段间隔进入的新任务会等待本次确认结束，再选择可用性模式。调用方可以取消等待。
+其他时段的可选任务沿用原有回退行为。
+
 ## 协作式控制
 
 `status.sdk_control_protocol` 声明 `aw-sdk-control/v1`。`sdk_control` 操作支持

@@ -4,7 +4,7 @@ import { encodeApprovalInput, parseApprovalInput, presentApprovals } from "./app
 export { checkNativeApprovalInput, presentApprovals, toAcpPermissionRequest, resolveAcpPermissionResponse, SingleUseAcpOptions } from "./approval.mjs";
 import { readFile, realpath } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
-import { checkedReplacement, cloneStrictPlainJson, jsonEqual, matchesTool, UNCLONEABLE } from "./source-helpers.mjs";
+import { checkedReplacement, cloneStrictPlainJson, jsonEqual, matchesTool, UNCLONEABLE, withSignal } from "./source-helpers.mjs";
 import { AwError, rpc, SDK, sameIdentity } from "./transport.mjs";
 export { AwError } from "./transport.mjs";
 export { Admission } from "./admission.mjs";
@@ -187,7 +187,14 @@ export class Instance {
         handle: result.handle,
         routes: result.routes,
       };
-      if (this.confirmControl) await this.confirmControl(connection);
+      if (this.confirmControl) {
+        this.confirming = true;
+        try {
+          await this.confirmControl(connection);
+        } finally {
+          this.confirming = false;
+        }
+      }
       this.connection = connection;
       this.startPresenter();
       this.pending = undefined;
@@ -308,6 +315,12 @@ export class Instance {
     deferAcknowledgement = false,
   } = {}) {
     signal?.throwIfAborted();
+    // The CLI may already have observed the acknowledgement. Join only this
+    // final handshake so a new Task cannot permanently snapshot native fallback.
+    if (this.confirming) {
+      await (signal ? withSignal(this.connecting, signal) : this.connecting);
+      signal?.throwIfAborted();
+    }
     if (this.detaching) throw new AwError("sdk_control_busy");
     if (this.closed) throw new AwError("instance_closed");
     if (this.state !== "ready" && this.options.availability === "required")
