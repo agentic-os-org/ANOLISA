@@ -423,17 +423,17 @@ mod cache_usage_tests;
 /// Re-running a dimension replaces its step (and its stored subagent row)
 /// rather than adding another, keeping the subagent graph at one node per
 /// dimension however often the analysis is re-triggered.
-fn upsert_opt_run_root(
-    store: &TrajectoryStore,
+fn build_opt_run_root_record(
+    existing_root_json: Option<&str>,
     target_session_id: &str,
     dimension_raw: &str,
     dim_doc: &agentsight_atif::AtifTrajectory,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<(TrajectoryRecord, Vec<String>)> {
     use agentsight_atif as schema;
 
     let root_id = format!("opt:{target_session_id}");
-    let mut root: schema::AtifTrajectory = match store.get_atif_json(&root_id)? {
-        Some(json) => serde_json::from_str(&json)?,
+    let mut root: schema::AtifTrajectory = match existing_root_json {
+        Some(json) => serde_json::from_str(json)?,
         None => schema::AtifTrajectory {
             schema_version: schema::ATIF_SCHEMA_VERSION.to_string(),
             agent: schema::Agent {
@@ -627,6 +627,24 @@ fn upsert_opt_run_root(
         file_size: 0,
         file_mtime_ns: 0,
     };
+    Ok((record, keep))
+}
+
+#[cfg(test)]
+fn upsert_opt_run_root(
+    store: &TrajectoryStore,
+    target_session_id: &str,
+    dimension_raw: &str,
+    dim_doc: &agentsight_atif::AtifTrajectory,
+) -> anyhow::Result<()> {
+    let root_id = format!("opt:{target_session_id}");
+    let existing = store.get_atif_json(&root_id)?;
+    let (record, keep) = build_opt_run_root_record(
+        existing.as_deref(),
+        target_session_id,
+        dimension_raw,
+        dim_doc,
+    )?;
     store.upsert_trajectory(&record)?;
 
     // An empty keep-list would delete every child, so treat it as "nothing
@@ -638,6 +656,75 @@ fn upsert_opt_run_root(
         }
     }
     Ok(())
+}
+
+/// Persist an optimization LLM run as a subagent row and update its per-target
+/// root trajectory (`opt:<session_id>`) using a writable `trajectories.db` handle.
+fn persist_opt_trajectory(
+    data: &AppState,
+    state: &OptimizeState,
+    session_id: &str,
+    dimension_raw: &str,
+    mut doc: agentsight_atif::AtifTrajectory,
+) {
+    // Id is keyed on the dimension alone: re-running an analysis
+    // overwrites its row instead of adding a new subagent node.
+    let record_session_id = format!("opt:{session_id}:subagent:{dimension_raw}");
+    doc.session_id = Some(record_session_id.clone());
+    doc.trajectory_id = Some(dimension_raw.to_string());
+    // The graph labels nodes from `agent.name` minus the
+    // `agentsight-opt:` prefix, so name it after the dimension.
+    doc.agent.name = format!("agentsight-opt:{dimension_raw}");
+    let atif_json = serde_json::to_string(&doc).unwrap_or_default();
+    let (first_user_message, last_user_message) =
+        agentsight_trajectory_collector::store::extract_user_message_previews(&atif_json);
+    let record = TrajectoryRecord {
+        session_id: record_session_id,
+        schema_version: doc.schema_version.clone(),
+        agent_name: "agentsight-opt".to_string(),
+        model_name: doc.agent.model_name.clone(),
+        num_steps: doc.steps.len() as i64,
+        total_prompt_tokens: doc
+            .final_metrics
+            .as_ref()
+            .and_then(|m| m.total_prompt_tokens)
+            .map(|v| v as i64),
+        total_completion_tokens: doc
+            .final_metrics
+            .as_ref()
+            .and_then(|m| m.total_completion_tokens)
+            .map(|v| v as i64),
+        start_time: doc.steps.first().and_then(|s| s.timestamp.clone()),
+        end_time: doc.steps.last().and_then(|s| s.timestamp.clone()),
+        first_user_message,
+        last_user_message,
+        atif_json,
+        project: session_id.to_string(),
+        source: "agentsight-opt".to_string(),
+        is_subagent: true,
+        file_path: String::new(),
+        file_size: 0,
+        file_mtime_ns: 0,
+    };
+    let root_id = format!("opt:{session_id}");
+    // Serialize in-process DB creation alongside the SQLite IMMEDIATE write
+    // transaction so both parallel dimensions in one server and concurrent
+    // server processes sharing trajectories.db update child + root atomically.
+    let _guard = state.root_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(traj_store) = data.writable_trajectory_store() else {
+        return;
+    };
+    match traj_store.upsert_child_and_update_root(&record, &root_id, |existing| {
+        build_opt_run_root_record(existing, session_id, dimension_raw, &doc)
+    }) {
+        Ok(pruned) if pruned > 0 => {
+            log::info!("Pruned {pruned} superseded opt subagent trajectories under {root_id}");
+        }
+        Ok(_) => {}
+        Err(e) => {
+            log::warn!("Failed to persist opt trajectory and run root to SQLite: {e}");
+        }
+    }
 }
 
 /// Serialize an analysis result, persist it, and build the HTTP response.
@@ -784,62 +871,13 @@ pub async fn run_optimization(
                 // Persist to trajectories.db for Dashboard query. The record
                 // becomes a subagent of the per-target run root (`opt:<target>`)
                 // so all dimension analyses of one session group under one row.
-                if let Some(traj_store) = data.trajectory_store() {
-                    let mut doc = recorder.to_atif();
-                    // Id is keyed on the dimension alone: re-running an analysis
-                    // overwrites its row instead of adding a new subagent node.
-                    let record_session_id = format!("opt:{session_id}:subagent:{dimension_raw}");
-                    doc.session_id = Some(record_session_id.clone());
-                    doc.trajectory_id = Some(dimension_raw.clone());
-                    // The graph labels nodes from `agent.name` minus the
-                    // `agentsight-opt:` prefix, so name it after the dimension.
-                    doc.agent.name = format!("agentsight-opt:{dimension_raw}");
-                    let atif_json = serde_json::to_string(&doc).unwrap_or_default();
-                    let (first_user_message, last_user_message) =
-                        agentsight_trajectory_collector::store::extract_user_message_previews(
-                            &atif_json,
-                        );
-                    let record = TrajectoryRecord {
-                        session_id: record_session_id,
-                        schema_version: doc.schema_version.clone(),
-                        agent_name: "agentsight-opt".to_string(),
-                        model_name: doc.agent.model_name.clone(),
-                        num_steps: doc.steps.len() as i64,
-                        total_prompt_tokens: doc
-                            .final_metrics
-                            .as_ref()
-                            .and_then(|m| m.total_prompt_tokens)
-                            .map(|v| v as i64),
-                        total_completion_tokens: doc
-                            .final_metrics
-                            .as_ref()
-                            .and_then(|m| m.total_completion_tokens)
-                            .map(|v| v as i64),
-                        start_time: doc.steps.first().and_then(|s| s.timestamp.clone()),
-                        end_time: doc.steps.last().and_then(|s| s.timestamp.clone()),
-                        first_user_message,
-                        last_user_message,
-                        atif_json,
-                        project: session_id.clone(),
-                        source: "agentsight-opt".to_string(),
-                        is_subagent: true,
-                        file_path: String::new(),
-                        file_size: 0,
-                        file_mtime_ns: 0,
-                    };
-                    // Hold the lock across "write subagent row → update root →
-                    // prune": a parallel dimension's prune pass must never see
-                    // a sibling row its root does not reference yet, or it
-                    // would delete it and leave the root with a dangling ref.
-                    let _guard = state.root_lock.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Err(e) = traj_store.upsert_trajectory(&record) {
-                        log::warn!("Failed to persist opt trajectory to SQLite: {e}");
-                    } else if let Err(e) =
-                        upsert_opt_run_root(traj_store.as_ref(), &session_id, &dimension_raw, &doc)
-                    {
-                        log::warn!("Failed to update opt run root trajectory: {e}");
-                    }
-                }
+                persist_opt_trajectory(
+                    &data,
+                    &state,
+                    &session_id,
+                    &dimension_raw,
+                    recorder.to_atif(),
+                );
             }
 
             match result {
@@ -2434,6 +2472,149 @@ mod tests {
         // Dashboard-managed files must not grow keys the user never set.
         let serialized = serde_json::to_string(&OptLlmConfig::default()).expect("serialize");
         assert!(!serialized.contains("search_timeout_secs"), "{serialized}");
+    }
+
+    #[test]
+    fn persist_opt_trajectory_succeeds_after_read_only_open_and_when_db_initially_absent() {
+        // Case 1: trajectories.db does not exist yet (eBPF-only serve without collector).
+        let dir_absent = tmp_dir("persist-opt-absent");
+        let data_absent = config_test_state(&dir_absent);
+        let opt_state_absent = data_absent.optimize.as_ref().unwrap();
+        assert!(data_absent.trajectory_store().is_none());
+
+        persist_opt_trajectory(
+            &data_absent,
+            opt_state_absent,
+            "target-ebpf",
+            "accuracy",
+            dimension_doc("accuracy", "tmp", 120),
+        );
+        let store_absent = data_absent
+            .trajectory_store()
+            .expect("persist_opt_trajectory must create and register trajectories.db");
+        assert!(
+            store_absent
+                .get("opt:target-ebpf:subagent:accuracy")
+                .unwrap()
+                .is_some()
+        );
+        assert!(store_absent.get("opt:target-ebpf").unwrap().is_some());
+        let _ = std::fs::remove_dir_all(&dir_absent);
+
+        // Case 2: trajectories.db already exists and was opened lazily read-only
+        // by a Dashboard browse before optimization runs.
+        let dir_ro = tmp_dir("persist-opt-after-ro");
+        {
+            let seed = TrajectoryStore::new_with_path(&dir_ro.join("trajectories.db")).unwrap();
+            seed.upsert_trajectory(&collected_record("target-log", "{}"))
+                .unwrap();
+        }
+        let data_ro = config_test_state(&dir_ro);
+        let opt_state_ro = data_ro.optimize.as_ref().unwrap();
+        // Trigger lazy read-only open first (the exact sequence that used to fail
+        // every optimization write with SQLITE_READONLY).
+        let ro_before = data_ro
+            .trajectory_store()
+            .expect("existing trajectories.db opens lazily read-only");
+        assert!(ro_before.get("target-log").unwrap().is_some());
+        drop(ro_before);
+
+        persist_opt_trajectory(
+            &data_ro,
+            opt_state_ro,
+            "target-log",
+            "cost-waste",
+            dimension_doc("cost-waste", "tmp", 240),
+        );
+
+        let after = data_ro.trajectory_store().unwrap();
+        assert!(
+            after
+                .get("opt:target-log:subagent:cost-waste")
+                .unwrap()
+                .is_some(),
+            "subagent trajectory row must be persisted despite prior read-only open"
+        );
+        let root_json = after
+            .get_atif_json("opt:target-log")
+            .unwrap()
+            .expect("opt run root trajectory must be persisted");
+        let root: agentsight_atif::AtifTrajectory = serde_json::from_str(&root_json).unwrap();
+        assert_eq!(root.steps.len(), 1);
+        assert_eq!(root.final_metrics.unwrap().total_prompt_tokens, Some(240));
+        let _ = std::fs::remove_dir_all(&dir_ro);
+    }
+
+    #[test]
+    fn two_independent_servers_persist_both_dimensions_without_losing_updates() {
+        use std::sync::{Arc, Barrier};
+
+        let dir = tmp_dir("persist-opt-multi-server");
+        // Seed trajectories.db before both independent servers attach.
+        let seed = TrajectoryStore::new_with_path(&dir.join("trajectories.db")).unwrap();
+        seed.upsert_trajectory(&collected_record("target-shared", "{}"))
+            .unwrap();
+        drop(seed);
+
+        let barrier = Arc::new(Barrier::new(2));
+        let dir_a = dir.clone();
+        let dir_b = dir.clone();
+        let b_a = Arc::clone(&barrier);
+        let b_b = Arc::clone(&barrier);
+
+        let t1 = std::thread::spawn(move || {
+            let server_a = config_test_state(&dir_a);
+            let opt_a = server_a.optimize.as_ref().unwrap();
+            b_a.wait();
+            persist_opt_trajectory(
+                &server_a,
+                opt_a,
+                "target-shared",
+                "accuracy",
+                dimension_doc("accuracy", "tmp", 100),
+            );
+        });
+        let t2 = std::thread::spawn(move || {
+            let server_b = config_test_state(&dir_b);
+            let opt_b = server_b.optimize.as_ref().unwrap();
+            b_b.wait();
+            persist_opt_trajectory(
+                &server_b,
+                opt_b,
+                "target-shared",
+                "cost-waste",
+                dimension_doc("cost-waste", "tmp", 200),
+            );
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        let verify =
+            TrajectoryStore::open_read_only_existing(&dir.join("trajectories.db")).unwrap();
+        assert!(
+            verify
+                .get("opt:target-shared:subagent:accuracy")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            verify
+                .get("opt:target-shared:subagent:cost-waste")
+                .unwrap()
+                .is_some()
+        );
+        let root_json = verify
+            .get_atif_json("opt:target-shared")
+            .unwrap()
+            .expect("shared opt root trajectory must exist");
+        let root: agentsight_atif::AtifTrajectory = serde_json::from_str(&root_json).unwrap();
+        assert_eq!(
+            root.steps.len(),
+            2,
+            "BEGIN IMMEDIATE transaction must keep both dimensions across independent servers"
+        );
+        assert_eq!(root.final_metrics.unwrap().total_prompt_tokens, Some(300));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
