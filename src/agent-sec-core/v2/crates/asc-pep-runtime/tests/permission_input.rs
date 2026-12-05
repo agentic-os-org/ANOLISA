@@ -1791,3 +1791,28 @@ forbid(principal, action == SecCore::Action::"{action}", resource) when {{ {} }}
         }
     }
 }
+
+#[test]
+fn cedar_projection_handles_control_characters_in_paths_and_programs() {
+    let policy = r#"
+permit(principal, action == SecCore::Action::"process.spawn", resource)
+when { resource.program like "/work/*" };
+permit(principal, action == SecCore::Action::"file.read", resource)
+when { resource.path == "/work" || resource.path like "/work/*" };
+"#;
+    for ch in ['\u{001b}', '\u{0008}', '\u{000c}'] {
+        let mut launch_spec = launch();
+        let program = format!("/work/tool-{ch}");
+        launch_spec.program.clone_from(&program);
+        launch_spec.resolved_program.clone_from(&program);
+        let permissions = PermissionInput::parse(policy)
+            .unwrap()
+            .resolve(&launch_spec)
+            .unwrap();
+        assert!(
+            allows(&permissions, &format!("/work/data-{ch}"), FileRight::Read),
+            "char U+{:04X}",
+            u32::from(ch)
+        );
+    }
+}

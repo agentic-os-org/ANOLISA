@@ -15,7 +15,9 @@ use cedar_policy::pst::{
     ActionConstraint, BinaryOp, Clause, Expr, Literal, PatternElem, PrincipalConstraint,
     ResourceConstraint, UnaryOp, Var,
 };
-use cedar_policy::{Authorizer, Context, Entities, EntityUid, PolicySet, Request, Schema};
+use cedar_policy::{
+    Authorizer, Context, Entities, EntityId, EntityTypeName, EntityUid, PolicySet, Request, Schema,
+};
 use serde_json::{Value, json};
 
 use super::PermissionInputError as Error;
@@ -971,9 +973,13 @@ impl Evaluator {
 }
 
 fn uid(kind: &str, id: &str) -> Result<EntityUid> {
-    format!("SecCore::{kind}::{}", serde_json::to_string(id)?)
+    let type_name: EntityTypeName = format!("SecCore::{kind}")
         .parse()
-        .map_err(|error: cedar_policy::ParseErrors| unsupported(error.to_string()))
+        .map_err(|error: cedar_policy::ParseErrors| unsupported(error.to_string()))?;
+    Ok(EntityUid::from_type_name_and_id(
+        type_name,
+        EntityId::new(id),
+    ))
 }
 
 fn contains(parent: &str, child: &str) -> bool {
