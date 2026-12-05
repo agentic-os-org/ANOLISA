@@ -369,10 +369,35 @@ jobs:
             ${{ env.XDG_CACHE_HOME }}/agentsight-benchmark/target
 
       - name: Install resource test dependencies
+        timeout-minutes: 15
         run: |
-          sudo apt-get update
-          sudo apt-get install -y clang-15 llvm-15 libbpf-dev libelf-dev elfutils libssl-dev zlib1g-dev pkg-config perl openssl curl util-linux
+          packages=(clang-15 llvm-15 libbpf-dev libelf-dev elfutils libssl-dev zlib1g-dev pkg-config perl openssl curl util-linux)
+          apt_options=(
+            -o Acquire::Retries=2
+            -o Acquire::http::Timeout=20
+            -o Acquire::https::Timeout=20
+            -o APT::Update::Error-Mode=any
+          )
+          for attempt in 1 2 3; do
+            echo "Refreshing package metadata and installing build dependencies (attempt $attempt/3)"
+            if sudo apt-get "${apt_options[@]}" update &&
+              sudo apt-get "${apt_options[@]}" install -y "${packages[@]}"; then
+              break
+            fi
+            if (( attempt == 3 )); then
+              echo "::error::Unable to refresh package metadata and install build dependencies after 3 attempts"
+              exit 1
+            fi
+            sleep $(( attempt * 5 ))
+          done
+          for tool in clang-15 llvm-config-15 openssl curl flock; do
+            command -v "$tool"
+          done
+          pkg-config --exists libbpf libelf openssl zlib
           echo "/usr/lib/llvm-15/bin" >> "$GITHUB_PATH"
+
+      - name: Prepare resource test Python environment
+        run: |
           uv venv --python 3.11.6 "$RUNNER_TEMP/agentsight-benchmark-venv"
           uv pip install --python "$PYTHON" -r scripts/benchmark/requirements.txt
 
