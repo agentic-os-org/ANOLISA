@@ -94,8 +94,8 @@ test("clean failures are observed and sensitive failures have no replaceable slo
   await f.attach();
   assert.deepEqual(await consume(bridge.query({ prompt: "failure" })), ["model", "result"]);
   assert.deepEqual(f.postOutputs, [{}]);
-  await assert.rejects(consume(bridge.query({ prompt: "sensitive-failure" })), /sdk_step_failed/);
-  assert.deepEqual(f.postOutputs, [{}, { continue: false, stopReason: "AW result check failed" }]);
+  assert.deepEqual(await consume(bridge.query({ prompt: "sensitive-failure" })), ["model", "result"]);
+  assert.deepEqual(f.postOutputs, [{}, { decision: "block", reason: "AW result check failed" }]);
   const records = await observeResults(f.root);
   assert.deepEqual(records.map(({ operation }) => operation), ["record", "scan", "record", "scan"]);
   for (const { tool } of records) {
@@ -178,7 +178,7 @@ test("after-only selection leaves oversized unrelated callbacks local and keeps 
   assert.deepEqual((await observeResults(f.root)).map(r => r.operation), ["record", "scan"]);
 });
 
-test("loss at Post leaves active and new fallback Queries with only their native result", async (t) => {
+test("loss at Post withholds the current output and denies new tools until admission recovers", async (t) => {
   const f = await fixture(false);
   t.after(() => f.close());
   await f.configureReplacement();
@@ -187,9 +187,80 @@ test("loss at Post leaves active and new fallback Queries with only their native
   const options = {
     hooks: { PostToolUse: [{ hooks: [async () => { await f.stopService(); return {}; }] }] },
   };
-  for (let i = 0; i < 2; i++)
-    assert.deepEqual(await consume(bridge.query({ prompt: "sensitive", options })), ["model", "result"]);
-  assert.deepEqual(f.postOutputs, [{}, {}, {}, {}]);
+  assert.deepEqual(await consume(bridge.query({ prompt: "sensitive", options })), ["model", "result"]);
+  assert.equal(f.postOutputs.length, 2);
+  assert.match(f.postOutputs[1].hookSpecificOutput.updatedToolOutput, /withheld/);
+  assert(!JSON.stringify(f.postOutputs).includes(rawResult));
+  assert.deepEqual(await consume(bridge.query({ prompt: "sensitive" })), ["model"]);
+  assert.deepEqual(f.calls, ["model", "tool", "model", "denied"]);
   await assert.rejects(observeResults(f.root), { code: "ENOENT" });
   assert.equal(bridge.state, "unavailable");
+  await f.attach();
+  assert.deepEqual(await consume(bridge.query({ prompt: "sensitive" })), ["model", "result"]);
+  assert.deepEqual(f.postOutputs.at(-1), replacementOutput);
+  assert.equal(f.calls.filter(call => call === "tool").length, 2);
+});
+
+test("an admitted Query keeps selector boundaries after loss without replaying work", async (t) => {
+  const f = await fixture(false);
+  t.after(() => f.close());
+  await f.configureReplacement();
+  const { events } = f.configuration.spec;
+  delete events["tool.before"];
+  events["tool.after"].match = { tools: ["bash", "file_read"] };
+  events["tool.after"].steps[1].match = { tools: ["native:qoder-sdk:Bash"] };
+  await writeFile(f.configFile, JSON.stringify(f.configuration));
+  const bridge = await f.bridge({
+    query: ({ options: { hooks } }) => ({
+      async close() {},
+      async *[Symbol.asyncIterator]() {
+        const pre = hooks.PreToolUse.at(-1).hooks[0];
+        const post = hooks.PostToolUse.at(-1).hooks[0];
+        const bash = { ...before, cwd: f.root + "/work" };
+        assert.deepEqual(await pre(bash, "call"), {});
+        await f.stopService();
+        const reply = await post({
+          ...bash, hook_event_name: "PostToolUse", tool_response: rawResult,
+        }, "call");
+        assert.match(reply.hookSpecificOutput.updatedToolOutput, /withheld/);
+        assert(!JSON.stringify(reply).includes(rawResult));
+        assert.equal((await pre({ ...bash, tool_use_id: "blocked" }, "blocked"))
+          .hookSpecificOutput.permissionDecision, "deny");
+        for (const tool_name of ["Read", "Write"]) {
+          const other = { ...bash, tool_name, tool_use_id: tool_name };
+          assert.deepEqual(await pre(other, tool_name), {});
+          assert.deepEqual(await post({
+            ...other, hook_event_name: "PostToolUse", tool_response: "public",
+          }, tool_name), {});
+        }
+        yield { type: "result" };
+      },
+    }),
+  });
+  await f.attach();
+  assert.deepEqual(await consume(bridge.query({ prompt: "tool" })), ["result"]);
+});
+
+test("a detached low-level Task guards advertised boundaries without interrupting the host", async (t) => {
+  const f = await fixture(false);
+  t.after(() => f.close());
+  const instance = new Instance({
+    endpoint: f.root + "/state/aw.sock",
+    target: "app",
+    availability: "native_fallback",
+    capabilities: qoderCapabilities(true),
+    install: () => true,
+  });
+  t.after(() => instance.close());
+  const task = await instance.task();
+  const { hooks } = qoderOptions(task).options;
+  const input = await hooks.UserPromptSubmit[0].hooks[0]({ hook_event_name: "UserPromptSubmit" });
+  assert.equal(input.decision, "block");
+  const pre = await hooks.PreToolUse[0].hooks[0](before, "call");
+  assert.equal(pre.hookSpecificOutput.permissionDecision, "deny");
+  const post = await hooks.PostToolUse[0].hooks[0]({
+    ...before, hook_event_name: "PostToolUse", tool_response: rawResult,
+  }, "call");
+  assert.match(post.hookSpecificOutput.updatedToolOutput, /withheld/);
+  await task.close();
 });

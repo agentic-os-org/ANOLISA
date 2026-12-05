@@ -93,7 +93,7 @@ export async function createQoderBridge({
           query({ ...input, options: integration.options }),
         );
       } catch (error) {
-        void lazy.close();
+        void lazy.closeAttached();
         throw error;
       }
       let closing;
@@ -105,7 +105,7 @@ export async function createQoderBridge({
             await session.close();
           } finally {
             try {
-              await lazy.close();
+              await lazy.closeAttached();
             } finally {
               pending.delete(close);
             }
@@ -118,7 +118,7 @@ export async function createQoderBridge({
         get(object, key) {
           if (key === "close") return close;
           if (key === Symbol.asyncIterator)
-            return () => queryIterator(object, close, integration);
+            return () => queryIterator(object, close);
           const value = Reflect.get(object, key, object);
           return typeof value === "function" ? value.bind(object) : value;
         },
@@ -126,7 +126,7 @@ export async function createQoderBridge({
     },
     async close() {
       closed = true;
-      await closeQueries(pending, instance);
+      await closeQueries(pending, { close: () => instance.closeAttached() });
     },
   };
 }

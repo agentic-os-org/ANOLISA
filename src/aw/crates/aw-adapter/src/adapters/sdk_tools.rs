@@ -102,7 +102,10 @@ const RESIDENT_DIALECTS: &[ResidentDialect] = &[
     ResidentDialect {
         adapter: "qoder-sdk",
         entrypoint: Some("sdk-worker"),
-        options: Some(sdk_worker_observed),
+        options: Some(|source_id| RouteOptions {
+            include_tool_selectors: true,
+            ..sdk_worker_observed(source_id)
+        }),
         project_after_validation: false,
         validate: Some(super::qoder_sdk::approval::ordinary),
         budget_errors: SDK_BUDGET_ERRORS,
@@ -550,7 +553,7 @@ mod tests {
             );
             assert_eq!(
                 policy["hooks"][0].get("event_tools").is_some(),
-                matches!(adapter, "qwenpaw" | "pi"),
+                matches!(adapter, "qoder-sdk" | "qwenpaw" | "pi"),
                 "{adapter}"
             );
             assert_eq!(

@@ -84,12 +84,17 @@ await aw.close();
 Set `spec.daemon.endpoint` or `spec.daemon.state_dir` to an explicit private
 absolute path; this bridge rejects configurations with both paths set to `auto`.
 A single `qoder-sdk` target is selected automatically; pass `target` when the
-configuration contains several. The bridge defaults to `availability: "native_fallback"`:
-AW loss leaves native Queries, Hooks, tools and model execution running. Set
-`required: false` on every enabled event applicable to this target; `on_error: block` and explicit denials
-still apply while AW is reachable. A conflicting required policy rejects bridge
-initialization. Choose `availability: "required"` explicitly when protected work
-must stop on AW loss. Availability is an SDK lifecycle option; policy remains in the file.
+configuration contains several. The bridge defaults to `availability: "native_fallback"`.
+This requires `required: false` on every applicable enabled event. Otherwise
+choose `availability: "required"` explicitly. Invalid configuration and conflicting
+availability settings fail installation.
+
+If the first callback cannot obtain a policy snapshot, AW denies that tool or
+configured input locally. Text without an input check can proceed. After admission,
+a disconnected Query keeps its own selectors. AW denies tools that need a blocking
+check or a result replacement and leaves unrelated calls alone. New Queries can
+acquire fresh routes after reconnection. AW never replays the tool.
+
 The `qoder-public-hooks` profile supports configured input and tool-before
 observation and blocking, plus tool-after observation and `replace_result`.
 A replacement step uses `on_error: report` and runs last after the observation
@@ -100,10 +105,15 @@ audits a recoverable failure of the selected replacement Provider, AW returns
 a fixed error message in place of the entire result, including metadata. The
 tool has already run. The Query can use another tool without replaying it.
 A failed report-only observer leaves subsequent checks in place.
-`PostToolUseFailure` has no replacement slot. If its check fails and AW cannot
-safely deliver a result, the bridge requests a Query stop and reports the error.
-A stop request alone cannot guarantee withholding. For `withhold_result` or a
-final-result gate, use a verified managed entrypoint.
+If attachment fails after execution, the bridge also replaces an unchecked
+protected success result in full. AW cleanup errors leave native completion,
+cancellation and iterator errors intact.
+
+**Failure output limitation.** On `PostToolUseFailure`, an unavailable check
+returns `decision: "block"`. Worker 1.1.78 replaces a returned error result,
+but rethrows exceptions raised directly by the tool even after this callback.
+Sanitize exceptions in the tool itself. Avoid this public integration for tools
+that can throw sensitive text unless another verified boundary protects it.
 
 When no checks are configured for a tool phase, auxiliary observation can
 reach its size or callback count limit. AW records an audit gap and lets the
@@ -124,8 +134,7 @@ belong to the Node application running the installed bridge. The bridge installs
 `SessionStart` and `UserPromptSubmit` only for their respective enabled events.
 With both events disabled, model inference can overlap attachment and the first
 `PreToolUse` fixes the Task policy. Required admission waits up to
-`attachTimeoutMs` (5000 ms by default). Native fallback can proceed when AW is
-unavailable. An internal tool-before observation still correlates an
+`attachTimeoutMs` (5000 ms by default). Optional admission can deny the tool immediately when its routes are unknown. An internal tool-before observation still correlates an
 after-only policy. Once admitted, each Query uses one Scope.
 
 Current `qoder-public-hooks` deployment descriptors include the optional
@@ -720,10 +729,9 @@ Pass `AbortSignal` to `instance.task({signal})` or `task.invoke`. User cancellat
 remains cancellation. Protocol mismatch, malformed input, configuration rejection,
 and remote deadline errors remain errors. Qoder before-hook failures deny the
 tool. The [public Qoder bridge](#configuration-driven-qoder-integration) handles
-recoverable Post failures per call. Other Post failures request a Query stop
-and set `integration.failure`. Losing the AW Service in `native_fallback`
-leaves native output unchanged, so use `required` when this is unacceptable.
-Check `integration.failure` after consumption to surface policy execution errors.
+Post failures per call. The low-level `integration.failure` exposes a fixed
+callback diagnostic. The bridge does not interrupt the Query or throw that
+diagnostic at the end of iteration.
 
 When the Service remains reachable, failed or cancelled callback RPCs drain
 their event before propagating the error.

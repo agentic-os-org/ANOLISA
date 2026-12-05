@@ -53,7 +53,7 @@ test("native hooks/options survive composition and AW denial remains explicit", 
   );
 });
 
-test("Provider and native identity failures deny, while lost transport stays neutral", async () => {
+test("Provider and native identity failures deny, including lost transport", async () => {
   const task = scope(async () => {
     throw Error("sdk_step_failed");
   });
@@ -63,7 +63,7 @@ test("Provider and native identity failures deny, while lost transport stays neu
       .permissionDecision,
     "deny",
   );
-  assert.equal(attached.failure.message, "sdk_step_failed");
+  assert.equal(attached.failure.message, "AW callback unavailable");
   const mismatch = qoderOptions(
     scope(() => {
       throw Error("must not call");
@@ -75,9 +75,9 @@ test("Provider and native identity failures deny, while lost transport stays neu
       .permissionDecision,
     "deny",
   );
-  assert.equal(mismatch.failure.message, "native_tool_identity_mismatch");
+  assert.equal(mismatch.failure.message, "AW callback unavailable");
   task.fallback = true;
-  assert.deepEqual(await callback(attached)(payload, "call"), {});
+  assert.equal((await callback(attached)(payload, "call")).hookSpecificOutput.permissionDecision, "deny");
   const abort = new AbortController();
   abort.abort();
   await assert.rejects(
@@ -85,7 +85,7 @@ test("Provider and native identity failures deny, while lost transport stays neu
   );
 });
 
-test("unhandled post-tool callback errors still request a Query stop", async () => {
+test("post-tool callback errors replace the result without interrupting the Query", async () => {
   const task = scope(async () => {
     throw Error("sdk_step_failed");
   });
@@ -102,8 +102,8 @@ test("unhandled post-tool callback errors still request a Query stop", async () 
     { ...payload, hook_event_name: "PostToolUse", tool_response: "ok" },
     "call",
   );
-  assert.equal(result.continue, false);
-  assert.equal(interrupts, 1);
+  assert.match(result.hookSpecificOutput.updatedToolOutput, /withheld/);
+  assert.equal(interrupts, 0);
   assert.equal(task.fallback, false);
 });
 
@@ -122,7 +122,7 @@ test("native response errors drain the partial event before reporting denial", a
   const attached = qoderOptions(task);
   const result = await callback(attached)(payload, "call");
   assert.equal(result.hookSpecificOutput.permissionDecision, "deny");
-  assert.equal(attached.failure.message, "unsupported_qoder_sdk_directive");
+  assert.equal(attached.failure.message, "AW callback unavailable");
   assert.deepEqual(order, ["invoke", "drained"]);
 });
 
@@ -212,7 +212,109 @@ test("unexpected replacement from an observe step or a failed tool is refused", 
     task.routes = postRoutes();
     const attached = qoderOptions(task);
     const result = await attached.options.hooks[name][0].hooks[0](input, "call");
-    assert.deepEqual(result, { continue: false, stopReason: "AW result check failed" });
-    assert.equal(attached.failure.message, "unsupported_qoder_sdk_directive");
+    if (name === "PostToolUse")
+      assert.match(result.hookSpecificOutput.updatedToolOutput, /withheld/);
+    else
+      assert.deepEqual(result, { decision: "block", reason: "AW result check failed" });
+    assert.equal(attached.failure.message, "AW callback unavailable");
   }
+});
+
+test("a mid-callback disconnect never adopts a neutral reply for a protected result", async () => {
+  const task = scope(async () => {
+    task.fallback = true;
+    return { code: 0, stdout: Buffer.alloc(0) };
+  });
+  task.routes = postRoutes();
+  const attached = qoderOptions(task);
+  const result = await attached.options.hooks.PostToolUse[0].hooks[0](post, "call");
+  assert.match(result.hookSpecificOutput.updatedToolOutput, /withheld/);
+  assert(!JSON.stringify(result).includes(post.tool_response));
+  assert.equal((await callback(attached)(payload, "call")).hookSpecificOutput.permissionDecision, "deny");
+});
+
+test("cleanup faults preserve cancellation and never expose callback diagnostics", async () => {
+  const abort = new AbortController();
+  const cancelled = new Error("native cancellation");
+  const task = scope(async () => { throw new Error(post.tool_response); });
+  task.abortEvent = async () => { throw new Error(post.tool_response); };
+  const attached = qoderOptions(task);
+  assert.equal((await callback(attached)(payload, "call")).hookSpecificOutput.permissionDecision, "deny");
+  assert(!attached.failure.message.includes(post.tool_response));
+  task.abortEvent = async () => {
+    abort.abort(cancelled);
+    throw new Error(post.tool_response);
+  };
+  await assert.rejects(callback(attached)(payload, "call", { signal: abort.signal }), (e) => e === cancelled);
+});
+
+test("unmatched tools bypass payload copying while a shadow opens the full ordered event", async () => {
+  const seen = [];
+  const task = scope(async route => {
+    seen.push(route.step);
+    // Even a malformed enforcement decision from an observation must stay local.
+    return { code: 2, stdout: Buffer.from('"unexpected denial"') };
+  });
+  task.routes.hooks = [
+    { ...hook, step_tools: ["bash"], shadow: { step_tools: ["native:qoder-sdk:Read"], only: false } },
+    { ...hook, step: "second", step_tools: ["bash"] },
+  ];
+  const attached = qoderOptions(task);
+  const pre = callback(attached);
+  const unrelated = { ...payload, tool_name: "Write", get tool_input() { throw Error("unexpected copy"); } };
+  assert.deepEqual(await pre(unrelated, "call"), {});
+  assert.deepEqual(seen, []);
+  assert.equal(attached.failure, undefined);
+  assert.deepEqual(await pre({ ...payload, tool_name: "Read" }, "call"), {});
+  assert.deepEqual(seen, ["policy", "second"]);
+  task.fallback = true;
+  assert.deepEqual(await pre({ ...payload, tool_name: "Read" }, "call"), {});
+  assert.equal((await pre(payload, "call")).hookSpecificOutput.permissionDecision, "deny");
+});
+
+test("a changed identity in the execution copy refuses only that call", async () => {
+  let calls = 0;
+  const pre = callback(qoderOptions(scope(async () => {
+    calls++;
+    return { code: 0, stdout: Buffer.from("{}") };
+  })));
+  let reads = 0;
+  const changed = { ...payload, get tool_use_id() { return reads++ ? "changed" : "call"; } };
+  assert.equal((await pre(changed, "call")).hookSpecificOutput.permissionDecision, "deny");
+  assert.equal(calls, 0);
+  assert.deepEqual(await pre(payload, "call"), {});
+  assert.equal(calls, 1);
+});
+
+test("preinstalled callbacks stay neutral outside the admitted after policy during loss", async () => {
+  const routes = postRoutes();
+  for (const route of routes.hooks) route.event_tools = ["bash"];
+  const task = {
+    routes: { hooks: ["input.submit", "tool.before", "tool.after"].map(event => ({ event, budget_ms: 100 })) },
+    prepare: async () => {},
+    prepareAttached: async () => routes,
+    attached: false,
+  };
+  const integration = qoderOptions(task);
+  const { hooks } = integration.options;
+  const prompt = hooks.UserPromptSubmit[0].hooks[0];
+  assert.deepEqual(await prompt({ hook_event_name: "UserPromptSubmit" }), {});
+  assert.deepEqual(await callback(integration)({ ...payload, tool_name: "Read" }, "call"), {});
+  assert.deepEqual(await hooks.PostToolUse[0].hooks[0]({ ...post, tool_name: "Read" }, "call"), {});
+  assert.equal(integration.failure, undefined);
+  assert.equal((await callback(integration)(payload, "call")).hookSpecificOutput.permissionDecision, "deny");
+  const reply = await hooks.PostToolUse[0].hooks[0](post, "call");
+  assert.match(reply.hookSpecificOutput.updatedToolOutput, /withheld/);
+  assert.deepEqual(await prompt({ hook_event_name: "UserPromptSubmit" }), {});
+});
+
+test("Qoder exposes admission errors to the installer and refuses only the unchecked call", async () => {
+  const failure = Error("private deployment detail");
+  const task = scope(assert.fail);
+  task.prepareAttached = async () => { throw failure; };
+  const attached = qoderOptions(task);
+  const decision = await callback(attached)(payload, "call");
+  assert.equal(decision.hookSpecificOutput.permissionDecision, "deny");
+  assert(!JSON.stringify(decision).includes(failure.message));
+  assert.equal(attached.failure, failure);
 });
