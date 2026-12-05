@@ -46,6 +46,10 @@ Pre-reviewed native declaration hashes can be relocated to a new home's trust
 keys. Every worker still probes the effective configuration layers. No instance
 identity or inventory result is shared across homes.
 
+When the cooperative worker cannot represent a result number exactly, it rejects a matching
+enforcing callback. A shadow-only match keeps native delivery and writes a diagnostic to stderr.
+The Service receives no rounded payload and has no evaluation record for that event.
+
 The binding records `app-server-gateway` as its entrypoint. The stdio relay
 accepts integer request IDs, up to 128 outstanding requests, 1024 tracked
 threads and 4 MiB per frame. It forwards only the
@@ -81,10 +85,14 @@ One AW command invokes its admitted steps in order through Service, Host and
 Provider. A before block exits with Codex's native denial status; an allow leaves
 native approval intact. Codex 0.163.0 and 0.166.0 can turn a PostToolUse `continue:false`
 reason into ordinary model-visible text. AW admits this Hook behavior
-only with Code Mode disabled and no peer PostToolUse Hooks. The final replacement
-step supports configurable `on_error: withhold_result` (withholding on Provider
-failure or unsupported projection) or `on_error: report` (auditing failures and
-delivering the original result).
+only with Code Mode disabled and no peer PostToolUse Hooks. If a selected replacement fails, both
+`report` and `withhold_result` deliver `AW result withheld` to the model. The
+tool has already run. The model can continue with the next call. A successful
+observation retains the native result. With `withhold_result`, a selected result
+without a supported projection is also withheld.
+PostToolUse accepts up to 4 MiB to identify unrelated results that exceed the
+1 MiB event limit. Selected checks retain the event limit. The cooperative
+worker still requires attachment before it admits a thread.
 Codex still captures and logs some original results before the Hook, and native
 Hook command failures may expose the original; complete result enforcement
 needs an independently verified result-delivery boundary.

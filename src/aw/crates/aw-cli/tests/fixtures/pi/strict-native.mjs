@@ -93,7 +93,7 @@ export async function runWorker({ withSession }) {
       await session.prompt('second');
     });
   } catch (error) {
-    assert(['native-error', 'cancel'].includes(process.env.PI_STRICT_CASE), error.message);
+    assert.equal(process.env.PI_STRICT_CASE, 'cancel', error.message);
     assert(!error.message.includes(secret));
   }
   writeFileSync(join(root, 'recover'), 'yes');
@@ -108,7 +108,7 @@ export async function runWorker({ withSession }) {
     assert(!Object.hasOwn(results[0].result, 'structuredContent'));
     assert(results[0].result.content[0].text.includes('Sensitive data detected by AW'));
   }
-  if (['error', 'invalid', 'timeout', 'metadata', 'extra', 'after-metadata'].includes(process.env.PI_STRICT_CASE))
+  if (['error', 'invalid', 'timeout', 'metadata', 'extra', 'after-metadata', 'native-error'].includes(process.env.PI_STRICT_CASE))
     assert(JSON.stringify(first).includes('withheld by policy'));
   if (['risk', 'tool-error', 'structured-replacement'].includes(process.env.PI_STRICT_CASE))
     assert(JSON.stringify(first).includes('Sensitive data detected by AW'));

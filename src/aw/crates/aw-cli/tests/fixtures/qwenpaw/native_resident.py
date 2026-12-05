@@ -407,13 +407,14 @@ class NativeResidentTests(NativeFixture):
             with self.subTest(action=action):
                 entered.clear()
                 hook = {"event": "tool.after", "step": "verify", "on_error": action, "budget_ms": 1000}
-                mw, agent, coordinator = self.setup_agent(tool, hooks=[hook])
+                before = {"event": "tool.before", "step": "authorize", "on_error": "block", "budget_ms": 1000}
+                mw, agent, coordinator = self.setup_agent(tool, hooks=[before, hook])
                 agent._acting_middlewares.append(Rewrite())
                 reviewed = "Reviewed rejection"
                 expected = ("Tool arguments changed after authorization. The tool was not executed."
                             if action == "report" else reviewed)
                 async def after(hook, payload):
-                    if action == "withhold_result" and payload["tool_call"]["id"] == "native":
+                    if hook["event"] == "tool.after" and action == "withhold_result" and payload["tool_call"]["id"] == "native":
                         result = payload["tool_response"]
                         result["content"][0]["text"] = reviewed
                         return 0, json.dumps({"aw_replacement": result}).encode()
@@ -437,9 +438,9 @@ class NativeResidentTests(NativeFixture):
                 finally:
                     await coordinator.shutdown()
 
-    async def test_unselected_tool_can_prepare_arguments_in_place_or_on_a_copy(self):
-        for inplace in (False, True):
-            with self.subTest(inplace=inplace):
+    async def test_native_staging_without_an_applicable_precondition(self):
+        for inplace, selected in ((False, False), (True, False), (False, True), (True, True)):
+            with self.subTest(inplace=inplace, selected=selected):
                 entered = []
                 async def tool(call):
                     entered.append(json.loads(call.input))
@@ -454,13 +455,20 @@ class NativeResidentTests(NativeFixture):
                             yield item
                 hook = {"event": "tool.after", "step": "scan", "step_tools": ["native:qwenpaw:shell"],
                         "on_error": "report", "budget_ms": 1000}
-                mw, agent, coordinator = self.setup_agent(tool, hooks=[hook])
+                if selected:
+                    hook["step_tools"] = ["native:qwenpaw:tool"]
+                before = {"event": "tool.before", "step": "other", "event_tools": ["native:qwenpaw:shell"],
+                          "on_error": "block", "budget_ms": 1000}
+                mw, agent, coordinator = self.setup_agent(tool, hooks=[before, hook])
                 agent._acting_middlewares.append(Stage())
                 original = self.call()
                 try:
                     items = await self.request(mw, agent, [original])
                     self.assertEqual(entered, [{"value": "prepared"}])
                     self.assertEqual(json.loads(original.input), {"value": 1})
+                    self.assertEqual([event for event, _ in mw.scope.callbacks], ["tool.before", "tool.after"])
+                    for _, payload in mw.scope.callbacks:
+                        self.assertEqual(json.loads(payload["tool_call"]["input"]), {"value": "prepared"})
                     self.assertEqual(items[-1].state.value, "success")
                     self.assertTrue(mw.request_released)
                     self.assertFalse(mw.failed)

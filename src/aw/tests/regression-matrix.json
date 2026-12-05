@@ -678,7 +678,7 @@
     },
     "scope-pi-close": {
       "target": "aw-cli/test/pi",
-      "test": "tool_scope::all_skipped_callbacks_close_and_native_permissions_keep_precedence"
+      "test": "tool_scope::unmatched_events_stay_closed_and_native_permissions_keep_precedence"
     },
     "scope-pi-result": {
       "target": "aw-cli/test/pi",
@@ -1138,15 +1138,15 @@
     },
     "hermes-native-veto": {
       "target": "aw-adapter/lib/aw_adapter",
-      "test": "reload::tests::hermes_native_json_veto_survives_later_approval"
+      "test": "reload::tests::hermes::hermes_native_json_veto_survives_later_approval"
     },
     "hermes-native-input-success": {
       "target": "aw-adapter/lib/aw_adapter",
-      "test": "reload::tests::hermes_success_keeps_the_submission_json_envelope"
+      "test": "reload::tests::hermes::hermes_success_keeps_the_submission_json_envelope"
     },
     "hermes-native-skill-policy": {
       "target": "aw-adapter/lib/aw_adapter",
-      "test": "reload::tests::hermes_skill_plan_selects_only_matching_checks_and_preserves_budget"
+      "test": "reload::tests::hermes::hermes_skill_plan_selects_only_matching_checks_and_preserves_budget"
     },
     "sdk-scope-observation-failure": {
       "target": "aw-service/lib/aw_service",

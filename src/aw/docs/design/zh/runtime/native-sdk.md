@@ -72,7 +72,10 @@ resident 路由：Qoder SDK、QwenPaw、AgentScope、Pi、Claude SDK。Capabilit
 输出使用字节数组，code 2 保留原生拒绝。挂接的 Claude 执行阻断式工具前置检查时，
 `sdk_provider_check_failed` 表示 Provider 执行失败且已完成审计。其他响应处理错误返回
 `sdk_step_failed`。这两类错误均禁止原生回退。
-Qoder SDK 在仅声明 `observe` 且配置 `on_error: report` 的 `tool.after` 步骤中遇到已审计的 Provider 执行故障时，记录诊断并继续后续步骤。结果替换失败仍会终止当前 Query。
+Qoder SDK 在仅声明 `observe` 且配置 `on_error: report` 的 `tool.after` 步骤中遇到已审计的 Provider 执行故障时，记录诊断并继续后续步骤。
+命中的替换 Provider 已结束并发生可恢复故障时，`PostToolUse` 通过 `updatedToolOutput`
+返回固定提示，替换整份未经检查的结果，当前 Query 可以继续。`PostToolUseFailure` 缺少替换通道，
+检查失败时仍请求停止 Query。
 回调沿既有 Hook 路径记录原生元数据，不将返回效果声明为应用已采用。
 
 按返回的原生 Hook 顺序调用；同事件跨调用共享原预算及单次步骤账本。`close: true` 等待该
@@ -87,6 +90,10 @@ SDK 控制消息与 `close: true` 的 `sdk_callback` 使用有界控制连接预
 回复，保留已采用效果。单个有界后台流程重新发现代际、登记并确认真实 Ready；新登记只承接
 新任务。取消、明确拒绝、配置／协议错误和 Provider 故障继续分别处理。状态机由语言客户端
 实现，Service 记录选定模式并检查策略兼容性。
+
+TypeScript 协作挂接时，CLI 可能先看到 Service 确认，SDK 随后才保存连接。
+在这段间隔进入的新任务会等待本次确认结束，再选择可用性模式。调用方可以取消等待。
+其他时段的可选任务沿用原有回退行为。
 
 ## 协作式控制
 

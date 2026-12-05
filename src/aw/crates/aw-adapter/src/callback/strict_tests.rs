@@ -332,3 +332,32 @@ fn hermes_strict_step_withholds_an_unresolved_connector_batch() {
         );
     }
 }
+
+#[test]
+fn replacement_recovery_requires_a_matching_report_provider_fault() {
+    let native = json!({"hook_event_name": "PostToolUse"});
+    for adapter in [
+        "qoder-sdk",
+        "qwenpaw",
+        "pi",
+        "deepseek-harness",
+        "hermes",
+        "codex",
+    ] {
+        let recover = |selected, action, kind: &str, recorded: &str| {
+            let fault = json!({"kind":kind, "status":"error", "failure":"provider",
+                "failure_action":recorded, "effects":[]});
+            replacement_failure(adapter, &native, selected, action, &fault).is_some()
+        };
+        assert!(recover(true, "report", "provider", "report"), "{adapter}");
+        assert!(!recover(false, "report", "provider", "report"));
+        assert!(!recover(true, "report", "native", "report"));
+        assert!(!recover(true, "report", "provider", "withhold_result"));
+        assert!(!recover(
+            true,
+            "withhold_result",
+            "provider",
+            "withhold_result"
+        ));
+    }
+}

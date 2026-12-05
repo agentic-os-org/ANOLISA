@@ -299,7 +299,8 @@ def main() -> None:
                     (profile / "config.yaml").write_text(json.dumps(native))
             if args.sdk:
                 config["spec"]["daemon"]["startup"] = "on_demand"
-                config["spec"]["events"]["tool.after"]["steps"][0]["on_error"] = "withhold_result"
+                if not args.lifecycle:
+                    config["spec"]["events"]["tool.after"]["steps"][0]["on_error"] = "withhold_result"
             if args.approvals:
                 from gateway_approvals import configure
                 configure(config)

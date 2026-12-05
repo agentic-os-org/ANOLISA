@@ -1,8 +1,11 @@
 /** One bounded CLI child; completion joins owned stdio and cancellation kills its group. */
 import { spawn } from "node:child_process";
 
+// Raised only before spawning a child. Callers can prove no request was sent.
+export class NativeInputLimit extends Error {}
+
 export async function run(executable, args, input, timeout, signal, environment) {
-  if (input.length > 1024 * 1024) throw new Error("native_input_limit");
+  if (input.length > 1024 * 1024) throw new NativeInputLimit("native_input_limit");
   if (signal?.aborted) throw new Error("callback_aborted");
   return await new Promise((resolve, reject) => {
     const child = spawn(executable, args, {

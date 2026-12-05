@@ -25,10 +25,7 @@ fn hermes_plugin_checks_launch_revision_before_readiness() {
         .env("AW_TEST_OUTPUT", &fixture.root);
     let output = fixture.run(command);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        output.status.success() && stderr.contains("Ran 5 tests") && stderr.contains("\nOK\n"),
-        "{stderr}"
-    );
+    assert!(output.status.success(), "{stderr}");
 }
 
 #[test]

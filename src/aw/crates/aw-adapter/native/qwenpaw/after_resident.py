@@ -4,6 +4,8 @@ import asyncio
 import os
 from copy import deepcopy
 
+from agentscope.message import TextBlock, ToolResultState
+from agentscope.tool import ToolChunk, ToolResponse
 from aw_sdk import Admission, AwError
 from .aw_resident import ResidentMiddleware
 
@@ -150,7 +152,21 @@ class DeferredResident(ResidentMiddleware):
         await super().observe_turn_stop(value)
 
     async def on_acting(self, agent, input_kwargs, next_handler):
-        await self.scope.ensure()
+        try:
+            await self.scope.ensure()
+        except TimeoutError:
+            # No native dispatch has started. Keep required admission closed,
+            # but let the model finish the reply without the unavailable tool.
+            if self.scope.task is not None:
+                raise
+            self.check()
+            denied = ToolResponse(
+                id=input_kwargs["tool_call"].id, state=ToolResultState.ERROR,
+                content=[TextBlock(text="AW was not ready. The tool was not executed.")],
+            )
+            yield ToolChunk.model_validate({**denied.model_dump(mode="json"), "is_last": True})
+            yield denied
+            return
         stream = super().on_acting(agent, input_kwargs, next_handler)
         try:
             async for item in stream:

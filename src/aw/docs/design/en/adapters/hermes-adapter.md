@@ -346,7 +346,15 @@ execution, returning a tool error if a later native Hook or middleware changes
 them. The Gateway also checks schema coercion at registry and inline dispatch.
 Existing native vetoes remain effective. Empty and after-only AW routes
 retain native rewrite behavior.
-For the pinned 0.23.1 revision, `tool.after` with `on_error: withhold_result` checks the final result before Hermes commits it to history. A failed strict check supplies `AW result withheld` to the model.
+On the pinned 0.23.1 revision, the SDK and strict routes check results before
+Hermes commits them to history. Ordinary CLI replacement uses the native
+result transform and preserves the original handling of denied tools.
+When a selected replacement
+fails, both `report` and `withhold_result` deliver `AW result withheld`. The
+tool has already run and the model can continue. A successful observation
+preserves the native result. An unrelated result can exceed the 1 MiB event
+limit without being withheld solely for that reason. The Gateway still needs
+an admitted binding before it can establish which steps apply.
 If Hermes combines multiple connector results in a single `tool_call`, a strict route withholds the aggregate because the history entry has no per-tool identity.
 
 Both the AW event deadline and Hermes' callback timeout apply. Launch refuses

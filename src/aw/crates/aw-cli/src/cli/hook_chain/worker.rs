@@ -1,6 +1,6 @@
 //! Authenticate the application-owned Unix endpoint before transmitting a callback.
 
-use super::{hook, HookOutput, NativeExit, Result};
+use super::{read_callback, HookOutput, NativeExit, Result};
 use std::{
     fs::{File, OpenOptions},
     io::{Read, Write},
@@ -58,7 +58,7 @@ fn connect(path: &Path, deadline: Instant) -> Result<UnixStream> {
 // delimits the bounded original payload; the leading reply byte is the exit code.
 pub(super) fn callback(path: &str, event: &str) -> Result<HookOutput> {
     let deadline = Instant::now() + Duration::from_secs(58);
-    let input = hook::read_input(deadline)?;
+    let input = read_callback(event, deadline)?;
     let mut socket = connect(Path::new(path), deadline)?;
     socket.set_write_timeout(Some(deadline.saturating_duration_since(Instant::now())))?;
     let nonce = std::env::var("AW_CODEX_WORKER_NONCE")?;

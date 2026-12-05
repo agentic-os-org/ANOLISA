@@ -53,6 +53,18 @@ class LaunchTests(unittest.TestCase):
         self.hooks = []
         self.context = SimpleNamespace(register_hook=lambda *args: self.hooks.append(args))
 
+    def test_report_replacement_keeps_local_faults_on_the_selected_call(self):
+        hook = {"step": "check", "on_error": "report", "timeout": 1,
+                "step_tools": ["native:hermes:terminal"]}
+        callback = self.plugin._replacement_callback(self.data, hook)
+        replies = [OSError(), SimpleNamespace(returncode=1), SimpleNamespace(returncode=0, stdout=b"{}"),
+                   SimpleNamespace(returncode=0, stdout=b'{"aw_replacement":"checked"}')]
+        with patch.object(self.plugin.subprocess, "run", side_effect=replies):
+            self.assertEqual(callback("terminal", result="original"), "AW result withheld")
+            self.assertIsNone(callback("read_file", result="unrelated"))
+            self.assertIsNone(callback("terminal", result="observed"))
+            self.assertEqual(callback("terminal", result="next"), "checked")
+
     def register(self) -> None:
         self.path.write_text(json.dumps(self.data))
         self.path.chmod(0o600)
@@ -119,6 +131,24 @@ class LaunchTests(unittest.TestCase):
         self.assertEqual(aw_result.select_result(steps[1:], payload, lambda _: b"invalid"), "original")
         self.assertEqual(aw_result.select_result(steps, payload, lambda _: b'{"aw_replacement":"safe"}'), "safe")
 
+    def test_report_replacement_transport_failure_is_local_to_selected_result(self):
+        from aw_hermes_launch import aw_result
+
+        hook = {"event": "tool.after", "on_error": "report", "replace_result": True,
+                "event_tools": ["native:hermes:*"], "step_tools": ["native:hermes:terminal"]}
+        payload = {"tool_name": "terminal", "extra": {"result": "original"}}
+
+        def unavailable(_):
+            raise TimeoutError()
+
+        self.assertEqual(aw_result.select_result([hook], payload, unavailable), aw_result.WITHHELD)
+        self.assertEqual(aw_result.select_result([hook], payload, lambda _: b"{}"), "original")
+        self.assertEqual(aw_result.select_result([hook], payload, lambda _: b'{"aw_replacement":"safe"}'), "safe")
+        payload["tool_name"] = "read_file"
+        self.assertEqual(aw_result.select_result([hook], payload, unavailable), "original")
+        hook.update(event_tools=["terminal"], step_tools=["*"])
+        self.assertEqual(aw_result.select_result([hook], payload, unavailable), "original")
+
     def test_missing_or_malformed_revision_never_publishes_readiness(self) -> None:
         del self.data["revision"]
         with self.assertRaisesRegex(ValueError, "full Git object ID"):
@@ -154,4 +184,5 @@ class LaunchTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    result = unittest.main(exit=False).result
+    raise SystemExit(0 if result.testsRun and result.wasSuccessful() and not result.skipped else 1)

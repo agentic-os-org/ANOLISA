@@ -28,8 +28,10 @@ Tokenless 重试参数。脱敏函数必须幂等，以支持多个交付及 Hoo
 After Hook 接收脱敏后的终结 `ToolResponse`，包括 AW 拒绝结果。应用凭据扩展提供
 每次 Agent reply 一个私有执行租约，由该 reply 的工具共享，并负责清理；见
 [私有执行租约](../../../../../src/aw/docs/design/zh/adapters/private-execution.md)。
-授权所依据的工具参数保持原样。`on_error: report` 保持配置的
-回调故障报告策略，工具前 `block` 拒绝执行。结构化 Provider 和布尔 Hook 的工具后
+授权所依据的工具参数保持原样。普通工具仅命中后置策略时，原生中间件可在派发前
+暂存文件，AW 在派发时固定执行副本的参数。命中的结果替换 Provider 在
+`on_error: report` 下失败且 AW 能确认回调已完成时，工具返回固定错误，原文不会交付，
+Agent 可继续调用其他工具。工具前 `block` 拒绝执行。结构化 Provider 和布尔 Hook 的工具后
 `withhold_result` 阻止未核验结果交付及后续派发，仅普通 resident 启动准入该动作。
 严格 After 路径暂扣匹配工具的流式 chunk；任务私有执行也会暂扣中间 chunk，直到终态脱敏。
 前台工具在检查及清理完成后，将审核后的最终正文作为一次 chunk 交给原生 Agent，
@@ -43,8 +45,15 @@ After Hook 接收脱敏后的终结 `ToolResponse`，包括 AW 拒绝结果。�
 原生权限检查在这些回调之前执行；外部执行工具和此前的权限拒绝沿各自原生路径处理。
 
 Startup 回执确认插件加载，每个 Agent 在请求开始前另行通过实际安装检查。看到原生
-Hook 就绪信息后使用 App/API；ACP/TUI、多 worker 启动继续被拒绝。`--reloadable`
-保留独立的请求空闲更新合同；普通启动提供 resident 子作用域、长会话回收，以及 reply
+Hook 就绪信息后使用 App/API；ACP/TUI、多 worker 启动继续被拒绝。
+
+`--reloadable` 要求下游 acting 中间件保持工具名和调用 ID。AW 在进入中间件时选择保护范围。
+下游将别名改派到其他工具可能泄露分片和终态原文。请在进入 AW 前解析别名，或使用会校验派发身份的 resident 模式。
+
+启用热更新结果替换前，同步升级 Service、CLI 和插件并重启 App。
+命中工具在执行结束后交付审核过的结果，无法确认时返回工具错误。其他工具保留原生流式输出。
+
+`--reloadable` 保留独立的请求空闲更新合同；普通启动提供 resident 子作用域、长会话回收，以及 reply
 完整排空后的显式更新。复用的 Agent 在每轮新 reply 预留任务后读取活动策略。
 App startup 在首个 reply 前确认更新就绪；启动策略持续生效，直到更新成功。
 每个确认就绪的回复 Scope 独立保存有界原生回调观测，关闭前排空。已核实的原生身份
