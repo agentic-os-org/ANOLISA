@@ -172,7 +172,7 @@ fn raw_cli_isolated_candidate_redraws_add_no_status_lines() {
     let home_str = home.to_string_lossy().to_string();
     for isolated in ["1", "false"] {
         for width in ["74", "80", "200"] {
-            let output = run_raw_cli_with_args_env_and_delayed_input(
+            let output = run_raw_cli_with_args_env_current_dir_and_marker_input(
                 "fake",
                 &["--shell", "bash"],
                 &[
@@ -184,23 +184,19 @@ fn raw_cli_isolated_candidate_redraws_add_no_status_lines() {
                     ("COSH_SHELL_LANG", "en-US"),
                     ("COSH_SHELL_WIDTH", width),
                 ],
-                vec![
-                    ("你".as_bytes().to_vec(), Duration::from_millis(300)),
-                    (b"\x15".to_vec(), Duration::from_millis(300)),
-                    (
-                        b"?? hold test slow agent\n".to_vec(),
-                        Duration::from_millis(300),
-                    ),
-                    (b"/cancel\n".to_vec(), Duration::from_millis(1_000)),
-                    (
-                        b"echo ordinary-control-1\n".to_vec(),
-                        Duration::from_millis(700),
-                    ),
-                    (
-                        b"echo ordinary-control-2\n".to_vec(),
-                        Duration::from_millis(300),
-                    ),
-                    (b"exit\n".to_vec(), Duration::from_millis(300)),
+                Path::new(env!("CARGO_MANIFEST_DIR")),
+                &[
+                    (prompt, "你".as_bytes()),
+                    ("你", b"\x15"),
+                    // Readline must clear the draft before Cosh can route a new one.
+                    ("\x1b[K", b"?? hold test slow agent\n"),
+                    ("Thinking...", b"/cancel\n"),
+                    ("Reason: user requested cancellation", b""),
+                    (prompt, b"printf 'ordinary-control-%s\\n' 1\n"),
+                    ("ordinary-control-1", b""),
+                    (prompt, b"printf 'ordinary-control-%s\\n' 2\n"),
+                    ("ordinary-control-2", b""),
+                    (prompt, b"exit\n"),
                 ],
             );
             let visible = strip_ansi_escape(&output).replace('\r', "");

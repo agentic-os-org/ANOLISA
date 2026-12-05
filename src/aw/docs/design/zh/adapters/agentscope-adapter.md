@@ -43,6 +43,10 @@ Bridge 不 monkeypatch SDK，也不自动发现应用里的任意 Agent。**每�
 
 ## 输入提交与轮次归属
 
+工厂在原生会话首次带观察步骤进入已准入的 `on_reply` 时触发 `session.start`。同一
+worker 和绑定下的多个工厂共享会话记录，从保存状态重新构建 Agent 也沿用该记录。
+首次派发前登记会话 ID，记录保留到 worker 退出；取消或结果未知的观察不会重放。
+
 常驻工厂构造公共 `Agent` 子类 `AwSubmissionAgent`，以
 `reply`、`reply_stream` 包围原生入口并管理完整轮次。`AwSubmissionMiddleware.on_reply`
 在业务中间件之后、原生 memory/模型操作之前检查实际用户文本。Adapter 通过共享

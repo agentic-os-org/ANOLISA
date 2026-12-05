@@ -51,6 +51,7 @@
 //! dispatch, or the active resolver.
 
 use std::io::{BufWriter, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -181,6 +182,7 @@ impl JsonlProtocolEventWriter {
         let file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(&path)?;
 
         let (tx, rx) = sync_channel::<ProtocolEvent>(capacity);
@@ -558,6 +560,19 @@ mod tests {
             assert!(parsed.get("eventKind").is_some());
             assert!(parsed.get("paths").is_some());
         }
+    }
+
+    #[test]
+    fn writer_rejects_symlink_log_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.jsonl");
+        std::os::unix::fs::symlink("new.jsonl", &path).unwrap();
+
+        let err = JsonlProtocolEventWriter::new(&path, 0)
+            .err()
+            .expect("refuse symlink");
+        assert_eq!(err.raw_os_error(), Some(libc::ELOOP));
+        assert!(!dir.path().join("new.jsonl").exists());
     }
 
     #[test]

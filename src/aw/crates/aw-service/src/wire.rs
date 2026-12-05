@@ -9,13 +9,16 @@ mod environment;
 mod registration;
 mod sdk_control;
 pub use registration::{
-    Availability, RegistrationCommand, RegistrationHandle, RegistrationKey, RegistrationOwner,
-    RegistrationRequest, REGISTRATION_VERSION, SDK_VERSION,
+    Availability, CallbackWindow, RegistrationCommand, RegistrationHandle, RegistrationKey,
+    RegistrationOwner, RegistrationRequest, REGISTRATION_VERSION, SDK_VERSION,
 };
 pub use sdk_control::{SdkControl, SdkIntent, SDK_CONTROL_VERSION};
 
 /// Experimental local protocol, separate from the Provider stdio protocol.
 pub const VERSION: &str = "aw-service/v1alpha7";
+
+/// Session observation reservations bound to the authenticated callback process.
+pub const SESSION_HOOK_VERSION: &str = "aw-session-hook/v1";
 
 /// Bootstrap configuration and daemon lifetime to which mutable requests bind.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -207,6 +210,33 @@ pub enum Operation {
         /// Versioned independent lifecycle action.
         command: RegistrationCommand,
     },
+    /// Fetch the next request and cancellations for the authenticated root presenter.
+    ApprovalNext {
+        /// Presenter root.
+        instance_id: String,
+        /// Requests currently displayed by this presenter.
+        active: Vec<String>,
+    },
+    /// Resolve one request delivered to the authenticated presenter.
+    ApprovalReply {
+        /// Presenter root.
+        instance_id: String,
+        /// Single-use wire response.
+        response: Value,
+    },
+    /// Check the held call and consume its answer on the original event worker.
+    ApprovalPoll {
+        /// Execution owner.
+        instance_id: String,
+        /// Held event and its fresh approval identifier.
+        event_id: String,
+        /// Approval request being awaited.
+        request_id: String,
+        /// Current logical input snapshot.
+        raw_input_json: String,
+        /// Current effective directory, explicitly null for independent tools.
+        cwd: Value,
+    },
     /// Execute one installed SDK callback through the canonical Adapter mapping.
     SdkCallback {
         /// Acknowledged task Scope of an SDK registration.
@@ -341,6 +371,15 @@ pub enum Operation {
         phase: LifecyclePhase,
         /// Request or tool identity; ready uses an empty identity.
         key: String,
+    },
+    /// Reserve or finish a session observation for the authenticated callback process.
+    SessionHook {
+        /// Owning native instance.
+        instance_id: String,
+        /// Adapter-normalized event and session identity.
+        key: String,
+        /// Finish the reservation held by this peer.
+        finish: bool,
     },
     /// Read the active Adapter callback plan; never activates a pending update.
     HookPlan {

@@ -41,7 +41,18 @@ pub(crate) fn has_parameter_file_target(words: &[Word]) -> bool {
     }
     if !matches!(
         program.text.as_str(),
-        "cat" | "/bin/cat" | "/usr/bin/cat" | "rm" | "/bin/rm" | "/usr/bin/rm"
+        "cat"
+            | "/bin/cat"
+            | "/usr/bin/cat"
+            | "rm"
+            | "/bin/rm"
+            | "/usr/bin/rm"
+            | "rmdir"
+            | "/bin/rmdir"
+            | "/usr/bin/rmdir"
+            | "unlink"
+            | "/bin/unlink"
+            | "/usr/bin/unlink"
     ) {
         return false;
     }
@@ -97,6 +108,11 @@ pub(crate) fn file_request(words: &[Word], cwd: &str) -> Option<(String, Vec<Str
             archive(args, cwd, &mut spec)?;
             "Archive input trees are read-only. Creation requests the output directory where specified; PDP must authorize the requested scope."
         }
+        "rm" | "/bin/rm" | "/usr/bin/rm" | "rmdir" | "/bin/rmdir" | "/usr/bin/rmdir" | "unlink"
+        | "/bin/unlink" | "/usr/bin/unlink" => {
+            deletion(&program.text, args, cwd, &mut spec)?;
+            "Removing a literal entry requests write access to its parent directory. PDP authorizes that scope and deployed file guards can restrict deletion."
+        }
         _ => return None,
     };
     let mut caveats = vec![scope.to_owned()];
@@ -115,6 +131,35 @@ pub(crate) fn file_request(words: &[Word], cwd: &str) -> Option<(String, Vec<Str
         )
     };
     Some((policy, caveats))
+}
+
+/// Handles literal entry removal. Options that change which entries are affected
+/// and shell expansions stay on the model path.
+fn deletion(program: &str, args: &[Word], cwd: &str, spec: &mut IntentSpec) -> Option<()> {
+    let args = match args {
+        [first, rest @ ..] if first.text == "--" => rest,
+        _ => args,
+    };
+    let unlink = program.rsplit('/').next()? == "unlink";
+    if args.is_empty() || (unlink && args.len() != 1) {
+        return None;
+    }
+    for arg in args {
+        if arg.glob
+            || arg.redirect
+            || arg.text.ends_with('/')
+            || matches!(arg.text.rsplit('/').next(), Some("." | ".."))
+        {
+            return None;
+        }
+        let target = path(cwd, &arg.text)?;
+        let parent = Path::new(&target).parent()?.to_str()?;
+        if parent == "/" {
+            return None;
+        }
+        spec.allow_write.push(format!("{parent}/*"));
+    }
+    Some(())
 }
 
 /// GNU tar resolves the archive path against the invocation cwd. Positional -C applies only to

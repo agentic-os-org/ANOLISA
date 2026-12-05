@@ -74,10 +74,10 @@ asyncio.run(main())
 在应用环境安装核心 wheel，并按需仅安装实际使用的可选框架适配 wheel：
 
 ```bash
-python3 -m pip install /absolute/artifacts/anolisa_aw_sdk-0.2.2-py3-none-any.whl
+python3 -m pip install /absolute/artifacts/anolisa_aw_sdk-0.2.3-py3-none-any.whl
 # 可选框架适配包（按需安装）：
-python3 -m pip install /absolute/artifacts/anolisa_aw_sdk_qwenpaw-0.2.2-py3-none-any.whl
-python3 -m pip install /absolute/artifacts/anolisa_aw_sdk_claude-0.2.2-py3-none-any.whl
+python3 -m pip install /absolute/artifacts/anolisa_aw_sdk_qwenpaw-0.2.3-py3-none-any.whl
+python3 -m pip install /absolute/artifacts/anolisa_aw_sdk_claude-0.2.3-py3-none-any.whl
 ```
 
 顶层 `aw_sdk` 导入不加载任何 Agent 框架，核心 wheel 也不包含框架私有适配源码。`Instance` 接受绝对 `endpoint`、配置中的
@@ -127,7 +127,7 @@ accelerated = prepare_runtime()  # Before QwenPaw starts loading plugins.
 
 只有一个 `qwenpaw` 目标时自动选择，多个目标时传入 `target`。
 `daemon.endpoint` 或 `daemon.state_dir` 采用明确的私有路径。
-配置决定最早保护边界：启用 `input.submit` 时，每个 reply 在模型派发前等待 Ready 和 Scope；
+配置 `session.start` 观察步骤后，每个 `agent.state.session_id` 的首次原生 `on_reply` 会在模型派发前打开 Scope 并报告开始，无工具回复同样适用。启用 `input.submit` 时，每个 reply 在模型派发前等待 Ready 和 Scope；
 仅配置 `tool.before`／`tool.after` 时，模型调用可与部署准备重叠，首次工具进入前等待
 Ready 并固定 Scope。内部准入门不执行未配置的 before 策略；工具策略下的纯文本回复不建远端 Scope。
 
@@ -142,6 +142,38 @@ HTTP 就绪后，部署方准备 sec-core，再执行
 需要显式管理公开 middleware 时，`QwenPawPlugin(instance)` 保留既有 Instance API、
 可选可用性和每个 reply 的 Task 归属，`ready` 对登记和 Scope 确认实际安装的路由。
 上述配置工厂额外复用 resident 结果保障，按所需原生效果选择入口。
+
+### 发布原生工具线程归属
+
+启用 [sec-core 会话注册表](../providers/sec-core.md#绑定-linux-工具会话)，让受信任的 Linux 应用在宿主 PID 命名空间运行。随包 QwenPaw 示例在构造插件时读取以下变量。
+
+```bash
+export AW_TID_CARRIER_MAP=/sys/fs/bpf/aw/tid_sessions
+export AW_TID_SESSION_REGISTRY=/run/aw-agent/sessions.json
+```
+
+固定路径应指向已清零、可写的 `BPF_F_MMAPABLE` 数组，包含 1024 项，键长 4 字节、值长 16 字节。用户态联调可将 `AW_TID_CARRIER_MAP` 设为 `file:/run/aw-agent/threads.bin`，准备一个由应用用户所有、权限为 `0600` 的 16384 字节全零文件。两个用户态映射可直接观察同一张表。内核强制执行需要 BPF 消费者加载会话策略并支持 fork 继承。
+
+也可向 `QwenPawPlugin(instance)`、`QwenPawPlugin.from_config(...)` 或 `AfterOnlyPlugin(...)` 传入 `tid_carrier=carrier`。仅安装 after 钩子时，由外部生命周期管理方在首个工具调用前发布会话。负责生命周期的插件在当前 SDK 注册期间为同一会话的并发回复共享一次启动确认。每次工具分发均核对活跃记录中的生命周期 Scope 实例 ID、绑定 epoch、目标及工作目录。插件逐步记录启动回调的确认结果。若某一步骤的回复丢失，插件检查该步骤是否为当前 Scope 和绑定 epoch 创建了待确认或活跃记录。凭此记录，同一注册的后续回复可以重试绑定。缺少凭据时，会话以 `tid_carrier_session_step_uncertain` 拒绝执行。验证成功后，并发回复共同等待同一次 Scope 释放；取消其中一个回复仍保留绑定凭据和释放任务。新注册不能接管旧绑定。
+
+直接使用 SDK 时可借用可写文件描述符。
+
+```python
+from aw_sdk.tid_carrier import SessionSlotResolver, TidCarrier
+
+carrier = TidCarrier.from_fd(fd, SessionSlotResolver(registry_path), translate_eperm=True)
+tool = carrier.wrap(tool_function)
+try:
+    carrier.install_executor()  # 在应用的 asyncio 事件循环中调用。
+    with carrier.request(session_id):
+        result = await tool(**arguments)  # 本例使用异步工具。
+finally:
+    carrier.close()  # 等待所有工具流和已提交任务结束后关闭。
+```
+
+线程归属表依赖 Linux `libatomic.so.1` 提供无锁 64 位原子操作。QwenPaw 在工具分发前解析活跃槽号，包装实际执行的工具函数或经核验的 MCP Driver 执行叶子方法（含实例重写的方法和后续添加的装饰器），原生治理与 Driver 审批流程保持 Harness 身份。工具可返回等待后生成的同步或异步生成器。同步调用、协程恢复、生成器迭代及清理完成时都会恢复先前状态，框架在让出执行权后看到的线程状态为零。每个异步流在同一 asyncio Task 上恢复执行并最终清理，流内的超时可以跨越 `yield` 生效。关闭 Toolkit 对外返回的迭代器，或退出工具调用、回复时，插件在原槽号下关闭仍未耗尽的内部工具流。异步流清理共用 60 秒的事件循环期限。若清理仍在等待，调用方收到 `tid_carrier_cleanup_timeout`，后续工具分发返回 `tid_carrier_cleanup_fenced`。清理结束前，载体保留映射和线程槽位。等待清理完成后关闭载体，再重启工作进程。此期限要求事件循环能够继续调度。活跃线程槽位冲突时也会拒绝执行。`translate_eperm=True` 将工具抛出的 `EPERM` 转为 `AwError("tid_carrier_policy_denied")`，使用环境变量的插件默认启用该转换。
+
+执行中的工具创建 asyncio 子 Task 时，`install_executor()` 会记录当前会话槽号。子 Task 每次恢复执行时按单步绑定该槽号，即使多个任务共享显式 `contextvars.Context` 也不会跨挂起点泄漏 AW 上下文变量。工具或其子 Task 通过 `asyncio.to_thread` 或 `run_in_executor` 提交到默认或显式线程池的任务也继承该槽号。Harness 创建的 Task 保持 Harness 身份。独立调度的回调（包括 C 扩展回调）需要单独的执行边界。如果应用替换了事件循环上的任一钩子，下次安装会返回 `tid_carrier_executor_in_use`。fork 子进程通过内核任务继承获得归属。Python 映射使用 `MADV_DONTFORK`，子进程调用会被拒绝。共享表要求进程内的生产者可信。插件关闭前应等待请求、子 Task 和线程池任务结束。在事件循环清理异步生成器前，使用 `aclose()` 显式关闭尚未耗尽的工具流。生产者异常退出后，需要等待继承归属的任务结束，再更换共享表并启动新生产者。
 
 ## 异步生命周期与可用性
 
@@ -280,8 +312,9 @@ finally:
 aw connect --config /srv/hermes/aw.yaml --sdk-pid "$WORKER_PID" --timeout-ms 30000
 ```
 
-每轮的首次工具调用等待回调安装确认，然后在该会话的工作目录中打开 AW Task。
-挂接超时会阻断工具派发。启用 `tool.before` 时，将 Hermes 的 `plugins.hook_callback_timeout`
+启用 `session.start` 时，先在 Hermes 配置中设置 `plugins.hook_callback_timeout: 0`，再挂接 SDK Worker。Hermes 0.23.1 会在各自的调用线程上执行回调，并发启动的会话都能到达 AW。
+SDK Worker 首次收到受保护会话的 `on_session_start` 时，在会话工作目录中打开本轮 AW Task 并调用观察步骤，无工具调用的轮次也可触发。Worker 在本次挂接期间记住该会话 ID，同一会话切换模型并重建提示词时只保留首次上报。纯工具策略由本轮首次工具调用打开 Task，无工具轮次不会打开 Task。订阅 `turn.stop` 后，轮次完成时可以打开 Task。订阅 `session.end` 后，即使首轮中断，最终关闭时也可在已记录的工作目录中执行观察步骤。
+挂接超时会阻断工具派发。仅配置工具 Hook 且启用 `tool.before` 时，将 Hermes 的 `plugins.hook_callback_timeout`
 设为至少覆盖 AW 事件预算加 5 秒清理时间，或设为 0 表示不限时。此 profile 支持工具前的 `observe`、`block` 和工具后的
 `observe`、`replace_result`。配置 `on_error: withhold_result` 后，结果检查失败会向模型历史写入
 `AW result withheld`。已发生的工具副作用仍然保留。更新配置后需重新生成 descriptor。

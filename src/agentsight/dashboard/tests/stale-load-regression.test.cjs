@@ -65,9 +65,9 @@ test('agent-sessions: the range loader and its 10 s poll drop stale responses', 
     source,
     'loadRequestIdRef',
     [
-      'const [ebpf, logs] = await Promise.all',
+      'const [ebpf, logs] = await Promise.allSettled',
       'if (requestId !== loadRequestIdRef.current) return;',
-      'setMerged(mergeSessions(ebpf, logs));',
+      'setMerged(mergeSessions(',
     ],
     'AgentSessionsPage.loadData',
   );

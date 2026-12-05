@@ -112,6 +112,7 @@ pub(super) async fn activate(
             return error(request_id, &code);
         }
     }
+    let previous_oauth = super::oauth::observe_for_provider_select();
     let persisted = crate::config::persist_auth_update(config, guarded, |candidate| {
         let provider_id = selected
             .or_else(|| saved_provider(candidate))
@@ -187,6 +188,7 @@ pub(super) async fn activate(
             error: Some(message.into()),
         };
     }
+    super::oauth::retire_after_provider_select(previous_oauth).await;
     OutputMessage::RegistryResponse {
         request_id: request_id.into(),
         success: true,

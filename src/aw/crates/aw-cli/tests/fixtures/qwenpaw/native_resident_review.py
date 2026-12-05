@@ -82,12 +82,16 @@ class ReviewResidentTests(NativeFixture):
                     mw.scope.invoke = invoke
                     parser = _toolkit._json_loads_with_repair
                     try:
-                        with self.assertRaises(ResidentFailure):
-                            await self.request(mw, agent, [self.call()])
+                        if mutation == "schema":
+                            _, rejected = await self.request(mw, agent, [self.call()])
+                            self.assertEqual(rejected.state.value, "error")
+                        else:
+                            with self.assertRaises(ResidentFailure):
+                                await self.request(mw, agent, [self.call()])
                     finally:
                         _toolkit._json_loads_with_repair = parser
                     self.assertEqual(seen, [])
-                    self.assertTrue(mw.failed)
+                    self.assertEqual(mw.failed, mutation != "schema")
                     self.assertTrue(mw.scope.closed)
         finally:
             try:
@@ -171,8 +175,13 @@ class ReviewResidentTests(NativeFixture):
                 coordinator = ToolCoordinator()
                 coordinator.hooks.register("tool", **{phase: broken})
                 mw, agent, _ = self.setup_agent(tool, coordinator=coordinator)
-                with self.assertRaises(ResidentFailure):
-                    await self.request(mw, agent, [self.call()])
+                with self.assertLogs("aw_resident_test.aw_native", level="ERROR") as logs:
+                    with self.assertRaises(ResidentFailure):
+                        await self.request(mw, agent, [self.call()])
+                self.assertIn(f"stage={phase}_call", logs.output[0])
+                self.assertIn("ValueError", logs.output[0])
+                self.assertNotIn("private hook detail", str(logs.output))
+                self.assertFalse(aw_resident.cleanup_failed)
                 self.assertEqual(bool(seen), phase == "after")
                 self.assertTrue(mw.failed)
                 self.assertTrue(mw.scope.closed)
@@ -199,7 +208,7 @@ class ReviewResidentTests(NativeFixture):
                 with patch.object(aw_resident, "CLEANUP_TIMEOUT", 0.02), patch.object(aw_resident, "CANCEL_TIMEOUT", 0.02):
                     with self.assertRaisesRegex(ResidentFailure, "restart required"):
                         await asyncio.wait_for(aw_resident.settle(task), 0.5)
-                self.assertTrue(cancelled.is_set())
+                await asyncio.wait_for(cancelled.wait(), timeout=1)
                 self.assertIn(task, aw_resident.pending_cleanup)
                 self.assertFalse(task.done())
                 with self.assertRaisesRegex(ResidentFailure, "restart required"):

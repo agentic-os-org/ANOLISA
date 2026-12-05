@@ -257,7 +257,12 @@ def run_single(args):
         env_snapshot_path=exec_result.get("env_snapshot_path"),
         session_id=exec_result.get("session_id", ""),
     )
-    cleanup_config(skip_dirs=skip_cleanup_dirs)
+    cleanup_config(
+        skip_dirs=skip_cleanup_dirs,
+        preserve_session_file=(
+            result["session_origin_file"] if result.get("session_archive_file") == "" else None
+        ),
+    )
     atexit.unregister(_emergency_cleanup)
 
     result["wall_time_s"] = round(time.time() - wall_start, 2)

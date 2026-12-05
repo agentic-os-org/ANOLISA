@@ -2,10 +2,11 @@
 //! outcome is an unapproved candidate, never an approval.
 
 mod command;
+mod credential;
 mod render;
 
 use std::io::{self, Read as _, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -60,12 +61,23 @@ pub(crate) struct Propose {
     /// Complete task text; never interpreted as CLI options.
     #[arg(long, allow_hyphen_values = true)]
     task: String,
+    /// Restrict the generated task policy to this agent category.
+    #[arg(long, visible_alias = "agent", value_name = "NAME", value_parser = task_agent_type)]
+    agent_type: Option<String>,
+    /// Append a root-owned Cedar policy. Currently accepts one Gateway credential rule.
+    #[arg(long = "include-policy", value_name = "FILE")]
+    included_policy: Option<PathBuf>,
     /// Candidate lifetime in seconds, starting at the daemon request time.
     #[arg(long, default_value_t = 1800, value_parser = clap::value_parser!(u32).range(1..=1800))]
     ttl: u32,
     /// Output format; printing a candidate never requests, records or implies approval.
     #[arg(long, value_enum, default_value_t = Format::Text)]
     format: Format,
+}
+
+fn task_agent_type(name: &str) -> Result<String, asc_intent::PolicyError> {
+    asc_intent::validate_task_agent_type(name)?;
+    Ok(name.to_owned())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -140,6 +152,9 @@ pub enum IntentFailure {
     /// The candidate had already expired when it was received.
     #[error("{0}")]
     Clarification(&'static str),
+    /// Invalid or untrusted local credential rule or export options.
+    #[error("credential policy: {0}")]
+    Credential(&'static str),
     /// A command proposal was rejected locally; no request reached the daemon.
     #[error("invalid command proposal: {0}")]
     Input(&'static str),
@@ -169,7 +184,7 @@ impl IntentFailure {
     /// Returns 2 for clarification, 130 for interruption and 1 for other execution errors.
     pub const fn exit_code(&self) -> u8 {
         match self {
-            Self::Clarification(_) | Self::Input(_) => 2,
+            Self::Clarification(_) | Self::Credential(_) | Self::Input(_) => 2,
             Self::Interrupted => 130,
             _ => 1,
         }
@@ -284,18 +299,43 @@ impl Propose {
         if self.task.trim().is_empty() || self.task.len() > INTENT_TASK_BYTES {
             return Err(IntentFailure::Limit);
         }
+        let credential = if let Some(path) = self.included_policy.as_deref() {
+            let agent_type = self
+                .agent_type
+                .as_deref()
+                .filter(|_| self.format == Format::Cedar)
+                .ok_or(IntentFailure::Credential(
+                    "--include-policy requires --agent and --format cedar",
+                ))?;
+            Some(credential::CredentialPolicy::read(path, agent_type)?)
+        } else {
+            None
+        };
         let result = self.propose(socket, timeout, interrupted, &self.task)?;
         check_interrupt(interrupted)?;
+        let mut combined = None;
         if let IntentProposeResult::Candidate { candidate } = &result {
-            render::validate(candidate, &self.task, self.ttl)?;
+            render::validate(candidate, &self.task, self.ttl, self.agent_type.as_deref())?;
             fresh(candidate)?;
+            if let Some(credential) = credential {
+                if !candidate["draft"]["unresolved"]
+                    .as_array()
+                    .is_some_and(Vec::is_empty)
+                {
+                    return Err(IntentFailure::Credential(
+                        "resolve the model's outstanding task requirements before exporting a credential policy",
+                    ));
+                }
+                combined = Some(credential.attach(render::cedar_text(candidate)?)?);
+            }
         }
         render::validate_draft(&result, &self.task)?;
-        render::render(&result, &self.task, self.format)?;
-        // A rendered result is a successful run even when the model and schema cannot express the
-        // task: the candidate is informational, so callers must not read its exit code as
-        // enforcement.
-        Ok(0)
+        check_interrupt(interrupted)?;
+        render::render(&result, &self.task, self.format, combined.as_deref())?;
+        match (self.format, result) {
+            (Format::Cedar, IntentProposeResult::NeedsClarification { .. }) => Ok(2),
+            _ => Ok(0),
+        }
     }
 
     fn propose(
@@ -309,6 +349,7 @@ impl Propose {
             format_version: INTENT_REQUEST_VERSION.into(),
             task: task.into(),
             ttl: self.ttl,
+            agent_type: self.agent_type.clone(),
         };
         let request = DaemonRequest {
             method: INTENT_PROPOSE.into(),
@@ -326,7 +367,7 @@ impl Propose {
         }
         writeln!(
             io::stderr(),
-            "The task text will be sent to the configured model and may incur charges; file contents are never read or sent."
+            "The task text will be sent to the configured model and may incur charges. Local credential settings and token contents are not sent."
         )?;
         // The call polls the SIGINT flag, so Ctrl-C ends the wait instead of waiting for the
         // response or the whole timeout.

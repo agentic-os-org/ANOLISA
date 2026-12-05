@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections import OrderedDict
 from copy import copy
 from dataclasses import replace
@@ -10,10 +11,12 @@ from contextvars import ContextVar
 from functools import wraps
 from types import MethodType
 
-from agentscope.message import ToolResultState
+from agentscope.message import TextBlock, ToolResultState
 from agentscope.tool import ToolChunk, ToolResponse
 
-from .aw_resident import ResidentFailure, ResidentMiddleware, current_call, frozen, settle
+from .aw_resident import (
+    DispatchArgumentsRejected, ResidentFailure, ResidentMiddleware, current_call, frozen, settle,
+)
 
 
 current_parse = ContextVar("aw_qwenpaw_native_parser", default=None)
@@ -39,9 +42,13 @@ def track_hook(callback, call, *, after=False):
                     )
                     return await callback(response, *tail, **kwargs)
                 return await callback(*args, **kwargs)
-            except BaseException:
+            except BaseException as error:
                 call.failure = True
                 call.owner.failed = True
+                logging.getLogger(__name__).error(
+                    "AW native Hook failed stage=%s invocation=%s error=%s",
+                    "after_call" if after else "before_call", call.identity, type(error).__name__,
+                )
                 raise ResidentFailure("AW native Hook failed") from None
         task = asyncio.create_task(run())
         call.hooks.add(task)
@@ -91,17 +98,16 @@ def bind_toolkit(agent):
     if not getattr(parser, "_aw_dispatch_guard", False):
         @wraps(parser)
         def checked_input(raw, schema=None):
-            call = current_parse.get()
+            guard = current_parse.get()
             # Consume the dispatch guard before the native tool body can call
             # another Toolkit with its own arguments in this same task.
             current_parse.set(None)
             arguments = parser(raw, schema)
-            if call is not None:
+            if guard is not None:
+                call, expected = guard
                 call.check()
-                if frozen(arguments) != call.arguments:
-                    call.failure = True
-                    call.owner.failed = True
-                    raise ResidentFailure("AW native effective arguments changed after authorization")
+                if frozen(arguments) != expected:
+                    call.reject_arguments()
                 call.native_input_checked = True
             return arguments
         checked_input._aw_dispatch_guard = True
@@ -117,12 +123,12 @@ def bind_toolkit(agent):
                     and call.owner.agent.toolkit is agent.toolkit and tool_call.id == call.call.id)
             if owns:
                 await call.owner.scope.validate()
-                call.check(tool_call)
+                expected = call.check(tool_call, dispatch=True)
             stream = toolkit_call(tool_call, state)
             first = True
             try:
                 while True:
-                    token = current_parse.set(call if owns and first else None)
+                    token = current_parse.set((call, expected) if owns and first else None)
                     try:
                         item = await anext(stream)
                     except StopAsyncIteration:
@@ -132,7 +138,7 @@ def bind_toolkit(agent):
                     first = False
                     yield item
             finally:
-                await settle(stream.aclose())
+                await settle(stream.aclose(), stage="toolkit_close")
         guarded_toolkit._aw_parser_bound = True
         agent.toolkit.call_tool = guarded_toolkit
     agent._aw_managed_parser = _toolkit._json_loads_with_repair
@@ -148,12 +154,12 @@ def bind_agent(agent):
     @wraps(original)
     async def checked(tool_call):
         call = invocation()
-        call.check(tool_call)
+        expected = call.check(tool_call, dispatch=True)
         stream = original(tool_call)
         try:
             async for item in stream:
                 try:
-                    call.check(tool_call)
+                    call.check(tool_call, expected=expected)
                 except ResidentFailure:
                     # Toolkit catches parser errors and yields its final response
                     # from finally. Exhaust that owned stream without delivery;
@@ -161,11 +167,11 @@ def bind_agent(agent):
                     async def discard():
                         async for _ in stream:
                             pass
-                    await settle(discard())
+                    await settle(discard(), stage="tool_discard")
                     raise
                 yield item
         finally:
-            await settle(stream.aclose())
+            await settle(stream.aclose(), stage="tool_close")
 
     agent._acting_impl = checked
     agent._aw_managed_acting_impl = checked
@@ -192,9 +198,9 @@ def bind_agent(agent):
                                 if call.entry is not None and call.entry.background_task is not None]
                 for native_task in native_tasks:
                     native_task.cancel()
-                await settle(asyncio.gather(*native_tasks, return_exceptions=True))
-                await settle(asyncio.gather(task, return_exceptions=True))
-            await settle(middleware.reply_stream.aclose())
+                await settle(asyncio.gather(*native_tasks, return_exceptions=True), stage="native_join")
+                await settle(asyncio.gather(task, return_exceptions=True), stage="reply_join")
+            await settle(middleware.reply_stream.aclose(), stage="reply_close")
 
     @wraps(reply_stream)
     async def owned_reply_stream(*args, **kwargs):
@@ -204,23 +210,23 @@ def bind_agent(agent):
                 yield item
         finally:
             try:
-                await settle(close_request())
+                await settle(close_request(), stage="request_close")
             finally:
-                await settle(stream.aclose())
+                await settle(stream.aclose(), stage="reply_stream_close")
 
     @wraps(reply)
     async def owned_reply(*args, **kwargs):
         try:
             return await reply(*args, **kwargs)
         finally:
-            await settle(close_request())
+            await settle(close_request(), stage="request_close")
 
     @wraps(close)
     async def owned_close(*args, **kwargs):
         try:
-            await settle(close_request())
+            await settle(close_request(), stage="request_close")
         finally:
-            await settle(close(*args, **kwargs))
+            await settle(close(*args, **kwargs), stage="agent_close")
 
     agent.close = owned_close
     agent.reply_stream = owned_reply_stream
@@ -275,7 +281,7 @@ def bind_coordinator(coordinator):
                 yield item
         finally:
             try:
-                await settle(call.close_coordinator())
+                await settle(call.close_coordinator(), stage="coordinator_close")
             finally:
                 if not call.offloaded and call.native_done:
                     pending_results.pop(call.identity, None)
@@ -289,14 +295,25 @@ def bind_coordinator(coordinator):
         private = replace(entry, final_response=entry.final_response.model_copy(deep=True),
                           stream=StreamGate(entry.stream, strict))
 
+        def rejected_response():
+            return ToolResponse(id=call.call.id, state=ToolResultState.ERROR, content=[
+                TextBlock(text=DispatchArgumentsRejected.message),
+            ])
+
         async def guarded(**kwargs):
-            call.check(kwargs["tool_call"])
-            stream = next_handler(**kwargs)
+            stream = None
             terminal = None
             terminal_chunk = None
             try:
+                outer_call = kwargs["tool_call"]
+                expected = call.check(outer_call, dispatch=True)
+                if call.owner.accepts_native_input(call):
+                    # Application middleware can stage arguments in place. Keep
+                    # the Coordinator's request separate from that execution copy.
+                    kwargs["tool_call"] = outer_call.model_copy(deep=True)
+                stream = next_handler(**kwargs)
                 async for item in stream:
-                    call.check(kwargs["tool_call"])
+                    call.check(outer_call, expected=expected)
                     if terminal is not None or (terminal_chunk is not None and not isinstance(item, ToolResponse)):
                         raise ResidentFailure("AW native output followed a terminal response")
                     # Redact before native Hooks, pruning and external observers.
@@ -307,13 +324,20 @@ def bind_coordinator(coordinator):
                         terminal_chunk = item
                     else:
                         yield item
+            except DispatchArgumentsRejected:
+                if not call.arguments_rejected:
+                    call.failure = call.owner.failed = True
+                    raise
+                terminal_chunk = None
+                terminal = rejected_response()
             except BaseException:
                 call.failure = True
                 call.owner.failed = True
                 raise ResidentFailure("AW native tool or result processing failed") from None
             finally:
                 try:
-                    await settle(stream.aclose())
+                    if stream is not None:
+                        await settle(stream.aclose(), stage="tool_stream_close")
                 except BaseException:
                     call.failure = True
                     call.owner.failed = True
@@ -326,13 +350,23 @@ def bind_coordinator(coordinator):
                 yield terminal
 
         try:
-            call.check(tool_call)
-            await original["_run_tool_with_hooks"](guarded, tool_call, private)
+            try:
+                call.check(tool_call, dispatch=True)
+            except DispatchArgumentsRejected:
+                if not call.arguments_rejected:
+                    raise
+            else:
+                await original["_run_tool_with_hooks"](guarded, tool_call, private)
             # Native shields after_call and may swallow cancellation. Join its
             # real task before adopting a response or declaring the stream done.
             if call.hooks:
-                await settle(asyncio.gather(*call.hooks))
+                await settle(asyncio.gather(*call.hooks), stage="hook_join")
             call.check()
+            # Native middleware can consume a denial or replace its result. Only
+            # publish the fixed error through the configured output policy.
+            if call.arguments_rejected and private.final_response.state != ToolResultState.INTERRUPTED:
+                private.final_response = rejected_response()
+                private.end_state = "error"
             response = ToolResponse.model_validate(
                 call.owner.lease.redact(private.final_response.model_dump(mode="json"))
             )
@@ -348,7 +382,7 @@ def bind_coordinator(coordinator):
             # guards reject output after native cleanup has been joined.
         finally:
             if call.hooks:
-                await settle(asyncio.gather(*call.hooks, return_exceptions=True))
+                await settle(asyncio.gather(*call.hooks, return_exceptions=True), stage="hook_drain")
             call.hooks.clear()
             call.native_done = True
             await entry.stream.close()
@@ -452,7 +486,7 @@ def bind_coordinator(coordinator):
                         self._entries.pop(entry.ctx.tool_call_id)
                     call.background_done = True
                 if call is not None and call.native_done and call.foreground_done:
-                    await settle(call.owner.retire(call))
+                    await settle(call.owner.retire(call), stage="invocation_retire")
             finally:
                 supervisors.discard(task)
 
@@ -464,7 +498,7 @@ def bind_coordinator(coordinator):
             tasks.extend(supervisors)
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
-        await settle(drain(), timeout=10)
+        await settle(drain(), timeout=10, stage="coordinator_shutdown")
 
     for name, method in (("execute", execute), ("_run_tool_with_hooks", run), ("_begin_offload", offload),
                          ("_finalize_completed", finalize), ("_supervise", supervise),

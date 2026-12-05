@@ -53,6 +53,8 @@ class Model:
                 command = "printf CANDIDATE > AW_MUST_NOT_EXIST"
             if self.mode in ("long", "replace-long"):
                 command = "sleep 1.2; printf AW_LONG_DONE"
+            if self.mode == "worker-shell-environment":
+                command = 'test -z "${AW_CODEX_WORKER_NONCE+x}${AW_CODEX_CONFIG+x}" && printf ISOLATED'
             if self.mode == "gateway-provider-failure":
                 command = "printf AW_SCAN_UNAVAILABLE"
             if self.mode == "replace-gateway":

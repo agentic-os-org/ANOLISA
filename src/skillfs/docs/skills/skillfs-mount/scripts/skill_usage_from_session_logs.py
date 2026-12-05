@@ -217,6 +217,8 @@ def extract_skill_from_command_direct(command: str,
 
 
 def parse_timestamp(ts) -> str:
+    if isinstance(ts, bool):
+        return "unknown"
     try:
         if isinstance(ts, str):
             dt = datetime.fromisoformat(ts.replace('Z', '+00:00'))
@@ -263,8 +265,8 @@ def analyze_session_file(session_file: Path) -> tuple[str, dict, dict]:
                     continue
 
                 ts = data.get("timestamp", "")
-                # Unix timestamp zero is a date, even though it is falsy.
-                if ts or (ts == 0 and ts is not False):
+                # Unix timestamp zero is a date, even though it is falsy; ignore booleans.
+                if not isinstance(ts, bool) and (ts or ts == 0):
                     session_date = parse_timestamp(ts)
 
                 message = data.get("message", {})

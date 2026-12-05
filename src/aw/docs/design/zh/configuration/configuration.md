@@ -46,8 +46,10 @@ Hook 组，属于 Adapter 配置，不属于 Provider 或共享执行策略。�
 如何调度仍由 Qoder 决定；其他组要求 sequential 时，false 不会强制并行。
 
 静态校验拒绝未知公共字段、重复键及步骤 ID、悬空 Provider/guard 引用、非法工具
-选择器、不匹配的事件效果或失败动作、不匹配的步骤协议，以及启用的结构化 `ask`
-步骤。DeepSeek Harness 在已验证的 Agent loop 提交边界接入独立的
+选择器、不匹配的事件效果、失败动作或步骤协议。目标具备审批回调时，
+`tool.before` 与 `permission.request` 的启用步骤可以声明 `ask`。两类事件的
+`approval_timeout_ms` 取值为 100 至 300000 毫秒，默认 60000 毫秒。Provider 的
+`budget_ms` 独立计时。DeepSeek Harness 在已验证的 Agent loop 提交边界接入独立的
 `security.violation` 最终结果步骤。运行时仍拒绝 `tool.before.guard`，
 也不保证全局 Hook 顺序。
 

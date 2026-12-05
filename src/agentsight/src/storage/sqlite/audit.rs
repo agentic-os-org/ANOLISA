@@ -10,11 +10,16 @@ use agentsight_sqlite_lifecycle::{
 use anyhow::{Context, Result};
 use rusqlite::{Connection, params};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// SQLite-based audit event store
 pub struct AuditStore {
     conn: Connection,
     table_name: String,
+    // Monotonic column flag: true once `session_id` is present on `table_name`;
+    // re-probed while false so a read-only handle observes concurrent migrations
+    // without failing on pre-#1025 databases.
+    has_session_id: AtomicBool,
 }
 
 impl AuditStore {
@@ -79,7 +84,11 @@ impl AuditStore {
         // to pre-existing databases.
         ensure_correlation_columns(&conn, &table_name)?;
 
-        Ok(AuditStore { conn, table_name })
+        Ok(AuditStore {
+            conn,
+            table_name,
+            has_session_id: AtomicBool::new(true),
+        })
     }
 
     /// Opens an existing audit table without creating or modifying the database.
@@ -95,6 +104,29 @@ impl AuditStore {
         Ok(Self {
             conn,
             table_name: table_name.to_string(),
+            // Probe lazily on first query so opening a WAL database does not
+            // perform schema reads (which can materialize `-wal`/`-shm` sidecars)
+            // before the caller executes a query.
+            has_session_id: AtomicBool::new(false),
+        })
+    }
+
+    fn has_session_id(&self) -> Result<bool> {
+        if self.has_session_id.load(Ordering::Acquire) {
+            return Ok(true);
+        }
+        let present = table_has_column(&self.conn, &self.table_name, "session_id")?;
+        if present {
+            self.has_session_id.store(true, Ordering::Release);
+        }
+        Ok(present)
+    }
+
+    fn session_id_projection(&self) -> Result<&'static str> {
+        Ok(if self.has_session_id()? {
+            "session_id"
+        } else {
+            "NULL AS session_id"
         })
     }
 
@@ -139,13 +171,14 @@ impl AuditStore {
         event_type: Option<AuditEventType>,
     ) -> Result<Vec<AuditRecord>> {
         let since_ns = ns_to_sqlite(since_ns, "since bound")?;
+        let session_col = self.session_id_projection()?;
         let (sql, type_str);
         let query_params: Vec<Box<dyn rusqlite::types::ToSql>>;
 
         if let Some(et) = event_type {
             type_str = et.to_string();
             sql = format!(
-                "SELECT id, event_type, timestamp_ns, pid, ppid, comm, duration_ns, extra, session_id
+                "SELECT id, event_type, timestamp_ns, pid, ppid, comm, duration_ns, extra, {session_col}
                  FROM {} WHERE timestamp_ns >= ?1 AND event_type = ?2
                  ORDER BY timestamp_ns ASC",
                 self.table_name
@@ -153,7 +186,7 @@ impl AuditStore {
             query_params = vec![Box::new(since_ns), Box::new(type_str.clone())];
         } else {
             sql = format!(
-                "SELECT id, event_type, timestamp_ns, pid, ppid, comm, duration_ns, extra, session_id
+                "SELECT id, event_type, timestamp_ns, pid, ppid, comm, duration_ns, extra, {session_col}
                  FROM {} WHERE timestamp_ns >= ?1
                  ORDER BY timestamp_ns ASC",
                 self.table_name
@@ -191,13 +224,14 @@ impl AuditStore {
         event_type: Option<AuditEventType>,
     ) -> Result<Vec<AuditRecord>> {
         let since_ns = ns_to_sqlite(since_ns, "since bound")?;
+        let session_col = self.session_id_projection()?;
         let (sql, type_str);
         let query_params: Vec<Box<dyn rusqlite::types::ToSql>>;
 
         if let Some(et) = event_type {
             type_str = et.to_string();
             sql = format!(
-                "SELECT id, event_type, timestamp_ns, pid, ppid, comm, duration_ns, extra, session_id
+                "SELECT id, event_type, timestamp_ns, pid, ppid, comm, duration_ns, extra, {session_col}
                  FROM {} WHERE pid = ?1 AND timestamp_ns >= ?2 AND event_type = ?3
                  ORDER BY timestamp_ns ASC",
                 self.table_name
@@ -209,7 +243,7 @@ impl AuditStore {
             ];
         } else {
             sql = format!(
-                "SELECT id, event_type, timestamp_ns, pid, ppid, comm, duration_ns, extra, session_id
+                "SELECT id, event_type, timestamp_ns, pid, ppid, comm, duration_ns, extra, {session_col}
                  FROM {} WHERE pid = ?1 AND timestamp_ns >= ?2
                  ORDER BY timestamp_ns ASC",
                 self.table_name
@@ -482,6 +516,15 @@ fn row_to_record(row: &rusqlite::Row) -> Result<AuditRecord> {
     })
 }
 
+fn table_has_column(conn: &Connection, table_name: &str, column_name: &str) -> Result<bool> {
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE lower(name) = lower(?2))",
+        params![table_name, column_name],
+        |row| row.get(0),
+    )?;
+    Ok(exists)
+}
+
 /// Idempotent migration: ensure session correlation columns exist.
 ///
 /// Databases created before #1025 lack `session_id` and `conversation_id`
@@ -595,6 +638,7 @@ mod tests {
         let store = AuditStore {
             conn,
             table_name: "audit_events".to_string(),
+            has_session_id: AtomicBool::new(true),
         };
 
         let record = AuditRecord {
@@ -645,6 +689,7 @@ mod tests {
         let store = AuditStore {
             conn,
             table_name: "audit_events".to_string(),
+            has_session_id: AtomicBool::new(true),
         };
 
         let record = AuditRecord {
@@ -732,6 +777,7 @@ mod tests {
         let store = AuditStore {
             conn,
             table_name: "audit_events".to_string(),
+            has_session_id: AtomicBool::new(true),
         };
 
         // 20 distinct commands recorded once each: every count ties at 1, so
@@ -792,6 +838,7 @@ mod tests {
         let store = AuditStore {
             conn,
             table_name: "audit_events".to_string(),
+            has_session_id: AtomicBool::new(true),
         };
 
         // Anthropic reports cache creation/read outside `input_tokens`, so
@@ -837,6 +884,7 @@ mod tests {
         AuditStore {
             conn,
             table_name: "audit_events".to_string(),
+            has_session_id: AtomicBool::new(true),
         }
     }
 
@@ -926,5 +974,154 @@ mod tests {
         // Representable bounds keep working.
         assert_eq!(store.query_by_pid(42, 1_000, None).unwrap().len(), 1);
         assert_eq!(store.summary(1_000).unwrap().total_process_actions, 1);
+    }
+
+    #[test]
+    fn read_only_existing_reads_legacy_audit_table_without_session_id_and_observes_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy-audit.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+            // Pre-#1025 schema: lacks `session_id` and `conversation_id`.
+            conn.execute_batch(
+                "CREATE TABLE audit_events (
+                    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                    event_type    TEXT NOT NULL,
+                    timestamp_ns  INTEGER NOT NULL,
+                    pid           INTEGER NOT NULL,
+                    ppid          INTEGER,
+                    comm          TEXT NOT NULL,
+                    duration_ns   INTEGER DEFAULT 0,
+                    extra         TEXT
+                );",
+            )
+            .unwrap();
+            let proc_extra = serde_json::to_string(&AuditExtra::ProcessAction {
+                filename: Some("/bin/echo".to_string()),
+                args: Some("echo legacy".to_string()),
+                exit_code: Some(0),
+                signal: None,
+            })
+            .unwrap();
+            let llm_extra = serde_json::to_string(&AuditExtra::LlmCall {
+                provider: Some("openai".to_string()),
+                model: Some("gpt-5".to_string()),
+                request_method: Some("POST".to_string()),
+                request_path: Some("/v1/responses".to_string()),
+                response_status: Some(200),
+                input_tokens: 120,
+                output_tokens: 30,
+                cache_creation_tokens: 0,
+                cache_read_tokens: 0,
+                is_sse: false,
+            })
+            .unwrap();
+            conn.execute(
+                "INSERT INTO audit_events
+                    (event_type, timestamp_ns, pid, ppid, comm, duration_ns, extra)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    "process_action",
+                    1_000i64,
+                    42u32,
+                    1i64,
+                    "echo",
+                    50i64,
+                    proc_extra
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO audit_events
+                    (event_type, timestamp_ns, pid, ppid, comm, duration_ns, extra)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    "llm_call", 2_000i64, 77u32, 1i64, "agent", 250i64, llm_extra
+                ],
+            )
+            .unwrap();
+        }
+
+        let wal_path = db_path.with_file_name("legacy-audit.db-wal");
+        let shm_path = db_path.with_file_name("legacy-audit.db-shm");
+        assert!(!wal_path.exists() && !shm_path.exists());
+
+        let ro = AuditStore::open_read_only_existing(&db_path, "audit_events")
+            .expect("read-only open on pre-#1025 audit database");
+        // Opening read-only must not perform eager schema reads that materialize
+        // WAL sidecars before a query runs.
+        assert!(!wal_path.exists() && !shm_path.exists());
+
+        let all = ro.query_since(0, None).unwrap();
+        assert_eq!(all.len(), 2);
+        assert!(all.iter().all(|rec| rec.session_id.is_none()));
+
+        let filtered = ro
+            .query_since(0, Some(AuditEventType::ProcessAction))
+            .unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].pid, 42);
+        assert_eq!(filtered[0].session_id, None);
+
+        let by_pid = ro.query_by_pid(42, 0, None).unwrap();
+        assert_eq!(by_pid.len(), 1);
+        assert_eq!(by_pid[0].session_id, None);
+
+        let by_pid_filtered = ro
+            .query_by_pid(42, 0, Some(AuditEventType::ProcessAction))
+            .unwrap();
+        assert_eq!(by_pid_filtered.len(), 1);
+        assert_eq!(by_pid_filtered[0].session_id, None);
+
+        let summary = ro.summary(0).unwrap();
+        assert_eq!(summary.total_llm_calls, 1);
+        assert_eq!(summary.total_process_actions, 1);
+        assert_eq!(ro.count().unwrap(), 2);
+
+        // Read-only queries must not alter the on-disk schema.
+        {
+            let check_conn = Connection::open(&db_path).unwrap();
+            assert!(!table_has_column(&check_conn, "audit_events", "session_id").unwrap());
+        }
+
+        // Concurrent migration via a writable opener must become visible on the
+        // already-open read-only handle without reopening it.
+        let rw = AuditStore::with_table(&db_path, "audit_events").unwrap();
+        let mut migrated_record = process_action_at(3_000);
+        migrated_record.session_id = Some("sess-after-migration".to_string());
+        rw.insert(&migrated_record).unwrap();
+
+        let after_all = ro.query_since(0, None).unwrap();
+        assert_eq!(after_all.len(), 3);
+        assert_eq!(
+            after_all[2].session_id.as_deref(),
+            Some("sess-after-migration")
+        );
+
+        let after_pid = ro
+            .query_by_pid(42, 0, Some(AuditEventType::ProcessAction))
+            .unwrap();
+        assert_eq!(after_pid.len(), 2);
+        assert_eq!(after_pid[0].session_id, None);
+        assert_eq!(
+            after_pid[1].session_id.as_deref(),
+            Some("sess-after-migration")
+        );
+    }
+
+    #[test]
+    fn read_only_existing_still_errors_when_audit_table_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("empty-audit.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch("CREATE TABLE unrelated (id INTEGER PRIMARY KEY);")
+                .unwrap();
+        }
+
+        let ro = AuditStore::open_read_only_existing(&db_path, "audit_events").unwrap();
+        assert!(ro.query_since(0, None).is_err());
+        assert!(ro.query_by_pid(42, 0, None).is_err());
     }
 }

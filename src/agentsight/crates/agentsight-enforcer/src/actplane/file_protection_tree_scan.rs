@@ -45,6 +45,15 @@ pub(super) fn scan_read_tree(
     scan(target, &base, MAX_SCANNED_ENTRIES)
 }
 
+/// 写入预检复用目标视图的有界遍历，但不引入只适用于读保护的硬链接限制。
+pub(super) fn scan_write_tree(
+    target: &NormalizedFileProtectionTarget,
+    root: &HeldPath,
+) -> Result<HashSet<(u32, u64)>, BackendError> {
+    let base = PathBuf::from(format!("/proc/self/fd/{}", root.handle().as_raw_fd()));
+    scan(target, &base, MAX_SCANNED_ENTRIES)
+}
+
 fn scan(
     target: &NormalizedFileProtectionTarget,
     base: &Path,
@@ -65,7 +74,7 @@ fn scan(
             visited += 1;
             if visited > limit {
                 return Err(BackendError::CompileFailure(format!(
-                    "directory-tree read protection for {:?} visits more than {limit} entries while checking hard links; narrow the target or exclude large subtrees",
+                    "directory-tree protection for {:?} visits more than {limit} entries during preflight; narrow the target or exclude large subtrees",
                     target.path
                 )));
             }
@@ -83,7 +92,7 @@ fn scan(
             if metadata.is_dir() {
                 pending.push((entry.path(), entry_authored));
             } else if metadata.is_file() && !exact_excluded {
-                if metadata.nlink() > 1 {
+                if target.read && metadata.nlink() > 1 {
                     return Err(BackendError::CompileFailure(format!(
                         "directory-tree read protection for {:?} cannot cover {:?}: the regular file has {} hard links, and a link outside the protected scope could bypass the protection; remove the extra links or exclude the entry",
                         target.path,
@@ -115,7 +124,7 @@ fn excluded(target: &NormalizedFileProtectionTarget, path: &Path) -> (bool, bool
 
 fn unverifiable(root: &str, path: &Path, error: &io::Error) -> BackendError {
     BackendError::CompileFailure(format!(
-        "directory-tree read protection for {root:?} cannot verify hard links under {path:?}: {error}"
+        "directory-tree protection for {root:?} cannot inspect entries under {path:?}: {error}"
     ))
 }
 

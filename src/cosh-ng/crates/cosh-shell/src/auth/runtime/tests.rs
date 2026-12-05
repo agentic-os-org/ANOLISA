@@ -132,10 +132,13 @@ fn ecs_builtin_state_probe_is_explicit_and_non_ecs_has_no_trial_row() {
     .unwrap();
     assert_eq!(request["params"]["probe_ecs_trial"], true);
     let auth = state.auth.state.as_ref().unwrap();
-    assert_eq!(auth.phase, AuthPhase::SelectingProvider);
+    assert_eq!(auth.phase, AuthPhase::ManagingProviders);
     assert_eq!(
         crate::auth::menu::management_entries(&auth.sysom, 0),
-        vec![AuthManagementEntry::AddNew]
+        vec![
+            AuthManagementEntry::AlibabaCloudLogin,
+            AuthManagementEntry::AddNew
+        ]
     );
 }
 
@@ -264,7 +267,7 @@ fn ecs_builtin_keeps_disabled_entry_when_own_provider_is_current() {
     assert!(options[0].contains("builtin-model"), "{options:?}");
     assert!(!options[0].contains("[active]"), "{options:?}");
     assert!(!options[0].contains("own-observed-model"), "{options:?}");
-    assert!(options[1].contains("[active]"), "{options:?}");
+    assert!(options[2].contains("[active]"), "{options:?}");
 }
 
 #[test]
@@ -284,6 +287,7 @@ fn ecs_builtin_non_ecs_preserves_retry_disable_without_trial_entry() {
         crate::auth::menu::management_entries(&auth.sysom, 0),
         vec![
             AuthManagementEntry::RetryTrialDisable,
+            AuthManagementEntry::AlibabaCloudLogin,
             AuthManagementEntry::AddNew
         ]
     );
@@ -311,6 +315,7 @@ fn ecs_builtin_legacy_core_preferences_keep_existing_provider_and_old_prepare() 
     assert_eq!(
         crate::auth::menu::management_entries(&auth.sysom, auth.existing_providers.len()),
         vec![
+            AuthManagementEntry::AlibabaCloudLogin,
             AuthManagementEntry::Existing(0),
             AuthManagementEntry::AddNew
         ]
@@ -338,6 +343,7 @@ fn ecs_builtin_legacy_prepare_preserves_failed_disable_retry() {
         crate::auth::menu::management_entries(&auth.sysom, 0),
         vec![
             AuthManagementEntry::RetryTrialDisable,
+            AuthManagementEntry::AlibabaCloudLogin,
             AuthManagementEntry::AddNew
         ]
     );
@@ -505,6 +511,98 @@ fn manual_prepare_mode_is_not_an_ecs_challenge() {
     let mut auth = slash_auth_state(&["aliyun"], SysomMenu::on_manual());
     assert!(!apply_aliyun_prepare(&mut auth));
     assert_eq!(auth.phase, AuthPhase::ManagingProviders);
+}
+
+/// Regression for #6717: an agent question arriving while the user is
+/// blind-typing a secret auth field must not take over the raw-input
+/// capture. The question card renders free text in the clear and routes its
+/// Enter to the question answer path, so preempting the masked auth field
+/// echoed the secret and leaked it to the agent.
+#[test]
+fn an_agent_question_cannot_preempt_the_secret_auth_field() {
+    use crate::raw_input::RawInputCapture;
+    use crate::runtime::controller::pending_card_capture;
+    use crate::types::{
+        AgentEvent, GovernanceDecision, GovernancePolicyDecision, GovernedEvent,
+        QuestionSelectionMode,
+    };
+
+    let mut state = InlineState::default();
+
+    // A free-text question is recorded while auth owns the screen; before the
+    // fix it outranked the auth panel in pending_card_capture.
+    let events = vec![GovernedEvent {
+        decision: GovernanceDecision::Display,
+        policy_decision: GovernancePolicyDecision::DisplayOnly,
+        event: AgentEvent::UserQuestion {
+            run_id: "run-test".to_string(),
+            provider_request_id: Some("provider-question".to_string()),
+            question: "Choose".to_string(),
+            options: Vec::new(),
+            allow_free_text: true,
+            selection_mode: QuestionSelectionMode::Single,
+        },
+        reason: "display".to_string(),
+        display_text: String::new(),
+        auto_execute: false,
+    }];
+    crate::question::runtime::record_user_questions(
+        &mut state,
+        &events,
+        crate::agent::run::AgentRunOrigin::Standard,
+        Some("owner"),
+    );
+    assert!(crate::question::runtime::has_pending_question(&state));
+
+    // Auth is part-way through a secret field.
+    let mut auth = slash_auth_state(&["dashscope"], SysomMenu::on_manual());
+    auth.phase = AuthPhase::FillingField;
+    auth.providers[0].fields = vec![AuthFieldInfo {
+        name: "api_key".to_string(),
+        label: "API Key".to_string(),
+        hint: None,
+        secret: true,
+        required: true,
+        placeholder: None,
+    }];
+    auth.field_input = "sk-typed-so-far".to_string();
+    state.auth.state = Some(auth);
+
+    // The masked auth field keeps the capture: remaining keystrokes stay
+    // hidden and the trailing Enter goes to the auth handler.
+    assert!(matches!(
+        pending_card_capture(&state),
+        Some(RawInputCapture::TextQuestion { secret: true, .. })
+    ));
+
+    // Once auth finishes the queued question takes over; nothing is lost.
+    state.auth.state = None;
+    assert!(matches!(
+        pending_card_capture(&state),
+        Some(RawInputCapture::Question {
+            allow_free_text: true,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn menu_prepare_preserves_oauth_source_markers() {
+    for source in ["oauth_active", "oauth_needs_login"] {
+        let mut menu = SysomMenu::default();
+        menu.refresh_oauth(source);
+        let mut auth = slash_auth_state(&["aliyun"], menu);
+        let before = crate::auth::menu::management_options(&auth.sysom, &[]);
+        super::finish_sysom_menu_prepare(
+            &mut auth,
+            crate::auth::host::AuthHost::Shell,
+            Ok(serde_json::json!({"mode":"manual"})),
+        );
+        assert_eq!(
+            crate::auth::menu::management_options(&auth.sysom, &[]),
+            before
+        );
+    }
 }
 
 #[test]
@@ -736,13 +834,13 @@ fn answer_selected_row(state: &mut InlineState) {
 #[test]
 fn menu_rows_below_the_shortcut_still_open_their_provider_action_menu() {
     let mut state = ecs_state_with_saved_dashscope();
-    // Row 2 of [SysOM, qwen-prod, + Add new provider].
+    // Row 3 of [SysOM, Alibaba Cloud login, qwen-prod, + Add new provider].
     state
         .auth
         .state
         .as_mut()
         .expect("auth state")
-        .selected_provider = 1;
+        .selected_provider = 2;
 
     answer_selected_row(&mut state);
 
@@ -758,7 +856,7 @@ fn the_last_menu_row_still_adds_a_new_provider() {
         .state
         .as_mut()
         .expect("auth state")
-        .selected_provider = 2;
+        .selected_provider = 3;
 
     answer_selected_row(&mut state);
 
@@ -796,8 +894,8 @@ fn cancelling_a_provider_action_returns_to_the_row_it_came_from() {
 
     let auth = state.auth.state.as_ref().expect("auth state");
     assert_eq!(auth.phase, AuthPhase::ManagingProviders);
-    // Row 2, not row 1: the SysOM shortcut occupies the first slot.
-    assert_eq!(auth.selected_provider, 1);
+    // Row 3: the SysOM shortcut and the Alibaba Cloud login row come first.
+    assert_eq!(auth.selected_provider, 2);
 }
 
 #[test]

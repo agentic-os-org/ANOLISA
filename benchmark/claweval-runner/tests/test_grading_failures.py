@@ -20,6 +20,7 @@ import ast
 import importlib.util
 import json
 import math
+import os
 import sys
 import types
 from pathlib import Path
@@ -60,7 +61,9 @@ def _grade(
 
     def run(cmd: list[str], **kwargs: Any) -> Any:
         if score is not None:
-            with trace.open("a", encoding="utf-8") as stream:
+            staged = trace.with_suffix(".tmp")
+            with staged.open("w", encoding="utf-8") as stream:
+                stream.write(trace.read_text(encoding="utf-8"))
                 stream.write(
                     json.dumps(
                         {
@@ -77,6 +80,7 @@ def _grade(
                     )
                     + "\n"
                 )
+            staged.replace(trace)
         if returncode:
             kwargs["stderr"].write(b"fixture grader failure\n")
         return types.SimpleNamespace(returncode=returncode)
@@ -117,6 +121,38 @@ def test_successfully_graded_zero_and_positive_scores_remain_authoritative(
     assert not result.get("error")
     assert result["task_score"] == score
     assert result["passed"] is (score >= 0.75)
+
+
+@pytest.mark.parametrize("returncode", [1, 2])
+def test_failed_regrade_does_not_return_a_previous_score(
+    pipeline: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    returncode: int,
+) -> None:
+    trace = tmp_path / "previous.jsonl"
+    previous_grade = (
+        '{"type":"grading_result","scores":{"completion":1.0},'
+        '"task_score":1.0,"passed":true}\n'
+    )
+    trace.write_text(previous_grade, encoding="utf-8")
+
+    def reject_inputs(*args: Any, **kwargs: Any) -> Any:
+        info = trace.stat()
+        os.utime(trace, ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000_000))
+        return types.SimpleNamespace(returncode=returncode)
+
+    monkeypatch.setattr(pipeline.subprocess, "run", reject_inputs)
+    result = pipeline.phase_grade(
+        str(trace),
+        "fixture.yaml",
+        {"model": "", "base_url": "", "api_key": ""},
+    )
+
+    assert result["error"] == f"grader_rc_{returncode}"
+    assert result["passed"] is False
+    assert result["task_score"] == 0.0
+    assert trace.read_text(encoding="utf-8") == previous_grade
 
 
 def test_result_written_before_teardown_failure_remains_authoritative(

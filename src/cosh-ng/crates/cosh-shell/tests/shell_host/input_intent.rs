@@ -8,7 +8,7 @@ const SHELL_INTENT_HELPERS: &str = include_str!(concat!(
     "/src/shell_host/input_intent.sh"
 ));
 
-fn shell_intent_helpers() -> String {
+pub(super) fn shell_intent_helpers() -> String {
     let high_bytes = (128_u16..=255)
         .map(|byte| format!("    $'\\x{byte:02X}') _COSH_BYTE_AT_RESULT='{byte}'; return 0 ;;"))
         .collect::<Vec<_>>()

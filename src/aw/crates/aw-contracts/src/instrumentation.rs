@@ -8,6 +8,7 @@
 //! establishes shape and semantic invariants only, never installed wiring or
 //! runtime adoption.
 
+pub mod builtin;
 mod validate;
 
 use crate::{
@@ -184,6 +185,9 @@ pub enum FieldBinding {
         from: String,
         /// Codec describing how the extracted value is encoded.
         codec: Codec,
+        /// Allow omitted JSON input or missing text in an observation-only result.
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        optional: bool,
     },
     /// Bind a fixed constant string (permitted only for `tool_name`).
     Const {
@@ -219,6 +223,13 @@ impl FieldBinding {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(super) enum CodeFingerprint {
+    Shared(String),
+    Releases(BTreeMap<String, String>),
+}
+
 /// One wrappable function or method seam declared by an [`InstrumentationProfile`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct InstrumentationTarget {
@@ -229,7 +240,7 @@ pub struct InstrumentationTarget {
     pub(super) hooks: BTreeMap<String, HookPointCapability>,
     pub(super) fields: BTreeMap<String, FieldBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) code_sha256: Option<String>,
+    pub(super) code_sha256: Option<CodeFingerprint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) stream: Option<StreamConfig>,
 }
@@ -275,9 +286,21 @@ impl InstrumentationTarget {
         self.fields.get(name)
     }
 
-    /// Optional lowercase SHA-256 fingerprint of the target seam (required for custom profiles).
+    /// Single fingerprint shared across the package range, if declared.
+    /// For release-specific pins see [Self::code_sha256_by_version].
     pub fn code_sha256(&self) -> Option<&str> {
-        self.code_sha256.as_deref()
+        match &self.code_sha256 {
+            Some(CodeFingerprint::Shared(digest)) => Some(digest),
+            _ => None,
+        }
+    }
+
+    /// Exact package releases and their target fingerprints, when individually pinned.
+    pub fn code_sha256_by_version(&self) -> Option<&BTreeMap<String, String>> {
+        match &self.code_sha256 {
+            Some(CodeFingerprint::Releases(releases)) => Some(releases),
+            _ => None,
+        }
     }
 
     /// Optional bounded streaming configuration for iterator call shapes.
@@ -339,6 +362,8 @@ enum RawFieldBinding {
 struct RawFromBinding {
     from: String,
     codec: Codec,
+    #[serde(default)]
+    optional: bool,
 }
 
 #[derive(Deserialize)]
@@ -358,7 +383,7 @@ struct RawTarget {
     hooks: BTreeMap<String, HookPointCapability>,
     fields: BTreeMap<String, RawFieldBinding>,
     #[serde(default)]
-    code_sha256: Option<String>,
+    code_sha256: Option<CodeFingerprint>,
     #[serde(default)]
     stream: Option<RawStreamConfig>,
 }
@@ -391,6 +416,7 @@ impl From<RawFields> for Fields {
                                 RawFieldBinding::From(b) => FieldBinding::From {
                                     from: b.from,
                                     codec: b.codec,
+                                    optional: b.optional,
                                 },
                                 RawFieldBinding::Const(b) => FieldBinding::Const { value: b.value },
                             };

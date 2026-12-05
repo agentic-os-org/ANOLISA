@@ -143,6 +143,9 @@ A session browser rather than a metrics page: filter by capture source (`eBPF ca
 `Log collection`), filter by Agent, or search sessions by meaning — the search uses the configured
 optimization LLM to rank candidates by intent, e.g. "fix build error".
 
+If the eBPF session query fails, successfully collected log sessions remain visible alongside
+the error message. If log collection is unavailable, captured eBPF sessions remain visible.
+
 ![Sessions page with source filters and semantic search](../../../images/agentsight/en/dashboard-sessions.png)
 
 **Analyze** sends the session to the Optimization page.
@@ -157,12 +160,16 @@ are not combined. If collected children are unavailable, the captured session re
 When a recorded ws-ckpt operation identifies a registered workspace, the ATIF viewer shows its
 path beside **Interaction trajectory** and attaches workspace snapshots to Agent Steps by
 timestamp. This includes snapshots created by other sessions or CLI users; a Step association
-does not identify the snapshot's creator. The server provides the association, and the viewer
+does not identify the snapshot's creator. Within each Step, snapshots appear oldest first;
+equal creation times are ordered by snapshot ID. The server provides the association, and the viewer
 checks that it describes the displayed trajectory. Local JSON imports and embedded child
 trajectories do not inherit the root's snapshot buttons. Unresolved workspaces or unavailable
 snapshot queries leave the existing trajectory view unchanged.
 If a registered workspace is available and the snapshot API requires a token, the viewer
 opens the Dashboard login form and returns to the same trajectory after sign-in.
+
+If the server rejects a continuation cursor with HTTP 409, the viewer restarts the snapshot
+list once from its first page.
 
 Select **View snapshot / Roll back** to open the file change list, comparing the target snapshot
 with the current workspace. Lists longer than 20 files show the total and page controls
@@ -267,6 +274,9 @@ Loads any session or conversation as an ATIF v1.7 trajectory: Agent metadata, st
 Tokenless comparison, and the full interaction timeline — system preamble, each round, tool calls,
 and results. **Download JSON** exports the trajectory; **Import JSON** replays one captured
 elsewhere.
+
+If the captured export returns a server error, the viewer opens the same session from the
+collected logs when a valid copy is available. Otherwise it displays the original export error.
 
 ![Trajectory Viewer for one session](../../../images/agentsight/en/dashboard-session-trajectory.png)
 

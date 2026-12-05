@@ -33,7 +33,7 @@ use crate::tokenizer::LlmTokenizer;
 use crate::tokenizer::get_global_tokenizer;
 
 use super::result::{MessageTokenCount, OutputTokenCount, TokenConsumptionBreakdown};
-use super::token::{UsageFoldState, merge_usage_from_event};
+use super::token::UsageFoldState;
 use super::{
     AnalysisResult, AuditAnalyzer, HttpContext, HttpRecord, MessageParser, ParsedApiMessage,
     TokenParser, TokenRecord, TokenUsage,
@@ -517,21 +517,24 @@ impl Analyzer {
             return results;
         }
 
-        let is_responses_sub_endpoint = match result {
+        let is_non_inference_operation = match result {
             AggregatedResult::HttpComplete(pair) | AggregatedResult::SseComplete(pair) => {
-                crate::parser::llm::is_responses_sub_endpoint(&pair.request.path)
+                crate::parser::llm::is_non_inference_operation(
+                    &pair.request.method,
+                    &pair.request.path,
+                )
             }
             AggregatedResult::RequestOnly { request, .. } => {
-                crate::parser::llm::is_responses_sub_endpoint(&request.path)
+                crate::parser::llm::is_non_inference_operation(&request.method, &request.path)
             }
             AggregatedResult::Http2StreamComplete(stream) => {
-                crate::parser::llm::is_responses_sub_endpoint(&stream.path())
+                crate::parser::llm::is_non_inference_operation(&stream.method(), &stream.path())
             }
             _ => false,
         };
 
         // 2. Token analysis - extract from SSE events or non-streaming JSON body
-        let mut token_result = if is_responses_sub_endpoint {
+        let mut token_result = if is_non_inference_operation {
             None
         } else {
             match result {
@@ -569,11 +572,15 @@ impl Analyzer {
                 AggregatedResult::Http2StreamComplete(stream) => {
                     let pid = stream.pid();
                     let comm = stream.comm();
-                    self.extract_token_from_json_body(
-                        stream.response_json_body().as_ref(),
-                        pid,
-                        &comm,
-                    )
+                    if let Some(events) = &stream.reduced_sse_events {
+                        self.extract_token_from_sse(events, None, pid, &comm)
+                    } else {
+                        self.extract_token_from_json_body(
+                            stream.response_json_body().as_ref(),
+                            pid,
+                            &comm,
+                        )
+                    }
                 }
                 _ => None,
             }
@@ -586,29 +593,34 @@ impl Analyzer {
         // }
 
         // 3. Message analysis - parse LLM API request/response bodies
-        if let Some(msg_result) = self.extract_message_from_http(result) {
-            results.push(msg_result);
+        if !is_non_inference_operation {
+            if let Some(msg_result) = self.extract_message_from_http(result) {
+                results.push(msg_result);
+            }
         }
 
         // 4. HTTP data export - extract raw HTTP request/response data
         if let Some(http_record) = self.extract_http_record(result) {
-            if !is_responses_sub_endpoint && token_result.is_none() && http_record.is_sse {
+            if !is_non_inference_operation && token_result.is_none() && http_record.is_sse {
                 if let Some(body) = &http_record.response_body {
-                    // An HTTP/2 SSE body has no `ParsedSseEvent`s, so the h2
-                    // path never reaches `extract_token_from_sse`; this array is
-                    // its only token source. It must merge like every other SSE
-                    // path: Anthropic splits usage across `message_start` and
-                    // `message_delta`, whose explicitly reported input/cache
-                    // values are authoritative, then ends with a usage-free
-                    // `message_stop`.
+                    // Reduced HTTP/2 SSE streams now flow through
+                    // `extract_token_from_sse` above, leaving this fallback for
+                    // raw HTTP/2 SSE bodies without `reduced_sse_events` (or
+                    // streams where the primary path produced no usage). It
+                    // must merge like every other SSE path: Anthropic splits
+                    // usage across `message_start` and `message_delta`, whose
+                    // explicitly reported input/cache values are authoritative,
+                    // then ends with a usage-free `message_stop`.
                     if let Ok(events) = serde_json::from_str::<Vec<serde_json::Value>>(body) {
                         let parser = TokenParser::new();
-                        let usage = events.iter().fold(None, |usage, event| {
-                            match parser.parse_json(event) {
-                                Some(parsed) => merge_usage_from_event(usage, parsed, event),
-                                None => usage,
+                        let mut state = UsageFoldState::default();
+                        for event in &events {
+                            state.note_event_metadata(event);
+                            if let Some(parsed) = parser.parse_json(event) {
+                                state.merge_from_event(parsed, event);
                             }
-                        });
+                        }
+                        let usage = state.into_usage();
                         token_result = usage
                             .map(|usage| {
                                 TokenRecord::new(
@@ -634,17 +646,18 @@ impl Analyzer {
                 }
             }
 
-            // Backfill the model name from the request body when the response
-            // does not carry one. The DashScope/Bailian native protocol puts
-            // `model` only on the request (`output`/`usage`/`request_id` is all
-            // the response has), so without this the token database records an
-            // empty model for every native call.
+            // Backfill the model name from the request body (DashScope/Bailian
+            // native) or Gemini URL path when the response does not carry one.
             if let Some(record) = token_result.as_mut() {
                 if record.model.as_deref().unwrap_or_default().is_empty() {
                     if let Some(model) = http_record
                         .request_body
                         .as_deref()
                         .and_then(Self::model_from_request_body)
+                        .or_else(|| {
+                            MessageParser::gemini_model_from_path(&http_record.path)
+                                .map(str::to_owned)
+                        })
                     {
                         record.model = Some(model);
                     }
@@ -670,7 +683,7 @@ impl Analyzer {
 
         if let Some(record) = token_result {
             results.push(AnalysisResult::Token(record));
-        } else if !is_responses_sub_endpoint {
+        } else if !is_non_inference_operation {
             // Fallback: manually compute tokens using get_global_tokenizer
             if let Some(record) = self.compute_tokens_manually(result) {
                 results.push(AnalysisResult::Token(record));
@@ -813,12 +826,20 @@ impl Analyzer {
     ) -> Option<TokenRecord> {
         let mut state = UsageFoldState::default();
         for event in sse_events {
-            let Some(parsed) = self.token.parse_event(event) else {
-                continue;
-            };
-            match event.json_body() {
-                Some(event_json) => state.merge_from_event(parsed, &event_json),
-                None => state.merge_unframed(parsed),
+            let handled_json = event.with_json(|json| {
+                let Some(event_json) = json else {
+                    return false;
+                };
+                state.note_event_metadata(event_json);
+                if let Some(parsed) = self.token.parse_json(event_json) {
+                    state.merge_from_event(parsed, event_json);
+                }
+                true
+            });
+            if !handled_json {
+                if let Some(parsed) = self.token.parse_event(event) {
+                    state.merge_unframed(parsed);
+                }
             }
         }
 
@@ -865,7 +886,7 @@ impl Analyzer {
         continuation_bytes: Option<&[u8]>,
     ) -> Option<TokenUsage> {
         let Some(extra) = continuation_bytes else {
-            return state.usage;
+            return state.into_usage();
         };
         let parsed_message_delta_count = state.message_delta_count;
         let mut cont_message_delta_seen = 0usize;
@@ -913,7 +934,7 @@ impl Analyzer {
             );
         }
 
-        state.usage
+        state.into_usage()
     }
 
     fn extract_token_from_json_body(
@@ -1007,10 +1028,12 @@ impl Analyzer {
     ) -> Option<TokenRecord> {
         self.tokenizer.as_ref()?;
 
-        // Extract model name
+        // Extract model name from request body or Gemini inference URL path.
         let model = request_json_ref
             .get("model")
             .and_then(|m| m.as_str())
+            .filter(|m| !m.is_empty())
+            .or_else(|| MessageParser::gemini_model_from_path(path))
             .unwrap_or("unknown");
 
         // Try to get tokenizer for the model

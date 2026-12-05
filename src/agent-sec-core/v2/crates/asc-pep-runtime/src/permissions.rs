@@ -22,15 +22,19 @@ enum Input {
 impl PermissionInput {
     /// Requests the read-only launch dependencies of a Cedar shell candidate.
     ///
+    /// Candidates requesting network access also request resolver configuration reads.
     /// Explicit OS permissions already describe the complete execution environment.
     /// Use [`PermissionProvider::prepare`] to bind the system aliases to their target objects.
     ///
     /// # Errors
     /// Rejects unresolved dependencies and invalid or oversized Cedar combinations.
     pub fn with_launch_baseline(self, launch: &LaunchSpec) -> Result<Self, PermissionInputError> {
-        match self.0 {
+        match &self.0 {
             Input::Json(_) => Ok(self),
-            Input::Cedar(_) => self.with_runtime(baseline::input(launch)?),
+            Input::Cedar(candidate) => {
+                let network = cedar::requests_network(candidate)?;
+                self.with_runtime(baseline::input(launch, network)?)
+            }
         }
     }
 

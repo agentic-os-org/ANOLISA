@@ -313,3 +313,101 @@ fn large_suspected_misses_need_review_above_the_rate_threshold() {
     assert!(suspected as f64 >= SUSPECTED_MISS_SHARE * group.tokens.input as f64);
     assert_eq!(group.status, CacheStatus::NeedsReview);
 }
+
+#[test]
+fn failed_call_does_not_poison_previous_chain_or_mask_cache_misses() {
+    // 1) A failed first call leaves `previous` unset, so the first succeeding
+    // call is classified as ColdStart rather than compared against the failure.
+    let mut failed_first = call("s-first", 0, 20_000, Some(0));
+    failed_first.failed = true;
+    failed_first.model = Some("fallback-model".into());
+    let first_ok = call("s-first", 1, 20_000, Some(0));
+    let diagnosis = run(vec![failed_first, first_ok]);
+    let failed_group = diagnosis
+        .groups
+        .iter()
+        .find(|group| group.model.as_deref() == Some("fallback-model"))
+        .expect("failed opener group present");
+    assert_eq!(reasons(failed_group), vec![CacheReason::FailedCalls]);
+    let ok_group = diagnosis
+        .groups
+        .iter()
+        .find(|group| group.model.as_deref() == Some("qwen3.8-max"))
+        .expect("first successful model group present");
+    let found = reasons(ok_group);
+    assert!(
+        found.contains(&CacheReason::ColdStart),
+        "first successful call after a failed opener must be ColdStart, got {found:?}"
+    );
+    assert!(!found.contains(&CacheReason::ModelSwitched));
+
+    // 2) An intervening failed call with a tiny prompt and different model must
+    // neither mask a 25k-token miss on the next successful turn nor misattribute
+    // it to ModelSwitched.
+    let ok_before = call("s-mid", 0, 50_000, Some(45_000));
+    let mut failed_mid = call("s-mid", 1, 2_000, Some(0));
+    failed_mid.failed = true;
+    failed_mid.model = Some("haiku".into());
+    let ok_after = call("s-mid", 2, 52_000, Some(25_000));
+    let diagnosis = run(vec![ok_before, failed_mid, ok_after]);
+    let main_group = diagnosis
+        .groups
+        .iter()
+        .find(|group| group.model.as_deref() == Some("qwen3.8-max"))
+        .expect("main model group present");
+    let miss = main_group
+        .findings
+        .iter()
+        .find(|finding| finding.reason == CacheReason::PrefixNotReused)
+        .expect("real 25k-token miss against call 0 must not be hidden by failed call 1");
+    assert_eq!(miss.missed_tokens, 25_000);
+    assert_eq!(miss.examples[0].previous_input_tokens, Some(50_000));
+    assert!(
+        !reasons(main_group).contains(&CacheReason::ModelSwitched),
+        "intervening failed fallback model must not cause ModelSwitched on the next main call"
+    );
+
+    // 3) An intervening failed call with stray partial cache reads must not
+    // split a FixedPrefixPlateau run of 3+ identical-read successful calls.
+    let mut plateau_rows = vec![
+        call("s-plat", 0, 14_000, Some(0)),
+        call("s-plat", 1, 24_000, Some(13_828)),
+        call("s-plat", 2, 34_000, Some(13_828)),
+    ];
+    let mut failed_interrupt = call("s-plat", 3, 35_000, Some(500));
+    failed_interrupt.failed = true;
+    plateau_rows.push(failed_interrupt);
+    plateau_rows.push(call("s-plat", 4, 44_000, Some(13_828)));
+    let diagnosis = run(plateau_rows);
+    assert!(
+        reasons(&diagnosis.groups[0]).contains(&CacheReason::FixedPrefixPlateau),
+        "failed call must not break a FixedPrefixPlateau run"
+    );
+
+    // 4) A plateau run must not borrow samples from a different model even when
+    // the read count coincides (B:10k, A:10k, failed:500, A:10k has only two A samples).
+    let mut model_b = call("s-mix", 0, 20_000, Some(10_000));
+    model_b.model = Some("model-b".into());
+    let mut model_a_1 = call("s-mix", 1, 25_000, Some(10_000));
+    model_a_1.model = Some("model-a".into());
+    let mut failed_mix = call("s-mix", 2, 26_000, Some(500));
+    failed_mix.model = Some("fallback".into());
+    failed_mix.failed = true;
+    let mut model_a_2 = call("s-mix", 3, 35_000, Some(10_000));
+    model_a_2.model = Some("model-a".into());
+    let diagnosis = run(vec![model_b, model_a_1, failed_mix, model_a_2]);
+    let group_a = diagnosis
+        .groups
+        .iter()
+        .find(|group| group.model.as_deref() == Some("model-a"))
+        .expect("model-a group present");
+    assert!(
+        !reasons(group_a).contains(&CacheReason::FixedPrefixPlateau),
+        "only two model-a samples exist; must not borrow model-b into a plateau: {:?}",
+        reasons(group_a)
+    );
+    assert!(
+        reasons(group_a).contains(&CacheReason::PrefixNotReused),
+        "second model-a miss should remain PrefixNotReused"
+    );
+}

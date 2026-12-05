@@ -7,7 +7,7 @@ mod configuration;
 mod ordering_tests;
 
 pub use configuration::resolve_configuration;
-use configuration::{provider_protocol, validate_boolean_effects};
+use configuration::{provider_protocol, validate_boolean_effects, validate_candidates};
 
 use crate::admission::{AdapterCapabilities, AdmissionError, AdmittedStep, StepExecution};
 use aw_config::{
@@ -123,26 +123,22 @@ pub fn resolve(
     requirements: &[HookRequirement<'_>],
     sources: &[SourceCapability],
 ) -> Result<ResolvedHookPlan, ResolveError> {
+    validate_candidates(adapter, sources, None)?;
+    resolve_candidates(target, adapter, requirements, sources)
+}
+
+fn resolve_candidates(
+    target: &str,
+    adapter: &str,
+    requirements: &[HookRequirement<'_>],
+    sources: &[SourceCapability],
+) -> Result<ResolvedHookPlan, ResolveError> {
     if !valid_identifier(target) {
         return Err(BadTarget("invalid target identifier"));
     }
     if !valid_identifier(adapter) {
         return Err(BadTarget("invalid adapter identifier"));
     }
-    if sources.len() > MAX_CANDIDATE_SOURCES {
-        return Err(BadSrc("candidate source set exceeds maximum capacity"));
-    }
-    let mut seen_sources = BTreeSet::new();
-    for source in sources {
-        source.validate()?;
-        if source.adapter() != adapter {
-            return Err(BadSrc(ERR_SRC_ADAPTER));
-        }
-        if !seen_sources.insert(source.source_id()) {
-            return Err(BadSrc("duplicate candidate source identifier"));
-        }
-    }
-
     let mut seen_events = BTreeSet::new();
     let mut ordered: Vec<&HookRequirement<'_>> = Vec::with_capacity(requirements.len());
     for req in requirements {
@@ -403,7 +399,10 @@ pub fn resolve_shadow_preflight(
         }
     }
 
-    let source = source_from_adapter(caps).map_err(|_| Reject(ERR_SURF))?;
+    let source = match crate::instrumentation::admitted_source(agent, target, caps)? {
+        Some(source) => source,
+        None => source_from_adapter(caps).map_err(|_| Reject(ERR_SURF))?,
+    };
     let requirements = aw_config::requirements::project(config, target)?;
     for req in &requirements {
         if EventGate::for_event(req.event).is_none() {

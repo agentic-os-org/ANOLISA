@@ -21,6 +21,21 @@
 3. **保留最近轮次原文** — 最近 N 个 turn 的消息始终原样传递给 LLM
 4. **按需展开** — LLM 可通过 `expand_turn` 工具，按 turn_seq 展开被压缩轮次的完整原始消息
 
+宿主传入的 `tokenBudget` 按本地 Token 估算限制组装结果：优先保留完整的最近轮次，
+剩余空间保留连续的较新历史摘要，遇到放不下的摘要后不再填入更旧的轮次。省略范围会在
+预算允许时显示为带 `expand_turn` 提示的标记；空间不足以容纳标记时，宿主日志仍会记录
+省略范围。原始消息保留在 SQLite 中，不会截断工具调用或工具结果。
+如果最近轮次本身已经超过预算，组装抛出从插件入口导出的 `TokenBudgetExceededError`
+（`RangeError` 的子类），携带 `requiredTokens`、`tokenBudget`、`freshTailTurnCount` 和
+`freshTailMessageCount`。宿主应捕获该错误、减少近期输入或提高预算后重试。直接调用
+`Assembler` 时，预算必须为有限正数，否则抛出 `TypeError`；`stats.droppedTurns` 只统计已显示的无摘要预览，
+`stats.omittedTurns` 单独统计预算省略的轮次。
+宿主预算缺失、非有限或非正时，沿用 128,000 的默认预算。标记放不下时，模型看不到
+省略范围；日志仅供宿主诊断，并不保证模型能发现或恢复被省略的信息。这不改变归档
+召回的编号和缓存行为。预算只约束插件成功返回的本地估算，不包括宿主另加的消息或
+提供方的实际计数。OpenClaw 2026.5.22 会捕获组装错误并继续使用原始流水线消息，
+因此插件拒绝超大近期上下文不等于宿主阻止超限请求。
+
 ## 工作原理
 
 ```
@@ -115,6 +130,7 @@ selective-claw/
 │   └── store/
 │       ├── message-store.ts  # 消息 CRUD + 全文搜索
 │       └── index.ts          # 重导出
+├── benchmark/                # 手动运行的迁移性能基准
 └── test/                     # Vitest 测试套件（64 个测试）
 ```
 
@@ -147,6 +163,22 @@ npm run build
 npm test                              # 全部 64 个测试
 npx vitest run test/assembler.test.ts # 运行单个测试套件
 ```
+
+### 迁移性能基准
+
+安装开发依赖后，手动比较旧归档回填的新旧 SQL：
+
+```bash
+node --experimental-sqlite benchmark/turn-backfill.mjs --rows=1000,2000,4000 --rounds=3
+```
+
+脚本使用临时文件数据库和生产连接配置，输出原始样本、中位数与查询计划，
+并核对消息、轮次和全文索引。偶数轮数取两个中间样本的均值。
+计时仅覆盖完整迁移，不包含数据准备，也不代表整个会话的性能。
+旧算法在较大归档上可能运行较久。
+
+此基准不由 `npm test` 自动执行，也没有 CI 耗时门槛或查询计划断言；
+修改回填 SQL 时应手动复跑，正确性测试通过不能单独排除执行成本回退。
 
 ## 许可证
 

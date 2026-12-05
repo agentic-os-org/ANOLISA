@@ -28,6 +28,48 @@ ECS 免配接入（`aliyun` 且 `auth_source = "ecs_identity"`）始终使用固
 项目模型保存为用户配置。需要自选模型时，可用 `/auth` 配置其它 Provider；
 默认 ECS 免配接入不需要先运行 `/auth`。
 
+非 ECS 可在 `/auth` 选择「阿里云账号登录（浏览器）」直接发起登录，不再增加浏览器
+选择页；能力不可用时留在管理页，不启动授权。登录能力就绪并完成授权后，
+Cosh 以短期 STS 访问既有 SysOM 模型与 Agent。refresh token 存于系统安全
+存储的独立命名空间，STS 仅驻内存。切换账号或重新登录会启用新的会话代际，旧会话
+历史不会发送给新身份；退出先本机失效、再尝试远端撤销。账号未开通或服务关联角色
+缺失时，显示与 ECS 一致的开通引导，修复后原登录可继续续票。该选择写入独立的本机
+状态文件，旧版本忽略，`[ai]` 与原凭据来源保持不变。Linux/macOS 的
+`cosh-core/oauth-pre` 构建开放浏览器登录，固定绑定预发服务与 Native 应用；
+默认构建不开放生产浏览器 OAuth。
+
+非 ECS 主机没有配置其他模型时，首次提问提供默认浏览器登录和配置其他模型两项选择，
+未选择前不会打开浏览器。默认构建明确标记新浏览器登录不可用；
+仍可配置其他模型后续接原问题。登录使用所选浏览器授权的账号；首次登录、重登和
+换主账号都不再显示 Cosh 账号确认页。同次授权已验证的所属主账号仍绑定登录，
+不要求 RAM 用户 ID。正常 STS 换票在后台完成，不打开浏览器；真正重新登录仍正常
+打开浏览器授权。首次接入菜单需要配套的
+Core 和 Shell。未发布的旧预览 `--oauth-login` 入口已删除，登录由 Shell 管理。SSH 远程浏览器登录
+尚未支持。已有模型配置和 ECS 免配置接入保持不变。
+
+浏览器使用标准 `xdg-open` 或 `open` 命令，临时授权 URL 可以出现在启动参数；
+code、verifier、refreshToken 和 STS 不进入参数。没有原生账号窗口、浏览器枚举或
+剪贴板 helper。Linux 自动打开要求图形会话；系统安全存储仍必须可用。
+
+收到 `Sysom.Identity.SysomNotActivated` 时，仅打开控制台页面不代表开通完成。
+若首次登录换票失败，本次登录不会保存；完成开通或角色授权后，在 `/auth` 选择
+阿里云账号登录并按 `Enter`，重新发起授权。若是已有登录的续票失败，登录会保留，
+修复后可以继续续票。首次提问流程会保留尚未发送的原问题；等待浏览器时没有“继续”
+动作，失败后重新授权必须发起新的 challenge。浏览器登录未就绪时，首次浏览器
+选择在默认构建仍保持不可用。取消不会发送问题或自动重播失败尝试。
+收到 callback 不等于换票成功或模型可用。
+
+`Sysom.EntitlementUnavailable` 表示服务端暂时无法确认账号资格，不是 OAuth 授权
+失效。Cosh 保留登录，仅由用户稍后主动重试，不要求重新授权。HTTP 200 或空流也不
+表示模型回答成功，客户端会显示业务错误而不是静默结束。
+
+OAuth 本机状态不可读时明确报错，不隐式回退到环境 AK。恢复历史和压缩均保留原认证
+代际，换号后不能把旧历史重新绑定给新账号。OAuth 历史还保存环境、应用、配置目录与
+登录槽的非敏感域摘要，仅数字代际相同不足以跨域恢复。旧 OAuth 历史没有该摘要时
+仍保留在磁盘，但开始新会话；原有非 OAuth 历史行为不变。
+安全存储等待中取消登录，会在提交开始
+前阻止候选替换原有登录；已经原子提交的结果不承诺回滚。
+
 ## 最小用户配置
 
 ```toml
@@ -274,5 +316,36 @@ sudo touch /etc/anolisa/.telemetry_disabled
 | `COSH_RECOMMENDATIONS_BASH_HISTORY` | 允许使用 Bash history 生成建议 |
 | `COSH_LOG`、`RUST_LOG` | 日志过滤（`COSH_LOG` 优先） |
 | `COSH_AUDIT_DIR` | 审计存储根目录 |
+| `COSH_CORE_APPROVAL_TIMEOUT_SECS` | Core 审批响应超时（秒），1 到 2592000；非法值告警并回退默认 |
+| `COSH_CORE_PATH` | 内置 shell 适配器使用的 `cosh-core` 二进制路径 |
+| `COSH_CLAUDE_MAX_BUDGET_USD` | 传给 `claude` 适配器的花费上限（默认 `1.00`） |
+| `COSH_AGENT_START_TIMEOUT_SECS`、`COSH_AGENT_IDLE_TIMEOUT_SECS`、`COSH_AGENT_APPROVAL_WAIT_TIMEOUT_SECS`、`COSH_AGENT_HARD_TIMEOUT_SECS`、`COSH_AGENT_CANCEL_GRACE_MS` | Agent 看门狗超时：启动 20 秒、空闲 90 秒、审批等待 600 秒、硬超时 600 秒、取消宽限 2000 毫秒；零或无法解析的值回退默认 |
+| `COSH_AGENT_STDERR_TAIL_BYTES` | 失败报告保留的 agent stderr 字节数（默认 4096） |
+| `COSH_SHELL_EVIDENCE_IDLE_TIMEOUT_SECS` | 待定 shell 证据关闭前的空闲窗口 |
+| `COSH_SHELL_HANDOFF_TIMEOUT_SECS` | Enhanced shell 交接超时（秒） |
+| `COSH_SHELL_DEBUG` | Shell 调试开关；当日志级别仍为默认值时提升为 `debug` |
+| `COSH_SHELL_RAW_SHELL` | `cosh --raw` 使用的 shell 二进制 |
+| `COSH_SHELL_RENDER` | 设为 `plain` 或 `text` 关闭样式化渲染 |
+| `COSH_SHELL_STARTUP_BANNER` | 显示启动横幅（`1`/`true`/`yes`/`on`/`always`）；其余值关闭，默认按终端检测 |
+| `COSH_SHELL_STARTUP_HOOKS` | 运行启动钩子（`1`/`true`/`yes`/`on`/`builtin`/`built-in`）；默认关闭 |
+| `COSH_SHELL_ANIMATION` | 动画指示：`always` 或 `never` |
+| `COSH_SHELL_WIDTH` | 渲染宽度覆盖（限制在支持范围内） |
+| `COSH_SHELL_HEALTH_SCAN` | 健康扫描模式：`0`/`off`/`false`/`disabled` 关闭，`fixture:<路径>` 加载夹具，其余值执行实时扫描（启动扫描仅 Linux） |
+| `COSH_RECOMMENDATIONS_ENABLED` | `1`/`true`/`yes`/`on` 在用户未选择退出时开启建议（已持久化的退出选择优先，且 Bash history 来源仍要求配置中的 `recommendations.enabled`）；`0`/`false`/`no`/`off` 无条件强制关闭建议 |
+| `COSH_SLASH_VIA_SHELL` | 精确斜杠命令经由 Bash history 路由；`0` 保持内置拦截路径 |
+| `COSH_AUDIT_LOG` | 审计日志文件路径覆盖 |
+| `COSH_AUDIT_POLICY` | 审计策略 TOML 文件覆盖 |
+| `COSH_SYSOM_VPC_PROXY_HOST`、`COSH_SYSOM_PROBE_TIMEOUT_MS` | SysOM 端点探测：VPC 代理主机与探测超时（毫秒） |
+| `COSH_METADATA_HOST` | 区域检测使用的 ECS metadata 端点（默认 `100.100.100.200:80`） |
+| `COSH_SHELL_PROJECT_TRUST_STORE` | 项目信任存储路径覆盖 |
+| `COSH_SHELL_HOOK_FEEDBACK_STORE` | 钩子反馈存储路径覆盖 |
+| `COSH_SHELL_HEALTH_SUPPRESSION_STORE` | 健康抑制存储路径覆盖 |
+| `COSH_GATEWAY_EXECUTABLE` | `/task` 使用的 `cosh-gateway` 二进制绝对路径 |
+| `COSH_CLI_BIN` | `/audit` 调用的 `cosh-cli` 二进制 |
 
 相关二进制支持时，环境变量优先于配置文件。日志在 `~/.copilot-shell/logs/` 下按日轮转，保留策略见[日志](#日志)。
+
+面向测试的路径覆盖（`COSH_STATES_DIR`、`COSH_TELEMETRY_DISABLED_PATH`、
+`COSH_INSTALLATION_ID_PATH`、`COSH_SLS_LOG_PATH`、`COSH_SLS_TRACK_URL`、
+`COSH_METADATA_PROBE_TIMEOUT_SECS`）用于隔离测试中重定位状态、遥测与
+metadata 探测；正常安装无需设置。

@@ -39,23 +39,41 @@ remain available for read-only mappings.
 <!-- aw-regression-matrix:start -->
 | Agent | `tool.before` / `observe` | `tool.before` / `block` | `tool.before` / `replace_input` | `tool.after` / `observe` | `tool.after` / `replace_result` | `input.submit` / `observe` | `input.submit` / `block` | `security.violation` / `observe` | `security.violation` / `block` | `session.end` / `observe` | `session.start` / `observe` | `turn.stop` / `observe` | `turn.stop` / `block` |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `agentscope` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | × | × | ✓ | × |
+| `agentscope` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | × | ✓ | ✓ | × |
 | `claude-sdk` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | ✓ | ✓ | ✓ | ✓ |
 | `codex` | ✓ | ✓ | × | ✓ | ✓ | ✓ | ✓ | × | × | × | ✓ | ✓ | × |
 | `deepseek-harness` | ✓ | ✓ | × | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | ✓ | ✓ | × |
 | `hermes` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | ✓ | ✓ | ✓ | × |
-| `openclaw` | ✓ | ✓ | × | ✓ | ✓ | × | × | × | × | ✓ | ✓ | ✓ | × |
+| `openclaw` | ✓ | ✓ | × | ✓ | ✓ | ✓ | ✓ | × | × | ✓ | ✓ | ✓ | × |
 | `pi` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | ✓ | ✓ | ✓ | × |
 | `qoder` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | ✓ | ✓ | × | × |
 | `qoder-sdk` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | ✓ | ✓ | × | × |
-| `qwenpaw` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | × | × | ✓ | × |
+| `qwenpaw` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | × | ✓ | ✓ | × |
 | `sdk` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | ✓ | ✓ | ✓ | ✓ |
+
+> `agentscope-factory-approvals` (2.0.6) · `OpenAIChatModel(stream=False), local Toolkit` · `permission.request / ask`, `tool.before / ask`
+
+> `claude-resident-approvals` (Python 0.2.88 / CLI 2.1.161) · `bash` · `permission.request / ask`, `tool.before / ask`
+
+> `hermes-gateway-approvals` (0.23.1) · `terminal` · `permission.request / ask`, `tool.before / ask`
+
+> `openclaw-exec-approvals` (2026.9.6) · `exec` · `tool.before / ask`
+
+> `pi-worker-approvals` (0.84.2, 1.3.0, 1.5.2) · `bash` · `tool.before / ask`
+
+> `qwenpaw-tool-approvals` (2.2.2.post1 / AgentScope 2.0.10) · `Toolkit / MCP Driver` · `permission.request / ask`, `tool.before / ask`
+
+> `qoder-bash-approvals` (SDK 1.0.56 / Worker 1.1.78) · `bash` · `permission.request / ask`, `tool.before / ask`
+
+> `deepseek-cordis-approvals` (0.2.1-rc.5) · `bash` · `permission.request / ask`, `tool.before / ask`
+
+> `codex-gateway-approvals` (0.166.0) · `exec_command, apply_patch` · `permission.request / ask`, `tool.before / ask`
 <!-- aw-regression-matrix:end -->
 `tool.before` can observe or block; `tool.after` can observe or replace results through a structured Provider. Boolean scripts and native commands cannot request result replacement.
 Configuration can [select steps by tool](configuration.md#select-tools-for-a-hook-step); native permissions and denial retain precedence.
 Qoder CLI has no failed-tool Post callback integration. Codex CLI 0.163.0 and
 0.166.0 have been verified for ordinary model-visible text replacement through
-PostToolUse with Code Mode disabled
+PostToolUse with Code Mode disabled (0.166.0 also requires a static direct-tool model catalog for replacement or failure withholding)
 and no peer PostToolUse Hooks; this does not protect prior capture, telemetry or
 Hook failures. Local app-server stdio has the same verified effects when its
 trusted client keeps thread and turn cwd and configuration unchanged. The 0.166.0
@@ -63,6 +81,10 @@ gateway launch enforces fresh fixed-cwd threads and supports a separate credenti
 check at model egress. Shell and MCP notifications can contain raw output. See the
 [Codex guide](../../../developer-guide/en/aw/agents/codex.md). See each Agent
 page for result types and callback limits.
+Codex 0.166.0 also supports late attachment to an application-owned local
+Responses gateway worker. Protected threads wait for AW Ready. The same five
+native Hooks and ordinary model-result limits apply. [Worker setup](../../../developer-guide/en/aw/agents/codex.md#attach-after-app-server-initialization)
+
 Required Codex `tool.before` rejects other native PreToolUse Hooks because they
 can rewrite arguments after AW checks them. Optional checks cover original input.
 
@@ -106,16 +128,16 @@ Generated from [tests/regression-matrix.json](../../../../src/aw/tests/regressio
 <!-- aw-hook-coverage:start -->
 | Agent | `session.start` | `input.submit` | `tool.before` | `tool.after` | `permission.request` | `compact.before` | `compact.after` | `subagent.start` | `subagent.stop` | `turn.stop` | `session.end` | `model.before_request` | `security.violation` |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `agentscope` | × | o b | o b ri | o rr | × | × | × | × | × | o | × | × | × |
+| `agentscope` | o | o b | o b ri | o rr | × | × | × | × | × | o | × | × | × |
 | `claude-sdk` | o | o b | o b ri | o rr | × | × | × | × | × | o b | o | × | × |
 | `codex` | o | o b | o b | o rr | × | × | × | × | × | o | × | × | × |
 | `deepseek-harness` | o | o b | o b | o rr | × | × | × | × | × | o | × | × | o b |
 | `hermes` | o | o b | o b ri | o rr | × | × | × | × | × | o | o | × | × |
-| `openclaw` | o | × | o b | o rr | × | × | × | × | × | o | o | × | × |
+| `openclaw` | o | o b | o b | o rr | × | × | × | × | × | o | o | × | × |
 | `pi` | o | o b | o b ri | o rr | × | × | × | × | × | o | o | × | × |
 | `qoder` | o | o b | o b ri | o rr | × | × | × | × | × | × | o | × | × |
 | `qoder-sdk` | o | o b | o b ri | o rr | × | × | × | × | × | × | o | × | × |
-| `qwenpaw` | × | o b | o b ri | o rr | × | × | × | × | × | o | × | × | × |
+| `qwenpaw` | o | o b | o b ri | o rr | × | × | × | × | × | o | × | × | × |
 | `sdk` | o | o b | o b ri | o rr | × | × | × | × | × | o b | o | × | × |
 <!-- aw-hook-coverage:end -->
 
@@ -129,15 +151,44 @@ records the outcome of the policy step separately from the native result.
 
 | Entry | Lifecycle boundary |
 | --- | --- |
-| Qoder CLI | Ordinary managed launches use native `SessionStart` and `SessionEnd`. The pinned Stop payload lacks a turn ID. Startup attachment and reloadable mode use their existing readiness and drain protocol. |
+| Qoder CLI | Ordinary managed launches and pre-installed `aw instance setup` hooks deliver native `SessionStart` and `SessionEnd` observations. Pre-installed hooks require a service that advertises session hook support. Restart an older service with the matching AW build before starting Qoder. The pinned Stop payload lacks a turn ID. Explicit `aw run --reloadable` and running TUI attachment use these boundaries for readiness and cleanup. |
 | Qoder SDK | Ordinary managed Queries observe native session start and end. The application-owned public-Hook bridge observes session starts. The restricted reloadable and final-result profiles exclude these routes. |
 | Claude SDK | Python foreground and resident factories check the native `Stop` callback for an active SDK turn. A block asks Claude to continue with the Provider's reason. The SDK `init` message and confirmed disconnect supply session boundaries when the consumer receives the native session ID. These entries cover the Python SDK profile. Repeated Stop deliveries with the same native control request ID share the turn’s decision. A new request ID, including a follow-up after a veto, runs the policy again. |
-| QwenPaw and AgentScope | Ordinary replies observe the native `ReplyEndEvent`, including interruption and iteration limits. A resumed reply uses the native reply ID. The boundary represents a reply, so session Hooks remain unavailable. |
-| Hermes | Ordinary local chat uses `on_session_start`, the turn-aware form of `on_session_end`, and `on_session_finalize`. Gateway and reloadable mode retain their separate boundaries. |
+| QwenPaw and AgentScope | Ordinary replies observe the native `ReplyEndEvent`, including interruption and iteration limits. A resumed reply uses the native reply ID. Both adapters also observe the first admitted `on_reply` for each distinct native session ID. |
+| Hermes | Managed chat, dedicated native Gateways and SDK Gateways observe `session.start` on `on_session_start`, `turn.stop` on `on_session_end` with a turn ID, and `session.end` on `on_session_finalize`. A dedicated native Gateway selects lifecycle events at startup. Idle policy updates can change their observer steps. Reloadable local chat retains its tool and input boundaries. SDK session-start observation requires `plugins.hook_callback_timeout: 0`. |
 | Pi | Factory creation and disposal report the session. The native Agent's `turn_end` reports the model's stop reason, including errors and cancellation. |
 | OpenClaw | Verified bundle, ordinary Gateway. Native session hooks report start and end. The initial `before_agent_finalize` observes a stop request with a turn or run ID. |
-| Codex | Native `SessionStart` and initial `Stop` are observed through trusted commands. Run `aw connect` after enabling either lifecycle event and review the new native Hook definitions. |
-| DeepSeek Harness | The Agent creation callback and committed `turn/end` record report native lifecycle with the committed turn reason. The pinned headless runtime provides no session-end receipt during shutdown. |
+| Codex | Trusted commands observe `SessionStart` and the initial `Stop`. Codex 0.163.0 and 0.166.0 also report native `SessionEnd` for `exec --ephemeral`. Set `session.end.budget_ms` to 1–1000 ms to fit Codex’s three-second shutdown limit. Enable the desired events, run `aw connect` and review the new native Hook definitions. |
+| DeepSeek Harness | The Cordis SDK Bridge observes the first admitted Task per session ID. In managed launches the Agent creation callback and committed `turn/end` record report native lifecycle with the committed turn reason. The pinned headless runtime provides no session-end receipt during shutdown. |
+
+### Observing a host-owned session close
+
+`session.end` reports that the owner successfully closed one active session.
+Configure `effects: [observe]` and `on_error: report`. The owner decides when
+the session is closed and may retain its history. Keep the known close reason,
+or use `unknown` when the owner supplies none. A failed observation is a
+reporting error after close. Retrying the close operation can affect a newly
+resumed session.
+
+| Coverage across the ten built-in frameworks | Verified scope |
+| --- | --- |
+| Default adapters | Six support `session.end / observe`: Claude SDK, Hermes, OpenClaw, Pi, Qoder CLI and Qoder SDK, on the entries described above. |
+| Including a verified host integration | Count each framework once. A host that owns an additional close boundary may report it through `sdk/application`; the generic SDK by itself adds no framework to this count. |
+
+Use the existing `SourceSession.sessionEnd` (TypeScript) or `session_end`
+(Python) after the owner's successful transition and before releasing its AW
+scope. A host that resumes a session ID assigns a fresh `sessionEpoch` /
+`session_epoch` at activation and retains it for that active session. Send the
+same value on start, close and redelivery within that scope. A repeated close
+cannot invoke the Provider twice; a direct duplicate callback can receive a
+terminal-receipt error. A later activation can close independently. Pair an
+SDK using the epoch field with an AW service that accepts it.
+
+For AgentScope and QwenPaw, the application must own an explicit close boundary;
+reply completion, object disposal and deletion of a chat mapping are insufficient.
+A deployment without such a transition has no close signal. Verify first close,
+duplicate delivery and a second close after resuming the same ID before counting
+an integration.
 
 ## 16 common Hooks
 
@@ -146,17 +197,17 @@ Public Provider Hook status; see the matrix above for effects supported by each 
 | Hook | Status |
 | --- | --- |
 | `session.start` | Observe in the lifecycle entries above |
-| `input.submit` | Implemented for ordinary resident Qoder SDK / QwenPaw text, Claude SDK foreground/resident text factories, Pi worker text input, AgentScope factory text replies DeepSeek Harness headless text turns and local Codex CLI |
+| `input.submit` | All ten adapters support observe and block on their documented text entry points. OpenClaw requires the verified 2026.9.6 foreground Gateway. |
 | `tool.before` | Implemented |
 | `tool.after` | Implemented |
-| `permission.request` | Planned |
-| `compact.before` | Planned |
-| `compact.after` | Planned |
+| `permission.request` | Available on the interactive profiles listed above |
+| `compact.before` | Metadata contract defined; awaiting native profile verification. |
+| `compact.after` | Metadata contract defined; awaiting native profile verification. |
 | `subagent.start` | Planned |
 | `subagent.stop` | Planned |
 | `turn.stop` | Observe in the lifecycle entries above. Block in Claude Python and explicit SDK integration |
 | `session.end` | Observe in the lifecycle entries above |
-| `model.before_request` | Planned |
+| `model.before_request` | Metadata contract defined; awaiting native profile verification. |
 | `runtime.observed` | Planned |
 | `runtime.exited` | Planned |
 | `security.violation` | Implemented for pinned DeepSeek Harness 0.2.1-rc.5; experimental for verified OpenClaw 2026.9.5–2026.9.7 Gateway builds with explicit OpenAI-completions; supports observe and block |
@@ -213,6 +264,13 @@ Native acceptance is registered as `private-lease` and `private-native` in the
 
 ## MCP and policy updates
 
+Python and Node.js applications can apply AW policy to existing MCP client calls
+by selecting a builtin profile at startup. A before-tool rule can block the
+request or rewrite the arguments sent to the server. An after-tool rule can
+redact the first text field (`content[0].text`) and withhold the result if its
+provider fails. Other content blocks and structured results require their own
+policy boundary. [Supported versions and setup](../../../developer-guide/en/aw/deployment/native-sdk.md#builtin-instrumentation-profiles)
+
 | Entrypoint | Managed MCP | Idle policy updates |
 | --- | --- | --- |
 | Qoder SDK | In-process handlers with Query identity | Ordinary or prepared native factory; all Queries must close |
@@ -261,8 +319,7 @@ The matrix is generated from the [regression manifest](../../../../src/aw/tests/
 Framework releases use the [native integration checks](../../../developer-guide/en/aw/native-agents.md). The recorded test baselines identify reproducible validation inputs; other releases can use the same native contracts.
 
 
-The configuration-driven QwenPaw SDK plugin selects input or first-tool
-admission from the AW file. Configured input checks wait before model dispatch;
+The configuration-driven QwenPaw SDK plugin admits at the first reply for a session observer, at input submission for input checks, or at the first tool for tool-only policies. Configured input checks wait before model dispatch;
 tool-only policies let model inference overlap AW attachment, then fix the Scope
 before native tool entry. The required resident path retains result withholding
 and native cleanup. `AfterOnlyPlugin` keeps its narrower compatibility contract.

@@ -21,7 +21,7 @@ from uuid import uuid4
 from aw_sdk._profile_eval import CallFields
 from aw_sdk._profile_patch import Seam
 from aw_sdk._profile_stream import _RequestAsyncStream, _RequestStream
-from aw_sdk._source_helpers import tool_executed, validate_identity
+from aw_sdk._source_helpers import matches_tool, tool_executed, validate_identity
 from aw_sdk._source_mutation import (
     _serialize_input_projection,
     apply_tool_result,
@@ -196,42 +196,75 @@ class Invocation:
                     )
 
         self.audit_after = "tool.after" in self.hooks and self.session._observe_after()
-        self.strict_after = self.audit_after and self.session._strict_after()
-        self.withhold_on_error = self.audit_after and any(
-            route["event"] == "tool.after"
-            and route.get("on_error") == "withhold_result"
-            for route in self.session.task.routes["hooks"]
-        )
-        if "tool.before" not in self.hooks and not self.audit_after:
+        if (
+            not {"tool.before", "permission.request"}.intersection(self.hooks)
+            and not self.audit_after
+        ):
             return
 
         self.tool_name = validate_identity(self._field("tool_name"))
+        if self.audit_after:
+            after = [
+                hook
+                for hook in self.session.task.routes["hooks"]
+                if hook["event"] == "tool.after"
+                and matches_tool(hook.get("event_tools", ["*"]), self.tool_name)
+                and matches_tool(hook.get("step_tools", ["*"]), self.tool_name)
+            ]
+            self.withhold_on_error = any(
+                hook.get("on_error") == "withhold_result" for hook in after
+            )
+            self.strict_after = self.withhold_on_error or any(
+                hook.get("replace_result") for hook in after
+            )
         mapped_id = self._field("call_id", optional=True)
         self.call_id = (
             str(uuid4()) if mapped_id is None else validate_identity(mapped_id)
         )
-        if "tool.before" in self.hooks:
+        if {"tool.before", "permission.request"}.intersection(self.hooks):
             self.fields.isolate_input(self.bindings["input"])
         if "input" in self.bindings:
             self.tool_input = self._input()
+        binding = self.bindings.get("input")
+        raw = (self.fields.read(binding, raw=True)
+               if binding and binding.get("codec") == "json_string" else None)
+
+        def verify() -> None:
+            if raw is not None and self.fields.read(binding, raw=True) != raw:
+                raise AwError("source_input_mutated")
+            if _serialize_input_projection(self._input()) != _serialize_input_projection(
+                self.tool_input
+            ):
+                raise AwError("source_input_mutated")
+            if self._field("tool_name") != self.tool_name:
+                raise AwError("source_input_mutated")
+
+        def options(event: str) -> dict:
+            if self.session.task.routes.get("events", {}).get(event, {}).get("approval_timeout_ms"):
+                return {"raw_input_json": raw, "verify_native": verify}
+            return {"raw_input_json": raw} if raw is not None else {}
+
+        if "permission.request" in self.hooks:
+            await self.session.permission_request(
+                self.tool_name, self.tool_input, call_id=self.call_id, session_id=self.session_id,
+                **options("permission.request"),
+            )
+            verify()
         if "tool.before" in self.hooks:
             _, effective, decision = await self.session.before_tool(
-                self.tool_name,
-                self.tool_input,
-                call_id=self.call_id,
-                session_id=self.session_id,
+                self.tool_name, self.tool_input, call_id=self.call_id, session_id=self.session_id,
+                **options("tool.before"),
             )
-            if _serialize_input_projection(
-                self._input()
-            ) != _serialize_input_projection(self.tool_input):
-                raise AwError("source_input_mutated")
+            verify()
             if "updated_input" in decision:
-                self.fields.write_input(self.bindings["input"], effective)
+                self.fields.write_input(self.bindings["input"], effective, decision.get("updated_input_json"))
                 if _serialize_input_projection(
                     self._input()
                 ) != _serialize_input_projection(effective):
                     raise AwError("source_input_replace_mismatch")
                 self.tool_input = effective
+            if self._field("tool_name") != self.tool_name:
+                raise AwError("source_input_mutated")
 
     async def before_stream(self) -> tuple[dict[str, Any] | None, bool, bool]:
         await self.before()
@@ -287,7 +320,18 @@ class Invocation:
                 result, snapshot_result=deepcopy, custom_extract=True
             )
         binding = self.bindings["result"]
-        projected = self.fields.read(binding, result)
+        try:
+            projected = self.fields.read(binding, result)
+        except AwError as error:
+            if (
+                not binding.get("optional")
+                or self.withhold_on_error
+                or error.code != "source_profile_field_missing"
+            ):
+                raise
+            # Keep the observation correlated with the executed call. A null
+            # projection records that this result contained no mapped field.
+            projected = None
         if (
             "stream" in self.target
             and json_encoded_bytes(projected) > self.target["stream"]["max_bytes"]
@@ -549,6 +593,9 @@ def build_wrapper(seam: Seam, source: ProfileSource) -> Callable[..., Any]:
                     return dispatch(args, kwargs)
         return dispatch(args, kwargs)
 
+    wrap_process = getattr(source, "_wrap_process", None)
+    if wrap_process is not None:
+        wrapped = functools.wraps(wrapped)(wrap_process(wrapped, shape))
     if any(
         test(fn)
         for test in (

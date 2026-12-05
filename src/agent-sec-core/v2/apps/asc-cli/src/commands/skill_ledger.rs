@@ -109,6 +109,13 @@ pub(crate) enum SkillLedgerCommand {
     },
     /// Retry publishing the selected activation.
     Activate { skill_dir: PathBuf },
+    /// List retained rollback backups; delete only explicitly named copies.
+    Backups {
+        skill_dir: PathBuf,
+        /// rollback-<64 hex digits> backup name to delete; repeatable.
+        #[arg(long = "remove")]
+        remove: Vec<String>,
+    },
     /// Unsupported compatibility command; key rotation is not available.
     RotateKeys,
 }
@@ -202,6 +209,7 @@ impl SkillLedgerCommand {
             Self::Activate { skill_dir } => {
                 json!({"command":"activate","skillDir":absolute(skill_dir)?})
             }
+            Self::Backups { skill_dir, remove } => backups_params(skill_dir, remove)?,
             Self::RotateKeys => {
                 return Err(InputError::SkillSec("key rotation is not supported".into()));
             }
@@ -290,6 +298,10 @@ fn init_params(
     Ok(
         json!({"command":"init","baseline":!no_baseline,"forceKeys":force_keys,"skillDirs":roots,"scanners":names(scanners)}),
     )
+}
+
+fn backups_params(skill_dir: &Path, remove: &[String]) -> Result<Value, InputError> {
+    Ok(json!({"command":"backups","skillDir":absolute(skill_dir)?,"remove":remove}))
 }
 
 fn names(value: Option<&str>) -> Option<Vec<String>> {

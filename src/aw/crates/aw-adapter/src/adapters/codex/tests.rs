@@ -57,6 +57,7 @@ time.sleep(30)
                 .arg(&script)
                 .arg(&fixture)
                 .arg("{}")
+                .arg("false")
                 .arg("app-server")
                 .arg(root.path().join("result.json"))
                 .current_dir(root.path())
@@ -223,6 +224,24 @@ fn launch_entrypoints_cannot_dispatch_bare_prompts_as_hidden_commands() {
 }
 
 #[test]
+fn session_end_requires_an_admitted_ephemeral_exec() {
+    for (argv, expected) in [
+        (vec!["exec", "--ephemeral"], true),
+        (vec!["exec"], false),
+        (vec!["exec", "--model", "--ephemeral"], false),
+        (vec!["exec", "--", "--ephemeral"], false),
+        (vec!["app-server"], false),
+        (vec![], false),
+    ] {
+        let args = argv.into_iter().map(Into::into).collect::<Vec<_>>();
+        let invocation = preflight::arguments(&args).unwrap();
+        assert_eq!(invocation.session_end("0.163.0"), expected);
+        assert_eq!(invocation.session_end("0.166.0"), expected);
+        assert!(!invocation.session_end("0.165.0"));
+    }
+}
+
+#[test]
 fn native_lifecycle_uses_codex_session_and_turn_identity() {
     let context = crate::NativeContext {
         cwd: "/work".into(),
@@ -236,6 +255,16 @@ fn native_lifecycle_uses_codex_session_and_turn_identity() {
             .unwrap()["session_id"],
         "session"
     );
+    native["hook_event_name"] = json!("SessionEnd");
+    assert!(super::Codex
+        .normalize(&context, "session.end", &native)
+        .is_err());
+    native["reason"] = json!("other");
+    let end = super::Codex
+        .normalize(&context, "session.end", &native)
+        .unwrap();
+    assert_eq!(end["session_id"], "session");
+    assert_eq!(end["native"]["reason"], "other");
     native["hook_event_name"] = json!("Stop");
     native["turn_id"] = json!("turn");
     native["stop_hook_active"] = json!(false);
@@ -355,4 +384,120 @@ fn gateway_requires_the_exact_local_responses_route() {
     let mut duplicate = base.to_vec();
     duplicate.extend_from_slice(&base[3..5]);
     assert!(!admitted(&duplicate));
+}
+
+#[test]
+fn cooperative_gateway_binds_only_the_reviewed_launch_and_effects() {
+    let mut caps = crate::deployment::codex_gateway_sdk();
+    validate_sdk(&caps).unwrap();
+    caps.events
+        .get_mut("tool.before")
+        .unwrap()
+        .push("replace_input".into());
+    assert!(validate_sdk(&caps).is_err());
+    let caps = crate::deployment::codex_gateway_sdk();
+    let mut doc = json!({"spec": {"agents": {"test": {"adapter": "codex"}}, "events": {},
+        "execution": {"default_event_budget_ms": 1000}}});
+    for (argv, valid) in [
+        (
+            json!([
+                "/bin/codex",
+                "app-server",
+                "-c",
+                "model_provider=\"gateway\""
+            ]),
+            true,
+        ),
+        (
+            json!([
+                "/bin/codex",
+                "app-server",
+                "--listen",
+                "tcp://localhost",
+                "-c",
+                "model_provider=\"gateway\""
+            ]),
+            false,
+        ),
+        (
+            json!(["/bin/codex", "app-server", "-c", "features.code_mode=true"]),
+            false,
+        ),
+    ] {
+        doc["spec"]["agents"]["test"]["argv"] = argv.clone();
+        let routes = crate::reload::scope_policy(&doc, "test", &[], &caps);
+        assert_eq!(routes.is_ok(), valid);
+        if valid {
+            assert_eq!(routes.unwrap()["native_argv"], argv);
+        }
+    }
+}
+
+#[test]
+fn strict_worker_result_checks_the_retained_whole_projection() {
+    let context = NativeContext {
+        target: "coding".into(),
+        instance_id: "instance".into(),
+        cwd: "/workspace".into(),
+    };
+    for (value, retained) in [
+        (json!("safe"), true),
+        (json!({"stdout":"partial"}), false),
+        (json!("a".repeat(450_000)), false),
+    ] {
+        let native = json!({"hook_event_name":"PostToolUse","cwd":"/workspace",
+            "session_id":"s","tool_use_id":"c","tool_name":"Bash","tool_input":{},"tool_response":value});
+        let (normalized, _, _) = crate::callback::normalize(
+            &Codex,
+            "codex",
+            &context,
+            "tool.after",
+            serde_json::to_vec(&native).unwrap(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            normalized["tool"].get("result_projection").is_some(),
+            retained
+        );
+        for (action, kind, should_withhold) in [
+            ("withhold_result", "provider", !retained),
+            ("withhold_result", "skipped", false),
+            ("report", "provider", false),
+        ] {
+            let reply = crate::callback::unprojected_result(
+                "codex",
+                action,
+                true,
+                retained,
+                &json!({"kind":kind}),
+            );
+            assert_eq!(reply.is_some(), should_withhold);
+        }
+    }
+}
+
+#[test]
+fn single_use_approval_requires_the_pinned_gateway_worker() {
+    let mut caps = crate::deployment::profile("codex-gateway-approvals", false)
+        .unwrap()
+        .capabilities;
+    assert!(validate_sdk(&caps).is_ok());
+    assert_eq!(
+        caps.events["permission.request"],
+        ["observe", "block", "ask"]
+    );
+    assert!(!caps.post_permission);
+    caps.version = "0.163.0".into();
+    assert!(validate_sdk(&caps).is_err());
+    for entrypoint in ["tui", "exec", "app-server"] {
+        let caps = adapter::catalog::CODEX.capabilities("0.166.0", entrypoint);
+        assert!(!caps.events.contains_key("permission.request"));
+        assert!(!caps.events["tool.before"]
+            .iter()
+            .any(|effect| effect == "ask"));
+    }
+    assert!(!crate::deployment::codex_gateway_sdk()
+        .events
+        .contains_key("permission.request"));
 }

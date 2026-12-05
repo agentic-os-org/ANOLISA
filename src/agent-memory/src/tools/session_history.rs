@@ -689,16 +689,46 @@ fn quantified_back(head: &str) -> Option<usize> {
     found
 }
 
+/// Recognize a closed parenthetical ASCII count in hand-edited or external
+/// tool lists. A closing quote after the annotation marks it as part of
+/// a tool name.
+fn parenthetical_tool_count_start(rest: &str) -> Option<usize> {
+    for (start, open) in rest.match_indices(['(', '（']) {
+        let Some(after_label) = rest[start + open.len()..].strip_prefix('共') else {
+            continue;
+        };
+        let close = if open == "(" { ')' } else { '）' };
+        let Some((count, continuation)) = after_label.split_once(close) else {
+            continue;
+        };
+        let count = count.trim_start();
+        let digit_len = count.bytes().take_while(u8::is_ascii_digit).count();
+        if digit_len > 0
+            && count[digit_len..].trim_start().starts_with('次')
+            && !continuation.trim_start().starts_with(['`', '\''])
+        {
+            return Some(start);
+        }
+    }
+    None
+}
+
 fn parse_list_from_body(body: &str, prefix: &str) -> Vec<String> {
     for line in body.lines() {
         // ASCII folding preserves byte offsets used to slice the original line;
         // Unicode lowercasing can change lengths and invalidate those offsets.
         let lower = line.to_ascii_lowercase();
         let rest = if prefix == "tools:" && line.contains("使用工具类型:") {
-            // The generated Chinese summary ends the tool list before its
-            // byte statistics; ASCII commas still separate individual tools.
-            line.split_once("使用工具类型:")
-                .map(|(_, rest)| rest.split('，').next().unwrap_or(rest))
+            // The built-in generator separates the list from byte statistics
+            // with a full-width comma.
+            line.split_once("使用工具类型:").map(|(_, rest)| {
+                let end = rest
+                    .find('，')
+                    .into_iter()
+                    .chain(parenthetical_tool_count_start(rest))
+                    .min();
+                &rest[..end.unwrap_or(rest.len())]
+            })
         } else {
             // Match the list label, not prose such as "across 5 tools".
             lower.find(prefix).map(|pos| &line[pos + prefix.len()..])
@@ -765,6 +795,39 @@ mod tests {
             ["mem_edit", "mem_read", "mem_write"],
             "{body}"
         );
+    }
+
+    #[test]
+    fn hand_edited_chinese_summary_keeps_tool_names_without_counts() {
+        for body in [
+            "使用工具类型: mem_write, mem_read（共 42 次，其中成功 40 次）",
+            "使用工具类型: `mem_write`, `mem_read` (共 42 次, 其中成功 40 次)",
+        ] {
+            assert_eq!(
+                parse_list_from_body(body, "tools:"),
+                ["mem_write", "mem_read"],
+                "{body}"
+            );
+        }
+        assert_eq!(
+            parse_list_from_body("使用工具类型: mem_read(shared), mem_write", "tools:"),
+            ["mem_read(shared)", "mem_write"],
+        );
+        assert_eq!(
+            parse_list_from_body("使用工具类型: `mem_read（共 3 次）`, mem_write", "tools:"),
+            ["mem_read（共 3 次）", "mem_write"],
+        );
+    }
+
+    #[test]
+    fn parenthetical_tool_count_requires_ascii_digits_and_a_closing_delimiter() {
+        for list in [
+            "mem_read（共 1 次",
+            "mem_read（共４２次）",
+            "mem_read（共 1 次)",
+        ] {
+            assert_eq!(parenthetical_tool_count_start(list), None, "{list}");
+        }
     }
 
     #[test]

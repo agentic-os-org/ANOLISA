@@ -21,6 +21,16 @@ export class AwError extends Error {
     this.unavailable = transport && unavailable.has(code);
   }
 }
+export function parseExactJson(text) {
+  return JSON.parse(text, (_key, value, ctx) =>
+    typeof value === "number" &&
+    ctx?.source &&
+    JSON.stringify(value) !== ctx.source
+      ? JSON.rawJSON(ctx.source)
+      : value,
+  );
+}
+
 export function sameIdentity(a, b) {
   return (
     a &&
@@ -110,7 +120,8 @@ export async function rpc(endpoint, identity, operation, timeoutMs, signal) {
       if (size === undefined || data.length < size + 4) return;
       try {
         if (data.length !== size + 4) throw new AwError("invalid_frame");
-        const response = JSON.parse(data.subarray(4).toString("utf8"));
+        const text = data.subarray(4).toString("utf8");
+        const response = JSON.parse(text);
         if (response.api_version !== SERVICE)
           throw new AwError("protocol_version");
         if (
@@ -118,8 +129,10 @@ export async function rpc(endpoint, identity, operation, timeoutMs, signal) {
           !response.identity?.config_revision
         )
           throw new AwError("invalid_response");
-        if (identity && !sameIdentity(identity, response.identity))
+        if (identity && !sameIdentity(identity, response.identity)) {
+          if (operation.method === "approval_next") throw new AwError("stale_service");
           throw new AwError("ECONNRESET", { transport: true });
+        }
         if (response.error !== null) {
           if (typeof response.error !== "string" || response.result !== null)
             throw new AwError("invalid_response");
@@ -127,6 +140,12 @@ export async function rpc(endpoint, identity, operation, timeoutMs, signal) {
         } else {
           if (!response.result || typeof response.result !== "object")
             throw new AwError("invalid_response");
+          // Older peers only include the structured replacement. Recover its
+          // tokens from the frame before exposing a JavaScript number projection.
+          if (response.result.directive?.type === "replace_input" &&
+              response.result.replacement_json === undefined) {
+            response.result.replacement_json = JSON.stringify(parseExactJson(text).result.directive.input);
+          }
           reply = { value: response };
         }
         // Each AW connection carries one reply. Let the peer retire its slot

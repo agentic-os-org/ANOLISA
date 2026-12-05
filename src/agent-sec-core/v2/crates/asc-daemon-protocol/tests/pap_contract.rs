@@ -2,12 +2,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use asc_daemon_protocol::method;
 use asc_daemon_protocol::{
-    CreatePolicyParams, CreateScopeParams, DaemonRequest, DaemonResponse, ErrorCode, ListParams,
-    ListResult, RequestId, ResourceParams, RevisionParams, UpdatePolicyParams, error_code,
+    CreatePolicyParams, DaemonRequest, DaemonResponse, ErrorCode, ListParams, ListResult,
+    RequestId, ResourceParams, RevisionParams, UpdatePolicyParams, error_code,
 };
 use asc_policy_types::binding::{BindingStatus, BindingView, PreparedBinding};
 use asc_policy_types::policy::{PolicyDetails, PreparedPolicy};
-use asc_policy_types::scope::{PreparedScope, ScopeDeletion, ScopeSelector};
+use asc_policy_types::scope::PreparedScope;
 use serde_json::{Value, json};
 
 #[test]
@@ -33,16 +33,10 @@ fn every_pap_method_has_frozen_input_and_output_types() {
             method::POLICY_TEMPLATES_UPDATE => {
                 (round_trip::<UpdatePolicyParams>(params), "PreparedPolicy")
             }
-            method::POLICY_SCOPES_CREATE => {
-                (round_trip::<CreateScopeParams>(params), "PreparedScope")
-            }
             method::POLICY_TEMPLATES_GET | method::POLICY_TEMPLATES_DELETE => {
                 (round_trip::<RevisionParams>(params), "PreparedPolicy")
             }
-            method::POLICY_SCOPES_GET | method::POLICY_SCOPES_RETRY => {
-                (round_trip::<ResourceParams>(params), "PreparedScope")
-            }
-            method::POLICY_SCOPES_DELETE => (round_trip::<ResourceParams>(params), "ScopeDeletion"),
+            method::POLICY_SCOPES_GET => (round_trip::<ResourceParams>(params), "PreparedScope"),
             method::POLICY_BINDINGS_GET => (round_trip::<ResourceParams>(params), "BindingView"),
             method::POLICY_TEMPLATES_LIST => (
                 round_trip::<ListParams>(params),
@@ -102,25 +96,6 @@ fn method_results_reuse_complete_domain_contracts() {
 }
 
 #[test]
-fn scope_owner_is_optional_at_the_wire_boundary_and_round_trips_without_authority_fields() {
-    let file = json!({"selector":{"kind":"pid","pid":4242}});
-    let decoded: CreateScopeParams = serde_json::from_value(file.clone()).unwrap();
-    assert_eq!(decoded.owner_uid, None);
-    assert_eq!(serde_json::to_value(decoded).unwrap(), file);
-    let credentials = json!({"selector":{"kind":"process","match":{"processName":"agent"}},
-        "ownerUid":1000,"policyTemplates":[{"policyId":"credential-policy","policyRevision":1}]});
-    assert_eq!(
-        round_trip::<CreateScopeParams>(credentials.clone()),
-        credentials
-    );
-    for owner in [json!(-1), json!(4_294_967_296_u64), json!("1000")] {
-        let mut invalid = credentials.clone();
-        invalid["ownerUid"] = owner;
-        assert!(serde_json::from_value::<CreateScopeParams>(invalid).is_err());
-    }
-}
-
-#[test]
 fn authored_params_reject_server_owned_or_legacy_fields() {
     let mut policy = json!({
         "policyName": "protect-important-files",
@@ -128,26 +103,6 @@ fn authored_params_reject_server_owned_or_legacy_fields() {
     });
     policy["revision"] = json!(1);
     assert!(serde_json::from_value::<CreatePolicyParams>(policy).is_err());
-
-    for selector in [
-        json!({"kind": "pid", "pid": 0}),
-        json!({"kind": "cgroup_id", "cgroupId": 0}),
-        json!({
-            "kind": "legacy_execution_domain",
-            "executionDomainId": "legacy-domain"
-        }),
-    ] {
-        assert!(
-            serde_json::from_value::<CreateScopeParams>(json!({"selector": selector})).is_err()
-        );
-    }
-
-    let invalid_outbound = CreateScopeParams {
-        selector: ScopeSelector::Pid { pid: 0 },
-        owner_uid: None,
-        policy_templates: vec![],
-    };
-    assert!(serde_json::to_value(invalid_outbound).is_err());
 }
 
 #[test]
@@ -266,9 +221,7 @@ fn complete_crud_scenario_freezes_every_registered_method_and_domain_result() {
             .keys()
             .map(String::as_str)
             .collect::<BTreeSet<_>>(),
-        ["policy_id", "request_id", "scope_id"]
-            .into_iter()
-            .collect()
+        ["policy_id", "request_id"].into_iter().collect()
     );
 
     let objects = fixture["objects"].as_object().unwrap();
@@ -281,17 +234,9 @@ fn complete_crud_scenario_freezes_every_registered_method_and_domain_result() {
             "policy_id".to_owned(),
             json!("00000000-0000-4000-8000-000000000002"),
         ),
-        (
-            "scope_id".to_owned(),
-            json!("00000000-0000-4000-8000-000000000003"),
-        ),
-        (
-            "binding_id".to_owned(),
-            json!("00000000-0000-4000-8000-000000000004"),
-        ),
     ]);
     let steps = fixture["steps"].as_array().unwrap();
-    assert_eq!(steps.len(), method::PAP_METHODS.len() - 1);
+    assert_eq!(steps.len(), method::PAP_METHODS.len() - 2);
     assert_eq!(
         steps
             .iter()
@@ -299,7 +244,7 @@ fn complete_crud_scenario_freezes_every_registered_method_and_domain_result() {
             .collect::<BTreeSet<_>>(),
         method::PAP_METHODS
             .into_iter()
-            .filter(|m| *m != method::POLICY_BINDINGS_GET)
+            .filter(|m| !matches!(*m, method::POLICY_BINDINGS_GET | method::POLICY_SCOPES_GET))
             .collect::<BTreeSet<_>>()
     );
 
@@ -393,14 +338,12 @@ fn decode_params(method_name: &str, params: &Value) {
     match method_name {
         method::POLICY_TEMPLATES_CREATE => assert_canonical_value::<CreatePolicyParams>(params),
         method::POLICY_TEMPLATES_UPDATE => assert_canonical_value::<UpdatePolicyParams>(params),
-        method::POLICY_SCOPES_CREATE => assert_canonical_value::<CreateScopeParams>(params),
         method::POLICY_TEMPLATES_GET | method::POLICY_TEMPLATES_DELETE => {
             assert_canonical_value::<RevisionParams>(params);
         }
-        method::POLICY_SCOPES_GET
-        | method::POLICY_SCOPES_DELETE
-        | method::POLICY_SCOPES_RETRY
-        | method::POLICY_BINDINGS_GET => assert_canonical_value::<ResourceParams>(params),
+        method::POLICY_SCOPES_GET | method::POLICY_BINDINGS_GET => {
+            assert_canonical_value::<ResourceParams>(params);
+        }
         method::POLICY_TEMPLATES_LIST
         | method::POLICY_SCOPES_LIST
         | method::POLICY_BINDINGS_LIST => assert_canonical_value::<ListParams>(params),
@@ -414,10 +357,9 @@ fn decode_result(method_name: &str, result: &Value) {
         | method::POLICY_TEMPLATES_UPDATE
         | method::POLICY_TEMPLATES_DELETE => assert_canonical_value::<PreparedPolicy>(result),
         method::POLICY_TEMPLATES_GET => assert_canonical_value::<PolicyDetails>(result),
-        method::POLICY_SCOPES_CREATE | method::POLICY_SCOPES_RETRY | method::POLICY_SCOPES_GET => {
+        method::POLICY_SCOPES_GET => {
             assert_canonical_value::<PreparedScope>(result);
         }
-        method::POLICY_SCOPES_DELETE => assert_canonical_value::<ScopeDeletion>(result),
         method::POLICY_BINDINGS_GET => assert_canonical_value::<BindingView>(result),
         method::POLICY_TEMPLATES_LIST => {
             assert_canonical_value::<ListResult<PreparedPolicy>>(result);
@@ -574,7 +516,7 @@ fn gateway_method_inventory_matches_dispatch_and_access() {
 fn cedar_policy_sources_round_trip_and_reject_mixed_or_duplicate_fields() {
     let input = json!({"policyName":"sandbox", "template":{
         "language":"cedar", "content":{
-            "schema":{"schemaId":"seccore.system", "revision":1},
+            "schema":{"schemaId":"seccore.system", "revision":3},
             "text":"permit(principal, action, resource);"
         }
     }});
@@ -587,7 +529,7 @@ fn cedar_policy_sources_round_trip_and_reject_mixed_or_duplicate_fields() {
     assert!(serde_json::from_value::<CreatePolicyParams>(injected).is_err());
     for raw in [
         r#"{"policyName":"p","template":{"specVersion":"0.1","specVersion":"0.1","rules":[]}}"#,
-        r#"{"policyName":"p","template":{"language":"cedar","language":"cedar","content":{"schema":{"schemaId":"seccore.system","revision":1},"text":"permit(principal,action,resource);"}}}"#,
+        r#"{"policyName":"p","template":{"language":"cedar","language":"cedar","content":{"schema":{"schemaId":"seccore.system","revision":3},"text":"permit(principal,action,resource);"}}}"#,
     ] {
         assert!(serde_json::from_str::<CreatePolicyParams>(raw).is_err());
     }
@@ -641,7 +583,7 @@ fn native_and_cedar_policies_round_trip_inside_typed_daemon_responses() {
     let mut policy = binding.policy;
     let cedar = serde_json::from_value(json!({
         "language":"cedar", "content":{
-            "schema":{"schemaId":"seccore.system", "revision":1},
+            "schema":{"schemaId":"seccore.system", "revision":3},
             "text":"permit(principal, action, resource);"
         }
     }))

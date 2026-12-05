@@ -61,7 +61,11 @@ native behavior. It does not claim that its check observes every plugin's final
 argument rewrite.
 
 An earlier `requireApproval` result can freeze parameters and discard AW's later
-replacement. This version therefore admits `observe` and `block` before effects,
+replacement. An approval plugin formats its prompt from its own event snapshot.
+Even when a rewrite runs first, the user may see the original arguments while
+the tool receives revised ones. A tool finalizer can also change arguments
+after approval. A final dispatch check needs the exact input shown by the
+approval presenter to establish that they agree. This version therefore admits `observe` and `block` before effects,
 while Tokenless PreTool uses block-and-retry. PostTool result replacement remains
 available.
 

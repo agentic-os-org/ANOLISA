@@ -329,6 +329,7 @@ impl SkillSecExecutor {
                 0,
             )),
             SkillSecCommand::Activate { .. } => Ok((service.activate(root()?, deadline)?, 0)),
+            SkillSecCommand::Backups { remove, .. } => self.backups(roots, remove, deadline),
             SkillSecCommand::Reconcile { .. } => Ok((service.reconcile(root()?, deadline)?, 0)),
             SkillSecCommand::RotateKeys {} => Err(SkillSecError::Unsupported(
                 "key rotation is not supported".into(),
@@ -338,6 +339,19 @@ impl SkillSecExecutor {
     fn list_scanners(&self) -> (Value, i64) {
         let scanners: Vec<_> = self.service.scanners().scanners().iter().map(|s| json!({"name":s.name,"type":s.invocation,"parser":s.parser,"enabled":s.enabled,"autoInvocable":s.enabled && s.invocation == "builtin","description":s.description})).collect();
         (json!({"command":"list-scanners","scanners":scanners}), 0)
+    }
+
+    fn backups(
+        &self,
+        roots: &[SkillRoot],
+        remove: &[String],
+        deadline: Instant,
+    ) -> Result<(Value, i64), SkillSecError> {
+        Ok((
+            self.service
+                .backups(required_root(roots)?, remove, deadline)?,
+            0,
+        ))
     }
 
     fn check(

@@ -15,7 +15,7 @@ Tokenless 压缩工具文本，减少后续模型上下文，也可以建议输�
 安装到独立的扩展 prefix：
 
 ```bash
-export AW_VERSION=0.2.2
+export AW_VERSION=0.2.3
 export AW_TOKENLESS_BUNDLE="aw-provider-tokenless-$AW_VERSION-linux-$(uname -m)"
 tar -xzf "$AW_TOKENLESS_BUNDLE.tar.gz"
 export AW_EXTENSION_PREFIX="$HOME/.local/lib/aw/extensions"
@@ -60,6 +60,10 @@ Shell 工具。其他运行时见
 
 由 RPM 或其他管理者安装的 Provider 也可直接在 YAML 中通过绝对 `transport.argv`
 配置。
+
+## 压缩 DeepSeek Harness 的工具结果
+
+将 [DeepSeek Harness 工具后配置](../../../../src/aw/crates/aw-service/examples/aw.deepseek-tokenless-post.yaml)复制到 AW 配置目录，填入 DSH、已安装的 Provider、Tokenless CLI 和两个状态目录的路径。使用这份配置时，原命令执行一次，下一次模型请求收到符合条件的压缩文本。可用 `aw run --config "$AW_CONFIG" --agent dsh -- "检查这个仓库"` 启动，也可以连接到启动时已加载 AW 插件的 DSH ACP 进程。描述文件、Cordis patch 和 PID 连接步骤见[原生 ACP 接入](../../../developer-guide/zh/aw/agents/deepseek-harness.md#连接原生-acp-进程)。
 
 ## 运行时会发生什么
 

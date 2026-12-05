@@ -25,6 +25,9 @@ pub struct IntentProposeParams {
     pub task: String,
     /// Candidate TTL, 1..=1800 seconds.
     pub ttl: u32,
+    /// Optional agent category to embed in the generated policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_type: Option<String>,
 }
 
 /// Direct Cedar candidate result; passing validation means neither task completeness nor an

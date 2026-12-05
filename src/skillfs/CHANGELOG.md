@@ -9,6 +9,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-04
+
+### Upgrading from 0.5.9
+
+1. Before replacing the binary, run `skillfs stop MOUNT` with 0.5.9 for
+   each managed mount. Version 0.6.0 refuses to unmount instances whose
+   ownership it cannot verify. If already upgraded, follow the
+   [managed mount cleanup steps](../../docs/user-guide/en/skillfs/index.md#managed-mount).
+2. If you use file-based activation, preserve the current record in a regular
+   `.skill-meta/activation.json` file under a real `.skill-meta` directory.
+   Update the writer to keep both paths free of symlinks. A linked record
+   can hide the Skill on reload. After remounting, read each affected Skill
+   through the mount and verify the expected snapshot.
+
+### Added
+
+- On Linux, run `skillfs explain --mountpoint MOUNT --skill NAME` to see
+  which source the running worker selected and whether the default view
+  lists the Skill. This supports managed, read-only multi-source mounts.
+  Use `--format json` for scripts.
+
+### Changed
+
+- Speed up uncached OS command adaptation by scanning only candidate rules.
+- Verify worker options and mount ownership before reusing a managed mount.
+  If a mount is busy, close open files, leave the mounted directory and
+  retry `skillfs stop`.
+
+### Fixed
+
+- Resolve mountpoint links before checking for source overlap. Keep mounted
+  links within their subtree and reject linked activation targets. Resolve
+  activated snapshots relative to the daemon root.
+- Refuse symlinks for audit and activation logs. Process logs fall back to
+  stderr and operations logging skips linked destinations.
+- Honor open write handles when truncating files after a mode change. Support
+  `chmod` on long backing paths and omit invalid UTF-8 names and unreachable
+  Hermes entries from listings.
+- Report unreadable directories in `validate`, enforce the size limit during
+  reads and preserve retry delays when new staging events arrive.
+- Keep Markdown examples out of parameter and return fields. Resume command
+  adaptation after fenced examples, preserve Python-specific venv options
+  and handle bare inline installs in Yarn environments.
+- Recognize escaped distribution IDs and non-UTF-8 environment values.
+  Reject conflicting OS rules even when one leaves the command unchanged.
+- Exclude paths such as `soft-skills/` from Skill usage counts and reject boolean timestamps
+  in session logs.
+
 ## [0.5.9] - 2026-11-26
 
 ### Added

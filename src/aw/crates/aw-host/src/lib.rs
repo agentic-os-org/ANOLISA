@@ -366,6 +366,7 @@ impl Host {
             event_id: event_id.map(str::to_owned),
             step_id: step_id.map(str::to_owned),
             elapsed: Duration::ZERO,
+            provider_execution_failed: false,
             process: None,
         })
     }
@@ -407,6 +408,7 @@ impl PreparedProviders {
                     event_id: None,
                     step_id: None,
                     elapsed: Duration::ZERO,
+                    provider_execution_failed: false,
                     process: None,
                 };
                 let request_id = record.request_id.clone();

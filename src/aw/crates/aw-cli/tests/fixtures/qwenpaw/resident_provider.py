@@ -11,7 +11,7 @@ reply = {"api_version": "aw-provider/v1alpha1", "request_id": request["request_i
 if request["method"] == "describe":
     reply["operations"] = [
         {"name": "check", "events": ["input.submit", "tool.before"], "effects": ["observe", "block"]},
-        {"name": "record", "events": ["tool.after"], "effects": ["observe"]},
+        {"name": "record", "events": ["session.start", "tool.after"], "effects": ["observe"]},
     ]
 elif request["method"] == "invoke":
     event = request["event"]

@@ -246,7 +246,15 @@ Every wrapper Query requires an explicit `canUseTool` callback and `default` or
 modes. Every Bash Hook also checks the Worker-reported mode before acquisition.
 PreTool retains the logical command through native rule evaluation; only an
 explicit callback allowance publishes the wrapper through the SDK permission
-result. Application Hooks cannot rewrite the approved input.
+result. Application Hooks cannot rewrite the approved input. If the permission
+callback changes its input or returns a different
+`updatedInput`, AW denies that Bash call and releases its unused ticket.
+
+SDK 1.0.56 / Worker 1.1.78 passes parsed JavaScript numbers to both
+`PreToolUse` and `canUseTool`. For example, a numeric field containing
+`9007199254740993` in the model stream reaches both callbacks as
+`9007199254740992`. The public callbacks alone cannot attest the original
+numeric tokens for an AW single-use approval.
 
 The factory receives frozen `{invocationId, nativeToolUseId, sessionId,
 policyRevision, toolName, input}` and `{signal}`. Its lease accepts exactly the
@@ -269,6 +277,73 @@ ticket. Native rejection before publication releases the unused ticket without
 calling `settle`. If settlement or cleanup fails, retain ownership, diagnose the
 failure and restart the fenced worker. Ordering invariants are in the
 [execution design](../../../../../src/aw/docs/design/en/adapters/private-execution.md#native-bash-consumers).
+
+## Single-use Bash approvals
+
+`createQoderBashBridge` opens a fresh direct foreground Bash Query against the
+global SDK 1.0.56 and Worker 1.1.78. The factory verifies both JavaScript
+artifacts before use. Configure the target as `qoder-sdk`; use
+`qoder-bash-approvals` when generating an offline descriptor. The AW Service
+and the host's `onApprovalRequested(request, signal)` handler are required.
+Use the absolute config path, Query working directory, prompt, message consumer
+and application-owned native authorizer in this example.
+
+```javascript
+import { createQoderBashBridge } from "@anolisa/aw-sdk-qoder";
+
+const bridge = await createQoderBashBridge({
+  configFile, target: "app", cwd, onApprovalRequested,
+});
+try {
+  const query = await bridge.query({ prompt, options: {
+    auth: { type: "accessToken", accessToken: { envVar: "QODER_PERSONAL_ACCESS_TOKEN" } },
+    canUseTool: authorizeNativeBash,
+  } });
+  for await (const message of query) consume(message);
+} finally {
+  await bridge.close();
+}
+```
+
+A native `canUseTool` request uses the enabled `permission.request` route.
+A Provider asking at `tool.before` uses that event's separate decision budget.
+Both reach the same presenter, which displays `request.toolCall.rawInputJson`
+and the effective directory and returns `allow_once`, `reject_once` or
+`cancelled`. Withdraw the prompt when the supplied signal aborts. The bridge
+also accepts the Query's `abortController`. Each Query owns its AW Task and admits only its first Bash call. Start a new
+Query for another shell call. After a command changes directory, the Worker
+can retain that directory while its next Hook still reports the original cwd.
+The bridge checks Hook availability before submitting the prompt and verifies
+the directory identity across approval waits. It rejects `dir_path`, PTY and
+explicit background calls. If a timeout moves Bash into the background, the
+bridge requests `stopTask` and waits for its acknowledgment before closing
+the Query and releasing its Task, including when iteration ends early. A failed
+stop makes Query and bridge closure fail. The host retains the Scope until
+the application exits. Check for surviving Bash work before restarting it.
+
+A terminal Provider rewrite may change the command. AW holds it while the
+Worker checks the original command and publishes it in the permission response
+after native authorization. A matching native deny rule ends the call.
+The application can supply `canUseTool` for its existing native veto. If
+`permission.request` is enabled for Bash, the Worker permission callback
+also runs that AW route. With only a `tool.before` policy, provide the native
+authorizer for launcher handoff. An uncovered native permission request is
+denied when it has no authorizer. Pass applicable native rules using
+`permissionRules: { allow, deny, ask }`, or `allowedTools` and `disallowedTools`.
+
+Only this direct entrypoint offers `post_permission`. It selects Bash, default
+native permission mode and empty settings sources. Daemon, warmed Query,
+application Hooks, background requests and transport overrides have separate
+contracts. The presenter sees the exact model JSON only after its arguments
+match the Worker control input. Numeric tokens must represent the same finite
+binary64 value, including exact fractions such as `1000.5`. The Worker rounds
+`9007199254740993` and `1234.5678901234567890123`; those calls end before
+presentation or shell execution. Digits inside a command string retain their
+original text.
+The bridge uses the SDK’s `checkNativeApprovalInput(raw, input, true)` to
+compare the original JSON to native arguments and admit exactly represented
+large integers. It sends the held numeric values for the Service’s exact
+comparison. The default two-argument SDK check requires safe integers.
 
 ## Final tool-result gate
 

@@ -240,7 +240,8 @@ with tempfile.TemporaryDirectory(prefix='asc-permission-hook-') as root:
     extra_file = root / 'readable'
     extra_file.touch()
     preset.write_text('permit(principal, action == SecCore::Action::"file.read", resource) '
-        'when { resource.path == %s };' % json.dumps(str(extra_file)))
+        'when { resource.path == %s };\n' % json.dumps(str(extra_file)) +
+        'permit(principal, action == SecCore::Action::"network.use", resource);')
     for index, policy in enumerate([read, read + write, json.dumps(original_json), create, '', '']):
         source.write_text(policy)
         thread = threading.Thread(target=receive)
@@ -260,6 +261,11 @@ with tempfile.TemporaryDirectory(prefix='asc-permission-hook-') as root:
     assert all(r in extended['filesystem']['rules'] for r in base['filesystem']['rules'])
     assert not any(r['path'] == str(extra_file) for r in base['filesystem']['rules'])
     assert any(r['path'] == str(extra_file) and r['rights'] == ['read'] for r in extended['filesystem']['rules'])
+    assert base['network']['mode'] == 'off' and extended['network']['mode'] == 'full'
+    resolver = str(pathlib.Path('/etc/resolv.conf').resolve(strict=True))
+    assert not any(r['path'] == resolver for r in base['filesystem']['rules'])
+    assert any(r['path'] == resolver and r['effect'] == 'allow' and r['rights'] == ['read']
+               for r in extended['filesystem']['rules']), extended
     creation = received[3]['params']['context']['requested_permissions']['filesystem']['rules']
     assert any(rule['path'] == str(root) and rule['effect'] == 'allow' and 'write' in rule['rights'] for rule in creation), creation
     assert all(rule['path'] != str(output) for rule in creation) and not output.exists(), creation
@@ -308,7 +314,7 @@ with tempfile.TemporaryDirectory(prefix='asc-cedar-real-') as root:
     def run(policy, command, envelope=False):
         if envelope:
             policy = json.dumps({'language':'cedar','content':{
-                'schema':{'schemaId':'seccore.system','revision':1},'text':policy}})
+                'schema':{'schemaId':'seccore.system','revision':3},'text':policy}})
         source.write_text(policy)
         return subprocess.run([str(cli), '--socket', str(root / 'absent.sock'),
             'sandbox', 'run', '--permissions', str(source), '--'] + command,

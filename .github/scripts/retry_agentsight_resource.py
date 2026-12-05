@@ -12,6 +12,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 JOB_NAME = "Test agentsight resources"
+# Runs started before the workflow split retain the original job name.
+RESOURCE_JOB_NAMES = {JOB_NAME, f"AgentSight / {JOB_NAME}"}
 BACKOFF_SECONDS = (60, 300, 900)
 RUN_ID_PATTERN = re.compile(r"[1-9][0-9]*")
 JsonObject = dict[str, Any]
@@ -103,7 +105,7 @@ class ResourceRetry:
             f"/actions/runs/{self.run_id}/attempts/{run['run_attempt']}/jobs?per_page=100"
         )["jobs"]
         job = next(
-            (candidate for candidate in jobs if candidate["name"] == JOB_NAME), None
+            (candidate for candidate in jobs if candidate["name"] in RESOURCE_JOB_NAMES), None
         )
         head_repository = (run.get("head_repository") or {}).get(
             "full_name", self.client.repository
@@ -190,7 +192,7 @@ class ResourceRetry:
         checks = self.client.get(f"/commits/{head_sha}/check-runs?per_page=100")[
             "check_runs"
         ]
-        candidates = [check for check in checks if check["name"] == JOB_NAME]
+        candidates = [check for check in checks if check["name"] in RESOURCE_JOB_NAMES]
         return max(candidates, key=lambda check: check["id"]) if candidates else None
 
     def _preemption_summary(self, job: JsonObject) -> str:

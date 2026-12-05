@@ -24,8 +24,8 @@ use tokenless_stats::{
 };
 use tokenless_stats::{
     ensure_state_dir, format_compare, format_compare_json, format_diff_report, format_list,
-    format_show, format_summary, record_report, resolve_data_dir, session_report, tool_use_report,
-    validate_database_path,
+    format_show, format_summary_window, record_report, resolve_data_dir, session_report,
+    tool_use_report, validate_database_path,
 };
 
 #[derive(Parser)]
@@ -316,7 +316,10 @@ enum StatsCommands {
         /// Disable ANSI colors even when stdout is a terminal
         #[arg(long)]
         no_color: bool,
-        /// Output machine-readable JSON with structured diff hunks
+        /// Output machine-readable JSON for the selected report
+        ///
+        /// Session overviews omit the `diff` object. Record and tool-use reports can
+        /// include hunks when source content is available.
         #[arg(long)]
         json: bool,
     },
@@ -742,9 +745,8 @@ fn open_stash_store_or_err_with(
         .map(|s| Arc::new(s) as Arc<dyn StashStore>)
 }
 
-/// Open a stash store, failing open to `None` on any error. Compression
-/// proceeds without stash (lossy truncation) when no valid data directory is
-/// available, the parent cannot be created, or the database cannot be opened.
+/// Open the stash store or warn and return `None` so the caller can
+/// fall back to lossless output.
 fn open_stash_store_with(
     paths: &DatabasePathResolver,
     override_path: Option<&str>,
@@ -941,26 +943,35 @@ fn run_command(command: Commands) -> Result<(), (String, i32)> {
             let config = TokenlessConfig::load();
             let database_paths = DatabasePathResolver::default();
             let compression_on = config.is_compression_enabled();
-            let stash = if no_stash || !compression_on {
-                None
-            } else {
-                open_stash_store_with(&database_paths, stash_db.as_deref())
-            };
+            let expect_stash = compression_on && !no_stash;
+            let stash = expect_stash
+                .then(|| open_stash_store_with(&database_paths, stash_db.as_deref()))
+                .flatten();
             let mut compressor = SchemaCompressor::new();
             if let Some(ref store) = stash {
                 compressor = compressor.with_stash_store(store.clone());
             }
 
-            let after_compact = if batch || value.is_array() {
-                let arr = value
-                    .as_array()
-                    .ok_or_else(|| ("Expected a JSON array for --batch mode".to_string(), 1))?;
-                let results: Vec<serde_json::Value> =
-                    arr.iter().map(|item| compressor.compress(item)).collect();
-                serde_json::to_string(&results).unwrap_or_default()
+            if batch && !value.is_array() {
+                return Err(("Expected a JSON array for --batch mode".to_string(), 1));
+            }
+            let after_compact = if expect_stash && stash.is_none() {
+                compact_schema_json(&input)
             } else {
-                let result = compressor.compress(&value);
-                serde_json::to_string(&result).unwrap_or_default()
+                let result = match &value {
+                    serde_json::Value::Array(items) => serde_json::Value::Array(
+                        items.iter().map(|item| compressor.compress(item)).collect(),
+                    ),
+                    _ => compressor.compress(&value),
+                };
+                if expect_stash && compressor.stash_errors() > 0 {
+                    // The batch leaves stdout together. Discard every tentative
+                    // schema and remove the stash keys this invocation owns.
+                    compressor.rollback_stash_writes();
+                    compact_schema_json(&input)
+                } else {
+                    serde_json::to_string(&result).unwrap_or_default()
+                }
             };
 
             let before_tokens = estimate_tokens(&input);
@@ -983,7 +994,7 @@ fn run_command(command: Commands) -> Result<(), (String, i32)> {
             let stash_size = stash.as_ref().map(|s| s.len());
             if matches!(stash_errors, Some(e) if e > 0) {
                 warn_soft(&format!(
-                    "[tokenless] stash: {} stash operation(s) failed; truncated entries are not retrievable (check stash db health)",
+                    "[tokenless] stash: {} stash operation(s) failed (check stash db health)",
                     stash_errors.expect("checked Some above")
                 ));
             }
@@ -1057,10 +1068,7 @@ fn run_command(command: Commands) -> Result<(), (String, i32)> {
                     array_tail_preserve,
                     max_depth,
                     stash_enabled: !no_stash,
-                    // Preserve the existing CLI contract: stash failure is
-                    // visible but does not block lossy compression. Embedded
-                    // frontends can require reversible output instead.
-                    require_reversible: false,
+                    require_reversible: !no_stash,
                 },
                 compression_on,
                 stash.as_ref(),
@@ -1080,11 +1088,11 @@ fn run_command(command: Commands) -> Result<(), (String, i32)> {
             // Surface persistent stash backend failures (disk full, locked DB,
             // I/O, rollback delete) so they aren't invisible. `stash_errors`
             // counts both compress-time stash writes and no-savings rollback
-            // deletes; a non-zero count means the stash path is broken and
-            // retrievals will miss.
+            // deletes. Keep the diagnostic when reversibility rejects the
+            // truncated candidate.
             if matches!(result.stash_errors, Some(errors) if errors > 0) {
                 warn_soft(&format!(
-                    "[tokenless] stash: {} stash operation(s) failed; truncated entries are not retrievable (check stash db health)",
+                    "[tokenless] stash: {} stash operation(s) failed (check stash db health)",
                     result.stash_errors.expect("checked Some above")
                 ));
             }
@@ -1195,24 +1203,19 @@ fn run_command(command: Commands) -> Result<(), (String, i32)> {
                         }
                         return Ok(());
                     }
-                    let records = recorder
-                        .all_records(limit)
+                    let window = recorder
+                        .summary_window(limit)
                         .map_err(|e| (format!("Failed to query records: {e}"), 1))?;
-                    let retrieve = recorder
-                        .retrieve_totals()
+                    window
+                        .retrieve_totals
+                        .as_ref()
                         .map_err(|e| (format!("Failed to query retrieve events: {e}"), 1))?;
                     if json {
-                        write_stdout(&tokenless_stats::format_summary_json(
-                            &records,
-                            None,
-                            Some(&retrieve),
-                        ))?;
+                        write_stdout(&tokenless_stats::format_summary_window_json(&window))?;
                     } else {
-                        write_stdout(&format_summary(
-                            &records,
+                        write_stdout(&format_summary_window(
+                            &window,
                             Some("Tokenless Statistics Summary"),
-                            None,
-                            Some(&retrieve),
                         ))?;
                     }
                 }
@@ -1566,6 +1569,31 @@ fn run_command(command: Commands) -> Result<(), (String, i32)> {
     }
 
     Ok(())
+}
+
+/// Strip formatting whitespace from an already validated schema without
+/// reserializing its strings or rounding number literals.
+fn compact_schema_json(input: &str) -> String {
+    let mut compact = String::with_capacity(input.len());
+    let mut in_string = false;
+    let mut escaped = false;
+    for character in input.chars() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if character == '\\' {
+                escaped = true;
+            } else if character == '"' {
+                in_string = false;
+            }
+        } else if character == '"' {
+            in_string = true;
+        } else if matches!(character, ' ' | '\t' | '\r' | '\n') {
+            continue;
+        }
+        compact.push(character);
+    }
+    compact
 }
 
 /// Text recorded as the statistics "after" side for one compression result.

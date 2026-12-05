@@ -6,9 +6,11 @@ use std::sync::Arc;
 use asc_credential_store::ScopeId;
 use asc_gateway_plan::{GatewayBindingPlan, Plan};
 use asc_pap::{PapError, ScopeExecution};
+use asc_policy_repository::BindingStateSnapshot;
 use asc_policy_target_contracts::TargetDeploymentClient;
 use asc_policy_types::binding::{BindingStatus, PreparedBinding};
 use asc_policy_types::identifiers::ResourceId;
+use asc_policy_types::policy::DeploymentBackend;
 use asc_policy_types::scope::{PreparedScope, ScopeStatus};
 use asc_policy_types::target::{
     DeploymentReport, Failure, FailureKind, Observation, PreparedApply, Presence,
@@ -38,25 +40,97 @@ struct AttachmentPlan {
     cgroups: BTreeSet<String>,
     pins: Vec<ProcessIdentity>,
     unowned: BTreeSet<u32>,
-    existing: Vec<(PreparedBinding, Attachment)>,
+    existing: Vec<SharedAttachment>,
+}
+
+struct SharedAttachment {
+    binding: PreparedBinding,
+    attachment: Attachment,
+    // Call-local ownership evidence must never restore a sibling's withdrawn route.
+    ownership_pins: Option<Vec<ProcessIdentity>>,
+}
+
+/// Evidence required before separately verifying the pinned process and cgroup members.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AttachmentUse {
+    /// Install a route for an eligible Binding under the current publication.
+    Route,
+    /// Reuse a cgroup whose exact Gateway target was confirmed in an earlier revision.
+    OwnCgroup,
 }
 
 impl GatewayService {
-    pub(crate) fn binding_matches(
-        binding: &PreparedBinding,
+    pub(crate) fn attachment_eligible(
+        snapshot: &BindingStateSnapshot,
         scope: &PreparedScope,
         attachment: &Attachment,
-    ) -> bool {
-        binding.scope.scope_id == scope.scope_id
+        purpose: AttachmentUse,
+    ) -> Result<bool, GatewayError> {
+        let binding = &snapshot.binding.spec;
+        let status = &snapshot.binding.status;
+        // A previous confirmation can prove ownership while a revised Binding is waiting.
+        // It cannot establish that this revision has deployed a Gateway route.
+        let historical = purpose == AttachmentUse::OwnCgroup
+            && scope.automatic_backend() == Some(DeploymentBackend::Gateway)
+            && binding
+                .policy
+                .deployment
+                .as_ref()
+                .is_some_and(|d| d.backend == DeploymentBackend::Gateway)
+            && match status.phase {
+                BindingStatus::PendingApply => true,
+                BindingStatus::ApplyFailed => {
+                    status.error.as_ref().is_some_and(Failure::is_recoverable)
+                }
+                _ => false,
+            };
+        let follows_projection =
+            matches!(status.phase, BindingStatus::Applying | BindingStatus::Ready)
+                && scope.automatic_backend().is_some()
+                && binding.policy.deployment.is_some();
+        let matches_scope = binding.scope.scope_id == scope.scope_id
             && binding.scope.selector == scope.selector
             && binding.scope.process == attachment.process
             && scope.policy_snapshots.iter().any(|policy| {
                 policy.uses_credentials()
                     && (*policy == binding.policy
-                        || (scope.automatic_backend().is_some()
-                            && binding.policy.deployment.is_some()
-                            && policy.policy_id == binding.policy.policy_id))
-            })
+                        || (policy.policy_id == binding.policy.policy_id
+                            && (follows_projection
+                                || (historical && policy.revision > binding.policy.revision))))
+            });
+        if !matches_scope {
+            return Ok(false);
+        }
+        match status.phase {
+            BindingStatus::Applying | BindingStatus::Ready => Ok(true),
+            BindingStatus::PendingApply | BindingStatus::ApplyFailed => {
+                // A sibling can fail after Gateway has confirmed this revision's target.
+                Self::confirmed_attachment(snapshot, historical)
+            }
+            BindingStatus::PendingDelete
+            | BindingStatus::Deleting
+            | BindingStatus::DeleteFailed
+            | BindingStatus::Deleted => Ok(false),
+        }
+    }
+    fn confirmed_attachment(
+        snapshot: &BindingStateSnapshot,
+        historical: bool,
+    ) -> Result<bool, GatewayError> {
+        let binding = &snapshot.binding.spec;
+        let target = target_of(&cleanup_of(binding)?)?;
+        let Some(deployment) = snapshot
+            .deployments
+            .iter()
+            .find(|d| d.target == target && d.revision <= binding.binding_revision)
+        else {
+            return Ok(false);
+        };
+        Ok(match deployment.presence {
+            Presence::Present => deployment.revision == binding.binding_revision || historical,
+            Presence::Unknown => historical && deployment.last_confirmed == Some(Presence::Present),
+            Presence::Absent => false,
+        })
     }
     fn admitted_binding(
         &self,
@@ -187,15 +261,12 @@ impl GatewayService {
             if !attachment.cgroups().any(|path| path == cgroup) {
                 continue;
             }
-            let view = match self.repository.get_binding(binding_id) {
-                Ok(view) => view,
+            let snapshot = match self.repository.get_binding_snapshot(binding_id) {
+                Ok(snapshot) => snapshot,
                 Err(PapError::NotFound) => continue,
                 Err(error) => return Err(error.into()),
             };
-            if !matches!(
-                view.status.phase,
-                BindingStatus::Applying | BindingStatus::Ready
-            ) || !Self::binding_matches(&view.spec, &scope, attachment)
+            if !Self::attachment_eligible(&snapshot, &scope, attachment, AttachmentUse::OwnCgroup)?
             {
                 // A stale reference cannot veto another live canonical owner's group.
                 continue;
@@ -291,6 +362,17 @@ impl GatewayService {
         let root = pins
             .first()
             .ok_or_else(|| GatewayError::internal("empty execution pin"))?;
+        self.verify_root_process(inner, scope_id, root, attachment, uid)?;
+        Ok((scope_id, pins))
+    }
+    fn verify_root_process(
+        &self,
+        inner: &Inner,
+        scope_id: &ScopeId,
+        root: &ProcessIdentity,
+        attachment: &Attachment,
+        uid: u32,
+    ) -> Result<(), GatewayError> {
         self.verify_instance(root, &attachment.process)?;
         if self.host.process_cgroup(root.pid)? != format!("/{}", attachment.cgroup) {
             return Err(GatewayError::new(
@@ -298,8 +380,7 @@ impl GatewayService {
                 "Binding root left its exact cgroup",
             ));
         }
-        self.verify_owned_attachment(&inner.state, scope_id, root, uid)?;
-        Ok((scope_id, pins))
+        self.verify_owned_attachment(&inner.state, scope_id, root, uid)
     }
     /// Validates every non-root pin, descendant and member of the Binding's cgroups.
     fn verify_members(
@@ -395,41 +476,20 @@ impl GatewayService {
                 if observed.is_some_and(|(_, selected)| !selected.contains(&attachment.process)) {
                     continue;
                 }
-                let view = match self.repository.get_binding(binding_id) {
-                    Ok(view) => view,
+                let snapshot = match self.repository.get_binding_snapshot(binding_id) {
+                    Ok(snapshot) => snapshot,
                     Err(PapError::NotFound) => continue,
                     Err(error) => return Err(error.into()),
                 };
-                if !matches!(
-                    view.status.phase,
-                    BindingStatus::Applying | BindingStatus::Ready
-                ) || !Self::binding_matches(&view.spec, &scope, attachment)
-                {
+                if !Self::attachment_eligible(
+                    &snapshot,
+                    &scope,
+                    attachment,
+                    AttachmentUse::OwnCgroup,
+                )? {
                     continue;
                 }
-                let recovered: Result<Vec<ProcessIdentity>, GatewayError> = (|| {
-                    let pins = self.host.process_tree(attachment.process.pid)?;
-                    let root = pins
-                        .first()
-                        .ok_or_else(|| GatewayError::internal("empty process snapshot"))?;
-                    self.verify_instance(root, &attachment.process)?;
-                    if self.host.process_cgroup(root.pid)? != format!("/{}", attachment.cgroup) {
-                        return Err(GatewayError::new(
-                            GatewayErrorKind::Conflict,
-                            "Binding root left its exact cgroup",
-                        ));
-                    }
-                    for process in &pins {
-                        self.verify_tree_member(&inner.state, id, process, root, domain.uid)?;
-                    }
-                    for path in attachment.cgroups() {
-                        for process in self.host.scope_processes(path)? {
-                            self.verify_live_member(&inner.state, id, &process, root, domain.uid)?;
-                        }
-                    }
-                    self.verify_instance(root, &attachment.process)?;
-                    Ok(pins)
-                })();
+                let recovered = self.recover_pins(inner, id, attachment, domain.uid);
                 let pins = match recovered {
                     Ok(pins) => pins,
                     Err(error)
@@ -454,6 +514,32 @@ impl GatewayService {
             }
         }
         Ok(())
+    }
+    fn recover_pins(
+        &self,
+        inner: &Inner,
+        id: &ScopeId,
+        attachment: &Attachment,
+        uid: u32,
+    ) -> Result<Vec<ProcessIdentity>, GatewayError> {
+        let pins = self.host.process_tree(attachment.process.pid)?;
+        self.verify_recovered_pins(inner, id, attachment, uid, &pins)?;
+        Ok(pins)
+    }
+    fn verify_recovered_pins(
+        &self,
+        inner: &Inner,
+        id: &ScopeId,
+        attachment: &Attachment,
+        uid: u32,
+        pins: &[ProcessIdentity],
+    ) -> Result<(), GatewayError> {
+        let root = pins
+            .first()
+            .ok_or_else(|| GatewayError::internal("empty process snapshot"))?;
+        self.verify_root_process(inner, id, root, attachment, uid)?;
+        self.verify_members(inner, id, pins, attachment, uid)?;
+        self.verify_instance(root, &attachment.process)
     }
     fn deploy(&self, prepared: &PreparedApply) -> Result<(), GatewayError> {
         let plan = decode_binding_plan(&prepared.format, &prepared.content)?;
@@ -509,7 +595,7 @@ impl GatewayService {
         };
         match rerouted {
             Ok(()) => error,
-            Err(route_error) => self.fail_closed(route_error),
+            Err(route_error) => self.fail_closed(inner, route_error),
         }
     }
     fn gather_attachment(
@@ -648,19 +734,22 @@ impl GatewayService {
             if binding_id != &binding.binding_id
                 && old.cgroups().any(|path| plan.cgroups.contains(path))
             {
-                let view = self.repository.get_binding(binding_id)?;
-                if !matches!(
-                    view.status.phase,
-                    BindingStatus::Applying | BindingStatus::Ready
-                ) || !Self::binding_matches(&view.spec, scope, old)
+                let snapshot = self.repository.get_binding_snapshot(binding_id)?;
+                Self::check_shared_attachment(&snapshot, scope, old, None)?;
+                let ownership_pins = if !inner.pins.contains_key(binding_id)
+                    && scope.automatic_backend() == Some(DeploymentBackend::Gateway)
+                    && Self::confirmed_attachment(&snapshot, true)?
                 {
-                    return Err(GatewayError::new(
-                        GatewayErrorKind::Conflict,
-                        "overlapping Binding is not canonical or executable",
-                    ));
-                }
-                self.verify_pinned(inner, binding_id, old, plan.uid)?;
-                plan.existing.push((view.spec, old.clone()));
+                    Some(self.recover_pins(inner, &plan.scope_id, old, plan.uid)?)
+                } else {
+                    self.verify_pinned(inner, binding_id, old, plan.uid)?;
+                    None
+                };
+                plan.existing.push(SharedAttachment {
+                    binding: snapshot.binding.spec,
+                    attachment: old.clone(),
+                    ownership_pins,
+                });
             }
         }
         for path in &plan.cgroups {
@@ -672,6 +761,77 @@ impl GatewayService {
         }
         Ok(())
     }
+    fn check_shared_attachment(
+        snapshot: &BindingStateSnapshot,
+        scope: &PreparedScope,
+        attachment: &Attachment,
+        previous: Option<&PreparedBinding>,
+    ) -> Result<(), GatewayError> {
+        let spec = &snapshot.binding.spec;
+        let conflict = || {
+            GatewayError::new(
+                GatewayErrorKind::Conflict,
+                "overlapping Binding is not canonical or executable",
+            )
+        };
+        if spec.scope.scope_id != scope.scope_id
+            || spec.scope.selector != scope.selector
+            || spec.scope.process != attachment.process
+        {
+            return Err(conflict());
+        }
+        let automatic = scope.automatic_backend().is_some() && spec.policy.deployment.is_some();
+        let desired = scope
+            .policy_snapshots
+            .iter()
+            .find(|p| p.policy_id == spec.policy.policy_id);
+        if let Some(old) = previous
+            && old != spec
+        {
+            if automatic
+                && old.binding_id == spec.binding_id
+                && old.scope == spec.scope
+                && old.policy.policy_id == spec.policy.policy_id
+                && old.binding_revision < spec.binding_revision
+                && desired == Some(&spec.policy)
+            {
+                return Err(GatewayError::unavailable(
+                    "overlapping Binding revision advanced",
+                ));
+            }
+            return Err(conflict());
+        }
+        if Self::attachment_eligible(snapshot, scope, attachment, AttachmentUse::OwnCgroup)? {
+            return Ok(());
+        }
+        let status = &snapshot.binding.status;
+        // An existing attachment still owns its cgroup while a revised source applies
+        // or a withdrawn source awaits discovery and detach.
+        let retry = match status.phase {
+            BindingStatus::PendingDelete | BindingStatus::Deleting => true,
+            BindingStatus::DeleteFailed => {
+                status.error.as_ref().is_some_and(Failure::is_recoverable)
+            }
+            _ if automatic
+                && desired.is_none_or(|policy| policy.revision > spec.policy.revision) =>
+            {
+                true
+            }
+            BindingStatus::PendingApply | BindingStatus::ApplyFailed
+                if automatic && desired == Some(&spec.policy) =>
+            {
+                status.phase == BindingStatus::PendingApply
+                    || status.error.as_ref().is_some_and(Failure::is_recoverable)
+            }
+            _ => false,
+        };
+        if retry {
+            return Err(GatewayError::unavailable(
+                "overlapping Binding is awaiting reconciliation",
+            ));
+        }
+        Err(conflict())
+    }
     fn validate_attachment_plan(
         &self,
         inner: &Inner,
@@ -681,26 +841,17 @@ impl GatewayService {
         root: &ProcessIdentity,
     ) -> Result<(), GatewayError> {
         self.admitted_binding(binding)?;
-        for (spec, old) in &plan.existing {
-            let view = self.repository.get_binding(&spec.binding_id)?;
-            if view.spec != *spec
-                || !matches!(
-                    view.status.phase,
-                    BindingStatus::Applying | BindingStatus::Ready
-                )
-                || !Self::binding_matches(&view.spec, scope, old)
-            {
-                return Err(GatewayError::new(
-                    GatewayErrorKind::Conflict,
-                    "overlapping Binding changed during deployment",
-                ));
-            }
+        for shared in &plan.existing {
+            let spec = &shared.binding;
+            let snapshot = self.repository.get_binding_snapshot(&spec.binding_id)?;
+            Self::check_shared_attachment(&snapshot, scope, &shared.attachment, Some(spec))?;
             let root = inner
                 .pins
                 .get(&spec.binding_id)
+                .or(shared.ownership_pins.as_ref())
                 .and_then(|pins| pins.first())
                 .ok_or_else(|| GatewayError::unavailable("Binding has no live execution pin"))?;
-            self.verify_instance(root, &old.process)?;
+            self.verify_instance(root, &shared.attachment.process)?;
         }
         self.verify_instance(root, &plan.attachment.process)?;
         self.canonical(scope)
@@ -722,7 +873,7 @@ impl GatewayService {
         inner
             .state
             .save(&self.config.state_dir)
-            .map_err(|error| self.fail_closed(error))
+            .map_err(|error| self.fail_closed(inner, error))
     }
     fn attach_unowned(
         &self,
@@ -805,13 +956,23 @@ impl GatewayService {
             .pins
             .entry(binding.binding_id.clone())
             .or_insert(std::mem::take(&mut plan.pins));
-        for (spec, _) in &plan.existing {
-            self.verify_pinned(
-                inner,
-                &spec.binding_id,
-                &inner.state.scopes[&plan.scope_id].bindings[&spec.binding_id],
-                plan.uid,
-            )?;
+        for shared in &plan.existing {
+            if let Some(pins) = &shared.ownership_pins {
+                self.verify_recovered_pins(
+                    inner,
+                    &plan.scope_id,
+                    &shared.attachment,
+                    plan.uid,
+                    pins,
+                )?;
+            } else {
+                self.verify_pinned(
+                    inner,
+                    &shared.binding.binding_id,
+                    &shared.attachment,
+                    plan.uid,
+                )?;
+            }
         }
         self.verify_pinned(inner, &binding.binding_id, &plan.attachment, plan.uid)?;
         if inner.state.enabled {
@@ -891,14 +1052,14 @@ impl GatewayService {
         let result = (|| {
             if inner.state.enabled {
                 let plans = self.active_plans(&mut inner)?;
-                self.route(&inner, &plans)?;
+                self.route(&mut inner, &plans)?;
             }
             inner.state.save(&self.config.state_dir)?;
             Ok(())
         })();
         if let Err(error) = result {
             inner.state = original;
-            return Err(self.fail_closed(error));
+            return Err(self.fail_closed(&mut inner, error));
         }
         inner.pins.remove(&cleanup.binding_id);
         let cgroups: BTreeSet<_> = original
@@ -1032,11 +1193,11 @@ impl ScopeExecution for GatewayService {
             .and_then(|()| {
                 if inner.state.enabled {
                     let plans = self.active_plans(&mut inner)?;
-                    self.route(&inner, &plans)?;
+                    self.route(&mut inner, &plans)?;
                 }
                 Ok(())
             });
-        result.map_err(|error| pap_failure(&self.fail_closed(error)))?;
+        result.map_err(|error| pap_failure(&self.fail_closed(&mut inner, error)))?;
         inner.waiting_for_scan.remove(&id);
         Ok(())
     }

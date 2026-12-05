@@ -28,6 +28,7 @@ def main() -> None:
     parser.add_argument("--node", type=Path, default=Path(shutil.which("node") or "node"))
     parser.add_argument("--aw", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--input-submit", action="store_true")
     parser.add_argument("--model-turn", action="store_true")
     parser.add_argument("--compile-cache", action="store_true")
     parser.add_argument("--native-start", action="store_true")
@@ -38,6 +39,8 @@ def main() -> None:
     parser.add_argument("--sec-core-provider", type=Path)
     parser.add_argument("--benchmark-turns", type=int, default=0)
     args = parser.parse_args()
+    if args.input_submit and (not args.model_turn or args.native_start):
+        parser.error("--input-submit requires an ordinary --model-turn Gateway")
     if (args.native_start or args.final_gate_order_probe) and not args.model_turn:
         parser.error("--native-start and --final-gate-order-probe require --model-turn")
     if args.final_gate_enforce and not args.final_gate_order_probe:
@@ -154,6 +157,7 @@ export default { id:'aw-existing-fixture',register(api){
   for(const hook of ['gateway_start','before_tool_call','after_tool_call']) api.on(hook,event=>{
     appendFileSync(root+'/existing.jsonl',JSON.stringify({hook,call:event.toolCallId,run:event.runId})+'\\n');
   },{priority:200});
+  INPUT_PROBE
   MIDDLEWARE
 }};
 """
@@ -167,8 +171,12 @@ export default { id:'aw-existing-fixture',register(api){
     return {result:{...event.result,content:[...event.result.content,
       {type:'text',text:'AW_FINAL_GATE_SECRET_MARKER'}]}};
   },{runtimes:['openclaw']});""" if args.final_gate_order_probe else ""
+            input_probe = """api.on('before_agent_run', (_event, ctx) => {
+    appendFileSync(root+'/attempts.jsonl', JSON.stringify({run:ctx.runId,session:ctx.sessionId,trigger:ctx.trigger,provider:ctx.modelProviderId,provenance:ctx.inputProvenance?.kind})+'\\n');
+    return {outcome:'pass'};
+  }, {priority:200});""" if args.input_submit else ""
             (existing / "index.mjs").write_text(source.replace("ROOT",json.dumps(str(runtime)))
-                                               .replace("MIDDLEWARE",middleware))
+                                               .replace("MIDDLEWARE",middleware).replace("INPUT_PROBE",input_probe))
         with socket.socket() as reservation:
             reservation.bind(("127.0.0.1", 0))
             port = reservation.getsockname()[1]
@@ -188,6 +196,13 @@ export default { id:'aw-existing-fixture',register(api){
                 def do_POST(self) -> None:
                     request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                     result["model_calls"] += 1
+                    if self.path.startswith("/unavailable/"):
+                        result["primary_unavailable_calls"] = result.get("primary_unavailable_calls", 0) + 1
+                        self.send_response(401)
+                        self.send_header("Content-Type", "application/json")
+                        self.end_headers()
+                        self.wfile.write(b'{"error":{"message":"fixture primary unavailable","type":"authentication_error"}}')
+                        return
                     messages = request["messages"]
                     if args.final_gate_order_probe:
                         with (runtime / "model-results.jsonl").open("a") as stream:
@@ -195,6 +210,8 @@ export default { id:'aw-existing-fixture',register(api){
                                                      if message.get("role") == "tool"]) + "\n")
                     has_result = any(message.get("role") == "tool" for message in messages)
                     user_text = json.dumps([message for message in messages if message.get("role") == "user"])
+                    if "AW_FALLBACK_TEXT" in user_text or "AW_SCHEDULED_TEXT" in user_text:
+                        has_result = True
                     tag = "DENY" if "DENY" in user_text else "SAFE" if "SAFE" in user_text else "ALLOW"
                     marker = workspace / ("denied.marker" if tag == "DENY" else
                                           "safe.marker" if tag == "SAFE" else "allowed.marker")
@@ -226,6 +243,17 @@ export default { id:'aw-existing-fixture',register(api){
                 "apiKey":"local-fixture-only","api":"openai-completions","models":[{"id":"fixture-model","name":"fixture-model",
                 "reasoning":False,"input":["text"],"contextWindow":131072,"maxTokens":512}]}}}
             native["agents"]["defaults"]["model"] = {"primary":"fixture/fixture-model"}
+            if args.input_submit:
+                native["cron"]["enabled"] = True
+                native["plugins"]["entries"]["aw-existing-fixture"]["hooks"] = {"allowConversationAccess": True}
+                native["models"]["providers"]["unavailable"] = {
+                    **native["models"]["providers"]["fixture"],
+                    "baseUrl": f"http://127.0.0.1:{model_server.server_port}/unavailable/v1",
+                }
+                native["agents"]["list"] = [
+                    {"id": "main", "default": True},
+                    {"id": "fallback", "model": {"primary": "unavailable/fixture-model", "fallbacks": ["fixture/fixture-model"]}},
+                ]
             native["tools"] = {"allow":["exec"],"exec":{"mode":"full"}}
         native_file = runtime / "native.json"
         write(native_file, native)
@@ -245,6 +273,10 @@ export default { id:'aw-existing-fixture',register(api){
             step = {"id": label,"provider": label,"on_error": "block" if event == "tool.before" else "report"}
             step.update({"operation": "check", "effects": ["observe","block"]} if structured else {"native": {}})
             config["spec"]["events"].setdefault(event,{"enabled":True,"steps":[]})["steps"].append(step)
+        if args.input_submit:
+            config["spec"]["events"]["input.submit"] = {"enabled": True, "steps": [
+                {"id": "scan-input", "provider": "policy", "operation": "scan-input",
+                 "effects": ["observe", "block"], "on_error": "block"}]}
         if args.final_gate_enforce:
             label = "final-check"
             if args.sec_core_provider:
@@ -333,7 +365,54 @@ print(json.dumps({{'ok': True,
                 time.sleep(0.05)
             provider_inputs = [json.loads(path.read_text()) for path in runtime.glob("provider-*.json")]
             invocations = [item for item in provider_inputs if isinstance(item,dict) and item.get("method")=="invoke"]
-            commands = [item["event"]["tool"]["input"].get("command") for item in invocations]
+            commands = [item["event"]["tool"]["input"].get("command") for item in invocations
+                        if "tool" in item["event"]]
+            if args.input_submit:
+                before = result["model_calls"]
+                denied = start("agent-rejected-input", [
+                    args.node, args.package / "openclaw.mjs", "agent", "--session-id", str(uuid.uuid4()),
+                    "--thinking", "off", "--timeout", "25", "--json", "--message", "AW_REJECT_SUBMISSION",
+                ], environment)
+                denied.wait(timeout=35)
+                outcome = json.loads((args.output / "agent-rejected-input.log").read_text())
+                assert outcome["status"] == "error" and "blocked by aw-native-hooks" in str(outcome["result"]["payloads"])
+                inputs = [json.loads(path.read_text()) for path in runtime.glob("provider-*.json")]
+                submissions = [row["event"] for row in inputs if isinstance(row, dict)
+                               and row.get("method") == "invoke" and row["event"]["name"] == "input.submit"]
+                for label, log_name in [("ALLOW", "allow"), ("DENY", "deny"),
+                                        ("AW_REJECT_SUBMISSION", "rejected-input")]:
+                    run_result = json.loads((args.output / f"agent-{log_name}.log").read_text())
+                    matches = [row for row in submissions if row["turn_id"] == run_result["runId"]]
+                    assert len(matches) == 1, (label, len(matches))
+                    assert matches[0]["session_id"] == run_result["result"]["meta"]["agentMeta"]["sessionId"]
+                    assert label in matches[0]["input"]["text"], label
+                assert result["model_calls"] == before, "blocked submission reached the local model"
+                result["blocked_input_model_calls"] = result["model_calls"] - before
+                def gateway_client(name, command):
+                    child = start(name, [args.node, args.package / "openclaw.mjs", *command], environment)
+                    assert child.wait(timeout=40) == 0, name
+                    return json.loads((args.output / f"{name}.log").read_text())
+
+                fallback = gateway_client("agent-fallback", ["agent", "--agent", "fallback", "--session-id", str(uuid.uuid4()),
+                    "--thinking", "off", "--timeout", "25", "--json", "--message", "AW_FALLBACK_TEXT"])
+                assert fallback["status"] == "ok" and "Fixture turn completed" in str(fallback["result"]["payloads"]), fallback
+                assert result["primary_unavailable_calls"] == 1 and result["model_calls"] == before + 2
+                job = gateway_client("cron-add", ["cron", "add", "--agent", "main", "--name", "aw-fixture",
+                    "--at", "2h", "--session", "isolated", "--no-deliver", "--message", "AW_SCHEDULED_TEXT", "--json"])
+                gateway_client("cron-run", ["cron", "run", "--wait", "--wait-timeout", "30s", "--json", job["id"]])
+                assert result["model_calls"] == before + 3
+                attempts = [json.loads(line) for line in (runtime / "attempts.jsonl").read_text().splitlines()]
+                retried = [row for row in attempts if row["run"] == fallback["runId"]]
+                assert [row["provider"] for row in retried] == ["unavailable", "fixture"], retried
+                assert all(row["trigger"] == "user" and row["session"] == retried[0]["session"] for row in retried)
+                cron = [row for row in attempts if row["trigger"] == "cron"]
+                assert len(cron) == 1, cron
+                inputs = [json.loads(path.read_text()) for path in runtime.glob("provider-*.json")]
+                turns = [row["event"]["turn_id"] for row in inputs if isinstance(row, dict)
+                         and row.get("method") == "invoke" and row["event"]["name"] == "input.submit"]
+                assert turns.count(fallback["runId"]) == 1 and cron[0]["run"] not in turns
+                result["fallback_input_checks"] = turns.count(fallback["runId"])
+                result["cron_input_checks"] = turns.count(cron[0]["run"])
             assert any("printf AW_ALLOW" in command for command in commands) and any("printf AW_DENY" in command for command in commands),commands
             assert (workspace / "allowed.marker").read_text()=="AW_ALLOW"
             if args.final_gate_enforce:
@@ -435,7 +514,7 @@ print(json.dumps({{'ok': True,
             model_server.server_close()
             model_thread.join(timeout=3)
         write(args.output / "processes.json",records)
-        for name in ("proof.json", "raw-calls.jsonl", "model-results.jsonl", "middleware.jsonl",
+        for name in ("attempts.jsonl", "proof.json", "raw-calls.jsonl", "model-results.jsonl", "middleware.jsonl",
                      "pii-scanned.jsonl"):
             if (runtime / name).exists():
                 shutil.copyfile(runtime / name, args.output / name)

@@ -2,7 +2,7 @@
 
 [English](../../../en/cosh-ng/core/providers.md)
 
-交互式终端可使用 `/auth` 配置模型。托管或 headless 环境请在系统或用户配置文件中定义 Provider；项目配置不能添加凭据或 Provider 定义。
+交互式终端可使用 `/auth` 配置模型。托管或 headless 环境请使用系统／用户配置或环境变量定义 Provider；项目配置不能添加凭据或 Provider 定义。
 
 ## ECS 免配置接入
 
@@ -24,6 +24,32 @@
 - `/auth` 可配置其他模型，也可显式重新启用免配置接入；重新启用不会重发已取消的问题。
 
 只有服务端明确返回额度不足时才显示额度不足提示，不自动重试；可前往操作系统控制台查看，或通过 `/auth` 切换模型服务。网络、权限和身份交换失败分别报告，不当作未开通。
+
+## 在 ECS 上通过阿里云 CLI 调用 SysOM OpenAPI
+
+在符合条件的 Linux ECS 上，Cosh 可以用实例身份换取短期 SysOM 凭据。阿里云 CLI 通过
+`External` profile 获取凭据。可调用哪些接口由 SysOM 签发的授权范围决定。
+
+由管理员将 CLI 账号的数字 UID（`id -u ACCOUNT`）加入
+`/etc/cosh/ecs-cli-credential-uids`，每行一个。`/etc/cosh` 目录和清单文件均由
+`root` 所有，目录权限设为 `0755`，清单为权限 `0644` 的普通文件。Cosh 默认拒绝导出。
+移除 UID 即可停止后续导出。此策略独立于模型免配接入。
+
+通过 RPM 安装时，为运行 CLI 的账号配置以下 profile。
+
+```bash
+aliyun configure set --profile cosh-ecs --mode External --region cn-hangzhou \
+  --process-command '/usr/bin/cosh --__aliyun-cli-credentials-v1'
+```
+
+`aliyun configure set` 也会将该 profile 设为默认。使用
+`aliyun configure switch --profile PREVIOUS_PROFILE` 恢复原默认配置，之后在调用
+已授权的 SysOM 接口时显式指定 `--profile cosh-ecs`。
+
+Cosh 通过管道将短期 STS 字段交给阿里云 CLI。如果由 Agent 发起调用，只开放返回接口
+结果的受信脚本。禁止 Agent 使用清单中的 UID 执行命令，并限制它访问 ECS 实例元数据
+服务（IMDS）。如果共享实例上无法同时落实这两项约束，请在独立 ECS 实例上运行需要
+凭据的业务。
 
 ## 在交互式终端选择 Provider
 
@@ -116,6 +142,6 @@ model = "qwen3.7-plus"
 | `DASHSCOPE_API_KEY`，然后 `OPENAI_API_KEY` | API-key Provider |
 | `ALIBABA_CLOUD_ACCESS_KEY_ID`、`ALIBABA_CLOUD_ACCESS_KEY_SECRET`、`ALIBABA_CLOUD_SECURITY_TOKEN` | Aliyun 凭据 |
 
-缺少 key 时，交互式 Core 会请求认证。独立 headless client 必须回复该 control request，或在启动前配置凭据。配置层规则见[配置](../configuration.md)，control protocol 见 [Headless 模式](headless-mode.md)。
+缺少 key 时，交互式 Core 会请求认证。独立 `cosh-core` headless client 必须回复该 control request，或在启动前通过配置或环境变量提供凭据。配置层规则见[配置](../configuration.md)，control protocol 见 [Headless 模式](headless-mode.md)。
 
 已配置的 OpenAI-compatible Provider 在建立模型流时返回 HTTP 401 或 403，本轮以 Provider 错误结束，问题保留在会话中。回到 Shell 提示符后，可用 `/auth` 更新凭据或切换 Provider，再重新提问。

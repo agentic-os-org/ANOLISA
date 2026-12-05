@@ -3,7 +3,7 @@
 //!
 //! The unit tests next to `fs/callbacks/mutate.rs` pin the refresh helper's
 //! parse ceiling in isolation. These tests drive the whole chain through a
-//! real FUSE mount — `rename_impl`'s `rename_source_backs_store_entry` guard
+//! real FUSE mount — `rename_impl`'s `store_entry_backs_manifest` guard
 //! included — because that guard is what makes the reachability precise:
 //! the refresh only runs for a directory that already backs a store entry.
 //!
@@ -65,7 +65,7 @@ fn manifest_grown_past_a_lowered_ceiling_degrades_across_a_real_rename() {
     // The reachable lowered-ceiling scenario: the skill loads legally under
     // the 64 KiB ceiling (the store keeps its entry), the underlying
     // manifest then grows past the ceiling, and the directory rename runs
-    // the full rename_impl chain — the rename_source_backs_store_entry
+    // the full rename_impl chain — the store_entry_backs_manifest
     // guard finds the loaded entry, so the refresh re-parses the
     // now-over-ceiling manifest under the configured ceiling.
     let source = tempfile::tempdir().expect("source tempdir");
@@ -117,6 +117,36 @@ fn manifest_grown_past_a_lowered_ceiling_degrades_across_a_real_rename() {
     );
     drop(guard);
     handle.unmount().expect("unmount");
+}
+
+#[test]
+fn rename_refresh_does_not_publish_a_linked_manifest() {
+    skip_if_no_fuse!();
+
+    let source = tempfile::tempdir().unwrap();
+    let skill = source.path().join("notes");
+    write_sized_skill(&skill, "notes", 100);
+    let mut store = SkillStore::new();
+    store.load_from_directory(source.path(), &ParseConfig::default());
+    assert!(store.get("notes").unwrap().parse_status.is_ok());
+
+    let mount = tempfile::tempdir().unwrap();
+    let handle = mount_with_ceiling(
+        mount.path(),
+        source.path(),
+        Arc::new(RwLock::new(store)),
+        1024,
+    );
+    std::fs::write(skill.join("draft.md"), "Local draft summary").unwrap();
+    std::fs::remove_file(skill.join("SKILL.md")).unwrap();
+    std::os::unix::fs::symlink("draft.md", skill.join("SKILL.md")).unwrap();
+
+    let skills = mount.path().join("skills");
+    std::fs::rename(skills.join("notes"), skills.join("renamed-notes")).unwrap();
+    let discover = std::fs::read_to_string(skills.join("skill-discover/SKILL.md")).unwrap();
+    assert!(discover.contains("| renamed-notes |"));
+    assert!(!discover.contains("Local draft summary"));
+    handle.unmount().unwrap();
 }
 
 #[test]
@@ -181,7 +211,7 @@ fn initially_refused_manifest_stays_out_of_the_store_across_a_real_rename() {
     skip_if_no_fuse!();
 
     // Boundary control: a manifest the initial load refused has no store
-    // entry, so rename_impl's rename_source_backs_store_entry guard never
+    // entry, so rename_impl's store_entry_backs_manifest guard never
     // calls the refresh — the rename must not insert anything either.
     // This pins the guard on both the pristine and the fixed tree.
     //

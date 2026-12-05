@@ -48,6 +48,31 @@ fn commandless_preexec_revokes_prompt_without_creating_a_command() {
 }
 
 #[test]
+fn legacy_bash_transport_updates_require_an_authenticated_prompt() {
+    let mut parser = parser_for_test("legacy-capability");
+    let classifier = crate::input::InputClassifier::default()
+        .with_bash_slash_submission_guard(true)
+        .with_bash_readline_state(parser.bash_readline_state());
+    assert!(!classifier.bash_legacy_readline());
+    parser
+        .feed(b"\x1b]1337;COSH;{\"e\":\"p\",\"t\":\"wrong-token\",\"rl\":true}\x07")
+        .expect("untrusted prompt");
+    parser.feed(b"\x1b]1337;COSH;{\"e\":\"p\",\"t\":\"test-marker-token\",\"session_id\":\"other-session\",\"rl\":true}\x07").expect("foreign prompt");
+    parser
+        .feed(b"\x1b]1337;COSH;{\"e\":\"preexec\",\"t\":\"test-marker-token\",\"rl\":true}\x07")
+        .expect("non-prompt marker");
+    assert!(!classifier.bash_legacy_readline());
+    parser
+        .feed(b"\x1b]1337;COSH;{\"e\":\"p\",\"t\":\"test-marker-token\",\"rl\":true}\x07")
+        .expect("trusted prompt");
+    assert!(classifier.bash_legacy_readline());
+    parser
+        .feed(b"\x1b]1337;COSH;{\"e\":\"p\",\"t\":\"test-marker-token\",\"rl\":false}\x07")
+        .expect("editing disabled");
+    assert!(!classifier.bash_slash_submission_guard_enabled());
+}
+
+#[test]
 fn bounded_raw_session_spools_output_without_materializing_result() {
     // Serialize with process-wide PATH rewrites so a concurrent env-guard
     // holder cannot change PATH while this test spawns bash.
@@ -635,6 +660,92 @@ fn parser_clean_strips_zsh_bracketed_paste_and_applies_backspace() {
         "cosh-osc$ echo ok\r\n"
     );
     assert_eq!(parser.display.resident_slice(), input);
+}
+
+#[test]
+fn clean_backspace_only_output_archives_an_empty_range() {
+    let prefix = b"previous output\r\ncosh-osc$ printf '\\b'\r\n";
+    let (bounded, work_dir) = bounded_parser_for_test("clean-backspace-empty", 8);
+
+    for mut parser in [parser_for_test("clean-backspace-empty"), bounded] {
+        parser.feed(prefix).expect("pre-command bytes");
+        feed_preexec(&mut parser, "printf '\\b'");
+        parser.feed(b"\x08\x08").expect("backspace-only output");
+        feed_precmd(&mut parser, 0);
+
+        assert_eq!(parser.clean.position(), prefix.len());
+        assert_eq!(
+            parser
+                .clean
+                .read_range(0, prefix.len())
+                .expect("clean prefix"),
+            &prefix[..]
+        );
+        assert_eq!(
+            parser
+                .display
+                .read_range(prefix.len(), prefix.len() + 2)
+                .expect("display output"),
+            &b"\x08\x08"[..]
+        );
+        let completed = parser
+            .events
+            .iter()
+            .find(|event| event.kind == ShellEventKind::CommandCompleted)
+            .expect("completed command");
+        assert_eq!(completed.terminal_output_bytes, Some(0));
+        let archive = completed
+            .terminal_output_ref
+            .as_deref()
+            .expect("output ref");
+        assert!(std::fs::read(archive).expect("captured output").is_empty());
+    }
+
+    let _ = std::fs::remove_dir_all(work_dir);
+}
+
+#[test]
+fn clean_backspace_preserves_followup_output_at_shell_exit() {
+    let prefix = b"previous output\r\ncosh-osc$ ";
+    let (bounded, work_dir) = bounded_parser_for_test("clean-backspace-exit", 8);
+
+    for mut parser in [parser_for_test("clean-backspace-exit"), bounded] {
+        parser.feed(prefix).expect("pre-command bytes");
+        feed_preexec(&mut parser, "printf output");
+        parser
+            .feed("头\x08\x08".as_bytes())
+            .expect("UTF-8 output and backspaces");
+        parser
+            .feed(b"\x08after\r\n")
+            .expect("output after backspace");
+        parser
+            .finish_current_on_exit(0)
+            .expect("finish on shell exit");
+
+        let completed = parser
+            .events
+            .iter()
+            .find(|event| event.kind == ShellEventKind::CommandCompleted)
+            .expect("completed command");
+        assert_eq!(completed.terminal_output_bytes, Some(7));
+        let archive = completed
+            .terminal_output_ref
+            .as_deref()
+            .expect("output ref");
+        assert_eq!(
+            std::fs::read(archive).expect("captured output"),
+            b"after\r\n"
+        );
+        assert_eq!(
+            parser
+                .clean
+                .read_range(0, prefix.len())
+                .expect("clean prefix"),
+            &prefix[..]
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(work_dir);
 }
 
 #[test]

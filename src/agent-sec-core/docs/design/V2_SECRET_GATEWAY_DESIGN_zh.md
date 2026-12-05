@@ -91,8 +91,11 @@ path 字面量/模式最多 512 字节，Cedar `*` 跨 `/`，不是旧分段 glo
 不同 file/network Policy 可在同一个 Scope 分别执行；revision 2 单份
 Policy 也允许凭据注入语句与独立文件 forbid 混写。完整快照仍由同一个 Binding 持有，
 `project_pst` 统一返回 file/network PST 视图，再分别由 AgentSight 翻译和 Gateway
-HTTP lowering 消费；两端均为必要部署。先完成两端准备并
-保存清理责任，再先应用文件防护、后开启 Gateway 路由，全部确认成功才报告 `READY`。
+HTTP lowering 消费。两个 PEP 各自准备计划，并在修改各自的目标前登记清理责任。
+文件翻译失败或文件部署返回 `UNKNOWN` 时，通过凭据校验的 Gateway 路由仍可启用。
+Binding 处于 `PENDING_APPLY` 或 `APPLY_FAILED` 时，刷新和重启恢复只保留当前修订中已确认
+`Present` 且仍通过 Scope、进程和 cgroup 校验的 Gateway 目标。进入删除流程后撤除该 Binding 的路由。
+`status.deployments[]` 分别记录两端结果，两端部署都成功后 Binding 才进入 `READY`。
 无注解 HTTP 规则、未限定或跨域 action 及无法实施的文件条件仍明确拒绝，不能部分部署
 后报告成功。Sandbox 不参与该混合部署链路。
 
@@ -117,56 +120,19 @@ host、路径和响应开关审阅。
 
 ### 2.2 Scope 准备与发现
 
-root 通过既有 `scope create` 指定精确 Policy ID/revision、owner UID，以及 `--process-name`、
-`--executable` 或 `--cmdline-arg` 持续 selector。kernel comm 限制为 15 字节；executable 为
-规范化绝对路径；node/python 等脚本型 Agent 的 exe 与 comm 只标识解释器，使用
-`--cmdline-arg <命令路径>` 匹配 `/proc/PID/cmdline` 中逐字节相等的完整参数。cmdline 可由
-进程自身设置，只在 owner UID 内识别进程，与 cgroup 不是 UID 内部隔离边界的前提一致。
-凭据 Scope 必须有非 root owner；普通 file Scope 的权限、selector 和快照行为保持不变。
+每条凭据授权指定精确的 `agentType` 和非 root `ownerUid`。daemon 根据本机类型映射派生 Scope，并为匹配的进程创建 Binding。进程匹配、cgroup 归属和 UID 检查均在 daemon 侧完成。
 
-创建 Scope 固定完整 Policy 和非秘密 pair 关联快照，校验 owner 与网关秘密读取权限，
-预留端口并授权已登记的指定 fake，不签发新 fake。无进程时也可准备 plan。
-启动顺序为：准备 real/fake 文件 → root 提交 Cedar Policy 并登记配对 → 创建 Scope → enable →
-`gateway ca` 查询共享 CA → Agent 自行加载 fake 文件与 CA → 自主启动。
-未满足 §4.1 的 ready 条件时 CA 查询明确失败；不返回 fake、Token 或环境变量映射。
-
-上述分步命令保持不变。对随包内置模板，root 也可用一条命令完成前四步：
+root 可运行以下命令，使用随包模板发布 GitHub 凭据 Policy。
 
 ```bash
 agent-sec-cli inject-credential --builtin github \
   --real-token-file /root/github.token \
-  --owner agentuser --executable /usr/local/bin/my-agent
+  --owner agentuser --agent-type cosh
 ```
 
-`--builtin` 目前只接受 `github`，对应 `<gateway datadir>/github.cedar`；目录在构建时由
-`GATEWAY_DATADIR` 确定，RPM 为 `/usr/share/anolisa/sec-core/gateway`。模板及其所有父目录
-必须 root 所有且 group/other 不可写，否则拒绝。模板只读不改：命令在内存中按 Cedar
-结构（policy JSON）只替换 `@real_token_file`/`@fake_token_file` 两个注解值，重新解析并
-逐条比对，规则、条件和其余注解不得变化，结果以 `seccore.system@2` 提交。
+CLI 在内存中渲染每条 grant 的主体和 token 文件路径。它在 root 私有暂存目录准备凭据，发布 Policy 后清理暂存文件，再降权到 owner 交付 fake。并发检查和发布由同一个目录锁串行化。发布结果不确定时保留私有恢复材料及原始 source，以便核实 Policy 是否已登记。
 
-real 文件须为 root 或 owner 所有的私有单链接文件；`--owner`/`--owner-uid` 二选一且非 root；
-selector 为 `--executable`、`--process-name`、`--cmdline-arg` 三选一，不接受 `--pid`。
-未给 `--fake-token-file` 时按 `--format auto` 生成 fake。每次运行使用随机 ID：real/fake
-副本暂存于 `/run/agent-sec-core/inject-credential/<id>/`（root 0700/0600），`policy create`
-成功后立即删除；Policy 名为 `inject-credential/github/<uid>/<id>`，因此不同运行不会
-复用旧登记。随后 `scope create` 绑定该 Policy revision；最后把生成的 fake 以 owner 所有的 0600
-文件写入 `--output-dir`（默认 `~owner/.config/agent-sec/gateway/github-<id>.fake`），不覆盖
-已有文件。同一 owner、同一 selector 已有 Active 的同模板注入 Scope 时，命令在读取 Token 后、
-任何写入前拒绝；root 目录锁串行化重复检查和 Scope 创建，防止并发命令绕过检查。锁为非阻塞：
-另一次运行持锁时，后到的命令立即以锁冲突失败而不排队，且不创建任何记录，可在前者结束后重试。
-交付到 owner 可写目录之前，CLI 清除补充组并永久降权到 owner；不以 root 对可被替换的
-目录执行 chown。`--output-dir` 必须允许 owner 创建文件。
-
-命令不执行 `gateway enable`，不生成 `agent.env` 或环境变量映射。成功输出 JSON：Policy/Scope
-ID、pair ID、fake 文件路径、网关 `enabled/ready` 与 ready 时的 `caBundlePath`、后续步骤及
-`teardown` 命令；任何输出都不含 Token 或 fake 值。本次运行使用非默认 daemon socket 时，
-撤销、恢复和后续步骤中的命令都带同一 `--socket`，避免对另一 daemon 执行而误报成功。`--wait-seconds` 等待新 Scope 的 Binding
-全部 READY，超时或失败时仍输出 JSON 并以 1 退出。`--dry-run` 只校验模板并打印计划，不读取
-Token、不连接 daemon。`policy create` 失败或结果不确定时不自动重试：保留 root-only 暂存文件和原始 JSON source，
-错误信息给出 Policy 名、恢复文件位置及人工恢复命令。先查找该 Policy；不存在时，排除故障后
-用原 source 手动创建，复用同一登记并获得 pair ID，再按实际 Scope 引用清理，最后删除恢复材料；`scope create` 失败或响应丢失时，先查找引用已知 Policy ID 的 Scope，删除并
-等待清理后再删除 Policy。确认没有创建 Scope 时，可检查并退役新登记的 pair；不得退役
-其他 Scope 共用的 pair。
+使用 `gateway enable` 启动代理，通过 `gateway ca` 获取 CA。等待模式核对该 Policy 修订的 Binding 以及 Gateway 正在服务的路由。撤销使用返回的 `policy delete` 命令。文件权限、输出字段与恢复用法见[凭据注入指南](../../../../docs/user-guide/zh/agent-sec-core/policy-cli.md#内置凭据注入未发布的-v2)。
 
 PCP process discovery 约两秒运行一次。每个匹配进程实例通过既有 Binding 接管，核对 boot ID、
 PID namespace、PID、start time、UID 和组；目标及已有后代快照逐个核验后移入实例 cgroup。
@@ -295,15 +261,17 @@ listener 端口与 Scope 唯一，plan 的 `scopeId` 必须与 listener 相同�
 
 addon 原子写 `status/health.json` 的 `loadedGeneration/listeners/lastAttempt/caError`，并提供
 `status/ca-cert.pem`。unit 启动前和停止后删除 health，防止旧进程报告充当新进程 readiness。
-这些是内部 readiness 输入。公开 `gateway status` 仅为 `{enabled, ready, scopes}`，Scope 项为
-`{scopeId, bindings}`；`ready` 要求 enabled、cgroup v2 检查通过、unit active、loaded generation
+这些是内部 readiness 输入。公开 `gateway status` 返回 `{enabled, ready, scopes}`，Scope 项包含
+`scopeId` 和持久化挂接记录 `bindings`。自动 Scope 还返回 `automatic.state`。服务中附带
+`generation`、`canInject`、仍提供凭据规则的策略修订 `policies`，以及最近一次成功安装的 nft
+路由所覆盖的根进程 Binding ID `routedBindings`。`ready` 要求 enabled、cgroup v2 检查通过、unit active、loaded generation
 与当前 generation 匹配、CA 可用。已启用时每次 status 都重新只读检查 cgroup，失败返回
 `ready=false`，不改变状态。`gateway ca` 是认证本机 peer 的 LocalUser 查询，无 Scope
 参数；各 Scope 共用一个公开 CA bundle，仅返回 `{caBundlePath}`。查询重新核验 enabled、
 cgroup v2、unit/generation 和实际 CA ready，未就绪明确失败，不交付 fake/Token/环境映射。
 共享 CA 不是秘密，不要求凭据 owner 判定，也不表示 Scope 证书隔离。
-generation 与 revoked/tombstone 保留在内部发布、恢复和撤销逻辑中，
-不作为管理查询的展示字段。`enable/disable` 成功返回 `{}`。网关 ready 不替代 Binding `READY`
+revoked/tombstone 保留在内部恢复和撤销逻辑中。
+`enable/disable` 成功返回 `{}`。网关 ready 不替代 Binding `READY`
 及引流完成的等待。
 
 enable 在改变 enabled 前检查 Linux `/sys/fs/cgroup` 的 `statfs` 类型为
@@ -426,7 +394,7 @@ Binding worker 前恢复 file Scope 的删除屏障，并在 blocking task 中�
 网关构造或恢复失败单独记录错误；Active 凭据 Scope 恢复失败保留 `Active`，不转入删除，
 不阻塞原有 file-policy daemon readiness。
 file Scope 恢复或 PAP 存储扫描失败仍阻止启动。
-管理员排除故障后可用 `scope retry --scope-id <scopeId>` 重新 validate/prepare 并启动 discovery。
+后台协调器在可恢复故障解除后重新准入并启动发现。
 
 每次下发先持久化新的 generation，编号不复用；校验 canonical Scope 与账户隔离，写快照和
 plan，最后发布 manifest，启动 unit，等待 loadedGeneration 匹配（最长 20 秒），拼接系统 CA

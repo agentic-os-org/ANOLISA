@@ -31,6 +31,9 @@ use crate::{FuseError, MountHandle, MountOptions, SkillFs};
 /// Runtime configuration for mount security features.
 #[derive(Default)]
 pub struct MountConfig {
+    /// Kernel mount source for a managed session. Managed workers require an
+    /// unoccupied endpoint and leave removal of stale sessions to the supervisor.
+    pub managed_fsname: Option<String>,
     pub event_sink: Option<Arc<dyn SkillEventSink>>,
     pub policy: Option<Arc<dyn SecurityPolicy>>,
     pub active_resolver: Option<Arc<ActiveSkillResolver>>,
@@ -119,6 +122,7 @@ pub fn mount_configured_observed(
         config.directive_enabled,
         config.skill_discover_root,
         config.max_skill_size,
+        config.managed_fsname,
         None,
         observer,
     )
@@ -598,6 +602,7 @@ fn spawn_background_mount(
             config.directive_enabled,
             config.skill_discover_root,
             config.max_skill_size,
+            config.managed_fsname,
             Some(Arc::clone(&thread_outcome)),
             None,
         ) {
@@ -659,6 +664,7 @@ fn mount_inner(
         max_skill_size,
         None,
         None,
+        None,
     )
 }
 
@@ -696,6 +702,7 @@ fn mount_inner_with_outcome(
     directive_enabled: Option<bool>,
     skill_discover_root: Option<PathBuf>,
     max_skill_size: Option<usize>,
+    managed_fsname: Option<String>,
     outcome: Option<Arc<BackgroundMountOutcome>>,
     observer: Option<MountedListingObserver>,
 ) -> Result<(), FuseError> {
@@ -722,7 +729,7 @@ fn mount_inner_with_outcome(
     }
 
     #[cfg(target_os = "linux")]
-    {
+    if managed_fsname.is_none() {
         let mountinfo = std::fs::read("/proc/mounts").ok();
         if let Some(bytes) = mountinfo {
             use std::os::unix::ffi::OsStrExt;
@@ -767,6 +774,14 @@ fn mount_inner_with_outcome(
 
     let mut fuse_opts: Vec<fuser::MountOption> = vec![];
     fuse_opts.push(fuser::MountOption::NoAtime);
+    if let Some(name) = &managed_fsname {
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            return Err(FuseError::MountFailed(
+                "invalid managed filesystem name".into(),
+            ));
+        }
+        fuse_opts.push(fuser::MountOption::FSName(name.clone()));
+    }
     if options.read_only {
         fuse_opts.push(fuser::MountOption::RO);
     }
@@ -908,6 +923,19 @@ fn mount_inner_with_outcome(
         )));
     }
 
+    if managed_fsname.is_some() {
+        let mounts =
+            std::fs::read("/proc/mounts").map_err(|e| FuseError::MountFailed(e.to_string()))?;
+        if crate::proc_mounts::mounts_contain_target(
+            &mounts,
+            mountpoint.as_os_str().as_encoded_bytes(),
+        ) {
+            return Err(FuseError::MountFailed(format!(
+                "managed mountpoint '{}' is occupied",
+                mountpoint.display()
+            )));
+        }
+    }
     let session_mountpoint = mountpoint.to_path_buf();
     let session = std::thread::spawn(move || fuser::mount2(fs, session_mountpoint, &fuse_opts));
 

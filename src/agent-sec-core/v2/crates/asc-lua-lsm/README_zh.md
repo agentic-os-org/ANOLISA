@@ -80,8 +80,8 @@ Client 在注册时解析目标或其祖先路径上已有的符号链接。悬�
 树中新建的符号链接不会将外部引用目标纳入范围。Cedar `like` 按顺序比较字面片段。
 每个模式最多 4,096 字节、64 个未转义的通配符。
 
-混合 Cedar Binding 共用一份已校验的 PST：选定的文件 Translator 消费文件投影，
-Gateway 消费网络投影。所有计划完成 prepare 后才修改目标，清理 Binding 时会清理两端部署。
+混合 Cedar Binding 共用一份已校验的 PST。选定的文件 Translator 消费文件投影，
+Gateway 消费网络投影。两个后端各自准备并执行计划，清理 Binding 时会清理两端部署。
 
 `prepare_apply` 只做内部校验；`create` 一次写完整源码；`update` 先确认新版，
 再卸载旧版。初始化失败时旧模块保持注册。`delete` 按保存的 name 卸载。

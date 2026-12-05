@@ -5066,6 +5066,15 @@ fn clean_json_object(keys: usize) -> String {
 /// schema compressor and the CLI only warn about.
 #[cfg(target_os = "linux")]
 fn create_stash_db_blocking(path: &std::path::Path, event: &str) {
+    create_stash_db_with_trigger(
+        path,
+        event,
+        &format!("RAISE(ABORT, 'stash {event} blocked')"),
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn create_stash_db_with_trigger(path: &std::path::Path, event: &str, action: &str) {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).unwrap();
     }
@@ -5082,9 +5091,233 @@ fn create_stash_db_blocking(path: &std::path::Path, event: &str) {
              singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
              last_generation INTEGER NOT NULL CHECK(last_generation >= 0));
          CREATE TRIGGER {trigger} BEFORE {event} ON stash
-         BEGIN SELECT RAISE(ABORT, 'stash {event} blocked'); END;"
+         BEGIN SELECT {action}; END;"
     ))
     .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+fn standalone_stash_input(command: &str) -> String {
+    if command == "compress-response" {
+        let records: Vec<String> = (0..3500).map(|index| format!("k{index:06}")).collect();
+        return serde_json::to_string(&records).unwrap();
+    }
+    serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": "lookup",
+            "description": "Ordinary service response details. ".repeat(35) + "FINAL_SENTINEL",
+            "parameters": {"properties": {}, "type": "object"}
+        }
+    })
+    .to_string()
+}
+
+#[cfg(target_os = "linux")]
+fn run_standalone_stash_command(
+    fixture: &TempDataDir,
+    command: &str,
+    database: &std::path::Path,
+    input: &str,
+    flags: &[&str],
+) -> String {
+    String::from_utf8(run_standalone_stash_output(fixture, command, database, input, flags).stdout)
+        .unwrap()
+}
+
+#[cfg(target_os = "linux")]
+fn run_standalone_stash_output(
+    fixture: &TempDataDir,
+    command: &str,
+    database: &std::path::Path,
+    input: &str,
+    flags: &[&str],
+) -> std::process::Output {
+    let input_path = fixture.data_dir.join("standalone-input.json");
+    std::fs::write(&input_path, input).unwrap();
+    let mut child = tokenless_bin();
+    let output = fixture
+        .configure(&mut child)
+        .env("TOKENLESS_COMPRESSION_ENABLED", "1")
+        .env("TOKENLESS_STATS_ENABLED", "0")
+        .env("TOKENLESS_SLS_ENABLED", "0")
+        .args([command, "--stash-db"])
+        .arg(database)
+        .arg("--file")
+        .arg(input_path)
+        .args(flags)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output);
+    output
+}
+
+#[cfg(target_os = "linux")]
+fn assert_standalone_stash_failure_keeps_data(command: &str, reject_inserts: bool) {
+    let fixture = TempDataDir::new().unwrap();
+    std::fs::create_dir_all(&fixture.data_dir).unwrap();
+    let database = fixture.data_dir.join("standalone-stash.db");
+    if reject_inserts {
+        create_stash_db_blocking(&database, "INSERT");
+    } else {
+        std::fs::write(&database, b"not a SQLite database").unwrap();
+    }
+    let input = standalone_stash_input(command);
+    let output = run_standalone_stash_command(&fixture, command, &database, &input, &[]);
+    assert_eq!(output.len(), input.len(), "{command} changed compact data");
+    assert_eq!(output, input);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn standalone_stash_response_preserves_data_on_open_failure() {
+    assert_standalone_stash_failure_keeps_data("compress-response", false);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn standalone_stash_response_preserves_data_on_insert_failure() {
+    assert_standalone_stash_failure_keeps_data("compress-response", true);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn standalone_stash_schema_preserves_data_on_open_failure() {
+    assert_standalone_stash_failure_keeps_data("compress-schema", false);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn standalone_stash_schema_preserves_data_on_insert_failure() {
+    assert_standalone_stash_failure_keeps_data("compress-schema", true);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn standalone_stash_preserves_data_on_ignored_insert() {
+    for command in ["compress-response", "compress-schema"] {
+        let fixture = TempDataDir::new().unwrap();
+        let database = fixture.data_dir.join("standalone-stash.db");
+        create_stash_db_with_trigger(&database, "INSERT", "RAISE(IGNORE)");
+        let input = standalone_stash_input(command);
+        let output = run_standalone_stash_output(&fixture, command, &database, &input, &[]);
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            input,
+            "{command} lost data after an ignored insert"
+        );
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("stash operation(s) failed"), "{stderr}");
+
+        let conn = rusqlite::Connection::open(&database).unwrap();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM stash", [], |row| row.get(0))
+            .unwrap();
+        let generation: i64 = conn
+            .query_row("SELECT last_generation FROM stash_metadata", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            (count, generation),
+            (0, 0),
+            "{command} committed stale state"
+        );
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn standalone_stash_schema_compacts_without_rounding_on_open_failure() {
+    let fixture = TempDataDir::new().unwrap();
+    std::fs::create_dir_all(&fixture.data_dir).unwrap();
+    let database = fixture.data_dir.join("standalone-stash.db");
+    std::fs::write(&database, b"not a SQLite database").unwrap();
+    let schema = standalone_stash_input("compress-schema");
+    let compact = format!(r#"{{"example":0.123456789012345678901,"schema":{schema}}}"#);
+    let pretty =
+        format!("{{\n  \"example\": 0.123456789012345678901,\n  \"schema\": {schema}\n}}\n");
+    let output = run_standalone_stash_command(&fixture, "compress-schema", &database, &pretty, &[]);
+    assert_eq!(output, compact);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn standalone_stash_schema_discards_partial_batch_and_rolls_back_owned_rows() {
+    let fixture = TempDataDir::new().unwrap();
+    std::fs::create_dir_all(&fixture.data_dir).unwrap();
+    let database = fixture.data_dir.join("standalone-stash.db");
+    let store = SqliteStore::new(&database).unwrap();
+    let preexisting = store.stash("preexisting value").unwrap();
+    drop(store);
+
+    let connection = rusqlite::Connection::open(&database).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TRIGGER reject_second_payload BEFORE INSERT ON stash
+             WHEN instr(NEW.payload, 'REJECT_SECOND_PAYLOAD') > 0
+             BEGIN SELECT RAISE(ABORT, 'fixture rejected second payload'); END;",
+        )
+        .unwrap();
+    drop(connection);
+
+    let first = standalone_stash_input("compress-schema");
+    let second = first.replace("FINAL_SENTINEL", "REJECT_SECOND_PAYLOAD");
+    let input = format!("[{first},{second}]");
+    let output =
+        run_standalone_stash_command(&fixture, "compress-schema", &database, &input, &["--batch"]);
+    assert_eq!(
+        output.len(),
+        input.len(),
+        "the entire batch must be lossless"
+    );
+    assert_eq!(output, input);
+
+    let store = SqliteStore::new(&database).unwrap();
+    assert_eq!(store.len(), 1, "discarded schema rows must be rolled back");
+    assert_eq!(
+        store.retrieve(&preexisting.key).unwrap().as_deref(),
+        Some("preexisting value")
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn standalone_stash_controls_keep_retrieval_and_intentional_loss() {
+    let fixture = TempDataDir::new().unwrap();
+    std::fs::create_dir_all(&fixture.data_dir).unwrap();
+    for command in ["compress-response", "compress-schema"] {
+        let database = fixture.data_dir.join(format!("{command}.db"));
+        let input = standalone_stash_input(command);
+        let output = run_standalone_stash_command(&fixture, command, &database, &input, &[]);
+        assert!(output.len() < input.len(), "{command} did not compress");
+        let hash = extract_hash(&output).expect("working Stash should produce a recovery command");
+        let mut child = tokenless_bin();
+        let recovered = fixture
+            .configure(&mut child)
+            .args(["retrieve", "--stash-db"])
+            .arg(&database)
+            .arg(hash)
+            .output()
+            .unwrap();
+        assert!(recovered.status.success(), "{:?}", recovered);
+        let payload = String::from_utf8(recovered.stdout).unwrap();
+        let sentinel = if command == "compress-response" {
+            "k001000"
+        } else {
+            "FINAL_SENTINEL"
+        };
+        assert!(
+            payload.contains(sentinel),
+            "{command} retrieved incomplete data"
+        );
+
+        let no_stash =
+            run_standalone_stash_command(&fixture, command, &database, &input, &["--no-stash"]);
+        assert!(no_stash.len() < input.len());
+        assert!(!no_stash.contains(sentinel));
+        assert!(extract_hash(&no_stash).is_none());
+    }
 }
 
 /// `compress-schema` emits the original input on the no-savings path.
@@ -8255,4 +8488,197 @@ fn compress_honors_rtk_rollout_and_dual_end_exclude_commands_env_overrides() {
         serde_json::from_slice(&excluded_broken_stash.stdout).unwrap();
     assert_eq!(broken_json["result"]["disposition"], "passthrough");
     assert_eq!(broken_json["result"]["output"], payload);
+}
+
+fn scope_summary(data: &std::path::Path, limit: Option<usize>, json: bool) -> String {
+    let mut command = tokenless_bin();
+    command
+        .env("TOKENLESS_DATA_DIR", data)
+        .env_remove("TOKENLESS_STATS_DB")
+        .env_remove("TOKENLESS_STASH_DB")
+        .args(["stats", "summary"]);
+    if let Some(limit) = limit {
+        command.args(["--limit", &limit.to_string()]);
+    }
+    if json {
+        command.arg("--json");
+    }
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn scope_record(mode: CompressionMode) -> StatsRecord {
+    StatsRecord::new(
+        OperationType::CompressResponse,
+        "scope-test".into(),
+        100,
+        20,
+        50,
+        10,
+    )
+    .with_mode(mode)
+}
+
+#[test]
+fn summary_limited_window_does_not_mix_global_retrieval_costs() {
+    let temp = tempfile::tempdir().unwrap();
+    let recorder = StatsRecorder::new(temp.path().join("stats.db")).unwrap();
+    for _ in 0..2 {
+        recorder
+            .record(&scope_record(CompressionMode::Active))
+            .unwrap();
+    }
+    recorder
+        .record_retrieve_event(
+            "0123456789abcdef01234567",
+            "hit",
+            "cli",
+            Some(15),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    for limit in [Some(1), Some(2), Some(3), None] {
+        let report: serde_json::Value =
+            serde_json::from_str(&scope_summary(temp.path(), limit, true)).unwrap();
+        let text = scope_summary(temp.path(), limit, false);
+        let selected = if limit == Some(1) { 1 } else { 2 };
+        assert_eq!(report["total"]["records"], selected);
+        assert_eq!(
+            report["summary_scope"],
+            serde_json::json!({
+                "records_selected": selected, "records_total": 2, "complete": selected == 2,
+            })
+        );
+        assert_eq!(report["attribution"]["gross_savings_tokens"], selected * 10);
+        if selected == 1 {
+            for key in [
+                "retrieved_tokens",
+                "net_savings_tokens",
+                "retrieve_hits",
+                "retrieve_misses",
+                "retrieve_errors",
+            ] {
+                assert!(report["attribution"].get(key).is_none(), "{key}: {report}");
+            }
+            assert!(text.contains("1 of 2 stored records"));
+            assert!(text.contains("Retrieval and net savings omitted"));
+            assert!(!text.contains("Net Savings:"));
+        } else {
+            assert_eq!(report["attribution"]["net_savings_tokens"], 5);
+            assert_eq!(report["attribution"]["retrieved_tokens"], 15);
+            assert!(text.contains("Net Savings:    5 tokens"));
+        }
+    }
+}
+
+#[test]
+fn summary_scope_counts_dry_run_rows_before_filtering() {
+    let temp = tempfile::tempdir().unwrap();
+    let recorder = StatsRecorder::new(temp.path().join("stats.db")).unwrap();
+    recorder
+        .record(&scope_record(CompressionMode::Active))
+        .unwrap();
+    recorder
+        .record(&scope_record(CompressionMode::DryRun))
+        .unwrap();
+    for (limit, complete, active) in [(Some(1), false, 0), (Some(2), true, 1)] {
+        let report: serde_json::Value =
+            serde_json::from_str(&scope_summary(temp.path(), limit, true)).unwrap();
+        assert_eq!(report["total"]["records"], active);
+        assert_eq!(report["dry_run_records_excluded"], 1);
+        assert_eq!(report["summary_scope"]["records_total"], 2);
+        assert_eq!(report["summary_scope"]["complete"], complete);
+        assert_eq!(
+            report["attribution"].get("net_savings_tokens").is_some(),
+            complete
+        );
+    }
+}
+
+#[test]
+fn summary_default_cap_discloses_incomplete_history() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("stats.db");
+    let recorder = StatsRecorder::new(&path).unwrap();
+    recorder
+        .record(&scope_record(CompressionMode::Active))
+        .unwrap();
+    // Populate the large fixture in one SQL statement without 10,000 fsyncs.
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<10000)
+        INSERT INTO stats (timestamp,timestamp_ns,operation,agent_id,before_chars,before_tokens,after_chars,after_tokens,mode)
+        SELECT timestamp,timestamp_ns,operation,agent_id,before_chars,before_tokens,after_chars,after_tokens,mode
+        FROM stats,n WHERE stats.id=1;").unwrap();
+    let report: serde_json::Value =
+        serde_json::from_str(&scope_summary(temp.path(), None, true)).unwrap();
+    assert_eq!(
+        report["summary_scope"],
+        serde_json::json!({
+            "records_selected": 10000, "records_total": 10001, "complete": false,
+        })
+    );
+    assert_eq!(report["total"]["records"], 10000);
+    assert!(report["attribution"].get("net_savings_tokens").is_none());
+    assert!(scope_summary(temp.path(), None, false).contains("10000 of 10001 stored records"));
+}
+
+#[test]
+fn summary_empty_history_keeps_complete_zero_attribution() {
+    let temp = tempfile::tempdir().unwrap();
+    let report: serde_json::Value =
+        serde_json::from_str(&scope_summary(temp.path(), Some(1), true)).unwrap();
+    assert_eq!(
+        report["summary_scope"],
+        serde_json::json!({
+            "records_selected": 0, "records_total": 0, "complete": true,
+        })
+    );
+    assert_eq!(report["attribution"]["net_savings_tokens"], 0);
+}
+
+#[test]
+fn summary_preserves_strict_retrieve_errors_for_complete_windows() {
+    let temp = tempfile::tempdir().unwrap();
+    let recorder = StatsRecorder::new(temp.path().join("stats.db")).unwrap();
+    for _ in 0..2 {
+        recorder
+            .record(&scope_record(CompressionMode::Active))
+            .unwrap();
+    }
+    // A synthetic aggregate overflow exercises the existing strict CLI policy.
+    for cost in [i64::MAX, 1] {
+        recorder
+            .record_retrieve_event(
+                "0123456789abcdef01234567",
+                "hit",
+                "cli",
+                Some(cost),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+    }
+    let partial: serde_json::Value =
+        serde_json::from_str(&scope_summary(temp.path(), Some(1), true)).unwrap();
+    assert!(partial["attribution"].get("net_savings_tokens").is_none());
+    let complete = tokenless_bin()
+        .env("TOKENLESS_DATA_DIR", temp.path())
+        .env_remove("TOKENLESS_STATS_DB")
+        .env_remove("TOKENLESS_STASH_DB")
+        .args(["stats", "summary", "--limit", "2", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(complete.status.code(), Some(1));
+    assert!(complete.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&complete.stderr).contains("Failed to query retrieve events"));
 }

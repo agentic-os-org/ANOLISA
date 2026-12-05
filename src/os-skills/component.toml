@@ -54,10 +54,22 @@ source = "{datadir}/skills/setup-mcp/"
 name = "aliyun-ecs"
 source = "{datadir}/skills/aliyun-ecs/"
 
+[[adapters.openclaw.skills]]
+name = "docker-admin"
+source = "{datadir}/skills/docker-admin/"
+
 
 [[adapters.openclaw.skills]]
 name = "kernel-dev"
 source = "{datadir}/skills/kernel-dev/"
+
+[[adapters.openclaw.skills]]
+name = "redis-admin"
+source = "{datadir}/skills/redis-admin/"
+
+[[adapters.openclaw.skills]]
+name = "mysql-admin"
+source = "{datadir}/skills/mysql-admin/"
 
 [[adapters.openclaw.skills]]
 name = "sysom-agentsight"
@@ -149,10 +161,22 @@ source = "{datadir}/skills/setup-mcp/"
 name = "aliyun-ecs"
 source = "{datadir}/skills/aliyun-ecs/"
 
+[[adapters.hermes.skills]]
+name = "docker-admin"
+source = "{datadir}/skills/docker-admin/"
+
 
 [[adapters.hermes.skills]]
 name = "kernel-dev"
 source = "{datadir}/skills/kernel-dev/"
+
+[[adapters.hermes.skills]]
+name = "redis-admin"
+source = "{datadir}/skills/redis-admin/"
+
+[[adapters.hermes.skills]]
+name = "mysql-admin"
+source = "{datadir}/skills/mysql-admin/"
 
 [[adapters.hermes.skills]]
 name = "sysom-agentsight"

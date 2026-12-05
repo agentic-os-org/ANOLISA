@@ -18,6 +18,15 @@ use asc_policy_types::{
     target::{AdapterFault, TargetBindingPlan, TranslationOutcome, TranslationRejection},
 };
 
+/// Select and validate automatic file assignments using Lua-LSM's path-pattern support.
+pub const SELECTOR: asc_policy_cedar::deployment::DeploymentSelector =
+    asc_policy_cedar::deployment::DeploymentSelector {
+        backend: asc_policy_types::policy::DeploymentBackend::ActPlane,
+        select: |input| input.selection(file_protection::select_operations(input)),
+        place: file_protection::placement,
+        validate: Some(|files| file_protection::translate_pst(files, cedar_target).map(|_| ())),
+    };
+
 /// Produces Lua modules from the same file intent used by `AgentSight`.
 #[derive(Debug, Clone)]
 pub struct LuaLsmTranslator {
@@ -75,9 +84,27 @@ impl LuaLsmTranslator {
         let PolicySource::Cedar(source) = &binding.policy.template else {
             return reject("LUA_LSM_CEDAR_REQUIRED");
         };
-        let policy = match syntax {
-            Some(syntax) => file_protection::translate_pst(syntax, cedar_target),
-            None => file_protection::translate(source, cedar_target),
+        // A backend switch can retain an AgentSight snapshot that omitted file permits.
+        if binding
+            .policy
+            .deployment
+            .as_ref()
+            .is_some_and(|selection| !selection.skipped.is_empty())
+        {
+            return reject("LUA_LSM_INCOMPATIBLE_SELECTION");
+        }
+        let policy = match (syntax, &binding.policy.deployment) {
+            (Some(syntax), _) => file_protection::translate_pst(syntax, cedar_target),
+            (None, Some(selected)) => {
+                if selected.backend != asc_policy_types::policy::DeploymentBackend::ActPlane {
+                    return reject("INVALID_DEPLOYMENT_BACKEND");
+                }
+                let Ok(files) = asc_policy_cedar::deployment::selected_pst(source, selected) else {
+                    return reject("INVALID_CEDAR_POLICY");
+                };
+                file_protection::translate_pst(&files, cedar_target)
+            }
+            (None, None) => file_protection::translate(source, cedar_target),
         };
         let (policy, patterns) = match policy {
             Ok(policy) => policy,

@@ -208,6 +208,14 @@ pub fn block_reason(adapter: &str, reply: &mut HookOutput, text: &str) -> Result
 
 /// Native dialect implementation; no service state or RPC ownership crosses this port.
 pub trait Adapter: Sync {
+    /// Checks profile-specific prompt constraints on already projected requirements.
+    fn validate_approval_scope(
+        &self,
+        _requirements: &[aw_config::requirements::HookRequirement<'_>],
+    ) -> Result<()> {
+        Ok(())
+    }
+
     /// Whether this entrypoint adopts execution arguments after native permission checks.
     fn post_permission(&self, _entrypoint: &str) -> bool {
         false

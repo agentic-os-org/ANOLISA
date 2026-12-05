@@ -1229,6 +1229,10 @@ impl SessionStore {
                 messages,
                 compaction: None,
                 compaction_revision: 0,
+                auth_generation: None,
+                auth_domain: None,
+                ecs_auto_history_tokens: None,
+                ecs_auto_prefix_tokens: None,
                 was_loaded: true,
             });
         }

@@ -8,7 +8,7 @@ Both core packages provide connection transport, `Instance`, `Task`, `Admission`
 `TaskScope`, Deployment Descriptor loading, cooperative control, and the
 framework-free language-level Source Runtime (`@anolisa/aw-sdk/sources` and
 `aw_sdk.sources`). Framework-specific integrations ship as separate optional
-adapter packages (`@anolisa/aw-sdk-qoder`, `@anolisa/aw-sdk-pi`, `@anolisa/aw-sdk-deepseek-harness`,
+adapter packages (`@anolisa/aw-sdk-qoder`, `@anolisa/aw-sdk-pi`, `@anolisa/aw-sdk-deepseek-harness`, `@anolisa/aw-sdk-openclaw`,
 `anolisa-aw-sdk-qwenpaw`, and `anolisa-aw-sdk-claude`) rather than being bundled
 into the core packages. Linux is required; the Node packages need Node.js 22+.
 Install AW and Providers separately. These source-built candidate packages await
@@ -17,6 +17,12 @@ publication through the AW release process.
 Build AW from the same candidate revision as the language package. Existing
 releases without `aw-sdk/v1` reject connection; cooperative control additionally
 requires `aw-sdk-control/v1`. These source-built packages do not upgrade AW.
+
+The core npm package also ships two explicit CLI-gateway subpaths,
+`./codex-gateway` and `./codex-worker`. They use the Node standard library and
+a Python standard-library lifecycle shim to communicate with the installed
+Codex CLI. Importing the SDK root loads neither subpath. Both fit in the
+eight-package distribution.
 
 ## Package layout (7 candidate packages)
 
@@ -170,6 +176,7 @@ Coding Agent and Agent Core release is accepted. The worker declares
 releases keep the tool Hooks, and a configuration that needs strict result
 protection is rejected at registration rather than silently degraded. The SDK
 input and strict-output suites run on the pinned 0.84.2, 1.3.0 and 1.5.2 releases.
+For the result shapes that support partial PII masking, see the [Pi tool output guide](../agents/pi.md).
 
 AW is required for session creation. `attachTimeoutMs` bounds the wait for Ready
 and defaults to 5000 ms. Each session uses one acknowledged Scope. The worker
@@ -202,6 +209,93 @@ the SDK does not infer model dispatch or tool execution from a PID.
 The Qoder bridge and configured [QwenPaw plugin](python-sdk.md#install-and-integrate)
 reuse this common lifecycle. Deployment Descriptors use the existing installed
 capability profiles. Automatic Source discovery and resolution remain planned.
+
+For a generic `adapter: sdk` target without builtins, pass
+`--profile application-hooks` to `aw config descriptor`. This selects the
+public `aw-hook-source/v1` application capability ceiling.
+
+## Builtin instrumentation profiles
+
+Use a builtin profile to apply tool policy to an existing MCP client without editing
+its call sites. Install the AW core SDK in the application's environment and use the
+interpreter's normal startup path. Select the target matching your application in
+the `spec.agents` section of your AW configuration.
+
+```yaml
+spec:
+  agents:
+    reports-py:
+      adapter: sdk
+      argv: [python3, reports.py]
+      sdk: {profiles: [mcp.client.python]}
+    reports-js:
+      adapter: sdk
+      argv: [node, reports.mjs]
+      sdk: {profiles: [mcp.client.ts]}
+```
+
+| Profile | Verified client | Protected method |
+| --- | --- | --- |
+| `mcp.client.python` | `mcp` 1.26.0, 1.29.1, 1.30.0, and 2.3.0 on CPython 3.11 | `mcp.client.session.ClientSession.call_tool` |
+| `mcp.client.ts` | `@modelcontextprotocol/sdk` 1.32.2, Node.js ESM | `Client.prototype.callTool` from `@modelcontextprotocol/sdk/client/index.js` |
+
+AW checks the package version and the client method fingerprint before admitting
+the call. The Python fingerprint depends on the interpreter bytecode. The Node.js
+profile pins the ESM export. CommonJS loads a different implementation and fails
+fingerprint verification.
+
+Both SDKs accept calls that omit `arguments`. AW checks an omitted argument
+object as `{}` and leaves it omitted unless `tool.before` supplies a replacement.
+Python accepts positional and keyword arguments. The policy can also block the
+call before it reaches the server.
+
+Use `tool.after` with a result filter to replace the first content item's `text`
+in the returned MCP result. Additional items, structured content and metadata are
+outside the filter's scope. Choose `on_error: withhold_result` to withhold delivery
+when the filter fails after execution, including when the text is missing. With
+`on_error: report`, observation and replacement steps receive a `tool.after`
+event for the missing text, and the caller receives the original result. When
+tools share a Scope, these actions follow the event and step selectors that
+match each call. With an older service that omits selectors,
+the SDK applies the strictest result requirement in that Scope. The MCP transport
+keeps stdout for protocol traffic. See [tool policy configuration](../../../../user-guide/en/aw/configuration.md).
+
+Set `config` to the absolute configuration path and `target` to the SDK target.
+Run `aw run --config "$config" --agent "$target"` to launch the configured
+application with required AW protection. AW owns the preload files and the
+application process group. It removes the files when the group exits. If the
+process exits without confirming SDK drain, `aw run` reports
+`source_cleanup_unconfirmed` and returns a failure. Python uses an SDK loop
+in a daemon thread and a process Scope for calls outside an explicit
+`async with preloaded_profile_source.request()` context. A forked Python worker that calls an
+inherited profile raises `source_inherited_across_fork`. Run profiled calls in
+the process that started the SDK.
+
+For an application that owns startup, set `directory` to an absolute private
+startup directory and run:
+
+```bash
+aw instance setup --config "$config" --agent "$target" --directory "$directory"
+```
+
+Apply the returned `environment` entries to the application's startup
+environment. Python's shim chains the existing `sitecustomize`. Node.js
+retains the application's existing `NODE_OPTIONS`. The preload consumes its
+bootstrap environment before starting application work. Run
+`aw connect --config "$config" --sdk-pid APPLICATION_PID` to attach the live
+application and `aw disconnect --config "$config" --sdk-instance APPLICATION_ID`
+to release an idle connection. The attach result supplies `application_id`.
+Each new cooperative call or explicit request admits a Scope through the
+current connection. Required calls wait for a verified attachment within the
+SDK deadline.
+
+To compile the same descriptor for inspection, run
+`aw config descriptor --config "$config" --agent "$target"` and install its
+output with mode `0400` if passing it to the SDK. Re-run setup into a fresh
+private directory after changing the configuration or the bundled profile
+version. Once the application has exited, remove the files listed by setup.
+Custom profile deployment and seven additional instrumentable events are
+planned for M3. See [profile capabilities](../../../../../src/aw/docs/design/en/core-admission.md#instrumentation-profiles).
 
 ## Deployment Descriptor
 
@@ -250,6 +344,7 @@ cleared (for example, mode `0400`).
 | Target framework | `--profile` | SDK entrypoint |
 | --- | --- | --- |
 | Qoder SDK | `qoder-public-hooks` | `createQoderBridge(..., descriptorFile)` (`@anolisa/aw-sdk-qoder`) |
+| Codex 0.166.0 gateway | `codex-gateway-hooks` | [Cooperative worker](../agents/codex.md#attach-after-app-server-initialization) (`@anolisa/aw-sdk/codex-worker`) |
 | DeepSeek Harness | `deepseek-cordis-hooks` | `createDeepSeekBridge({ configFile, descriptorFile })` |
 | Pi SDK | `pi-worker-hooks` | `runPiWorker({ ..., descriptorFile })` (`@anolisa/aw-sdk-pi`) |
 | QwenPaw | `qwenpaw-installed-native-hooks` | `QwenPawPlugin.from_config(..., descriptor_file=...)` (`anolisa-aw-sdk-qwenpaw`) |
@@ -290,6 +385,8 @@ To return to offline CLI loading, omit `descriptorFile` / `descriptor_file` and
 restart with the corresponding AW executable available.
 
 ## Framework-free integration
+
+For Linux file tools and child creation, see [custom SDK tool attribution](../providers/sec-core.md#attribute-custom-sdk-tools).
 
 Configure a target named `app` with `adapter: sdk` and the application's ordinary
 `argv` (the application starts itself; `aw run` does not launch `adapter: sdk`):
@@ -546,10 +643,11 @@ Install the core candidate tarball (and only the optional framework adapter
 tarball your application uses) in the application directory:
 
 ```bash
-npm install /absolute/artifacts/anolisa-aw-sdk-0.2.2.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-0.2.3.tgz
 # Optional framework adapters (install only when needed):
-npm install /absolute/artifacts/anolisa-aw-sdk-qoder-0.2.2.tgz
-npm install /absolute/artifacts/anolisa-aw-sdk-pi-0.2.2.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-qoder-0.2.3.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-pi-0.2.3.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-deepseek-harness-0.2.3.tgz
 ```
 
 Use an absolute socket path in a private directory owned by the application

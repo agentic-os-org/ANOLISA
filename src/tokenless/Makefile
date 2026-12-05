@@ -183,7 +183,7 @@ build-dsh-plugin: stamp-adapter-templates
 # Run tests
 test: test-tokenless test-hooks test-integration test-rtk-integration test-hook-parity \
       test-adapters test-claude-code-detect test-raw-package \
-      test-npm-package test-stale-helper-cleanup test-benchmark-rtk-probe test-benchmark-l4
+      test-npm-package test-stale-helper-cleanup test-benchmark-rtk-probe test-benchmark-l4 test-benchmark-reporting
 
 test-tokenless:
 	@echo "==> Testing tokenless..."
@@ -223,6 +223,31 @@ test-hooks: test-hook-scripts
 	@echo "==> Testing copilot-shell hooks..."
 	bash tests/run-all-tests.sh
 
+# Declared separately from the .PHONY list at the top of this file on purpose:
+# that list is extended by other components' targets as well, and a shared line
+# is a merge conflict waiting to happen.
+.PHONY: test-detect-scripts
+
+# The adapter detectors run under `set -u`, and each of them derives its
+# user-scope paths from HOME: the ~/.local/bin PATH prefix, the agent's own
+# config or state directory, and the ~/.local/share hook fallback. A host that
+# invokes detection without HOME (a minimal runner, a service manager, `env -i`)
+# therefore aborted the detector on an unbound variable -- with exit 1, which is
+# also the status these scripts document as "not installed but installable", so
+# the crash reached the caller dressed as a verdict. This suite pins the
+# contract: HOME-less detection must land on the same status as detection with
+# an empty HOME, must not print bash's unbound-variable diagnostic, and must
+# still report a real user-scope directory when HOME is set. Plain bash over
+# the checked-out adapter tree with every agent CLI pinned to a path that does
+# not exist -- no cargo build output, node, jq, rtk, python3 or network, and no
+# host agent is ever executed -- so it costs well under a second. It rides on
+# `test-integration` for the same reason test-hook-scripts does: that is the
+# target the Test tokenless job already calls, so the suite reaches CI with no
+# workflow edit and no new setup.
+test-detect-scripts:
+	@echo "==> Testing tokenless adapter detectors (no external dependencies)..."
+	bash tests/test-detect-unset-home.sh
+
 test-claude-code-detect:
 	@echo "==> Testing claude-code detect.sh first-run retry..."
 	bash tests/test-claude-code-detect-retry.sh
@@ -260,7 +285,8 @@ test-claude-code-detect:
 # its aggregate callers cannot omit it. It is stdlib-only: the subprocess
 # fixture supplies Headroom stubs on PYTHONPATH, without a Headroom venv.
 test-integration: test-hook-parity test-claude-code-detect test-stale-helper-cleanup test-hook-scripts \
-                  test-qwenwork-hooks test-headroom-pipeline-worker
+                  test-qwenwork-hooks test-headroom-pipeline-worker \
+                  test-detect-scripts
 	@echo "==> Testing hook integration (Python)..."
 	python3 tests/run-parallel.py -- \
 		'python3 tests/test_codex_response_diagnostics.py' \
@@ -283,6 +309,13 @@ test-integration: test-hook-parity test-claude-code-detect test-stale-helper-cle
 .PHONY: test-headroom-pipeline-worker
 test-headroom-pipeline-worker:
 	python3 tests/test_headroom_pipeline_worker_protocol.py
+
+.PHONY: test-benchmark-l3-worker
+L3_TEST_PYTHON ?= python3
+test-benchmark-l3-worker:
+	$(L3_TEST_PYTHON) benchmark/l3-scenario/tests/test_headroom_ccr_evidence.py
+
+test-integration: test-benchmark-l3-worker
 
 # Keep this standalone entry free of Rust/plugin builds. CI runs the shared
 # suites through test-integration and only the installer through test-adapters.
@@ -322,6 +355,13 @@ test-benchmark-l4:
 	PYTHONPATH="$(abspath ../../benchmark/swe-runner/src)" $(L4_TEST_PYTHON) -m pytest -q \
 	    benchmark/l4-end-to-end/tests ../../benchmark/swe-runner/tests/unit/trace_extraction/test_openclaw_sqlite.py
 	@for script in benchmark/l4-end-to-end/assets/scripts/*.sh; do bash -n "$$script" || exit 1; done
+
+# 报告生成器测试只读取临时测量文件，不启动模型、Docker 或压缩器。
+.PHONY: test-benchmark-reporting
+REPORT_TEST_PYTHON ?= python3
+test-benchmark-reporting:
+	@$(REPORT_TEST_PYTHON) -c 'import sys; sys.exit("report tests require Python >= 3.12" if sys.version_info < (3, 12) else 0)'
+	$(REPORT_TEST_PYTHON) -m pytest -q benchmark/reporting/tests
 
 # Hook counterfactuals need the real binary to rule out fail-open success.
 test-rtk-integration: test-benchmark-rtk-probe
@@ -383,6 +423,7 @@ test-adapters: build-openclaw-plugin build-dsh-plugin test-npm-package
 		'bash tests/test-qoder-adapter-install.sh' \
 		'bash tests/test-claude-code-adapter-install.sh' \
 		'bash tests/test-codex-adapter-install.sh' \
+		'python3 tests/test_uninstall_path.py' \
 		'python3 tests/test_qwencode_install.py' \
 		'bash tests/test-opencode-adapter-install.sh' \
 		'node tests/test-opencode-plugin.mjs' \
@@ -444,6 +485,7 @@ test: test-install-methods
 
 test-install-script:
 	@echo "==> Testing standalone install/uninstall scripts..."
+	@python3 tests/test_uninstall_path.py
 	@bash tests/test-install-script.sh
 
 test-install-docs:

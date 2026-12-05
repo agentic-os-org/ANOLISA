@@ -6,12 +6,16 @@
 `anolisa-aw-sdk` Python 核心包。两个核心包提供连接传输、`Instance`、`Task`、`Admission`、
 `TaskScope`、部署 Descriptor 加载、协作式控制与通用语言级 Source Runtime
 （`@anolisa/aw-sdk/sources` 与 `aw_sdk.sources`）。各框架专属集成作为独立可选适配包分发
-（`@anolisa/aw-sdk-qoder`、`@anolisa/aw-sdk-pi`、`@anolisa/aw-sdk-deepseek-harness`、`anolisa-aw-sdk-qwenpaw`、
+（`@anolisa/aw-sdk-qoder`、`@anolisa/aw-sdk-pi`、`@anolisa/aw-sdk-deepseek-harness`、`@anolisa/aw-sdk-openclaw`、`anolisa-aw-sdk-qwenpaw`、
 `anolisa-aw-sdk-claude`），不再物理捆绑在核心包内。要求 Linux，Node 包要求 Node.js 22+。
 AW 与 Provider 分别安装。当前交付源码构建候选，registry 发布沿 AW 发行流程。
 
 AW 应与语言包采用同一候选源码版本构建。未提供 `aw-sdk/v1` 的既有发行版会拒绝
 连接；协作式控制还要求 `aw-sdk-control/v1`。安装语言包不会升级 AW。
+
+核心 npm 包还提供两个 CLI 网关子路径 `./codex-gateway` 和 `./codex-worker`。
+它们使用 Node 标准库和 Python 标准库的生命周期脚本与已安装的 Codex CLI 通信。
+应用显式导入对应子路径时才会加载网关代码，发行包共八个。
 
 ## 候选包结构与选型
 
@@ -137,6 +141,7 @@ Coding Agent 与 Agent Core 的已安装版本均被接受；仅当两者为相�
 0.84.2–1.5.2 区间、并具备原生事件派发接点时，Worker 才声明 `withhold_result`。
 区间外的版本照常提供工具 Hook，但需要严格结果保护的配置会在注册时被拒绝，不会静默降级。
 本次 SDK 接入的输入检查和严格结果套件在 0.84.2、1.3.0、1.5.2 三个固定版本上验收。
+支持局部 PII 脱敏的工具结果格式见 [Pi 工具输出说明](../agents/pi.md)。
 
 创建会话须等待 AW Ready，`attachTimeoutMs` 默认 5000 毫秒。每个会话使用一个确认后的
 Scope，Worker 验证并安装原生 Hook 后确认，关闭会话时排空工作并释放该策略快照。
@@ -159,6 +164,74 @@ Source 负责在正确边界调用 `prepare()`，SDK 不从 PID 推断模型派�
 
 Qoder bridge 和[配置式 QwenPaw 插件](python-sdk.md#安装与接入)复用这条生命周期。
 部署 Descriptor 使用现有已安装能力 Profile；自动 Source 发现和解析仍属后续交付。
+
+通用 `adapter: sdk` 目标未配置内置 Profile 时，运行 `aw config descriptor`
+并指定 `--profile application-hooks`，使用公共 `aw-hook-source/v1` 应用能力上限。
+
+## 内置插桩 Profile
+
+已有 MCP 客户端可通过内置 Profile 接入工具策略，无需修改应用调用点。在应用环境中安装
+AW 核心 SDK，保留解释器的常规启动方式。在现有 AW 配置的 `spec.agents` 中选择对应目标。
+
+```yaml
+spec:
+  agents:
+    reports-py:
+      adapter: sdk
+      argv: [python3, reports.py]
+      sdk: {profiles: [mcp.client.python]}
+    reports-js:
+      adapter: sdk
+      argv: [node, reports.mjs]
+      sdk: {profiles: [mcp.client.ts]}
+```
+
+| Profile | 已验证客户端 | 受保护方法 |
+| --- | --- | --- |
+| `mcp.client.python` | CPython 3.11 上的 `mcp` 1.26.0、1.29.1、1.30.0 和 2.3.0 | `mcp.client.session.ClientSession.call_tool` |
+| `mcp.client.ts` | Node.js ESM 加载的 `@modelcontextprotocol/sdk` 1.32.2 | `@modelcontextprotocol/sdk/client/index.js` 导出的 `Client.prototype.callTool` |
+
+准入调用前会核对包版本和方法指纹。Python 指纹取决于解释器字节码。Node.js Profile 固定了 ESM 导出方法的指纹，
+CommonJS 加载的实现会在指纹校验时被拒绝。
+
+两端 SDK 均可省略 `arguments`。AW 将省略的参数按 `{}` 提交策略检查，仅在 `tool.before` 返回改写时补入参数。
+Python 支持位置参数和关键字参数。策略也可以在请求发往服务器前阻断调用。
+
+在 `tool.after` 配置结果过滤器，可以替换 MCP 返回对象中第一项内容的 `text`。
+缺少该字段时，配置 `on_error: report` 的观察和替换步骤仍会处理 `tool.after`，调用方收到原结果。
+配置 `withhold_result` 的路由会扣留结果。
+多个工具共用 Scope 时，SDK 按与本次调用匹配的事件和步骤选择器处理。旧服务省略选择器时，
+SDK 按该 Scope 中最严格的结果要求处理。
+其他内容项、结构化数据和元数据在此过滤范围之外。设置 `on_error: withhold_result` 后，
+工具已执行但过滤失败时，调用方会收到扣留错误。标准输出保留给 MCP 协议通信。
+[工具策略配置](../../../../user-guide/zh/aw/configuration.md)
+
+将 `config` 设为配置绝对路径，`target` 设为 SDK 目标。
+运行 `aw run --config "$config" --agent "$target"`，应用通过 `required`
+模式接入 AW。AW 管理预加载文件及应用进程组，进程组退出后清理文件。进程退出时若缺少
+SDK 排空确认，`aw run` 报告 `source_cleanup_unconfirmed` 并以失败退出。
+Python 在守护线程中运行 SDK 事件循环。未进入显式
+`async with preloaded_profile_source.request()` 的调用使用进程级 Scope。Python 子进程在 fork 后调用继承的 Profile 时会立即收到
+`source_inherited_across_fork`。请在启动 SDK 的进程中执行这些调用。
+
+应用自行启动时，将 `directory` 设为私有启动目录的绝对路径，执行：
+
+```bash
+aw instance setup --config "$config" --agent "$target" --directory "$directory"
+```
+
+将输出中的 `environment` 应用到启动环境。Python 启动脚本会继续加载应用原有的
+`sitecustomize`，Node.js 保留现有的 `NODE_OPTIONS`。预加载入口在应用工作开始前
+消费本次启动的环境变量。用 `aw connect --config "$config" --sdk-pid APPLICATION_PID`
+挂接已运行的应用，用 `aw disconnect --config "$config" --sdk-instance APPLICATION_ID`
+释放空闲连接。挂接结果提供 `application_id`。协作模式下，新调用或显式请求通过当前
+连接准入 Scope，`required` 调用在 SDK 截止时间内等待挂接确认。
+
+可用 `aw config descriptor --config "$config" --agent "$target"` 单独编译并检查同一份
+Descriptor。如需交给 SDK 读取，将输出文件安装为 `0400`。配置或构建内置 Profile 版本
+变更后，选择新的私有目录重新运行 setup。应用退出后可删除 setup 输出列出的文件。
+自定义 Profile 部署和另外七个可插桩事件归入 M3。
+参见 [Profile 能力](../../../../../src/aw/docs/design/zh/core-admission.md#插桩-profile)。
 
 ## 部署 Descriptor
 
@@ -199,6 +272,7 @@ SDK 监听并确认 Ready，不启动 Agent，也不会向任意 PID 注入。
 | 目标框架 | `--profile` | SDK 入口 |
 | --- | --- | --- |
 | Qoder SDK | `qoder-public-hooks` | `createQoderBridge(..., descriptorFile)`（`@anolisa/aw-sdk-qoder`） |
+| Codex 0.166.0 网关 | `codex-gateway-hooks` | [协作 worker](../agents/codex.md#在-app-server-初始化后挂接)（`@anolisa/aw-sdk/codex-worker`） |
 | DeepSeek Harness | `deepseek-cordis-hooks` | `createDeepSeekBridge({ configFile, descriptorFile })` |
 | Pi SDK | `pi-worker-hooks` | `runPiWorker({ ..., descriptorFile })`（`@anolisa/aw-sdk-pi`） |
 | QwenPaw | `qwenpaw-installed-native-hooks` | `QwenPawPlugin.from_config(..., descriptor_file=...)`（`anolisa-aw-sdk-qwenpaw`） |
@@ -230,6 +304,8 @@ Descriptor、配置及其父目录须由可信部署方控制。摘要用于发�
 `descriptorFile`／`descriptor_file`，确保对应 AW 可执行文件可用后重启。
 
 ## 通用应用接入
+
+Linux 文件工具和子进程创建的接入方式见[自定义 SDK 工具的线程归属](../providers/sec-core.md#自定义-sdk-工具的线程归属)。
 
 在 `aw.yaml` 中配置名为 `app`、`adapter: sdk` 的目标并保留应用普通 `argv`（应用自行启动，`aw run` 不启动 `adapter: sdk`）：
 
@@ -435,10 +511,11 @@ Service 在有序步骤间持续使用同一事件截止时间。
 在应用目录安装核心候选 tarball，并按需仅安装实际使用的可选框架适配包：
 
 ```bash
-npm install /absolute/artifacts/anolisa-aw-sdk-0.2.2.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-0.2.3.tgz
 # 可选框架适配包（按需安装）：
-npm install /absolute/artifacts/anolisa-aw-sdk-qoder-0.2.2.tgz
-npm install /absolute/artifacts/anolisa-aw-sdk-pi-0.2.2.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-qoder-0.2.3.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-pi-0.2.3.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-deepseek-harness-0.2.3.tgz
 ```
 
 使用应用用户持有的私有目录中的绝对 socket 路径。同用户运行 AW，完整配置中设置

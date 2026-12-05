@@ -16,6 +16,7 @@ def structure(metadata: dict, root: Path) -> None:
             "aw-config", "aw-contracts", "aw-core", "aw-exec", "aw-provider",
             "serde", "serde_json", "serde_yaml_ng", "sha2", "thiserror",
             "libc", "semver", "tempfile", "reqwest",
+            "shlex",  # Match the pinned Codex app-server's shell argv rendering.
         },
         "aw-package": {
             "serde",
@@ -60,7 +61,7 @@ def structure(metadata: dict, root: Path) -> None:
             "aw-config", "aw-contracts", "aw-provider", "serde_json", "sha2", "thiserror",
             "libc",  # Read-only Journal open flags; Core still forbids unsafe code.
         },
-        "aw-config": {"jsonschema", "serde", "serde_json", "serde_yaml_ng", "thiserror"},
+        "aw-config": {"aw-contracts", "jsonschema", "serde", "serde_json", "serde_yaml_ng", "thiserror"},
         "aw-provider": {"aw-config", "jsonschema", "serde", "serde_json", "sha2", "thiserror"},
         "aw-exec": {"libc", "thiserror"},
         "aw-host": {

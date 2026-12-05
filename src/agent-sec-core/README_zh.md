@@ -95,7 +95,7 @@ Cosh-NG 为同一次 SkillSec Hook 调用中的初始化和查询共预留 10 �
 
 Rust V2 客户端在发送请求前校验连接对端的内核 peer UID 为 0。
 
-源码构建的 Rust `agent-sec-cli` 经 `asc-daemon` 提供12 条 Policy、Scope、Binding 管理命令。参阅[命令参考](../../docs/user-guide/zh/agent-sec-core/policy-cli.md)
+源码构建的 Rust `agent-sec-cli` 经 `asc-daemon` 提供 9 条 Policy、Scope、Binding 管理命令。参阅[命令参考](../../docs/user-guide/zh/agent-sec-core/policy-cli.md)
 和 [V2 workspace](v2/README.md)。PAP 状态保存在 SQLite 中，Binding 受理不代表策略已生效。
 默认 Policy 数据目录 `/var/log/agent-sec` 的祖先不安全时，可回退到 `/var/lib/agent-sec/policy`；
 daemon 自己拥有的叶目录权限会先修复为 `0700`。
@@ -109,9 +109,7 @@ Cedar `forbid` 删除/普通写入限制已接入翻译与部署。原生 JSON �
 Scope 保存不可变策略快照，拥有自动 Binding 创建、下发和清理生命周期。
 可通过 daemon 的 `--policy-admin-uid <UID>` 授权非 root Policy CLI 调用者；默认仍只授权 root。
 
-**兼容性变更（Breaking change）**：移除 `scope create --cgroup-id`，此前不支持 cgroup
-assignment。请更新脚本，使用 `--pid`、`--process-name`、`--executable` 或 `--cmdline-arg`
-选择目标进程；最后一种 selector 通过完整命令行参数识别由解释器承载的进程。
+发布含精确 Agent 类别的 Cedar Policy 后，daemon 自动下发进程保护。Scope 和 Binding 命令仅供查询。升级仍有手工分配的 V2 环境前，请先按[升级步骤](../../docs/user-guide/zh/agent-sec-core/policy-cli.md#管理-scope)退役旧记录。
 
 V2 原生 OTel 目前仅用于本地日志关联，不提供公开 OTLP exporter。
 现有 `--trace-context` JSON 传入 Agent 归属；`--otel-context`（version 1）传入上游

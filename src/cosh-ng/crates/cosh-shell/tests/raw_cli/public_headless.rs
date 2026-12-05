@@ -9,10 +9,11 @@ fn public_shell_with_core(core_script: &str) -> (tempfile::TempDir, PathBuf) {
     (root, shell)
 }
 
-fn run_public_shell(shell: &Path, root: &Path) -> std::process::Output {
+fn run_public_shell(shell: &Path, root: &Path, args: &[&str]) -> std::process::Output {
     Command::new(shell)
         .arg0("cosh")
-        .args(["--headless", "hello"])
+        .arg("--headless")
+        .args(args)
         .env("HOME", root)
         .env("PATH", "/usr/bin:/bin")
         .stdin(Stdio::null())
@@ -29,7 +30,7 @@ fn public_headless_rejects_a_mismatched_core_before_task_execution() {
          exit 0\n",
     );
 
-    let output = run_public_shell(&shell, root.path());
+    let output = run_public_shell(&shell, root.path(), &["hello"]);
 
     assert_eq!(output.status.code(), Some(126), "{output:?}");
     assert!(
@@ -37,6 +38,22 @@ fn public_headless_rejects_a_mismatched_core_before_task_execution() {
         "{output:?}"
     );
     assert!(!root.path().join("core-task-started").exists());
+}
+
+#[test]
+fn public_headless_help_lists_task_budget_options() {
+    let (root, shell) = public_shell_with_core("#!/bin/sh\nexit 1\n");
+
+    let output = run_public_shell(&shell, root.path(), &["--help"]);
+
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let help = String::from_utf8_lossy(&output.stdout);
+    assert!(help
+        .lines()
+        .any(|line| line.contains("--max-turns N") && line.ends_with("(default: 12)")));
+    assert!(help
+        .lines()
+        .any(|line| line.contains("--max-tool-calls N") && line.ends_with("(default: 30)")));
 }
 
 #[test]
@@ -49,11 +66,17 @@ fn public_headless_executes_a_matching_core_after_version_validation() {
         env!("CARGO_PKG_VERSION")
     ));
 
-    let output = run_public_shell(&shell, root.path());
+    let output = run_public_shell(
+        &shell,
+        root.path(),
+        &["--max-turns", "52", "--max-tool-calls=51", "hello"],
+    );
 
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert_eq!(String::from_utf8_lossy(&output.stdout), "matching-core\n");
     let argv = fs::read_to_string(root.path().join("core-task-argv")).expect("Core argv");
-    assert!(argv.starts_with("--headless\n--execution-profile=public-headless-v1\n"));
-    assert!(argv.ends_with("hello\n"));
+    assert_eq!(
+        argv,
+        "--headless\n--execution-profile=public-headless-v1\n--max-turns\n52\n--max-tool-calls=51\nhello\n"
+    );
 }

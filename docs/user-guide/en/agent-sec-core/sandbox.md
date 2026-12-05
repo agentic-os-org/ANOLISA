@@ -84,8 +84,8 @@ environment; environment names and values must be valid UTF-8.
 ## Cedar input
 
 The same `--permissions` option also accepts raw Cedar using `seccore.system`
-schema revision 1, or the existing `{"language":"cedar","content":{"schema":
-{"schemaId":"seccore.system","revision":1},"text":"..."}}` source envelope.
+schema revision 3, or the existing `{"language":"cedar","content":{"schema":
+{"schemaId":"seccore.system","revision":3},"text":"..."}}` source envelope.
 Format detection uses the contents, not the filename. OS permission JSON retains
 its existing behavior. Cedar input does not enable PDP calls or start a daemon.
 
@@ -424,11 +424,7 @@ when { principal has agentType && principal.agentType == "cosh" };
 
 This rule grants process launch only; add the required file/network policies for
 the application. A missing type does not match this condition.
-Revisions 1 and 2 retain their existing admission rules. Only a source with an
-explicit principal header on every statement enters request authorization.
-Mixing bare and constrained headers is rejected. Native JSON and all-bare legacy
-Cedar sources remain on the deployment path. Clients and Cedar policies using
-the old field spelling `agent_type` must switch to `agentType`.
+Bare file rules without a subject predicate can be assigned to a process manually. To include a generic file rule in Sandbox decisions, use `principal is SecCore::Subject`. Clients and Cedar policies using the old field spelling `agent_type` must switch to `agentType`.
 
 Each request checks the PAP policy-set generation. Requests for the same generation
 reuse the compiled rules. On a cache miss, the daemon selects and loads rules from
@@ -585,8 +581,11 @@ variable has no effect in either mode.
 
 For a Cedar candidate, Hook prepare requests the initial Bash invocation, read
 access to the system binary and library directories and loader cache, and the cwd
-entry. The baseline adds zero write or network rights. Workspace files and output
-paths require their own grants. For additional dependencies, set
+entry. When the combined Cedar request asks for network access, Hook prepare
+also requests read access to existing resolver and NSS files at `/etc/hosts`,
+`/etc/host.conf`, `/etc/nsswitch.conf`, and `/etc/resolv.conf`. The baseline
+contains read and launch permissions only. Workspace files and output paths
+require their own grants. For additional dependencies, set
 `AGENT_SEC_COSH_SANDBOX_RUNTIME_PERMISSIONS` to an absolute path to raw Cedar or
 a Cedar source envelope with the candidate's schema. Explicit directory grants
 cover descendants. Every requested permission is subject to PDP evaluation.
@@ -602,7 +601,7 @@ constrain execution.
 
 The Hook checks JSON `outcome`, independently of the exit code:
 
-- `candidate`: show `caveats` and combine Cedar with the launch baseline and
+- `candidate`: combine Cedar with the launch baseline and
   any supplied preset before conversion, invocation validation and path binding.
   Explicit forbids remain effective.
 - An empty candidate requests the baseline plus any explicitly configured preset.
@@ -611,9 +610,16 @@ The Hook checks JSON `outcome`, independently of the exit code:
   block execution without a fixed-permission or unsandboxed fallback. Unknown
   script internals remain caveats and never automatically increase permissions.
 
-Caveats remain complete in the Hook response. The current Cosh native approval
-panel can truncate long caveat lines; this integration does not guarantee that
-their full text is readable in that panel.
+Cosh shows a `Requested permissions` summary with the governance notification
+when the sandbox does not ask for native approval. The summary shows paths,
+programs, explicit forbids, and supported write-operation and working-directory
+conditions from the candidate. Paths under the command's working directory
+appear relative to it. If the summary cannot represent the candidate, the
+notification reports that the summary is unavailable. The sandbox approval
+prompt shows the final command and the PDP confirmation requirements. For a
+separate diagnostic invocation, use `--format cedar` with
+[`agent-sec-cli intent propose-command`](policy-cli.md) to inspect its Cedar and
+caveats.
 
 Candidates are requests, never PAP writes. PDP determines `effective_permissions`
 from the active policy set, bounded by the requested permissions. The Cedar mapping

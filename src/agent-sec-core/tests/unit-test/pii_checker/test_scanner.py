@@ -353,9 +353,10 @@ def test_scp_style_git_repository_without_slash_is_low_confidence():
 def test_many_emails_do_not_trigger_quadratic_remote_context_scans():
     text = "alice@securecorp.cn " * 15_000
 
-    started = time.perf_counter()
+    # CPU time stays stable when pytest-xdist runs workers in parallel.
+    started = time.process_time()
     findings = RegexPiiDetector().detect(text)
-    elapsed = time.perf_counter() - started
+    elapsed = time.process_time() - started
 
     assert len(findings) == 15_000
     assert elapsed < 2.0

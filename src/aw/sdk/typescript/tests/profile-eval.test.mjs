@@ -9,6 +9,7 @@ import {
   validateProfile,
   versionMatches,
 } from "../src/profile-eval.mjs";
+import { verifyProfileBinding } from "../src/profile-set.mjs";
 import { ProfileSource } from "../src/profile-source.mjs";
 import { field, hook, profile, target } from "./profile-fixture.mjs";
 
@@ -155,9 +156,8 @@ test("intersects Hook capabilities across all declared seams", () => {
   });
 });
 
-test("the seven valid unwired Hooks report semantic_event_unavailable", async () => {
+test("valid unwired Hooks report semantic_event_unavailable", async () => {
   for (const [event, fields] of [
-    ["permission.request", { tool_name: { const: "tool" } }],
     ["compact.before", {}],
     ["compact.after", {}],
     ["subagent.start", {}],
@@ -222,4 +222,26 @@ test("turn.stop output is contract-valid but unavailable at SDK ingress", async 
   await assert.rejects(ProfileSource.probe(document), {
     code: "source_field_unavailable",
   });
+});
+
+test("matches the canonical descriptor digest for integer release keys", () => {
+  const path = new URL("../../../crates/aw-contracts/tests/fixtures/canonical-vectors.json", import.meta.url);
+  const { input, digest } = JSON.parse(readFileSync(path)).find(({ input }) => input.id === "release-keys");
+  const binding = { runtime: "js", profiles: { [input.id]: digest }, events: {}, failure_actions: {} };
+  verifyProfileBinding(binding, [validateProfile(input)], { events: {} });
+  input.targets[0].code_sha256["2"] = "0".repeat(64);
+  assert.throws(() => verifyProfileBinding(binding, [input], { events: {} }), {
+    code: "source_profile_binding_mismatch",
+  });
+});
+
+test("rejects invalid release fingerprint tables", () => {
+  const digest = "a".repeat(64);
+  const invalid = [{}, { "1.*": digest }, { "1.0": "short" }, { "1.0\n": digest },
+    { ["1".repeat(129)]: digest }, Object.fromEntries(Array.from({ length: 33 }, (_, i) => [i, digest]))];
+  for (const pins of invalid) {
+    const doc = structuredClone(vectors.valid.find(({ document }) => document.runtime === "js").document);
+    doc.targets[0].code_sha256 = pins;
+    assert.throws(() => validateProfile(doc), { code: "source_profile_invalid" });
+  }
 });

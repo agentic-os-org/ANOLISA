@@ -153,11 +153,6 @@ fn invalid_and_ambiguous_options_are_usage_errors() {
         vec!["policy", "list", "--limit", "0"],
         vec!["scope", "list", "--offset", "4294967296"],
         vec!["scope", "list", "--offset", "-1"],
-        vec!["scope", "create"],
-        vec!["scope", "create", "--pid", "0"],
-        vec!["scope", "create", "--cgroup-id", "0"],
-        vec!["scope", "create", "--pid", "1", "--cgroup-id", "2"],
-        vec!["scope", "create", "--pid", "1", "--pid", "2"],
         vec!["policy", "list", "--timeout-ms", "0"],
         vec!["--timeout-ms", "100", "policy", "list", "--timeout-ms=200"],
         vec!["policy", "list", "--unknown"],
@@ -257,8 +252,8 @@ fn file_errors_duplicate_keys_and_oversized_inputs_are_local_failures() {
         br#"{"specVersion":"0.1","specVersion":"0.1","rules":[]}"#,
         br#"{"specVersion":"0.1","rules":[{"effect":"block","category":"file","action":"write","target":{"type":"file","path":"/one","path":"/two"}}]}"#,
         br#"{"specVersion":"0.1","rules":[],"extra":true}"#,
-        br#"{"language":"cedar","content":{"schema":{"schemaId":"seccore.system","revision":1},"text":"first","text":"second"}}"#,
-        br#"{"language":"cedar","content":{"schema":{"schemaId":"seccore.system","revision":1,"revision":2},"text":"first"}}"#,
+        br#"{"language":"cedar","content":{"schema":{"schemaId":"seccore.system","revision":3},"text":"first","text":"second"}}"#,
+        br#"{"language":"cedar","content":{"schema":{"schemaId":"seccore.system","revision":3,"revision":2},"text":"first"}}"#,
     ] {
         std::fs::write(&path, bytes).unwrap();
         for operation in ["create", "update"] {
@@ -412,7 +407,6 @@ fn binary_help_version_and_failures_have_stable_exit_codes() {
         help_cases.push(vec![resource, "--help"]);
         let operations: &[&str] = match resource {
             "policy" => &["create", "get", "list", "update", "delete"],
-            "scope" => &["create", "get", "list", "delete", "retry"],
             _ => &["get", "list"],
         };
         for operation in operations {
@@ -455,7 +449,7 @@ fn binary_help_version_and_failures_have_stable_exit_codes() {
                 "0",
             ],
             2,
-            "invalid value",
+            "unrecognized subcommand",
         ),
         (
             vec![
@@ -508,6 +502,13 @@ fn skillsec_and_legacy_alias_share_requests_and_deadlines() {
         &["show", "/skill"],
         &["export", "/skill", "--output", export.to_str().unwrap()],
         &["activate", "/skill"],
+        &["backups", "/skill"],
+        &[
+            "backups",
+            "/skill",
+            "--remove",
+            "rollback-0000000000000000000000000000000000000000000000000000000000000000",
+        ],
     ];
     for arguments in cases {
         let parse = |name| {
@@ -620,132 +621,10 @@ fn skill_sec_uses_global_trace_context_without_business_fields() {
 }
 
 #[test]
-fn scope_create_excludes_unsupported_cgroup_selector() {
-    for flag in ["-h", "--help"] {
-        let output = common::run(&["scope".into(), "create".into(), flag.into()]);
-        assert!(output.status.success());
-        assert!(output.stderr.is_empty());
-        let help = String::from_utf8(output.stdout).unwrap();
-        for selector in ["--pid", "--process-name", "--executable", "--cmdline-arg"] {
-            assert!(help.contains(selector), "{help}");
-        }
-        assert!(!help.contains("--cgroup-id"), "{help}");
+fn scope_write_commands_are_not_available() {
+    for op in ["create", "delete", "retry"] {
+        assert!(Cli::parse_from(["agent-sec-cli", "scope", op]).is_err());
     }
-
-    for selector in [vec!["--cgroup-id", "1"], vec!["--cgroup-id=1"]] {
-        let mut args = vec![
-            "agent-sec-cli",
-            "scope",
-            "create",
-            "--policy-id",
-            "policy-one",
-            "--policy-revision",
-            "2",
-        ];
-        args.extend(selector);
-        let error = Cli::parse_from(args.clone()).unwrap_err();
-        assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
-        let output = common::run(&args[1..].iter().map(OsString::from).collect::<Vec<_>>());
-        assert_eq!(output.status.code(), Some(2));
-        assert!(output.stdout.is_empty());
-        assert!(String::from_utf8_lossy(&output.stderr).contains("--cgroup-id"));
-    }
-}
-
-#[test]
-fn scope_owner_uid_maps_to_rpc_and_rejects_root_or_pid_credential_selection() {
-    let base = [
-        "agent-sec-cli",
-        "scope",
-        "create",
-        "--policy-id",
-        "credential-policy",
-        "--policy-revision",
-        "1",
-    ];
-    for (flag, value) in [
-        ("--process-name", "agent"),
-        ("--executable", "/bin/agent"),
-        ("--cmdline-arg", "/usr/local/bin/agent"),
-    ] {
-        let args = base.into_iter().chain([flag, value, "--owner-uid", "1000"]);
-        let request = Cli::parse_from(args).unwrap().request().unwrap();
-        assert_eq!(request.params["ownerUid"], 1000);
-        assert_eq!(request.method, "policy.scopes.create");
-    }
-    for extra in [
-        vec!["--process-name", "agent", "--owner-uid", "0"],
-        vec!["--process-name", "agent", "--owner-uid", "-1"],
-        vec!["--process-name", "agent", "--owner-uid", "4294967296"],
-        vec!["--pid", "42", "--owner-uid", "1000"],
-    ] {
-        assert!(Cli::parse_from(base.into_iter().chain(extra)).is_err());
-    }
-}
-
-#[test]
-fn scope_create_encodes_name_and_path_assignments() {
-    for (flag, value, matcher) in [
-        (
-            "--process-name",
-            "scope-agent",
-            json!({"processName":"scope-agent"}),
-        ),
-        (
-            "--executable",
-            "/opt/agent",
-            json!({"executable":"/opt/agent"}),
-        ),
-        (
-            "--cmdline-arg",
-            "/usr/local/bin/agent",
-            json!({"cmdlineArg":"/usr/local/bin/agent"}),
-        ),
-    ] {
-        let request = Cli::parse_from([
-            "agent-sec-cli",
-            "scope",
-            "create",
-            flag,
-            value,
-            "--policy-id",
-            "policy-one",
-            "--policy-revision",
-            "2",
-        ])
-        .unwrap()
-        .request()
-        .unwrap();
-        assert_eq!(request.method, "policy.scopes.create");
-        assert_eq!(
-            request.params,
-            json!({"selector":{"kind":"process","match":matcher}, "policyTemplates":[{"policyId":"policy-one","policyRevision":2}]})
-        );
-    }
-    assert!(
-        Cli::parse_from([
-            "agent-sec-cli",
-            "scope",
-            "create",
-            "--process-name",
-            "agent",
-            "--executable",
-            "/bin/agent"
-        ])
-        .is_err()
-    );
-    assert!(
-        Cli::parse_from([
-            "agent-sec-cli",
-            "scope",
-            "create",
-            "--executable",
-            "/usr/bin/node",
-            "--cmdline-arg",
-            "/usr/local/bin/agent"
-        ])
-        .is_err()
-    );
 }
 
 #[test]
@@ -787,8 +666,8 @@ fn inject_credential_fails_locally_before_any_daemon_request() {
         directory.0.join("missing-real").to_str().unwrap(),
         "--owner-uid",
         "4294967294",
-        "--executable",
-        "/usr/bin/agent",
+        "--agent-type",
+        "cosh",
         "--output-dir",
         directory.0.join("out").to_str().unwrap(),
     ]
@@ -943,56 +822,52 @@ fn policy_commands_accept_raw_and_tagged_cedar_sources() {
     let directory = common::Directory::new();
     let file = directory.0.join("cedar-policy.json");
     let raw = directory.0.join("policy.cedar");
-    for (schema_id, revision) in [
-        ("seccore.system", 1),
-        ("seccore.system", 2),
-        ("custom.schema", 2),
-    ] {
-        let source = json!({"language":"cedar", "content":{
-            "schema":{"schemaId":schema_id, "revision":revision},
-            "text":"// Preserve this comment.\r\npermit(principal, action, resource);\n"
-        }});
-        std::fs::write(&file, serde_json::to_vec(&source).unwrap()).unwrap();
-        std::fs::write(&raw, source["content"]["text"].as_str().unwrap()).unwrap();
-        let revision = revision.to_string();
-        for operation in ["create", "update"] {
-            let request = policy_file_cli(operation, &file, &["--language", "json"])
-                .request()
-                .unwrap();
-            let mut params = json!({"policyName":"sandbox", "template":source});
-            if operation == "update" {
-                params["policyId"] = json!("sandbox-baseline");
-            }
-            assert_eq!(request.params, params);
-            assert_eq!(request.method, format!("policy.templates.{operation}"));
-            let raw_request = policy_file_cli(
-                operation,
-                &raw,
-                &[
-                    "--language",
-                    "cedar",
-                    "--schema-id",
-                    schema_id,
-                    "--schema-revision",
-                    &revision,
-                ],
-            )
+    let schema_id = "seccore.system";
+    let revision = 3;
+    let source = json!({"language":"cedar", "content":{
+        "schema":{"schemaId":schema_id, "revision":revision},
+        "text":"// Preserve this comment.\r\npermit(principal, action, resource);\n"
+    }});
+    std::fs::write(&file, serde_json::to_vec(&source).unwrap()).unwrap();
+    std::fs::write(&raw, source["content"]["text"].as_str().unwrap()).unwrap();
+    let revision = revision.to_string();
+    for operation in ["create", "update"] {
+        let request = policy_file_cli(operation, &file, &["--language", "json"])
             .request()
             .unwrap();
-            assert_eq!(
-                raw_request, request,
-                "{operation} raw/envelope equivalent wire"
-            );
+        let mut params = json!({"policyName":"sandbox", "template":source});
+        if operation == "update" {
+            params["policyId"] = json!("sandbox-baseline");
         }
-        let mut with_trailing_data = serde_json::to_vec(&source).unwrap();
-        with_trailing_data.extend_from_slice(b" {}");
-        std::fs::write(&file, with_trailing_data).unwrap();
-        for operation in ["create", "update"] {
-            assert!(matches!(
-                policy_file_cli(operation, &file, &["--language", "json"]).request(),
-                Err(InputError::Json(_))
-            ));
-        }
+        assert_eq!(request.params, params);
+        assert_eq!(request.method, format!("policy.templates.{operation}"));
+        let raw_request = policy_file_cli(
+            operation,
+            &raw,
+            &[
+                "--language",
+                "cedar",
+                "--schema-id",
+                schema_id,
+                "--schema-revision",
+                &revision,
+            ],
+        )
+        .request()
+        .unwrap();
+        assert_eq!(
+            raw_request, request,
+            "{operation} raw/envelope equivalent wire"
+        );
+    }
+    let mut with_trailing_data = serde_json::to_vec(&source).unwrap();
+    with_trailing_data.extend_from_slice(b" {}");
+    std::fs::write(&file, with_trailing_data).unwrap();
+    for operation in ["create", "update"] {
+        assert!(matches!(
+            policy_file_cli(operation, &file, &["--language", "json"]).request(),
+            Err(InputError::Json(_))
+        ));
     }
 }
 
@@ -1002,40 +877,14 @@ fn raw_cedar_create_and_update_preserve_text_and_schema_selection() {
     let file = directory.0.join("policy=a b.cedar");
     let text = "  // Preserve café and line endings.\r\npermit(principal, action, resource);\r\n\t";
     std::fs::write(&file, text).unwrap();
-    let cases: &[(&[&str], &str, u32)] = &[
-        (&["--language", "cedar"], "seccore.system", 1),
-        (&["--schema-revision", "3"], "seccore.system", 3),
-        (
-            &["--language", "cedar", "--schema-revision", "2"],
-            "seccore.system",
-            2,
-        ),
-        (
-            &["--language", "cedar", "--schema-id", "custom.schema"],
-            "custom.schema",
-            1,
-        ),
-        (
-            &[
-                "--language",
-                "cedar",
-                "--schema-id",
-                "custom.schema",
-                "--schema-revision",
-                "2",
-            ],
-            "custom.schema",
-            2,
-        ),
-    ];
-    for (options, schema_id, revision) in cases {
+    for options in [&["--language", "cedar"], &["--schema-revision", "3"]] {
         for operation in ["create", "update"] {
             let request = policy_file_cli(operation, &file, options)
                 .request()
                 .unwrap();
             let mut params = json!({"policyName":"sandbox", "template":{
                 "language":"cedar", "content":{
-                    "schema":{"schemaId":schema_id, "revision":revision}, "text":text
+                    "schema":{"schemaId":"seccore.system", "revision":3}, "text":text
                 }
             }});
             if operation == "update" {
@@ -1043,6 +892,38 @@ fn raw_cedar_create_and_update_preserve_text_and_schema_selection() {
             }
             assert_eq!(request.params, params, "{operation} {options:?}");
             assert_eq!(request.method, format!("policy.templates.{operation}"));
+        }
+    }
+}
+
+#[test]
+fn unsupported_schema_is_rejected_before_building_a_raw_or_json_request() {
+    let directory = common::Directory::new();
+    let raw = directory.0.join("policy.cedar");
+    let envelope = directory.0.join("policy.json");
+    let text = "forbid(principal, action, resource);";
+    std::fs::write(&raw, text).unwrap();
+    for (schema_id, revision) in [
+        ("seccore.system", 1),
+        ("seccore.system", 2),
+        ("seccore.system", 4),
+        ("other.system", 3),
+    ] {
+        let source = json!({"language":"cedar", "content":{
+            "schema":{"schemaId":schema_id, "revision":revision}, "text":text
+        }});
+        std::fs::write(&envelope, serde_json::to_vec(&source).unwrap()).unwrap();
+        let revision = revision.to_string();
+        for operation in ["create", "update"] {
+            let raw_request = policy_file_cli(
+                operation,
+                &raw,
+                &["--schema-id", schema_id, "--schema-revision", &revision],
+            );
+            let json_request = policy_file_cli(operation, &envelope, &["--language", "json"]);
+            for cli in [raw_request, json_request] {
+                assert!(matches!(cli.request(), Err(InputError::CedarSchema(_))));
+            }
         }
     }
 }
@@ -1090,7 +971,7 @@ fn json_policy_files_reject_raw_schema_options() {
     for source in [
         json!({"specVersion":"0.1", "rules":[]}),
         json!({"language":"cedar", "content":{
-            "schema":{"schemaId":"seccore.system", "revision":1},
+            "schema":{"schemaId":"seccore.system", "revision":3},
             "text":"permit(principal, action, resource);"
         }}),
     ] {

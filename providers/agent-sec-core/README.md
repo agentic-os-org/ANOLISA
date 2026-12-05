@@ -5,6 +5,8 @@
 Bridge public sec-core code, PII and Skill checks into AW. This directory owns
 the bridge; the corresponding component supplies the backend.
 
+The optional **bind_session** operation assigns durable session slots for Linux tool-thread attribution. [Session registry contract](../../docs/developer-guide/en/aw/providers/sec-core.md#bind-linux-tool-sessions).
+
 Select code tools with each Hook step's `match.tools`, using standard names such
 as `bash` or exact `native:<adapter>:<name>` selectors. Provider `config.tools`
 maps normalized `event.tool.name` values to inputs.

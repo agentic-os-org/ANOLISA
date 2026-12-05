@@ -16,6 +16,7 @@ from agent_sec_cli.daemon.errors import (
 from agent_sec_cli.daemon.protocol import (
     DEFAULT_MAX_RESPONSE_BYTES,
     DEFAULT_TIMEOUT_MS,
+    MAX_TIMEOUT_MS,
     DaemonRequest,
     DaemonResponse,
     parse_response_line,
@@ -34,7 +35,7 @@ class DaemonClient:
         max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
     ) -> None:
         self.socket_path = resolve_socket_path(socket_path)
-        self.timeout_ms = timeout_ms
+        self.timeout_ms = _validate_client_timeout_ms(timeout_ms)
         self.max_response_bytes = max_response_bytes
 
     def call(
@@ -51,7 +52,11 @@ class DaemonClient:
         Callers must pass *trace_context* explicitly. Pass an empty dict
         ``{}`` when no caller correlation fields should be forwarded.
         """
-        effective_timeout_ms = timeout_ms or self.timeout_ms
+        effective_timeout_ms = (
+            self.timeout_ms
+            if timeout_ms is None
+            else _validate_client_timeout_ms(timeout_ms)
+        )
         request = DaemonRequest(
             method=method,
             params={} if params is None else params,
@@ -103,6 +108,18 @@ class DaemonClient:
         return response_line
 
 
+def _validate_client_timeout_ms(timeout_ms: int) -> int:
+    if (
+        not isinstance(timeout_ms, int)
+        or isinstance(timeout_ms, bool)
+        or timeout_ms <= 0
+    ):
+        raise ValueError("timeout_ms must be a positive integer")
+    if timeout_ms > MAX_TIMEOUT_MS:
+        raise ValueError(f"timeout_ms must not exceed {MAX_TIMEOUT_MS}")
+    return timeout_ms
+
+
 def daemon_health_reachable(socket_path: Path, timeout_ms: int = 250) -> bool:
     """Return whether daemon.health can be reached at a socket path."""
     try:
@@ -125,4 +142,6 @@ def _trace_context_with_fallback_trace_id(
         trace_id = clean_correlation_value("trace_id", payload.get("traceId"))
     if trace_id is None:
         payload["trace_id"] = get_invocation_id()
+    else:
+        payload["trace_id"] = trace_id
     return payload

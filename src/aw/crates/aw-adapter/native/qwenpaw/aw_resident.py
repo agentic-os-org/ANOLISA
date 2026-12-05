@@ -26,6 +26,12 @@ class ResidentFailure(RuntimeError):
     """Fail closed at the verified native dispatch and delivery boundaries."""
 
 
+class DispatchArgumentsRejected(ResidentFailure):
+    """The registered tool was stopped before dispatch with different arguments."""
+
+    message = "Tool arguments changed after authorization. The tool was not executed."
+
+
 current_call: ContextVar[Any] = ContextVar("aw_qwenpaw_invocation", default=None)
 
 
@@ -56,13 +62,22 @@ def retain_cleanup(task):
     task.add_done_callback(finished)
 
 
-def fence_cleanup():
+def fence_cleanup(stage: str, error_type: type[BaseException]):
     """Prevent another Agent from inheriting uncertain process cleanup state."""
     global cleanup_failed
+    if cleanup_failed:
+        return
     cleanup_failed = True
+    # Exception messages and tracebacks may contain private tool or lease data.
+    logging.getLogger(__name__).error(
+        "AW native cleanup failed; worker restart required stage=%s error=%s",
+        stage, error_type.__name__,
+    )
 
 
-async def settle(operation: Any, timeout: float | None = None) -> Any:
+async def settle(
+    operation: Any, timeout: float | None = None, *, stage: str = "settle", fence_on_failure: bool = False
+) -> Any:
     """Join owned work within one inherited budget, including cancellation drain."""
     loop = asyncio.get_running_loop()
     budget = CLEANUP_TIMEOUT if timeout is None else timeout
@@ -81,7 +96,7 @@ async def settle(operation: Any, timeout: float | None = None) -> Any:
         except asyncio.CancelledError:
             cancelled = True
     if not task.done():
-        fence_cleanup()
+        fence_cleanup(stage, TimeoutError)
         retain_cleanup(task)
         task.cancel()
         # Retain cancellation-resistant original work until its actual exit.
@@ -92,7 +107,14 @@ async def settle(operation: Any, timeout: float | None = None) -> Any:
             except asyncio.CancelledError:
                 cancelled = True
         raise ResidentFailure("AW native cleanup deadline exceeded; worker restart required")
-    result = task.result()
+    # A cancelled child leaves cleanup unconfirmed. A cancelled waiter can
+    # propagate cancellation once the child has confirmed successful cleanup.
+    try:
+        result = task.result()
+    except BaseException as error:
+        if fence_on_failure:
+            fence_cleanup(stage, type(error))
+        raise
     if cancelled:
         raise asyncio.CancelledError()
     return result
@@ -108,6 +130,7 @@ class Invocation:
     hooks: set[asyncio.Task] = field(default_factory=set)
     native_done: bool = False
     native_input_checked: bool = False
+    arguments_rejected: bool = False
     offloaded: bool = False
     foreground_done: bool = False
     background_done: bool = False
@@ -140,9 +163,9 @@ class Invocation:
                     # while allowing that already-rejected generator to close.
                     if not self.native_done or not (self.failure or self.owner.failed):
                         raise
-                except BaseException:
+                except BaseException as error:
                     self.failure = self.owner.failed = True
-                    fence_cleanup()
+                    fence_cleanup("coordinator_close", type(error))
                     raise
                 finally:
                     # A raising async-generator finalizer may still have exited.
@@ -150,17 +173,34 @@ class Invocation:
                     if getattr(self.coordinator_stream, "ag_frame", False) is None:
                         self.coordinator_closed = True
 
-    def check(self, call: Any = None) -> None:
+    def reject_arguments(self):
+        # Keep the invocation denied even if native middleware catches the error.
+        self.arguments_rejected = True
+        raise DispatchArgumentsRejected(DispatchArgumentsRejected.message)
+
+    def check(self, call: Any = None, *, dispatch: bool = False, expected: str | None = None) -> str | None:
         self.owner.check()
         if self.failure or self.owner.active.get(self.identity) is not self:
             raise ResidentFailure("AW invocation is failed or retired")
-        if call is not None and (
-            call.id != self.call.id or call.name != self.call.name
-            or frozen(json.loads(call.input)) != self.arguments
-        ):
-            self.failure = True
-            self.owner.failed = True
-            raise ResidentFailure("AW native invocation identity or arguments changed")
+        if call is None:
+            return
+        if call.id == self.call.id and call.name == self.call.name:
+            if self.arguments_rejected:
+                self.reject_arguments()
+            try:
+                effective = frozen(json.loads(call.input))
+            except (TypeError, ValueError, RecursionError):
+                effective = None
+            if effective == (self.arguments if expected is None else expected):
+                return effective
+            if dispatch and not self.native_input_checked:
+                if effective is not None and self.owner.accepts_native_input(self):
+                    # Pin this layer's execution copy while the ledger keeps the model input.
+                    return effective
+                self.reject_arguments()
+        self.failure = True
+        self.owner.failed = True
+        raise ResidentFailure("AW native invocation identity or arguments changed")
 
     def payload(self, event: str, response: Any = None) -> dict[str, Any]:
         result = {
@@ -186,6 +226,7 @@ class ResidentMiddleware(MiddlewareBase):
     """One request scope survives until all its Coordinator work has drained."""
 
     def __init__(self, config: dict, evaluate: Any, context: Any) -> None:
+        self.started_sessions = config.setdefault("started_sessions", set())
         self.root_config = {**config, "adapter": "qwenpaw"}
         self.config = dict(self.root_config)
         self.evaluate = evaluate
@@ -270,10 +311,10 @@ class ResidentMiddleware(MiddlewareBase):
         try:
             cwd = str(getattr(self.context, "workspace_dir", os.getcwd()))
             if self.root_config.get("resident_policy_reload"):
-                await settle(self.scope.reserve())
+                await settle(self.scope.reserve(), stage="scope_reserve")
             self.lease_context = factory()
             self.acquisition_finished = False
-            await settle(self.acquire_lease())
+            await settle(self.acquire_lease(), stage="lease_acquire")
             if self.root_config.get("resident_policy_reload"):
                 await self.scope.open(cwd, self.lease.hook_environment, acknowledge=False)
                 from .plugin import validate_hooks
@@ -288,6 +329,10 @@ class ResidentMiddleware(MiddlewareBase):
             else:
                 await self.scope.open(cwd, self.lease.hook_environment)
             self.check()
+            from .plugin import observe_session_start
+            await observe_session_start(
+                self.started_sessions, self.session, self.config["hooks"], self.scope
+            )
             await check_submission(self, input_kwargs)
             self.check()
             stream = next_handler(**input_kwargs)
@@ -308,21 +353,22 @@ class ResidentMiddleware(MiddlewareBase):
         finally:
             try:
                 if stream is not None:
-                    await settle(stream.aclose())
+                    async def close_stream():
+                        await stream.aclose()
+
+                    await settle(close_stream(), stage="reply_close", fence_on_failure=True)
             except BaseException:
                 self.failed = True
-                fence_cleanup()
                 raise
             finally:
                 self.request_done = True
                 try:
-                    await settle(self.drain_foreground())
+                    await settle(self.drain_foreground(), stage="foreground_drain", fence_on_failure=True)
                 except BaseException:
                     self.failed = True
-                    fence_cleanup()
                     raise
                 finally:
-                    await settle(self.close_if_drained())
+                    await settle(self.close_if_drained(), stage="request_close")
 
     async def observe_turn_stop(self, value):
         hooks = [hook for hook in self.config["hooks"] if hook["event"] == "turn.stop"]
@@ -379,20 +425,20 @@ class ResidentMiddleware(MiddlewareBase):
                 if task is not None:
                     if not task.done():
                         task.cancel()
-                    await settle(asyncio.gather(task, return_exceptions=True))
+                    await settle(asyncio.gather(task, return_exceptions=True), stage="native_join")
                 else:
                     call.native_done = True
                 if call.coordinator_stream is not None:
-                    await settle(self.owned(call, call.close_coordinator()))
+                    await settle(self.owned(call, call.close_coordinator()), stage="coordinator_close")
                 if call.supervisor is not None:
-                    await settle(asyncio.gather(call.supervisor, return_exceptions=True))
+                    await settle(asyncio.gather(call.supervisor, return_exceptions=True), stage="supervisor_join")
                 if self.active.get(call.identity) is call and call.native_done:
                     await self.retire(call)
             except BaseException as error:
                 # One failed acknowledgement must not strand another invocation's
                 # original task. Every join retains the inherited cleanup deadline.
                 self.failed = True
-                fence_cleanup()
+                fence_cleanup("invocation_drain", type(error))
                 if failure is None:
                     failure = error
         if failure is not None:
@@ -415,21 +461,21 @@ class ResidentMiddleware(MiddlewareBase):
                 return
             try:
                 await self.scope.close()
-            except BaseException:
+            except BaseException as error:
                 self.failed = True
-                fence_cleanup()
+                fence_cleanup("scope_close", type(error))
                 raise
             finally:
                 try:
                     if self.lease is not None or self.lease_entered:
                         await self.lease_context.__aexit__(None, None, None)
-                except asyncio.CancelledError:
+                except asyncio.CancelledError as error:
                     self.failed = True
-                    fence_cleanup()
+                    fence_cleanup("lease_release", type(error))
                     raise
-                except Exception:
+                except Exception as error:
                     self.failed = True
-                    fence_cleanup()
+                    fence_cleanup("lease_release", type(error))
                     raise ResidentFailure("AW private cleanup failed; worker restart required") from None
                 finally:
                     clear_execution(self.lease)
@@ -441,9 +487,9 @@ class ResidentMiddleware(MiddlewareBase):
                 check_cleanup()
                 try:
                     await self.scope.release()
-                except BaseException:
+                except BaseException as error:
                     self.failed = True
-                    fence_cleanup()
+                    fence_cleanup("scope_release", type(error))
                     raise
             self.request_released = True
 
@@ -452,6 +498,16 @@ class ResidentMiddleware(MiddlewareBase):
             return any(value in ("*", call.name, "native:qwenpaw:*", "native:qwenpaw:" + call.name)
                        for value in selectors)
         return matches(hook.get("event_tools", ["*"])) and matches(hook.get("step_tools", ["*"]))
+
+    def accepts_native_input(self, invocation):
+        # Private execution and MCP keep their independent argument bindings.
+        if self.private or getattr(invocation, "mcp_dispatch", None) is not None:
+            return False
+        hooks = self.config["hooks"]
+        if any(h["event"] == "tool.before" and h["step"] != "$aw.observe" for h in hooks):
+            return False
+        after = [h for h in hooks if h["event"] == "tool.after"]
+        return bool(after) and not any(self.selected(h, invocation.call) for h in after)
 
     def withhold(self, call):
         # A task-private redactor may need adjacent chunks to recognize a secret.
@@ -499,9 +555,9 @@ class ResidentMiddleware(MiddlewareBase):
             await self.scope.finish(invocation.sequence, invocation.identity)
             invocation.retired = True
             del self.active[invocation.identity]
-        except BaseException:
+        except BaseException as error:
             invocation.failure = self.failed = True
-            fence_cleanup()
+            fence_cleanup("invocation_retire", type(error))
             raise
         finally:
             await self.close_if_drained()
@@ -527,7 +583,11 @@ class ResidentMiddleware(MiddlewareBase):
             invocation.payload("tool.before")
             self.active[invocation.identity] = invocation
             try:
-                await settle(self.scope.register(invocation.sequence, invocation.identity, call.name, json.loads(invocation.payload("tool.before")["tool_call"]["input"])))
+                await settle(
+                    self.scope.register(invocation.sequence, invocation.identity, call.name,
+                                        json.loads(invocation.payload("tool.before")["tool_call"]["input"])),
+                    stage="invocation_register",
+                )
             except BaseException:
                 self.failed = True
                 self.active.pop(invocation.identity)
@@ -570,20 +630,20 @@ class ResidentMiddleware(MiddlewareBase):
         finally:
             try:
                 if stream is not None:
-                    await settle(self.owned(invocation, stream.aclose()))
+                    await settle(self.owned(invocation, stream.aclose()), stage="tool_stream_close")
             finally:
                 invocation.foreground_done = True
                 if (self.active.get(invocation.identity) is invocation and invocation.native_done
                         and (not invocation.offloaded or invocation.background_done)):
                     try:
-                        await settle(self.owned(invocation, invocation.close_coordinator()))
+                        await settle(self.owned(invocation, invocation.close_coordinator()), stage="coordinator_close")
                     finally:
                         if invocation.drained():
-                            await settle(self.retire(invocation))
+                            await settle(self.retire(invocation), stage="invocation_retire")
         if terminal is not None:
             if invocation.failure or self.failed:
                 raise ResidentFailure("AW rejected unverified native delivery")
-            if self.withhold(call) and not invocation.offloaded:
+            if not invocation.offloaded and (invocation.arguments_rejected or self.withhold(call)):
                 # Agent events consume chunks; publish only the reviewed final body.
                 yield ToolChunk.model_validate({**terminal.model_dump(mode="json"), "is_last": True})
             yield terminal

@@ -6,6 +6,8 @@ import asyncio
 from contextlib import contextmanager
 from contextvars import copy_context
 from copy import deepcopy
+from decimal import Decimal
+import json
 import math
 from pathlib import Path
 from typing import Any, AsyncGenerator, Callable, Iterator, Mapping
@@ -19,6 +21,55 @@ def validate_identity(value: Any) -> str:
     if not isinstance(value, str) or not value.strip() or len(value.encode("utf-8")) > 512:
         raise AwError("source_invalid_identity")
     return value
+
+
+def matches_tool(selectors: list[str], name: str, native_name: str | None = None) -> bool:
+    if native_name is None:
+        native_name = name
+    return any(
+        (
+            selector in ("native:sdk:*", f"native:sdk:{native_name}")
+            if selector.startswith("native:")
+            else selector in ("*", name)
+        )
+        for selector in selectors
+    )
+
+
+def reply_directive(result: dict) -> Any:
+    directive = result.get("directive")
+    if "replacement_json" in result:
+        if not isinstance(directive, dict) or directive.get("type") != "replace_input":
+            raise AwError("invalid_callback_response")
+        return {**directive, "input_json": result["replacement_json"]}
+    return directive
+
+
+def parse_sdk_directive(event: str, directive: Any, string_binding: bool) -> tuple[str, Any]:
+    if directive is None:
+        return ("none", None)
+    if not isinstance(directive, dict):
+        raise AwError("invalid_callback_response")
+    kind = directive.get("type")
+    if event == "tool.before" and kind == "replace_input" and set(directive) in ({"type", "input"}, {"type", "input", "input_json"}):
+        updated = directive["input"]
+        if not isinstance(updated, dict):
+            raise AwError("invalid_callback_response")
+        if "input_json" in directive:
+            raw = directive["input_json"]
+            if not isinstance(raw, str) or json.loads(raw) != updated:
+                raise AwError("source_input_replace_mismatch")
+            if not string_binding and json.loads(raw, parse_float=Decimal) != json.loads(
+                json.dumps(updated), parse_float=Decimal
+            ):
+                raise AwError("source_input_not_lossless")
+        return ("replace_input", updated)
+    if event == "tool.after":
+        if kind == "withhold_result" and set(directive) == {"type"}:
+            return ("withhold", None)
+        if kind == "replace_result" and set(directive) == {"type", "result"}:
+            return ("replace_result", directive["result"])
+    raise AwError("invalid_callback_response")
 
 
 def normalize_json(value: Any, *, depth: int = 0, seen: set[int] | None = None) -> Any:
@@ -60,18 +111,20 @@ def normalize_json(value: Any, *, depth: int = 0, seen: set[int] | None = None) 
     return str(value)
 
 
-def is_plain_json(value: Any, *, depth: int = 0) -> bool:
+def is_plain_json(value: Any, *, depth: int = 0, wire_integers: bool = False) -> bool:
     if depth > _MAX_DEPTH:
         return False
-    if value is None or type(value) in (bool, int, str):
+    if type(value) is int:
+        return not wire_integers or -(2**63) <= value < 2**64
+    if value is None or type(value) in (bool, str):
         return True
     if type(value) is float:
         return math.isfinite(value)
     if type(value) is list:
-        return all(is_plain_json(item, depth=depth + 1) for item in value)
+        return all(is_plain_json(item, depth=depth + 1, wire_integers=wire_integers) for item in value)
     if type(value) is dict:
         return all(
-            type(k) is str and is_plain_json(v, depth=depth + 1) for k, v in value.items()
+            type(k) is str and is_plain_json(v, depth=depth + 1, wire_integers=wire_integers) for k, v in value.items()
         )
     return False
 

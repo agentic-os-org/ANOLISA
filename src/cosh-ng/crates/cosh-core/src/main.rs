@@ -1,6 +1,11 @@
 #![forbid(unsafe_code)]
 #![allow(dead_code)]
 
+#[cfg(test)]
+macro_rules! library_tests {
+    ($($item:item)*) => {};
+}
+
 mod audit;
 mod auth;
 mod brokered_profile;
@@ -8,6 +13,8 @@ mod cli;
 mod compaction;
 mod compression;
 mod config;
+#[cfg(test)]
+use config::guarded as config_file;
 mod context;
 mod core;
 mod extension;
@@ -18,6 +25,9 @@ mod logging;
 mod loop_detect;
 mod metrics;
 mod migrate;
+mod oauth_login;
+#[cfg(test)]
+mod oauth_wiring_tests;
 mod parent_watch;
 mod paths;
 mod process;
@@ -33,7 +43,10 @@ mod tool;
 mod truncator;
 
 use clap::Parser;
+#[cfg(not(test))]
 use cosh_core::provider;
+#[cfg(test)]
+mod provider;
 #[cfg(unix)]
 use std::time::Duration;
 
@@ -54,6 +67,36 @@ fn create_provider(config: &CoreConfig) -> Box<dyn provider::ContentGenerator> {
             ));
         }
         return Box::new(provider::mock::MockProvider::history_echo());
+    }
+    match crate::auth::oauth::effective(config) {
+        crate::auth::oauth::SourceState::Active { generation, .. } => {
+            let manager = std::sync::Arc::new(
+                provider::sysom::oauth::manager::OAuthCredentialManager::new(
+                    std::sync::Arc::new(provider::sysom::oauth::client::OAuthClient::new(
+                        crate::auth::oauth::sysom_base(),
+                    )),
+                    crate::auth::oauth::store(),
+                    generation,
+                ),
+            );
+            match provider::sysom::SysomProvider::from_oauth(
+                manager,
+                &crate::auth::oauth::sysom_base(),
+            ) {
+                Ok(provider) => return Box::new(provider),
+                Err(error) => {
+                    tracing::warn!(error = %error, "oauth copilot endpoint rejected");
+                    return headless::auth::unconfigured_provider_for("OAuthEndpointInvalid");
+                }
+            }
+        }
+        crate::auth::oauth::SourceState::NeedsLogin => {
+            return headless::auth::unconfigured_provider_for("OAuthLoginRequired");
+        }
+        crate::auth::oauth::SourceState::Unavailable(error) => {
+            return headless::auth::unconfigured_provider_for(error.code());
+        }
+        crate::auth::oauth::SourceState::NotSelected => {}
     }
     // Aliyun provider uses AK/SK, not API key
     if resolved.provider_type == "aliyun" {
@@ -101,6 +144,12 @@ fn create_provider_from_resolved(
 
 /// Check if auth is needed (no API key or AK/SK configured).
 fn needs_auth(config: &CoreConfig) -> bool {
+    if !matches!(
+        crate::auth::oauth::effective(config),
+        crate::auth::oauth::SourceState::NotSelected
+    ) {
+        return false;
+    }
     config.resolve_provider().auth_required()
 }
 
@@ -128,7 +177,7 @@ fn main() {
             std::process::exit(1);
         });
 
-    runtime.block_on(run_selected_profile());
+    runtime.block_on(run_entrypoint());
     // Tokio reads stdin on a blocking thread, which cannot be cancelled while a pipe stays open.
     runtime.shutdown_timeout(Duration::from_millis(100));
 }
@@ -136,11 +185,36 @@ fn main() {
 #[cfg(not(unix))]
 #[tokio::main]
 async fn main() {
+    run_entrypoint().await;
+}
+
+async fn run_entrypoint() {
+    let mut process_args = std::env::args_os().skip(1);
+    if process_args.next().as_deref() == Some(std::ffi::OsStr::new("--__aliyun-cli-credentials-v1"))
+    {
+        if process_args.next().is_some() {
+            eprintln!("cosh: credential process does not accept arguments");
+            std::process::exit(2);
+        }
+        if let Err(error) = provider::sysom::credential_process::run().await {
+            eprintln!("cosh: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     run_selected_profile().await;
 }
 
 async fn run_selected_profile() {
-    let args = cli::CliArgs::parse();
+    let args = match cli::CliArgs::try_parse() {
+        Ok(args) => args,
+        Err(error) => {
+            if error.use_stderr() && cli::requests_public_jsonl(std::env::args_os().skip(1)) {
+                std::process::exit(headless::public::invalid_stream_input().await);
+            }
+            error.exit();
+        }
+    };
     if args.execution_profile.is_public_headless() {
         std::process::exit(headless::public::run(&args).await);
     }
@@ -148,23 +222,36 @@ async fn run_selected_profile() {
     // compact): the SIGINT wait wraps run() as a whole, see the contract
     // on wait_for_sigint below.
     #[cfg(unix)]
+    run_execution_until_sigint(run_legacy(args)).await;
+    #[cfg(not(unix))]
+    run_legacy(args).await;
+}
+
+#[cfg(unix)]
+async fn run_execution_until_sigint(execution: impl std::future::Future<Output = ()>) {
+    tokio::pin!(execution);
     tokio::select! {
         _ = wait_for_sigint() => {
             tracing::info!("received SIGINT, shutting down cosh-core");
+            if oauth_login::cancel_active_task() {
+                let _ = tokio::time::timeout(Duration::from_secs(2), &mut execution).await;
+            }
         }
-        _ = run_legacy(args) => {}
+        _ = &mut execution => {}
     }
-    #[cfg(not(unix))]
-    run_legacy(args).await;
 }
 
 async fn run_legacy(args: cli::CliArgs) {
     if args.has_public_headless_options() {
         eprintln!(
-            "[cosh-core] --output, --file-tools, --exec, --max-turns and --timeout require public cosh --headless"
+            "[cosh-core] --output, --file-tools, --exec, --max-turns, --max-tool-calls and --timeout require public cosh --headless"
         );
         std::process::exit(2);
     }
+    run_with_args(args).await;
+}
+
+async fn run_with_args(args: cli::CliArgs) {
     let agent_headless = is_agent_headless_mode(&args);
     if args.execution_profile.is_brokered()
         && (!agent_headless
@@ -197,6 +284,10 @@ async fn run_legacy(args: cli::CliArgs) {
     }
     if args.is_session_control() {
         std::process::exit(session_control::run());
+    }
+    if args.oauth_login_task.is_some() {
+        oauth_login::run_private(&args.workspace_path()).await;
+        return;
     }
     let (project_root, session_workspace) = if agent_headless {
         let requested_root = args.workspace_path();

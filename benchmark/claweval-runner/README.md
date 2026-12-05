@@ -131,6 +131,11 @@ claw-eval/traces/openclaw_<YY-MM-DD-HH-MM>-<unique-suffix>/
 └── batch_summary.json     # Aggregate summary
 ```
 
+When regrading with `python -m ce_runner.grader_runner --trace TRACE --task-yaml TASK`,
+the task YAML must match the `task_id` in the trace header. A mismatch reports
+both IDs and preserves the trace. If a regrade fails without replacing the trace,
+the runner reports the failure instead of using the previous score.
+
 Grading stages the complete UTF-8 trace beside the destination before replacing
 it. Serialization, write or replacement failures leave the previous trace intact
 and report an error so grading can be retried. Existing permissions and symlink
@@ -240,6 +245,12 @@ Core logic: `src/ce_runner/tool_injector.py`
 | `scripts/prompt_task.py` | Display the system prompt for a given task |
 | `scripts/check_api_key.py` | Test API key connectivity |
 | `scripts/check_openclaw_env.py` | Inspect openclaw environment (`--fix` to cleanup) |
+
+The offline token comparison marks a trial `insufficient_evidence` when any
+supplied token count is not a non-negative integer. Other trials still appear
+in the summary and CSV. Integer strings and explicit zeros are accepted.
+Omitted session totals and cache counters default to zero; a trace-end record
+and its aggregate counters remain optional.
 
 Fixed-port per-trial sandboxes attempt stop and force removal when startup
 readiness fails or is interrupted, before any handle reaches the caller.

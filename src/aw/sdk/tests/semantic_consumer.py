@@ -4,6 +4,7 @@ import asyncio
 import os
 import sys
 from aw_sdk import AwError, Instance
+from aw_sdk.sources import LanguageSource
 
 
 async def main() -> None:
@@ -40,6 +41,18 @@ async def main() -> None:
                         event, {**payload, **({"result": "done"} if event == "tool.after" else {})}
                     ) == {"decision": "continue", "coverage": "checked"}
             return
+        source = LanguageSource(instance)
+        async with source.session("restored") as session:
+            for epoch in ("first-open", "resumed"):
+                await session.session_start(session_epoch=epoch)
+                await session.session_end("owner_closed", session_epoch=epoch)
+                try:
+                    await session.session_end("owner_closed", session_epoch=epoch)
+                except AwError as error:
+                    assert error.code in {"native_event_closed", "step_unknown_or_claimed"}, error
+                else:
+                    raise AssertionError("expected a terminal receipt for the repeated close")
+        await source.close()
         async with await instance.task() as task:
             assert await task.emit("session.start", {"session_id": "session"}) == {
                 "decision": "continue", "coverage": "checked",

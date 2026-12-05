@@ -434,7 +434,7 @@ registered by this batch.
 
 ## Activation boundary in batch four
 
-Service now supplies `decide`, `clear_decision`, `show`, `activate` and `rollback`. Scan and certify
+Service now supplies `decide`, `clear_decision`, `show`, `activate`, `rollback` and `backups`. Scan and certify
 publish activation before releasing the same Skill lock. `allow`, `always_allow`, `block` and
 `rollback` retain V1 selection rules; only `always_allow` inherits into a new content version.
 `active` exports the selected authenticated snapshot. `show` is read-only and keeps latest/active,
@@ -454,7 +454,10 @@ following targets; special files and excessive trees fail before replacement. Si
 still exclude links and privileged executable bits. A prepared intent does not undo later edits.
 After replacement begins, failure before the matching signed version restores the backup; after
 the version is committed, reconcile repairs latest without undoing that commit. Recovery verifies
-backup hashes/link text and refuses damaged backups. Backups are retained for explicit inspection.
+backup hashes/link text and refuses damaged backups. Backups are retained until an operator
+explicitly removes them: `backups` lists retained copies and deletes only the exact
+`rollback-<64 hex>` names passed to `--remove`, refusing the copy named by a live recovery intent.
+No automatic count- or age-based deletion exists.
 Startup reconciliation also repairs authenticated version/latest splits only with a valid snapshot,
 removes abandoned internal temporary entries, and republishes selection. There is no automatic
 history retention policy or generic transaction engine.
@@ -475,7 +478,8 @@ reads the daemon key, executes Python, or scans locally. Client-side path expans
 reading/deletion and export-directory creation run with the caller's own permissions.
 
 Supported commands are `init`, `check`, `analyze`, `scan`, `certify`, `status`, `audit`,
-`list-scanners`, `decide`, `show`, `export`, and publication retry `activate`.
+`list-scanners`, `decide`, `show`, `export`, publication retry `activate`, and explicit rollback
+backup cleanup `backups`.
 `init --no-baseline` creates only keys. `init --force-keys` and `rotate-keys` return unsupported
 before CLI discovery or server-side root resolution; RPC returns `NotImplementedError` and exit 1.
 The retired `init-keys` and per-user `--passphrase` are not part of the system-key contract.

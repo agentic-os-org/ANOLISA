@@ -40,15 +40,21 @@ if sys.argv[1:2] == ["app-server"] and "AW_CODEX_CONFIG" not in os.environ:
         result = {}
         if method == "hooks/list":
             result = {"data": [{"cwd": os.getcwd(), "errors": [], "warnings": [], "hooks": [
-                {"eventName": {"UserPromptSubmit": "userPromptSubmit",
+                {"eventName": {"SessionStart": "sessionStart", "SessionEnd": "sessionEnd", "Stop": "stop",
+                               "UserPromptSubmit": "userPromptSubmit",
                                "PreToolUse": "preToolUse", "PostToolUse": "postToolUse"}[event],
                  "handlerType": hook["type"], "command": hook.get("command"), "enabled": True, "async": False,
                  "matcher": group.get("matcher"), "timeoutSec": hook["timeout"],
                  "trustStatus": os.environ.get("FAKE_CODEX_TRUST", "trusted")}
                 for event, groups in hooks.items() for group in groups for hook in group["hooks"]
             ]}]}
+        if method == "experimentalFeature/list":
+            result = {"data": [{"name": k, "enabled": False} for k in ("code_mode", "code_mode_only")]}
         if method == "config/read":
             result = {"config": {"features": {"hooks": os.environ.get("FAKE_CODEX_DISABLED") != "1"}}}
+            catalog = home / "model-catalog.json"
+            catalog.write_text(json.dumps({"models": [{"slug": "fixture", "tool_mode": "direct"}]}))
+            result["config"]["model_catalog_json"] = str(catalog)
         if method == "hooks/list" and os.environ.get("FAKE_CODEX_INVENTORY"):
             mode = os.environ["FAKE_CODEX_INVENTORY"]
             row = result["data"][0]
@@ -91,7 +97,9 @@ native = {"cwd": os.getcwd(), "session_id": "codex-session", "turn_id": "turn",
 if mode in ("replace-mcp", "replace-mcp-failure", "replace-media"):
     native["tool_name"] = "mcp__fixture__echo"
 results = []
-for event in ("UserPromptSubmit", "PreToolUse", "PostToolUse"):
+for event in ("SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse"):
+    if event == "SessionStart" and event not in hooks:
+        continue
     native["hook_event_name"] = event
     if event == "UserPromptSubmit":
         native["prompt"] = mode
@@ -104,10 +112,12 @@ for event in ("UserPromptSubmit", "PreToolUse", "PostToolUse"):
             native["tool_response"] = "original output"
         else:
             native["tool_response"] = {"stdout": "original output", "stderr": "original error", "exit_code": 7}
+    payload = ({"hook_event_name": event, "session_id": native["session_id"], "cwd": native["cwd"]}
+               if event == "SessionStart" else native)
     blocked = False
     for group in hooks[event]:
         for hook in group["hooks"]:
-            result = subprocess.run(hook["command"], shell=True, input=json.dumps(native),
+            result = subprocess.run(hook["command"], shell=True, input=json.dumps(payload),
                                     text=True, capture_output=True, timeout=10)
             results.append({"event": event, "code": result.returncode, "stdout": result.stdout,
                             "stderr": result.stderr})

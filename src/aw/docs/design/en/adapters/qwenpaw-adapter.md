@@ -16,6 +16,8 @@ and one Coordinator. A required factory exception, skipped middleware or missing
 Coordinator rejects construction even though QwenPaw logs and skips ordinary
 plugin factory failures. The resident middleware runs before the Coordinator.
 
+QwenPaw 2.1.0 exposes the conversation ID as `agent.state.session_id`. The plugin observes `session.start` at the first admitted `on_reply` for that ID. It shares the set of observed IDs across Agent middleware factories for the plugin lifetime. A tool-free reply can start a session.
+
 Each request acquires an acknowledged child scope through the same CLI transport
 and service invocation ledger used by Claude SDK. Each native dispatch receives
 a fresh UUID in `aw_invocation_id`; `tool_call.id` retains QwenPaw's original ID.
@@ -24,10 +26,20 @@ ownership records. Arguments are compared exactly at the native execution
 boundary, including integers above `2**53`, before the shared wire normalization.
 Admission uses the native Toolkit parser and tool schema, including native empty
 input and repair semantics. The Toolkit parser corroborates the effective mapping
-again immediately before the admitted dispatch; a later rewrite fences the owner.
-The dispatch guard is consumed before the tool body, allowing nested Toolkit
-calls to use their own arguments.
-Changed inputs, stale native callback identities and retired scopes fail closed.
+again immediately before dispatch. If the invocation identity is intact and the
+arguments differ before execution, AW skips the tool and returns an error for that
+call. Foreground clients receive the reviewed error text once as a final chunk,
+and the model receives the tool response so it can continue the same turn.
+An identity change or an argument change detected after execution fails the owning
+Agent. Stale callbacks and retired scopes cannot dispatch. Nested Toolkit calls
+use their own arguments after the outer dispatch guard is consumed.
+
+With only tool-after policy steps, public native tools outside every configured
+tool selector may use arguments prepared by application middleware, such as a
+staged attachment path. The Coordinator passes a separate execution copy to
+application middleware, which can edit it in place. The ledger retains the original request. Each dispatch
+layer checks its own execution copy through delivery. Selected tools, MCP calls
+and private execution retain exact argument binding to the admitted call.
 
 A request scope stays alive while any tool is offloaded. Completion retires the
 invocation after the native stream, native Hooks and Coordinator cleanup finish.
@@ -61,7 +73,10 @@ failed acknowledgements fence the worker. Local credentials are released after
 confirmed native drain even if the service acknowledgement fails; unfinished native
 work retains its lease and blocks new worker admissions.
 Public `reply_stream.aclose()` and `agent.close()` join interrupted foreground work
-before releasing its scope. Normal request closure preserves offloaded work until
+before releasing its scope. Cancellation of the waiter propagates to the current
+request after successful cleanup. A fresh Agent in the same worker remains
+admissible. Failed cleanup or an expired cleanup deadline stops worker admission.
+Normal request closure preserves offloaded work until
 its original callbacks complete. Offload and completion callback exceptions are
 sanitized before native logging and mark the owning request as failed.
 

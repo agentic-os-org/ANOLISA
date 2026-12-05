@@ -23,7 +23,7 @@ fn typescript_sdk_contracts_and_out_of_tree_package() {
 
 #[test]
 fn python_sdk_contracts_and_out_of_tree_wheel() {
-    // The wheel suite builds and installs the core and both optional adapters.
+    // The wheel suite builds and installs the core and the optional framework adapters.
     check_sdk_package("python_package.py", Duration::from_secs(90));
 }
 

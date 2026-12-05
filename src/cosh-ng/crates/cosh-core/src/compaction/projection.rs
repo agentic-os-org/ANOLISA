@@ -115,21 +115,37 @@ pub(crate) fn render_snapshot_message(state: &CompactionState) -> Message {
 
 /// Builds the effective provider history for a transcript and projection.
 ///
-/// Without a projection this is the full transcript. With one, the summarized
-/// prefix is replaced by the rendered snapshot message.
+/// Cancellation markers belong to the persisted transcript. A live
+/// projection also replaces the summarized prefix with the rendered snapshot.
 pub(crate) fn effective_messages(
     messages: &[Message],
     state: Option<&CompactionState>,
 ) -> Vec<Message> {
-    match state {
-        Some(state) if state.compacted_through <= messages.len() => {
-            let mut effective = Vec::with_capacity(messages.len() - state.compacted_through + 1);
-            effective.push(render_snapshot_message(state));
-            effective.extend_from_slice(&messages[state.compacted_through..]);
-            effective
-        }
-        _ => messages.to_vec(),
-    }
+    project_messages(messages, state, |_, message| message.clone())
+}
+
+pub(super) fn project_messages(
+    messages: &[Message],
+    state: Option<&CompactionState>,
+    project: impl Fn(usize, &Message) -> Message,
+) -> Vec<Message> {
+    let (snapshot, start) = match state {
+        Some(state) if state.compacted_through <= messages.len() => (
+            Some(render_snapshot_message(state)),
+            state.compacted_through,
+        ),
+        _ => (None, 0),
+    };
+    snapshot
+        .into_iter()
+        .chain(
+            messages[start..]
+                .iter()
+                .enumerate()
+                .filter(|(_, message)| !super::boundary::is_cancelled_run_marker(message))
+                .map(|(offset, message)| project(start + offset, message)),
+        )
+        .collect()
 }
 
 /// Validates and bounds a projection loaded from an untrusted envelope.

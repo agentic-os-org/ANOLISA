@@ -182,6 +182,7 @@ fn copy_hermes_plugin(profile: &std::path::Path, dir_mode: u32) {
         "aw_gateway.py",
         "aw_gateway_attach.py",
         "aw_gateway_lifecycle.py",
+        "aw_approval.py",
         "aw_identity.py",
         "aw_result.py",
         "aw_sdk_attach.py",

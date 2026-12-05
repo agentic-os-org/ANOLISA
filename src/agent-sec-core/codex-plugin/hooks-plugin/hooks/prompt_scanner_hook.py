@@ -105,6 +105,12 @@ def main() -> None:
     except (json.JSONDecodeError, EOFError, ValueError):
         return
 
+    # Valid JSON that is not an object (array/scalar/null) has no hook fields
+    # to read: exit silently so Codex treats it as allow, same as undecodable
+    # input above - mirroring the observability hook's payload guard.
+    if not isinstance(input_data, dict):
+        return
+
     # 2. Extract user prompt text
     prompt_text = input_data.get("prompt", "")
     if not prompt_text or not isinstance(prompt_text, str) or not prompt_text.strip():
@@ -148,8 +154,17 @@ def main() -> None:
     except (json.JSONDecodeError, ValueError):
         return  # fail-open on parse error
 
+    # Valid JSON that is not an object (array/scalar/null) carries no verdict
+    # field: fail open, mirroring the qwen/qoder/hermes prompt scanners.
+    if not isinstance(scan_result, dict):
+        return
+
     # 5. Mode-based output
     verdict = scan_result.get("verdict", "pass")
+    # A malformed verdict (number/bool/null/list) is not a real "warn"/"deny":
+    # coerce it to "pass" so a bad CLI response fails open instead of blocking.
+    if not isinstance(verdict, str):
+        verdict = "pass"
 
     if verdict in ("pass", "error"):
         return  # allow (fail-open for error)

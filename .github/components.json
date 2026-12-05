@@ -79,6 +79,9 @@
       "path_prefixes": [
         "src/agent-sec-core/"
       ],
+      "supporting_paths": [
+        ".github/workflows/ci-sec-core.yaml"
+      ],
       "label": "component:sec-core",
       "commit_scope": "sec-core",
       "commit_scope_aliases": [
@@ -128,6 +131,9 @@
       "issue_option": "sight",
       "path_prefixes": [
         "src/agentsight/"
+      ],
+      "supporting_paths": [
+        ".github/workflows/ci-agentsight.yaml"
       ],
       "label": "component:sight",
       "commit_scope": "sight",

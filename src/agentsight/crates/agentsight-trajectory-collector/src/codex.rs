@@ -184,9 +184,7 @@ pub fn convert_codex_events(
     // Latest turn_context values, applied to the next agent turn.
     let mut current_model: Option<String> = None;
     let mut current_effort: Option<serde_json::Value> = None;
-    // Latest cumulative usage, extended by any subsequent last-call-only events.
-    let mut last_total_usage: Option<(u64, u64, u64)> = None;
-    let mut previous_total_usage: Option<(u64, u64, u64)> = None;
+    let mut tracker = CodexUsageTracker::default();
 
     let flush = |turn: &mut Option<AgentTurn>, steps: &mut Vec<Step>, step_id: &mut usize| {
         if let Some(t) = turn.take() {
@@ -242,27 +240,12 @@ pub fn convert_codex_events(
                     }
                 }
                 "token_count" => {
-                    if let Some((total, last)) = token_count_usage(payload) {
-                        let incremental = incremental_usage(total, previous_total_usage, last);
-                        // Missing totals use last-call accounting, so a later total
-                        // must not include that already-counted gap in its delta.
-                        previous_total_usage = total;
-                        if let Some(total) = total {
-                            last_total_usage = Some(total);
-                        } else if let (Some(known), Some(delta)) =
-                            (&mut last_total_usage, incremental)
-                        {
-                            known.0 = known.0.saturating_add(delta.0);
-                            known.1 = known.1.saturating_add(delta.1);
-                            known.2 = known.2.saturating_add(delta.2);
-                        }
-                        if let Some((pt, ct, cache)) = incremental {
-                            let t = ensure_turn(&mut turn, ts, &current_model, &current_effort);
-                            let m = t.metrics.get_or_insert_with(zero_metrics);
-                            *m.prompt_tokens.get_or_insert(0) += pt;
-                            *m.completion_tokens.get_or_insert(0) += ct;
-                            *m.cached_tokens.get_or_insert(0) += cache;
-                        }
+                    if let Some((pt, ct, cache)) = tracker.observe(payload) {
+                        let t = ensure_turn(&mut turn, ts, &current_model, &current_effort);
+                        let m = t.metrics.get_or_insert_with(zero_metrics);
+                        *m.prompt_tokens.get_or_insert(0) += pt;
+                        *m.completion_tokens.get_or_insert(0) += ct;
+                        *m.cached_tokens.get_or_insert(0) += cache;
                     }
                 }
                 "item_completed" => {
@@ -402,17 +385,17 @@ pub fn convert_codex_events(
 
     // Prefer the latest cumulative total plus its last-call-only tail;
     // without a cumulative snapshot, fall back to summing per-step metrics.
-    let final_metrics =
-        last_total_usage
-            .or_else(|| sum_step_usage(&steps))
-            .map(|(pt, ct, cache)| FinalMetrics {
-                total_prompt_tokens: Some(pt),
-                total_completion_tokens: Some(ct),
-                total_cached_tokens: Some(cache),
-                total_cost_usd: None,
-                total_steps: Some(steps.len()),
-                extra: None,
-            });
+    let final_metrics = tracker
+        .final_total()
+        .or_else(|| sum_step_usage(&steps))
+        .map(|(pt, ct, cache)| FinalMetrics {
+            total_prompt_tokens: Some(pt),
+            total_completion_tokens: Some(ct),
+            total_cached_tokens: Some(cache),
+            total_cost_usd: None,
+            total_steps: Some(steps.len()),
+            extra: None,
+        });
 
     Ok(AtifTrajectory {
         schema_version: ATIF_SCHEMA_VERSION.into(),
@@ -467,7 +450,7 @@ pub fn extract_private_metadata(
     let has_user_event_msg = has_user_message_event(events);
     // A snapshot only opens a turn when the converter would charge its delta,
     // so the counter replays the same cumulative sequence.
-    let mut previous_total_usage: Option<(u64, u64, u64)> = None;
+    let mut tracker = CodexUsageTracker::default();
 
     for e in events {
         let payload = e.get("payload").unwrap_or(&serde_json::Value::Null);
@@ -497,12 +480,8 @@ pub fn extract_private_metadata(
             // Token deltas are content of the turn they are charged to, the
             // condition `convert_codex_events` opens its turn with.
             "event_msg" if payload_type(e) == "token_count" => {
-                if let Some((total, last)) = token_count_usage(payload) {
-                    let incremental = incremental_usage(total, previous_total_usage, last);
-                    previous_total_usage = total;
-                    if incremental.is_some() {
-                        count_turn(&mut assistant_count, &mut in_assistant_turn);
-                    }
+                if tracker.observe(payload).is_some() {
+                    count_turn(&mut assistant_count, &mut in_assistant_turn);
                 }
             }
             "response_item" if payload_type(e) == "message" => {
@@ -692,6 +671,31 @@ fn usage_triple(usage: Option<&serde_json::Value>) -> Option<(u64, u64, u64)> {
 }
 
 type UsageTriple = (u64, u64, u64);
+
+#[derive(Default)]
+struct CodexUsageTracker {
+    effective_total: Option<UsageTriple>,
+}
+
+impl CodexUsageTracker {
+    fn observe(&mut self, payload: &serde_json::Value) -> Option<UsageTriple> {
+        let (total, last) = token_count_usage(payload)?;
+        let delta = incremental_usage(total, self.effective_total, last);
+        if let Some(total) = total {
+            self.effective_total = Some(total);
+        } else if let (Some(known), Some(delta)) = (&mut self.effective_total, delta) {
+            // Extend a known baseline so a resumed snapshot excludes calls already charged.
+            known.0 = known.0.saturating_add(delta.0);
+            known.1 = known.1.saturating_add(delta.1);
+            known.2 = known.2.saturating_add(delta.2);
+        }
+        delta
+    }
+
+    fn final_total(&self) -> Option<UsageTriple> {
+        self.effective_total
+    }
+}
 
 fn token_count_usage(
     payload: &serde_json::Value,

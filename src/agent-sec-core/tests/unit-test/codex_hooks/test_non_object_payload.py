@@ -3,9 +3,8 @@
 Valid JSON that is not an object (array/scalar/null) has no hook fields to
 read; the hooks document "empty stdout = allow in Codex", so these payloads
 must be treated exactly like undecodable input. Issue #4989 reported the
-crashes; these tests pin the pii_checker and code_scanner variants (the
-prompt_scanner and skill_ledger variants are deferred pending open PRs that
-touch those files' main() regions).
+crashes; these tests pin every guardable hook in the plugin. skill_ledger's
+non-string ``cwd`` handling is pinned separately in its own suite.
 """
 
 import json
@@ -20,16 +19,18 @@ _HOOKS_DIR = (
 )
 
 _HOOKS = [
-    "pii_checker_hook.py",
     "code_scanner_hook.py",
+    "pii_checker_hook.py",
+    "prompt_scanner_hook.py",
+    "skill_ledger_hook.py",
 ]
 
 
 @pytest.mark.parametrize("hook", _HOOKS)
 @pytest.mark.parametrize(
     "payload",
-    ["[1, 2, 3]", '"just a string"', "null"],
-    ids=["array", "scalar", "null"],
+    ["[1, 2, 3]", '"just a string"', "42", "true", "null"],
+    ids=["array", "string", "number", "boolean", "null"],
 )
 def test_non_object_payload_fails_open(hook: str, payload: str) -> None:
     proc = subprocess.run(

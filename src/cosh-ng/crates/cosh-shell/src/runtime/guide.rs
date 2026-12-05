@@ -245,6 +245,7 @@ fn run_auth_task(
             let mut outcome = result::TaskOutcome::default();
             outcome.reason = result::EndReason::Failed;
             outcome.error = Some(message);
+            outcome.oauth_pending_commit = session.oauth_pending_commit.clone();
             return crate::auth::standalone::TaskExit {
                 outcome,
                 terminal_lost: false,
@@ -262,5 +263,6 @@ fn run_auth_task(
         &adapter,
         session.language(),
         session.blocked_writes.clone(),
+        session.oauth_pending_commit.clone(),
     )
 }

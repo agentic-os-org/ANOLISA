@@ -1,5 +1,5 @@
 import type { AtifDocument } from '../types';
-import { API_BASE, apiFetch } from './apiClient';
+import { API_BASE, ApiRequestError, apiFetch } from './apiClient';
 
 export interface WorkspaceSnapshot {
   id: string;
@@ -71,16 +71,35 @@ function post<T>(path: string, body: unknown, redirectOnUnauthorized = true, sig
   }, redirectOnUnauthorized);
 }
 
+function snapshotTimeKey(timestamp: string): string {
+  // ws-ckpt emits UTC with variable fractional precision; Date would discard nanoseconds.
+  return timestamp.replace(/(?:\.(\d+))?Z$/, (_match, fraction: string = '') => `.${fraction.padEnd(9, '0')}Z`);
+}
+
 /** Read every page before attaching rows; early pages may contain only unassigned snapshots. */
 export async function fetchWorkspaceSnapshots(
   kind: 'session' | 'conversation', id: string, signal?: AbortSignal,
 ): Promise<SnapshotBatch> {
-  const url = snapshotUrl(kind, id);
+  return readSnapshotPages(snapshotUrl(kind, id), signal, true);
+}
+
+async function readSnapshotPages(
+  url: string, signal: AbortSignal | undefined, restartOnConflict: boolean,
+): Promise<SnapshotBatch> {
   // Let the viewer check workspace availability before redirecting a loopback 401.
   const batch = await apiFetch<SnapshotBatch>(url, { signal }, false);
   let cursor = batch.completeness?.next_cursor;
   while (cursor) {
-    const page = await apiFetch<SnapshotBatch>(`${url}?cursor=${encodeURIComponent(cursor)}`, { signal }, false);
+    let page: SnapshotBatch;
+    try {
+      page = await apiFetch<SnapshotBatch>(`${url}?cursor=${encodeURIComponent(cursor)}`, { signal }, false);
+    } catch (error) {
+      if (restartOnConflict && !signal?.aborted && error instanceof ApiRequestError && error.status === 409) {
+        // A stale cursor invalidates all rows collected for that batch.
+        return readSnapshotPages(url, signal, false);
+      }
+      throw error;
+    }
     if (page.association?.revision !== batch.association?.revision
       || page.association?.as_of !== batch.association?.as_of) {
       throw new Error('Snapshot page changed; reload the trajectory');
@@ -92,7 +111,7 @@ export async function fetchWorkspaceSnapshots(
     cursor = page.completeness?.next_cursor;
   }
   for (const rows of Object.values(batch.step_snapshots)) {
-    rows.sort((a, b) => a.meta.created_at.localeCompare(b.meta.created_at) || a.id.localeCompare(b.id));
+    rows.sort((a, b) => snapshotTimeKey(a.meta.created_at).localeCompare(snapshotTimeKey(b.meta.created_at)) || a.id.localeCompare(b.id));
   }
   return batch;
 }

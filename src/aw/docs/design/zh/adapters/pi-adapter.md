@@ -12,6 +12,10 @@ Pi Adapter 支持公开的 Coding Agent/Core SDK
 安装条件见 Pi 接入指南；其他版本需保留 Agent/AgentSession 与工具生命周期接口。
 原生 Pi CLI 不在这个合同内。
 
+协作式 `pi-worker-approvals` Profile 将 Responses 流式和最终 Bash 参数原文与模型调用、Pi 校验后的参数核对。
+内建工具身份和原生权限检查通过后，才进入共享 Service 审批等待。执行 Scope 在轮询期间
+以及采纳末步启动器参数前复核调用。接入方式见[内建 Bash 单次审批](../../../../../../docs/developer-guide/zh/aw/agents/pi.md#内建-bash-单次审批)。
+
 ## 工厂与生命周期
 
 `spec.agents.<target>.argv` 为 `[node, /absolute/application.mjs, ...arguments]`。
@@ -77,15 +81,22 @@ Pi 跳过工具执行与 after。未知工具、参数校验失败、提前取�
 同样不产生 after；工具执行异常进入 after，携带 `isError:true`。
 
 原 after callback 先执行。AW 按 Pi 的 nullish 字段合并语义观察其替换结果，包含
-图片归一化与 `isError`。原 callback 异常继续遵循 SDK 错误行为。
+图片归一化、`isError` 与 `structuredContent`。原回调仅覆盖 content 时，Pi 会删除旧的
+结构化输出。原 callback 异常继续遵循 SDK 错误行为。
 `block` 可携带 Provider 给出的重试理由。Pi 将拒绝结果加入下一次模型上下文。模型重试
 会发起新调用，重新通过 before 检查与原生权限检查。
 
 AW after 支持 `observe` 和 `replace_result`。步骤按配置顺序处理同一有效原生结果：
 观察器和自定义 Hook 位于唯一、最后的结构化替换步骤之前。只有这个受保护步骤
-可返回 `aw_replacement`。Bridge 校验只有唯一文本槽发生变化，返回 content override，
-保留原 callback 其他字段，不追加模型消息。媒体、多块和失败结果不由 Tokenless
-压缩。report 故障保留原 SDK callback 返回值；观察与压缩均不能回滚工具副作用。
+可返回 `aw_replacement`。工具成功返回一个文本块，且 `structuredContent.output`
+与 `content[0].text` 的字符串相同时，适配器在 `result_projection.text_paths` 中声明
+这两个 JSON 指针。Bridge 校验两处均替换为同一字符串，其余字段与受检 JSON 一致。
+单文本块结果缺少匹配的结构化输出时，沿用单文本投影。仅替换文本会删除旧的结构化输出。
+
+替换成功后，Bridge 在订阅者收到最终事件前，将完整、独立的 JSON 结果写入 Pi 的最终
+结果对象。`report` 模式成功替换时也采用该快照，工具随后修改原对象不会改变交付的
+元数据。Pi 沿用已有的工具结果消息。Tokenless 跳过媒体、多块及失败结果。report 故障保留原
+SDK callback 返回值，观察与压缩均不能回滚工具副作用。
 
 每次准备读取当前 `sessionManager.getSessionId()`，不使用 Agent 的 provider cache
 `sessionId`。每次准备生成新的 UUID v4 `invocation_id`，作为全部 before/after 步骤的
@@ -115,13 +126,12 @@ Agent 订阅者前完成检查。此路由要求两个 Pi 包版本相同且为�
 `tool_execution_update`，包括路由选择器范围外的工具。原生最终事件携带采用后的
 结果，不重放中间 chunk。未配置严格 after 路由的目标保留原生流及 Tokenless report 行为。
 
-调用 Provider 前，AW 复制原生 after 回调覆盖后的生效结果。严格交付返回独立字段，
-并在分发前将完整已检查快照写入 Pi 新建的最终结果对象，覆盖 nullish 回退及 Pi
+调用 Provider 前，AW 将原生 after 回调覆盖后的生效结果保存为独立的 JSON 快照。
+严格检查放行原文时，也在分发前将完整受检快照写入 Pi 新建的最终结果对象，覆盖 nullish 回退及 Pi
 原本保留的 execute 额外字段。工具或回调持有的引用在 Provider 调用、清理和最终
 交付期间发生变化，不会改变已检查的结果。
 
-原生 after 回调可覆盖 `structuredContent`；只覆盖文本时删除旧结构化字段。
-AW 文本替换同样删除旧字段，并保留其余原生状态和 metadata。检查失败或保留字段包含
+PII 检查沿用上述替换流程，并保留受检的原生状态与元数据。检查失败或保留字段包含
 敏感数据时，SDK 错误路径丢弃整个原结果并提供固定占位文本。私有 `aw_withheld`
 回复只由已审计的 Provider 故障产生，原生 Hook 无法伪造。协议、身份、取消和清理
 故障继续沿用受管任务的失败处理。

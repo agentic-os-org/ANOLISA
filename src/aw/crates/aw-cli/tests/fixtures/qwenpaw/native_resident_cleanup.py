@@ -11,6 +11,98 @@ class CleanupResidentTests(NativeFixture):
         self.fence.start()
         self.addCleanup(self.fence.stop)
 
+    async def assert_next_agent_runs(self, mw):
+        self.assertTrue(mw.scope.closed)
+        self.assertTrue(mw.request_released)
+        self.assertFalse(aw_resident.cleanup_failed)
+
+        async def tool(tool_call):
+            yield response()
+
+        fresh, agent, _ = self.setup_agent(tool)
+        self.assertTrue(await self.request(fresh, agent, [self.call()]))
+
+    async def test_cancel_during_reply_close_allows_next_agent(self):
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def reply():
+            try:
+                yield response()
+            finally:
+                entered.set()
+                await release.wait()
+
+        mw, agent, _ = self.setup_agent(reply)
+        stream = mw.on_reply(agent, {}, reply)
+        await anext(stream)
+        waiter = asyncio.create_task(stream.aclose())
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            waiter.cancel()
+            release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(waiter, 2)
+        finally:
+            release.set()
+            await asyncio.gather(waiter, return_exceptions=True)
+        await self.assert_next_agent_runs(mw)
+
+    async def test_repeated_cancel_during_tool_drain_allows_next_agent(self):
+        running, finish_tool = asyncio.Event(), asyncio.Event()
+        draining, release = asyncio.Event(), asyncio.Event()
+
+        async def tool(tool_call):
+            running.set()
+            await finish_tool.wait()
+            yield response()
+
+        mw, agent, coordinator = self.setup_agent(tool)
+        drain = mw.drain_foreground
+
+        async def delayed_drain():
+            draining.set()
+            await release.wait()
+            await drain()
+
+        mw.drain_foreground = delayed_drain
+        waiter = asyncio.create_task(self.request(mw, agent, [self.call()]))
+        try:
+            await asyncio.wait_for(running.wait(), 2)
+            waiter.cancel()
+            finish_tool.set()
+            await asyncio.wait_for(draining.wait(), 2)
+            waiter.cancel()
+            release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(waiter, 2)
+            self.assertEqual(mw.active, {})
+            await self.assert_next_agent_runs(mw)
+        finally:
+            finish_tool.set()
+            release.set()
+            await asyncio.gather(waiter, return_exceptions=True)
+            await coordinator.shutdown()
+
+    async def test_cancelled_cleanup_itself_fences_worker_once(self):
+        async def tool(tool_call):
+            yield response()
+
+        async def cancelled():
+            raise asyncio.CancelledError("private cleanup detail")
+
+        mw, agent, _ = self.setup_agent(tool)
+        mw.drain_foreground = cancelled
+        mw.scope.close = cancelled
+        with self.assertLogs(aw_resident.__name__, level="ERROR") as logs:
+            with self.assertRaises(asyncio.CancelledError):
+                await self.request(mw, agent, [])
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("stage=foreground_drain", logs.output[0])
+        self.assertIn("CancelledError", logs.output[0])
+        self.assertNotIn("private cleanup detail", logs.output[0])
+        with self.assertRaisesRegex(ResidentFailure, "restart"):
+            aw_resident.check_cleanup()
+
     async def prepared(self):
         closed = []
         @asynccontextmanager

@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 mod common;
 #[path = "public_headless/boundaries.rs"]
 mod public_boundaries;
+#[path = "public_headless/stream.rs"]
+mod stream;
 
 fn configure_mock(home: &std::path::Path) {
     configure_model(home, "mock-history");
@@ -32,7 +34,19 @@ model = "{model}"
 fn public_command(home: &std::path::Path) -> Command {
     let mut command = common::cosh_core_command(home);
     command.args(["--headless", "--execution-profile=public-headless-v1"]);
-    command.env_remove("COSH_AI_PROVIDER");
+    for variable in [
+        "COSH_AI_PROVIDER",
+        "COSH_SYSOM_ENDPOINT",
+        "COSH_SYSOM_VPC_PROXY_HOST",
+        "OPENAI_BASE_URL",
+        "DASHSCOPE_API_KEY",
+        "OPENAI_API_KEY",
+        "ALIBABA_CLOUD_ACCESS_KEY_ID",
+        "ALIBABA_CLOUD_ACCESS_KEY_SECRET",
+        "ALIBABA_CLOUD_SECURITY_TOKEN",
+    ] {
+        command.env_remove(variable);
+    }
     command.env_remove("COSH_MODEL");
     command.env_remove("COSH_APPROVAL_MODE");
     command.env_remove("COSH_MAX_TURNS");
@@ -114,17 +128,56 @@ fn public_stdin_dash_reads_the_complete_prompt() {
 }
 
 #[test]
-fn public_missing_credentials_return_auth_required() {
+fn public_explicit_provider_intent_with_missing_credentials_returns_auth_required() {
+    for variable in [
+        ("OPENAI_BASE_URL", "http://127.0.0.1:1/v1"),
+        ("OPENAI_API_KEY", ""),
+        ("ALIBABA_CLOUD_ACCESS_KEY_ID", "incomplete-fixture"),
+    ] {
+        let home = tempfile::tempdir().expect("temp home");
+        let output = run_with_env(home.path(), &["--output=json", "hello"], None, &[variable]);
+
+        assert_eq!(output.status.code(), Some(1), "{variable:?}: {output:?}");
+        let result: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("single JSON result");
+        assert_eq!(result["status"], "failed");
+        assert_eq!(result["error_code"], "auth_required");
+        assert_eq!(
+            result["answer"],
+            "the selected provider needs non-interactive credentials"
+        );
+    }
+}
+
+#[test]
+fn public_first_use_respects_disabled_ecs_auto_access() {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
     let home = tempfile::tempdir().expect("temp home");
-    common::cosh_core_command(home.path());
+    let preference_dir = home.path().join(".copilot-shell/cosh");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&preference_dir)
+        .expect("create private preferences directory");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(preference_dir.join("preferences.toml"))
+        .expect("create private preferences file")
+        .write_all(b"version = 1\n[ecs_trial]\nauto_use = false\n")
+        .expect("write preferences");
 
     let output = run(home.path(), &["--output=json", "hello"], None);
-
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     let result: serde_json::Value =
         serde_json::from_slice(&output.stdout).expect("single JSON result");
-    assert_eq!(result["status"], "failed");
     assert_eq!(result["error_code"], "auth_required");
+    assert!(result["answer"]
+        .as_str()
+        .unwrap()
+        .contains("EcsTrialDisabled"));
 }
 
 #[test]
@@ -135,11 +188,34 @@ fn public_rejects_empty_and_invalid_budget_input() {
     for args in [
         &[""][..],
         &["--max-turns=0", "hello"][..],
+        &["--max-turns=-1", "hello"][..],
+        &["--max-turns=4294967296", "hello"][..],
+        &["--max-tool-calls=0", "hello"][..],
+        &["--max-tool-calls=-1", "hello"][..],
+        &["--max-tool-calls=4294967296", "hello"][..],
         &["--timeout=forever", "hello"][..],
     ] {
         let output = run(home.path(), args, None);
         assert_eq!(output.status.code(), Some(2), "args {args:?}: {output:?}");
     }
+}
+
+#[test]
+fn public_accepts_maximum_budget_values() {
+    let home = tempfile::tempdir().expect("temp home");
+    configure_mock(home.path());
+
+    let output = run(
+        home.path(),
+        &[
+            "--max-turns=4294967295",
+            "--max-tool-calls=4294967295",
+            "hello",
+        ],
+        None,
+    );
+
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
 }
 
 #[test]
@@ -152,6 +228,7 @@ fn legacy_core_rejects_public_only_options() {
         "--file-tools=read",
         "--exec=host",
         "--max-turns=1",
+        "--max-tool-calls=1",
         "--timeout=1s",
     ] {
         let output = common::cosh_core_command(home.path())
@@ -272,11 +349,25 @@ fn public_prompt_does_not_wait_for_stdin_eof() {
 
 #[test]
 fn public_sigint_does_not_return_success() {
+    let output = interrupt_slow_public_headless("text");
+    assert_ne!(output.status.code(), Some(0), "{output:?}");
+}
+
+#[test]
+fn public_jsonl_sigint_returns_terminal_status_on_a_healthy_pipe() {
+    let output = interrupt_slow_public_headless("jsonl");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let event: serde_json::Value = serde_json::from_slice(&output.stdout).expect("terminal event");
+    assert_eq!(event["type"], "result");
+    assert_eq!(event["error_code"], "cancelled");
+}
+
+fn interrupt_slow_public_headless(format: &str) -> Output {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind slow provider");
     let address = listener.local_addr().expect("provider address");
     let (connected_tx, connected_rx) = std::sync::mpsc::channel();
     let server = std::thread::spawn(move || {
-        let _ = listener.accept();
+        let (_connection, _) = listener.accept().expect("accept slow provider request");
         connected_tx.send(()).expect("report provider connection");
         std::thread::sleep(Duration::from_secs(2));
     });
@@ -290,7 +381,7 @@ fn public_sigint_does_not_return_success() {
     )
     .expect("write slow provider config");
     let child = public_command(home.path())
-        .args(["--timeout=20s", "hello"])
+        .args(["--output", format, "--timeout=20s", "hello"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -306,8 +397,8 @@ fn public_sigint_does_not_return_success() {
     .expect("send SIGINT");
     let output = child.wait_with_output().expect("collect interrupted run");
 
-    assert_ne!(output.status.code(), Some(0), "{output:?}");
     server.join().expect("slow provider thread");
+    output
 }
 
 #[test]
@@ -493,23 +584,26 @@ fn public_max_turns_stops_a_tool_loop() {
     std::fs::write(workspace.path().join("input.txt"), "fixture").expect("fixture");
     configure_model(home.path(), "mock-public-loop");
 
-    let output = run(
-        home.path(),
-        &[
+    for (options, limit) in [(&[][..], 12), (&["--max-turns=1"][..], 1)] {
+        let mut args = vec![
             "--output=json",
             "--file-tools=read",
-            "--max-turns=1",
             "--workspace",
             workspace.path().to_str().expect("workspace"),
-            "loop",
-        ],
-        None,
-    );
+        ];
+        args.extend_from_slice(options);
+        args.push("loop");
+        let output = run(home.path(), &args, None);
 
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
-    let result: serde_json::Value =
-        serde_json::from_slice(&output.stdout).expect("max turns JSON result");
-    assert_eq!(result["error_code"], "max_turns");
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let result: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("max turns JSON result");
+        assert_eq!(result["error_code"], "max_turns");
+        assert_eq!(
+            result["answer"],
+            format!("agent exceeded max turns ({limit})")
+        );
+    }
 }
 
 #[test]
@@ -536,6 +630,123 @@ fn public_task_tool_budget_is_cumulative() {
     let result: serde_json::Value =
         serde_json::from_slice(&output.stdout).expect("tool budget JSON result");
     assert_eq!(result["error_code"], "max_tool_calls");
+    assert_eq!(
+        result["answer"],
+        "agent exceeded the 30-call task tool budget"
+    );
+}
+
+#[test]
+fn public_completes_past_both_former_budget_ceiling_values() {
+    let home = tempfile::tempdir().expect("temp home");
+    let workspace = tempfile::tempdir().expect("temp workspace");
+    std::fs::write(workspace.path().join("input.txt"), "fixture\n".repeat(51)).expect("fixture");
+    configure_mock(home.path());
+    let mut replies = (0..51)
+        .map(|offset| {
+            let call = serde_json::json!({
+                "index": 0,
+                "id": format!("read-{offset}"),
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "arguments": serde_json::json!({"path":"input.txt", "offset":offset, "limit":1}).to_string()
+                }
+            });
+            tool_batch(vec![call])
+        })
+        .collect::<Vec<_>>();
+    replies.push(serde_json::json!({"choices":[{"index":0,"delta":{"content":"done"},"finish_reason":"stop"}]}));
+    let (requests, provider) = public_boundaries::provider_fixture(home.path(), replies);
+
+    let output = run(
+        home.path(),
+        &[
+            "--output=json",
+            "--file-tools=read",
+            "--workspace",
+            workspace.path().to_str().expect("workspace"),
+            "--max-turns=52",
+            "--max-tool-calls=51",
+            "read all lines",
+        ],
+        None,
+    );
+
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    provider.join().expect("provider exits");
+    let requests = requests.lock().expect("requests");
+    assert_eq!(requests.len(), 52);
+    let last_request = requests.last().expect("last request");
+    let tool_replies = last_request["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .collect::<Vec<_>>();
+    assert_eq!(tool_replies.len(), 51);
+    for (offset, reply) in tool_replies.into_iter().enumerate() {
+        assert_eq!(reply["tool_call_id"], format!("read-{offset}"));
+        assert!(reply["content"]
+            .as_str()
+            .expect("file tool result")
+            .starts_with(&format!("{}\tfixture\n", offset + 1)));
+    }
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON result");
+    assert_eq!(result["answer"], "done");
+}
+
+#[test]
+fn public_tool_budget_stops_the_unexecuted_remainder_of_a_batch() {
+    let home = tempfile::tempdir().expect("temp home");
+    let workspace = tempfile::tempdir().expect("temp workspace");
+    configure_mock(home.path());
+    let calls = ["first", "second", "third"]
+        .into_iter()
+        .enumerate()
+        .map(|(index, name)| {
+            serde_json::json!({
+                "index": index,
+                "id": name,
+                "type": "function",
+                "function": {
+                    "name": "write_file",
+                    "arguments": serde_json::json!({"path": name, "content":"fixture"}).to_string()
+                }
+            })
+        })
+        .collect();
+    let (requests, provider) =
+        public_boundaries::provider_fixture(home.path(), vec![tool_batch(calls)]);
+
+    let output = run(
+        home.path(),
+        &[
+            "--output=json",
+            "--file-tools=write",
+            "--workspace",
+            workspace.path().to_str().expect("workspace"),
+            "--max-tool-calls=1",
+            "write the files",
+        ],
+        None,
+    );
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    provider.join().expect("provider exits");
+    assert_eq!(requests.lock().expect("requests").len(), 1);
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON result");
+    assert_eq!(result["error_code"], "max_tool_calls");
+    assert_eq!(
+        std::fs::read_to_string(workspace.path().join("first")).expect("first file"),
+        "fixture"
+    );
+    assert!(!workspace.path().join("second").exists());
+    assert!(!workspace.path().join("third").exists());
+}
+
+fn tool_batch(calls: Vec<serde_json::Value>) -> serde_json::Value {
+    serde_json::json!({"choices":[{"index":0,"delta":{"tool_calls":calls},"finish_reason":"tool_calls"}]})
 }
 
 #[test]

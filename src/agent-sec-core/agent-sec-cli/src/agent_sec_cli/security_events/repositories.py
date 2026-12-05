@@ -17,7 +17,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 logger = logging.getLogger(__name__)
 
-_CORRELATION_CANDIDATE_LIMIT = 1000
+CORRELATION_CANDIDATE_LIMIT = 1000
 _SUMMARY_GROUP_FIELDS = ("category", "event_type", "result", "session_id", "run_id")
 
 
@@ -137,7 +137,10 @@ class SecurityEventRepository:
         stmt = (
             select(SecurityEventRecord)
             .where(*conditions)
-            .order_by(SecurityEventRecord.timestamp_epoch.desc())
+            .order_by(
+                SecurityEventRecord.timestamp_epoch.desc(),
+                SecurityEventRecord.event_id.desc(),
+            )
             .limit(limit)
             .offset(offset)
         )
@@ -193,8 +196,36 @@ class SecurityEventRepository:
         until_epoch: float | None = None,
     ) -> list[CorrelationCandidate]:
         """Query up to 1000 read-only candidates for observability correlation."""
+        candidates, _saturated = self.query_correlation_candidates_page(
+            session_id=session_id,
+            categories=categories,
+            run_id=run_id,
+            tool_call_id=tool_call_id,
+            tool_call_ids=tool_call_ids,
+            since_epoch=since_epoch,
+            until_epoch=until_epoch,
+        )
+        return candidates
+
+    def query_correlation_candidates_page(
+        self,
+        *,
+        session_id: str,
+        categories: Sequence[str],
+        run_id: str | None = None,
+        tool_call_id: str | None = None,
+        tool_call_ids: Sequence[str] | None = None,
+        since_epoch: float | None = None,
+        until_epoch: float | None = None,
+    ) -> tuple[list[CorrelationCandidate], bool]:
+        """Query a candidate page and report whether the raw SQL page filled.
+
+        The row limit applies before undecodable rows are skipped, so callers
+        must read ``saturated`` instead of the decoded candidate count to know
+        whether more matching rows may exist beyond the page.
+        """
         if not categories:
-            return []
+            return [], False
 
         conditions: list[Any] = [
             SecurityEventRecord.session_id == session_id,
@@ -205,7 +236,7 @@ class SecurityEventRepository:
         if tool_call_ids is not None:
             normalized_tool_call_ids = tuple(value for value in tool_call_ids if value)
             if not normalized_tool_call_ids:
-                return []
+                return [], False
             conditions.append(
                 SecurityEventRecord.tool_call_id.in_(normalized_tool_call_ids)
             )
@@ -223,12 +254,12 @@ class SecurityEventRepository:
                 SecurityEventRecord.timestamp_epoch.asc(),
                 SecurityEventRecord.event_id.asc(),
             )
-            .limit(_CORRELATION_CANDIDATE_LIMIT)
+            .limit(CORRELATION_CANDIDATE_LIMIT)
         )
 
         session_factory = self._store.session_factory()
         if session_factory is None:
-            return []
+            return [], False
 
         try:
             with session_factory() as session:
@@ -243,8 +274,10 @@ class SecurityEventRepository:
                 },
             )
             self._store.dispose()
-            return []
+            return [], False
 
+        # Saturation is the full raw page, before undecodable rows are skipped.
+        saturated = len(records) >= CORRELATION_CANDIDATE_LIMIT
         candidates: list[CorrelationCandidate] = []
         for record in records:
             event = self._record_to_event(record)
@@ -255,7 +288,7 @@ class SecurityEventRepository:
                         timestamp_epoch=record.timestamp_epoch,
                     )
                 )
-        return candidates
+        return candidates, saturated
 
     def count(
         self,
@@ -294,7 +327,10 @@ class SecurityEventRepository:
             source = (
                 select(SecurityEventRecord.event_id)
                 .where(*conditions)
-                .order_by(SecurityEventRecord.timestamp_epoch.desc())
+                .order_by(
+                    SecurityEventRecord.timestamp_epoch.desc(),
+                    SecurityEventRecord.event_id.desc(),
+                )
                 .offset(offset)
                 .subquery()
             )
@@ -367,7 +403,10 @@ class SecurityEventRepository:
             source = (
                 select(column.label("group_value"))
                 .where(*conditions)
-                .order_by(SecurityEventRecord.timestamp_epoch.desc())
+                .order_by(
+                    SecurityEventRecord.timestamp_epoch.desc(),
+                    SecurityEventRecord.event_id.desc(),
+                )
                 .offset(offset)
                 .subquery()
             )
@@ -390,6 +429,54 @@ class SecurityEventRepository:
         except SQLAlchemyError:
             self._store.dispose()
             return {}
+
+    def count_by_category_and_result(
+        self,
+        *,
+        session_id: str,
+        categories: Sequence[str],
+    ) -> dict[str, dict[str, int]] | None:
+        """Count one session's events grouped by category and result.
+
+        Aggregates the whole session in SQLite, unlike the bounded
+        correlation-candidate read, so events after the candidate cap are still
+        counted. Returns ``None`` only when the query itself fails, letting
+        callers distinguish a failed read from an empty result set.
+        """
+        if not categories:
+            return {}
+
+        session_factory = self._store.session_factory()
+        if session_factory is None:
+            return {}
+
+        stmt = (
+            select(
+                SecurityEventRecord.category,
+                SecurityEventRecord.result,
+                func.count(),
+            )
+            .where(
+                SecurityEventRecord.session_id == session_id,
+                SecurityEventRecord.category.in_(tuple(categories)),
+            )
+            .group_by(SecurityEventRecord.category, SecurityEventRecord.result)
+        )
+
+        try:
+            with session_factory() as session:
+                rows = session.execute(stmt).all()
+        except SQLAlchemyError:
+            self._store.dispose()
+            return None
+
+        verdicts: dict[str, dict[str, int]] = {}
+        for category, result, count in rows:
+            verdicts.setdefault(category, {})[result] = int(count)
+        return {
+            category: dict(sorted(results.items()))
+            for category, results in sorted(verdicts.items())
+        }
 
     def summary(
         self,
@@ -424,7 +511,10 @@ class SecurityEventRepository:
         latest_stmt = (
             select(SecurityEventRecord)
             .where(*conditions)
-            .order_by(SecurityEventRecord.timestamp_epoch.desc())
+            .order_by(
+                SecurityEventRecord.timestamp_epoch.desc(),
+                SecurityEventRecord.event_id.desc(),
+            )
             .limit(latest_limit)
         )
 

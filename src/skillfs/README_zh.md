@@ -180,9 +180,10 @@ TOML 示例、支持的参数和 OpenClaw 接入限制见
   backoff 后重新挂载。
 - 只有 `skillfs stop <MOUNTPOINT>` 会清除 desired mounted state，终止
   supervisor/worker 并卸载。`stop` 是幂等的，对已经卸载的路径重复执行也是安全的。
-  成功清理后会删除运行时状态和冻结的挂载配置。对于配置文件启动的挂载，若挂载点
-  busy 或无法确认已卸载，会返回错误并保留 `stopped` 状态和冻结配置；解决原因后
-  再次执行 `stop` 可重试清理。
+  成功清理后会删除运行时状态和冻结的挂载配置。挂载点被占用时会保留 worker 和控制
+  socket。释放占用后再次运行 `stop`。若 worker 已退出，命令可继续清理实例记录的
+  backing 资源。启动和停止操作均会
+  拒绝处理其他文件系统占用的挂载点。
 - 如果 supervisor 被 `kill -9` 强制终止，可能留下仍在服务但无人监控的 orphan
   worker。重新启动 `mount --managed` 前，先执行 `skillfs stop <MOUNTPOINT>` 清理
   残留 state、process 和 mount。

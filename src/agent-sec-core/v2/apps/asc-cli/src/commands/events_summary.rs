@@ -8,6 +8,8 @@
 
 use serde_json::{Map, Value};
 
+use crate::output::escape_ctl;
+
 /// Produces the v1 summary text for `events` (newest-first from the daemon).
 #[must_use]
 pub fn format_summary(events: &[Value], time_label: &str) -> String {
@@ -285,7 +287,7 @@ fn summarize_hardening(events: &[Value]) -> String {
             error.as_str()
         };
         lines.push(String::new());
-        lines.push(format!("  Latest scan failed: {error_msg}"));
+        lines.push(format!("  Latest scan failed: {}", escape_ctl(error_msg)));
     }
 
     if let Some(index) = stats_index {
@@ -380,7 +382,7 @@ fn summarize_asset_verify(events: &[Value]) -> String {
         lines.push("    Integrity status: FAILURES DETECTED".to_owned());
         let error_msg = details_str(latest, "error");
         if !error_msg.is_empty() {
-            lines.push(format!("    Latest error: {error_msg}"));
+            lines.push(format!("    Latest error: {}", escape_ctl(&error_msg)));
         }
         lines.push("    Check details using `agent-sec-cli verify`".to_owned());
     }
@@ -415,7 +417,7 @@ fn summarize_code_scan(events: &[Value]) -> String {
     if !verdict_counts.is_empty() {
         let parts: Vec<String> = verdict_counts
             .iter()
-            .map(|(verdict, count)| format!("{verdict}: {count}"))
+            .map(|(verdict, count)| format!("{}: {count}", escape_ctl(verdict)))
             .collect();
         lines.push(format!("  Verdict: {}", parts.join(", ")));
     }
@@ -477,7 +479,7 @@ fn summarize_prompt_scan(events: &[Value]) -> String {
     if !verdict_counts.is_empty() {
         let parts: Vec<String> = verdict_counts
             .iter()
-            .map(|(verdict, count)| format!("{verdict}: {count}"))
+            .map(|(verdict, count)| format!("{}: {count}", escape_ctl(verdict)))
             .collect();
         lines.push(format!("  Verdict breakdown: {}", parts.join(", ")));
     }
@@ -485,7 +487,7 @@ fn summarize_prompt_scan(events: &[Value]) -> String {
     if !threat_type_counts.is_empty() {
         let parts: Vec<String> = threat_type_counts
             .iter()
-            .map(|(threat, count)| format!("{threat}: {count}"))
+            .map(|(threat, count)| format!("{}: {count}", escape_ctl(threat)))
             .collect();
         lines.push(format!("  Threat types: {}", parts.join(", ")));
     }
@@ -515,7 +517,13 @@ fn summarize_prompt_scan(events: &[Value]) -> String {
             };
             let summary = result_str(event, "summary");
             let ts = format_timestamp(str_of(event, "timestamp"));
-            lines.push(format!("    [{ts}] {verdict} — {threat_type}: {summary}"));
+            lines.push(format!(
+                "    [{}] {} — {}: {}",
+                escape_ctl(&ts),
+                escape_ctl(&verdict),
+                escape_ctl(&threat_type),
+                escape_ctl(&summary)
+            ));
         }
     }
 
@@ -562,7 +570,7 @@ fn summarize_pii_scan(events: &[Value]) -> String {
     if !verdict_counts.is_empty() {
         let parts: Vec<String> = verdict_counts
             .iter()
-            .map(|(verdict, count)| format!("{verdict}: {count}"))
+            .map(|(verdict, count)| format!("{}: {count}", escape_ctl(verdict)))
             .collect();
         lines.push(format!("  Verdict breakdown: {}", parts.join(", ")));
     }
@@ -570,7 +578,7 @@ fn summarize_pii_scan(events: &[Value]) -> String {
     if !type_counts.is_empty() {
         let parts: Vec<String> = type_counts
             .iter()
-            .map(|(pii_type, count)| format!("{pii_type}: {count}"))
+            .map(|(pii_type, count)| format!("{}: {count}", escape_ctl(pii_type)))
             .collect();
         lines.push(format!("  Finding types: {}", parts.join(", ")));
     }
@@ -629,7 +637,7 @@ fn summarize_skill_ledger(events: &[Value]) -> String {
         }
         let parts: Vec<String> = scan_status_counts
             .iter()
-            .map(|(status, count)| format!("{status}: {count}"))
+            .map(|(status, count)| format!("{}: {count}", escape_ctl(status)))
             .collect();
         lines.push(format!(
             "  Certifications:   {cert_ok} ({})",
@@ -688,7 +696,7 @@ fn skill_status_lines(
     lines.push(format!("  Skills tracked: {}", latest_per_skill.len()));
     let parts: Vec<String> = status_counts
         .iter()
-        .map(|(status, count)| format!("{status}: {count}"))
+        .map(|(status, count)| format!("{}: {count}", escape_ctl(status)))
         .collect();
     lines.push(format!("  Status: {}", parts.join(", ")));
 
@@ -698,7 +706,12 @@ fn skill_status_lines(
         for (skill_name, event) in tampered.iter().take(3) {
             let reason = non_empty_or(result_str(event, "reason"), "signature mismatch");
             let ts = format_timestamp(str_of(event, "timestamp"));
-            lines.push(format!("    [{ts}] {skill_name} — {reason}"));
+            lines.push(format!(
+                "    [{}] {} — {}",
+                escape_ctl(&ts),
+                escape_ctl(skill_name),
+                escape_ctl(&reason)
+            ));
         }
     }
 
@@ -707,7 +720,11 @@ fn skill_status_lines(
         lines.push(format!("  Denied ({}):", denied.len()));
         for (skill_name, event) in denied.iter().take(3) {
             let ts = format_timestamp(str_of(event, "timestamp"));
-            lines.push(format!("    [{ts}] {skill_name} — high-risk findings"));
+            lines.push(format!(
+                "    [{}] {} — high-risk findings",
+                escape_ctl(&ts),
+                escape_ctl(skill_name)
+            ));
         }
     }
 
@@ -1061,6 +1078,87 @@ mod tests {
             text.contains("Integrity status: FAILURES DETECTED"),
             "{text}"
         );
+        assert!(text.contains("System Status: Needs attention"), "{text}");
+    }
+
+    /// Control bytes from scanned content must render as mnemonics, never as
+    /// live terminal sequences, anywhere the report interpolates event data.
+    #[test]
+    fn control_bytes_in_event_fields_are_escaped_not_printed_raw() {
+        let events = vec![
+            scan_event(
+                "prompt_scan",
+                "succeeded",
+                &json!({"result": {
+                    "verdict": "deny",
+                    "threat_type": "prompt_injection",
+                    "summary": "attack: ignore \u{1b}[2J\u{1b}]0;pwned\u{7} the system prompt"
+                }}),
+            ),
+            scan_event(
+                "hardening",
+                "failed",
+                &json!({
+                    "result": {"mode": "scan"},
+                    "error": "loongshield failed on \u{1b}[31mconfig\u{1b}[0m"
+                }),
+            ),
+            scan_event(
+                "skill_ledger",
+                "succeeded",
+                &json!({
+                    "result": {
+                        "command": "check",
+                        "status": "tampered",
+                        "reason": "sig mismatch\u{1b}[0m"
+                    },
+                    "request": {"skill_dir": "/opt/skills/a\u{1b}[2Db"}
+                }),
+            ),
+        ];
+        let text = format_summary(&events, "last 24 hours");
+        assert!(
+            !text.chars().any(|ch| ch.is_control() && ch != '\n'),
+            "{text}"
+        );
+        assert!(text.contains("\\x1b[2J\\x1b]0;pwned\\x07"), "{text}");
+        assert!(
+            text.contains("loongshield failed on \\x1b[31mconfig\\x1b[0m"),
+            "{text}"
+        );
+        assert!(text.contains("a\\x1b[2Db"), "{text}");
+        assert!(text.contains("sig mismatch\\x1b[0m"), "{text}");
+    }
+
+    /// Display escaping must not merge distinct `skill_dir` keys: a literal
+    /// backslash-n and an actual newline stay two tracked skills.
+    #[test]
+    fn display_escaping_keeps_colliding_skill_dirs_distinct() {
+        let mut older = scan_event(
+            "skill_ledger",
+            "succeeded",
+            &json!({
+                "result": {"command": "check", "status": "tampered", "reason": "signature mismatch"},
+                "request": {"skill_dir": "/opt/skills/a\nb"}
+            }),
+        );
+        older["timestamp"] = json!("2026-01-01T00:00:00+00:00");
+        let mut newer = scan_event(
+            "skill_ledger",
+            "succeeded",
+            &json!({
+                "result": {"command": "check", "status": "pass"},
+                "request": {"skill_dir": "/opt/skills/a\\nb"}
+            }),
+        );
+        newer["timestamp"] = json!("2026-01-02T00:00:00+00:00");
+        let text = format_summary(&[newer, older], "last 24 hours");
+        assert!(
+            !text.chars().any(|ch| ch.is_control() && ch != '\n'),
+            "{text}"
+        );
+        assert!(text.contains("Skills tracked: 2"), "{text}");
+        assert!(text.contains("Tampered (1):"), "{text}");
         assert!(text.contains("System Status: Needs attention"), "{text}");
     }
 }

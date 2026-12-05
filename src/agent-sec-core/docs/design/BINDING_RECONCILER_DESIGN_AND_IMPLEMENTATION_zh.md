@@ -21,7 +21,7 @@ Assignment，保存所选 Policy revision 的完整快照；Binding 由 Scope �
 接口”“prepared 跨重启持久化”“队列去重/容量/补扫仅留 TODO”的旧提案：部署独立局部更新，
 每次新远端尝试重新读取 Binding 并从头执行，plan/prepared 仅在本次远端尝试内使用，
 不跨调用缓存或落库；未确认 write 和实际 outcome 在 AttemptSchedule 中保留至确认或被取代，
-后续调用先处理存储确认，不重复已完成的远端调用。临时结果不跨进程保留。dirty 仅负责再次排队。
+后续调用先处理存储确认。整轮 Binding 结果可直接补交，多 PEP 中途回执按 Runtime 设计第 7.3 节恢复。临时结果不跨进程保留。dirty 仅负责再次排队。
 调度实现归 `asc-policy-runtime`，daemon 负责装配。具体流程见新设计第 7 节。
 本文的已有源码说明与历史测试证据保留，不代表新设计已实现；spec-only revision、删除及
 目标清理责任等未被替代的语义继续有效。
@@ -96,7 +96,7 @@ PAP API contract 修正、Binding 状态、持久化、Adapter/Client、Reconcil
 本节是旧可变 Binding spec 的内部状态机和原公开 CRUD 基线。新 Assignment 模型不
 从用户接收 Binding UPDATE/DELETE；Apply 来自发现，Delete 来自 Scope/实例生命周期。
 保留内部 revision/status 条件写、Apply 期间删除和清理责任；Scope 本身无 revision。
-失败后的显式重试由 `policy.scopes.retry` / `scope retry` 承接，仅重试所属终态失败。
+自动分配发生可恢复的终态失败时，daemon 重新调度部署或清理。
 
 ### 3.1 spec 与操作的关系
 
@@ -368,13 +368,13 @@ UNKNOWN 并保留 last_confirmed；确认 Absent 后移除部署记录。route �
 成功提交以实际写回执确定版本；新删除意图不继承旧 Apply 的重试预算。
 登记和完成的 CAS 竞争最多在一次调用内重试 16 次，耗尽返回 Contended，由调用方
 调度后续尝试。存储失败时保留未确认 write，结果写回失败或竞争耗尽时保留实际 outcome；
-下一次调用先处理存储续写，不重复已完成的远端调用。
+下一次调用先处理存储续写，已取得的 Binding 最终结果可直接补交。
 原 claim 过期则整笔取消旧结果，保留已登记的清理责任。
 
 核心在调用完成 CAS 前缓存精确 write ID、expected 和 write。存储保存最近一次 CAS
 写回执，PAP 更新不清除它；提交后 unwind 的相同写入返回 AlreadyApplied，避免再次
 处理已经删除的 Absent 行。回执只保证最近写入的重放。调用方由同一个 WorkQueue 调度，前次调用及异常收尾
-实际退出后才能再次执行同一 Binding；存储确认期间跨调用保留原结果及写入对象，不重复远端调用。
+实际退出后才能再次执行同一 Binding；最终结果提交期间跨调用保留原结果及写入对象。
 整个聚合删除时同时移除回执；缺失 ID 的删除重放返回 AlreadyApplied，替换返回 Conflict。
 此幂等性依赖 ID 永不复用，不引入无限保留的 tombstone。删除也比较全部协调字段，不能
 因旧任务 revision/status 匹配就抹掉新状态或 deployment。判定清理完成仍在核心。

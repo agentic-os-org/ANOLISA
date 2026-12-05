@@ -27,10 +27,35 @@ impl Analyzer {
             results.push(AnalysisResult::Abandoned(*reason));
             return results;
         }
+        if let Some((events, wrap_empty)) = match result {
+            AggregatedResult::SseComplete(pair) => {
+                Some((pair.response.sse_events.as_slice(), true))
+            }
+            AggregatedResult::Http2StreamComplete(stream) => stream
+                .reduced_sse_events
+                .as_deref()
+                .map(|events| (events, false)),
+            _ => None,
+        } {
+            let Some(mut context) = context(result, false) else {
+                return self.analyze_aggregated(result);
+            };
+            if context.http.status_code >= 400 {
+                return self.analyze_aggregated(result);
+            }
+            let (json_events, state) = self.parse_and_fold_sse_events_borrowed(events);
+            if !json_events.is_empty() {
+                context.http.is_sse = true;
+                context.response = Some(Value::Array(json_events));
+            } else if wrap_empty {
+                context.response = Some(Value::Array(json_events));
+            }
+            return self.analyze_with_context(result, retain_raw, context, Some(state));
+        }
         let Some(context) = context(result, true) else {
             return self.analyze_aggregated(result);
         };
-        self.analyze_with_context(result, retain_raw, context)
+        self.analyze_with_context(result, retain_raw, context, None)
     }
 
     /// Consume compact SSE values so semantic delivery avoids cloning full responses.
@@ -72,13 +97,54 @@ impl Analyzer {
             }
             _ => Vec::new(),
         };
-        context.response = Some(Value::Array(
-            events
-                .into_iter()
-                .filter_map(crate::parser::sse::ParsedSseEvent::into_json_body)
-                .collect(),
-        ));
-        self.analyze_with_context(&result, retain_raw, context)
+        let mut state = UsageFoldState::default();
+        let mut json_events = Vec::with_capacity(events.len());
+        for event in events {
+            match event.try_into_json_body() {
+                Ok(value) => {
+                    state.note_event_metadata(&value);
+                    if let Some(parsed) = self.token.parse_json(&value) {
+                        state.merge_from_event(parsed, &value);
+                    }
+                    json_events.push(value);
+                }
+                Err(raw_event) => {
+                    if let Some(parsed) = self.token.parse_event(&raw_event) {
+                        state.merge_unframed(parsed);
+                    }
+                }
+            }
+        }
+        context.response = Some(Value::Array(json_events));
+        self.analyze_with_context(&result, retain_raw, context, Some(state))
+    }
+
+    fn parse_and_fold_sse_events_borrowed(
+        &self,
+        events: &[crate::parser::sse::ParsedSseEvent],
+    ) -> (Vec<Value>, UsageFoldState) {
+        let mut state = UsageFoldState::default();
+        let mut json_events = Vec::with_capacity(events.len());
+        for event in events {
+            if let Some(value) = event.json_body() {
+                state.note_event_metadata(&value);
+                if let Some(parsed) = self.token.parse_json(&value) {
+                    state.merge_from_event(parsed, &value);
+                }
+                json_events.push(value);
+            } else if let Some(parsed) = self.token.parse_event(event) {
+                state.merge_unframed(parsed);
+            }
+        }
+        (json_events, state)
+    }
+
+    fn backfill_model(request: Option<&Value>, path: &str) -> Option<String> {
+        request
+            .and_then(|req| req.get("model")?.as_str())
+            .filter(|model| !model.is_empty())
+            .or_else(|| super::super::MessageParser::gemini_model_from_path(path))
+            .map(str::to_owned)
     }
 
     fn analyze_with_context(
@@ -86,8 +152,10 @@ impl Analyzer {
         result: &AggregatedResult,
         retain_raw: bool,
         mut context: HttpContext,
+        pre_folded_state: Option<UsageFoldState>,
     ) -> Vec<AnalysisResult> {
-        if context.http.status_code >= 400
+        if crate::parser::llm::is_non_inference_operation(&context.http.method, &context.http.path)
+            || context.http.status_code >= 400
             || (retain_raw && (context.request.is_none() || context.response.is_none()))
         {
             return self.analyze_aggregated(result);
@@ -112,22 +180,30 @@ impl Analyzer {
             context.retain_raw = true;
         }
         let timer = crate::runtime_metrics::StageTimer::start("analyzer");
-        let mut state = UsageFoldState::default();
-        match context.response.as_ref() {
-            Some(Value::Array(events)) => {
-                for event in events {
-                    if let Some(parsed) = self.token.parse_json(event) {
-                        state.merge_from_event(parsed, event);
+        let state = match pre_folded_state {
+            Some(state) => state,
+            None => {
+                let mut state = UsageFoldState::default();
+                match context.response.as_ref() {
+                    Some(Value::Array(events)) => {
+                        for event in events {
+                            state.note_event_metadata(event);
+                            if let Some(parsed) = self.token.parse_json(event) {
+                                state.merge_from_event(parsed, event);
+                            }
+                        }
                     }
+                    Some(value) => {
+                        state.note_event_metadata(value);
+                        if let Some(parsed) = self.token.parse_json(value) {
+                            state.merge_from_event(parsed, value);
+                        }
+                    }
+                    None => {}
                 }
+                state
             }
-            Some(value) => {
-                if let Some(parsed) = self.token.parse_json(value) {
-                    state.merge_from_event(parsed, value);
-                }
-            }
-            None => {}
-        }
+        };
         let usage = self.merge_continuation_usage_with_state(state, sse_continuation_bytes(result));
         let mut token = usage
             .map(|usage| {
@@ -167,11 +243,7 @@ impl Analyzer {
             });
         if let Some(token) = &mut token {
             if token.model.as_deref().unwrap_or_default().is_empty() {
-                token.model = context
-                    .request
-                    .as_ref()
-                    .and_then(|request| request.get("model")?.as_str())
-                    .map(str::to_owned);
+                token.model = Self::backfill_model(context.request.as_ref(), &context.http.path);
             }
         }
         let mut results = Vec::new();

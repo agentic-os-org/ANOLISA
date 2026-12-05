@@ -7,7 +7,7 @@ from uuid import uuid4
 from agentscope.middleware import MiddlewareBase
 from agentscope.tool import ToolResponse
 from aw_sdk import AwError, Instance, Task
-from .plugin import AwToolMiddleware, validate_hooks
+from .plugin import AwToolMiddleware, observe_session_start, validate_hooks
 from .aw_skill import skill_context, metadata as skill_metadata, verify as verify_skill
 from .aw_submission import submission_text, SubmissionDenied
 
@@ -50,8 +50,9 @@ class Evaluation(AwToolMiddleware):
 class QwenPawMiddleware(MiddlewareBase):
     """One immutable Scope per native reply; native tools are never replayed."""
 
-    def __init__(self, instance: Instance) -> None:
+    def __init__(self, instance: Instance, started_sessions: set[str]) -> None:
         self.instance = instance
+        self.started_sessions = started_sessions
         self.config: dict = {"hooks": []}
         self.active: Request | None = None
         self.busy = False
@@ -71,6 +72,11 @@ class QwenPawMiddleware(MiddlewareBase):
         task = request.task
         stream = None
         try:
+            if not task.fallback:
+                session_id = getattr(getattr(agent, "state", None), "session_id", None)
+                await observe_session_start(
+                    self.started_sessions, session_id, task.routes["hooks"], task
+                )
             turn_id = str(uuid4())
             for hook in task.routes["hooks"]:
                 if hook["event"] != "input.submit" or task.fallback:
@@ -211,8 +217,9 @@ class QwenPawPlugin:
     def register(self, api: Any) -> None:
         if self.registered:
             raise AwError("sdk_hooks_already_installed")
+        started_sessions = set()
         api.register_middleware(
-            lambda _ctx, _config: QwenPawMiddleware(self.instance), priority=100
+            lambda _ctx, _config: QwenPawMiddleware(self.instance, started_sessions), priority=100
         )
         self.registered = True
         api.register_startup_hook("aw-sdk-connect", self.startup)

@@ -21,6 +21,8 @@
 //! }
 //! ```
 
+use std::borrow::Cow;
+
 use super::{LLMProvider, TokenUsage, detect_provider_from_usage, extract_usage_object};
 use crate::parser::sse::ParsedSseEvent;
 
@@ -38,12 +40,14 @@ impl TokenParser {
     /// Returns `Some(TokenUsage)` if the event contains usage information,
     /// `None` otherwise.
     pub fn parse_event(&self, event: &ParsedSseEvent) -> Option<TokenUsage> {
-        // Get event data as string
+        // Get event data as string; use lossy decoding so a split multibyte
+        // UTF-8 sequence at a truncation boundary does not discard recoverable
+        // ASCII usage counters.
         let data = event.data();
-        let data_str = std::str::from_utf8(data).ok()?;
+        let data_str = String::from_utf8_lossy(data);
 
         // Parse as JSON
-        self.parse_data(data_str)
+        self.parse_data(&data_str)
     }
 
     /// Parse token usage from raw SSE data string
@@ -94,110 +98,24 @@ impl TokenParser {
         None
     }
 
-    /// Recover token usage fields from a possibly-truncated JSON string by
-    /// scanning for the integer values that follow `"input_tokens"`,
-    /// `"output_tokens"`, etc. The first *numeric* occurrence wins, which
-    /// matches dashscope's behaviour of placing the canonical `usage` block
-    /// before any `x_details` echo.
+    /// Recover token usage fields from a possibly-truncated JSON string or SSE
+    /// continuation buffer by structurally walking only canonical usage
+    /// locations (`/usage`, `/usageMetadata`, `/response/usage`,
+    /// `/message/usage`) and retaining compatibility for bare usage fragments
+    /// (top-level counter objects with no enclosing protocol envelope).
     ///
-    /// A non-numeric occurrence is skipped: a committed Responses payload
-    /// echoes the request's `tools` before `usage`, so a tool parameter
-    /// named `input_tokens` appears there as an object schema. Stopping at
-    /// it lost the real count that followed.
+    /// Unrelated keys, arrays, objects, and string values (such as echoed
+    /// `response.tools` JSON Schema declarations and numeric `default`/
+    /// `example` values) are skipped structurally so they can neither shadow
+    /// canonical counters nor invent phantom usage when a capture truncates
+    /// before the real usage block arrives.
     fn scan_partial_usage(data: &str) -> Option<TokenUsage> {
-        fn find_u64(s: &str, key: &str) -> Option<u64> {
-            let pat = format!("\"{key}\"");
-            let mut search_from = 0usize;
-            while let Some(relative) = s.get(search_from..)?.find(&pat) {
-                let idx = search_from + relative + pat.len();
-                search_from = idx;
-                let rest = s.get(idx..)?.trim_start();
-                let Some(rest) = rest.strip_prefix(':').map(str::trim_start) else {
-                    continue;
-                };
-                let end = rest
-                    .find(|c: char| !c.is_ascii_digit())
-                    .unwrap_or(rest.len());
-                if end == 0 {
-                    continue;
-                }
-                if let Ok(value) = rest[..end].parse::<u64>() {
-                    return Some(value);
-                }
+        for candidate in partial_json_candidates(data) {
+            if let Some(usage) = scan_partial_usage_object(candidate) {
+                return Some(usage);
             }
-            None
         }
-
-        // Gemini's wire counters are camelCase (`promptTokenCount` /
-        // `candidatesTokenCount` under `usageMetadata`); the snake_case
-        // spellings are the gateway fallback `extract_usage_object`'s Gemini
-        // arm keeps, so the scan reads them the same way and in the same
-        // order. A gateway that spells them snake_case is the reason
-        // `detect_provider_from_usage` reads `prompt_token_count` as the
-        // Gemini signal.
-        let tool_prompt = find_u64(data, "toolUsePromptTokenCount")
-            .or_else(|| find_u64(data, "tool_use_prompt_token_count"))
-            .unwrap_or(0);
-        let gemini_input = find_u64(data, "promptTokenCount")
-            .or_else(|| find_u64(data, "prompt_token_count"))
-            .map(|prompt| prompt.saturating_add(tool_prompt));
-        // Thinking models report the reasoning budget in a counter of its
-        // own, outside `candidatesTokenCount`, while `totalTokenCount`
-        // covers both — the direct parse folds it into the output count
-        // (`extract_usage_object`'s Gemini arm), so the scan must read it
-        // the same way or a thinking-model chunk split across TLS records
-        // under-reports the call by the whole budget: 1 output token where
-        // the same payload parsed whole reports 816.
-        let thoughts =
-            find_u64(data, "thoughtsTokenCount").or_else(|| find_u64(data, "thoughts_token_count"));
-        let gemini_output = find_u64(data, "candidatesTokenCount")
-            .or_else(|| find_u64(data, "candidates_token_count"))
-            .map(|candidates| candidates.saturating_add(thoughts.unwrap_or(0)))
-            .or(thoughts);
-        let is_gemini = gemini_input.is_some() || gemini_output.is_some();
-        let input = find_u64(data, "input_tokens")
-            .or_else(|| find_u64(data, "prompt_tokens"))
-            .or(gemini_input);
-        let output = find_u64(data, "output_tokens")
-            .or_else(|| find_u64(data, "completion_tokens"))
-            .or(gemini_output);
-        if input.is_none() && output.is_none() {
-            return None;
-        }
-
-        let cache_creation_input_tokens = find_u64(data, "cache_creation_input_tokens");
-        let anthropic_cache_read = find_u64(data, "cache_read_input_tokens");
-        let cache_read_input_tokens = anthropic_cache_read
-            .or_else(|| find_u64(data, "cached_tokens"))
-            .or_else(|| find_u64(data, "cachedContentTokenCount"));
-        // Provider decides whether the cache counters are billed on top of the
-        // input count (Anthropic) or sit inside it (OpenAI-compatible). The
-        // cache field names alone are not enough: DashScope's compatible mode
-        // nests `cache_creation_input_tokens` under `prompt_tokens_details`,
-        // where `prompt_tokens` already includes it, so inferring Anthropic
-        // from the name alone roughly doubles the billed input. Anthropic
-        // spells the input count `input_tokens`; `prompt_tokens` is the
-        // OpenAI-compatible spelling. Gemini's camelCase counters bill like
-        // OpenAI (the cached prefix sits inside `promptTokenCount`), so they
-        // carry the Gemini label and never fall into the Anthropic inference.
-        let provider = if is_gemini {
-            LLMProvider::Gemini
-        } else if find_u64(data, "prompt_tokens").is_none()
-            && (cache_creation_input_tokens.is_some() || anthropic_cache_read.is_some())
-        {
-            LLMProvider::Anthropic
-        } else {
-            LLMProvider::OpenAI
-        };
-
-        Some(TokenUsage {
-            input_tokens: input.unwrap_or(0),
-            output_tokens: output.unwrap_or(0),
-            cache_creation_input_tokens,
-            cache_read_input_tokens,
-            model: None,
-            provider,
-        })
+        None
     }
 
     /// Internal method to parse JSON and extract token usage
@@ -290,6 +208,716 @@ impl Default for TokenParser {
     fn default() -> Self {
         Self::new()
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UsageOrigin {
+    TopLevelUsage,
+    UsageMetadata,
+    ResponseUsage,
+    MessageUsage,
+    BareRoot,
+}
+
+#[derive(Debug, Default)]
+struct PartialCounters {
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    prompt_tokens: Option<u64>,
+    completion_tokens: Option<u64>,
+    prompt_token_count_camel: Option<u64>,
+    prompt_token_count_snake: Option<u64>,
+    candidates_token_count_camel: Option<u64>,
+    candidates_token_count_snake: Option<u64>,
+    thoughts_token_count_camel: Option<u64>,
+    thoughts_token_count_snake: Option<u64>,
+    tool_use_prompt_camel: Option<u64>,
+    tool_use_prompt_snake: Option<u64>,
+    cache_creation_input_tokens: Option<u64>,
+    details_prompt_cache_creation: Option<u64>,
+    anthropic_cache_read: Option<u64>,
+    details_prompt_cached_tokens: Option<u64>,
+    details_input_cached_tokens: Option<u64>,
+    cached_tokens: Option<u64>,
+    cached_content_token_count: Option<u64>,
+}
+
+impl PartialCounters {
+    fn has_primary_counter(&self) -> bool {
+        self.input_tokens.is_some()
+            || self.output_tokens.is_some()
+            || self.prompt_tokens.is_some()
+            || self.completion_tokens.is_some()
+            || self.prompt_token_count_camel.is_some()
+            || self.prompt_token_count_snake.is_some()
+            || self.candidates_token_count_camel.is_some()
+            || self.candidates_token_count_snake.is_some()
+            || self.thoughts_token_count_camel.is_some()
+            || self.thoughts_token_count_snake.is_some()
+    }
+
+    fn into_token_usage(
+        self,
+        origin: UsageOrigin,
+        envelope_type: Option<&str>,
+        envelope_object: Option<&str>,
+        has_output_object: bool,
+        has_output_array: bool,
+    ) -> Option<TokenUsage> {
+        let tool_prompt = self
+            .tool_use_prompt_camel
+            .or(self.tool_use_prompt_snake)
+            .unwrap_or(0);
+        let gemini_input = self
+            .prompt_token_count_camel
+            .or(self.prompt_token_count_snake)
+            .map(|prompt| prompt.saturating_add(tool_prompt));
+        let thoughts = self
+            .thoughts_token_count_camel
+            .or(self.thoughts_token_count_snake);
+        let gemini_output = self
+            .candidates_token_count_camel
+            .or(self.candidates_token_count_snake)
+            .map(|candidates| candidates.saturating_add(thoughts.unwrap_or(0)))
+            .or(thoughts);
+        let is_gemini = origin == UsageOrigin::UsageMetadata
+            || gemini_input.is_some()
+            || gemini_output.is_some();
+
+        let input = self.input_tokens.or(self.prompt_tokens).or(gemini_input);
+        let output = self
+            .output_tokens
+            .or(self.completion_tokens)
+            .or(gemini_output);
+        if input.is_none() && output.is_none() {
+            return None;
+        }
+
+        let cache_creation_input_tokens = self
+            .cache_creation_input_tokens
+            .or(self.details_prompt_cache_creation);
+        let cache_read_input_tokens = self
+            .anthropic_cache_read
+            .or(self.details_prompt_cached_tokens)
+            .or(self.details_input_cached_tokens)
+            .or(self.cached_content_token_count)
+            .or(self.cached_tokens);
+
+        // Provider decides whether cache counters are billed on top of input
+        // (Anthropic) or sit inside it (OpenAI/Responses/DashScope/Gemini).
+        let provider = if is_gemini {
+            LLMProvider::Gemini
+        } else if origin == UsageOrigin::ResponseUsage
+            || matches!(
+                envelope_type,
+                Some("response.completed" | "response.incomplete")
+            )
+            || (envelope_object == Some("response") && has_output_array)
+        {
+            LLMProvider::OpenAI
+        } else if origin == UsageOrigin::MessageUsage
+            || matches!(envelope_type, Some("message_start" | "message_delta"))
+        {
+            LLMProvider::Anthropic
+        } else if origin == UsageOrigin::TopLevelUsage && has_output_object {
+            LLMProvider::DashScope
+        } else if self.prompt_tokens.is_none()
+            && (self.cache_creation_input_tokens.is_some() || self.anthropic_cache_read.is_some())
+        {
+            LLMProvider::Anthropic
+        } else {
+            LLMProvider::OpenAI
+        };
+
+        Some(TokenUsage {
+            input_tokens: input.unwrap_or(0),
+            output_tokens: output.unwrap_or(0),
+            cache_creation_input_tokens,
+            cache_read_input_tokens,
+            model: None,
+            provider,
+        })
+    }
+}
+
+fn partial_json_candidates(data: &str) -> Vec<&str> {
+    let mut slices = Vec::new();
+    let bytes = data.as_bytes();
+    let mut pos = 0usize;
+    let mut current_start: Option<usize> = None;
+
+    while pos < bytes.len() {
+        let line_start = pos;
+        let line_end = bytes[pos..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|rel| pos + rel)
+            .unwrap_or(bytes.len());
+        let line = data[line_start..line_end].trim_end_matches('\r');
+
+        let is_sse_boundary = line.is_empty()
+            || line.starts_with("data:")
+            || line.starts_with("event:")
+            || line.starts_with("id:")
+            || line.starts_with("retry:");
+
+        if is_sse_boundary {
+            if let Some(start) = current_start.take() {
+                slices.push(data[start..line_start].trim());
+            }
+            if line.starts_with("data:") {
+                let mut payload_start = line_start + "data:".len();
+                if payload_start < line_end && bytes[payload_start] == b' ' {
+                    payload_start += 1;
+                }
+                current_start = Some(payload_start);
+            }
+        }
+
+        pos = if line_end < bytes.len() {
+            line_end + 1
+        } else {
+            bytes.len()
+        };
+    }
+
+    if let Some(start) = current_start {
+        slices.push(data[start..].trim());
+    }
+
+    if slices.is_empty() {
+        vec![data.trim()]
+    } else {
+        slices
+    }
+}
+
+struct JsonCursor<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonCursor<'a> {
+    fn new(src: &'a str) -> Self {
+        Self {
+            src,
+            bytes: src.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&mut self) -> Option<u8> {
+        self.skip_ws();
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn eat(&mut self, expected: u8) -> bool {
+        if self.peek() == Some(expected) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn skip_string(&mut self) -> bool {
+        self.skip_ws();
+        if self.bytes.get(self.pos) != Some(&b'"') {
+            return false;
+        }
+        self.pos += 1;
+        while self.pos < self.bytes.len() {
+            match self.bytes[self.pos] {
+                b'"' => {
+                    self.pos += 1;
+                    return true;
+                }
+                b'\\' => {
+                    self.pos += 1;
+                    if self.pos >= self.bytes.len() {
+                        return false;
+                    }
+                    self.pos += 1;
+                }
+                _ => self.pos += 1,
+            }
+        }
+        false
+    }
+
+    fn parse_string(&mut self) -> Option<Cow<'a, str>> {
+        self.skip_ws();
+        if self.bytes.get(self.pos) != Some(&b'"') {
+            return None;
+        }
+        self.pos += 1;
+        let start = self.pos;
+        let mut owned: Option<String> = None;
+
+        while self.pos < self.bytes.len() {
+            match self.bytes[self.pos] {
+                b'"' => {
+                    let end = self.pos;
+                    self.pos += 1;
+                    return Some(match owned {
+                        Some(buf) => Cow::Owned(buf),
+                        None => Cow::Borrowed(&self.src[start..end]),
+                    });
+                }
+                b'\\' => {
+                    let buf = owned.get_or_insert_with(|| self.src[start..self.pos].to_string());
+                    self.pos += 1;
+                    let esc = *self.bytes.get(self.pos)?;
+                    self.pos += 1;
+                    match esc {
+                        b'"' => buf.push('"'),
+                        b'\\' => buf.push('\\'),
+                        b'/' => buf.push('/'),
+                        b'b' => buf.push('\u{0008}'),
+                        b'f' => buf.push('\u{000C}'),
+                        b'n' => buf.push('\n'),
+                        b'r' => buf.push('\r'),
+                        b't' => buf.push('\t'),
+                        b'u' => {
+                            let hex_end = self.pos.checked_add(4)?;
+                            let hex = self.src.get(self.pos..hex_end)?;
+                            let code = u32::from_str_radix(hex, 16).ok()?;
+                            self.pos = hex_end;
+                            if let Some(ch) = char::from_u32(code) {
+                                buf.push(ch);
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+                _ => {
+                    if let Some(buf) = owned.as_mut() {
+                        let ch = self.src[self.pos..].chars().next()?;
+                        buf.push(ch);
+                        self.pos += ch.len_utf8();
+                    } else {
+                        self.pos += 1;
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Parse a JSON unsigned integer value without consuming non-integer values
+    /// (strings, floats, negative numbers, objects, arrays, booleans, null).
+    fn parse_u64(&mut self) -> Option<u64> {
+        self.skip_ws();
+        let saved = self.pos;
+        if !self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+            return None;
+        }
+        while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+            self.pos += 1;
+        }
+        if self
+            .bytes
+            .get(self.pos)
+            .is_some_and(|&next| !matches!(next, b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r'))
+        {
+            self.pos = saved;
+            return None;
+        }
+        match self.src[saved..self.pos].parse::<u64>() {
+            Ok(v) => Some(v),
+            Err(_) => {
+                self.pos = saved;
+                None
+            }
+        }
+    }
+
+    /// Structurally skip one JSON value (iterative so deeply nested payloads
+    /// cannot overflow the stack). Returns `false` if truncated mid-value.
+    fn skip_value(&mut self) -> bool {
+        let Some(first) = self.peek() else {
+            return false;
+        };
+        match first {
+            b'"' => self.skip_string(),
+            b'{' | b'[' => {
+                self.pos += 1;
+                let mut depth = 1usize;
+                while self.pos < self.bytes.len() && depth > 0 {
+                    match self.bytes[self.pos] {
+                        b'"' => {
+                            if !self.skip_string() {
+                                return false;
+                            }
+                        }
+                        b'{' | b'[' => {
+                            depth += 1;
+                            self.pos += 1;
+                        }
+                        b'}' | b']' => {
+                            depth -= 1;
+                            self.pos += 1;
+                        }
+                        _ => self.pos += 1,
+                    }
+                }
+                depth == 0
+            }
+            b'-' | b'0'..=b'9' => {
+                while self.pos < self.bytes.len()
+                    && matches!(
+                        self.bytes[self.pos],
+                        b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E'
+                    )
+                {
+                    self.pos += 1;
+                }
+                true
+            }
+            b't' => self.eat_literal(b"true"),
+            b'f' => self.eat_literal(b"false"),
+            b'n' => self.eat_literal(b"null"),
+            _ => false,
+        }
+    }
+
+    fn eat_literal(&mut self, lit: &[u8]) -> bool {
+        if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
+            self.pos += lit.len();
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn read_u64_field(cursor: &mut JsonCursor<'_>, slot: &mut Option<u64>) -> bool {
+    if let Some(value) = cursor.parse_u64() {
+        if slot.is_none() {
+            *slot = Some(value);
+        }
+        true
+    } else {
+        cursor.skip_value()
+    }
+}
+
+fn parse_usage_details(
+    cursor: &mut JsonCursor<'_>,
+    counters: &mut PartialCounters,
+    is_input_details: bool,
+) {
+    if !cursor.eat(b'{') {
+        return;
+    }
+    loop {
+        if cursor.eat(b'}') {
+            break;
+        }
+        let Some(key) = cursor.parse_string() else {
+            break;
+        };
+        if !cursor.eat(b':') {
+            break;
+        }
+        let ok = match key.as_ref() {
+            "cached_tokens" => {
+                let slot = if is_input_details {
+                    &mut counters.details_input_cached_tokens
+                } else {
+                    &mut counters.details_prompt_cached_tokens
+                };
+                read_u64_field(cursor, slot)
+            }
+            "cache_creation_input_tokens" if !is_input_details => {
+                read_u64_field(cursor, &mut counters.details_prompt_cache_creation)
+            }
+            _ => cursor.skip_value(),
+        };
+        if !ok || !cursor.eat(b',') {
+            let _ = cursor.eat(b'}');
+            break;
+        }
+    }
+}
+
+fn try_parse_usage_field(
+    cursor: &mut JsonCursor<'_>,
+    key: &str,
+    counters: &mut PartialCounters,
+) -> Option<bool> {
+    match key {
+        "input_tokens" => Some(read_u64_field(cursor, &mut counters.input_tokens)),
+        "output_tokens" => Some(read_u64_field(cursor, &mut counters.output_tokens)),
+        "prompt_tokens" => Some(read_u64_field(cursor, &mut counters.prompt_tokens)),
+        "completion_tokens" => Some(read_u64_field(cursor, &mut counters.completion_tokens)),
+        "promptTokenCount" => Some(read_u64_field(
+            cursor,
+            &mut counters.prompt_token_count_camel,
+        )),
+        "prompt_token_count" => Some(read_u64_field(
+            cursor,
+            &mut counters.prompt_token_count_snake,
+        )),
+        "candidatesTokenCount" => Some(read_u64_field(
+            cursor,
+            &mut counters.candidates_token_count_camel,
+        )),
+        "candidates_token_count" => Some(read_u64_field(
+            cursor,
+            &mut counters.candidates_token_count_snake,
+        )),
+        "thoughtsTokenCount" => Some(read_u64_field(
+            cursor,
+            &mut counters.thoughts_token_count_camel,
+        )),
+        "thoughts_token_count" => Some(read_u64_field(
+            cursor,
+            &mut counters.thoughts_token_count_snake,
+        )),
+        "toolUsePromptTokenCount" => {
+            Some(read_u64_field(cursor, &mut counters.tool_use_prompt_camel))
+        }
+        "tool_use_prompt_token_count" => {
+            Some(read_u64_field(cursor, &mut counters.tool_use_prompt_snake))
+        }
+        "cache_creation_input_tokens" => Some(read_u64_field(
+            cursor,
+            &mut counters.cache_creation_input_tokens,
+        )),
+        "cache_read_input_tokens" => {
+            Some(read_u64_field(cursor, &mut counters.anthropic_cache_read))
+        }
+        "cached_tokens" => Some(read_u64_field(cursor, &mut counters.cached_tokens)),
+        "cachedContentTokenCount" => Some(read_u64_field(
+            cursor,
+            &mut counters.cached_content_token_count,
+        )),
+        "prompt_tokens_details" => {
+            if cursor.peek() == Some(b'{') {
+                parse_usage_details(cursor, counters, false);
+                Some(true)
+            } else {
+                Some(cursor.skip_value())
+            }
+        }
+        "input_tokens_details" => {
+            if cursor.peek() == Some(b'{') {
+                parse_usage_details(cursor, counters, true);
+                Some(true)
+            } else {
+                Some(cursor.skip_value())
+            }
+        }
+        _ => None,
+    }
+}
+
+fn parse_usage_object(cursor: &mut JsonCursor<'_>) -> PartialCounters {
+    let mut counters = PartialCounters::default();
+    if !cursor.eat(b'{') {
+        return counters;
+    }
+    loop {
+        if cursor.eat(b'}') {
+            break;
+        }
+        let Some(key) = cursor.parse_string() else {
+            break;
+        };
+        if !cursor.eat(b':') {
+            break;
+        }
+        let ok = match try_parse_usage_field(cursor, key.as_ref(), &mut counters) {
+            Some(ok) => ok,
+            None => cursor.skip_value(),
+        };
+        if !ok || !cursor.eat(b',') {
+            let _ = cursor.eat(b'}');
+            break;
+        }
+    }
+    counters
+}
+
+/// Walk direct keys of an envelope container (`response` or `message`) looking
+/// only for its direct `usage` object. All sibling keys (such as `tools`,
+/// `instructions`, `output`, `metadata`) are skipped structurally.
+fn parse_container_for_usage(cursor: &mut JsonCursor<'_>) -> Option<PartialCounters> {
+    if !cursor.eat(b'{') {
+        return None;
+    }
+    let mut found = None;
+    loop {
+        if cursor.eat(b'}') {
+            break;
+        }
+        let Some(key) = cursor.parse_string() else {
+            break;
+        };
+        if !cursor.eat(b':') {
+            break;
+        }
+        let ok = if key.as_ref() == "usage" && cursor.peek() == Some(b'{') {
+            let counters = parse_usage_object(cursor);
+            if counters.has_primary_counter() && found.is_none() {
+                found = Some(counters);
+            }
+            true
+        } else {
+            cursor.skip_value()
+        };
+        if !ok || !cursor.eat(b',') {
+            let _ = cursor.eat(b'}');
+            break;
+        }
+    }
+    found
+}
+
+fn scan_partial_usage_object(slice: &str) -> Option<TokenUsage> {
+    let mut cursor = JsonCursor::new(slice);
+    if !cursor.eat(b'{') {
+        return None;
+    }
+
+    let mut envelope_type: Option<String> = None;
+    let mut envelope_object: Option<String> = None;
+    let mut has_output_object = false;
+    let mut has_output_array = false;
+    let mut saw_envelope_key = false;
+    let mut canonical: Option<(UsageOrigin, PartialCounters)> = None;
+    let mut bare_counters = PartialCounters::default();
+
+    loop {
+        if cursor.eat(b'}') {
+            break;
+        }
+        let Some(key) = cursor.parse_string() else {
+            break;
+        };
+        if !cursor.eat(b':') {
+            break;
+        }
+
+        let ok = match key.as_ref() {
+            "type" => {
+                saw_envelope_key = true;
+                if cursor.peek() == Some(b'"') {
+                    envelope_type = cursor.parse_string().map(Cow::into_owned);
+                    envelope_type.is_some()
+                } else {
+                    cursor.skip_value()
+                }
+            }
+            "object" => {
+                saw_envelope_key = true;
+                if cursor.peek() == Some(b'"') {
+                    envelope_object = cursor.parse_string().map(Cow::into_owned);
+                    envelope_object.is_some()
+                } else {
+                    cursor.skip_value()
+                }
+            }
+            "output" => {
+                saw_envelope_key = true;
+                match cursor.peek() {
+                    Some(b'{') => has_output_object = true,
+                    Some(b'[') => has_output_array = true,
+                    _ => {}
+                }
+                cursor.skip_value()
+            }
+            "usage" => {
+                if cursor.peek() == Some(b'{') {
+                    let counters = parse_usage_object(&mut cursor);
+                    if counters.has_primary_counter() && canonical.is_none() {
+                        canonical = Some((UsageOrigin::TopLevelUsage, counters));
+                    }
+                    true
+                } else {
+                    cursor.skip_value()
+                }
+            }
+            "usageMetadata" => {
+                if cursor.peek() == Some(b'{') {
+                    let counters = parse_usage_object(&mut cursor);
+                    if counters.has_primary_counter() && canonical.is_none() {
+                        canonical = Some((UsageOrigin::UsageMetadata, counters));
+                    }
+                    true
+                } else {
+                    cursor.skip_value()
+                }
+            }
+            "response" => {
+                saw_envelope_key = true;
+                if cursor.peek() == Some(b'{') {
+                    let found = parse_container_for_usage(&mut cursor);
+                    if canonical.is_none() {
+                        canonical = found.map(|counters| (UsageOrigin::ResponseUsage, counters));
+                    }
+                    true
+                } else {
+                    cursor.skip_value()
+                }
+            }
+            "message" => {
+                saw_envelope_key = true;
+                if cursor.peek() == Some(b'{') {
+                    let found = parse_container_for_usage(&mut cursor);
+                    if canonical.is_none() {
+                        canonical = found.map(|counters| (UsageOrigin::MessageUsage, counters));
+                    }
+                    true
+                } else {
+                    cursor.skip_value()
+                }
+            }
+            "tools" | "choices" | "candidates" | "delta" | "sequence_number" => {
+                saw_envelope_key = true;
+                cursor.skip_value()
+            }
+            other => match try_parse_usage_field(&mut cursor, other, &mut bare_counters) {
+                Some(ok) => ok,
+                None => cursor.skip_value(),
+            },
+        };
+
+        if !ok || !cursor.eat(b',') {
+            let _ = cursor.eat(b'}');
+            break;
+        }
+    }
+
+    if let Some((origin, counters)) = canonical {
+        return counters.into_token_usage(
+            origin,
+            envelope_type.as_deref(),
+            envelope_object.as_deref(),
+            has_output_object,
+            has_output_array,
+        );
+    }
+
+    if !saw_envelope_key && bare_counters.has_primary_counter() {
+        return bare_counters.into_token_usage(
+            UsageOrigin::BareRoot,
+            envelope_type.as_deref(),
+            envelope_object.as_deref(),
+            has_output_object,
+            has_output_array,
+        );
+    }
+
+    None
 }
 
 #[cfg(test)]
@@ -1070,5 +1698,83 @@ data:{"sequence_number":10,"type":"response.completed","response":{"usage":{"tot
         assert_eq!(usage.input_tokens, 100);
         assert_eq!(usage.output_tokens, 10);
         assert_eq!(usage.total_tokens(), 110);
+    }
+
+    #[test]
+    fn test_scan_partial_usage_ignores_numeric_tool_schema_examples() {
+        // A truncated Responses terminal payload echoes tool JSON Schemas
+        // containing numeric default/example counters and even a nested
+        // example `usage` object before canonical `response.usage`. Recovery
+        // must read only canonical `response.usage`.
+        let data = r#"event:response.completed
+data:{"sequence_number":10,"type":"response.completed","response":{"id":"resp_1","tools":[{"type":"function","function":{"name":"report_usage","description":"example: {\"usage\":{\"input_tokens\":9999,\"output_tokens\":8888}}","parameters":{"type":"object","properties":{"input_tokens":{"type":"integer","default":9000},"output_tokens":{"type":"integer","default":8000},"cached_tokens":{"type":"integer","default":7000},"usage":{"type":"object","default":{"input_tokens":9000,"output_tokens":8000,"input_tokens_details":{"cached_tokens":7000}}}}}}}],"usage":{"total_tokens":60,"input_tokens_details":{"cached_tokens":2},"output_tokens":3,"input_tokens":57},"metadata":{"trace_id":"trunc"#;
+        let parser = TokenParser::new();
+        let usage = parser
+            .parse_data(data)
+            .expect("canonical response.usage must be recovered");
+        assert_eq!(usage.input_tokens, 57);
+        assert_eq!(usage.output_tokens, 3);
+        assert_eq!(usage.cache_read_input_tokens, Some(2));
+        assert_eq!(usage.provider, LLMProvider::OpenAI);
+    }
+
+    #[test]
+    fn test_scan_partial_usage_does_not_invent_usage_before_real_block_arrives() {
+        // Capture truncates inside `response.tools` after a nested schema
+        // example `usage` object, before canonical `response.usage` arrives.
+        let data = r#"event:response.completed
+data:{"sequence_number":10,"type":"response.completed","response":{"id":"resp_1","tools":[{"type":"function","function":{"name":"report_usage","parameters":{"type":"object","properties":{"usage":{"type":"object","default":{"input_tokens":9000,"output_tokens":8000,"input_tokens_details":{"cached_tokens":7000}}}},"examples":[{"input_tokens":9000,"output_tokens":8000,"cached_tokens":7000}]}}}]"#;
+        let parser = TokenParser::new();
+        assert!(
+            parser.parse_data(data).is_none(),
+            "nested schema example usage must never produce a phantom TokenUsage"
+        );
+    }
+
+    #[test]
+    fn test_scan_partial_usage_ignores_string_escaped_usage_and_reads_message_start() {
+        let data = r#"{"type":"message_start","extra":"{\"usage\":{\"input_tokens\":9000,\"output_tokens\":8000}}","message":{"id":"msg_1","content":[{"type":"text","text":"fake } \"input_tokens\": 9000"}],"usage":{"input_tokens":44,"cache_creation_input_tokens":11,"cache_read_input_tokens":22,"output_tokens":1"#;
+        let parser = TokenParser::new();
+        let usage = parser
+            .parse_data(data)
+            .expect("canonical message.usage must be recovered");
+        assert_eq!(usage.input_tokens, 44);
+        assert_eq!(usage.output_tokens, 1);
+        assert_eq!(usage.cache_creation_input_tokens, Some(11));
+        assert_eq!(usage.cache_read_input_tokens, Some(22));
+        assert_eq!(usage.provider, LLMProvider::Anthropic);
+    }
+
+    #[test]
+    fn test_scan_partial_usage_ignores_non_usage_envelope_with_tool_examples() {
+        // Non-terminal envelope truncated inside echoed schema examples must
+        // not fall back to bare-root extraction.
+        let data = r#"{"type":"response.created","response":{"tools":[{"parameters":{"default":{"input_tokens":9000,"output_tokens":8000}}}],"usage":null"#;
+        let parser = TokenParser::new();
+        assert!(parser.parse_data(data).is_none());
+    }
+
+    #[test]
+    fn test_scan_partial_usage_ignores_x_details_and_non_integer_values() {
+        let data = r#"{"type":"response.completed","response":{"usage":{"x_details":[{"input_tokens":9999,"output_tokens":8888,"prompt_tokens_details":{"cached_tokens":7777}}],"input_tokens":57,"output_tokens":3,"input_tokens_details":{"cached_tokens":2},"extra_float":12.5,"extra_neg":-1"#;
+        let parser = TokenParser::new();
+        let usage = parser.parse_data(data).expect("canonical usage must parse");
+        assert_eq!(usage.input_tokens, 57);
+        assert_eq!(usage.output_tokens, 3);
+        assert_eq!(usage.cache_read_input_tokens, Some(2));
+        assert_eq!(usage.provider, LLMProvider::OpenAI);
+    }
+
+    #[test]
+    fn test_scan_partial_usage_concatenated_sse_events_skips_earlier_delta() {
+        let data = "event:response.output_text.delta\ndata:{\"type\":\"response.output_text.delta\",\"delta\":\"{\\\"input_tokens\\\":9000,\\\"output_tokens\\\":8000}\"}\n\nevent:response.completed\ndata:{\"type\":\"response.completed\",\"response\":{\"tools\":[{\"default\":{\"input_tokens\":9000,\"output_tokens\":8000}}],\"usage\":{\"input_tokens\":57,\"output_tokens\":3,\"input_tokens_details\":{\"cached_tokens\":2}";
+        let parser = TokenParser::new();
+        let usage = parser
+            .parse_data(data)
+            .expect("should recover usage from trailing response.completed event");
+        assert_eq!(usage.input_tokens, 57);
+        assert_eq!(usage.output_tokens, 3);
+        assert_eq!(usage.cache_read_input_tokens, Some(2));
+        assert_eq!(usage.provider, LLMProvider::OpenAI);
     }
 }

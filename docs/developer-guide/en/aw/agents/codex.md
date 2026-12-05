@@ -10,8 +10,22 @@ Provider steps in order within one command Hook per event.
 Use the [sec-core example](../../../../../src/aw/crates/aw-service/examples/aw.codex-security.yaml)
 as one `aw.yaml` for prompt, tool-input and tool-output checks. Set the absolute
 paths to Codex, the sec-core Provider and CLI, and the running sec-core socket.
-Install Codex and sign in separately. From the directory where
-`aw.yaml` resides, run:
+Install Codex and sign in. On Codex 0.166.0, the example's output policy
+requires a static catalog of direct-tool models. Use the same Codex executable
+as in `aw.yaml` and run this command with `jq` installed.
+
+```bash
+catalog="${CODEX_HOME:-$HOME/.codex}/aw-direct-models.json"
+codex debug models --bundled |
+  jq -e '.models |= map(select((.tool_mode // "direct") == "direct")) | select(.models | length > 0)' > "$catalog" &&
+  jq -nr --arg path "$(realpath "$catalog")" '"model_catalog_json = " + ($path | @json)'
+```
+
+Copy the printed `model_catalog_json` setting to the top level of
+`$CODEX_HOME/config.toml` (default `~/.codex/config.toml`), before the first
+table. Update the existing setting if present. Set both `code_mode` and
+`code_mode_only` to `false` in the `[features]` table. Then run the
+following commands from the directory containing `aw.yaml`.
 
 ```bash
 aw config validate --config aw.yaml
@@ -83,7 +97,8 @@ for detected output PII in ordinary model-visible text. Its
 `on_error: withhold_result` supplies fixed withheld text when the Provider
 fails or the Hook result lacks a supported text projection; setting
 `on_error: report` instead audits the failure and allows the original result
-through. A bound PostToolUse
+through. If the tool falls outside the step's `match.tools`, AW skips the
+step and passes its result through without calling that Provider. A bound PostToolUse
 Hook still withholds if callback preparation fails, including inputs above the
 1 MiB Hook limit, before Provider scanning. Admission rejects Code Mode and
 other PostToolUse Hooks for this configuration. The example sets
@@ -138,7 +153,7 @@ argv: [/absolute/path/to/codex, app-server, --listen, "stdio://", -c, 'model_pro
    `aw connect --config aw.yaml --agent codex` under that home. This skips
    separate native trust discovery for each worker.
    The launch probe still verifies the effective inventory, trust and cwd. Review
-   new pins when definitions change. Extra lifecycle Hooks require their own trust.
+   new pins when definitions change. When enabling `SessionStart` or `Stop`, include the reviewed hash of each enabled Hook under `session_start` or `stop` in the same pins object.
 3. Start the authenticated loopback Responses gateway and pass its key in
    `LOCAL_CODEX_GATEWAY_KEY`. Change the client's spawn site to start AW with
    the following arguments. Use the same home and cwd for installation and launch.
@@ -169,7 +184,7 @@ worker. A new thread can select the launch cwd, model, fixed provider, ephemeral
 flag, developer instructions, context window and reasoning effort. The relay
 rejects resume, fork, dynamic tools, remote environments, Hook injection, config
 writes and other overrides. Use a new worker when the workspace changes.
-`aw instance prepare` requires a native registration or SDK factory. Codex 0.166.0 supports binding only at launch.
+`aw instance prepare` requires a native registration or SDK factory. For late attachment, start the cooperative worker described below.
 
 Remove the Bash MCP PostToolUse declaration from the controller's thread
 configuration. AW owns the native result decision. At the authenticated model
@@ -184,12 +199,150 @@ return forwardCodexResponses(payload, text => redactor.text(text), (checked, cou
 });
 ```
 
-The callback receives only the checked request and counts of scanned and changed
-tool results. Unknown item types, structured tool outputs, indirect conversations
-and scrubber failures stop forwarding. Return an error to Codex on rejection.
+The gateway scrubs each string tool result and each `input_text` block in a
+result array. `scanned` counts those strings and `changed` counts the ones the
+scrubber modified. By default, an `input_image` block stops the entire send.
+To allow inline images, pass `{ allowImageOutput: true }` as the fourth
+argument. The gateway checks the fields, base64 encoding and PNG, JPEG or
+WebP signature, then forwards the image bytes and embedded metadata unchanged.
+Mixed arrays keep their order. For both result shapes, optional `id` and
+`call_id` must be strings, and `status` must be `in_progress`, `completed`
+or `incomplete` when present.
+Remote image URLs, file references, unknown parts or fields in a result block,
+indirect conversations and scrubber failures stop the entire send. Return an
+error to Codex on rejection.
 The AW Provider receives the original tool output before the gateway scrub.
 The optional credential PreToolUse can be installed and reviewed at startup only
 with a policy that permits native input rewriting. Required AW input checks reject
 that peer. Shell `aggregatedOutput`, MCP `item/completed.result`, transcripts and
 notification consumers can see original data before model egress. Protect each
 consumer that stores or exports these fields.
+
+## Attach after app-server initialization
+
+Use a dedicated Node process with the same private `CODEX_HOME`, reviewed
+definitions, fixed target argv and authenticated Responses gateway described
+above. Compile the descriptor in an application-owned directory. Install and
+review all configured command Hooks, including SessionStart and Stop when used.
+
+```sh
+umask 077
+aw config descriptor --config aw.yaml --agent codex --profile codex-gateway-hooks > deployment.json
+```
+
+In `CODEX_HOME/config.toml`, set `[shell_environment_policy]` with
+`inherit = "none"`. Leave shell profile loading off and keep `AW_CODEX_*`
+out of the shell policy's `set` table. This keeps the reviewed callbacks'
+environment out of native shell commands.
+
+For Codex 0.166.0, a policy that can replace or withhold a result needs a
+static native model catalog. Supply its path as `modelCatalogFile` to the
+worker or set `model_catalog_json` in Codex configuration for managed launch.
+Use a valid Codex catalog whose entries specify `tool_mode: "direct"` or
+omit tool mode. AW pins a private copy for the child. Both Code Mode feature
+flags must be off. Codex then resolves catalog matches and fallback models
+to direct tools. Observation with `on_error: report` needs no catalog.
+
+The application's worker entrypoint takes the absolute config and descriptor
+paths, the installed AW and Codex executables, and the gateway's listening port.
+
+```js
+import { startCodexWorker } from "@anolisa/aw-sdk/codex-worker";
+
+const worker = await startCodexWorker({
+  configFile, descriptorFile, executable: codexPath, awExecutable: awPath,
+  modelCatalogFile: directModelCatalogPath,
+  port, gateway: { provider: "gateway", name: "Local Gateway", envKey: "LOCAL_GATEWAY_KEY" },
+  attachTimeoutMs: 5000,
+});
+process.once("SIGTERM", () => { void worker.close(); });
+await worker.done;
+```
+
+Connect the app-server client to this process's stdin and stdout. Send
+`initialize` and `initialized`. Initialization returns the native version
+before AW service startup. Run the following command with the **Node process
+PID**. With on-demand startup the controller starts or reuses the configured
+service. With an external service, start it before attaching.
+
+```sh
+aw connect --config aw.yaml --sdk-pid "$WORKER_PID"
+```
+
+A successful attach returns the application ID. The worker checks the workspace
+inventory before thread creation and the loaded thread's inventory before
+each turn. A new thread holds its Task from `thread/start` until the first
+`turn/completed`. A thread parked before its first turn keeps disconnect busy.
+Complete a turn or close the worker to release it. Later turns open fresh Tasks.
+Start a new thread after an AW policy revision changes.
+
+The cooperative profile always installs tool-before and tool-after observation
+routes. Managed launch adds these observations when target evidence is enabled.
+Review both tool hooks for the worker even with a lifecycle-only policy.
+
+```sh
+aw disconnect --config aw.yaml --sdk-instance "$APPLICATION_ID"
+```
+
+The worker continues serving local IPC after disconnect. A protected request
+requires another successful attach. Close the client's stdin or await
+`worker.close()` to reap the owned app-server. The worker accepts integer
+request IDs and applies the same fixed-thread and model-egress constraints as
+the managed gateway. Rotate it after 1024 threads or 1024 configured native
+callback events.
+
+## Single-use tool approvals
+
+The `codex-gateway-approvals` descriptor supports `exec_command` and freeform
+`apply_patch` on the 0.166.0 cooperative stdio worker. Run the authenticated
+Responses gateway and worker in the same application, with a fixed absolute
+workspace, private Codex home, reviewed Hooks and a direct model catalog.
+The verified entrypoint is the application-owned worker. TUI, exec and
+standalone app-server clients retain their existing native approval handling.
+
+Generate the descriptor with `--profile codex-gateway-approvals`. Configure
+`permission.request` alone to present native prompts. The gateway validates the
+arguments, then the native PreToolUse callback records the observation. Add a
+`tool.before` Provider with `effects: [ask]` to prompt at the gateway as well. Set each event's `approval_timeout_ms`
+to the maximum time the user has to reply. A policy prompt and a later native
+prompt each require their own decision.
+
+```js
+const worker = await startCodexWorker({
+  ...workerOptions,
+  onApprovalRequested: (request, signal) => displaySingleUsePrompt(request, signal),
+});
+
+// In the authenticated Responses handler, buffer a complete model tool call.
+// Use the metadata from this incoming Codex request, including for retries.
+const { thread_id, turn_id } = request.client_metadata;
+const checked = await worker.gateToolCall(thread_id, turn_id, completeItem);
+await publishToolItem(checked);
+```
+
+The application supplies the presenter and the two gateway functions in this
+example. Hold all executable items and argument deltas until the gate
+returns. Publish only its returned item, once. On rejection, discard the
+call and end the response or report the denial to the model. Apply the same
+gate to every tool-bearing response path. Keep the existing result scrubber
+on outbound requests to the model.
+
+The presenter receives the call ID, effective cwd and `rawInputJson`.
+For Bash this string contains the original Responses `arguments`, including
+whitespace. The gateway rejects duplicate argument keys, including equivalent
+Unicode escapes, before presenting or publishing the call. In this profile a Provider reads the command from `tool.input.cmd`.
+The worker admits local `cmd`, optional `workdir` equal to the workspace,
+integer `yield_time_ms` and `max_output_tokens`, `justification`, and
+`sandbox_permissions` of `use_default` or `require_escalated`.
+For a freeform patch the JSON input is Codex's `{"command": patchText}`
+projection. A sole reviewed PreToolUse checks the command or patch text,
+thread, turn, call ID and cwd. A file approval takes its directory from this
+callback. A command approval also checks the native shell invocation and
+supplies it in `toolCall.requestedPermissions.commandExecution`. The complete
+rendered native invocation must fit the permission entry limit of 512 characters.
+
+Return `allow_once`, `reject_once`, or `cancelled` from the presenter.
+The corresponding native decisions are `accept`, `decline`, and `cancel`.
+Expiry, unknown calls, unsupported permission scopes, or an unrepresentable
+number close the gate. Native denials remain effective. The profile advertises
+`post_permission: false`.

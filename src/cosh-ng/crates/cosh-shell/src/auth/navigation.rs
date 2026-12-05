@@ -9,6 +9,43 @@ use super::menu::{management_entry_index, AuthManagementEntry};
 use super::provider_management::{provider_actions, ExistingProvider, ProviderAction};
 use super::runtime::{AuthPhase, RuntimeAuthState};
 
+pub(super) fn focus<W: std::io::Write>(
+    state: &mut crate::runtime::state::InlineState,
+    id: &str,
+    selected: usize,
+    output: &mut W,
+) -> std::io::Result<bool> {
+    let Some(auth) = state.auth.state.as_mut() else {
+        return Ok(false);
+    };
+    if !super::capture::matches_auth_capture(auth, id) {
+        return Ok(false);
+    }
+    match auth.phase {
+        AuthPhase::ManagingProviders => {
+            auth.selected_provider = selected.min(
+                super::menu::hosted_entry_count(
+                    state.auth.host,
+                    &auth.sysom,
+                    auth.existing_providers.len(),
+                )
+                .saturating_sub(1),
+            )
+        }
+        AuthPhase::SelectingProvider => {
+            auth.selected_provider = selected.min(auth.providers.len().saturating_sub(1))
+        }
+        AuthPhase::ProviderAction { .. } => auth.selected_provider = selected,
+        AuthPhase::ConfirmDelete { .. } => {
+            super::delete_confirm::focus_delete_confirmation(auth, selected)
+        }
+        _ => return Ok(true),
+    }
+    super::prompt::clear_active_auth_panel(state, output)?;
+    super::prompt::render_current_auth_panel(state, output)?;
+    Ok(true)
+}
+
 /// What the caller must do after ESC was applied to the pending auth panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum BackOutcome {

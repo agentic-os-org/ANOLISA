@@ -48,6 +48,7 @@ All fields below are inside `spec` unless stated otherwise.
 | `events.<name>.enabled` | Required boolean for a declared event; omitted events are disabled |
 | `events.<name>.required` | Defaults to `false`; a disabled event cannot be required |
 | `events.<name>.budget_ms` | Optional positive override of the default event budget |
+| `events.<name>.approval_timeout_ms` | Human wait on `tool.before` or `permission.request`, 100–300000 ms, default 60000 ms |
 | `events.<name>.steps` | Required ordered array; an empty array invokes no Provider |
 | `events.<name>.match.agents`, `steps[].match.agents` | Optional nonempty list of distinct target names declared in `spec.agents`. Omit to select every target at that level. |
 | `events.tool.before.match.tools`, `events.tool.after.match.tools` | Optional nonempty selector array; omitted means all native tools; `['*']` cannot be mixed with exact selectors |
@@ -200,7 +201,7 @@ native approvals or input rewrites.
 
 Static validation and the `aw-provider`, `aw-core` and `aw-host` libraries admit
 `session.start` and `session.end` (`observe`), `input.submit` and `turn.stop`
-(`observe`/`block`), `tool.before` (`observe`/`block`/`replace_input`),
+(`observe`/`block`), `tool.before` (`observe`/`block`/`ask`/`replace_input`),
 `tool.after` (`observe` or a single final structured `replace_result`), and
 `security.violation` (`observe`/`block` where an Adapter provides a checked
 delivery boundary), plus native steps on `tool.before` and `tool.after`.
@@ -216,11 +217,8 @@ after-event coverage are listed in the [native Agent reference](native-agents.md
 
 ## Events, effects and tool selection
 
-The configuration recognizes these 16 names. Built-in Agent profiles currently
-dispatch `input.submit`, `tool.before`, `tool.after` and `security.violation` where
-the selected Adapter supports them; static validation and library-level `aw-host`
-also admit `session.start`, `session.end` and `turn.stop` pending native Source
-wiring, while the remaining nine names stay reserved.
+All targets share the same 16 event names under `spec.events`. Adapter admission checks each selected entrypoint for the requested event, effects and failure action. The common Provider contract also defines metadata for model sends and context compaction. Native profiles must verify these boundaries before enabling their events. [Model sends and context compaction](providers/protocol.md#model-sends-and-context-compaction)
+
 Implementation status is in the [16-Hook overview](../../../user-guide/en/aw/capabilities.md#16-common-hooks).
 See the [capability matrix](../../../user-guide/en/aw/capabilities.md#hook-support-matrix)
 for Adapter effect support.
@@ -254,18 +252,18 @@ Runtime admission supports `session.start` and `session.end` observation,
 `input.submit` and `turn.stop` observation/blocking, `tool.before`
 observation/blocking/input replacement, `tool.after` observation/result replacement,
 and DeepSeek Harness `security.violation` observation/blocking.
-A `replace_input` step must be the first applicable before step, declare only
-that effect, and use fail-closed (`on_error: block`) actions throughout the before
-chain. Later checks receive the candidate input; only the final successful
-callback publishes it. Native authorization remains independent.
-`ask` is reserved for before steps; an active step requesting it is rejected.
-An explicitly disabled before step can retain `ask` for future editing, without
-acquiring approval capability. Native host approval is unaffected.
+A logical `replace_input` runs first. A post-permission execution handoff runs
+last on targets that support it. Both require fail-closed checks throughout the
+before chain. A presenter-equipped target can admit explicit `ask` on
+`tool.before` and `permission.request`. A native permission prompt proceeds to
+the presenter after its configured checks pass. Rejection, cancellation or
+expiry blocks further steps. An allowed `tool.before` resumes the same event and
+can hand off a terminal `replace_input` to the caller.
 
-`on_error: block` passes static validation for `input.submit`, `tool.before`,
-`turn.stop`, and the verified DeepSeek Harness `security.violation` result
+`on_error: block` passes static validation for `input.submit`, `tool.before`, `permission.request`,
+`turn.stop`, `compact.before`, `model.before_request`, and the verified DeepSeek Harness `security.violation` result
 boundary; runtime admission requires Adapter support for blocking on that event
-(`session.start` and `session.end` accept `report` only).
+(`session.start`, `session.end` and `compact.after` accept `report` only).
 `withhold_result` is valid only after a tool. `report` records a failure and
 continues. Withholding requires a verified model-consumption boundary; replacing
 a history entry is insufficient. Required redaction must not use `report`.
@@ -279,7 +277,7 @@ AW omits the event for that target. An enabled event with `steps: []` still
 requires Hook support on its selected targets.
 
 Both tool events and their steps accept `match.tools`. Active `input.submit`,
-`session.start`, `session.end` and `turn.stop` events and steps reject it. A step runs only when
+`session.start`, `session.end`, `turn.stop`, `model.before_request` and compaction events and steps reject it. A step runs only when
 the tool matches both lists; entries within one list are alternatives. Omitting
 either selector, or using `["*"]`, selects all tools at that level. Lists must
 be nonempty and unique; `*` must stand alone. The rule applies to structured

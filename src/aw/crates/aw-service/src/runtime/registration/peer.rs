@@ -9,6 +9,20 @@ impl Runtime {
         operation: &Operation,
         peer: Option<&Process>,
     ) -> Result<()> {
+        if let Operation::ApprovalNext { instance_id, .. }
+        | Operation::ApprovalReply { instance_id, .. } = operation
+        {
+            let owners = self.owners.lock().map_err(|_| rejected("state_poisoned"))?;
+            let owner = owners
+                .get(instance_id)
+                .filter(|o| {
+                    o.parent.is_none() && !o.cancelled.load(std::sync::atomic::Ordering::Acquire)
+                })
+                .ok_or_else(|| rejected("approval_owner_required"))?;
+            return owner
+                .process
+                .presenter(peer.ok_or_else(|| rejected("registration_peer_mismatch"))?);
+        }
         let id = match operation {
             Operation::OpenScope { parent_id, .. } => parent_id,
             Operation::OwnInstance { instance_id, .. }
@@ -29,6 +43,7 @@ impl Runtime {
             | Operation::ObserveHookEvent { instance_id, .. }
             | Operation::Unbind { instance_id }
             | Operation::ReleaseInstance { instance_id }
+            | Operation::ApprovalPoll { instance_id, .. }
             | Operation::SdkCallback { instance_id, .. }
             | Operation::OpenEvent { instance_id, .. }
             | Operation::OpenHookEvent { instance_id, .. }
@@ -37,7 +52,10 @@ impl Runtime {
             | Operation::InvokeStep { instance_id, .. }
             | Operation::CloseEvent { instance_id, .. }
             | Operation::FreezeContext { instance_id, .. } => instance_id,
-            Operation::SdkControl { .. }
+            Operation::ApprovalNext { .. }
+            | Operation::ApprovalReply { .. }
+            | Operation::SessionHook { .. }
+            | Operation::SdkControl { .. }
             | Operation::Registration { .. }
             | Operation::Status
             | Operation::RecentExecutions
@@ -47,6 +65,16 @@ impl Runtime {
             | Operation::Stop => return Ok(()),
         };
         let owners = self.owners.lock().map_err(|_| rejected("state_poisoned"))?;
+        if matches!(operation, Operation::ApprovalPoll { .. }) {
+            let owner = owners
+                .get(id)
+                .ok_or_else(|| rejected("approval_owner_required"))?;
+            if !owner.independent {
+                return owner
+                    .process
+                    .caller(peer.ok_or_else(|| rejected("registration_peer_mismatch"))?);
+            }
+        }
         let Some(owner) = owners.get(id).filter(|owner| owner.independent) else {
             return Ok(());
         };

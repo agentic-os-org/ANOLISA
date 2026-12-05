@@ -14,6 +14,10 @@ mod plan;
 pub mod selection;
 mod translate;
 
+use std::collections::{BTreeMap, BTreeSet};
+
+use asc_policy_types::target::TranslationRejection;
+
 pub use plan::{
     ACTPLANE_POLICY_MEDIA_TYPE, AGENTSIGHT_BINDING_PLAN_FORMAT,
     AGENTSIGHT_BINDING_PLAN_SCHEMA_VERSION, AgentSightBindingPlan, AgentSightPolicyPlan,
@@ -27,6 +31,39 @@ pub use translate::AgentSightTranslator;
 /// Returns the binding translator's rejection when the view cannot be lowered to file protection.
 pub fn validate_file_protection(
     files: &cedar_policy::pst::PolicySet,
-) -> Result<(), asc_policy_types::target::TranslationRejection> {
+) -> Result<(), TranslationRejection> {
     asc_policy_cedar::file_protection::translate_pst(files, translate::cedar_target).map(|_| ())
+}
+
+/// Returns the operations contributed by each source statement to the complete file plan.
+/// Statements that yield no target have an empty set.
+///
+/// # Errors
+/// Returns the binding translator's rejection if any target prevents admission.
+pub fn file_protection_coverage(
+    files: &cedar_policy::pst::PolicySet,
+) -> Result<BTreeMap<String, BTreeSet<&'static str>>, TranslationRejection> {
+    let mut coverage = BTreeMap::new();
+    asc_policy_cedar::file_protection::translate_with_targets(
+        files,
+        translate::cedar_target,
+        0,
+        |id, _, target| {
+            let ops = target.protections;
+            let names: &mut BTreeSet<_> = coverage.entry(id.to_string()).or_default();
+            for (name, enabled) in [
+                ("read", ops.read),
+                ("write", ops.ordinary_write),
+                ("delete", ops.delete),
+            ] {
+                if enabled {
+                    names.insert(name);
+                }
+            }
+        },
+    )?;
+    for id in files.policies.keys() {
+        coverage.entry(id.to_string()).or_default();
+    }
+    Ok(coverage)
 }

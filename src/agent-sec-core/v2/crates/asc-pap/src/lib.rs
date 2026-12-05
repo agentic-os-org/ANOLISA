@@ -24,11 +24,11 @@ mod model;
 mod repository;
 mod selection;
 mod service;
+use asc_policy_cedar::deployment::StatementTarget;
 pub use asc_policy_types::policy::AutomaticDiagnostic;
 pub use automatic::{ScopePublication, ScopeUpdate, is_automatic_source};
 pub use selection::ConsumerPolicySet;
 
-pub use asc_policy_cedar::schema::{PRINCIPAL_SCHEMA_REVISION, SCHEMA_ID};
 pub use error::{EnqueueError, PapError};
 pub use model::{Page, PolicyRevisionState, ScopeDiscoverySeed};
 pub use repository::{PapRepository, PolicySnapshot, PolicySnapshotKind};
@@ -39,6 +39,28 @@ pub const MAX_ACTIVE_SCOPES: usize = 32;
 /// Maximum serialized size of one Scope assignment, including pinned Policy snapshots.
 pub const MAX_SCOPE_BYTES: usize = 1024 * 1024;
 
+/// Check the complete assignment, including the encoded size of pinned projections.
+///
+/// # Errors
+/// Rejects an invalid or oversized Scope before publication.
+pub fn validate_scope_assignment(
+    scope: &asc_policy_types::scope::PreparedScope,
+) -> Result<(), PapError> {
+    use asc_policy_types::{Validate, ValidationError};
+    scope.validate().map_err(PapError::InvalidScope)?;
+    if serde_json::to_vec(scope)
+        .map_err(|_| PapError::Persistence)?
+        .len()
+        > MAX_SCOPE_BYTES
+    {
+        return Err(PapError::InvalidScope(ValidationError::new(
+            "policyTemplates",
+            "serialized assignment exceeds 1 MiB",
+        )));
+    }
+    Ok(())
+}
+
 /// Validates server-owned rule associations against the entire pinned source.
 /// # Errors
 /// Rejects missing, extraneous or malformed credential associations.
@@ -48,7 +70,7 @@ pub fn validate_policy_snapshot(
     use asc_policy_types::{Validate, authoring::PolicySource};
     policy.validate().map_err(PapError::InvalidPolicy)?;
     let rules = match &policy.template {
-        PolicySource::Cedar(source) => asc_policy_cedar::http::compile(source)?,
+        PolicySource::Cedar(source) => asc_policy_cedar::http::registrations(source)?,
         PolicySource::SecCore(source) if source.uses_credentials() => {
             return Err(PapError::InvalidCedar(
                 "native credential snapshots are unsupported".into(),
@@ -69,6 +91,95 @@ pub fn validate_policy_snapshot(
         ));
     }
     Ok(())
+}
+
+/// Pin the bare statements that an operator can assign to a process Scope.
+///
+/// # Errors
+/// Rejects sources without a manual process assignment or invalid Cedar.
+pub fn manual_snapshot(
+    mut policy: asc_policy_types::policy::PreparedPolicy,
+) -> Result<asc_policy_types::policy::PreparedPolicy, PapError> {
+    use asc_policy_types::authoring::PolicySource;
+    let PolicySource::Cedar(source) = &mut policy.template else {
+        return Ok(policy);
+    };
+    let statements = asc_policy_cedar::deployment::statements(source)?;
+    let manual = manual_rules(&statements);
+    if manual.is_empty() {
+        return Err(PapError::InvalidScope(
+            asc_policy_types::ValidationError::new(
+                "policyTemplates",
+                format!(
+                    "policy {} revision {} has no bare file or HTTP statement for manual assignment",
+                    policy.policy_id,
+                    policy.revision.get()
+                ),
+            ),
+        ));
+    }
+    if statements.iter().all(StatementTarget::manual_assignment) {
+        return Ok(policy);
+    }
+    policy.credential_bindings.retain(|binding| {
+        manual
+            .iter()
+            .any(|rule| rule.credential_rule.as_ref() == Some(&binding.rule_id))
+    });
+    source.text = manual_text(&manual);
+    validate_policy_snapshot(&policy)?;
+    Ok(policy)
+}
+
+fn manual_rules(statements: &[StatementTarget]) -> Vec<&StatementTarget> {
+    let mut manual: Vec<_> = statements
+        .iter()
+        .filter(|rule| rule.manual_assignment())
+        .collect();
+    if !manual.is_empty() {
+        // Include potentially applicable restrictions on a sibling manual credential grant.
+        manual.extend(statements.iter().filter(|rule| {
+            !rule.manual_assignment()
+                && rule.credential_rule.is_none()
+                && rule.may_match(&["network.send"], "SecCore::HttpEndpoint")
+        }));
+        manual.sort_by_key(|rule| (rule.id.len(), &rule.id));
+    }
+    manual
+}
+
+fn manual_text(rules: &[&StatementTarget]) -> String {
+    rules
+        .iter()
+        .map(|rule| {
+            // Pin implicit credential IDs before filtering changes their position.
+            if rule.credential_rule.is_some() && rule.policy().annotation("id").is_none() {
+                format!("@id(\"{}\")\n{}", rule.id, rule.cedar())
+            } else {
+                rule.cedar()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Resolve an ordinal in a compact manual snapshot against the exact authored revision.
+/// An archive from a schema upgrade can differ from this projection and has no index mapping.
+#[must_use]
+pub fn manual_source_index(
+    authored: &asc_policy_types::cedar::CedarPolicySource,
+    pinned: &asc_policy_types::cedar::CedarPolicySource,
+    index: usize,
+) -> Option<usize> {
+    if authored.schema != pinned.schema || authored.text == pinned.text {
+        return None;
+    }
+    let statements = asc_policy_cedar::deployment::statements(authored).ok()?;
+    let rules = manual_rules(&statements);
+    if manual_text(&rules) != pinned.text {
+        return None;
+    }
+    rules.get(index)?.id.strip_prefix("policy")?.parse().ok()
 }
 
 /// Post-commit Binding wake-up; notifications contain no command or spec.
@@ -99,7 +210,8 @@ pub trait CredentialRegistration: Send + Sync {
 /// Operations must be idempotent across retries and restart. Release is called only
 /// after discovery termination and all Binding cleanup have been durably confirmed.
 pub trait ScopeExecution: Send + Sync {
-    /// Publish the candidate and compare-and-swap the serving snapshot under the Gateway lock.
+    /// Publish the candidate and compare-and-swap its snapshot under the Gateway lock.
+    /// On rejection, fence any affected route whose saved Policy revisions are obsolete.
     /// # Errors
     /// Returns admission, publication, or source revision errors.
     fn publish_automatic(

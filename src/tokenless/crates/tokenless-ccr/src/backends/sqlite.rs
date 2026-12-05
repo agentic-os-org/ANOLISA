@@ -320,7 +320,7 @@ impl SqliteStore {
             }
             Err(e) => return Err(StashError::from(e)),
         };
-        tx.execute(
+        let written = tx.execute(
             "INSERT INTO stash (hash, payload, expires_at, generation)
              VALUES (?, ?, ?, ?)
              ON CONFLICT(hash) DO UPDATE SET
@@ -329,6 +329,14 @@ impl SqliteStore {
                  generation = excluded.generation",
             rusqlite::params![key, payload, expires_at, generation],
         )?;
+        // An ignored upsert returns Ok(0). A recovery marker is only safe
+        // after the corresponding payload is stored. Dropping tx rolls back
+        // both generation allocation and any expired-row cleanup.
+        if written != 1 {
+            return Err(StashError::Backend(format!(
+                "stash upsert affected {written} rows, expected 1"
+            )));
+        }
         let evicted = self.enforce_capacity(&tx, now as i64)?;
         tx.commit()?;
         self.maybe_checkpoint_best_effort(&conn, expired + evicted);

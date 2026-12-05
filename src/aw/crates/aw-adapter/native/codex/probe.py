@@ -18,6 +18,8 @@ def probe():
     ready = False
     expected = json.loads(sys.argv[2])
 
+    direct = sys.argv[3] == "true"
+
     def send(frame):
         child.stdin.write(json.dumps(frame).encode() + b"\n")
         child.stdin.flush()
@@ -32,7 +34,7 @@ def probe():
     signal.signal(signal.SIGINT, interrupted)
     selector = selectors.DefaultSelector()
     child = subprocess.Popen(
-        [sys.argv[1], *sys.argv[3:-1]], stdin=subprocess.PIPE,
+        [sys.argv[1], *sys.argv[4:-1]], stdin=subprocess.PIPE,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
     )
     try:
@@ -71,7 +73,7 @@ def probe():
                     line, buffered = buffered.split(b"\n", 1)
                     response = json.loads(line)
                     request = response.get("id")
-                    if request not in (0, 1, 2):
+                    if request not in (0, 1, 2, 3):
                         continue
                     if "error" in response:
                         raise RuntimeError("Codex rejected inventory request")
@@ -80,7 +82,9 @@ def probe():
                         send({"method": "initialized"})
                         send({"id": 1, "method": "hooks/list", "params": {"cwds": [os.getcwd()]}})
                         send({"id": 2, "method": "config/read", "params": {"includeLayers": False, "cwd": os.getcwd()}})
-                if 1 in replies and 2 in replies:
+                        if direct:
+                            send({"id": 3, "method": "experimentalFeature/list", "params": {"limit": 1000}})
+                if 1 in replies and 2 in replies and (not direct or 3 in replies):
                     rows = replies[1]["data"]
                     if not isinstance(rows, list) or len(rows) != 1 or rows[0]["cwd"] != os.getcwd():
                         raise ValueError("Codex inventory cwd mismatch")
@@ -92,10 +96,15 @@ def probe():
                         features = {}
                     if not isinstance(features, dict):
                         raise ValueError("Codex features must be an object")
-                    for name in ("code_mode", "hooks", "codex_hooks"):
+                    for name in ("code_mode", "code_mode_only", "hooks", "codex_hooks"):
                         if name in features and type(features[name]) is not bool:
                             raise ValueError("Codex feature switches must be booleans")
-                    events = {"session.start": "sessionStart", "turn.stop": "stop",
+                    code_mode = features.get("code_mode", False) or features.get("code_mode_only", False)
+                    if direct:
+                        resolved = {row["name"]: row["enabled"] for row in replies[3]["data"]}
+                        code_mode |= (replies[3].get("nextCursor") is not None or
+                                      any(resolved.get(key) is not False for key in ("code_mode", "code_mode_only")))
+                    events = {"session.start": "sessionStart", "session.end": "sessionEnd", "turn.stop": "stop",
                               "input.submit": "userPromptSubmit",
                               "tool.before": "preToolUse", "tool.after": "postToolUse"}
                     hooks = {event: [h for h in rows[0]["hooks"]
@@ -115,7 +124,8 @@ def probe():
                     return {"hooks": hooks, "errors": bool(errors),
                             "other_pre_tool_hooks": other_pre_tool_hooks,
                             "other_post_tool_hooks": other_post_tool_hooks,
-                            "code_mode": features.get("code_mode", False),
+                            "code_mode": code_mode,
+                            "model_catalog_json": replies[2]["config"].get("model_catalog_json"),
                             "enabled": features.get("hooks", features.get("codex_hooks", True))}
         raise TimeoutError("Codex inventory deadline exceeded")
     finally:

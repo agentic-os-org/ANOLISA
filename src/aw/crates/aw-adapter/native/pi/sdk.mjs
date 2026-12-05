@@ -12,7 +12,7 @@ export const piProfile = Object.freeze({
 
 // Managed launch reads the same declaration, so both entry modes admit the
 // same verified releases and extending acceptance needs no code change.
-const { strict_output_releases: releases } = JSON.parse(
+const { strict_output_releases: releases, approval_releases: approvalReleases } = JSON.parse(
   readFileSync(new URL("./capabilities.json", import.meta.url), "utf8"),
 );
 const release = (text) => {
@@ -27,6 +27,12 @@ const minimumRelease = release(releases?.minimum);
 const maximumRelease = release(releases?.maximum);
 if (!minimumRelease || !maximumRelease || compare(minimumRelease, maximumRelease) > 0)
   throw new Error("AW Pi capability declaration has invalid strict-output bounds");
+
+export const piApprovalProfile = Object.freeze({ ...piProfile, version: "worker-approvals/v1" });
+
+export function approvalRelease({ version, coreVersion }) {
+  return version === coreVersion && approvalReleases.includes(version);
+}
 
 /** Strict output needs a matching published SDK/Core pair inside the verified range. */
 export function strictOutputRelease({ version, coreVersion }) {
@@ -44,7 +50,7 @@ export function strictOutputRelease({ version, coreVersion }) {
  * Unsupported effects stay out of the ceiling, so Service admission rejects any
  * policy that needs them instead of the worker silently dropping a Hook.
  */
-export function workerBinding({ worker, inputEnabled, strictOutput }) {
+export function workerBinding({ worker, inputEnabled, strictOutput, interactive }) {
   const events = {
     "session.start": ["observe"],
     "turn.stop": ["observe"],
@@ -58,8 +64,9 @@ export function workerBinding({ worker, inputEnabled, strictOutput }) {
       throw new Error("AW Pi input.submit requires the runWorker factory");
     events["input.submit"] = ["observe", "block"];
   }
+  if (interactive) events["tool.before"].push("ask");
   const capabilities = {
-    ...piProfile,
+    ...(interactive ? piApprovalProfile : piProfile),
     post_permission: true,
     events,
     ...(strictOutput
@@ -78,6 +85,10 @@ export function workerBinding({ worker, inputEnabled, strictOutput }) {
         hooks: routes.hooks,
         replacement_step: routes.events?.["tool.after"]?.replacement_step,
       });
+      // An initial rewrite would change what the native permission callback sees.
+      if (routes.hooks.some(hook => hook.ask) &&
+          (!interactive || routes.hooks.some(hook => hook.replace_input && !hook.post_permission)))
+        return false;
       return routes.hooks.every((hook) => Object.hasOwn(events, hook.event));
     },
   };

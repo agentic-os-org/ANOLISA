@@ -804,7 +804,23 @@ adapter 会通过内置的 `agent-sec` marketplace 把 `agent-sec-core` 注册�
 
 Codex 的 `CODE_SCANNER_MODE` 支持 `observe` 和 `block`，`ask` 被视为未设置。
 prompt scanner 是独立模式，只接受 `observe` 或 `deny`；如需阻断 prompt，请使用
-`PROMPT_SCANNER_MODE=deny`。在启动 Codex 的环境中设置策略：
+`PROMPT_SCANNER_MODE=deny`。
+
+hook 从自身的进程环境读取策略。如果 Codex TUI 连接到已运行的 `codex app-server`，
+TUI 不会将这些变量传给服务端。请在服务端的启动环境中设置变量，修改后重启服务端。
+
+对于 Codex 0.173.0 管理的 daemon，使用启动它时的 `CODEX_HOME`。
+以下示例先查看运行中的 daemon 版本，再重启 daemon 以启用 PII 阻断。
+
+```bash
+codex app-server daemon version
+PII_CHECKER_MODE=block codex app-server daemon restart
+```
+
+如果 `restart` 报错 `app server is running but is not managed by codex app-server daemon`，
+请在原先启动 app-server 的服务或启动工具中设置环境变量，再通过它停止并重新启动该进程。
+
+以下示例适用于 hook 能继承 `codex` 启动环境的情况。
 
 ```bash
 CODE_SCANNER_MODE=block PROMPT_SCANNER_MODE=deny PII_CHECKER_MODE=block codex

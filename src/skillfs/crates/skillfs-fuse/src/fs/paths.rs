@@ -6,6 +6,8 @@
 //! folds in the in-place mount's `/proc/self/fd/{n}` rewrite so every
 //! downstream resolver naturally bypasses the FUSE over-mount.
 
+use skillfs_core::{SharedSkillStore, backing::BackingPath};
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
 use fuser::{FUSE_ROOT_ID, FileType};
@@ -28,6 +30,19 @@ pub(super) enum FlatLiveDirKind {
     SourceRootCandidate,
 }
 
+/// Prefer the mount's physical root (including its in-place fd alias), then
+/// consult the roots registered during multi-source discovery.
+pub(crate) fn source_root_for_path(
+    primary: PathBuf,
+    store: &SharedSkillStore,
+    path: &Path,
+) -> Option<PathBuf> {
+    if path.starts_with(&primary) {
+        return Some(primary);
+    }
+    store.read().source_root_for(path).map(Path::to_owned)
+}
+
 impl SkillFs {
     /// Return the base path for physical file access.
     ///
@@ -41,6 +56,53 @@ impl SkillFs {
         } else {
             self.source.clone()
         }
+    }
+
+    pub(super) fn source_root_for(&self, path: &Path) -> Option<PathBuf> {
+        source_root_for_path(self.source_base(), &self.store, path)
+    }
+
+    /// The selected root remains trusted even when its path uses a configured
+    /// alias. Every component below it is opened without following links.
+    pub(super) fn backing_root(&self, path: &Path) -> std::io::Result<PathBuf> {
+        self.source_root_for(path)
+            .or_else(|| {
+                self.active_resolver
+                    .as_ref()
+                    .map(|r| r.source_root())
+                    .filter(|root| path.starts_with(root))
+                    .map(Path::to_owned)
+            })
+            .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EXDEV))
+    }
+
+    pub(super) fn open_backing_file(
+        &self,
+        path: &Path,
+        flags: i32,
+        mode: u32,
+    ) -> std::io::Result<std::fs::File> {
+        BackingPath::new(&self.backing_root(path)?, path).open(flags, mode)
+    }
+
+    pub(super) fn backing_metadata(&self, path: &Path) -> std::io::Result<std::fs::Metadata> {
+        self.open_backing_file(path, libc::O_PATH, 0)?.metadata()
+    }
+
+    pub(super) fn read_backing_link(&self, path: &Path) -> std::io::Result<PathBuf> {
+        let root = self.backing_root(path)?;
+        let (parent, name) = BackingPath::new(&root, path).open_parent()?;
+        std::fs::read_link(Path::new(&format!("/proc/self/fd/{}", parent.as_raw_fd())).join(name))
+    }
+
+    // Keep the fd alive while DirEntry::path() addresses an entry through its fd alias.
+    pub(super) fn read_backing_dir(
+        &self,
+        path: &Path,
+    ) -> std::io::Result<(std::fs::File, std::fs::ReadDir)> {
+        let dir = self.open_backing_file(path, libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
+        let entries = std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))?;
+        Ok((dir, entries))
     }
 
     /// FUSE inode path prefix for a skill dir.
@@ -449,8 +511,8 @@ impl SkillFs {
     /// lifecycle roots (S3), installer staging roots (I2),
     /// activation-hidden skills (D1.1), and dot-prefixed directories the
     /// store loader skips (they are never managed Skills). Only skill-shaped
-    /// leaves are gated by activation — plain files and category directories
-    /// are passthrough content and stay visible.
+    /// leaves are gated by activation. The directory callbacks separately
+    /// filter entries that are unreachable in the current mount mode.
     pub(super) fn hermes_root_entry_is_hidden(
         &self,
         name: &str,

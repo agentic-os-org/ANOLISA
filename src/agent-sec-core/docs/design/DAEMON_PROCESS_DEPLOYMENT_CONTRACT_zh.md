@@ -243,14 +243,19 @@ security-event 存储使用 system-owned 目录：daemon 只接受 systemd/Daemo
 目录必须由 daemon 有效用户拥有且为 `0700`，主 JSONL/SQLite 文件为 `0600`；SQLite
 WAL/SHM sidecar 受私有目录保护。绑定 UDS 前必须实际打开 JSONL、打开并初始化 SQLite：SQLite
 失败即非零退出；JSONL 失败只输出告警，daemon 仍启动并对该副本保持 best-effort 写入。成功
-启动后单侧瞬时写失败仍保持独立 fail-open，不改变 capability 的业务结果。
+启动后单侧瞬时写失败仍保持独立 fail-open，不改变 capability 的业务结果。JSONL 追加按
+`O_NOFOLLOW | O_NONBLOCK` 打开，并从根目录用目录描述符逐段校验父路径：首次解析时最终
+组件或任一祖先为符号链接即拒绝，无读端 FIFO 在 open 阶段快速失败；解析只要求中间目录
+可搜索（Linux 用 `O_PATH` 描述符），不要求可读。解析成功后缓存已验证目录，之后路径被
+替换不会把追加引向别处；备份枚举在目录不可读时只影响 best-effort 的保留与权限收紧。
 
 Policy 存储独立执行 DPROC-023 路径选择：显式非空 `AGENT_SEC_DATA_DIR` 为固定路径，
 否则候选 A 为 `/var/log/agent-sec/policy-state.db`，B 为
 `/var/lib/agent-sec/policy/policy-state.db`。先检查两处已有状态，再按目录安全性优先选择 A，
 A 的祖先不安全时选择安全的 B。祖先安全且已有叶目录归 daemon 所有时，先将叶目录修复为 `0700`；
 叶目录属主错误或修复失败直接报错。两处都有库，或选址会绕过另一处已有库时拒绝启动并列出路径与原因。
-不能把读取错误视为不存在，也不因数据库损坏、schema、锁或 I/O 错误换库。
+显式路径没有第二候选，但同样在创建主库前检查孤儿 sidecar：主库不存在而 `-wal`/`-shm` 存在时
+拒绝初始化并保留 sidecar。不能把读取错误视为不存在，也不因数据库损坏、schema、锁或 I/O 错误换库。
 预检查不创建文件、不改变祖先权限、不迁移数据；无冲突时才打开或初始化所选库，最终打开再次验证目录。
 `0700` 私有目录及 `0600` 文件要求保持不变，安全事件和可观测路径不随 Policy fallback 改变。
 
@@ -767,21 +772,7 @@ DPROC-022 的 executable fixture 为
 
 ## 13. [TARGET V2][IMPLEMENTED] 通过 Scope 启动 discovery
 
-对象语义见 [生命周期契约](POLICY_SCOPE_BINDING_CONTRACT_zh.md)（SCOPE-CR-002）：Policy
-保留 revision；Scope 无 revision，保存所选版本完整快照；系统自动创建并清理子 Binding。
-删除模板不撤销分配。Policy Administrator、可信 peer、UID/socket 和进程部署边界不变。
-
-```bash
-agent-sec-cli --socket "$SOCKET" scope create --process-name openclaw --policy-id "$POLICY_ID" --policy-revision 1
-agent-sec-cli --socket "$SOCKET" scope create --executable /opt/agent/bin/agent --policy-id "$POLICY_ID" --policy-revision 1
-agent-sec-cli --socket "$SOCKET" scope delete --scope-id "$SCOPE_ID"
-agent-sec-cli --socket "$SOCKET" scope retry --scope-id "$SCOPE_ID"
-```
-
-RPC 支持多策略，CLI 当前创建单策略 assignment。PID 也要求策略引用；cgroup 当前拒绝。
-Scope update、Scope revision 参数及手动 Binding mutation 已移除，应成套升级 CLI/daemon。
-新 Scope 要求 Reconciler readiness；Policy 操作、查询和 Scope 删除仍可受理。删除会关闭
-准入、join worker 并异步清理全部部署；响应 completed 为 true 才表示回收完成。
+daemon 按来源 Policy 派生 Scope、保存已准入的修订，并为匹配进程建立 Binding。用户通过 `policy create/update/delete` 管理下发和撤回，通过 `scope get/list` 与 `binding get/list` 查看部署状态。来源 Policy 删除后，daemon 继续清理所有尚未撤回的后端部署。详见[生命周期契约](POLICY_SCOPE_BINDING_CONTRACT_zh.md)。
 
 单进程 Scope/Binding 快照不构成 daemon 重启恢复证据。procfs/runtime/Adapter 的 scripted
 Client 组合验证自动 Binding 和清理；bootstrap SIGTERM 验证任务停止，CLI/UDS 验证权限与
@@ -969,7 +960,7 @@ Binding worker 前恢复 file Scope 删除屏障并同步执行
 该默认值变更不迁移或清除已有职责。启用管理时，Gateway 恢复仍在 RPC ready 前同步完成；
 此处不实现异步或运行时惰性初始化。
 file Scope 恢复或 PAP 存储扫描失败仍阻止启动。
-管理员排除故障后可用 `scope retry --scope-id <scopeId>` 重新 validate/prepare 并启动 discovery。
+修复可恢复故障后由后台协调器继续下发和清理。
 generation 在每次尝试前持久化且不复用；网关恢复、撤销或首次 enable 失败时停止 unit、
 撤流并删除运行目录，保留 canonical intent。systemd `active` 不代表网关已加载，发布流程等待
 `status/health.json` 的 loadedGeneration 等于当前 generation 后才更新引流。

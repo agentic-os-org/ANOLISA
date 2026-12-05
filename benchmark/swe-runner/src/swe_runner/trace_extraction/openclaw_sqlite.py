@@ -117,6 +117,11 @@ class SessionUsage:
         return self.input_tokens + self.cache_read_tokens
 
     @property
+    def billing_totals(self) -> dict[str, int]:
+        """The three required counters shared by both SQLite event formats."""
+        return {"input": self.input_tokens, "output": self.output_tokens, "cacheRead": self.cache_read_tokens}
+
+    @property
     def aggregate_agrees(self) -> bool | None:
         """Whether the per-turn sum matches the session aggregate event.
 
@@ -125,11 +130,7 @@ class SessionUsage:
         """
         if self.reported is None:
             return None
-        return (
-            self.reported.get("input") == self.input_tokens
-            and self.reported.get("output") == self.output_tokens
-            and self.reported.get("cacheRead") == self.cache_read_tokens
-        )
+        return all(self.reported.get(key) == value for key, value in self.billing_totals.items())
 
     def to_dict(self) -> dict[str, object]:
         """Return the JSON form used in run reports."""
@@ -188,7 +189,9 @@ def _read_turns(connection: sqlite3.Connection) -> tuple[str, list[TurnUsage]]:
     return session_id, turns
 
 
-def _read_aggregate(connection: sqlite3.Connection) -> dict[str, int] | None:
+def _read_aggregate(connection: sqlite3.Connection, expected: dict[str, int]) -> dict[str, int] | None:
+    """Return a conflicting measurement if present, otherwise the first corroborating one."""
+    first = None
     query = f"SELECT event_json FROM {_AGGREGATE_TABLE} ORDER BY rowid"  # noqa: S608
     for (event_json,) in connection.execute(query):
         try:
@@ -203,13 +206,17 @@ def _read_aggregate(connection: sqlite3.Connection) -> dict[str, int] | None:
             continue
         # The aggregate event names the sum "total" while per-turn rows call it
         # "totalTokens"; keep the source spelling so a future rename is visible.
-        return {
+        reported = {
             "input": _billing_int(usage, "input"),
             "output": _billing_int(usage, "output"),
             "cacheRead": _billing_int(usage, "cacheRead"),
             "total": _as_int(usage.get("total")),
         }
-    return None
+        if any(reported[key] != value for key, value in expected.items()):
+            return reported
+        if first is None:
+            first = reported
+    return first
 
 
 def read_store_usage(store_path: Path) -> SessionUsage:
@@ -223,11 +230,11 @@ def read_store_usage(store_path: Path) -> SessionUsage:
     try:
         with sqlite3.connect(uri, uri=True) as connection:
             session_id, turns = _read_turns(connection)
-            reported = _read_aggregate(connection)
+            usage = SessionUsage(store_path=str(store_path), session_id=session_id, turns=turns)
+            usage.reported = _read_aggregate(connection, usage.billing_totals)
     except sqlite3.Error as exc:
         raise SqliteUsageError(f"cannot read OpenClaw agent store {store_path}: {exc}") from exc
 
-    usage = SessionUsage(store_path=str(store_path), session_id=session_id, turns=turns, reported=reported)
     if usage.aggregate_agrees is False:
         # Loud rather than fatal: the numbers are still reportable, but they can
         # no longer be presented as corroborated by two independent readings.
@@ -237,7 +244,7 @@ def read_store_usage(store_path: Path) -> SessionUsage:
             usage.input_tokens,
             usage.output_tokens,
             usage.cache_read_tokens,
-            reported,
+            usage.reported,
         )
     return usage
 

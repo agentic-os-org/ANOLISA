@@ -51,3 +51,24 @@ export function createQoderBridge<
   cwd?: string;
   environment?: Record<string, string>;
 }): Promise<QoderBridge<Q, I>>;
+
+/** Single-use approvals for direct foreground Bash on the pinned SDK/Worker. */
+export function createQoderBashBridge(options: {
+  configFile: string;
+  descriptorFile?: string;
+  target?: string;
+  executable?: string;
+  sdkEntry?: string;
+  cwd?: string;
+  environment?: Record<string, string>;
+  onApprovalRequested: NonNullable<import("@anolisa/aw-sdk").InstanceOptions["onApprovalRequested"]>;
+}): Promise<{
+  query(input: { prompt: string; options: {
+    auth: object; cwd?: string; model?: string; maxTurns?: number; abortController?: AbortController;
+    allowedTools?: string[]; disallowedTools?: string[];
+    permissionRules?: { allow?: string[]; deny?: string[]; ask?: string[] };
+    canUseTool?: (name: string, input: Record<string, unknown>, context: { signal: AbortSignal; toolUseID: string }) =>
+      Promise<{ behavior: "allow"; updatedInput?: Record<string, unknown> } | { behavior: "deny"; message: string }>;
+  } }): Promise<AsyncIterable<unknown> & { close(): Promise<void> }>;
+  close(): Promise<void>;
+}>;

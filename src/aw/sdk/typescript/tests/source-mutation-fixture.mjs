@@ -17,6 +17,7 @@ r = json.load(sys.stdin)
 out = {'api_version': r['api_version'], 'request_id': r['request_id'], 'status': 'ok'}
 if r['method'] == 'describe':
     out['operations'] = [
+        {'name':'approval','events':['tool.before'],'effects':['ask']},
         {'name': 'rewrite', 'events': ['tool.before'], 'effects': ['replace_input']},
         {'name': 'guard', 'events': ['input.submit', 'tool.before'], 'effects': ['observe', 'block']},
         {'name': 'filter', 'events': ['tool.after'], 'effects': ['observe', 'replace_result']},
@@ -26,8 +27,10 @@ elif r['method'] == 'invoke':
     op = r['operation']
     out['input_digest'] = r['input_digest']
     with LOG.open('a', encoding='utf-8') as fh:
-        fh.write(json.dumps({'event': ev['name'], 'op': op, 'tool': ev.get('tool', {}).get('name')}) + '\\n')
-    if op == 'rewrite':
+        fh.write(json.dumps({'event': ev['name'], 'op': op, 'tool': ev.get('tool', {}).get('name'), 'input': ev.get('tool', {}).get('input')}) + '\\n')
+    if op == 'approval':
+        out['effects'] = [{'type':'ask','reason_code':'confirm_tool','text':'Review this call'}]
+    elif op == 'rewrite':
         inp = dict(ev['tool']['input'])
         cmd = inp.get('command')
         if isinstance(cmd, str) and cmd.startswith('raw:'):
@@ -57,7 +60,7 @@ elif r['method'] == 'invoke':
 print(json.dumps(out))
 `;
 
-export async function startAwService(root) {
+export async function startAwService(root, { approvals = false, logicalRewrite = false, observeOnly = false } = {}) {
   const state = path.join(root, "s");
   mkdirSync(state, { mode: 0o700 });
   const provider = path.join(root, "provider.py");
@@ -135,6 +138,19 @@ export async function startAwService(root) {
       },
     },
   };
+  if (approvals) {
+    const before = config.spec.events["tool.before"];
+    before.budget_ms = 800;
+    before.approval_timeout_ms = 5000;
+    before.steps = [{ id:"ask", provider:"p",operation:"approval",effects:["ask"],on_error:"block" },before.steps[0]];
+    if (logicalRewrite) before.steps.reverse();
+    config.spec.events = { "tool.before":before,"permission.request":{enabled:true,match:{tools:["native:sdk:Shell"]},approval_timeout_ms:500,steps:[]} };
+  }
+  if (observeOnly) {
+    config.spec.events = { "tool.before": { enabled: true, steps: [
+      { id: "observe", provider: "p", operation: "guard", effects: ["observe"], on_error: "report" },
+    ] } };
+  }
   const cfgPath = path.join(root, "aw.json");
   writeFileSync(cfgPath, JSON.stringify(config));
   const endpoint = path.join(state, "aw.sock");

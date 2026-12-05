@@ -38,6 +38,7 @@ class NativeDeployment(unittest.IsolatedAsyncioTestCase):
             root = Path(temporary)
             config, descriptor = root / "config.json", root / "descriptor.json"
             document = deepcopy(MULTI_ADAPTER)
+            document["spec"]["events"]["session.start"] = {"enabled": True, "steps": []}
             config.write_text(json.dumps(document))
             config.chmod(0o600)
             result = subprocess.run(
@@ -71,6 +72,7 @@ class NativeDeployment(unittest.IsolatedAsyncioTestCase):
                         executable="/missing/aw",
                         cwd=str(root),
                     )
+                self.assertEqual(plugin.instance.capabilities["events"]["session.start"], ["observe"])
                 self.assertTrue(plugin.input_enabled)
                 self.assertFalse(plugin.registered)
                 self.assertEqual(plugin.instance.target, "app")
@@ -102,7 +104,7 @@ class NativeDeployment(unittest.IsolatedAsyncioTestCase):
                         "events": {
                             key: effects
                             for key, effects in plugin.instance.capabilities["events"].items()
-                            if key != "input.submit"
+                            if key not in ("input.submit", "session.start")
                         },
                     },
                 )

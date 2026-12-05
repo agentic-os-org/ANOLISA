@@ -11,7 +11,8 @@ if request["method"] == "describe":
     reply["operations"] = [
         {"name": name, "events": ["input.submit"], "effects": ["observe", "block"]}
         for name in ["scan_prompt", "scan_user_input"]
-    ] + [{"name": "tool", "events": ["tool.before", "tool.after"], "effects": ["observe", "block"]}]
+    ] + [{"name": "tool", "events": ["tool.before", "tool.after"], "effects": ["observe", "block"]},
+         {"name": "start", "events": ["session.start"], "effects": ["observe"]}]
 elif request["method"] == "invoke":
     event = request["event"]
     with (root / "scans.jsonl").open("a") as out:

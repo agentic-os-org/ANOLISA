@@ -55,6 +55,9 @@
             "claim:matched",
             "adapter",
             "adapter:return",
+            "read",
+            "stage",
+            "stage:matched",
             "prepare",
             "prepare:return",
             "read",
@@ -124,6 +127,9 @@
             "claim:matched",
             "adapter",
             "adapter:return",
+            "read",
+            "stage",
+            "stage:matched",
             "prepare",
             "prepare:return",
             "read",
@@ -193,6 +199,9 @@
             "claim:matched",
             "adapter",
             "adapter:return",
+            "read",
+            "stage",
+            "stage:matched",
             "prepare",
             "prepare:return",
             "read",
@@ -397,6 +406,9 @@
             "claim:matched",
             "adapter",
             "adapter:return",
+            "read",
+            "stage",
+            "stage:matched",
             "prepare",
             "prepare:return",
             "read",
@@ -512,6 +524,9 @@
             "claim:matched",
             "adapter",
             "adapter:return",
+            "read",
+            "stage",
+            "stage:matched",
             "prepare",
             "prepare:return",
             "read",
@@ -627,6 +642,9 @@
             "claim:matched",
             "adapter",
             "adapter:return",
+            "read",
+            "stage",
+            "stage:matched",
             "prepare",
             "prepare:return",
             "read",
@@ -742,6 +760,9 @@
             "claim:matched",
             "adapter",
             "adapter:return",
+            "read",
+            "stage",
+            "stage:matched",
             "prepare",
             "prepare:return",
             "read",
@@ -833,6 +854,9 @@
             "claim:matched",
             "adapter",
             "adapter:return",
+            "read",
+            "stage",
+            "stage:matched",
             "prepare",
             "prepare:return",
             "read",
@@ -995,6 +1019,9 @@
             "claim:matched",
             "adapter",
             "adapter:return",
+            "read",
+            "stage",
+            "stage:matched",
             "prepare",
             "prepare:return",
             "read",
@@ -1069,7 +1096,18 @@
                 "error": {
                   "kind": "RETRYABLE",
                   "code": "RECONCILE_INTERRUPTED"
-                }
+                },
+                "deployments": [
+                  {
+                    "route": "test",
+                    "translate": {
+                      "state": "SUCCEEDED"
+                    },
+                    "deploy": {
+                      "state": "UNKNOWN"
+                    }
+                  }
+                ]
               }
             },
             "deployments": [
@@ -1146,6 +1184,9 @@
             "claim:matched",
             "adapter",
             "adapter:return",
+            "read",
+            "stage",
+            "stage:matched",
             "prepare",
             "prepare:return",
             "read",
@@ -1220,7 +1261,18 @@
                 "error": {
                   "kind": "RETRYABLE",
                   "code": "RECONCILE_INTERRUPTED"
-                }
+                },
+                "deployments": [
+                  {
+                    "route": "test",
+                    "translate": {
+                      "state": "SUCCEEDED"
+                    },
+                    "deploy": {
+                      "state": "UNKNOWN"
+                    }
+                  }
+                ]
               }
             },
             "deployments": [
@@ -1314,6 +1366,9 @@
             "claim:matched",
             "adapter",
             "adapter:return",
+            "read",
+            "stage",
+            "stage:matched",
             "prepare",
             "prepare:return",
             "read",
@@ -1405,6 +1460,9 @@
             "adapter",
             "adapter:return",
             "read",
+            "stage",
+            "stage:matched",
+            "read",
             "finish",
             "finish:matched"
           ]
@@ -1450,6 +1508,9 @@
             "adapter",
             "adapter:return",
             "read",
+            "stage",
+            "stage:matched",
+            "read",
             "finish",
             "finish:matched"
           ]
@@ -1484,6 +1545,9 @@
             "claim:matched",
             "adapter",
             "adapter:return",
+            "read",
+            "stage",
+            "stage:matched",
             "read",
             "finish",
             "finish:matched"
@@ -1522,6 +1586,9 @@
             "claim:matched",
             "adapter",
             "adapter:return",
+            "read",
+            "stage",
+            "stage:matched",
             "read",
             "finish",
             "finish:matched"
@@ -1576,8 +1643,14 @@
             "claim:matched",
             "adapter",
             "adapter:return",
+            "read",
+            "stage",
+            "stage:matched",
             "prepare",
             "prepare:return",
+            "read",
+            "stage",
+            "stage:matched",
             "read",
             "finish",
             "finish:matched"
@@ -1635,8 +1708,14 @@
             "claim:matched",
             "adapter",
             "adapter:return",
+            "read",
+            "stage",
+            "stage:matched",
             "prepare",
             "prepare:return",
+            "read",
+            "stage",
+            "stage:matched",
             "read",
             "finish",
             "finish:matched"
@@ -1700,6 +1779,9 @@
             "claim:matched",
             "adapter",
             "adapter:return",
+            "read",
+            "stage",
+            "stage:matched",
             "prepare",
             "prepare:return",
             "read",
@@ -1776,6 +1858,9 @@
             "claim:matched",
             "adapter",
             "adapter:return",
+            "read",
+            "stage",
+            "stage:matched",
             "prepare",
             "prepare:return",
             "read",
@@ -1846,6 +1931,9 @@
             "claim:matched",
             "adapter",
             "adapter:return",
+            "read",
+            "stage",
+            "stage:matched",
             "prepare",
             "prepare:return",
             "read",
@@ -1905,6 +1993,9 @@
             "claim:matched",
             "adapter",
             "adapter:return",
+            "read",
+            "stage",
+            "stage:matched",
             "prepare",
             "prepare:return",
             "read",
@@ -1978,6 +2069,9 @@
             "claim:matched",
             "adapter",
             "adapter:return",
+            "read",
+            "stage",
+            "stage:matched",
             "prepare",
             "prepare:return",
             "read",
@@ -2309,6 +2403,9 @@
             "claim:matched",
             "adapter",
             "adapter:return",
+            "read",
+            "stage",
+            "stage:matched",
             "prepare",
             "prepare:return",
             "read",
@@ -2386,6 +2483,9 @@
             "claim:matched",
             "adapter",
             "adapter:return",
+            "read",
+            "stage",
+            "stage:matched",
             "prepare",
             "prepare:return",
             "read",
@@ -2466,6 +2566,9 @@
             "claim:matched",
             "adapter",
             "adapter:return",
+            "read",
+            "stage",
+            "stage:matched",
             "prepare",
             "prepare:return",
             "read",
@@ -3117,6 +3220,9 @@
             "claim:matched",
             "adapter",
             "adapter:return",
+            "read",
+            "stage",
+            "stage:matched",
             "prepare",
             "prepare:return",
             "read",
@@ -3186,6 +3292,9 @@
             "claim:matched",
             "adapter",
             "adapter:return",
+            "read",
+            "stage",
+            "stage:matched",
             "prepare",
             "prepare:return",
             "read",
@@ -3255,6 +3364,9 @@
             "claim:matched",
             "adapter",
             "adapter:return",
+            "read",
+            "stage",
+            "stage:matched",
             "prepare",
             "prepare:return",
             "read",
@@ -3360,6 +3472,9 @@
             "claim:matched",
             "adapter",
             "adapter:return",
+            "read",
+            "stage",
+            "stage:matched",
             "prepare",
             "prepare:return",
             "read",
@@ -3430,6 +3545,9 @@
             "claim:matched",
             "adapter",
             "adapter:return",
+            "read",
+            "stage",
+            "stage:matched",
             "prepare",
             "prepare:return",
             "read",
@@ -3500,6 +3618,9 @@
             "claim:matched",
             "adapter",
             "adapter:return",
+            "read",
+            "stage",
+            "stage:matched",
             "prepare",
             "prepare:return",
             "read",
@@ -3570,6 +3691,9 @@
             "claim:matched",
             "adapter",
             "adapter:return",
+            "read",
+            "stage",
+            "stage:matched",
             "prepare",
             "prepare:return",
             "read",
@@ -3620,15 +3744,6 @@
               "output": {
                 "$ref": "adapter.translated"
               }
-            },
-            {
-              "operation": "prepare",
-              "input": {
-                "$ref": "plan.opaque"
-              },
-              "output": {
-                "$ref": "prepare.new-b.ok"
-              }
             }
           ],
           "faults": [],
@@ -3673,8 +3788,6 @@
             "claim:matched",
             "adapter",
             "adapter:return",
-            "prepare",
-            "prepare:return",
             "read",
             "finish",
             "finish:matched"

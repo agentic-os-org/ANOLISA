@@ -739,19 +739,11 @@ def test_report_with_security_reader(monkeypatch: pytest.MonkeyPatch) -> None:
         events=[],
     )
 
-    def _fake_candidate(category, result="succeeded"):
-        c = MagicMock()
-        c.event = MagicMock()
-        c.event.category = category
-        c.event.result = result
-        return c
-
     sec = MagicMock()
-    sec.query_correlation_candidates.return_value = [
-        _fake_candidate("code_scan", "succeeded"),
-        _fake_candidate("code_scan", "failed"),
-        _fake_candidate("prompt_scan", "succeeded"),
-    ]
+    sec.count_by_category_and_result.return_value = {
+        "code_scan": {"failed": 1, "succeeded": 1},
+        "prompt_scan": {"succeeded": 1},
+    }
     sec.close = MagicMock()
 
     monkeypatch.setattr(

@@ -228,7 +228,7 @@ class GateTests(GateFixture):
             (
                 "aw-config",
                 self.root / "crates/aw-config",
-                ["jsonschema", "serde", "serde_json", "serde_yaml_ng", "thiserror"],
+                ["aw-contracts", "jsonschema", "serde", "serde_json", "serde_yaml_ng", "thiserror"],
             ),
             (
                 "aw-provider",
@@ -362,7 +362,7 @@ class GateTests(GateFixture):
             gate.structure(invalid, self.root)
         for package, dependency in (
             (0, "aw-core"), (1, "tokio"), (1, "semver"), (1, "aw-host"), (1, "aw-service"),
-            (1, "aw-exec"), (1, "aw-adapter"), (2, "aw-core"), (2, "aw-contracts"),
+            (1, "aw-exec"), (1, "aw-adapter"), (2, "aw-core"), (2, "aw-adapter"),
             (3, "aw-core"), (4, "aw-core"), (4, "aw-provider"), (4, "aw-config"),
             (5, "aw-contracts"), (5, "aw-service"), (5, "aw-adapter"), (5, "libc"),
             (6, "aw-contracts"), (6, "tokio"), (6, "aw-provider-tokenless"),
@@ -633,7 +633,10 @@ class GateTests(GateFixture):
         shutil.copyfile(AW / "tests/check_canonical.py", script)
         fixtures = self.root / "crates/aw-contracts/tests/fixtures"
         fixtures.mkdir(parents=True)
-        original = json.loads((AW / "crates/aw-contracts/tests/fixtures/canonical-vectors.json").read_text())
+        source = AW / "crates/aw-contracts/tests/fixtures"
+        for name in ("contracts.json", "approval-request.sha256", "approval-presentation.json"):
+            shutil.copyfile(source / name, fixtures / name)
+        original = json.loads((source / "canonical-vectors.json").read_text())
         damaged = json.loads(json.dumps(original))
         damaged[0]["digest"] = "0" * 64
         for vector, valid in ((original, True), ([], False), ({}, False), (damaged, False)):

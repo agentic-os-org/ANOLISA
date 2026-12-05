@@ -1,7 +1,7 @@
 //! Direct SDK callbacks reuse Adapter normalization and the once-only Hook ledger.
 
 use super::Runtime;
-use crate::{rejected, Availability, EventHandle, Result};
+use crate::{rejected, Availability, CallbackWindow, EventHandle, Result};
 use aw_adapter::{NativeContext, NativeExit};
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Instant};
@@ -15,6 +15,34 @@ pub(super) fn validate_availability(
         && aw_config::requirements::requires_service(configuration, target)?
     {
         return Err(rejected("sdk_required_policy_conflict"));
+    }
+    Ok(())
+}
+
+pub(super) fn validate_callback_windows(
+    routes: &aw_core::routes::PreparedRoutes,
+    windows: &std::collections::BTreeMap<String, CallbackWindow>,
+) -> Result<()> {
+    for (event, window) in windows {
+        let mut hooks = routes.hooks().iter().filter(|hook| hook.event() == event);
+        let fits = match window {
+            CallbackWindow::PerHook { max_hook_budget_ms } => {
+                hooks.all(|hook| hook.budget_ms() <= *max_hook_budget_ms)
+            }
+            CallbackWindow::Shared {
+                available_ms,
+                per_hook_overhead_ms,
+            } => hooks
+                .try_fold(*available_ms, |remaining, hook| {
+                    remaining
+                        .checked_sub(hook.budget_ms())?
+                        .checked_sub(*per_hook_overhead_ms)
+                })
+                .is_some(),
+        };
+        if !fits {
+            return Err(rejected("sdk_callback_budget_exceeded"));
+        }
     }
     Ok(())
 }
@@ -58,7 +86,7 @@ impl Runtime {
         deadline: Instant,
         connection: Option<&super::limits::Connection>,
     ) -> Result<Value> {
-        let (adapter_id, context, environment, on_error, replaces_result) = {
+        let (adapter_id, context, environment, on_error, replacement_step, report_observer) = {
             let instances = self
                 .instances
                 .lock()
@@ -92,6 +120,19 @@ impl Runtime {
                 .step_on_error(step)
                 .ok_or_else(|| rejected("sdk_step_unavailable"))?
                 .to_owned();
+            let report_observer = on_error == "report"
+                && (route.approval_timeout_ms().is_some()
+                    || aw_adapter::callback::supports_sdk_observer_report(
+                        &instance.host.capabilities().adapter,
+                        event,
+                    )) && instance.host.steps().iter().any(|s| {
+                s.event == event
+                    && s.step_id == step
+                    && matches!(
+                        &s.execution, aw_core::admission::StepExecution::Provider { effects, .. }
+                        if effects.iter().all(|effect| effect == "observe")
+                    )
+            });
             (
                 instance.host.capabilities().adapter.clone(),
                 NativeContext {
@@ -101,7 +142,8 @@ impl Runtime {
                 },
                 instance.context.environment.clone(),
                 on_error,
-                route.replacement_step().is_some(),
+                route.replacement_step().map(str::to_owned),
+                report_observer,
             )
         };
         let adapter = aw_adapter::select(&adapter_id).map_err(|_| rejected("sdk_adapter"))?;
@@ -112,7 +154,7 @@ impl Runtime {
             &context,
             event,
             input,
-            replaces_result,
+            replacement_step.is_some(),
         )
         .map_err(|_| rejected("sdk_input_invalid"))?;
         if close {
@@ -136,13 +178,20 @@ impl Runtime {
         }
         let mut diagnostics = Vec::new();
         let mut directive = None;
+        let mut replacement_json = None;
         let output = if step == aw_adapter::OBSERVE_STEP {
             self.observe_hook(id, normalized, input, deadline)?;
             adapter.reply(false)
         } else {
-            let handle: EventHandle =
-                serde_json::from_value(self.open_hook(id.into(), normalized, input, deadline)?)
-                    .map_err(|_| rejected("sdk_event_invalid"))?;
+            let has_projection = normalized["tool"].get("result_projection").is_some();
+            let handle: EventHandle = serde_json::from_value(self.open_hook(
+                None,
+                id.into(),
+                normalized,
+                input,
+                deadline,
+            )?)
+            .map_err(|_| rejected("sdk_event_invalid"))?;
             let invoked = self.invoke_event_step(
                 &handle.event_id,
                 id,
@@ -150,6 +199,16 @@ impl Runtime {
                 Some(environment),
                 deadline,
             );
+            if let Ok(pending) = &invoked {
+                if pending.get("approval_pending").is_some() {
+                    return Ok(pending.clone());
+                }
+            }
+            replacement_json = invoked
+                .as_ref()
+                .ok()
+                .and_then(|v| v.get("replacement_json"))
+                .cloned();
             let replayed = invoked
                 .as_ref()
                 .is_ok_and(|value| value["stop_replay"] == true);
@@ -157,6 +216,21 @@ impl Runtime {
                 value["kind"] == "native" && value.get("input_replacement").is_none()
             });
             let result = invoked.and_then(|value| {
+                // The audited observer fault must not skip a later approval or result check.
+                if report_observer
+                    && value["failure_action"] == "report"
+                    && aw_adapter::callback::recoverable_provider_fault(&value)
+                {
+                    diagnostics.extend_from_slice(b"AW observer failed; see the instance audit\n");
+                    return Ok(adapter.reply(false));
+                }
+                let withheld = aw_adapter::callback::unprojected_result(
+                    &adapter_id,
+                    &on_error,
+                    replacement_step.as_deref() == Some(step),
+                    has_projection,
+                    &value,
+                );
                 aw_adapter::callback::response(
                     adapter,
                     event,
@@ -166,7 +240,11 @@ impl Runtime {
                     &native,
                     &mut diagnostics,
                 )
-                .map_err(|_| rejected("sdk_step_failed"))
+                .map(|output| withheld.unwrap_or(output))
+                .map_err(|error| match error {
+                    aw_adapter::Error::ProviderCheckFailed => rejected("sdk_provider_check_failed"),
+                    _ => rejected("sdk_step_failed"),
+                })
             });
             if adapter_id == "sdk" && !native_only {
                 if let Ok(ref out) = result {
@@ -186,12 +264,14 @@ impl Runtime {
             if !replayed
                 && handle.steps.last().map(String::as_str) != Some(step)
                 && (early_stop_after
-                    || (matches!(event, "input.submit" | "tool.before" | "turn.stop")
-                        && aw_adapter::callback::stops_before(
-                            &adapter_id,
-                            result.as_ref().ok(),
-                            &on_error,
-                        )))
+                    || (matches!(
+                        event,
+                        "permission.request" | "input.submit" | "tool.before" | "turn.stop"
+                    ) && aw_adapter::callback::stops_before(
+                        &adapter_id,
+                        result.as_ref().ok(),
+                        &on_error,
+                    )))
             {
                 // Retain the original denial/error if cleanup is uncertain.
                 let _ = self.close_event(&handle.event_id, id, deadline);
@@ -205,6 +285,11 @@ impl Runtime {
         let mut reply = json!({"code":code,"stdout":output.stdout,"stderr":diagnostics});
         if let Some(directive) = directive {
             reply["directive"] = directive;
+        }
+        if reply["directive"]["type"] == "replace_input" || native.get("raw_input_json").is_some() {
+            if let Some(raw) = replacement_json {
+                reply["replacement_json"] = raw;
+            }
         }
         Ok(reply)
     }

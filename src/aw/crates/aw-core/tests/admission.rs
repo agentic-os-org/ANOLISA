@@ -231,10 +231,10 @@ fn adapter_evidence_cannot_expand_the_implemented_surface() {
     let doc = document();
     let providers = providers(&doc);
     for (event, effect) in [
-        ("tool.before", "ask"),
+        ("session.end", "ask"),
         ("tool.after", "replace_input"),
         ("tool.after", "block"),
-        ("permission.request", "observe"),
+        ("permission.request", "replace_input"),
     ] {
         let mut adapter = capabilities("qoder");
         adapter.events.insert(event.into(), vec![effect.into()]);
@@ -290,13 +290,19 @@ fn unsupported_events_effects_and_failure_actions_are_rejected() {
             "permission.request",
             None,
             json!({"enabled": true, "required": false, "steps": []}),
-            "enabled event is not supported",
+            "Adapter evidence lacks an enabled event",
         ),
         (
             "permission.request",
             None,
             json!({"enabled": true, "required": true, "steps": []}),
-            "enabled event is not supported",
+            "Adapter evidence lacks an enabled event",
+        ),
+        (
+            "tool.before",
+            Some("effects"),
+            json!(["ask"]),
+            "requested effect is not supported by the implementation and Adapter",
         ),
         (
             "tool.before",
@@ -510,8 +516,9 @@ fn input_replacement_requires_one_initial_or_terminal_fail_closed_step() {
     caps.events
         .get_mut("tool.before")
         .unwrap()
-        .push("replace_input".into());
+        .extend(["ask".into(), "replace_input".into()]);
     let rewrite = json!({"id":"rewrite","provider":"policy","operation":"rewrite","effects":["replace_input"],"on_error":"block"});
+    let ask = json!({"id":"approve","provider":"policy","operation":"approve","effects":["ask"],"on_error":"block"});
     let scan = doc["spec"]["events"]["tool.before"]["steps"][0].clone();
     let mut report = scan.clone();
     report["on_error"] = json!("report");
@@ -524,6 +531,8 @@ fn input_replacement_requires_one_initial_or_terminal_fail_closed_step() {
     let mut observed = rewrite.clone();
     observed["effects"] = json!(["observe", "replace_input"]);
     for (steps, allowed, handoff) in [
+        (json!([rewrite, ask]), true, None),
+        (json!([ask, rewrite]), true, Some("rewrite")),
         (json!([rewrite, scan]), true, None),
         (json!([observed]), true, None),
         (json!([scan, rewrite]), true, Some("rewrite")),
@@ -542,6 +551,11 @@ fn input_replacement_requires_one_initial_or_terminal_fail_closed_step() {
             let result = preflight(&config, "qoder", &caps);
             let shadow = aw_core::resolver::resolve_shadow_preflight(&config, "qoder", &caps);
             let admitted = allowed && (handoff.is_none() || supported);
+            if allowed && handoff.is_some() && !supported {
+                assert!(
+                    matches!(&result, Err(AdmissionError::Rejected(reason)) if *reason == aw_contracts::hook_plan::HANDOFF_UNSUPPORTED)
+                );
+            }
             assert_eq!(result.is_ok(), admitted);
             assert_eq!(shadow.is_ok(), admitted);
             if let Ok(steps) = result {

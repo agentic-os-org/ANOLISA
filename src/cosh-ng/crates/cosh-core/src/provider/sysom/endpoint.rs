@@ -279,6 +279,7 @@ fn reset_reachability_cache() {
 }
 
 #[cfg(test)]
+library_tests! {
 mod tests {
     use std::net::TcpListener;
 
@@ -646,4 +647,5 @@ mod tests {
         assert_eq!(resolved.scheme, "https");
         assert_eq!(resolved.base_url(), format!("https://{PUBLIC_HOST}"));
     }
+}
 }
