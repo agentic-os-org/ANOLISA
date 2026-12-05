@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import { join } from "path";
 
 // We need to mock the promisified execFile that commands.ts uses internally.
 // The module does: const execFileAsync = promisify(execFile);
@@ -13,8 +14,20 @@ vi.mock("child_process", () => {
   return { execFile: fn };
 });
 
+vi.mock("fs", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("fs")>();
+  return {
+    ...fs,
+    mkdtempSync: vi.fn(fs.mkdtempSync),
+    writeFileSync: vi.fn(fs.writeFileSync),
+    unlinkSync: vi.fn(fs.unlinkSync),
+    rmdirSync: vi.fn(fs.rmdirSync),
+  };
+});
+
 import { execFile } from "child_process";
-import { CommandExecutor } from "../commands.js";
+import { mkdtempSync, rmdirSync, unlinkSync, writeFileSync } from "fs";
+import { CommandExecutor, runCrontab } from "../commands.js";
 
 const promisifiedMock = (execFile as any)[
   Symbol.for("nodejs.util.promisify.custom")
@@ -267,12 +280,12 @@ describe("CommandExecutor", () => {
 // ---------------------------------------------------------------------------
 
 describe("runCrontab", () => {
-  // runCrontab uses execFile directly (not the CommandExecutor class),
-  // but the same child_process mock applies.
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
 
   it("runs crontab -l successfully", async () => {
     promisifiedMock.mockResolvedValue({ stdout: "line1\n", stderr: "" });
-    const { runCrontab } = await import("../commands.js");
     const r = await runCrontab(["-l"]);
     expect(r.exitCode).toBe(0);
     expect(r.stdout).toBe("line1\n");
@@ -284,7 +297,6 @@ describe("runCrontab", () => {
     err.stdout = "";
     err.stderr = "permission denied";
     promisifiedMock.mockRejectedValue(err);
-    const { runCrontab } = await import("../commands.js");
     const r = await runCrontab(["-l"]);
     expect(r.exitCode).toBe(1);
     expect(r.stderr).toContain("permission denied");
@@ -295,14 +307,12 @@ describe("runCrontab", () => {
     err.code = "ENOENT";
     err.stderr = "not found";
     promisifiedMock.mockRejectedValue(err);
-    const { runCrontab } = await import("../commands.js");
     const r = await runCrontab(["-l"]);
     expect(r.exitCode).toBe(1);
   });
 
   it("runs with input via temp file", async () => {
     promisifiedMock.mockResolvedValue({ stdout: "", stderr: "" });
-    const { runCrontab } = await import("../commands.js");
     const r = await runCrontab(["-"], { input: "line1\n" });
     expect(r.exitCode).toBe(0);
   });
@@ -313,8 +323,42 @@ describe("runCrontab", () => {
     err.stdout = "";
     err.stderr = "error";
     promisifiedMock.mockRejectedValue(err);
-    const { runCrontab } = await import("../commands.js");
     const r = await runCrontab(["-"], { input: "line1\n" });
-    expect(r.exitCode).toBe(1);
+    expect(r).toEqual({ exitCode: 1, stdout: "", stderr: "error" });
   });
+
+  it("returns structured error when temp directory creation fails", async () => {
+    vi.mocked(mkdtempSync).mockImplementationOnce(() => {
+      throw Object.assign(new Error("cannot create temp directory"), { code: "EACCES" });
+    });
+    const r = await runCrontab(["-"], { input: "line1\n" });
+    expect(r).toEqual({ exitCode: 1, stdout: "", stderr: "cannot create temp directory" });
+    expect(writeFileSync).not.toHaveBeenCalled();
+    expect(promisifiedMock).not.toHaveBeenCalled();
+    expect(unlinkSync).not.toHaveBeenCalled();
+    expect(rmdirSync).not.toHaveBeenCalled();
+  });
+
+  it.each(["missing file", "partial file"])(
+    "cleans up after a write failure with a %s",
+    async (scenario) => {
+      const dir = "crontab-test-dir";
+      vi.mocked(mkdtempSync).mockReturnValueOnce(dir);
+      vi.mocked(writeFileSync).mockImplementationOnce(() => {
+        throw Object.assign(new Error("cannot write crontab"), { code: "ENOSPC" });
+      });
+      vi.mocked(unlinkSync).mockImplementationOnce(() => {
+        if (scenario === "missing file") {
+          throw Object.assign(new Error("no crontab file"), { code: "ENOENT" });
+        }
+      });
+      vi.mocked(rmdirSync).mockImplementationOnce(() => {});
+
+      const r = await runCrontab(["-"], { input: "line1\n" });
+      expect(r).toEqual({ exitCode: 1, stdout: "", stderr: "cannot write crontab" });
+      expect(promisifiedMock).not.toHaveBeenCalled();
+      expect(unlinkSync).toHaveBeenCalledExactlyOnceWith(join(dir, "crontab"));
+      expect(rmdirSync).toHaveBeenCalledExactlyOnceWith(dir);
+    },
+  );
 });
