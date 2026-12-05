@@ -2907,6 +2907,67 @@ impl AdapterOps for ManagerOps {
         }
     }
 
+    fn create_private_dir(&self, parent: &Path, prefix: &str) -> Result<PathBuf, AdapterError> {
+        validate_ops_path(parent, &self.allowed_roots)?;
+        reject_symlink(parent)?;
+        if prefix.is_empty()
+            || !prefix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        {
+            return Err(AdapterError::Io {
+                path: parent.to_path_buf(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "invalid staging directory prefix",
+                ),
+            });
+        }
+        std::fs::create_dir_all(parent).map_err(|source| AdapterError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+        tempfile::Builder::new()
+            .prefix(prefix)
+            .tempdir_in(parent)
+            .map(tempfile::TempDir::keep)
+            .map_err(|source| AdapterError::Io {
+                path: parent.to_path_buf(),
+                source,
+            })
+    }
+
+    fn rename_dir_noreplace(&self, source: &Path, dest: &Path) -> Result<(), AdapterError> {
+        validate_ops_path(source, &self.allowed_roots)?;
+        validate_ops_path(dest, &self.allowed_roots)?;
+        reject_symlink(source)?;
+        let metadata =
+            std::fs::symlink_metadata(source).map_err(|source_err| AdapterError::Io {
+                path: source.to_path_buf(),
+                source: source_err,
+            })?;
+        if !metadata.file_type().is_dir() {
+            return Err(AdapterError::Io {
+                path: source.to_path_buf(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "exclusive directory rename requires a directory source",
+                ),
+            });
+        }
+        #[cfg(unix)]
+        let result = super::link_transaction::rename(source, dest, false);
+        #[cfg(not(unix))]
+        let result: std::io::Result<()> = Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "exclusive directory renames require Linux or macOS",
+        ));
+        result.map_err(|source_err| AdapterError::Io {
+            path: dest.to_path_buf(),
+            source: source_err,
+        })
+    }
+
     fn write_file(&self, path: &Path, contents: &[u8]) -> Result<(), AdapterError> {
         validate_ops_path(path, &self.allowed_roots)?;
         // Refuse to write through an existing symlink at `path`: following it
@@ -9688,6 +9749,8 @@ dest = "{datadir}/skills"
             driver_payload: DriverPayload::QwenPaw(QwenPawClaim {
                 home_resource: "qwenpaw_home".to_string(),
                 plugin_resource: "qwenpaw_plugin".to_string(),
+                ownership_token: None,
+                never_published: false,
             }),
         };
 
