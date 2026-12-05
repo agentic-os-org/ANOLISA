@@ -488,4 +488,27 @@ assert_eq "the repaired tokenless launcher executes" "$("$PKG/bin/tokenless")" "
 run_postinstall dangling-launchers
 assert_eq "rebuilding repaired launchers is idempotent" "$STATUS" "0"
 
+# =============================================================================
+# 10. A payload that is not a regular file is rejected, not linked
+# =============================================================================
+# Runs after scenario 9 so a launcher from a healthy install is already in
+# place: the rejected payload must not keep a stale launcher pointing at it.
+assert_file "a healthy launcher exists before the payload is broken" "$PKG/bin/tokenless"
+NATIVE="$PKG/node_modules/$PLATFORM_PKG/bin/tokenless"
+mv "$NATIVE" "$NATIVE.saved"
+mkdir -p "$NATIVE"
+run_postinstall non-file-payload
+rmdir "$NATIVE"
+mv "$NATIVE.saved" "$NATIVE"
+assert_eq "postinstall fails when a native payload is a directory" "$STATUS" "1"
+assert_contains "says the payload is not a regular file" "$OUT" \
+  "Binary tokenless is not a regular file in $PLATFORM_PKG"
+assert_contains "names the rejected payload path" "$OUT" "$NATIVE"
+assert_contains "fails the install as incomplete" "$OUT" "missing or unusable: tokenless"
+assert_no_file "leaves no launcher for the rejected payload" "$PKG/bin/tokenless"
+assert_no_file "a rejected payload never installs adapters" "$(adapters_of non-file-payload)"
+run_postinstall non-file-payload-restored
+assert_eq "restoring the payload relinks the launcher" "$STATUS" "0"
+assert_eq "the relinked launcher executes" "$("$PKG/bin/tokenless")" "tokenless"
+
 echo "npm-postinstall test passed"

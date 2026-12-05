@@ -21,7 +21,7 @@
  * runs RTK commands as `tokenless rtk`.
  *
  * Exit codes: on a supported platform, a missing platform package or a
- * missing binary is a hard failure (non-zero exit) so `npm install` fails
+ * missing or non-regular-file binary is a hard failure (non-zero exit) so `npm install` fails
  * loudly instead of leaving broken bin stubs behind. Unsupported platforms
  * are already rejected by the root package's os/cpu constraints.
  */
@@ -43,7 +43,7 @@ import { createRequire } from 'node:module';
 import { platform, arch, homedir } from 'node:os';
 // Separate statement on purpose: the ownership marker and the verified swap
 // below need these, and the import block above is edited by other changes.
-import { renameSync, readFileSync, writeFileSync } from 'node:fs';
+import { renameSync, readFileSync, writeFileSync, statSync } from 'node:fs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -167,6 +167,30 @@ function foreignAdapterOwner(dest, destParent) {
   return null;
 }
 
+/**
+ * Returns why `path` cannot be linked as a native launcher target, or null when
+ * it is a regular file. statSync follows symlinks, so a payload shipped as a
+ * symlink to a regular file is accepted and a dangling one is "not found".
+ * Missing paths, unreadable parent directories and symlink loops all land in
+ * the catch.
+ */
+function nativePayloadProblem(path) {
+  try {
+    return statSync(path).isFile() ? null : 'is not a regular file';
+  } catch {
+    return 'not found';
+  }
+}
+
+function removeLauncher(linkPath) {
+  // Unlink the entry itself: existsSync follows dangling symlinks.
+  try {
+    unlinkSync(linkPath);
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err;
+  }
+}
+
 function main() {
   const key = `${platform()}-${arch()}`;
   const pkgName = PLATFORM_MAP[key];
@@ -221,20 +245,20 @@ function main() {
   const missing = [];
   for (const binary of BINARIES) {
     const nativeBinary = join(pkgDir, 'bin', binary + (platform() === 'win32' ? '.exe' : ''));
-    if (!existsSync(nativeBinary)) {
-      console.error(`anolisa-tokenless: Binary ${binary} not found in ${pkgName}`);
+    const linkPath = join(binDir, binary);
+    const problem = nativePayloadProblem(nativeBinary);
+    if (problem) {
+      // A launcher left by an earlier install would still point at this
+      // payload; remove it so a failed install leaves no broken entry behind.
+      removeLauncher(linkPath);
+      if (platform() === 'win32') removeLauncher(join(binDir, `${binary}.exe`));
+      // "not found" is kept for a missing payload: install logs are grepped for it.
+      console.error(`anolisa-tokenless: Binary ${binary} ${problem} in ${pkgName}: ${nativeBinary}`);
       missing.push(binary);
       continue;
     }
 
-    const linkPath = join(binDir, binary);
-
-    // Unlink the entry itself: existsSync follows dangling symlinks.
-    try {
-      unlinkSync(linkPath);
-    } catch (err) {
-      if (err.code !== 'ENOENT') throw err;
-    }
+    removeLauncher(linkPath);
 
     if (platform() === 'win32') {
       copyFileSync(nativeBinary, join(binDir, `${binary}.exe`));
@@ -253,7 +277,7 @@ process.exit(result.status ?? 1);
 
   if (missing.length > 0) {
     console.error(
-      `anolisa-tokenless: Incomplete platform package ${pkgName} — missing: ${missing.join(', ')}. Failing install.`,
+      `anolisa-tokenless: Incomplete platform package ${pkgName} — missing or unusable: ${missing.join(', ')}. Failing install.`,
     );
     process.exit(1);
   }
