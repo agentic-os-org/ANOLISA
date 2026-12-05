@@ -217,6 +217,10 @@ def config_bytes(paths: dict[str, Path], selected: dict | None = None) -> bytes:
     return setup.json_bytes(aw_document(paths, agents.executable(paths["prefix"], selected)))
 
 
+def legacy_config_bytes(paths: dict[str, Path]) -> bytes:
+    return (json.dumps(aw_document(paths), indent=2) + "\n").encode()
+
+
 def previous_config_matches(paths: dict[str, Path], current: bytes, checksum: str) -> bool:
     """Recognize a receipted template before its Qoder path was changed."""
     if hashlib.sha256(current).hexdigest() != checksum:
@@ -243,11 +247,7 @@ def check_managed_config(
     config = paths["config"]
     current = setup.private_read(config / "aw.json")
     receipt = setup.read_json(config / "managed-config.json")
-    expected = (
-        config_bytes(paths, selected)
-        if receipt is not None
-        else (json.dumps(aw_document(paths), indent=2) + "\n").encode()
-    )
+    expected = config_bytes(paths, selected) if receipt is not None else legacy_config_bytes(paths)
     # Selection, config and receipt are published separately. Explicit recovery
     # may reconcile the verified old template or the exact intended new one.
     if recover and current is not None:
@@ -288,15 +288,21 @@ def configuration_plan(
 ) -> dict[Path, bytes]:
     config = paths["config"]
     selected = agents.read_selection(config)
-    previous = check_managed_config(paths, selected, recover=recover)
+    current = check_managed_config(paths, selected, recover=recover)
     state = setup.read_state(config)
     plan = {}
     receipt = setup.read_json(config / "managed-config.json")
-    if previous is not None and not receipt:
+    previous = None
+    if receipt is None:
+        legacy = legacy_config_bytes(paths)
         backup = setup.private_read(config / "aw.demo2.json")
-        if backup is not None and backup != previous:
+        if backup is not None and backup != legacy:
             raise ValueError("Existing configuration differs (aw.demo2.json).")
-        plan[config / "aw.demo2.json"] = previous
+        if backup is not None or (
+            current == legacy and (not recover or setup.private_read(config / "setup.json") is None)
+        ):
+            previous = legacy
+            plan[config / "aw.demo2.json"] = previous
     old_selection = (
         selected is not None
         and selected["source"] != "downloaded"
@@ -322,13 +328,18 @@ def configuration_plan(
         plan[config / "setup.json"] = setup.json_bytes(state)
     document = config_bytes(paths, selected)
     plan[config / "aw.json"] = document
-    if not receipt or receipt.get("sha256") != hashlib.sha256(document).hexdigest():
+    if receipt is None or receipt.get("sha256") != hashlib.sha256(document).hexdigest():
+        previous_sha256 = (
+            receipt["sha256"]
+            if receipt is not None
+            else (hashlib.sha256(previous).hexdigest() if previous else None)
+        )
         plan[config / "managed-config.json"] = setup.json_bytes(
             {
                 "schema": 1,
                 "template": "demo.3",
                 "sha256": hashlib.sha256(document).hexdigest(),
-                "previous_sha256": hashlib.sha256(previous).hexdigest() if previous else None,
+                "previous_sha256": previous_sha256,
             }
         )
     return plan
