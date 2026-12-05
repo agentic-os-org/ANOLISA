@@ -152,6 +152,10 @@ codex-plugin/
 | `skill_ledger_hook.py` | UserPromptSubmit | (all) | 解析 prompt 中的 $skill-name，验证 skill 文件完整性和签名 |
 | `observability_hook.py` | UserPromptSubmit + PreToolUse + PostToolUse + Stop | (all) | 记录 Turn/Tool 生命周期；不改变 Codex 决策 |
 
+### Skill 完整性校验范围
+
+`skill_ledger_hook.py` 与 Codex CLI 的 Skill 发现规则保持一致，只校验 Codex 会加载的目录：项目根到 `cwd` 各级的 `.agents/skills/`、`$CODEX_HOME/skills/`（默认 `~/.codex/skills/`）、`~/.agents/skills/` 和 `/etc/codex/skills/`。`/usr/share/anolisa/skills/`、`/usr/local/share/anolisa/skills/` 和 `$XDG_DATA_HOME/anolisa/skills/` 等 ANOLISA 数据目录不会由 Codex 加载，因此本 hook 不检查其中的 Skill；这些目录由 skill-ledger 内置发现、daemon 及其它宿主 hook 覆盖。需要在 Codex 侧阻断时，请将 Skill 安装到上述 Codex 目录。
+
 ## 可观测能力
 
 Codex Hook 与 `agent-sec-cli observability` 的映射如下：

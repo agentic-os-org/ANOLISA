@@ -440,6 +440,50 @@ class TestSkillRootsWalkUp:
         assert (codex_home / "skills") in roots
 
 
+class TestAnolisaDatadirScope:
+    """ANOLISA data dirs are not Codex roots, so the hook must not check them."""
+
+    def test_anolisa_system_roots_are_not_codex_roots(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex-home"))
+        roots = skill_ledger_hook._skill_roots(str(tmp_path))
+        assert Path("/usr/share/anolisa/skills") not in roots
+        assert Path("/usr/local/share/anolisa/skills") not in roots
+
+    def test_datadir_skill_is_not_cataloged_or_checked(
+        self, tmp_path, mock_cli, monkeypatch
+    ):
+        xdg_data_home = tmp_path / "xdg"
+        datadir_skill = xdg_data_home / "anolisa" / "skills" / "datadir-skill"
+        datadir_skill.mkdir(parents=True)
+        (datadir_skill / "SKILL.md").write_text(
+            "---\nname: datadir-skill\ndescription: Test\n---\n# Datadir\n"
+        )
+        codex_home = tmp_path / ".codex"
+        monkeypatch.setenv("CODEX_HOME", str(codex_home))
+
+        catalog = skill_ledger_hook._build_skill_catalog(str(tmp_path))
+        assert "datadir-skill" not in catalog
+
+        env = mock_cli(
+            output=_TAMPERED_CHECK,
+            rc=1,
+            extra={
+                "SKILL_LEDGER_MODE": "deny",
+                "CODEX_HOME": str(codex_home),
+                "XDG_DATA_HOME": str(xdg_data_home),
+            },
+        )
+        output = _run_hook(
+            {
+                "hook_event_name": "UserPromptSubmit",
+                "prompt": "$datadir-skill do something",
+                "cwd": str(tmp_path),
+            },
+            env_override=env,
+        )
+        assert output == {}
+
+
 # ---------------------------------------------------------------------------
 # Frontmatter name parsing tests
 # ---------------------------------------------------------------------------
