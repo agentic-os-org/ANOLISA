@@ -65,7 +65,7 @@ export class Controller {
       )
     ).result;
   }
-  async cycle() {
+  async poll() {
     const instance = this.instance,
       o = instance.options;
     const discovery = await rpc(
@@ -99,13 +99,29 @@ export class Controller {
         },
       };
     }
-    const snapshot = await this.call({
+    return this.call({
       action: "poll",
       key: instance.controlKey,
       target: o.target,
       availability: o.availability,
       handle: instance.connection?.handle ?? null,
     });
+  }
+  async cycle() {
+    const instance = this.instance;
+    let snapshot;
+    try {
+      snapshot = await this.poll();
+      this.pollFailed = false;
+    } catch (error) {
+      if (error.unavailable || error.code === "stale_service" || error.code === "sdk_control_unsupported")
+        throw error;
+      // A failed discovery poll says nothing about installed Task policy.
+      // Keep the existing reconnect intent and retry on the next control tick.
+      if (!this.pollFailed) process.stderr.write("AW attachment control poll failed\n");
+      this.pollFailed = true;
+      return;
+    }
     instance.applicationId = snapshot.application_id;
     const request = snapshot.request;
     if (this.stopped) return;

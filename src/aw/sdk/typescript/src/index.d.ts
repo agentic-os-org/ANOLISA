@@ -103,6 +103,7 @@ export class Instance {
     environment?: Record<string, string>;
     deferAcknowledgement?: boolean;
   }): Promise<Task>;
+  closeAttached(): Promise<void>;
   close(): Promise<void>;
 }
 export class Task {
@@ -194,9 +195,14 @@ export class Admission {
         events: Record<string, never>;
         hooks: Pick<Hook, "event" | "budget_ms">[];
       };
+  /** Current Task is acknowledged, live and belongs to the active registration. */
+  readonly attached: boolean;
+  /** Returns no routes on attachment failure. Callers must guard unknown policy locally. */
+  prepareAttached(signal?: AbortSignal): Promise<Routes | undefined>;
   prepare(signal?: AbortSignal): Promise<void>;
   emit: Task["emit"];
   invoke: Task["invoke"];
   cancel(): void;
+  closeAttached(): Promise<void>;
   close(): Promise<void>;
 }

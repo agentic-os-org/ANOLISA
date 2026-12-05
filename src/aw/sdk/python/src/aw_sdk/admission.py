@@ -56,6 +56,18 @@ class Admission:
             self.preparing = asyncio.create_task(self._open())
         await asyncio.shield(self.preparing)
 
+    async def prepare_attached(self) -> None:
+        """Allow one startup window, then leave recovery to the instance controller."""
+        if self.preparing is None and not self.instance.wait_for_attach and self.instance.state != "ready":
+            self.cancel()
+            raise AwError("attachment_pending")
+        try:
+            await self.prepare()
+        except TimeoutError:
+            self.instance.wait_for_attach = False
+            raise
+        self.instance.wait_for_attach = False
+
     async def _open(self) -> None:
         required = self.instance.availability == "required"
         if required or "input.submit" in self.events:
@@ -89,14 +101,17 @@ class Admission:
         if self.preparing and not self.preparing.done():
             self.preparing.cancel()
 
-    async def close(self) -> None:
+    async def close(self, *, attachment: bool = False) -> None:
         if self.closing is None:
-            self.closing = asyncio.create_task(self._close())
+            self.closing = asyncio.create_task(self._close(attachment))
         await asyncio.shield(self.closing)
 
-    async def _close(self) -> None:
+    async def _close(self, attachment: bool) -> None:
         self.cancel()
         if self.preparing:
             await asyncio.gather(self.preparing, return_exceptions=True)
         if self.task:
-            await self.task.close()
+            if attachment:
+                await self.task.close_attachment()
+            else:
+                await self.task.close()

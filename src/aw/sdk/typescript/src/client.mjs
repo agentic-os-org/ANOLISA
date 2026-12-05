@@ -192,6 +192,7 @@ export class Instance {
       this.startPresenter();
       this.pending = undefined;
       this.state = "ready";
+      this.attachmentUnavailable = false;
       this.lastError = undefined;
       return true;
     } catch (error) {
@@ -292,6 +293,7 @@ export class Instance {
     if (this.connection === connection) {
       this.presenter?.abort();
       this.state = "unavailable";
+      this.attachmentUnavailable = true;
       this.retired = connection;
       this.connection = undefined;
     }
@@ -325,12 +327,17 @@ export class Instance {
       throw error;
     }
   }
+  /** Report attachment shutdown faults without replacing the native outcome. */
+  async closeAttached() {
+    try { await this.close(); }
+    catch { process.stderr.write("AW attached instance release failed\n"); }
+  }
   async close() {
     this.closed = true;
     await this.stop();
     await this.controller?.stop();
     if (this.connecting) await this.connecting.catch(() => {});
-    await Promise.all([...this.tasks].map((task) => task.close()));
+    const releases = await Promise.allSettled([...this.tasks].map((task) => task.close()));
     const connection =
       this.connection ??
       this.retired ??
@@ -355,6 +362,8 @@ export class Instance {
         if (!error.unavailable) throw error;
       }
     }
+    const failed = releases.find(result => result.status === "rejected");
+    if (failed) throw failed.reason;
   }
 }
 
@@ -397,9 +406,9 @@ export class Task {
       return this.fallback ? null : response.result;
     } catch (error) {
       if (signal?.aborted) throw signal.reason;
-      if (error.unavailable) {
+      if (error.unavailable || error.code === "stale_service") {
         this.instance.lost(this.connection, error);
-        if (this.fallback) return null;
+        if (this.fallback && error.unavailable) return null;
       }
       throw error;
     }
@@ -419,11 +428,12 @@ export class Task {
     this.binding = binding;
     // Native factories may need the snapshot before they can install callbacks.
     this.acknowledgementDeferred = deferAcknowledgement;
-    this.routes =
-      (await this.call({
-        method: "scope_policy",
-        instance_id: binding.instance_id,
-      })) ?? this.routes;
+    const routes = await this.call({
+      method: "scope_policy",
+      instance_id: binding.instance_id,
+    });
+    if (!routes && !this.fallback) throw new AwError("scope_policy_unavailable");
+    if (routes) this.routes = routes;
     // Updates can change routes between tasks. Confirm the current snapshot.
     if (!this.fallback) {
       if ((await this.instance.options.install(this.routes)) !== true)
@@ -462,8 +472,10 @@ export class Task {
     try {
       await this.closeEvent(hook, payload);
     } catch (error) {
-      // Preserve the original failure/cancellation and stop new task admission.
-      this.instance.lastError = error;
+      // Normalization rejected this payload before the Service could open an event.
+      if (error instanceof AwError && error.code === "sdk_input_invalid") return;
+      // Uncertain cleanup affects only the Task that owns the event.
+      this.connectionError = error;
     }
   }
   /** Drain an interrupted event independently of the caller's aborted signal. */
@@ -515,7 +527,10 @@ export class Task {
       if (result?.decision === "block") return { ...neutral(), code: 2, reasonCode: result.reason_code };
       throw new AwError("approval_closed");
     }
-    if (!result) return { ...neutral(), directive: undefined };
+    if (!result) {
+      if (this.fallback) return { ...neutral(), directive: undefined };
+      throw new AwError("invalid_callback_response");
+    }
     const bytes = (value) =>
       Array.isArray(value) &&
       value.length <= 1024 * 1024 &&
@@ -642,6 +657,7 @@ export class Task {
     }
   }
   async release() {
+    let failure;
     if (this.binding && !this.connection.released) {
       try {
         await rpc(
@@ -658,12 +674,23 @@ export class Task {
         const expired =
           this.acknowledgementDeferred && error.code === "unknown_instance";
         const lost =
-          (this.fallback || this.connectionError) &&
+          this.connection !== this.instance.connection &&
           (error.unavailable || error.code === "stale_service");
-        if (!expired && !lost) throw error;
+        if (!expired && !lost) {
+          failure = error;
+          this.connection.releaseError = error;
+          if (error.unavailable || error.code === "stale_service")
+            this.instance.lost(this.connection, error);
+        }
       }
     }
     this.closed = true;
     this.instance.tasks.delete(this);
+    // The registration still owns uncertain children. Release that root
+    // through reconnect once its independent Tasks have finished.
+    if (this.connection?.releaseError &&
+        ![...this.instance.tasks].some(task => task.connection === this.connection))
+      this.instance.lost(this.connection, this.connection.releaseError);
+    if (failure) throw failure;
   }
 }
