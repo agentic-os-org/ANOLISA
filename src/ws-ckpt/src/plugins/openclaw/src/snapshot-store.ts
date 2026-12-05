@@ -8,6 +8,24 @@
 
 import type { SnapshotInfo } from "./types.js";
 
+const SUBMILLISECOND_RE = /\.(\d+)(?=(?:[zZ]|[+-]\d{2}:?\d{2})?$)/;
+
+function subMillisecondNanos(timestamp: string): number {
+  const match = SUBMILLISECOND_RE.exec(timestamp.trim());
+  if (!match || match[1].length <= 3) return 0;
+  return Number(match[1].slice(3, 9).padEnd(6, "0"));
+}
+
+function compareCreatedAtDesc(a: string, b: string): number {
+  const aMs = Date.parse(a);
+  const bMs = Date.parse(b);
+  // An invalid timestamp must not prevent valid snapshots from sorting.
+  if (Number.isNaN(aMs)) return Number.isNaN(bMs) ? 0 : 1;
+  if (Number.isNaN(bMs)) return -1;
+  if (aMs !== bMs) return bMs - aMs;
+  return subMillisecondNanos(b) - subMillisecondNanos(a);
+}
+
 /**
  * In-memory snapshot store.
  *
@@ -31,9 +49,7 @@ export class SnapshotStore {
    * Return all cached snapshots, sorted newest-first by createdAt.
    */
   public getAll(): SnapshotInfo[] {
-    return [...this.snapshots].sort(
-      (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
-    );
+    return [...this.snapshots].sort((a, b) => compareCreatedAtDesc(a.createdAt, b.createdAt));
   }
 
   /**
