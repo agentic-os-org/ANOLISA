@@ -143,6 +143,13 @@ user view 中两个 scope 都有同名组件时，user record 为 active，syste
 cosh-ng 下。`action=install` 表示生命周期操作，
 并不代表已检查 native 依赖；请通过 RPM install dry-run 检查这些包能否共存。
 
+### env
+
+`anolisa env` 显示检测到的主机信息。在 Linux 和 macOS 上，每次外部 `uname`
+和 Linux `ldd` 探测的超时时间为三秒，每个输出流的上限为 64 KiB。探测超时或超出上限时，
+kernel 显示为未知，或使用原有的 Linux libc 默认值。一个命令可能执行多次
+检测，因此总耗时可能超过单次探测超时时间。
+
 ### doctor
 
 运行只读的 health、dependency、service、state 与 recovery journal 检查：
