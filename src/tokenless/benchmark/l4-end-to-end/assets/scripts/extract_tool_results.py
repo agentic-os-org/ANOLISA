@@ -58,8 +58,11 @@ class Attribution:
     """Maps session ids and tool call ids to instance ids."""
 
     def __init__(self, known: list[str], profiles: Path | None) -> None:
-        # Longest first, so django__django-1315 can never shadow django__django-13158.
-        self.known = sorted(set(known), key=len, reverse=True)
+        alternatives = "|".join(re.escape(iid) for iid in sorted(set(known)))
+        self.known_session = (
+            re.compile(rf"(?<![\w.-])({alternatives})(?:-[0-9a-f]{{8}})?(?![\w.-])")
+            if alternatives else None
+        )
         self.by_call: dict[str, str] = {}
         if profiles and profiles.is_dir():
             for profile in sorted(path for path in profiles.iterdir() if path.is_dir()):
@@ -67,16 +70,16 @@ class Attribution:
                 for store in sorted(profile.rglob("*")):
                     for text in strings_in(store):
                         for call in CALL_ID.findall(text):
-                            self.by_call.setdefault(call, instance)
+                            owner = self.by_call.setdefault(call, instance)
+                            if owner != instance:
+                                self.by_call[call] = "unknown"
 
     def instance_of(self, *values) -> str:
         for value in values:
             if not isinstance(value, str):
                 continue
-            for known in self.known:
-                if known in value:
-                    return known
-            if not self.known and (match := INSTANCE.search(value)):
+            pattern = self.known_session or INSTANCE
+            if match := pattern.search(value):
                 return match.group(1)
         return "unknown"
 
