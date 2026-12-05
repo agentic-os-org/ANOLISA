@@ -13,10 +13,14 @@ use crate::store::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
+    io::Read,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
 
+/// Version 2 added the workspace nonce; version 1 journals stay readable so
+/// an interrupted transaction from an older binary can still be recovered.
+pub(super) const SCHEMA_VERSION: u32 = 2;
 pub(super) const MAX_JOURNAL_BYTES: u64 = 96 * 1024 * 1024;
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -47,6 +51,10 @@ pub(super) struct Journal {
     pub prefix_created: bool,
     pub prefix_identity: Option<Identity>,
     pub workspace_identity: Option<Identity>,
+    /// SHA-256 of the nonce encoded in the workspace marker name; recovery
+    /// reclaims the workspace only when that name carries this nonce.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_nonce: Option<String>,
     pub lock_created: bool,
     pub lock_identity: Option<Identity>,
     pub directories: BTreeMap<String, Identity>,
@@ -84,14 +92,16 @@ impl Journal {
             !fs::exists(&next)?,
             "unfinished journal replacement needs recovery",
         )?;
-        let (file, _) = fs::write_bytes(&self.directory(), &bytes, 0o600)?;
-        fs::publish(&file, &next)?;
+        let staged = fs::write_bytes(&self.directory(), &self.transaction_id, &bytes, 0o600)?;
+        #[cfg(test)]
+        checkpoint("journal-staged-unpublished");
+        fs::publish(staged, &next)?;
         fs::replace(&next, &self.path())
     }
 
     pub fn validate(&self, paths: &DatabasePaths, directory: &Path) -> Result<()> {
         require(
-            self.schema_version == 1
+            matches!(self.schema_version, 1 | 2)
                 && self.database_root == paths.root
                 && self.package_manager == paths.manager()
                 && self.directory() == directory,
@@ -228,6 +238,83 @@ pub(super) fn read(paths: &DatabasePaths, directory: &Path) -> Result<Journal> {
         fs::replace(&next, &journal.path())?;
     }
     Ok(journal)
+}
+
+/// Read the journal a crash left under its staging name. The staged bytes are
+/// the journal itself, so a file that decodes and validates as this
+/// transaction's journal is evidence the transaction owns that entry; anything
+/// else is left for the caller to report.
+fn staged_journal(
+    paths: &DatabasePaths,
+    directory: &Path,
+    held: &std::fs::File,
+    name: &std::ffi::OsStr,
+) -> Result<Option<Journal>> {
+    let mut file = match fs::opened(held, name, libc::O_RDONLY, 0) {
+        Ok(file) => file,
+        Err(_) => return Ok(None),
+    };
+    if !file.metadata()?.is_file() {
+        // A directory or device under a staging name is not a journal; leaving it
+        // for the conflict report keeps one bad entry from failing the whole pass.
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take(MAX_JOURNAL_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_JOURNAL_BYTES {
+        return Ok(None);
+    }
+    let Ok(journal) = database::decode::<Journal>(&bytes) else {
+        return Ok(None);
+    };
+    if journal.validate(paths, directory).is_err() {
+        return Ok(None);
+    }
+    Ok(Some(journal))
+}
+
+/// Publish a staged journal left by a crash so the normal reader picks it up.
+/// Only a file whose content validates as this transaction's journal is moved
+/// into place; any other staging entry stays and is reported by recovery.
+pub(super) fn adopt_staged(
+    paths: &DatabasePaths,
+    directory: &Path,
+    held: &std::fs::File,
+    owner: &str,
+) -> Result<bool> {
+    let next = directory.join("journal.next");
+    for entry in fs::entries_in(held, directory)? {
+        let Some(name) = entry.file_name() else {
+            continue;
+        };
+        if !fs::staging_name(name, owner) || staged_journal(paths, directory, held, name)?.is_none()
+        {
+            continue;
+        }
+        let from = fs::cstring(name)?;
+        if fs::exists(&next)? {
+            // Publication links `journal.next` before the staging name is retired.
+            // When a crash kept both, the staging name is redundant only while it
+            // still resolves to the same file as `journal.next`; a distinct
+            // occupant stays in place and is reported by recovery.
+            let published = fs::cstring(std::ffi::OsStr::new("journal.next"))?;
+            let (Some(published), Some(staged)) = (
+                fs::identity_at(held, &published)?,
+                fs::identity_at(held, &from)?,
+            ) else {
+                return Ok(false);
+            };
+            if published != staged {
+                return Ok(false);
+            }
+            return fs::remove_verified(held, directory, &from, staged);
+        }
+        let to = fs::cstring(std::ffi::OsStr::new("journal.next"))?;
+        return fs::rename_noreplace(held, &from, &to, directory);
+    }
+    Ok(false)
 }
 
 pub(super) fn current_database(paths: &DatabasePaths) -> Result<Option<Vec<u8>>> {

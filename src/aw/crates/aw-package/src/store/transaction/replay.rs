@@ -41,7 +41,7 @@ pub(super) fn recover(
     let mut report = RecoveryReport::default();
     for directory in entries {
         journal::check_cancel(cancel)?;
-        match classify(&directory)? {
+        match classify(paths, &directory)? {
             PendingDirectory::Retired => continue,
             PendingDirectory::Conflict => {
                 report.conflicts.push(directory);
@@ -121,17 +121,27 @@ enum PendingDirectory {
     Journal,
 }
 
-fn classify(directory: &Path) -> Result<PendingDirectory> {
+fn classify(paths: &DatabasePaths, directory: &Path) -> Result<PendingDirectory> {
     if !directory.file_name().is_some_and(journal::generated_id) || fs::owned(directory).is_err() {
         return Ok(PendingDirectory::Conflict);
     }
-    let identity = fs::directory_identity(directory)?;
+    let held = fs::directory(directory)?;
+    let identity = fs::identity_of(&held)?;
     if identity.mode != 0o700 {
         return Ok(PendingDirectory::Conflict);
     }
-    let entries = fs::entries(directory)?;
+    let Some(owner) = directory.file_name().and_then(|name| name.to_str()) else {
+        return Ok(PendingDirectory::Conflict);
+    };
+    let mut entries = fs::entries_in(&held, directory)?;
+    if !entries.is_empty() && journal::adopt_staged(paths, directory, &held, owner)? {
+        // The crash interrupted a journal write. Its staged bytes are the journal
+        // itself and validated as this transaction's, so they are evidence the
+        // entry is ours: publish it and let the normal reader take over.
+        entries = fs::entries_in(&held, directory)?;
+    }
     if entries.is_empty() {
-        // SIGKILL may interrupt mkdir→first journal or final unlink→rmdir. Empty reserved
+        // SIGKILL may interrupt mkdir->first journal or final unlink->rmdir. Empty reserved
         // directories contain no evidence to replay; retire only the observed empty inode.
         return Ok(if fs::rmdir(directory, Some(&identity))? {
             PendingDirectory::Retired
@@ -252,14 +262,55 @@ pub(super) fn finish(
     if !conflicts.is_empty() {
         return Ok(conflicts);
     }
+    let stages = recorded_stages(entry);
     let workspace = entry.workspace();
+    // A reusable (dev, ino) cannot prove the workspace survived: a replacement
+    // created at the same path may reuse it. Reclaim only a directory whose
+    // marker name encodes the nonce the journal recorded; anything else, such as
+    // a stray temporary or foreign payload, is a conflict.
     match fs::directory(&workspace) {
-        Ok(_) if !fs::rmdir(&workspace, entry.workspace_identity.as_ref())? => {
-            conflicts.push(workspace)
-        }
-        Ok(_) => {}
         Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(_) => conflicts.push(workspace),
+        Ok(held) => {
+            let claimed = if fs::entries_in(&held, &workspace)?.is_empty() {
+                // An empty directory holds nothing to lose, but when the journal
+                // recorded a different device or inode the path now belongs to a
+                // replacement and is reported instead of removed.
+                let actual = fs::identity_of(&held)?;
+                // The same ownership rule as every other cleanup path: an empty
+                // directory is retired only when the journal recorded this exact
+                // device and inode, and is reported otherwise.
+                match fs::empty_workspace(
+                    (actual.dev, actual.ino),
+                    entry
+                        .workspace_identity
+                        .as_ref()
+                        .map(|identity| (identity.dev, identity.ino)),
+                ) {
+                    fs::Ownership::Ours(_) => fs::rmdir(&workspace, Some(&actual))?,
+                    _ => false,
+                }
+            } else if let Some(recorded) = entry.workspace_nonce.as_deref() {
+                #[cfg(test)]
+                fs::check_workspace();
+                fs::clear_workspace(
+                    &held,
+                    &workspace,
+                    &entry.transaction_id,
+                    recorded,
+                    entry
+                        .workspace_identity
+                        .as_ref()
+                        .map(|identity| (identity.dev, identity.ino)),
+                    &stages,
+                )?
+            } else {
+                false
+            };
+            if !claimed {
+                conflicts.push(workspace);
+            }
+        }
     }
     if !conflicts.is_empty() {
         return Ok(conflicts);
@@ -285,7 +336,9 @@ pub(super) fn finish(
         return Ok(conflicts);
     }
     let directory = entry.directory();
-    let extras = fs::entries(&directory)?
+    let held = fs::directory(&directory)?;
+    fs::remove_staging(&held, &directory, &entry.transaction_id, &stages)?;
+    let extras = fs::entries_in(&held, &directory)?
         .into_iter()
         .filter(|path| path != &entry.path())
         .collect::<Vec<_>>();
@@ -300,6 +353,21 @@ pub(super) fn finish(
         conflicts.push(directory);
     }
     Ok(conflicts)
+}
+
+/// Identities the journal recorded for the staging entries of this
+/// transaction: the only evidence that lets cleanup remove a name.
+fn recorded_stages(entry: &Journal) -> std::collections::BTreeSet<(u64, u64)> {
+    let mut stages = std::collections::BTreeSet::new();
+    for action in &entry.actions {
+        if let Some(after) = &action.after {
+            stages.insert((after.dev, after.ino));
+        }
+    }
+    if let Some(stage) = &entry.database_stage {
+        stages.insert((stage.dev, stage.ino));
+    }
+    stages
 }
 
 fn remove_if_owned(
