@@ -43,6 +43,11 @@ def exercise(aw, codex, output, action):
             events[name] = {"enabled": True, "required": True, "steps": [
                 {"id": "lifecycle", "provider": "policy", "operation": "lifecycle",
                  "effects": ["observe"], "on_error": "report"}]}
+        if action == "detached":
+            del events["input.submit"], events["tool.before"]
+            after = events["tool.after"]
+            after["required"] = False
+            after["steps"][0]["on_error"] = "report"
         config.write_text(json.dumps(policy))
         config.chmod(0o600)
         def cli(*args):
@@ -56,7 +61,7 @@ def exercise(aw, codex, output, action):
         settings.write_text('model="gpt-5.4"\napproval_policy="never"\nsandbox_mode="danger-full-access"\n'
                             '[shell_environment_policy]\ninherit="none"\n[features]\ncode_mode=false\n')
         if not observe_only:
-            mode = "record-id" if action == "report" else "mixed"
+            mode = "record-id" if action in ("report", "detached") else "mixed"
             with settings.open("a") as stream:
                 stream.write(f'[mcp_servers.fixture]\ncommand={json.dumps(sys.executable)}\n'
                              f'args={json.dumps([str(Path(__file__).with_name("codex_mcp.py")), mode])}\n')
@@ -69,8 +74,14 @@ def exercise(aw, codex, output, action):
         rpc = Rpc(worker)
         initialize(rpc)
         assert not (root / "state/aw.sock").exists()
-        rpc.send({"id": 4, "method": "thread/start", "params": {}})
-        assert "error" in rpc.receive(lambda r: r.get("id") == 4)
+        if action == "detached":
+            model.mode = "offline"
+            detached = turn(rpc, 4, "Try the fixture tool")
+            assert "Blocked by AW policy" in str(model.outputs), model.outputs
+            assert not (cwd / "AW_MUST_NOT_EXIST").exists()
+        else:
+            turn(rpc, 4, "Input must be checked")
+            assert not model.requests
         service = None
         socket = root / "state/aw.sock"
 
@@ -87,13 +98,14 @@ def exercise(aw, codex, output, action):
                     service.wait(timeout=5)
 
         cleanup.callback(stop_service)
-        if observe_only:
+        if observe_only or action == "detached":
             service = subprocess.Popen([aw, "service", "serve", "--config", config, "--state-dir", root / "state"],
                                        cwd=cwd, env=env)
             deadline = time.monotonic() + 8
             while not socket.exists():
                 assert service.poll() is None and time.monotonic() < deadline
                 time.sleep(0.02)
+        if observe_only:
             hook_file = home / "hooks.json"
             original_hooks, original_config = hook_file.read_text(), settings.read_text()
             variants = [(settings, original_config.replace(pins["post_tool_use"], "sha256:" + "0" * 64)),
@@ -117,15 +129,45 @@ def exercise(aw, codex, output, action):
                                              cwd=cwd, env=env, capture_output=True, timeout=10, check=False)
                     assert attempt.returncode == 1 and json.loads(attempt.stdout)["result"]["error"]
                     bad.send({"id": 5, "method": "thread/start", "params": {}})
-                    assert "error" in bad.receive(lambda r: r.get("id") == 5)
+                    if "error" not in bad.receive(lambda r: r.get("id") == 5):
+                        # A verified veto may still admit a conversation, never unchecked input.
+                        turn(bad, 6, "Input must be checked")
+                        assert not model.requests
                 finally:
                     stop_child(other)
                     hook_file.write_text(original_hooks)
                     settings.write_text(original_config)
                     catalog.write_text(original_catalog)
-        # A fresh request already waiting on AW becomes admissible on this attach.
-        rpc.send({"id": 6, "method": "thread/start", "params": {"ephemeral": True}})
+        if action == "detached":
+            cli("connect", "--config", config, "--sdk-pid", str(worker.pid))
+            model.mode, model.calls = "replace-gateway", 0
+            rpc.call(8, "turn/start", {"threadId": detached, "input": [{"type": "text", "text": "Try again"}]})
+            done = rpc.receive(lambda row: row.get("method") == "turn/completed")
+            assert done["params"]["turn"]["status"] == "completed"
+            assert "[pii]" in str(model.outputs) and "sample-pii" not in str(model.outputs)
+            # Lose the Service after admission, while the model is choosing a tool.
+            original_reply = model.reply
+
+            def disconnect(request):
+                if service.poll() is None:
+                    stop_service()
+                return original_reply(request)
+
+            model.reply = disconnect
+            model.mode, model.calls = "lost-service", 0
+            turn(rpc, 10, "Use both tools")
+            assert "Blocked by AW policy" in str(model.outputs[0]), model.outputs[0]
+            assert not (cwd / "AW_MUST_NOT_EXIST").exists()
+            assert "AW_MCP_ORIGINAL" in str(model.outputs[1])
+            model.reply = original_reply
+            service = None
+            cli("connect", "--config", config, "--sdk-pid", str(worker.pid))
+            model.mode, model.calls = "replace-gateway", 0
+            turn(rpc, 12, "Check the sample output")
+            assert "[pii]" in str(model.outputs) and "sample-pii" not in str(model.outputs)
+            return
         attach = json.loads(cli("connect", "--config", config, "--sdk-pid", str(worker.pid)))
+        rpc.send({"id": 6, "method": "thread/start", "params": {"ephemeral": True}})
         initial = rpc.receive(lambda frame: frame.get("id") == 6)["result"]["thread"]["id"]
         busy = subprocess.run([aw, "disconnect", "--config", config, "--sdk-instance", attach["application_id"]],
                               cwd=cwd, env=env, capture_output=True, timeout=10, check=False)
@@ -184,12 +226,12 @@ def exercise(aw, codex, output, action):
         recorded = [json.loads(line)["event"]["name"] for line in (output / "events.jsonl").read_text().splitlines()]
         assert set(events).issubset(recorded), recorded
         cli("disconnect", "--config", config, "--sdk-instance", attach["application_id"])
-        rpc.send({"id": 70, "method": "thread/start", "params": {}})
-        assert "error" in rpc.receive(lambda r: r.get("id") == 70)
+        turn(rpc, 70, "Input must be checked")
+        assert len(model.requests) == before
         cli("connect", "--config", config, "--sdk-pid", str(worker.pid))
         stop_service()
-        rpc.send({"id": 80, "method": "thread/start", "params": {}})
-        assert "error" in rpc.receive(lambda r: r.get("id") == 80)
+        turn(rpc, 80, "Input must be checked")
+        assert len(model.requests) == before
         children = {int(pid) for file in Path(f"/proc/{worker.pid}/task").glob("*/children")
                     for pid in file.read_text().split()}
         assert len(children) == 1
@@ -202,7 +244,7 @@ def exercise(aw, codex, output, action):
 
 
 def run_worker(aw, codex, output):
-    for action in ("withhold_result", "report", "observe-withhold"):
+    for action in ("detached", "withhold_result", "report", "observe-withhold"):
         directory = output / action
         directory.mkdir(parents=True, exist_ok=True)
         exercise(aw, codex, directory, action)

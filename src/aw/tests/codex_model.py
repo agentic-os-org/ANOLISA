@@ -47,7 +47,7 @@ class Model:
         command = None
         if self.calls == 0:
             command = "printf AW_NATIVE_OUTPUT; printf AW_NATIVE_ERROR >&2; exit 7"
-            if self.mode in ("deny", "retry", "offline", "native-deny", "native-rewrite", "native-rewrite-required"):
+            if self.mode in ("deny", "retry", "offline", "lost-service", "native-deny", "native-rewrite", "native-rewrite-required"):
                 command = "printf ORIGINAL > AW_MUST_NOT_EXIST"
             if self.mode == "native-rewrite-deny":
                 command = "printf CANDIDATE > AW_MUST_NOT_EXIST"
@@ -70,6 +70,10 @@ class Model:
             item = {"type": "custom_tool_call", "id": "fc_1", "call_id": "call_1",
                     "name": "apply_patch", "input":
                         "*** Begin Patch\n*** Add File: AW_PATCHED\n+created\n*** End Patch"}
+        elif self.mode == "lost-service" and self.calls == 1:
+            self.calls += 1
+            item = {"type": "function_call", "id": "fc_2", "call_id": "call_2",
+                    "namespace": "mcp__fixture", "name": "echo", "arguments": '{"value":"large"}'}
         elif self.mode in ("replace-mcp", "replace-mcp-default", "replace-mcp-large", "replace-media") and self.calls == 0:
             self.calls += 1
             item = {"type": "function_call", "id": "fc_1", "call_id": "call_1",

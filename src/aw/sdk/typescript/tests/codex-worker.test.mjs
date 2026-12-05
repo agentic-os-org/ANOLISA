@@ -117,6 +117,7 @@ test("worker initializes one stdio child and refuses native approval requests", 
   t.after(() => rm(root, { recursive: true, force: true }));
   const configFile = root + "/aw.yaml", descriptorFile = root + "/descriptor", executable = root + "/app";
   await writeFile(configFile, "fixture", { mode: 0o600 });
+  await writeFile(root + "/models.json", JSON.stringify({ models: [{ tool_mode: "direct" }] }));
   await writeFile(descriptorFile, JSON.stringify({
     version: "aw-deployment/v1alpha1", configuration_sha256: createHash("sha256").update("fixture").digest("hex"),
     target: "local", profile: { adapter: "codex", version: "0.166.0", entrypoint: "gateway-worker" },
@@ -138,6 +139,15 @@ lines.on('line', line => {
     write({id:frame.id, result:{userAgent:'client/0.166.0 (fixture)'}});
   } else if (frame.method === 'initialized') {
     write({id:'approval', method:'item/commandExecution/requestApproval', params:{}});
+  } else if (frame.method === 'thread/start') {
+    const reject = () => write({id:frame.id, error:{code:-32602, message:'fixture rejects threads'}});
+    if (frame.id < 100 || fs.existsSync('release')) reject();
+    else {
+      // Keep the first native start pending until the relay rejects request 129.
+      const timer = setInterval(() => {
+        if (fs.existsSync('release')) { clearInterval(timer); reject(); }
+      }, 10);
+    }
   } else if (frame.id === 'approval') write({method:'fixture/rejected',params:frame.error});
 });
 `, { mode: 0o700 });
@@ -145,6 +155,7 @@ lines.on('line', line => {
   const worker = await startCodexWorker({
     cwd: root, port: 3123, gateway: { provider, name: "Fixture", envKey: "LOCAL_GATEWAY_KEY" },
     configFile, descriptorFile, executable, awExecutable: executable, input, output, attachTimeoutMs: 100,
+    modelCatalogFile: root + "/models.json",
   });
   t.after(() => worker.close());
   const replies = frames(output);
@@ -167,6 +178,7 @@ lines.on('line', line => {
   const limited = (await replies.next()).value;
   assert.equal(limited.id, 228);
   assert.equal(limited.error.message, "Outside AW fixed-thread contract");
+  await writeFile(root + "/release", "");
   for (let i = 0; i < 128; i++) assert.ok((await replies.next()).value.error);
   const descendant = Number(await readFile(root + "/descendant", "utf8"));
   await worker.close();

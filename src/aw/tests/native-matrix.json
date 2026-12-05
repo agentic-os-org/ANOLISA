@@ -2032,7 +2032,7 @@
           ],
           "timeout_seconds": 180,
           "report": "unittest",
-          "tests": 106
+          "tests": 110
         },
         {
           "name": "gateway-live",

@@ -214,7 +214,7 @@ aw connect --config aw.yaml --sdk-pid "$WORKER_PID"
 ```
 
 挂接成功后命令返回应用 ID。worker 在创建线程前核对工作目录的 Hook 清单，并在每轮开始前
-核对已加载线程的实际清单。新线程从 `thread/start` 到首次 `turn/completed` 期间占用 Task。
+核对已加载线程的实际清单。已挂接的新线程从 `thread/start` 到首次 `turn/completed` 期间占用 Task。
 停在首轮之前会使断开操作返回忙碌；完成一轮或关闭 worker 即可释放。后续轮次另开 Task。
 AW 策略修订变化后需要新建线程。
 
@@ -225,7 +225,10 @@ AW 策略修订变化后需要新建线程。
 aw disconnect --config aw.yaml --sdk-instance "$APPLICATION_ID"
 ```
 
-断开后 worker 继续提供本地 IPC，后续受保护请求需要重新挂接。关闭客户端标准输入或
+断开后，如果 worker 能核验直接工具模式和独占、可信的 PreToolUse，仍可继续对话。
+在新轮次成功挂接前，worker 拒绝工具调用。配置输入检查时，未经检查的提示词也会被拒绝。
+无法核验原生拒绝能力时，worker 拒绝准入。重新挂接后提交新轮次，AW 不会重试工具。
+关闭客户端标准输入或
 等待 `worker.close()` 即可回收 app-server。worker 接受整数请求 ID，新线程和模型
 出口沿用上文的约束。累计创建 1024 个线程或处理 1024 个配置了路由的原生回调后，
 更换 worker。

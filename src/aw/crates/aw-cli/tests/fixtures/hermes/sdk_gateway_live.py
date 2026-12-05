@@ -85,13 +85,12 @@ def test_gateway(aw, env, root, work, config, output, requests, model_url, *, li
                     assert not (root / "state/aw.sock").exists()
                     prior = len(requests)
                     await submit()
-                    await wait_for(lambda: len(requests) > prior)
+                    await wait_for(lambda: any("AW result withheld" in str(group) for group in requests[prior:]))
                     assert not marker.exists() and not (root / "provider.jsonl").exists()
                 reply = await asyncio.to_thread(cli, "connect", "--config", config,
                     "--sdk-pid", str(worker.pid), "--timeout-ms", "30000")
                 assert json.loads(reply)["result"]["state"] == "completed"
-                if lifecycle:
-                    first = await submit()
+                first = await submit()
                 await wait_for(lambda: any("MODEL_VISIBLE_REPLACEMENT" in str(group) for group in requests))
                 assert marker.read_text() == "HERMES_TOOL_OK"
                 prior = len(requests)

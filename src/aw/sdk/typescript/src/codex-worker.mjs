@@ -114,8 +114,10 @@ export async function startCodexWorker({
       try {
         return await handleHook(event, payload, inexact);
       } catch (error) {
-        // A failed observational command alone cannot stop native model dispatch.
-        if (event === "session.start" || event === "turn.stop") stopped.reject(error);
+        if (event === "session.start" || event === "turn.stop") {
+          process.stderr.write("AW Codex lifecycle observation unavailable\n");
+          return { code: 0, data: "{}" };
+        }
         throw error;
       }
     }).catch(() => socket.destroy());
@@ -133,28 +135,49 @@ export async function startCodexWorker({
       starting.id = id;
       admission = starting.admission;
     }
-    if (!admission || instance.state !== "ready") throw Error("Unadmitted Codex session");
+    if (!admission) {
+      if (event === "input.submit" && threads.get(id)?.active && !configured.inputEnabled) return { code: 0, data: "{}" };
+      throw Error("Unadmitted Codex session");
+    }
     if (event === "turn.stop" && payload.stop_hook_active === true) return { code: 0, data: "{}" };
     const { task } = admission;
-    if (task.closed || task.connectionError) throw Error("Codex Task unavailable");
+    const name = payload.tool_name;
+    const selects = hook => {
+      if (typeof name !== "string" || !name.trim() || Buffer.byteLength(name) > 512) return true;
+      const matches = selectors => matchesTool(selectors, name, name, "codex");
+      return matches(hook.event_tools) && matches(hook.step_tools);
+    };
+    const hooks = task.routes.hooks.filter(hook => hook.event === event);
+    function unavailable() {
+      // Only the immutable routes of this turn can establish that a tool is unrelated.
+      const protectedResult = task.routes.hooks.some(hook => hook.event === "tool.after" &&
+        (hook.replace_result || hook.on_error === "withhold_result") && selects(hook));
+      if ((event === "tool.before" && (interactive || protectedResult ||
+          hooks.some(hook => selects(hook) && (task.routes.require_final_input || hook.on_error === "block" || hook.ask)))) ||
+          (event === "tool.after" && protectedResult) || (event === "input.submit" && hooks.length))
+        throw Error("Codex Task unavailable");
+      return { code: 0, data: "{}" };
+    }
+    if (!admission.attached) return unavailable();
     if (approvals && event === "tool.before") {
       await approvals.preTool(payload);
       return { code: 0, data: "{}" };
     }
-    const hooks = task.routes.hooks.filter(hook => hook.event === event);
     if (inexact) {
-      const name = payload.tool_name;
-      if (typeof name !== "string" || !name.trim() || Buffer.byteLength(name) > 512)
-        throw Error("Invalid Codex tool identity");
-      const matches = selectors => matchesTool(selectors, name, name, "codex");
-      if (!hooks.some(hook => matches(hook.event_tools) && matches(hook.step_tools)))
-        return { code: 0, data: "{}" };
+      if (!hooks.some(selects)) return { code: 0, data: "{}" };
       throw Error("Unrepresentable Codex result");
     }
     if (hooks.length && ++eventCount > 1024) throw Error("Codex event limit");
     const deadline = AbortSignal.timeout((task.routes.events[event]?.budget_ms ?? 0) + 1000);
     for (const hook of hooks) {
-      const { code, stdout, stderr } = await task.invoke(hook, payload, deadline);
+      let response;
+      try {
+        response = await task.invoke(hook, payload, deadline);
+      } catch {
+        process.stderr.write("AW Codex callback unavailable\n");
+        return unavailable();
+      }
+      const { code, stdout, stderr } = response;
       if (code === 2) return { code, data: stderr };
       if (stderr.length) process.stderr.write(stderr);
       const reply = JSON.parse(stdout);
@@ -174,7 +197,8 @@ export async function startCodexWorker({
     const timer = setTimeout(() => {
       const error = Error("Codex RPC deadline exceeded");
       reject(error);
-      stopped.reject(error);
+      // Inventory reads have no native side effects. A late reply can be discarded.
+      if (typeof frame.id !== "string") stopped.reject(error);
     }, frame.method === "thread/start" || frame.method === "turn/start" ? 60000 : 8000);
     promise.catch(() => {}); // A write failure may arrive after child shutdown.
     pending.set(frame.id, { resolve, reject });
@@ -196,7 +220,9 @@ export async function startCodexWorker({
   }
 
   function inventory(routes, threadId, revision) {
-    return verifyLiveInventory(query, routes, { cwd, provider, aw, catalogPath, interactive }, threadId, revision);
+    return verifyLiveInventory(query, routes, {
+      cwd, provider, aw, catalogPath, interactive, guardOnly: routes === guarded,
+    }, threadId, revision);
   }
 
   const instance = new Instance({
@@ -210,6 +236,11 @@ export async function startCodexWorker({
     },
   });
 
+  // Without a current policy, allow conversation only behind a verified native
+  // veto. UserPromptSubmit still owns configured input decisions.
+  const guarded = { events: { "tool.before": {}, ...(configured.inputEnabled && { "input.submit": {} }) },
+    require_final_input: true };
+
   function openAdmission() {
     const admission = new Admission(instance, { events: Object.keys(events), timeoutMs: attachTimeoutMs });
     admissions.add(admission);
@@ -217,7 +248,7 @@ export async function startCodexWorker({
   }
   async function release(admission) {
     if (!admission) return;
-    await admission.close();
+    await admission.closeAttached();
     admissions.delete(admission);
   }
 
@@ -235,19 +266,19 @@ export async function startCodexWorker({
     if (threadCount >= 1024) throw Error("Codex thread limit");
     const admission = openAdmission();
     try {
-      await admission.prepare();
+      const routes = await admission.prepareAttached();
+      if (!routes && !catalogPath) throw Error("Codex direct tool mode unverified");
       // SessionStart has no originating RPC ID. Serialize only native thread
       // creation; concurrent requests share the same bounded attachment wait.
       const create = starts.then(async () => {
-        if (threadCount >= 1024 || closingRequested || instance.state !== "ready" || admission.task.connectionError)
+        if (threadCount >= 1024 || closingRequested)
           throw Error("Codex thread unavailable");
-        starting = { admission };
+        starting = { admission: routes ? admission : undefined };
         try {
-          const routes = admission.task.routes;
           // Bind the verified environment even if project configuration is reloaded.
           const config = { ...frame.params?.config, "shell_environment_policy.inherit": "none",
             "shell_environment_policy.experimental_use_profile": false };
-          if (interactive || protectsResults(routes)) {
+          if (!routes || interactive || protectsResults(routes)) {
             config["features.code_mode"] = false;
             config["features.code_mode_only"] = false;
           }
@@ -258,9 +289,9 @@ export async function startCodexWorker({
           if (typeof id !== "string" || !id || threads.has(id) || (starting.id && starting.id !== id))
             throw Error("Unexpected Codex thread identity");
           threadCount++;
-          await inventory(routes, id);
-          if (!routes.policy_revision) throw Error("Missing Codex Task revision");
-          threads.set(id, { admission, revision: routes.policy_revision });
+          await inventory(routes ?? guarded, id);
+          if (routes && !routes.policy_revision) throw Error("Missing Codex Task revision");
+          threads.set(id, { admission: routes ? admission : undefined, revision: routes?.policy_revision });
           return reply;
         } finally {
           starting = undefined;
@@ -268,7 +299,7 @@ export async function startCodexWorker({
       });
       starts = create.catch(() => {});
       const reply = await create;
-      if (reply.error) await release(admission);
+      if (reply.error || !routes) await release(admission);
       return reply;
     } catch (error) {
       await release(admission);
@@ -303,11 +334,25 @@ export async function startCodexWorker({
       }
       thread.admission ??= openAdmission();
       try {
-        await thread.admission.prepare();
-        const task = thread.admission.task;
-        // A Scope read fences a lost service even before its control poll notices.
-        const routes = await task.call({ method: "scope_policy", instance_id: task.binding.instance_id });
-        await inventory(routes, frame.params.threadId, thread.revision);
+        let routes = await thread.admission.prepareAttached();
+        if (routes) {
+          try {
+            const task = thread.admission.task;
+            // Fence a lost service before its control poll notices.
+            const current = await task.call({ method: "scope_policy", instance_id: task.binding.instance_id });
+            if (!current.policy_revision || current.policy_revision !== routes.policy_revision)
+              throw Error("Codex Task revision unavailable");
+            await inventory(current, frame.params.threadId, thread.revision);
+            thread.revision ??= routes.policy_revision;
+          } catch {
+            routes = undefined;
+          }
+        }
+        if (!routes) {
+          await release(thread.admission);
+          thread.admission = undefined;
+          await inventory(guarded, frame.params.threadId);
+        }
         const reply = await native(frame);
         if (reply.error) await finishTurn(thread);
         return reply;
@@ -376,6 +421,8 @@ export async function startCodexWorker({
           await writeFrame(child.stdin, { id: frame.id, error: { code: -32601, message: "Unsupported server request" } });
         } else {
           const request = pending.get(frame.id);
+          if (!request && typeof frame.id === "string" && /^aw-[1-9]\d*$/.test(frame.id) &&
+              Number(frame.id.slice(3)) <= sequence) continue;
           if (!request) throw Error("Unknown native Codex response");
           request.resolve(frame);
         }
@@ -395,7 +442,7 @@ export async function startCodexWorker({
         if (frame.method === "turn/completed") {
           const thread = threads.get(frame.params?.threadId);
           if (interactive && thread?.turnId !== frame.params?.turn?.id) throw Error("Unexpected completed turn");
-          if (thread?.admission) await finishTurn(thread);
+          if (thread?.active) await finishTurn(thread);
         }
         await writeLine(output, line);
       }
@@ -445,7 +492,7 @@ export async function startCodexWorker({
         try {
           await Promise.all([...admissions].map(release));
         } finally {
-          try { await instance.close(); } finally {
+          try { await instance.closeAttached(); } finally {
             if (server.listening) await new Promise(resolve => server.close(resolve));
             await rm(directory, { force: true, recursive: true });
           }

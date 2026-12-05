@@ -272,7 +272,7 @@ aw connect --config aw.yaml --sdk-pid "$WORKER_PID"
 
 A successful attach returns the application ID. The worker checks the workspace
 inventory before thread creation and the loaded thread's inventory before
-each turn. A new thread holds its Task from `thread/start` until the first
+each turn. An attached thread holds its Task from `thread/start` until the first
 `turn/completed`. A thread parked before its first turn keeps disconnect busy.
 Complete a turn or close the worker to release it. Later turns open fresh Tasks.
 Start a new thread after an AW policy revision changes.
@@ -285,8 +285,11 @@ Review both tool hooks for the worker even with a lifecycle-only policy.
 aw disconnect --config aw.yaml --sdk-instance "$APPLICATION_ID"
 ```
 
-The worker continues serving local IPC after disconnect. A protected request
-requires another successful attach. Close the client's stdin or await
+After disconnect, a worker with a verified direct-tool catalog and an exclusive,
+trusted PreToolUse handler can continue the conversation. It denies tool calls
+until a new turn attaches. If input checking is configured, it also rejects
+unchecked prompts. Without a verified veto the worker rejects admission.
+Reconnect the worker and submit a new turn. AW never retries a tool. Close the client's stdin or await
 `worker.close()` to reap the owned app-server. The worker accepts integer
 request IDs and applies the same fixed-thread and model-egress constraints as
 the managed gateway. Rotate it after 1024 threads or 1024 configured native

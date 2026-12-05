@@ -168,8 +168,16 @@ retroactively. Ordinary policy updates still use the existing idle update gate.
 For explicit public-middleware control, `QwenPawPlugin(instance)` retains the
 existing `Instance` API, optional availability and per-reply Task ownership. Its
 `ready` callback confirms installed routes for the registration and each Scope.
-The configured factory above additionally uses the resident result guard;
-select the integration according to the required native effects.
+Use `QwenPawPlugin.from_config` for protected output. Direct public middleware
+cannot guard all native delivery channels and rejects replacement routes.
+An explicitly detached `native_fallback` integration without output protection
+can deliver native content.
+
+With the configured plugin the first attachment wait is bounded. After a missed
+deadline or a disconnect, a request without a policy can still produce text
+when no input gate applies. Its tools return a local refusal. A request that
+already has a policy keeps unrelated tools available and withholds unchecked
+protected results. New requests recover through the background controller.
 
 ### Attribute native tool threads
 
@@ -295,8 +303,7 @@ Call `instance.listen(automatic=False)` after installing native callbacks to
 publish an initially detached application, or pass `automatic=True` for automatic
 attachment and CLI control. The QwenPaw plugin defaults to explicit attachment. Start `qwenpaw app` normally,
 select its discovery ID and attach using the linked commands. Set
-`QwenPawPlugin(instance, automatic=True)` to wait for initial connection during
-startup and reconnect automatically.
+`QwenPawPlugin(instance, automatic=True)` to connect and reconnect in the background.
 `application_id` exposes the discovery ID. The commands, request deadlines,
 idle detach and restart rules match [cooperative control](native-sdk.md#cooperative-attach-and-detach).
 Use `await instance.stop()` to withdraw the listener, and `await instance.close()`
@@ -425,7 +432,11 @@ aw connect --config /srv/hermes/aw.yaml --sdk-pid "$WORKER_PID" --timeout-ms 300
 ```
 
 To enable `session.start`, set `plugins.hook_callback_timeout: 0` in the Hermes profile before attaching the SDK worker. Hermes 0.23.1 then runs each callback on its calling thread, so overlapping session starts can both reach AW.
-The first protected `on_session_start` for each session ID opens the turn’s AW Task in the session workspace and invokes the observer, including on tool-free turns. The SDK worker remembers the ID for the lifetime of the attachment, so rebuilding the prompt after a model switch keeps the original start. With a tool-only policy, the first tool opens the Task, and a tool-free turn opens none. A subscribed `turn.stop` can open the Task at turn completion. A subscribed `session.end` uses the recorded workspace at finalization, even if the first turn was interrupted. A missed attach deadline blocks tool dispatch.
+The first protected `on_session_start` for each session ID opens the turn’s AW Task in the session workspace and invokes the observer, including on tool-free turns. The SDK worker remembers the ID for the lifetime of the attachment, so rebuilding the prompt after a model switch keeps the original start. With a tool-only policy, the first tool opens the Task, and a tool-free turn opens none. A subscribed `turn.stop` can open the Task at turn completion. A subscribed `session.end` uses the recorded workspace at finalization, even if the first turn was interrupted. A missed attach deadline blocks tool dispatch for that turn. Later turns can
+use a fresh attachment. Once the initial wait expires, unavailable turns reject
+tools without repeating the startup wait. The model can continue replying.
+Release errors stay with the drained Task. Automatic metadata collection
+preserves native argument rewrites when only result checks are configured.
 For tool-only configurations with `tool.before`, set Hermes' `plugins.hook_callback_timeout` to at least the
 AW event budget plus five seconds for cleanup, or to zero for unlimited time.
 This profile supports `observe` and `block` before a tool, and `observe` and

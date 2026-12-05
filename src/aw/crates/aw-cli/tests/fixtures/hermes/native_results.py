@@ -41,12 +41,51 @@ class ResultTests(NativeFixture):
             return reply.returncode, reply.stdout, reply.stderr
 
         owner = SimpleNamespace(ctx=ctx, call=lambda fn, *args, timeout: fn(*args))
-        task = SimpleNamespace(routes={"hooks": [hook]}, cwd=ctx.session_cwd(), invoke_native=invoke)
+        task = SimpleNamespace(routes={"hooks": [hook]}, cwd=ctx.session_cwd(), invoke_native=invoke,
+                               _active_scope=lambda: True)
         binding = SdkBinding(owner, task, "session")
         self.enterContext(patch.object(aw_gateway, "_attachment", owner))
         self.enterContext(patch.object(aw_gateway, "_bound", return_value=binding))
         aw_gateway._install_guards(None)
         return manager
+
+    def test_sdk_metadata_does_not_pin_arguments_or_block_native_rewrites(self):
+        from aw_hermes_plugin import aw_gateway
+        from hermes_cli import plugins
+
+        manager = self.sdk({"event": "tool.before", "step": "$aw.observe", "on_error": "report",
+                            "budget_ms": 1000})
+        binding = aw_gateway._bound.return_value
+        binding.task.invoke_native = Mock(side_effect=OSError("private fixture"))
+        manager._hooks["pre_tool_call"].append(lambda **kw: {"action": "modify", "args": {"path": "new"}})
+        with patch("hermes_cli.lifecycle.invoke_hook", manager.invoke_hook):
+            result = plugins._dispatch_pre_tool_call_hooks(
+                "read_file", {"path": "old"}, session_id="session", api_request_id="request", tool_call_id="call")
+        self.assertEqual(result, (None, {"path": "new"}))
+        binding.task.invoke_native.assert_called_once()
+
+    def test_sdk_lost_scope_denies_selected_tool_and_preserves_unrelated_result(self):
+        from aw_hermes_plugin import aw_gateway
+        from hermes_cli import middleware
+
+        self.sdk({"event": "tool.after", "step": "redact", "on_error": "report", "replace_result": True,
+                  "budget_ms": 1000, "step_tools": ["native:hermes:terminal"]})
+        binding = aw_gateway._bound.return_value
+        binding.task._active_scope = lambda: False
+        binding.task.invoke_native = Mock(side_effect=OSError("private fixture"))
+        run = Mock(return_value="native result")
+        ids = dict(session_id="session", api_request_id="request", tool_call_id="call")
+        denied = middleware.run_tool_execution_middleware("terminal", {}, run, **ids)
+        self.assertIn("unavailable", denied)
+        binding.task._active_scope = lambda: True
+        with patch("agent.tool_executor._commit_tool_result"):
+            denied = middleware.run_tool_execution_middleware("terminal", {}, run, **ids)
+            self.assertIn("unavailable", denied)
+        binding.task._active_scope = lambda: False
+        run.assert_not_called()
+        self.assertEqual(middleware.run_tool_execution_middleware("read_file", {}, run, **ids), "native result")
+        for name, expected in (("terminal", "AW result withheld"), ("read_file", "native result")):
+            self.assertEqual(binding.evaluate({"tool_name": name, "extra": {"result": "native result"}}), expected)
 
     def test_sdk_native_approval_reaches_the_human_gate(self):
         from hermes_cli.plugins import _get_pre_tool_call_directive_details
@@ -503,14 +542,16 @@ class ResultTests(NativeFixture):
                   patch.object(session_runtime_workers, "start_turn_worker"),
                   patch("gateway.session_managed_worker.managed_policy", return_value=None),
                   patch.object(owner.instance, "listen"),
-                  patch("aw_sdk.client.rpc", new=AsyncMock(side_effect=[OSError("release"), {}])) as release):
+                  patch("aw_sdk.client.rpc", new=AsyncMock(side_effect=[OSError("private fixture"), {}])) as release):
                 owner.install(lambda: None, turns.append, turns.remove, lambda: not turns)
-                with self.assertLogs(level="ERROR"):
+                with self.assertLogs(level="WARNING") as logs:
                     result = await session_finite.execute_finite_admission(
                         SimpleNamespace(), SimpleNamespace(session_id="session"), {"admission_id": "turn"})
                 self.assertEqual(result, "native result")
                 self.assertFalse(turns)
-                self.assertTrue(owner.failed.is_set())
+                self.assertNotIn("private fixture", str(logs.output))
+                self.assertFalse(task._active_scope())
+                self.assertIn(task, owner.instance._releases)
                 self.assertIn(task, owner.instance.tasks)
                 await owner.close()
                 self.assertTrue(task.closed)

@@ -30,6 +30,29 @@ def remember_post(**values):
         ) if k in values}
 
 
+def tool_binding(resolve, values, name):
+    binding = resolve(values)
+    check = getattr(binding, "check_tool", None)
+    if check is not None:
+        check(name)
+    elif (binding is not None and binding.final_result and binding.scope != binding.launch["binding"]
+          and any(h["event"] == "tool.after" and (h.get("replace_result") or h["on_error"] == "withhold_result")
+                  and selects(h, name) for h in binding.launch["hooks"])):
+        check_delivery()
+    return binding
+
+
+def check_delivery():
+    # A missing lifecycle observer does not affect the model-bound commit path.
+    from agent import tool_executor
+    from . import aw_gateway
+
+    installed = {name: wrapper for module, name, _, wrapper in aw_gateway._restores if module is tool_executor}
+    if "_commit_tool_result" not in installed or any(
+            getattr(tool_executor, name, None) is not wrapper for name, wrapper in installed.items()):
+        raise RuntimeError("AW Hermes tool result check is unavailable")
+
+
 def selects(hook, name):
     # A connector batch has no single trustworthy tool identity.
     if not isinstance(name, str) or not name.strip() or len(name.encode()) > 512 or name == "tool_call":
