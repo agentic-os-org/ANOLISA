@@ -19,6 +19,7 @@ DESTRUCTIVE_RULES = [
     {"command": "init", "reason": "系统初始化"},
     {
         "command": "rm",
+        "argument_normalizer": "rm",
         "flags": ["-f", "-rf", "-fr"],
         "target_in": [
             "/",
@@ -43,6 +44,7 @@ DESTRUCTIVE_RULES = [
     },
     {
         "command": "kill",
+        "argument_normalizer": "kill",
         "args_contain": ["-9 -1", "-KILL -1"],
         "reason": "杀死所有进程",
     },
@@ -57,6 +59,7 @@ DESTRUCTIVE_RULES = [
 DANGEROUS_RULES = [
     {
         "command": "rm",
+        "argument_normalizer": "rm",
         "first_arg_in": ["-f", "-rf", "-fr", "-r"],
         "reason": "删除文件或目录",
     },
