@@ -1302,3 +1302,30 @@ def test_latency_basis_is_explained_without_publishing_free_text(tmp_path, basis
     text = report(l2(path))
     assert explanation in text
     assert "unknown private value" not in text
+
+
+@pytest.mark.parametrize("conflict", [True, False])
+def test_repeated_evaluation_compares_task_verdicts(tmp_path, conflict):
+    import shutil
+
+    first = l4_snapshot(tmp_path / "first", run_id="shared-run")
+    arm = first / "out/repeat-1/arm-b"
+    ids = ["fixture", "task-two", "task-three"]
+    save(arm / "selection.json", {"instance_ids": ids, "attempt_complete": True})
+    save(arm / "run/preds.json", {key: {"model_patch": "patch"} for key in ids})
+    second = tmp_path / "second"
+    shutil.copytree(first, second)
+    score_l4_snapshot(first, ids[:2])
+    score_l4_snapshot(second, ids[1:] if conflict else list(reversed(ids[:2])))
+
+    for left, right in ((first, second), (second, first)):
+        options = parser().parse_args(
+            ["--l4", str(left), "--l4", str(right), "--out", str(tmp_path / "published")]
+        )
+        if conflict:
+            with pytest.raises(ReportError, match="评分.*不一致"):
+                generate(options)
+        else:
+            documents = generate(options)
+            assert "66.7%" in documents["tokenless-report_zh.md"]
+            assert all("task-two" not in text for text in documents.values())
