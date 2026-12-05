@@ -171,7 +171,6 @@ try {
           hooks: [
             async (input) => {
               calls.push("native-before");
-              if (mode === "loss") await stopService();
               return mode === "native-deny"
                 ? {
                     hookSpecificOutput: {
@@ -212,6 +211,7 @@ try {
     const original = task.invoke.bind(task);
     task.invoke = async (...args) => {
       calls.push("aw-" + args[0].event);
+      if (mode === "loss") await stopService();
       return original(...args);
     };
     active = attached.bind(
@@ -230,7 +230,8 @@ try {
       false,
       JSON.stringify({ subtype: result.subtype }),
     );
-    if (mode.endsWith("deny"))
+    const denied = mode.endsWith("deny") || mode === "loss" || mode === "detached";
+    if (denied)
       assert(!existsSync(work + "/" + mode + ".txt"), "denied side effect");
     else
       assert.equal(
@@ -239,8 +240,8 @@ try {
         "exactly once effect",
       );
     assert(calls.includes("native-before"));
-    if (!mode.endsWith("deny")) assert(calls.includes("native-after"));
-    assert(!attached.failure);
+    assert.equal(calls.includes("native-after"), !denied);
+    if (!denied) assert(!attached.failure);
     assert.equal(task.fallback, ["loss", "detached"].includes(mode));
     if (!["loss", "detached", "aw-deny", "native-deny"].includes(mode))
       assert(calls.includes("aw-tool.after"));

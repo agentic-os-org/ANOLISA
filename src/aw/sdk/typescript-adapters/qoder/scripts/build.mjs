@@ -29,3 +29,9 @@ for (const file of ["sdk.mjs", "callback.mjs", "skills.mjs"])
     new URL(`../../../crates/aw-adapter/native/qoder-sdk/${file}`, root),
     new URL(`native/qoder-sdk/${file}`, output),
   );
+
+await mkdir(new URL("native/shared/", output), { recursive: true });
+await copyFile(
+  new URL("../../../crates/aw-adapter/native/shared/tool-hooks.mjs", root),
+  new URL("native/shared/tool-hooks.mjs", output),
+);
