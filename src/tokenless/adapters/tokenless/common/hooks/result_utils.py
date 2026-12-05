@@ -80,6 +80,7 @@ def result_status(status: str, is_error: bool, process: dict | None) -> str:
             process.get("error") is not None
             or process.get("exit_code") not in (None, 0)
             or process.get("exitCode") not in (None, 0)
+            or extract_exit_code(process) not in (None, 0)
         )
     ):
         return "error"
