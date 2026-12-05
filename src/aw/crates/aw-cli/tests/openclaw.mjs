@@ -9,7 +9,7 @@ const plugin = { register: api => register(api, result => structuredClone(result
 
 const binary = fileURLToPath(new URL('./fixtures/openclaw/client.mjs', import.meta.url));
 
-function setup(t, before = [], after = [], middleware = true, final = [], submissions = []) {
+function setup(t, before = [], after = [], middleware = true, final = [], submissions = [], compactions = []) {
   globalThis[Symbol.for('aw.openclaw.streamPatched')] = true;
   const root = mkdtempSync(join(tmpdir(), 'aw-openclaw-plugin-'));
   t.after(() => rmSync(root, { recursive: true }));
@@ -22,7 +22,7 @@ function setup(t, before = [], after = [], middleware = true, final = [], submis
     pluginConfig: {
       binary, binding: root, ready: { path: join(root, 'ready.json'), token: 'test-token' },
       hooks: { before: before.map(entry), after: after.map(entry), final: final.map(entry),
-        'input.submit': submissions.map(entry) },
+        'compact.before': compactions.map(entry), 'input.submit': submissions.map(entry) },
     },
     registerAgentToolResultMiddleware: middleware ? callback => middlewares.push(callback) : undefined,
     on: (name, callback, options) => callbacks.push({ name, callback, options }),
@@ -32,6 +32,28 @@ function setup(t, before = [], after = [], middleware = true, final = [], submis
   return { root, warnings, callbacks, middlewares, rows: () => readFileSync(join(root, 'calls.jsonl'), 'utf8')
     .trim().split('\n').map(line => JSON.parse(line)) };
 }
+
+test('before_compaction sends one metadata identity per callback and ignores directives', async t => {
+  const f = setup(t, [], [], true, [], [], ['block', 'next']);
+  const hook = f.callbacks.find(row => row.name === 'before_compaction');
+  const context = { sessionId: 'session', trigger: 'user' };
+  const input = { messages: ['private'], sessionFile: '/private' };
+  await hook.callback(input, { sessionKey: 'reusable' });
+  await hook.callback({ ...input, sessionId: 'other' }, context);
+  assert.equal(f.warnings.length, 2);
+  for (let i = 0; i < 2; i++) assert.equal(await hook.callback(input, context), undefined);
+  const rows = f.rows().filter(row => row.phase === 'start');
+  assert.deepEqual(rows.map(row => row.step), ['block', 'next', 'block', 'next']);
+  for (const { event, received } of rows) {
+    assert.equal(event, 'compact.before');
+    assert.ok(received.compaction.id);
+    assert.deepEqual(received, { hook: 'before_compaction', session_id: 'session',
+      compaction: { id: received.compaction.id, trigger: 'unknown' } });
+  }
+  const ids = rows.map(row => row.received.compaction.id);
+  assert.equal(ids[0], ids[1]);
+  assert.notEqual(ids[0], ids[2]);
+});
 
 test('input decisions stop at the first block and forward only the prompt and its identities', async t => {
   const f = setup(t, [], [], true, [], ['first', 'block', 'unreached']);

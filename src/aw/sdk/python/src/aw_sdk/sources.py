@@ -14,6 +14,7 @@ from uuid import uuid4
 
 from aw_sdk._source_helpers import (
     ActiveStream,
+    compaction_fields,
     Instrumentation,
     default_extract_text,
     isolate_call_args,
@@ -175,7 +176,7 @@ class SourceSession:
         return self.session_id if session_id is None else validate_identity(session_id)
 
     async def _lifecycle(
-        self, event: str, *, session_id: str | None = None, session_epoch: str | None = None, **fields: str
+        self, event: str, *, session_id: str | None = None, session_epoch: str | None = None, **fields: Any
     ) -> dict[str, str]:
         resolved_session = self._session_identity(session_id)
         if session_epoch is not None:
@@ -196,10 +197,19 @@ class SourceSession:
         return await self._run_admitted_call(emit)
 
     async def _emit_admitted_lifecycle(
-        self, event: str, session_id: str, **fields: str
+        self, event: str, session_id: str, **fields: Any
     ) -> dict[str, str]:
         assert self.task is not None
         return await self.task.emit(event, {"session_id": session_id, **fields})
+
+    async def compact_before(
+        self, trigger: str, *, operation_id: str | None = None,
+        context_revision: str | None = None, session_id: str | None = None,
+        turn_id: str | None = None,
+    ) -> None:
+        """Notify observers once the application has selected a compaction attempt."""
+        fields = compaction_fields(trigger, operation_id, context_revision, turn_id)
+        await self._lifecycle("compact.before", session_id=session_id, **fields)
 
     async def session_start(
         self, *, session_id: str | None = None, session_epoch: str | None = None

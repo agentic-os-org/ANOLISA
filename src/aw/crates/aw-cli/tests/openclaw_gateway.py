@@ -135,6 +135,7 @@ export default { id:'aw-existing-fixture', register(api) {
     try {
       await new Promise(resolve=>setTimeout(resolve,150));
       const rows=[]; const runner=getRunner();
+      await runner.runBeforeCompaction({messages:['private']},{sessionId:'fixture-session'});
       for(const command of ['ALLOW','DENY']) {
         const event={toolName:'exec',params:{command},runId:command,toolCallId:'same-call'};
         const context={sessionId:'fixture-session',runId:command,toolCallId:'same-call'};
@@ -311,6 +312,20 @@ print(json.dumps({{'ok': True,
             config["spec"]["events"]["security.violation"] = {"enabled": True, "steps": [
                 {"id": label, "provider": label, "on_error": "block", "operation": operation,
                  "effects": ["observe", "block"]}]}
+        compact = package["version"] == "2026.9.6" and not args.model_turn
+        if compact:
+            observer = action.parents[1] / "provider.py"
+            steps = []
+            for name in ("fault", "record"):
+                config["spec"]["providers"][name] = {
+                    "protocol": "aw-provider/v1alpha1", "config": {"fail_compact": name == "fault"},
+                    "transport": {"type": "stdio", "location": "agent",
+                                  "argv": [sys.executable, str(observer), str(runtime)]},
+                    "timeout_ms": 2000, "max_output_bytes": 4096,
+                }
+                steps.append({"id": name, "provider": name, "operation": "compact",
+                              "effects": ["observe"], "on_error": "report"})
+            config["spec"]["events"]["compact.before"] = {"enabled": True, "steps": steps}
         config_file = runtime / "aw.json"
         write(config_file,config)
         environment = {"PATH": str(args.node.parent)+":/usr/bin:/bin", "HOME": str(runtime / "home"),
@@ -485,6 +500,14 @@ print(json.dumps({{'ok': True,
             assert proof["status"] == "passed",proof
             assert proof["rows"] == [{"command":"ALLOW","blocked":False},{"command":"DENY","blocked":True}],proof
             assert (runtime / "tool-ALLOW").exists() and not (runtime / "tool-DENY").exists()
+        if compact:
+            requests = [json.loads(path.read_text())["request"] for path in runtime.glob("*.call.json")]
+            events = [req["event"] for req in requests if req["method"] == "invoke"]
+            assert len(events) == 2 and events[0] == events[1], events
+            assert events[0]["name"] == "compact.before" and events[0]["native"] == {}
+            assert events[0]["compaction"]["trigger"] == "unknown"
+            proof["compact_observers"] = len(events)
+            write(runtime / "proof.json", proof)
         assert native == json.loads(native_file.read_text())
         assert (profile / "credential-marker").read_text() == "fixture-persistent-state"
         assert (runtime / "barrier-after-one").exists() and (runtime / "barrier-after-two").exists()

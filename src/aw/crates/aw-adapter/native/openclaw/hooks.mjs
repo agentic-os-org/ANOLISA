@@ -13,6 +13,7 @@ function failure(api, handler, phase, error) {
 }
 
 const lifecycleHooks = {
+  'compact.before': 'before_compaction',
   'session.start': 'session_start',
   'turn.stop': 'before_agent_finalize',
   'session.end': 'session_end',
@@ -434,9 +435,15 @@ export function register(api, sanitizeToolResult) {
     api.on(native, async (payload, context) => {
       const sessionId = payload.sessionId ?? context.sessionId;
       if (typeof sessionId !== 'string' || !sessionId ||
-          (payload.sessionId && context.sessionId && payload.sessionId !== context.sessionId)) return;
+          (payload.sessionId && context.sessionId && payload.sessionId !== context.sessionId)) {
+        if (event === 'compact.before') api.logger?.warn?.('AW skipped compact.before without a unique session ID');
+        return;
+      }
       const report = { session_id: sessionId };
-      if (event === 'turn.stop') {
+      if (event === 'compact.before') {
+        // The native trigger describes the agent run, not the compaction.
+        report.compaction = { id: randomUUID(), trigger: 'unknown' };
+      } else if (event === 'turn.stop') {
         const turn = payload.turnId ?? payload.runId ?? context.runId;
         if (typeof turn !== 'string' || !turn || payload.stopHookActive === true) return;
         report.turn_id = turn;
