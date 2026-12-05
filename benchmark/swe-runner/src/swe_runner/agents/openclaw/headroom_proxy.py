@@ -30,9 +30,9 @@ as arm-level.
 
 from __future__ import annotations
 
+import http.client
 import json
 import logging
-import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -105,7 +105,7 @@ def fetch_proxy_counters(proxy_url: str) -> dict[str, object]:
     try:
         with urllib.request.urlopen(url, timeout=_STATS_TIMEOUT_SECONDS) as response:  # noqa: S310
             payload = json.loads(response.read().decode("utf-8"))
-    except (urllib.error.URLError, OSError, ValueError, json.JSONDecodeError) as exc:
+    except (http.client.HTTPException, OSError, ValueError) as exc:
         snapshot["error"] = f"{type(exc).__name__}: {exc}"
         return snapshot
 
