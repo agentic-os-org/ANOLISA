@@ -86,13 +86,9 @@ fn set_no_new_privs() -> Result<()> {
     Ok(())
 }
 
-/// Installs a seccomp filter for Linux network sandboxing.
-///
-/// The filter is applied to the current thread so only the sandboxed child
-/// inherits it.
-fn install_network_seccomp_filter_on_current_thread(
+fn build_network_seccomp_rules(
     mode: NetworkSeccompMode,
-) -> std::result::Result<(), SandboxError> {
+) -> std::result::Result<BTreeMap<i64, Vec<SeccompRule>>, SandboxError> {
     fn deny_syscall(rules: &mut BTreeMap<i64, Vec<SeccompRule>>, nr: i64) {
         rules.insert(nr, vec![]); // empty rule vec = unconditional match
     }
@@ -116,6 +112,9 @@ fn install_network_seccomp_filter_on_current_thread(
             deny_syscall(&mut rules, libc::SYS_getsockname);
             deny_syscall(&mut rules, libc::SYS_shutdown);
             deny_syscall(&mut rules, libc::SYS_sendto);
+            // An AF_UNIX SOCK_DGRAM socket can otherwise sendmsg to host
+            // pathname Unix sockets visible under `--ro-bind / /`.
+            deny_syscall(&mut rules, libc::SYS_sendmsg);
             deny_syscall(&mut rules, libc::SYS_sendmmsg);
             // NOTE: allowing recvfrom allows some tools like: `cargo clippy`
             // to run with their socketpair + child processes for sub-proc
@@ -168,6 +167,18 @@ fn install_network_seccomp_filter_on_current_thread(
         }
     }
 
+    Ok(rules)
+}
+
+/// Installs a seccomp filter for Linux network sandboxing.
+///
+/// The filter is applied to the current thread so only the sandboxed child
+/// inherits it.
+fn install_network_seccomp_filter_on_current_thread(
+    mode: NetworkSeccompMode,
+) -> std::result::Result<(), SandboxError> {
+    let rules = build_network_seccomp_rules(mode)?;
+
     let filter = SeccompFilter::new(
         rules,
         SeccompAction::Allow,                     // default – allow
@@ -184,6 +195,8 @@ fn install_network_seccomp_filter_on_current_thread(
     let prog: BpfProgram = filter.try_into()?;
 
     apply_filter(&prog)?;
+    #[cfg(target_arch = "x86_64")]
+    block_x32_syscalls()?;
 
     Ok(())
 }
@@ -454,5 +467,138 @@ mod tests {
             network_seccomp_mode(NetworkSandboxPolicy::Enabled, false, false),
             None
         );
+    }
+
+    #[test]
+    fn restricted_network_rules_unconditionally_deny_sendmsg() {
+        let rules = super::build_network_seccomp_rules(NetworkSeccompMode::Restricted)
+            .expect("restricted seccomp rules should build");
+        assert_eq!(
+            rules.get(&libc::SYS_sendmsg).map(Vec::len),
+            Some(0),
+            "SYS_sendmsg must be unconditionally denied in Restricted mode"
+        );
+        assert_eq!(rules.get(&libc::SYS_sendto).map(Vec::len), Some(0));
+        assert_eq!(rules.get(&libc::SYS_sendmmsg).map(Vec::len), Some(0));
+    }
+
+    #[test]
+    fn restricted_seccomp_blocks_unix_dgram_sendmsg_to_host_socket() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::net::UnixDatagram;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("host-dgram.sock");
+        let server = UnixDatagram::bind(&sock_path).expect("bind host Unix datagram socket");
+        server
+            .set_nonblocking(true)
+            .expect("set server nonblocking");
+
+        let sock_bytes = sock_path.as_os_str().as_bytes().to_vec();
+        let worker = std::thread::spawn(move || {
+            if let Err(err) = super::apply_sandbox_policy_to_current_thread(
+                NetworkSandboxPolicy::Restricted,
+                false,
+                false,
+            ) {
+                if std::fs::read_to_string("/proc/version")
+                    .is_ok_and(|v| v.contains("Microsoft") && !v.contains("WSL2"))
+                {
+                    return;
+                }
+                panic!("failed to install restricted network seccomp filter: {err}");
+            }
+
+            // AF_UNIX SOCK_DGRAM creation is still allowed, so sendmsg itself must be blocked.
+            let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_DGRAM, 0) };
+            assert!(fd >= 0, "expected AF_UNIX socket creation to succeed");
+
+            let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+            addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+            let c_path = CString::new(sock_bytes).expect("socket path has no NUL");
+            let bytes = c_path.as_bytes_with_nul();
+            assert!(bytes.len() <= addr.sun_path.len());
+            for (dst, src) in addr.sun_path.iter_mut().zip(bytes.iter()) {
+                *dst = *src as libc::c_char;
+            }
+            let addr_len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len())
+                as libc::socklen_t;
+
+            let mut payload = *b"escape-probe";
+            let mut iov = libc::iovec {
+                iov_base: payload.as_mut_ptr().cast(),
+                iov_len: payload.len(),
+            };
+            let mut hdr: libc::msghdr = unsafe { std::mem::zeroed() };
+            hdr.msg_name = (&mut addr as *mut libc::sockaddr_un).cast();
+            hdr.msg_namelen = addr_len;
+            hdr.msg_iov = &mut iov;
+            hdr.msg_iovlen = 1;
+
+            let rc = unsafe { libc::sendmsg(fd, &hdr, 0) };
+            let err = std::io::Error::last_os_error();
+            unsafe { libc::close(fd) };
+
+            assert_eq!(rc, -1, "sendmsg to host Unix socket must be denied");
+            assert_eq!(err.raw_os_error(), Some(libc::EPERM));
+
+            // Connected AF_UNIX SOCK_STREAM socketpair write/read remains usable.
+            let mut sv = [-1; 2];
+            let pair_rc =
+                unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, sv.as_mut_ptr()) };
+            assert_eq!(
+                pair_rc, 0,
+                "AF_UNIX stream socketpair should remain allowed"
+            );
+            let ping = b"ok";
+            let written = unsafe { libc::write(sv[0], ping.as_ptr().cast(), ping.len()) };
+            assert_eq!(written, 2);
+            let mut got = [0u8; 2];
+            let read_n = unsafe { libc::read(sv[1], got.as_mut_ptr().cast(), got.len()) };
+            assert_eq!(read_n, 2);
+            assert_eq!(&got, ping);
+            unsafe {
+                libc::close(sv[0]);
+                libc::close(sv[1]);
+            }
+        });
+        worker.join().expect("seccomp worker thread panicked");
+
+        let mut buf = [0u8; 32];
+        let recv_err = server
+            .recv(&mut buf)
+            .expect_err("host Unix datagram socket must not receive sandboxed datagrams");
+        assert_eq!(recv_err.kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn network_seccomp_blocks_x32_abi_syscalls() {
+        for mode in [
+            NetworkSeccompMode::Restricted,
+            NetworkSeccompMode::ProxyRouted,
+        ] {
+            let worker = std::thread::spawn(move || {
+                super::set_no_new_privs().expect("PR_SET_NO_NEW_PRIVS should succeed");
+                if let Err(err) = super::install_network_seccomp_filter_on_current_thread(mode) {
+                    if std::fs::read_to_string("/proc/version")
+                        .is_ok_and(|v| v.contains("Microsoft") && !v.contains("WSL2"))
+                    {
+                        return;
+                    }
+                    panic!("failed to install {mode:?} seccomp filter: {err}");
+                }
+                let rc = unsafe { libc::syscall(libc::SYS_getpid | 0x4000_0000) };
+                let err = std::io::Error::last_os_error();
+                assert_eq!(rc, -1, "x32 syscall must be rejected in {mode:?} mode");
+                assert_eq!(
+                    err.raw_os_error(),
+                    Some(libc::EPERM),
+                    "x32 syscall must fail with EPERM (not ENOSYS) in {mode:?} mode"
+                );
+            });
+            worker.join().expect("x32 worker thread panicked");
+        }
     }
 }
