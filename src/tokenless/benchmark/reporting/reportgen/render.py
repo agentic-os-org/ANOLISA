@@ -27,6 +27,10 @@ def fixed(value, unit=""):
     return "未测/不适用" if value is None else f"{value:.3f}{unit}"
 
 
+def checked_facts(counts):
+    return f"{counts[0]}/{counts[1]}" if counts else "没有检查分母"
+
+
 def table(header, rows):
     def cell(value):
         return str(value).replace("|", "\\|").replace("\n", " ")
@@ -127,11 +131,7 @@ def data_rows(rows):
             reading = {"inline": "只读压缩正文", "retrieve": "允许找回原文"}.get(
                 condition, "模型测题未运行或不能绑定输入"
             )
-            evidence = (
-                (f"{row.facts[0]}/{row.facts[1]}" if row.facts else "没有检查分母")
-                if row.applicable
-                else "不适用"
-            )
+            evidence = checked_facts(row.facts) if row.applicable else "不适用"
             if len(row.output_hashes) > 1:
                 evidence += "；同输入输出不一致"
             lines.append(
@@ -449,7 +449,16 @@ def report(rows, comparison=False):
         if aggregates:
             out += ["", "### 源汇总结果（不反推逐行测量）", ""]
             out += table(
-                ["源数据集", "产品", "输入类型", "计数口径", "原报告节省率", "源报告N", "限制说明"],
+                [
+                    "源数据集",
+                    "产品",
+                    "输入类型",
+                    "计数口径",
+                    "原报告节省率",
+                    "源报告N",
+                    "重要信息检查通过数/检查总数",
+                    "限制说明",
+                ],
                 [
                     [
                         dataset_name(row),
@@ -460,6 +469,7 @@ def report(rows, comparison=False):
                         row.source_aggregate.get("n")
                         if row.source_aggregate.get("n") is not None
                         else "未记录",
+                        checked_facts(row.source_aggregate.get("facts")),
                         limitations(row),
                     ]
                     for row in aggregates
