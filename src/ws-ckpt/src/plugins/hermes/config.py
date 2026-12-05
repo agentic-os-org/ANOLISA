@@ -56,11 +56,9 @@ def load_config() -> HermesPluginConfig:
     workspace = env_ws or yaml_ws
 
     # autoCheckpoint: env > yaml > False
-    env_auto = os.environ.get("WS_CKPT_AUTO_CHECKPOINT", "").strip().lower()
-    if env_auto:
-        auto_checkpoint = env_auto in ("true", "1", "yes", "on")
-    else:
-        auto_checkpoint = bool(yaml_cfg.get("autoCheckpoint", False))
+    env_auto = os.environ.get("WS_CKPT_AUTO_CHECKPOINT", "").strip()
+    raw_auto = env_auto or yaml_cfg.get("autoCheckpoint", False)
+    auto_checkpoint = str(raw_auto).strip().lower() in ("true", "1", "yes", "on")
 
     # cronSchedules: yaml only (no env override)
     from .cron import validate_cron_expr
