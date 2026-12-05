@@ -47,6 +47,7 @@ from pathlib import Path
 
 from report_formatting import (
     build_table as build_summary_table,
+    classification_error,
     extract_failure_info as extract_failure_info,
     extract_trial_hash as extract_trial_hash,
     fmt as fmt,
@@ -397,7 +398,9 @@ def build_structured_data(data: list, reports: dict, trace_name: str) -> dict:
                 "passed": trial.get("passed"),
             }
 
-            if report and report.get("status") != "succ":
+            if report and (error := classification_error(report)):
+                trial_entry["classification_error"] = error
+            elif report and report.get("status") != "succ":
                 fc = report.get("failure_classification", {})
                 cat = fc.get("category", "")
                 reason = fc.get("key_reason_zh", "")

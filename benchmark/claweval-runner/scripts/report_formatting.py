@@ -20,6 +20,18 @@ import os
 from typing import Any
 
 
+def classification_error(report: dict[str, Any]) -> str | None:
+    classification = report.get("failure_classification") or {}
+    reason = classification.get("key_reason_zh")
+    if (
+        classification.get("category") == "other"
+        and isinstance(reason, str)
+        and reason.startswith("LLM error:")
+    ):
+        return reason
+    return None
+
+
 def extract_failure_info(report: dict[str, Any] | None) -> str:
     """Extract failure reason from a trial report.
 
@@ -30,6 +42,9 @@ def extract_failure_info(report: dict[str, Any] | None) -> str:
         return "N/A"
     if report.get("status") == "succ":
         return "-"
+    error = classification_error(report)
+    if error:
+        return f"Classification unavailable | {error}"
     fc = report.get("failure_classification", {})
     category = fc.get("category", "")
     reason = fc.get("key_reason_zh", "")

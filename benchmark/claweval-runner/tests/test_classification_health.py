@@ -139,3 +139,90 @@ def test_passing_trial_does_not_increment_llm_health_counts(
     assert report["status"] == "succ"
     assert "failure_classification" not in report
     assert "LLM classification: 0 ok, 0 errors" in capsys.readouterr().out
+
+
+def test_aggregate_distinguishes_judge_outage_from_genuine_other(tmp_path, monkeypatch):
+    scripts = Path(__file__).parents[1] / "scripts"
+    monkeypatch.syspath_prepend(str(scripts))
+    import analyze
+
+    traces = tmp_path / "run"
+    traces.mkdir()
+    trials = []
+    for key in ("unavailable", "classified", "success"):
+        name = f"notes_{key}.jsonl"
+        passed = key == "success"
+        trials.append({"trace": name, "passed": passed, "task_score": float(passed)})
+        (traces / name).write_text(
+            json.dumps(
+                {
+                    "type": "grading_result",
+                    "passed": passed,
+                    "task_score": float(passed),
+                    "scores": {},
+                    "judge_calls": [],
+                }
+            )
+        )
+    (traces / "batch_results.json").write_text(
+        json.dumps(
+            [
+                {
+                    "task_id": "notes",
+                    "task_name": "Notes",
+                    "difficulty": "easy",
+                    "trials": trials,
+                }
+            ]
+        )
+    )
+    # Sorted traces process the classified failure before the unavailable one.
+    answers = iter(
+        ['{"category":"other","key_reason_zh":"unfinished notes"}', "not JSON"]
+    )
+
+    def create(**kwargs):
+        return types.SimpleNamespace(
+            choices=[
+                types.SimpleNamespace(
+                    message=types.SimpleNamespace(content=next(answers))
+                )
+            ]
+        )
+
+    monkeypatch.setattr(
+        analyze,
+        "OpenAI",
+        lambda **kw: types.SimpleNamespace(
+            chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=create))
+        ),
+    )
+    out = tmp_path / "reports"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "analyze",
+            "--trace-dir",
+            str(traces),
+            "--output-dir",
+            str(out),
+            "--judge-model",
+            "offline",
+            "--judge-api-key",
+            "fixture",
+        ],
+    )
+    analyze.main()
+    doc = json.loads((out / "run/report.json").read_text())
+    assert doc["failure_distribution"] == {"other": 1}
+    assert doc["summary"]["passed_trials"] == 1
+    outage, valid, success = doc["tasks"][0]["trials"]
+    assert "failure_category" not in outage and outage[
+        "classification_error"
+    ].startswith("LLM error:")
+    assert valid["failure_category"] == "other"
+    assert success["failure_category"] is None
+    for filename in ("summary.csv", "summary.txt"):
+        text = (out / "run" / filename).read_text()
+        assert "Classification unavailable" in text and "other | unfinished notes" in text
