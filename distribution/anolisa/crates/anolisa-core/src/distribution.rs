@@ -497,9 +497,10 @@ impl DistributionIndex {
 
     /// All distinct versions that pass the same component / channel / os / arch
     /// / libc / pkg_base / install_mode filters as [`resolve`](Self::resolve),
-    /// highest-first by semver (lexicographic fallback). Ignores `q.version`
-    /// and the preferred-type tiebreaker — it answers "what could this query
-    /// resolve to", for dry-run previews that must agree with `resolve`.
+    /// highest-first by semver when every matching version parses, otherwise
+    /// lexicographically for the entire list. Ignores `q.version` and the
+    /// preferred-type tiebreaker — it answers "what could this query resolve
+    /// to", for dry-run previews that must agree with `resolve`.
     pub fn matching_versions(&self, q: &ResolveQuery<'_>) -> Vec<String> {
         let want_channel = q.channel.unwrap_or("stable");
         let mut versions: Vec<String> = self
@@ -514,11 +515,22 @@ impl DistributionIndex {
             .filter(|e| e.install_modes.iter().any(|m| m.as_str() == q.install_mode))
             .map(|e| e.version.clone())
             .collect();
-        // Highest-first so the head of the list is the version `resolve` picks.
-        versions.sort_by(|a, b| match (Version::parse(a), Version::parse(b)) {
-            (Ok(va), Ok(vb)) => vb.cmp(&va),
-            _ => b.cmp(a),
-        });
+        // Choose one ordering for the entire set, as `resolve` does. Switching
+        // between SemVer and lexical ordering per pair can violate transitivity.
+        let parsed_versions: Option<Vec<_>> = versions
+            .iter()
+            .map(|version| Version::parse(version).ok())
+            .collect();
+        if let Some(parsed_versions) = parsed_versions {
+            let mut version_pairs: Vec<_> = versions.into_iter().zip(parsed_versions).collect();
+            version_pairs.sort_by(|(_, a), (_, b)| b.cmp(a));
+            versions = version_pairs
+                .into_iter()
+                .map(|(version, _)| version)
+                .collect();
+        } else {
+            versions.sort_by(|a, b| b.cmp(a));
+        }
         versions.dedup();
         versions
     }
@@ -732,6 +744,118 @@ mod tests {
         let entry = index.resolve(&q).expect("resolve");
         assert_eq!(entry.version, "0.2.0");
         assert_eq!(entry.url, newer.url);
+    }
+
+    #[test]
+    fn matching_versions_orders_semver_and_deduplicates() {
+        let index = version_index(&["2.0.0", "10.0.0", "1.0.0-rc.1", "2.0.0", "1.0.0"]);
+        let query = linux_x86_query("agentsight", "system");
+
+        assert_eq!(
+            index.matching_versions(&query),
+            ["10.0.0", "2.0.0", "1.0.0", "1.0.0-rc.1"]
+        );
+        assert_eq!(index.resolve(&query).expect("latest").version, "10.0.0");
+    }
+
+    #[test]
+    fn matching_versions_uses_lexical_order_for_all_mixed_versions() {
+        let index = version_index(&["2.0.0", "10.0.0", "1.0", "1.0"]);
+        let query = linux_x86_query("agentsight", "system");
+
+        assert_eq!(index.matching_versions(&query), ["2.0.0", "10.0.0", "1.0"]);
+        assert_eq!(index.resolve(&query).expect("latest").version, "2.0.0");
+    }
+
+    #[test]
+    fn matching_versions_mixed_order_is_independent_of_index_row_order() {
+        // This ordering reaches the sort implementation's total-order check
+        // when SemVer and lexical comparisons are mixed pair by pair.
+        let mut index = version_index(&[
+            "8.0", "2.0.0", "18.0.0", "16.0.0", "15.0", "9.0.0", "7.0.0", "35.0.0", "6.0.0",
+            "28.0", "3.0", "40.0", "36.0.0", "14.0.0", "15.0.0", "33.0", "35.0", "39.0.0", "7.0",
+            "23.0.0", "21.0.0",
+        ]);
+        let query = linux_x86_query("agentsight", "system");
+        let expected = [
+            "9.0.0", "8.0", "7.0.0", "7.0", "6.0.0", "40.0", "39.0.0", "36.0.0", "35.0.0", "35.0",
+            "33.0", "3.0", "28.0", "23.0.0", "21.0.0", "2.0.0", "18.0.0", "16.0.0", "15.0.0",
+            "15.0", "14.0.0",
+        ];
+
+        assert_eq!(index.matching_versions(&query), expected);
+        index.entries.reverse();
+        assert_eq!(index.matching_versions(&query), expected);
+        assert_eq!(index.resolve(&query).expect("latest").version, expected[0]);
+    }
+
+    #[test]
+    fn matching_versions_filters_before_choosing_ordering_policy() {
+        let mut index = version_index(&["2.0.0", "10.0.0"]);
+        let excluded = DistributionEntry {
+            version: "99.0".into(),
+            ..sample_entry()
+        };
+        index.entries.extend([
+            DistributionEntry {
+                component: "other".into(),
+                ..excluded.clone()
+            },
+            DistributionEntry {
+                channel: "beta".into(),
+                ..excluded.clone()
+            },
+            DistributionEntry {
+                os: "darwin".into(),
+                ..excluded.clone()
+            },
+            DistributionEntry {
+                arch: "aarch64".into(),
+                ..excluded.clone()
+            },
+            DistributionEntry {
+                libc: Some("musl".into()),
+                ..excluded.clone()
+            },
+            DistributionEntry {
+                pkg_base: Some("anolis8".into()),
+                ..excluded.clone()
+            },
+            DistributionEntry {
+                install_modes: vec!["user".into()],
+                ..excluded
+            },
+        ]);
+        let mut query = linux_x86_query("agentsight", "system");
+        query.version = Some("99.0.0");
+        query.preferred_types = &[ArtifactType::Binary];
+
+        assert_eq!(index.matching_versions(&query), ["10.0.0", "2.0.0"]);
+    }
+
+    #[test]
+    fn matching_versions_accepts_empty_and_single_version_indexes() {
+        let query = linux_x86_query("agentsight", "system");
+        assert!(version_index(&[]).matching_versions(&query).is_empty());
+        assert_eq!(version_index(&["1.0"]).matching_versions(&query), ["1.0"]);
+    }
+
+    fn version_index(versions: &[&str]) -> DistributionIndex {
+        DistributionIndex {
+            schema_version: 1,
+            channel: None,
+            generated_at: None,
+            expires_at: None,
+            publisher: None,
+            signature: None,
+            entries: versions
+                .iter()
+                .map(|version| DistributionEntry {
+                    version: (*version).into(),
+                    ..sample_entry()
+                })
+                .collect(),
+        }
     }
 
     #[test]

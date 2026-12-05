@@ -55,6 +55,11 @@ anolisa install --all
 另一个 scope 中已有安装，不会让当前 scope 变成“already installed”。已有
 记录的重装或变更由 lifecycle planner 处理，不会被静默覆盖。
 
+raw 安装的 `--version <version>` 要求精确匹配已发布版本。指定版本不可用时，
+命令返回 `INVALID_ARGUMENT`（退出码 2），并在存在可安装版本时列出适合当前
+目标的版本。列表按降序排列：所有匹配版本都是合法 SemVer 时使用 SemVer
+顺序，否则整个列表使用字典序。`--json` 保留标准错误 envelope。
+
 RPM 安装支持 Yum 3 和 DNF 4。ANOLISA 优先使用 yum，不存在时使用 dnf。
 安装前可使用 `sudo` 检查依赖和冲突：
 

@@ -60,6 +60,13 @@ An installation in the other scope does not make the selected scope
 "already installed." Reinstalling or changing an existing record is handled
 by lifecycle planning rather than silently overwriting it.
 
+For raw installs, `--version <version>` requires an exact published version.
+An unavailable pin fails with `INVALID_ARGUMENT` (exit 2), listing installable
+versions for the requested target when available. The list is highest-first:
+SemVer order when all matching versions are valid SemVer, otherwise
+lexicographic order for the whole list. `--json` retains the standard error
+envelope.
+
 RPM installs support Yum 3 and DNF 4. ANOLISA prefers yum and uses dnf when
 yum is absent. Use `sudo` to check dependencies and conflicts before installing:
 
