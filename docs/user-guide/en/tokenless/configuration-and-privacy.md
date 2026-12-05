@@ -280,7 +280,8 @@ converts to Markdown:
 Each rewritten value must save at least 16 estimated tokens in its JSON-escaped form,
 including its first line, and the rewritten document must be smaller than the compact
 JSON or TOON result without rewrites. That comparison happens before the 15% lossless
-threshold ends the search, so compact formatting no longer hides the markup inside
+early-return gate (capped at 3,000 estimated tokens for shell output and 6,000 for API
+responses) ends the search, so compact formatting no longer hides the markup inside
 fields. When the result is also reduced (records omitted or strings bounded), a value
 whose view exceeds the string limit is truncated instead. Work is bounded per result:
 values up to 256 KiB, nested at most 32 levels deep, at most 128 parsed values and

@@ -1565,6 +1565,7 @@ pub(crate) fn post_tool_with_store(
                     truncate_strings_at: thresholds.truncate_strings_at,
                     truncate_arrays_at: thresholds.truncate_arrays_at,
                     max_depth: thresholds.max_depth,
+                    lossless_early_return_max_tokens: thresholds.lossless_early_return_max_tokens,
                     ..JsonCompressionConfig::default()
                 },
             },
