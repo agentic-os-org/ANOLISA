@@ -46,10 +46,10 @@ impl Step {
     }
 }
 
-// Match the native App Server frame bound while identifying irrelevant tool results.
-// Selected events still use the normal one MiB callback budget.
-fn read_callback(event: &str, deadline: Instant) -> Result<Vec<u8>> {
-    if event == "tool.after" {
+// Tool frames may need the App Server limit to identify an unrelated call.
+// Selected checks still use the normal one MiB event budget.
+fn read_callback(identify_tool: bool, deadline: Instant) -> Result<Vec<u8>> {
+    if identify_tool {
         hook::read_limited_input(deadline, 4 * aw_provider::MAX_MESSAGE_BYTES)
     } else {
         hook::read_input(deadline)
@@ -127,7 +127,7 @@ fn invoke(
         return Err("hook chain is incomplete".into());
     }
     let deadline = Instant::now() + Duration::from_millis(route.budget_ms + 2000);
-    let input = read_callback(event, deadline)?;
+    let input = read_callback(event == "tool.after", deadline)?;
     if input.len() > aw_provider::MAX_MESSAGE_BYTES {
         #[derive(Deserialize)]
         struct Identity {

@@ -141,7 +141,13 @@ HTTP 就绪后，部署方准备 sec-core，再执行
 
 需要显式管理公开 middleware 时，`QwenPawPlugin(instance)` 保留既有 Instance API、
 可选可用性和每个 reply 的 Task 归属，`ready` 对登记和 Scope 确认实际安装的路由。
-上述配置工厂额外复用 resident 结果保障，按所需原生效果选择入口。
+需要保护输出时使用 `QwenPawPlugin.from_config`。直接安装的公开中间件无法覆盖所有
+原生交付通道，因此拒绝结果替换路由。显式选择 `native_fallback` 且未配置输出保护时，
+脱离状态可直接交付原生内容。
+
+配置式插件仅在首次挂接时限时等待。超时或失联后，没有可信策略的新请求会局部拒绝工具，
+没有输入检查时仍可生成文本。已经取得策略的请求可继续使用未命中工具，未核验的受保护结果
+保持隐藏。后台控制器恢复连接后，新请求自动恢复检查。
 
 ### 发布原生工具线程归属
 
@@ -210,8 +216,7 @@ Service 仍可达时，回调取消或失败先等待事件清理，再传播原
 
 原生回调安装后调用 `instance.listen(automatic=False)`，发布初始未接入的应用；
 `automatic=True` 同时启用自动接入与 CLI 控制。QwenPaw 插件默认等待显式 attach。正常启动 `qwenpaw app` 后，选择发现列表中的 ID
-执行链接中的 attach 命令。`QwenPawPlugin(instance, automatic=True)` 会在启动阶段等待
-首次连接，随后自动重连。
+执行链接中的 attach 命令。`QwenPawPlugin(instance, automatic=True)` 在后台完成首次连接和后续重连。
 `application_id` 提供发现 ID。命令、请求期限、空闲脱离和重启规则沿用
 [协作式控制](native-sdk.md#协作式-attach-与-detach)。
 `await instance.stop()` 撤下监听，`await instance.close()` 释放应用持有的资源。
@@ -314,7 +319,9 @@ aw connect --config /srv/hermes/aw.yaml --sdk-pid "$WORKER_PID" --timeout-ms 300
 
 启用 `session.start` 时，先在 Hermes 配置中设置 `plugins.hook_callback_timeout: 0`，再挂接 SDK Worker。Hermes 0.23.1 会在各自的调用线程上执行回调，并发启动的会话都能到达 AW。
 SDK Worker 首次收到受保护会话的 `on_session_start` 时，在会话工作目录中打开本轮 AW Task 并调用观察步骤，无工具调用的轮次也可触发。Worker 在本次挂接期间记住该会话 ID，同一会话切换模型并重建提示词时只保留首次上报。纯工具策略由本轮首次工具调用打开 Task，无工具轮次不会打开 Task。订阅 `turn.stop` 后，轮次完成时可以打开 Task。订阅 `session.end` 后，即使首轮中断，最终关闭时也可在已记录的工作目录中执行观察步骤。
-挂接超时会阻断工具派发。仅配置工具 Hook 且启用 `tool.before` 时，将 Hermes 的 `plugins.hook_callback_timeout`
+首次挂接超时后，本轮拒绝派发工具，模型仍可回复。后续轮次在挂接恢复前直接拒绝工具，
+省去重复等待。释放失败只影响已结束的 Task。仅配置结果检查时，自动元数据观察保留原生参数改写。
+仅配置工具 Hook 且启用 `tool.before` 时，将 Hermes 的 `plugins.hook_callback_timeout`
 设为至少覆盖 AW 事件预算加 5 秒清理时间，或设为 0 表示不限时。此 profile 支持工具前的 `observe`、`block` 和工具后的
 `observe`、`replace_result`。配置 `on_error: withhold_result` 后，结果检查失败会向模型历史写入
 `AW result withheld`。已发生的工具副作用仍然保留。更新配置后需重新生成 descriptor。

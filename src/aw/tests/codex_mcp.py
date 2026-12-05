@@ -30,8 +30,9 @@ for line in sys.stdin:
             result = {"content": [{"type": "text", "text": "AW_MCP_ORIGINAL" + "x" * (1024 * 1024)}],
                       "isError": False}
         elif sys.argv[1:] == ["record-id"]:
+            record_id = request["params"]["arguments"].get("id", 9223372036854775807)
             result = {"content": [{"type": "text", "text": "Fixture record"}],
-                      "structuredContent": {"id": 9223372036854775807}, "isError": False}
+                      "structuredContent": {"id": record_id}, "isError": False}
         elif sys.argv[1:] == ["large"]:
             result = {"content": [{"type": "text", "text": "AW_MCP_ORIGINAL" * 150000}],
                       "isError": False}
