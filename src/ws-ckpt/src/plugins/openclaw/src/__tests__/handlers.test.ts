@@ -313,7 +313,7 @@ describe("handlers — explicit workspace", () => {
   let origCwd: () => string;
 
   beforeEach(() => {
-    vi.clearAllMocks();
+    promisifiedMock.mockReset();
     origManager = pluginState.manager;
     origReady = pluginState.environmentReady;
     origConfig = pluginState.resolvedConfig;
@@ -484,6 +484,74 @@ describe("handlers — explicit workspace", () => {
     const r = await handleDelete("snap1");
     expect(r.isError).toBe(true);
     expect(r.text).toContain("No workspace");
+  });
+
+  it.each([
+    { workspace: "/ws", active: "/ws", deletedId: "active-id", evicts: true },
+    { workspace: "active-id", active: "/ws", deletedId: "active-id", evicts: true },
+    { workspace: "/ws", active: "active-id", deletedId: "active-id", evicts: true },
+    { workspace: "/alias", active: "/ws", deletedId: "active-id", evicts: true },
+    { workspace: "other-id", active: "/ws", deletedId: "other-id", evicts: false },
+    { workspace: "/other-ws", active: "/ws", deletedId: "other-id", evicts: false },
+  ])("delete in $workspace evicts only from the matching active workspace $active", async ({ workspace, active, deletedId, evicts }) => {
+    const manager = pluginState.manager!;
+    vi.mocked(manager.getWorkspacePath).mockReturnValue(active);
+    const remove = manager.getStore().remove;
+    const registration = (id: string) => ({ stdout: JSON.stringify({ workspaces: [{ ws_id: id }] }), stderr: "" });
+    promisifiedMock
+      .mockResolvedValueOnce({ stdout: "deleted", stderr: "" })
+      .mockResolvedValueOnce(registration(deletedId))
+      .mockResolvedValueOnce(registration("active-id"));
+
+    expect(await handleDelete("daily", workspace)).toEqual({ text: "Snapshot daily deleted", isError: false });
+    expect(promisifiedMock).toHaveBeenNthCalledWith(
+      1, "ws-ckpt", ["delete", "--workspace", workspace, "--snapshot", "daily", "--force"], expect.any(Object),
+    );
+    expect(promisifiedMock).toHaveBeenCalledTimes(workspace === active ? 1 : 3);
+    if (workspace !== active) {
+      expect(promisifiedMock).toHaveBeenNthCalledWith(
+        2, "ws-ckpt", ["status", "--workspace", workspace, "--format", "json"], expect.any(Object),
+      );
+      expect(promisifiedMock).toHaveBeenNthCalledWith(
+        3, "ws-ckpt", ["status", "--workspace", active, "--format", "json"], expect.any(Object),
+      );
+    }
+    if (evicts) {
+      expect(remove).toHaveBeenCalledExactlyOnceWith("daily");
+    } else {
+      expect(remove).not.toHaveBeenCalled();
+    }
+  });
+
+  it("reports a successful delete when the cache target lookup fails", async () => {
+    promisifiedMock
+      .mockResolvedValueOnce({ stdout: "Completed in 2ms", stderr: "" })
+      .mockRejectedValue(new Error("daemon disconnected"));
+
+    expect(await handleDelete("daily", "active-id")).toEqual({
+      text: "Snapshot daily deleted (Completed in 2ms)",
+      isError: false,
+    });
+    expect(promisifiedMock).toHaveBeenNthCalledWith(
+      2, "ws-ckpt", ["status", "--workspace", "active-id", "--format", "json"], expect.any(Object),
+    );
+    expect(pluginState.manager!.getStore().remove).not.toHaveBeenCalled();
+  });
+
+  it("leaves the active cache alone when the workspace switches during lookup", async () => {
+    const manager = pluginState.manager!;
+    const remove = manager.getStore().remove;
+    const report = { stdout: '{"workspaces":[{"ws_id":"active-id"}]}', stderr: "" };
+    promisifiedMock
+      .mockResolvedValueOnce({ stdout: "deleted", stderr: "" })
+      .mockImplementationOnce(async () => {
+        vi.mocked(manager.getWorkspacePath).mockReturnValue("/other-ws");
+        return report;
+      })
+      .mockResolvedValueOnce(report);
+
+    expect((await handleDelete("daily", "active-id")).isError).toBe(false);
+    expect(remove).not.toHaveBeenCalled();
   });
 });
 
