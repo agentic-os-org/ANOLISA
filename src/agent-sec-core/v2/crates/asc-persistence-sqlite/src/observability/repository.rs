@@ -220,7 +220,7 @@ impl ObservabilityEventRepository {
         Ok(count.try_into().unwrap_or_default())
     }
 
-    /// Returns sessions ordered by most recent activity first.
+    /// Returns sessions ordered by most recent activity first, then by session ID.
     ///
     /// # Errors
     ///
@@ -238,7 +238,7 @@ impl ObservabilityEventRepository {
             "SELECT session_id, MIN(observed_at_epoch) AS first_seen, \
              MAX(observed_at_epoch) AS last_seen, COUNT(DISTINCT run_id) AS turn_count, \
              COUNT(*) AS event_count FROM observability_events{} \
-             GROUP BY session_id ORDER BY MAX(observed_at_epoch) DESC{}",
+             GROUP BY session_id ORDER BY MAX(observed_at_epoch) DESC, session_id ASC{}",
             where_clause(&clauses),
             page.render()
         );
@@ -258,7 +258,7 @@ impl ObservabilityEventRepository {
         Ok(sessions)
     }
 
-    /// Returns the runs of `session_id` in chronological order.
+    /// Returns the runs of `session_id` in chronological order, then by run ID.
     ///
     /// Two statements, constant regardless of run count: one `GROUP BY` for the
     /// stats and one window query for each run's first `before_agent_run`
@@ -283,7 +283,7 @@ impl ObservabilityEventRepository {
             "SELECT run_id, MIN(observed_at_epoch) AS started_at, \
              MAX(observed_at_epoch) AS ended_at, COUNT(*) AS event_count \
              FROM observability_events{filter} \
-             GROUP BY run_id ORDER BY MIN(observed_at_epoch) ASC{}",
+             GROUP BY run_id ORDER BY MIN(observed_at_epoch) ASC, run_id ASC{}",
             page.render()
         );
         let preview_sql = format!(
@@ -322,7 +322,7 @@ impl ObservabilityEventRepository {
         Ok(runs)
     }
 
-    /// Returns the rows of one run, oldest first.
+    /// Returns the rows of one run, oldest first, then by persisted row ID.
     ///
     /// # Errors
     ///
@@ -343,7 +343,7 @@ impl ObservabilityEventRepository {
         window.apply(&mut clauses, &mut params);
         let sql = format!(
             "SELECT {SELECT_COLUMNS} FROM observability_events{} \
-             ORDER BY observed_at_epoch ASC{}",
+             ORDER BY observed_at_epoch ASC, id ASC{}",
             where_clause(&clauses),
             page.render()
         );
