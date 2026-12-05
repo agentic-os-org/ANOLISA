@@ -722,9 +722,24 @@ def run_compress(
     return result
 
 
+# A component longer than this is damaged input, not a version: real
+# major/minor/patch numbers are a handful of digits. The bound also keeps
+# int() clear of Python 3.11+'s str→int conversion limit (4300 digits by
+# default), which raises ValueError rather than returning a number.
+_MAX_VERSION_DIGITS = 9
+
+
 def parse_version(version_str: str) -> tuple | None:
-    """Parse a version string like '0.35.0' into a (major, minor, patch) tuple."""
+    """Parse a version string like '0.35.0' into a (major, minor, patch) tuple.
+
+    Returns None when the string holds no such triple, and when it holds one
+    with a component too long to be a version. Callers treat None as "version
+    unknown" and fail open, so an unusable string is an answer here rather
+    than an exception: the inputs are a version cache file and a subprocess's
+    stdout, both of which a host can truncate or corrupt, and the callers are
+    hooks on the tool-call critical path with no error channel of their own.
+    """
     m = re.search(r"(\d+)\.(\d+)\.(\d+)", version_str)
-    if m:
-        return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
-    return None
+    if not m or any(len(group) > _MAX_VERSION_DIGITS for group in m.groups()):
+        return None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))

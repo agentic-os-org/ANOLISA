@@ -30,21 +30,65 @@ _CLAUDE_VERSION_CACHE = os.path.join(
 )
 
 
+def _read_cached_claude_version(cache_key: str) -> tuple | None:
+    """The cached probe answer for ``cache_key``, or ``None`` on a miss.
+
+    Only a whole, well-formed record counts as an answer; anything else is a
+    miss that falls through to the bounded live probe. An interrupted write
+    leaves the key with no version after it, and trusting that — or trusting a
+    damaged version line — would pin a wrong verdict for the lifetime of the
+    binary, so every later tool call would lose replacement until the CLI
+    changed or the cache was removed by hand.
+
+    Decoding is strict on purpose: ``errors="replace"`` would keep the intact
+    prefix of a corrupt payload parseable, and a prefix such as ``2.1.12`` is
+    worse than no answer at all, because it looks like one — it sits below the
+    replacement threshold and never triggers the re-probe that would correct
+    it. The parse stays guarded even though ``parse_version`` bounds its own
+    integer conversion: this adapter and ``hook_utils`` are installed as
+    separate files, so a stale helper must not be able to raise out of the
+    hook either.
+
+    Reading bytes also gives up the newline translation the text-mode read used
+    to do for free, so it is redone here: the cache sits in a shared HOME and a
+    record rewritten with CRLF line endings is still the same record. Left
+    alone, the key keeps a trailing carriage return and a perfectly valid
+    cache misses forever — the same permanent loss of replacement, only
+    reached from the other direction. Translating after the decode keeps that
+    fix from costing anything: a payload that is not strict UTF-8 is still a
+    miss, never an answer.
+    """
+    try:
+        with open(_CLAUDE_VERSION_CACHE, "rb") as f:
+            record = f.read().decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    record = record.replace("\r\n", "\n").replace("\r", "\n")
+    key, _, ver_str = record.strip().partition("\n")
+    if key != cache_key:
+        return None
+    try:
+        return parse_version(ver_str)
+    except (TypeError, ValueError):
+        return None
+
+
 def _cached_claude_version(claude_bin: str) -> tuple | None:
-    """Return the Claude Code version tuple, caching `claude --version`."""
+    """Return the Claude Code version tuple, caching `claude --version`.
+
+    Any cache miss falls through to the bounded live probe below, and a probe
+    that parses rebuilds the cache — so a corrupt cache costs one extra probe
+    instead of disabling compression permanently.
+    """
     try:
         st = os.stat(claude_bin)
         cache_key = f"{claude_bin}:{int(st.st_mtime)}:{st.st_size}"
     except OSError:
         cache_key = claude_bin
 
-    try:
-        with open(_CLAUDE_VERSION_CACHE) as f:
-            key, _, ver_str = f.read().strip().partition("\n")
-        if key == cache_key:
-            return parse_version(ver_str)
-    except OSError:
-        pass
+    cached = _read_cached_claude_version(cache_key)
+    if cached is not None:
+        return cached
 
     try:
         proc = subprocess.run(
