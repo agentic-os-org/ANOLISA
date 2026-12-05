@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
 
 from agent_sec_cli.skill_ledger.activation_policy import (
     allowed_scan_statuses_for_policy,
 )
 from agent_sec_cli.skill_ledger.core.checker import manifest_only_status
+from agent_sec_cli.skill_ledger.core.layout import skill_layout
 from agent_sec_cli.skill_ledger.core.live_root import (
     ResolvedSkillRoot,
     SkillRootInput,
@@ -22,8 +22,6 @@ from agent_sec_cli.skill_ledger.core.manifest_helpers import (
 from agent_sec_cli.skill_ledger.core.version_chain import (
     SKILL_META_DIR,
     VERSIONS_DIR,
-    list_version_artifact_ids,
-    list_version_ids,
 )
 from agent_sec_cli.skill_ledger.errors import KeyNotFoundError
 from agent_sec_cli.skill_ledger.models.manifest import (
@@ -31,6 +29,7 @@ from agent_sec_cli.skill_ledger.models.manifest import (
     UserDecision,
 )
 from agent_sec_cli.skill_ledger.signing.base import SigningBackend
+from agent_sec_cli.skill_ledger.store import LedgerLayout
 
 _ALLOWING_USER_DECISIONS = {"allow", "always_allow", "rollback"}
 _USER_DECISION_STATUSES = frozenset({"pass", "warn", "deny", "none"})
@@ -54,14 +53,30 @@ def build_exposure_summary(
     """
     root = resolve_skill_root(skill_dir)
     validate_resolved_skill_root(root)
-    io_skill_dir = str(root.io_dir)
+    layout = skill_layout(root, create=False)
     if status_result is None:
         status_result = manifest_only_status(root, backend)
     latest_status = str(status_result.get("status", "unknown"))
     latest_version = _latest_version_id(status_result)
+    if layout.is_central and not layout.registered:
+        return _with_identity(
+            root,
+            _summary(
+                latest_status=latest_status,
+                latest_version=latest_version,
+                active_version=None,
+                user_decision=None,
+                reason_code="central_skill_not_registered",
+                message=(
+                    "Skill is not registered in the central ledger store; run "
+                    "'agent-sec-cli skill-ledger store-migrate' or 'scan' to "
+                    "establish a trusted central version."
+                ),
+            ),
+        )
 
     decision_candidate = _find_user_decision_candidate(
-        io_skill_dir,
+        layout,
         backend,
         expected_skill_name=root.skill_name,
     )
@@ -73,7 +88,7 @@ def build_exposure_summary(
                 latest_version=latest_version,
                 active_version=None,
                 user_decision=_newest_block_decision(
-                    io_skill_dir,
+                    layout,
                     backend,
                     expected_skill_name=root.skill_name,
                 ),
@@ -96,7 +111,7 @@ def build_exposure_summary(
         )
 
     candidate = _find_policy_candidate(
-        io_skill_dir,
+        layout,
         backend,
         expected_skill_name=root.skill_name,
     )
@@ -255,17 +270,17 @@ def _latest_version_id(
 
 
 def _find_user_decision_candidate(
-    skill_dir: str | Path,
+    layout: LedgerLayout,
     backend: SigningBackend,
     *,
     expected_skill_name: str,
 ) -> tuple[str, UserDecision] | object | None:
     saw_newer_trusted_version = False
     saw_invalid_artifact = False
-    for version_id in reversed(list_version_artifact_ids(skill_dir)):
+    for version_id in reversed(layout.list_version_artifact_ids()):
         try:
             manifest = load_verified_version_manifest(
-                skill_dir,
+                layout,
                 version_id,
                 backend,
                 expected_skill_name=expected_skill_name,
@@ -291,14 +306,14 @@ def _find_user_decision_candidate(
 
 
 def _newest_block_decision(
-    skill_dir: str | Path,
+    layout: LedgerLayout,
     backend: SigningBackend,
     *,
     expected_skill_name: str,
 ) -> UserDecision | None:
-    for version_id in reversed(list_version_ids(skill_dir)):
+    for version_id in reversed(layout.list_version_ids()):
         manifest = _load_trusted_activation_manifest(
-            skill_dir,
+            layout,
             version_id,
             backend,
             expected_skill_name=expected_skill_name,
@@ -315,14 +330,14 @@ def _newest_block_decision(
 
 
 def _find_policy_candidate(
-    skill_dir: str | Path,
+    layout: LedgerLayout,
     backend: SigningBackend,
     *,
     expected_skill_name: str,
 ) -> tuple[str, str] | None:
-    for version_id in reversed(list_version_ids(skill_dir)):
+    for version_id in reversed(layout.list_version_ids()):
         manifest = _load_trusted_activation_manifest(
-            skill_dir,
+            layout,
             version_id,
             backend,
             expected_skill_name=expected_skill_name,
@@ -335,7 +350,7 @@ def _find_policy_candidate(
 
 
 def _load_trusted_activation_manifest(
-    skill_dir: str | Path,
+    layout: LedgerLayout,
     version_id: str,
     backend: SigningBackend,
     *,
@@ -344,7 +359,7 @@ def _load_trusted_activation_manifest(
 ) -> SignedManifest | None:
     try:
         manifest = load_verified_version_manifest(
-            skill_dir,
+            layout,
             version_id,
             backend,
             expected_skill_name=expected_skill_name,

@@ -1,7 +1,10 @@
 """Shared manifest integrity helpers for skill-ledger core workflows."""
 
 from agent_sec_cli.skill_ledger.errors import SignatureInvalidError
-from agent_sec_cli.skill_ledger.models.manifest import SignedManifest
+from agent_sec_cli.skill_ledger.models.manifest import (
+    ManifestIdentity,
+    SignedManifest,
+)
 from agent_sec_cli.skill_ledger.signing.base import SigningBackend
 
 MANIFEST_HASH_MISMATCH_ERROR = "manifestHash does not match manifest content"
@@ -11,6 +14,48 @@ SIGNATURE_INVALID_ERROR = "signature verification failed"
 SIGNATURE_ALGORITHM_MISMATCH_ERROR = "signature algorithm does not match backend"
 SKILL_NAME_MISMATCH_ERROR = "manifest skillName does not match the resolved skill"
 VERSION_ID_MISMATCH_ERROR = "manifest versionId does not match the stored version"
+UNSUPPORTED_SCHEMA_ERROR = "manifest schemaVersion is not supported"
+SCHEMA_IDENTITY_REQUIRED_ERROR = "manifest schemaVersion 2 requires a signed identity"
+SCHEMA_IDENTITY_UNEXPECTED_ERROR = "manifest schemaVersion 1 must not carry an identity"
+CENTRAL_SCHEMA_REQUIRED_ERROR = "central store requires manifest schemaVersion 2"
+CENTRAL_IDENTITY_MISMATCH_ERROR = "manifest identity does not match the central store"
+IDENTITY_MISMATCH_ERROR = "manifest identity does not match the resolved skill"
+
+
+def _identity_matches(
+    manifest_identity: ManifestIdentity | None,
+    expected: ManifestIdentity,
+) -> bool:
+    if manifest_identity is None:
+        return False
+    return (
+        manifest_identity.skillId == expected.skillId
+        and manifest_identity.generationId == expected.generationId
+        and manifest_identity.canonicalSkillDir == expected.canonicalSkillDir
+    )
+
+
+def _schema_identity_error(
+    manifest: SignedManifest,
+    expected_identity: ManifestIdentity | None,
+) -> str | None:
+    """Reject cross-store manifests before binding signed identity to storage."""
+    if manifest.schemaVersion not in (1, 2):
+        return UNSUPPORTED_SCHEMA_ERROR
+    if manifest.schemaVersion == 2 and manifest.identity is None:
+        return SCHEMA_IDENTITY_REQUIRED_ERROR
+    if manifest.schemaVersion == 1 and manifest.identity is not None:
+        return SCHEMA_IDENTITY_UNEXPECTED_ERROR
+    if expected_identity is not None:
+        if manifest.schemaVersion != 2:
+            return CENTRAL_SCHEMA_REQUIRED_ERROR
+        if not _identity_matches(manifest.identity, expected_identity):
+            return CENTRAL_IDENTITY_MISMATCH_ERROR
+    elif manifest.schemaVersion == 2:
+        # A schema-v2 manifest is only valid against a central identity; seeing
+        # it in the embedded store means the artifact was moved or replayed.
+        return CENTRAL_IDENTITY_MISMATCH_ERROR
+    return None
 
 
 def _manifest_hash_error(manifest: SignedManifest) -> str | None:
@@ -52,11 +97,21 @@ def verify_manifest_authenticity(
     *,
     expected_skill_name: str,
     expected_version_id: str | None = None,
+    expected_identity: ManifestIdentity | None = None,
 ) -> tuple[bool, str | None]:
-    """Verify integrity before binding signed identity to its storage context."""
+    """Verify integrity before binding signed identity to its storage context.
+
+    ``expected_identity`` binds a schema-v2 (central) manifest to its resolved
+    skill id and generation. When it is ``None`` the caller is the embedded
+    store, which rejects schema-v2 manifests outright.
+    """
     hash_error = _manifest_hash_error(manifest)
     if hash_error is not None:
         return False, hash_error
+
+    identity_error = _schema_identity_error(manifest, expected_identity)
+    if identity_error is not None:
+        return False, identity_error
 
     valid, error = _verify_manifest_signature(manifest, backend)
     if not valid:

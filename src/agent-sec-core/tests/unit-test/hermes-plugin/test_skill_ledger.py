@@ -245,6 +245,29 @@ class TestSkillLedgerHooks:
         }
 
     @patch("hermes_plugin_src.capabilities.skill_ledger.call_agent_sec_cli")
+    def test_unmanaged_nested_skill_allows_and_uses_live_path(self, mock_cli, tmp_path):
+        root = tmp_path / "skills"
+        skill_dir = _make_skill(root, "mlops/axolotl")
+        cap = _make_capability(root, policy="block")
+        mock_cli.return_value = CliResult(
+            stdout=json.dumps(
+                {
+                    "managed": False,
+                    "latestStatus": "unmanaged",
+                    "reasonCode": "unmanaged_skill_root",
+                    "message": None,
+                }
+            ),
+            stderr="",
+            exit_code=0,
+        )
+
+        result = cap._on_pre_tool_call("skill_view", {"name": "mlops/axolotl"})
+
+        assert result is None
+        assert mock_cli.call_args.args[0][-1] == str(skill_dir.resolve())
+
+    @patch("hermes_plugin_src.capabilities.skill_ledger.call_agent_sec_cli")
     def test_pass_or_message_less_summary_allows(self, mock_cli, tmp_path):
         root = tmp_path / "skills"
         _make_skill(root, "test-skill")
