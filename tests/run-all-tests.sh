@@ -5,9 +5,55 @@ set -e
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 FILTER=""
 
-if [ "$1" == "--filter" ]; then
-    FILTER="$2"
-fi
+usage() {
+    cat <<'USAGE'
+Usage: tests/run-all-tests.sh [--filter NAME | --help]
+
+Without arguments, runs the aggregate suite (shell, sec, sight, tokenless,
+memory). With --filter NAME, runs a single component suite:
+
+  shell      copilot-shell npm tests
+  sec        agent-sec-core Python and e2e tests
+  sight      agentsight cargo tests
+  tokenless  tokenless make/cargo tests
+  memory     agent-memory tests (alias: mem)
+
+  --help     show this help and exit without running components
+
+Malformed invocations (--filter without a non-empty value, unknown options,
+or extra positional words) are rejected without starting any component.
+USAGE
+}
+
+# Validate argument shape before dispatching so that a malformed invocation can
+# never fall through to the no-argument aggregate run and start component
+# tests that the caller never asked for (#10472).
+validate_args() {
+    if [ "$#" -eq 0 ]; then
+        return 0
+    fi
+    case "$1" in
+        --help|-h)
+            usage
+            exit 0
+            ;;
+        --filter)
+            if [ "$#" -ne 2 ] || [ -z "$2" ]; then
+                echo "ERROR: --filter requires exactly one non-empty value." >&2
+                echo "       got $# argument(s): $*" >&2
+                usage >&2
+                exit 2
+            fi
+            FILTER="$2"
+            ;;
+        *)
+            echo "ERROR: unknown option: $1" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+}
+validate_args "$@"
 
 run_shell() {
     echo "==> Running copilot-shell tests"
