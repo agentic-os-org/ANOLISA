@@ -5,7 +5,11 @@ import sys
 from pathlib import Path
 
 import pytest  # noqa: F401  (used by pytest parametrize, keep for linting)
-from agent_sec_cli.code_scanner.engine.code_extractor import extract_inline_code
+from agent_sec_cli.code_scanner.engine.code_extractor import (
+    extract_inline_code,
+    extract_inline_payloads,
+    extract_inline_report,
+)
 from agent_sec_cli.code_scanner.models import Language
 from standalone_hook_test_loader import load_standalone_hook
 
@@ -511,9 +515,188 @@ class TestExtractInlineCode:
         """N2: mybash is not a valid interpreter."""
         assert extract_inline_code('mybash -c "code"') is None
 
-    def test_interpreter_in_path_no_match(self) -> None:
-        """N3: /usr/bin/python3 — path prefix should not match."""
-        assert extract_inline_code('/usr/bin/python3 -c "code"') is None
+    def test_interpreter_absolute_path_matches(self) -> None:
+        """N3: /usr/bin/python3 is the same interpreter, not a different token.
+
+        Rejecting the path spelling would let a payload escape its language
+        rule pack just by prefixing the interpreter with a directory.
+        """
+        result = extract_inline_code('/usr/bin/python3 -c "code"')
+        assert result is not None
+        code, lang = result
+        assert code == "code"
+        assert lang == Language.PYTHON
+
+    def test_shell_interpreter_absolute_path_matches(self) -> None:
+        """N3a: absolute-path shell interpreters are recognised too."""
+        result = extract_inline_code("/bin/bash -c 'echo hi'")
+        assert result is not None
+        code, lang = result
+        assert code == "echo hi"
+        assert lang == Language.BASH
+
+    def test_uv_run_with_interpreter_path_matches(self) -> None:
+        """N3b: path prefix also applies after a uv run prefix."""
+        result = extract_inline_code(
+            'uv run --with pkg /usr/local/bin/python3 -c "import os"'
+        )
+        assert result is not None
+        code, lang = result
+        assert code == "import os"
+        assert lang == Language.PYTHON
+
+    def test_quoted_interpreter_path_no_match(self) -> None:
+        """N3c: a quoted path is not an unambiguous interpreter invocation."""
+        assert extract_inline_code("'/usr/bin/python3' -c 'code'") is None
+
+    def test_interpreter_path_without_quoted_payload_no_match(self) -> None:
+        """N3d: a path-qualified interpreter still needs the quoted payload."""
+        assert extract_inline_code("/usr/bin/python3 -c code") is None
+
+    def test_path_operand_no_match(self) -> None:
+        """N4: a path token in operand position is not an invocation."""
+        assert extract_inline_code('rm -rf -- /tmp/python3 -c "print(1)"') is None
+        assert extract_inline_code('echo hello /usr/bin/python3 -c "print(1)"') is None
+
+    def test_assignment_value_path_no_match(self) -> None:
+        """N5: an assignment value spelled like a path is not an invocation."""
+        assert extract_inline_code('x=/tmp/python3 -c "print(1)"') is None
+
+    def test_path_interpreter_after_separator_matches(self) -> None:
+        """N6: a path-qualified interpreter after `;` is an invocation."""
+        result = extract_inline_code('echo hi; /usr/bin/python3 -c "print(1)"')
+        assert result is not None
+        code, lang = result
+        assert code == "print(1)"
+        assert lang == Language.PYTHON
+
+    def test_extract_inline_payloads_keeps_every_call(self) -> None:
+        """N7: an earlier call must not hide a later one."""
+        for command in (
+            '/bin/bash -c "echo hi"; python3 -c "pickle.loads(data)"',
+            '/bin/bash -c "echo hi"; /usr/bin/python3 -c "pickle.loads(data)"',
+        ):
+            assert extract_inline_payloads(command) == [
+                ("echo hi", Language.BASH),
+                ("pickle.loads(data)", Language.PYTHON),
+            ]
+
+    def test_path_interpreter_in_control_flow_matches(self) -> None:
+        """N8: same-line control-flow bodies are executable positions."""
+        for command, expected in (
+            ('if true; then /usr/bin/python3 -c "print(1)"; fi', "print(1)"),
+            ('for i in 1; do /bin/sh -c "echo hi"; done', "echo hi"),
+            (
+                'if a; then b; elif true; then /usr/bin/python3 -c "print(1)"; fi',
+                "print(1)",
+            ),
+        ):
+            result = extract_inline_code(command)
+            assert result is not None, command
+            code, lang = result
+            assert code == expected, command
+
+    def test_path_interpreter_behind_wrapper_options_matches(self) -> None:
+        """N9: wrapper options, their values and `--` keep the invocation."""
+        for command in (
+            'sudo -u root /usr/bin/python3 -c "print(1)"',
+            'sudo -n /usr/bin/python3 -c "print(1)"',
+            'sudo -u root -n /usr/bin/python3 -c "print(1)"',
+            'sudo -- /usr/bin/python3 -c "print(1)"',
+            'sudo --user=root /usr/bin/python3 -c "print(1)"',
+            "env FOO=bar /usr/bin/python3 -c 'print(1)'",
+            "env -u FOO /usr/bin/python3 -c 'print(1)'",
+            "env --unset=FOO /usr/bin/python3 -c 'print(1)'",
+            "command /usr/bin/python3 -c 'print(1)'",
+            "exec -a name /usr/bin/python3 -c 'print(1)'",
+            "time -p /usr/bin/python3 -c 'print(1)'",
+            "uv run --python 3.12 /usr/bin/python3 -c 'print(1)'",
+        ):
+            result = extract_inline_code(command)
+            assert result is not None, command
+            code, lang = result
+            assert code == "print(1)", command
+            assert lang == Language.PYTHON, command
+
+    def test_alternate_branches_are_executable_positions(self) -> None:
+        """N11: every branch separator and control-flow body executes."""
+        for command in (
+            'if false; then :; else /usr/bin/python3 -c "print(1)"; fi',
+            'true && /usr/bin/python3 -c "print(1)"',
+            'false || /usr/bin/python3 -c "print(1)"',
+            'case x in a) /usr/bin/python3 -c "print(1)" ;; esac',
+            'while false; do /usr/bin/python3 -c "print(1)"; done',
+            '{ /usr/bin/python3 -c "print(1)"; }',
+            '( /usr/bin/python3 -c "print(1)" )',
+        ):
+            assert extract_inline_payloads(command) == [
+                ("print(1)", Language.PYTHON)
+            ], command
+
+    def test_query_modes_are_not_extracted(self) -> None:
+        """N12: query wrappers do not execute their operands, so their text
+        must not reach a rule pack; the bare spelling is suppressed too."""
+        for command in (
+            'sudo -l /usr/bin/python3 -c "pickle.loads(data)"',
+            'sudo -l python3 -c "pickle.loads(data)"',
+            'sudo -V /usr/bin/python3 -c "pickle.loads(data)"',
+            'sudo --help /usr/bin/python3 -c "pickle.loads(data)"',
+            'command -v /usr/bin/python3 -c "print(1)"',
+            'command -v python3 -c "print(1)"',
+            "env -u FOO",
+            "sudo -n",
+        ):
+            assert extract_inline_payloads(command) == [], command
+
+    def test_operand_negatives_survive_after_tokenization(self) -> None:
+        """N13: operands, assignments and non-executable tokens stay negative."""
+        for command in (
+            'rm -rf -- /tmp/python3 -c "print(1)"',
+            'echo hello /usr/bin/python3 -c "print(1)"',
+            'x=/tmp/python3 -c "print(1)"',
+            "'/usr/bin/python3' -c 'print(1)'",
+            "/usr/bin/python3 -c print(1)",
+        ):
+            assert extract_inline_payloads(command) == [], command
+
+    def test_extraction_report_flags_incomplete_parse(self) -> None:
+        """N14: completed findings survive an unparsable tail, and the
+        incomplete flag makes that degradation observable."""
+        payloads, incomplete = extract_inline_report(
+            "sudo --unknown /usr/bin/python3 -c 'print(1)'"
+        )
+        assert payloads == []
+        assert incomplete is True
+        payloads, incomplete = extract_inline_report(
+            "/usr/bin/python3 -c 'print(1)'; /usr/bin/python3 -c 'print(2)"
+        )
+        assert payloads == [("print(1)", Language.PYTHON)]
+        assert incomplete is True
+        payloads, incomplete = extract_inline_report("/usr/bin/python3 -c 'print(1)'")
+        assert payloads == [("print(1)", Language.PYTHON)]
+        assert incomplete is False
+
+    def test_parser_work_is_bounded(self) -> None:
+        """N10: long option and path chains parse in one linear pass, with no
+        regex backtracking over segment partitions."""
+        # The historical overlapping `([^...]+/)+` group explored 2**n
+        # partitions on a nonmatching suffix.
+        no_interpreter = "/".join(["x"] * 48)
+        assert extract_inline_payloads(no_interpreter) == []
+        trailing_segment = " " + "/".join(["a"] * 40) + " "
+        assert extract_inline_payloads(trailing_segment) == []
+        long_path = "/".join(["x"] * 48) + "/python3 -c 'print(1)'"
+        assert extract_inline_payloads(long_path) == [("print(1)", Language.PYTHON)]
+        assert extract_inline_payloads("./python3 -c 'print(1)'") == [
+            ("print(1)", Language.PYTHON)
+        ]
+        # Wrapper arity is looked up per option, so a long chain stays linear
+        # and is still resolved correctly for both a hit and a miss.
+        chain = "sudo " + " ".join(["-u", "user"] * 500)
+        assert extract_inline_payloads(chain + " /usr/bin/python3 -c 'print(1)'") == [
+            ("print(1)", Language.PYTHON)
+        ]
+        assert extract_inline_payloads(chain + " run") == []
 
     # --- O. Escaped quote as sole content ---
 

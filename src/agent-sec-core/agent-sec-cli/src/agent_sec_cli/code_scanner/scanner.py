@@ -1,8 +1,8 @@
 import time
-from typing import List, Optional
+from typing import List, Optional, Set, Tuple
 
 from agent_sec_cli.code_scanner.engine.code_extractor import (
-    extract_inline_code,
+    extract_inline_payloads,
 )
 from agent_sec_cli.code_scanner.engine.llm_engine import scan_with_llm
 from agent_sec_cli.code_scanner.engine.regex_engine import run_regex_rules
@@ -62,6 +62,33 @@ def _error_result(
     )
 
 
+def _run_rules(
+    code: str,
+    language: Language,
+    enabled: Optional[Set[str]],
+) -> List[Finding]:
+    """Run *language*'s rules (optionally narrowed to *enabled*) on *code*."""
+    all_rules = load_rules(language)
+    if enabled is not None:
+        all_rules = [r for r in all_rules if r.rule_id in enabled]
+    return run_regex_rules(code, all_rules, language)
+
+
+def _merge_findings(findings: List[Finding], additional: List[Finding]) -> None:
+    """Merge *additional* into *findings*, combining evidence per rule id."""
+    by_rule = {f.rule_id: f for f in findings}
+    for finding in additional:
+        existing = by_rule.get(finding.rule_id)
+        if existing is None:
+            findings.append(finding)
+            by_rule[finding.rule_id] = finding
+        else:
+            seen = set(existing.evidence)
+            existing.evidence.extend(
+                item for item in finding.evidence if item not in seen
+            )
+
+
 def scan(
     code: str,
     language: Language,
@@ -89,38 +116,43 @@ def scan(
     if mode == "llm":
         return scan_with_llm(code, language)
 
-    try:
-        # For bash code, attempt inline extraction to detect nested python etc.
-        if language == Language.BASH:
-            # NOTE: nested Python-in-Bash-in-Python is not handled for now.
-            # Also not handled: multi-command strings where only one part
-            # is an interpreter call (e.g. "cd /tmp && python3 -c 'code'").
-            inline = extract_inline_code(code)
-            if inline is not None:
-                code, language = inline
+    enabled = set(rules) if rules is not None else None
+    scanned_language = language
 
-        all_rules = load_rules(language)
-        if rules is not None:
-            enabled = set(rules)
-            all_rules = [r for r in all_rules if r.rule_id in enabled]
-        findings = run_regex_rules(code, all_rules, language)
+    try:
+        # A Bash command keeps its own Bash scan; every supported inline
+        # interpreter payload is additionally scanned as its own language.
+        # Aggregating instead of replacing the command keeps findings that an
+        # earlier or later wrapper would otherwise hide.
+        payloads: List[Tuple[str, Language]] = (
+            extract_inline_payloads(code) if language == Language.BASH else []
+        )
+        scanned_language = payloads[0][1] if payloads else language
+
+        findings: List[Finding] = []
+        for payload_code, payload_language in payloads:
+            _merge_findings(
+                findings, _run_rules(payload_code, payload_language, enabled)
+            )
+        _merge_findings(findings, _run_rules(code, language, enabled))
+
         verdict = _compute_verdict(findings)
-        summary = _build_summary(findings, language)
+        summary = _build_summary(findings, scanned_language)
         elapsed = (time.monotonic_ns() - start) // 1_000_000
         return ScanResult(
             ok=True,
             verdict=verdict,
             summary=summary,
             findings=findings,
-            language=language,
+            language=scanned_language,
             elapsed_ms=elapsed,
         )
     except CodeScanError as exc:
         elapsed = (time.monotonic_ns() - start) // 1_000_000
-        return _error_result(language, elapsed, exc)
+        return _error_result(scanned_language, elapsed, exc)
     except MemoryError:
         elapsed = (time.monotonic_ns() - start) // 1_000_000
-        return _error_result(language, elapsed, ErrEngineResource())
+        return _error_result(scanned_language, elapsed, ErrEngineResource())
     except Exception:
         elapsed = (time.monotonic_ns() - start) // 1_000_000
-        return _error_result(language, elapsed, CodeScanError())
+        return _error_result(scanned_language, elapsed, CodeScanError())
