@@ -345,6 +345,82 @@ fn probe_chain_of_only_probes_is_expected() {
 }
 
 #[test]
+fn single_probes_distinguish_absence_from_invocation_errors() {
+    for (absent, invalid, code, stderr) in [
+        (
+            "test 1 -eq 2",
+            "test 1 -eq notanumber",
+            2,
+            "bash: line 1: test: notanumber: integer expression expected",
+        ),
+        (
+            "[ 1 -eq 2 ]",
+            "[ 1 -eq notanumber ]",
+            2,
+            "bash: line 1: [: notanumber: integer expression expected",
+        ),
+        (
+            "[[ 1 -eq 2 ]]",
+            "[[ 1 -eq ]]",
+            2,
+            "bash: -c: line 1: unexpected argument `]]' to conditional binary operator",
+        ),
+        (
+            "/usr/bin/test 1 -eq 2",
+            "/usr/bin/test 1 -eq notanumber",
+            2,
+            "/usr/bin/test: invalid integer 'notanumber'",
+        ),
+        (
+            "/bin/[ 1 -eq 2 ]",
+            "/bin/[ 1 -eq 2",
+            2,
+            "/bin/[: missing ‘]’",
+        ),
+        (
+            "pgrep -f 'agent|worker' &>/dev/null",
+            "pgrep -f 'agent|worker' --invalid-option",
+            2,
+            "pgrep: unrecognized option '--invalid-option'",
+        ),
+        (
+            "/usr/bin/pgrep missing-process",
+            "/usr/bin/pgrep missing-process",
+            3,
+            "pgrep: cannot open /proc",
+        ),
+        (
+            "which missing-command",
+            "which --invalid-option",
+            2,
+            "Illegal option --",
+        ),
+    ] {
+        let v = classify(&bash_call(absent), "Exit code 1");
+        assert_eq!(v.status, CallStatus::OkProbe, "{absent}");
+        assert_eq!(v.matched_rule, "B3", "{absent}");
+
+        let v = classify(&bash_call(invalid), &format!("{stderr}\nExit code {code}"));
+        assert_eq!(v.status, CallStatus::Failed, "{invalid}");
+        assert_eq!(v.matched_rule, "R3", "{invalid}");
+    }
+}
+
+#[test]
+fn unrestricted_probes_still_accept_higher_exit_codes() {
+    for command in [
+        "ls /missing",
+        "stat /missing",
+        "ping -c 1 missing.invalid",
+        "pgrep some-process && test 1 -eq 2",
+    ] {
+        let v = classify(&bash_call(command), "Exit code 2");
+        assert_eq!(v.status, CallStatus::OkProbe, "{command}");
+        assert_eq!(v.matched_rule, "B3", "{command}");
+    }
+}
+
+#[test]
 fn bracket_probe_is_expected() {
     // `[` and `[[` are the POSIX and bash spellings of `test`: a single
     // bracket probe that exits non-zero is the answer, not a fault (spec B3).
@@ -359,15 +435,10 @@ fn bracket_probe_is_expected() {
 
 #[test]
 fn redirected_probe_is_still_expected() {
-    // `2>&1`, `>&2` and `&>` are redirections, not chains. Splitting on the raw
+    // `2>&1` and `>&2` are redirections, not chains. Splitting on the raw
     // `&` left a stray segment ("1") whose head is not a probe command, so a
     // probe whose non-zero exit is the answer was graded as a real failure.
-    for command in [
-        "ls /nope 2>&1",
-        "ls /nope >/dev/null 2>&1",
-        "pgrep -f agent &>/dev/null",
-        "ls /nope 1>&2",
-    ] {
+    for command in ["ls /nope 2>&1", "ls /nope >/dev/null 2>&1", "ls /nope 1>&2"] {
         let v = classify(
             &bash_call(command),
             "ls: cannot access '/nope': No such file or directory\nExit code 2",
