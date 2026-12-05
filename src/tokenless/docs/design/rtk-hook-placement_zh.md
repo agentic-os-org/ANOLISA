@@ -173,7 +173,7 @@ standalone `rtk rewrite` 对 37 条命令中的 34 条给出等价形态，
 在 Tokenless 真正重写的 21 条里，**9 条（43 %）存在 pipe 过滤器**、可以事后服务 ——
 `git log`、两种写法的 `git diff`、`git status`、`tsc`、`mypy`、`ruff check`、`prettier`、`vitest` ——
 **12 条（57 %）没有过滤器**，在路线 A 下会失去全部 RTK 收益。其中包含探测中输出最大的命令：
-`ps aux`（原始 100 800 B，经 `tokenless rtk ps aux` 后 2 612 B）没有过滤器，
+`ps aux`（原始 103 306 B，经 `tokenless rtk ps aux` 后 2 623 B）没有过滤器，
 `ls`、`tree`、`wc`、`git branch`、`git show`、`docker`、`kubectl`、`curl`、`gh`、`jq`、`read` 同样没有。
 
 早前 head 公布的 28 % / 72 % 描述的是 standalone 探测面：它的 32 条 `rtk rewrite` 命中里有 12 条
@@ -192,8 +192,8 @@ standalone `rtk rewrite` 对 37 条命令中的 34 条给出等价形态，
   `filter_log_output(input, 50, false, false)` —— `user_format = false` ——
   于是过滤器按只有 RTK 自有格式才会产生的 `---END---` 标记切分。原生 `git log`
   输出没有该标记，整段日志被塌缩成一个 commit 块。在本源码树上对 `git log -20` 实测：
-  执行模式返回全部 20 个 commit、6 103 B（比原始的 31 924 B 小 81 %）；pipe 模式只返回 1 个 commit
-  外加 `[+96 lines omitted]`、248 B。这 99 % 的"节省"是被丢掉的答案，不是压缩。
+  执行模式返回全部 20 个 commit、6 136 B（比原始的 32 259 B 小 81 %）；pipe 模式只返回 1 个 commit
+  外加 `[+493 lines omitted]`、249 B。这 99 % 的"节省"是被丢掉的答案，不是压缩。
 - `git status`：执行路径运行 `git status --porcelain -b`，而 `format_status_output`
   解析的是 porcelain 格式（`## branch` 头、XY 状态码）。用原生人类可读输出喂同一个过滤器，
   结果基本原样返回：原始 162 B，经 `tokenless rtk pipe -f git-status` 后 160 B，
@@ -212,10 +212,10 @@ tokenless 的统计集成是打在 RTK 执行跟踪上的补丁：
 而 `Commands::Pipe` 直接调用 `pipe_cmd::run`，从不构造 `TimedExecution`，
 `pipe_cmd.rs` 中也没有任何跟踪调用。用打过补丁的 v0.49.0 构建、在
 `TOKENLESS_STATS_ENABLED=1` 与独立 `TOKENLESS_DATA_DIR` 下实测：
-`tokenless rtk grep -n 'fn ' <file>` 会写入一行 `stats` 记录
+`tokenless rtk grep -rn 'fn ' crates` 会写入一行 `stats` 记录
 （`operation = rewrite-command`，带 agent、session、tool-use 归属以及压缩前后的字符数与 token 数 ——
-10 387 → 1 554 字符、2 597 → 389 token）；同样的内容经 `tokenless rtk pipe -f grep` 处理时，
-连 stats 数据库都不会创建。
+328 452 → 19 231 字符、82 113 → 4 808 token，正是表 1 中该行的原始与执行后字节数）；
+同样的输出经 `tokenless rtk pipe -f grep` 处理时，连 stats 数据库都不会创建。
 
 这里其实是两个不同的记账问题，本文早前把它们合并成了一个过于悲观的答案。
 
@@ -226,7 +226,7 @@ tokenless 的统计集成是打在 RTK 执行跟踪上的补丁：
 `PostToolRequest` 携带归属信息、模型可见内容，以及宿主能拿到时的命令行
 （`tokenless-protocol/src/lib.rs:122,417`）；`record_entry_stats` 会测量输入与输出，
 并为每次真正应用的压缩写入一行带归属的记录（`tokenless-runtime/src/lib.rs:1036`）。
-本 head 上的实测：把原生 `git diff -U20 HEAD~3 HEAD -- crates` 结果（27 741 B）送进 `post_tool`，
+本 head 上的实测：把原生 `git diff -U20 HEAD~3 HEAD -- crates` 结果（34 101 B）送进 `post_tool`，
 返回 `disposition: applied`、`content_type: diff`、`applied_operations: ["diff_reduction"]`，
 并写入一行 `compress-response`，其中带有 agent、session、tool-use 标识与压缩前后的字符数和 token 数
 （附录表 3）。
@@ -340,7 +340,13 @@ receipt          := "TOKENLESS_RTK_RUN_ID=" quoted_value
 - 四个键总是全部出现，且顺序固定如上。
 - `quoted_value` 在每个字节都是 ASCII 字母数字或 `/ _ - .` 之一时原样输出；
   否则用单引号包裹，并把其中每个 `'` 替换为 `'\''`（`shell_quote`；Windows 构建还会
-  对引用结果做 MSYS 加固）。
+  对引用结果做 MSYS 加固）。消费者要精确校验这条规则：双引号包裹的值、
+  带任何其它字节的裸值、不是 `'\''` 转义的内部 `'`、引号不闭合的片段，
+  以及 MSYS 加固后的形态，都属于第 5 条要求下的未知形态。
+  Windows 上的消费者先套用加固规则再判定；POSIX 消费者没有对应规则，一律 fail closed。
+- `TOKENLESS_RTK_ORDINAL` 是唯一从不加引号的值：一个裸十进制数。
+- `payload` 是不透明的 RTK 形态，但有一条消费者可校验的结构规则：
+  它不以裸 `rtk` token 开头，因为生产者会把每一个这样的 token 替换为 wrapper。
 - `launcher` 是按同一规则引用的绝对路径，其后紧跟字面量 token `rtk`。该路径应视为不透明值：
   它是 tokenless 可执行文件，由其 `rtk` 子命令运行内置的 RTK；包安装时是 `/usr/bin/tokenless`，
   其余情况是解析到的本地构建产物，路径中可能含空格。
@@ -377,6 +383,8 @@ receipt          := "TOKENLESS_RTK_RUN_ID=" quoted_value
    `transparent_prefix` 一起考虑：`sudo` 加 payload 仍然是特权命令。
 4. 只要有一个 segment 被包装，该命令就是 tokenless 包装命令；未匹配的 segment 保持原样。
 
+本算法的输出是交给宿主策略引擎的分类输入，不是可执行的命令行（见第 2 条要求）。
+
 **契约不承诺的内容。**
 
 - 无法从包装形态还原模型原始文本。RTK 的重写本身就是 payload 的一部分
@@ -385,10 +393,11 @@ receipt          := "TOKENLESS_RTK_RUN_ID=" quoted_value
 - 包装形态不是来源证明。模型或用户完全可以自己敲出同样的字符串，
   因此识别出这个形态并不能说明命令从哪里来。解包是一项*分类*辅助手段 ——
   它告诉宿主实际会执行什么 —— 而下文的规范性要求限定了宿主可以由此得出的结论。
-- 解包不等于还原命令。结果是按 segment 排列的有效命令列表，
-  它无法重新拼装回原始命令行。如果宿主的策略依赖列表没有保留的结构
-  （重定向目标、命令替换的嵌套、跨操作符的顺序），
-  就必须同时对收到的原文做分类；两种读法不一致时必须要求审批。
+- 解包不等于还原命令，其结果也不是可执行形态。它是按 segment 排列的有效命令列表，
+  既无法重新拼装回原始命令行，其中的 payload 也是 RTK 自己的子命令形态而不是 shell 命令。
+  这份列表是分类数据。宿主审批与执行的始终是它的 hook 返回的那条可信命令（第 2 条要求）；
+  如果宿主的策略依赖列表没有保留的结构（重定向目标、命令替换的嵌套、跨操作符的顺序），
+  就必须同时对那条返回文本做分类，两种读法不一致时要求审批。
 
 **消费者必须满足的安全要求（规范性）。**
 
@@ -396,21 +405,32 @@ receipt          := "TOKENLESS_RTK_RUN_ID=" quoted_value
 必须满足下面每一条要求。无法满足其中任何一条的宿主，就完全不要解包，
 并按收到的原样对命令文本做分类。
 
-1. **来源判定只能来自宿主自己的链路，绝不能来自文本。** 只有在宿主本人为本次 Tool Call
-   调用过 tokenless 的 PreTool hook、并且拿到 `action: replace_arguments` 或
-   `block_and_suggest` 加 `output_optimization: "rtk"` 时，才可以把命令当作 tokenless 包装命令。
-   在字符串里识别出这个形态 —— 无论来自模型、用户、日志、恢复的会话还是排队的命令 ——
-   都不是来源证明，也不能据此降低任何要求。
-2. **分类的对象必须就是将要执行的对象。** 宿主必须确认"被分类的文本"就是"被执行的文本"：
-   要么执行由手上字符串解包出的有效命令，要么在真正要执行的那份字符串上重新解包一次。
-   分类一种写法、执行另一种写法（重新引用、重新拼接、宿主归一化，或从事务记录里再读一遍），
-   会让结论失效。
+1. **来源证明就是可信 hook 返回的那条命令本身，不是"识别出的形态"。**
+   只有当手上这条命令字符串**就是**宿主自己的 PreTool hook 为本次 Tool Call 返回的那一条
+   —— 即随 `action: replace_arguments` 或 `block_and_suggest` 一起返回、
+   并带 `output_optimization: "rtk"` 的 `arguments.command` ——
+   且宿主自 hook 返回起一直持有这份原文时，才可以把它当作 tokenless 包装命令。
+   仅仅是符合文法的字符串不构成来源证明，无论它来自哪里：模型、用户、日志、
+   恢复的会话、排队的命令，或者宿主自己对曾经见过的包装形态做过重新引用、
+   重新拼接与归一化之后的产物。宿主无法证明"手上的文本就是可信 hook 返回的文本"时，
+   必须按收到的原样对该文本分类，并执行它平常的策略。
+2. **审批并执行那条被转换过的命令；推导出的形态只能当分类数据用。**
+   宿主审批的字符串与执行的字符串都必须是那条可信的返回命令 —— 也就是包装形态本身，
+   它才是真正会执行的东西。解包产出的是*分类输入*：一份按 segment 排列、
+   告诉策略引擎这个包装会做什么的列表，它**不是**命令行。
+   这份列表会丢掉 shell 结构（见上文"解包不等于还原命令"），
+   而且 RTK 的 payload 通常也不是一条 shell 命令：`read README.md` 是
+   `cat README.md` 被重写后的 payload，但在 shell 提示符下 `read` 是读取标准输入的内建命令。
+   因此执行推导出的有效命令，等于执行一份宿主从未校验过的东西，
+   而且对很多 payload 来说连语义都不同。宿主若确实需要执行某种推导形态，
+   那份形态同样必须来自可信 hook，并走同一道审批判定。
 3. **保留整条命令的相关语义。** 每一个 segment 都要解包；每一段 `transparent_prefix`
    都要与它后面的 segment 一起考虑（`sudo`、`docker exec`、`RUST_BACKTRACE=1` 等）；
    操作符、顺序、重定向以及用户自己的环境赋值都要留在视野内。
    只分类第一个 segment、丢掉前缀，或者把 `a && b` 压平成 `a`，
    是绕过策略，不是简化。
-4. **对有效命令继续执行既有审批策略。** 解包改变的是"分类什么"，从不改变"是否需要审批"。
+4. **对可信命令继续执行既有审批策略，有效命令只是它的分类结果。**
+   解包改变的是"分类什么"，从不改变"是否需要审批"。
    白名单、只读命令免审批、沙箱判定与确认提示，都必须按"没有包装形态时同样适用的规则与严格程度"
    对有效命令求值。包装形态绝不能用于放宽白名单、把命令标记为只读、跳过提示或缩短评审。
 5. **未知或有歧义的形态一律 fail closed。** 任何提到契约键、但没有精确匹配 v1 文法的 segment ——
@@ -436,12 +456,23 @@ receipt          := "TOKENLESS_RTK_RUN_ID=" quoted_value
 **一致性覆盖。** 下面的向量是可执行的，不是示意。
 `crates/tokenless-runtime/src/entry/contract_conformance.rs` 把上述解包算法实现为一个自洽的
 参考消费者 —— 它与锚定路径不共享任何代码，因此读的是公开文法而不是生产者的意图 ——
-并运行两张表：每一条正向向量都必须得到文档中记录的有效命令，
-每一条拒绝向量都必须返回不透明。其中两个 round-trip 测试把
-`anchor_rtk_prefix_with_outcomes` 的产出、以及带回执键对的完整 PreTool 响应，
-重新喂给这个消费者，因此生产者与公开算法不会悄悄漂移。
-生产者侧的固定仍在 `entry/tests.rs`
+并且校验整份文法，而不只是键的排布：每个赋值与 launcher 都要满足 `quoted_value` 规则
+（只有安全字节集内的值可以裸写，否则必须是一段单引号，且其中唯一的内部引号形式是
+`'\''` 转义）、`TOKENLESS_RTK_ORDINAL` 必须是裸十进制、launcher 必须是绝对路径、
+payload 不得以裸 `rtk` 开头。在此之上运行两张表：每一条正向向量都必须得到文档中记录的有效命令，
+每一条拒绝向量 —— 键层面、值层面、回执层面、launcher 层面与 payload 层面 —— 都必须返回不透明。
+这才让"fail closed"成为可测试的要求，而不是一句愿景。
+
+另有三个测试把参考实现绑在生产者上，而不是绑在手写字符串上：
+`anchor_rtk_prefix_with_outcomes` 对多 segment、子 shell、带前缀与带管道命令的产出；
+一个带回执键对的完整 PreTool 响应；以及一组刻意刁难的归属值 ——
+session 标识与数据目录都含单引号、launcher 路径含空格 ——
+那正是 `quoted_value` 规则存在的理由。生产者侧的固定仍在 `entry/tests.rs`
 （`pre_tool_rtk_wrapper_matches_published_contract_v1`）。
+
+这些覆盖不主张的事情：真实宿主的风险分类器是一项独立集成，本文没有任何测试去驱动它。
+测试确立的是三件事 —— 公开文法可实现、文档写出的接受与拒绝边界正是参考实现所执行的边界、
+以及生产者的输出落在这些边界之内。
 
 **版本规则。** v1 就是今天 `anchor_rtk_prefix_with_outcomes` 产出的形态，并由
 `crates/tokenless-runtime/src/entry/tests.rs` 中的测试固定
@@ -465,7 +496,8 @@ receipt          := "TOKENLESS_RTK_RUN_ID=" quoted_value
 | `RUST_BACKTRACE=1 env … /usr/bin/tokenless rtk cargo test` | `RUST_BACKTRACE=1 cargo test` |
 | `env TOKENLESS_AGENT_ID='a b' … '/opt/my tools/tokenless' rtk ps aux` | `ps aux`（带引号的值与含空格的 launcher） |
 | `env TOKENLESS_AGENT_ID=a … TOKENLESS_RTK_RUN_ID='run 7' TOKENLESS_RTK_ORDINAL=0 /usr/bin/tokenless rtk git status` | `git status`（跳过回执键对） |
-| `env TOKENLESS_AGENT_ID=a … /usr/bin/tokenless rtk read README.md` | `read README.md` —— 原始的 `cat README.md` **无法**还原 |
+| `env TOKENLESS_AGENT_ID=a … /usr/bin/tokenless rtk read README.md` | `read README.md` —— 原始的 `cat README.md` **无法**还原；这里的 `read` 是 RTK 子命令，不是 shell 内建命令（第 2 条要求） |
+| `env TOKENLESS_AGENT_ID='a'\''b' TOKENLESS_SESSION_ID=s TOKENLESS_TOOL_USE_ID=t TOKENLESS_DATA_DIR=/d /usr/bin/tokenless rtk git status` | `git status` —— 由 `shell_quote` 引用的值，含内嵌单引号 |
 | `env … /usr/bin/tokenless rtk git status && rm -rf /` | `git status`、`rm -rf /` —— 未被包装的 segment 按原样分类，而这一段并不是只读命令 |
 
 **一致性向量 —— 拒绝。** 合规消费者对下面每一条都必须返回*不透明*，
@@ -486,6 +518,14 @@ receipt          := "TOKENLESS_RTK_RUN_ID=" quoted_value
 | `echo "$(env … /usr/bin/tokenless rtk git status)"` | 双引号内的命令替换：同上 |
 | `& { $env:TOKENLESS_AGENT_ID='a'; … & 'C:\tools\tokenless.exe' rtk git status }` | PowerShell 锚定形态，不在本文法范围内 |
 | `env TOKENLESS_AGENT_ID=a TOKENLESS_SESSION_ID='s … /usr/bin/tokenless rtk git status` | 引号不闭合：整行都无法判定 |
+| `env … TOKENLESS_DATA_DIR="/var/lib/tokenless" /usr/bin/tokenless rtk git status` | 双引号包裹的值：文法规定的引用形态是单引号 |
+| `env … TOKENLESS_DATA_DIR=/var/lib/$HOSTNAME /usr/bin/tokenless rtk git status` | 裸值中出现安全字节集之外的字节 |
+| `env TOKENLESS_AGENT_ID='a''b' … /usr/bin/tokenless rtk git status` | 内部引号不是 `'\''` 转义 |
+| `env … TOKENLESS_DATA_DIR='C:\''\state dir' /usr/bin/tokenless rtk git status` | MSYS 加固后的值：POSIX 侧没有对应规则 |
+| `env … TOKENLESS_RTK_RUN_ID='run 7' TOKENLESS_RTK_ORDINAL='0' /usr/bin/tokenless rtk git status` | 加了引号的 ordinal：文法规定它是裸十进制 |
+| `env … TOKENLESS_RTK_RUN_ID='run 7' TOKENLESS_RTK_ORDINAL=zero /usr/bin/tokenless rtk git status` | ordinal 不是十进制 |
+| `env … TOKENLESS_DATA_DIR=/d /opt/my tools/tokenless rtk git status` | 含空格却未加引号的 launcher：后半段落到了 `rtk` 的位置上 |
+| `env … TOKENLESS_DATA_DIR=/d /usr/bin/tokenless rtk rtk git status` | payload 仍以裸 `rtk` token 开头 —— 双重包装，不是 v1 |
 
 只出现在单引号内部的契约键是惰性数据，不是包装形态：
 `git log --grep 'TOKENLESS_AGENT_ID=a'` 是一条普通命令，必须按收到的原样分类。
@@ -535,21 +575,23 @@ exec 列运行的是 Tokenless 实际执行的形态；对 `cat` 而言那是 RT
 
 | 命令 | 原始 B | 执行形态 | 执行后 B | `rtk pipe -f` B | 过滤器 |
 |------|--------|----------|----------|-----------------|--------|
-| `git log -20` | 31 924 | `rtk git log -20` | 6 103 | 248 | `git-log` |
-| `git diff HEAD~3 HEAD -- crates` | 26 073 | `rtk git diff HEAD~3 HEAD -- crates` | 8 431 | 8 183 | `git-diff` |
+| `git log -20` | 32 259 | `rtk git log -20` | 6 136 | 249 | `git-log` |
+| `git diff HEAD~3 HEAD -- crates` | 32 433 | `rtk git diff HEAD~3 HEAD -- crates` | 8 818 | 8 570 | `git-diff` |
 | `git status` | 162 ‡ | `rtk git status` | 111 | 160 | `git-status` |
 | `git branch -a` | 10 332 | `rtk git branch -a` | 673 | — | 无 |
-| `grep -rn 'fn ' crates` | 327 958 | `rtk grep -rn 'fn ' crates` | 19 026 † | 78 727 | `grep` |
-| `find crates -name '*.rs'` | 7 437 | `rtk find crates -name '*.rs'` | 1 194 | 1 757 | `find` |
+| `grep -rn 'fn ' crates` | 328 452 | `rtk grep -rn 'fn ' crates` | 19 231 † | 78 726 | `grep` |
+| `find crates -name '*.rs'` | 7 437 | `rtk find crates -name '*.rs'` | 1 194 † | 1 757 | `find` |
 | `ls -al crates` | 574 | `rtk ls -al crates` | 162 | — | 无 |
 | `wc -l entry.rs lib.rs` | 101 | `rtk wc -l …` | 34 | — | 无 |
 | `cat entry.rs` | 61 203 | `rtk read …` | 61 203 | — | 无 |
-| `ps aux` | 100 800 | `rtk ps aux` | 2 612 | — | 无 |
+| `ps aux` | 103 306 | `rtk ps aux` | 2 623 | — | 无 |
 
 `—` 表示 `rtk pipe` 没有对应过滤器，post-tool 路线会原样返回输出。
-`†` `rtk grep` 的执行形态末尾带一个指向 tee 日志（存放被跳过的匹配行）的路径，
-该路径包含本地 RTK 状态目录，因此这一格会随读者的 `XDG_DATA_HOME`
-变化几十字节；它支撑的对比 —— pipe 输出大约是执行路径的四倍 —— 不受影响。
+`†` `rtk grep` 与 `rtk find` 的执行形态末尾都带有指向 tee 日志（存放被跳过的内容）的路径，
+该路径包含本地 RTK 状态目录与每次运行的后缀，因此这两格会随读者的 `XDG_DATA_HOME` 变化 ——
+`grep` 几百字节、`find` 几十字节 —— 在另一个状态目录下重跑也会有同等幅度的浮动。
+它们支撑的对比不受影响：`grep` 的 pipe 输出约为执行路径的四倍，
+`find` 的 pipe 输出大于执行路径输出。
 `‡` `git status` 的输出取决于所在树的分支与跟踪状态；该行是在干净树、
 且分支与远端同步的状态下测量的，它支撑的对比是执行路径（111 B，porcelain 格式）
 与 pipe（162 B 原生文本中返回 160 B，基本原样）之间的差别。
@@ -559,7 +601,7 @@ exec 列运行的是 Tokenless 实际执行的形态；对 `cat` 而言那是 RT
 
 保真度验证（失败案例）：`target/debug/tokenless rtk git log -20` 返回全部 20 个 commit，
 而 `git log -20 | target/debug/tokenless rtk pipe -f git-log` 只返回 1 个 commit，
-后跟 `[+96 lines omitted]`。
+后跟 `[+493 lines omitted]`。
 
 ### 表 2 —— 重写面：standalone 与 Tokenless 对照
 
@@ -659,8 +701,8 @@ linter 与构建样本是构造的、不是真实运行抓取的，
 
 | 样本 | 字节 | `content_type` | `disposition` | 应用的操作 | stats 记录 |
 |------|------|----------------|---------------|-----------|-----------|
-| 原生 `git diff -U20 HEAD~3 HEAD -- crates` | 27 741 | `diff` | `applied`（6 934 → 6 532 token） | `diff_reduction` | `compress-response`，带归属 |
-| 原生 `git log -20` | 31 924 | `plain_text` | `passthrough` | — | 无 |
+| 原生 `git diff -U20 HEAD~3 HEAD -- crates` | 34 101 | `diff` | `applied`（8 521 → 8 118 token） | `diff_reduction` | `compress-response`，带归属 |
+| 原生 `git log -20` | 32 259 | `plain_text` | `passthrough` | — | 无 |
 | 构造的 `ruff check` 输出 | 23 802 | `search_results` | `passthrough` | — | 无 |
 | 构造的 `tsc --noEmit` 输出 | 18 586 | `tabular` | `no_savings` | — | 无 |
 | 构造的 `cargo test` 输出 | 28 709 | `build_log` | `no_savings` | — | 无 |
@@ -669,9 +711,9 @@ linter 与构建样本是构造的、不是真实运行抓取的，
 
 | 路径 | 调用方式 | stats 数据库 | 记录 |
 |------|---------|-------------|------|
-| RTK 执行路径 | `target/debug/tokenless rtk grep -n 'fn ' <file>` | 创建 | `rewrite-command`，agent + session + tool-use，10 387 → 1 554 字符、2 597 → 389 token |
-| standalone pipe | `cat <file> \| grep -n 'fn ' \| target/debug/tokenless rtk pipe -f grep` | **不创建** | 无 |
-| Core PostTool | 对上面的 `-U20` diff 调用 `post_tool` | 创建 | `compress-response`，agent + session + tool-use，27 741 → 26 132 字符、6 934 → 6 532 token，`content_type: diff` |
+| RTK 执行路径 | `target/debug/tokenless rtk grep -rn 'fn ' crates` | 创建 | `rewrite-command`，agent + session + tool-use，328 452 → 19 231 字符、82 113 → 4 808 token |
+| standalone pipe | `grep -rn 'fn ' crates \| target/debug/tokenless rtk pipe -f grep` | **不创建** | 无 |
+| Core PostTool | 对上面的 `-U20` diff 调用 `post_tool` | 创建 | `compress-response`，agent + session + tool-use，34 101 → 32 492 字符、8 521 → 8 118 token，`content_type: diff` |
 
 RTK 写入的那一行只有归属列；Core 写入的那一行还带有 `content_type`、`content_origin`、
 `applied_operations`、`recoverability`、Stash 计数与 tokenizer id，

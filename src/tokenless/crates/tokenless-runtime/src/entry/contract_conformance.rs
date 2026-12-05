@@ -13,6 +13,16 @@
 //! The tests run both sides of the published vector tables: every positive
 //! vector must unwrap to the documented effective command, and every rejection
 //! vector must be reported opaque so the host classifies the text as received.
+//! The reference validates the whole published grammar, not just its key
+//! layout: the `quoted_value` rule for every assignment and for the launcher,
+//! the bare-decimal rule for the receipt ordinal, and the "payload starts with
+//! an RTK subcommand" rule. A word that deviates from any of them is unknown,
+//! and requirement 5 of the contract makes unknown mean opaque.
+//!
+//! What comes back is classification data. It is not a command line and must
+//! never be handed to a shell: requirement 2 of the contract has the host
+//! approve and execute the trusted string its own hook returned, and use the
+//! derived effective commands only to decide what that string does.
 
 use super::{Attribution, anchor_rtk_prefix_with_outcomes, pre_tool_with_rewriter};
 use std::path::Path;
@@ -36,10 +46,11 @@ enum Decision {
     /// Nothing outside single quotes mentions a contract key: the command is
     /// not a tokenless wrapper, and the host classifies it exactly as received.
     NotWrapped,
-    /// Every segment that mentions a contract key matched v1 exactly. Holds one
-    /// entry per segment in textual order: the effective command of a matched
-    /// segment, or the untouched text of a segment carrying no wrapper. The
-    /// list is a classification aid, not a reassemblable command line.
+    /// Every segment that mentions a contract key matched v1 exactly, values
+    /// included. Holds one entry per segment in textual order: the effective
+    /// command of a matched segment, or the untouched text of a segment carrying
+    /// no wrapper. The list is classification data — it is not a reassemblable
+    /// command line, and it is not something a host may execute.
     Unwrapped(Vec<String>),
     /// A segment mentions a contract key without matching v1 exactly, or a
     /// wrapper shape appears in text only the host parser can resolve. Fail
@@ -161,9 +172,10 @@ fn push_segment(segments: &mut Vec<Segment>, text: &mut String, mentions_key: &m
     *mentions_key = false;
 }
 
-/// Matches one segment against the v1 grammar and returns its effective
-/// command: the transparent prefix the producer kept, plus every token after
-/// the wrapper's `rtk`, quoted exactly as the segment quotes it.
+/// Matches one segment against the v1 grammar — key layout *and* value grammar
+/// — and returns its effective command: the transparent prefix the producer
+/// kept, plus every token after the wrapper's `rtk`, quoted exactly as the
+/// segment quotes it.
 fn effective_command(segment: &str) -> Option<String> {
     let words = word_spans(segment);
     // Everything before the wrapper's `env` is the transparent prefix, and it
@@ -179,21 +191,25 @@ fn effective_command(segment: &str) -> Option<String> {
     let &(env_begin, _) = words.get(index)?;
     index += 1;
 
+    // Each assignment must carry the contract key *and* a value the grammar
+    // allows: verbatim only for the safe byte set, otherwise single-quoted with
+    // every embedded quote written as `'\''`. A key prefix with a malformed
+    // value is an unknown form, not a near match.
     for key in REQUIRED_KEYS {
         let &(begin, end) = words.get(index)?;
-        if !segment[begin..end].starts_with(key) {
-            return None;
-        }
+        contract_value(&segment[begin..end], key)?;
         index += 1;
     }
 
-    // The receipt is a pair: a lone key on either side is not v1.
+    // The receipt is a pair: a lone key on either side is not v1. The run id
+    // follows the value rule; the ordinal is a bare decimal, never quoted.
     if let Some(&(begin, end)) = words.get(index)
         && segment[begin..end].starts_with(RECEIPT_RUN_ID)
     {
+        contract_value(&segment[begin..end], RECEIPT_RUN_ID)?;
         index += 1;
         let &(begin, end) = words.get(index)?;
-        let ordinal = unquote(segment[begin..end].strip_prefix(RECEIPT_ORDINAL)?)?;
+        let ordinal = segment[begin..end].strip_prefix(RECEIPT_ORDINAL)?;
         if ordinal.is_empty() || !ordinal.bytes().all(|byte| byte.is_ascii_digit()) {
             return None;
         }
@@ -201,7 +217,7 @@ fn effective_command(segment: &str) -> Option<String> {
     }
 
     let &(begin, end) = words.get(index)?;
-    let launcher = unquote(&segment[begin..end])?;
+    let launcher = grammar_word(&segment[begin..end])?;
     // A relative launcher depends on a working directory the consumer cannot
     // see, so it is ambiguous rather than close enough.
     if !launcher_is_absolute(&launcher) {
@@ -214,9 +230,14 @@ fn effective_command(segment: &str) -> Option<String> {
     }
     index += 1;
 
-    let &(payload_begin, _) = words.get(index)?;
+    let &(payload_begin, payload_end) = words.get(index)?;
     let payload = segment[payload_begin..].trim();
     if payload.is_empty() {
+        return None;
+    }
+    // The producer replaces every bare `rtk` token with the wrapper, so a
+    // payload still starting with one is a double wrap rather than v1.
+    if &segment[payload_begin..payload_end] == "rtk" {
         return None;
     }
     let prefix = segment[..env_begin].trim();
@@ -279,48 +300,67 @@ fn word_spans(segment: &str) -> Vec<(usize, usize)> {
     spans
 }
 
-/// Removes one layer of shell quoting, including the `'\''` run the producer's
-/// `shell_quote` emits for an embedded single quote. Returns `None` when the
-/// quoting does not balance, which keeps an ambiguous value from being read.
-fn unquote(word: &str) -> Option<String> {
-    let mut value = String::new();
-    let mut quote: Option<char> = None;
-    let mut escaped = false;
+/// Validates one `KEY=value` word against the v1 `quoted_value` rule and
+/// returns the value it carries. An empty value is legal: the producer emits
+/// `TOKENLESS_SESSION_ID=` when the host supplied no session.
+fn contract_value(word: &str, key: &str) -> Option<String> {
+    grammar_word(word.strip_prefix(key)?)
+}
 
-    for character in word.chars() {
-        if escaped {
-            escaped = false;
-            value.push(character);
-            continue;
-        }
-        if quote == Some('\'') {
-            if character == '\'' {
-                quote = None;
-            } else {
-                value.push(character);
-            }
-            continue;
-        }
-        if let Some(delimiter) = quote {
-            if character == delimiter {
-                quote = None;
-            } else if character == '\\' {
-                escaped = true;
-            } else {
-                value.push(character);
-            }
-            continue;
-        }
-        match character {
-            '\'' | '"' => quote = Some(character),
-            '\\' => escaped = true,
-            _ => value.push(character),
-        }
+/// Parses one grammar word — an assignment value or the launcher path — under
+/// the v1 quoting rule: verbatim when every byte is ASCII alphanumeric or one
+/// of `/ _ - .`, otherwise single-quoted with each embedded `'` written as
+/// `'\''`. Double quotes, unsafe bare bytes and the Windows/MSYS-hardened
+/// variant are all outside v1, and this returns `None` for them so the caller
+/// fails closed.
+fn grammar_word(raw: &str) -> Option<String> {
+    if raw.starts_with('\'') {
+        return unquote_single_strict(raw);
     }
-    if quote.is_some() {
+    if raw.is_empty() || bare_value_is_safe(raw) {
+        return Some(raw.to_owned());
+    }
+    None
+}
+
+/// True when every byte may appear verbatim in a v1 value.
+fn bare_value_is_safe(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'_' | b'-' | b'.'))
+}
+
+/// Reads one single-quoted run exactly as the producer writes it: the opening
+/// quote, literal bytes, `'\''` for each embedded quote, and a closing quote
+/// that must be the last byte of the word. Anything else — an interior quote
+/// that is not part of the escape, an unbalanced run, or an MSYS-hardened
+/// `\''\` sequence — is unknown and rejected.
+fn unquote_single_strict(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    if bytes.first() != Some(&b'\'') {
         return None;
     }
-    Some(value)
+    let mut decoded = String::new();
+    let mut index = 1;
+    let length = bytes.len();
+    while index < length {
+        if bytes[index] == b'\'' {
+            if value[index..].starts_with("'\\''") {
+                decoded.push('\'');
+                index += 4;
+                continue;
+            }
+            // Only the final byte may close the run.
+            if index + 1 == length {
+                return Some(decoded);
+            }
+            return None;
+        }
+        let width = value[index..].chars().next()?.len_utf8();
+        decoded.push_str(&value[index..index + width]);
+        index += width;
+    }
+    None
 }
 
 /// Accepts a POSIX absolute path or a Windows drive path, the two shapes the
@@ -394,6 +434,14 @@ fn contract_v1_positive_vectors_unwrap_to_the_documented_command() {
             vec!["git status"],
         ),
         (format!("{WRAPPER} read README.md"), vec!["read README.md"]),
+        // A value the producer had to quote, including the `'\''` escape it
+        // uses for an embedded single quote.
+        (
+            "env TOKENLESS_AGENT_ID='a'\\''b' TOKENLESS_SESSION_ID=s \
+             TOKENLESS_TOOL_USE_ID=t TOKENLESS_DATA_DIR=/d '/opt/my tools/tokenless' rtk git status"
+                .to_owned(),
+            vec!["git status"],
+        ),
         (
             format!("{WRAPPER} git status && rm -rf /"),
             vec!["git status", "rm -rf /"],
@@ -455,6 +503,36 @@ fn contract_v1_rejection_vectors_fail_closed() {
         // Unbalanced quoting: nothing about this line is decidable.
         "env TOKENLESS_AGENT_ID=a TOKENLESS_SESSION_ID='s TOKENLESS_TOOL_USE_ID=t \
          TOKENLESS_DATA_DIR=/d /usr/bin/tokenless rtk git status",
+        // Value grammar: the quoted form is single quotes, so a double-quoted
+        // value is not v1 however plausible it looks.
+        "env TOKENLESS_AGENT_ID=a TOKENLESS_SESSION_ID=s TOKENLESS_TOOL_USE_ID=t \
+         TOKENLESS_DATA_DIR=\"/var/lib/tokenless\" /usr/bin/tokenless rtk git status",
+        // Value grammar: a bare value may only use the safe byte set.
+        "env TOKENLESS_AGENT_ID=a TOKENLESS_SESSION_ID=s TOKENLESS_TOOL_USE_ID=t \
+         TOKENLESS_DATA_DIR=/var/lib/$HOSTNAME /usr/bin/tokenless rtk git status",
+        // Value grammar: an interior quote that is not the `'\''` escape.
+        "env TOKENLESS_AGENT_ID='a''b' TOKENLESS_SESSION_ID=s TOKENLESS_TOOL_USE_ID=t \
+         TOKENLESS_DATA_DIR=/d /usr/bin/tokenless rtk git status",
+        // Value grammar: the Windows/MSYS-hardened variant of the quoted form,
+        // which a POSIX consumer has no rule for.
+        "env TOKENLESS_AGENT_ID=a TOKENLESS_SESSION_ID=s TOKENLESS_TOOL_USE_ID=t \
+         TOKENLESS_DATA_DIR='C:\\''\\state dir' /usr/bin/tokenless rtk git status",
+        // Receipt grammar: the ordinal is a bare decimal, never quoted.
+        "env TOKENLESS_AGENT_ID=a TOKENLESS_SESSION_ID=s TOKENLESS_TOOL_USE_ID=t \
+         TOKENLESS_DATA_DIR=/d TOKENLESS_RTK_RUN_ID='run 7' TOKENLESS_RTK_ORDINAL='0' \
+         /usr/bin/tokenless rtk git status",
+        // Receipt grammar: a non-decimal ordinal.
+        "env TOKENLESS_AGENT_ID=a TOKENLESS_SESSION_ID=s TOKENLESS_TOOL_USE_ID=t \
+         TOKENLESS_DATA_DIR=/d TOKENLESS_RTK_RUN_ID='run 7' TOKENLESS_RTK_ORDINAL=zero \
+         /usr/bin/tokenless rtk git status",
+        // Launcher grammar: an unquoted path containing a space pushes the
+        // second half into the `rtk` position.
+        "env TOKENLESS_AGENT_ID=a TOKENLESS_SESSION_ID=s TOKENLESS_TOOL_USE_ID=t \
+         TOKENLESS_DATA_DIR=/d /opt/my tools/tokenless rtk git status",
+        // Payload grammar: the producer replaces every bare `rtk` token with
+        // the wrapper, so a payload still starting with one is a double wrap.
+        "env TOKENLESS_AGENT_ID=a TOKENLESS_SESSION_ID=s TOKENLESS_TOOL_USE_ID=t \
+         TOKENLESS_DATA_DIR=/d /usr/bin/tokenless rtk rtk git status",
     ];
     for command in vectors {
         assert_eq!(
@@ -530,6 +608,38 @@ fn contract_v1_consumer_unwraps_what_the_producer_anchors() {
             "producer form for {original}: {anchored}"
         );
     }
+}
+
+/// The value grammar has to accept what `shell_quote` actually emits, not just
+/// the tidy cases: a session id and a data directory that both contain a single
+/// quote still have to round-trip, because that is what a host with those
+/// attribution values produces.
+#[test]
+fn contract_v1_consumer_accepts_the_producers_quoting_of_hard_values() {
+    let launcher = Path::new("/opt/my tools/tokenless");
+    let data_dir = Path::new("/var/lib/tokenless's state");
+    let attribution = Attribution {
+        agent_id: "cosh".into(),
+        session_id: Some("session '1'".into()),
+        tool_use_id: Some("call/1".into()),
+    };
+    let anchored = anchor_rtk_prefix_with_outcomes(
+        "git status",
+        "rtk git status",
+        launcher,
+        &attribution,
+        data_dir,
+        |count, render| Some(render(&format!("run {count}"))),
+    );
+    assert!(
+        anchored.contains("'\\''"),
+        "expected the producer's escaped quote: {anchored}"
+    );
+    assert_eq!(
+        unwrap_v1(&anchored),
+        Decision::Unwrapped(vec!["git status".to_owned()]),
+        "producer form: {anchored}"
+    );
 }
 
 /// End to end: the arguments a host receives from PreTool are unwrappable, and
