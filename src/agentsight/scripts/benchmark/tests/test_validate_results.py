@@ -4,6 +4,7 @@ import json
 import logging
 import sqlite3
 import sys
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -269,7 +270,7 @@ def test_main_reports_null_capacity_rejected_when_positive_series_disappears(
     requests = tmp_path / "requests.jsonl"
     requests.write_text('{"request_id":"one","http_status":200}\n')
     callbacks = tmp_path / "callbacks.tsv"
-    callbacks.write_text("T\tone\t200\t10\t1\n")
+    callbacks.write_bytes(b"T\tone\t200\t10\t1\n")
     output = tmp_path / "report.json"
 
     monkeypatch.setattr(
@@ -409,3 +410,107 @@ def test_resolve_metrics_baseline_prefers_cli_then_sibling(tmp_path: Path) -> No
 
     sibling.unlink()
     assert validate_results.resolve_metrics_baseline(load_results, None) is None
+
+
+def _seed_streaming_fixture(
+    tmp_path: Path,
+    *,
+    request_id: str,
+    timestamp_ns: int,
+    table: str,
+) -> tuple[Path, Path, Path]:
+    db_path = tmp_path / "agentsight.db"
+    with closing(sqlite3.connect(db_path)) as connection, connection:
+        if table == "genai_events":
+            connection.execute(
+                """
+                CREATE TABLE genai_events (
+                    id INTEGER PRIMARY KEY,
+                    call_id TEXT,
+                    status TEXT,
+                    total_tokens INTEGER,
+                    start_timestamp_ns INTEGER
+                )
+                """
+            )
+            connection.execute(
+                "INSERT INTO genai_events VALUES (1, ?, 'complete', 37, ?)",
+                (request_id, timestamp_ns),
+            )
+        else:
+            connection.execute(
+                """
+                CREATE TABLE token_records (
+                    request_id TEXT,
+                    input_tokens INTEGER,
+                    output_tokens INTEGER,
+                    timestamp_ns INTEGER
+                )
+                """
+            )
+            connection.execute(
+                "INSERT INTO token_records VALUES (?, 20, 17, ?)",
+                (request_id, timestamp_ns),
+            )
+    load_results = tmp_path / "load.jsonl"
+    load_results.write_text(
+        json.dumps({"request_id": request_id, "data": {"status": 200}}) + "\n",
+        encoding="utf-8",
+    )
+    marker = tmp_path / "done.marker"
+    marker.write_text("done\n", encoding="utf-8")
+    return db_path, load_results, marker
+
+
+@pytest.mark.parametrize("table", ["genai_events", "token_records"])
+@pytest.mark.parametrize(
+    ("prefix", "timestamp_ns", "matched"),
+    [("", 90, 0), ("", 100, 1), ("run-2-", 90, 1)],
+    ids=["historical", "at-cutoff", "prefixed-cross-clock"],
+)
+def test_streaming_timestamp_cutoff(
+    tmp_path: Path, table: str, prefix: str, timestamp_ns: int, matched: int
+) -> None:
+    db_path, load_results, marker = _seed_streaming_fixture(
+        tmp_path, request_id=f"{prefix}one", timestamp_ns=timestamp_ns, table=table
+    )
+    report = validate_results.wait_for_streaming_report(
+        db_path,
+        load_results,
+        marker,
+        prefix=prefix,
+        expected_total_tokens=37,
+        min_completeness=0.999,
+        wait_seconds=0.0,
+        poll_interval=0.01,
+        since_ns=100,
+    )
+    assert report["matched"] == matched
+    if matched:
+        assert report["token_accuracy"] == 1.0
+    assert validate_results._validation_passed(report, 0.999) == bool(matched)
+
+
+def test_streaming_cli_rejects_since_ns_outside_sqlite_integer_range(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path, load_results, marker = _seed_streaming_fixture(
+        tmp_path, request_id="one", timestamp_ns=100, table="genai_events"
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "validate_results.py",
+            "--db",
+            str(db_path),
+            "--load-results",
+            str(load_results),
+            "--completion-marker",
+            str(marker),
+            "--since-ns",
+            str(2**63),
+        ],
+    )
+    with pytest.raises(SystemExit, match="signed 64-bit"):
+        validate_results.main()
