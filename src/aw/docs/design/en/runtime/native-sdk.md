@@ -7,6 +7,8 @@ Service and Adapter directly. Applications own their native process, install
 callbacks and acknowledge Ready. The Service owns policy preparation, Scope
 isolation, Provider execution and durable metadata.
 
+See [lifecycle ownership](../architecture-boundaries.md#lifecycle-ownership) for attachment authority and recovery requirements.
+
 ## Negotiation and ownership
 
 Read `status` over `aw-service/v1alpha7` and require `sdk_protocol: aw-sdk/v1`
@@ -58,8 +60,10 @@ For Qoder SDK, an audited Provider fault in an observe-only `tool.after` step
 with `on_error: report` emits a diagnostic and continues to the next step.
 On a completed, recoverable replacement Provider fault, a successful
 `PostToolUse` callback returns fixed text in `updatedToolOutput`. This replaces
-the entire unchecked result and lets the Query continue. A failed check on
-`PostToolUseFailure` has no replacement channel and still requests a Query stop.
+the entire unchecked result and lets the Query continue. For an unchecked protected
+`PostToolUseFailure`, AW returns a native block. Worker 1.1.78 applies that
+block to returned failures and rethrows direct exceptions unchanged. Tools
+must sanitize exceptions before throwing.
 The callback records native metadata through the existing Hook path, without
 claiming that the application adopted a returned effect.
 
@@ -116,8 +120,10 @@ remain planned.
 ## Client availability contract
 
 Clients must bound first transport-loss detection. Once a fallback task loses
-its connection, its remaining callbacks return the native neutral result
-immediately. Ignore late responses and retain already adopted effects. Reconnect
+its connection, low-level callbacks return a neutral result immediately.
+An attached adapter must still enforce the task's disclosure and approval
+boundaries. A neutral callback cannot authorize release of unverified output.
+Ignore late responses and retain already adopted effects. Reconnect
 through one bounded background path, rediscover the generation, register and
 confirm real Ready; only new tasks use that registration. Cancellation, explicit
 denial, configuration/protocol errors and Provider failures remain distinguishable.
@@ -215,11 +221,14 @@ introduced.
 
 The configuration-driven bridge preinstalls public native callbacks before Query
 creation. With input.submit disabled, model dispatch does not open a Scope. The
-first tool-before callback waits for cooperative Ready and creates one immutable
+first tool-before callback attempts admission and creates one immutable
 Task with that Query's directory and copied environment. Ordered callbacks reuse
 canonical Adapter normalization and effect handling; the after callback consumes
-the same Scope. Required admission times out before tool dispatch; optional mode fixes native
-fallback immediately when attachment is absent. Input policies instead
-require admission at native UserPromptSubmit. Registration rejects added input
+the same Scope. Required admission waits for readiness. Without a confirmed snapshot,
+either availability mode denies the current tool. After attachment loss, only
+that Query can use its pinned selectors to leave unrelated tools alone. Protected
+successes already in flight receive a whole-result replacement. Reconnection
+admits new Queries. AW cleanup failures preserve native iteration and cancellation.
+Input policies require admission at native UserPromptSubmit. Registration rejects added input
 routes when the bridge was initialized without that source. Native Query close
 and callback cancellation precede Scope release. No runtime patch is installed.

@@ -53,7 +53,7 @@ test("native hooks/options survive composition and AW denial remains explicit", 
   );
 });
 
-test("Provider and native identity failures deny, while lost transport stays neutral", async () => {
+test("Provider and native identity failures deny, including lost transport", async () => {
   const task = scope(async () => {
     throw Error("sdk_step_failed");
   });
@@ -63,7 +63,7 @@ test("Provider and native identity failures deny, while lost transport stays neu
       .permissionDecision,
     "deny",
   );
-  assert.equal(attached.failure.message, "sdk_step_failed");
+  assert.equal(attached.failure.message, "AW callback unavailable");
   const mismatch = qoderOptions(
     scope(() => {
       throw Error("must not call");
@@ -75,9 +75,9 @@ test("Provider and native identity failures deny, while lost transport stays neu
       .permissionDecision,
     "deny",
   );
-  assert.equal(mismatch.failure.message, "native_tool_identity_mismatch");
+  assert.equal(mismatch.failure.message, "AW callback unavailable");
   task.fallback = true;
-  assert.deepEqual(await callback(attached)(payload, "call"), {});
+  assert.equal((await callback(attached)(payload, "call")).hookSpecificOutput.permissionDecision, "deny");
   const abort = new AbortController();
   abort.abort();
   await assert.rejects(
@@ -85,7 +85,7 @@ test("Provider and native identity failures deny, while lost transport stays neu
   );
 });
 
-test("unhandled post-tool callback errors still request a Query stop", async () => {
+test("post-tool callback errors replace the result without interrupting the Query", async () => {
   const task = scope(async () => {
     throw Error("sdk_step_failed");
   });
@@ -102,8 +102,8 @@ test("unhandled post-tool callback errors still request a Query stop", async () 
     { ...payload, hook_event_name: "PostToolUse", tool_response: "ok" },
     "call",
   );
-  assert.equal(result.continue, false);
-  assert.equal(interrupts, 1);
+  assert.match(result.hookSpecificOutput.updatedToolOutput, /withheld/);
+  assert.equal(interrupts, 0);
   assert.equal(task.fallback, false);
 });
 
@@ -122,7 +122,7 @@ test("native response errors drain the partial event before reporting denial", a
   const attached = qoderOptions(task);
   const result = await callback(attached)(payload, "call");
   assert.equal(result.hookSpecificOutput.permissionDecision, "deny");
-  assert.equal(attached.failure.message, "unsupported_qoder_sdk_directive");
+  assert.equal(attached.failure.message, "AW callback unavailable");
   assert.deepEqual(order, ["invoke", "drained"]);
 });
 
@@ -212,7 +212,38 @@ test("unexpected replacement from an observe step or a failed tool is refused", 
     task.routes = postRoutes();
     const attached = qoderOptions(task);
     const result = await attached.options.hooks[name][0].hooks[0](input, "call");
-    assert.deepEqual(result, { continue: false, stopReason: "AW result check failed" });
-    assert.equal(attached.failure.message, "unsupported_qoder_sdk_directive");
+    if (name === "PostToolUse")
+      assert.match(result.hookSpecificOutput.updatedToolOutput, /withheld/);
+    else
+      assert.deepEqual(result, { decision: "block", reason: "AW result check failed" });
+    assert.equal(attached.failure.message, "AW callback unavailable");
   }
+});
+
+test("a mid-callback disconnect never adopts a neutral reply for a protected result", async () => {
+  const task = scope(async () => {
+    task.fallback = true;
+    return { code: 0, stdout: Buffer.alloc(0) };
+  });
+  task.routes = postRoutes();
+  const attached = qoderOptions(task);
+  const result = await attached.options.hooks.PostToolUse[0].hooks[0](post, "call");
+  assert.match(result.hookSpecificOutput.updatedToolOutput, /withheld/);
+  assert(!JSON.stringify(result).includes(post.tool_response));
+  assert.equal((await callback(attached)(payload, "call")).hookSpecificOutput.permissionDecision, "deny");
+});
+
+test("cleanup faults preserve cancellation and never expose callback diagnostics", async () => {
+  const abort = new AbortController();
+  const cancelled = new Error("native cancellation");
+  const task = scope(async () => { throw new Error(post.tool_response); });
+  task.abortEvent = async () => { throw new Error(post.tool_response); };
+  const attached = qoderOptions(task);
+  assert.equal((await callback(attached)(payload, "call")).hookSpecificOutput.permissionDecision, "deny");
+  assert(!attached.failure.message.includes(post.tool_response));
+  task.abortEvent = async () => {
+    abort.abort(cancelled);
+    throw new Error(post.tool_response);
+  };
+  await assert.rejects(callback(attached)(payload, "call", { signal: abort.signal }), (e) => e === cancelled);
 });

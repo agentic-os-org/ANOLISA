@@ -93,6 +93,46 @@ const deny = (reason) => ({
   },
 });
 
+// Mirror sdk_tools/native.rs only when the Service cannot deliver a decision.
+// Missing selectors from older Services conservatively match every tool.
+const aliases = new Map([
+  ["Bash", "bash"], ["Read", "file_read"], ["Write", "file_write"], ["Edit", "file_write"],
+]);
+function selected(hook, name) {
+  if (typeof name !== "string" || !name) return true;
+  const matches = (tools) => !Array.isArray(tools) || tools.some((tool) =>
+    tool === "*" || tool === (aliases.get(name) ?? name) ||
+    tool === "native:qoder-sdk:*" || tool === `native:qoder-sdk:${name}`);
+  return matches(hook.event_tools) && matches(hook.step_tools);
+}
+
+function unavailable(controller, snapshot, name, tool) {
+  if (!controller.failure) {
+    controller.failure = new Error("AW callback unavailable");
+    process.stderr.write(`AW callback unavailable at ${name}\n`);
+  }
+  if (name === "SessionStart") return {};
+  if (name === "UserPromptSubmit")
+    return { decision: "block", reason: "AW input check failed" };
+  const protectedResult = !snapshot || snapshot.hooks.some(
+    (hook) => hook.replace_result && selected(hook, tool),
+  );
+  if (name === "PreToolUse") {
+    const blocked = protectedResult || snapshot.hooks.some(
+      (hook) => hook.event === "tool.before" && hook.on_error === "block" && selected(hook, tool),
+    );
+    return blocked ? deny("AW tool check failed") : {};
+  }
+  if (!protectedResult) return {};
+  // Only successful Post callbacks have a whole-result replacement slot.
+  if (name === "PostToolUseFailure")
+    return { decision: "block", reason: "AW result check failed" };
+  return { hookSpecificOutput: {
+    hookEventName: "PostToolUse",
+    updatedToolOutput: "AW could not check the tool output. The tool already ran. Its result was withheld.",
+  } };
+}
+
 /** Prepare options before native Query creation; bind the returned Query immediately. */
 export function qoderOptions(task, options = {}) {
   if (options[Symbol.for("aw.sdk.hooks")])
@@ -105,40 +145,58 @@ export function qoderOptions(task, options = {}) {
   );
   const controller = { query: undefined, failure: undefined };
   const skill = task.routes.hooks.some((hook) => hook.skill_check);
+  // A detached low-level Task has no installed routes. Guard the boundaries
+  // its host advertised instead of silently omitting all callbacks.
+  const unknownEvents = task.fallback && !task.acknowledged
+    ? task.instance?.options.capabilities.events
+    : undefined;
   const installsPost = task.routes.hooks.some(
     (hook) => hook.event === "tool.after",
+  );
+  const available = () => task.attached ?? !(
+    task.fallback || task.connectionError || task.closed || task.closing
   );
   if (!task.prepare && !validRoutes(task.routes, allEvents, skill))
     throw new Error("invalid_qoder_sdk_routes");
   for (const [event, names] of Object.entries(boundaries)) {
     const subscribed = task.routes.hooks.filter((hook) => hook.event === event);
-    if (!subscribed.length) continue;
+    if (!subscribed.length && !unknownEvents?.[event] &&
+        !(event === "tool.before" && (installsPost || unknownEvents?.["tool.after"]))) continue;
     const callback = (name) => async (input, id, context = {}) => {
       const signal = context.signal;
-      signal?.throwIfAborted();
+      const checkCancellation = () => {
+        signal?.throwIfAborted();
+        task.controller?.signal.throwIfAborted();
+        task.signal?.throwIfAborted();
+      };
+      checkCancellation();
       if (event === "session.start" && input?.source === "compact") return {};
-      let payload,
-        started = false,
-        routes = [];
+      let payload, snapshot, started;
       try {
-        await task.prepare?.(signal);
-        if (task.fallback) return {};
-        const snapshot = task.routes;
+        let routesForTask;
+        if (task.prepareAttached) {
+          routesForTask = await task.prepareAttached(signal);
+        } else {
+          await task.prepare?.(signal);
+          routesForTask = unknownEvents ? undefined : task.routes;
+        }
         if (
-          !validRoutes(snapshot, allEvents, skill) ||
-          (!installsPost && snapshot.events["tool.after"]?.replacement_step != null)
+          !validRoutes(routesForTask, allEvents, skill) ||
+          (!installsPost && routesForTask.events["tool.after"]?.replacement_step != null)
         )
           throw new Error("invalid_qoder_sdk_routes");
-        routes = snapshot.hooks.filter((hook) => hook.event === event);
-        payload = structuredClone(input);
-        if (payload.hook_event_name !== name)
+        if (input?.hook_event_name !== name)
           throw new Error("native_hook_event_mismatch");
         if (
           id !== undefined &&
           (event === "tool.before" || event === "tool.after") &&
-          id !== payload.tool_use_id
+          id !== input.tool_use_id
         )
           throw new Error("native_tool_identity_mismatch");
+        snapshot = routesForTask;
+        if (!available()) return unavailable(controller, snapshot, name, input.tool_name);
+        const routes = snapshot.hooks.filter((hook) => hook.event === event);
+        payload = structuredClone(input);
         if (event === "input.submit") payload.aw_turn_id = randomUUID();
         if (controller.query) noteSkillRead(payload, controller.query);
         let response = {};
@@ -146,8 +204,9 @@ export function qoderOptions(task, options = {}) {
           ? await resolveSkill(payload, options, controller.query, signal)
           : undefined;
         for (const hook of routes) {
-          started = true;
+          started ??= hook;
           const result = await invoke({ scope: task }, hook, payload, signal);
+          checkCancellation();
           if (
             result.decision === "block" ||
             result.hookSpecificOutput?.permissionDecision === "deny"
@@ -162,24 +221,19 @@ export function qoderOptions(task, options = {}) {
             response = result;
           }
         }
-        if (!task.fallback) await verify?.();
-        return task.fallback ? {} : response;
-      } catch (error) {
-        if (started) await task.abortEvent(routes[0], payload);
-        signal?.throwIfAborted();
-        if (event === "session.start") {
-          process.stderr.write(`AW session.start failed: ${error.message}\n`);
-          return {};
+        if (available()) await verify?.();
+        checkCancellation();
+        return available() ? response : unavailable(controller, snapshot, name, payload.tool_name);
+      } catch {
+        if (started) {
+          try {
+            await task.abortEvent(started, payload);
+          } catch {
+            // Cleanup failure cannot substitute a native decision or cancellation.
+          }
         }
-        controller.failure ??= error;
-        if (event === "input.submit")
-          return { decision: "block", reason: "AW input check failed" };
-        if (event === "tool.before") return deny("AW tool check failed");
-        // Request a native stop and surface the error without claiming result withholding.
-        // Task availability has already handled transport loss.
-        const interrupted = controller.query?.interrupt();
-        interrupted?.catch(() => {});
-        return { continue: false, stopReason: "AW result check failed" };
+        checkCancellation();
+        return unavailable(controller, snapshot, name, payload?.tool_name ?? input?.tool_name);
       }
     };
     for (const name of names)
