@@ -6,6 +6,62 @@ The internal Adapter library compiles with AW; concrete Providers connect throug
 a process protocol. AW owns runtime integration and Provider configuration;
 component owners build their backends, and distribution selects and packages them.
 
+## Lifecycle ownership
+
+The caller that starts the Agent owns its lifecycle. `aw run` may supervise
+the child it launches within the selected launch contract. An SDK, plugin or
+`--sdk-pid` attachment owns its registration, callbacks and resources. A
+`tool.before` denial applies to one dispatch. A `tool.after` replacement
+controls delivery of one result. Neither grants authority to terminate a Run,
+close a session or refuse future work in the host process.
+
+Every attachment must respect five boundaries.
+
+1. Keep native startup available. Report invalid configuration or failed
+   installation to the installer. Never advertise Ready without working hooks.
+2. Keep faults local. Skip failed observation, deny an unverifiable required
+   action before execution and withhold an unchecked protected result. Return
+   a safe native tool error so the model can continue. Never replay a tool.
+3. Admit independent work. Retire or quarantine the affected AW binding.
+   Keep ownership of outstanding work and credentials until drain is confirmed.
+   An AW release error must not disable the worker.
+4. Preserve native cancellation, exceptions, completed replies and shutdown.
+   Cleanup diagnostics must not replace the native outcome.
+5. Recover within the host's capabilities. Bound discovery and cleanup and
+   avoid a fresh connection wait on every request. SDK workers that support
+   reattachment use their controller to adopt a recovered registration at
+   the next safe task boundary without restarting. The independent
+   [Hermes Gateway plugin](adapters/hermes-adapter.md) cannot reattach. If a
+   registration receipt is lost, quarantine the uncertain binding, reconcile
+   ownership and restart that Gateway before installing a new attachment.
+
+The adapter maps native names and delivers native decisions. Use both event
+and step selectors to decide whether to open a tool event. Match qualified
+selectors against the native name. A matching shadow can open the event.
+Once open, preserve the full callback order so the Service can evaluate the
+policy and finish the event. Only a matching enforcing check can restrict
+dispatch or delivery. In particular, observing a call for an after hook
+must leave the framework free to prepare its arguments.
+
+Use the admitted task snapshot to identify unaffected tools. A previous task's
+selectors cannot authorize disclosure after a policy change. When protection
+is configured but the current policy is unknown, refuse the affected operation
+locally. Text can continue if no input check applies. Explicit input checks
+still govern admission of that submission.
+
+Check the actual native publication channels, including streaming, persisted
+results and error paths. If a framework cannot prevent disclosure or represent
+a local refusal, reject unsupported protection at installation or before
+dispatch. Document any narrower guarantees in its adapter contract. An
+explicit unprotected fallback can expose native content and must be identified
+as such.
+
+Exercise loss before attachment, during execution and during release. Verify
+side effects, stream and model content, the next tool, an independent request,
+native cancellation and recovery. Test in-process reattachment where supported.
+For the independent Gateway, verify isolation, reconciliation and restart.
+Use synthetic data and log only the failed stage and error category.
+
 ## Directories and ownership
 
 ```text
