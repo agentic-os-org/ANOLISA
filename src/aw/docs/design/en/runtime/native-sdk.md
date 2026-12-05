@@ -124,6 +124,12 @@ denial, configuration/protocol errors and Provider failures remain distinguishab
 The language clients implement this state machine; the Service records the
 selected mode and enforces its policy compatibility.
 
+During cooperative TypeScript attachment, the CLI can observe the Service
+acknowledgement before the SDK publishes its connection. A task entering that
+interval waits for the pending confirmation before choosing its availability
+mode. The caller can cancel this wait. Optional tasks outside this interval
+retain their existing fallback behavior.
+
 ## Cooperative control
 
 `status.sdk_control_protocol` advertises `aw-sdk-control/v1`. The `sdk_control`

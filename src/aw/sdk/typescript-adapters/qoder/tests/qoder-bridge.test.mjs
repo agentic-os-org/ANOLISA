@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { mkdir, writeFile } from "node:fs/promises";
 
 import { fixture, before, delay } from "./qoder-bridge-fixture.mjs";
-import { Task } from "../../../typescript/src/client.mjs";
+import { Controller } from "../../../typescript/src/control.mjs";
+import { Instance, Task } from "../../../typescript/src/client.mjs";
 
 test(
   "text replies and native initialization finish without AW or input Hooks",
@@ -397,6 +398,37 @@ test(
     }
   },
 );
+
+test("a Query started after CLI acknowledgement cannot bypass an online denial", {
+  timeout: 10000,
+}, async (t) => {
+  const f = await fixture(false);
+  const { promise, resolve } = Promise.withResolvers();
+  const acknowledge = Controller.prototype.acknowledge;
+  const task = Instance.prototype.task;
+  // The CLI can see the server acknowledgement before the SDK receives it.
+  t.mock.method(Controller.prototype, "acknowledge", async function (...args) {
+    const result = await acknowledge.apply(this, args);
+    await promise;
+    return result;
+  });
+  t.mock.method(Instance.prototype, "task", function (...args) {
+    resolve();
+    return task.apply(this, args);
+  });
+  try {
+    await writeFile(f.root + "/deny", "deny");
+    const bridge = await f.bridge({ availability: undefined });
+    await f.attach();
+    for await (const _ of bridge.query({ prompt: "tool" })) {
+    }
+    assert.deepEqual(f.calls, ["model", "denied"]);
+    assert.equal(bridge.state, "ready");
+  } finally {
+    resolve();
+    await f.close();
+  }
+});
 
 for (const failure of ["denial", "provider error"]) {
   test(`default fallback preserves ${failure} while AW is reachable`, async () => {
