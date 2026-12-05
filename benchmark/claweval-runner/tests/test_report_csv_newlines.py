@@ -155,6 +155,70 @@ class TestReportCsvNewlines(unittest.TestCase):
         self.assertIn(b"existing reports, skipping generation", result.stderr)
         return result
 
+    def test_regrade_and_new_trials_refresh_only_the_current_run(self) -> None:
+        other = self.output_base / "unrelated" / "reports"
+        other.mkdir(parents=True)
+        (other / "T001_trial1.json").write_text(
+            json.dumps({"trace_file": "T001_trial1.jsonl", "status": "error"}),
+            encoding="utf-8",
+        )
+        trace = self.trace_dir / "T001_trial1.jsonl"
+        grade = {"type": "grading_result", "task_score": 1, "passed": True}
+        trace.write_text(json.dumps(grade), encoding="utf-8")
+        args = [
+            "--trace-dir",
+            str(self.trace_dir),
+            "--output-dir",
+            str(self.output_base),
+            "--judge-api-key",
+            "unused",
+            "--judge-model",
+            "offline",
+        ]
+        self.run_cli("analyze.py", *args)
+        reports = self.run_output / "reports"
+        report = reports / "T001_trial1.json"
+        self.assertEqual(json.loads(report.read_text())["status"], "succ")
+
+        # A partial run gains a second trace. The original trace is regraded
+        # at the same path, just as grader_runner does on a repeat evaluation.
+        grade["task_score"] = 0.85
+        trace.write_text(json.dumps(grade), encoding="utf-8")
+        second = self.trace_dir / "T001_trial2.jsonl"
+        second.write_text(json.dumps({"type": "trace_start"}), encoding="utf-8")
+        self.run_cli("analyze.py", *args)
+        self.assertEqual(json.loads(report.read_text())["task_score"], 0.85)
+        self.assertEqual(
+            json.loads((reports / "T001_trial2.json").read_text())["status"], "error"
+        )
+        old = report.stat().st_mtime_ns
+        self.run_cli("analyze.py", *args)
+        self.assertEqual(report.stat().st_mtime_ns, old)
+        self.assertEqual(
+            json.loads((other / report.name).read_text())["status"], "error"
+        )
+
+    def test_regrade_refreshes_an_existing_report_in_its_own_directory(self) -> None:
+        args = [
+            "--trace-dir",
+            str(self.trace_dir),
+            "--output-dir",
+            str(self.output_base),
+            "--judge-api-key",
+            "unused",
+            "--judge-model",
+            "offline",
+        ]
+        trace = self.trace_dir / "T001_trial1.jsonl"
+        trace.write_text('{"type":"trace_start"}', encoding="utf-8")
+        self.run_cli("analyze.py", *args)
+        report = self.run_output / "reports" / "T001_trial1.json"
+        self.assertEqual(json.loads(report.read_text())["status"], "error")
+        with trace.open("a", encoding="utf-8") as stream:
+            stream.write('\n{"type":"grading_result","task_score":1,"passed":true}\n')
+        self.run_cli("analyze.py", *args)
+        self.assertEqual(json.loads(report.read_text())["status"], "succ")
+
     def test_summarize_csv_file_has_one_record_per_rendered_row(self) -> None:
         output = self.root / "summary.csv"
         self.run_cli(
