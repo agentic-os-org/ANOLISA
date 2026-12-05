@@ -469,7 +469,7 @@ Adapter 不会压缩每一次工具结果。以响应压缩为例，只有以下
 - Codex 和 Qwen Code 在当前 PostToolUse 契约下无法替换模型可见的原始输出，因此不运行响应压缩和 TOON：Codex 保留原文，只对被归类的环境失败附加上下文；Qwen Code 原样透传。各集成的实际能力详见下方适配器表格。
 - OpenClaw Plugin 读取同一份 `tool_categories.json` 分类，把工具映射为内容来源（文件内容、命令输出或 API 响应），该文件缺失或无效时回退到内置列表，再由 Core 套用对应阈值；它原有的 `skip_tools`、`shell_tools` 覆盖项已删除，不再控制 Adapter。当前选项见[配置与数据隐私](configuration-and-privacy.md)。
 - TOON 编码是独立的触发判断：只对至少 500 字符的负载、且宿主槽位接受文本时运行，并且只有编码结果比当前内容更小时才会采用。
-- Git Diff 上下文裁剪默认开启：可在 Agent 进程环境设置 `TOKENLESS_DIFF_COMPRESSION_ENABLED=0`（或 SDK `diff_compression_enabled=False`）关闭。槽位接受文本且恢复能力可用时，Core 会裁剪命令输出中 Git Diff 的未变更上下文；每条变更行都保留，完整原始输出写入 Stash 并附取回提示，计入该包装文本后净节省不足 16 个估算 Token 的候选会被拒绝。
+- Git Diff 压缩默认开启：可在 Agent 进程环境设置 `TOKENLESS_DIFF_COMPRESSION_ENABLED=0`（或 SDK `diff_compression_enabled=False`）关闭。槽位接受文本时，Core 对完整 Git Diff（`git diff`、`git show`、`git log -p`、标准内联 `git format-patch`）及裸 unified `diff -u`/`diff -ru` 先在 Stage 1 按生成工具无损剥离无歧义外围 ANSI SGR 颜色帧并保留代码正文内的字面转义字节（无需 Stash，至少净省 1 个估算 Token；外围帧清理后仍残留 SGR 的带色 Git Diff——如 `+` sign-split、自定义 `color.diff.*` 或尾随空格高亮——在 Stage 1 原样透传）；在 Stash 与恢复能力可用时，Stage 2 清理外围帧、`commit`/`tag` 彩色 `--stat` 与全 hunk 一致的 Git `+` sign-split 并裁剪未变更上下文（清理后仍含残余 SGR 的带色 Git Diff 亦原样透传），保留每条变更行、提交头、合并段与子模块，将完整原始输出写入 Stash 并附取回提示，计入包装文本后净节省不足 16 个估算 Token 的 Stage 2 候选会被拒绝。
 - Python SDK 与 AgentScope 层不通过 Python 配置设置上述阈值：压缩阈值、内容检测和 TOON 选择都是 Core 行为；直接调用 `TokenlessRuntime.compress_response` 时仍可按次覆盖截断参数。详见 [Python SDK](../../../developer-guide/zh/sdk/tokenless/index.md) 与 [AgentScope 集成](../../../developer-guide/zh/sdk/tokenless/agentscope.md)文档。
 
 ### 控制搜索路径共享

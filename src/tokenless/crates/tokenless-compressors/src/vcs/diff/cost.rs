@@ -168,8 +168,8 @@ pub(super) fn optimize(
     old.push(old_pos);
     new.push(new_pos);
     for &(a, _) in units {
-        old_pos += usize::from(lines[a].starts_with([' ', '-']));
-        new_pos += usize::from(lines[a].starts_with([' ', '+']));
+        old_pos += usize::from(!lines[a].starts_with('+'));
+        new_pos += usize::from(!lines[a].starts_with('-'));
         old.push(old_pos);
         new.push(new_pos);
     }

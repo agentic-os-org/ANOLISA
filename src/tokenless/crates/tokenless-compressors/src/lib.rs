@@ -28,3 +28,6 @@ pub use search_results::SearchResultsCompressor;
 pub use tabular::{TabularCompressor, TabularMetrics, TabularOperation, TabularOutcome};
 pub use terminal_cleanup::clean_terminal;
 pub use tokenless_protocol::RecoveryMethod;
+pub use vcs::diff::{
+    DiffCompressor, DiffLosslessCandidate, DiffMetrics, DiffOperation, DiffOutcome,
+};

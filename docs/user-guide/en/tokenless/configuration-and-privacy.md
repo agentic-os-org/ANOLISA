@@ -78,13 +78,13 @@ tokenless stats disable
 
 An environment override still wins after these commands. For example, `TOKENLESS_STATS_ENABLED=0 tokenless stats enable` saves `true` to the file, but recording remains disabled for processes that keep the environment override.
 
-## Optional Git Diff context cropping
+## Optional Git Diff compression
 
-Git Diff cropping is enabled by default. Set `TOKENLESS_DIFF_COMPRESSION_ENABLED=0`
+Git Diff compression is enabled by default. Set `TOKENLESS_DIFF_COMPRESSION_ENABLED=0`
 in the environment inherited by Tokenless or its host agent to disable it. Unset or empty
 values retain the enabled default; `1`, `true`, and `yes` enable it case-insensitively,
 and other non-empty values disable it. This option is independent of the general compression switch
-and is not a `config.json` field. With cropping enabled,
+and is not a `config.json` field. With diff compression enabled,
 `TOKENLESS_COMPRESSION_ENABLED=0` measures candidates but returns the original.
 
 Rust callers use `RuntimeConfig.diff_compression_enabled`; Python callers use
@@ -93,27 +93,54 @@ keyword of the same name to disable it. Both default to true. `TokenlessConfig` 
 the environment default, including in QwenPaw and AgentScope; explicit arguments take
 precedence. The direct native Runtime uses its explicit constructor configuration.
 
-The compressor handles complete ordinary Git diffs received as successful command
-output. It requires a text replacement slot, an available Stash, and a supported
-recovery method. All additions, deletions, metadata, and up to two available context
-lines around changes are retained. Within each hunk, it may retain extra context
-when splitting would add more header overhead. It only adopts output when both
-characters decrease and the heuristic token estimate saves at least 16 tokens,
-including the notice and recovery instruction. This estimate uses no runtime
-tokenizer and does not guarantee a reduction for every model tokenizer.
+The compressor handles complete Git diffs (including `git show`, `git log -p`, and
+standard inline `git format-patch` output with optional `To:`/`Cc:` headers and
+`--base` trailers) and bare unified `diff -u` / `diff -ru` output received as command
+output (including non-zero exit results such as `diff -u` exit code `1` when eligible
+for error-path compression) or shell file reads. It also accepts blank context lines
+produced under `diff.suppressBlankEmpty=true`. MIME-attached (`--attach`) or custom
+non-version `--signature` `format-patch` outputs pass through unchanged. It requires a
+text replacement slot. Stage 1 strips only producer-scoped, unambiguous outer presentation ANSI SGR
+framing sequences losslessly (`terminal_cleanup`, `lossless`) while preserving all
+literal escape sequences inside file content, with zero Stash writes and a 1-token
+minimum savings threshold, so unambiguous colored diffs (such as bare unified
+`diff -u --color=always`, delete-only colored Git diffs, or Git diffs emitted under
+`--ws-error-highlight=none`) still shrink even when recovery or Stash is unavailable.
+Colored Git diffs that retain any residual SGR sequence after outer framing
+cleanup (such as `+` sign-split, custom `color.diff.*`, trailing-whitespace
+highlights, or literal escapes inside a colored Git diff) pass through intact in
+Stage 1 instead of emitting half-stripped patches.
+Stage 2 runs when an available Stash and a supported recovery method are present: it
+cleans framing, colored `commit`/`tag` `--stat` bars, and uniform Git `+` sign-split
+framing (passing colored Git diffs through unchanged if unexplained residual SGR
+sequences remain, such as custom `color.diff.*`, `--ws-error-highlight=all`, or
+trailing-whitespace/CRLF highlights) and crops distant context while retaining all
+additions, deletions, commit preambles, metadata, combined merge sections (`diff --cc` /
+`diff --combined`, including `--combined-all-paths`), submodules, and up to two available
+context lines around changes. Within each hunk, it may retain extra context when splitting would add more
+header overhead. Stage 2 output is adopted only when both characters decrease and the
+heuristic token estimate saves at least 16 tokens, including the notice and recovery
+instruction (and at least 16 tokens beyond Stage 1 cleanup when Stage 1 ran). This
+estimate uses no runtime tokenizer and does not guarantee a reduction for every model
+tokenizer.
 
-The emitted operation is `diff_reduction` and recoverability is `retrievable`, not
-`lossless`: unmodified context is omitted from the visible output. Follow the
-emitted shell or tool instruction to retrieve the received original while it is in
-Stash. Recovery requires an additional tool call. File-content results and RTK-owned
-output bypass this compressor. Core releases RTK ownership only after complete receipts
-confirm unchanged bytes; fallback still requires the host's declared recovery capability.
-Common Hooks, Hermes and OpenClaw declare no recovery for RTK results, so their fallback
-cannot use Diff reduction. Enabling this option does not change RTK command rewriting.
-Unsupported or incomplete diffs pass through. Special file
-sections such as renames and binary summaries retain their received bytes; encoded
-binary patches pass through in full. Tokenless does not open host-persisted output
-files to complete truncated diffs or change the host's truncation limit.
+Stage 1 emits `terminal_cleanup` with `lossless` recoverability; Stage 2 emits
+`terminal_cleanup` (when ANSI sequences were stripped) and `diff_reduction` (when
+unmodified context was omitted) with `retrievable` recoverability. Follow the emitted
+shell or tool instruction to retrieve the received original while it is in Stash; recovery
+requires an additional tool call. On error-status runs,
+if the fact-invariant guard rejects a Stage 2 candidate, its Stash write is rolled back
+and the pipeline falls back to the Stage 1 lossless candidate when available. File-content
+results and RTK-owned output bypass this compressor. Core releases RTK ownership only
+after complete receipts confirm unchanged bytes; fallback still requires the host's
+declared recovery capability for Stage 2 context cropping. Common Hooks, Hermes and
+OpenClaw declare no recovery for RTK results, so their fallback cannot use Stage 2 Diff
+reduction. Enabling this option does not change RTK command rewriting. Unsupported or
+incomplete diffs pass through unchanged (even if ANSI sequences are present). Special
+file sections such as renames, combined merge diffs, submodules, and binary summaries
+retain their received bytes; encoded binary patches pass through in full. Tokenless
+does not open host-persisted output files to complete truncated diffs or change the
+host's truncation limit.
 
 Local compression and original recovery have been verified on finite samples.
 Stable whole-Agent token savings have not been established, so this feature remains
@@ -379,7 +406,7 @@ Local region compression and reconstruction have been verified on finite samples
 | `TOKENLESS_STATS_DB` | Override the statistics database | Must be under the real user home or selected data directory |
 | `TOKENLESS_STASH_DB` | Override the Stash database | Must be under the real user home or selected data directory |
 | `TOKENLESS_SLS_PATH` | Override the SLS JSONL path | Must be under `/var/log/` or `/tmp/` |
-| `TOKENLESS_DIFF_COMPRESSION_ENABLED` | Enable Git Diff context cropping | On by default; `0` disables; explicit SDK options take precedence |
+| `TOKENLESS_DIFF_COMPRESSION_ENABLED` | Enable Git Diff compression (Stage 1 lossless ANSI cleanup and Stage 2 context cropping) | On by default; `0` disables; explicit SDK options take precedence |
 | `TOKENLESS_HTML_EXTRACTION_ENABLED` | Switch HTML page rendering, including HTML inside JSON values | On by default; `1`, `true`, or `yes` enables, any other non-empty value disables; does not override SDK options |
 | `TOKENLESS_BROWSER_SNAPSHOT_ENABLED` | Switch browser-snapshot re-encoding (Playwright MCP snapshots; chrome-devtools-mcp snapshots are recognized and passed through) | On by default; `1`, `true`, or `yes` enables, any other non-empty value disables; does not override SDK options |
 | `TOKENLESS_MIXED_CONTENT_ENABLED` | Enable mixed-content region compression | Off by default; `1`, `true`, or `yes` enables; does not override SDK options |

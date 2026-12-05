@@ -76,7 +76,7 @@ Cosh-NG、Qoder、千问办公、Claude Code 和 OpenCode 各自的 PostTool 适
 | 来自命令输出的构建/测试/包管理日志 | 终端输出清理与常规进度缩减；每段省略都带有就地取回标记 |
 | 宿主支持文本替换时的 CSV/TSV 表格 | 仅在字符数和估算 Token 数同时减少时做保留全部单元格的整表压紧，否则透传；不写 Stash，无需恢复能力 |
 | 路径共享开启且宿主支持文本替换时，带行号的 API 搜索记录、已识别的原生 Shell 搜索，或非文件来源命令/API 结果中的纯路径列表 | 无损共享连续路径或目录前缀；保留全部已收到记录，无需 Stash 或恢复调用 |
-| 宿主支持文本替换时，来自命令输出的 Git Diff（默认开启，`TOKENLESS_DIFF_COMPRESSION_ENABLED=0` 关闭） | 按 Hunk 选择裁剪未变更上下文；保留全部变更行，完整原文经 Stash 可取回，收益过小的候选会被拒绝 |
+| 宿主支持文本替换时，来自命令输出或 shell 文件读取的完整 Git Diff（`git diff`、`git show`、`git log -p`、内联 `git format-patch`）及裸 unified `diff -u`/`diff -ru`（默认开启，`TOKENLESS_DIFF_COMPRESSION_ENABLED=0` 关闭） | Stage 1 无需 Stash 无损剥离无歧义外围展示 ANSI（外围清理后仍含残余 SGR 的带色 Git Diff 整份原样透传）；恢复能力可用时，Stage 2 进一步清理全 hunk 一致的 Git `+` sign-split 并按 Hunk 裁剪未变更上下文，保留全部变更行与 Stash 原文恢复，收益过小的候选会被拒绝 |
 | 宿主支持文本替换且 Stash 恢复可用时，来自命令输出或 API 响应（不含文件读取）的完整 HTML 文档；默认开启，`TOKENLESS_HTML_EXTRACTION_ENABLED=0` 关闭 | 主内容转写为 Markdown，视图头部写明移除计数；完整原文经 Stash 可取回，收益过小的候选会被拒绝 |
 | 宿主支持文本替换且 Stash 恢复可用时，来自命令输出或 API 响应（不含文件读取）的 Playwright MCP／chrome-devtools-mcp 无障碍快照；默认开启，`TOKENLESS_BROWSER_SNAPSHOT_ENABLED=0` 关闭 | PW 快照无损重编码为 TSV 记录表，去除交互角色的冗余 cursor 标注并按净收益共享 URL 前缀；包装、尾注与全部 ref 原样保留，无法解析的输入整体透传，完整原文经 Stash 可取回，收益过小的候选会被拒绝。chrome-devtools-mcp uid 快照仅识别、原文直通（裸引号序列化无显式记录边界） |
 | Stash 恢复可用时，来自命令输出或 API 响应（不含文件读取）的 JSON 字符串值中的 HTML 片段或文档；与 HTML 页面共用开关 | 每个值就地完整转写为 Markdown，类型、数字和其他字段不变；视图可能丢失可见文字、目标地址、表单状态以及样式、属性、换行、列表编号或表头所承载含义，或暴露屏幕上被隐藏文字的值原样保留，每个原始值经 Stash 可取回。详见 [JSON 值中的 HTML](configuration-and-privacy.md#json-值中的-html) |

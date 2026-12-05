@@ -279,6 +279,81 @@ fn detects_diffs_over_their_own_error_lines() {
 }
 
 #[test]
+fn detects_ansi_colored_and_combined_diffs_including_snapshot_diffs() {
+    let colored_git = "\x1b[1mdiff --git a/src/lib.rs b/src/lib.rs\x1b[m\n\
+                       \x1b[1m--- a/src/lib.rs\x1b[m\n\
+                       \x1b[1m+++ b/src/lib.rs\x1b[m\n\
+                       \x1b[36m@@ -1,3 +1,3 @@\x1b[m\n\
+                       \x1b[31m-old\x1b[m\n\
+                       \x1b[32m+new\x1b[m\n";
+    assert_eq!(detect(colored_git), ContentType::Diff);
+
+    let colored_show = "\x1b[33mcommit 585fbdb9\x1b[m\n\
+                        Author: dev <d@example.com>\n\
+                        Date:   Thu Dec 3 14:00:00 2026 +0800\n\n\
+                            fix\n\n\
+                        \x1b[1mdiff --git a/f b/f\x1b[m\n";
+    assert_eq!(detect(colored_show), ContentType::Diff);
+
+    let colored_bare = "\x1b[1m--- before.txt\x1b[m\n\
+                        \x1b[1m+++ after.txt\x1b[m\n\
+                        \x1b[36m@@ -1,2 +1,2 @@\x1b[m\n\
+                        -old\n+new\n";
+    assert_eq!(detect(colored_bare), ContentType::Diff);
+
+    let combined = "diff --cc src/main.rs\nindex 111,222..333\n--- a/src/main.rs\n+++ b/src/main.rs\n@@@ -1,2 -1,2 +1,2 @@@\n";
+    assert_eq!(detect(combined), ContentType::Diff);
+    assert_eq!(
+        detect(&format!("\x1b[1m{combined}\x1b[m")),
+        ContentType::Diff
+    );
+
+    let colored_snapshot_diff = "\x1b[1mdiff --git a/snap.yml b/snap.yml\x1b[m\n\
+        \x1b[1m--- a/snap.yml\x1b[m\n\
+        \x1b[1m+++ b/snap.yml\x1b[m\n\
+        \x1b[36m@@ -1,3 +1,3 @@\x1b[m\n \
+        - link \"x\" [ref=e1]\n\
+        \x1b[32m+- link \"y\" [ref=e2]\x1b[m\n \
+        - link \"z\" [ref=e3]\n";
+    assert_eq!(detect(colored_snapshot_diff), ContentType::Diff);
+
+    // Recursive `diff -ru` with >200 leading `Only in` lines still routes to Diff
+    // within the 64 KiB scan prefix.
+    let mut recursive = String::new();
+    for i in 0..220 {
+        recursive.push_str(&format!("Only in dir_b: extra_{i}.txt\n"));
+    }
+    recursive.push_str(colored_bare);
+    assert_eq!(detect(&recursive), ContentType::Diff);
+
+    // A `git format-patch` message quoting a column-zero snapshot block stays Diff.
+    let format_patch_with_snapshot = concat!(
+        "From 96077b1b9ced27d540078e3467fc21b3b23968e8 Mon Sep 17 00:00:00 2001\n",
+        "From: Alice <alice@example.com>\n",
+        "Date: Thu, 3 Dec 2026 11:00:34 +0800\n",
+        "Subject: [PATCH] describe snapshot fixture\n",
+        "\n",
+        "### Snapshot\n",
+        "```yaml\n",
+        "- link \"x\" [ref=e1]\n",
+        "```\n",
+        "---\n",
+        "diff --git a/f b/f\n",
+        "--- a/f\n",
+        "+++ b/f\n",
+        "@@ -1 +1 @@\n",
+        "-old\n",
+        "+new\n",
+    );
+    assert_eq!(detect(format_patch_with_snapshot), ContentType::Diff);
+
+    // HTML quoting `diff --cc example.txt` without combined section metadata stays Html.
+    let html_quoting_cc =
+        "<!DOCTYPE html><html><body><pre>\ndiff --cc example.txt\n</pre></body></html>";
+    assert_eq!(detect(html_quoting_cc), ContentType::Html);
+}
+
+#[test]
 fn detects_html_documents_but_not_fragments() {
     assert_eq!(
         detect("<!DOCTYPE html>\n<html><body>hi</body></html>"),

@@ -1,10 +1,20 @@
-//! Cost-aware context cropping for Git diffs; metadata and changed lines stay verbatim.
+//! Two-stage compression for Git and bare unified diffs.
+//!
+//! Stage 1 performs lossless ANSI SGR cleanup (`TerminalCleanup`) without Stash
+//! writes. Stage 2 applies cost-aware context cropping (`DiffReduction`) while
+//! preserving commit preambles, metadata, combined merge sections, submodules,
+//! and all changed lines verbatim.
 
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
 use regex::Regex;
+use tokenless_ccr::{RecoveryMethod, StashStore, StashWrite, compute_key, recovery_instruction};
+use tokenless_protocol::estimate_tokens;
 
+mod ansi;
 mod cost;
+mod parse;
 
 static HUNK_HEADER: LazyLock<Result<Regex, regex::Error>> =
     LazyLock::new(|| Regex::new(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$"));
@@ -14,13 +24,214 @@ const BASELINE_NOTICE: &str =
 const OPTIMIZED_NOTICE: &str =
     "[Diff context reduced; all changes retained. Retrieve original for full context.]";
 
-/// Reduces unchanged context lines in a Git unified diff while preserving metadata and edits.
+/// Minimum extra estimated token savings Stage 2 must achieve beyond a changed
+/// Stage 1 lossless output before paying wrapper and Stash recovery overhead.
+const MIN_RETRIEVABLE_SAVINGS_OVER_LOSSLESS: usize = 16;
+
+/// Stable operations performed inside the diff domain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffOperation {
+    /// ANSI SGR presentation sequences were removed.
+    TerminalCleanup,
+    /// Unchanged diff context was reduced under the recovery policy.
+    Reduction,
+}
+
+impl DiffOperation {
+    /// Returns the stable internal operation identifier.
+    #[must_use]
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::TerminalCleanup => "terminal-cleanup",
+            Self::Reduction => "diff-reduction",
+        }
+    }
+}
+
+/// Observability produced during one diff compression attempt.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DiffMetrics {
+    /// Failed Stash writes while producing the retrievable candidate.
+    pub stash_errors: usize,
+}
+
+/// Lossless Stage 1 diff candidate retained for error-path fallback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffLosslessCandidate {
+    /// Losslessly cleaned diff text without recovery markers.
+    pub output: String,
+    /// Lossless operations applied to produce `output`.
+    pub operations: Vec<DiffOperation>,
+}
+
+/// Complete result of one diff compression attempt.
+#[derive(Debug)]
+pub struct DiffOutcome {
+    /// Candidate selected inside the diff domain.
+    pub output: String,
+    /// Operations that shaped `output`, in execution order.
+    pub operations: Vec<DiffOperation>,
+    /// Recovery state of `output` relative to the input.
+    pub recoverability: crate::Recoverability,
+    /// Every tentative write performed while producing candidates.
+    pub stash_writes: Vec<StashWrite>,
+    /// Stage 1 lossless candidate available when Stage 2 is rejected on an error path.
+    pub lossless_fallback: Option<DiffLosslessCandidate>,
+    /// Metrics associated with the attempt.
+    pub metrics: DiffMetrics,
+}
+
+/// Compresses Git and bare unified diffs using lossless cleanup and retrievable context cropping.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DiffCompressor;
+
+impl DiffCompressor {
+    /// Compresses `input` using shell-based Stash recovery when `stash` is provided.
+    #[must_use]
+    pub fn compress(&self, input: &str, stash: Option<&dyn StashStore>) -> DiffOutcome {
+        self.compress_with_recovery(input, stash, &RecoveryMethod::Shell)
+    }
+
+    /// Compresses `input` under the caller's actual recovery method.
+    ///
+    /// When recovery or Stash is unavailable, only Stage 1 lossless cleanup runs
+    /// with zero Stash writes. Invalid or incomplete diffs fail open unchanged.
+    #[must_use]
+    pub fn compress_with_recovery(
+        &self,
+        input: &str,
+        stash: Option<&dyn StashStore>,
+        recovery: &RecoveryMethod,
+    ) -> DiffOutcome {
+        let Some(parsed) = parse_and_render(input, true) else {
+            return unchanged_outcome(input, 0);
+        };
+        let stage1_eligible = parsed.ansi_stripped && !parsed.has_ambiguous_git_section;
+        let cleaned = if stage1_eligible {
+            parsed.stage1
+        } else {
+            input.to_owned()
+        };
+        let lossless_ops = stage1_eligible
+            .then_some(DiffOperation::TerminalCleanup)
+            .into_iter()
+            .collect::<Vec<_>>();
+        let (view, context_cropped) = if parsed.has_ambiguous_stage2_git {
+            return stage1_or_unchanged(input, cleaned, lossless_ops, 0);
+        } else if let Some(cropped) = parsed.cropped {
+            (cropped, true)
+        } else if let Some(sign_split_clean) = parsed.stage2_sign_split_only {
+            (sign_split_clean, false)
+        } else {
+            return stage1_or_unchanged(input, cleaned, lossless_ops, 0);
+        };
+
+        let Some(store) = stash.filter(|_| recovery.is_available()) else {
+            return stage1_or_unchanged(input, cleaned, lossless_ops, 0);
+        };
+
+        // When ANSI cleanup is involved (either Stage 1 already shrank the
+        // input or Stage 2 strips ambiguous Git framing without Stage 1), avoid
+        // writing to Stash unless Stage 2 delivers meaningful savings beyond
+        // the Stage 1 output (or raw input when Stage 1 passed it through).
+        if parsed.ansi_stripped || !context_cropped {
+            let preview_key = compute_key(input.as_bytes());
+            let preview_hint = recovery_instruction(&preview_key, recovery);
+            let preview = format!("{preview_hint}\n{view}");
+            if !saves_retrievable_over_lossless(&cleaned, &preview) {
+                return stage1_or_unchanged(input, cleaned, lossless_ops, 0);
+            }
+        }
+
+        match store.stash(input) {
+            Ok(write) => {
+                let hint = recovery_instruction(&write.key, recovery);
+                let lossless_fallback = stage1_eligible.then_some(DiffLosslessCandidate {
+                    output: cleaned,
+                    operations: lossless_ops,
+                });
+                let mut operations = Vec::new();
+                if parsed.ansi_stripped {
+                    operations.push(DiffOperation::TerminalCleanup);
+                }
+                if context_cropped {
+                    operations.push(DiffOperation::Reduction);
+                }
+                DiffOutcome {
+                    output: format!("{hint}\n{view}"),
+                    operations,
+                    recoverability: crate::Recoverability::Retrievable,
+                    stash_writes: vec![write],
+                    lossless_fallback,
+                    metrics: DiffMetrics::default(),
+                }
+            }
+            Err(_) => stage1_or_unchanged(input, cleaned, lossless_ops, 1),
+        }
+    }
+}
+
+/// Reduces unchanged context lines in a supported diff while preserving metadata and edits.
 ///
-/// Returns `None` when the input is not a supported Git diff or context cropping does not
-/// shrink the diff.
+/// Strips unambiguous diff-framing ANSI SGR sequences while preserving literal
+/// escape sequences inside file content. Because `render` produces no Stash
+/// recovery key, it returns `None` when a colored Git section retains any
+/// unexplained SGR sequence after outer framing cleanup (such as `+`
+/// sign-split, custom `color.diff.*`, whitespace highlighting, or literal
+/// escapes inside a colored Git diff), when the input is not a supported diff,
+/// or when cropping does not shrink it.
 #[must_use]
 pub fn render(input: &str) -> Option<String> {
-    render_impl(input, true)
+    let parsed = parse_and_render(input, true)?;
+    (!parsed.has_ambiguous_git_section)
+        .then_some(parsed.cropped)
+        .flatten()
+}
+
+struct ParsedDiff {
+    stage1: String,
+    ansi_stripped: bool,
+    has_ambiguous_git_section: bool,
+    has_ambiguous_stage2_git: bool,
+    cropped: Option<String>,
+    stage2_sign_split_only: Option<String>,
+}
+
+fn unchanged_outcome(input: &str, stash_errors: usize) -> DiffOutcome {
+    DiffOutcome {
+        output: input.to_owned(),
+        operations: Vec::new(),
+        recoverability: crate::Recoverability::Lossless,
+        stash_writes: Vec::new(),
+        lossless_fallback: None,
+        metrics: DiffMetrics { stash_errors },
+    }
+}
+
+fn stage1_or_unchanged(
+    input: &str,
+    cleaned: String,
+    lossless_ops: Vec<DiffOperation>,
+    stash_errors: usize,
+) -> DiffOutcome {
+    if lossless_ops.is_empty() {
+        return unchanged_outcome(input, stash_errors);
+    }
+    DiffOutcome {
+        output: cleaned,
+        operations: lossless_ops,
+        recoverability: crate::Recoverability::Lossless,
+        stash_writes: Vec::new(),
+        lossless_fallback: None,
+        metrics: DiffMetrics { stash_errors },
+    }
+}
+
+fn saves_retrievable_over_lossless(lossless: &str, retrievable: &str) -> bool {
+    retrievable.len() < lossless.len()
+        && retrievable.chars().count() < lossless.chars().count()
+        && estimate_tokens(lossless).saturating_sub(estimate_tokens(retrievable))
+            >= MIN_RETRIEVABLE_SAVINGS_OVER_LOSSLESS
 }
 
 fn same_file_paths(header: &str, old: &str, new: &str) -> bool {
@@ -87,71 +298,151 @@ fn decode_git_path(path: &str) -> Option<Vec<u8>> {
     Some(decoded)
 }
 
-fn render_impl(input: &str, optimize: bool) -> Option<String> {
-    if !input.starts_with("diff --git ") {
-        return None;
+#[derive(Default)]
+struct ResidualSgr {
+    stage1: bool,
+    stage2: bool,
+}
+
+struct RenderState {
+    stage1: String,
+    ansi_stripped: bool,
+    stage2_sign_split_stripped: bool,
+    has_ambiguous_git_section: bool,
+    has_ambiguous_stage2_git: bool,
+    baseline: String,
+    output: String,
+    baseline_cost: cost::Metrics,
+    output_cost: cost::Metrics,
+    baseline_changed: bool,
+    changed: bool,
+    optimize: bool,
+}
+
+impl RenderState {
+    fn new(optimize: bool, input_len: usize) -> Self {
+        Self {
+            stage1: String::with_capacity(input_len),
+            ansi_stripped: false,
+            stage2_sign_split_stripped: false,
+            has_ambiguous_git_section: false,
+            has_ambiguous_stage2_git: false,
+            baseline: String::new(),
+            output: String::new(),
+            baseline_cost: cost::Metrics::measure(BASELINE_NOTICE),
+            output_cost: cost::Metrics::measure(OPTIMIZED_NOTICE),
+            baseline_changed: false,
+            changed: false,
+            optimize,
+        }
     }
-    let lines: Vec<_> = input.split_inclusive('\n').collect();
-    let starts: Vec<_> = lines
-        .iter()
-        .enumerate()
-        .filter_map(|(i, l)| l.starts_with("diff --git ").then_some(i))
-        .collect();
-    let header = HUNK_HEADER.as_ref().ok()?;
-    // Build both views from the same parse. Shared metadata and untouched
-    // hunks cancel in the final comparison; measure only differing parts.
-    let mut baseline = String::new();
-    let mut output = String::new();
-    let mut baseline_cost = cost::Metrics::measure(BASELINE_NOTICE);
-    let mut output_cost = cost::Metrics::measure(OPTIMIZED_NOTICE);
-    let mut baseline_changed = false;
-    let mut changed = false;
-    for (section, &start) in starts.iter().enumerate() {
-        let end = starts.get(section + 1).copied().unwrap_or(lines.len());
-        let first = (start + 1..end)
-            .find(|&i| lines[i].starts_with("@@ "))
-            .unwrap_or(end);
-        let meta = &lines[start + 1..first];
-        // Encoded binary patches are not parsed; preserve the received output.
-        if meta.iter().any(|l| l.trim_end() == "GIT binary patch") {
+
+    fn push_verbatim_line(&mut self, line: &str, was_ansi: bool) {
+        self.ansi_stripped |= was_ansi;
+        self.stage1.push_str(line);
+        self.baseline.push_str(line);
+        self.output.push_str(line);
+    }
+
+    fn push_verbatim_cows(&mut self, lines: &[Cow<'_, str>], was_ansi: bool) {
+        self.ansi_stripped |= was_ansi;
+        for line in lines {
+            self.stage1.push_str(line);
+            self.baseline.push_str(line);
+            self.output.push_str(line);
+        }
+    }
+
+    fn finish(self) -> ParsedDiff {
+        let cropped = if !self.optimize {
+            self.baseline_changed
+                .then(|| format!("{BASELINE_NOTICE}\n{}\n[End diff]", self.baseline))
+        } else if !self.changed {
+            None
+        } else if self.output_cost.no_larger_than(self.baseline_cost) {
+            Some(format!("{OPTIMIZED_NOTICE}\n{}\n[End diff]", self.output))
+        } else {
+            Some(format!("{BASELINE_NOTICE}\n{}\n[End diff]", self.baseline))
+        };
+        let stage2_sign_split_only =
+            (cropped.is_none() && self.stage2_sign_split_stripped).then_some(self.output);
+        ParsedDiff {
+            stage1: self.stage1,
+            ansi_stripped: self.ansi_stripped,
+            has_ambiguous_git_section: self.has_ambiguous_git_section,
+            has_ambiguous_stage2_git: self.has_ambiguous_stage2_git,
+            cropped,
+            stage2_sign_split_only,
+        }
+    }
+
+    fn process_git_section(
+        &mut self,
+        lines: &[&str],
+        start: usize,
+        header: &Regex,
+    ) -> Option<usize> {
+        let raw_start = *lines.get(start)?;
+        if !raw_start.ends_with('\n') {
             return None;
         }
-        if meta.last().is_some_and(|l| l.starts_with("Binary files ")) && first == end {
-            if meta[..meta.len() - 1]
-                .iter()
-                .any(|l| !l.starts_with("index "))
-            {
+        let (start_line, mut section_colored) = ansi::clean_framing_line(raw_start);
+        if !start_line.starts_with("diff --git ") {
+            return None;
+        }
+        let mut header_lines = vec![start_line];
+        let mut cursor = start + 1;
+        while cursor < lines.len() {
+            let raw = lines[cursor];
+            let (line, line_colored) = ansi::clean_framing_line(raw);
+            // Encoded binary patches are not parsed; preserve the received output.
+            if line.trim_end() == "GIT binary patch" {
                 return None;
             }
-            baseline.extend(lines[start..end].iter().copied());
-            output.extend(lines[start..end].iter().copied());
-            continue;
+            if line.starts_with("Binary files ") {
+                if !parse::is_git_binary_summary(&line) {
+                    return None;
+                }
+                let meta = &header_lines[1..];
+                if meta
+                    .iter()
+                    .any(|l| l.starts_with("--- ") || l.starts_with("+++ "))
+                {
+                    return None;
+                }
+                section_colored |= line_colored;
+                header_lines.push(line);
+                if section_colored && header_lines.iter().any(|l| ansi::contains_sgr(l)) {
+                    self.has_ambiguous_git_section = true;
+                    self.has_ambiguous_stage2_git = true;
+                }
+                self.push_verbatim_cows(&header_lines, section_colored);
+                return Some(cursor + 1);
+            }
+            if parse::is_git_meta_line(&line) {
+                section_colored |= line_colored;
+                header_lines.push(line);
+                cursor += 1;
+            } else {
+                break;
+            }
         }
-        if meta.iter().any(|line| {
-            ![
-                "index ",
-                "--- ",
-                "+++ ",
-                "old mode ",
-                "new mode ",
-                "new file mode ",
-                "deleted file mode ",
-                "similarity index ",
-                "dissimilarity index ",
-                "rename from ",
-                "rename to ",
-                "copy from ",
-                "copy to ",
-            ]
+
+        let meta = &header_lines[1..];
+        let old: Vec<&str> = meta
             .iter()
-            .any(|prefix| line.starts_with(prefix))
-        }) {
-            return None;
-        }
-        let old: Vec<_> = meta.iter().filter(|l| l.starts_with("--- ")).collect();
-        let new: Vec<_> = meta.iter().filter(|l| l.starts_with("+++ ")).collect();
-        if first == end {
-            let has = |p: &str| meta.iter().any(|l| l.starts_with(p));
+            .filter(|l| l.starts_with("--- "))
+            .map(Cow::as_ref)
+            .collect();
+        let new: Vec<&str> = meta
+            .iter()
+            .filter(|l| l.starts_with("+++ "))
+            .map(Cow::as_ref)
+            .collect();
+        let has_hunk =
+            cursor < lines.len() && ansi::strip_leading_sgr(lines[cursor]).starts_with("@@ ");
+        if !has_hunk {
+            let has = |prefix: &str| meta.iter().any(|l| l.starts_with(prefix));
             if !old.is_empty()
                 || !new.is_empty()
                 || !(has("new file mode ")
@@ -162,90 +453,266 @@ fn render_impl(input: &str, optimize: bool) -> Option<String> {
             {
                 return None;
             }
-            baseline.extend(lines[start..end].iter().copied());
-            output.extend(lines[start..end].iter().copied());
-            continue;
+            if section_colored && header_lines.iter().any(|l| ansi::contains_sgr(l)) {
+                self.has_ambiguous_git_section = true;
+                self.has_ambiguous_stage2_git = true;
+            }
+            self.push_verbatim_cows(&header_lines, section_colored);
+            return Some(cursor);
         }
+
         if old.len() != 1 || new.len() != 1 {
             return None;
         }
-        let special = meta.iter().any(|l| {
-            ["new file mode ", "deleted file mode ", "rename ", "copy "]
-                .iter()
-                .any(|p| l.starts_with(p))
-        });
-        let eligible = !special && same_file_paths(lines[start], old[0], new[0]);
-        baseline.extend(lines[start..first].iter().copied());
-        output.extend(lines[start..first].iter().copied());
-        let mut cursor = first;
-        while cursor < end {
-            let begin = cursor;
-            let h = lines[cursor];
-            let c = header.captures(h.trim_end_matches(['\r', '\n']))?;
-            let old_start = c[1].parse::<usize>().ok()?;
-            let new_start = c[3].parse::<usize>().ok()?;
-            let old_count = c
-                .get(2)
-                .map_or(Some(1), |m| m.as_str().parse::<usize>().ok())?;
-            let new_count = c
-                .get(4)
-                .map_or(Some(1), |m| m.as_str().parse::<usize>().ok())?;
+        let special = parse::is_submodule_meta(meta)
+            || meta.iter().any(|l| {
+                ["new file mode ", "deleted file mode ", "rename ", "copy "]
+                    .iter()
+                    .any(|p| l.starts_with(p))
+            });
+        let eligible = !special && same_file_paths(&header_lines[0], old[0], new[0]);
+        let header_residual_sgr = header_lines.iter().any(|l| ansi::contains_sgr(l));
+        let mut residual_sgr = ResidualSgr {
+            stage1: header_residual_sgr,
+            stage2: header_residual_sgr,
+        };
+        self.push_verbatim_cows(&header_lines, section_colored);
+        let end = self.process_unified_hunks(
+            lines,
+            cursor,
+            eligible,
+            &mut section_colored,
+            header,
+            ansi::DiffProducer::Git,
+            &mut residual_sgr,
+        )?;
+        if section_colored {
+            self.has_ambiguous_git_section |= residual_sgr.stage1;
+            self.has_ambiguous_stage2_git |= residual_sgr.stage2;
+        }
+        Some(end)
+    }
+
+    fn process_bare_unified_file(
+        &mut self,
+        lines: &[&str],
+        start: usize,
+        header: &Regex,
+        section_colored: &mut bool,
+    ) -> Option<usize> {
+        let raw_old = *lines.get(start)?;
+        let raw_new = *lines.get(start + 1)?;
+        let raw_first_hunk = *lines.get(start + 2)?;
+        if !raw_old.ends_with('\n') || !raw_new.ends_with('\n') || !raw_first_hunk.ends_with('\n') {
+            return None;
+        }
+        let (old, old_colored) = ansi::clean_framing_line(raw_old);
+        let (new, new_colored) = ansi::clean_framing_line(raw_new);
+        if !old.starts_with("--- ")
+            || old[4..].trim_end_matches(['\r', '\n']).is_empty()
+            || !new.starts_with("+++ ")
+            || new[4..].trim_end_matches(['\r', '\n']).is_empty()
+            || !ansi::strip_leading_sgr(raw_first_hunk).starts_with("@@ ")
+        {
+            return None;
+        }
+        *section_colored |= old_colored || new_colored;
+        self.push_verbatim_line(&old, old_colored);
+        self.push_verbatim_line(&new, new_colored);
+        let mut ignored_residual_sgr = ResidualSgr::default();
+        self.process_unified_hunks(
+            lines,
+            start + 2,
+            true,
+            section_colored,
+            header,
+            ansi::DiffProducer::BareUnified,
+            &mut ignored_residual_sgr,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn process_unified_hunks(
+        &mut self,
+        lines: &[&str],
+        mut cursor: usize,
+        eligible: bool,
+        section_colored: &mut bool,
+        header: &Regex,
+        producer: ansi::DiffProducer,
+        residual_sgr: &mut ResidualSgr,
+    ) -> Option<usize> {
+        let mut parsed_any = false;
+        while cursor < lines.len() && ansi::strip_leading_sgr(lines[cursor]).starts_with("@@ ") {
+            parsed_any = true;
+            let raw_header = lines[cursor];
+            if !raw_header.ends_with('\n') {
+                return None;
+            }
+            let (cleaned_header, header_colored) = ansi::clean_hunk_header_line(raw_header, 2);
+            *section_colored |= header_colored;
+            self.ansi_stripped |= header_colored;
+            let header_has_sgr = ansi::contains_sgr(&cleaned_header);
+            residual_sgr.stage1 |= header_has_sgr;
+            residual_sgr.stage2 |= header_has_sgr;
+
+            let (old_start, old_count, new_start, new_count, suffix_start) = {
+                let c = header.captures(cleaned_header.trim_end_matches(['\r', '\n']))?;
+                let old_start = c[1].parse::<usize>().ok()?;
+                let new_start = c[3].parse::<usize>().ok()?;
+                let old_count = c
+                    .get(2)
+                    .map_or(Some(1), |m| m.as_str().parse::<usize>().ok())?;
+                let new_count = c
+                    .get(4)
+                    .map_or(Some(1), |m| m.as_str().parse::<usize>().ok())?;
+                let suffix_start = c.get(5)?.start();
+                (old_start, old_count, new_start, new_count, suffix_start)
+            };
+            if (old_count > 0 && old_start == 0) || (new_count > 0 && new_start == 0) {
+                return None;
+            }
+
+            // Collect Stage 1 framing-cleaned lines for this hunk: index 0 is the
+            // header, followed by each validated body line and optional EOF marker.
+            let mut hunk_lines: Vec<Cow<'_, str>> = vec![cleaned_header];
             // Store each physical content line with its optional EOF marker.
             let mut units: Vec<(usize, usize)> = Vec::new();
+            let mut old_actual = 0usize;
+            let mut new_actual = 0usize;
             cursor += 1;
-            while cursor < end && !lines[cursor].starts_with("@@ ") {
-                match lines[cursor].as_bytes().first() {
-                    // Git terminates patch content lines even when the source
-                    // has no final newline; its EOF marker is a separate line.
-                    Some(b' ' | b'+' | b'-') if lines[cursor].ends_with('\n') => {
-                        units.push((cursor, cursor + 1));
-                    }
-                    Some(b'\\')
-                        if lines[cursor].trim_end_matches(['\r', '\n'])
-                            == "\\ No newline at end of file" =>
-                    {
-                        let last = units.last_mut()?;
-                        if last.1 != last.0 + 1 {
-                            return None;
+            let body_start = cursor;
+
+            while old_actual < old_count || new_actual < new_count {
+                let raw = *lines.get(cursor)?;
+                let (line, line_colored) =
+                    ansi::clean_hunk_body_line(raw, 1, *section_colored, producer);
+                *section_colored |= line_colored;
+                self.ansi_stripped |= line_colored;
+                residual_sgr.stage1 |= ansi::contains_sgr(&line);
+
+                let idx = hunk_lines.len();
+                if parse::is_blank_context(&line) {
+                    old_actual += 1;
+                    new_actual += 1;
+                    units.push((idx, idx + 1));
+                    hunk_lines.push(line);
+                } else {
+                    match line.as_bytes().first() {
+                        // Patch content lines always end with a newline; a missing
+                        // final newline in the source is encoded on the next line.
+                        Some(b' ') if line.ends_with('\n') => {
+                            old_actual += 1;
+                            new_actual += 1;
+                            units.push((idx, idx + 1));
+                            hunk_lines.push(line);
                         }
-                        last.1 = cursor + 1;
+                        Some(b'-') if line.ends_with('\n') => {
+                            old_actual += 1;
+                            units.push((idx, idx + 1));
+                            hunk_lines.push(line);
+                        }
+                        Some(b'+') if line.ends_with('\n') => {
+                            new_actual += 1;
+                            units.push((idx, idx + 1));
+                            hunk_lines.push(line);
+                        }
+                        Some(b'\\') if parse::is_eof_marker(&line) => {
+                            let last = units.last_mut()?;
+                            if last.1 != last.0 + 1 {
+                                return None;
+                            }
+                            last.1 = idx + 1;
+                            hunk_lines.push(line);
+                        }
+                        _ => return None,
                     }
-                    _ => return None,
+                }
+                if old_actual > old_count || new_actual > new_count {
+                    return None;
                 }
                 cursor += 1;
             }
-            let old_actual = units
+            let body_end = cursor;
+            if cursor < lines.len() {
+                let (candidate_eof, eof_colored) =
+                    ansi::clean_hunk_body_line(lines[cursor], 1, *section_colored, producer);
+                if parse::is_eof_marker(&candidate_eof) {
+                    let last = units.last_mut()?;
+                    if last.1 != last.0 + 1 {
+                        return None;
+                    }
+                    *section_colored |= eof_colored;
+                    self.ansi_stripped |= eof_colored;
+                    let idx = hunk_lines.len();
+                    last.1 = idx + 1;
+                    hunk_lines.push(candidate_eof);
+                    cursor += 1;
+                }
+            }
+
+            if !units
                 .iter()
-                .filter(|(i, _)| lines[*i].starts_with([' ', '-']))
-                .count();
-            let new_actual = units
-                .iter()
-                .filter(|(i, _)| lines[*i].starts_with([' ', '+']))
-                .count();
-            if old_actual != old_count
-                || new_actual != new_count
-                || (old_count > 0 && old_start == 0)
-                || (new_count > 0 && new_start == 0)
+                .any(|(i, _)| hunk_lines[*i].starts_with(['+', '-']))
             {
                 return None;
             }
-            if !units.iter().any(|(i, _)| lines[*i].starts_with(['+', '-'])) {
-                return None;
+
+            // Stage 1 always retains the complete outer-framing-cleaned hunk verbatim.
+            for line in &hunk_lines {
+                self.stage1.push_str(line);
             }
+
+            // Stage 2 (retrievable, with the untouched original stashed) may also
+            // strip Git's default `+` sign-split framing when every non-empty colored
+            // `+` line in this hunk uses `<open>+<reset><open>`.
+            let stage2_lines: Vec<Cow<'_, str>> = if producer == ansi::DiffProducer::Git
+                && ansi::hunk_uses_git_plus_sign_split(&lines[body_start..body_end])
+            {
+                let mut out = Vec::with_capacity(hunk_lines.len());
+                out.push(Cow::Borrowed(hunk_lines[0].as_ref()));
+                for (offset, s1) in hunk_lines[1..].iter().enumerate() {
+                    let raw_idx = body_start + offset;
+                    if raw_idx < body_end
+                        && let Some(stripped) =
+                            ansi::strip_git_plus_sign_split(lines[raw_idx], s1.as_ref())
+                    {
+                        self.stage2_sign_split_stripped = true;
+                        out.push(stripped);
+                    } else {
+                        out.push(Cow::Borrowed(s1.as_ref()));
+                    }
+                }
+                out
+            } else {
+                hunk_lines
+                    .iter()
+                    .map(|l| Cow::Borrowed(l.as_ref()))
+                    .collect()
+            };
+            let hunk_strs: Vec<&str> = stage2_lines.iter().map(Cow::as_ref).collect();
+            if hunk_strs[1..].iter().any(|l| ansi::contains_sgr(l)) {
+                residual_sgr.stage2 = true;
+            }
+
             let keep: Vec<_> = (0..units.len())
                 .map(|i| {
                     units[i.saturating_sub(2)..(i + 3).min(units.len())]
                         .iter()
-                        .any(|(j, _)| lines[*j].starts_with(['+', '-']))
+                        .any(|(j, _)| hunk_strs[*j].starts_with(['+', '-']))
                 })
                 .collect();
             if !eligible || keep.iter().all(|v| *v) {
-                baseline.extend(lines[begin..cursor].iter().copied());
-                output.extend(lines[begin..cursor].iter().copied());
+                for line in &hunk_strs {
+                    self.baseline.push_str(line);
+                    self.output.push_str(line);
+                }
                 continue;
             }
-            let original: String = lines[begin..cursor].iter().copied().collect();
-            let costs = cost::prefix_costs(&lines, &units);
+            let h = hunk_strs[0];
+            let suffix = &h.trim_end_matches(['\r', '\n'])[suffix_start..];
+            let original: String = hunk_strs.iter().copied().collect();
+            let costs = cost::prefix_costs(&hunk_strs, &units);
             let original_cost = cost::Metrics::measure(h) + costs[units.len()];
             let mut legacy = String::new();
             let mut legacy_cost = cost::Metrics::default();
@@ -259,9 +726,9 @@ fn render_impl(input: &str, optimize: bool) -> Option<String> {
                 let new_begin = new_pos;
                 let retained = keep[i];
                 while i < units.len() && keep[i] == retained {
-                    let line = lines[units[i].0];
-                    old_pos = old_pos.checked_add(usize::from(line.starts_with([' ', '-'])))?;
-                    new_pos = new_pos.checked_add(usize::from(line.starts_with([' ', '+'])))?;
+                    let line = hunk_strs[units[i].0];
+                    old_pos = old_pos.checked_add(usize::from(!line.starts_with('+')))?;
+                    new_pos = new_pos.checked_add(usize::from(!line.starts_with('-')))?;
                     i += 1;
                 }
                 if retained {
@@ -270,23 +737,23 @@ fn render_impl(input: &str, optimize: bool) -> Option<String> {
                     let os = old_begin - usize::from(oc == 0);
                     let ns = new_begin - usize::from(nc == 0);
                     let ending = if h.ends_with("\r\n") { "\r\n" } else { "\n" };
-                    let head = format!("@@ -{os},{oc} +{ns},{nc} @@{}{ending}", &c[5]);
+                    let head = format!("@@ -{os},{oc} +{ns},{nc} @@{suffix}{ending}");
                     legacy_cost =
                         legacy_cost + cost::Metrics::measure(&head) + (costs[i] - costs[a]);
                     legacy.push_str(&head);
-                    legacy.extend(lines[units[a].0..units[i - 1].1].iter().copied());
+                    legacy.extend(hunk_strs[units[a].0..units[i - 1].1].iter().copied());
                 }
             }
-            baseline.push_str(&legacy);
-            baseline_cost = baseline_cost + legacy_cost;
-            baseline_changed = true;
-            if optimize {
+            self.baseline.push_str(&legacy);
+            self.baseline_cost = self.baseline_cost + legacy_cost;
+            self.baseline_changed = true;
+            if self.optimize {
                 let (optimized, optimized_cost) = cost::optimize(
-                    &lines,
+                    &hunk_strs,
                     &units,
                     &keep,
                     [old_start, old_count, new_start, new_count],
-                    &c[5],
+                    suffix,
                     if h.ends_with("\r\n") { "\r\n" } else { "\n" },
                     &costs,
                 );
@@ -304,23 +771,142 @@ fn render_impl(input: &str, optimize: bool) -> Option<String> {
                         selected_cost = candidate_cost;
                     }
                 }
-                changed |= selected != original;
-                output.push_str(selected);
-                output_cost = output_cost + selected_cost;
+                self.changed |= selected != original;
+                self.output.push_str(selected);
+                self.output_cost = self.output_cost + selected_cost;
             }
         }
+        parsed_any.then_some(cursor)
     }
-    if !optimize {
-        return baseline_changed.then(|| format!("{BASELINE_NOTICE}\n{baseline}\n[End diff]"));
-    }
-    if !changed {
+}
+
+fn parse_and_render(input: &str, optimize: bool) -> Option<ParsedDiff> {
+    let lines: Vec<_> = input.split_inclusive('\n').collect();
+    let first = *lines.first()?;
+    let header = HUNK_HEADER.as_ref().ok()?;
+    let mut state = RenderState::new(optimize, input.len());
+    if parse::is_git_section_start(first) || parse::parse_git_preamble_header(&lines, 0).is_some() {
+        parse_git_document(&lines, &mut state, header)?;
+    } else if parse::is_bare_unified_start(first) {
+        parse_bare_unified_document(&lines, &mut state, header)?;
+    } else {
         return None;
     }
-    if output_cost.no_larger_than(baseline_cost) {
-        Some(format!("{OPTIMIZED_NOTICE}\n{output}\n[End diff]"))
-    } else {
-        Some(format!("{BASELINE_NOTICE}\n{baseline}\n[End diff]"))
+    Some(state.finish())
+}
+
+fn parse_git_document(lines: &[&str], state: &mut RenderState, header: &Regex) -> Option<()> {
+    let mut cursor = 0usize;
+    let mut has_diff_section = false;
+    let mut saw_format_patch = false;
+    while cursor < lines.len() {
+        let line = lines[cursor];
+        let stripped = ansi::strip_leading_sgr(line);
+        if stripped.starts_with("diff --git ") {
+            cursor = state.process_git_section(lines, cursor, header)?;
+            has_diff_section = true;
+        } else if parse::is_combined_diff_start(line) {
+            let (end, cleaned, had_ansi, ambiguous) = parse::parse_combined_section(lines, cursor)?;
+            state.has_ambiguous_git_section |= ambiguous;
+            state.has_ambiguous_stage2_git |= ambiguous;
+            state.push_verbatim_cows(&cleaned, had_ansi);
+            cursor = end;
+            has_diff_section = true;
+        } else if parse::is_submodule_notice(line) {
+            let (cleaned, had_ansi) = ansi::clean_framing_line(line);
+            state.push_verbatim_line(&cleaned, had_ansi);
+            cursor += 1;
+        } else if let Some((end, cleaned, had_ansi)) = parse::parse_git_preamble(lines, cursor) {
+            saw_format_patch |= stripped.starts_with("From ");
+            state.push_verbatim_cows(&cleaned, had_ansi);
+            cursor = end;
+        } else if saw_format_patch
+            && let Some((end, cleaned, had_ansi)) = parse::parse_format_patch_footer(lines, cursor)
+        {
+            state.push_verbatim_cows(&cleaned, had_ansi);
+            cursor = end;
+        } else if line.ends_with('\n') && line.trim_end_matches(['\r', '\n']).is_empty() {
+            let mut next = cursor + 1;
+            while next < lines.len()
+                && lines[next].ends_with('\n')
+                && lines[next].trim_end_matches(['\r', '\n']).is_empty()
+            {
+                next += 1;
+            }
+            if next < lines.len() && parse::parse_git_preamble_header(lines, next).is_some() {
+                for &blank in &lines[cursor..next] {
+                    state.push_verbatim_line(blank, false);
+                }
+                cursor = next;
+            } else {
+                return None;
+            }
+        } else if cursor + 1 == lines.len() && state.ansi_stripped && ansi::is_bare_reset(line) {
+            cursor += 1;
+        } else {
+            return None;
+        }
     }
+    has_diff_section.then_some(())
+}
+
+fn parse_bare_unified_document(
+    lines: &[&str],
+    state: &mut RenderState,
+    header: &Regex,
+) -> Option<()> {
+    let mut cursor = 0usize;
+    let mut has_diff_section = false;
+    let mut any_section_colored = false;
+    while cursor < lines.len() {
+        let line = lines[cursor];
+        let mut section_colored = false;
+        if parse::is_bare_diff_command_line(line) {
+            let (cmd_cleaned, cmd_colored) = ansi::clean_framing_line(line);
+            section_colored |= cmd_colored;
+            let next = *lines.get(cursor + 1)?;
+            if parse::is_bare_binary_line(next) {
+                let (bin_cleaned, bin_colored) = ansi::clean_framing_line(next);
+                state.push_verbatim_line(&cmd_cleaned, cmd_colored);
+                state.push_verbatim_line(&bin_cleaned, bin_colored);
+                any_section_colored |= cmd_colored || bin_colored;
+                cursor += 2;
+            } else if next.ends_with('\n') && ansi::strip_leading_sgr(next).starts_with("--- ") {
+                state.push_verbatim_line(&cmd_cleaned, cmd_colored);
+                cursor = state.process_bare_unified_file(
+                    lines,
+                    cursor + 1,
+                    header,
+                    &mut section_colored,
+                )?;
+                any_section_colored |= section_colored;
+                has_diff_section = true;
+            } else {
+                return None;
+            }
+        } else if parse::is_bare_diff_note_line(line) {
+            let (note_cleaned, note_colored) = ansi::clean_framing_line(line);
+            state.push_verbatim_line(&note_cleaned, note_colored);
+            any_section_colored |= note_colored;
+            cursor += 1;
+        } else if line.ends_with('\n') && ansi::strip_leading_sgr(line).starts_with("--- ") {
+            cursor =
+                state.process_bare_unified_file(lines, cursor, header, &mut section_colored)?;
+            any_section_colored |= section_colored;
+            has_diff_section = true;
+        } else if cursor + 1 == lines.len() && any_section_colored && ansi::is_bare_reset(line) {
+            // BSD `diff -u --color=always` terminates with a trailing reset after the final `\n`.
+            cursor += 1;
+        } else {
+            return None;
+        }
+    }
+    has_diff_section.then_some(())
+}
+
+#[cfg(test)]
+fn render_impl(input: &str, optimize: bool) -> Option<String> {
+    parse_and_render(input, optimize)?.cropped
 }
 
 #[cfg(test)]
