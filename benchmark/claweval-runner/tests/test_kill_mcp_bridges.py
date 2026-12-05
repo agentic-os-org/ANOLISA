@@ -110,6 +110,29 @@ class TestKillMcpBridges:
         mock_killpg.assert_not_called()
         assert n == 0
 
+    def test_same_pgid_signals_pid_instead_of_caller_group(self):
+        import signal
+        from ce_runner.infra import kill_mcp_bridges
+
+        lines = [
+            "200 1 88888 python -m ce_runner.mcp_mock_services --task-yaml /abs/x.yaml",
+            "300 1 1 python -m ce_runner.mcp_sandbox_tools --task-yaml /abs/x.yaml",
+        ]
+        with patch("ce_runner.infra.subprocess.run",
+                   return_value=_ps_output(lines)), \
+             patch("ce_runner.infra.os.getpid", return_value=99999), \
+             patch("ce_runner.infra.os.getpgrp", return_value=88888), \
+             patch("ce_runner.infra.os.killpg") as mock_killpg, \
+             patch("ce_runner.infra.os.kill") as mock_kill:
+            n = kill_mcp_bridges()
+
+        mock_killpg.assert_not_called()
+        assert mock_kill.call_args_list == [
+            ((200, signal.SIGTERM),),
+            ((300, signal.SIGTERM),),
+        ]
+        assert n == 2
+
     def test_real_process_reaped(self):
         """Smoke test: spawn a sleeper carrying the bridge marker in its argv
         and confirm kill_mcp_bridges('/tmp/fake.yaml') terminates it.
