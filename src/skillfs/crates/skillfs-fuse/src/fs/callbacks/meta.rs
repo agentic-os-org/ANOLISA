@@ -28,8 +28,9 @@ impl SkillFs {
         };
         debug!(parent, ?name, "lookup");
         let path = Path::new(&path_str);
+        let path_type = self.parse_fuse_path(path);
 
-        match self.parse_fuse_path(path) {
+        match path_type {
             PathType::Root => {
                 let attr = self.dir_attr();
                 self.inodes.remember(FUSE_ROOT_ID);
@@ -280,6 +281,14 @@ impl SkillFs {
                     reply.error(libc::ENOENT);
                     return;
                 }
+                let ipt = PathType::InboxPassthrough {
+                    skill_name: skill_name.clone(),
+                    relative_path: relative_path.clone(),
+                };
+                if self.is_trusted_skill_meta_access(&ipt, _req) == Some(false) {
+                    reply.error(libc::ENOENT);
+                    return;
+                }
                 let physical = self.inbox_skill_dir(&skill_name).join(&relative_path);
                 match self.backing_metadata(&physical) {
                     Ok(meta) => {
@@ -292,8 +301,12 @@ impl SkillFs {
                     Err(e) => reply.error(errno(&e)),
                 }
             }
-            PathType::HermesMeta { name } => {
-                let physical = self.source_base().join(&name);
+            PathType::HermesMeta { ref name } => {
+                if self.is_trusted_skill_meta_access(&path_type, _req) == Some(false) {
+                    reply.error(libc::ENOENT);
+                    return;
+                }
+                let physical = self.source_base().join(name);
                 match self.backing_metadata(&physical) {
                     Ok(meta) => {
                         let mut attr = file_attr_from_metadata(&meta);
@@ -306,14 +319,18 @@ impl SkillFs {
                 }
             }
             PathType::HermesMetaChild {
-                name,
-                relative_path,
+                ref name,
+                ref relative_path,
             }
             | PathType::CategoryPassthrough {
-                name,
-                relative_path,
+                ref name,
+                ref relative_path,
             } => {
-                let physical = self.source_base().join(&name).join(&relative_path);
+                if self.is_trusted_skill_meta_access(&path_type, _req) == Some(false) {
+                    reply.error(libc::ENOENT);
+                    return;
+                }
+                let physical = self.source_base().join(name).join(relative_path);
                 match self.backing_metadata(&physical) {
                     Ok(meta) => {
                         let mut attr = file_attr_from_metadata(&meta);
@@ -522,7 +539,9 @@ impl SkillFs {
             }
         };
 
-        match self.parse_fuse_path(Path::new(&path)) {
+        let path_type = self.parse_fuse_path(Path::new(&path));
+
+        match path_type {
             PathType::Root | PathType::SkillsDir => {
                 reply.attr(&Duration::from_secs(1), &self.dir_attr());
             }
@@ -679,6 +698,14 @@ impl SkillFs {
                     reply.error(libc::ENOENT);
                     return;
                 }
+                let ipt = PathType::InboxPassthrough {
+                    skill_name: skill_name.clone(),
+                    relative_path: relative_path.clone(),
+                };
+                if self.is_trusted_skill_meta_access(&ipt, _req) == Some(false) {
+                    reply.error(libc::ENOENT);
+                    return;
+                }
                 let physical = self.inbox_skill_dir(&skill_name).join(&relative_path);
                 match self.backing_metadata(&physical) {
                     Ok(meta) => {
@@ -689,8 +716,12 @@ impl SkillFs {
                     Err(e) => reply.error(errno(&e)),
                 }
             }
-            PathType::HermesMeta { name } => {
-                let physical = self.source_base().join(&name);
+            PathType::HermesMeta { ref name } => {
+                if self.is_trusted_skill_meta_access(&path_type, _req) == Some(false) {
+                    reply.error(libc::ENOENT);
+                    return;
+                }
+                let physical = self.source_base().join(name);
                 match self.backing_metadata(&physical) {
                     Ok(meta) => {
                         let mut attr = file_attr_from_metadata(&meta);
@@ -701,14 +732,18 @@ impl SkillFs {
                 }
             }
             PathType::HermesMetaChild {
-                name,
-                relative_path,
+                ref name,
+                ref relative_path,
             }
             | PathType::CategoryPassthrough {
-                name,
-                relative_path,
+                ref name,
+                ref relative_path,
             } => {
-                let physical = self.source_base().join(&name).join(&relative_path);
+                if self.is_trusted_skill_meta_access(&path_type, _req) == Some(false) {
+                    reply.error(libc::ENOENT);
+                    return;
+                }
+                let physical = self.source_base().join(name).join(relative_path);
                 match self.backing_metadata(&physical) {
                     Ok(meta) => {
                         let mut attr = file_attr_from_metadata(&meta);
@@ -1151,6 +1186,10 @@ impl SkillFs {
             | PathType::HermesMetaChild { .. }
             | PathType::CategoryPassthrough { .. }
             | PathType::CategoryDir { .. } => {
+                if self.is_trusted_skill_meta_access(&path_type, req) == Some(false) {
+                    reply.error(libc::ENOENT);
+                    return;
+                }
                 let physical = match self.resolve_physical_path(&path) {
                     Some(p) => p,
                     None => return reply.error(libc::ENOENT),
