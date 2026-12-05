@@ -2,6 +2,8 @@
 reports/
 out/
 *-report_zh.md
+.report-*
+.reportgen.lock
 measurements/
 runs/
 __pycache__/

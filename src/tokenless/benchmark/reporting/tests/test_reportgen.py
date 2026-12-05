@@ -4,6 +4,7 @@
 
 import itertools
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -1302,3 +1303,673 @@ def test_latency_basis_is_explained_without_publishing_free_text(tmp_path, basis
     text = report(l2(path))
     assert explanation in text
     assert "unknown private value" not in text
+
+
+@pytest.mark.parametrize(
+    "blocked_name, existing_name",
+    [
+        ("comparison-report_zh.md", "tokenless-report_zh.md"),
+        ("tokenless-report_zh.md", "comparison-report_zh.md"),
+    ],
+)
+def test_directory_output_destination_preserves_existing_report(
+    tmp_path, blocked_name, existing_name
+):
+    l1_file = data(tmp_path)["l1"]
+    out_dir = tmp_path / "output"
+    out_dir.mkdir()
+    existing = out_dir / existing_name
+    existing.write_text("previous report\n", encoding="utf-8")
+    blocked = out_dir / blocked_name
+    blocked.mkdir()
+
+    script = Path(__file__).resolve().parents[1] / "generate_report.py"
+    result = subprocess.run(
+        [sys.executable, str(script), "--l1", str(l1_file), "--out", str(out_dir)],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 2
+    assert "目录" in result.stderr
+    assert str(out_dir) not in result.stderr
+    assert existing.read_text(encoding="utf-8") == "previous report\n"
+    assert blocked.is_dir()
+    assert not list(out_dir.glob(".report-*"))
+
+    args = parser().parse_args(["--l1", str(l1_file), "--out", str(out_dir)])
+    with pytest.raises(ReportError, match="目录"):
+        generate(args)
+    assert existing.read_text(encoding="utf-8") == "previous report\n"
+
+
+def test_out_path_as_existing_file_fails_without_modifying_file(tmp_path):
+    l1_file = data(tmp_path)["l1"]
+    out_file = tmp_path / "not-a-dir"
+    out_file.write_text("keep existing content\n", encoding="utf-8")
+    args = parser().parse_args(["--l1", str(l1_file), "--out", str(out_file)])
+    with pytest.raises(ReportError, match="目录"):
+        generate(args)
+    assert out_file.read_text(encoding="utf-8") == "keep existing content\n"
+
+
+@pytest.mark.parametrize("had_previous", [True, False])
+def test_replace_failure_rolls_back_first_report(tmp_path, monkeypatch, had_previous):
+    from reportgen import __main__ as report_main
+
+    l1_file = data(tmp_path)["l1"]
+    out_dir = tmp_path / "output"
+    out_dir.mkdir()
+    first = out_dir / "tokenless-report_zh.md"
+    second = out_dir / "comparison-report_zh.md"
+    if had_previous:
+        first.write_text("previous report\n", encoding="utf-8")
+
+    real_replace = os.replace
+
+    def fail_on_second(src, dst):
+        if Path(dst) == second:
+            raise IsADirectoryError("simulated concurrent destination failure")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(report_main, "_replace", fail_on_second)
+    args = parser().parse_args(["--l1", str(l1_file), "--out", str(out_dir)])
+    with pytest.raises(IsADirectoryError):
+        generate(args)
+
+    if had_previous:
+        assert first.read_text(encoding="utf-8") == "previous report\n"
+    else:
+        assert not first.exists()
+    assert not second.exists()
+    assert not list(out_dir.glob(".report-*"))
+
+
+@pytest.mark.parametrize("verbose", [False, True])
+def test_file_rollback_failure_preserves_recovery_backup_and_warns(
+    tmp_path, monkeypatch, capsys, verbose
+):
+    from reportgen import __main__ as report_main
+
+    l1_file = data(tmp_path)["l1"]
+    out_dir = tmp_path / "output"
+    out_dir.mkdir()
+    first = out_dir / "tokenless-report_zh.md"
+    second = out_dir / "comparison-report_zh.md"
+    first.write_text("previous report\n", encoding="utf-8")
+
+    real_replace = os.replace
+    replaced_first = False
+
+    def fail_second_and_rollback(src, dst):
+        nonlocal replaced_first
+        dst_path = Path(dst)
+        if dst_path == second:
+            raise IsADirectoryError("simulated concurrent destination failure")
+        if dst_path == first and replaced_first:
+            raise PermissionError("simulated rollback failure")
+        if dst_path == first:
+            replaced_first = True
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(report_main, "_replace", fail_second_and_rollback)
+    argv = ["--l1", str(l1_file), "--out", str(out_dir)]
+    if verbose:
+        argv.append("--verbose")
+    args = parser().parse_args(argv)
+    with pytest.raises(IsADirectoryError):
+        generate(args)
+
+    stderr = capsys.readouterr().err
+    assert "部分报告回滚失败" in stderr
+    if verbose:
+        assert str(out_dir) in stderr
+    else:
+        assert str(out_dir) not in stderr
+    recoveries = list(out_dir.glob(".report-recovery-tokenless-report_zh.md-*"))
+    assert len(recoveries) == 1
+    assert recoveries[0].read_text(encoding="utf-8") == "previous report\n"
+    if verbose:
+        assert str(recoveries[0]) in stderr
+    assert not list(out_dir.glob(".report-backup-*"))
+
+
+def test_repeated_rollback_failure_preserves_earlier_recovery_copy(tmp_path, monkeypatch, capsys):
+    from reportgen import __main__ as report_main
+
+    l1_first = data(tmp_path)["l1"]
+    other_doc = json.loads(l1_first.read_text(encoding="utf-8"))
+    other_doc["rows"][0]["tokens_before"] = 20
+    other_doc["rows"][0]["tokens_after"] = 4
+    l1_second = save(tmp_path / "l1-second.json", other_doc)
+
+    out_dir = tmp_path / "output"
+    out_dir.mkdir()
+    first = out_dir / "tokenless-report_zh.md"
+    second = out_dir / "comparison-report_zh.md"
+    first.write_text("previous report\n", encoding="utf-8")
+
+    real_replace = os.replace
+    for l1_file in (l1_first, l1_second):
+        replaced_first = False
+
+        def fail_second_and_rollback(src, dst):
+            nonlocal replaced_first
+            dst_path = Path(dst)
+            if dst_path == second:
+                raise IsADirectoryError("simulated concurrent destination failure")
+            if dst_path == first and replaced_first:
+                raise PermissionError("simulated rollback failure")
+            if dst_path == first:
+                replaced_first = True
+            return real_replace(src, dst)
+
+        monkeypatch.setattr(report_main, "_replace", fail_second_and_rollback)
+        args = parser().parse_args(["--l1", str(l1_file), "--out", str(out_dir)])
+        with pytest.raises(IsADirectoryError):
+            generate(args)
+        assert "部分报告回滚失败" in capsys.readouterr().err
+
+    recoveries = list(out_dir.glob(".report-recovery-tokenless-report_zh.md-*"))
+    assert len(recoveries) == 2
+    contents = {path.read_text(encoding="utf-8") for path in recoveries}
+    assert "previous report\n" in contents
+    assert not list(out_dir.glob(".report-backup-*"))
+
+
+@pytest.mark.parametrize("had_previous", [True, False])
+@pytest.mark.parametrize("overlap_stage", ["before_second_replace", "during_rollback_identity"])
+def test_overlapping_writer_reports_survive_failed_rollback(
+    tmp_path, monkeypatch, capsys, had_previous, overlap_stage
+):
+    from reportgen import __main__ as report_main
+
+    l1_a = data(tmp_path)["l1"]
+    other_doc = json.loads(l1_a.read_text(encoding="utf-8"))
+    other_doc["rows"][0]["tokens_before"] = 20
+    other_doc["rows"][0]["tokens_after"] = 4
+    l1_b = save(tmp_path / "l1-other.json", other_doc)
+
+    expected_dir = tmp_path / "expected-b"
+    script = Path(__file__).resolve().parents[1] / "generate_report.py"
+    run_env = {**os.environ, "REPORTGEN_SALT": "overlap-fixture"}
+    expected_run = subprocess.run(
+        [sys.executable, str(script), "--l1", str(l1_b), "--out", str(expected_dir)],
+        env=run_env,
+        capture_output=True,
+        text=True,
+    )
+    assert expected_run.returncode == 0, expected_run.stderr
+    expected_first = (expected_dir / "tokenless-report_zh.md").read_text(encoding="utf-8")
+    expected_second = (expected_dir / "comparison-report_zh.md").read_text(encoding="utf-8")
+
+    out_dir = tmp_path / "output"
+    out_dir.mkdir()
+    first = out_dir / "tokenless-report_zh.md"
+    second = out_dir / "comparison-report_zh.md"
+    if had_previous:
+        first.write_text("previous report\n", encoding="utf-8")
+
+    real_replace = os.replace
+    real_identity = report_main._file_identity
+    writer_b = None
+
+    def launch_writer_b():
+        nonlocal writer_b
+        writer_b = subprocess.Popen(
+            [sys.executable, str(script), "--l1", str(l1_b), "--out", str(out_dir)],
+            env=run_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            writer_b.wait(timeout=0.4)
+        except subprocess.TimeoutExpired:
+            pass
+        assert writer_b.poll() is None
+
+    def fail_on_second(src, dst):
+        if Path(dst) == second:
+            if overlap_stage == "before_second_replace":
+                launch_writer_b()
+            raise IsADirectoryError("simulated concurrent destination failure")
+        return real_replace(src, dst)
+
+    def interleave_on_rollback_identity(path):
+        identity = real_identity(path)
+        if Path(path) == first and writer_b is None:
+            launch_writer_b()
+        return identity
+
+    monkeypatch.setattr(report_main, "_replace", fail_on_second)
+    if overlap_stage == "during_rollback_identity":
+        monkeypatch.setattr(report_main, "_file_identity", interleave_on_rollback_identity)
+
+    args = parser().parse_args(["--l1", str(l1_a), "--out", str(out_dir)])
+    try:
+        with pytest.raises(IsADirectoryError):
+            generate(args)
+        assert writer_b is not None
+        _, stderr_b = writer_b.communicate(timeout=30)
+        assert writer_b.returncode == 0, stderr_b
+    finally:
+        if writer_b is not None and writer_b.poll() is None:
+            writer_b.kill()
+            writer_b.wait(timeout=5)
+
+    assert capsys.readouterr().err == ""
+    assert expected_first != "previous report\n"
+    assert first.read_text(encoding="utf-8") == expected_first
+    assert second.read_text(encoding="utf-8") == expected_second
+    assert not list(out_dir.glob(".report-*"))
+    assert not (out_dir / ".reportgen.lock").exists()
+
+
+@pytest.mark.parametrize("had_previous", [True, False])
+def test_overlapping_writers_share_lock_across_distinct_temp_dirs(
+    tmp_path, monkeypatch, capsys, had_previous
+):
+    import tempfile
+
+    from reportgen import __main__ as report_main
+
+    l1_a = data(tmp_path)["l1"]
+    other_doc = json.loads(l1_a.read_text(encoding="utf-8"))
+    other_doc["rows"][0]["tokens_before"] = 20
+    other_doc["rows"][0]["tokens_after"] = 4
+    l1_b = save(tmp_path / "l1-other.json", other_doc)
+
+    temp_a = tmp_path / "temp-a"
+    temp_b = tmp_path / "temp-b"
+    temp_a.mkdir()
+    temp_b.mkdir()
+    for var in ("TMPDIR", "TEMP", "TMP"):
+        monkeypatch.setenv(var, str(temp_a))
+    monkeypatch.setattr(tempfile, "tempdir", None)
+
+    expected_dir = tmp_path / "expected-b"
+    script = Path(__file__).resolve().parents[1] / "generate_report.py"
+    env_b = {
+        **os.environ,
+        "REPORTGEN_SALT": "overlap-fixture",
+        "TMPDIR": str(temp_b),
+        "TEMP": str(temp_b),
+        "TMP": str(temp_b),
+    }
+    expected_run = subprocess.run(
+        [sys.executable, str(script), "--l1", str(l1_b), "--out", str(expected_dir)],
+        env=env_b,
+        capture_output=True,
+        text=True,
+    )
+    assert expected_run.returncode == 0, expected_run.stderr
+    expected_first = (expected_dir / "tokenless-report_zh.md").read_text(encoding="utf-8")
+    expected_second = (expected_dir / "comparison-report_zh.md").read_text(encoding="utf-8")
+
+    out_dir = tmp_path / "output"
+    out_dir.mkdir()
+    first = out_dir / "tokenless-report_zh.md"
+    second = out_dir / "comparison-report_zh.md"
+    if had_previous:
+        first.write_text("previous report\n", encoding="utf-8")
+
+    real_replace = os.replace
+    real_identity = report_main._file_identity
+    writer_b = None
+
+    def fail_on_second(src, dst):
+        if Path(dst) == second:
+            raise IsADirectoryError("simulated concurrent destination failure")
+        return real_replace(src, dst)
+
+    def interleave_on_rollback_identity(path):
+        nonlocal writer_b
+        identity = real_identity(path)
+        if Path(path) == first and writer_b is None:
+            writer_b = subprocess.Popen(
+                [sys.executable, str(script), "--l1", str(l1_b), "--out", str(out_dir)],
+                env=env_b,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                writer_b.wait(timeout=0.4)
+            except subprocess.TimeoutExpired:
+                pass
+            assert writer_b.poll() is None
+        return identity
+
+    monkeypatch.setattr(report_main, "_replace", fail_on_second)
+    monkeypatch.setattr(report_main, "_file_identity", interleave_on_rollback_identity)
+
+    args = parser().parse_args(["--l1", str(l1_a), "--out", str(out_dir)])
+    try:
+        with pytest.raises(IsADirectoryError):
+            generate(args)
+        assert writer_b is not None
+        _, stderr_b = writer_b.communicate(timeout=30)
+        assert writer_b.returncode == 0, stderr_b
+    finally:
+        if writer_b is not None and writer_b.poll() is None:
+            writer_b.kill()
+            writer_b.wait(timeout=5)
+
+    assert capsys.readouterr().err == ""
+    assert first.read_text(encoding="utf-8") == expected_first
+    assert second.read_text(encoding="utf-8") == expected_second
+    assert not list(out_dir.glob(".report-*"))
+    assert not (out_dir / ".reportgen.lock").exists()
+    assert not list(temp_a.iterdir())
+    assert not list(temp_b.iterdir())
+
+
+def test_msvcrt_lock_branch_shares_lock_across_distinct_temp_dirs(tmp_path, monkeypatch):
+    import errno
+    import tempfile
+    import types
+
+    from reportgen import __main__ as report_main
+
+    out_dir = tmp_path / "output"
+    temp_a = tmp_path / "temp-a"
+    temp_b = tmp_path / "temp-b"
+    out_dir.mkdir()
+    temp_a.mkdir()
+    temp_b.mkdir()
+    for var in ("TMPDIR", "TEMP", "TMP"):
+        monkeypatch.setenv(var, str(temp_a))
+    monkeypatch.setattr(tempfile, "tempdir", None)
+
+    if report_main.msvcrt is None:
+        real_fcntl = report_main.fcntl
+        assert real_fcntl is not None
+
+        def standin_locking(fd, mode, _nbytes):
+            if mode == 1:
+                try:
+                    real_fcntl.flock(fd, real_fcntl.LOCK_EX | real_fcntl.LOCK_NB)
+                except BlockingIOError as error:
+                    raise OSError(errno.EACCES, "locked") from error
+            else:
+                real_fcntl.flock(fd, real_fcntl.LOCK_UN)
+
+        monkeypatch.setattr(report_main, "fcntl", None)
+        monkeypatch.setattr(
+            report_main,
+            "msvcrt",
+            types.SimpleNamespace(LK_NBLCK=1, LK_UNLCK=2, locking=standin_locking),
+        )
+
+    reporting_root = Path(__file__).resolve().parents[1]
+    child_code = (
+        "import errno, sys, types; from pathlib import Path\n"
+        f"sys.path.insert(0, {str(reporting_root)!r})\n"
+        "from reportgen import __main__ as rm\n"
+        "if rm.msvcrt is None:\n"
+        "    rf = rm.fcntl\n"
+        "    def locking(fd, mode, _n):\n"
+        "        if mode == 1:\n"
+        "            try:\n"
+        "                rf.flock(fd, rf.LOCK_EX | rf.LOCK_NB)\n"
+        "            except BlockingIOError as e:\n"
+        "                raise OSError(errno.EACCES, 'locked') from e\n"
+        "        else:\n"
+        "            rf.flock(fd, rf.LOCK_UN)\n"
+        "    rm.fcntl = None\n"
+        "    rm.msvcrt = types.SimpleNamespace(LK_NBLCK=1, LK_UNLCK=2, locking=locking)\n"
+        "out = Path(sys.argv[1])\n"
+        "with rm._output_lock(out):\n"
+        "    (out / 'child-acquired.txt').write_text('ok', encoding='utf-8')\n"
+    )
+    env_b = {**os.environ, "TMPDIR": str(temp_b), "TEMP": str(temp_b), "TMP": str(temp_b)}
+    child = None
+    try:
+        with report_main._output_lock(out_dir):
+            assert (out_dir / ".reportgen.lock").is_file()
+            child = subprocess.Popen(
+                [sys.executable, "-c", child_code, str(out_dir)],
+                env=env_b,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                child.wait(timeout=0.4)
+            except subprocess.TimeoutExpired:
+                pass
+            assert child.poll() is None
+            assert not (out_dir / "child-acquired.txt").exists()
+        _, stderr = child.communicate(timeout=15)
+        assert child.returncode == 0, stderr
+    finally:
+        if child is not None and child.poll() is None:
+            child.kill()
+            child.wait(timeout=5)
+
+    assert (out_dir / "child-acquired.txt").read_text(encoding="utf-8") == "ok"
+    assert not (out_dir / ".reportgen.lock").exists()
+    assert not list(temp_a.iterdir())
+    assert not list(temp_b.iterdir())
+
+
+@pytest.mark.skipif(
+    os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+    reason="requires non-root POSIX directory permissions",
+)
+@pytest.mark.parametrize("had_previous", [False, True])
+def test_write_and_search_only_output_directory_succeeds(tmp_path, had_previous):
+    l1_file = data(tmp_path)["l1"]
+    out_dir = tmp_path / "wx-only"
+    out_dir.mkdir()
+    first = out_dir / "tokenless-report_zh.md"
+    second = out_dir / "comparison-report_zh.md"
+    if had_previous:
+        first.write_text("previous report\n", encoding="utf-8")
+        second.write_text("previous comparison\n", encoding="utf-8")
+
+    os.chmod(out_dir, 0o300)
+    try:
+        script = Path(__file__).resolve().parents[1] / "generate_report.py"
+        result = subprocess.run(
+            [sys.executable, str(script), "--l1", str(l1_file), "--out", str(out_dir)],
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, result.stderr
+        first_text = first.read_text(encoding="utf-8")
+        second_text = second.read_text(encoding="utf-8")
+        assert first_text != "previous report\n"
+        assert second_text != "previous comparison\n"
+        assert "Tokenless" in first_text
+        assert "对照" in second_text or "对比" in second_text or "#" in second_text
+    finally:
+        os.chmod(out_dir, 0o700)
+
+    assert not list(out_dir.glob(".report-*"))
+    assert not (out_dir / ".reportgen.lock").exists()
+
+
+@pytest.mark.parametrize("case", ["l1_input", "independent_file", "empty_file", "readonly_file"])
+def test_lock_preserves_preexisting_user_files_and_lock_named_input(tmp_path, case):
+    l1_source = data(tmp_path)["l1"]
+    out_dir = tmp_path / "output"
+    out_dir.mkdir()
+    lock_named = out_dir / ".reportgen.lock"
+
+    if case == "l1_input":
+        original_bytes = l1_source.read_bytes()
+        lock_named.write_bytes(original_bytes)
+        l1_arg = lock_named
+    elif case == "independent_file":
+        original_bytes = b"pre-existing user data\x00\xff\n"
+        lock_named.write_bytes(original_bytes)
+        l1_arg = l1_source
+    elif case == "empty_file":
+        original_bytes = b""
+        lock_named.write_bytes(original_bytes)
+        l1_arg = l1_source
+    else:
+        original_bytes = b"read-only user payload\n"
+        lock_named.write_bytes(original_bytes)
+        os.chmod(lock_named, 0o444)
+        l1_arg = l1_source
+
+    script = Path(__file__).resolve().parents[1] / "generate_report.py"
+    try:
+        result = subprocess.run(
+            [sys.executable, str(script), "--l1", str(l1_arg), "--out", str(out_dir)],
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, result.stderr
+        assert (out_dir / "tokenless-report_zh.md").is_file()
+        assert (out_dir / "comparison-report_zh.md").is_file()
+        assert lock_named.is_file()
+        assert lock_named.read_bytes() == original_bytes
+        assert not list(out_dir.glob(".report-*"))
+    finally:
+        if case == "readonly_file" and lock_named.exists():
+            os.chmod(lock_named, 0o600)
+
+
+def test_directory_at_lock_path_fails_promptly_without_modifying_data(tmp_path):
+    l1_file = data(tmp_path)["l1"]
+    original_l1 = l1_file.read_bytes()
+    out_dir = tmp_path / "output"
+    out_dir.mkdir()
+    existing = out_dir / "tokenless-report_zh.md"
+    existing.write_text("previous report\n", encoding="utf-8")
+    lock_dir = out_dir / ".reportgen.lock"
+    lock_dir.mkdir()
+    marker = lock_dir / "keep.txt"
+    marker.write_text("keep\n", encoding="utf-8")
+
+    script = Path(__file__).resolve().parents[1] / "generate_report.py"
+    result = subprocess.run(
+        [sys.executable, str(script), "--l1", str(l1_file), "--out", str(out_dir)],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 2
+    assert "目录" in result.stderr
+    assert str(out_dir) not in result.stderr
+    assert l1_file.read_bytes() == original_l1
+    assert existing.read_text(encoding="utf-8") == "previous report\n"
+    assert not (out_dir / "comparison-report_zh.md").exists()
+    assert lock_dir.is_dir()
+    assert marker.read_text(encoding="utf-8") == "keep\n"
+    assert not list(out_dir.glob(".report-*"))
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX only")
+def test_fifo_at_lock_path_fails_promptly_without_modifying_data(tmp_path):
+    l1_file = data(tmp_path)["l1"]
+    out_dir = tmp_path / "output"
+    out_dir.mkdir()
+    existing = out_dir / "tokenless-report_zh.md"
+    existing.write_text("previous report\n", encoding="utf-8")
+    lock_fifo = out_dir / ".reportgen.lock"
+    os.mkfifo(lock_fifo)
+
+    script = Path(__file__).resolve().parents[1] / "generate_report.py"
+    result = subprocess.run(
+        [sys.executable, str(script), "--l1", str(l1_file), "--out", str(out_dir)],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 2
+    assert "特殊文件" in result.stderr
+    assert str(out_dir) not in result.stderr
+    assert existing.read_text(encoding="utf-8") == "previous report\n"
+    assert not (out_dir / "comparison-report_zh.md").exists()
+    assert os.path.lexists(lock_fifo) and not lock_fifo.is_file()
+    assert not list(out_dir.glob(".report-*"))
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX only")
+def test_fifo_output_destination_preserves_existing_report(tmp_path):
+    l1_file = data(tmp_path)["l1"]
+    out_dir = tmp_path / "output"
+    out_dir.mkdir()
+    existing = out_dir / "tokenless-report_zh.md"
+    existing.write_text("previous report\n", encoding="utf-8")
+    fifo = out_dir / "comparison-report_zh.md"
+    os.mkfifo(fifo)
+
+    script = Path(__file__).resolve().parents[1] / "generate_report.py"
+    result = subprocess.run(
+        [sys.executable, str(script), "--l1", str(l1_file), "--out", str(out_dir)],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 2
+    assert "特殊文件" in result.stderr
+    assert str(out_dir) not in result.stderr
+    assert existing.read_text(encoding="utf-8") == "previous report\n"
+    assert not list(out_dir.glob(".report-*"))
+
+
+def test_out_path_as_dangling_symlink_raises_report_error(tmp_path):
+    l1_file = data(tmp_path)["l1"]
+    dangling = tmp_path / "dangling-out"
+    try:
+        dangling.symlink_to(tmp_path / "missing-target")
+    except OSError:
+        pytest.skip("symlink creation requires elevated privilege on this platform")
+    args = parser().parse_args(["--l1", str(l1_file), "--out", str(dangling)])
+    with pytest.raises(ReportError, match="目录"):
+        generate(args)
+    assert dangling.is_symlink()
+
+
+@pytest.mark.parametrize("fail_symlink_rollback", [False, True])
+def test_symlink_destination_rollback_is_atomic(
+    tmp_path, monkeypatch, capsys, fail_symlink_rollback
+):
+    from reportgen import __main__ as report_main
+
+    l1_file = data(tmp_path)["l1"]
+    out_dir = tmp_path / "output"
+    out_dir.mkdir()
+    target = tmp_path / "shared-report.md"
+    target.write_text("shared content\n", encoding="utf-8")
+    first = out_dir / "tokenless-report_zh.md"
+    second = out_dir / "comparison-report_zh.md"
+    try:
+        first.symlink_to(target)
+    except OSError:
+        pytest.skip("symlink creation requires elevated privilege on this platform")
+
+    real_replace = os.replace
+
+    def fail_on_second(src, dst):
+        if Path(dst) == second:
+            raise IsADirectoryError("simulated concurrent destination failure")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(report_main, "_replace", fail_on_second)
+    if fail_symlink_rollback:
+
+        def fail_symlink(_src, _dst):
+            raise PermissionError("simulated symlink rollback failure")
+
+        monkeypatch.setattr(report_main, "_symlink", fail_symlink)
+
+    args = parser().parse_args(["--l1", str(l1_file), "--out", str(out_dir)])
+    with pytest.raises(IsADirectoryError):
+        generate(args)
+
+    stderr = capsys.readouterr().err
+    if fail_symlink_rollback:
+        assert "部分报告回滚失败" in stderr
+        assert str(out_dir) not in stderr
+        assert first.is_file()
+    else:
+        assert first.is_symlink()
+        assert Path(os.readlink(first)) == target
+        assert target.read_text(encoding="utf-8") == "shared content\n"
+    assert not second.exists()
+    assert not list(out_dir.glob(".report-*"))
