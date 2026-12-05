@@ -13,21 +13,25 @@ from typing import List, Optional
 
 _LOCK_PATH = os.path.join(tempfile.gettempdir(), "ws-ckpt-cron.lock")
 
-# Match: ws-ckpt checkpoint ... -w '<path>' or -w <path>
 _CRON_RE = re.compile(r"^\S+\s+\S+\s+\S+\s+\S+\s+\S+$")
-_MARKER_RE = re.compile(r"ws-ckpt['\"]?\s+checkpoint\s+.*?-w\s+'((?:[^']|'\\'')*)'(?=\s|$)")
-_MARKER_RE_UNQUOTED = re.compile(r"ws-ckpt['\"]?\s+checkpoint\s+.*?-w\s+(\S+)")
+# A generated launcher is a single word, quoted with shlex.quote or OpenClaw's shellQuote.
+_CRON_JOB = re.compile(
+    r"[ \t]*(?:[^\s#=]+[ \t]+){5}('(?:[^']|'\\''|'\"'\"')*'|[\w@%+=:,./-]+) "
+)
+
+
+def _snapshot_args(workspace: str, id_flag: str) -> str:
+    quoted_ws = "'" + workspace.replace("'", "'\\''") + "'"
+    return (
+        f"checkpoint -w {quoted_ws} {id_flag} "
+        '"cron-$(date +\\%s)" -m "scheduled snapshot"'
+        " --metadata '{\"auto\":true,\"type\":\"cron\"}'"
+        " >/dev/null 2>&1"
+    )
 
 
 def _build_cron_line(workspace: str, schedule: str, binary: str) -> str:
-    quoted_ws = "'" + workspace.replace("'", "'\\''") + "'"
-    return (
-        f"{schedule} {shlex.quote(binary)} checkpoint -w {quoted_ws}"
-        f' -s "cron-$(date +\\%s)"'
-        f' -m "scheduled snapshot"'
-        f" --metadata '{{\"auto\":true,\"type\":\"cron\"}}'"
-        f" >/dev/null 2>&1"
-    )
+    return f"{schedule} {shlex.quote(binary)} {_snapshot_args(workspace, '-s')}"
 
 
 def _read_crontab() -> Optional[List[str]]:
@@ -61,18 +65,18 @@ def _write_crontab(lines: List[str]) -> bool:
         return False
 
 
-def _extract_workspace(line: str) -> Optional[str]:
-    m = _MARKER_RE.search(line)
-    if m:
-        return m.group(1).replace("'\\''", "'")
-    m = _MARKER_RE_UNQUOTED.search(line)
-    if m:
-        return m.group(1)
-    return None
-
-
 def _match_workspace(line: str, workspace: str) -> bool:
-    return _extract_workspace(line) == workspace
+    job = _CRON_JOB.match(line)
+    if job is None:
+        return False
+    launcher = job[1].strip("'")
+    if launcher != "ws-ckpt" and not (
+        launcher.startswith("/") and launcher.endswith("/ws-ckpt")
+    ):
+        return False
+    # The original plugin used -i for the generated snapshot ID.
+    args = line[job.end():]
+    return args == _snapshot_args(workspace, "-s") or args == _snapshot_args(workspace, "-i")
 
 
 def validate_cron_expr(expr: str) -> bool:
