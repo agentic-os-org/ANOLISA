@@ -315,6 +315,7 @@ impl HttpConnectionAggregator {
     /// fallback (gzip `1f 8b`, zstd `28 b5 2f fd`) for cases where the header
     /// is absent. `zstd_decoder == Some(..)` additionally enables incremental
     /// decoding for non-chunked zstd streams (#2267).
+    #[cfg(test)]
     fn sse_entry_state(
         response: &ParsedResponse,
     ) -> (
@@ -323,8 +324,23 @@ impl HttpConnectionAggregator {
         Option<String>,
         Option<Rc<RefCell<ZstdStreamDecoder>>>,
     ) {
+        Self::sse_entry_state_with_limit(response, MAX_COMPRESSED_SSE_BUFFER)
+    }
+
+    pub(super) fn sse_entry_state_with_limit(
+        response: &ParsedResponse,
+        max_bytes: usize,
+    ) -> (
+        Vec<ParsedSseEvent>,
+        Option<Vec<u8>>,
+        Option<String>,
+        Option<Rc<RefCell<ZstdStreamDecoder>>>,
+    ) {
         let enc = response.content_encoding().map(|e| e.trim().to_lowercase());
-        let initial = response.body();
+        let initial = match Self::response_content_length(response) {
+            Some(expected) => &response.body()[..response.body().len().min(expected)],
+            None => response.body(),
+        };
         // Magic-byte sniffing exists for HPACK-stateless HTTP/2 where the
         // header is unresolvable — it must not override an explicit non-zstd
         // Content-Encoding whose payload happens to start with the zstd magic
@@ -356,7 +372,7 @@ impl HttpConnectionAggregator {
             // because its bytes are interleaved with chunk-size framing.
             let zstd_decoder = if is_zstd && !Self::is_chunked_response(response) {
                 let mut decoder = ZstdStreamDecoder::new();
-                decoder.feed(initial);
+                decoder.feed(&initial[..initial.len().min(max_bytes)]);
                 Some(Rc::new(RefCell::new(decoder)))
             } else {
                 None
@@ -450,13 +466,90 @@ impl HttpConnectionAggregator {
         SseParser::new().parse_at_stream_start(synthetic)
     }
 
-    /// Whether a response declares chunked transfer-encoding.
+    /// Parse an RFC 9112 §6.3 `Content-Length` field value.
+    ///
+    /// Accepts a single ASCII decimal length or a comma-separated list of
+    /// identical ASCII decimal lengths (e.g. `"42, 42"`). Rejects signed
+    /// values (`"+42"`), empty items, non-digits, and conflicting values.
+    pub(crate) fn parse_content_length(raw: &str) -> Option<usize> {
+        let mut parsed: Option<usize> = None;
+        for item in raw.split(',') {
+            let token = item.trim();
+            if token.is_empty() || !token.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let value = token.parse::<usize>().ok()?;
+            match parsed {
+                Some(prev) if prev != value => return None,
+                Some(_) => {}
+                None => parsed = Some(value),
+            }
+        }
+        parsed
+    }
+
+    /// Whether a response's final transfer coding is `chunked` (RFC 9112 §6.3).
     pub(crate) fn is_chunked_response(response_headers: &ParsedResponse) -> bool {
         response_headers
             .headers
             .get("transfer-encoding")
-            .map(|v| v.to_lowercase().contains("chunked"))
-            .unwrap_or(false)
+            .and_then(|v| v.rsplit(',').map(str::trim).find(|token| !token.is_empty()))
+            .is_some_and(|token| token.eq_ignore_ascii_case("chunked"))
+    }
+
+    /// Declared `Content-Length` for a response without `Transfer-Encoding`,
+    /// distinguishing an absent header (`Ok(None)`) from invalid or conflicting
+    /// length values (`Err(...)`) per RFC 9112 §6.3.
+    pub(crate) fn response_content_length_checked(
+        response_headers: &ParsedResponse,
+    ) -> Result<Option<usize>, &'static str> {
+        let has_transfer_encoding = response_headers
+            .headers
+            .get("transfer-encoding")
+            .is_some_and(|v| !v.trim().is_empty());
+        if has_transfer_encoding {
+            return Ok(None);
+        }
+        match response_headers.headers.get("content-length") {
+            None => Ok(None),
+            Some(v) => Self::parse_content_length(v)
+                .map(Some)
+                .ok_or("invalid or conflicting Content-Length header"),
+        }
+    }
+
+    /// Declared `Content-Length` for a response without `Transfer-Encoding`.
+    ///
+    /// Per RFC 9112 §6.3, any non-empty `Transfer-Encoding` overrides
+    /// `Content-Length`, so chunked or transfer-coded streams return `None`.
+    pub(crate) fn response_content_length(response_headers: &ParsedResponse) -> Option<usize> {
+        Self::response_content_length_checked(response_headers)
+            .ok()
+            .flatten()
+    }
+
+    /// Whether `event` carries raw body bytes for an active compressed SSE stream
+    /// so the unified aggregator bypasses stateless SSE parsing.
+    pub(crate) fn accepts_compressed_sse_bytes(&self, event: &SslEvent) -> bool {
+        match self.connections.peek(&ConnectionId::from_ssl_event(event)) {
+            Some(ConnectionState::SseActive {
+                response_headers,
+                compressed_buffer: Some(_),
+                ..
+            }) => response_headers.source_event.rw == event.rw,
+            _ => false,
+        }
+    }
+
+    /// Whether a buffered compressed SSE response has received its complete body.
+    fn compressed_sse_complete(response_headers: &ParsedResponse, buf: &[u8]) -> bool {
+        if Self::is_chunked_response(response_headers) {
+            crate::utils::decompress::chunked_stream_complete(buf)
+        } else if let Some(expected) = Self::response_content_length(response_headers) {
+            buf.len() >= expected
+        } else {
+            false
+        }
     }
 
     /// Finalize a live-parsed SSE stream whose event list is already complete.
@@ -574,15 +667,14 @@ impl HttpConnectionAggregator {
         let content_length: Option<usize> = request
             .headers
             .get("content-length")
-            .and_then(|v| v.parse().ok());
-        // RFC 7230 §3.3.2: when a message carries both Transfer-Encoding and
-        // Content-Length, the transfer coding defines the framing and the
-        // length must be ignored. Compare coding tokens case-insensitively;
-        // `contains("chunked")` missed `Chunked`.
-        let is_chunked = request.headers.get("transfer-encoding").is_some_and(|v| {
-            v.split(',')
-                .any(|token| token.trim().eq_ignore_ascii_case("chunked"))
-        });
+            .and_then(|v| Self::parse_content_length(v));
+        // RFC 9112 §6.3: when a message carries Transfer-Encoding with `chunked`
+        // as its final transfer coding, chunked framing overrides Content-Length.
+        let is_chunked = request
+            .headers
+            .get("transfer-encoding")
+            .and_then(|v| v.rsplit(',').map(str::trim).find(|token| !token.is_empty()))
+            .is_some_and(|token| token.eq_ignore_ascii_case("chunked"));
 
         if request.body().len() > self.max_body_bytes
             || content_length.is_some_and(|len| len > self.max_body_bytes)
@@ -685,6 +777,111 @@ impl HttpConnectionAggregator {
         result
     }
 
+    fn enter_sse_response(
+        &mut self,
+        connection_id: ConnectionId,
+        request: Option<ParsedRequest>,
+        mut response_headers: ParsedResponse,
+    ) -> Option<AggregatedResult> {
+        if let Err(err) = Self::response_content_length_checked(&response_headers) {
+            log::warn!("[HttpAggregator] invalid SSE framing | conn={connection_id:?}: {err}");
+            response_headers.body_len = 0;
+            response_headers.body_offset = 0;
+            response_headers.source_event = Rc::new(response_headers.source_event.metadata_only());
+            self.insert(
+                connection_id,
+                ConnectionState::SseActive {
+                    request,
+                    response_headers,
+                    sse_events: Vec::new(),
+                    compressed_buffer: None,
+                    content_encoding: None,
+                    zstd_decoder: None,
+                },
+            );
+            self.abandon(
+                &connection_id,
+                crate::aggregator::RemoveReason::ProtocolError,
+            );
+            return None;
+        }
+        let (sse_events, mut compressed_buffer, content_encoding, zstd_decoder) =
+            self.sse_entry_state_for_connection(connection_id, &response_headers, request.as_ref());
+        // Seed before `body_len` is zeroed: `body()` indexes the response's
+        // own read, which no later continuation producer ever sees again.
+        if compressed_buffer.is_none() {
+            self.seed_sse_continuation_from_initial_body(&connection_id, &response_headers);
+        }
+        response_headers.body_len = 0;
+        if self.sse_streams.contains(&connection_id) {
+            response_headers.body_offset = 0;
+            response_headers.source_event = Rc::new(response_headers.source_event.metadata_only());
+        }
+        // The whole compressed body arrived with the headers, so
+        // the response's own event is the completing read.
+        let completion_event = response_headers.source_event.clone();
+        if let Some(mut buf) = compressed_buffer.take() {
+            let limit = MAX_COMPRESSED_SSE_BUFFER.min(self.max_sse_retained_bytes);
+            let retained = buf.len().saturating_add(
+                zstd_decoder
+                    .as_ref()
+                    .map_or(0, |decoder| decoder.borrow().retained_bytes()),
+            );
+            if retained > limit {
+                buf.truncate(limit);
+                log::warn!(
+                    "[HttpAggregator] initial compressed SSE retained bytes ({retained}) exceeded {limit}, finalizing best-effort | conn={connection_id:?}"
+                );
+                self.insert(
+                    connection_id,
+                    ConnectionState::SseActive {
+                        request,
+                        response_headers,
+                        sse_events,
+                        compressed_buffer: Some(buf),
+                        content_encoding,
+                        zstd_decoder,
+                    },
+                );
+                self.abandon(&connection_id, crate::aggregator::RemoveReason::OverBudget);
+                return None;
+            }
+            if Self::compressed_sse_complete(&response_headers, &buf) {
+                return Some(Self::finish_compressed_sse(
+                    connection_id,
+                    request,
+                    response_headers,
+                    content_encoding,
+                    buf,
+                    zstd_decoder,
+                    completion_event.as_ref(),
+                ));
+            }
+            compressed_buffer = Some(buf);
+        }
+        // A short stream can be fully contained in the first read
+        // (headers and terminator in one buffer). Completion is
+        // otherwise only detected on a later read by
+        // `process_sse_event`, so without this check the call
+        // lingers in SseActive until the idle drain records it as
+        // interrupted — or is lost when the connection is reused.
+        if compressed_buffer.is_none() && sse_events.iter().any(ParsedSseEvent::is_done) {
+            return Some(self.finish_sse(connection_id, request, response_headers, sse_events));
+        }
+        self.insert(
+            connection_id,
+            ConnectionState::SseActive {
+                request,
+                response_headers,
+                sse_events,
+                compressed_buffer,
+                content_encoding,
+                zstd_decoder,
+            },
+        );
+        None
+    }
+
     fn process_response_inner(&mut self, mut response: ParsedResponse) -> Option<AggregatedResult> {
         let connection_id = ConnectionId::from_ssl_event(&response.source_event);
         if self
@@ -749,71 +946,7 @@ impl HttpConnectionAggregator {
                 completed_request.set_reassembled_body(body_buffer);
 
                 if response.is_sse() {
-                    let mut response_headers = response;
-                    let (sse_events, compressed_buffer, content_encoding, zstd_decoder) = self
-                        .sse_entry_state_for_connection(
-                            connection_id,
-                            &response_headers,
-                            Some(&completed_request),
-                        );
-                    // Seed before `body_len` is zeroed: `body()` indexes the
-                    // response's own read, which no later continuation
-                    // producer ever sees again.
-                    if compressed_buffer.is_none() {
-                        self.seed_sse_continuation_from_initial_body(
-                            &connection_id,
-                            &response_headers,
-                        );
-                    }
-                    response_headers.body_len = 0;
-                    if self.sse_streams.contains(&connection_id) {
-                        response_headers.body_offset = 0;
-                        response_headers.source_event =
-                            Rc::new(response_headers.source_event.metadata_only());
-                    }
-                    // The whole compressed body arrived with the headers, so
-                    // the response's own event is the completing read.
-                    let completion_event = response_headers.source_event.clone();
-                    if let Some(buf) = &compressed_buffer {
-                        if crate::utils::decompress::chunked_stream_complete(buf) {
-                            return Some(Self::finish_compressed_sse(
-                                connection_id,
-                                Some(completed_request),
-                                response_headers,
-                                content_encoding,
-                                buf.clone(),
-                                zstd_decoder,
-                                completion_event.as_ref(),
-                            ));
-                        }
-                    }
-                    // A short stream can be fully contained in the first read
-                    // (headers and terminator in one buffer). Completion is
-                    // otherwise only detected on a later read by
-                    // `process_sse_event`, so without this check the call
-                    // lingers in SseActive until the idle drain records it as
-                    // interrupted — or is lost when the connection is reused.
-                    if compressed_buffer.is_none() && sse_events.iter().any(ParsedSseEvent::is_done)
-                    {
-                        return Some(self.finish_sse(
-                            connection_id,
-                            Some(completed_request),
-                            response_headers,
-                            sse_events,
-                        ));
-                    }
-                    self.insert(
-                        connection_id,
-                        ConnectionState::SseActive {
-                            request: Some(completed_request),
-                            response_headers,
-                            sse_events,
-                            compressed_buffer,
-                            content_encoding,
-                            zstd_decoder,
-                        },
-                    );
-                    None
+                    self.enter_sse_response(connection_id, Some(completed_request), response)
                 } else {
                     self.start_response(connection_id, Some(completed_request), response)
                 }
@@ -825,69 +958,7 @@ impl HttpConnectionAggregator {
                         connection_id,
                         response.status_code,
                     );
-                    let mut response_headers = response;
-                    let (sse_events, compressed_buffer, content_encoding, zstd_decoder) = self
-                        .sse_entry_state_for_connection(
-                            connection_id,
-                            &response_headers,
-                            Some(&request),
-                        );
-                    // See the RequestBodyPending branch: seed the first read's
-                    // body before `body_len` is zeroed.
-                    if compressed_buffer.is_none() {
-                        self.seed_sse_continuation_from_initial_body(
-                            &connection_id,
-                            &response_headers,
-                        );
-                    }
-                    response_headers.body_len = 0;
-                    if self.sse_streams.contains(&connection_id) {
-                        response_headers.body_offset = 0;
-                        response_headers.source_event =
-                            Rc::new(response_headers.source_event.metadata_only());
-                    }
-                    // The whole compressed body arrived with the headers, so
-                    // the response's own event is the completing read.
-                    let completion_event = response_headers.source_event.clone();
-                    // Transition to SSE active state, wait for SSE events
-                    if let Some(buf) = &compressed_buffer {
-                        if crate::utils::decompress::chunked_stream_complete(buf) {
-                            return Some(Self::finish_compressed_sse(
-                                connection_id,
-                                Some(request),
-                                response_headers,
-                                content_encoding,
-                                buf.clone(),
-                                zstd_decoder,
-                                completion_event.as_ref(),
-                            ));
-                        }
-                    }
-                    // See the RequestBodyPending branch: a terminator already
-                    // present in the first body read completes the call now.
-                    if compressed_buffer.is_none() && sse_events.iter().any(ParsedSseEvent::is_done)
-                    {
-                        return Some(self.finish_sse(
-                            connection_id,
-                            Some(request),
-                            response_headers,
-                            sse_events,
-                        ));
-                    }
-                    self.insert(
-                        connection_id,
-                        ConnectionState::SseActive {
-                            request: Some(request),
-                            response_headers,
-                            sse_events,
-                            compressed_buffer,
-                            content_encoding,
-                            zstd_decoder,
-                        },
-                    );
-
-                    // Don't return HttpPair yet, wait for SSE events to complete
-                    None
+                    self.enter_sse_response(connection_id, Some(request), response)
                 } else {
                     log::trace!(
                         "[HttpAggregator] State transition: RequestPending -> Complete | conn={:?} | status={}",
@@ -905,62 +976,7 @@ impl HttpConnectionAggregator {
                         connection_id,
                         response.status_code
                     );
-                    let mut response_headers = response;
-                    let (sse_events, compressed_buffer, content_encoding, zstd_decoder) =
-                        self.sse_entry_state_for_connection(connection_id, &response_headers, None);
-                    // See the RequestBodyPending branch: seed the first read's
-                    // body before `body_len` is zeroed.
-                    if compressed_buffer.is_none() {
-                        self.seed_sse_continuation_from_initial_body(
-                            &connection_id,
-                            &response_headers,
-                        );
-                    }
-                    response_headers.body_len = 0;
-                    if self.sse_streams.contains(&connection_id) {
-                        response_headers.body_offset = 0;
-                        response_headers.source_event =
-                            Rc::new(response_headers.source_event.metadata_only());
-                    }
-                    // The whole compressed body arrived with the headers, so
-                    // the response's own event is the completing read.
-                    let completion_event = response_headers.source_event.clone();
-                    if let Some(buf) = &compressed_buffer {
-                        if crate::utils::decompress::chunked_stream_complete(buf) {
-                            return Some(Self::finish_compressed_sse(
-                                connection_id,
-                                None,
-                                response_headers,
-                                content_encoding,
-                                buf.clone(),
-                                zstd_decoder,
-                                completion_event.as_ref(),
-                            ));
-                        }
-                    }
-                    // See the RequestBodyPending branch: a terminator already
-                    // present in the first body read completes the call now.
-                    if compressed_buffer.is_none() && sse_events.iter().any(ParsedSseEvent::is_done)
-                    {
-                        return Some(self.finish_sse(
-                            connection_id,
-                            None,
-                            response_headers,
-                            sse_events,
-                        ));
-                    }
-                    self.insert(
-                        connection_id,
-                        ConnectionState::SseActive {
-                            request: None,
-                            response_headers,
-                            sse_events,
-                            compressed_buffer,
-                            content_encoding,
-                            zstd_decoder,
-                        },
-                    );
-                    None
+                    self.enter_sse_response(connection_id, None, response)
                 } else {
                     log::trace!(
                         "[HttpAggregator] State transition: Idle -> ResponseOnly | conn={:?} | status={}",
@@ -1111,21 +1127,32 @@ impl HttpConnectionAggregator {
             } => {
                 // Compressed SSE body bytes: the parser forwards them as RawData
                 // because they don't parse as SSE text. Buffer until the chunked
-                // terminator, then de-frame + decompress + parse.
-                let data = &ssl_event.buf[..ssl_event.buf_size() as usize];
+                // terminator or declared Content-Length, then de-frame + decompress + parse.
+                let raw_data = &ssl_event.buf[..ssl_event.buf_size() as usize];
+                let data = match Self::response_content_length(&response_headers) {
+                    Some(expected) => {
+                        &raw_data[..raw_data.len().min(expected.saturating_sub(buf.len()))]
+                    }
+                    None => raw_data,
+                };
                 // Also decode incrementally so a zstd frame that never closes
                 // (HTTP/2, missing terminator) still yields its events (#2267).
-                // The raw buffer is kept in parallel: it feeds the chunked
-                // completion check and the whole-buffer fallback.
+                // The raw buffer is kept in parallel: it feeds the completion
+                // check and the whole-buffer fallback.
                 let limit = MAX_COMPRESSED_SSE_BUFFER.min(self.max_sse_retained_bytes);
                 let take = data.len().min(limit.saturating_sub(buf.len()));
                 if let Some(decoder) = &zstd_decoder {
                     decoder.borrow_mut().feed(&data[..take]);
                 }
                 buf.extend_from_slice(&data[..take]);
-                if take != data.len() {
+                let retained = buf.len().saturating_add(
+                    zstd_decoder
+                        .as_ref()
+                        .map_or(0, |decoder| decoder.borrow().retained_bytes()),
+                );
+                if take != data.len() || retained > limit {
                     log::warn!(
-                        "[HttpAggregator] compressed SSE buffer exceeded {MAX_COMPRESSED_SSE_BUFFER} bytes, finalizing best-effort | conn={connection_id:?}"
+                        "[HttpAggregator] compressed SSE retained bytes ({retained}) exceeded {limit}, finalizing best-effort | conn={connection_id:?}"
                     );
                     self.insert(
                         connection_id,
@@ -1141,7 +1168,7 @@ impl HttpConnectionAggregator {
                     self.abandon(&connection_id, crate::aggregator::RemoveReason::OverBudget);
                     return None;
                 }
-                if crate::utils::decompress::chunked_stream_complete(&buf) {
+                if Self::compressed_sse_complete(&response_headers, &buf) {
                     Some(Self::finish_compressed_sse(
                         connection_id,
                         request,
@@ -4334,5 +4361,476 @@ mod tests {
             Some(serde_json::json!({"messages": [1]})),
             "the continuation must keep the chunked body"
         );
+    }
+
+    fn gzip_sse(plain: &[u8]) -> Vec<u8> {
+        use flate2::{Compression, write::GzEncoder};
+        use std::io::Write;
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(plain).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn legacy_content_length_gzip_sse_completes_across_split_reads_and_clamps_trailing_bytes() {
+        let mut aggregator = HttpConnectionAggregator::new();
+        let pid = 9105;
+        let ssl_ptr = 0xE210;
+
+        let req_event = create_mock_ssl_event(pid, ssl_ptr);
+        aggregator.process_request(ParsedRequest {
+            method: "POST".to_string(),
+            path: "/v1/chat/completions".to_string(),
+            version: 11,
+            headers: HashMap::new(),
+            body_offset: 0,
+            body_len: 0,
+            source_event: req_event,
+            reassembled_body: None,
+        });
+
+        let plain = b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n";
+        let compressed = gzip_sse(plain);
+        let split = compressed.len() / 2;
+
+        let first_read =
+            create_mock_ssl_event_with_buf(pid, ssl_ptr, compressed[..split].to_vec(), 0);
+        let mut headers = HashMap::new();
+        headers.insert("content-type".to_string(), "text/event-stream".to_string());
+        headers.insert("content-encoding".to_string(), "gzip".to_string());
+        headers.insert(
+            "content-length".to_string(),
+            format!(" {} ", compressed.len()),
+        );
+        let response = ParsedResponse {
+            version: 11,
+            status_code: 200,
+            reason: "OK".to_string(),
+            headers,
+            body_offset: 0,
+            body_len: split,
+            source_event: first_read,
+        };
+        assert!(
+            aggregator.process_response(response).is_none(),
+            "partial Content-Length compressed SSE must wait for remaining bytes"
+        );
+
+        let mut tail = compressed[split..].to_vec();
+        tail.extend_from_slice(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        let second_read = SslEvent {
+            source: 0,
+            timestamp_ns: 9_876_543,
+            delta_ns: 0,
+            pid,
+            tid: 1,
+            uid: 0,
+            len: tail.len() as u32,
+            rw: 0,
+            comm: String::new(),
+            buf: tail,
+            is_handshake: false,
+            ssl_ptr,
+        };
+        let pair = match aggregator.process_raw_body_data(&second_read) {
+            Some(AggregatedResult::SseComplete(pair)) => pair,
+            other => panic!("expected SseComplete on Content-Length completion, got {other:?}"),
+        };
+        assert_eq!(aggregator.active_connections(), 0);
+        assert_eq!(pair.response.sse_event_count(), 2);
+        assert_eq!(pair.response.sse_events[1].body_str(), "[DONE]");
+        assert_eq!(
+            pair.response.sse_events[0].source_event().timestamp_ns,
+            9_876_543
+        );
+    }
+
+    #[test]
+    fn legacy_content_length_zstd_sse_completes_in_initial_read_and_clamps_trailing_bytes() {
+        let mut aggregator = HttpConnectionAggregator::new();
+        let pid = 9106;
+        let ssl_ptr = 0xE211;
+
+        aggregator.process_request(ParsedRequest {
+            method: "POST".to_string(),
+            path: "/v1/messages".to_string(),
+            version: 11,
+            headers: HashMap::new(),
+            body_offset: 0,
+            body_len: 0,
+            source_event: create_mock_ssl_event(pid, ssl_ptr),
+            reassembled_body: None,
+        });
+
+        let (plain, compressed) = make_streaming_zstd_sse();
+        let mut body_with_trailing = compressed.clone();
+        body_with_trailing.extend_from_slice(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        let resp_event =
+            create_mock_ssl_event_with_buf(pid, ssl_ptr, body_with_trailing.clone(), 0);
+        let mut headers = HashMap::new();
+        headers.insert("content-type".to_string(), "text/event-stream".to_string());
+        headers.insert("content-encoding".to_string(), "zstd".to_string());
+        headers.insert("content-length".to_string(), compressed.len().to_string());
+        let response = ParsedResponse {
+            version: 11,
+            status_code: 200,
+            reason: "OK".to_string(),
+            headers,
+            body_offset: 0,
+            body_len: body_with_trailing.len(),
+            source_event: resp_event,
+        };
+        let pair = match aggregator.process_response(response) {
+            Some(AggregatedResult::SseComplete(pair)) => pair,
+            other => panic!(
+                "expected immediate SseComplete on single-read Content-Length zstd SSE, got {other:?}"
+            ),
+        };
+        assert_eq!(aggregator.active_connections(), 0);
+        let expected =
+            SseParser::new().parse(create_mock_ssl_event_with_buf(pid, ssl_ptr, plain, 0));
+        assert_eq!(pair.response.sse_event_count(), expected.len());
+    }
+
+    #[test]
+    fn legacy_chunked_compressed_sse_ignores_conflicting_content_length() {
+        let mut aggregator = HttpConnectionAggregator::new();
+        let pid = 9107;
+        let ssl_ptr = 0xE212;
+
+        aggregator.process_request(ParsedRequest {
+            method: "POST".to_string(),
+            path: "/v1/chat/completions".to_string(),
+            version: 11,
+            headers: HashMap::new(),
+            body_offset: 0,
+            body_len: 0,
+            source_event: create_mock_ssl_event(pid, ssl_ptr),
+            reassembled_body: None,
+        });
+
+        let compressed = gzip_sse(b"data: {\"ok\":true}\n\ndata: [DONE]\n\n");
+        let chunked = format!("{:x}\r\n", compressed.len());
+        let mut part1 = chunked.into_bytes();
+        part1.extend_from_slice(&compressed);
+        part1.extend_from_slice(b"\r\n");
+
+        let resp_event = create_mock_ssl_event_with_buf(pid, ssl_ptr, part1.clone(), 0);
+        let mut headers = HashMap::new();
+        headers.insert("content-type".to_string(), "text/event-stream".to_string());
+        headers.insert("content-encoding".to_string(), "gzip".to_string());
+        headers.insert("transfer-encoding".to_string(), "chunked".to_string());
+        headers.insert("content-length".to_string(), "4".to_string());
+        let response = ParsedResponse {
+            version: 11,
+            status_code: 200,
+            reason: "OK".to_string(),
+            headers,
+            body_offset: 0,
+            body_len: part1.len(),
+            source_event: resp_event,
+        };
+        assert!(
+            aggregator.process_response(response).is_none(),
+            "chunked compressed SSE must not complete early on conflicting Content-Length"
+        );
+
+        let term = raw_frag(pid, ssl_ptr, b"0\r\n\r\n".to_vec());
+        let pair = match aggregator.process_raw_body_data(&term) {
+            Some(AggregatedResult::SseComplete(pair)) => pair,
+            other => panic!("expected SseComplete on chunked terminator, got {other:?}"),
+        };
+        assert_eq!(pair.response.sse_event_count(), 2);
+        assert_eq!(pair.response.sse_events[0].body_str(), "{\"ok\":true}");
+    }
+
+    #[test]
+    fn compact_content_length_gzip_sse_completes_cleanly_with_trailing_bytes() {
+        let mut aggregator = HttpConnectionAggregator::new();
+        aggregator.set_compact_sse(true);
+        let pid = 9108;
+        let ssl_ptr = 0xE213;
+
+        aggregator.process_request(ParsedRequest {
+            method: "POST".to_string(),
+            path: "/v1/chat/completions".to_string(),
+            version: 11,
+            headers: HashMap::new(),
+            body_offset: 0,
+            body_len: 0,
+            source_event: create_mock_ssl_event(pid, ssl_ptr),
+            reassembled_body: None,
+        });
+
+        let plain =
+            b"data: {\"id\":\"cmpl-1\",\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n";
+        let compressed = gzip_sse(plain);
+        let split = compressed.len() / 2;
+
+        let first = create_mock_ssl_event_with_buf(pid, ssl_ptr, compressed[..split].to_vec(), 0);
+        let mut headers = HashMap::new();
+        headers.insert("content-type".to_string(), "text/event-stream".to_string());
+        headers.insert("content-encoding".to_string(), "gzip".to_string());
+        headers.insert(
+            "content-length".to_string(),
+            format!(" {} ", compressed.len()),
+        );
+        let response = ParsedResponse {
+            version: 11,
+            status_code: 200,
+            reason: "OK".to_string(),
+            headers,
+            body_offset: 0,
+            body_len: split,
+            source_event: first,
+        };
+        assert!(aggregator.process_response(response).is_none());
+
+        let mut tail = compressed[split..].to_vec();
+        tail.extend_from_slice(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        let second = raw_frag(pid, ssl_ptr, tail);
+        let pair = match aggregator.process_raw_body_data(&second) {
+            Some(AggregatedResult::SseComplete(pair)) => pair,
+            other => {
+                panic!("expected SseComplete without ProtocolError abandonment, got {other:?}")
+            }
+        };
+        assert_eq!(aggregator.active_connections(), 0);
+        assert_eq!(pair.response.captured_sse_event_count, Some(1));
+        assert!(
+            pair.response
+                .sse_events
+                .iter()
+                .any(|e| e.body_str().contains("hello"))
+        );
+    }
+
+    #[test]
+    fn rfc9112_content_length_and_final_transfer_coding_validation() {
+        assert_eq!(
+            HttpConnectionAggregator::parse_content_length("42"),
+            Some(42)
+        );
+        assert_eq!(
+            HttpConnectionAggregator::parse_content_length(" 42 , 42 "),
+            Some(42)
+        );
+        assert_eq!(
+            HttpConnectionAggregator::parse_content_length("42, 99"),
+            None,
+            "conflicting Content-Length values must be rejected"
+        );
+        assert_eq!(
+            HttpConnectionAggregator::parse_content_length("+42"),
+            None,
+            "signed Content-Length must be rejected"
+        );
+        assert_eq!(HttpConnectionAggregator::parse_content_length("42, "), None);
+
+        let make_resp = |headers: HashMap<String, String>| ParsedResponse {
+            version: 11,
+            status_code: 200,
+            reason: "OK".to_string(),
+            headers,
+            body_offset: 0,
+            body_len: 0,
+            source_event: create_mock_ssl_event(9109, 0xE214),
+        };
+        assert!(!HttpConnectionAggregator::is_chunked_response(&make_resp(
+            HashMap::from([("transfer-encoding".into(), "chunked, gzip".into())])
+        )));
+        assert!(HttpConnectionAggregator::is_chunked_response(&make_resp(
+            HashMap::from([("transfer-encoding".into(), "gzip, chunked".into())])
+        )));
+        assert_eq!(
+            HttpConnectionAggregator::response_content_length(&make_resp(HashMap::from([(
+                "content-length".into(),
+                "128, 128".into(),
+            )]))),
+            Some(128)
+        );
+        assert_eq!(
+            HttpConnectionAggregator::response_content_length(&make_resp(HashMap::from([(
+                "content-length".into(),
+                "128, 256".into(),
+            )]))),
+            None
+        );
+    }
+
+    #[test]
+    fn single_read_compressed_sse_exceeding_limit_abandons_as_over_budget() {
+        let mut aggregator = HttpConnectionAggregator::new();
+        aggregator.max_sse_retained_bytes = 128;
+        let pid = 9110;
+        let ssl_ptr = 0xE215;
+
+        aggregator.process_request(ParsedRequest {
+            method: "POST".to_string(),
+            path: "/v1/chat/completions".to_string(),
+            version: 11,
+            headers: HashMap::new(),
+            body_offset: 0,
+            body_len: 0,
+            source_event: create_mock_ssl_event(pid, ssl_ptr),
+            reassembled_body: None,
+        });
+
+        let payload = format!(
+            "data: {{\"text\":\"{}\"}}\n\ndata: [DONE]\n\n",
+            (0..256).map(|i| format!("{i:02x}")).collect::<String>()
+        );
+        let compressed = gzip_sse(payload.as_bytes());
+        assert!(
+            compressed.len() > 128,
+            "fixture must exceed configured 128-byte limit (got {})",
+            compressed.len()
+        );
+
+        let resp_event = create_mock_ssl_event_with_buf(pid, ssl_ptr, compressed.clone(), 0);
+        let response = ParsedResponse {
+            version: 11,
+            status_code: 200,
+            reason: "OK".to_string(),
+            headers: HashMap::from([
+                ("content-type".to_string(), "text/event-stream".to_string()),
+                ("content-encoding".to_string(), "gzip".to_string()),
+                ("content-length".to_string(), compressed.len().to_string()),
+            ]),
+            body_offset: 0,
+            body_len: compressed.len(),
+            source_event: resp_event,
+        };
+
+        assert!(
+            aggregator.process_response(response).is_none(),
+            "over-budget single-read compressed SSE must not bypass limit and return SseComplete"
+        );
+        let ready = aggregator.take_ready();
+        assert!(
+            matches!(
+                ready.as_slice(),
+                [AggregatedResult::Abandoned {
+                    reason: crate::aggregator::RemoveReason::OverBudget,
+                    ..
+                }]
+            ),
+            "expected OverBudget abandonment, got {ready:?}"
+        );
+    }
+
+    #[test]
+    fn single_read_zstd_expansion_exceeding_sse_limit_abandons_as_over_budget() {
+        let mut aggregator = HttpConnectionAggregator::new();
+        aggregator.max_sse_retained_bytes = 1024 * 1024;
+        let pid = 9111;
+        let ssl_ptr = 0xE216;
+
+        aggregator.process_request(ParsedRequest {
+            method: "POST".to_string(),
+            path: "/v1/messages".to_string(),
+            version: 11,
+            headers: HashMap::new(),
+            body_offset: 0,
+            body_len: 0,
+            source_event: create_mock_ssl_event(pid, ssl_ptr),
+            reassembled_body: None,
+        });
+
+        // Highly compressible SSE payload: tiny on the wire, > 1 MiB once expanded.
+        let plain = format!(
+            "data: {{\"text\":\"{}\"}}\n\ndata: [DONE]\n\n",
+            "a".repeat(1200 * 1024)
+        );
+        let compressed = zstd::stream::encode_all(plain.as_bytes(), 3).unwrap();
+        assert!(
+            compressed.len() < 64 * 1024,
+            "wire payload must fit easily under 1 MiB (got {})",
+            compressed.len()
+        );
+
+        let resp_event = create_mock_ssl_event_with_buf(pid, ssl_ptr, compressed.clone(), 0);
+        let response = ParsedResponse {
+            version: 11,
+            status_code: 200,
+            reason: "OK".to_string(),
+            headers: HashMap::from([
+                ("content-type".to_string(), "text/event-stream".to_string()),
+                ("content-encoding".to_string(), "zstd".to_string()),
+                ("content-length".to_string(), compressed.len().to_string()),
+            ]),
+            body_offset: 0,
+            body_len: compressed.len(),
+            source_event: resp_event,
+        };
+
+        assert!(
+            aggregator.process_response(response).is_none(),
+            "expanded single-read zstd stream must not bypass retained-byte limit"
+        );
+        let ready = aggregator.take_ready();
+        assert!(
+            matches!(
+                ready.as_slice(),
+                [AggregatedResult::Abandoned {
+                    reason: crate::aggregator::RemoveReason::OverBudget,
+                    ..
+                }]
+            ),
+            "expected OverBudget abandonment for expanded zstd stream, got {ready:?}"
+        );
+    }
+
+    #[test]
+    fn conflicting_content_length_abandons_sse_as_protocol_error_in_both_modes() {
+        for (idx, compact) in [false, true].into_iter().enumerate() {
+            let mut aggregator = HttpConnectionAggregator::new();
+            aggregator.set_compact_sse(compact);
+            let pid = 9112 + idx as u32;
+            let ssl_ptr = 0xE220 + idx as u64;
+
+            aggregator.process_request(ParsedRequest {
+                method: "POST".to_string(),
+                path: "/v1/chat/completions".to_string(),
+                version: 11,
+                headers: HashMap::new(),
+                body_offset: 0,
+                body_len: 0,
+                source_event: create_mock_ssl_event(pid, ssl_ptr),
+                reassembled_body: None,
+            });
+
+            let body =
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n";
+            let resp_event = create_mock_ssl_event_with_buf(pid, ssl_ptr, body.to_vec(), 0);
+            let response = ParsedResponse {
+                version: 11,
+                status_code: 200,
+                reason: "OK".to_string(),
+                headers: HashMap::from([
+                    ("content-type".to_string(), "text/event-stream".to_string()),
+                    ("content-length".to_string(), "64, 65".to_string()),
+                ]),
+                body_offset: 0,
+                body_len: body.len(),
+                source_event: resp_event,
+            };
+
+            assert!(
+                aggregator.process_response(response).is_none(),
+                "conflicting Content-Length must never emit SseComplete (compact={compact})"
+            );
+            let ready = aggregator.take_ready();
+            assert!(
+                matches!(
+                    ready.as_slice(),
+                    [AggregatedResult::Abandoned {
+                        reason: crate::aggregator::RemoveReason::ProtocolError,
+                        ..
+                    }]
+                ),
+                "expected ProtocolError abandonment (compact={compact}), got {ready:?}"
+            );
+        }
     }
 }
