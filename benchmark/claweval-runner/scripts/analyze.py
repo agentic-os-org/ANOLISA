@@ -362,14 +362,17 @@ def build_structured_data(data: list, reports: dict, trace_name: str) -> dict:
     for task in sorted_data:
         task_entry = {
             "task_id": task["task_id"],
-            "task_name": task["task_name"],
-            "difficulty": task["difficulty"],
+            "task_name": task.get("task_name", ""),
+            "difficulty": task.get("difficulty", ""),
             "avg_score": task.get("avg_score"),
             "pass_at_1": task.get("pass_at_1"),
             "pass_hat_k": task.get("pass_hat_k"),
             "overall_passed": task.get("avg_passed"),
             "trials": [],
         }
+
+        if task.get("error"):
+            task_entry["error"] = task["error"]
 
         for trial in task.get("trials", []):
             trace_field = trial.get("trace", "")
