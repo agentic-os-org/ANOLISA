@@ -56,6 +56,21 @@ These must be installed **before** running `setup_env.py`:
 
 After setup, prefix every command with `uv run` (e.g. `uv run ce-runner --help`, `uv run pytest`, `uv run python scripts/list_tasks.py`). `ce-runner` and `claw-eval` are exposed as console scripts inside the venv and resolved automatically by `uv run`.
 
+### Running a unit test without a gateway
+
+From `benchmark/claweval-runner`, this task-inventory test uses temporary task
+files and does not need Docker, a model, or an OpenClaw gateway:
+
+```bash
+uv run pytest --noconftest -q tests/test_task_metadata_comments.py
+```
+
+Selecting one test file without `--noconftest` still loads the runner's session
+fixture. On teardown it cleans up ClawEval services and configuration and
+attempts to restart the gateway. Use `--noconftest` only for tests that do not
+depend on those fixtures. Run integration tests with the fixtures enabled in a
+dedicated evaluation environment, not against a shared gateway.
+
 ## Model Configuration
 
 ```bash
