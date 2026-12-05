@@ -101,7 +101,9 @@ CODE_SCANNER_MODE=block codex
 CODE_SCANNER_HOOK_ENABLED=false codex
 ```
 
-对于托管服务，将这些变量注入 Agent 进程环境并重启服务。不要为 Cosh、Hermes 或 OpenClaw 配置 `CODE_SCANNER_TIMEOUT`，这些 adapter 不消费该变量。
+托管部署时，请在负责运行 hook 的服务中配置环境变量，修改后重启该服务。如果 Codex TUI 连接到已运行的 app-server，参见 [Codex 配置](index.md#codex)。
+
+不要为 Cosh、Hermes 或 OpenClaw 配置 `CODE_SCANNER_TIMEOUT`，这些 adapter 不消费该变量。
 
 ## 故障与安全语义
 

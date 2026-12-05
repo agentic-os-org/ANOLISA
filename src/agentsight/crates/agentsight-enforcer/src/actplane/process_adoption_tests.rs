@@ -21,7 +21,8 @@ struct Fixture {
     fail_tree: bool,
     reparent: bool,
     reuse_pid: bool,
-    fail_revoke: bool,
+    kernel_offset: i32,
+    unresolved_child: bool,
     namespace_collision: bool,
     leave_tree_on_check: bool,
     departing_child_exits: bool,
@@ -52,13 +53,22 @@ impl Fixture {
 }
 
 impl Surface for Fixture {
-    fn validate_namespace(&self) -> io::Result<()> {
+    fn validate_namespace(&self, _: i32) -> io::Result<bool> {
         if self.namespace_collision {
             Err(io::Error::other(
                 "kernel init PID is not 1 despite root/control PID collision",
             ))
         } else {
-            Ok(())
+            Ok(self.kernel_offset == 0)
+        }
+    }
+    fn kernel_pid(&self, task: Process) -> io::Result<i32> {
+        if self.unresolved_child && task.pid != ROOT {
+            Err(io::Error::other(
+                "live descendant kernel identity unverifiable",
+            ))
+        } else {
+            Ok(task.pid + self.kernel_offset)
         }
     }
     fn tree(&self, _: i32) -> io::Result<Vec<Process>> {
@@ -128,23 +138,19 @@ impl Surface for Fixture {
         self.domains.borrow_mut().insert(child, domain);
         if self.reparent || self.reuse_pid {
             let mut processes = self.processes.borrow_mut();
-            let task = processes.iter_mut().find(|task| task.pid == child).unwrap();
+            let task = processes
+                .iter_mut()
+                .find(|task| task.pid + self.kernel_offset == child)
+                .unwrap();
             if self.reparent {
                 task.parent = ROOT;
             }
             if self.reuse_pid {
                 task.start += 1;
+                self.domains.borrow_mut().insert(child, DOMAIN + 1);
             }
         }
         Ok(true)
-    }
-    fn revoke(&self, pid: i32, _: u32) -> io::Result<()> {
-        self.revoked.set(self.revoked.get() + 1);
-        if self.fail_revoke {
-            return Err(io::Error::other("revocation failed"));
-        }
-        self.domains.borrow_mut().remove(&pid);
-        Ok(())
     }
 }
 
@@ -309,29 +315,18 @@ fn observed_identities_have_one_bound_across_all_passes() {
 }
 
 #[test]
-fn reused_pid_is_revoked_and_failed_revocation_is_reported() {
-    for fail_revoke in [false, true] {
-        let fixture = Fixture {
-            reuse_pid: true,
-            fail_revoke,
-            ..Fixture::new(&[(200, ROOT)])
-        };
-        let report = fixture.run();
-        assert!(report.gaps > 0);
-        assert!(fixture.revoked.get() > 0);
-        if fail_revoke {
-            assert!(
-                report
-                    .details
-                    .iter()
-                    .any(|gap| gap.contains("revocation failed"))
-            );
-        }
-    }
+fn reused_pid_is_not_revoked_from_another_process_instance() {
+    let fixture = Fixture {
+        reuse_pid: true,
+        ..Fixture::new(&[(200, ROOT)])
+    };
+    assert!(fixture.run().gaps > 0);
+    assert_eq!(fixture.revoked.get(), 0);
+    assert_eq!(fixture.domain(200).unwrap(), Some(DOMAIN + 1));
 }
 
 #[test]
-fn namespace_mismatch_is_degraded_without_map_or_procfs_calls() {
+fn root_kernel_identity_mismatch_is_degraded_before_map_writes() {
     let fixture = Fixture::new(&[]);
     let report = adopt(
         &fixture,
@@ -344,6 +339,45 @@ fn namespace_mismatch_is_degraded_without_map_or_procfs_calls() {
     assert_eq!(report.gaps, 1);
     assert_eq!(fixture.trees.get(), 0);
     assert_eq!(fixture.writes.get(), 0);
+}
+
+#[test]
+fn nested_namespace_maps_only_verified_kernel_pids_and_leaves_local_collisions_alone() {
+    let offset = 10_000;
+    let fixture = Fixture {
+        kernel_offset: offset,
+        ..Fixture::new(&[(200, ROOT), (300, 200)])
+    };
+    // 同数字的主机 PID 和另一 Pod 的进程均不属于目标树。
+    *fixture.domains.borrow_mut() = HashMap::from([
+        (ROOT + offset, DOMAIN),
+        (ROOT, DOMAIN + 1),
+        (200, DOMAIN + 1),
+        (300, DOMAIN + 1),
+        (400 + offset, DOMAIN + 1),
+    ]);
+    let report = adopt(&fixture, ROOT, 10, ROOT + offset, 99_000, DOMAIN);
+    assert_eq!(report.gaps, 0, "{:?}", report.details);
+    assert_eq!(report.adopted, 2);
+    for pid in [200, 300] {
+        assert_eq!(fixture.domain(pid + offset).unwrap(), Some(DOMAIN));
+        assert_eq!(fixture.domain(pid).unwrap(), Some(DOMAIN + 1));
+    }
+    assert_eq!(fixture.domain(400 + offset).unwrap(), Some(DOMAIN + 1));
+}
+
+#[test]
+fn unverifiable_nested_live_descendant_is_a_gap_without_local_pid_map_writes() {
+    let fixture = Fixture {
+        kernel_offset: 10_000,
+        unresolved_child: true,
+        ..Fixture::new(&[(200, ROOT)])
+    };
+    *fixture.domains.borrow_mut() = HashMap::from([(ROOT + 10_000, DOMAIN), (200, DOMAIN + 1)]);
+    let report = adopt(&fixture, ROOT, 10, ROOT + 10_000, 99_000, DOMAIN);
+    assert!(report.gaps > 0);
+    assert_eq!(fixture.writes.get(), 0);
+    assert_eq!(fixture.domain(200).unwrap(), Some(DOMAIN + 1));
 }
 
 #[test]
@@ -363,15 +397,12 @@ fn equal_pid_numbers_do_not_override_namespace_identity_failure() {
 #[ignore = "requires root and BPF iterator; run host and unshare --pid --fork --mount-proc"]
 fn live_initial_namespace_guard_rejects_container_procfs() {
     let expected = std::env::var("ACTPLANE_EXPECT_INITIAL_NAMESPACE").unwrap();
-    let result = validate_initial_procfs();
-    if expected == "yes" {
-        assert!(result.is_ok(), "{result:?}");
-    } else {
-        assert!(
-            result.is_err(),
-            "container-local procfs must never be treated as kernel PID keys"
-        );
-    }
+    let pid = std::process::id() as i32;
+    let control =
+        ebpf_ifc_engine::resolve_process_identity(pid, read_process(pid).unwrap().unwrap().start)
+            .unwrap();
+    let result = validate_procfs(control.kernel_pid).unwrap();
+    assert_eq!(result, expected == "yes");
 }
 
 #[test]
@@ -501,8 +532,11 @@ for pid in (p, c):
         domains: RefCell<HashMap<i32, u32>>,
     }
     impl Surface for Live {
-        fn validate_namespace(&self) -> io::Result<()> {
-            Ok(())
+        fn validate_namespace(&self, _: i32) -> io::Result<bool> {
+            Ok(true)
+        }
+        fn kernel_pid(&self, task: Process) -> io::Result<i32> {
+            Ok(task.pid)
         }
         fn tree(&self, root: i32) -> io::Result<Vec<Process>> {
             process_tree(root)
@@ -543,9 +577,6 @@ for pid in (p, c):
                 return Err(io::Error::other("subreaper reparent timed out"));
             }
             Ok(true)
-        }
-        fn revoke(&self, _: i32, _: u32) -> io::Result<()> {
-            panic!("same live process must not be revoked")
         }
     }
     let live = Live {

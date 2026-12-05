@@ -44,6 +44,9 @@ pub enum Error {
     /// Native input or configuration violates the selected integration contract.
     #[error("{0}")]
     Invalid(String),
+    /// An audited Provider execution failed under a blocking pre-tool policy.
+    #[error("step execution failed; query the instance audit for metadata")]
+    ProviderCheckFailed,
     /// Reading or writing native files failed.
     #[error(transparent)]
     Io(#[from] std::io::Error),

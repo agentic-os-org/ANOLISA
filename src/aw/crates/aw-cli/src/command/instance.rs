@@ -22,7 +22,7 @@ pub(super) struct Instance {
 
 #[derive(Subcommand, Debug, PartialEq)]
 enum Action {
-    /// Install one-time native startup wiring in an explicit private directory
+    /// Install native startup wiring or configured SDK profile bootstrap files
     Setup(Setup),
     /// Prepare bridge assets for the calling application's native factory
     Prepare(PrepareCommand),
@@ -158,6 +158,7 @@ mod tests {
         assert!(legacy.action.is_none() && legacy.connect);
         assert_eq!(legacy.timeout_ms, 30000);
         assert!(parse(&["aw", "instance", "update", "--instance", "one"]).is_err());
+        assert!(parse(&["aw", "instance", "update", "--pid", "123"]).is_err());
         let value = parse(&[
             "aw",
             "instance",

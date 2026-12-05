@@ -12,6 +12,7 @@ import os
 import shutil
 import stat
 import sys
+import tempfile
 
 FORBIDDEN_FIELDS = {"type", "transport", "disabled", "alwaysAllow", "scope"}
 
@@ -27,6 +28,9 @@ def merge(json_str, config_path):
         new = json.loads(json_str)
     except json.JSONDecodeError as e:
         print(f"ERROR: Invalid JSON: {e}", file=sys.stderr)
+        sys.exit(1)
+    if not isinstance(new, dict):
+        print("ERROR: Input JSON is not an object", file=sys.stderr)
         sys.exit(1)
 
     servers = new.get("mcpServers", {})
@@ -83,7 +87,12 @@ def merge(json_str, config_path):
     existing["mcpServers"].update(servers)
 
     if "mcp" in new and isinstance(new["mcp"], dict):
-        if "mcp" not in existing:
+        if not isinstance(existing.get("mcp"), dict):
+            if "mcp" in existing:
+                print(
+                    f"WARNING: mcp in {config_path} is not an object; resetting it",
+                    file=sys.stderr,
+                )
             existing["mcp"] = {}
         existing["mcp"].update(new["mcp"])
 
@@ -91,29 +100,44 @@ def merge(json_str, config_path):
     # part-way would leave a half-written settings file in place of the
     # original; stage beside it and rename instead.
     # The rename publishes a new inode, so it also publishes that inode's
-    # mode: a fresh staging file is `0666 & ~umask`, which would collapse a
-    # 0600 config to 0644 on every merge. This file holds headers and `env`
-    # values, so carry the mode the user chose instead, and start a new file
-    # private rather than umask-default. `realpath` first, because renaming
-    # onto a symlink replaces the link and leaves its target behind.
+    # mode: a fresh staging file must start private (`0600`) from creation via
+    # `mkstemp` before any headers or `env` secrets are written, avoiding both
+    # a pre-chmod world-readable window and a predictable `<target>.tmp` path.
+    # `realpath` first, because renaming onto a symlink replaces the link and
+    # leaves its target behind.
     target = os.path.realpath(config_path)
-    os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
+    target_dir = os.path.dirname(target) or "."
+    os.makedirs(target_dir, exist_ok=True)
     try:
         keep_mode = stat.S_IMODE(os.stat(target).st_mode)
     except OSError:
         keep_mode = 0o600
-    staging = f"{target}.tmp"
+    staging = None
+    fd = None
     try:
-        with open(staging, "w", encoding="utf-8") as f:
+        fd, staging = tempfile.mkstemp(
+            dir=target_dir,
+            prefix=f".{os.path.basename(target)}.",
+            suffix=".tmp",
+        )
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            fd = None
             json.dump(existing, f, indent=2, ensure_ascii=False)
             f.write("\n")
-        os.chmod(staging, keep_mode)
+        if keep_mode != 0o600:
+            os.chmod(staging, keep_mode)
         os.replace(staging, target)
+        staging = None
     except OSError as e:
         print(f"ERROR: Cannot write {config_path}: {e}", file=sys.stderr)
         sys.exit(1)
     finally:
-        if os.path.exists(staging):
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if staging and os.path.exists(staging):
             try:
                 os.remove(staging)
             except OSError:
@@ -134,6 +158,12 @@ def check(config_path):
             data = json.load(f)
     except (UnicodeDecodeError, json.JSONDecodeError) as e:
         print(f"ERROR: Invalid JSON: {e}", file=sys.stderr)
+        sys.exit(1)
+    except OSError as e:
+        print(f"ERROR: Cannot read {config_path}: {e}", file=sys.stderr)
+        sys.exit(1)
+    if not isinstance(data, dict):
+        print("ERROR: Config is not a JSON object", file=sys.stderr)
         sys.exit(1)
 
     servers = data.get("mcpServers", {})
@@ -187,4 +217,7 @@ def main():
 
 
 if __name__ == "__main__":
+    # Preserve the host error policy while changing only the report encoding.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors=sys.stdout.errors)
     main()

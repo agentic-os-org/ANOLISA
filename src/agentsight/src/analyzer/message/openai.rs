@@ -1537,6 +1537,9 @@ impl OpenAIParser {
     /// # Returns
     /// * `true` if the path matches OpenAI endpoints
     pub fn matches_path(path: &str) -> bool {
+        if crate::parser::llm::is_non_inference_operation("", path) {
+            return false;
+        }
         // The bare spellings (a gateway whose base URL carries no `/v1`)
         // must stay in lockstep with `parser::llm::is_llm_api_path`, which
         // admits them: a bare-path call gets a llm_call row, so it must also

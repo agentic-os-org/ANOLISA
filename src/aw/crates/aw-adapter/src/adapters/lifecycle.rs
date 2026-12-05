@@ -58,6 +58,7 @@ pub(crate) fn normalize(
 }
 
 pub(super) const SEMANTIC_SDK: &[&str] = &[
+    "permission.request",
     "session.start",
     "input.submit",
     "tool.before",
@@ -76,6 +77,7 @@ pub(super) const QODER_SDK: &[&str] = &[
 ];
 
 pub(super) const CLAUDE_SDK: &[&str] = &[
+    "permission.request",
     "session.start",
     "session.end",
     "input.submit",

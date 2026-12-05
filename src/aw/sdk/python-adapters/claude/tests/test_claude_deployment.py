@@ -1,5 +1,6 @@
 """Exercise the packaged Claude worker entry with actual offline CLI output."""
 
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field
 import json
@@ -8,9 +9,9 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from aw_sdk import AwError
 
@@ -147,7 +148,8 @@ class ClaudeDeployment(unittest.TestCase):
 
 
 class ClaudeWorkerLifecycleGuards(unittest.IsolatedAsyncioTestCase):
-    async def test_closing_fences_late_open_and_unconnected_stop_skips_killpg(self) -> None:
+    @contextmanager
+    def sdk_stubs(self):
         @dataclass
         class Options:
             cwd: str | None = None
@@ -200,6 +202,11 @@ class ClaudeWorkerLifecycleGuards(unittest.IsolatedAsyncioTestCase):
             patch("os.getpgrp", return_value=pid),
             patch("os.getsid", return_value=pid),
         ):
+            yield Options
+
+    async def test_closing_fences_late_open_and_unconnected_stop_skips_killpg(self) -> None:
+        pid = os.getpid()
+        with self.sdk_stubs() as Options:
             from aw_sdk_claude import ResidentClaude
             import aw_sdk_claude._native.aw_resident as resident
 
@@ -227,6 +234,112 @@ class ClaudeWorkerLifecycleGuards(unittest.IsolatedAsyncioTestCase):
                 await worker.close()
                 with self.assertRaisesRegex(RuntimeError, "Claude worker is closed"):
                     await late._aw_bridge.scope.open(temporary, {})
+
+    async def test_native_callback_failure_boundaries(self) -> None:
+        with self.sdk_stubs():
+            from aw_sdk_claude._native.aw_resident import ResidentBridge
+            from aw_sdk_claude._native.aw_sdk_scope import SdkScope
+
+            for event, fault_at, code in (
+                ("PreToolUse", "step", "sdk_provider_check_failed"),
+                ("PreToolUse", "step", "sdk_step_failed"),
+                ("PreToolUse", "step", "ECONNRESET"),
+                ("PreToolUse", "step", "scope_closing"),
+                ("PreToolUse", "close", "hook_close_timeout"),
+                ("PreToolUse", "validate", "scope_closing"),
+                ("PreToolUse", "finish", "invocation_retired_or_unknown"),
+                ("PostToolUse", "step", "sdk_step_failed"),
+            ):
+                with self.subTest(event=event, fault_at=fault_at, code=code):
+                    scope = SdkScope(None, 1000, None)
+                    scope.handle = {"binding": {"instance_id": "scope"}}
+                    task = AsyncMock()
+                    scope.admission = SimpleNamespace(task=task)
+                    scope.watch = SimpleNamespace(check=lambda: None, validate=AsyncMock())
+                    bridge = ResidentBridge(os.getpgrp(), scope)
+                    bridge.stop = AsyncMock()
+                    before = event == "PreToolUse"
+                    hook = {"event": "tool.before" if before else "tool.after", "step": "check",
+                            "on_error": "block" if before else "report",
+                            "budget_ms": 1000, "replace_result": False}
+                    bridge.set_routes([hook])
+                    payload = {"hook_event_name": event, "tool_use_id": "call", "tool_name": "Bash",
+                               "tool_input": {"command": "pwd"}}
+                    error = AwError(code, unavailable=code == "ECONNRESET")
+                    step_error = error if fault_at == "step" else AwError("sdk_provider_check_failed")
+                    task._invoke_step.side_effect = task.invoke_native.side_effect = step_error
+                    bridge.invocations.claim = lambda *_: object()
+                    bridge.invocations.finish = AsyncMock()
+                    if fault_at == "close":
+                        task.close_event.side_effect = error
+                    elif fault_at == "validate":
+                        scope.watch.validate.side_effect = [None, error]
+                    elif fault_at == "finish":
+                        bridge.invocations.finish.side_effect = error
+
+                    reply = await bridge.callback(payload, "call", {})
+                    recover = before and fault_at == "step" and code == "sdk_provider_check_failed"
+                    self.assertEqual(bridge.stopped, not recover)
+                    if recover:
+                        self.assertEqual(reply["hookSpecificOutput"]["permissionDecision"], "deny")
+                        self.assertNotIn("stopReason", reply)
+                        task.close_event.assert_awaited_once_with(hook, payload)
+                        bridge.invocations.finish.assert_awaited_once()
+                    else:
+                        self.assertFalse(reply["continue_"])
+                        bridge.stop.assert_awaited_once()
+
+    async def test_pretool_wire_reply_requires_a_verified_decision(self) -> None:
+        with self.sdk_stubs():
+            from aw_sdk_claude._native.aw_resident import ResidentBridge
+            from aw_sdk_claude._native.aw_sdk_scope import SdkScope
+
+            hook = {"event": "tool.before", "step": "check", "on_error": "block",
+                    "budget_ms": 1000, "replace_result": False}
+            payload = {"hook_event_name": "PreToolUse", "tool_use_id": "call",
+                       "tool_name": "Bash", "tool_input": {"command": "pwd"}}
+            for code, output in ((0, b"{"), (0, b'{"hookSpecificOutput":[]}'),
+                                 (2, b'{'), (2, b'{}'), (2, b'"policy veto"')):
+                with self.subTest(code=code, output=output):
+                    scope = SdkScope(None, 1000, None)
+                    scope.handle = {"binding": {"instance_id": "scope"}}
+                    scope.watch = SimpleNamespace(check=lambda: None, validate=AsyncMock())
+                    scope.admission = SimpleNamespace(task=AsyncMock())
+                    scope.admission.task._invoke_step.return_value = code, output, b""
+                    bridge = ResidentBridge(os.getpgrp(), scope)
+                    bridge.set_routes([hook])
+                    bridge.stop = AsyncMock()
+                    bridge.invocations.claim = lambda *_: object()
+                    bridge.invocations.finish = AsyncMock()
+
+                    reply = await bridge.callback(payload, "call", {})
+                    denial = reply["hookSpecificOutput"]
+                    self.assertEqual(denial["permissionDecision"], "deny")
+                    if output == b'"policy veto"':
+                        self.assertEqual(denial["permissionDecisionReason"], "policy veto")
+                        self.assertNotIn("stopReason", reply)
+                        bridge.invocations.finish.assert_awaited_once()
+                        bridge.stop.assert_not_awaited()
+                    else:
+                        self.assertFalse(reply["continue_"])
+                        self.assertTrue(bridge.stopped)
+                        bridge.stop.assert_awaited_once()
+                        bridge.invocations.finish.assert_not_awaited()
+
+    async def test_submission_keeps_ownership_of_its_failed_step(self) -> None:
+        with self.sdk_stubs():
+            from aw_sdk_claude._native.aw_sdk_scope import SdkScope
+
+            scope = SdkScope(None, 1000, None)
+            scope.handle = {"binding": {"instance_id": "scope"}}
+            task = AsyncMock()
+            scope.admission = SimpleNamespace(task=task)
+            scope.watch = SimpleNamespace(check=lambda: None, validate=AsyncMock())
+            task._invoke_step.side_effect = AwError("sdk_step_failed")
+            with self.assertRaisesRegex(AwError, "sdk_step_failed"):
+                await scope.invoke({"event": "input.submit", "on_error": "block"}, {})
+            task.close_event.assert_not_awaited()
+            task.abort_event.assert_not_awaited()
 
 
 if __name__ == "__main__":

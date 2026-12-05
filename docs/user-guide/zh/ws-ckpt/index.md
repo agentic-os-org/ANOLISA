@@ -179,6 +179,8 @@ ws-ckpt cleanup -w /home/user/projects/my-project --keep 20
 ws-ckpt config -w /home/user/projects/my-project --enable-auto-cleanup --auto-cleanup-keep 7d
 ```
 
+如果 daemon 返回了非预期的响应，文本格式的回滚预览会以非零状态退出，并在 stderr 报错。
+
 ### 回滚的 JSON 输出
 
 `ws-ckpt rollback --json` 向 stdout 输出一个 JSON 对象。只有传入
@@ -246,6 +248,11 @@ ws-ckpt delete -w "/path/to/workspace" -s "complete-snapshot-id" --force
 daemon；不支持恢复预览的旧 daemon 无法执行此 CLI 流程。
 
 正常情况下，`recover` 将已注册工作区复制回普通目录，再删除受管子卷和快照。
+如果文件已恢复，但 daemon 无法保存更新后的注册记录，命令会报错退出并保留索引。
+解决状态目录的写入问题后，运行 `ws-ckpt unregister -w <workspace>` 完成注销。
+
+当 `init` 把工作区复制到 loop 后端或跨盘后端，以及 `recover` 将工作区复制回来时，只要目标文件系统支持空洞，磁盘镜像等稀疏文件就可以保持较低的实际磁盘占用。原来已分配空间的连续零字节也可能变成空洞。如果应用依赖预分配空间，请在恢复写入前检查副本的实际磁盘占用。
+
 如果初始化被中断，按以下状态处理：
 
 | 状态 | 处理方式 |
@@ -310,6 +317,10 @@ ws-ckpt diff -w /home/user/projects/my-project -f snap-001 --format json
 
 ## 服务启动失败
 
+如果 daemon 无法绑定 Unix socket，会退出并报告包含 socket 路径的错误。
+请检查配置的路径是否过长，以及该路径是否被目录占用。修复后，
+打包的 systemd 服务可按失败重启策略重新启动 daemon。
+
 systemd 服务在失败后等待 10 秒重试，5 分钟内最多启动 4 次（首次启动加 3 次重试）。达到限制后停止自动重启；此限制统计所有启动，不区分恢复失败和配置、环境错误。若每轮失败耗时较长、跨过计数窗口，仍可能继续重试。
 
 先运行 `sudo journalctl -u ws-ckpt -n 100 --no-pager` 查看具体原因。修复原因后，运行 `sudo systemctl start ws-ckpt`。若仍提示启动频率受限，先执行 `sudo systemctl reset-failed ws-ckpt`清除启动计数，再重新启动。
@@ -324,6 +335,12 @@ daemon 配置文件位于 `/etc/ws-ckpt/config.toml`，为系统级 daemon 进�
 最小值为 **5**，未配置时默认为 **30**。这是配置策略，不代表通用的 btrfs 安全容量保证。
 首次创建仍受百分比上限和宿主可用空间约束。镜像大小修改在下次 daemon 重启时生效，
 不会通过 reload 调整。
+
+重启对账 loop 镜像大小时，如果失败发生在现有镜像仍确认处于挂载状态期间（例如缩容卸载前
+或在线扩容调整失败），daemon 会记录告警并继续以当前镜像大小启动。如果缩容在卸载镜像之后
+失败，或对账失败后挂载缺失、挂载状态无法核验，daemon 会中止启动（fail closed），而不会
+在未挂载目录或暴露的下层挂载上继续运行。此时应保留现有镜像文件，查看日志并修复所报告的
+原因（见[服务启动失败](#服务启动失败)），然后再重启服务。
 
 配置文件非法时 daemon 停止启动，不会用默认值替换其他设置。CLI 在保存前校验
 更新后的完整配置，非法更新不会改写原文件。修复旧配置中的越界值而保留其他设置，例如：
@@ -489,7 +506,7 @@ ws-ckpt config -w /home/user/projects/my-project --enable-auto-cleanup --auto-cl
 ws-ckpt config -g --enable-auto-cleanup --auto-cleanup-keep 20
 ```
 
-全局配置文件的读取方是 daemon，因此 `config -g` 不止于写文件：写入 `/etc/ws-ckpt/config.toml` 后，它会请求 daemon 重载，并把 daemon 实际加载到的配置与刚写入的逐项比对。只要有任何不一致，命令会列出每个差异字段并以非零退出，而不是报成功。
+全局配置文件的读取方是 daemon，因此 `config -g` 不止于写文件：写入 `/etc/ws-ckpt/config.toml` 后，它会请求 daemon 重载，并把 daemon 实际加载到的配置与刚写入的逐项比对。只要有任何不一致，命令会列出每个差异字段并以非零退出，而不是报成功。如果连接在收到回复前断开，本地配置文件已经保存。命令会以非零状态退出，提示无法确认 daemon 是否已加载这些设置。
 
 这一点在 Kubernetes sidecar 部署中尤其重要：CLI（app 容器）与 daemon 运行在不同容器、各自独立的文件系统里。需把 `/etc/ws-ckpt` 挂到两容器共享的卷上（`emptyDir` 即可）；否则每一条 `config -g` 设置都会静默停留在 daemon 的内置默认值。随附的 `k8s-sidecar-example.yaml` 已经接好了这个共享卷。
 

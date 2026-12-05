@@ -55,17 +55,35 @@ Tool result replacement is limited to authorized slots, and native Agent permiss
 <!-- aw-regression-matrix:start -->
 | Agent | `tool.before` / `observe` | `tool.before` / `block` | `tool.before` / `replace_input` | `tool.after` / `observe` | `tool.after` / `replace_result` | `input.submit` / `observe` | `input.submit` / `block` | `security.violation` / `observe` | `security.violation` / `block` | `session.end` / `observe` | `session.start` / `observe` | `turn.stop` / `observe` | `turn.stop` / `block` |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `agentscope` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | × | × | ✓ | × |
+| `agentscope` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | × | ✓ | ✓ | × |
 | `claude-sdk` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | ✓ | ✓ | ✓ | ✓ |
 | `codex` | ✓ | ✓ | × | ✓ | ✓ | ✓ | ✓ | × | × | × | ✓ | ✓ | × |
 | `deepseek-harness` | ✓ | ✓ | × | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | ✓ | ✓ | × |
 | `hermes` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | ✓ | ✓ | ✓ | × |
-| `openclaw` | ✓ | ✓ | × | ✓ | ✓ | × | × | × | × | ✓ | ✓ | ✓ | × |
+| `openclaw` | ✓ | ✓ | × | ✓ | ✓ | ✓ | ✓ | × | × | ✓ | ✓ | ✓ | × |
 | `pi` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | ✓ | ✓ | ✓ | × |
 | `qoder` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | ✓ | ✓ | × | × |
 | `qoder-sdk` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | ✓ | ✓ | × | × |
-| `qwenpaw` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | × | × | ✓ | × |
+| `qwenpaw` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | × | ✓ | ✓ | × |
 | `sdk` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | ✓ | ✓ | ✓ | ✓ |
+
+> `agentscope-factory-approvals` (2.0.6) · `OpenAIChatModel(stream=False), local Toolkit` · `permission.request / ask`, `tool.before / ask`
+
+> `claude-resident-approvals` (Python 0.2.88 / CLI 2.1.161) · `bash` · `permission.request / ask`, `tool.before / ask`
+
+> `hermes-gateway-approvals` (0.23.1) · `terminal` · `permission.request / ask`, `tool.before / ask`
+
+> `openclaw-exec-approvals` (2026.9.6) · `exec` · `tool.before / ask`
+
+> `pi-worker-approvals` (0.84.2, 1.3.0, 1.5.2) · `bash` · `tool.before / ask`
+
+> `qwenpaw-tool-approvals` (2.2.2.post1 / AgentScope 2.0.10) · `Toolkit / MCP Driver` · `permission.request / ask`, `tool.before / ask`
+
+> `qoder-bash-approvals` (SDK 1.0.56 / Worker 1.1.78) · `bash` · `permission.request / ask`, `tool.before / ask`
+
+> `deepseek-cordis-approvals` (0.2.1-rc.5) · `bash` · `permission.request / ask`, `tool.before / ask`
+
+> `codex-gateway-approvals` (0.166.0) · `exec_command, apply_patch` · `permission.request / ask`, `tool.before / ask`
 <!-- aw-regression-matrix:end -->
 
 ### 16-Hook coverage by Agent
@@ -78,16 +96,16 @@ Generated from [tests/regression-matrix.json](tests/regression-matrix.json); it 
 <!-- aw-hook-coverage:start -->
 | Agent | `session.start` | `input.submit` | `tool.before` | `tool.after` | `permission.request` | `compact.before` | `compact.after` | `subagent.start` | `subagent.stop` | `turn.stop` | `session.end` | `model.before_request` | `security.violation` |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `agentscope` | × | o b | o b ri | o rr | × | × | × | × | × | o | × | × | × |
+| `agentscope` | o | o b | o b ri | o rr | × | × | × | × | × | o | × | × | × |
 | `claude-sdk` | o | o b | o b ri | o rr | × | × | × | × | × | o b | o | × | × |
 | `codex` | o | o b | o b | o rr | × | × | × | × | × | o | × | × | × |
 | `deepseek-harness` | o | o b | o b | o rr | × | × | × | × | × | o | × | × | o b |
 | `hermes` | o | o b | o b ri | o rr | × | × | × | × | × | o | o | × | × |
-| `openclaw` | o | × | o b | o rr | × | × | × | × | × | o | o | × | × |
+| `openclaw` | o | o b | o b | o rr | × | × | × | × | × | o | o | × | × |
 | `pi` | o | o b | o b ri | o rr | × | × | × | × | × | o | o | × | × |
 | `qoder` | o | o b | o b ri | o rr | × | × | × | × | × | × | o | × | × |
 | `qoder-sdk` | o | o b | o b ri | o rr | × | × | × | × | × | × | o | × | × |
-| `qwenpaw` | × | o b | o b ri | o rr | × | × | × | × | × | o | × | × | × |
+| `qwenpaw` | o | o b | o b ri | o rr | × | × | × | × | × | o | × | × | × |
 | `sdk` | o | o b | o b ri | o rr | × | × | × | × | × | o b | o | × | × |
 <!-- aw-hook-coverage:end -->
 

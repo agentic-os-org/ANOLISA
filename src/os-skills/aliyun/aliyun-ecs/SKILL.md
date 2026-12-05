@@ -155,32 +155,40 @@ INSTANCE_TYPE=$(curl -s http://100.100.100.200/latest/meta-data/instance-type)
 
 ## 高级用法
 
+以下示例中的 `REGION_ID` 取自 Metadata 服务的当前实例地域（见上文「元数据信息」章节）。注意 `aliyun` CLI 需要已配置默认地域（`aliyun configure set --region "$REGION_ID"`），或在每条命令中携带全局 `--region "$REGION_ID"`，否则会报 `region can't be empty`。
+
 ### 使用过滤器
 
 ```bash
 # 按状态过滤实例
-aliyun ecs DescribeInstances --RegionId cn-hangzhou --Status Running
+aliyun ecs DescribeInstances --RegionId "$REGION_ID" --Status Running
 
 # 按标签过滤
-aliyun ecs DescribeInstances --RegionId cn-hangzhou --Tag.1.Key Environment --Tag.1.Value Production
+aliyun ecs DescribeInstances --RegionId "$REGION_ID" --Tag.1.Key Environment --Tag.1.Value Production
 ```
 
 ### 分页查询
 
 ```bash
 # 分页查询，每页10条，查询第1页
-aliyun ecs DescribeInstances --RegionId cn-hangzhou --PageSize 10 --PageNumber 1
+aliyun ecs DescribeInstances --RegionId "$REGION_ID" --PageSize 10 --PageNumber 1
 ```
 
 ### 输出格式
 
 ```bash
-# JSON格式输出
-aliyun ecs DescribeInstances --RegionId cn-hangzhou --output json
+# JSON格式输出（默认，无需额外参数）
+aliyun ecs DescribeInstances --RegionId "$REGION_ID"
 
-# 表格格式输出
-aliyun ecs DescribeInstances --RegionId cn-hangzhou --output table
+# 表格格式输出：--output 用于筛选字段并渲染表格，cols 必填，rows 用 JMESPath 指定数据数组
+aliyun ecs DescribeInstances --RegionId "$REGION_ID" \
+    --output cols=InstanceId,Status rows=Instances.Instance[]
 ```
+
+> **注意**：`--output` 不接受 `json`、`table` 这类取值，写成 `--output json` 会在发起请求前直接失败：
+> `ERROR: bad flag format --output with field cols= required`。
+> 支持的字段：`cols`（必填，逗号分隔的字段名，同时作为表头）、`rows`（可选，JMESPath 数组表达式，
+> 嵌套响应通常需要指定）、`num=true`（可选，额外输出从 0 开始的序号列）。
 
 ## 执行前检查
 

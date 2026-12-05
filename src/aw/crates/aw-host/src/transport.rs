@@ -1,7 +1,7 @@
 //! Execute one protocol exchange without assigning scheduling or policy authority.
 
 use crate::{CallRecord, Failure, NativeOutput, ProcessOutput, StepOutput};
-use aw_exec::{CommandSpec, Limits};
+use aw_exec::{CleanupMode, CommandSpec, Limits};
 use aw_provider::{Protocol, Reply, Request};
 use serde_json::{json, Value};
 use std::{
@@ -95,28 +95,32 @@ impl Transport<'_> {
         reason_code: Option<&str>,
     ) -> Exchange {
         let started = Instant::now();
+        let mut process_started = false;
         let result = (|| {
             check(self.deadline, self.cancelled)?;
             let budget_ms =
                 remaining_millis(self.deadline.saturating_duration_since(Instant::now()))?;
             let request = build(budget_ms)?;
-            let input = serde_json::to_vec(if boolean {
-                &request.as_value()["event"]
-            } else {
-                request.as_value()
-            })
-            .map_err(|_| aw_provider::Error::Invalid("request encoding failed"))?;
+            let input = request.wire_bytes(boolean)?;
             check(self.deadline, self.cancelled)?;
-            let run = if boolean {
-                aw_exec::run
+            let cleanup = if boolean {
+                CleanupMode::Immediate
             } else {
-                aw_exec::run_cooperative
+                CleanupMode::Cooperative
             };
             let mut limits = self.limits;
             if boolean {
                 limits.stdout_bytes = limits.stdout_bytes.min(32);
             }
-            let output = run(self.command, &input, limits, self.deadline, self.cancelled)?;
+            let output = aw_exec::run_observed(
+                self.command,
+                &input,
+                limits,
+                self.deadline,
+                self.cancelled,
+                cleanup,
+                || process_started = true,
+            )?;
             record.process = Some(ProcessOutput {
                 status: output.status,
                 stderr: output.stderr,
@@ -159,6 +163,7 @@ impl Transport<'_> {
             Ok(reply?)
         })();
         record.elapsed = started.elapsed();
+        record.provider_execution_failed = process_started && result.is_err();
         Exchange { record, result }
     }
 }

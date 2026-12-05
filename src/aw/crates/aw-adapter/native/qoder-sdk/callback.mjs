@@ -96,3 +96,18 @@ export async function invoke(config, hook, payload, signal) {
     throw new Error("unsupported_qoder_sdk_directive");
   return value;
 }
+
+export function verifyHookEnvironment(env = {}) {
+  if (process.env.QODERCLI_PATH || env.QODERCLI_PATH)
+    throw new Error("QODERCLI_PATH overrides the bundled Qoder SDK runtime");
+  for (const environment of [process.env, env])
+    if (/^(1|true|yes|on)$/i.test((environment.QODER_HEADLESS_FAST_HOOKS ?? "").trim()))
+      throw new Error("QODER_HEADLESS_FAST_HOOKS disables native hooks");
+}
+
+export function verifyHookSettings(effective) {
+  if (!effective || typeof effective !== "object" || Array.isArray(effective) ||
+      effective.disableAllHooks === true || effective.hooksConfig?.enabled === false ||
+      effective.hooksConfig?.headlessFastMode === true)
+    throw new Error("AW requires native Hooks enabled for the Query lifetime");
+}

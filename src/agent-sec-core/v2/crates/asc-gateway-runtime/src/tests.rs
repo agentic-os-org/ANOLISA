@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -15,7 +15,7 @@ use asc_credential_store::{CredentialId, CredentialStore, PairInput, ScopeId, Se
 use asc_pap::PapRepository;
 use asc_policy_repository::{BindingStateRepository, BindingStateWrite, WriteResult};
 use asc_policy_repository_sqlite::SqlitePolicyRepository;
-use asc_policy_target_contracts::TargetDeploymentClient;
+use asc_policy_target_contracts::{TargetDeploymentClient, TargetDeploymentClientFactory};
 use asc_policy_types::authoring::PolicySource;
 use asc_policy_types::binding::{BindingStatus, PreparedBinding};
 use asc_policy_types::identifiers::{ResourceId, Revision};
@@ -36,6 +36,18 @@ const OTHER_REAL: &str = "ghp_9999999999abcdefghijABCDEFGHIJ012345";
 const FAKE: &str = "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX";
 const UID: u32 = 4001;
 const CA: &str = "-----BEGIN CERTIFICATE-----\ngateway\n-----END CERTIFICATE-----\n";
+
+#[derive(Default)]
+struct TestClock(AtomicU64);
+impl asc_pcp::Clock for TestClock {
+    fn now_ms(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+fn factory(client: Arc<dyn TargetDeploymentClient>) -> Arc<dyn TargetDeploymentClientFactory> {
+    Arc::new(move || Ok(client.clone()))
+}
 
 struct TestProcess {
     parent: u32,
@@ -177,8 +189,13 @@ impl Host for FakeHost {
             if matches!(log.failed_operation, Some("unroute" | "all")) {
                 return Err(GatewayError::unavailable("unroute failed"));
             }
-        }
-        if rules != crate::nft::render_delete() && log.failed_operation == Some("publish routes") {
+        } else if matches!(
+            log.failed_operation,
+            Some("next route install" | "publish routes")
+        ) {
+            if log.failed_operation == Some("next route install") {
+                log.failed_operation = None;
+            }
             return Err(GatewayError::unavailable("route installation failed"));
         }
         log.installed_rules = (rules != crate::nft::render_delete()).then(|| rules.into());
@@ -438,7 +455,7 @@ impl Fixture {
         PolicySource::Cedar(asc_policy_types::cedar::CedarPolicySource {
             schema: asc_policy_types::cedar::CedarSchemaReference {
                 schema_id: ResourceId::new("seccore.system").unwrap(),
-                revision: Revision::new(2).unwrap(),
+                revision: Revision::new(3).unwrap(),
             },
             text: include_str!("../../asc-gateway-plan/policies/github.cedar")
                 .replace(
@@ -1700,8 +1717,14 @@ fn overlapping_attachment_faults_preserve_sources_across_restart_and_retry() {
 
 #[test]
 fn overlapping_deployment_rejects_noncanonical_owned_cross_scope_and_orphan_members() {
-    for fault in ["cross-scope", "orphan", "noncanonical", "unpinned"] {
-        let fixture = Fixture::new();
+    for fault in [
+        "cross-scope",
+        "orphan",
+        "deleting",
+        "deleting-during-validation",
+        "unpinned",
+    ] {
+        let fixture = Arc::new(Fixture::new());
         fixture.key(REAL);
         let service = fixture.service();
         let scope = fixture.scope("overlap-rejection", 1);
@@ -1736,7 +1759,17 @@ fn overlapping_deployment_rejects_noncanonical_owned_cross_scope_and_orphan_memb
                 fixture.host.log().processes.get_mut(&79).unwrap().cgroup =
                     format!("/{}/agent-sec-instance-orphan.scope", fixture.config.slice);
             }
-            "noncanonical" => fixture.transition(&child, BindingStatus::Deleting),
+            "deleting" => fixture.transition(&child, BindingStatus::Deleting),
+            "deleting-during-validation" => {
+                let owner = fixture.clone();
+                fixture.host.log().on_scope_read = Some((
+                    source.clone(),
+                    Box::new(move |_| {
+                        owner.transition(&child, BindingStatus::Deleting);
+                        Ok(())
+                    }),
+                ));
+            }
             "unpinned" => fixture.host.log().processes.get_mut(&78).unwrap().start += 1,
             _ => unreachable!(),
         }
@@ -1744,7 +1777,16 @@ fn overlapping_deployment_rejects_noncanonical_owned_cross_scope_and_orphan_memb
         let prepared = Fixture::prepared(&client, &binding);
         let before = fixture.host.log().moves.clone();
         let responsibilities = service.status(0).scopes;
-        assert!(client.create(&prepared).error.is_some(), "{fault}");
+        let error = client.create(&prepared).error.unwrap();
+        assert_eq!(
+            error.kind,
+            if matches!(fault, "deleting" | "deleting-during-validation") {
+                FailureKind::Retryable
+            } else {
+                FailureKind::Rejected
+            },
+            "{fault}"
+        );
         assert_eq!(fixture.host.log().moves, before, "{fault}");
         assert_eq!(fixture.host.log().processes[&78].cgroup, source, "{fault}");
         assert_eq!(service.status(0).scopes, responsibilities, "{fault}");

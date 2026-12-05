@@ -284,8 +284,9 @@ def convert_and_grade_sandbox(task_id: str, session_file: str, task_yaml: str,
             session_file, trace_file)
         result["session_origin_file"] = session_file
 
-        # Session converted to trace — clean up session files
-        cleanup_session(session_file, session_id)
+        # The trace omits raw session records. Keep the source if archiving failed.
+        if result["session_archive_file"]:
+            cleanup_session(session_file, session_id)
 
         scores = phase_grade(trace_file, task_yaml, judge_config,
                              env_snapshot_path=env_snapshot_path)

@@ -2054,7 +2054,6 @@ name = "tokenless-runtime"
 version = "0.9.8"
 dependencies = [
  "libc",
- "regex",
  "rtk",
  "rusqlite",
  "serde",

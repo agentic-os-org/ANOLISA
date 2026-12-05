@@ -82,7 +82,7 @@ Judge 每次请求的输出上限按模型 ID 选择。`deepseek-v4.1-flash` 和
 
 ASC 通过已有 Anthropic 凭据通道原样传递引用的值，其中 Rust 请求使用 `x-api-key`。ASC 不生成或解析用户／任务身份，也不上报账单。调用平台负责授权代理地址并生成访问上下文，代理负责鉴权与计量。同一配置用于规划、判分和 Claude Code 动态执行。代理支持时应限制凭据的作用范围与有效期：被测 Agent 会获得该值，允许访问模型端点不构成数据防泄漏边界。
 
-Judge 经 `anthropic-compatible` 代理发送 `model`、`system`、`messages` 和 `max_tokens`，建议代理返回 token 用量以便核算。直连百炼时额外发送温度、思考开关及推理强度。被测 Agent 还需要流式响应和工具调用。不兼容时明确失败，不静默删除参数或切换服务。离线兼容测试不能证明模型质量、网络可达性或计费正确性。
+Judge 经 `anthropic-compatible` 代理发送 `model`、`system`、`messages`、`max_tokens` 和 `stream: true`，建议代理返回 token 用量以便核算。直连百炼时额外发送温度、思考开关及推理强度。被测 Agent 还需要流式响应和工具调用。不兼容时明确失败，不静默删除参数或切换服务。离线兼容测试不能证明模型质量、网络可达性或计费正确性。
 
 配置文件存在但无效时直接失败。文件不存在时，迁移期接受旧的 `ANTHROPIC_API_KEY` 与 `ANTHROPIC_BASE_URL` 成对配置，并输出弃用提示；该路径默认使用 `deepseek-v4.1-flash-1017`。两个旧变量都必须提供且保留百炼端点约束，自定义代理必须显式使用配置文件。回滚代理路由时恢复上面的百炼配置。
 

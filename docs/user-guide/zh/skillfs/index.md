@@ -166,9 +166,21 @@ skillfs stop /mnt/skillfs
 
 `skillfs stop <MOUNTPOINT>` 会清除 desired state、终止 supervisor 和 worker，并
 执行 unmount。该命令是幂等的，挂载已经停止时重复执行也安全。
-成功清理后会删除运行时状态及冻结的挂载配置。对于配置文件启动的挂载，若挂载点
-busy 或无法确认已卸载，`stop` 会返回错误并保留 `stopped` 状态和冻结配置。
-解决原因后再次执行 `stop` 可重试清理。
+挂载和停止操作需要独占该 managed 实例。挂载点已被其他文件系统占用时，启动会
+失败，停止操作也会保留已有挂载。复用活动实例时，请求的挂载选项必须匹配。
+若挂载点仍被文件或工作目录占用，释放占用后再次运行 `stop`。FUSE 卸载前，worker
+持续提供控制 socket 和监测。若 worker 在清理 backing root 时退出，`stop` 可在原挂载命名空间
+继续释放该实例记录的绑定挂载及空目录。若启动在记录资源身份前中断，请核实错误信息中的
+backing 路径，将挂载和目录恢复到启动前的状态，再重试 `stop`。
+清理成功后会删除运行时状态及冻结的挂载配置。管理同一挂载点时请使用相同的用户、
+挂载命名空间和运行时目录。位置参数模式在启动时冻结 security TOML。再次请求相同的
+配置值可复用已有实例。使用安全配置文件或外部决策命令时，在原工作目录再次发起请求，
+以保持相对路径的含义。更新配置值时先停止再启动实例。
+
+升级前先使用原版本停止旧 managed 实例。新客户端会拒绝卸载无名称标记的 FUSE 挂载。
+若升级后仍保留旧实例，请在原挂载命名空间核实旧 supervisor、worker 和挂载的归属。
+先停止 supervisor，防止其自动重挂，再停止已核实的 worker、卸载旧挂载，
+最后运行 `skillfs stop` 清理残留状态。
 
 Managed mode 还会在 worker 异常退出后检测 stale/dead FUSE endpoint，清理后按
 有界重试重新挂载。默认 foreground mount 行为不变：收到 `SIGTERM` 或 `Ctrl+C`
@@ -234,8 +246,10 @@ skillfs stop /mnt/skillfs &&
 ```
 
 从挂载配置启动的 managed 实例运行后不会被原地更新。对同一挂载点再次发起请求时，
-来源路径和顺序、输入模式（挂载配置或位置参数）、有效只读设置和 `--allow-other`
-设置必须匹配。不同配置会被拒绝，直到现有实例停止。
+来源路径和顺序、输入模式（挂载配置或位置参数）及 worker 的实际设置必须匹配。
+两种模式都会比较只读权限、`--allow-other`、`--verbose` 和 `--log-file` 路径
+（含 `{pid}` 模板）。位置参数模式下，显式填写默认值（如 `--skill-layout auto`）
+仍可复用实例。更改已有实例的设置时，先停止再启动。
 
 接入 OpenClaw 时，将所需 skill loader 指向挂载后的 `skills` 目录，并检查实际加载路径。
 仅添加 extra directory 不会替代更高优先级的原生来源；直接访问源目录仍不受此挂载覆盖。
@@ -441,13 +455,16 @@ default view 会直接出现在挂载后的 skill 视图中。Secondary views �
 | 操作 | 行为 |
 | --- | --- |
 | `readdir` | 由 views 和 runtime activation state 控制 |
-| 读取 `SKILL.md` | 默认返回编译后内容；directive stage 关闭且无其他 stage 时返回选定目标的 raw 内容 |
+| 读取 `SKILL.md` | 默认返回编译后的内容，所有转换均关闭时返回原文。daemon 只读取所选 source 或快照下的普通 manifest，写入或重命名后刷新发现信息时也遵循这一规则。 |
 | 读取普通文件 | 透传到底层物理 source 树 |
 | 写入 `SKILL.md` | 写透传，并重新解析 store |
 | 写入普通文件 | 写透传，不改变 skill 元数据 |
 | rename skill 目录 | 目录名是权威 key |
-| symlink 或 hardlink | 限制为安全的同 skill 相对目标 |
+| 读取或创建符号链接 | 目标必须是相对路径。开头的 `..` 可以回到同一 skill 的上级目录。具名路径分量也可能是链接，因此后续出现 `..` 时会被拒绝。已有符号链接同样适用。 |
+| 创建硬链接 | 仅限同一 skill 中的普通文件 |
 | `user.*` xattr | 普通路径上保守透传 |
+
+安装器的暂存目录和待安装目录都必须是真实目录。通过挂载点读取文件或列出暂存目录时，daemon 从配置的 source 逐级打开目录，途中不跟随符号链接。发现分类时，`_category.yaml` 必须是普通文件，元数据不可用则沿用目录名。
 
 In-place authoring 支持新建 skill 目录。刚创建但尚未写入 manifest 的目录不会暴露
 phantom `SKILL.md`；写入 `SKILL.md` 后，SkillFS 会重新解析并暴露编译后的视图。
@@ -884,7 +901,12 @@ SkillFS 支持面向 installer 的生命周期路径：
 
 `--audit-log <PATH>` 写 filesystem audit events JSONL。
 `--activation-events-log <PATH>` 写 daemon-driven activation 流程中的 activation
-protocol events JSONL。
+protocol events JSONL。这两个选项填写实际日志文件的路径。若最后一级文件名是
+符号链接，日志写入器会拒绝打开，挂载启动失败。全局选项 `--log-file` 指定的
+进程日志也要求直接填写文件名。文件打开失败时，CLI 报告错误并继续将日志写入 stderr。
+
+这三类写入器都会保持文件打开。通过重命名轮转日志后，重启相应进程或重新挂载，
+使其打开新的日志文件。收集进程日志也可以省略 `--log-file`，直接采集 stderr。
 
 启用 OS adapter 后，成功以只读方式打开 flat 或 Hermes 虚拟 `SKILL.md` 时，Open audit
 event 的 `detail` 会包含 content-free adapter context：
@@ -901,7 +923,10 @@ SkillFS 会 best-effort 写 SLS records 到：
 ```
 
 该文件由部署侧/SLS 组件拥有并预创建。SkillFS 只在文件存在时追加写入；不会创建该文件
-或父目录，写入失败也不会改变 CLI 或 FUSE 行为。
+或父目录，写入失败也不会改变 CLI 或 FUSE 行为。ops 日志应直接指定实际文件，
+通过 `SKILLFS_SLS_OPS_PATH` 设置路径时也遵循此规则。文件名是符号链接时会跳过写入。
+轮转时重命名旧文件，并在原路径创建新的普通文件。下一条 ops 或 runtime metric
+记录会重新打开该路径。
 
 以下 CLI 命令会追加 ops records：`mount`、`list`、`validate` 和 `classify`。mount
 存活期间，runtime metric record 使用 `record_type = "runtime_metric"`，覆盖 mount

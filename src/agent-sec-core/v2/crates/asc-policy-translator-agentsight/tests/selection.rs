@@ -1,8 +1,8 @@
 //! The adapter reports coverage for the same partial Cedar it actually translates.
 
 use asc_policy_cedar::{
-    deployment::selected_pst,
-    schema::principal_reference,
+    deployment::{Placement, selected_pst},
+    schema::embedded_reference,
     selection::{Direction, SelectedStatement, ValidatedPolicy, ValidatedStatement},
 };
 use asc_policy_translator_agentsight::{
@@ -20,14 +20,14 @@ use asc_policy_types::{
 #[test]
 fn qoder_fragment_compiles_with_operation_specific_deviations() {
     let source = CedarPolicySource {
-        schema: principal_reference(),
+        schema: embedded_reference(),
         text:
-            r#"forbid(principal,action == SecCore::Action::"file.write",resource is SecCore::File)
+            r#"@id("reports")
+            forbid(principal is SecCore::Subject,action == SecCore::Action::"file.write",resource is SecCore::File)
             when { principal has agentType && principal.agentType == "qoder" }
             when { resource.path == "/work/reports" || resource.path like "/work/reports/*" }
-            when { context.input.operation == SecCore::WriteOperation::"write" ||
-                   context.input.operation == SecCore::WriteOperation::"delete" ||
-                   context.input.operation == SecCore::WriteOperation::"rename" };"#
+            when { [SecCore::WriteOperation::"write", SecCore::WriteOperation::"rename",
+                    SecCore::WriteOperation::"delete"].contains(context.input.operation) };"#
                 .into(),
     };
     let validated = ValidatedPolicy::parse(&source).unwrap();
@@ -42,7 +42,12 @@ fn qoder_fragment_compiles_with_operation_specific_deviations() {
     };
     let operations: Vec<_> = branches.iter().map(|b| b.operation.as_str()).collect();
     assert_eq!(operations, ["write", "delete"]);
+    assert_eq!(
+        (branches[0].set_index, branches[1].set_index),
+        (Some(0), Some(2))
+    );
     assert!(cedar.contains("qoder") && !cedar.contains("rename"));
+    assert!(cedar.contains(r#"@id("reports")"#));
     assert_eq!(selected.deviations.len(), 2);
     assert!(
         selected
@@ -57,6 +62,7 @@ fn qoder_fragment_compiles_with_operation_specific_deviations() {
             .any(|d| d.direction == Direction::Stricter && d.branch == branches[1])
     );
     let scope = DeploymentSelection {
+        skipped: Vec::new(),
         backend: DeploymentBackend::ActPlane,
         statement_ids: [selected.source.statement_id.clone()].into(),
         fragments: [(selected.source.statement_id, cedar)].into(),
@@ -110,7 +116,7 @@ fn deviations_follow_each_operation_to_its_surviving_target() {
             );
         }
         let source = CedarPolicySource {
-            schema: principal_reference(),
+            schema: embedded_reference(),
             text: format!(
                 r#"forbid(principal,action == SecCore::Action::"file.write",resource is SecCore::File)
                 when {{ principal has agentType && principal.agentType == "qoder" && ({alternatives}) }}
@@ -156,6 +162,7 @@ fn deviations_follow_each_operation_to_its_surviving_target() {
         let plan = binding_plan(
             source,
             DeploymentSelection {
+                skipped: Vec::new(),
                 backend: DeploymentBackend::ActPlane,
                 statement_ids: [statement_id].into(),
                 fragments,
@@ -187,7 +194,7 @@ fn deviations_follow_each_operation_to_its_surviving_target() {
 #[test]
 fn unlowerable_file_restriction_keeps_the_candidate_in_admission() {
     let source = CedarPolicySource {
-        schema: principal_reference(),
+        schema: embedded_reference(),
         text: r#"forbid(principal,action == SecCore::Action::"file.read",resource is SecCore::File)
             when { principal has agentType && principal.agentType == "qoder" }
             when { resource.path == "/a" };
@@ -198,6 +205,7 @@ fn unlowerable_file_restriction_keeps_the_candidate_in_admission() {
     };
     let validated = ValidatedPolicy::parse(&source).unwrap();
     let mut scope = DeploymentSelection {
+        skipped: Vec::new(),
         backend: DeploymentBackend::ActPlane,
         statement_ids: std::collections::BTreeSet::new(),
         fragments: std::collections::BTreeMap::new(),
@@ -222,9 +230,9 @@ fn unlowerable_file_restriction_keeps_the_candidate_in_admission() {
 }
 
 #[test]
-fn untargeted_v3_file_rule_has_no_automatic_actplane_coverage() {
+fn bare_file_rule_has_actplane_coverage_without_automatic_placement() {
     let source = CedarPolicySource {
-        schema: principal_reference(),
+        schema: embedded_reference(),
         text:
             r#"forbid(principal, action == SecCore::Action::"file.read", resource is SecCore::File)
             when { resource.path == "/reports" };"#
@@ -237,7 +245,9 @@ fn untargeted_v3_file_rule_has_no_automatic_actplane_coverage() {
         schema: &source.schema,
         rule: &validated.statements[0],
     });
-    assert!(
-        matches!(selected.selected, SelectedStatement::Unsupported(reason) if reason.contains("requires an exact principal.agentType"))
-    );
+    assert!(matches!(selected.selected, SelectedStatement::Whole));
+    assert!(matches!(
+        (SELECTOR.place)(&validated.statements[0]),
+        Placement::Ignore
+    ));
 }

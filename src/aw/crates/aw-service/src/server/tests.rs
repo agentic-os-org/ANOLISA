@@ -233,10 +233,28 @@ fn backpressured_ordinary_reply_preserves_control_capacity() {
         let mut slow = send_unread(&events[0]);
         assert_large_frame(&mut slow);
         let rejected: Vec<_> = events[1..].iter().map(send_unread).collect();
+        for op in [
+            Operation::ApprovalNext {
+                instance_id: binding.instance_id.clone(),
+                active: vec![],
+            },
+            Operation::ApprovalPoll {
+                instance_id: binding.instance_id.clone(),
+                event_id: "e".into(),
+                request_id: "r".into(),
+                raw_input_json: "{}".into(),
+                cwd: json!(null),
+            },
+        ] {
+            assert_eq!(
+                client.call(op, expires()).unwrap_err().to_string(),
+                "AW service: connection_limit"
+            );
+        }
         let status = client.call(Operation::Status, expires()).unwrap();
         assert_eq!(
             status["resources"]["rejection_reasons"]["connection_limit"],
-            burst
+            burst + 2
         );
         let response: Response = ipc::read(&mut slow, expires()).unwrap();
         assert!(response.error.is_none(), "{response:?}");

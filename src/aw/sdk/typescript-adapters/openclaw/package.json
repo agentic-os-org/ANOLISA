@@ -1,0 +1,29 @@
+{
+  "name": "@anolisa/aw-sdk-openclaw",
+  "version": "0.2.3",
+  "description": "Single-use exec approvals for an application-owned OpenClaw Gateway",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=24.16.0"
+  },
+  "os": [
+    "linux"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.mjs"
+    }
+  },
+  "peerDependencies": {
+    "@anolisa/aw-sdk": "0.2.3"
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "prepack": "npm run build"
+  }
+}

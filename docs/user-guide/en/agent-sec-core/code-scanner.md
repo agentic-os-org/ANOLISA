@@ -106,7 +106,9 @@ CODE_SCANNER_MODE=block codex
 CODE_SCANNER_HOOK_ENABLED=false codex
 ```
 
-For managed services, inject these variables into the Agent process environment and restart the service. Do not add `CODE_SCANNER_TIMEOUT` for Cosh, Hermes, or OpenClaw because those adapters do not consume it.
+For managed services, set these variables in the startup environment of the service that launches the hook and restart that service. If the Codex TUI connects to a running app-server, see [Codex configuration](index.md#codex).
+
+Do not add `CODE_SCANNER_TIMEOUT` for Cosh, Hermes, or OpenClaw because those adapters do not consume it.
 
 ## Failure and Safety Semantics
 

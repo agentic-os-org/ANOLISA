@@ -589,6 +589,7 @@ fn full_scan(
     {
         let mut store = store.lock().unwrap_or_else(|e| e.into_inner());
         let mut seen: HashSet<String> = HashSet::new();
+        let mut traversal_complete = true;
         let agent_id = std::env::var("MCP_CLIENT_NAME").ok();
 
         for entry in WalkDir::new(&mount.root)
@@ -598,7 +599,12 @@ fn full_scan(
         {
             let entry = match entry {
                 Ok(e) => e,
-                Err(_) => continue,
+                Err(e) => {
+                    tracing::warn!("index full-scan traversal failed, keeping unseen rows: {e}");
+                    traversal_complete = false;
+                    first_error.get_or_insert(MemoryError::Io(e.into()));
+                    continue;
+                }
             };
             if !entry.file_type().is_file() {
                 continue;
@@ -659,14 +665,18 @@ fn full_scan(
             seen.insert(rel);
         }
 
-        // Each known path is a file row. A stale file may now be a directory
-        // whose children were just indexed, so remove only the exact row.
-        let known = store.known_paths()?;
-        for p in known {
-            if !seen.contains(&p) {
-                if let Err(e) = store.remove_file(&p) {
-                    tracing::warn!("index full-scan remove failed for {p}: {e}");
-                    first_error.get_or_insert(e);
+        // An incomplete walk cannot distinguish deleted files from unvisited
+        // subtrees. Keep their rows until a successful recovery scan can sweep.
+        if traversal_complete {
+            // Each known path is a file row. A stale file may now be a directory
+            // whose children were just indexed, so remove only the exact row.
+            let known = store.known_paths()?;
+            for p in known {
+                if !seen.contains(&p) {
+                    if let Err(e) = store.remove_file(&p) {
+                        tracing::warn!("index full-scan remove failed for {p}: {e}");
+                        first_error.get_or_insert(e);
+                    }
                 }
             }
         }
@@ -1507,6 +1517,67 @@ mod tests {
             "an unreadable-but-present file must stay indexed"
         );
         assert_eq!(hits[0].path, "notes/a.md");
+    }
+
+    #[test]
+    fn unreadable_subtree_keeps_rows_and_retries_recovery_without_new_events() {
+        if nix::unistd::Uid::effective().is_root() {
+            eprintln!("skipped permission-error fixture: running as root");
+            return;
+        }
+        let (_tmp, mount, store) = setup();
+        write(&mount.root, "notes/keep.md", "cobaltzebra original");
+        write(&mount.root, "notes/gone.md", "cobaltzebra removed");
+        write(&mount.root, "outside.md", "cobaltzebra outside");
+        flush_rels(
+            &mount,
+            &store,
+            None,
+            &["notes/keep.md", "notes/gone.md", "outside.md"],
+        );
+        write(&mount.root, "notes/keep.md", "heliotrope replacement");
+        fs::remove_file(mount.root.join("notes/gone.md")).unwrap();
+        write(&mount.root, "outside.md", "heliotrope outside");
+
+        let dir = mount.root.join("notes");
+        let permissions = fs::metadata(&dir).unwrap().permissions();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+        let mut pending = PendingEvents::default();
+        handle_event(
+            &mount,
+            &store,
+            None,
+            None,
+            Ok(notify::Event::new(EventKind::Other).set_flag(Flag::Rescan)),
+            &mut pending,
+        );
+        let retained = store
+            .lock()
+            .unwrap()
+            .search("cobaltzebra", 10, false)
+            .unwrap();
+        let updated = store
+            .lock()
+            .unwrap()
+            .search("heliotrope", 10, false)
+            .unwrap();
+        // Restore before assertions so failures cannot strand an unreadable fixture.
+        fs::set_permissions(&dir, permissions).unwrap();
+        assert_eq!(retained.len(), 2, "an unvisited subtree must stay indexed");
+        assert_eq!(updated.len(), 1, "readable files still make progress");
+        assert!(pending.incomplete.load(Ordering::Acquire));
+        let retry_at = pending
+            .rescan_retry
+            .expect("incomplete traversal must retry");
+
+        // No new filesystem event is needed to reconcile edits and deletions.
+        flush_pending(&mount, &store, None, None, &mut pending, retry_at).unwrap();
+        assert!(pending.rescan_retry.is_none());
+        assert!(!pending.incomplete.load(Ordering::Acquire));
+        let store = store.lock().unwrap();
+        assert!(store.search("cobaltzebra", 10, false).unwrap().is_empty());
+        assert_eq!(store.search("heliotrope", 10, false).unwrap().len(), 2);
+        assert!(store.index_stat_for("notes/gone.md").is_none());
     }
 
     /// The conservative read-error handling above must not weaken the sweep:

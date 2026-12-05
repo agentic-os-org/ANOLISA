@@ -1,0 +1,176 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import {
+  chmodSync, cpSync, mkdtempSync, readFileSync, readlinkSync, renameSync, rmSync,
+  symlinkSync, writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import test from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { isMainThread, Worker, workerData } from "node:worker_threads";
+
+const sdk = fileURLToPath(new URL("../", import.meta.url));
+
+function build(root) {
+  cpSync(join(sdk, "src"), root, { recursive: true });
+  execFileSync("cc", [
+    "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", "-Werror",
+    "-I" + join(dirname(process.execPath), "../include/node"),
+    "-I/usr/include/node",
+    "-I" + join(sdk, "../../../../providers/agent-sec-core/include"),
+    "tid-carrier.c", "-o", "tid-carrier.node",
+  ], { cwd: root, timeout: 15000 });
+}
+
+async function fixture(root) {
+  const { Instance, Task } = await import(pathToFileURL(join(root, "client.mjs")));
+  const { TidCarrier } = await import(pathToFileURL(join(root, "tid-carrier.mjs")));
+  const instance = new Instance({
+    target: "app", capabilities: { adapter: "sdk" }, availability: "required",
+    install: () => true,
+  });
+  instance.state = "ready";
+  instance.connection = {};
+  const task = new Task(instance, instance.connection, undefined, root);
+  instance.tasks.add(task);
+  task.binding = { instance_id: "scope" };
+  task.call = async () => {};
+  await task.acknowledge();
+
+  const map = join(root, "map");
+  const registry = join(root, "registry");
+  const row = {
+    adapter: "sdk", binding_id: "app", instance_id: "scope", session_epoch: "epoch",
+    cwd: root, active: true, slot: 1,
+  };
+  function publish(changes = {}) {
+    const data = {
+      version: "aw-sec-session-registry/v1alpha1", next_slot: 3,
+      sessions: { a: { ...row, ...changes }, b: { ...row, slot: 2 } },
+    };
+    writeFileSync(registry + ".new", JSON.stringify(data), { mode: 0o600 });
+    renameSync(registry + ".new", registry);
+  }
+  const carrier = TidCarrier.fromMmapFile(map, registry);
+  const run = (fn, id = "a") => carrier.runToolSync(task, id, "epoch", fn);
+  const tid = Number(readlinkSync("/proc/thread-self").split("/").at(-1));
+  const index = tid % 1024;
+  function check(slot) {
+    const entries = new BigUint64Array(Uint8Array.from(readFileSync(map)).buffer);
+    const owner = (BigInt(process.pid) << 32n) | BigInt(tid);
+    assert.equal(entries[index * 2], slot ? owner : 0n);
+    assert.equal(entries[index * 2 + 1], slot ? (BigInt(slot) << 32n) | 1n : 0n);
+    return slot;
+  }
+  return { check, index, instance, map, publish, registry, run, task, tid, TidCarrier };
+}
+
+if (!isMainThread) {
+  const { run, check, tid } = await fixture(workerData);
+  assert.notEqual(tid, process.pid);
+  run(() => check(2), "b");
+  check(0);
+} else {
+  test("trusted synchronous tools publish only on the executing Linux thread", async (t) => {
+    const root = mkdtempSync(join(tmpdir(), "aw-node-tid-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    build(root);
+    const { check, index, instance, map, publish, registry, run, task, TidCarrier } = await fixture(root);
+    const reset = () => writeFileSync(map, Buffer.alloc(1024 * 16), { mode: 0o600 });
+    reset();
+    publish();
+    const denied = (code) => assert.throws(() => run(assert.fail), { code });
+
+    await t.test("success, nested collision, throw and thread reuse", () => {
+      assert.equal(run(() => {
+        denied("tid_carrier_slot_collision");
+        return check(1);
+      }), 1);
+      check(0);
+      const error = new Error("tool");
+      assert.throws(() => run(() => { check(2); throw error; }, "b"), (e) => e === error);
+      check(0);
+    });
+
+    await t.test("worker uses the native TID", async () => {
+      const worker = new Worker(new URL(import.meta.url), { workerData: root });
+      try {
+        const code = await new Promise((resolve, reject) => {
+          worker.on("error", reject);
+          worker.on("exit", resolve);
+        });
+        assert.equal(code, 0);
+      } finally {
+        await worker.terminate();
+      }
+    });
+
+    await t.test("async and lazy functions are rejected", () => {
+      let entered = false;
+      const asyncFn = async () => { entered = true; };
+      for (const fn of [asyncFn, asyncFn.bind(null), function* () {}, async function* () {}])
+        assert.throws(() => run(fn), { code: "tid_carrier_unsupported_tool" });
+      assert.equal(entered, false);
+      assert.throws(() => run(() => Promise.resolve()), { code: "tid_carrier_unsupported_tool" });
+      check(0);
+    });
+
+    await t.test("requires current, acknowledged, non-cancelled Scope", () => {
+      for (const [obj, field, invalid] of [
+        [task, "closed", true], [task, "closing", true], [task, "fallback", true],
+        [task, "acknowledged", false], [task, "acknowledgementDeferred", true],
+        [task, "connectionError", new Error()], [task.connection, "released", true],
+        [instance, "connection", {}], [instance, "state", "unavailable"],
+        [instance, "tasks", new Set()],
+      ]) {
+        const original = obj[field];
+        obj[field] = invalid;
+        denied("tid_carrier_session_unacknowledged");
+        obj[field] = original;
+      }
+      task.signal = AbortSignal.abort();
+      assert.throws(() => run(assert.fail), { name: "AbortError" });
+      task.signal = undefined;
+      check(0);
+    });
+
+    await t.test("registry changes take effect before the next tool", () => {
+      for (const key of ["adapter", "binding_id", "cwd", "instance_id", "session_epoch"]) {
+        publish({ [key]: "wrong" });
+        denied("tid_carrier_binding_mismatch");
+      }
+      for (const changes of [{ pending: true }, { active: false }]) {
+        publish(changes);
+        denied("tid_carrier_session_unbound");
+      }
+      for (const changes of [{ slot: 0 }, { slot: 2 }, { pending: "no" }]) {
+        publish(changes);
+        denied("invalid_session_registry");
+      }
+      chmodSync(registry, 0o644);
+      denied("tid_carrier_private_file_required");
+      rmSync(registry);
+      denied("tid_carrier_session_unbound");
+      symlinkSync(map, registry);
+      denied("ELOOP");
+      publish();
+      run(() => check(1));
+    });
+
+    await t.test("occupied, malformed or missing maps prevent tool entry", () => {
+      const occupied = readFileSync(map);
+      occupied[index * 16] = 1;
+      writeFileSync(map, occupied);
+      denied("tid_carrier_slot_collision");
+      assert.deepEqual(readFileSync(map), occupied);
+      writeFileSync(map, "short");
+      denied("tid_carrier_invalid_map");
+      reset();
+      const pin = TidCarrier.fromBpfPin(map, registry);
+      assert.throws(() => pin.runToolSync(task, "a", "epoch", assert.fail),
+        { code: "tid_carrier_map_unavailable" });
+      check(0);
+    });
+  });
+}

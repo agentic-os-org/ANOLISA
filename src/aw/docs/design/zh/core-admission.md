@@ -152,8 +152,11 @@ Profile 纯函数编译为 `python` 或 `js` 类型的 `SourceCapability`，供�
   `source_capability` 对 `effects` 与 `failure_actions` 取交集，仅当该事件的全部目标均为
   `control` 时才保留 `HookAuthority::Control`；否则降级为 `HookAuthority::Observe`
   并丢弃控制类效果与失败动作。只有所有被包装路径都能执行的效果，Source 才可宣称。
-- **自定义接点指纹约束**：`builtin` Profile 可省略 `code_sha256`，但 `origin: "custom"`
-  Profile 的每个目标都必须提供 64 位小写十六进制 SHA-256 `code_sha256` 指纹。
+- 自定义 Profile 的每个目标都需要 `code_sha256`，内置 Profile 的目标可省略该字段。可以填写整个包版本范围共用的
+  64 位小写十六进制 SHA-256，也可以用对象将 1–32 个确切包版本分别映射到摘要。
+  版本键由一至四段数字组成，以点分隔，最长 128 个字符。安装版本须满足
+  `package.versions`，并按原始版本字符串匹配每个目标的指纹表。版本未列入表时返回
+  `source_probe_package_mismatch`，方法摘要不符时返回 `source_probe_fingerprint_mismatch`。
 - **JS 包版本绑定**：JS 目标的 `module` 必须等于声明的 `package.name`，或为该包内的
   子路径，使版本范围对应目标所属的包。
 - **最终结果候选映射**：声明 `security.violation` 的目标必须提供 `output` 字段绑定，
@@ -163,6 +166,28 @@ Profile 纯函数编译为 `python` 或 `js` 类型的 `SourceCapability`，供�
   `tool.after` 声明 `replace_result` 或 `withhold_result`，或声明 `output` 读取
   `result` 及其子路径的 `security.violation` 控制门时，必须声明带 `buffer: true`
   的有界 `stream` 配置。
+
+`adapter: sdk` 目标通过 `sdk.profiles` 选择 AW 构建中内置的 Profile ID。
+配置校验拒绝未知 ID、重复项、混用运行时和重叠接点。离线求解与运行时预检使用同一套
+SDK 协议能力投影。同一事件由多个 Profile 声明时，效果与失败动作取交集。
+Descriptor 将该能力上限与 Profile ID、规范化 JSON 的 SHA-256 摘要绑定。
+SDK 启用前验证绑定，Service 拒绝超出能力上限的注册声明。旧 Descriptor 可继续省略该字段。
+
+托管启动和协作式准备复用公共 SDK 准入与 Scope 协议。语言插桩支持
+`session.start`、`session.end`、`input.submit`、`turn.stop`、`tool.before` 和
+`tool.after`。生产构建内置 `mcp.client.python` 和 `mcp.client.ts`，仅通用 SDK 应用目标
+安装对应包装器。适配器目录声明各目标的工具边界归属，以及覆盖该边界的客户端 Profile。
+启动绑定和离线候选组装读取同一声明。原生框架在编译 Descriptor、准备或启动时跳过相应包装器，
+离线计划在求解前排除对应的语言 Source。准入以该原生入口实际支持的效果和失败动作为准，缺失的能力保留为覆盖缺口。
+
+MCP Profile 在 JSON 输入绑定上声明 `optional: true`，映射 Python 具名参数（也可按位置传入）
+或 Node 请求对象自身的数据属性。省略参数时向策略提交 `{}`，只有输入改写会补入该参数。
+
+两种 Profile 均将返回结果第一项的文本字段声明为可选。字段缺失时，只观察的回调收到 `null`。
+SDK 按 Scope 中的事件和步骤工具选择器确定本次调用的过滤及扣留要求。已有 Profile 沿用原字段语义。Python 沿替换路径逐层复制容器和声明的
+Pydantic v2 模型字段，保留原生返回类型和原对象。
+部署配置中的自定义 Profile 和其余七个可插桩事件归入 M3。
+参见 [SDK 部署](../../../../../docs/developer-guide/zh/aw/deployment/native-sdk.md#内置插桩-profile)。
 
 ## 不可变 Scope 路由编译与缓存
 

@@ -2,6 +2,20 @@ use super::display::display_agent_error;
 use crate::i18n::I18n;
 
 #[test]
+fn entitlement_failure_does_not_request_new_login_or_activation() {
+    let text = display_agent_error(
+        "provider_access:Sysom.EntitlementUnavailable",
+        Some("Sysom.EntitlementUnavailable"),
+        &I18n::new(crate::Language::ZhCn),
+    );
+    assert!(text.contains("资格") && text.contains("登录"), "{text}");
+    assert!(
+        !text.contains("请重新登录") && !text.contains("开通"),
+        "{text}"
+    );
+}
+
+#[test]
 fn identity_service_failures_explain_the_problem_without_raw_provider_prefix_or_activation() {
     for language in [crate::Language::ZhCn, crate::Language::EnUs] {
         for code in [

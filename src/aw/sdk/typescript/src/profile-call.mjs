@@ -12,16 +12,17 @@ import {
 import { SourceDenied, DEFAULT_MAX_STREAM_ITEMS } from "./sources.mjs";
 import {
   DEFAULT_MAX_STREAM_BYTES,
+  SourceResultWithheld,
   applyStreamResult,
   applyToolResult,
   isolateStrictValue,
   jsonEncodedBytes,
   streamCollector,
-  routeHasStrictAfter,
 } from "./source-mutation.mjs";
 import {
   isAbortReason,
   jsonEqual,
+  matchesTool,
   snapshotToolInput,
   toolExecuted,
   validateIdentity,
@@ -44,16 +45,19 @@ function checkedField(binding, context) {
     (object || (parts.length && context.target.call !== "sync"))
   )
     throw new AwError("source_input_isolation_required");
-  function prepare() {
+  function verify() {
     const current = fieldValue(binding, context);
     const matches = json
       ? jsonEqual(value, readField(binding, context, current))
       : Object.is(raw, current);
     if (!matches) throw new AwError("source_input_mutated");
+  }
+  function prepare() {
+    verify();
     if (root === "arg" && (object || parts.length))
       context.args = writeField(binding, context, json ? value : raw, "arg");
   }
-  return { value, prepare };
+  return { raw, value, verify, prepare };
 }
 
 function* before(context) {
@@ -68,30 +72,63 @@ function* before(context) {
     context.preparePrompt = prompt.prepare;
     yield ["submit", prompt.value, { ...options, turnId: context.turnId }];
   }
-  if (hooks.has("tool.before") || hooks.has("tool.after")) {
+  if (hooks.has("tool.before") || hooks.has("permission.request") || hooks.has("tool.after")) {
     context.name = validateIdentity(readField(fields.tool_name, context));
+    if (hooks.has("tool.after")) {
+      const after = context.routes.hooks.filter(
+        (hook) =>
+          hook.event === "tool.after" &&
+          matchesTool(hook.event_tools, context.name) &&
+          matchesTool(hook.step_tools, context.name),
+      );
+      context.withholdOnError = after.some(
+        (hook) => hook.on_error === "withhold_result",
+      );
+      context.strictAfter =
+        context.withholdOnError || after.some((hook) => hook.replace_result);
+    }
     context.callId = validateIdentity(
       readField(fields.call_id, context) ?? randomUUID(),
     );
     const binding = fields.input;
-    const checked = hooks.has("tool.before")
+    const checked = hooks.has("tool.before") || hooks.has("permission.request")
       ? checkedField(binding, context)
       : undefined;
     const projected = checked ? checked.value : readField(binding, context);
-    const toolInput = (value) =>
-      snapshotToolInput(typeof value === "string" ? { text: value } : value);
+    function toolInput(value) {
+      if (binding.optional)
+        return value === undefined ? {} : snapshotToolInput(value);
+      return snapshotToolInput(
+        typeof value === "string" ? { text: value } : value,
+      );
+    }
     context.input = binding ? toolInput(projected) : {};
-    if (checked) {
+    function gateOptions(event) {
+      const options = beforeOptions(context);
+      if (context.routes.events?.[event]?.approval_timeout_ms) {
+        options.verifyNative = checked.verify;
+      }
+      if (binding.codec === "json_string" && checked.raw !== undefined) {
+        options.rawInputJson = checked.raw;
+        options.stringBinding = true;
+      }
+      return options;
+    }
+    if (hooks.has("permission.request")) {
+      yield ["permissionRequest", context.name, context.input, gateOptions("permission.request")];
+      context.prepareInput = checked.prepare;
+    }
+    if (hooks.has("tool.before")) {
       const { decision, input } = yield [
         "beforeTool",
         context.name,
         context.input,
-        beforeOptions(context),
+        gateOptions("tool.before"),
       ];
       context.prepareInput = () => {
         checked.prepare();
         if (Object.hasOwn(decision, "updated_input")) {
-          context.args = replaceField(binding, context, input, "arg");
+          context.args = replaceField(binding, context, input, "arg", decision.updated_input_json);
           if (!jsonEqual(input, toolInput(readField(binding, context))))
             throw new AwError("source_input_replace_mismatch");
           context.input = input;
@@ -112,6 +149,11 @@ function* after(context, result, stream) {
     if (!stream && context.strictAfter)
       result = delivered = isolateStrictValue(result);
     const projected = readField(fields.result, { ...context, result });
+    if (context.withholdOnError && fields.result.optional && projected == null)
+      throw new SourceResultWithheld("tool.after", {
+        ...beforeOptions(context),
+        toolName: context.name,
+      });
     const decision = yield [
       "afterTool",
       context.name,
@@ -209,11 +251,19 @@ export function lazyAsyncIterator(start) {
   async function step(method, args) {
     const open = start;
     start = undefined;
-    if (open && method === "next") iterator = iteratorOf(open(), true);
+    if (open && method === "next") iterator = iteratorOf(await open(), true);
     if (!iterator && method === "next") return { value: undefined, done: true };
     return iteratorStep(iterator ?? {}, method, args);
   }
-  return profileIterator(true, step);
+  let pending;
+  return profileIterator(true, (method, args) => {
+    // The first read must enter admission before a same-turn teardown.
+    const result = pending
+      ? pending.then(() => step(method, args))
+      : step(method, args);
+    pending = result.catch(() => {});
+    return result;
+  });
 }
 
 function invokeStep(steps, dispatch, step) {
@@ -241,14 +291,18 @@ function instrumentStream(context, dispatch, open, release, async) {
   const { stream } = context.target;
   const maxStreamItems = stream?.max_items ?? DEFAULT_MAX_STREAM_ITEMS;
   const maxStreamBytes = stream?.max_bytes ?? DEFAULT_MAX_STREAM_BYTES;
-  const collector = streamCollector({
-    observeAfter: context.hooks.has("tool.after"),
-    strictAfter: context.strictAfter,
-    bufferStream: stream?.buffer,
-    maxStreamItems,
-    maxStreamBytes,
-  });
-  let native = async ? undefined : iteratorOf(open(), false);
+  let collector;
+  function openStream() {
+    collector = streamCollector({
+      observeAfter: context.hooks.has("tool.after"),
+      strictAfter: context.strictAfter,
+      bufferStream: stream?.buffer,
+      maxStreamItems,
+      maxStreamBytes,
+    });
+    return open();
+  }
+  let native = async ? undefined : iteratorOf(openStream(), false);
   let nativeDone = false;
   let closed = false;
   let delivery;
@@ -260,7 +314,7 @@ function instrumentStream(context, dispatch, open, release, async) {
   function close(cleanupError) {
     closed = true;
     cancellation?.[Symbol.dispose]();
-    release(cleanupError);
+    return release(cleanupError);
   }
 
   function* step(method, args) {
@@ -269,7 +323,7 @@ function instrumentStream(context, dispatch, open, release, async) {
       (!native && method !== "next") ||
       (delivery && method !== "next")
     ) {
-      close();
+      yield () => close();
       if (method === "next") signal?.throwIfAborted();
       if (method === "throw") throw args[0];
       return { done: true, value: method === "return" ? args[0] : undefined };
@@ -277,7 +331,10 @@ function instrumentStream(context, dispatch, open, release, async) {
     try {
       if (method === "next") signal?.throwIfAborted();
       if (!delivery) {
-        native ??= iteratorOf(yield open, async);
+        if (!native) {
+          yield () => runAsync(before(context), dispatch);
+          native = iteratorOf(yield openStream, true);
+        }
         let item = yield () => iteratorStep(native, method, args);
         nativeDone = item.done;
         if (signal?.aborted && method === "return" && !nativeDone)
@@ -312,7 +369,7 @@ function instrumentStream(context, dispatch, open, release, async) {
       }
       if (delivery && offset < delivery.length)
         return { done: false, value: delivery[offset++] };
-      close();
+      yield () => close();
       return completion;
     } catch (error) {
       let cleanupError;
@@ -329,7 +386,7 @@ function instrumentStream(context, dispatch, open, release, async) {
         );
         throw cleanupError;
       } finally {
-        close(cleanupError);
+        yield () => close(cleanupError);
       }
       throw native ? toolExecuted(error) : error;
     }
@@ -375,7 +432,7 @@ export function runProfileCall({
   release,
 }) {
   try {
-    const context = { target, receiver, args };
+    const context = { target, receiver, args, routes: binding.routes };
     context.signal = findSignal(receiver, args, target, options.resolveSignal);
     context.signal?.throwIfAborted();
     const extracted = readField(target.fields.session_id, context);
@@ -395,8 +452,6 @@ export function runProfileCall({
         .map(({ event }) => event)
         .filter((event) => target.hooks[event]),
     );
-    context.strictAfter =
-      context.hooks.has("tool.after") && routeHasStrictAfter(binding.routes);
     const dispatch = (operation, sync) => {
       context.signal?.throwIfAborted();
       return binding.dispatch(operation, {
@@ -409,19 +464,15 @@ export function runProfileCall({
       context.signal?.throwIfAborted();
       context.prepareInput?.();
       context.preparePrompt?.();
+      if (
+        context.name !== undefined &&
+        readField(target.fields.tool_name, context) !== context.name
+      )
+        throw new AwError("source_input_mutated");
       return callNative(context.args);
     };
     if (target.call === "async_iter") {
-      return instrumentStream(
-        context,
-        dispatch,
-        async () => {
-          await runAsync(before(context), dispatch);
-          return open();
-        },
-        release,
-        true,
-      );
+      return instrumentStream(context, dispatch, open, release, true);
     }
     if (target.call === "async") {
       return (async () => {
@@ -435,7 +486,7 @@ export function runProfileCall({
             throw toolExecuted(error);
           }
         } finally {
-          release();
+          await release();
         }
       })();
     }

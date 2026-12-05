@@ -10,7 +10,7 @@ Use a clean Linux checkout, Rust 1.97.1 and Python 3.9 or newer. Select the
 artifacts explicitly and use an absolute, empty output directory:
 
 ```bash
-make -C distribution aw-packages VERSION=0.2.2 \
+make -C distribution aw-packages VERSION=0.2.3 \
   COMPONENTS='core sec-core tokenless' OUTPUT="$PWD/target/aw-packages"
 cd target/aw-packages
 sha256sum -c SHA256SUMS
@@ -57,15 +57,15 @@ See the [source guide](../../../contribute/en/aw/building.md) and
 ## Matched SDK candidates
 
 Build core and optional framework-adapter npm and wheel artifacts from one full
-Git commit: `@anolisa/aw-sdk`, `@anolisa/aw-sdk-qoder`, `@anolisa/aw-sdk-pi`, `@anolisa/aw-sdk-deepseek-harness`,
+Git commit: `@anolisa/aw-sdk`, `@anolisa/aw-sdk-qoder`, `@anolisa/aw-sdk-pi`, `@anolisa/aw-sdk-deepseek-harness`, `@anolisa/aw-sdk-openclaw`,
 `anolisa-aw-sdk`, `anolisa-aw-sdk-claude`, and `anolisa-aw-sdk-qwenpaw`. The
 builder uses a Git archive, so local edits cannot change its inputs, and
 rejects any framework-private bridge code bundled inside the core packages. Node
 22+ and Python 3.11+ with pip, setuptools and wheel already installed are
 required; SDK builds are offline.
-The receipt uses schema `aw-sdk-candidate/v3` for the seven-package layout and
+The receipt uses schema `aw-sdk-candidate/v4` for the eight-package layout and
 records node, npm, Python, pip, setuptools and wheel versions. Historical
-v1 (two-package) and v2 (six-package) receipts use the verifier from their
+v1 (two-package), v2 (six-package) and v3 (seven-package) receipts use the verifier from their
 original candidate revisions. Use those interpreter and build-tool versions when
 verifying it; verification compares package filenames and payloads, and does not
 enforce tool-version equality.

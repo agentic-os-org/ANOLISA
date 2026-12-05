@@ -1,8 +1,9 @@
 //! Bridge AW tool lifecycle events through the public Tokenless Protocol v2 CLI.
 
 mod pretool;
+mod profile_cache;
+mod protocol;
 
-use aw_exec::{CommandSpec, Limits};
 pub mod view;
 use aw_provider::{Protocol, Reply, Request, MAX_MESSAGE_BYTES, VERSION};
 use serde::Deserialize;
@@ -10,7 +11,6 @@ use serde_json::{json, Value};
 use std::{
     io::{Read, Write},
     path::Path,
-    sync::atomic::AtomicBool,
     time::{Duration, Instant},
 };
 
@@ -18,14 +18,6 @@ use std::{
 #[serde(deny_unknown_fields)]
 struct Config {
     version: u8,
-}
-
-#[derive(Deserialize)]
-struct Compression {
-    protocol_version: u8,
-    operation: String,
-    attribution: Value,
-    result: Value,
 }
 
 /// Process one EOF-terminated AW request using a bounded CLI invocation.
@@ -118,79 +110,28 @@ fn dispatch(
     if before && !pretool::supported(&event["tool"]) {
         return Ok(neutral);
     }
-    if before && pretool::optimization(event, data_dir, cli) == "rtk" {
+    let optimization = pretool::optimization(event, data_dir, cli);
+    if before && optimization == "rtk" {
         return Ok(neutral);
     }
     let projection = &event["tool"]["result_projection"];
     if !before && projection["status"] != "success" {
         return Ok(neutral);
     }
-    let attribution = json!({"agent_id":event["agent"]["binding_id"], "session_id":event["session_id"], "tool_use_id":event["tool"]["call_id"]});
-    // Tokenless rejects null optional IDs; absence is distinct from a native ID.
-    let mut attribution = attribution;
-    attribution
-        .as_object_mut()
-        .ok_or("invalid_attribution")?
-        .retain(|_, value| !value.is_null());
-    let mut operation = json!({"result_kind":"tool", "tool_name":event["tool"]["name"],"content":projection["text"],"status":projection["status"],"content_origin":projection["content_origin"],"output_optimization":pretool::optimization(event, data_dir, cli), "capabilities":{"replace_output":true,"replace_with_text":true,"recovery":{"kind":"none"}}});
-    if let Some(command) = projection.get("command") {
-        operation["command"] = command.clone();
-    }
-    if before {
-        operation = json!({"tool_name":event["tool"]["name"],"arguments":event["tool"]["input"],"command_field":"command","capabilities":{"replace_arguments":rewrite,"block_and_suggest":!rewrite,"post_tool_replacement":"lossless_only"}});
-    }
-    let operation_name = if before { "pre_tool" } else { "post_tool" };
-    let input = serde_json::to_vec(&json!({"protocol_version":2,"operation":operation_name,"attribution":attribution,"input":operation})).map_err(|_| "invalid_compression_input")?;
     let milliseconds = value["budget_ms"].as_f64().ok_or("invalid_budget")?;
-    let remaining = Duration::try_from_secs_f64(milliseconds / 1000.0)
+    let budget = Duration::try_from_secs_f64(milliseconds / 1000.0)
         .map_err(|_| "invalid_budget")?
-        .min(timeout)
-        .checked_sub(started.elapsed())
-        .filter(|time| !time.is_zero())
-        .ok_or("deadline_exceeded")?;
-    let deadline = Instant::now() + remaining;
-    let mut environment: std::collections::BTreeMap<_, _> = std::env::vars_os().collect();
-    environment.insert("TOKENLESS_DATA_DIR".into(), data_dir.as_os_str().into());
-    let command = CommandSpec {
-        program: cli.into(),
-        args: vec!["compress".into()],
-        cwd: std::env::current_dir().map_err(|_| "cli_context_error")?,
-        environment,
-    };
-    let result = aw_exec::run(
-        &command,
-        &input,
-        Limits {
-            input_bytes: MAX_MESSAGE_BYTES,
-            stdout_bytes: MAX_MESSAGE_BYTES,
-            stderr_bytes: 65536,
-        },
-        deadline,
-        &AtomicBool::new(false),
-    )
-    .map_err(|error| match error {
-        aw_exec::Error::DeadlineExceeded => "deadline_exceeded",
-        aw_exec::Error::OutputLimit { .. } => "cli_output_limit",
-        _ => "cli_transport_error",
-    })?;
-    if !result.status.success() {
-        return Err("cli_failed");
-    }
-    let result: Compression =
-        serde_json::from_slice(&result.stdout).map_err(|_| "invalid_compression_result")?;
-    if result.protocol_version != 2
-        || result.operation != operation_name
-        || result.attribution != attribution
-    {
-        return Err("invalid_compression_result");
-    }
+        .min(timeout);
+    let deadline = started.checked_add(budget).ok_or("invalid_budget")?;
+    let session = protocol::Session::new(event, cli, data_dir, deadline)?;
     if before {
-        return pretool::reply(value, &result.result);
+        return session.pre_tool(value, rewrite, data_dir);
     }
-    let output = result.result["output"]
+    let result = session.post_tool(&event["tool"], optimization)?;
+    let output = result["output"]
         .as_str()
         .ok_or("invalid_compression_result")?;
-    match result.result["disposition"]
+    match result["disposition"]
         .as_str()
         .ok_or("invalid_compression_result")?
     {

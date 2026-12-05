@@ -78,6 +78,7 @@ pub(super) struct OscParser {
     pub(super) clean: Transcript,
     pub(super) display: Transcript,
     marker_token: Option<String>,
+    bash_readline_state: crate::input::BashReadlineState,
     pending: Vec<u8>,
     /// Leading pending bytes inherited from a discarded private candidate;
     /// tentative continuation bytes after this boundary remain terminal output.
@@ -139,6 +140,10 @@ pub(super) struct OscParser {
 }
 
 impl OscParser {
+    pub(crate) fn bash_readline_state(&self) -> crate::input::BashReadlineState {
+        self.bash_readline_state.clone()
+    }
+
     /// Shares the main-prompt gate with the raw input relay (#1721 D16).
     pub(crate) fn set_main_prompt_gate(&mut self, gate: crate::raw_input::MainPromptGate) {
         self.main_prompt_gate = gate;
@@ -338,6 +343,11 @@ impl OscParser {
         }
         if marker.event == "history_file" {
             return Ok(());
+        }
+        if compact_prompt_marker {
+            if let Some(available) = marker.legacy_readline_available {
+                self.bash_readline_state.set_legacy_available(available);
+            }
         }
 
         let environment_generation = self.observe_shell_environment(&marker);
@@ -642,7 +652,7 @@ impl OscParser {
             if bytes[idx] == b'\x08' {
                 self.clean.append(&run)?;
                 run.clear();
-                self.clean.pop_last_utf8_char()?;
+                self.push_clean_byte(bytes[idx])?;
             } else {
                 run.push(bytes[idx]);
             }
@@ -654,7 +664,11 @@ impl OscParser {
 
     fn push_clean_byte(&mut self, byte: u8) -> io::Result<()> {
         if byte == b'\x08' {
-            return self.clean.pop_last_utf8_char();
+            let lower_bound = self
+                .current
+                .as_ref()
+                .map_or(0, |command| command.output_start);
+            return self.clean.pop_last_utf8_char(lower_bound);
         }
         self.clean.append(&[byte])
     }

@@ -145,7 +145,10 @@ def main():
     ap.add_argument("-o", "--out", default=f"{L4}/reports/reproducibility.json")
     args = ap.parse_args()
 
-    repeats = [int(x) for x in args.repeats.split(",") if x.strip()]
+    try:
+        repeats = [int(index) for index in args.repeats.split(",")]
+    except ValueError:
+        ap.error("--repeats must be a comma-separated list of integer repeat indices")
     hosts_map = hosts(args.runs)
     # Arms actually on disk across the requested repeats, not a hardcoded a-d, so
     # a wider sweep is compared rather than silently trimmed.
@@ -201,7 +204,7 @@ def main():
         "session aggregate (known upstream turn-row loss)",
         "by_arm": per_arm,
     }
-    os.makedirs(os.path.dirname(args.out), exist_ok=True)
+    os.makedirs(os.path.dirname(args.out) or os.curdir, exist_ok=True)
     with open(args.out, "w") as fh:
         fh.write(json.dumps(doc, indent=2) + "\n")
     print(f"wrote {args.out}")

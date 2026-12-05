@@ -9,6 +9,18 @@
 
 ## [未发布]
 
+### 新增
+
+- 新增 `mysql-admin` Skill，支持 MySQL/MariaDB 实例管理：processlist 与
+  锁等待诊断、死锁分析、连接水位检查、遵循只读优先的慢查询与索引审计、
+  基于 binlog 位点的备份/恢复治理，以及复制与表空间健康检查。（#7980）
+- `redis-admin` 技能：面向运行中的 Redis/Valkey 实例的只读诊断、
+  内存与淘汰治理、持久化与 fork 健康检查、复制观察
+  （[#7984](https://github.com/agentic-os-org/ANOLISA/issues/7984)）。
+- 新增 `docker-admin` Skill，支持单机 Docker/Podman 容器运行时管理：
+  运行诊断、受控日志读取与排查、先列后删并保护 named volume 的磁盘清理，
+  以及幂等的 compose 生命周期操作。（#3529）
+
 ## [0.8.1] - 2026-11-26
 
 ### 修复

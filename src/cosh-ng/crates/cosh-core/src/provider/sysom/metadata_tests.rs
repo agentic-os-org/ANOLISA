@@ -2,7 +2,6 @@
 
 use super::ecs_metadata::TEST_ENDPOINT;
 use super::*;
-use std::path::PathBuf;
 use std::sync::Mutex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -12,10 +11,6 @@ const ROLE_PATH: &str = "/latest/meta-data/ram/security-credentials/AliyunECSIns
 const INSTANCE_PATH: &str = "/latest/meta-data/instance-id";
 const ZONE_PATH: &str = "/latest/meta-data/zone-id";
 const IMDS_TOKEN: &str = "synthetic-imds-secret";
-
-tokio::task_local! {
-    pub(super) static TEST_CACHE_PATH: PathBuf;
-}
 
 struct Reply {
     path: &'static str,

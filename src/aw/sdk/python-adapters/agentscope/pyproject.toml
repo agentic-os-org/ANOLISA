@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=68", "wheel>=0.42"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "anolisa-aw-sdk-agentscope"
+version = "0.2.3"
+description = "Single-use AgentScope tool approvals for anolisa-aw-sdk"
+requires-python = ">=3.11"
+license = {text = "Apache-2.0"}
+classifiers = ["Operating System :: POSIX :: Linux"]
+dependencies = ["anolisa-aw-sdk==0.2.3", "agentscope==2.0.6"]
+
+[tool.setuptools.packages.find]
+where = ["src"]

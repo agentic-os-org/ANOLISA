@@ -9,6 +9,7 @@ use asc_cli::{
         render_skill_sec, warn_multi_turn_incomplete,
     },
 };
+use asc_daemon_protocol::{DaemonResponse, RequestId, error_code};
 
 fn main() -> ExitCode {
     let cli = match Cli::parse_from(std::env::args_os()) {
@@ -131,6 +132,8 @@ fn exec_score(command: &asc_cli::SkillScoreCommand) -> ExitCode {
 
 fn run(cli: &Cli) -> Result<u8, RunError> {
     let socket = match cli.plan() {
+        #[cfg(target_os = "linux")]
+        Plan::Landlock(command) => return Ok(command.run()?),
         Plan::Sandbox(command) => {
             return Ok(command.run(cli.socket(), cli.timeout())?);
         }
@@ -213,7 +216,10 @@ fn run(cli: &Cli) -> Result<u8, RunError> {
             )
             .map_err(RunError::Events);
     }
-    let request = cli.request().map_err(RunError::Input)?;
+    let request = match cli.request() {
+        Err(InputError::CedarSchema(error)) => return render_schema_error(&error),
+        result => result?,
+    };
     let response =
         asc_daemon_client::call(socket, &request, cli.timeout()).map_err(RunError::Client)?;
     let result = if let Some(format) = cli.pii_format() {
@@ -261,6 +267,14 @@ fn render_policy_default(command: &asc_cli::DefaultPolicy) -> Result<u8, RunErro
         .render(&mut io::stdout().lock())
         .map_err(RunError::Output)?;
     Ok(0)
+}
+
+fn render_schema_error(error: &asc_policy_cedar::CedarError) -> Result<u8, RunError> {
+    // The CLI rejected this input before the daemon could assign a request ID.
+    let id = RequestId::new(format!("cli-{}", uuid::Uuid::new_v4()))
+        .expect("CLI request IDs have a non-empty prefix");
+    let response = DaemonResponse::error(id, error_code::INVALID_ARGUMENT, &error.to_string());
+    render_policy(&response, &mut io::stdout().lock(), &mut io::stderr()).map_err(RunError::Output)
 }
 
 /// Prints the observability record schema from this binary.

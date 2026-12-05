@@ -28,7 +28,7 @@ def validate_hooks(config: dict[str, Any]) -> None:
     for hook in config["hooks"]:
         if not isinstance(hook, dict):
             raise ValueError("AW Hook route must be an object")
-        if hook.get("event") not in {"input.submit", "tool.before", "tool.after", "turn.stop"}:
+        if hook.get("event") not in {"session.start", "input.submit", "tool.before", "tool.after", "turn.stop"}:
             raise ValueError("Unsupported AW native event")
         if not isinstance(hook.get("step"), str) or not hook["step"]:
             raise ValueError("AW step must be a nonempty string")
@@ -44,6 +44,28 @@ def validate_hooks(config: dict[str, Any]) -> None:
 
 class CallbackFailure(RuntimeError):
     """A fixed adapter failure code, separate from a native policy denial."""
+
+
+async def observe_session_start(started, session, hooks, scope):
+    observers = [hook for hook in hooks if hook["event"] == "session.start"]
+    if not observers:
+        return
+    if not isinstance(session, str) or not session.strip() or len(session.encode()) > 512:
+        raise CallbackFailure("invalid_session_id")
+    if session in started:
+        return
+    # Claim before awaiting a callback: concurrent Agents can share a session.
+    started.add(session)
+    payload = {"event": "session.start", "seam": "on_reply", "session_id": session}
+    for hook in observers:
+        try:
+            code, stdout, _ = await scope.invoke_native(hook, payload)
+            if code or stdout.strip():
+                raise CallbackFailure("invalid_session_start_response")
+        except (OSError, TimeoutError, ValueError, RuntimeError) as error:
+            logging.getLogger(__name__).error(
+                "AW session.start step %s failed: %s", hook["step"], type(error).__name__
+            )
 
 
 class AwToolMiddleware(MiddlewareBase):

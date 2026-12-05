@@ -123,13 +123,21 @@ impl ParsedSseEvent {
     }
 
     /// Move reduced JSON when its owning aggregation is consumed.
-    pub(crate) fn into_json_body(mut self) -> Option<serde_json::Value> {
+    #[cfg(test)]
+    pub(crate) fn into_json_body(self) -> Option<serde_json::Value> {
+        self.try_into_json_body().ok()
+    }
+
+    /// Move reduced JSON when its owning aggregation is consumed, returning
+    /// `Err(self)` when the event holds unparsed non-JSON bytes (such as a
+    /// truncated SSE payload) so callers can still inspect the raw bytes.
+    pub(crate) fn try_into_json_body(mut self) -> Result<serde_json::Value, Self> {
         if let Some(body) = self.parsed_body.take() {
-            Some(Rc::try_unwrap(body).map_or_else(|shared| shared.value.clone(), |body| body.value))
+            Ok(Rc::try_unwrap(body).map_or_else(|shared| shared.value.clone(), |body| body.value))
+        } else if let Ok(value) = serde_json::from_slice::<serde_json::Value>(self.data()) {
+            Ok(crate::parser::llm::unwrap_qoder_envelope(&value).unwrap_or(value))
         } else {
-            serde_json::from_slice(self.data())
-                .ok()
-                .map(|value| crate::parser::llm::unwrap_qoder_envelope(&value).unwrap_or(value))
+            Err(self)
         }
     }
 

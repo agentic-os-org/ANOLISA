@@ -14,6 +14,12 @@ strict output acceptance covered all 24 published matching SDK pairs from
 Other releases must retain the Agent/AgentSession and tool lifecycle interfaces.
 The native Pi CLI is outside this contract.
 
+The cooperative `pi-worker-approvals` profile verifies streamed and final Responses argument text
+against the model call and Pi's validated arguments. The existing built-in tool
+identity and native permission checks precede the shared Service approval wait.
+The execution Scope checks the call during polling and again before adopting
+a terminal launcher rewrite. See [single-use Bash approvals](../../../../../../docs/developer-guide/en/aw/agents/pi.md#single-use-bash-approvals).
+
 ## Factory and lifecycle
 
 `spec.agents.<target>.argv` is `[node, /absolute/application.mjs, ...arguments]`.
@@ -107,17 +113,25 @@ retry starts a new call through all before checks and native permissions.
 The original after callback runs first. AW observes its field-by-field replacement
 using Pi's nullish merge semantics, including image normalization, `isError`,
 and `structuredContent`. A content override without structured output drops
-the stale structured field; AW text replacement does the same.
+the stale structured field.
 Native callback exceptions keep the SDK's error behavior; strict output uses a
 generic error message to avoid exposing unchecked callback data.
 
 AW after supports `observe` and `replace_result`. Steps execute in configuration
 order against the same effective native result: observers and custom Hooks precede
 one final structured replacement step. Only that protected step can return
-`aw_replacement`. The bridge validates that only the single text slot changed and
-returns a content override while preserving the original callback's other fields.
-No additional model message is inserted. Media, multiple blocks and unsuccessful
-results are not compressed by Tokenless. Report-mode failures keep the original
+`aw_replacement`. For a successful result with one text block, if
+`structuredContent.output` equals the string in `content[0].text`, the adapter
+declares both JSON pointers in `result_projection.text_paths`. The bridge checks
+that the replacement writes the same string to both fields and preserves the
+rest of the scanned JSON. A single text block without a matching output keeps
+its text-only projection. A text-only replacement drops stale structured output.
+
+On successful replacement, the bridge installs the complete detached JSON result
+on Pi's final event before subscribers receive it, including under `report`.
+This preserves checked metadata even when the tool mutates its original result
+during the scan. Pi uses the existing tool result message. Tokenless skips media,
+multiple blocks and unsuccessful results. Report-mode failures keep the original
 SDK callback result; neither observation nor compression rolls back tool effects.
 
 Each preparation reads the current `sessionManager.getSessionId()`, not the
@@ -163,10 +177,11 @@ native final event contains the adopted result; AW does not replay partial chunk
 Targets without a strict after route retain native streaming and report-mode
 Tokenless behavior.
 
-Before invoking Providers, AW clones the effective result after native callback
-overrides. Strict adoption returns detached fields and restores the full checked
-snapshot on Pi's newly allocated final envelope before dispatch. This covers
-nullish fallbacks and extra execute-result fields that Pi otherwise retains.
+Before invoking Providers, AW takes a detached JSON snapshot of the effective
+result after native callback overrides. Even when a strict check approves the
+original text, AW restores the full checked JSON snapshot on Pi's newly
+allocated final envelope before dispatch. This covers nullish fallbacks and extra
+execute-result fields that Pi otherwise retains.
 References held by tools or callbacks cannot change the scanned result during
 Provider calls, cleanup or final delivery.
 

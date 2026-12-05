@@ -151,6 +151,36 @@ fn enforce_requires_correlated_snapshot_before_returning_allow() {
 }
 
 #[test]
+fn admitted_interactive_decision_preserves_the_requested_scope() {
+    let fixture = Fixture::new();
+    let mut document = workflow(&fixture, "enforce");
+    document["spec"]["events"]["tool.before"]["steps"][0]["effects"] =
+        json!(["observe", "block", "ask"]);
+    let mut caps = capabilities();
+    caps.events
+        .get_mut("tool.before")
+        .unwrap()
+        .push("ask".into());
+    let host = Host::prepare(
+        document.to_string().as_bytes(),
+        "target",
+        caps,
+        fixture.context(),
+        Instant::now() + TIMEOUT,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let Ok(StepOutput::Provider(result)) = invoke(&host, "ask", TIMEOUT).result else {
+        panic!("expected approval")
+    };
+    assert_eq!(
+        result.as_value()["effects"],
+        json!([{"type":"ask","reason_code":"approval_required",
+        "text":"Review tool","requested_permissions":{"paths":["/tmp"]}}])
+    );
+}
+
+#[test]
 fn enforce_maps_block_and_ask_and_fails_closed_on_uncertain_protection() {
     let fixture = Fixture::new();
     let host = fixture.prepare(&workflow(&fixture, "enforce"));

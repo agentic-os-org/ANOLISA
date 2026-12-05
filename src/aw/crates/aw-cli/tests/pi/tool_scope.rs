@@ -90,6 +90,37 @@ fn scoped_callbacks_preserve_names_skips_and_later_denials() {
 }
 
 #[test]
+fn paired_replacement_preserves_structured_metadata() {
+    let fixture = Fixture::new();
+    let mut document = scoped_setup(&fixture);
+    scope::step(
+        &fixture,
+        &mut document,
+        "tool.after",
+        "compress",
+        &["native:pi:test"],
+        "replace",
+    );
+    let service = Service::start(&fixture, &document);
+    let mut command = launch(&fixture);
+    command.env("PI_PAIRED", "1");
+    let report = fixture.successful(command);
+    let requests = scope::invocations(&fixture);
+    assert_eq!(requests.len(), 1);
+    let tool = &requests[0]["event"]["tool"];
+    assert_eq!(
+        tool["result_projection"]["text_paths"],
+        json!(["/content/0/text", "/structuredContent/output"])
+    );
+    let mut expected = report["expected"].clone();
+    assert_eq!(expected, tool["result"]);
+    expected["content"][0]["text"] = json!("compact");
+    expected["structuredContent"]["output"] = json!("compact");
+    assert_eq!(report["result"], expected);
+    service.released(&fixture);
+}
+
+#[test]
 fn skipped_final_replacement_preserves_native_envelope_and_failure() {
     for error in [false, true] {
         let fixture = Fixture::new();

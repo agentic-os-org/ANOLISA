@@ -31,7 +31,7 @@ asc-intent = { workspace = true }
 asc-skill-score = { workspace = true }
 tempfile = { workspace = true }
 dirs = { workspace = true }
-rustix = { workspace = true }
+rustix = { workspace = true, features = ["event"] }
 nix = { workspace = true }
 asc-observability = { workspace = true, features = ["runtime"] }
 tracing.workspace = true
@@ -48,6 +48,14 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 unicode-properties = { workspace = true }
+uuid = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+asc-landlock = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc = { workspace = true }
+seccompiler = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
@@ -63,7 +71,6 @@ asc-daemon-service = { workspace = true }
 asc-pap = { workspace = true }
 asc-policy-repository-sqlite = { workspace = true, features = ["test-support"] }
 asc-telemetry = { workspace = true }
-uuid = { workspace = true }
 
 [lints]
 workspace = true

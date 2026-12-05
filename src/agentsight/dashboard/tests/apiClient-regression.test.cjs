@@ -5,6 +5,7 @@ const {
   containmentTargetCandidates,
   createFileReadBinding,
   defaultContainmentTargetPid,
+  deleteAgentHealth,
   enforcementSupportsContainment,
   enforcementSupportsMode,
   enforcementViolationTotal,
@@ -15,7 +16,11 @@ const {
   fetchSecurityCase,
   fetchSecurityStatus,
   fetchStorageStatus,
+  fetchTrajectories,
+  resolveInterruption,
+  restartAgentHealth,
   reviewSecurityCase,
+  saveStorageLimit,
   semanticSearchSessions,
 } = require(process.env.AGENTSIGHT_API_CLIENT_BUILD);
 const {
@@ -240,6 +245,31 @@ test('fetchStorageStatus preserves schema 2 maintenance and partial inventory fi
   assert.equal(response.stores[1].maintenance.next_run_unix_ms, null);
 });
 
+test('fetchTrajectories forwards the selected activity window', async () => {
+  const requested = [];
+  global.fetch = async (url) => {
+    requested.push(String(url));
+    return new Response('[]', {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  };
+
+  await fetchTrajectories(1000, 1_000_000, 2_000_000);
+  await fetchTrajectories();
+
+  const ranged = new URL(requested[0]);
+  assert.equal(ranged.pathname, '/api/trajectories');
+  assert.equal(ranged.searchParams.get('limit'), '1000');
+  assert.equal(ranged.searchParams.get('start_ns'), '1000000');
+  assert.equal(ranged.searchParams.get('end_ns'), '2000000');
+
+  const unbounded = new URL(requested[1]);
+  assert.equal(unbounded.searchParams.get('limit'), '1000');
+  assert.equal(unbounded.searchParams.has('start_ns'), false);
+  assert.equal(unbounded.searchParams.has('end_ns'), false);
+});
+
 test('fetchInterruptionStats forwards the agent filter alongside the range', async () => {
   const requested = [];
   global.fetch = async (url) => {
@@ -426,6 +456,24 @@ test('reviewSecurityCase redirects unauthenticated requests to login', async () 
     /Authentication required/,
   );
   assert.equal(global.window.location.hash, '#/login');
+});
+
+test('authenticated dashboard mutators redirect unauthenticated 401 responses to login', async () => {
+  const cases = [
+    ['resolveInterruption', '#/health', () => resolveInterruption('intr-1')],
+    ['deleteAgentHealth', '#/health', () => deleteAgentHealth(1234)],
+    ['restartAgentHealth', '#/health', () => restartAgentHealth(1234)],
+    ['saveStorageLimit', '#/settings', () => saveStorageLimit(2048)],
+  ];
+  for (const [name, startHash, invoke] of cases) {
+    global.window = { location: { hash: startHash } };
+    global.fetch = async () => new Response(
+      JSON.stringify({ error: 'unauthorized', message: 'Authentication required' }),
+      { status: 401, statusText: 'Unauthorized' },
+    );
+    await assert.rejects(invoke, /Authentication required/, `${name} must reject with auth error on 401`);
+    assert.equal(global.window.location.hash, '#/login', `${name} must redirect to #/login on 401`);
+  }
 });
 
 test('enforcement capabilities fail closed while the backend is not ready', () => {
@@ -893,4 +941,60 @@ test('the enforcement page derives its evidence link through the shared helper',
   assert.match(riskPage, /firstCorrelatedCaseId\(violations, agentIdFilter\)/);
   // The inline derivation is what let the link drift from the visible rows.
   assert.doesNotMatch(riskPage, /filteredViolations\.find\(\(event\) => event\.case_id\)/);
+});
+
+// ── Timeseries bucket collision accumulation (#11019) ───────────────────────
+
+test('fillTokenBuckets accumulates token counts when multiple buckets map to the same slot', () => {
+  const startNs = 1_700_000_000_000_000_000;
+  const endNs = startNs + 10_000_000_000;
+  const input = [
+    {
+      bucket_start_ns: startNs + 100_000_000,
+      input_tokens: 100,
+      output_tokens: 20,
+      total_tokens: 120,
+    },
+    {
+      bucket_start_ns: startNs + 400_000_000,
+      input_tokens: 300,
+      output_tokens: 50,
+      total_tokens: 350,
+    },
+  ];
+
+  const filled = fillTokenBuckets(input, startNs, endNs, 5);
+
+  assert.equal(filled.length, 5);
+  assert.deepEqual(filled[0], {
+    bucket_start_ns: startNs,
+    input_tokens: 400,
+    output_tokens: 70,
+    total_tokens: 470,
+  });
+  // Caller input objects must not be mutated during accumulation.
+  assert.equal(input[0].total_tokens, 120);
+});
+
+test('fillModelBuckets accumulates per-model totals when multiple buckets map to the same slot', () => {
+  const startNs = 1_700_000_000_000_000_000;
+  const endNs = startNs + 10_000_000_000;
+
+  const filled = fillModelBuckets(
+    [
+      { bucket_start_ns: startNs + 100_000_000, model: 'qwen', total_tokens: 120 },
+      { bucket_start_ns: startNs + 400_000_000, model: 'qwen', total_tokens: 350 },
+    ],
+    startNs,
+    endNs,
+    5,
+    ['qwen'],
+  );
+
+  assert.equal(filled.length, 5);
+  assert.deepEqual(filled[0], {
+    bucket_start_ns: startNs,
+    model: 'qwen',
+    total_tokens: 470,
+  });
 });

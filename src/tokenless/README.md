@@ -386,6 +386,13 @@ still requires its separate authorized recovery capability. See the
 [CLI reference](../../docs/user-guide/en/tokenless/cli-reference.md#compress)
 for the request/response contract and an executable example.
 
+When an accepted `before_model` compression reuses an existing schema recovery
+payload, its statistics still record the emitted artifact and classify it as
+`retrievable`. Refreshing a payload does not make truncation lossless or transfer
+rollback ownership. Rejected candidates do not acquire emitted-artifact records;
+existing payloads remain available to earlier callers. Historical statistics are
+not rewritten by this correction.
+
 ### compress-schema
 
 Compress a single tool schema:
@@ -488,6 +495,15 @@ tokenless stats diff --session <session-id>
 tokenless stats diff --session <session-id> --tool-use-id <tool-use-id>
 tokenless stats diff 42 --json
 ```
+
+Summary gross savings cover the newest selected records (10,000 by default),
+excluding dry runs. If that window omits stored rows, retrieval costs and net
+savings are omitted because whole-history costs cannot be assigned to the
+window reliably. Text output explains the omission; JSON adds `summary_scope`
+with `records_selected`, `records_total` and `complete`, counted before dry-run
+exclusion. Complete windows retain retrieval and net totals. Counts, records
+and costs are read from one SQLite snapshot; no stored data is migrated.
+
 
 `stats summary --limit` must be a positive integer; `--limit 0` is rejected at
 parse time. `--compare` fails if either session has no records instead of
@@ -890,7 +906,7 @@ AgentScope middleware through `api.register_middleware` and a
 |---|---|---|---|
 | Schema compression | `on_model_call` | Compresses tool schemas and appends the retrieve tool | ✅ Active |
 | Command rewriting | `on_acting` | Rewrites `execute_shell_command` input via RTK after QwenPaw's approval step | ✅ Active |
-| Response + TOON compression | `on_acting` | Replaces text blocks of the tool result for QwenPaw's built-in tools; file readers and tools outside the built-in table pass through untouched | ✅ Active |
+| Response + TOON compression | `on_acting` | Replaces text blocks of tool results as `api_response` by default (including built-ins, MCP tools, skills, and custom plugins); explicit file-reading, media-viewing, and recall built-ins pass through untouched | ✅ Active |
 | Recovery | `tokenless_retrieve` tool | Restores omitted content from the hash in a visible recovery instruction | ✅ Active |
 
 ```bash

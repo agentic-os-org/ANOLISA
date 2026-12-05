@@ -3153,7 +3153,6 @@ fn record_agent_crash_interruptions(
                 is_oom,
             );
         }
-        crate::genai::logtail::export_interruption_events(std::slice::from_ref(&event));
     }
 
     // Mark all pending calls for this PID as interrupted
@@ -4103,12 +4102,24 @@ mod tests {
             &mailbox,
         );
 
-        let count_llm_records = |path: &std::path::Path| -> usize {
+        let own_response_ids = |path: &std::path::Path| -> Vec<String> {
+            const FIXTURE_IDS: [&str; 3] = [
+                "call-pre-drain",
+                "call-post-drain",
+                "call-reactivate-pre-drain",
+            ];
             std::fs::read_to_string(path)
                 .unwrap()
                 .lines()
-                .filter(|l| !l.is_empty() && !l.contains("gen_ai.interruption"))
-                .count()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .filter_map(|record| {
+                    record
+                        .get("gen_ai.response.id")?
+                        .as_str()
+                        .map(str::to_owned)
+                })
+                .filter(|id| FIXTURE_IDS.contains(&id.as_str()))
+                .collect()
         };
 
         // Event arriving before `register_pending_logtail` drains the mailbox must not be lost.
@@ -4116,9 +4127,10 @@ mod tests {
         for exporter in &exporters {
             exporter.export(std::slice::from_ref(&event));
         }
-        let pre_drain_lines = count_llm_records(&target);
+        let pre_drain_ids = own_response_ids(&target);
         assert_eq!(
-            pre_drain_lines, 1,
+            pre_drain_ids,
+            vec!["call-pre-drain".to_string()],
             "record exported before pending_logtail is drained must still be written by default exporter"
         );
 
@@ -4129,9 +4141,10 @@ mod tests {
         for exporter in &exporters {
             exporter.export(std::slice::from_ref(&event_post));
         }
-        let post_drain_lines = count_llm_records(&target);
+        let post_drain_ids = own_response_ids(&target);
         assert_eq!(
-            post_drain_lines, 2,
+            post_drain_ids,
+            vec!["call-pre-drain".to_string(), "call-post-drain".to_string()],
             "record exported after draining pending_logtail must be written once"
         );
 
@@ -4160,9 +4173,34 @@ mod tests {
         for exporter in &exporters {
             exporter.export(std::slice::from_ref(&event_reactivate_window));
         }
-        let reactivate_lines = count_llm_records(&target);
+
+        // Other test threads can discover this path through the process-global
+        // dynamic setting. Foreign records must not affect this fixture's counts.
+        let foreign: Vec<_> = (0..2)
+            .map(|index| {
+                crate::interruption::InterruptionEvent::new(
+                    crate::interruption::InterruptionType::AgentCrash,
+                    Some(format!("foreign-session-{index}")),
+                    None,
+                    Some(format!("foreign-conversation-{index}")),
+                    None,
+                    Some(42),
+                    Some("foreign-agent".to_string()),
+                    1_000_000,
+                    None,
+                )
+            })
+            .collect();
+        crate::genai::logtail::export_interruption_events(&foreign);
+
+        let reactivate_ids = own_response_ids(&target);
         assert_eq!(
-            reactivate_lines, 3,
+            reactivate_ids,
+            vec![
+                "call-pre-drain".to_string(),
+                "call-post-drain".to_string(),
+                "call-reactivate-pre-drain".to_string(),
+            ],
             "exporting after reactivation before mailbox drain must write once, not duplicate"
         );
 

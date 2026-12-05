@@ -51,7 +51,12 @@ and effect adoption require native acceptance evidence.
 selects the Adapter and step error policy from the immutable Scope. Adapter
 normalization and response adoption are shared with the existing CLI path.
 The result is `{code, stdout, stderr}` with byte arrays; code 2 preserves a native
-deny. Provider failures return `sdk_step_failed`, and must not become fallback.
+deny. For an attached Claude blocking pre-tool check, `sdk_provider_check_failed`
+identifies a completed, audited Provider fault. Other response errors return
+`sdk_step_failed`. Neither error permits native fallback.
+For Qoder SDK, an audited Provider fault in an observe-only `tool.after` step
+with `on_error: report` emits a diagnostic and continues to the next step. A
+failed result replacement still stops the current Query.
 The callback records native metadata through the existing Hook path, without
 claiming that the application adopted a returned effect.
 

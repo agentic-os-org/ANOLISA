@@ -4,8 +4,10 @@ import { mkdtemp, mkdir, readFile, writeFile, rm } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { Instance } from "../../../typescript/src/client.mjs";
+import { installSessionBridge } from "../../../../crates/aw-adapter/native/pi/bridge.mjs";
 import { runPiWorker } from "../src/index.mjs";
 import {
+  approvalRelease,
   piProfile,
   strictOutputRelease,
   workerBinding,
@@ -16,6 +18,91 @@ const binary = process.env.AW_TEST_BINARY;
 const fixture = JSON.parse(
   await readFile(new URL("../../../tests/fixtures/deployment.json", import.meta.url)),
 );
+
+test("a Pi session start reaches its admitted Scope without a tool", async () => {
+  const observed = [];
+  const scope = { async invoke(hook, payload) {
+    observed.push([hook.step, payload]);
+    return { code: 0, stdout: Buffer.alloc(0) };
+  } };
+  const hook = { event: "session.start", step: "record", on_error: "report", budget_ms: 1000 };
+  const session = {
+    agent: { subscribe: () => () => {} },
+    extensionRunner: { createContext: () => ({ cwd: "/work" }) },
+    sessionManager: { getSessionId: () => "pi-session" },
+  };
+  const bridge = installSessionBridge(session, "/work", scope, { hooks: [hook] });
+  try {
+    await bridge.sessionStart();
+    assert.equal(observed.length, 1);
+    const [[step, payload]] = observed;
+    assert.equal(step, "record");
+    assert.equal(payload.event, "session.start");
+    assert.equal(payload.session_id, "pi-session");
+    assert.ok(payload.session_epoch);
+  } finally {
+    bridge.dispose();
+  }
+});
+
+test("a worker adopts both text fields from the snapshot sent for masking", async (t) => {
+  const raw = "line with a private value";
+  const masked = "line with a [mask]";
+  const native = {
+    content: [{ type: "text", text: raw }],
+    structuredContent: { output: raw, lines: 1 },
+    details: { source: { format: "plain" } },
+    extra: { count: 1 },
+  };
+  const expected = structuredClone(native);
+  expected.content[0].text = masked;
+  expected.structuredContent.output = masked;
+  const scope = {
+    checkExecution() {}, async register() {}, async validate() {}, async finish() {},
+    invocations: new Map(), invocationLimit: 4,
+    async invoke(_hook, payload) {
+      // The tool can still write its own objects while the callback is in flight.
+      native.content[0].text = "later content";
+      native.structuredContent.output = "later output";
+      native.details.source.format = "changed during scan";
+      native.extra.count++;
+      native.newField = "added during scan";
+      await Promise.resolve();
+      const replacement = structuredClone(payload.tool_response);
+      replacement.content[0].text = masked;
+      replacement.structuredContent.output = masked;
+      return { code: 0, stdout: Buffer.from(JSON.stringify({ aw_replacement: replacement })) };
+    },
+  };
+  let observed;
+  const agent = { subscribe: () => () => {}, processEvents(event) { observed = event.result; } };
+  const bridge = installSessionBridge({
+    agent, sessionManager: { getSessionId: () => "session" },
+    extensionRunner: { createContext: () => ({ cwd: "/work" }) },
+  }, "/work", scope, {
+    replacement_step: "mask",
+    hooks: [{ event: "tool.after", step: "mask", on_error: "report", budget_ms: 1000 }],
+  });
+  t.after(() => bridge.dispose());
+  const block = { type: "toolCall", id: "call", name: "bash", arguments: {} };
+  const stream = bridge.model(async () => ({
+    result: async () => ({ content: [block], stopReason: "toolUse" }),
+  }));
+  const { content: [toolCall] } = await (await stream()).result();
+  const context = { toolCall, args: {}, result: native, isError: false };
+  await agent.beforeToolCall(context);
+  const result = await agent.afterToolCall(context);
+  assert.equal(result.content[0].text, masked);
+  assert.deepEqual(result.structuredContent, { output: masked, lines: 1 });
+  assert.deepEqual(result.details, expected.details);
+  // Pi's merge keeps extra execute fields and falls back on nullish overrides.
+  const delivered = { ...native, content: result.content, details: result.details ?? native.details };
+  await agent.processEvents({ type: "tool_execution_end", toolCallId: toolCall.id, result: delivered });
+  assert.deepEqual(observed, expected);
+  assert.equal(native.details.source.format, "changed during scan");
+  assert.equal(native.content[0].text, "later content");
+  assert.equal(native.structuredContent.output, "later output");
+});
 
 test("strict output follows the release range shared with managed launch", () => {
   for (const [version, coreVersion, admitted] of [
@@ -36,6 +123,11 @@ test("strict output follows the release range shared with managed launch", () =>
 });
 
 test("worker capabilities follow the seams the loaded worker provides", () => {
+  for (const version of ["0.84.2", "1.3.0", "1.5.2"]) {
+    assert(approvalRelease({ version, coreVersion: version }));
+    assert(!approvalRelease({ version, coreVersion: "1.5.1" }));
+  }
+  assert(!approvalRelease({ version: "1.4.0", coreVersion: "1.4.0" }));
   const runWorker = { runWorker() {} };
   const strict = workerBinding({ worker: runWorker, inputEnabled: true, strictOutput: true });
   assert.deepEqual(

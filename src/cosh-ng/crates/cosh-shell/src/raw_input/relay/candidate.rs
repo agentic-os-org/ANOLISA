@@ -193,6 +193,7 @@ pub(super) fn relay_candidate_line(
                         && relay.input_classifier.assistance_enabled()
                         && relay.slash_route_enabled
                         && relay.main_prompt_gate.is_at_prompt()
+                        && relay.input_classifier.bash_readline_available()
                         && relay.input_classifier.is_exact_slash_control_command(
                             line.split_whitespace().next().unwrap_or_default(),
                         )

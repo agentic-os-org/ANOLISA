@@ -1,5 +1,6 @@
 """Record normalized events, deny requested calls, or exercise structured text replacement."""
 import json
+import shlex
 import sys
 import time
 from pathlib import Path
@@ -13,6 +14,13 @@ if structured and request["method"] == "describe":
         {"name": "check", "events": ["tool.before"], "effects": ["observe", "block"]},
         {"name": "record", "events": ["tool.after"], "effects": ["observe", "replace_result"]},
     ]
+    if mode == "approval":
+        reply["operations"] = [
+            {"name": "record", "events": ["tool.after"], "effects": ["observe"]},
+            {"name": "observe", "events": ["tool.before"], "effects": ["observe"]},
+            {"name": "confirm", "events": ["tool.before"], "effects": ["ask"]},
+            {"name": "wrap", "events": ["tool.before"], "effects": ["replace_input"]},
+        ]
     print(json.dumps(reply))
     raise SystemExit(0)
 if structured and request["method"] == "validate_config":
@@ -45,7 +53,17 @@ if mode == "native-empty":
 if structured:
     reply["input_digest"] = request["input_digest"]
     reply["effects"] = []
-    if event["name"] == "tool.before" and event["tool"]["input"]["deny"]:
+    if mode == "approval":
+        if request["operation"] == "observe" and Path(event["tool"]["cwd"]).name == "observer-failure":
+            reply = {"api_version": request["api_version"], "request_id": request["request_id"],
+                     "status": "error", "error_code": "observer_unavailable"}
+        elif request["operation"] == "confirm":
+            reply["effects"] = [{"type": "ask", "reason_code": "review_bash", "text": "Review Bash command"}]
+        elif request["operation"] == "wrap":
+            original = event["tool"]["input"]
+            reply["effects"] = [{"type": "replace_input", "input": {
+                **original, "command": shlex.join([str(root / "launcher"), original["command"]])}}]
+    elif event["name"] == "tool.before" and event["tool"]["input"]["deny"]:
         reply["effects"] = [{"type": "block", "reason_code": "fixture_denial", "text": "Tokenless: retry the suggested command"}]
     elif event["name"] == "tool.after" and "result_projection" in event["tool"]:
         if mode == "replace" and event["tool"]["result_projection"]["status"] == "success":

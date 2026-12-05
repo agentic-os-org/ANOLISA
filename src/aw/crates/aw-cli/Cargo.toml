@@ -1,6 +1,6 @@
 [package]
 name = "aw-cli"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2021"
 license = "Apache-2.0"
 description = "Unified AW command-line entrypoint"
@@ -29,5 +29,6 @@ serde_json = { workspace = true }
 sha2 = { workspace = true }
 
 [dev-dependencies]
+aw-contracts = { workspace = true, features = ["profile-fixtures"] }
 reqwest = { workspace = true }
 serde_yaml_ng = { workspace = true }

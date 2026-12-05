@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -20,6 +20,12 @@ pub struct OpenAICompatProvider {
     explicit_cache: bool,
     #[cfg(test)]
     test_timeouts: Option<(Duration, Duration)>,
+    /// HTTP client built once per provider and reused across `generate` calls.
+    ///
+    /// Caches the build result because the builder is fallible while the
+    /// public constructors are not: a build failure surfaces from `generate`
+    /// instead of poisoning construction, and pooling survives across turns.
+    client: OnceLock<Result<reqwest::Client, String>>,
 }
 
 /// Request fields `build_request_body` constructs below. `extra_params` may
@@ -27,16 +33,31 @@ pub struct OpenAICompatProvider {
 /// can name the list instead of restating it.
 const OWNED_REQUEST_FIELDS: [&str; 5] = ["model", "messages", "stream", "stream_options", "tools"];
 
-/// Bounds declared in docs/user-guide/*/cosh-ng/core/providers.md. The read
-/// bound is per read and resets on success, so a healthy stream has no
-/// total-duration deadline; a silent peer must be bounded here rather than
-/// by TCP keepalive coincidence.
+/// Connect deadline for OpenAI-compatible endpoints.
+///
+/// Bounds connection setup so an unreachable endpoint surfaces as a prompt
+/// error instead of stalling on the protocol stack's own timeout.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Inactivity deadline for the streaming response.
+///
+/// A *total* request timeout is the wrong instrument: the response is a
+/// Server-Sent Events stream whose length belongs to the model, so a deadline
+/// would truncate healthy long completions. A read timeout applies per read
+/// and resets after each successful one, so it bounds a server that accepts
+/// the connection and then goes silent while leaving a steadily streaming
+/// response untouched.
+///
+/// Deliberately generous: the largest legitimate gap is time-to-first-token
+/// while the model is queued; the goal is to turn an unbounded hang into a
+/// bounded failure rather than to police latency.
 const READ_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Both bounds are parameters so a test can assert the stalled-stream
+/// Build the shared HTTP client with both deadlines bound.
+///
+/// Both bounds are parameters so a test can assert the stalled-connection
 /// behaviour without waiting the production read timeout.
-fn build_streaming_client(
+fn build_client(
     connect_timeout: Duration,
     read_timeout: Duration,
 ) -> Result<reqwest::Client, String> {
@@ -44,7 +65,7 @@ fn build_streaming_client(
         .connect_timeout(connect_timeout)
         .read_timeout(read_timeout)
         .build()
-        .map_err(|e| format!("failed to build HTTP client: {e}"))
+        .map_err(|err| format!("failed to build HTTP client: {err}"))
 }
 
 impl OpenAICompatProvider {
@@ -62,7 +83,15 @@ impl OpenAICompatProvider {
             explicit_cache,
             #[cfg(test)]
             test_timeouts: None,
+            client: OnceLock::new(),
         }
+    }
+
+    pub fn new_generic(base_url: &str, api_key: &str) -> Self {
+        // explicit_cache is false here because GenericProfile already returns
+        // false from supports_cache_control(); the config flag is meaningless
+        // for generic endpoints but kept for API symmetry.
+        Self::new(base_url, api_key, Box::new(profile::GenericProfile), false)
     }
 
     #[cfg(test)]
@@ -74,6 +103,10 @@ impl OpenAICompatProvider {
         read_timeout: Duration,
     ) -> Self {
         let mut provider = Self::new(base_url, api_key, profile, false);
+        provider
+            .client
+            .set(build_client(connect_timeout, read_timeout))
+            .expect("fresh provider has no client yet");
         provider.test_timeouts = Some((connect_timeout, read_timeout));
         provider
     }
@@ -86,11 +119,13 @@ impl OpenAICompatProvider {
         (CONNECT_TIMEOUT, READ_TIMEOUT)
     }
 
-    pub fn new_generic(base_url: &str, api_key: &str) -> Self {
-        // explicit_cache is false here because GenericProfile already returns
-        // false from supports_cache_control(); the config flag is meaningless
-        // for generic endpoints but kept for API symmetry.
-        Self::new(base_url, api_key, Box::new(profile::GenericProfile), false)
+    /// The provider's shared HTTP client, built on first use.
+    fn http_client(&self) -> Result<&reqwest::Client, String> {
+        let (connect_timeout, read_timeout) = self.timeout_bounds();
+        self.client
+            .get_or_init(|| build_client(connect_timeout, read_timeout))
+            .as_ref()
+            .map_err(|err| err.clone())
     }
 
     fn cache_control_enabled(&self) -> bool {
@@ -233,8 +268,8 @@ impl ContentGenerator for OpenAICompatProvider {
         let body = self.build_request_body(messages, tools, config)?;
         let url = format!("{}/chat/completions", self.base_url);
 
-        let (connect_timeout, read_timeout) = self.timeout_bounds();
-        let client = build_streaming_client(connect_timeout, read_timeout)?;
+        let read_timeout = self.timeout_bounds().1;
+        let client = self.http_client()?;
         let auth_value = self.profile.auth_header_value(&self.api_key);
         let mut request = client
             .post(&url)
@@ -1106,6 +1141,7 @@ fn parse_sse_chunk_with_state(
 }
 
 #[cfg(test)]
+library_tests! {
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
@@ -2987,4 +3023,5 @@ mod tests {
             "GBK error body must be decoded using the declared charset: {err}"
         );
     }
+}
 }

@@ -66,11 +66,14 @@ the static Tool method. Historical angle-bracket markers remain readable, but ne
 optional `If needed` instructions.
 
 `PreToolCapabilities.post_tool_replacement` (`PostToolReplacementCapability`) defaults to
-`FULL_RETRIEVABLE` and `PostToolRequest` optional error metadata (`exit_code`, `stderr`,
+`FULL_RETRIEVABLE` and `PostToolRequest` optional v2 fields (`exit_code`, `stderr`,
 `original_command`, `cwd`) default to `None` (omitted on the wire when default). Passing
-`exit_code` on `ToolResultStatus.ERROR` opts into Level E1/E2 error-log compression; upgrade
-Core before or together with callers that populate non-default v2 fields, as Core rejects
-unknown request fields. `TokenlessConfig.rtk_rollout` (`RtkRolloutConfig` / `DomainRolloutMode`)
+`exit_code` on `ToolResultStatus.ERROR` opts into Level E1/E2 error-log compression, and
+`original_command` is checked alongside `command` against `exclude_commands`; `stderr` and
+`cwd` are currently reserved fields accepted by Core for wire compatibility and not yet
+consumed (leave them `None` to avoid serializing no-op fields). Upgrade Core before or
+together with callers that populate non-default v2 fields, as Core rejects unknown request
+fields. `TokenlessConfig.rtk_rollout` (`RtkRolloutConfig` / `DomainRolloutMode`)
 and `TokenlessConfig.exclude_commands` inherit `~/.tokenless/config.json` and
 `TOKENLESS_RTK_ROLLOUT` / `TOKENLESS_EXCLUDE_COMMANDS` defaults, applying explicit overrides
 consistently across `pre_tool` and in-process `post_tool`.
@@ -83,3 +86,13 @@ opening the client follows CLI initialization and may create or migrate `stats.d
 directory must be writable. `limit=None` for summary or comparison reads at most the newest 10,000
 records. Session and tool-use diffs also read at most the newest 10,000 matching records;
 comparisons should pass a dry-run session before an active Tokenless session.
+
+
+`TokenlessStats.summary()` exposes the same reporting boundary through
+`summary.summary_scope` (`StatsSummaryScope`). Its `records_selected` and
+`records_total` counts include dry-run rows; `complete` indicates whether the
+window covers every stored row. When incomplete, the optional retrieval/net
+fields in `summary.attribution` are `None`, while gross savings still cover
+only selected active records. Retrieval-query failures also remain best-effort
+and omit those optional fields. An older native backend may omit scope metadata,
+in which case `summary_scope` is `None`.

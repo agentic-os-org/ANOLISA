@@ -3,7 +3,7 @@
 # Supports both SRPM method (Alinux4 official) and Upstream method (kernel.org)
 # Usage: ./build-kernel.sh [srpm|upstream] [options]
 
-set -e
+set -eo pipefail
 
 GREEN='\033[0;32m'
 RED='\033[0;31m'
@@ -92,15 +92,21 @@ install_deps() {
 # Get latest stable kernel version from kernel.org
 get_latest_kernel() {
     local version
-    version=$(curl -sL https://kernel.org/ 2>/dev/null | grep -o 'linux-[0-9.]*\.tar\.xz' | head -1 | sed 's/linux-//;s/\.tar\.xz//')
-    
+    version=$(
+        curl -sL https://kernel.org/ 2>/dev/null \
+            | grep -o 'linux-[0-9.]*\.tar\.xz' \
+            | head -1 \
+            | sed 's/linux-//;s/\.tar\.xz//' \
+            || true
+    )
+
     if [ -z "$version" ]; then
         version="6.12.9"  # Fallback version
-        warn "Could not fetch latest version, using fallback: $version"
+        warn "Could not fetch latest version, using fallback: $version" >&2
     else
-        success "Latest stable kernel: $version"
+        success "Latest stable kernel: $version" >&2
     fi
-    
+
     echo "$version"
 }
 
@@ -140,13 +146,16 @@ build_srpm() {
     info "Starting kernel compilation (this may take 1-3 hours)..."
     info "Build log: $LOG_FILE"
     
-    rpmbuild -bc kernel.spec \
-        --define "_topdir $OUTPUT_DIR" \
-        --define "with_debug 0" \
-        --define "with_doc 0" \
-        --define "with_headers 1" \
-        --define "with_perf 1" \
-        2>&1 | tee -a "$LOG_FILE" &
+    (
+        set -o pipefail
+        rpmbuild -bc kernel.spec \
+            --define "_topdir $OUTPUT_DIR" \
+            --define "with_debug 0" \
+            --define "with_doc 0" \
+            --define "with_headers 1" \
+            --define "with_perf 1" \
+            2>&1 | tee -a "$LOG_FILE"
+    ) &
     
     local build_pid=$!
     info "Build started in background (PID: $build_pid)"
@@ -244,7 +253,10 @@ build_upstream() {
     info "Starting kernel compilation (estimated: 30-60 minutes)..."
     info "Build log: $LOG_FILE"
     
-    make -j"$PARALLEL_JOBS" "$IMAGE_TARGET" 2>&1 | tee -a "$LOG_FILE" &
+    (
+        set -o pipefail
+        make -j"$PARALLEL_JOBS" "$IMAGE_TARGET" 2>&1 | tee -a "$LOG_FILE"
+    ) &
     local build_pid=$!
     info "Build started in background (PID: $build_pid)"
     info "Monitor progress: tail -f $LOG_FILE"
@@ -277,7 +289,13 @@ install_kernel() {
         success "SRPM kernel installed"
         
     elif [ "$method" = "upstream" ]; then
-        local kernel_ver="${KERNEL_VERSION:-$(get_latest_kernel)}"
+        local requested_ver="${2:-latest}"
+        local kernel_ver
+        if [ "$requested_ver" = "latest" ] || [ -z "$requested_ver" ]; then
+            kernel_ver=$(get_latest_kernel)
+        else
+            kernel_ver="$requested_ver"
+        fi
         local src_dir="$WORK_DIR/linux-$kernel_ver"
         
         cd "$src_dir"
@@ -372,7 +390,7 @@ main() {
             build_upstream
             ;;
         install)
-            install_kernel "${2:-upstream}"
+            install_kernel "${2:-upstream}" "${3:-latest}"
             ;;
         status)
             show_status
@@ -389,4 +407,6 @@ main() {
     esac
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi

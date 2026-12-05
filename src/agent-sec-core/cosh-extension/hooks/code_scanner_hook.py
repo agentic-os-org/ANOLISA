@@ -64,8 +64,16 @@ def _format_cosh(scan_result: dict) -> str:
     if verdict == "pass":
         return json.dumps({"decision": "allow"})
 
-    descs = [f"- {f['desc_zh']}" for f in findings]
-    msg = f"[code-scanner] Detected {len(findings)} issue(s):\n" + "\n".join(descs)
+    # Malformed CLI output (findings not a list, or an element that is not an
+    # object) must not crash the hook: treat it as empty and keep the verdict
+    # mapping below. Mirror the codex _block desc fallback chain.
+    items = findings if isinstance(findings, list) else []
+    descs = [
+        f"- {f.get('desc_zh', f.get('desc_en', ''))}"
+        for f in items
+        if isinstance(f, dict)
+    ]
+    msg = f"[code-scanner] Detected {len(descs)} issue(s):\n" + "\n".join(descs)
 
     if verdict in {"warn", "deny"} and _MODE == "ask":
         return json.dumps({"decision": "ask", "systemMessage": msg}, ensure_ascii=False)

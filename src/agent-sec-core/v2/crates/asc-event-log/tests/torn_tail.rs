@@ -183,18 +183,22 @@ fn rotation_without_backups_keeps_only_the_new_record() {
     );
 }
 
+/// A symlinked log path is refused rather than followed.
+///
+/// `#7038` withdrew the former same-inode symlink compatibility: following the
+/// link would let whoever can place it next to the log redirect the append and
+/// the mode tightening onto an arbitrary target. The seeded tail must survive
+/// untouched because the refusal happens before any write.
 #[test]
-fn existing_symlink_log_retains_its_append_behavior() {
+fn a_symlinked_log_path_is_refused_and_the_target_keeps_its_tail() {
     let dir = TempDir::new().expect("temp dir");
     let target = dir.path().join("target.jsonl");
     let path = dir.path().join("events.jsonl");
     fs::write(&target, b"{\"broken\":").expect("seed target");
     std::os::unix::fs::symlink(&target, &path).expect("symlink log");
-    JsonlEventWriter::new(&path)
+    let err = JsonlEventWriter::new(&path)
         .write_or_raise(&json!({"new": 1}))
-        .expect("append through same-inode symlink");
-    assert_eq!(
-        fs::read(target).expect("read target"),
-        b"{\"broken\":\n{\"new\":1}\n"
-    );
+        .expect_err("a symlinked log path must be refused");
+    assert!(err.to_string().contains("is a symlink"), "{err}");
+    assert_eq!(fs::read(target).expect("read target"), b"{\"broken\":");
 }

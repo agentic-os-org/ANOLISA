@@ -147,3 +147,40 @@ fn qoder_sdk_references_preserve_original_tool_identity() {
         }
     }
 }
+
+#[test]
+fn codex_observations_require_the_original_native_tool_callback() {
+    let context = NativeContext {
+        target: "codex".into(),
+        instance_id: "owned".into(),
+        cwd: "/work".into(),
+    };
+    for (name, source) in [("tool.before", "PreToolUse"), ("tool.after", "PostToolUse")] {
+        let mut native = json!({"cwd":"/work","session_id":"thread","turn_id":"turn",
+            "tool_use_id":"call","tool_name":"Bash","tool_input":{"command":"pwd"},
+            "hook_event_name":source});
+        if name == "tool.after" {
+            native["tool_response"] = json!({"text":"/work"});
+        }
+        let adapter = select("codex").unwrap();
+        let event = adapter.normalize(&context, name, &native).unwrap();
+        let status = |event: &Value| {
+            let bytes = serde_json::to_vec(&event["native"]).unwrap();
+            association("codex", event, Some(&bytes), |bytes| {
+                serde_json::from_slice(bytes).ok()
+            })["status"]
+                .clone()
+        };
+        assert_eq!(status(&event), "verified");
+        for pointer in ["/session_id", "/tool/call_id", "/tool/input"] {
+            let mut changed = event.clone();
+            *changed.pointer_mut(pointer).unwrap() = json!("other");
+            assert_eq!(status(&changed), "unverified");
+        }
+        for source in ["ResponsesToolCall", "RequestApproval"] {
+            let mut changed = event.clone();
+            changed["native"]["hook_event_name"] = json!(source);
+            assert_eq!(status(&changed), "unverified");
+        }
+    }
+}

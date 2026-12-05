@@ -25,11 +25,18 @@ pub(super) fn descriptor(path: &Path) -> Result<Value> {
 }
 
 fn private_json(path: &Path) -> Result<Value> {
-    let file = OpenOptions::new()
+    let file = open_record(path)?;
+    read_record(&file, &file.metadata()?)
+}
+
+fn open_record(path: &Path) -> std::io::Result<File> {
+    OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
-    let metadata = file.metadata()?;
+        .open(path)
+}
+
+fn read_record(file: &File, metadata: &fs::Metadata) -> Result<Value> {
     if !metadata.is_file()
         || metadata.uid() != unsafe { libc::geteuid() }
         || metadata.mode() & 0o7777 != 0o600
@@ -167,9 +174,32 @@ fn invoke(args: &Arguments) -> Result<Exit> {
         }
         return result;
     }
-    let locator_inode = fs::symlink_metadata(&locator)?;
-    let record = private_json(&locator)?;
-    if record["process"] != process || record["session_id"] != session {
+    let locator_file = match open_record(&locator) {
+        // Print mode can close another native session after releasing the bound one.
+        Err(error) if event == "SessionEnd" && error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Exit::Code(0));
+        }
+        result => result?,
+    };
+    let locator_inode = locator_file.metadata()?;
+    if event == "SessionEnd" && locator_inode.nlink() == 0 {
+        return Ok(Exit::Code(0));
+    }
+    let record = read_record(&locator_file, &locator_inode)?;
+    if record["process"] != process {
+        return Err("stale Qoder startup owner".into());
+    }
+    if event == "SessionEnd" {
+        if record["session_id"] != session {
+            return Ok(Exit::Code(0));
+        }
+        // Hold the matching locator through observation, binding release and unlink.
+        match locator_file.try_lock() {
+            Ok(()) if locator_file.metadata()?.nlink() != 0 => {}
+            Ok(()) | Err(fs::TryLockError::WouldBlock) => return Ok(Exit::Code(0)),
+            Err(fs::TryLockError::Error(error)) => return Err(error.into()),
+        }
+    } else if record["session_id"] != session {
         return Err("stale Qoder startup owner".into());
     }
     let binding_path = record["binding"]
@@ -209,10 +239,16 @@ fn invoke(args: &Arguments) -> Result<Exit> {
             )?)
         }
         "SessionEnd" => {
-            let lifecycle = super::bridge::invoke_bound(binding, bytes);
+            let exit = match super::bridge::invoke_bound(binding, bytes) {
+                Ok(exit) => exit,
+                Err(error) => {
+                    eprintln!("AW session closeout failed: {error}");
+                    Exit::Code(0)
+                }
+            };
             release(binding_path)?;
             remove_exact(&locator, &locator_inode)?;
-            lifecycle
+            Ok(exit)
         }
         _ => super::bridge::invoke_bound(binding, bytes),
     }

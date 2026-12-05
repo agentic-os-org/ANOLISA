@@ -388,6 +388,7 @@ pub(super) fn maybe_start_pending_auto<W: Write>(
         CompactionKind::Auto {
             generation: request.generation,
             projection_revision: request.projection_revision,
+            allow_ecs_auto_compaction: state.auth.ecs_trial.auto_use_allowed,
         },
     ) {
         Ok(active) => {

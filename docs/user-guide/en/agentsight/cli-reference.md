@@ -780,11 +780,16 @@ unchanged.
 
 ## Export batch ATIF locally
 
-From `src/agentsight` in a source checkout:
+From `src/agentsight` in a source checkout, try the synthetic example before using
+your own session. The recorded `lookup_tile` call is sample data, not a tool you need to install:
 
 ```bash
-python3 scripts/batch-analyze.py --file session.jsonl --export-atif ./atif-export --min-steps 1
+python3 scripts/batch-analyze.py --file examples/batch-export/session.jsonl --export-atif ./atif-export --min-steps 1
 ```
+
+Open the `_atif_file` path printed on stdout. In its `steps`, the tool call and
+its `blue` result belong together, followed by the final assistant reply. Replace
+the example path with your own JSONL file to inspect another conversation.
 
 `--export-atif DIRECTORY` writes the converted document without launching an analyzer
 or making model requests. It is mutually exclusive with `--dim`, and rejects `--binary`.

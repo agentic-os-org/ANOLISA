@@ -1,6 +1,6 @@
 """Optional native App integration; import only in applications using QwenPaw."""
 
-__all__ = ["AfterOnlyPlugin", "QwenPawPlugin", "prepare_runtime"]
+__all__ = ["AfterOnlyPlugin", "QwenPawApprovalPlugin", "QwenPawPlugin", "prepare_runtime"]
 
 
 def prepare_runtime() -> bool:
@@ -16,14 +16,18 @@ def prepare_runtime() -> bool:
 
 
 def __getattr__(name: str):
+    if name == "QwenPawApprovalPlugin":
+        from ._approvals import QwenPawApprovalPlugin
+
+        return QwenPawApprovalPlugin
     if name in ("AfterOnlyPlugin", "QwenPawPlugin"):
         prepare_runtime()
     if name == "AfterOnlyPlugin":
-        from aw_sdk_qwenpaw._native.after_only import AfterOnlyPlugin
+        from aw_sdk_qwenpaw._after import AfterOnlyPlugin
 
         return AfterOnlyPlugin
     if name == "QwenPawPlugin":
-        from aw_sdk_qwenpaw._native.sdk import QwenPawPlugin
+        from aw_sdk_qwenpaw._sdk import QwenPawPlugin
 
         return QwenPawPlugin
     raise AttributeError(name)

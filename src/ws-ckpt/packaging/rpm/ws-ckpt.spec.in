@@ -283,6 +283,22 @@ if [ -f "$state_dir/state" ]; then
 fi
 
 %changelog
+* Thu Dec 03 2026 Yuanhong Peng <yummypeng@linux.alibaba.com> - 0.7.5-1
+- fix(ckpt): guard auto-cleanup sleep overflow
+- fix(ckpt): include subpath bind-mount aliases
+- fix(ckpt): fail on unexpected rollback preview replies
+- fix(ckpt): report recover manifest failure
+- fix(ckpt): fail closed if loop reconcile unmounts
+- fix(ckpt): keep workspace images sparse
+- fix(ckpt): drain snapshot diff diagnostics
+- fix(ckpt): stage recovery before publishing
+- fix(ckpt): preserve config on failed writes
+- fix(ckpt): persist index before updating head
+- fix(ckpt): use effective mounts for device points
+- fix(ckpt): stop daemon when listener fails
+- fix(ckpt): prune stale recovered_orphans entries
+- fix(ckpt): require a confirmed global reload
+
 * Thu Nov 26 2026 Yuanhong Peng <yummypeng@linux.alibaba.com> - 0.7.4-1
 - fix(ckpt): pass through identity rejection codes
 - fix(ckpt): defer legacy index removal

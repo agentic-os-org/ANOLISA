@@ -21,6 +21,7 @@ from typing import Any
 
 import pytest
 
+from tests.v2.automatic import file_rule, wait_scope, withdraw
 from tests.v2.e2e.conftest import DaemonHandle
 
 _V2 = Path(__file__).resolve().parents[3] / "v2"
@@ -61,7 +62,11 @@ def agentsight_mock() -> Iterator[Queue]:
             requests.put(("GET", self.path, None))
             if self._authorized():
                 if self.path == "/api/enforcement/health":
-                    self._reply(200, _fixture(_WIRE_FIXTURES / "health.response.json"))
+                    health = _fixture(_WIRE_FIXTURES / "health.response.json")
+                    health["capabilities"].update(
+                        static_mount_topology=True, file_read_protection=True
+                    )
+                    self._reply(200, health)
                 else:
                     self._reply(404)
 
@@ -131,73 +136,29 @@ def test_discovered_binding_delivers_saved_revision_and_cleans_up(
     data = tmp_path / "policy-data"
     monkeypatch.setenv("AGENT_SEC_DATA_DIR", str(data))
     daemon: DaemonHandle = start_daemon()
-    template = _fixture(
-        _V2 / "crates/asc-policy-types/tests/fixtures/prepared-binding.json"
-    )["policy"]["template"]
-    template_file = tmp_path / "template.json"
-    template_file.write_text(json.dumps(template))
+    template_file = tmp_path / "policy.cedar"
+    template_file.write_text(file_rule("/old-policy"))
     original = daemon.request(
-        "policy",
-        "create",
-        "--name",
-        "delivery-v1",
-        "--language",
-        "json",
-        "--file",
-        str(template_file),
+        "policy", "create", "--name", "delivery", "--file", str(template_file)
     )
     policy_id = original["policyId"]
-    assert original == {
-        "policyId": policy_id,
-        "policyName": "delivery-v1",
-        "revision": 1,
-        "template": template,
-    }
-    executable = tmp_path / "policy-target"
-    shutil.copy2("/bin/sleep", executable)
-    scope = daemon.request(
-        "scope",
-        "create",
-        "--executable",
-        str(executable),
-        "--policy-id",
-        policy_id,
-        "--policy-revision",
-        "1",
-    )
-    assert scope["policySnapshots"] == [original]
+    scope = wait_scope(daemon.request, original)
     assert daemon.request("binding", "list")["total"] == 0
-
-    # Update before a process matches, so discovery must use the saved revision.
-    template_file.write_text(
-        json.dumps(
-            {
-                "specVersion": "0.1",
-                "rules": [
-                    {
-                        "effect": "block",
-                        "category": "file",
-                        "action": "write",
-                        "target": {"type": "file", "path": "/new-policy"},
-                        "where": {"operation": {"eq": "delete"}},
-                    }
-                ],
-            }
-        )
-    )
+    template_file.write_text(file_rule("/new-policy"))
     updated = daemon.request(
         "policy",
         "update",
         "--policy-id",
         policy_id,
         "--name",
-        "delivery-v2",
-        "--language",
-        "json",
+        "delivery",
         "--file",
         str(template_file),
     )
     assert updated["revision"] == 2
+    assert wait_scope(daemon.request, updated)["scopeId"] == scope["scopeId"]
+    executable = tmp_path / "cosh"
+    shutil.copy2("/bin/sleep", executable)
     process = subprocess.Popen([str(executable), "60"])
     try:
         stat = Path(f"/proc/{process.pid}/stat").read_text()
@@ -210,11 +171,26 @@ def test_discovered_binding_delivers_saved_revision_and_cleans_up(
         listing = _wait_for(
             lambda timeout: daemon.request("binding", "list", timeout=timeout),
             lambda value: value["total"] == 1
-            and value["items"][0]["status"] == {"phase": "READY"},
+            and value["items"][0]["status"]["phase"] == "READY",
         )
         binding = listing["items"][0]
+        fetched = daemon.request(
+            "binding", "get", "--binding-id", binding["spec"]["bindingId"]
+        )
+        assert fetched == binding
+        assert fetched["status"] == {
+            "phase": "READY",
+            "deployments": [
+                {
+                    "route": "agentsight",
+                    "translate": {"state": "SUCCEEDED"},
+                    "deploy": {"state": "SUCCEEDED"},
+                }
+            ],
+        }
         spec = binding["spec"]
-        assert spec["policy"] == original
+        assert spec["policy"]["policyId"] == policy_id
+        assert spec["policy"]["revision"] == updated["revision"]
         assert spec["scope"] == {
             "scopeId": scope["scopeId"],
             "selector": scope["selector"],
@@ -232,7 +208,25 @@ def test_discovered_binding_delivers_saved_revision_and_cleans_up(
             root_pid=process.pid,
             process_start_time=identity["startTime"],
             policy_id=policy_id,
+            policy_revision="2",
         )
+        del expected["policy_dsl"]
+        expected["file_protection_policy"] = {
+            "version": 1,
+            "topology_mode": "static_at_apply",
+            "targets": [
+                {
+                    "kind": "exact_file",
+                    "path": "/new-policy",
+                    "exclusions": [],
+                    "protections": {
+                        "read": True,
+                        "ordinary_write": False,
+                        "delete": False,
+                    },
+                }
+            ],
+        }
         assert agentsight_mock.get(timeout=2) == (
             "GET",
             "/api/enforcement/health",
@@ -252,7 +246,7 @@ def test_discovered_binding_delivers_saved_revision_and_cleans_up(
             assert saved is not None
             assert (json.loads(saved[0]), saved[1]) == (spec, "READY")
 
-        daemon.request("scope", "delete", "--scope-id", scope["scopeId"])
+        withdraw(daemon.request, updated)
         _wait_for(
             lambda timeout: daemon.request("binding", "list", timeout=timeout),
             lambda value: value["total"] == 0,
@@ -292,56 +286,35 @@ def test_unsupported_rule_is_saved_but_prevents_partial_http_delivery(
 ) -> None:
     monkeypatch.setenv("AGENT_SEC_DATA_DIR", str(tmp_path / "policy-data"))
     daemon: DaemonHandle = start_daemon()
-    template = _fixture(
-        _V2 / "crates/asc-policy-types/tests/fixtures/prepared-binding.json"
-    )["policy"]["template"]
-    template["rules"][1]["effect"] = "require_confirmation"
-    template_file = tmp_path / "review-policy.json"
-    template_file.write_text(json.dumps(template))
-    policy = daemon.request(
-        "policy",
-        "create",
-        "--name",
-        "review-required",
-        "--language",
-        "json",
-        "--file",
-        str(template_file),
+    template_file = tmp_path / "unsupported.cedar"
+    valid = file_rule("/kept")
+    unsupported = file_rule("/unsupported").replace(
+        "resource.path ==", 'context.input.program == "/bin/cat" && resource.path =='
     )
-    assert policy["template"] == template
-    process = subprocess.Popen(["/bin/sleep", "60"])
-    try:
-        scope = daemon.request(
-            "scope",
-            "create",
-            "--pid",
-            str(process.pid),
+    template_file.write_text(valid + unsupported)
+    policy = daemon.request(
+        "policy", "create", "--name", "unsupported", "--file", str(template_file)
+    )
+    details = _wait_for(
+        lambda timeout: daemon.request(
+            "policy",
+            "get",
             "--policy-id",
             policy["policyId"],
-            "--policy-revision",
+            "--revision",
             "1",
-        )
-        listing = _wait_for(
-            lambda timeout: daemon.request("binding", "list", timeout=timeout),
-            lambda value: value["total"] == 1
-            and value["items"][0]["status"]["phase"] == "APPLY_FAILED",
-        )
-        assert listing["items"][0]["spec"]["policy"] == policy
-        assert listing["items"][0]["status"]["error"] == {
-            "kind": "REJECTED",
-            "code": "RULE_1_UNSUPPORTED_EFFECT",
-        }
-        assert (
-            agentsight_mock.empty()
-        ), "an unsupported rule must prevent all HTTP delivery"
-        daemon.request("scope", "delete", "--scope-id", scope["scopeId"])
-        _wait_for(
-            lambda timeout: daemon.request("binding", "list", timeout=timeout),
-            lambda value: value["total"] == 0,
-        )
-        assert (
-            agentsight_mock.empty()
-        ), "rejected translation must not create cleanup responsibility"
-    finally:
-        process.terminate()
-        process.wait(timeout=5)
+            timeout=timeout,
+        ),
+        lambda data: any(
+            item["state"] == "failed" for item in data.get("automaticDiagnostics", [])
+        ),
+    )
+    assert any(
+        "CEDAR_RULE_" in item["reason"] for item in details["automaticDiagnostics"]
+    )
+    assert daemon.request("scope", "list")["total"] == 0
+    assert daemon.request("binding", "list")["total"] == 0
+    assert (
+        agentsight_mock.empty()
+    ), "a rejected automatic projection must not reach AgentSight"
+    withdraw(daemon.request, policy)

@@ -1,6 +1,6 @@
 {
   "name": "@anolisa/aw-sdk",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Application-owned AW Service client with explicit native fallback",
   "license": "Apache-2.0",
   "type": "module",
@@ -41,6 +41,11 @@
       "import": "./dist/configuration.mjs",
       "default": "./dist/configuration.mjs"
     },
+    "./tid-carrier": {
+      "types": "./dist/tid-carrier.d.ts",
+      "import": "./dist/tid-carrier.mjs",
+      "default": "./dist/tid-carrier.mjs"
+    },
     "./task-scope": {
       "types": "./dist/task-scope.d.ts",
       "import": "./dist/task-scope.mjs",
@@ -55,6 +60,11 @@
       "types": "./dist/qoder.d.ts",
       "import": "./dist/qoder.mjs",
       "default": "./dist/qoder.mjs"
+    },
+    "./codex-worker": {
+      "types": "./dist/codex-worker.d.ts",
+      "import": "./dist/codex-worker.mjs",
+      "default": "./dist/codex-worker.mjs"
     }
   },
   "files": [

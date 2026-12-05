@@ -23,6 +23,7 @@ pub(super) fn validate(document: &Value) -> Result<(), Error> {
     let agents = spec["agents"].as_object().ok_or(Error::InvalidSchema)?;
     for (name, agent) in agents {
         crate::http_hosts::validate(name, agent)?;
+        crate::instrumentation::profiles(name, agent)?;
         adapters.insert(agent["adapter"].as_str().ok_or(Error::InvalidSchema)?);
         require(
             agent.get("qoder_sdk").is_none() || agent["adapter"] == "qoder-sdk",
@@ -66,8 +67,15 @@ pub(super) fn validate(document: &Value) -> Result<(), Error> {
             &format!("{path}/required"),
             "a disabled event cannot be required",
         )?;
-        let runtime_non_tool =
-            matches!(name.as_str(), "session.start" | "turn.stop" | "session.end");
+        let runtime_non_tool = matches!(
+            name.as_str(),
+            "session.start"
+                | "turn.stop"
+                | "session.end"
+                | "model.before_request"
+                | "compact.before"
+                | "compact.after"
+        );
         validate_match(
             event,
             &path,
@@ -149,27 +157,20 @@ pub(super) fn validate(document: &Value) -> Result<(), Error> {
                     "tool.before" => {
                         matches!(effect, "observe" | "block" | "replace_input" | "ask")
                     }
+                    "permission.request" => matches!(effect, "observe" | "block" | "ask"),
                     "tool.after" => matches!(effect, "observe" | "replace_result"),
-                    "input.submit" | "turn.stop" | "security.violation" => {
+                    name if decision_event(name) => {
                         matches!(effect, "observe" | "block")
                     }
                     _ => effect == "observe",
                 };
                 require(allowed, &path, "effect is not defined for this event")?;
-                require(
-                    !(active && effect == "ask"),
-                    &path,
-                    "ask is reserved; active approval steps are not supported in this revision",
-                )?;
             }
             let on_error = step["on_error"].as_str().ok_or(Error::InvalidSchema)?;
             require(
                 match on_error {
                     "report" => true,
-                    "block" => matches!(
-                        name.as_str(),
-                        "input.submit" | "tool.before" | "turn.stop" | "security.violation"
-                    ),
+                    "block" => name == "tool.before" || decision_event(name),
                     "withhold_result" => name == "tool.after",
                     _ => false,
                 },
@@ -194,6 +195,18 @@ pub(super) fn validate(document: &Value) -> Result<(), Error> {
     Ok(())
 }
 
+fn decision_event(name: &str) -> bool {
+    matches!(
+        name,
+        "input.submit"
+            | "permission.request"
+            | "turn.stop"
+            | "security.violation"
+            | "model.before_request"
+            | "compact.before"
+    )
+}
+
 fn validate_step_mode(
     event: &str,
     step: &Value,
@@ -215,14 +228,12 @@ fn validate_step_mode(
     )?;
     if decision {
         require(
-            matches!(
-                event,
-                "tool.before" | "input.submit" | "turn.stop" | "security.violation"
-            ) && step["effects"].as_array().is_some_and(|effects| {
-                effects
-                    .iter()
-                    .all(|effect| effect == "observe" || effect == "block")
-            }),
+            (event == "tool.before" || decision_event(event))
+                && step["effects"].as_array().is_some_and(|effects| {
+                    effects
+                        .iter()
+                        .all(|effect| effect == "observe" || effect == "block" || effect == "ask")
+                }),
             path,
             "Provider decisions require a blocking gate and observe or block effects",
         )?;

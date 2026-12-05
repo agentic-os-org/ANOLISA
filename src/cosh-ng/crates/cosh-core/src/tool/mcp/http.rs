@@ -28,7 +28,7 @@ pub(super) struct HttpConnection {
 
 impl HttpConnection {
     /// Creates a connection without sending traffic until MCP initialization.
-    pub(super) fn new(
+    pub(super) async fn new(
         server_name: &str,
         endpoint: &str,
         bearer_token: Option<&str>,
@@ -42,7 +42,7 @@ impl HttpConnection {
             .build()
             .map_err(|error| format!("failed to build MCP HTTP client: {error}"))?;
         let oauth_credentials = if bearer_token.is_none() {
-            oauth::load_credentials(server_name, &endpoint, oauth_resource.as_deref())?
+            oauth::load_credentials(server_name, &endpoint, oauth_resource.as_deref()).await?
         } else {
             None
         };
@@ -238,9 +238,38 @@ impl HttpConnection {
         let Some(session_id) = self.session_id.take() else {
             return Ok(());
         };
-        if let Some(credentials) = self.oauth_credentials.as_mut() {
-            oauth::refresh_credentials(&self.server_name, credentials, false).await?;
+        let mut refreshed = false;
+        if let Some(credentials) = self
+            .oauth_credentials
+            .as_mut()
+            .filter(|credentials| credentials.is_expired())
+        {
+            oauth::refresh_credentials(&self.server_name, credentials, true).await?;
+            refreshed = true;
         }
+        let mut response = self.delete_session(&session_id, protocol_version).await?;
+        if !refreshed && response.status() == reqwest::StatusCode::UNAUTHORIZED {
+            if let Some(credentials) = self.oauth_credentials.as_mut() {
+                oauth::refresh_credentials(&self.server_name, credentials, true).await?;
+                response = self.delete_session(&session_id, protocol_version).await?;
+            }
+        }
+        if response.status().is_success()
+            || response.status() == reqwest::StatusCode::METHOD_NOT_ALLOWED
+        {
+            return Ok(());
+        }
+        Err(format!(
+            "failed to close MCP HTTP session: server returned {}",
+            response.status()
+        ))
+    }
+
+    async fn delete_session(
+        &self,
+        session_id: &str,
+        protocol_version: &str,
+    ) -> Result<reqwest::Response, String> {
         let mut request = self
             .client
             .delete(self.endpoint.clone())
@@ -253,19 +282,10 @@ impl HttpConnection {
         } else if let Some(credentials) = &self.oauth_credentials {
             request = request.bearer_auth(&credentials.access_token);
         }
-        let response = request
+        request
             .send()
             .await
-            .map_err(|error| format!("failed to close MCP HTTP session: {error}"))?;
-        if response.status().is_success()
-            || response.status() == reqwest::StatusCode::METHOD_NOT_ALLOWED
-        {
-            return Ok(());
-        }
-        Err(format!(
-            "failed to close MCP HTTP session: server returned {}",
-            response.status()
-        ))
+            .map_err(|error| format!("failed to close MCP HTTP session: {error}"))
     }
 
     async fn read_sse_response(
@@ -473,7 +493,7 @@ impl LegacyHttpConnection {
             .build()
             .map_err(|error| format!("failed to build MCP HTTP client: {error}"))?;
         let oauth_credentials = if bearer_token.is_none() {
-            oauth::load_credentials(server_name, &sse_endpoint, oauth_resource.as_deref())?
+            oauth::load_credentials(server_name, &sse_endpoint, oauth_resource.as_deref()).await?
         } else {
             None
         };
@@ -832,30 +852,34 @@ mod tests {
         writer.flush().await.unwrap();
     }
 
-    #[test]
-    fn rejects_non_http_endpoint() {
+    #[tokio::test]
+    async fn rejects_non_http_endpoint() {
         let error = match HttpConnection::new(
             "test",
             "file:///tmp/server",
             None,
             None,
             std::path::PathBuf::from("/tmp/workspace"),
-        ) {
+        )
+        .await
+        {
             Ok(_) => panic!("non-HTTP endpoint should fail"),
             Err(error) => error,
         };
         assert!(error.contains("must use http or https"));
     }
 
-    #[test]
-    fn rejects_insecure_remote_endpoint() {
+    #[tokio::test]
+    async fn rejects_insecure_remote_endpoint() {
         let error = match HttpConnection::new(
             "test",
             "http://mcp.example.com/mcp",
             None,
             None,
             std::path::PathBuf::from("/tmp/workspace"),
-        ) {
+        )
+        .await
+        {
             Ok(_) => panic!("insecure remote endpoint should fail"),
             Err(error) => error,
         };

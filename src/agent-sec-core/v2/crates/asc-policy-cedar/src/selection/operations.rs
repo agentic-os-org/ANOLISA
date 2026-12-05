@@ -6,7 +6,7 @@ use cedar_policy::pst::{ActionConstraint, BinaryOp, Clause, Expr, Literal, Stati
 
 use super::{OperationBranch, SelectedStatement};
 
-fn file_write(rule: &StaticPolicy) -> bool {
+pub(super) fn file_write(rule: &StaticPolicy) -> bool {
     let matches = |id: &cedar_policy::pst::EntityUID| {
         id.ty.to_string() == "SecCore::Action" && id.eid == "file.write"
     };
@@ -22,27 +22,50 @@ fn operation_field(expr: &Expr) -> bool {
         matches!(expr.as_ref(), Expr::GetAttr { expr, attr } if attr == "input" && matches!(expr.as_ref(), Expr::Var(Var::Context))))
 }
 
-fn operation(expr: &Expr) -> Option<&str> {
-    let Expr::BinaryOp {
-        op: BinaryOp::Eq,
-        left,
-        right,
-    } = expr
-    else {
-        return None;
-    };
-    let (field, value) = if matches!(left.as_ref(), Expr::Literal(_)) {
-        (right, left)
-    } else {
-        (left, right)
-    };
-    match value.as_ref() {
-        Expr::Literal(Literal::EntityUID(id))
-            if operation_field(field) && id.ty.to_string() == "SecCore::WriteOperation" =>
-        {
+fn operation_name(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::Literal(Literal::EntityUID(id)) if id.ty.to_string() == "SecCore::WriteOperation" => {
             Some(id.eid.as_str())
         }
         _ => None,
+    }
+}
+
+// A computed set member may fail evaluation even when another member matches.
+fn alternatives(expr: &Expr) -> Option<&[Arc<Expr>]> {
+    let Expr::BinaryOp { op, left, right } = expr else {
+        return None;
+    };
+    let values = match op {
+        BinaryOp::Eq if operation_field(left) => std::slice::from_ref(right),
+        BinaryOp::Eq if operation_field(right) => std::slice::from_ref(left),
+        BinaryOp::Contains if operation_field(right) => {
+            let Expr::Set(values) = left.as_ref() else {
+                return None;
+            };
+            values
+        }
+        _ => return None,
+    };
+    values
+        .iter()
+        .all(|value| operation_name(value).is_some())
+        .then_some(values)
+}
+
+fn branch(expr: &Expr, clause: usize, path: &[bool], index: usize, name: &str) -> OperationBranch {
+    let membership = matches!(
+        expr,
+        Expr::BinaryOp {
+            op: BinaryOp::Contains,
+            ..
+        }
+    );
+    OperationBranch {
+        clause,
+        path: path.to_vec(),
+        set_index: membership.then_some(index),
+        operation: name.into(),
     }
 }
 
@@ -112,19 +135,36 @@ impl Projector<'_> {
         clause: usize,
         path: &mut Vec<bool>,
     ) -> Option<Projected> {
-        if let Some(name) = operation(expr) {
-            let keep = self.allowed.contains(&name);
-            if keep {
-                self.branches.push(OperationBranch {
-                    clause,
-                    path: path.clone(),
-                    operation: name.into(),
-                });
-            } else {
-                self.removed = true;
+        if let Some(values) = alternatives(expr) {
+            let mut kept = Vec::new();
+            for (index, value) in values.iter().enumerate() {
+                let name = operation_name(value)?;
+                if self.allowed.contains(&name) {
+                    self.branches.push(branch(expr, clause, path, index, name));
+                    kept.push(Arc::clone(value));
+                }
             }
+            self.removed |= kept.len() != values.len();
+            let retained = if kept.is_empty() {
+                None
+            } else if kept.len() == values.len() {
+                Some(Arc::clone(expr))
+            } else if let Expr::BinaryOp {
+                op: BinaryOp::Contains,
+                right,
+                ..
+            } = expr.as_ref()
+            {
+                Some(Arc::new(Expr::BinaryOp {
+                    op: BinaryOp::Contains,
+                    left: Arc::new(Expr::Set(kept)),
+                    right: Arc::clone(right),
+                }))
+            } else {
+                return None;
+            };
             return Some(Projected {
-                expr: keep.then(|| Arc::clone(expr)),
+                expr: retained,
                 bounded: true,
                 total: true,
             });
@@ -139,26 +179,26 @@ impl Projector<'_> {
             path.push(false);
             let a = self.visit(left, clause, path)?;
             path.pop();
+            let and = matches!(op, BinaryOp::And);
+            // A discarded left operand is total and false for every selected operation.
+            if and && a.expr.is_none() {
+                return Some(a);
+            }
             path.push(true);
             let b = self.visit(right, clause, path)?;
             path.pop();
-            let and = matches!(op, BinaryOp::And);
             let bounded = if and {
                 a.bounded || b.bounded
             } else {
                 a.bounded && b.bounded
             };
-            let mut total = (a.total && b.total) || guaranteed(expr);
+            let total = (a.total && b.total) || guaranteed(expr);
             let projected = match (a.expr, b.expr) {
                 (Some(left), Some(right)) => Some(Arc::new(Expr::BinaryOp {
                     op: *op,
                     left,
                     right,
                 })),
-                (None, _) if and => {
-                    total = true;
-                    None
-                }
                 (Some(_), None) if and && !a.total => return None,
                 (_, None) if and => None,
                 (left, right) => left.or(right),
@@ -172,7 +212,7 @@ impl Projector<'_> {
                 total,
             });
         }
-        // Negation, set membership and computed expressions need whole-rule evaluation.
+        // Negation and computed operation expressions need whole-rule evaluation.
         (!uses_operation(expr)).then(|| Projected {
             expr: Some(Arc::clone(expr)),
             bounded: false,
@@ -183,12 +223,12 @@ impl Projector<'_> {
 
 pub(super) fn branches(rule: &StaticPolicy) -> Vec<OperationBranch> {
     fn collect(expr: &Expr, index: usize, path: &mut Vec<bool>, output: &mut Vec<OperationBranch>) {
-        if let Some(name) = operation(expr) {
-            output.push(OperationBranch {
-                clause: index,
-                path: path.clone(),
-                operation: name.into(),
-            });
+        if let Some(values) = alternatives(expr) {
+            for (element, value) in values.iter().enumerate() {
+                if let Some(name) = operation_name(value) {
+                    output.push(branch(expr, index, path, element, name));
+                }
+            }
         } else if let Expr::BinaryOp {
             op: BinaryOp::And | BinaryOp::Or,
             left,
@@ -204,7 +244,7 @@ pub(super) fn branches(rule: &StaticPolicy) -> Vec<OperationBranch> {
         }
     }
     let mut output = Vec::new();
-    if file_write(rule) {
+    if crate::file_protection::only_file_write(rule) {
         for (i, clause) in rule.body().clauses().iter().enumerate() {
             if let Clause::When(expr) = clause {
                 collect(expr, i, &mut Vec::new(), &mut output);
@@ -214,10 +254,32 @@ pub(super) fn branches(rule: &StaticPolicy) -> Vec<OperationBranch> {
     output
 }
 
-pub(super) fn project(rule: &StaticPolicy, allowed: &[&str]) -> SelectedStatement {
-    if !file_write(rule) {
-        return SelectedStatement::Undetermined;
+pub(crate) enum WriteProjection {
+    Whole,
+    Undetermined,
+    Unrelated,
+    Fragment {
+        policy: Box<StaticPolicy>,
+        branches: Vec<OperationBranch>,
+    },
+}
+
+impl From<WriteProjection> for SelectedStatement {
+    fn from(projection: WriteProjection) -> Self {
+        match projection {
+            WriteProjection::Whole => Self::Whole,
+            WriteProjection::Undetermined => Self::Undetermined,
+            WriteProjection::Unrelated => Self::Unrelated,
+            WriteProjection::Fragment { policy, branches } => Self::Fragment {
+                cedar: policy.to_string(),
+                branches,
+            },
+        }
     }
+}
+
+// Callers establish that only file.write can reach their execution view.
+pub(crate) fn project_write(rule: &StaticPolicy, allowed: &[&str]) -> WriteProjection {
     let mut projector = Projector {
         allowed,
         branches: Vec::new(),
@@ -230,18 +292,18 @@ pub(super) fn project(rule: &StaticPolicy, allowed: &[&str]) -> SelectedStatemen
         match clause {
             Clause::When(expr) => {
                 let Some(projected) = projector.visit(expr, index, &mut Vec::new()) else {
-                    return SelectedStatement::Undetermined;
+                    return WriteProjection::Undetermined;
                 };
                 bounded |= projected.bounded;
                 let total = projected.total;
                 match projected.expr {
                     Some(expr) => clauses.push(Clause::When(expr)),
-                    None if prior_total => return SelectedStatement::Unrelated,
-                    None => return SelectedStatement::Undetermined,
+                    None if prior_total => return WriteProjection::Unrelated,
+                    None => return WriteProjection::Undetermined,
                 }
                 prior_total &= total;
             }
-            Clause::Unless(expr) if uses_operation(expr) => return SelectedStatement::Undetermined,
+            Clause::Unless(expr) if uses_operation(expr) => return WriteProjection::Undetermined,
             Clause::Unless(expr) => {
                 prior_total &= guaranteed(expr);
                 clauses.push(clause.clone());
@@ -249,19 +311,19 @@ pub(super) fn project(rule: &StaticPolicy, allowed: &[&str]) -> SelectedStatemen
         }
     }
     if !bounded {
-        return SelectedStatement::Undetermined;
+        return WriteProjection::Undetermined;
     }
     if !projector.removed {
-        return SelectedStatement::Whole;
+        return WriteProjection::Whole;
     }
     let Ok(body) = rule.body().clone().try_with_clauses(clauses) else {
-        return SelectedStatement::Undetermined;
+        return WriteProjection::Undetermined;
     };
     match StaticPolicy::try_from(body) {
-        Ok(fragment) => SelectedStatement::Fragment {
-            cedar: fragment.to_string(),
+        Ok(fragment) => WriteProjection::Fragment {
+            policy: Box::new(fragment),
             branches: projector.branches,
         },
-        Err(_) => SelectedStatement::Undetermined,
+        Err(_) => WriteProjection::Undetermined,
     }
 }

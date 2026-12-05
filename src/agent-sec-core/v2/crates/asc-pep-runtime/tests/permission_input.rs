@@ -247,7 +247,7 @@ fn cedar_regions_preserve_exclusions_and_directory_boundaries() {
     assert_eq!(permissions.network.mode, NetworkMode::Off);
     assert!(permissions.execution.deny_paths.is_empty());
     let envelope = json!({"language":"cedar", "content":{
-        "schema":{"schemaId":"seccore.system","revision":1}, "text":TREE
+        "schema":{"schemaId":"seccore.system","revision":3}, "text":TREE
     }});
     assert_eq!(resolve(&envelope.to_string()), permissions);
 }
@@ -1160,6 +1160,101 @@ fn empty_launch_baseline_binds_system_aliases_and_only_enters_cwd() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn launch_baseline_requests_resolver_reads_only_with_network() {
+    let launch = launch();
+    let allow = r#"permit(principal, action == SecCore::Action::"network.use", resource);"#;
+    let deny = r#"forbid(principal, action == SecCore::Action::"network.use", resource);"#;
+    let denied = format!("{allow}\n{deny}");
+    let exclude_hosts = format!(
+        r#"{allow}
+        forbid(principal, action == SecCore::Action::"file.read", resource)
+        when {{ resource.path == "/etc/hosts" }};"#
+    );
+    for (text, network, hosts) in [
+        ("// no business permissions", NetworkMode::Off, false),
+        (denied.as_str(), NetworkMode::Off, false),
+        (allow, NetworkMode::Full, true),
+        (exclude_hosts.as_str(), NetworkMode::Full, false),
+    ] {
+        let permissions = PermissionInput::parse(text)
+            .unwrap()
+            .with_launch_baseline(&launch)
+            .unwrap()
+            .prepare(&launch)
+            .unwrap()
+            .permissions;
+        assert_eq!(permissions.network.mode, network);
+        for path in [
+            "/etc/hosts",
+            "/etc/host.conf",
+            "/etc/nsswitch.conf",
+            "/etc/resolv.conf",
+        ] {
+            if std::path::Path::new(path).is_file() {
+                let expected = if path == "/etc/hosts" {
+                    hosts
+                } else {
+                    network == NetworkMode::Full
+                };
+                let target = std::fs::canonicalize(path).unwrap();
+                let target = target.to_str().unwrap();
+                assert_eq!(
+                    allows(&permissions, target, FileRight::Read),
+                    expected,
+                    "{path}"
+                );
+                assert!(!allows(&permissions, target, FileRight::Write));
+            }
+        }
+        assert!(!allows(&permissions, "/etc/passwd", FileRight::Read));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn task_policy_can_deny_resolver_reads_while_network_requires_approval() {
+    use asc_pep_runtime::{LinuxSandboxBackend, PepRuntime};
+    let launch = launch();
+    let network = r#"permit(principal, action == SecCore::Action::"network.use", resource);"#;
+    let input = PermissionInput::parse(network)
+        .unwrap()
+        .with_launch_baseline(&launch)
+        .unwrap();
+    let resolver = std::fs::canonicalize("/etc/resolv.conf").unwrap();
+    let resolver = resolver.to_str().unwrap();
+    let policy = format!(
+        r#"permit(principal, action == SecCore::Action::"file.read", resource);
+        forbid(principal, action == SecCore::Action::"file.read", resource)
+        when {{ resource.path == {} }};
+        permit(principal, action == SecCore::Action::"process.spawn", resource);
+        @advice("{{\"verdict\":\"escalate\",\"message\":\"Confirm network\"}}")
+        {network}"#,
+        json!(resolver)
+    );
+    let client = Client::new(&policy);
+    let backend = LinuxSandboxBackend::new(std::path::PathBuf::new());
+    let mut runtime = PepRuntime::new(backend);
+    let principal = AgentPrincipal {
+        agent_type: Some("cosh".into()),
+    };
+    let (prepared, decision) = runtime
+        .authorize(&principal, launch, &input, &client)
+        .unwrap();
+    assert_eq!(
+        decision.verdict,
+        DecisionVerdict::StepUp,
+        "{}",
+        decision.reason
+    );
+    let requested = &prepared.request.context.requested_permissions;
+    assert!(allows(requested, resolver, FileRight::Read));
+    let effective = decision.effective_permissions.as_ref().unwrap();
+    assert!(!allows(effective, resolver, FileRight::Read));
+    assert_eq!(effective.network.mode, NetworkMode::Full);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn task_policy_runtime_allows_narrow_case_one_launch() {
     use asc_pep_runtime::{LinuxSandboxBackend, PepRuntime, prepare_launch};
     use std::os::unix::fs::PermissionsExt as _;
@@ -1631,7 +1726,7 @@ forbid(principal, action == SecCore::Action::"{action}", resource) when {{ {} }}
                 exclusion
             );
             let envelope = json!({"language":"cedar", "content":{
-                "schema":{"schemaId":"seccore.system","revision":1}, "text":source
+                "schema":{"schemaId":"seccore.system","revision":3}, "text":source
             }});
             for text in [source.clone(), envelope.to_string()] {
                 let input = PermissionInput::parse(&text).unwrap();

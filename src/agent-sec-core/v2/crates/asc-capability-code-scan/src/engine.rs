@@ -199,10 +199,14 @@ pub(crate) fn run_regex_rules_for_inputs(
             .collect::<Result<Vec<_>, _>>()?;
         // At 250,000 bytes the scaled budget reaches its absolute ceiling.
         // input_len is the maximum input length, including for batched scans.
-        let large_plain_bash_rule = language == Language::Bash
-            && targets.is_empty()
-            && input_len >= MAX_BACKTRACK_LIMIT / BACKTRACK_STEPS_PER_BYTE;
-        let prefilter = if large_plain_bash_rule {
+        // Above that, a plain rule's work keeps growing with the input while the
+        // allowance stops, so Python patterns can exhaust it just as Bash ones
+        // did. The linear candidate search keeps any language's large plain
+        // rules within budget; segment and target rules stay on the original
+        // matcher because their work is already bounded per segment.
+        let large_plain_rule =
+            targets.is_empty() && input_len >= MAX_BACKTRACK_LIMIT / BACKTRACK_STEPS_PER_BYTE;
+        let prefilter = if large_plain_rule {
             prefilter::Prefilter::new(&rule.regex)
         } else {
             None

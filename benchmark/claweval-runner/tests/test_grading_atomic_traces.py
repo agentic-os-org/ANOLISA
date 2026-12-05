@@ -104,6 +104,25 @@ def trace(tmp_path: Path) -> Path:
     return path
 
 
+def test_mismatched_task_preserves_trace_before_grader_lookup(
+    grader_module: ModuleType, trace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original = trace.read_bytes()
+    monkeypatch.setattr(
+        grader_module.TaskDefinition,
+        "from_yaml",
+        lambda path: SimpleNamespace(task_id="T002"),
+    )
+
+    def unexpected_lookup(*args: Any, **kwargs: Any) -> Any:
+        pytest.fail("A task mismatch must be rejected before looking up a grader")
+
+    monkeypatch.setattr(grader_module, "get_grader", unexpected_lookup)
+    with pytest.raises(ValueError, match=r"trace.*T001.*task definition.*T002"):
+        grader_module.grade_trace(str(trace), "task.yaml")
+    assert trace.read_bytes() == original
+
+
 def test_serialization_failure_preserves_original_trace(
     grader_module: ModuleType, trace: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

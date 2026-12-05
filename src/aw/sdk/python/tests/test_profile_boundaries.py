@@ -301,10 +301,21 @@ class ProfileBoundaryTests(ProfileFixture):
             [spec, tool_target("cleanup", call="sync")],
             AsyncMock(return_value=CONTINUE),
         )
-        async with profile.request() as session:
-            chunks = self.module.stream()
-            self.assertEqual(await asyncio.to_thread(next, chunks), "item")
-            await asyncio.get_running_loop().shutdown_default_executor()
+        # The worker could release the lock before the waiting caller wakes up.
+        locked_at_drain = []
+        check_drained = profile._check_drained
+
+        def observe_drain(request):
+            if request.ended and not request.sync_streams:
+                locked_at_drain.append(chunks.owner.lock.locked())
+            check_drained(request)
+
+        with patch.object(profile, "_check_drained", observe_drain):
+            async with profile.request() as session:
+                chunks = self.module.stream()
+                self.assertEqual(await asyncio.to_thread(next, chunks), "item")
+                await asyncio.get_running_loop().shutdown_default_executor()
+        self.assertEqual(locked_at_drain, [False])
         chunks.close()
         self.assertEqual(closed, [False])
         self.assertTrue(session.task.closed)

@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use super::SkillFs;
 use crate::security::ActiveTarget;
+use skillfs_core::backing::BackingPath;
 
 /// Whether a physical `SKILL.md` of `len` bytes may be served under `limit`.
 ///
@@ -57,10 +58,10 @@ pub(super) fn read_skill_md_limited(
 
 /// Open and read a `SKILL.md` under `limit` (see [`read_skill_md_limited`]).
 pub(super) fn read_skill_md_bounded(
-    physical: &Path,
+    source: BackingPath<'_>,
     limit: u64,
 ) -> std::io::Result<(String, std::fs::Metadata)> {
-    let file = std::fs::File::open(physical)?;
+    let file = source.open_regular_file()?;
     let metadata = file.metadata()?;
     let raw = read_skill_md_limited(&file, &metadata, limit)?;
     Ok((raw, metadata))
@@ -105,13 +106,15 @@ impl SkillFs {
         physical: &Path,
         target: Option<&ActiveTarget>,
     ) -> std::io::Result<(Arc<str>, std::fs::Metadata)> {
+        let root = self.backing_root(physical)?;
+        let source = BackingPath::new(&root, physical);
         if self.transform_pipeline.is_empty() {
-            let (raw, metadata) = read_skill_md_bounded(physical, self.max_skill_size)?;
+            let (raw, metadata) = read_skill_md_bounded(source, self.max_skill_size)?;
             return Ok((raw.into(), metadata));
         }
         self.transform_cache.load(
             skill_name,
-            physical,
+            source,
             target,
             self.transform_pipeline.identity(),
             self.max_skill_size,
@@ -159,6 +162,13 @@ impl SkillFs {
         Some(attr)
     }
 
+    fn compile_manifest(&self, physical: &Path) -> Option<String> {
+        let root = self.backing_root(physical).ok()?;
+        let source = BackingPath::new(&root, physical);
+        let raw = read_skill_md_bounded(source, self.max_skill_size).ok()?.0;
+        Some(self.transform_pipeline.run(&raw))
+    }
+
     /// Read and compile a skill's SKILL.md content.
     ///
     /// In in-place mode reads via `/proc/self/fd/{n}` to bypass FUSE.
@@ -183,10 +193,7 @@ impl SkillFs {
             }
             ReadResolution::Snapshot { dir, .. } => dir.join("SKILL.md"),
         };
-        let raw = read_skill_md_bounded(&physical_path, self.max_skill_size)
-            .ok()?
-            .0;
-        Some(self.transform_pipeline.run(&raw))
+        self.compile_manifest(&physical_path)
     }
 
     /// Whether a virtual `SKILL.md` entry should be listed for
@@ -207,12 +214,11 @@ impl SkillFs {
             return true;
         }
         match self.skill_read_dir(skill_name) {
-            Some(dir) => {
-                skillfs_core::store::has_regular_skill_md(&dir)
-                    && std::fs::symlink_metadata(dir.join("SKILL.md")).is_ok_and(|meta| {
-                        skill_md_within_size_limit(meta.len(), self.max_skill_size)
-                    })
-            }
+            Some(dir) => self
+                .backing_metadata(&dir.join("SKILL.md"))
+                .is_ok_and(|meta| {
+                    meta.is_file() && skill_md_within_size_limit(meta.len(), self.max_skill_size)
+                }),
             None => false,
         }
     }
@@ -222,16 +228,15 @@ impl SkillFs {
     ///
     /// Nested listings enumerate the read directory as-is, so the gate only
     /// concerns `SKILL.md`: a regular file over the mount's size ceiling is
-    /// dropped, matching the `ENOENT` its lookup answers. Lookup and read
-    /// follow a symlinked `SKILL.md`, so the size is the link target's.
+    /// dropped, as is a symlinked manifest, matching lookup and read.
     /// Staging and pending installs serve their `SKILL.md` raw, unbounded,
     /// so `gated` is false there and the entry stays.
     pub(super) fn nested_entry_listable(&self, entry: &std::fs::DirEntry, gated: bool) -> bool {
         if !gated || entry.file_name() != "SKILL.md" {
             return true;
         }
-        std::fs::metadata(entry.path()).map_or(true, |meta| {
-            !meta.is_file() || skill_md_within_size_limit(meta.len(), self.max_skill_size)
+        entry.metadata().is_ok_and(|meta| {
+            meta.is_file() && skill_md_within_size_limit(meta.len(), self.max_skill_size)
         })
     }
 
@@ -283,10 +288,7 @@ impl SkillFs {
             }
             ReadResolution::Snapshot { dir, .. } => dir.join("SKILL.md"),
         };
-        let raw = read_skill_md_bounded(&physical_path, self.max_skill_size)
-            .ok()?
-            .0;
-        Some(self.transform_pipeline.run(&raw))
+        self.compile_manifest(&physical_path)
     }
 
     /// Resolve from an explicit `ActiveTarget` without consulting the resolver.
@@ -456,10 +458,7 @@ impl SkillFs {
                 .join("SKILL.md"),
             ReadResolution::Snapshot { dir, .. } => dir.join("SKILL.md"),
         };
-        let raw = read_skill_md_bounded(&physical_path, self.max_skill_size)
-            .ok()?
-            .0;
-        Some(self.transform_pipeline.run(&raw))
+        self.compile_manifest(&physical_path)
     }
 
     /// Physical read dir for a Hermes nested skill.
@@ -954,23 +953,26 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let fifo = tmp.path().join("SKILL.md");
         let writer = fifo_with_writer(&fifo, 4096);
-        let err = read_skill_md_bounded(&fifo, 64).expect_err("an over-limit read must fail");
+        let file = std::fs::File::open(&fifo).unwrap();
+        let err = read_skill_md_limited(&file, &file.metadata().unwrap(), 64)
+            .expect_err("an over-limit read must fail");
         assert_eq!(err.raw_os_error(), Some(libc::ENOENT), "got {err:?}");
         writer.join().unwrap();
     }
 
-    /// Same window through the transform cache's own open/read.
     #[test]
-    fn cached_read_caps_bytes_produced_after_the_size_check() {
+    fn compiled_manifest_requires_a_regular_file() {
         let tmp = tempfile::tempdir().unwrap();
-        let fifo = tmp.path().join("SKILL.md");
-        let writer = fifo_with_writer(&fifo, 4096);
+        let path = tmp.path().join("SKILL.md");
+        std::fs::create_dir(&path).unwrap();
+        let source = BackingPath::new(tmp.path(), &path);
+        let error = read_skill_md_bounded(source, 64).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ENOENT));
         let cache = super::super::transform_cache::TransformCache::default();
-        let err = cache
-            .load("big", &fifo, None, [0; 32], 64, str::to_owned)
-            .expect_err("an over-limit cached read must fail");
-        assert_eq!(err.raw_os_error(), Some(libc::ENOENT), "got {err:?}");
-        writer.join().unwrap();
+        let error = cache
+            .load("alpha", source, None, [0; 32], 64, str::to_owned)
+            .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ENOENT));
     }
 
     /// A store loaded with `max_skill_size` (via `ParseConfig`) and a mount
@@ -1119,35 +1121,29 @@ mod tests {
             eprintln!("SKIP oversize_nested_skill_md_is_not_listed_end_to_end: FUSE unavailable");
             return;
         }
-        assert_oversize_nested_skill_md_unlisted(|skill_md, oversize| {
+        assert_nested_skill_md_unlisted(|skill_md, oversize| {
             std::fs::write(skill_md, oversize).unwrap();
         });
     }
 
-    /// The same holds when `SKILL.md` becomes a symlink to an oversize file:
-    /// lookup and read follow the link, so the listing must judge the target.
+    /// A symlinked manifest is omitted regardless of the target's size.
     #[test]
-    fn nested_skill_md_linking_to_an_oversize_file_is_not_listed_end_to_end() {
+    fn symlinked_nested_skill_md_is_not_listed_end_to_end() {
         if !fuse_available() {
             eprintln!(
-                "SKIP nested_skill_md_linking_to_an_oversize_file_is_not_listed_end_to_end: \
+                "SKIP symlinked_nested_skill_md_is_not_listed_end_to_end: \
                  FUSE unavailable"
             );
             return;
         }
-        let target_dir = tempfile::tempdir().unwrap();
-        let target = target_dir.path().join("big.md");
-        assert_oversize_nested_skill_md_unlisted(|skill_md, oversize| {
-            std::fs::write(&target, oversize).unwrap();
+        assert_nested_skill_md_unlisted(|skill_md, _| {
             std::fs::remove_file(skill_md).unwrap();
-            std::os::unix::fs::symlink(&target, skill_md).unwrap();
+            std::os::unix::fs::symlink("notes.txt", skill_md).unwrap();
         });
     }
 
-    /// Mount a Hermes `cat/alpha` skill under a 1024-byte limit, let `grow`
-    /// replace its SKILL.md with 2048 bytes of content, and require the listing
-    /// to drop the entry its lookup refuses while keeping `notes.txt`.
-    fn assert_oversize_nested_skill_md_unlisted(grow: impl FnOnce(&std::path::Path, &str)) {
+    /// Replace a nested marker after mounting and check lookup and listing agree.
+    fn assert_nested_skill_md_unlisted(replace: impl FnOnce(&std::path::Path, &str)) {
         let src_dir = tempfile::tempdir().unwrap();
         let mnt_dir = tempfile::tempdir().unwrap();
         let src = src_dir.path();
@@ -1209,11 +1205,11 @@ mod tests {
         );
         let mut oversize = String::from("---\nname: alpha\ndescription: sized\n---\n");
         oversize.push_str(&"a".repeat(2048 - oversize.len()));
-        grow(&skill_dir.join("SKILL.md"), &oversize);
+        replace(&skill_dir.join("SKILL.md"), &oversize);
         assert_eq!(
             names(&dir),
             ["notes.txt"],
-            "an oversize nested SKILL.md must not be listed"
+            "the refused marker must not be listed"
         );
         let err = std::fs::metadata(dir.join("SKILL.md")).expect_err("lookup refuses it");
         assert_eq!(err.raw_os_error(), Some(libc::ENOENT));

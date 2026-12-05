@@ -248,13 +248,13 @@ fn final_guard_may_be_independent_but_linked_guards_must_be_valid() {
 }
 
 #[test]
-fn actions_respect_event_timing_and_active_ask_is_rejected() {
+fn actions_respect_event_timing_and_approval_wait_bounds() {
     for (event, field, replacement) in [
         ("tool.before", "effects", json!(["replace_result"])),
         ("tool.after", "effects", json!(["block"])),
         ("tool.before", "on_error", json!("withhold_result")),
         ("tool.after", "on_error", json!("block")),
-        ("tool.before", "effects", json!(["ask"])),
+        ("tool.after", "effects", json!(["ask"])),
     ] {
         let mut value = example();
         value["spec"]["events"][event]["steps"][0][field] = replacement;
@@ -262,7 +262,11 @@ fn actions_respect_event_timing_and_active_ask_is_rejected() {
     }
     let mut value = example();
     value["spec"]["events"]["tool.before"]["steps"][0]["effects"] = json!(["ask"]);
-    value["spec"]["events"]["tool.before"]["steps"][0]["enabled"] = json!(false);
+    for timeout in [99, 100, 60_000, 300_000, 300_001] {
+        value["spec"]["events"]["tool.before"]["approval_timeout_ms"] = json!(timeout);
+        assert_eq!(parse(&value).is_ok(), (100..=300_000).contains(&timeout));
+    }
+    value["spec"]["events"]["tool.before"]["approval_timeout_ms"] = json!(100);
     assert!(parse(&value).is_ok());
     value = example();
     value["spec"]["events"]["session.start"]["steps"] = json!([{

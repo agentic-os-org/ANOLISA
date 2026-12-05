@@ -864,8 +864,27 @@ before enabling it. The registered hooks are:
 
 Codex supports `observe` and `block` for `CODE_SCANNER_MODE`; `ask` is treated as
 unset. Its prompt scanner is separate and accepts only `observe` or `deny`; use
-`PROMPT_SCANNER_MODE=deny` for prompt blocking. Set the policy in the environment
-that starts Codex:
+`PROMPT_SCANNER_MODE=deny` for prompt blocking.
+
+Hooks read policy settings from their own process environment. If the Codex TUI
+connects to an already running `codex app-server`, the TUI does not forward
+these variables to it. Set them in the server's startup environment and restart
+the server after changing them.
+
+For a daemon managed by Codex 0.173.0, use the same `CODEX_HOME` that
+was used to start it. The following example checks the running version
+and restarts the daemon with PII blocking enabled.
+
+```bash
+codex app-server daemon version
+PII_CHECKER_MODE=block codex app-server daemon restart
+```
+
+If `restart` reports `app server is running but is not managed by codex app-server daemon`,
+set the variables in the service or launcher that originally started the
+app-server, then use it to stop and relaunch that process.
+
+The example below applies when hooks inherit the environment used to launch `codex`.
 
 ```bash
 CODE_SCANNER_MODE=block PROMPT_SCANNER_MODE=deny PII_CHECKER_MODE=block codex

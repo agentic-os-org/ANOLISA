@@ -86,12 +86,73 @@ AW 每次生成 invocation UUID 配对，原工具 ID 保留于 `native`，提�
 `on_error: withhold_result`。两个 Pi 包须为同一正式版，处于 0.84.2–1.5.2 的闭区间。
 后续新版本需重新完成 AW 严格输出验收才能准入。
 配置任一严格 after 路由后，
-目标全部工具的中间更新被抑制，订阅者和模型只收到采用后的最终结果。AW 扫描并交付
-生效结果的独立快照，包含原生 after 回调覆盖值及 metadata；工具或回调随后修改
-保留的原对象，不会改变交付内容。原生 after 回调可以覆盖 `structuredContent`；
-仅替换文本时会删除不再匹配的旧结构化字段。PII 风险替换
-文本；扫描故障丢弃完整结果并返回固定占位文本，同一会话可继续后续输入。
-未配置严格路由的目标保留原生流及 Tokenless report 行为。
+目标全部工具的中间更新被抑制，订阅者和模型只收到采用后的最终结果。AW 交付 Provider 实际检查的独立 JSON 快照，
+其中包含原生 after 回调的生效值及元数据。例如，带条目的原生 `Map` 序列化为 `{}`，
+订阅者收到空对象。工具需要保留具名元数据时，应返回普通 JSON 对象。原生 after 回调若只覆盖 content，Pi 会移除旧的
+结构化输出。扫描故障后，同一会话可以继续处理下一条输入。
+
+工具成功返回一个文本块，且 `structuredContent.output` 与 `content[0].text`
+相同时，AW 同时替换这两处文本，并保留受检 JSON 快照中的其他字段。使用 `report`
+时，替换成功后也交付这份快照，工具随后修改元数据不会改变订阅者收到的结果。例如，sec-core 的
+`output_mode: mask` 可以只遮盖命令输出中的敏感片段。只有一个文本块的工具
+沿用单字段替换。两处文本不同时，AW 只将文本块标为可替换。如果 sec-core
+在文本块以外仍检出敏感数据，`withhold_result` 会丢弃包含 details 和结构化输出
+在内的整份结果，由 Pi 返回错误消息。使用 `report` 时，AW 会将原结果交给调用方。
+未配置严格路由的目标保留原生流式更新。
+
+## 内建 Bash 单次审批
+
+应用自持 Worker 在 Coding Agent 与 Core 同为 **0.84.2、1.3.0 或 1.5.2**
+时支持内建 `bash` 单次审批。安装同版 AW 核心 SDK 与 Pi 适配包，配置提供审批和
+沙箱启动器操作的结构化 Provider。在 `spec.events` 下选择 Bash，将启动器放在末步。
+
+```yaml
+tool.before:
+  enabled: true
+  required: true
+  match: { tools: ["native:pi:bash"] }
+  approval_timeout_ms: 30000
+  steps:
+    - { id: confirm, provider: policy, operation: confirm, effects: [ask], on_error: block }
+    - { id: wrap, provider: policy, operation: wrap, effects: [replace_input], on_error: block }
+```
+
+`confirm` 操作可返回 `ask`。只需审批原命令时，省略 `wrap` 步骤。
+部署时可预编译 Descriptor。
+
+```bash
+aw config descriptor --config /opt/app/aw.yaml --agent pi \
+  --profile pi-worker-approvals > /opt/app/pi-approvals.json
+```
+
+启动 Worker 时传入应用的审批界面回调。
+
+```javascript
+import { runPiWorker } from "@anolisa/aw-sdk-pi";
+import { confirmToolCall } from "./approval-ui.mjs";
+
+await runPiWorker({
+  application: "/opt/app/worker.mjs",
+  configFile: "/opt/app/aw.yaml",
+  descriptorFile: "/opt/app/pi-approvals.json",
+  onApprovalRequested: (request, signal) => confirmToolCall(request, signal),
+});
+```
+
+界面展示会话、原生工具调用 ID、绝对工作目录和 `request.toolCall.rawInputJson`
+原文，返回 `allow_once`、`reject_once` 或 `cancelled`。`signal` 中止时关闭弹窗。
+Pi 的原生权限回调先检查原命令，可直接否决；允许本次后，末步启动器可为同一次执行
+提供替换参数。
+
+使用 `openai-responses` API 的模型，在导入 Pi 的 Responses 模块前启动 Worker。
+AW 验证安装的解析器，将最终参数字符串与完整的流式原文和 Bash 校验后的参数核对。
+其他传输方式、最终参数原文缺失或不一致时均阻断审批。
+描述符编译和 Worker 注册要求每个审批步骤仅选择 Bash。
+策略需要改写输入时，将 `replace_input` 放在 `ask` 之后，作为最后一步。
+任一层对象的成员名在解码后重复，Worker 都会在展示审批前终止调用。
+原文缺失、数值精度丢失、调用变化、同名工具覆盖、取消和超时均终止执行。
+无人值守 Worker 在准入时拒绝含 `ask` 的策略。这三个版本的原生权限弹窗由
+`tool_call` 扩展自行管理，审批 Profile 仅声明策略触发的 `tool.before`。
 
 ## 原生启动与空闲策略更新
 

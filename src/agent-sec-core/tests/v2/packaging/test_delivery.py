@@ -273,6 +273,16 @@ class DeliveryTests(unittest.TestCase):
         self.assertIn("Show this help message", default.stdout)
         self.assertNotIn("cargo build", default.stdout)
 
+    def test_staged_policy_authoring_schema_matches_runtime(self) -> None:
+        result = self.make("stage-skills", f"BUILD_DIR={self.build}", source=ROOT)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        reference = (
+            self.build / "skills/policy-authoring/references/seccore.cedarschema"
+        )
+        runtime = ROOT / "v2/crates/asc-policy-cedar/schema/seccore.cedarschema"
+        self.assertFalse(reference.is_symlink())
+        self.assertEqual(reference.read_bytes(), runtime.read_bytes())
+
     def test_stage_products_without_distribution_or_component_manifest(self):
         stage = self.base / "stage"
         result = self.make("install", f"DESTDIR={stage}", "AWPRJ=")

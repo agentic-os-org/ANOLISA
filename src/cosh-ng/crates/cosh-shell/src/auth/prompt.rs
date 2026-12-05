@@ -16,6 +16,43 @@ use super::provider_display::provider_option;
 use super::provider_management::provider_action_options;
 use super::runtime::AuthPhase;
 
+pub(crate) fn redraw_first_use_if_size_changed<W: Write>(
+    state: &mut InlineState,
+    output: &mut W,
+) -> io::Result<()> {
+    redraw_first_use_at_size(state, output, ratatui::crossterm::terminal::size().ok())
+}
+
+pub(super) fn redraw_first_use_at_size<W: Write>(
+    state: &mut InlineState,
+    output: &mut W,
+    size: Option<(u16, u16)>,
+) -> io::Result<()> {
+    if state.questions.active_panel_id.is_none()
+        || !(state.auth.oauth_task.is_some() || super::first_use::pending(state))
+    {
+        return Ok(());
+    }
+    let Some(size) = size else {
+        return Ok(());
+    };
+    if size.0 == 0 || size.1 == 0 {
+        return Ok(());
+    }
+    if state.auth.oauth_panel_size == Some(size) {
+        return Ok(());
+    }
+    for _ in 0..size.1 {
+        output.write_all(b"\r\n")?;
+    }
+    output.write_all(b"\x1b[H")?;
+    state.questions.active_panel_height = 0;
+    state.questions.active_panel_id = None;
+    state.questions.active_panel_cursor_row = None;
+    state.questions.active_panel_width = None;
+    render_current_auth_panel(state, output)
+}
+
 pub(super) fn render_current_auth_panel<W: Write>(
     state: &mut InlineState,
     output: &mut W,
@@ -33,6 +70,12 @@ pub(super) fn render_current_auth_panel_with_rows<W: Write>(
     output: &mut W,
     terminal_rows: Option<u16>,
 ) -> io::Result<()> {
+    if state.auth.oauth_task.is_some() {
+        return super::oauth_task::render(state, output, terminal_rows);
+    }
+    if super::first_use::pending(state) {
+        return super::first_use::render(state, output);
+    }
     let renderer = RatatuiInlineRenderer::for_terminal().with_language(state.language);
     render_auth_panel(state, output, &renderer, terminal_rows)
 }
@@ -61,6 +104,9 @@ pub(super) fn render_auth_panel<W: Write>(
             let mut question = i18n
                 .t(MessageId::AuthProviderManagementQuestion)
                 .to_string();
+            if let Some(status) = auth.error_message.as_deref() {
+                question = format!("{status}\n{question}");
+            }
             if !state.auth.blocked_writes.is_empty() {
                 question = format!(
                     "{}\n{question}",
@@ -560,9 +606,39 @@ pub(super) fn auth_presentation(
 }
 
 #[cfg(test)]
+library_tests! {
 mod tests {
     use super::*;
     use crate::config::Language;
+
+    #[test]
+    fn management_panel_shows_oauth_flow_status() {
+        let mut state = InlineState::default();
+        state.auth.state = Some(super::super::runtime::RuntimeAuthState {
+            id: "oauth-status-test".into(),
+            request_id: "oauth-status".into(),
+            phase: AuthPhase::ManagingProviders,
+            providers: Vec::new(),
+            selected_provider: 0,
+            current_field: 0,
+            collected_values: Default::default(),
+            field_input: String::new(),
+            field_error: None,
+            field_capture_revision: 0,
+            existing_providers: Vec::new(),
+            editing_provider_name: None,
+            default_provider_id: false,
+            from_sysom_shortcut: false,
+            error_message: Some("OAuth login completed".into()),
+            backend: super::super::runtime::AuthBackend::CoreRegistry,
+            sysom: Default::default(),
+        });
+        let mut output = Vec::new();
+        render_current_auth_panel(&mut state, &mut output).unwrap();
+        assert!(String::from_utf8(output)
+            .unwrap()
+            .contains("OAuth login completed"));
+    }
 
     #[test]
     fn guide_subpage_presentations_name_navigation_and_keep_shell_defaults() {
@@ -695,4 +771,5 @@ mod tests {
             }
         }
     }
+}
 }

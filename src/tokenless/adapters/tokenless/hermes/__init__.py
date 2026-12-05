@@ -335,7 +335,13 @@ def _have(name: str, fallback: str) -> bool:
     return _resolve_binary(name, fallback) is not None
 
 
-def _protocol_status(status: Any, result: str) -> str | None:
+def _extract_hermes_exit_code(parsed: dict[str, Any]) -> int | None:
+    """Return the integer ``exit_code`` from a Hermes terminal envelope."""
+    value = parsed.get("exit_code")
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _protocol_status(status: Any, result: str, *, is_shell: bool = True) -> str | None:
     """Map Hermes status, deriving it for hosts that omit the field."""
     if isinstance(status, str) and status:
         return {
@@ -352,24 +358,14 @@ def _protocol_status(status: Any, result: str) -> str | None:
         parsed = json.loads(result)
     except json.JSONDecodeError:
         return "success"
-    return (
-        "error"
-        if isinstance(parsed, dict)
-        and (
-            parsed.get("error")
-            or (
-                isinstance(parsed.get("exit_code"), int)
-                and not isinstance(parsed.get("exit_code"), bool)
-                and parsed["exit_code"] != 0
-            )
-            or (
-                isinstance(parsed.get("exitCode"), int)
-                and not isinstance(parsed.get("exitCode"), bool)
-                and parsed["exitCode"] != 0
-            )
-        )
-        else "success"
-    )
+    if not isinstance(parsed, dict):
+        return "success"
+    if parsed.get("error"):
+        return "error"
+    if not is_shell:
+        return "success"
+    exit_code = _extract_hermes_exit_code(parsed)
+    return "error" if exit_code is not None and exit_code != 0 else "success"
 
 
 def _content_origin(tool_name: str, args: Any) -> str:
@@ -498,7 +494,7 @@ def on_transform_tool_result(
     """Send one final Hermes result to Core and apply its disposition."""
     if not isinstance(result, str):
         return None
-    protocol_status = _protocol_status(status, result)
+    protocol_status = _protocol_status(status, result, is_shell=tool_name in _SHELL_TOOLS)
     if protocol_status is None:
         return None
     tokenless_bin = _resolve_binary("tokenless", _TOKENLESS_FALLBACK)
@@ -529,11 +525,7 @@ def on_transform_tool_result(
         except json.JSONDecodeError:
             parsed_result = None
         if isinstance(parsed_result, dict):
-            for key in ("exit_code", "exitCode"):
-                raw_exit = parsed_result.get(key)
-                if isinstance(raw_exit, int) and not isinstance(raw_exit, bool):
-                    exit_code = raw_exit
-                    break
+            exit_code = _extract_hermes_exit_code(parsed_result)
             raw_output = parsed_result.get("output")
             raw_error = parsed_result.get("error")
             if (

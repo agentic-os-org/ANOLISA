@@ -120,6 +120,7 @@ pub fn preflight(
             )?;
         }
     }
+    let source = crate::instrumentation::admitted_source(agent, target, capabilities)?;
     let mut candidates = Vec::new();
     for requirement in aw_config::requirements::project(config, target)? {
         let event_name = requirement.event;
@@ -133,6 +134,10 @@ pub fn preflight(
             .ok_or(AdmissionError::Rejected(
                 "Adapter evidence lacks an enabled event",
             ))?;
+        require(
+            event_name != "permission.request" || effects.iter().any(|e| e == "ask"),
+            "native permission prompts require a single-use presenter",
+        )?;
         require(
             event.get("guard").is_none(),
             "event guards are not supported",
@@ -153,6 +158,10 @@ pub fn preflight(
         }
         let handoff = admitted_handoff(&requirement, capabilities)?;
         for step in enabled {
+            require(
+                source.is_none() || step.configuration().get("native").is_none(),
+                "native hook step is required",
+            )?;
             let mut admitted = preflight_step(spec, gate, step, effects, capabilities)?;
             admitted.post_permission = handoff == Some(step.step_id);
             candidates.push(admitted);
@@ -195,6 +204,15 @@ fn preflight_step(
 ) -> Result<AdmittedStep, AdmissionError> {
     let event = gate.event();
     let step = requirement.configuration();
+    if step["effects"]
+        .as_array()
+        .is_some_and(|effects| effects.iter().any(|e| e == "ask"))
+    {
+        require(
+            adapter_effects.iter().any(|e| e == "ask"),
+            "requested effect is not supported by the implementation and Adapter",
+        )?;
+    }
     let provider_name = requirement.provider;
     let provider = spec["providers"]
         .get(provider_name)

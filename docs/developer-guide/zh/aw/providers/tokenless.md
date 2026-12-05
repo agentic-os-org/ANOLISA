@@ -46,6 +46,11 @@ Provider 私有配置只接受 `{version: 1}`。固定 argv 为
 桥接通过 Protocol v2 调用 `tokenless compress`，为该子进程设置 `TOKENLESS_DATA_DIR`。CLI 统计使用 AW
 提供的 Agent、Session 和工具调用标识。CLI 统计度量选中的压缩，不证明原生采用。
 
+PreTool 首次调用会声明支持无损 PostTool 替换。如果 CLI 因请求结构不兼容返回退出码 2，
+桥接会在原调用期限内使用基础改写能力重试。当 `--cli` 直接或通过符号链接指向 ELF 二进制文件时，
+桥接在可写的 `--data-dir` 中缓存成功的重试结果。替换二进制文件或切换符号链接目标后，
+下次调用会重新协商。启动脚本可以独立切换后端，因此通过脚本调用时，桥接每次都会协商。
+
 AW Journal 保存元数据，Tokenless 可独立保存完整压缩文本。录制开关与数据位置见[数据与隐私](../../../../user-guide/zh/aw/tokenless.md#数据与隐私)。
 
 ## PreTool 与权限行为

@@ -58,11 +58,12 @@ def run_git(
     config: Sequence[tuple[str, str]] = (),
     timeout: float | None = None,
     check: bool = False,
+    preserve_newlines: bool = False,
 ) -> CommandResult:
     """Run a git command with normalized execution and optional error mapping."""
     command = _git_command(args, work_dir=work_dir, config=config)
     try:
-        result = run_command(command, timeout=timeout)
+        result = run_command(command, timeout=timeout, preserve_newlines=preserve_newlines)
     except (OSError, subprocess.SubprocessError) as exc:
         raise GitCommandError(command, output=str(exc)) from exc
     if check and result.returncode != 0:
@@ -117,5 +118,7 @@ def cached_diff(
     if base_revision:
         args.append(base_revision)
     args.extend(["--", ".", *pathspecs])
-    result = run_git(args, work_dir=work_dir, config=(("core.quotepath", "off"),), check=True)
+    result = run_git(
+        args, work_dir=work_dir, config=(("core.quotepath", "off"),), check=True, preserve_newlines=True
+    )
     return result.stdout

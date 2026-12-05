@@ -1469,28 +1469,45 @@ impl SslSniff {
             SslLibKind::ExplicitTap => {
                 // A successful attach proves the symbol is exported; avoid
                 // scanning the whole binary again for each new process.
-                if !self.attachments.contains_key(&file) && !cosh_tap_present(path) {
-                    // A pre-tap cosh-ng can be deployed alongside an upgraded
-                    // AgentSight, and then its LLM calls are simply not
-                    // capturable: there is no TLS-layer API to fall back to.
-                    // Say so once per file instead of staying silent, which
-                    // would be indistinguishable from a probe bug. The
-                    // decision uses the mapped pathname: `path` is the
-                    // `<pid>/exe` symlink for every ExplicitTap binary, so it
-                    // can never identify cosh-core.
-                    if missing_tap_is_a_coverage_gap(mapped_path) {
-                        log::warn!(
-                            "[attach_process] pid={pid}: {path} exports no {COSH_TAP_SYMBOL}; \
-                             this cosh-ng predates the plaintext tap, so its LLM traffic \
-                             cannot be captured -- upgrade cosh-ng to restore coverage"
-                        );
-                    } else {
-                        log::debug!(
-                            "[attach_process] pid={pid}: {path} exports no {COSH_TAP_SYMBOL}; \
-                             only the LLM-issuing binary carries the tap"
-                        );
+                if !self.attachments.contains_key(&file) {
+                    match probe_cosh_tap(path) {
+                        CoshTapProbe::Present => {}
+                        CoshTapProbe::Unknown => {
+                            // The process can exit between discovery and this
+                            // scan. A read failure says nothing about the
+                            // binary; report the same retryable outcome as a
+                            // failed attach instead of latching Untraceable.
+                            log::debug!(
+                                "[attach_process] pid={pid}: could not scan {path} for \
+                                 {COSH_TAP_SYMBOL}; retrying on a later sweep"
+                            );
+                            return AttachOutcome::Failed;
+                        }
+                        CoshTapProbe::Absent => {
+                            // A pre-tap cosh-ng can be deployed alongside an
+                            // upgraded AgentSight, and then its LLM calls are
+                            // simply not capturable: there is no TLS-layer API
+                            // to fall back to. Say so once per file instead of
+                            // staying silent, which would be indistinguishable
+                            // from a probe bug. The decision uses the mapped
+                            // pathname: `path` is the `<pid>/exe` symlink for
+                            // every ExplicitTap binary, so it can never
+                            // identify cosh-core.
+                            if missing_tap_is_a_coverage_gap(mapped_path) {
+                                log::warn!(
+                                    "[attach_process] pid={pid}: {path} exports no {COSH_TAP_SYMBOL}; \
+                                     this cosh-ng predates the plaintext tap, so its LLM traffic \
+                                     cannot be captured -- upgrade cosh-ng to restore coverage"
+                                );
+                            } else {
+                                log::debug!(
+                                    "[attach_process] pid={pid}: {path} exports no {COSH_TAP_SYMBOL}; \
+                                     only the LLM-issuing binary carries the tap"
+                                );
+                            }
+                            return AttachOutcome::Untraceable;
+                        }
                     }
-                    return AttachOutcome::Untraceable;
                 }
                 attach_cosh_tap(&mut self.skel, path, -1)
             }
@@ -2324,7 +2341,16 @@ fn find_static_ssl_offsets_with(
 /// working across toolchains.
 pub(super) const COSH_TAP_SYMBOL: &str = "cosh_llm_plaintext_tap";
 
-/// Whether `path` exports the plaintext tap at all.
+/// Result of probing an ExplicitTap binary for the plaintext symbol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CoshTapProbe {
+    Present,
+    Absent,
+    /// The file could not be opened or read, so its symbol table is unknown.
+    Unknown,
+}
+
+/// Probe whether `path` exports the plaintext tap.
 ///
 /// Only `cosh-core` issues LLM requests; `cosh-shell`, `cosh-cli` and
 /// `cosh-gateway` match the same name rule but carry no tap. Attaching to them
@@ -2334,10 +2360,15 @@ pub(super) const COSH_TAP_SYMBOL: &str = "cosh_llm_plaintext_tap";
 /// The check looks for the symbol name in the file rather than parsing
 /// `.dynsym`: the streaming scan is bounded and already available, and a name
 /// that appears nowhere in the binary certainly is not in its symbol table. A
-/// false positive merely lets the attach proceed and report the real error.
-pub(super) fn cosh_tap_present(path: &str) -> bool {
-    scan_file_patterns(path, &[COSH_TAP_SYMBOL.as_bytes()])
-        .is_some_and(|hits| hits.first().is_some_and(|h| !h.is_empty()))
+/// false positive merely lets the attach proceed and report the real error. A
+/// failed scan is [`CoshTapProbe::Unknown`] and must be retried: short-lived
+/// processes can disappear between discovery and this probe.
+pub(super) fn probe_cosh_tap(path: &str) -> CoshTapProbe {
+    match scan_file_patterns(path, &[COSH_TAP_SYMBOL.as_bytes()]) {
+        Some(hits) if hits.first().is_some_and(|h| !h.is_empty()) => CoshTapProbe::Present,
+        Some(_) => CoshTapProbe::Absent,
+        None => CoshTapProbe::Unknown,
+    }
 }
 
 /// Probe the main executable of `pid` for statically-linked SSL when maps
@@ -4590,6 +4621,27 @@ mod tests {
         // `provider::observe`; renaming either side silently stops capture, so
         // pin the literal here rather than only in the attach call.
         assert_eq!(COSH_TAP_SYMBOL, "cosh_llm_plaintext_tap");
+    }
+
+    #[test]
+    fn cosh_tap_probe_distinguishes_present_absent_and_unreadable() {
+        with_static_ssl_fixture("cosh-tap-present", COSH_TAP_SYMBOL.as_bytes(), |path| {
+            assert_eq!(probe_cosh_tap(path), CoshTapProbe::Present);
+        });
+        with_static_ssl_fixture("cosh-tap-absent", b"not the tap", |path| {
+            assert_eq!(probe_cosh_tap(path), CoshTapProbe::Absent);
+        });
+
+        let missing = std::env::temp_dir().join(format!(
+            "agentsight-cosh-tap-missing-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&missing);
+        assert_eq!(
+            probe_cosh_tap(missing.to_str().unwrap()),
+            CoshTapProbe::Unknown,
+            "an unreadable executable is not evidence that the binary lacks the tap"
+        );
     }
 
     /// A pre-tap cosh-ng deployed under an upgraded AgentSight loses coverage

@@ -2,7 +2,9 @@
 
 [English](../../../en/cosh-ng/core/overview.md)
 
-`cosh-core` 在没有交互式终端 UI 的情况下运行 Agent。日常使用请启动 `cosh`；只有在其他前端需要 JSONL 进程、一次性 prompt 或会话管理时，才直接调用 `cosh-core`。
+`cosh-core` 在没有交互式终端 UI 的情况下运行 Agent。日常终端使用请启动
+`cosh`；脚本自动化使用 `cosh --headless`；只有在其他前端需要 JSONL 进程、
+一次性 prompt 或会话管理时，才直接调用 `cosh-core`。
 
 ## 启动 Core
 

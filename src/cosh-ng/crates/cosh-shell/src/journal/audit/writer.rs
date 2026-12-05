@@ -625,4 +625,49 @@ mod budget_tests {
         assert_eq!(std::fs::metadata(active_path).unwrap().len(), before);
         writer.append(&mut event(), true).unwrap();
     }
+
+    library_tests! {
+    #[test]
+    fn interrupted_close_alias_preserves_history_and_allows_new_records() {
+        let root = root();
+        let path = root.path().canonicalize().unwrap();
+        let mut previous = AuditSegmentWriter::create(&path).unwrap();
+        previous.append(&mut event(), true).unwrap();
+        let active = previous.active_path().unwrap().to_path_buf();
+        previous.close().unwrap();
+        let closed = active.with_extension("");
+        let bytes = std::fs::read(&closed).unwrap();
+        std::fs::hard_link(&closed, &active).unwrap();
+        let mut writer = AuditSegmentWriter::create(&path).unwrap();
+        writer.append(&mut event(), true).unwrap();
+        assert!(!active.exists());
+        assert_eq!(std::fs::read(&closed).unwrap(), bytes);
+        assert_eq!(std::fs::metadata(&closed).unwrap().nlink(), 1);
+    }
+
+    #[test]
+    fn live_or_unpaired_hardlinks_are_not_recovered() {
+        for live in [true, false] {
+            let root = root();
+            let path = root.path().canonicalize().unwrap();
+            let mut previous = AuditSegmentWriter::create(&path).unwrap();
+            previous.append(&mut event(), true).unwrap();
+            let active = previous.active_path().unwrap().to_path_buf();
+            let closed = active.with_extension("");
+            let alias = if live {
+                closed.clone()
+            } else {
+                previous.close().unwrap();
+                path.join("unrelated-link")
+            };
+            std::fs::hard_link(if live { &active } else { &closed }, &alias).unwrap();
+            let before = std::fs::read(&alias).unwrap();
+            let mut writer = AuditSegmentWriter::create(&path).unwrap();
+            assert!(writer.append(&mut event(), true).is_err());
+            assert_eq!(std::fs::read(&alias).unwrap(), before);
+            assert_eq!(std::fs::metadata(&alias).unwrap().nlink(), 2);
+            std::fs::remove_file(alias).unwrap();
+        }
+    }
+    }
 }

@@ -190,6 +190,9 @@ ws-ckpt cleanup -w /home/user/projects/my-project --keep 20
 ws-ckpt config -w /home/user/projects/my-project --enable-auto-cleanup --auto-cleanup-keep 7d
 ```
 
+If the daemon returns an unexpected reply, the text rollback preview exits
+nonzero and reports the error on stderr.
+
 ### Rollback JSON output
 
 `ws-ckpt rollback --json` writes one JSON object to stdout. It still executes
@@ -269,8 +272,18 @@ uses this preview and revalidation. Update the CLI and daemon together; an older
 daemon that does not support recovery preview cannot execute this CLI flow.
 
 Normally, `recover` copies a registered workspace into a plain directory, then
-removes its managed subvolume and snapshots. After interrupted initialization,
-choose the action that matches the remaining state:
+removes its managed subvolume and snapshots. If the files are restored but the
+daemon cannot save the updated registration, the command exits with an error
+and retains the index. Fix the state directory write error, then run
+`ws-ckpt unregister -w <workspace>` to finish removing the registration.
+
+When `init` copies a workspace to the loop or cross-disk backend, and when
+`recover` copies it back, sparse files such as disk images can keep their small
+disk footprint on a destination that supports holes. Long runs of allocated
+zero bytes can also become holes. If an application relies on preallocated
+space, check the copy's allocated size before resuming writes.
+
+After interrupted initialization, choose the action that matches the remaining state:
 
 | State | Action |
 |-------|--------|
@@ -344,6 +357,11 @@ successful JSON on stdout; check the exit status before reading `changes`.
 
 ## Service startup failures
 
+If the daemon cannot bind its Unix socket, it exits with an error that
+includes the socket path. Check that the configured path is short enough for
+Unix sockets and that no directory occupies it. The packaged systemd service
+can then restart the daemon according to its failure policy.
+
 The systemd service waits 10 seconds before retrying after failure and allows four starts within five minutes (the initial start plus three retries). Once the limit is reached, automatic restarts stop. This counts all starts, without distinguishing recovery failures from configuration or environment errors. Failures that take long enough to span the counting window may continue to restart.
 
 Inspect the cause with `sudo journalctl -u ws-ckpt -n 100 --no-pager`. After fixing the cause, run `sudo systemctl start ws-ckpt`. If startup is still rate-limited, run `sudo systemctl reset-failed ws-ckpt` to clear the start counter, then start the service again.
@@ -359,6 +377,17 @@ bytes), with a minimum of **5** and a default of **30** when omitted. This is a
 configuration policy, not a universal btrfs safety guarantee. Initial creation
 is still subject to the percentage cap and available host space. Image-size
 changes take effect at the next daemon restart, not on reload.
+
+On restart, if loop-image size reconciliation fails while the existing image
+remains verified as mounted (for example, before unmounting during a shrink or
+during an in-place resize), the daemon logs a warning and continues startup
+with the current image size. If a shrink fails after unmounting the image, or
+if the mount is missing or its mount state cannot be verified after a
+reconciliation failure, bootstrap aborts instead of continuing on an unmounted
+directory or an exposed underlying mount. Retain the existing image file,
+inspect the logs and fix the reported cause (see
+[Service startup failures](#service-startup-failures)), and then restart the
+service.
 
 An invalid file stops daemon startup; unrelated settings are not replaced with
 defaults. CLI updates validate the complete updated configuration before
@@ -569,7 +598,7 @@ ws-ckpt config -w /home/user/projects/my-project --enable-auto-cleanup --auto-cl
 ws-ckpt config -g --enable-auto-cleanup --auto-cleanup-keep 20
 ```
 
-The global config file is read by the daemon, so `config -g` does more than write it: after saving `/etc/ws-ckpt/config.toml` it asks the daemon to reload, then compares what the daemon actually loaded against what was written. On any mismatch the command lists each differing field and exits non-zero instead of reporting success.
+The global config file is read by the daemon, so `config -g` does more than write it: after saving `/etc/ws-ckpt/config.toml` it asks the daemon to reload, then compares what the daemon actually loaded against what was written. On any mismatch the command lists each differing field and exits non-zero instead of reporting success. If the connection drops before the reply arrives, the local file has been saved. The command exits non-zero because the daemon’s settings could not be verified.
 
 This matters most in a Kubernetes sidecar deployment, where the CLI (app container) and the daemon run in separate containers with separate filesystems. Mount `/etc/ws-ckpt` on a volume shared by both containers (an `emptyDir` is enough); otherwise every `config -g` setting silently stays at the daemon's built-in default. The bundled `k8s-sidecar-example.yaml` already wires this shared volume up.
 

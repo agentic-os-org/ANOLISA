@@ -83,6 +83,69 @@ test('official before runner keeps existing priority and immutable snapshots, th
   assert.equal(rows[2].phase, 'start');
 });
 
+test('native approval presentation and final tool input follow independent owners', { timeout: 15000 }, async t => {
+  const loadBundle = prefix => import(pathToFileURL(join(dist,
+    readdirSync(dist).find(name => name.startsWith(prefix) && name.endsWith('.mjs')))));
+  const { i: initialize, a: reset } = await loadBundle('hook-runner-global-');
+  const { u: wrapTool, Y: ApprovalBroker, Z: setBroker, X: clearBroker } = await loadBundle('agent-tools.before-tool-call-');
+  const { n: setEmbeddedMode } = await loadBundle('embedded-mode-');
+  const f = await fixture(t, ['first'], []);
+  const aw = f.registry.typedHooks.find(hook => hook.hookName === 'before_tool_call');
+  const broker = new ApprovalBroker();
+  setEmbeddedMode(true);
+  setBroker(broker);
+  t.after(() => { clearBroker(broker); setEmbeddedMode(false); reset(); });
+
+  const original = { command: 'original', unicode: 'original' };
+  const rewritten = { command: 'native output', unicode: '你好' };
+  const cases = [
+    { name: 'rewrite before approval', expected: rewritten },
+    { name: 'approval before rewrite', approvalFirst: true, expected: original },
+    { name: 'intervening writer', laterWriter: true, expected: { ...original, command: 'later' } },
+    { name: 'tool finalizer', finalizer: true, expected: { ...rewritten, command: 'finalized' } },
+    { name: 'cooperating presenter', shareInput: true, expected: rewritten },
+    { name: 'native denial', denied: true },
+  ];
+  for (const sample of cases) {
+    const shown = [], executed = [];
+    let captured;
+    const rewrite = { ...aw, async handler(input, context) {
+      const reply = await aw.handler(input, context);
+      captured = { ...input.params, ...reply.params };
+      return reply;
+    } };
+    const approval = {
+      hookName: 'before_tool_call', pluginId: 'fixture-approval', priority: sample.approvalFirst ? 10 : -20,
+      handler: input => ({ requireApproval: { title: 'Echo test input',
+        description: JSON.stringify(sample.shareInput ? captured : input.params), allowedDecisions: ['allow-once', 'deny'] } }),
+    };
+    const hooks = [rewrite, approval];
+    if (sample.laterWriter) hooks.push({ hookName: 'before_tool_call', pluginId: 'fixture-writer',
+      priority: -10, handler: () => ({ params: { command: 'later' } }) });
+    initialize({ ...f.registry, typedHooks: hooks });
+    const unsubscribe = broker.subscribe(({ event, payload }) => {
+      if (event !== 'plugin.approval.requested') return;
+      shown.push(JSON.parse(payload.request.description));
+      assert.equal(broker.resolve(payload.id, sample.denied ? 'deny' : 'allow-once'), true);
+    });
+    try {
+      const tool = wrapTool({
+        name: 'fixture_echo', label: 'Echo', description: 'Local echo', parameters: {},
+        ...(sample.finalizer && { finalizeBeforeToolCallParams: params => ({ ...params, command: 'finalized' }) }),
+        execute: async (_id, params) => {
+          executed.push(structuredClone(params));
+          return { content: [{ type: 'text', text: params.command }] };
+        },
+      }, { sessionId: 'fixture-session', runId: sample.name }, { emitDiagnostics: false });
+      const execution = tool.execute('fixture-echo', { ...original });
+      if (sample.denied) await assert.rejects(execution, /Denied by user/);
+      else await execution;
+      assert.deepEqual(shown, [sample.shareInput ? rewritten : original], sample.name);
+      assert.deepEqual(executed, sample.denied ? [] : [sample.expected], sample.name);
+    } finally { unsubscribe(); }
+  }
+});
+
 test('official after runner starts independent handlers concurrently and ignores their return values', { timeout: 10000 }, async t => {
   const existingCalls = [];
   const f = await fixture(t, [], ['slow', 'first'], [{

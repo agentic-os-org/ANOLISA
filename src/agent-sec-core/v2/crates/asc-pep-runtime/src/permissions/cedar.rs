@@ -158,6 +158,19 @@ pub(super) fn project(
     project_parsed(source, launch, parse(source)?, facts)
 }
 
+pub(super) fn requests_network(source: &CedarPolicySource) -> Result<bool> {
+    // Empty candidates still acquire a launch baseline before policy admission.
+    let policies = source
+        .text
+        .parse::<PolicySet>()
+        .map_err(|error| unsupported(error.to_string()))?;
+    Evaluator {
+        policies,
+        schema: asc_policy_cedar::schema::load_schema(&source.schema)?,
+    }
+    .requests_network()
+}
+
 // Keep scope widening and exclusion retention in the same projection pipeline for review.
 #[allow(clippy::too_many_lines)]
 fn project_parsed(
@@ -232,7 +245,7 @@ fn project_parsed(
             "Cedar permission projection exceeds its region budget",
         ));
     }
-    let network = evaluator.query("network.use", "Network", "all", &json!({}), json!({}))?;
+    let network = evaluator.requests_network()?;
     let mut permissions = OsPermissionSet {
         version: 1,
         filesystem: FilesystemPermissions {
@@ -241,7 +254,7 @@ fn project_parsed(
         },
         execution: ExecutionPermissions::default(),
         network: NetworkPermissions {
-            mode: if network.allowed {
+            mode: if network {
                 NetworkMode::Full
             } else {
                 NetworkMode::Off
@@ -815,6 +828,12 @@ struct Access {
 }
 
 impl Evaluator {
+    fn requests_network(&self) -> Result<bool> {
+        Ok(self
+            .query("network.use", "Network", "all", &json!({}), json!({}))?
+            .allowed)
+    }
+
     fn can_create(&self, path: &str, programs: &BTreeSet<String>) -> Result<bool> {
         for program in programs {
             if self.query("file.write", "File", path, &json!({"path": path}), json!({"input": {

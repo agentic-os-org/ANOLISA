@@ -72,6 +72,23 @@ pub struct EntryStats {
     pub(crate) unrecoverable_truncations: Option<usize>,
 }
 
+impl EntryStats {
+    /// Runtime's arbitration result, so measurement tools never infer it from input shape.
+    pub fn disposition(&self) -> Disposition {
+        self.disposition
+    }
+
+    /// Recovery constraint of this measurement, without exposing input or candidate text.
+    pub fn recoverability(&self) -> Recoverability {
+        self.recoverability
+    }
+
+    /// Operators applied in this measurement, in order.
+    pub fn applied_operations(&self) -> &[AppliedOperation] {
+        &self.applied_operations
+    }
+}
+
 /// One protocol response plus compression artifact facts.
 pub struct EntryOutcome {
     /// Response to emit across the transport boundary.
@@ -220,7 +237,8 @@ pub(crate) fn before_model_with_store(
                 .collect(),
         );
         let candidate_text = serde_json::to_string(&candidate).map_err(RuntimeError::Serialize)?;
-        pending_keys = compressor.stash_keys();
+        // The finalizer clears the session on both acceptance and rollback.
+        pending_keys = compressor.referenced_stash_keys();
         finish_schema_compression(
             &input,
             candidate_text,

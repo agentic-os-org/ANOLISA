@@ -102,6 +102,12 @@ def grade_trace(trace_path: str, task_yaml_path: str, judge_config: dict | None 
     print(f"[grader]   messages={len(messages)}, dispatches={len(dispatches)}", file=sys.stderr)
     print(f"[grader]   audit_services={list(audit_data.keys())}", file=sys.stderr)
 
+    if start.task_id != task.task_id:
+        raise ValueError(
+            f"Cannot grade trace for task {start.task_id!r} with "
+            f"task definition for {task.task_id!r}"
+        )
+
     # Load grader
     print(f"[grader] Loading grader for task: {task.task_id}", file=sys.stderr)
     grader = get_grader(task.task_id, tasks_dir=str(tasks_dir), task_dir=str(task_yaml_path.parent))

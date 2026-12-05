@@ -58,6 +58,14 @@ The bridge calls `tokenless compress` using Protocol v2 and sets
 CLI statistics use the Agent, session and tool-call identifiers supplied by AW.
 The CLI's statistics measure selected compression, not verified native adoption.
 
+PreTool first advertises lossless PostTool replacement. If the CLI rejects the
+request schema (exit 2), the bridge retries with the baseline rewrite
+capabilities within the same deadline. When `--cli` points to an ELF binary, directly or through a
+symlink, the bridge caches a successful fallback in a writable `--data-dir`.
+Replacing the binary or switching the symlink target triggers negotiation on
+the next call. A launch script can switch backends independently, so the bridge
+negotiates on every call through a script.
+
 AW Journal stores metadata; Tokenless can independently retain complete compressed text. See [data and privacy](../../../../user-guide/en/aw/tokenless.md#data-and-privacy) for recording switches and locations.
 
 ## PreTool and permission behavior

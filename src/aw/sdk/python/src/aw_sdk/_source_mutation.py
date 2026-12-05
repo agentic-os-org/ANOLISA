@@ -8,7 +8,8 @@ from copy import deepcopy
 import functools
 import inspect
 import json
-from typing import Any, AsyncIterator, Callable, Mapping
+from uuid import uuid4
+from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Mapping
 
 from aw_sdk._source_helpers import (
     ActiveStream,
@@ -21,8 +22,11 @@ from aw_sdk._source_helpers import (
     tool_executed,
     validate_identity,
 )
-from aw_sdk._source_profile import DEFAULT_MAX_STREAM_BYTES
+from aw_sdk._source_profile import DEFAULT_MAX_STREAM_BYTES, SourceDenied
 from aw_sdk.transport import AwError
+
+if TYPE_CHECKING:
+    from aw_sdk.sources import SourceSession
 
 
 def _serialize_input_projection(value: dict[str, Any]) -> str:
@@ -634,3 +638,58 @@ def build_tool_wrapper(
 
     setattr(wrapped, instrumented_attr, True)
     return wrapped
+
+
+async def emit_tool_gate(
+    session: SourceSession,
+    event: str,
+    name: str,
+    tool_input: Mapping[str, Any],
+    *,
+    call_id: str | None = None,
+    session_id: str | None = None,
+    raw_input_json: str | None = None,
+    verify_native: Callable | None = None,
+) -> tuple[str, dict[str, Any], dict[str, Any]]:
+    """Adopt a pre-execution decision for a native prompt or tool check."""
+    session._require_open()
+    resolved_session = session._session_identity(session_id)
+    tool_name = validate_identity(name)
+    resolved_call = validate_identity(str(uuid4()) if call_id is None else call_id)
+    snapshot = snapshot_tool_input(tool_input)
+    await session.prepare()
+    if event in session.events:
+
+        async def emit() -> tuple[str, dict[str, Any], dict[str, Any]]:
+            assert session.task is not None
+            decision = await session.task.emit(
+                event,
+                {
+                    "session_id": resolved_session,
+                    "call_id": resolved_call,
+                    "name": tool_name,
+                    "input": snapshot,
+                    **({"raw_input_json": raw_input_json} if raw_input_json is not None else {}),
+                },
+                **({"verify_native": verify_native} if verify_native else {}),
+                **({"string_binding": True} if raw_input_json is not None else {}),
+            )
+            if decision["decision"] == "block":
+                raise SourceDenied(
+                    event,
+                    session_id=resolved_session,
+                    call_id=resolved_call,
+                    tool_name=tool_name,
+                )
+            session._require_open()
+            effective = snapshot
+            if "updated_input" in decision:
+                effective = snapshot_tool_input(decision["updated_input"])
+                decision = {**decision, "updated_input": effective}
+            return resolved_call, effective, decision
+
+        return await session._run_admitted_call(emit)
+    session._require_open()
+    if event == "permission.request":
+        raise AwError("approval_unavailable")
+    return resolved_call, snapshot, {"decision": "continue", "coverage": "not_configured"}

@@ -757,20 +757,13 @@ async fn recover_workspace_inner(
         .recover_workspace(&ws_id, &original_path)
         .await?;
 
-    // 4. unregister workspace from state
-    state.unregister_workspace(&ws_id).await;
-
-    // 4a. Wipe the entire per-ws index dir (policy.toml + index.json) so a
-    // future init at the same path doesn't inherit stale metadata
-    // (ws_id is SHA256(path), so it would collide).
-    wipe_index_dir(state, &ws_id).await;
-
-    // 4b. Save manifest
-    if let Err(e) = state.save_manifest().await {
-        warn!("save_manifest failed after recover: {:#}", e);
+    // Keep the index and runtime registration until the manifest records the
+    // removal. If that write fails, unregister can finish without recopying files.
+    let unregister_error = state.persist_unregister_workspace(&ws_id).await.err();
+    if unregister_error.is_none() {
+        wipe_index_dir(state, &ws_id).await;
     }
 
-    // 5. return
     let backup = crate::backends::btrfs_common::backup_path_for(&original_path);
     let mut warnings: Vec<String> = Vec::new();
     if !temp_leftovers.is_empty() {
@@ -788,7 +781,7 @@ async fn recover_workspace_inner(
     }
     match archive_recovered_backup(&backup).await {
         Ok(Some(archive)) => warnings.push(format!(
-            "Pre-init backup archived at {:?}; inspect it before removal. You can run init again.",
+            "Pre-init backup archived at {:?}. Inspect it before removal.",
             archive
         )),
         Ok(None) => {}
@@ -798,6 +791,17 @@ async fn recover_workspace_inner(
             backup,
             escape_terminal_text(&format!("{error:#}"))
         )),
+    }
+    if let Some(error) = unregister_error {
+        warnings.insert(0, format!(
+            "Workspace files were restored to {:?}, but saving the registration removal failed: {}. \
+             The workspace remains registered and its index was retained. Fix the state directory \
+             write error, then run `ws-ckpt unregister -w {}` to finish.",
+            original_path,
+            escape_terminal_text(&format!("{error:#}")),
+            escape_terminal_text(&ws_id),
+        ));
+        return Ok(error_resp(ErrorCode::InternalError, warnings.join("\n\n")));
     }
     Ok(if warnings.is_empty() {
         Response::RecoverOk {
@@ -2441,6 +2445,92 @@ mod tests {
             "ws must be unregistered"
         );
         assert!(!dir.exists(), "recover must wipe stale per-ws index dir");
+    }
+
+    #[tokio::test]
+    async fn recover_manifest_failure_preserves_registration_and_allows_unregister() {
+        let tmp = tempfile::tempdir().unwrap();
+        let original = tmp.path().join("workspace");
+        let state_dir = tmp.path().join("state");
+        let backend = Arc::new(RecorderStubBackend {
+            data_root_path: tmp.path().join("data"),
+            snapshots_root_path: tmp.path().join("snapshots"),
+            restore_live_directory: true,
+            ..RecorderStubBackend::new()
+        });
+        let ws_id = "ws-recover-retry";
+        let live = backend.data_root().join(ws_id);
+        tokio::fs::create_dir_all(&live).await.unwrap();
+        tokio::fs::write(live.join("payload"), b"live data")
+            .await
+            .unwrap();
+        tokio::fs::symlink(&live, &original).await.unwrap();
+
+        let state = Arc::new(DaemonState::new(test_config(), backend, state_dir.clone()));
+        let index = SnapshotIndex::new(original.clone());
+        state
+            .register_workspace(ws_id.to_string(), original.clone(), index.clone())
+            .unwrap();
+        let index_dir = state.index_dir(ws_id);
+        tokio::fs::create_dir_all(&index_dir).await.unwrap();
+        index_store::save(&index_dir, &index).await.unwrap();
+        tokio::fs::write(index_dir.join("policy.toml"), b"auto_cleanup = false\n")
+            .await
+            .unwrap();
+        let index_path = index_dir.join("index.json");
+        let saved_index = tokio::fs::read(&index_path).await.unwrap();
+        state.save_manifest().await.unwrap();
+        let manifest_path = state_dir.join("state.json");
+        let manifest = tokio::fs::read(&manifest_path).await.unwrap();
+        let blocked_write = state_dir.join("state.json.tmp");
+        tokio::fs::create_dir(&blocked_write).await.unwrap();
+
+        let response = recover_workspace(&state, ws_id).await.unwrap();
+        assert!(
+            matches!(response, Response::Error { code: ErrorCode::InternalError, ref message }
+                if message.contains("were restored") && message.contains("ws-ckpt unregister")),
+            "expected an actionable partial-recovery error, got {response:?}"
+        );
+        assert_eq!(
+            tokio::fs::read(original.join("payload")).await.unwrap(),
+            b"live data"
+        );
+        assert!(state.get_by_wsid(ws_id).is_some());
+        assert_eq!(tokio::fs::read(&manifest_path).await.unwrap(), manifest);
+        assert_eq!(tokio::fs::read(&index_path).await.unwrap(), saved_index);
+
+        tokio::fs::remove_dir(&blocked_write).await.unwrap();
+        let saved = ws_ckpt_common::persist::load_state(&state_dir)
+            .unwrap()
+            .unwrap();
+        let restarted = Arc::new(
+            DaemonState::rebuild_from_persisted(
+                &saved,
+                test_config(),
+                state.backend.clone(),
+                state_dir,
+                "persisted",
+            )
+            .await
+            .unwrap(),
+        );
+        let registered = restarted.get_by_wsid(ws_id).unwrap();
+        assert_eq!(registered.read().await.policy.auto_cleanup, Some(false));
+        assert!(matches!(
+            unregister_missing_workspace(&restarted, ws_id)
+                .await
+                .unwrap(),
+            Response::UnregisterOk { .. }
+        ));
+        assert!(restarted.get_by_wsid(ws_id).is_none());
+        assert!(!tokio::fs::read_to_string(&manifest_path)
+            .await
+            .unwrap()
+            .contains(ws_id));
+        assert_eq!(
+            tokio::fs::read(original.join("payload")).await.unwrap(),
+            b"live data"
+        );
     }
 
     /// Temp snapshots the backend could not delete during recover must reach

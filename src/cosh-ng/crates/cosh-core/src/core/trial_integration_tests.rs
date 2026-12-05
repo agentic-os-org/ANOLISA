@@ -3,12 +3,177 @@ use crate::provider::{DispatchState, ProviderFailure, ProviderFailureKind};
 use std::sync::atomic::AtomicUsize;
 use tokio::io::AsyncWriteExt;
 
-fn context() -> crate::protocol::EcsTrialContext {
-    serde_json::from_value(serde_json::json!({
-        "schema_version":1,"shell_session_id":"core-integration",
-        "intent":"user_initiated","auto_use_allowed":true
-    }))
-    .unwrap()
+struct GenerationCapture {
+    generation: u64,
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl ContentGenerator for GenerationCapture {
+    async fn generate(
+        &self,
+        _: &[Message],
+        _: &[crate::provider::ToolDeclaration],
+        _: &GenerateConfig,
+    ) -> Result<crate::provider::GenerateStream, String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::pin(futures::stream::iter([
+            GenerateEvent::TextDelta("fixture-answer".into()),
+            GenerateEvent::MessageEnd,
+        ])))
+    }
+    fn cancel(&self) {}
+    fn auth_generation(&self) -> Option<u64> {
+        Some(self.generation)
+    }
+}
+
+struct MemorySecrets;
+impl crate::provider::sysom::oauth::store::OAuthSecretBackend for MemorySecrets {
+    fn set(
+        &self,
+        _: &str,
+        _: &str,
+    ) -> Result<(), crate::provider::sysom::oauth::contract::OAuthError> {
+        Ok(())
+    }
+    fn get(
+        &self,
+        _: &str,
+    ) -> Result<Option<String>, crate::provider::sysom::oauth::contract::OAuthError> {
+        Ok(Some("fixture-refresh".into()))
+    }
+    fn delete(&self, _: &str) -> Result<(), crate::provider::sysom::oauth::contract::OAuthError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn changed_generation_cannot_send_history_to_emergency_compaction() {
+    let directory = tempfile::tempdir().unwrap();
+    let backend = Arc::new(MemorySecrets);
+    let store =
+        crate::provider::sysom::oauth::store::OAuthStore::new(directory.path(), backend.clone());
+    let client =
+        crate::provider::sysom::oauth::contract::expected_client_id().unwrap_or("fixture-app");
+    store
+        .commit_login(
+            &store.read_state().unwrap(),
+            client,
+            "fixture-refresh",
+            None,
+        )
+        .unwrap();
+    store
+        .commit_login(
+            &store.read_state().unwrap(),
+            client,
+            "fixture-refresh-next",
+            None,
+        )
+        .unwrap();
+    crate::auth::oauth::TEST_CONFIG_DIR
+        .scope(
+            directory.path().to_path_buf(),
+            crate::auth::oauth::TEST_BACKEND.scope(backend, async {
+                for (bound, provider_generation, large_history) in
+                    [(Some(1), 2, true), (None, 1, false), (None, 2, true)]
+                {
+                    let mut config = CoreConfig::default();
+                    config.session.compaction.model_context_window = Some(40_000);
+                    let calls = Arc::new(AtomicUsize::new(0));
+                    let mut core = CoshCore::new_legacy(
+                        config,
+                        Box::new(GenerationCapture {
+                            generation: provider_generation,
+                            calls: calls.clone(),
+                        }),
+                        ToolRegistry::new(),
+                    );
+                    core.session_auth_generation = bound;
+                    if bound.is_some() {
+                        core.session_auth_domain =
+                            crate::auth::oauth::current_domain(&core.config).unwrap();
+                    }
+                    if large_history {
+                        for _ in 0..3 {
+                            core.messages
+                                .push(Message::user(&"OLD_HISTORY_MARKER ".repeat(4000)));
+                            core.messages
+                                .push(Message::assistant(&"OLD_RESPONSE ".repeat(4000)));
+                        }
+                    }
+                    let mut reader = tokio::io::BufReader::new(&b""[..]).lines();
+                    let result = core
+                        .handle_user_message("new question", &mut reader, &mut Vec::new())
+                        .await;
+                    assert_eq!(
+                        result.unwrap_err(),
+                        "provider_access:Cosh.OAuth.GenerationChanged"
+                    );
+                    assert_eq!(
+                        calls.load(Ordering::SeqCst),
+                        0,
+                        "neither compactor nor model may receive old-generation content"
+                    );
+                    assert!(core.compaction.state().is_none());
+                }
+            }),
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn same_generation_different_domain_never_sends_emergency_summary() {
+    let directory = tempfile::tempdir().unwrap();
+    let backend = Arc::new(MemorySecrets);
+    let store =
+        crate::provider::sysom::oauth::store::OAuthStore::new(directory.path(), backend.clone());
+    let client =
+        crate::provider::sysom::oauth::contract::expected_client_id().unwrap_or("fixture-app");
+    store
+        .commit_login(
+            &store.read_state().unwrap(),
+            client,
+            "fixture-refresh",
+            None,
+        )
+        .unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    crate::auth::oauth::TEST_CONFIG_DIR
+        .scope(
+            directory.path().to_path_buf(),
+            crate::auth::oauth::TEST_BACKEND.scope(backend, async {
+                let mut config = CoreConfig::default();
+                config.session.compaction.model_context_window = Some(40_000);
+                let mut core = CoshCore::new_legacy(
+                    config,
+                    Box::new(GenerationCapture {
+                        generation: 1,
+                        calls: calls.clone(),
+                    }),
+                    ToolRegistry::new(),
+                );
+                core.session_auth_generation = Some(1);
+                core.session_auth_domain = Some("other-domain".into());
+                for _ in 0..3 {
+                    core.messages
+                        .push(Message::user(&"OLD_DOMAIN_MARKER ".repeat(4000)));
+                    core.messages
+                        .push(Message::assistant(&"OLD_RESPONSE ".repeat(4000)));
+                }
+                let mut reader = tokio::io::BufReader::new(&b""[..]).lines();
+                let result = core
+                    .handle_user_message("new question", &mut reader, &mut Vec::new())
+                    .await;
+                assert_eq!(
+                    result.unwrap_err(),
+                    "provider_access:Cosh.OAuth.GenerationChanged"
+                );
+            }),
+        )
+        .await;
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -76,7 +241,7 @@ async fn summary_access_failure_stops_before_the_main_question_and_preserves_pro
     let inner: Arc<dyn ContentGenerator> = Arc::new(SummaryRejection {
         calls: calls.clone(),
     });
-    let (provider, access) = provider_access::wrap_with_check(inner, context(), Arc::new(|| true));
+    let (provider, access) = provider_access::wrap_with_check(inner, true, Arc::new(|| true));
     let mut core = CoshCore::new_legacy(config, provider, ToolRegistry::new());
     core.trial_access = Some(access.clone());
     for label in ["first", "second", "third"] {
@@ -173,7 +338,7 @@ async fn interrupt_queued_at_message_end_prevents_the_next_tool_dispatch() {
     let inner: Arc<dyn ContentGenerator> = Arc::new(EndWithInterrupt {
         input: Arc::new(tokio::sync::Mutex::new(client)),
     });
-    let (provider, access) = provider_access::wrap_with_check(inner, context(), Arc::new(|| true));
+    let (provider, access) = provider_access::wrap_with_check(inner, true, Arc::new(|| true));
     let calls = Arc::new(AtomicUsize::new(0));
     let mut tools = ToolRegistry::new();
     tools.register(Box::new(QueuedTool {
@@ -224,7 +389,7 @@ async fn cancelling_summary_uses_the_same_reader_without_a_context_limit_error()
     let inner: Arc<dyn ContentGenerator> = Arc::new(PendingSummary {
         started: started.clone(),
     });
-    let (provider, access) = provider_access::wrap_with_check(inner, context(), Arc::new(|| true));
+    let (provider, access) = provider_access::wrap_with_check(inner, true, Arc::new(|| true));
     let mut core = CoshCore::new_legacy(config, provider, ToolRegistry::new());
     core.trial_access = Some(access);
     for _ in 0..3 {
@@ -308,7 +473,7 @@ async fn cancelling_a_tool_batch_preserves_paired_history_after_session_reload()
     ];
     let inner: Arc<dyn ContentGenerator> =
         Arc::new(crate::provider::mock::MockProvider::new(vec![events]));
-    let (provider, access) = provider_access::wrap_with_check(inner, context(), Arc::new(|| true));
+    let (provider, access) = provider_access::wrap_with_check(inner, true, Arc::new(|| true));
     let first = Arc::new(AtomicUsize::new(0));
     let second = Arc::new(AtomicUsize::new(0));
     let mut tools = ToolRegistry::new();

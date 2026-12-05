@@ -1,6 +1,6 @@
 # Policy Template、Scope 与 Binding 生命周期契约
 
-本文中由用户创建、固定 Policy 快照的 Scope 指手工分配。对于 Cedar schema v3，daemon 根据 `principal` 自动维护 Scope，已发布修订与后端应用结果分别查询。详见[基于 Cedar 的统一策略管理与自动下发](CEDAR_PRINCIPAL_POLICY_DEPLOYMENT_zh.md)。
+当前 V2 只公开 Scope 和 Binding 的 get/list。daemon 从 Cedar 主体派生 Scope，并随来源 Policy 更新和撤回。下文涉及固定快照的手工分配、显式删除及其测试时，描述的是旧版数据模型及内部接口；旧版升级步骤见[用户指南](../../../../docs/user-guide/zh/agent-sec-core/policy-cli.md#管理-scope)。自动部署契约见[基于 Cedar 的统一策略管理与自动下发](CEDAR_PRINCIPAL_POLICY_DEPLOYMENT_zh.md)。
 
 文档类型：`[TARGET V2][IMPLEMENTED]` 对象与生命周期契约；第 7 节为 `[IMPLEMENTED]` 通用规则结构与首阶段执行边界。
 本契约的对象职责、revision 与快照生命周期与
@@ -128,9 +128,7 @@ namespace、PID、start time；发现、入队、重试和实际下发必须保�
 重复删除合并到已有意图，不重复创建清理任务，不重置重试预算。完成后 get 返回 not_found，
 list 不再包含该 Scope。删除不存在的 Scope 返回 `completed:true`，重启后也可重复删除。
 
-有界自动重试继续适用，周期扫描不能重置终态失败预算。`policy.scopes.retry` / `scope retry`
-仅将所属 `APPLY_FAILED`/`DELETE_FAILED` 转回对应 pending，保留目标责任，不重启非终态工作。
-正在删除的 Scope 重试仍先停止发现，再请求清理；不能回到 ACTIVE，也不能改 assignment。
+自动 Scope 的可恢复部署错误在发现目标仍匹配后重新入队。后台协调器从持久化的 Binding 恢复可重试的清理工作，包括来源策略已删除以及服务重启的情况。永久错误继续保留供查询。
 
 ## 4. 与已有 Reconciler 的边界
 
@@ -162,12 +160,12 @@ Scope 替换采用不同 Scope/Binding 身份，不能伪装为修改旧 Scope �
 | discovery | `start(seed)`，恢复 Assignment、PID pin 和已知实例；每 2 秒扫描；缓存命中也重试失败准入 |
 | Binding | 系统去重创建，查询可见；单策略快照 + Scope ID/selector + 固定实例身份 |
 | 删除 | 关闭准入、join worker、复用 Reconciler 清理、失败可查、完成后回收 |
-| 协议 | 12 个 PAP 方法：Policy 5，Scope 5（含 retry），Binding 2（get/list） |
+| 协议 | 9 个 PAP 方法：Policy 5，Scope 和 Binding 各 2 个只读查询 |
 | 大小 | 编码后 Policy/Scope 最多 1 MiB，列表条目预算 3 MiB；offset 按实际返回条数推进 |
 | AgentSight | plan/apply 格式升级到 v2，跨次尝试及下发前校验固定进程身份 |
 | 存储 | `policy-state.db`；WAL/FULL、三表事务、内部 status CAS 和写回执；启动恢复 discovery 与未完成 reconcile |
 
-Scope update、手动 Binding create/update/delete 返回 `unknown_method`；旧 Scope revision
+Scope 和 Binding 的公开写操作返回 `unknown_method`；旧 Scope revision
 参数拒绝。CLI/daemon 必须成套升级；不导入旧进程内 PAP 记录或 V1 数据。
 SQLite 后端复用 workspace 已有依赖。discovery 容量仍为 32 个 Active Scope；未配置发现或
 Reconciler 不可用时新 Scope 返回 unavailable。Policy 写入、查询及 Scope 删除仍可执行。
@@ -227,7 +225,7 @@ RPM/systemd 部署、物理断电恢复或真实 kernel enforcement。
 | 未来实例使用旧快照、退出及 Scope 删除回收 | [procfs 组合](../../v2/apps/asc-daemon/tests/reconciliation.rs) | 同一生命周期 helper 的 SQLite 入口保留全部断言 |
 | CAS、ABA、UNKNOWN、部分失败、完整输入输出及有序 trace | [核心验收](../../v2/fixtures/reconciliation/ACCEPTANCE.md)及 [Repository 回归](../../v2/crates/asc-pcp/tests/repository_contract.rs) | 合成 changed-spec 意图不表示开放 Binding mutation |
 | 队列容量、补扫、重试、panic、shutdown 与实际执行所有权 | [队列验收](BINDING_QUEUE_ADMISSION_ACCEPTANCE_zh.md) | 次数/deadline 重建；持久责任不得丢失 |
-| 当前 12 个方法、严格参数、授权、唯一 requestId、安全错误、CLI 输出/退出码 | [真实 UDS](../../v2/apps/asc-daemon/tests/pap_protocol.rs)、[CLI process](../../v2/apps/asc-cli/tests/pap_process.rs)、[CLI 参数](../../v2/apps/asc-cli/tests/commands.rs) | 普通 UID 的正向授权另见 [真实进程用例](../../tests/v2/e2e/test_policy_cli_errors_e2e.py) |
+| 当前 9 个方法、严格参数、授权、唯一 requestId、安全错误、CLI 输出/退出码 | [真实 UDS](../../v2/apps/asc-daemon/tests/pap_protocol.rs)、[CLI process](../../v2/apps/asc-cli/tests/pap_process.rs)、[CLI 参数](../../v2/apps/asc-cli/tests/commands.rs) | 普通 UID 的正向授权另见 [真实进程用例](../../tests/v2/e2e/test_policy_cli_errors_e2e.py) |
 | LF/EOF、frame 上限、共享 deadline、不重放、非 UTF-8 路径 | [transport](../../v2/crates/asc-daemon-client/tests/transport.rs)与 CLI 参数测试 | 与存储后端无关，继续回归，不复制数据库版本 |
 | 单记录上限、真实 SQL LIST 字节预算及分页前进 | SQLite `oversized_policy_and_assignment_are_rejected_before_commit`、`sql_list_byte_budget_preserves_total_and_advances_every_page` | 不保留旧后端 clone 次数断言 |
 | 独立 CLI binary 构建、普通依赖树无 Tokio | `cargo build -p asc-cli --bin agent-sec-cli --locked`；`cargo tree -p asc-cli --edges normal` | workspace feature 合并不能替代独立构建 |

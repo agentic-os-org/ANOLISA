@@ -210,23 +210,51 @@ try_nvm_install() {
 
   # Install nvm
   export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"
-  if [[ ! -d "$NVM_DIR" ]]; then
+  local nvm_install_url="https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh"
+  if [[ ! -s "$NVM_DIR/nvm.sh" ]]; then
     info "Installing nvm..."
-    curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | bash
+    if command_exists curl; then
+      if ! curl -fsSL "$nvm_install_url" | bash; then
+        warn "nvm installer download or execution failed."
+        return 1
+      fi
+    else
+      if ! wget -qO- "$nvm_install_url" | bash; then
+        warn "nvm installer download or execution failed."
+        return 1
+      fi
+    fi
   fi
 
-  # Load nvm
-  # shellcheck disable=SC1091
-  [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"
+  # Load nvm and select Node.js LTS with nounset temporarily disabled: nvm.sh
+  # references unset variables internally and aborts under `set -u`.
+  local nounset_was_on=false
+  if [[ "$-" == *u* ]]; then
+    nounset_was_on=true
+    set +u
+  fi
 
-  if ! command_exists nvm; then
+  local nvm_rc=0
+  if [[ -s "$NVM_DIR/nvm.sh" ]]; then
+    # shellcheck disable=SC1091
+    . "$NVM_DIR/nvm.sh" || nvm_rc=$?
+  else
+    nvm_rc=1
+  fi
+
+  if [[ "$nvm_rc" -ne 0 ]] || ! command_exists nvm; then
+    [[ "$nounset_was_on" == true ]] && set -u
     warn "nvm installation did not load correctly."
     return 1
   fi
 
   info "Installing Node.js LTS via nvm..."
-  nvm install --lts
-  nvm use --lts
+  if ! nvm install --lts || ! nvm use --lts; then
+    [[ "$nounset_was_on" == true ]] && set -u
+    warn "nvm failed to install or activate Node.js LTS."
+    return 1
+  fi
+  [[ "$nounset_was_on" == true ]] && set -u
 
   if npm install -g @anthropic-ai/claude-code; then
     ok "Claude Code installed via nvm + npm."
@@ -245,12 +273,18 @@ write_config() {
 
   if [[ -z "$api_key" ]]; then
     echo ""
-    read -rp "Enter your DashScope API Key: " api_key
+    # A closed stdin (non-interactive run) makes read return non-zero on EOF;
+    # under `set -e` that used to abort the whole install. Keep whatever was
+    # read and fall through to the skip path below.
+    read -rp "Enter your DashScope API Key: " api_key || true
   fi
 
   if [[ -z "$api_key" ]]; then
+    # Skipping the configuration is a supported outcome, not a failure: the
+    # caller runs under `set -e`, so returning non-zero here would abort the
+    # remaining install steps (tokenless plugin, final banner).
     warn "No API key provided — skipping configuration."
-    return 1
+    return 0
   fi
 
   mkdir -p "$HOME/.claude"
@@ -277,6 +311,13 @@ write_config() {
     fi
     local escaped_key
     escaped_key="$(printf '%s' "$api_key" | sed 's/[\"]/\\&/g')"
+    # The cleartext token lands in this file and no python helper is around
+    # to set its mode here, so create it owner-only before writing: a plain
+    # `cat >` leaves it at the umask default (0644 under 022), readable by
+    # every local user. Tightening the empty file first means the key is
+    # never exposed, and the redirect keeps the mode of the file it opens.
+    : > "$settings_file"
+    chmod 600 "$settings_file" 2>/dev/null || true
     cat > "$settings_file" <<JSONEOF
 {
   "env": {
@@ -348,6 +389,15 @@ def merge():
             keep_mode = 0o600
         if backup:
             shutil.copy2(path, backup)
+            # copy2 carries over the mode of the file it copied, but this
+            # backup is our artifact rather than one the user chose a mode
+            # for, and it keeps the rotated key in cleartext: owner-only
+            # whatever the original was. Best effort - a filesystem without
+            # POSIX modes must not fail the install.
+            try:
+                os.chmod(backup, 0o600)
+            except OSError:
+                pass
             print(f"Existing settings backed up to {backup}")
         with open(tmp, "w", encoding="utf-8") as handle:
             json.dump(document, handle, indent=2, ensure_ascii=False)

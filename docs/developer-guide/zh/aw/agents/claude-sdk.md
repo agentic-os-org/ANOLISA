@@ -280,6 +280,52 @@ aw disconnect --socket "$AW_SOCKET" --sdk-instance "$AW_SDK_INSTANCE"
 协作式工厂准入已配置的 `input.submit`、含 `replace_input` 的 `tool.before` 和含
 `replace_result` 的 `tool.after`。最终工具结果安全检查沿用对应的前台入口。
 
+使用 `claude-resident-hooks` 时，若原生 Bash 的前置检查配置了
+`on_error: block`，且 Provider 启动后执行失败，Service 会记录该故障。
+确认清理完成且调用归属有效后，模型收到一次工具错误，Bash 执行次数为零。
+relay 和 direct 模式均可在同一客户端继续调用 Bash 和受管 MCP 工具。
+若故障发生在 Provider 启动前、原生前置检查响应格式无效，或无法确认清理结果或调用归属，客户端会停止。
+
+## Bash 单次审批
+
+Python 协作式 worker 可在常驻 Messages Relay 上为 Bash 调用申请单次审批。
+安装 Claude Agent SDK 0.2.88、随包 CLI 2.1.161、AW 核心 wheel 和 Claude 适配 wheel，
+按上节说明在独立进程组启动 worker。编译描述文件时选择
+`--profile claude-resident-approvals`，在工厂注册宿主审批函数。
+
+```python
+from aw_sdk.claude import ResidentClaude
+from claude_agent_sdk import ClaudeAgentOptions
+
+async def present(request, cancel_event):
+    # The application supplies this authenticated UI and withdraws it on cancellation.
+    return await application.confirm_once(request, cancel_event)
+
+worker = ResidentClaude.from_config(
+    config_file, target="claude", descriptor_file=descriptor_file,
+    on_approval_requested=present,
+)
+worker.listen()
+client = worker.create_client(ClaudeAgentOptions(
+    cwd=workspace, tools=["Bash"], setting_sources=[], permission_mode="default",
+))
+```
+
+宿主展示 `toolCall.rawInputJson` 原文和 `toolCall.cwd`，将答复关联到当前会话和请求 ID，
+返回 `allow_once`、`reject_once` 或 `cancelled`。启用 `permission.request` 可接管原生
+`can_use_tool` 询问。对原生规则已自动允许的命令，在 `tool.before` 配置返回 `ask` 的
+Provider。Service 按事件的 `approval_timeout_ms` 等待答复。工具前审批通过后，原生权限仍可否决调用。
+
+该配置支持默认权限模式、SDK Hook 和已核对客户端工作目录的前台原生 Bash。
+工厂禁用原生后台任务，在展示审批前拒绝 `run_in_background: true`。
+额外的 Hook、其他工具配置、同一会话内重叠执行的 Bash、缺少流式参数原文、
+CLI 数值舍入和工作目录变化都会阻断相应配置或调用。不同客户端可并发等待各自的审批。
+业务已注册 `can_use_tool` 时，其拒绝继续生效。无人值守 worker 使用
+`claude-resident-hooks`；要求审批的策略会在准入时被拒绝。
+
+锁定版本的权限回调可对进入询问的调用采纳 `updated_input`。自动允许的调用会跳过该回调，
+因此本配置不提供权限后参数替换。Direct 传输、托管 CLI、TypeScript 和 MCP 工具审批尚未覆盖。
+
 ## 提交前检查用户文本
 
 使用 [Claude 提交配置](../../../../../src/aw/crates/aw-service/examples/aw.claude-submission.yaml)

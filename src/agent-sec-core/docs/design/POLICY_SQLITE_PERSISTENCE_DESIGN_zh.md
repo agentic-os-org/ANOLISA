@@ -131,12 +131,14 @@ checkpoint 负责回收 WAL，成功 checkpoint 不是每次业务提交的额�
 
 ### 3.3 schema 版本与错误
 
-当前 `PRAGMA user_version=2`。仅全新、空且无业务 schema 的 version 0 数据库可以初始化。
+当前 `PRAGMA user_version=3`。仅全新、空且无业务 schema 的 version 0 数据库可以初始化。
 表定义位于 [table.rs](../../v2/crates/asc-policy-repository-sqlite/src/table.rs)，
 使用与事件存储一致的声明方式，由共享生成器生成建表和索引 SQL。
 迁移入口为 [migration.rs](../../v2/crates/asc-policy-repository-sqlite/src/migration.rs)，
 `Migration` 函数接收当前事务，有序 `MIGRATIONS` 列表中的第 N 项负责 N→N+1。
 0→1 初始化三个业务表。1→2 创建单行 `policy_generation` 表并从 0 开始计数，保留已有策略、Scope 和 Binding。每次提交策略新增、变更或删除都在同一事务递增计数。PEP 可以单独读取此值检查缓存，重建时在一个读事务中取得计数和源策略。
+
+2→3 迁移旧 Cedar 策略及固定的策略快照，并建立 Cedar 源码历史表。v3 在 `deployments_json` 的 `results` 和 `targets` 中保存路由 Apply 结果和远端清理记录。已有的目标数组可直接读取，其历史路由结果为空。
 
 runner 在同一个 `BEGIN IMMEDIATE` 事务中读取版本、顺序执行缺失步骤并更新 `user_version`；
 DDL、数据转换及版本号一并提交，失败回滚。步骤可以执行 SQL 或转换持久 JSON，但不得自行

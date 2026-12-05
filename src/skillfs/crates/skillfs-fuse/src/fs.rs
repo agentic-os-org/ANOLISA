@@ -28,12 +28,13 @@ use crate::security::{
     SkillMetaProtectionPolicy, StagingMatcher, TrustedWriterConfig, default_identity_resolver,
     lifecycle::is_reserved_lifecycle_name,
 };
-use crate::sync::{SourceAlias, SyncEvent, spawn_sync_worker};
+use crate::sync::{SyncEvent, spawn_sync_worker};
 
 mod callbacks;
 mod discover;
 mod events;
 mod paths;
+pub(crate) use paths::source_root_for_path;
 mod policy;
 mod read_resolution;
 mod transform_cache;
@@ -73,7 +74,7 @@ pub struct SkillFs {
     skill_discover_root: Option<PathBuf>,
     /// Pre-opened fd to source dir (in-place mode). Bypasses the FUSE mount
     /// layer so file reads still reach the real inode after over-mounting.
-    source_dirfd: Option<std::fs::File>,
+    source_dirfd: Option<Arc<std::fs::File>>,
     /// Whether we are mounted in-place (source == mountpoint).
     in_place: bool,
     /// Skill directory layout mode (flat or hermes).
@@ -227,7 +228,7 @@ impl SkillFs {
                         "opened source dirfd for in-place mount: {}",
                         source.display()
                     );
-                    Some(f)
+                    Some(Arc::new(f))
                 }
                 Err(e) => {
                     warn!("failed to open source dirfd ({}): {}", source.display(), e);
@@ -241,17 +242,16 @@ impl SkillFs {
         // Spawn the background sync worker. In in-place mode the
         // worker's re-parse I/O keeps addressing the source through the
         // fd alias, while the entries it inserts carry the canonical
-        // source-root spelling (see `SourceAlias`).
+        // source-root spelling. The worker keeps the fd alive until it drains the queue.
         let (sync_tx, sync_rx) = std::sync::mpsc::channel();
         let sync_store = store.clone();
-        let sync_alias = source_dirfd.as_ref().map(|fd| {
-            use std::os::unix::io::AsRawFd;
-            SourceAlias::new(
-                PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd())),
-                source.clone(),
-            )
-        });
-        spawn_sync_worker(sync_rx, sync_store, sync_alias, staging_matcher.clone());
+        spawn_sync_worker(
+            sync_rx,
+            sync_store,
+            source.clone(),
+            source_dirfd.clone(),
+            staging_matcher.clone(),
+        );
 
         let fs = Self {
             mountpoint,

@@ -12,9 +12,9 @@ use thiserror::Error;
 use tokenless_ccr::{SqliteStore, StashStore, extract_hash, is_valid_hash};
 use tokenless_compressors::{JsonCompressionConfig, numbers_are_exact};
 use tokenless_protocol::{
-    Attribution as ProtocolAttribution, BeforeModelRequest, BeforeModelResponse, ContentOrigin,
-    OutputOptimization, PostToolCapabilities, PostToolRequest, PostToolResponse, ResultKind,
-    RetrieveRequest, RetrieveResponse, ToolResultStatus,
+    AppliedOperation, Attribution as ProtocolAttribution, BeforeModelRequest, BeforeModelResponse,
+    ContentOrigin, OutputOptimization, PostToolCapabilities, PostToolRequest, PostToolResponse,
+    ResultKind, RetrieveRequest, RetrieveResponse, ToolResultStatus,
 };
 use tokenless_schema::SchemaCompressor;
 use tokenless_stats::{
@@ -1098,19 +1098,7 @@ fn record_entry_stats(
         match recorder.record(&record) {
             Ok(stats_id) => {
                 if stats.disposition == Disposition::Applied && !stash_keys.is_empty() {
-                    let artifact_kind = if stats
-                        .applied_operations
-                        .contains(&tokenless_protocol::AppliedOperation::SchemaCompression)
-                    {
-                        "schema_compression"
-                    } else if stats
-                        .applied_operations
-                        .contains(&tokenless_protocol::AppliedOperation::JsonRecordReduction)
-                    {
-                        "json_record_reduction"
-                    } else {
-                        "json_truncation"
-                    };
+                    let artifact_kind = artifact_kind_for_operations(&stats.applied_operations);
                     if let Err(e) = recorder.record_artifacts(stats_id, artifact_kind, stash_keys) {
                         warn_soft(&format!(
                             "[tokenless-stats] WARNING: failed to record stash artifacts: {e}"
@@ -1128,6 +1116,42 @@ fn record_entry_stats(
     if sls_enabled {
         SlsWriter::new().write(&record);
     }
+}
+
+/// Classifies whether an applied operation can emit Stash entries.
+///
+/// Kept exhaustive so introducing a new [`AppliedOperation`] variant requires
+/// an explicit attribution decision at compile time.
+fn is_stash_producing_operation(operation: AppliedOperation) -> bool {
+    match operation {
+        AppliedOperation::SchemaCompression
+        | AppliedOperation::BuildLogReduction
+        | AppliedOperation::TabularRowReduction
+        | AppliedOperation::DiffReduction
+        | AppliedOperation::HtmlExtraction
+        | AppliedOperation::BrowserSnapshotReduction
+        | AppliedOperation::JsonRecordReduction
+        | AppliedOperation::JsonTruncation => true,
+        AppliedOperation::TerminalCleanup
+        | AppliedOperation::TabularCompaction
+        | AppliedOperation::SearchPathSharing
+        | AppliedOperation::JsonCleanup
+        | AppliedOperation::Toon => false,
+    }
+}
+
+/// Selects the `compression_artifacts.compressor_id` value for an applied run.
+///
+/// Prefers the first operation that can write Stash entries so preceding
+/// lossless steps (such as ANSI cleanup or tabular compaction in mixed output)
+/// do not mask the operation that created the emitted markers.
+fn artifact_kind_for_operations(applied_operations: &[AppliedOperation]) -> &'static str {
+    applied_operations
+        .iter()
+        .copied()
+        .find(|&operation| is_stash_producing_operation(operation))
+        .or_else(|| applied_operations.first().copied())
+        .map_or("unknown", AppliedOperation::wire_str)
 }
 
 fn resolve_runtime_data_dir(explicit: Option<&Path>) -> Result<PathBuf, RuntimeError> {

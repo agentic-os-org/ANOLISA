@@ -66,7 +66,6 @@ def load_module() -> types.ModuleType:
 class ProbeTests(unittest.TestCase):
     def test_valid_but_unwired_events_are_unavailable(self) -> None:
         for event, fields in (
-            ("permission.request", {"tool_name": {"const": "run"}}),
             ("compact.before", {}),
             ("compact.after", {}),
             ("subagent.start", {}),
@@ -165,9 +164,10 @@ class ProfileFixture(unittest.IsolatedAsyncioTestCase):
         handler: Any,
         *,
         routes: list[dict] | None = None,
+        origin: str = "builtin",
         **options: Any,
     ) -> ProfileSource:
-        profile = ProfileSource.probe(document(*declarations), **options)
+        profile = ProfileSource.probe(document(*declarations, origin=origin), **options)
         self.addAsyncCleanup(profile.teardown)
         profile.install()
         profile.verify()

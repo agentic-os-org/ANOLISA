@@ -129,6 +129,10 @@ claw-eval/traces/openclaw_<YY-MM-DD-HH-MM>-<unique-suffix>/
 └── batch_summary.json     # 聚合汇总
 ```
 
+使用 `python -m ce_runner.grader_runner --trace TRACE --task-yaml TASK` 重新评分时，
+任务 YAML 的 `task_id` 必须与 trace 头部一致。两者不一致时会报告两个 ID 并保留原 trace。
+重新评分失败且 trace 文件未被替换时，运行器会将本次评分记录为失败，原分数仍保存在文件中。
+
 评分时先在目标文件旁完整写入 UTF-8 trace，再替换原文件。序列化、写入或
 替换失败时保留原 trace 并返回错误，便于重试评分，同时保留既有权限和符号
 链接目标。这保证本地文件系统上读者看到完整的旧文件或新文件，不保证断电
@@ -237,6 +241,10 @@ ce-runner 使用 openclaw 原生的 MCP 运行时(stdio)向 agent 暴露任务�
 | `scripts/prompt_task.py` | 显示指定任务的 system prompt |
 | `scripts/check_api_key.py` | 测试 API key 连通性 |
 | `scripts/check_openclaw_env.py` | 检查 openclaw 环境(`--fix` 可清理) |
+
+离线 Token 对比会将包含无效计数的 trial 标为 `insufficient_evidence`，其余
+trial 仍会写入汇总和 CSV。提供的计数须为非负整数，支持整数字符串和显式零值。
+省略的 session 总数与缓存计数默认为零；trace-end 记录及其聚合计数仍为可选项。
 
 固定端口的逐 trial 沙箱会在启动就绪检查失败或中断时尝试停止并强制移除容器，
 无需等待调用方取得句柄。关闭时，即使停止操作失败，也会尝试移除。

@@ -30,6 +30,9 @@ if name in ('node', 'npm') and sys.argv[1:] == ['--version']:
 elif name == 'npm':
     assert pathlib.Path('candidate-input').read_text() == 'archived'
     pkg = pathlib.Path.cwd().name
+    if pkg == 'typescript':
+        abi = pathlib.Path('../../../../providers/agent-sec-core/include/tid_session_abi.h')
+        assert abi.read_text() == 'archived ABI'
     output = pathlib.Path(sys.argv[sys.argv.index('--pack-destination') + 1])
     tar_name = (
         'anolisa-aw-sdk-0.1.1.tgz'
@@ -75,6 +78,7 @@ FIXTURE_SPECS = (
     ("npm", "core", "sdk-core.tgz"),
     ("npm", "qoder", "sdk-qoder.tgz"),
     ("npm", "deepseek-harness", "sdk-deepseek-harness.tgz"),
+    ("npm", "openclaw", "sdk-openclaw.tgz"),
     ("npm", "pi", "sdk-pi.tgz"),
     ("wheel", "core", "sdk-core.whl"),
     ("wheel", "claude", "sdk-claude.whl"),
@@ -168,6 +172,7 @@ class CandidateTests(unittest.TestCase):
         for member in (
             "package/dist/native/qoder-sdk/sdk.mjs",
             "package/dist/native/pi/resident.mjs",
+            "package/dist/native/openclaw/approvals/index.mjs",
             "package/dist/native/deepseek-harness/hooks.mjs",
         ):
             with self.assertRaisesRegex(ValueError, "must not bundle framework adapters"):
@@ -222,7 +227,7 @@ class CandidateTests(unittest.TestCase):
             receipt.write_text(
                 json.dumps(
                     {
-                        "schema": "aw-sdk-candidate/v3",
+                        "schema": "aw-sdk-candidate/v4",
                         "commit": SHA,
                         "artifacts": records,
                     }
@@ -240,7 +245,7 @@ class CandidateTests(unittest.TestCase):
                 receipt.write_text(
                     json.dumps(
                         {
-                            "schema": "aw-sdk-candidate/v3",
+                            "schema": "aw-sdk-candidate/v4",
                             "commit": SHA,
                             "artifacts": records,
                         }
@@ -272,7 +277,7 @@ class CandidateTests(unittest.TestCase):
                 receipt.write_text(
                     json.dumps(
                         {
-                            "schema": "aw-sdk-candidate/v3",
+                            "schema": "aw-sdk-candidate/v4",
                             "commit": SHA,
                             "artifacts": records,
                         }
@@ -298,7 +303,7 @@ class CandidateTests(unittest.TestCase):
                 {"schema": "aw-sdk-candidate/v1", "commit": SHA, "artifacts": []},
             ]
             invalid += [
-                {"schema": "aw-sdk-candidate/v3", "commit": SHA, "artifacts": rows}
+                {"schema": "aw-sdk-candidate/v4", "commit": SHA, "artifacts": rows}
                 for rows in (
                     None,
                     1,
@@ -331,6 +336,9 @@ class BuildTests(unittest.TestCase):
         self.repo = self.root / "repo"
         self.repo.mkdir()
         (self.repo / "LICENSE").write_text("fixture")
+        header = self.repo / "providers/agent-sec-core/include/tid_session_abi.h"
+        header.parent.mkdir(parents=True)
+        header.write_text("archived ABI")
         for _, _, rel_dir in candidate.SDK_PACKAGES:
             directory = self.repo / rel_dir
             directory.mkdir(parents=True)
@@ -366,6 +374,7 @@ class BuildTests(unittest.TestCase):
             .decode()
             .strip()
         )
+        header.write_text("dirty ABI")
         # Dirty inputs must never reach the fake builders.
         for _, _, rel_dir in candidate.SDK_PACKAGES:
             (self.repo / rel_dir / "candidate-input").write_text("dirty")

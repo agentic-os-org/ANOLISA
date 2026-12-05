@@ -66,7 +66,13 @@ def ensure_aware_datetime(
         return value
     if naive == "local":
         # For user input, a naive timestamp is local wall-clock time.
-        return value.astimezone()
+        try:
+            return value.astimezone()
+        except (OverflowError, ValueError) as exc:
+            raise ValueError(
+                f"{field_name} is out of range: {value!r} cannot be "
+                "interpreted in the local timezone."
+            ) from exc
     if naive == "utc":
         return value.replace(tzinfo=timezone.utc)
     raise ValueError(f"{field_name} must include timezone information.")
@@ -79,15 +85,17 @@ def datetime_to_utc_iso(
     naive: NaiveTimestampPolicy = "local",
 ) -> str:
     """Convert a datetime to a UTC-aware ISO timestamp."""
-    return (
-        ensure_aware_datetime(
-            value,
-            field_name=field_name,
-            naive=naive,
-        )
-        .astimezone(timezone.utc)
-        .isoformat()
+    aware = ensure_aware_datetime(
+        value,
+        field_name=field_name,
+        naive=naive,
     )
+    try:
+        return aware.astimezone(timezone.utc).isoformat()
+    except (OverflowError, ValueError) as exc:
+        raise ValueError(
+            f"{field_name} is out of range: {value!r} cannot be converted to UTC."
+        ) from exc
 
 
 def epoch_to_utc_iso(epoch: float) -> str:

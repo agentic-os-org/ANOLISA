@@ -11,6 +11,8 @@ import tempfile
 from threading import Event, Lock, Thread
 import time
 
+from .aw_gateway_lifecycle import remaining
+
 LOG = logging.getLogger(__name__)
 _current_turn = ContextVar("aw_hermes_turn", default=None)
 
@@ -69,11 +71,17 @@ class Attachment:
         finally:
             self.settled.set()
 
+    def lifecycle_events(self):
+        if not self.settled.is_set():
+            self.settled.wait(remaining(self.wait_ms / 1000))
+        return self.launch[1].get("workspace_lifecycle", ()) if self.launch else ()
+
     def register(self, cwd, timeout):
         from hermes_cli.plugins import _resolve_hook_callback_timeout
         from .aw_identity import runtime_revision
         from hermes_constants import get_hermes_home
 
+        callback_timeout = _resolve_hook_callback_timeout()
         profile = get_hermes_home().resolve()
         revision = runtime_revision()
         with self._lock:
@@ -82,7 +90,7 @@ class Attachment:
             child = subprocess.Popen(
                 [self.binary, "instance", "prepare", "--config", self.config, "--agent",
                  self.target, "--native-profile", str(profile), "--gateway-revision", revision,
-                 "--gateway-hook-timeout", str(_resolve_hook_callback_timeout())],
+                 "--gateway-hook-timeout", str(callback_timeout)],
                 cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             self._preparations.add(child)
         try:
@@ -105,6 +113,11 @@ class Attachment:
                     or Path(launch["cwd"]) != cwd or Path(launch["profile"]) != profile
                     or launch["revision"] != revision or launch["submissions"]):
                 raise ValueError("AW Hermes Gateway launch identity differs")
+            if (callback_timeout > 0 and {"session.start", "turn.stop"}.intersection(
+                    launch.get("workspace_lifecycle", ()))
+                    and callback_timeout < self.wait_ms / 1000 + 60):
+                raise ValueError("Hermes lifecycle callbacks require the Gateway attach wait "
+                                 "plus 60 seconds or an unlimited hook_callback_timeout")
             self.verify_hooks()
             self.lifecycle(binding_path, "ready")
             return path, launch
@@ -136,11 +149,11 @@ class Attachment:
         except (OSError, subprocess.SubprocessError):
             LOG.exception("AW Hermes binding cleanup was not confirmed")
 
-    def workspace(self, action, binding, timeout, cwd=None):
+    def workspace(self, action, binding, timeout, value=None):
         return subprocess.run(
             [self.binary, "bridge", "--adapter", "hermes", "--binding", binding,
              "--gateway-scope", action],
-            input=json.dumps(str(cwd)).encode() if cwd is not None else b"",
+            input=json.dumps(value).encode() if value is not None else b"",
             stdout=subprocess.PIPE, timeout=timeout, check=True).stdout
 
     def close(self, idle):
@@ -214,6 +227,12 @@ class Turn:
         self.attempted = False
         self.finished = False
 
+    def workspace(self):
+        cwd = self.owner.ctx.session_cwd()
+        if not cwd or not Path(cwd).is_absolute():
+            raise ValueError("Hermes Gateway requires an absolute session workspace")
+        return str(Path(cwd).resolve(strict=True))
+
     def resolve(self, make_binding):
         with self.lock:
             if self.finished:
@@ -227,36 +246,66 @@ class Turn:
                 raise RuntimeError("AW Hermes attachment is unavailable")
             return self.binding
 
-    def admit(self, make_binding):
+    @classmethod
+    def observe_close(cls, owner, session, cwd, event, native):
+        # The native finalizer has the session ID, but no active turn or workspace context.
+        from .aw_gateway import Binding
+        if owner.failed.is_set():
+            raise RuntimeError("AW Hermes Gateway requires restart after unconfirmed cleanup")
+        if event not in owner.lifecycle_events():
+            return
+        closing = cls(owner, session, "", "")
+        try:
+            closing.admit(Binding, workspace=cwd)
+            if closing.binding is None:
+                raise RuntimeError("AW Hermes session close could not be admitted")
+            closing.binding.observe(event, native)
+        finally:
+            try:
+                closing.finish()
+            except Exception:
+                owner.failed.set()
+                raise
+
+    def admit(self, make_binding, workspace=None):
         started = time.monotonic_ns()
-        deadline = time.monotonic() + self.owner.wait_ms / 1000
-        self.owner.settled.wait(self.owner.wait_ms / 1000)
+        # Reserve the maximum reloadable event budget (55 s) and bridge cleanup (4 s).
+        wait = self.owner.wait_ms / 1000
+        deadline = time.monotonic() + remaining(wait, reserve=59)
+        self.owner.settled.wait(max(0, deadline - time.monotonic()))
         try:
             if self.owner.launch is None:
                 return
-            cwd = self.owner.ctx.session_cwd()
-            if not cwd or not Path(cwd).is_absolute():
-                raise ValueError("Hermes Gateway session has no absolute workspace")
-            cwd = Path(cwd).resolve(strict=True)
+            cwd = Path(workspace or self.workspace())
             path, launch = self.owner.launch
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            left = deadline - time.monotonic()
+            if left <= 0:
                 return
-            receipt = self.owner.workspace("open", launch["binding"], remaining, cwd)
+            receipt = self.owner.workspace("open", launch["binding"], left, str(cwd))
             # Keep the Scope private to the plugin and its callback subprocesses.
             self.scope = tempfile.NamedTemporaryFile(
                 prefix="workspace-", dir=Path(launch["binding"]).parent)
             self.scope.write(receipt)
             self.scope.flush()
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return
+            options = {}
+            if events := launch.get("workspace_lifecycle"):
+                reply = json.loads(self.owner.workspace("activate-lifecycle", self.scope.name, left, events))
+                self.scope.seek(0)
+                self.scope.truncate()
+                self.scope.write(json.dumps(reply["binding"]).encode())
+                self.scope.flush()
+                options["lifecycle_hooks"] = reply["hooks"]
+            else:
+                self.owner.workspace("activate", self.scope.name, left)
             binding = make_binding(path, launch, self.owner.ctx, self.owner.load,
-                                   workspace=cwd, scope=self.scope.name)
+                                   workspace=cwd, scope=self.scope.name, **options)
             binding.identity = self.session
             binding.request_id, binding.admission_id = self.request, self.admission
-            binding.check()
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return
-            self.owner.workspace("activate", self.scope.name, remaining)
+            if workspace is None:
+                binding.check()
             self.binding = binding
         except (OSError, ValueError, LookupError, RuntimeError, subprocess.SubprocessError) as error:
             raise RuntimeError("AW Hermes request could not be admitted") from error

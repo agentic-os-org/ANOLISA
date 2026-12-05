@@ -55,8 +55,8 @@ JSON 文档。公共信封拒绝未知字段；Provider 私有配置和原生
 
 描述最多声明 64 个操作及其支持的事件和效果，操作名不得为空或重复。声明来自 Provider，不能
 扩大 Adapter 的可信能力或证明运行时身份。词表识别配置中的全部 16 个事件。Provider 执行链按三类门禁在所选 Adapter 支持相应
-事件与效果时准入运行时 Hook：生命周期事件（`session.start`、`session.end`）、
-决策门禁（`input.submit`、`turn.stop`、`security.violation`）以及按槽位约束的
+事件与效果时准入运行时 Hook：生命周期事件（`session.start`、`session.end`、`compact.after`）、
+决策门禁（`input.submit`、`permission.request`、`turn.stop`、`model.before_request`、`compact.before`、`security.violation`）以及按槽位约束的
 改写门禁（`tool.before`、`tool.after`）。提交检查需要受支持的 resident 入口，
 例如 Qoder SDK、QwenPaw 或 Pi；内置框架能力集仅在对应原生 Source 接通并验收后
 声明 `session.start`、`session.end` 和 `turn.stop`。
@@ -99,7 +99,7 @@ Host 一起部署；旧 Host 在发现阶段会拒绝未知字段。
 各事件门禁允许的效果集合及请求-响应绑定。通过检查的成功响应返回相同摘要及候选
 效果列表。空列表不增加约束；`observe` 请求观测；`block` 可拒绝待提交输入、过早
 轮次停止或尚未执行的工具调用，也可在支持 `security.violation` 的 Adapter 边界
-暂扣最终工具结果；生命周期事件（`session.start`、`session.end`）仅允许
+暂扣最终工具结果；生命周期事件（`session.start`、`session.end`、`compact.after`）仅允许
 `observe`。候选效果在本库中不写入审计记录，也不授予原生权限。
 `Outcome::requests_block()` 只报告候选效果中是否包含阻断请求。
 
@@ -111,11 +111,11 @@ Host 一起部署；旧 Host 在发现阶段会拒绝未知字段。
 | `allowed_effects` | 为本次操作和事件准入的效果 |
 | `event.cwd` | 可选。Host 绑定的工作目录，以 `/` 开头，最多 4096 个字符，且不含控制字符 |
 | `event.agent` | Adapter、配置的 `binding_id` 和可空的运行时 `instance_id` |
-| `event.session_id`、`event.tool.call_id` | 原生标识；`session.start`、`session.end`、`input.submit` 与 `turn.stop` 上 `session_id` 非空，工具事件缺失时为 null |
-| `event.tool` | 工具事件（`tool.before`、`tool.after`、`security.violation`）上的 `name`、`native_name`、`call_id`、`input`、`result`；工具执行前的 `result` 必须为 null |
-| `event.turn_id` | `input.submit` 与 `turn.stop` 必填的非空轮次标识；工具事件与会话生命周期事件不含该字段 |
+| `event.session_id`、`event.tool.call_id` | 原生标识；会话、轮次、提交、模型及压缩事件的 `session_id` 非空，工具事件缺失时为 null |
+| `event.tool` | `tool.before`、`permission.request`、`tool.after` 和 `security.violation` 携带 `name`、`native_name`、`call_id`、`input`、`result`。前两种事件要求 `result` 为 null |
+| `event.turn_id` | 提交和轮次停止事件必填。模型发送和压缩事件有原生轮次时携带，会话内轮次外的后台任务可省略。工具和会话生命周期事件省略。 |
 | `event.input.text` | 提交事件专用的完整用户文本；事件不带 `tool` |
-| `event.native` | Adapter 回调快照；提交快照带 Adapter 生成的 `aw_turn_id` |
+| `event.native` | 模型和压缩事件固定为空对象。其他事件保留 Adapter 回调快照，提交快照带 Adapter 生成的 `aw_turn_id` |
 | `input_digest` | 为完整调用生成的不透明绑定 |
 
 事件保留配置中的 Adapter 和绑定、可获得的原生会话及调用标识、任意工具名、JSON
@@ -140,6 +140,22 @@ Provider 错误产生协议错误，协议检查器不会将其转成成功的 `
 最多返回 64 个效果。`reason_code` 和 `error_code` 由 1–128 个 ASCII 字母、数字、
 下划线、连字符或句点组成。库的错误显示不回显不可信代码或载荷，其诊断用途由调用方控制。
 
+### 模型发送与上下文压缩
+
+下列事件沿用 `spec.events` 策略、Provider 调用信封和任务绑定，要求提供实例与会话身份。每个原生 Profile 须分别证明接点与配置所需的效果才能通过准入。当前内置 Profile 均未声明这三个点位。
+
+| 事件 | Provider 调用元数据 | 效果与原生采纳边界 |
+| --- | --- | --- |
+| `model.before_request` | `model_request` 包含会话内唯一的逻辑请求 `request_id`、从 1 开始的发送序号 `attempt`、实际 `model`、协议类别 `api`（如 `responses`）和 `body_sha256`（传输压缩前，最终编码正文的 SHA-256 小写十六进制值）。 | `observe` 读取元数据；`block` 在向传输层交付之前停止该次发送。首发、重试和模型切换分别检查，正文变化后先前决定失效。 |
+| `compact.before` | `compaction.id` 标识会话内的一次压缩尝试。`trigger` 取 `manual`、`automatic` 或 `unknown`。可选的 `context_revision` 指向压缩前活动历史。 | `observe` 记录实际开始的压缩。支持原生否决且否决后保留原历史的 Profile 可声明 `block`。 |
+| `compact.after` | 沿用同一次压缩的身份和触发方式；能取得已提交历史版本时填写 `context_revision`。轮次外的压缩可省略 `turn_id`。 | 原生运行时提交新历史后才允许 `observe`。取消、摘要失败或历史未变时不产生提交事件。两个阶段可各自验收。 |
+
+Adapter 在构造事件前将原生协议标识转换为 AW 的协议类别。OpenAI Responses 统一使用 `responses`，适用于 Codex 的 `wire_api="responses"` 和 Pi 的 `api="openai-responses"`。OpenAI Chat Completions 使用 `chat-completions`（Pi 为 `openai-completions`），Anthropic Messages 使用 `anthropic-messages`（Pi 同名）。兼容端点按实际传输协议归类。公共请求 Schema 只接受这三个值。接入新的传输协议时，先在 Schema 中加入公共名称，再由 Adapter 声明支持。
+
+后台标题生成、手动压缩的摘要生成都可在会话内的用户轮次之外发送模型请求。仍须用请求、尝试、会话和实例身份绑定每次决定。
+
+Provider 可以按模型、协议类别、尝试序号和正文指纹判断。该元数据合同将 `native` 固定为空对象，不传输请求头、URL、消息正文或摘要。提示词和工具 schema 的内容检查需要独立授权的数据投影。摘要模型调用与历史提交分别触发各自事件。发送阻断验收核对模型端实收为零，压缩阻断验收核对活动历史保持原样。[协议样例](../../../../../src/aw/crates/aw-provider/tests/fixtures/model-compaction.json)
+
 ## 离线准入
 
 `admission::preflight(config, target, capabilities)` 根据受支持的模型和可信 Adapter
@@ -162,18 +178,18 @@ Provider 的精确私有配置一致。成功返回已检查的步骤；不返�
 | `session.start`、`session.end`：`observe` | Provider 与 Adapter 均支持时通过；拒绝阻断、改写、启用态工具选择器和原始 native-hook 步骤 |
 | `input.submit`：`observe`、`block` | Provider 与 Adapter 均支持时通过；拒绝工具选择器和原始 native-hook 步骤 |
 | `turn.stop`：`observe`、`block` | Provider 与 Adapter 均支持时通过；拒绝改写、启用态工具选择器和原始 native-hook 步骤 |
-| `tool.before`：`observe`、`block`、`replace_input` | 所选操作和 Adapter 均支持全部请求效果时通过 |
+| `tool.before`：`observe`、`block`、`ask`、`replace_input` | 所选操作和 Adapter 均支持全部请求效果时通过 |
 | `tool.after`：`observe` | 双方均支持时通过 |
 | `tool.after`：`replace_result` | 单个结构化步骤与可信文本替换能力 |
 | `security.violation`：`observe`、`block` | Provider 与 Adapter 均支持时用于 DeepSeek Harness 最终结果边界 |
-| `ask`、生命周期阻断、`tool.after` 阻断 | 拒绝 |
+| 生命周期阻断、`tool.after` 阻断 | 拒绝 |
 | 启用 Adapter 不支持的事件 | 拒绝，`required: false` 也不例外 |
 | `events.tool.before.guard` 配置字段 | 运行时准入拒绝；工具执行前的检查配置在 `tool.before` 步骤中 |
 | 事件与步骤的 `match.tools` | 工具事件（`tool.before`、`tool.after`、`security.violation`）接受；Host 仅调用同时匹配两层选择器的工具 |
 | 高于 `native_hook` 的保证 | 拒绝 |
 | 缺少 Provider、操作、能力或匹配的配置校验证据 | 拒绝，并给出明确原因 |
 
-生命周期事件（`session.start`、`session.end`）仅支持 `on_error: report`。决策与工具执行前门禁（`input.submit`、`turn.stop`、`tool.before`、`security.violation`）的 `on_error` 支持 `report`；Adapter 支持阻断时，也可以使用 `block`。
+生命周期事件（`session.start`、`session.end`、`compact.after`）仅支持 `on_error: report`。决策与工具执行前门禁（含 `model.before_request` 和 `compact.before`）的 `on_error` 支持 `report`；Adapter 支持阻断时，也可以使用 `block`。
 工具执行后的失败支持 `report`；已准备的 Adapter 显式声明该事件失败动作时，
 还支持 `withhold_result`。目前普通 Qoder SDK 和 QwenPaw resident 入口声明该能力。其他动作拒绝。
 
@@ -190,8 +206,11 @@ Provider 仍须在运行时选择工具之前提供发现证据和精确的配�
 Provider 只接收选中的调用，负责私有的输入提取和后端策略。
 
 原生拒绝和待确认权限请求优先于中立或跳过结果；不受支持的参数改写仍被拒绝。
-Provider 结果不授予原生权限。`permission.request` 保留为词汇，AW 尚未实现
-对应的交互审批。
+Provider 结果不授予原生权限。`permission.request` 携带逻辑工具及值为 null 的 `result`，
+可声明 `observe`、`block` 或 `ask`。准入的 `ask` 效果可携带 `reason_code`、
+`text` 与 `requested_permissions`（最多 16 类，每类最多 32 个互异字符串，每项不超过
+512 个字符）。决策操作也可返回 `decision: "ask"`，说明字段名为 `reason`。
+未准入 `ask` 时，该决定以 `provider_decision_approval_required` 阻断调用。
 
 `aw-host` 在本地执行时落实超时、事件预算和输出限制。离线准入本身无法落实耗时
 限制、进程回收、原生调度或失败处理。因此，准入通过只是建立可运行原生绑定的

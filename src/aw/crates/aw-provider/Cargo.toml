@@ -1,6 +1,6 @@
 [package]
 name = "aw-provider"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2021"
 license = "Apache-2.0"
 description = "Offline AW provider protocol and view contracts"
@@ -9,7 +9,7 @@ publish = false
 [dependencies]
 jsonschema = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
 

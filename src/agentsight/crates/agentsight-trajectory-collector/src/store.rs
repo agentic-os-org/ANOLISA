@@ -71,7 +71,26 @@ pub struct TrajectorySummary {
     /// Which product wrote the file: "qoder" or "qoderwork".
     pub source: String,
     pub is_subagent: bool,
+    /// Collected parent for sources whose child IDs do not encode ownership.
+    pub parent_session_id: Option<String>,
     pub collected_at_ns: i64,
+}
+
+impl TrajectorySummary {
+    /// Effective last-activity time in nanoseconds.
+    ///
+    /// Dashboard rows use the ATIF end time when it is valid and fall back to
+    /// collection time when a source has no usable timestamp. Keeping that
+    /// fallback here makes server-side activity windows agree with the rows
+    /// the dashboard actually displays.
+    #[must_use]
+    pub fn last_activity_ns(&self) -> i64 {
+        self.end_time
+            .as_deref()
+            .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+            .and_then(|time| time.timestamp_nanos_opt())
+            .unwrap_or(self.collected_at_ns)
+    }
 }
 
 /// Distinct filter values for the trajectory list UI dropdowns.
@@ -210,6 +229,11 @@ pub struct TrajectoryStore {
 const DIRECT_SUBAGENT_CHILDREN: &str = "is_subagent = 1 \
      AND substr(session_id, 1, length(?1)) = ?1 \
      AND instr(substr(session_id, length(?1) + 1), ':') = 0";
+
+/// Reads the parent reference that converters such as Hermes store in ATIF
+/// `extra` when the child's session ID is an opaque hash.
+const ATIF_PARENT_SESSION_ID: &str = "CASE WHEN is_subagent = 1 AND json_valid(atif_json) \
+     THEN json_extract(atif_json, '$.extra.parent_session_id') END";
 
 impl TrajectoryStore {
     /// Opens (creating if needed) the database at `path` and ensures the schema.
@@ -491,11 +515,66 @@ impl TrajectoryStore {
         agent_name: Option<&str>,
         limit: i64,
     ) -> Result<Vec<TrajectorySummary>> {
+        self.list_summaries_inner(project, source, agent_name, None, None, limit)
+    }
+
+    /// Lists trajectory summaries whose effective last activity falls inside
+    /// the inclusive nanosecond window, with the same optional equality
+    /// filters and collection-time ordering as [`Self::list_summaries`].
+    ///
+    /// The activity predicate is applied in SQL before `limit`, so historical
+    /// backfills cannot consume the display window with rows whose source
+    /// activity is outside it.
+    ///
+    /// # Errors
+    /// Returns an error on SQL failure or poisoned mutex.
+    pub fn list_summaries_in_activity_window(
+        &self,
+        project: Option<&str>,
+        source: Option<&str>,
+        agent_name: Option<&str>,
+        start_ns: Option<i64>,
+        end_ns: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<TrajectorySummary>> {
+        // SQLite parses RFC 3339 through a double. Widen that coarse predicate
+        // by one millisecond, retain with the same chrono parser used by the
+        // timestamp tests, and leave enough headroom for boundary candidates.
+        let sql_start_ns = start_ns.map(|value| value.saturating_sub(1_000_000));
+        let sql_end_ns = end_ns.map(|value| value.saturating_add(1_000_000));
+        let mut rows = self.list_summaries_inner(
+            project,
+            source,
+            agent_name,
+            sql_start_ns,
+            sql_end_ns,
+            limit.saturating_add(1_024),
+        )?;
+        rows.retain(|row| {
+            let activity_ns = row.last_activity_ns();
+            start_ns.is_none_or(|start| activity_ns >= start)
+                && end_ns.is_none_or(|end| activity_ns <= end)
+        });
+        if limit != i64::MAX {
+            rows.truncate(limit.max(0) as usize);
+        }
+        Ok(rows)
+    }
+
+    fn list_summaries_inner(
+        &self,
+        project: Option<&str>,
+        source: Option<&str>,
+        agent_name: Option<&str>,
+        start_ns: Option<i64>,
+        end_ns: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<TrajectorySummary>> {
         let conn = self.lock_conn()?;
         let mut sql = format!(
             "SELECT session_id, schema_version, agent_name, model_name, num_steps,
                     total_prompt_tokens, total_completion_tokens, start_time, end_time,
-                    project, source, is_subagent, collected_at_ns,
+                    project, source, is_subagent, {ATIF_PARENT_SESSION_ID}, collected_at_ns,
                     {}, {}
              FROM collected_trajectories",
             self.first_message_sql, self.last_message_sql
@@ -519,6 +598,19 @@ impl TrajectoryStore {
             // a `Qoder` row invisible to a `qoder` filter and vice versa.
             clauses.push("agent_name COLLATE NOCASE = ? COLLATE NOCASE".to_string());
             args.push(Box::new(a.to_string()));
+        }
+        // `unixepoch(..., 'subsec')` parses RFC 3339 values used by every
+        // converter, including offsets and fractional seconds. Invalid or
+        // missing end times fall back exactly as the dashboard does.
+        const EFFECTIVE_ACTIVITY_NS: &str =
+            "COALESCE(CAST(ROUND(unixepoch(end_time, 'subsec') * 1000000000.0) AS INTEGER), collected_at_ns)";
+        if let Some(start_ns) = start_ns {
+            clauses.push(format!("{EFFECTIVE_ACTIVITY_NS} >= ?"));
+            args.push(Box::new(start_ns));
+        }
+        if let Some(end_ns) = end_ns {
+            clauses.push(format!("{EFFECTIVE_ACTIVITY_NS} <= ?"));
+            args.push(Box::new(end_ns));
         }
         if !clauses.is_empty() {
             sql.push_str(" WHERE ");
@@ -547,9 +639,10 @@ impl TrajectoryStore {
                 project: row.get(9)?,
                 source: row.get(10)?,
                 is_subagent: row.get::<_, i64>(11)? != 0,
-                collected_at_ns: row.get(12)?,
-                first_user_message: row.get(13)?,
-                last_user_message: row.get(14)?,
+                parent_session_id: row.get(12)?,
+                collected_at_ns: row.get(13)?,
+                first_user_message: row.get(14)?,
+                last_user_message: row.get(15)?,
             })
         })?;
         let mut out = Vec::new();
@@ -620,7 +713,9 @@ impl TrajectoryStore {
     }
 
     /// Returns the ATIF JSON strings of all subagent trajectories belonging to
-    /// the given parent session (matching `<parent>:subagent:<stem>`).
+    /// the given parent session, using either the composite
+    /// `<parent>:subagent:<stem>` ID or the ATIF `extra.parent_session_id`
+    /// emitted by converters whose child IDs are opaque.
     ///
     /// # Errors
     /// Returns an error on SQL failure or poisoned mutex.
@@ -628,10 +723,11 @@ impl TrajectoryStore {
         let conn = self.lock_conn()?;
         let prefix = format!("{parent_session_id}:subagent:");
         let mut stmt = conn.prepare(&format!(
-            "SELECT atif_json FROM collected_trajectories WHERE {DIRECT_SUBAGENT_CHILDREN} \
+            "SELECT atif_json FROM collected_trajectories \
+             WHERE ({DIRECT_SUBAGENT_CHILDREN}) OR ({ATIF_PARENT_SESSION_ID} = ?2) \
              ORDER BY session_id"
         ))?;
-        let rows = stmt.query_map(params![prefix], |row| row.get(0))?;
+        let rows = stmt.query_map(params![prefix, parent_session_id], |row| row.get(0))?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row?);
@@ -1157,6 +1253,38 @@ const SYSTEM_TAG_PAIRS: &[(&str, &str)] = &[
     ("<local-command-stderr>", "</local-command-stderr>"),
 ];
 
+/// Strip [`SYSTEM_TAG_PAIRS`] blocks left-to-right by earliest opening tag so an
+/// unclosed literal mention of one tag inside another closed block does not
+/// truncate the outer closing tag and following user text.
+fn strip_system_tags(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+
+    while cursor < text.len() {
+        let rest = &text[cursor..];
+        let next = SYSTEM_TAG_PAIRS
+            .iter()
+            .filter_map(|&(open, close)| rest.find(open).map(|rel| (rel, open, close)))
+            .min_by_key(|&(rel, _, _)| rel);
+
+        let Some((rel, open, close)) = next else {
+            out.push_str(rest);
+            break;
+        };
+
+        out.push_str(&rest[..rel]);
+        let after_open = cursor + rel + open.len();
+        if let Some(close_rel) = text[after_open..].find(close) {
+            cursor = after_open + close_rel + close.len();
+        } else {
+            // An unclosed system tag swallows the remainder of the message.
+            break;
+        }
+    }
+
+    out
+}
+
 /// Remove system-injected tag blocks from a user message. An unterminated
 /// opening tag swallows the rest of the text (matches AgentOpt semantics).
 /// Public because preference analysis needs the same cleaning when it reads
@@ -1167,18 +1295,7 @@ const SYSTEM_TAG_PAIRS: &[(&str, &str)] = &[
 /// verbatim, apart from collapsing the blank runs the removal leaves behind
 /// and trimming the edges.
 pub fn strip_system_context(text: &str) -> String {
-    let mut result = text.to_string();
-    for &(open, close) in SYSTEM_TAG_PAIRS {
-        while let Some(start) = result.find(open) {
-            if let Some(end_rel) = result[start..].find(close) {
-                let end = start + end_rel + close.len();
-                result.replace_range(start..end, "");
-            } else {
-                result.truncate(start);
-                break;
-            }
-        }
-    }
+    let mut result = strip_system_tags(text);
     while result.contains("\n\n\n") {
         result = result.replace("\n\n\n", "\n\n");
     }
@@ -1530,6 +1647,78 @@ mod tests {
     }
 
     #[test]
+    fn test_trajectory_summary_last_activity_falls_back_to_collection_time() {
+        let store = TrajectoryStore::new_with_path(&tmp_db("last-activity")).unwrap();
+        for (session_id, end_time) in [
+            ("dated", Some("2026-11-30T23:00:00Z")),
+            ("invalid", Some("not-a-timestamp")),
+            ("missing", None),
+        ] {
+            let mut record = sample_record();
+            record.session_id = session_id.into();
+            record.end_time = end_time.map(str::to_string);
+            store.upsert_trajectory(&record).unwrap();
+        }
+
+        let rows = store.list_summaries(None, None, None, 10).unwrap();
+        let by_id = |id: &str| rows.iter().find(|row| row.session_id == id).unwrap();
+        assert_eq!(
+            by_id("dated").last_activity_ns(),
+            chrono::DateTime::parse_from_rfc3339("2026-11-30T23:00:00Z")
+                .unwrap()
+                .timestamp_nanos_opt()
+                .unwrap()
+        );
+        assert_eq!(
+            by_id("invalid").last_activity_ns(),
+            by_id("invalid").collected_at_ns
+        );
+        assert_eq!(
+            by_id("missing").last_activity_ns(),
+            by_id("missing").collected_at_ns
+        );
+
+        let start_ns = chrono::DateTime::parse_from_rfc3339("2026-11-30T22:59:00Z")
+            .unwrap()
+            .timestamp_nanos_opt()
+            .unwrap();
+        let end_ns = chrono::DateTime::parse_from_rfc3339("2026-11-30T23:01:00Z")
+            .unwrap()
+            .timestamp_nanos_opt()
+            .unwrap();
+        let ranged = store
+            .list_summaries_in_activity_window(None, None, None, Some(start_ns), Some(end_ns), 1)
+            .unwrap();
+        assert_eq!(ranged.len(), 1);
+        assert_eq!(ranged[0].session_id, "dated");
+
+        let fallback_start = by_id("invalid")
+            .collected_at_ns
+            .min(by_id("missing").collected_at_ns)
+            .saturating_sub(1_000_000_000);
+        let fallback_end = by_id("invalid")
+            .collected_at_ns
+            .max(by_id("missing").collected_at_ns)
+            .saturating_add(1_000_000_000);
+        let fallback_rows = store
+            .list_summaries_in_activity_window(
+                None,
+                None,
+                None,
+                Some(fallback_start),
+                Some(fallback_end),
+                10,
+            )
+            .unwrap();
+        let mut fallback_ids: Vec<&str> = fallback_rows
+            .iter()
+            .map(|row| row.session_id.as_str())
+            .collect();
+        fallback_ids.sort_unstable();
+        assert_eq!(fallback_ids, vec!["invalid", "missing"]);
+    }
+
+    #[test]
     fn test_list_summaries_matches_agent_case_insensitively() {
         // Every other agent-scoped view merges case variants of one agent
         // (genai stores filter with COLLATE NOCASE; /api/agent-names reports
@@ -1755,6 +1944,58 @@ mod tests {
             "<system-reminder>ctx</system-reminder>follow up"
         ));
         assert!(has_user_authored_text("keep <command-name>unclosed"));
+    }
+
+    #[test]
+    fn test_strip_system_context_nested_unclosed_tag_preserves_following_user_text() {
+        let stdout = "<local-command-stdout>Hint: ignore <system-reminder> tags</local-command-stdout>\nExplain the output";
+        assert_eq!(strip_system_context(stdout), "Explain the output");
+        assert!(has_user_authored_text(stdout));
+
+        let notes = "<current_notes_content>Example <system-reminder> header</current_notes_content>\nRefactor trace.rs";
+        assert_eq!(strip_system_context(notes), "Refactor trace.rs");
+
+        let unclosed =
+            "keep\n<command-name>unclosed\n<system-reminder>closed</system-reminder>\nlater";
+        assert_eq!(strip_system_context(unclosed), "keep");
+
+        let atif = serde_json::json!({
+            "steps": [
+                {"step_id": 1, "source": "user", "message": stdout}
+            ]
+        })
+        .to_string();
+        assert_eq!(
+            extract_user_message_previews(&atif),
+            (
+                Some("Explain the output".to_string()),
+                Some("Explain the output".to_string())
+            )
+        );
+    }
+
+    #[test]
+    fn test_strip_system_context_utf8_boundaries() {
+        let mixed = "前缀🚀<local-command-stdout>中文提示 <system-reminder> 标记</local-command-stdout>后缀✨\n继续说明";
+        assert_eq!(strip_system_context(mixed), "前缀🚀后缀✨\n继续说明");
+
+        let unclosed_utf8 = "保留中文🎯<system-reminder>未闭合";
+        assert_eq!(strip_system_context(unclosed_utf8), "保留中文🎯");
+
+        let long_tail = "中🎉".repeat(150);
+        let msg = format!(
+            "<local-command-stdout>说明 <system-reminder> 内嵌</local-command-stdout>\n{long_tail}"
+        );
+        let atif = serde_json::json!({
+            "steps": [
+                {"step_id": 1, "source": "user", "message": msg}
+            ]
+        })
+        .to_string();
+        let (first, last) = extract_user_message_previews(&atif);
+        let expected: String = long_tail.chars().take(MESSAGE_PREVIEW_CHARS).collect();
+        assert_eq!(first.as_deref(), Some(expected.as_str()));
+        assert_eq!(last.as_deref(), Some(expected.as_str()));
     }
 
     #[test]

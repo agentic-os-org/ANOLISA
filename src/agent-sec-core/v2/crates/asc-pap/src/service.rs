@@ -117,7 +117,7 @@ where
             Some(automatic)
                 if crate::is_automatic_source(&policy) && automatic.matchers.is_err() =>
             {
-                // The management read still works when the full v3 set exceeds the planning limit.
+                // The management read still works when the full Cedar set exceeds the planning limit.
                 let (policies, views) = crate::selection::SelectionCache::isolated_deployment(
                     vec![policy.clone()],
                     automatic.selectors,
@@ -180,12 +180,12 @@ where
     /// Rejects malformed Cedar and retired native credential policies.
     pub fn source_uses_credentials(template: &PolicySource) -> Result<bool, PapError> {
         match template {
-            PolicySource::Cedar(source) => asc_policy_cedar::http::compile(source)
+            PolicySource::Cedar(source) => asc_policy_cedar::http::registrations(source)
                 .map(|rules| !rules.is_empty())
                 .map_err(|error| PapError::InvalidCedar(error.diagnostic())),
             PolicySource::SecCore(source) if source.uses_credentials() => {
                 Err(PapError::InvalidCedar(
-                    "native credential policies are unsupported; use Cedar schema revision 2"
+                    "native credential policies are unsupported; use Cedar schema revision 3"
                         .into(),
                 ))
             }
@@ -506,7 +506,7 @@ where
         &self,
         policies: &[PolicyReference],
     ) -> Result<Vec<PreparedPolicy>, PapError> {
-        let snapshots = policies
+        policies
             .iter()
             .map(|p| {
                 self.repository
@@ -518,21 +518,9 @@ where
                             e
                         }
                     })
+                    .and_then(crate::manual_snapshot)
             })
-            .collect::<Result<Vec<_>, _>>()?;
-        for policy in &snapshots {
-            if crate::is_automatic_source(policy) {
-                return Err(PapError::InvalidScope(ValidationError::new(
-                    "policyTemplates",
-                    format!(
-                        "policy {} revision {} uses schema v3 and is assigned automatically",
-                        policy.policy_id,
-                        policy.revision.get()
-                    ),
-                )));
-            }
-        }
-        Ok(snapshots)
+            .collect()
     }
 
     /// Creates an immutable assignment with optional credential process owner attribution.
@@ -754,7 +742,7 @@ where
         let id = &requested.scope_id;
         if requested.automatic_backend().is_some() && requested.status == ScopeStatus::Active {
             return self
-                .reconcile_automatic(Some(requested))?
+                .reconcile_automatic(Some(requested), false)?
                 .ok_or(PapError::Unavailable);
         }
         let _guard = self.scope_mutation_lock(requested)?;
@@ -911,12 +899,12 @@ where
     fn reconcile_automatic(
         &self,
         requested: Option<&PreparedScope>,
+        restore_active: bool,
     ) -> Result<Option<PreparedScope>, PapError> {
         let Some(automatic) = &self.automatic else {
             return Ok(None);
         };
-        // An unreadable mapping cannot authorize changes to persisted assignments.
-        // Gateway recovery keeps automatic traffic fenced until planning succeeds.
+        // Recovery can withdraw obsolete members without a matcher. New admission must wait.
         if let Err(reason) = &automatic.matchers {
             return match requested {
                 Some(_) => Err(PapError::InvalidScope(ValidationError::new(
@@ -927,15 +915,20 @@ where
             };
         }
         let _pass = automatic.passes.lock().map_err(|_| PapError::Persistence)?;
-        self.reconcile_automatic_scopes(automatic, requested)?;
+        let file_error = self.reconcile_automatic_scopes(automatic, requested, restore_active)?;
         let Some(expected) = requested else {
             return Ok(None);
         };
         // Keep the planning pass until the selected revision's failed Bindings are queued.
         let _guard = self.scope_mutation_lock(expected)?;
-        let scope = self.repository.get_scope(&expected.scope_id)?;
-        self.notify_all(self.repository.retry_scope(&scope.scope_id)?)?;
-        Ok(Some(scope))
+        match self.repository.get_scope(&expected.scope_id) {
+            Ok(scope) => {
+                self.notify_all(self.repository.retry_scope(&scope.scope_id)?)?;
+                file_error.map_or(Ok(Some(scope)), Err)
+            }
+            Err(PapError::NotFound) => Err(file_error.unwrap_or(PapError::NotFound)),
+            Err(error) => Err(error),
+        }
     }
 
     fn automatic_plan(
@@ -952,9 +945,10 @@ where
         &self,
         automatic: &AutomaticScopes,
         requested: Option<&PreparedScope>,
-    ) -> Result<(), PapError> {
+        restore_active: bool,
+    ) -> Result<Option<PapError>, PapError> {
         let retry = requested.map(|scope| &scope.scope_id);
-        let desired = self.automatic_plan(automatic)?;
+        let mut desired = self.automatic_plan(automatic)?;
         let mut current = self.current_automatic_scopes()?;
         if let Some(expected) = requested {
             let id = &expected.scope_id;
@@ -971,14 +965,15 @@ where
         let publications = crate::automatic::publications(&current, &desired)?;
         let mut outcomes = Vec::new();
         let mut retry_error = None;
+        let mut file_failures = Vec::new();
         for ids in publications {
             let mut updates = crate::automatic::take_publication(ids, &mut current);
-            if let Err(error) = desired.prepare_publication(&mut updates) {
+            if let Err(error) = desired.prepare_publication(&mut updates, &mut file_failures) {
                 let error = if let Some(serving) =
                     updates.values().find_map(|update| update.expected.as_ref())
                 {
                     let _guard = self.scope_mutation_lock(serving)?;
-                    self.withdraw_deleted_grants(&updates, &desired.sources)
+                    self.withdraw_superseded_grants(&updates, &desired.sources)
                         .err()
                         .unwrap_or(error)
                 } else {
@@ -999,12 +994,18 @@ where
                 .values()
                 .find_map(|update| update.candidate.as_ref())
             else {
+                // No file member remains deployable. Retire the old Scope through normal cleanup.
+                current.extend(
+                    updates
+                        .into_iter()
+                        .filter_map(|(id, u)| Some((id, u.expected?))),
+                );
                 continue;
             };
             // All members of one publication belong to the same mutation domain.
             let _guard = self.scope_mutation_lock(candidate)?;
             let publication_error = self
-                .apply_automatic(candidate, &updates, &desired.sources)
+                .apply_automatic(candidate, &updates, &desired.sources, restore_active)
                 .err();
             for (id, update) in &updates {
                 let Some(scope) = &update.candidate else {
@@ -1040,14 +1041,13 @@ where
                 }
             }
         }
+        // Report a rejected file revision after retrying Bindings for the admitted members.
+        let file_error = desired.record_file_failures(file_failures, retry);
         *automatic
             .diagnostics
             .lock()
             .map_err(|_| PapError::Persistence)? = desired.into_diagnostics(outcomes);
-        if let Some(error) = retry_error {
-            return Err(error);
-        }
-        Ok(())
+        retry_error.map_or(Ok(file_error), Err)
     }
 
     fn current_automatic_scopes(
@@ -1096,6 +1096,7 @@ where
         candidate: &PreparedScope,
         updates: &crate::ScopePublication,
         sources: &[(ResourceId, Revision)],
+        restore_active: bool,
     ) -> Result<(), PapError> {
         use asc_policy_types::policy::DeploymentBackend;
         if updates
@@ -1107,35 +1108,28 @@ where
         }
         if candidate.automatic_backend() == Some(DeploymentBackend::Gateway) {
             let execution = self.execution.as_ref().ok_or(PapError::Unavailable)?;
-            if let Err(error) = execution.publish_automatic(updates, sources) {
-                self.withdraw_deleted_grants(updates, sources)?;
-                return Err(error);
-            }
-        } else if updates
-            .values()
-            .any(|update| update.expected != update.candidate)
+            execution.publish_automatic(updates, sources)?;
+        } else if restore_active
+            || updates
+                .values()
+                .any(|update| update.expected != update.candidate)
         {
             self.repository.replace_automatic_scopes(updates, sources)?;
         }
         Ok(())
     }
 
-    fn withdraw_deleted_grants(
+    fn withdraw_superseded_grants(
         &self,
         updates: &crate::ScopePublication,
         sources: &[(ResourceId, Revision)],
     ) -> Result<(), PapError> {
-        // Explicit deletion also withdraws grants when the replacement cannot be admitted.
+        // Fence the entire credential Scope if its plan depends on an obsolete revision.
         for serving in updates
             .values()
             .filter_map(|update| update.expected.as_ref())
         {
-            if serving.uses_credentials()
-                && serving
-                    .policy_snapshots
-                    .iter()
-                    .any(|policy| !sources.iter().any(|(id, _)| id == &policy.policy_id))
-            {
+            if serving.uses_credentials() && serving.has_superseded_policy(sources) {
                 self.execution
                     .as_ref()
                     .ok_or(PapError::Unavailable)?
@@ -1145,15 +1139,40 @@ where
         Ok(())
     }
 
+    fn withdraw_without_admission(&self, scope: &PreparedScope) -> Result<(), PapError> {
+        if !scope.uses_credentials() {
+            return self.notify_all(self.repository.withdraw_superseded_files(scope)?);
+        }
+        for policy in &scope.policy_snapshots {
+            match self
+                .repository
+                .get_policy(&policy.policy_id, policy.revision)
+            {
+                Ok(_) => {}
+                Err(PapError::NotFound) => {
+                    return self
+                        .execution
+                        .as_ref()
+                        .ok_or(PapError::Unavailable)?
+                        .revoke(scope);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
     fn recover_scope_work(&self, restore_active: bool) -> Result<(), PapError> {
         // A database from before the write limit may need administrative repair.
-        // Leave automatic work pending while serving manual Scopes and durable deletions.
-        match self.reconcile_automatic(None).map(|_| ()) {
+        // Admission requires a complete plan. Withdrawal only needs the committed revision.
+        let admission_paused = match self.reconcile_automatic(None, restore_active) {
             Err(error @ PapError::AutomaticPolicyCapacity) => {
                 tracing::warn!(target: "asc_process_diagnostic", %error, "automatic planning deferred");
+                true
             }
-            result => result?,
-        }
+            Ok(_) => self.automatic.as_ref().is_some_and(|a| a.matchers.is_err()),
+            Err(error) => return Err(error),
+        };
         let mut after = None;
         let mut failure = None;
         loop {
@@ -1173,6 +1192,8 @@ where
                     };
                     if scope.status == asc_policy_types::scope::ScopeStatus::Deleting {
                         self.complete_scope_deletion(&scope, true)
+                    } else if admission_paused && scope.automatic_backend().is_some() {
+                        self.withdraw_without_admission(&scope)
                     } else if restore_active && scope.automatic_backend().is_none() {
                         self.recover_active_scope(&scope)
                     } else {
@@ -1183,7 +1204,7 @@ where
                     tracing::error!(
                         target: "asc_process_diagnostic", scope_id = %scope.scope_id,
                         status = ?scope.status, %error,
-                        "scope recovery failed; intent retained; inspect and explicitly retry Scope work"
+                        "scope recovery failed; intent retained"
                     );
                     // An optional gateway failure must not block existing file-policy admission.
                     if !restore_active || !scope.uses_credentials() {

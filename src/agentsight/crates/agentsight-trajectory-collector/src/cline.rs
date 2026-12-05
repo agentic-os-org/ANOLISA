@@ -40,8 +40,8 @@ pub(crate) fn scan_fingerprint(
     api_mtime_ns: i64,
 ) -> Result<i64> {
     let mut digest = Sha256::new();
-    // Revisit v1 rows that may have cached an unreadable UI file as absent.
-    digest.update(b"agentsight-cline-files-v2\0");
+    // Revisit v2 rows that may have dropped retried request usage on shared indexes.
+    digest.update(b"agentsight-cline-files-v3\0");
     digest.update(api_size.to_le_bytes());
     digest.update(api_mtime_ns.to_le_bytes());
     digest.update((project.len() as u64).to_le_bytes());
@@ -120,12 +120,39 @@ pub fn task_projects(tasks_root: &Path) -> HashMap<String, String> {
 /// Per-request usage recovered from an `api_req_started` ui record.
 #[derive(Debug, Clone, Copy)]
 struct RequestUsage {
-    ts_ms: Option<i64>,
+    first_ts_ms: Option<i64>,
+    last_ts_ms: Option<i64>,
     has_usage: bool,
     prompt: u64,
     completion: u64,
     cache_read: u64,
     cache_write: u64,
+}
+
+impl RequestUsage {
+    fn merge(&mut self, next: Self) {
+        self.first_ts_ms = match (self.first_ts_ms, next.first_ts_ms) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        self.last_ts_ms = match (self.last_ts_ms, next.last_ts_ms) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        self.has_usage |= next.has_usage;
+        self.prompt = self.prompt.saturating_add(next.prompt);
+        self.completion = self.completion.saturating_add(next.completion);
+        self.cache_read = self.cache_read.saturating_add(next.cache_read);
+        self.cache_write = self.cache_write.saturating_add(next.cache_write);
+    }
+
+    fn timestamp_for_role(&self, role: &str) -> Option<i64> {
+        if role == "user" {
+            self.first_ts_ms
+        } else {
+            self.last_ts_ms
+        }
+    }
 }
 
 /// Return `true` when the events look like a Cline task: an api-history
@@ -296,8 +323,10 @@ pub fn convert_cline_events(
             cost_sum += cost;
             cost_seen = true;
         }
+        let ts_ms = event.get("ts").and_then(|v| v.as_i64());
         let req = RequestUsage {
-            ts_ms: event.get("ts").and_then(|v| v.as_i64()),
+            first_ts_ms: ts_ms,
+            last_ts_ms: ts_ms,
             has_usage: prompt.is_some()
                 || completion.is_some()
                 || usage.get("cacheReads").and_then(|v| v.as_u64()).is_some()
@@ -313,10 +342,10 @@ pub fn convert_cline_events(
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0),
         };
-        totals.0 += req.prompt;
-        totals.1 += req.completion;
-        totals.2 += req.cache_read;
-        totals.3 += req.cache_write;
+        totals.0 = totals.0.saturating_add(req.prompt);
+        totals.1 = totals.1.saturating_add(req.completion);
+        totals.2 = totals.2.saturating_add(req.cache_read);
+        totals.3 = totals.3.saturating_add(req.cache_write);
         usage_seen |= req.has_usage;
         if let Some(index) = event
             .get("conversationHistoryIndex")
@@ -341,7 +370,17 @@ pub fn convert_cline_events(
                         == Some("assistant")
                 })
             {
-                indexed_requests.insert(response, req);
+                // Retried requests share the same response index; accumulate
+                // every attempt so step metrics match trajectory totals and a
+                // token-less retry cannot wipe earlier usage.
+                match indexed_requests.entry(response) {
+                    std::collections::hash_map::Entry::Occupied(mut existing) => {
+                        existing.get_mut().merge(req);
+                    }
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert(req);
+                    }
+                }
             }
         } else {
             // Preserve failed/unfinished request slots even without tokens.
@@ -395,7 +434,7 @@ pub fn convert_cline_events(
         let timestamp = ts_by_api_index
             .get(&index)
             .copied()
-            .or_else(|| request.and_then(|req| req.ts_ms))
+            .or_else(|| request.and_then(|req| req.timestamp_for_role(role)))
             .and_then(iso_from_ms);
         if role == "assistant" && indexed.is_none() {
             // Consumed only after both the user turn ahead (which peeked the
@@ -988,5 +1027,172 @@ mod tests {
         assert_eq!(traj.steps.len(), 2);
         assert_eq!(extra["user_message_count"], serde_json::json!(1));
         assert_eq!(extra["assistant_message_count"], serde_json::json!(1));
+    }
+
+    #[test]
+    fn test_retried_indexed_requests_accumulate_usage_and_keep_monotonic_timestamps() {
+        let base = 1763071200000i64;
+        let events = vec![
+            serde_json::json!({"role": "user", "content": "fix build"}),
+            serde_json::json!({"role": "assistant", "content": "done"}),
+            serde_json::json!({
+                "type": "say",
+                "say": "api_req_started",
+                "conversationHistoryIndex": -1,
+                "ts": base,
+                "text": serde_json::json!({
+                    "tokensIn": 100,
+                    "tokensOut": 10,
+                    "cacheReads": 20,
+                    "cacheWrites": 5,
+                    "cost": 0.01
+                }).to_string()
+            }),
+            serde_json::json!({
+                "type": "say",
+                "say": "api_req_started",
+                "conversationHistoryIndex": -1,
+                "ts": base + 5_000,
+                "text": serde_json::json!({
+                    "tokensIn": 120,
+                    "tokensOut": 30,
+                    "cacheReads": 40,
+                    "cacheWrites": 0,
+                    "cost": 0.02
+                }).to_string()
+            }),
+        ];
+
+        let traj = convert_cline_events(&events, "cline").unwrap();
+        assert_eq!(traj.steps.len(), 2);
+        // Fallback timestamps preserve earliest attempt on user and latest on assistant.
+        assert_eq!(
+            traj.steps[0].timestamp.as_deref(),
+            Some("2025-11-13T22:00:00.000Z")
+        );
+        assert_eq!(
+            traj.steps[1].timestamp.as_deref(),
+            Some("2025-11-13T22:00:05.000Z")
+        );
+        let step_metrics = traj.steps[1].metrics.as_ref().expect("merged step metrics");
+        // prompt_tokens = (100+120) + (20+40) + (5+0) = 285
+        assert_eq!(step_metrics.prompt_tokens, Some(285));
+        assert_eq!(step_metrics.completion_tokens, Some(40));
+        assert_eq!(step_metrics.cached_tokens, Some(60));
+        let final_metrics = traj.final_metrics.as_ref().expect("final metrics");
+        assert_eq!(final_metrics.total_prompt_tokens, Some(285));
+        assert_eq!(final_metrics.total_completion_tokens, Some(40));
+        assert_eq!(final_metrics.total_cached_tokens, Some(60));
+        assert_eq!(final_metrics.total_cost_usd, Some(0.03));
+    }
+
+    #[test]
+    fn test_tokenless_followup_retry_does_not_wipe_prior_step_metrics() {
+        let base = 1763071200000i64;
+        let events = vec![
+            serde_json::json!({"role": "user", "content": "run tests"}),
+            serde_json::json!({"role": "assistant", "content": "partial"}),
+            serde_json::json!({
+                "type": "say",
+                "say": "api_req_started",
+                "conversationHistoryIndex": -1,
+                "ts": base,
+                "text": serde_json::json!({"tokensIn": 90, "tokensOut": 15}).to_string()
+            }),
+            serde_json::json!({
+                "type": "say",
+                "say": "api_req_started",
+                "conversationHistoryIndex": -1,
+                "ts": base + 3_000,
+                "text": serde_json::json!({"cancelReason": "streaming_failed"}).to_string()
+            }),
+        ];
+
+        let traj = convert_cline_events(&events, "cline").unwrap();
+        let step_metrics = traj.steps[1]
+            .metrics
+            .as_ref()
+            .expect("tokenless follow-up must not erase prior usage");
+        assert_eq!(step_metrics.prompt_tokens, Some(90));
+        assert_eq!(step_metrics.completion_tokens, Some(15));
+        assert_eq!(
+            traj.final_metrics.as_ref().unwrap().total_prompt_tokens,
+            Some(90)
+        );
+    }
+
+    #[test]
+    fn test_failed_attempt_before_successful_retry_and_mixed_anchor_styles_merge() {
+        let base = 1763071200000i64;
+        let events = vec![
+            serde_json::json!({"role": "user", "content": "inspect"}),
+            serde_json::json!({"role": "assistant", "content": "ok"}),
+            // Pre-user anchor (-1 -> response 1), tokenless failed attempt.
+            serde_json::json!({
+                "type": "say",
+                "say": "api_req_started",
+                "conversationHistoryIndex": -1,
+                "ts": base,
+                "text": serde_json::json!({"cancelReason": "rate_limited"}).to_string()
+            }),
+            // Legacy user-anchored retry (0 -> response 1), succeeded with usage.
+            serde_json::json!({
+                "type": "say",
+                "say": "api_req_started",
+                "conversationHistoryIndex": 0,
+                "ts": base + 8_000,
+                "text": serde_json::json!({"tokensIn": 60, "tokensOut": 12, "cacheReads": 10}).to_string()
+            }),
+        ];
+
+        let traj = convert_cline_events(&events, "cline").unwrap();
+        assert_eq!(
+            traj.steps[0].timestamp.as_deref(),
+            Some("2025-11-13T22:00:00.000Z")
+        );
+        assert_eq!(
+            traj.steps[1].timestamp.as_deref(),
+            Some("2025-11-13T22:00:08.000Z")
+        );
+        let step_metrics = traj.steps[1]
+            .metrics
+            .as_ref()
+            .expect("merged retry metrics");
+        assert_eq!(step_metrics.prompt_tokens, Some(70));
+        assert_eq!(step_metrics.completion_tokens, Some(12));
+        assert_eq!(step_metrics.cached_tokens, Some(10));
+    }
+
+    #[test]
+    fn test_scan_fingerprint_v3_is_negative_and_differs_from_v2() {
+        let dir =
+            std::env::temp_dir().join(format!("agentsight_cline_fp_v3_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let api_path = dir.join(API_HISTORY_FILENAME);
+        std::fs::write(&api_path, "[]").unwrap();
+
+        let fp = scan_fingerprint(&api_path, "demo", 2, 12345).unwrap();
+        assert!(fp < 0);
+
+        let compute_expected = |tag: &[u8]| -> i64 {
+            let mut digest = Sha256::new();
+            digest.update(tag);
+            digest.update(2_i64.to_le_bytes());
+            digest.update(12345_i64.to_le_bytes());
+            digest.update(4_u64.to_le_bytes());
+            digest.update(b"demo");
+            digest.update([0]);
+            let hash = digest.finalize();
+            let mut bytes = [0; 8];
+            bytes.copy_from_slice(&hash[..8]);
+            i64::from_le_bytes(bytes) | i64::MIN
+        };
+        let v2_fp = compute_expected(b"agentsight-cline-files-v2\0");
+        let v3_fp = compute_expected(b"agentsight-cline-files-v3\0");
+        assert_eq!(fp, v3_fp, "fingerprint must match v3 production formula");
+        assert_ne!(fp, v2_fp, "v3 fingerprint must invalidate cached v2 rows");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

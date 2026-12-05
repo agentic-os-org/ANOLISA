@@ -543,6 +543,7 @@ fn canonical_pkcs7(bytes: &[u8]) -> Result<String, IdentityError> {
 }
 
 #[cfg(test)]
+library_tests! {
 mod tests {
     use super::*;
     fn challenge() -> Value {
@@ -792,4 +793,5 @@ mod tests {
             ));
         }
     }
+}
 }

@@ -22,6 +22,7 @@ class Build(build_py):
         native.mkdir(parents=True, exist_ok=True)
         (native / "__init__.py").write_text("")
         for name in (
+            "aw_approvals.py",
             "aw_claude.py",
             "aw_invocations.py",
             "aw_mcp.py",

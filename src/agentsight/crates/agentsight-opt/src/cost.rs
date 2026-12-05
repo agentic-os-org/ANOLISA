@@ -436,9 +436,8 @@ struct CallBuilder {
     calls: Vec<LlmCall>,
     metas: Vec<TurnMeta>,
     origin: DateTime<Utc>,
-    /// Static region (system prompt + skill/tool definitions) in tokens.
-    /// Replayed every turn; drives Prefix-Caching candidate.
-    static_region: usize,
+    system_prompt: usize,
+    tool_definitions: usize,
     // history accumulated *before* the current step (the replayed context)
     hist_user: usize,
     hist_assistant: usize,
@@ -447,12 +446,13 @@ struct CallBuilder {
 }
 
 impl CallBuilder {
-    fn new(origin: DateTime<Utc>, static_region: usize) -> Self {
+    fn new(origin: DateTime<Utc>, tool_definitions: usize) -> Self {
         Self {
             calls: Vec::new(),
             metas: Vec::new(),
             origin,
-            static_region,
+            system_prompt: 0,
+            tool_definitions,
             hist_user: 0,
             hist_assistant: 0,
             hist_tool: 0,
@@ -472,9 +472,9 @@ impl CallBuilder {
         let step_id = self.calls.len();
 
         // Static region: system prompt + skill/tool definitions (injected by caller).
-        let system_prompt = self.static_region;
+        let system_prompt = self.system_prompt;
         let skill_definitions = 0;
-        let tool_definitions = 0;
+        let tool_definitions = self.tool_definitions;
         let static_region = system_prompt + skill_definitions + tool_definitions;
         let injected_context = 0;
 
@@ -532,12 +532,23 @@ impl CallBuilder {
     }
 }
 
+fn estimate_tool_definitions(traj: &AtifTrajectory) -> usize {
+    let defs = traj
+        .agent
+        .as_ref()
+        .and_then(|a| a.tool_definitions.as_deref());
+    match defs {
+        None | Some([]) => 0,
+        Some(defs) => serde_json::to_string(defs).map_or(0, |json| estimate_tokens(&json)),
+    }
+}
+
 /// Walk ATIF steps and compute the replay breakdown. Each non-copied agent
 /// step is one LLM call; its observation becomes replayed tool history for
 /// the following steps.
 fn compute_llm_calls(traj: &AtifTrajectory) -> Vec<LlmCall> {
     let origin = traj.origin_ts().unwrap_or_default();
-    let mut b = CallBuilder::new(origin, 0);
+    let mut b = CallBuilder::new(origin, estimate_tool_definitions(traj));
     let mut user_turn = 0usize;
     let mut system_chars = 0usize;
 
@@ -568,7 +579,7 @@ fn compute_llm_calls(traj: &AtifTrajectory) -> Vec<LlmCall> {
                     system_chars = 0;
                 }
                 system_chars += step.message.as_deref().unwrap_or("").chars().count();
-                b.static_region = estimate_tokens_from_chars(system_chars);
+                b.system_prompt = estimate_tokens_from_chars(system_chars);
             }
             "agent" => {
                 let mut turn_output = 0usize;
@@ -666,8 +677,8 @@ fn compute_llm_calls(traj: &AtifTrajectory) -> Vec<LlmCall> {
 /// Calibrate estimated context categories against real usage (真值定总量、估算定比例).
 ///
 /// 1. The minimum surplus of (real prompt − estimated context) across usage-carrying
-///    steps is constant per step → attributed to the unmeasured static region
-///    (system prompt / tool definitions).
+///    steps is constant per step → added to `system_prompt` as unmeasured static
+///    overhead (unrecorded system prompt, skill definitions, or injected context).
 /// 2. Each usage-carrying step's categories are then scaled so their sum equals
 ///    `real_prompt_tokens`; threshold-derived amounts are re-derived on calibrated
 ///    values. Steps without usage keep pure estimates.
@@ -713,12 +724,13 @@ fn calibrate_calls(calls: &mut [LlmCall]) {
                 *f = (*f as f64 * scale).round() as usize;
             }
             c.trimmable = (c.trimmable as f64 * scale).round() as usize;
-            // Absorb rounding drift into the largest dynamic category.
+            // Absorb rounding drift into the largest context category.
             let drift = rp as i64 - est_sum(c) as i64;
             let largest = [
                 &mut c.assistant_messages,
                 &mut c.tool_results,
                 &mut c.user_messages,
+                &mut c.tool_definitions,
                 &mut c.system_prompt,
             ]
             .into_iter()

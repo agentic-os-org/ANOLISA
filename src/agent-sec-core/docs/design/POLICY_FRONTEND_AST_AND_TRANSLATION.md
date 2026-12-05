@@ -2,6 +2,8 @@
 
 [中文版](POLICY_FRONTEND_AST_AND_TRANSLATION_zh.md)
 
+The revision 1 and 2 contracts below document the original frontend integration. The unified frontend accepts `seccore.system` revision 3 and shares one schema with the request and process consumers. See the [single-revision deployment contract](CEDAR_PRINCIPAL_POLICY_DEPLOYMENT.md#single-revision-contract).
+
 This document describes the existing AgentSecCore V2 policy pipeline and the
 Cedar integration design. Sections 1–4 cover the current implementation;
 sections 5–7 retain the earlier Cedar/Dogwood import assessment. Section 8 records
@@ -600,24 +602,25 @@ on successful `validate`. Error variants identify the failure class;
 SDK diagnostics retain policy IDs and source locations where available. A failed
 call returns no partial PST. These interfaces do not check live backend capabilities.
 
-`pst` returns the full SDK public syntax tree. `project_pst` returns the same
-representation for `PolicyDomain::File` and `PolicyDomain::Network`, preserving
-statement identities, annotations, effects and conditions. Only statements proven
-to belong wholly to the other domain are excluded. Unconstrained, cross-domain
-and unclassified actions remain in both views for explicit consumer validation.
-Network includes `network.use` and `network.send`, regardless of credential annotations.
-Projection borrows the successful result of `pst(source)?`, clones only selected
-statements and leaves that input reusable. It does not parse or validate source.
-`PolicySet` in the projection signature means `cedar_policy::pst::PolicySet`.
+`pst` returns the full SDK public syntax tree. `project_pst` copies a complete
+statement into each view allowed by its resource constraint and action header.
+`PolicyDomain::File` recognizes `file.read`, `file.write` and `file.exec`.
+`PolicyDomain::Network` recognizes `network.use` and `network.send`, regardless of
+credential annotations. An explicit action list needs one matching action for the
+view to retain the whole statement, including its ID, annotations, effect and
+conditions. A statement whose actions all fall outside both sets remains only in
+the full PST. An unconstrained action goes to every view allowed by its resource constraint.
+Projection borrows the validated `cedar_policy::pst::PolicySet` from `pst(source)?`.
 
-Target lowering follows projection. AgentSight translates the file PST;
-`http::lower(&network_pst, &schema_ref)` produces the currently supported Gateway
-HTTP credential instructions. Any unsupported statement rejects that complete view.
-`http::compile(&source)` is an HTTP-specific convenience for credential registration
-and source utilities: non-credential sources return no instructions, while annotated
-sources must lower their complete network view. It is not the network projection API.
-Common `validate`/`pst` do not invoke HTTP lowering. PAP explicitly checks credential
-instructions before registration and rejects HTTP annotations on OS request policies.
+AgentSight translates the file PST. For credential registration, PAP uses
+`http::registrations(&source)` to validate the annotations and identify the real
+and fake token files for each rule. Credential annotations require a `network.send`
+permit on `SecCore::HttpEndpoint`. When compiling a Scope or Binding, Gateway calls
+`http::lower(&network_pst, &schema_ref)` on the selected network view. Gateway
+intersects fixed method sets with its supported methods. If a restriction could affect
+a supported request and Gateway cannot enforce it, Gateway rejects the view.
+Source editing and export tools use `http::compile(&source)` to compile the complete
+HTTP rules from credential-annotated statements.
 
 Binding reconciliation builds all routed plans in one `with_plan_builder` call.
 The composition parses and validates each Cedar snapshot once, then shares that
@@ -783,20 +786,22 @@ Revision 2 deployment source may mix credential injection permits with independe
 `file.read`/`file.write` forbids. The full source is validated and persisted once.
 `project_pst` produces file and network PST views; deployment dispatch follows these
 domains. AgentSight translates the file view, and Gateway lowers the network view
-with `http::lower`. Unannotated HTTP
-rules, unconstrained or cross-domain actions and non-file statements cannot be
-silently omitted from a credential set. Each Translator still checks its own subset.
+with `http::lower`. An HTTP restriction remains relevant to Gateway admission
+whenever it may affect a supported route, even if it has no credential annotations.
 
-One Binding retains the full Policy snapshot and owns both required deployments.
-All targets are translated and prepared before mutation, and their cleanup
-responsibilities are saved before I/O. File protections are applied before Gateway
-can enable routing. `READY` requires every required target to be confirmed present
-at the Binding revision; partial failure retains observations and cleanup ownership.
+One manual mixed Binding retains its manual Scope’s Policy snapshot and owns both deployments.
+Each PEP prepares its own plan and the reconciler records its cleanup responsibility
+before modifying that target. If file translation fails or the file deployment
+returns `UNKNOWN`, Gateway can still attach the process once its credential checks
+pass. `status.deployments[]` reports each PEP's result. The Binding reaches `READY`
+only when both deployments succeed at the current revision.
 Retries may reapply already successful targets. Delete dispatches each target to
 its own Client and retains unresolved targets. This is not an atomic distributed
 transaction or proof of live enforcement. Supported file-only and credential-only
-sources retain their behavior; Sandbox request authorization is unchanged. No SQL
-schema migration is needed. Before rolling back to a runtime without mixed deployment support, delete
+sources retain their behavior; Sandbox request authorization is unchanged. Mixed
+Bindings use the existing SQL tables. The policy database upgrade and backup
+requirements are documented in the [Policy CLI guide](../../../../docs/user-guide/en/agent-sec-core/policy-cli.md).
+Before rolling back to a runtime without mixed deployment support, delete
 mixed Scopes and confirm cleanup, remove their mixed Policy records, then restore
 the intended older policies and assignments.
 
@@ -845,7 +850,7 @@ fake is rejected even on an unmatched host/header/format. No fake means no injec
 
 Validation is pure. Both file annotations must contain normalized absolute paths
 on the daemon host; reject relative paths, `~`, environment expansion, NUL and
-`.`/`..` before I/O. Only after full admission and root authorization does management
+`.`/`..` before I/O. After credential metadata validation and root authorization, management
 safely read root-owned private regular single-link files and register pairs once.
 Store registration is atomic; PAP saves trusted non-secret rule-to-opaque-pair-ID
 associations, and Scope/Binding save those associations with source snapshots.

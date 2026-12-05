@@ -1,6 +1,6 @@
 //! FUSE file-mutation callbacks: `write`, `create`, `mknod`, `setattr`.
 
-use std::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::path::Path;
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -9,11 +9,11 @@ use tracing::{debug, warn};
 
 use super::super::SkillFs;
 use crate::attr::{file_attr_from_metadata, file_attr_from_stat};
-use crate::handles::open_options_from_flags;
+use crate::handles::backing_file_flags;
 use crate::path::{PathType, hermes_nested_sync_eligible, is_skill_discover_path};
 use crate::security::{MutationKind, SkillEventAction, SkillEventKind};
 use crate::sync::SyncEvent;
-use crate::sys::{errno, fchmodat_leaf, fchownat_leaf, fstatat_leaf, openat_leaf, utimensat_leaf};
+use crate::sys::{errno, fchmodat_leaf, fchownat_leaf, fstatat_leaf, utimensat_leaf};
 
 /// Convert a FUSE `TimeOrNow` into the `timespec` the kernel expects;
 /// `None` becomes `UTIME_OMIT`. Pre-epoch instants are normalized so
@@ -616,52 +616,14 @@ impl SkillFs {
             }
         }
 
-        // Build open options: reuse open_options_from_flags and add create semantics
-        let mut opts = open_options_from_flags(flags);
-        if (flags & libc::O_EXCL) != 0 {
-            opts.create_new(true);
-        } else {
-            opts.create(true);
+        let mut create_flags = backing_file_flags(flags) | libc::O_CREAT | (flags & libc::O_EXCL);
+        // An O_RDONLY create still needs a writable backing fd; the handle
+        // retains the caller's access mode for subsequent FUSE operations.
+        if create_flags & libc::O_ACCMODE == libc::O_RDONLY {
+            create_flags |= libc::O_RDWR;
         }
-        // Physical create requires write capability on the fd; however the handle's
-        // flags preserve the original access mode requested by the caller (O_RDONLY).
-        let access = flags & libc::O_ACCMODE;
-        if access == libc::O_RDONLY {
-            opts.write(true);
-        }
-        // POSIX: file permission bits of the new file shall be initialized
-        // from mode and then masked by the process file-mode creation mask.
-        // The FUSE protocol passes both the requested mode and the caller's
-        // umask, so we apply them here rather than letting the FUSE daemon's
-        // own umask (typically 0o022) shadow the caller's intent.
         let effective_mode = mode & !umask & 0o7777;
-        opts.mode(effective_mode);
-        let file_result = match opts.open(&physical) {
-            Ok(f) => Ok(f),
-            Err(e) if e.raw_os_error() == Some(libc::ENAMETOOLONG) => {
-                // Long-path fallback (see mkdir for the same pattern). We
-                // re-derive the open flags from the requested access so the
-                // *at syscall behaves identically to the OpenOptions path.
-                match self.open_parent_dir_for(&path_str) {
-                    Ok((parent_fd, leaf)) => {
-                        let mut creat_flags = flags;
-                        if (creat_flags & libc::O_EXCL) != 0 {
-                            // openat respects O_EXCL natively when O_CREAT is set
-                        }
-                        creat_flags |= libc::O_CREAT;
-                        // Mirror the OpenOptions tweak above: read-only opens
-                        // still need write capability to create the file.
-                        let access = creat_flags & libc::O_ACCMODE;
-                        if access == libc::O_RDONLY {
-                            creat_flags = (creat_flags & !libc::O_ACCMODE) | libc::O_RDWR;
-                        }
-                        openat_leaf(&parent_fd, &leaf, creat_flags, effective_mode)
-                    }
-                    Err(_) => Err(e),
-                }
-            }
-            Err(e) => Err(e),
-        };
+        let file_result = self.open_backing_file(&physical, create_flags, effective_mode);
 
         match file_result {
             Ok(file) => {
@@ -1448,19 +1410,8 @@ impl SkillFs {
                     .flatten()
                     .unwrap_or_else(|| Err(std::io::Error::from_raw_os_error(libc::EBADF)))
             } else {
-                match std::fs::OpenOptions::new().write(true).open(&physical) {
-                    Ok(f) => Ok(f),
-                    Err(e) if e.raw_os_error() == Some(libc::ENAMETOOLONG) => {
-                        match self.open_parent_dir_for(&path) {
-                            Ok((parent_fd, leaf)) => {
-                                openat_leaf(&parent_fd, &leaf, libc::O_WRONLY, 0)
-                            }
-                            Err(_) => Err(e),
-                        }
-                    }
-                    Err(e) => Err(e),
-                }
-                .and_then(|file| file.set_len(new_size))
+                self.open_backing_file(&physical, libc::O_WRONLY, 0)
+                    .and_then(|file| file.set_len(new_size))
             };
             match result {
                 Ok(()) => {

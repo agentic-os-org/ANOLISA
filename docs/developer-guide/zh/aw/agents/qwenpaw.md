@@ -147,3 +147,48 @@ QwenPaw 的 [wheel 构建脚本](https://github.com/kongche-jbw/QwenPaw/blob/099
 
 `aw update` 更新 AW 策略，继续按回复空闲边界生效。AW 的 `tool.before`
 阻断保护经过其 Hook 的后续调用；原生驱动的并发控制由上述 QwenPaw 修复提供。
+
+## 在宿主中审批单次工具调用
+
+自行构造 QwenPaw 2.2.2.post1 Agent 的应用，在内置 AgentScope 2.0.10 下可使用
+Python 适配包的 `QwenPawApprovalPlugin`。生成部署描述符时选择
+`qwenpaw-tool-approvals`。对需要原生审批的 MCP Driver 工具启用
+`permission.request`，对需要策略审批的工具配置带 `ask` 效果的
+`tool.before` Provider 步骤。事件的 `approval_timeout_ms` 指定等待用户答复的期限。
+为每条审批路由选择互不重叠的工具。例如，Driver 权限事件选择
+`native:qwenpaw:fixture__record`，Toolkit 审批步骤选择 `native:qwenpaw:record`。省略选择器会匹配
+所有工具。生成描述符、向 Service 注册或更新策略时，若两个审批入口的事件和步骤
+筛选后仍能命中同一工具，系统会拒绝该配置。
+
+```python
+from aw_sdk_qwenpaw import QwenPawApprovalPlugin
+
+plugin = QwenPawApprovalPlugin.from_config(
+    config_file, descriptor_file=descriptor_file,
+    on_approval_requested=present, tool_cwd=effective_tool_directory,
+)
+plugin.register(api)
+```
+
+在创建 Agent 前，每个 App 注册一次插件。宿主的
+`effective_tool_directory(tool, arguments)` 从具体工具的执行配置读取实际绝对目录。
+与目录无关的工具返回 `None`，无法确定目录时抛出异常。宿主的
+`present(request, cancel_event)` 按 `sessionId` 将请求交给有权审批该会话的用户，
+展示 `toolCall.rawInputJson` 原文、调用 ID、工具名、目录和原因。回调返回
+`allow_once`、`reject_once` 或 `cancelled`，收到取消信号即撤回提示。
+
+主模型和配置的备用模型都使用内置 `OpenAIChatModel`。插件独占模型调用中间件，
+每次尝试推理时核对实际模型，并从模型响应记录工具参数原文，支持流式和非流式调用。
+
+前台工具由静态 Toolkit 注册。命中强制执行的 `ask` 步骤的普通工具实现 `ToolBase.call`，使用标准
+`ToolBase.__call__`，工具中间件链须为空。未选中的工具沿用原生调用链。
+原生确认暂停回复后，在同一会话中恢复该回复，插件会用原始模型参数核对尚未完成的 Toolkit 调用。
+注册的 MCP `DriverCapabilityTool` 沿用原生审批门禁，参与 AW 审批的 Driver 请求只能通过宿主回调批准。
+Console 列表和推送继续展示普通原生请求。原生拒绝、停止会话和超时均可取消受管请求。
+每个 App 安装一个 AW 派发方，原生 ToolCoordinator
+可以位于审批中间件外层。工具命中强制执行的 Toolkit `ask` 步骤或 Driver 实际发起原生审批时，
+插件将模型参数原文与最终调用、Toolkit 实际解析值核对，
+小数舍入、工具变化或目录无法核实都会阻止执行。Driver 创建待审记录时绑定会话、
+根会话、Agent、渠道和用户。仅涉及 shadow 或普通策略步骤的调用沿用 Service 筛选和原生工具派发。
+外部执行、状态注入、动态
+MCP 发现、技能加载器和权限检查后的输入改写不在该 Profile 的验收范围内。

@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 pub enum TranslationOutcome {
     /// The Adapter produced a target plan that passed its static translation checks.
     Translated(TargetBindingPlan),
+    /// A usable plan with source-level omissions for this target.
+    Partial(TargetBindingPlan, Vec<crate::binding::SkippedStatement>),
     /// The target deterministically cannot express the Binding safely.
     Rejected(TranslationRejection),
 }
@@ -83,26 +85,67 @@ pub enum FailureKind {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Failure {
     pub kind: FailureKind,
+    #[serde(deserialize_with = "deserialize_failure_code")]
     pub code: String,
 }
 
 impl Failure {
+    /// The pinned file policy has been replaced; only withdrawal is allowed.
+    pub const FILE_REVISION_SUPERSEDED: &str = "FILE_REVISION_SUPERSEDED";
+
+    /// The queue declined the notification before a backend attempt started.
+    #[must_use]
+    pub fn is_queue_rejection(&self) -> bool {
+        matches!(
+            self.code.as_str(),
+            "RECONCILE_QUEUE_FULL" | "RECONCILE_QUEUE_STOPPED"
+        )
+    }
+
+    /// Whether a new reconciliation budget can succeed without changing the Policy.
+    #[must_use]
+    pub fn is_recoverable(&self) -> bool {
+        let code = self.code.as_str();
+        self.kind == FailureKind::Retryable
+            || self.is_queue_rejection()
+            || matches!(
+                code,
+                "RECONCILE_RETRY_EXHAUSTED"
+                    // The same persisted target can succeed after the operator repairs the host.
+                    | "AGENTSIGHT_AUTHENTICATION_FAILED"
+                    | "AGENTSIGHT_ENDPOINT_MISMATCH"
+                    | "AGENTSIGHT_INVALID_BASE_URL"
+            )
+            // The kernel interface or local state directory can become writable again.
+            || (code.starts_with("LUA_LSM_") && code.ends_with("_PERMISSION_DENIED"))
+    }
+
     pub fn new(kind: FailureKind, code: &str) -> Self {
-        let safe = !code.is_empty()
-            && code.len() <= 96
-            && code
-                .bytes()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
         Self {
             kind,
-            code: if safe {
-                code
-            } else {
-                "RECONCILE_INTERNAL_ERROR"
-            }
-            .to_owned(),
+            code: failure_code(code).to_owned(),
         }
     }
+}
+
+fn failure_code(code: &str) -> &str {
+    if (1..=96).contains(&code.len())
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+    {
+        code
+    } else {
+        "RECONCILE_INTERNAL_ERROR"
+    }
+}
+
+// Stored failures can predate normalization at the producer.
+fn deserialize_failure_code<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    let code = String::deserialize(deserializer)?;
+    Ok(failure_code(&code).to_owned())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

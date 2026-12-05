@@ -27,10 +27,12 @@ pub struct OsAdapterStage {
     /// Ordered substitutions; applied by a single-pass, longest-match scan per
     /// read (see the `TransformStage::apply` impl).
     rules: Vec<rules::CompiledRule>,
+    rule_index: FirstByteIndex,
     /// Source literals matched-and-preserved during the scan (ineligible rules:
     /// never / identity / direction-disallowed), so a shorter eligible rule
     /// cannot rewrite inside a span an ineligible rule claims.
     protects: Vec<rules::CompiledProtection>,
+    protection_index: FirstByteIndex,
     /// Content-free digest of the rule artifact bytes, for diagnostics.
     digest: String,
     /// Number of rules parsed from the artifact (before direction filtering).
@@ -86,11 +88,16 @@ impl OsAdapterStage {
         target: OsTarget,
         path: &Path,
     ) -> Result<Self, OsAdapterError> {
-        let compiled = rules::compile(bytes, target, path)?;
+        let mut compiled = rules::compile(bytes, target, path)?;
+        let rule_index = FirstByteIndex::build(&mut compiled.rules, |rule| &rule.source);
+        let protection_index =
+            FirstByteIndex::build(&mut compiled.protects, |protection| &protection.source);
         Ok(Self {
             target,
             rules: compiled.rules,
+            rule_index,
             protects: compiled.protects,
+            protection_index,
             digest: digest_hex(bytes),
             total_rules: compiled.total_rules,
         })
@@ -157,7 +164,8 @@ impl TransformStage for OsAdapterStage {
             // `Some(to)` substitutes, `None` protects (emit the source as-is).
             let mut best_from: Option<&str> = None;
             let mut best_to: Option<&str> = None;
-            for rule in &self.rules {
+            let first_byte = input.as_bytes()[i];
+            for rule in self.rule_index.candidates(&self.rules, first_byte) {
                 if rule.match_mode.matches(input, i, &rule.source)
                     && best_from.is_none_or(|best| rule.source.len() > best.len())
                 {
@@ -165,7 +173,7 @@ impl TransformStage for OsAdapterStage {
                     best_to = Some(&rule.target);
                 }
             }
-            for protection in &self.protects {
+            for protection in self.protection_index.candidates(&self.protects, first_byte) {
                 if protection.match_mode.matches(input, i, &protection.source)
                     && best_from.is_none_or(|best| protection.source.len() > best.len())
                 {
@@ -196,6 +204,35 @@ impl TransformStage for OsAdapterStage {
     }
 }
 
+/// Contiguous candidate ranges for each possible first byte. A source can only
+/// match positions sharing that byte, including multi-byte UTF-8 sources.
+#[derive(Debug)]
+struct FirstByteIndex {
+    offsets: [usize; 257],
+}
+
+impl FirstByteIndex {
+    fn build<T>(patterns: &mut [T], source: impl Fn(&T) -> &str) -> Self {
+        // Rule compilation rejects empty sources. Stable sorting preserves the
+        // original tie order within each group; selection still uses the full
+        // source and match mode, not just the indexed byte.
+        patterns.sort_by_key(|pattern| source(pattern).as_bytes()[0]);
+        let mut offsets = [0; 257];
+        for pattern in patterns {
+            offsets[usize::from(source(pattern).as_bytes()[0]) + 1] += 1;
+        }
+        for byte in 1..offsets.len() {
+            offsets[byte] += offsets[byte - 1];
+        }
+        Self { offsets }
+    }
+
+    fn candidates<'a, T>(&self, patterns: &'a [T], first_byte: u8) -> &'a [T] {
+        let byte = usize::from(first_byte);
+        &patterns[self.offsets[byte]..self.offsets[byte + 1]]
+    }
+}
+
 /// Stable, content-free SHA-256 digest (hex) of the rule artifact bytes.
 ///
 /// Unlike the standard-library hasher, SHA-256 is algorithm-stable across Rust
@@ -212,6 +249,9 @@ fn digest_hex(bytes: &[u8]) -> String {
     }
     hex
 }
+
+#[cfg(test)]
+mod scanner_tests;
 
 #[cfg(test)]
 mod tests {

@@ -20,16 +20,10 @@ pub const POLICY_TEMPLATES_GET: &str = "policy.templates.get";
 pub const POLICY_TEMPLATES_LIST: &str = "policy.templates.list";
 /// Delete one exact current Policy revision.
 pub const POLICY_TEMPLATES_DELETE: &str = "policy.templates.delete";
-/// Create an immutable assignment with exact Policy snapshots.
-pub const POLICY_SCOPES_CREATE: &str = "policy.scopes.create";
-/// Retry failed work owned by one Scope.
-pub const POLICY_SCOPES_RETRY: &str = "policy.scopes.retry";
 /// Read an assignment and its lifecycle status.
 pub const POLICY_SCOPES_GET: &str = "policy.scopes.get";
 /// List current Scopes.
 pub const POLICY_SCOPES_LIST: &str = "policy.scopes.list";
-/// Stop discovery and request cleanup of all owned Bindings.
-pub const POLICY_SCOPES_DELETE: &str = "policy.scopes.delete";
 /// Read one current Binding spec and lifecycle status.
 pub const POLICY_BINDINGS_GET: &str = "policy.bindings.get";
 /// List current Bindings and lifecycle statuses.
@@ -135,17 +129,14 @@ pub enum ObservabilityQueryMethod {
 }
 
 /// Complete PAP method inventory for this protocol version.
-pub const PAP_METHODS: [&str; 12] = [
+pub const PAP_METHODS: [&str; 9] = [
     POLICY_TEMPLATES_CREATE,
     POLICY_TEMPLATES_UPDATE,
     POLICY_TEMPLATES_GET,
     POLICY_TEMPLATES_LIST,
     POLICY_TEMPLATES_DELETE,
-    POLICY_SCOPES_CREATE,
-    POLICY_SCOPES_RETRY,
     POLICY_SCOPES_GET,
     POLICY_SCOPES_LIST,
-    POLICY_SCOPES_DELETE,
     POLICY_BINDINGS_GET,
     POLICY_BINDINGS_LIST,
 ];
@@ -190,16 +181,10 @@ pub enum PolicyMethod {
 /// One Scope operation resolved from its exact wire method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScopeMethod {
-    /// Create.
-    Create,
-    /// Retry failed owned work.
-    Retry,
     /// Get.
     Get,
     /// List.
     List,
-    /// Delete.
-    Delete,
 }
 
 /// One Binding operation resolved from its exact wire method.
@@ -361,11 +346,8 @@ pub fn resolve(method: &str) -> Option<MethodId> {
         POLICY_TEMPLATES_GET => Some(MethodId::Pap(PapMethod::Policy(PolicyMethod::Get))),
         POLICY_TEMPLATES_LIST => Some(MethodId::Pap(PapMethod::Policy(PolicyMethod::List))),
         POLICY_TEMPLATES_DELETE => Some(MethodId::Pap(PapMethod::Policy(PolicyMethod::Delete))),
-        POLICY_SCOPES_CREATE => Some(MethodId::Pap(PapMethod::Scope(ScopeMethod::Create))),
-        POLICY_SCOPES_RETRY => Some(MethodId::Pap(PapMethod::Scope(ScopeMethod::Retry))),
         POLICY_SCOPES_GET => Some(MethodId::Pap(PapMethod::Scope(ScopeMethod::Get))),
         POLICY_SCOPES_LIST => Some(MethodId::Pap(PapMethod::Scope(ScopeMethod::List))),
-        POLICY_SCOPES_DELETE => Some(MethodId::Pap(PapMethod::Scope(ScopeMethod::Delete))),
         POLICY_BINDINGS_GET => Some(MethodId::Pap(PapMethod::Binding(BindingMethod::Get))),
         POLICY_BINDINGS_LIST => Some(MethodId::Pap(PapMethod::Binding(BindingMethod::List))),
         OBS_SESSIONS_LIST => Some(MethodId::ObservabilityQuery(
