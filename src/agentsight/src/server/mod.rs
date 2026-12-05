@@ -167,6 +167,46 @@ impl AppState {
             }
         }
     }
+
+    /// Return a memoized read-write handle to `trajectories.db`, opening
+    /// (creating or migrating if needed) only when no writable handle is
+    /// already cached.
+    ///
+    /// [`Self::trajectory_store`] stays read-only and non-creating for browse
+    /// paths so Dashboard traffic never creates or mutates `trajectories.db`.
+    /// Callers that persist optimization trajectories (`opt:<session>`) must
+    /// use this accessor instead of writing through a read-only handle.
+    pub fn writable_trajectory_store(&self) -> Option<Arc<TrajectoryStore>> {
+        if let Some(store) = self
+            .trajectory_store
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|store| !store.is_read_only())
+        {
+            return Some(Arc::clone(store));
+        }
+
+        let db_path = storage_data_dir(&self.storage_path).join(TRAJECTORY_DB_NAME);
+        match TrajectoryStore::new_with_path(&db_path) {
+            Ok(store) => {
+                let arc = Arc::new(store);
+                let mut guard = self
+                    .trajectory_store
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(existing) = guard.as_ref().filter(|store| !store.is_read_only()) {
+                    return Some(Arc::clone(existing));
+                }
+                *guard = Some(Arc::clone(&arc));
+                Some(arc)
+            }
+            Err(e) => {
+                log::warn!("Failed to open writable trajectory store at {db_path:?}: {e}");
+                None
+            }
+        }
+    }
 }
 
 // ─── Static file handler ─────────────────────────────────────────────────────
@@ -832,7 +872,10 @@ fn server_database_specs(storage_path: &Path) -> Vec<DatabaseSpec> {
         DatabaseSpec::new(
             DatabaseId::Trajectories,
             base.join(TRAJECTORY_DB_NAME),
-            DatabaseAccess::ReadOnly,
+            // `serve` reads collected trajectories and also persists
+            // optimization LLM trajectories (`opt:<session>`), while `trace`
+            // remains the owner of scheduled trajectory maintenance.
+            DatabaseAccess::ReadWrite,
             DatabaseCoverage::Partial,
         ),
         DatabaseSpec::new(
@@ -1162,24 +1205,31 @@ pub async fn run_server(
         checker = checker.with_genai_store(Arc::clone(gstore));
     }
 
-    // Initialize read-only trajectory store (collector writes it in `trace` mode;
-    // serve only consumes). Path follows `--db` through storage_data_dir so
-    // reader and writer always resolve the same file. A missing DB simply
-    // yields an empty table → empty API results (graceful degradation).
-    // Only open when the file already exists to avoid creating an empty DB as a
-    // persistent side-effect in serve mode when collection was never enabled.
-    let trajectory_store: Option<Arc<TrajectoryStore>> = match database_manager.open_read_only(
+    // Initialize trajectory store only when the file already exists using
+    // `open_read_write_existing` (no TOCTOU create-on-rotation risk, and no
+    // empty-DB side-effect in serve mode before collection or optimization runs).
+    // Falls back to read-only if an existing file is not writable.
+    let trajectory_db_path = storage_data_dir(&storage_path).join(TRAJECTORY_DB_NAME);
+    let trajectory_store: Option<Arc<TrajectoryStore>> = match database_manager.open_read_write(
         DatabaseId::Trajectories,
-        TrajectoryStore::open_read_only_existing,
+        TrajectoryStore::open_read_write_existing,
     ) {
         Ok(store) => {
             log::info!("Trajectory store initialized");
             Some(Arc::new(store))
         }
-        Err(error) => {
-            log::debug!("Trajectory store unavailable; endpoints degrade to empty: {error}");
-            None
-        }
+        Err(error) => match TrajectoryStore::open_read_only_existing(&trajectory_db_path) {
+            Ok(store) => {
+                log::warn!(
+                    "Trajectory store opened read-only after read-write open failed: {error}"
+                );
+                Some(Arc::new(store))
+            }
+            Err(ro_error) => {
+                log::debug!("Trajectory store unavailable; endpoints degrade to empty: {ro_error}");
+                None
+            }
+        },
     };
 
     let optimization_store = match database_manager.open_read_write(
@@ -1489,6 +1539,76 @@ mod tests {
         }
 
         assert!(state.trajectory_store().is_none());
+    }
+
+    #[test]
+    fn writable_trajectory_store_upgrades_lazy_read_only_handle_and_creates_when_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join(super::TRAJECTORY_DB_NAME);
+
+        // 1) Starting without trajectories.db: browse stays non-creating, while
+        // writable_trajectory_store creates and memoizes the store.
+        let state = test_app_state_at(dir.path().join("genai.db"));
+        assert!(state.trajectory_store().is_none());
+        assert!(!db_path.exists());
+
+        let writable = state
+            .writable_trajectory_store()
+            .expect("writable open should create trajectories.db");
+        assert!(db_path.exists());
+        assert!(state.trajectory_store().is_some());
+        drop(writable);
+
+        // 2) Starting with an existing DB opened lazily read-only first:
+        // writable_trajectory_store upgrades the handle so writes succeed.
+        let state = test_app_state_at(dir.path().join("genai.db"));
+        let ro = state
+            .trajectory_store()
+            .expect("lazy read-only open should succeed on existing trajectories.db");
+        let rec = agentsight_trajectory_collector::TrajectoryRecord {
+            session_id: "opt:probe".to_string(),
+            schema_version: "ATIF-v1.7".to_string(),
+            agent_name: "agentsight-opt".to_string(),
+            model_name: None,
+            num_steps: 0,
+            total_prompt_tokens: None,
+            total_completion_tokens: None,
+            start_time: None,
+            end_time: None,
+            first_user_message: None,
+            last_user_message: None,
+            atif_json: "{}".to_string(),
+            project: "probe".to_string(),
+            source: "agentsight-opt".to_string(),
+            is_subagent: false,
+            file_path: String::new(),
+            file_size: 0,
+            file_mtime_ns: 0,
+        };
+        assert!(
+            ro.upsert_trajectory(&rec).is_err(),
+            "lazy trajectory_store() stays read-only"
+        );
+        let rw = state
+            .writable_trajectory_store()
+            .expect("writable open should succeed on existing DB");
+        let rw_cached = state
+            .writable_trajectory_store()
+            .expect("subsequent writable_trajectory_store should reuse cached handle");
+        assert!(
+            Arc::ptr_eq(&rw, &rw_cached),
+            "writable_trajectory_store must memoize the upgraded handle instead of reopening"
+        );
+        rw.upsert_trajectory(&rec)
+            .expect("writable handle must persist trajectory rows");
+        assert!(
+            state
+                .trajectory_store()
+                .unwrap()
+                .get("opt:probe")
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[actix_web::test]
@@ -1920,13 +2040,21 @@ mod tests {
     }
 
     pub(super) fn test_app_state(timeout_ms: u64) -> web::Data<AppState> {
+        test_app_state_with_path(PathBuf::from(":memory:"), timeout_ms)
+    }
+
+    fn test_app_state_at(storage_path: PathBuf) -> web::Data<AppState> {
+        test_app_state_with_path(storage_path, 0)
+    }
+
+    fn test_app_state_with_path(storage_path: PathBuf, timeout_ms: u64) -> web::Data<AppState> {
         let auth_config = ServerAuthConfig { enabled: false };
         let auth = Arc::new(DashboardAuth::init(
             &auth_config,
             std::path::Path::new("/tmp"),
         ));
         web::Data::new(AppState {
-            storage_path: PathBuf::from(":memory:"),
+            storage_path,
             genai_store: None,
             start_time: Instant::now(),
             health_store: Arc::new(RwLock::new(HealthStore::new())),

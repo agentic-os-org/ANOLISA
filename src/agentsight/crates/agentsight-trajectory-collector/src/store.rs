@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agentsight_sqlite_lifecycle::{
     checkpoint_truncate, enforce_size_policy, measure_database, open_connection,
@@ -14,7 +14,7 @@ use agentsight_sqlite_lifecycle::{
     MaintenanceStatus, SizeBasis, SizePolicy,
 };
 use anyhow::{anyhow, Context, Result};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::Serialize;
 
 use agentsight_atif::{AtifTrajectory, Step, StepCategory};
@@ -215,6 +215,7 @@ pub struct TrajectoryStore {
     // Fixed SQL projections, resolved once because read-only opens cannot migrate.
     first_message_sql: &'static str,
     last_message_sql: &'static str,
+    read_only: bool,
 }
 
 /// SQL predicate selecting the direct subagent children of `?1`, the literal
@@ -235,6 +236,10 @@ const DIRECT_SUBAGENT_CHILDREN: &str = "is_subagent = 1 \
 const ATIF_PARENT_SESSION_ID: &str = "CASE WHEN is_subagent = 1 AND json_valid(atif_json) \
      THEN json_extract(atif_json, '$.extra.parent_session_id') END";
 
+/// SQLite busy timeout for read-write trajectory store handles shared across
+/// `trace` collection and `serve` optimization persistence.
+const WRITABLE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
 impl TrajectoryStore {
     /// Opens (creating if needed) the database at `path` and ensures the schema.
     ///
@@ -242,52 +247,109 @@ impl TrajectoryStore {
     /// Returns an error if the database cannot be opened or the schema
     /// cannot be created.
     pub fn new_with_path(path: &Path) -> Result<Self> {
-        let conn = open_connection(path, ConnectionOptions::default())
-            .with_context(|| format!("open trajectories db {}", path.display()))?;
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS collected_trajectories (
-                session_id TEXT PRIMARY KEY,
-                schema_version TEXT NOT NULL,
-                agent_name TEXT NOT NULL,
-                model_name TEXT,
-                num_steps INTEGER NOT NULL,
-                total_prompt_tokens INTEGER,
-                total_completion_tokens INTEGER,
-                start_time TEXT,
-                end_time TEXT,
-                atif_json TEXT NOT NULL,
-                project TEXT NOT NULL,
-                source TEXT NOT NULL,
-                is_subagent INTEGER NOT NULL,
-                file_path TEXT NOT NULL,
-                file_size INTEGER NOT NULL,
-                file_mtime_ns INTEGER NOT NULL,
-                collected_at_ns INTEGER NOT NULL,
-                first_user_message TEXT,
-                last_user_message TEXT
-            )",
+        let conn = open_connection(
+            path,
+            ConnectionOptions {
+                busy_timeout: WRITABLE_BUSY_TIMEOUT,
+                ..ConnectionOptions::default()
+            },
+        )
+        .with_context(|| format!("open trajectories db {}", path.display()))?;
+        Self::init_writable(path, conn)
+    }
+
+    /// Opens an existing trajectory database in read-write mode without
+    /// creating a new file when the database is absent or rotated away.
+    ///
+    /// # Errors
+    /// Returns an error if the database does not exist, cannot be opened
+    /// read-write, or schema migration fails.
+    pub fn open_read_write_existing(path: &Path) -> Result<Self> {
+        let conn = open_connection(
+            path,
+            ConnectionOptions {
+                mode: ConnectionMode::ReadWriteExisting,
+                busy_timeout: WRITABLE_BUSY_TIMEOUT,
+                ..ConnectionOptions::default()
+            },
+        )
+        .with_context(|| format!("open existing trajectories db {}", path.display()))?;
+        Self::init_writable(path, conn)
+    }
+
+    /// Whether this handle was opened read-only and cannot accept writes.
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    fn init_writable(path: &Path, mut conn: Connection) -> Result<Self> {
+        // SQLite may silently downgrade a read-write open to a read-only
+        // connection when the file lacks write permissions (e.g. mode 0444).
+        // Reject that fallback explicitly so callers never memoize a read-only
+        // handle as writable.
+        if conn.is_readonly(rusqlite::DatabaseName::Main)? {
+            return Err(anyhow!(
+                "trajectories db {} opened read-only",
+                path.display()
+            ));
+        }
+        // Avoid taking an unnecessary SQLite writer lock when an existing
+        // database already has the core tables.
+        let core_tables: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE type = 'table' AND name IN ('collected_trajectories', 'skipped_files')",
             [],
+            |row| row.get(0),
         )?;
-        // Lightweight per-path scan bookkeeping so unchanged files are not
-        // re-read every scan round: it records files that failed conversion
-        // (corrupted JSONL, empty events, ...) and, via
-        // [`TrajectoryStore::upsert_trajectory`], successfully ingested
-        // paths whose session row no longer points at them.
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS skipped_files (
-                file_path TEXT PRIMARY KEY,
-                file_size INTEGER NOT NULL,
-                file_mtime_ns INTEGER NOT NULL
-            )",
-            [],
-        )?;
-        migrate_schema(&conn)?;
-        source_state::initialize(&conn)?;
+        if core_tables < 2 {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "CREATE TABLE IF NOT EXISTS collected_trajectories (
+                    session_id TEXT PRIMARY KEY,
+                    schema_version TEXT NOT NULL,
+                    agent_name TEXT NOT NULL,
+                    model_name TEXT,
+                    num_steps INTEGER NOT NULL,
+                    total_prompt_tokens INTEGER,
+                    total_completion_tokens INTEGER,
+                    start_time TEXT,
+                    end_time TEXT,
+                    atif_json TEXT NOT NULL,
+                    project TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    is_subagent INTEGER NOT NULL,
+                    file_path TEXT NOT NULL,
+                    file_size INTEGER NOT NULL,
+                    file_mtime_ns INTEGER NOT NULL,
+                    collected_at_ns INTEGER NOT NULL,
+                    first_user_message TEXT,
+                    last_user_message TEXT
+                )",
+                [],
+            )?;
+            // Lightweight per-path scan bookkeeping so unchanged files are not
+            // re-read every scan round: it records files that failed conversion
+            // (corrupted JSONL, empty events, ...) and, via
+            // [`TrajectoryStore::upsert_trajectory`], successfully ingested
+            // paths whose session row no longer points at them.
+            tx.execute(
+                "CREATE TABLE IF NOT EXISTS skipped_files (
+                    file_path TEXT PRIMARY KEY,
+                    file_size INTEGER NOT NULL,
+                    file_mtime_ns INTEGER NOT NULL
+                )",
+                [],
+            )?;
+            tx.commit()?;
+        }
+        migrate_schema(&mut conn)?;
+        source_state::initialize(&mut conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
             db_path: path.to_path_buf(),
             first_message_sql: "first_user_message",
             last_message_sql: "last_user_message",
+            read_only: false,
         })
     }
 
@@ -322,6 +384,7 @@ impl TrajectoryStore {
             db_path: path.to_path_buf(),
             first_message_sql,
             last_message_sql,
+            read_only: true,
         })
     }
 
@@ -386,64 +449,47 @@ impl TrajectoryStore {
         let now_ns = now_ns();
         let mut conn = self.lock_conn()?;
         let transaction = conn.transaction()?;
-        transaction.execute(
-            "INSERT INTO collected_trajectories (
-                session_id, schema_version, agent_name, model_name, num_steps,
-                total_prompt_tokens, total_completion_tokens, start_time, end_time,
-                atif_json, project, source, is_subagent, file_path, file_size,
-                file_mtime_ns, collected_at_ns, first_user_message, last_user_message
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
-             ON CONFLICT(session_id) DO UPDATE SET
-                schema_version = ?2, agent_name = ?3, model_name = ?4, num_steps = ?5,
-                total_prompt_tokens = ?6, total_completion_tokens = ?7,
-                start_time = ?8, end_time = ?9, atif_json = ?10, project = ?11,
-                source = ?12, is_subagent = ?13, file_path = ?14, file_size = ?15,
-                file_mtime_ns = ?16, collected_at_ns = ?17,
-                first_user_message = ?18, last_user_message = ?19",
-            params![
-                record.session_id,
-                record.schema_version,
-                record.agent_name,
-                record.model_name,
-                record.num_steps,
-                record.total_prompt_tokens,
-                record.total_completion_tokens,
-                record.start_time,
-                record.end_time,
-                record.atif_json,
-                record.project,
-                record.source,
-                record.is_subagent as i64,
-                record.file_path,
-                record.file_size,
-                record.file_mtime_ns,
-                now_ns,
-                record.first_user_message,
-                record.last_user_message,
-            ],
-        )?;
-        // Keep per-path scan bookkeeping for the ingested path. The
-        // trajectory row is keyed by session_id and stores a single
-        // file_path, so the same session discovered under two roots (e.g.
-        // a Codex rollout under `.codex/sessions` and
-        // `.codex/archived_sessions`) rewrites file_path on each upsert;
-        // without path-keyed bookkeeping the path not currently stored on
-        // the row would miss the incremental check and be fully re-read and
-        // re-upserted (collected_at_ns churn) on every scan round. Maintenance
-        // purges the bookkeeping row again once the trajectory row itself
-        // carries the same path and file version (it serves the check directly).
-        if record.source == "hermes" {
-            source_state::record(&transaction, record)?;
-        } else {
-            transaction.execute(
-                "INSERT INTO skipped_files (file_path, file_size, file_mtime_ns)
-                 VALUES (?1, ?2, ?3)
-                 ON CONFLICT(file_path) DO UPDATE SET file_size = ?2, file_mtime_ns = ?3",
-                params![record.file_path, record.file_size, record.file_mtime_ns],
-            )?;
-        }
+        upsert_trajectory_tx(&transaction, record, now_ns)?;
         transaction.commit()?;
         Ok(())
+    }
+
+    /// Atomically persists a child subagent row, reads and updates its parent
+    /// root row, and prunes superseded subagent rows inside a single
+    /// `BEGIN IMMEDIATE` write transaction so concurrent server processes cannot
+    /// lose each other's dimensions via read-modify-write races.
+    ///
+    /// # Errors
+    /// Returns an error on SQL failure, poisoned mutex, or builder error.
+    pub fn upsert_child_and_update_root<F>(
+        &self,
+        child: &TrajectoryRecord,
+        root_id: &str,
+        build_root: F,
+    ) -> Result<usize>
+    where
+        F: FnOnce(Option<&str>) -> Result<(TrajectoryRecord, Vec<String>)>,
+    {
+        let now_ns = now_ns();
+        let mut conn = self.lock_conn()?;
+        let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing_root: Option<String> = transaction
+            .query_row(
+                "SELECT atif_json FROM collected_trajectories WHERE session_id = ?1",
+                params![root_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let (root_record, keep) = build_root(existing_root.as_deref())?;
+        upsert_trajectory_tx(&transaction, child, now_ns)?;
+        upsert_trajectory_tx(&transaction, &root_record, now_ns)?;
+        let pruned = if keep.is_empty() {
+            0
+        } else {
+            retain_subagents_tx(&transaction, root_id, &keep)?
+        };
+        transaction.commit()?;
+        Ok(pruned)
     }
 
     /// Fetches a stored trajectory row by session id (test/inspection helper).
@@ -795,27 +841,7 @@ impl TrajectoryStore {
     /// Returns an error on SQL failure or poisoned mutex.
     pub fn retain_subagents(&self, parent_session_id: &str, keep: &[String]) -> Result<usize> {
         let conn = self.lock_conn()?;
-        let prefix = format!("{parent_session_id}:subagent:");
-        let mut stmt = conn.prepare(&format!(
-            "SELECT session_id FROM collected_trajectories WHERE {DIRECT_SUBAGENT_CHILDREN}"
-        ))?;
-        let existing: Vec<String> = stmt
-            .query_map(params![prefix], |row| row.get(0))?
-            .collect::<rusqlite::Result<Vec<String>>>()?;
-        drop(stmt);
-
-        let mut removed = 0;
-        for session_id in existing {
-            if keep.contains(&session_id) {
-                continue;
-            }
-            conn.execute(
-                "DELETE FROM collected_trajectories WHERE session_id = ?1",
-                params![session_id],
-            )?;
-            removed += 1;
-        }
-        Ok(removed)
+        retain_subagents_tx(&conn, parent_session_id, keep)
     }
 
     /// Returns distinct project / source / agent_name values for UI filters.
@@ -1315,27 +1341,118 @@ pub fn has_user_authored_text(text: &str) -> bool {
     !strip_system_context(text).is_empty()
 }
 
+fn upsert_trajectory_tx(conn: &Connection, record: &TrajectoryRecord, now_ns: i64) -> Result<()> {
+    conn.execute(
+        "INSERT INTO collected_trajectories (
+            session_id, schema_version, agent_name, model_name, num_steps,
+            total_prompt_tokens, total_completion_tokens, start_time, end_time,
+            atif_json, project, source, is_subagent, file_path, file_size,
+            file_mtime_ns, collected_at_ns, first_user_message, last_user_message
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+         ON CONFLICT(session_id) DO UPDATE SET
+            schema_version = ?2, agent_name = ?3, model_name = ?4, num_steps = ?5,
+            total_prompt_tokens = ?6, total_completion_tokens = ?7,
+            start_time = ?8, end_time = ?9, atif_json = ?10, project = ?11,
+            source = ?12, is_subagent = ?13, file_path = ?14, file_size = ?15,
+            file_mtime_ns = ?16, collected_at_ns = ?17,
+            first_user_message = ?18, last_user_message = ?19",
+        params![
+            record.session_id,
+            record.schema_version,
+            record.agent_name,
+            record.model_name,
+            record.num_steps,
+            record.total_prompt_tokens,
+            record.total_completion_tokens,
+            record.start_time,
+            record.end_time,
+            record.atif_json,
+            record.project,
+            record.source,
+            record.is_subagent as i64,
+            record.file_path,
+            record.file_size,
+            record.file_mtime_ns,
+            now_ns,
+            record.first_user_message,
+            record.last_user_message,
+        ],
+    )?;
+    // Keep per-path scan bookkeeping for the ingested path.
+    if record.source == "hermes" {
+        source_state::record(conn, record)?;
+    } else {
+        conn.execute(
+            "INSERT INTO skipped_files (file_path, file_size, file_mtime_ns)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(file_path) DO UPDATE SET file_size = ?2, file_mtime_ns = ?3",
+            params![record.file_path, record.file_size, record.file_mtime_ns],
+        )?;
+    }
+    Ok(())
+}
+
+fn retain_subagents_tx(
+    conn: &Connection,
+    parent_session_id: &str,
+    keep: &[String],
+) -> Result<usize> {
+    let prefix = format!("{parent_session_id}:subagent:");
+    let mut stmt = conn.prepare(&format!(
+        "SELECT session_id FROM collected_trajectories WHERE {DIRECT_SUBAGENT_CHILDREN}"
+    ))?;
+    let existing: Vec<String> = stmt
+        .query_map(params![prefix], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    drop(stmt);
+
+    let mut removed = 0;
+    for session_id in existing {
+        if keep.contains(&session_id) {
+            continue;
+        }
+        conn.execute(
+            "DELETE FROM collected_trajectories WHERE session_id = ?1",
+            params![session_id],
+        )?;
+        removed += 1;
+    }
+    Ok(removed)
+}
+
 /// One-shot schema migration for databases created before the user-message
 /// preview columns existed: adds the columns (no-op on fresh databases where
 /// `CREATE TABLE` already includes them) and (re)computes them from the
 /// stored ATIF JSON. v1→v2 recomputes every row because v2 added
 /// system-context stripping to the extractor.
-fn migrate_schema(conn: &Connection) -> Result<()> {
+///
+/// Fast-paths without taking a writer lock once `user_version` is current.
+/// When migration is needed, runs the version re-check, `ALTER TABLE`, preview
+/// backfill, and `PRAGMA user_version` update inside a single `BEGIN IMMEDIATE`
+/// transaction so a concurrent process cannot interleave a newer upsert and
+/// have its previews overwritten by a stale snapshot.
+fn migrate_schema(conn: &mut Connection) -> Result<()> {
     let version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if version >= SCHEMA_USER_VERSION {
         return Ok(());
     }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let locked_version: i32 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if locked_version >= SCHEMA_USER_VERSION {
+        return Ok(());
+    }
     for col in ["first_user_message", "last_user_message"] {
         let sql = format!("ALTER TABLE collected_trajectories ADD COLUMN {col} TEXT");
-        if let Err(e) = conn.execute(&sql, []) {
+        if let Err(e) = tx.execute(&sql, []) {
             // Fresh databases already have the column via CREATE TABLE.
             if !e.to_string().contains("duplicate column name") {
                 return Err(e.into());
             }
         }
     }
-    backfill_message_previews(conn)?;
-    conn.pragma_update(None, "user_version", SCHEMA_USER_VERSION)?;
+    backfill_message_previews(&tx)?;
+    tx.pragma_update(None, "user_version", SCHEMA_USER_VERSION)?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -2565,5 +2682,172 @@ mod tests {
         assert!(out.hits.is_empty());
         assert_eq!(out.scanned_trajectories, 0);
         assert!(!out.truncated);
+    }
+
+    #[test]
+    fn open_read_write_existing_does_not_create_missing_db() {
+        let path = tmp_db("rw-existing-missing");
+        assert!(!path.exists());
+        assert!(TrajectoryStore::open_read_write_existing(&path).is_err());
+        assert!(
+            !path.exists(),
+            "open_read_write_existing must never create a database file when missing"
+        );
+
+        let created = TrajectoryStore::new_with_path(&path).unwrap();
+        drop(created);
+        let reopened = TrajectoryStore::open_read_write_existing(&path)
+            .expect("existing DB should open read-write");
+        let mut rec = sample_record();
+        rec.session_id = "s-rw".to_string();
+        reopened
+            .upsert_trajectory(&rec)
+            .expect("read-write existing handle must allow writes");
+        assert!(reopened.get("s-rw").unwrap().is_some());
+        assert!(!reopened.is_read_only());
+        assert!(TrajectoryStore::open_read_only_existing(&path)
+            .unwrap()
+            .is_read_only());
+    }
+
+    #[test]
+    fn open_initialized_writable_store_takes_no_writer_lock() {
+        let path = tmp_db("rw-no-writer-lock");
+        let created = TrajectoryStore::new_with_path(&path).unwrap();
+        drop(created);
+
+        // Hold an active SQLite write transaction on an independent connection.
+        // Opening an already-initialized store must not contend on DDL or
+        // backfill writes, so both open paths succeed immediately.
+        let mut locker = rusqlite::Connection::open(&path).unwrap();
+        let tx = locker
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+
+        let existing = TrajectoryStore::open_read_write_existing(&path)
+            .expect("opening an initialized DB must not require a writer lock");
+        let created_or_opened = TrajectoryStore::new_with_path(&path)
+            .expect("new_with_path on an initialized DB must not require a writer lock");
+        assert!(!existing.is_read_only());
+        assert!(!created_or_opened.is_read_only());
+        tx.commit().unwrap();
+    }
+
+    #[test]
+    fn concurrent_v1_migration_does_not_overwrite_newer_previews() {
+        let path = tmp_db("concurrent-v1-migration");
+        let created = TrajectoryStore::new_with_path(&path).unwrap();
+        let mut old_rec = sample_record();
+        old_rec.session_id = "s-race".to_string();
+        old_rec.atif_json = r#"{"schema_version":"ATIF-v1.7","agent":{"name":"t"},"steps":[{"step_id":1,"source":"user","message":"old prompt"}]}"#.to_string();
+        old_rec.first_user_message = Some("old prompt".to_string());
+        old_rec.last_user_message = Some("old prompt".to_string());
+        created.upsert_trajectory(&old_rec).unwrap();
+        drop(created);
+
+        // Downgrade user_version to 1 to simulate a legacy DB awaiting migration.
+        let mut writer = rusqlite::Connection::open(&path).unwrap();
+        writer.pragma_update(None, "user_version", 1).unwrap();
+
+        // Hold BEGIN IMMEDIATE while migrating and upserting a newer trajectory.
+        let tx = writer
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        let path_clone = path.clone();
+        let handle = std::thread::spawn(move || {
+            TrajectoryStore::open_read_write_existing(&path_clone).unwrap()
+        });
+        // Give the background opener time to observe user_version=1 and wait on
+        // the IMMEDIATE lock.
+        std::thread::sleep(std::time::Duration::from_millis(80));
+
+        let fresh_atif = r#"{"schema_version":"ATIF-v1.7","agent":{"name":"t"},"steps":[{"step_id":1,"source":"user","message":"fresh prompt"}]}"#;
+        tx.execute(
+            "UPDATE collected_trajectories
+             SET atif_json = ?2, first_user_message = ?3, last_user_message = ?3
+             WHERE session_id = ?1",
+            params!["s-race", fresh_atif, "fresh prompt"],
+        )
+        .unwrap();
+        tx.pragma_update(None, "user_version", SCHEMA_USER_VERSION)
+            .unwrap();
+        tx.commit().unwrap();
+
+        let store = handle.join().unwrap();
+        let row = store.get("s-race").unwrap().unwrap();
+        assert_eq!(row.atif_json, fresh_atif);
+        assert_eq!(row.first_user_message.as_deref(), Some("fresh prompt"));
+        assert_eq!(row.last_user_message.as_deref(), Some("fresh prompt"));
+    }
+
+    #[test]
+    fn open_read_write_existing_repairs_missing_source_state_age_index() {
+        let path = tmp_db("repair-source-state-idx");
+        let created = TrajectoryStore::new_with_path(&path).unwrap();
+        drop(created);
+
+        let raw = rusqlite::Connection::open(&path).unwrap();
+        raw.execute("DROP INDEX idx_source_session_state_age", [])
+            .unwrap();
+        drop(raw);
+
+        let reopened = TrajectoryStore::open_read_write_existing(&path).unwrap();
+        let conn = reopened.lock_conn().unwrap();
+        let index_exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM sqlite_master
+                     WHERE type = 'index' AND name = 'idx_source_session_state_age'
+                 )",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            index_exists,
+            "missing idx_source_session_state_age must be recreated on writable open"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_read_write_existing_rejects_readonly_file_and_recovers_after_chmod() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = tmp_db("readonly-wal-chmod");
+        let created = TrajectoryStore::new_with_path(&path).unwrap();
+        drop(created);
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let rw_err = TrajectoryStore::open_read_write_existing(&path);
+        // Running as root bypasses 0444 checks, so guard the assertion when the
+        // OS itself allows writing a 0444 file.
+        if let Err(err) = rw_err {
+            assert!(
+                err.to_string().contains("read-only") || err.to_string().contains("readonly"),
+                "unexpected error on 0444 DB: {err}"
+            );
+            let ro = TrajectoryStore::open_read_only_existing(&path)
+                .expect("read-only fallback must still open 0444 DB");
+            assert!(ro.is_read_only());
+        }
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar = path.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            let sidecar_path = std::path::PathBuf::from(sidecar);
+            if sidecar_path.exists() {
+                std::fs::set_permissions(&sidecar_path, std::fs::Permissions::from_mode(0o644))
+                    .unwrap();
+            }
+        }
+        let rw = TrajectoryStore::open_read_write_existing(&path)
+            .expect("restored 0644 DB must open writable");
+        assert!(!rw.is_read_only());
+        let mut rec = sample_record();
+        rec.session_id = "s-chmod-ok".to_string();
+        rw.upsert_trajectory(&rec)
+            .expect("writes must succeed once permissions are restored");
     }
 }
