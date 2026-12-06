@@ -525,6 +525,7 @@ fn build_opt_run_root_record(
         extra: None,
         llm_call_count: None,
         is_copied_context: None,
+        message_is_content_parts: false,
     };
 
     // Collapse to one dispatch step per dimension, newest run winning. This

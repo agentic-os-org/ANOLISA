@@ -24,6 +24,7 @@ fn blank_step(step_id: usize, source: StepSource, message: &str) -> Step {
         extra: None,
         llm_call_count: None,
         is_copied_context: None,
+        message_is_content_parts: false,
     }
 }
 

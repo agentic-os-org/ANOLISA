@@ -371,24 +371,27 @@ impl StepCategory {
 /// An explicit `null` message means the producer recorded no text, not the
 /// four-character string "null"; flatten it to the empty string, which is what
 /// the analyzer-side reader's `None` conveys.
-fn de_message<'de, D>(deserializer: D) -> Result<String, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Ok(match serde_json::Value::deserialize(deserializer)? {
-        serde_json::Value::Null => String::new(),
-        serde_json::Value::String(text) => text,
-        other => other.to_string(),
-    })
+fn flatten_message(value: serde_json::Value) -> (String, bool) {
+    match value {
+        serde_json::Value::Null => (String::new(), false),
+        serde_json::Value::String(text) => (text, false),
+        other @ serde_json::Value::Array(_) => (other.to_string(), true),
+        other => (other.to_string(), false),
+    }
 }
 
 /// A single step in an ATIF trajectory.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Step {
     pub step_id: usize,
     pub source: StepSource,
-    #[serde(default, deserialize_with = "de_message")]
     pub message: String,
+    /// `true` when `message` was deserialized from a JSON array (ATIF v1.6+
+    /// `Array<ContentPart>`), so callers can distinguish an empty or
+    /// injected-only structured array (`[]`, `[{"type":"text",...}]`) from a
+    /// literal user string containing `"[]"`.
+    #[serde(skip)]
+    pub message_is_content_parts: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timestamp: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -409,6 +412,50 @@ pub struct Step {
     pub llm_call_count: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub is_copied_context: Option<bool>,
+}
+
+impl<'de> Deserialize<'de> for Step {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct RawStep {
+            step_id: usize,
+            source: StepSource,
+            #[serde(default)]
+            message: serde_json::Value,
+            timestamp: Option<String>,
+            model_name: Option<String>,
+            reasoning_effort: Option<serde_json::Value>,
+            reasoning_content: Option<String>,
+            tool_calls: Option<Vec<ToolCall>>,
+            observation: Option<Observation>,
+            metrics: Option<Metrics>,
+            extra: Option<HashMap<String, serde_json::Value>>,
+            llm_call_count: Option<u64>,
+            is_copied_context: Option<bool>,
+        }
+
+        let raw = RawStep::deserialize(deserializer)?;
+        let (message, message_is_content_parts) = flatten_message(raw.message);
+        Ok(Self {
+            step_id: raw.step_id,
+            source: raw.source,
+            message,
+            message_is_content_parts,
+            timestamp: raw.timestamp,
+            model_name: raw.model_name,
+            reasoning_effort: raw.reasoning_effort,
+            reasoning_content: raw.reasoning_content,
+            tool_calls: raw.tool_calls,
+            observation: raw.observation,
+            metrics: raw.metrics,
+            extra: raw.extra,
+            llm_call_count: raw.llm_call_count,
+            is_copied_context: raw.is_copied_context,
+        })
+    }
 }
 
 impl Step {
@@ -596,6 +643,7 @@ mod tests {
                 extra: None,
                 llm_call_count: None,
                 is_copied_context: None,
+                message_is_content_parts: false,
             }],
             session_id: Some("s-1".into()),
             trajectory_id: None,
@@ -863,6 +911,7 @@ mod tests {
             extra: None,
             llm_call_count: None,
             is_copied_context: None,
+            message_is_content_parts: false,
         }
     }
 
@@ -1030,5 +1079,29 @@ mod resolution_tests {
         );
         assert_eq!(resolve_call_id("", [""]), None);
         assert_eq!(resolve_call_id("unknown", ["call_x"]), None);
+    }
+
+    #[test]
+    fn message_is_content_parts_distinguishes_array_from_literal_json_string() {
+        let literal_empty_array: super::Step =
+            serde_json::from_str(r#"{"step_id": 1, "source": "user", "message": "[]"}"#).unwrap();
+        assert_eq!(literal_empty_array.message, "[]");
+        assert!(!literal_empty_array.message_is_content_parts);
+
+        let actual_empty_array: super::Step =
+            serde_json::from_str(r#"{"step_id": 2, "source": "user", "message": []}"#).unwrap();
+        assert_eq!(actual_empty_array.message, "[]");
+        assert!(actual_empty_array.message_is_content_parts);
+
+        let structured_parts: super::Step = serde_json::from_str(
+            r#"{"step_id": 3, "source": "user", "message": [{"type":"text","text":"hi"}]}"#,
+        )
+        .unwrap();
+        assert!(structured_parts.message_is_content_parts);
+        let serialized = serde_json::to_string(&structured_parts).unwrap();
+        assert!(
+            !serialized.contains("message_is_content_parts"),
+            "runtime flag must stay skipped on serialization: {serialized}"
+        );
     }
 }

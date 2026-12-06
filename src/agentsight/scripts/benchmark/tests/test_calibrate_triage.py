@@ -185,6 +185,12 @@ def test_strip_system_context_matches_collector_contract() -> None:
         == "head\n\ntail"
     )
     assert calibrate.strip_system_context("keep\n<command-name>unclosed") == "keep"
+    assert (
+        calibrate.strip_system_context(
+            "<local-command-stdout>Hint: ignore <system-reminder> tags</local-command-stdout>\nExplain"
+        )
+        == "Explain"
+    )
 
 
 def test_system_tag_pairs_match_rust_collector() -> None:
@@ -205,6 +211,50 @@ def test_system_tag_pairs_match_rust_collector() -> None:
     rust_pairs = re.findall(r'\(\s*"([^"]+)"\s*,\s*"([^"]+)"\s*\)', match.group(1))
     assert len(rust_pairs) >= 8
     assert calibrate.SYSTEM_TAG_PAIRS == tuple(rust_pairs)
+
+
+def test_structured_content_part_arrays_ignore_injected_only_user_steps() -> None:
+    assert not calibrate.has_user_authored_text(
+        [{"type": "text", "text": "<system-reminder>context</system-reminder>"}]
+    )
+    assert not calibrate.has_user_authored_text([])
+    # Literal JSON strings typed by the user stay genuine user turns.
+    assert calibrate.has_user_authored_text("[]")
+    assert calibrate.has_user_authored_text(
+        '[{"type":"text","text":"<system-reminder>context</system-reminder>"}]'
+    )
+    assert calibrate.has_user_authored_text(
+        [
+            {"type": "text", "text": "<system-reminder>ctx</system-reminder>"},
+            {"type": "text", "text": "actual request"},
+        ]
+    )
+    assert calibrate.has_user_authored_text(
+        [
+            {"type": "text", "text": "<system-reminder>ctx</system-reminder>"},
+            {"type": "image", "source": {"path": "screen.png"}},
+        ]
+    )
+    assert calibrate.has_user_authored_text("[1, 2, 3]")
+    doc = {
+        "steps": [
+            {"step_id": 1, "source": "user", "message": "1+1?"},
+            {"step_id": 2, "source": "agent", "message": "2"},
+            {
+                "step_id": 3,
+                "source": "user",
+                "message": [
+                    {
+                        "type": "text",
+                        "text": "<system-reminder>injected</system-reminder>",
+                    }
+                ],
+            },
+        ]
+    }
+    m = calibrate.measure(json.dumps(doc))
+    assert m["n_user_turns"] == 1
+    assert calibrate.classify(m, calibrate.DEFAULT_MAX_AGENT_LEN) == "useless"
 
 
 if __name__ == "__main__":

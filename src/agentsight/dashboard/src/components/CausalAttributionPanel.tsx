@@ -27,7 +27,10 @@ interface HistoryEntry {
   caseData: CausalCase;
 }
 
-const HISTORY_KEY_PREFIX = 'agentsight.causal.history.v2';
+// v3: aligns cached round indices with the round-boundary rule that ignores
+// empty and system-injected user steps, preventing old indices from surfacing
+// stale verdicts under a shifted round.
+const HISTORY_KEY_PREFIX = 'agentsight.causal.history.v3';
 const HISTORY_MAX_ENTRIES = 20;
 
 function historyKey(

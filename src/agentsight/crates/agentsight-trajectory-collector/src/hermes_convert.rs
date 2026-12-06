@@ -158,6 +158,7 @@ fn message_step(
         extra: Some(extra),
         llm_call_count: (message.role == "assistant").then_some(1),
         is_copied_context: None,
+        message_is_content_parts: false,
     }
 }
 
@@ -267,6 +268,7 @@ fn attach_tool_result(
         extra: None,
         llm_call_count: None,
         is_copied_context: None,
+        message_is_content_parts: false,
     });
 }
 

@@ -108,6 +108,7 @@ pub fn convert_qoder_events(
                 extra: None,
                 llm_call_count: None,
                 is_copied_context: None,
+                message_is_content_parts: false,
             });
             i += 1;
             continue;
@@ -309,6 +310,7 @@ pub fn convert_qoder_events(
                 extra,
                 llm_call_count: None,
                 is_copied_context: None,
+                message_is_content_parts: false,
             });
 
             // Route every following user event through the same ownership and
