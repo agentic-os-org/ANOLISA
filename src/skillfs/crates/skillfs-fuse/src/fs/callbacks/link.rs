@@ -382,6 +382,10 @@ impl SkillFs {
             .backing_leaf_path(&physical)
             .and_then(|(_parent, path)| {
                 std::os::unix::fs::symlink(target, &path)?;
+                if let Err(err) = self.chown_created_entry_to_caller(&path, req) {
+                    let _ = std::fs::remove_file(&path);
+                    return Err(std::io::Error::from_raw_os_error(err));
+                }
                 Ok(std::fs::symlink_metadata(&path).ok())
             });
         match result {

@@ -1,6 +1,6 @@
 //! FUSE file-mutation callbacks: `write`, `create`, `mknod`, `setattr`.
 
-use std::os::unix::fs::{FileExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -616,17 +616,28 @@ impl SkillFs {
             }
         }
 
-        let mut create_flags = backing_file_flags(flags) | libc::O_CREAT | (flags & libc::O_EXCL);
-        // An O_RDONLY create still needs a writable backing fd; the handle
-        // retains the caller's access mode for subsequent FUSE operations.
-        if create_flags & libc::O_ACCMODE == libc::O_RDONLY {
-            create_flags |= libc::O_RDWR;
-        }
-        let effective_mode = mode & !umask & 0o7777;
+        // Always enforce O_EXCL on FUSE create so open_backing_file() can never
+        // open a pre-existing file created concurrently by another user (e.g. root)
+        // and hand its ownership to the caller via fchown below.
+        let create_flags = create_backing_flags(flags);
+        let effective_mode = sanitize_mode_for_caller(mode & !umask, req.uid());
         let file_result = self.open_backing_file(&physical, create_flags, effective_mode);
 
         match file_result {
             Ok(file) => {
+                // When the daemon runs as root (e.g. `--allow-other`), assign
+                // newly created backing files to the requesting caller so an
+                // unprivileged client never creates root-owned files.
+                if unsafe { libc::geteuid() } == 0 && (req.uid() != 0 || req.gid() != 0) {
+                    use std::os::unix::io::AsRawFd;
+                    if unsafe { libc::fchown(file.as_raw_fd(), req.uid(), req.gid()) } != 0 {
+                        let err = errno(&std::io::Error::last_os_error());
+                        drop(file);
+                        let _ = std::fs::remove_file(&physical);
+                        reply.error(err);
+                        return;
+                    }
+                }
                 let ino = self
                     .inodes
                     .allocate(&path_str, FileType::RegularFile, parent);
@@ -935,7 +946,7 @@ impl SkillFs {
             }
         };
 
-        let effective_mode = mode & !umask & 0o7777;
+        let effective_mode = sanitize_mode_for_caller(mode & !umask, req.uid());
         use std::os::unix::ffi::OsStrExt as _;
         let c_path = match std::ffi::CString::new(physical.as_os_str().as_bytes()) {
             Ok(p) => p,
@@ -957,6 +968,11 @@ impl SkillFs {
                 Some(err),
                 None,
             );
+            reply.error(err);
+            return;
+        }
+        if let Err(err) = self.chown_created_entry_to_caller(&physical, req) {
+            let _ = std::fs::remove_file(&physical);
             reply.error(err);
             return;
         }
@@ -1017,6 +1033,9 @@ impl SkillFs {
     #[allow(clippy::too_many_arguments)]
     fn setattr_unlinked_handle(
         &self,
+        caller_uid: u32,
+        caller_gid: u32,
+        caller_pid: u32,
         ino: u64,
         fh: Option<u64>,
         mode: Option<u32>,
@@ -1028,6 +1047,11 @@ impl SkillFs {
         reply: ReplyAttr,
     ) {
         use std::os::unix::io::AsRawFd;
+
+        if let Err(err) = validate_chown_for_caller(uid, gid, caller_uid, caller_gid, caller_pid) {
+            reply.error(err);
+            return;
+        }
 
         let file = match clone_unlinked_handle_file(&self.handles, fh, ino) {
             Ok(Some(file)) => file,
@@ -1047,6 +1071,21 @@ impl SkillFs {
         };
         let fd = file.as_raw_fd();
 
+        if mode.is_some() || uid.is_some() || gid.is_some() {
+            match file.metadata() {
+                Ok(meta) => {
+                    if let Err(err) = validate_owner_for_caller(meta.uid(), caller_uid) {
+                        reply.error(err);
+                        return;
+                    }
+                }
+                Err(e) => {
+                    reply.error(errno(&e));
+                    return;
+                }
+            }
+        }
+
         if let Some(new_size) = size {
             if unsafe { libc::ftruncate(fd, new_size as libc::off_t) } != 0 {
                 reply.error(errno(&std::io::Error::last_os_error()));
@@ -1054,7 +1093,8 @@ impl SkillFs {
             }
         }
         if let Some(new_mode) = mode {
-            if unsafe { libc::fchmod(fd, new_mode & 0o7777) } != 0 {
+            let effective_mode = sanitize_mode_for_caller(new_mode, caller_uid);
+            if unsafe { libc::fchmod(fd, effective_mode) } != 0 {
                 reply.error(errno(&std::io::Error::last_os_error()));
                 return;
             }
@@ -1122,8 +1162,20 @@ impl SkillFs {
                 // keeps the inode alive until the last close, so mutations
                 // through that fd must still work — use the handle's file
                 // instead of failing with ENOENT.
-                return self
-                    .setattr_unlinked_handle(ino, fh, mode, uid, gid, size, atime, mtime, reply);
+                return self.setattr_unlinked_handle(
+                    req.uid(),
+                    req.gid(),
+                    req.pid(),
+                    ino,
+                    fh,
+                    mode,
+                    uid,
+                    gid,
+                    size,
+                    atime,
+                    mtime,
+                    reply,
+                );
             }
         };
 
@@ -1362,25 +1414,33 @@ impl SkillFs {
         // full path, walk from the backing root and keep the parent pinned
         // for the mutation and attribute reply.
         let typed = match std::fs::symlink_metadata(&physical) {
-            Ok(m) => Ok((m.file_type().is_symlink(), None)),
+            Ok(m) => Ok((m.file_type().is_symlink(), m.uid(), None)),
             Err(e) if e.raw_os_error() == Some(libc::ENAMETOOLONG) => self
                 .open_backing_parent(&physical)
                 .and_then(|(parent, leaf)| {
                     let st = fstatat_leaf(&parent, &leaf, false)?;
                     Ok((
                         st.st_mode & libc::S_IFMT == libc::S_IFLNK,
+                        st.st_uid,
                         Some((parent, leaf)),
                     ))
                 }),
             Err(e) => Err(e),
         };
-        let (is_symlink, long_parent) = match typed {
+        let (is_symlink, target_uid, long_parent) = match typed {
             Ok(typed) => typed,
             Err(e) => {
                 reply.error(errno(&e));
                 return;
             }
         };
+
+        if (mode.is_some() || uid.is_some() || gid.is_some())
+            && validate_owner_for_caller(target_uid, req.uid()).is_err()
+        {
+            reply.error(libc::EPERM);
+            return;
+        }
 
         // 1. Handle size (truncate)
         if let Some(new_size) = size {
@@ -1506,10 +1566,11 @@ impl SkillFs {
                 reply.error(libc::EOPNOTSUPP);
                 return;
             }
+            let effective_mode = sanitize_mode_for_caller(new_mode, req.uid());
             let chmod_result = if let Some((parent, leaf)) = &long_parent {
-                fchmodat_leaf(parent, leaf, new_mode as libc::mode_t)
+                fchmodat_leaf(parent, leaf, effective_mode as libc::mode_t)
             } else {
-                std::fs::set_permissions(&physical, std::fs::Permissions::from_mode(new_mode))
+                std::fs::set_permissions(&physical, std::fs::Permissions::from_mode(effective_mode))
             };
             if let Err(e) = chmod_result {
                 reply.error(errno(&e));
@@ -1519,6 +1580,10 @@ impl SkillFs {
 
         // 3. Handle uid/gid (chown)
         if uid.is_some() || gid.is_some() {
+            if let Err(err) = validate_chown_for_caller(uid, gid, req.uid(), req.gid(), req.pid()) {
+                reply.error(err);
+                return;
+            }
             // Raw OS bytes, not a lossy UTF-8 view: `chown` must address the
             // exact physical path even when it contains non-UTF-8 bytes.
             let c_path = match crate::sys::cstring_from_os_str(physical.as_os_str()) {
@@ -1639,6 +1704,114 @@ impl SkillFs {
             }
         }
     }
+
+    /// Assign a newly created backing entry (directory, FIFO, symlink) to the
+    /// requesting FUSE caller when the daemon runs as root (e.g.
+    /// `--allow-other`). Uses fd-relative `fchownat(..., AT_SYMLINK_NOFOLLOW)`
+    /// for paths exceeding `PATH_MAX` so long-path creations stay owned by the
+    /// caller instead of falling back to root.
+    pub(super) fn chown_created_entry_to_caller(
+        &self,
+        physical: &Path,
+        req: &Request,
+    ) -> Result<(), libc::c_int> {
+        if unsafe { libc::geteuid() } != 0 || (req.uid() == 0 && req.gid() == 0) {
+            return Ok(());
+        }
+        let uid = req.uid() as libc::uid_t;
+        let gid = req.gid() as libc::gid_t;
+        let c_path =
+            crate::sys::cstring_from_os_str(physical.as_os_str()).map_err(|_| libc::EINVAL)?;
+        if unsafe { libc::lchown(c_path.as_ptr(), uid, gid) } != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENAMETOOLONG) {
+                let (parent_fd, leaf) =
+                    self.open_backing_parent(physical).map_err(|e| errno(&e))?;
+                return fchownat_leaf(&parent_fd, &leaf, uid, gid, false).map_err(|e| errno(&e));
+            }
+            return Err(errno(&err));
+        }
+        Ok(())
+    }
+}
+
+/// Build the backing `open(2)` flags for FUSE `create`.
+///
+/// Always forces `O_EXCL` so a concurrent creation by another user (e.g. root)
+/// between negative lookup and backing open returns `EEXIST` instead of
+/// opening the pre-existing file and `fchown`ing it to the caller.
+fn create_backing_flags(flags: i32) -> i32 {
+    let mut create_flags = backing_file_flags(flags) | libc::O_CREAT | libc::O_EXCL;
+    // An O_RDONLY create still needs a writable backing fd; the handle
+    // retains the caller's access mode for subsequent FUSE operations.
+    if create_flags & libc::O_ACCMODE == libc::O_RDONLY {
+        create_flags |= libc::O_RDWR;
+    }
+    create_flags
+}
+
+/// Strip setuid/setgid bits (`0o6000`) when a non-root caller creates or
+/// chmods a backing file or directory so an unprivileged FUSE client cannot
+/// mint SUID/SGID binaries through a root-privileged FUSE daemon.
+pub(super) fn sanitize_mode_for_caller(mode: u32, caller_uid: u32) -> u32 {
+    let mask = if caller_uid == 0 { 0o7777 } else { 0o1777 };
+    mode & mask
+}
+
+/// Enforce POSIX owner-only `chmod`/`chown` semantics for non-root callers so
+/// an unprivileged client on a root-privileged daemon cannot alter mode or
+/// ownership of files owned by another UID.
+fn validate_owner_for_caller(target_uid: u32, caller_uid: u32) -> Result<(), libc::c_int> {
+    if caller_uid == 0 || target_uid == caller_uid {
+        Ok(())
+    } else {
+        Err(libc::EPERM)
+    }
+}
+
+/// Parse the `Groups:` line from Linux `/proc/<pid>/status` and check whether
+/// `target_gid` is among the process's supplementary groups.
+fn parse_proc_status_groups(status: &str, target_gid: u32) -> bool {
+    status.lines().any(|line| {
+        line.strip_prefix("Groups:").is_some_and(|rest| {
+            rest.split_whitespace()
+                .filter_map(|token| token.parse::<u32>().ok())
+                .any(|gid| gid == target_gid)
+        })
+    })
+}
+
+fn caller_has_supplementary_group(pid: u32, target_gid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .map(|status| parse_proc_status_groups(&status, target_gid))
+        .unwrap_or(false)
+}
+
+/// Reject ownership changes requested by non-root callers unless the UID stays
+/// unchanged and any target GID is either the caller's primary GID or one of
+/// its supplementary groups (matching POSIX `chgrp` semantics).
+fn validate_chown_for_caller(
+    uid: Option<u32>,
+    gid: Option<u32>,
+    caller_uid: u32,
+    caller_gid: u32,
+    caller_pid: u32,
+) -> Result<(), libc::c_int> {
+    if caller_uid == 0 {
+        return Ok(());
+    }
+    if uid.is_some_and(|u| u != caller_uid) {
+        return Err(libc::EPERM);
+    }
+    if let Some(g) = gid {
+        if g != caller_gid && !caller_has_supplementary_group(caller_pid, g) {
+            return Err(libc::EPERM);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1676,5 +1849,52 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn non_root_caller_cannot_set_suid_sgid_or_chown_to_other_uid() {
+        assert_eq!(sanitize_mode_for_caller(0o4755, 1000), 0o0755);
+        assert_eq!(sanitize_mode_for_caller(0o2755, 1000), 0o0755);
+        assert_eq!(sanitize_mode_for_caller(0o6755, 1000), 0o0755);
+        assert_eq!(sanitize_mode_for_caller(0o1777, 1000), 0o1777);
+        assert_eq!(sanitize_mode_for_caller(0o4755, 0), 0o4755);
+
+        // FUSE create must always enforce O_EXCL on the backing open even when
+        // the caller passed plain O_WRONLY | O_CREAT without O_EXCL.
+        let plain_flags = create_backing_flags(libc::O_WRONLY | libc::O_CREAT);
+        assert_ne!(plain_flags & libc::O_CREAT, 0);
+        assert_ne!(plain_flags & libc::O_EXCL, 0);
+        let rdonly_flags = create_backing_flags(libc::O_RDONLY | libc::O_CREAT);
+        assert_ne!(rdonly_flags & libc::O_EXCL, 0);
+        assert_eq!(rdonly_flags & libc::O_ACCMODE, libc::O_RDWR);
+
+        assert_eq!(
+            validate_chown_for_caller(Some(0), Some(0), 1000, 1000, 0),
+            Err(libc::EPERM)
+        );
+        assert_eq!(
+            validate_chown_for_caller(Some(0), None, 1000, 1000, 0),
+            Err(libc::EPERM)
+        );
+        assert_eq!(
+            validate_chown_for_caller(None, Some(0), 1000, 1000, 0),
+            Err(libc::EPERM)
+        );
+        assert_eq!(
+            validate_chown_for_caller(Some(1000), Some(1000), 1000, 1000, 0),
+            Ok(())
+        );
+        assert_eq!(validate_chown_for_caller(Some(0), Some(0), 0, 0, 0), Ok(()));
+
+        let status = "Name:\tskill\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\nGroups:\t27 100 1000 2000 \n";
+        assert!(parse_proc_status_groups(status, 27));
+        assert!(parse_proc_status_groups(status, 2000));
+        assert!(!parse_proc_status_groups(status, 0));
+        assert!(!parse_proc_status_groups("Groups:\t\n", 1000));
+
+        assert_eq!(validate_owner_for_caller(0, 1000), Err(libc::EPERM));
+        assert_eq!(validate_owner_for_caller(1001, 1000), Err(libc::EPERM));
+        assert_eq!(validate_owner_for_caller(1000, 1000), Ok(()));
+        assert_eq!(validate_owner_for_caller(1000, 0), Ok(()));
     }
 }
