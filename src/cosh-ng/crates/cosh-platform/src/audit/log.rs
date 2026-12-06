@@ -21,7 +21,9 @@ use cosh_types::audit::LogEntry;
 use cosh_types::error::{CoshError, ErrorCode};
 
 #[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+use super::store::validate_private_file;
 
 const MAX_LOG_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB
 const MAX_RETAINED: usize = 7;
@@ -30,30 +32,40 @@ const MAX_RETAINED: usize = 7;
 /// 1. `$COSH_AUDIT_LOG`           (explicit override)
 /// 2. `$XDG_STATE_HOME/cosh/audit.log`
 /// 3. `$HOME/.local/state/cosh/audit.log`
-/// 4. `/tmp/cosh-audit.log`       (last-resort fallback)
-pub fn audit_log_path() -> PathBuf {
+///
+/// Fails closed instead of falling back to a predictable world-writable `/tmp`
+/// path when none of these environment variables are set.
+pub fn audit_log_path() -> Result<PathBuf, CoshError> {
     if let Ok(p) = std::env::var("COSH_AUDIT_LOG") {
         if !p.is_empty() {
-            return PathBuf::from(p);
+            return Ok(PathBuf::from(p));
         }
     }
     if let Ok(state) = std::env::var("XDG_STATE_HOME") {
         if !state.is_empty() {
-            return PathBuf::from(state).join("cosh/audit.log");
+            return Ok(PathBuf::from(state).join("cosh/audit.log"));
         }
     }
     if let Some(home) = std::env::var_os("HOME") {
-        return PathBuf::from(home).join(".local/state/cosh/audit.log");
+        if !home.is_empty() {
+            return Ok(PathBuf::from(home).join(".local/state/cosh/audit.log"));
+        }
     }
-    PathBuf::from("/tmp/cosh-audit.log")
+    Err(CoshError::new(
+        ErrorCode::AuditLogError,
+        "cannot resolve audit log path: COSH_AUDIT_LOG, XDG_STATE_HOME, and HOME are unset",
+        "audit",
+    )
+    .with_hint("set $COSH_AUDIT_LOG, $XDG_STATE_HOME, or $HOME to a private directory"))
 }
 
 /// Write a single entry to the active audit log. The entry is serialized to
 /// one line of JSON terminated by `\n`. The directory is created on demand.
-/// The file is opened with mode `0600` so other users on the host cannot
-/// read it.
+/// The file is opened with mode `0600` and `O_NOFOLLOW` so symlinks and
+/// non-private files are rejected.
 pub fn write_entry(entry: &LogEntry) -> Result<(), CoshError> {
-    write_entry_to(&audit_log_path(), entry)
+    let path = audit_log_path()?;
+    write_entry_to(&path, entry)
 }
 
 pub fn write_entry_to(path: &Path, entry: &LogEntry) -> Result<(), CoshError> {
@@ -75,9 +87,10 @@ pub fn write_entry_to(path: &Path, entry: &LogEntry) -> Result<(), CoshError> {
     let mut opts = OpenOptions::new();
     opts.append(true).create(true);
     #[cfg(unix)]
-    opts.mode(0o600);
+    opts.mode(0o600).custom_flags(nix::libc::O_NOFOLLOW);
 
     let mut file = opts.open(path).map_err(|e| io_err("open log", path, e))?;
+    validate_private_file(&file, path)?;
     writeln!(file, "{}", line).map_err(|e| io_err("write log", path, e))?;
     file.sync_data().map_err(|e| io_err("fsync log", path, e))?;
     Ok(())
@@ -87,11 +100,16 @@ pub fn write_entry_to(path: &Path, entry: &LogEntry) -> Result<(), CoshError> {
 /// skipped — JSONL's main durability property is "one bad line does not
 /// poison the rest of the file" (audit-design.md §8.2).
 pub fn read_entries(path: &Path) -> Result<Vec<LogEntry>, CoshError> {
-    let file = match std::fs::File::open(path) {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(nix::libc::O_NOFOLLOW);
+    let file = match opts.open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(io_err("read log", path, e)),
     };
+    validate_private_file(&file, path)?;
     let reader = BufReader::new(file);
     let mut entries = Vec::new();
     for line in reader.lines() {
@@ -110,11 +128,26 @@ pub fn read_entries(path: &Path) -> Result<Vec<LogEntry>, CoshError> {
 }
 
 fn rotate_if_needed(path: &Path) -> Result<(), CoshError> {
-    let meta = match std::fs::metadata(path) {
+    let meta = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(io_err("stat log", path, e)),
     };
+    if !meta.file_type().is_file() {
+        return Err(CoshError::new(
+            ErrorCode::AuditLogError,
+            format!("refusing to rotate non-regular log path {}", path.display()),
+            "audit",
+        ));
+    }
+    #[cfg(unix)]
+    if meta.uid() != nix::unistd::Uid::effective().as_raw() {
+        return Err(CoshError::new(
+            ErrorCode::AuditLogError,
+            format!("refusing to rotate unowned log path {}", path.display()),
+            "audit",
+        ));
+    }
     if meta.len() < MAX_LOG_BYTES {
         return Ok(());
     }
@@ -151,6 +184,19 @@ fn cleanup_old_rotations(active_path: &Path) {
             p.file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n.starts_with(&prefix))
+        })
+        .filter(|p| {
+            let Ok(meta) = std::fs::symlink_metadata(p) else {
+                return false;
+            };
+            if !meta.file_type().is_file() {
+                return false;
+            }
+            #[cfg(unix)]
+            if meta.uid() != nix::unistd::Uid::effective().as_raw() {
+                return false;
+            }
+            true
         })
         .collect();
     rotated.sort();
@@ -275,5 +321,27 @@ mod tests {
             })
             .count();
         assert!(rotated_count >= 1, "expected a rotated audit.log.* file");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_and_read_reject_symlinks_and_world_readable_files() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.txt");
+        std::fs::write(&target, b"original").unwrap();
+        let link = dir.path().join("audit.log");
+        symlink(&target, &link).unwrap();
+
+        assert!(write_entry_to(&link, &sample_entry(1)).is_err());
+        assert!(read_entries(&link).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"original");
+
+        let loose = dir.path().join("loose.log");
+        std::fs::write(&loose, b"").unwrap();
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(write_entry_to(&loose, &sample_entry(1)).is_err());
+        assert!(read_entries(&loose).is_err());
     }
 }
