@@ -41,6 +41,8 @@ aw doctor --prefix "$AW_PREFIX" --json
 | `warnings` | 检查资源路径并完成剩余清理；已提交卸载可能带警告退出 0 |
 | `changed: false` | 编辑未改变配置字节 |
 | `policy_update_scope: true` | 候选通过离线修改范围检查；随后仍须执行 `aw update` |
+| `result.config_revision` | `config validate` 成功后返回候选配置原始字节（含空白字符）的 SHA-256 小写十六进制值，可与同一文件的 `aw inspect --json` 结果对照。 |
+| `result.candidate_config_revision`、`result.baseline_config_revision` | 使用 `config validate --against` 时分别标识候选与基线修订值。候选修订值等于 `result.config_revision`。 |
 
 语法错误在 stderr 输出文本，stdout 为空，退出 1。I/O 失败可能发生在文件发布之后，重试前先查询状态。
 `config show` 返回完整私有配置；管理报告的固定错误摘要不适用于原生输出或协议流。

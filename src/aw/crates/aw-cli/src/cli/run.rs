@@ -204,8 +204,8 @@ pub(super) fn launch(args: &Arguments) -> Result<Exit> {
     if let Some((client, _)) =
         super::connection::selected(configuration, Instant::now() + Duration::from_secs(5), true)?
     {
-        use sha2::{Digest, Sha256};
-        if client.identity().config_revision != format!("{:x}", Sha256::digest(&bytes)) {
+        if client.identity().config_revision != aw_service::launch_service::config_revision(&bytes)
+        {
             return Err("configuration path already selects another service; use aw update for its active instances or stop it before launching the edited configuration".into());
         }
     }

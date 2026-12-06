@@ -1,9 +1,11 @@
 //! Request a cooperative change; only the application can confirm native readiness.
 
 use super::{Arguments, Exit, Result};
-use aw_service::{Operation, ProcessIdentity, SdkControl, SdkIntent, SDK_CONTROL_VERSION};
+use aw_service::{
+    launch_service::config_revision, Operation, ProcessIdentity, SdkControl, SdkIntent,
+    SDK_CONTROL_VERSION,
+};
 use serde_json::json;
-use sha2::{Digest, Sha256};
 use std::{
     path::Path,
     thread,
@@ -42,7 +44,7 @@ pub(super) fn run(args: &Arguments) -> Result<Exit> {
         let config = Path::new(args.required("--config")?);
         let bytes = super::read_file(config, aw_config::MAX_DOCUMENT_BYTES)?;
         if let Some((client, socket)) = super::connection::selected(config, deadline, true)? {
-            if client.identity().config_revision != format!("{:x}", Sha256::digest(&bytes)) {
+            if client.identity().config_revision != config_revision(&bytes) {
                 return Err("service configuration does not match the supplied file; use aw update for active instances or stop the service before attaching the edited configuration".into());
             }
             super::connection::remember(config, &socket, &client, deadline)?;
