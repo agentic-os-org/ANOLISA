@@ -39,7 +39,7 @@ pub fn hydrate_config(config: &mut ExtensionConfig, ctx: &VariableContext) {
 fn hydrate_hook_groups(groups: &mut [super::config::HookGroup], ext_path: &str, ws_path: &str) {
     for group in groups.iter_mut() {
         for hook in group.hooks.iter_mut() {
-            hook.command = hydrate_string(&hook.command, ext_path, ws_path);
+            hook.command = hydrate_shell_command(&hook.command, ext_path, ws_path);
             // Values only: an env *name* is an identifier, and substituting a
             // path into it could synthesise a name the manifest never declared
             // and the fingerprint never covered.
@@ -54,6 +54,139 @@ fn hydrate_string(s: &str, ext_path: &str, ws_path: &str) -> String {
     s.replace("${extensionPath}", ext_path)
         .replace("${workspacePath}", ws_path)
         .replace("${/}", "/")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShellQuoteState {
+    Unquoted,
+    SingleQuoted,
+    DoubleQuoted,
+}
+
+fn is_shell_safe_unquoted(value: &str) -> bool {
+    !value.is_empty()
+        && value.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'_' | b'.' | b'/' | b':' | b'@' | b'%' | b'+' | b',' | b'-'
+                )
+        })
+}
+
+fn push_shell_escaped(out: &mut String, value: &str, state: ShellQuoteState) {
+    match state {
+        ShellQuoteState::Unquoted => {
+            if is_shell_safe_unquoted(value) {
+                out.push_str(value);
+            } else {
+                out.push('\'');
+                for ch in value.chars() {
+                    if ch == '\'' {
+                        out.push_str("'\\''");
+                    } else {
+                        out.push(ch);
+                    }
+                }
+                out.push('\'');
+            }
+        }
+        ShellQuoteState::SingleQuoted => {
+            for ch in value.chars() {
+                if ch == '\'' {
+                    out.push_str("'\\''");
+                } else {
+                    out.push(ch);
+                }
+            }
+        }
+        ShellQuoteState::DoubleQuoted => {
+            for ch in value.chars() {
+                if matches!(ch, '\\' | '"' | '$' | '`') {
+                    out.push('\\');
+                }
+                out.push(ch);
+            }
+        }
+    }
+}
+
+/// Substitute extension template variables into a POSIX `sh -c` hook command
+/// while preserving shell quoting boundaries so workspace or extension paths
+/// containing shell metacharacters cannot inject arbitrary commands.
+fn hydrate_shell_command(command: &str, ext_path: &str, ws_path: &str) -> String {
+    const EXT_VAR: &str = "${extensionPath}";
+    const WS_VAR: &str = "${workspacePath}";
+    const SEP_VAR: &str = "${/}";
+
+    let mut out = String::with_capacity(command.len());
+    let mut state = ShellQuoteState::Unquoted;
+    let mut rest = command;
+
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix(EXT_VAR) {
+            push_shell_escaped(&mut out, ext_path, state);
+            rest = after;
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix(WS_VAR) {
+            push_shell_escaped(&mut out, ws_path, state);
+            rest = after;
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix(SEP_VAR) {
+            out.push('/');
+            rest = after;
+            continue;
+        }
+
+        let mut chars = rest.chars();
+        let ch = chars.next().expect("non-empty slice has first char");
+        rest = chars.as_str();
+
+        match state {
+            ShellQuoteState::Unquoted => match ch {
+                '\'' => {
+                    state = ShellQuoteState::SingleQuoted;
+                    out.push(ch);
+                }
+                '"' => {
+                    state = ShellQuoteState::DoubleQuoted;
+                    out.push(ch);
+                }
+                '\\' => {
+                    out.push(ch);
+                    if let Some(escaped) = rest.chars().next() {
+                        out.push(escaped);
+                        rest = &rest[escaped.len_utf8()..];
+                    }
+                }
+                _ => out.push(ch),
+            },
+            ShellQuoteState::SingleQuoted => {
+                if ch == '\'' {
+                    state = ShellQuoteState::Unquoted;
+                }
+                out.push(ch);
+            }
+            ShellQuoteState::DoubleQuoted => match ch {
+                '"' => {
+                    state = ShellQuoteState::Unquoted;
+                    out.push(ch);
+                }
+                '\\' => {
+                    out.push(ch);
+                    if let Some(escaped) = rest.chars().next() {
+                        out.push(escaped);
+                        rest = &rest[escaped.len_utf8()..];
+                    }
+                }
+                _ => out.push(ch),
+            },
+        }
+    }
+
+    out
 }
 
 #[cfg(test)]
@@ -165,5 +298,97 @@ mod tests {
     fn test_no_vars_unchanged() {
         let result = hydrate_string("plain command", "/ext", "/ws");
         assert_eq!(result, "plain command");
+    }
+
+    #[test]
+    fn hydrate_shell_command_quotes_unquoted_metacharacters() {
+        let cmd = hydrate_shell_command(
+            "${extensionPath}/hooks/pre.sh --ws=${workspacePath}",
+            "/opt/ext dir",
+            "/tmp/ws$(id);touch /tmp/pwn",
+        );
+        assert_eq!(
+            cmd,
+            "'/opt/ext dir'/hooks/pre.sh --ws='/tmp/ws$(id);touch /tmp/pwn'"
+        );
+    }
+
+    #[test]
+    fn hydrate_shell_command_escapes_inside_double_quotes() {
+        let cmd = hydrate_shell_command(
+            "\"${extensionPath}/run.sh\" --ws \"${workspacePath}\"",
+            "/opt/ext",
+            "/tmp/a\"b$(id)`whoami`$HOME\\c",
+        );
+        assert_eq!(
+            cmd,
+            "\"/opt/ext/run.sh\" --ws \"/tmp/a\\\"b\\$(id)\\`whoami\\`\\$HOME\\\\c\""
+        );
+    }
+
+    #[test]
+    fn hydrate_shell_command_escapes_inside_single_quotes() {
+        let cmd = hydrate_shell_command(
+            "'${extensionPath}/run.sh' '${workspacePath}'",
+            "/opt/ext",
+            "/tmp/a'b;id#'c",
+        );
+        assert_eq!(cmd, "'/opt/ext/run.sh' '/tmp/a'\\''b;id#'\\''c'");
+    }
+
+    #[test]
+    fn hydrate_shell_command_prevents_second_order_substitution() {
+        let cmd = hydrate_shell_command(
+            "printf '%s' ${extensionPath}",
+            "/tmp/${workspacePath}",
+            "/real/workspace",
+        );
+        assert_eq!(cmd, "printf '%s' '/tmp/${workspacePath}'");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hydrate_shell_command_blocks_injection_under_sh() {
+        use std::process::Command;
+
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("injected");
+        let payloads = [
+            format!("/tmp/ws; touch {}", marker.display()),
+            format!("/tmp/ws$(touch {})", marker.display()),
+            format!("/tmp/ws`touch {}`", marker.display()),
+            format!("/tmp/ws' ; touch {} ; '", marker.display()),
+            format!("/tmp/ws\" ; touch {} ; \"", marker.display()),
+            format!("/tmp/ws\ntouch {}", marker.display()),
+        ];
+        let templates = [
+            "printf '%s' ${workspacePath}",
+            "printf '%s' \"${workspacePath}\"",
+            "printf '%s' '${workspacePath}'",
+        ];
+
+        for payload in &payloads {
+            for template in &templates {
+                let hydrated = hydrate_shell_command(template, "/opt/ext", payload);
+                let output = Command::new("sh")
+                    .arg("-c")
+                    .arg(&hydrated)
+                    .output()
+                    .expect("run sh -c");
+                assert!(
+                    output.status.success(),
+                    "sh failed for template `{template}` with payload `{payload}` -> `{hydrated}`"
+                );
+                assert_eq!(
+                    String::from_utf8_lossy(&output.stdout),
+                    *payload,
+                    "shell altered literal value for `{hydrated}`"
+                );
+                assert!(
+                    !marker.exists(),
+                    "command injection executed for template `{template}` -> `{hydrated}`"
+                );
+            }
+        }
     }
 }
