@@ -135,6 +135,52 @@ reason = "Command references a credential file"
 subsystem = "shell"
 arg = [{ key = { glob = "*.gnupg/*" } }]
 
+# sed in-place edits and find actions with side effects are explicitly denied.
+[[rules]]
+name = "shell-deny-sed-inplace-short"
+outcome = "Deny"
+reason = "sed in-place edit (-i)"
+[rules.matches]
+subsystem = "shell"
+operation = "sed"
+arg = [{ key = "-i" }]
+
+[[rules]]
+name = "shell-deny-sed-inplace-long"
+outcome = "Deny"
+reason = "sed in-place edit (--in-place)"
+[rules.matches]
+subsystem = "shell"
+operation = "sed"
+arg = [{ key = "--in-place" }]
+
+[[rules]]
+name = "shell-deny-sed-inplace-glob-short"
+outcome = "Deny"
+reason = "sed in-place edit (-i with suffix)"
+[rules.matches]
+subsystem = "shell"
+operation = "sed"
+arg = [{ key = { glob = "-i?*" } }]
+
+[[rules]]
+name = "shell-deny-sed-inplace-glob-long"
+outcome = "Deny"
+reason = "sed in-place edit (--in-place=...)"
+[rules.matches]
+subsystem = "shell"
+operation = "sed"
+arg = [{ key = { glob = "--in-place=*" } }]
+
+[[rules]]
+name = "shell-deny-find-destructive"
+outcome = "Deny"
+reason = "find action with side effects"
+[rules.matches]
+subsystem = "shell"
+operation = "find"
+arg = [{ key = { one_of = ["-exec", "-execdir", "-delete", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"] } }]
+
 # Read-only single-token shell commands.
 [[rules]]
 name = "shell-allow-readonly-singletons"
@@ -145,9 +191,9 @@ operation = { one_of = [
   "uptime", "uname", "hostname", "whoami", "id", "pwd",
   "ls", "cat", "head", "tail", "wc",
   "ps", "df", "du", "free",
-  "date", "env", "printenv", "which", "whereis",
+  "date", "printenv", "which", "whereis",
   "echo", "file", "stat", "readlink",
-  "find", "grep", "rg", "awk", "sed",
+  "grep", "rg",
   "sort", "uniq", "cut", "tr",
   "netstat", "ss", "ip", "lsof", "dig",
   "journalctl"
