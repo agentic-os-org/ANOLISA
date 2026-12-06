@@ -9,6 +9,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-06
+
+### Changed
+
+- Update the component catalog to Agent Memory `0.2.17`, AgentSight `0.17.1`,
+  cosh-ng `0.30.3`, OS Skills `0.8.1`, agent-sec-core `1.4.0`,
+  SkillFS `0.6.0`, Tokenless `0.9.8`, and ws-ckpt `0.7.5`.
+
+### Removed
+
+- **Breaking:** Remove the `anolisa osbase` and `anolisa system` command
+  families, their privileged helper, and bundled OS-base manifests. Update
+  scripts that invoke these commands. Existing installation state with legacy
+  `osbase` records remains readable. Upgrades leave previously installed helper
+  services in place. On Linux hosts configured with `anolisa system setup`,
+  follow the [upgrade guide](../../docs/user-guide/en/getting-started/installation.md#retiring-anolisa-system-helper)
+  to retire the old helper service and executable
+  ([#10677](https://github.com/agentic-os-org/ANOLISA/pull/10677)).
+
+### Fixed
+
+- Keep `anolisa telemetry upload` processing subsequent records when an ops
+  log contains malformed lines. Skip non-object JSON records, advance the
+  upload offset past discarded records, and retry unread rotated files.
+  Report discarded-line counts in diagnostics. Invalid UTF-8 in otherwise
+  valid JSON objects is replaced with the Unicode replacement character
+  ([#10992](https://github.com/agentic-os-org/ANOLISA/pull/10992)).
+
 ## [0.4.3] - 2026-11-25
 
 ### Added

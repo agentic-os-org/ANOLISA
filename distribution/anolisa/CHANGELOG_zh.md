@@ -9,6 +9,31 @@
 
 ## [未发布]
 
+## [0.5.0] - 2026-12-06
+
+### 变更
+
+- 将组件目录更新到 Agent Memory `0.2.17`、AgentSight `0.17.1`、
+  cosh-ng `0.30.3`、OS Skills `0.8.1`、agent-sec-core `1.4.0`、
+  SkillFS `0.6.0`、Tokenless `0.9.8` 和 ws-ckpt `0.7.5`。
+
+### 移除
+
+- **破坏性变更：** 移除 `anolisa osbase` 和 `anolisa system` 命令及其子命令、
+  特权 helper 和内置 OS-base 清单。请更新调用这些命令的脚本。
+  包含旧版 `osbase` 记录的安装状态仍可读取。升级不会自动移除已安装的 helper 服务。
+  对于曾运行 `anolisa system setup` 的 Linux 主机，请按
+  [升级指南](../../docs/user-guide/zh/getting-started/installation.md#清理旧版-anolisa-system-helper)
+  清理旧版 helper 服务和可执行文件
+  ([#10677](https://github.com/agentic-os-org/ANOLISA/pull/10677))。
+
+### 修复
+
+- `anolisa telemetry upload` 在 ops 日志包含损坏行时继续处理后续记录。
+  跳过非 JSON 对象的记录，将上传偏移量推进到已丢弃记录之后，并重试未能读取的轮转文件。
+  诊断信息会报告丢弃的行数。仍构成有效 JSON 对象的记录中，无效 UTF-8 会被替换为 Unicode 替换字符
+  ([#10992](https://github.com/agentic-os-org/ANOLISA/pull/10992))。
+
 ## [0.4.3] - 2026-11-25
 
 ### 新增

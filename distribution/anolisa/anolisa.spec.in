@@ -148,7 +148,12 @@ if [ $1 -eq 0 ]; then
 fi
 
 %changelog
-* Wed Nov 25 2026 Shangyuxin <jiawa.syx@alibaba-inc.com> - @VERSION@-1
+* Sun Dec 06 2026 Shangyuxin <jiawa.syx@alibaba-inc.com> - @VERSION@-1
+- Remove the osbase and system commands and bundled privileged helper support.
+- Prevent malformed telemetry records from blocking subsequent uploads.
+- Refresh component catalog versions.
+
+* Wed Nov 25 2026 Shangyuxin <jiawa.syx@alibaba-inc.com> - 0.4.3-1
 - Redact rejected repository URLs in CLI diagnostics.
 - Register the optional Linux x86_64 Skill Score package and refresh component versions.
 
