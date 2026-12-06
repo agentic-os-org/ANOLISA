@@ -911,6 +911,12 @@ impl HttpConnectionAggregator {
                 _ => return self.process_response_bytes(&event),
             }
         }
+        if matches!(
+            self.connections.peek(&connection_id),
+            Some(ConnectionState::RequestHeadersPending { .. })
+        ) {
+            self.abandon(&connection_id, crate::aggregator::RemoveReason::Replaced);
+        }
         let state = self
             .connections
             .pop(&connection_id)

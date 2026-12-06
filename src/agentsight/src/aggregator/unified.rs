@@ -154,10 +154,8 @@ impl Aggregator {
                 ParsedMessage::Response(r) => Some(r.source_event.as_ref()),
                 ParsedMessage::RawData(event) => Some(event.as_ref()),
                 ParsedMessage::SseEvent(event) => Some(event.capture_event()),
-                ParsedMessage::Http2Frames(frames) => {
-                    frames.first().map(|f| f.source_event.as_ref())
-                }
-                ParsedMessage::ProcEvent(_) => None,
+                // Reassembled HTTP/2 bytes must bypass HTTP/1 framing.
+                ParsedMessage::Http2Frames(_) | ParsedMessage::ProcEvent(_) => None,
             })
             .max_by_key(|event| event.buf_size());
         let captured_sse = result
