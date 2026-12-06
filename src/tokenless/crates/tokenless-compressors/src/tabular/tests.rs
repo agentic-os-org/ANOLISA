@@ -6,6 +6,7 @@ fn cells(input: &str, delimiter: u8) -> Vec<StringRecord> {
     csv::ReaderBuilder::new()
         .delimiter(delimiter)
         .has_headers(false)
+        .flexible(true)
         .from_reader(input.as_bytes())
         .records()
         .collect::<Result<_, _>>()
@@ -221,6 +222,102 @@ impl StashStore for FailingStore {
     fn delete(&self, _: &str, _: u64) -> Result<bool, StashError> {
         panic!("tabular compaction must not delete storage")
     }
+}
+
+#[test]
+fn powershell_type_header_is_preserved_and_compacted() {
+    for delimiter in *b",\t" {
+        // An independent CSV writer supplies redundant quoting and CRLF.
+        let mut writer = csv::WriterBuilder::new()
+            .delimiter(delimiter)
+            .quote_style(csv::QuoteStyle::Always)
+            .terminator(csv::Terminator::CRLF)
+            .from_writer(Vec::new());
+        writer.write_record(["Id", "Name", "Status"]).unwrap();
+        for index in 0..30 {
+            writer
+                .write_record([
+                    format!("{index:03}"),
+                    "west region".to_owned(),
+                    "ordinary payload ".repeat(4),
+                ])
+                .unwrap();
+        }
+        let table = String::from_utf8(writer.into_inner().unwrap()).unwrap();
+        let input = format!("#TYPE System.Management.Automation.PSCustomObject\r\n{table}");
+        assert!(TabularCompressor::detect(&input));
+        let outcome = TabularCompressor.compress(&input);
+        assert_eq!(outcome.operations, [TabularOperation::Compaction]);
+        assert!(
+            outcome
+                .output
+                .starts_with("#TYPE System.Management.Automation.PSCustomObject\r\n")
+        );
+        assert_eq!(cells(&input, delimiter), cells(&outcome.output, delimiter));
+        assert_eq!(outcome.metrics.original_rows, 30);
+        assert_eq!(outcome.metrics.retained_rows, 30);
+        assert_eq!(outcome.recoverability, crate::Recoverability::Lossless);
+        assert!(outcome.stash_writes.is_empty());
+        assert!(saves_both(&outcome.output, &input));
+    }
+}
+
+#[test]
+fn powershell_type_header_cases_that_fail_open() {
+    // A `#TYPE` line that is not exactly one valid record at the very
+    // start, or a table that is not valid underneath it, keeps the
+    // existing fail-open passthrough.
+    let table = "Id,Name\n001,alpha\n002,beta\n";
+    for input in [
+        format!("#TYPE\n{table}"),
+        format!("#TYPEX System.String\n{table}"),
+        format!("#TYPE System.String\n#TYPE System.String\n{table}"),
+        "Id,Name\n#TYPE System.String\n001,alpha\n002,beta\n".to_owned(),
+        "#TYPE System.String\nId,Name\n001,alpha\n".to_owned(),
+        "#TYPE System.String\nId,Name\n001,alpha,extra\n002,beta\n".to_owned(),
+        "#TYPE \"System.String\"\nId,Name\n001,alpha\n002,beta\n".to_owned(),
+    ] {
+        assert!(!TabularCompressor::detect(&input), "{input}");
+        let outcome = TabularCompressor.compress(&input);
+        assert_eq!(outcome.output, input, "{input}");
+        assert!(outcome.operations.is_empty(), "{input}");
+    }
+}
+
+#[test]
+fn powershell_type_header_preserves_quoted_cells_and_empty_final_field() {
+    // Quoted text, an embedded newline, and an empty final field in the
+    // last row: every cell survives compaction, including the type line.
+    // The final empty field renders as a bare trailing comma; the cell
+    // still parses back as an empty string. Whether PowerShell reads
+    // that trailing comma as an empty string or `$null` needs the
+    // Windows round-trip check (see #11487).
+    let mut writer = csv::WriterBuilder::new()
+        .delimiter(b',')
+        .quote_style(csv::QuoteStyle::Always)
+        .terminator(csv::Terminator::CRLF)
+        .from_writer(Vec::new());
+    writer.write_record(["Id", "Name", "Note"]).unwrap();
+    writer
+        .write_record(["001", "alpha", "line 1\r\nline 2"])
+        .unwrap();
+    writer
+        .write_record(["002", "beta", "comma, and \"quote\""])
+        .unwrap();
+    writer.write_record(["003", "gamma", ""]).unwrap();
+    let table = String::from_utf8(writer.into_inner().unwrap()).unwrap();
+    let input = format!("#TYPE System.Management.Automation.PSCustomObject\r\n{table}");
+    assert!(TabularCompressor::detect(&input));
+    let outcome = TabularCompressor.compress(&input);
+    assert_eq!(outcome.operations, [TabularOperation::Compaction]);
+    assert!(
+        outcome
+            .output
+            .starts_with("#TYPE System.Management.Automation.PSCustomObject\r\n")
+    );
+    assert_eq!(cells(&input, b','), cells(&outcome.output, b','));
+    assert_eq!(outcome.metrics.original_rows, 3);
+    assert_eq!(outcome.recoverability, crate::Recoverability::Lossless);
 }
 
 #[test]
