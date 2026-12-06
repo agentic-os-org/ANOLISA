@@ -41,6 +41,8 @@ aw doctor --prefix "$AW_PREFIX" --json
 | `warnings` | Inspect resource paths and finish cleanup; committed uninstall may exit 0 with warnings |
 | `changed: false` | Editing preserved configuration bytes |
 | `policy_update_scope: true` | Candidate passed offline scope validation; run `aw update` to activate it |
+| `result.config_revision` | For successful `config validate`, lowercase SHA-256 hex of the original candidate bytes, including whitespace. Compare it with `aw inspect --json` for the same file. |
+| `result.candidate_config_revision`, `result.baseline_config_revision` | With `config validate --against`, the revisions of the candidate and baseline respectively. The candidate revision equals `result.config_revision`. |
 
 Syntax errors print text to stderr, leave stdout empty and exit 1. I/O failure can occur after publication; inspect state before retrying.
 `config show` returns private configuration values. Fixed management error summaries do not apply to native output or protocol streams.

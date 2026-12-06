@@ -71,6 +71,12 @@ impl Drop for EnsuredService {
     }
 }
 
+/// Return the lowercase SHA-256 revision of the original configuration bytes.
+#[must_use]
+pub fn config_revision(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
 /// Resolve desired service locations without creating files or starting processes.
 ///
 /// `runtime_dir` is the caller's `XDG_RUNTIME_DIR`; `None` selects `/tmp/aw-UID`.
@@ -93,7 +99,7 @@ pub fn resolve(bytes: &[u8], runtime_dir: Option<&Path>) -> Result<ServicePaths>
     };
     let state = field("state_dir")?;
     let endpoint = field("endpoint")?;
-    let revision = format!("{:x}", Sha256::digest(bytes));
+    let revision = config_revision(bytes);
     let (state_dir, namespace) = match (state, endpoint) {
         ("auto", "auto") => {
             let namespace = match runtime_dir {

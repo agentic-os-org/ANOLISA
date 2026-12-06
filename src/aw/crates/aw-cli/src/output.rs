@@ -53,6 +53,11 @@ pub(crate) enum Outcome {
     },
     ConfigurationChecked {
         policy_update_scope: bool,
+        config_revision: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        candidate_config_revision: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        baseline_config_revision: Option<String>,
         #[serde(skip_serializing_if = "Vec::is_empty")]
         projected_out_steps: Vec<projection::ProjectedOutStep>,
     },

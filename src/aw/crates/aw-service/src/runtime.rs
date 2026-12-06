@@ -2,6 +2,7 @@
 
 use crate::{
     audit::{self, Audit},
+    launch_service::config_revision,
     rejected, Capabilities, EventHandle, Identity, Result,
 };
 use aw_core::admission::{AdmissionEngine, AdmissionError};
@@ -137,7 +138,7 @@ impl Runtime {
         let generation = std::fs::read_to_string("/proc/sys/kernel/random/uuid")?
             .trim()
             .to_owned();
-        let revision = format!("{:x}", Sha256::digest(&bytes));
+        let revision = config_revision(&bytes);
         let admission = AdmissionEngine::new().map_err(|error| match error {
             AdmissionError::Configuration(error) => error.into(),
             AdmissionError::Rejected(_) => rejected("binding_preflight"),

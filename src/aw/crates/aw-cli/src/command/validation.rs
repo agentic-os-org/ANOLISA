@@ -1,6 +1,7 @@
 //! Validate configuration and policy scope with the public human or JSON report.
 
 use crate::output::{Outcome, ValidationError};
+use aw_service::launch_service::config_revision;
 use std::{fs::File, io::Read, os::unix::fs::OpenOptionsExt};
 
 fn read(path: &str, input: Option<&'static str>) -> Result<Vec<u8>, ValidationError> {
@@ -28,23 +29,31 @@ fn validate(options: &super::Validate) -> Result<Outcome, ValidationError> {
         input: None,
     };
     let validator = aw_config::Validator::new().map_err(configuration)?;
-    let load = |path: &str, input| {
-        validator
-            .parse(&read(path, input)?)
-            .map_err(|source| ValidationError::Configuration { source, input })
+    let load = |path: &str, input| -> Result<_, ValidationError> {
+        let bytes = read(path, input)?;
+        let parsed = validator
+            .parse(&bytes)
+            .map_err(|source| ValidationError::Configuration { source, input })?;
+        Ok((parsed, config_revision(&bytes)))
     };
-    let candidate = load(
+    let (candidate, revision) = load(
         &options.config,
         options.against.as_ref().map(|_| "candidate"),
     )?;
-    if let Some(path) = &options.against {
-        let baseline = load(path, Some("baseline"))?;
+    let baseline_config_revision = if let Some(path) = &options.against {
+        let (baseline, baseline_revision) = load(path, Some("baseline"))?;
         baseline
             .validate_policy_update(&candidate)
             .map_err(configuration)?;
-    }
+        Some(baseline_revision)
+    } else {
+        None
+    };
     Ok(Outcome::ConfigurationChecked {
         policy_update_scope: options.against.is_some(),
+        candidate_config_revision: options.against.as_ref().map(|_| revision.clone()),
+        config_revision: revision,
+        baseline_config_revision,
         projected_out_steps: crate::output::projection::collect(&candidate)
             .map_err(ValidationError::Projection)?,
     })
