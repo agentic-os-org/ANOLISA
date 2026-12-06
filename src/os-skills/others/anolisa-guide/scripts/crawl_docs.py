@@ -140,58 +140,91 @@ def extract_markdown(html, url):
         "content": content,
     }
 
+def _post_process_prose(segment, re_mod):
+    """Apply Markdown prose cleanup outside fenced code blocks."""
+    # 3. 清理多余的空行（连续超过3个）
+    while '\n\n\n\n' in segment:
+        segment = segment.replace('\n\n\n\n', '\n\n\n')
+
+    # 4. 确保列表项之间没有多余空行
+    segment = re_mod.sub(r'\n\n(- |\* |\d+\. )', r'\n\1', segment)
+
+    # 5. 修复 Markdown 链接文本末尾多余空格（不改普通方括号或行内代码）
+    def _clean_links(match):
+        if match.group(1) is not None:
+            return match.group(0)
+        return f"[{match.group(2)}]("
+
+    segment = re_mod.sub(
+        r'(`+)(?:(?!\1)[^\n])*?\1|\[([^\]]*?[^\s\]])\s+\]\(',
+        _clean_links,
+        segment,
+    )
+    return segment
+
+
 def post_process_markdown(content):
-    """Markdown 后处理：优化格式"""
+    """Markdown 后处理：优化格式（跳过围栏代码块内部）"""
     import re
 
-    # 1. 清理标题中的多余加粗标记（保留完整标题文本，跳过围栏代码块中的 # 注释）
     lines = content.split('\n')
-    processed_lines = []
+    segments = []
+    prose_buf = []
+    fence_buf = []
     in_fence = False
     fence_char = ''
     fence_len = 0
+
     for line in lines:
         stripped = line.lstrip()
         fence_match = re.match(r'^(`{3,}|~{3,})', stripped)
         if fence_match:
             marker = fence_match.group(1)
             if not in_fence:
+                if prose_buf:
+                    segments.append((False, '\n'.join(prose_buf)))
+                    prose_buf = []
                 in_fence = True
                 fence_char = marker[0]
                 fence_len = len(marker)
-            elif (
+                fence_buf.append(line)
+                continue
+            if (
                 marker[0] == fence_char
                 and len(marker) >= fence_len
                 and not stripped[len(marker):].strip()
             ):
+                fence_buf.append(line)
+                segments.append((True, '\n'.join(fence_buf)))
+                fence_buf = []
                 in_fence = False
                 fence_char = ''
                 fence_len = 0
-            processed_lines.append(line)
+                continue
+        if in_fence:
+            fence_buf.append(line)
             continue
-        if not in_fence and re.match(r'^#{1,6} ', line):
-            # 提取标题级别
+
+        # 1. 清理标题中的多余加粗标记（保留完整标题文本）
+        if re.match(r'^#{1,6} ', line):
             level = re.match(r'^#{1,6}', line).group()
-            # 提取标题内容，去掉所有 ** 标记
             title_content = line[len(level):].strip()
             title_content = re.sub(r'\*{2}', '', title_content)
             title_content = re.sub(r'\s+', ' ', title_content).strip()
-            processed_lines.append(f"{level} {title_content}")
+            prose_buf.append(f"{level} {title_content}")
         else:
-            processed_lines.append(line)
-    content = '\n'.join(processed_lines)
-    
-    # 3. 清理多余的空行（连续超过3个）
-    while '\n\n\n\n' in content:
-        content = content.replace('\n\n\n\n', '\n\n\n')
-    
-    # 4. 确保列表项之间没有多余空行
-    content = re.sub(r'\n\n(- |\* |\d+\. )', r'\n\1', content)
-    
-    # 5. 修复链接中的空格
-    content = re.sub(r'\[([^\]]+)\s+\]', r'[\1]', content)
-    
-    return content
+            prose_buf.append(line)
+
+    if prose_buf:
+        segments.append((False, '\n'.join(prose_buf)))
+    if fence_buf:
+        segments.append((True, '\n'.join(fence_buf)))
+
+    output = [
+        text if is_fenced else _post_process_prose(text, re)
+        for is_fenced, text in segments
+    ]
+    return '\n'.join(output)
 
 def _write_text_atomic(output_path, content):
     """原子写入文本文件，避免中断时破坏已有缓存"""
