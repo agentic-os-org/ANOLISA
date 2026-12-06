@@ -32,6 +32,56 @@ subsystem = "shell"
 operation = { glob = "mkfs*" }
 
 # ==========================================================================
+# Shell: git dangerous global/diff flags that can execute arbitrary programs
+# or redirect repository resolution.
+# ==========================================================================
+
+[[rules]]
+name = "shell-deny-git-dangerous-flags"
+outcome = "Deny"
+reason = "Git config/exec/ext-diff option can execute arbitrary programs"
+[rules.matches]
+subsystem = "shell"
+operation = "git"
+arg = [{ key = { one_of = ["-c", "--config-env", "--exec-path", "--ext-diff", "--git-dir", "--work-tree"] } }]
+
+[[rules]]
+name = "shell-deny-git-dangerous-flags-eq"
+outcome = "Deny"
+reason = "Git config/exec/dir option can execute arbitrary programs"
+[rules.matches]
+subsystem = "shell"
+operation = "git"
+arg = [{ key = { glob = "--exec-path=*" } }]
+
+[[rules]]
+name = "shell-deny-git-config-env-eq"
+outcome = "Deny"
+reason = "Git config-env option can execute arbitrary programs"
+[rules.matches]
+subsystem = "shell"
+operation = "git"
+arg = [{ key = { glob = "--config-env=*" } }]
+
+[[rules]]
+name = "shell-deny-git-dir-eq"
+outcome = "Deny"
+reason = "Git directory override option"
+[rules.matches]
+subsystem = "shell"
+operation = "git"
+arg = [{ key = { glob = "--git-dir=*" } }]
+
+[[rules]]
+name = "shell-deny-git-work-tree-eq"
+outcome = "Deny"
+reason = "Git work-tree override option"
+[rules.matches]
+subsystem = "shell"
+operation = "git"
+arg = [{ key = { glob = "--work-tree=*" } }]
+
+# ==========================================================================
 # Shell: git mutating subcommands.
 # ==========================================================================
 
@@ -269,14 +319,21 @@ operation = "git"
 target = "branch"
 arg = [{ key = "--unset-upstream" }]
 
-# Catch-all for any remaining git subcommand (read-only fall-through).
+# Explicit read-only git subcommands (branch/stash mutators are denied above).
+# Unrecognized subcommands or global flags such as `-C` fall through to
+# RequireApproval instead of being auto-allowed.
 [[rules]]
-name = "shell-allow-git-fallback"
+name = "shell-allow-git-readonly"
 outcome = "Allow"
 reason = "Read-only or non-mutating git subcommand"
 [rules.matches]
 subsystem = "shell"
 operation = "git"
+target = { one_of = [
+  "status", "log", "diff", "show", "blame", "describe",
+  "rev-parse", "ls-files", "ls-tree", "shortlog", "grep",
+  "branch", "stash"
+] }
 
 # ==========================================================================
 # sed -i / --in-place — in-place edits mutate the file.
