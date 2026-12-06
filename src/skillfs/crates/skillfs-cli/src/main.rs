@@ -2697,10 +2697,33 @@ async fn cmd_classify(
         .into());
     }
 
-    // Generate a fresh config: first N skills in "major" (default), rest in "other".
-    let n = primary_count.min(all_names.len());
-    let primary: Vec<String> = all_names[..n].to_vec();
-    let secondary: Vec<String> = all_names[n..].to_vec();
+    // Assign parse errors explicitly to "other": mounts include unassigned
+    // skills in the effective default view.
+    let mut primary = Vec::new();
+    let mut secondary = Vec::new();
+    let mut parse_errors = Vec::new();
+    for name in all_names {
+        if store
+            .get(&name)
+            .is_some_and(|skill| skill.parse_status.is_error())
+        {
+            parse_errors.push(escape_ctl_stderr(&name));
+            secondary.push(name);
+        } else if primary.len() < primary_count {
+            primary.push(name);
+        } else {
+            secondary.push(name);
+        }
+    }
+    if !parse_errors.is_empty() {
+        eprintln!(
+            "warning: {} skill(s) with parse errors classified into secondary view 'other':",
+            parse_errors.len()
+        );
+        for name in parse_errors {
+            eprintln!("  - {name}");
+        }
+    }
 
     let cfg = ViewsConfig {
         views: vec![
