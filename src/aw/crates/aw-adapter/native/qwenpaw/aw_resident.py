@@ -23,6 +23,13 @@ from .aw_submission import SubmissionDenied, check_submission
 from .aw_skill import skill_context
 
 
+def selects_tool(hook: dict, name: str) -> bool:
+    names = {"*", "native:qwenpaw:*", "native:qwenpaw:" + name}
+    if not name.startswith("native:"):
+        names.add(name)
+    return all(not names.isdisjoint(hook.get(key, ["*"])) for key in ("event_tools", "step_tools"))
+
+
 class ResidentFailure(RuntimeError):
     """Fail closed at the verified native dispatch and delivery boundaries."""
 
@@ -494,15 +501,9 @@ class ResidentMiddleware(MiddlewareBase):
                     raise
             self.request_released = True
 
-    def selected(self, hook, call):
-        def matches(selectors):
-            return any(value in ("*", call.name, "native:qwenpaw:*", "native:qwenpaw:" + call.name)
-                       for value in selectors)
-        return matches(hook.get("event_tools", ["*"])) and matches(hook.get("step_tools", ["*"]))
-
     def checks_input(self, call):
         return any(h["event"] == "tool.before" and h["step"] != "$aw.observe"
-                   and self.selected(h, call) for h in self.config["hooks"])
+                   and selects_tool(h, call.name) for h in self.config["hooks"])
 
     def accepts_native_input(self, invocation):
         # Private execution and MCP keep their independent argument bindings.
@@ -526,7 +527,7 @@ class ResidentMiddleware(MiddlewareBase):
             if len(json.dumps(arguments, ensure_ascii=False, separators=(",", ":")).encode()) > 1024 * 1024:
                 logging.getLogger(__name__).warning("AW invocation input exceeds the registration limit")
                 if any(h["event"] == "tool.after" and h["on_error"] == "withhold_result"
-                       and self.selected(h, invocation.call) for h in self.config["hooks"]):
+                       and selects_tool(h, invocation.call.name) for h in self.config["hooks"]):
                     raise ResidentFailure("AW cannot register a required result check")
                 invocation.oversized = True
                 return
@@ -548,7 +549,7 @@ class ResidentMiddleware(MiddlewareBase):
         # Withhold native/UI chunks and redact the accumulated response instead.
         return self.private or any(h["event"] == "tool.after"
                                    and (h["on_error"] == "withhold_result" or h.get("replace_result", False))
-                                   and self.selected(h, call)
+                                   and selects_tool(h, call.name)
                                    for h in self.config["hooks"])
 
     async def hooks(self, invocation, event, response=None):

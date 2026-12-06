@@ -7,6 +7,11 @@ from aw_resident_test import aw_resident
 
 
 class ReviewResidentTests(NativeFixture):
+    def test_shared_tool_selectors(self):
+        cases = ROOT / "tests/fixtures/tool-selectors.json"
+        for case in json.loads(cases.read_text().replace("ADAPTER", "qwenpaw")):
+            self.assertEqual(aw_resident.selects_tool(case, case["name"]), case["selected"], case)
+
     async def test_large_input_cannot_bypass_strict_result_policy(self):
         executed = []
         async def tool(call):

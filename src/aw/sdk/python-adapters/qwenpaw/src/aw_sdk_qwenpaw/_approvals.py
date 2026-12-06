@@ -28,6 +28,7 @@ from qwenpaw.drivers.adapters.agentscope_tool import DriverCapabilityTool
 from qwenpaw.tool_calls import ToolCoordinatorMiddleware
 
 from . import _driver_approval as driver
+from ._native.aw_resident import selects_tool
 
 PROFILE = {
     "adapter": "qwenpaw",
@@ -42,11 +43,6 @@ EVENTS = {
 
 def encode(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False)
-
-
-def selected(hook, name):
-    names = {"*", name, "native:qwenpaw:*", "native:qwenpaw:" + name}
-    return all(names.intersection(hook.get(key, ["*"])) for key in ("event_tools", "step_tools"))
 
 
 def active_tools(agent, name):
@@ -252,7 +248,7 @@ class Middleware(MiddlewareBase):
             raise AwError("qwenpaw_original_model_call_required")
         hooks = task.routes["hooks"]
         before = [h for h in hooks if h["event"] == "tool.before"]
-        permission = any(h["step"] == "$aw.permission" and selected(h, block.name) for h in hooks)
+        permission = any(h["step"] == "$aw.permission" and selects_tool(h, block.name) for h in hooks)
         driver_tool = None
         if permission:
             tools = active_tools(agent, block.name)
@@ -277,7 +273,7 @@ class Middleware(MiddlewareBase):
 
         # A neutral callback also delivers shadow steps. Only matching enforcing
         # asks need the exact dispatch snapshot. Service selects all other steps.
-        if any(h.get("ask") and selected(h, block.name) for h in before):
+        if any(h.get("ask") and selects_tool(h, block.name) for h in before):
             approval_call()
         if before and not await self.evaluate("tool.before", agent, block, call):
             yield ToolResponse(
