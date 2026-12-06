@@ -180,7 +180,9 @@ async function renderReuseReview(label = '', state = '') {
   assert.deepEqual(driver.slots[0].value, []);
   driver.slots[1].setter(label);
   driver.slots[2].setter(state);
-  driver.render(page).effects[0]();
+  const initialEffects = driver.render(page).effects;
+  const unmount = initialEffects[0]();
+  initialEffects[1]();
   const row = (id) => ({ session_id: id, effective_label: label || 'unknown',
     confirm_state: state || 'unconfirmed', human_backed: false, auto_rules: [] });
   const original = row('target');
@@ -193,7 +195,7 @@ async function renderReuseReview(label = '', state = '') {
     assert.ok(result, `visible action ${text}`);
     return result;
   }
-  return { driver, page, calls, original, button };
+  return { driver, page, calls, original, button, unmount };
 }
 
 for (const scenario of [
@@ -242,7 +244,7 @@ test('reuse confirm supersedes a pending pre-commit list read under the active f
   const decidePromise = button('reuse.confirm').props.onClick();
 
   driver.slots[1].setter('');
-  const staleLoadPromise = driver.render(page).effects[0]();
+  const staleLoadPromise = driver.render(page).effects[1]();
   const staleRead = calls.fetchReuseSessions[1];
   assert.equal(driver.slots[4].value, true);
 
@@ -282,7 +284,7 @@ test('reuse confirm suppresses an error from a superseded pre-commit list read',
   const decidePromise = button('reuse.confirm').props.onClick();
 
   driver.slots[1].setter('good');
-  const staleLoadPromise = driver.render(page).effects[0]();
+  const staleLoadPromise = driver.render(page).effects[1]();
   const staleRead = calls.fetchReuseSessions[1];
 
   const confirmed = { ...original, confirm_state: 'confirmed', human_backed: true };
@@ -307,7 +309,7 @@ test('reuse rejudge retires an in-flight pre-rejudge list read and honours curre
   const rejudgePromise = button('reuse.rejudge').props.onClick();
 
   driver.slots[1].setter('good');
-  const staleLoadPromise = driver.render(page).effects[0]();
+  const staleLoadPromise = driver.render(page).effects[1]();
   const staleRead = calls.fetchReuseSessions[1];
 
   calls.runReuseJudgements[0].resolve({ examined: 1, judged: 1 });
@@ -338,7 +340,7 @@ test('reuse rejudge suppresses an error from a superseded pre-rejudge list read'
   const rejudgePromise = button('reuse.rejudge').props.onClick();
 
   driver.slots[1].setter('');
-  const staleLoadPromise = driver.render(page).effects[0]();
+  const staleLoadPromise = driver.render(page).effects[1]();
   const staleRead = calls.fetchReuseSessions[1];
 
   calls.runReuseJudgements[0].resolve({ examined: 1, judged: 1 });
@@ -362,7 +364,7 @@ test('failed reuse decision leaves an in-flight list read intact without issuing
   const decidePromise = button('reuse.confirm').props.onClick();
 
   driver.slots[1].setter('');
-  const activeLoadPromise = driver.render(page).effects[0]();
+  const activeLoadPromise = driver.render(page).effects[1]();
   const activeRead = calls.fetchReuseSessions[1];
 
   calls.decideReuseLabel[0].reject(new Error('decision failed'));
@@ -383,6 +385,161 @@ test('failed reuse decision leaves an in-flight list read intact without issuing
   assert.deepEqual(driver.slots[0].value, [fresh]);
   assert.equal(driver.slots[4].value, false);
   assert.equal(driver.slots[7].value, 'decision failed');
+});
+
+test('reuse page survives React 18 StrictMode mount-unmount-remount without load deadlock', async () => {
+  const driver = createHooksDriver();
+  const { calls, stubs } = deferredFetchStubs([
+    'fetchReuseSessions', 'decideReuseLabel', 'runReuseJudgements',
+  ]);
+  const page = loadPageModule('src/pages/ReuseLabelsPage.tsx', {
+    '../i18n': { useI18n: () => ({ t: (key) => key }) },
+    '../utils/apiClient': stubs,
+    '../utils/setSelection': loadPageModule('src/utils/setSelection.ts', {}, driver),
+    '../types/reuse': { ASSIGNABLE_LABELS: ['good', 'bad', 'useless'] },
+  }, driver).ReuseLabelsPage;
+
+  // Mount 1: run both effects in declaration order.
+  const mount1 = driver.render(page).effects;
+  const cleanup1 = mount1[0]();
+  const load1 = mount1[1]();
+  assert.equal(calls.fetchReuseSessions.length, 1);
+  assert.equal(driver.slots[4].value, true);
+
+  // StrictMode simulated unmount: run cleanup.
+  cleanup1();
+  assert.equal(calls.fetchReuseSessions[0].args[1]?.signal?.aborted, true);
+
+  // StrictMode simulated remount: run both effects in declaration order.
+  const mount2 = driver.render(page).effects;
+  const cleanup2 = mount2[0]();
+  const load2 = mount2[1]();
+  assert.equal(calls.fetchReuseSessions.length, 2, 'remount must issue a fresh load');
+
+  // Aborted mount-1 fetch rejects; mount-2 fetch resolves.
+  calls.fetchReuseSessions[0].reject(new DOMException('Aborted', 'AbortError'));
+  await load1;
+  const remountRow = {
+    session_id: 'remounted',
+    effective_label: 'unknown',
+    confirm_state: 'unconfirmed',
+    human_backed: false,
+    auto_rules: [],
+  };
+  calls.fetchReuseSessions[1].resolve({ sessions: [remountRow] });
+  await load2;
+  await settle();
+
+  assert.deepEqual(driver.slots[0].value, [remountRow]);
+  assert.equal(driver.slots[4].value, false, 'loading must clear after StrictMode remount');
+  assert.equal(driver.slots[7].value, null);
+  cleanup2();
+});
+
+test('reuse batch judge aborts in-flight loop on unmount and stops firing paid requests', async () => {
+  const { driver, page, calls, unmount } = await renderReuseReview('unknown', 'unconfirmed');
+  driver.slots[3].setter(new Set(['target', 'other', 'third']));
+  const tree = driver.render(page).element;
+  const judgeBtn = findElement(
+    tree,
+    (node) => node.type === 'button' && elementText(node).join('').includes('reuse.runJudgeSelected'),
+  );
+  assert.ok(judgeBtn, 'judge button must be visible');
+
+  const judgePromise = judgeBtn.props.onClick();
+  assert.equal(calls.runReuseJudgements.length, 1);
+  const firstSignal = calls.runReuseJudgements[0].args[1]?.signal;
+  assert.ok(firstSignal instanceof AbortSignal, 'onJudge must pass AbortSignal');
+  assert.equal(firstSignal.aborted, false);
+
+  // Unmount mid-loop while the first paid LLM call is still in-flight.
+  unmount();
+  assert.equal(firstSignal.aborted, true, 'unmount must abort the active judge request');
+
+  calls.runReuseJudgements[0].reject(new DOMException('Aborted', 'AbortError'));
+  await judgePromise;
+  await settle();
+
+  assert.equal(calls.runReuseJudgements.length, 1, 'unmounted loop must not fire extra paid judge calls');
+  assert.equal(calls.fetchReuseSessions.length, 1, 'unmounted loop must not trigger post-judge load');
+  assert.equal(driver.slots[9].value, null, 'judge report must not be written after unmount');
+  assert.equal(driver.slots[11].value, null, 'panel must not be switched after unmount');
+  assert.equal(driver.slots[7].value, null, 'abort must not surface an error banner');
+});
+
+test('reuse runAction blocks rapid double-click duplicate mutations synchronously', async () => {
+  const { calls, original, button } = await renderReuseReview('unknown');
+  const confirmBtn = button('reuse.confirm');
+
+  // Fire two clicks synchronously before React re-renders disabled={busy !== null}.
+  const first = confirmBtn.props.onClick();
+  const second = confirmBtn.props.onClick();
+  assert.equal(calls.decideReuseLabel.length, 1, 'second synchronous click must be ignored');
+
+  calls.decideReuseLabel[0].resolve({ ...original, confirm_state: 'confirmed', human_backed: true });
+  await Promise.all([first, second]);
+
+  // Once settled, a subsequent click is allowed again.
+  const third = button('reuse.confirm', 'other').props.onClick();
+  assert.equal(calls.decideReuseLabel.length, 2, 'action must unlock after previous settles');
+  calls.decideReuseLabel[1].resolve({ ...original, session_id: 'other', confirm_state: 'confirmed', human_backed: true });
+  await third;
+});
+
+test('reuse onRejudge preserves active label and state filters and prunes filtered-out rows', async () => {
+  const { driver, calls, button } = await renderReuseReview('unknown', 'unconfirmed');
+  driver.slots[3].setter(new Set(['target', 'other']));
+
+  const pending = button('reuse.rejudge').props.onClick();
+  assert.equal(calls.runReuseJudgements.length, 1);
+  assert.ok(calls.runReuseJudgements[0].args[1]?.signal instanceof AbortSignal);
+
+  calls.runReuseJudgements[0].resolve({ examined: 1, judged: 1 });
+  await settle();
+
+  assert.equal(calls.fetchReuseSessions.length, 2);
+  assert.deepEqual(calls.fetchReuseSessions[1].args[0], {
+    label: 'unknown',
+    confirmState: 'unconfirmed',
+    limit: 200,
+  });
+  assert.ok(calls.fetchReuseSessions[1].args[1]?.signal instanceof AbortSignal);
+
+  // Backend filtered out 'target' because rejudging changed its effective_label.
+  const remainingOther = driver.slots[0].value.find((row) => row.session_id === 'other');
+  calls.fetchReuseSessions[1].resolve({ sessions: [remainingOther] });
+  await pending;
+
+  assert.deepEqual(driver.slots[0].value.map((row) => row.session_id), ['other']);
+  assert.deepEqual([...driver.slots[3].value], ['other']);
+});
+
+test('reuse onRejudge drops stale refresh if filter changed and new load already finished', async () => {
+  const { driver, page, calls, original, button } = await renderReuseReview('unknown', 'unconfirmed');
+  const pending = button('reuse.rejudge').props.onClick();
+  calls.runReuseJudgements[0].resolve({ examined: 1, judged: 1 });
+  await settle();
+
+  // onRejudge issued its filtered refresh under label='unknown'.
+  assert.equal(calls.fetchReuseSessions.length, 2);
+  const staleRejudgeRefresh = calls.fetchReuseSessions[1];
+
+  // Meanwhile the user switches to label='good' and that new load completes
+  // with the rejudged target row already present in the new list.
+  driver.slots[1].setter('good');
+  const filterLoadPromise = driver.render(page).effects[1]();
+  assert.equal(calls.fetchReuseSessions.length, 3);
+  const rejudgedGood = { ...original, effective_label: 'good', llm_label: 'good' };
+  calls.fetchReuseSessions[2].resolve({ sessions: [rejudgedGood] });
+  await filterLoadPromise;
+  await settle();
+
+  // The older onRejudge refresh (for label='unknown') resolves LAST without
+  // 'target' — it must NOT delete 'target' from the newer 'good' list.
+  staleRejudgeRefresh.resolve({ sessions: [] });
+  await pending;
+
+  assert.deepEqual(driver.slots[0].value, [rejudgedGood]);
 });
 
 // Mirrors the shared helper's contract: the evidence link may only name a case

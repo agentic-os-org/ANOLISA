@@ -157,17 +157,23 @@ export async function runReuseTriage(limit?: number): Promise<TriageReport> {
 }
 
 /** Lists labelled trajectories, newest decision first. */
-export async function fetchReuseSessions(filter: {
-  label?: TrajectoryLabel;
-  confirmState?: ConfirmState;
-  limit?: number;
-} = {}): Promise<SessionsResponse> {
+export async function fetchReuseSessions(
+  filter: {
+    label?: TrajectoryLabel;
+    confirmState?: ConfirmState;
+    limit?: number;
+  } = {},
+  options?: { signal?: AbortSignal },
+): Promise<SessionsResponse> {
   const params = new URLSearchParams();
   if (filter.label) params.set('label', filter.label);
   if (filter.confirmState) params.set('confirm_state', filter.confirmState);
   if (filter.limit !== undefined) params.set('limit', String(filter.limit));
   const qs = params.toString() ? `?${params.toString()}` : '';
-  return apiFetch<SessionsResponse>(`${API_BASE}/api/reuse/sessions${qs}`);
+  return apiFetch<SessionsResponse>(
+    `${API_BASE}/api/reuse/sessions${qs}`,
+    options?.signal ? { signal: options.signal } : {},
+  );
 }
 
 /**
@@ -232,11 +238,13 @@ export async function fetchReuseLabelStats(): Promise<LabelStatsResponse> {
  */
 export async function runReuseJudgements(
   input: { sessionIds?: string[]; limit?: number } = {},
+  options?: { signal?: AbortSignal },
 ): Promise<JudgeReport> {
   return apiFetch<JudgeReport>(`${API_BASE}/api/reuse/judge`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ session_ids: input.sessionIds, limit: input.limit }),
+    ...(options?.signal ? { signal: options.signal } : {}),
   });
 }
 

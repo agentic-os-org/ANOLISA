@@ -313,6 +313,18 @@ test('reuse-labels: a refetch after a long action honours the active filter', ()
   );
 });
 
+test('reuse-labels: unmount aborts actions, runAction guards double-click, onRejudge keeps filters', () => {
+  const source = readSource('src/pages/ReuseLabelsPage.tsx');
+  assert.match(source, /const busyRef = useRef\(false\);/);
+  assert.match(source, /if \(busyRef\.current \|\| !mountedRef\.current\) return;\s*busyRef\.current = true;/);
+  assert.match(source, /activeActionControllerRef\.current\?\.abort\(\);/);
+  assert.match(
+    source,
+    /const onRejudge = [\s\S]*?const requestedLabel = labelFilterRef\.current;\s*const requestedState = stateFilterRef\.current;[\s\S]*?fetchReuseSessions\(\s*\{\s*label: requestedLabel \|\| undefined,\s*confirmState: requestedState \|\| undefined,\s*limit: PAGE_LIMIT,\s*\},\s*\{ signal \},/,
+    'ReuseLabelsPage.onRejudge: must snapshot and pass active label/state filters and abort signal',
+  );
+});
+
 test('reuse-labels: toggling a criterion compares the selected rows', () => {
   const source = readSource('src/pages/ReuseLabelsPage.tsx');
   assert.match(source, /import \{ sameMembers \} from '\.\.\/utils\/setSelection';/);
