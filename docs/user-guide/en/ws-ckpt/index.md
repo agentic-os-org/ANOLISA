@@ -278,7 +278,13 @@ uses this preview and revalidation. Update the CLI and daemon together; an older
 daemon that does not support recovery preview cannot execute this CLI flow.
 
 Normally, `recover` copies a registered workspace into a plain directory, then
-removes its managed subvolume and snapshots. If the files are restored but the
+removes its managed subvolume and snapshots. While lookup resolves CLI path
+aliases, recovery itself requires the registered workspace's parent path to
+consist of real directories without symlink components and to remain unchanged
+while files are copied and published; if a registered parent component is a
+symlink or the parent directory changes during recovery, `recover` fails closed
+without writing through the symlink or deleting the managed subvolume and
+snapshots. If the files are restored but the
 daemon cannot save the updated registration, the command exits with an error
 and retains the index. Fix the state directory write error, then run
 `ws-ckpt unregister -w <workspace>` to finish removing the registration.
