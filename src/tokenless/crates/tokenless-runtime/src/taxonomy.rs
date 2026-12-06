@@ -19,25 +19,31 @@ use tokenless_protocol::ContentOrigin;
 static TAXONOMY_JSON: &str =
     include_str!("../../../adapters/tokenless/common/hooks/tool_categories.json");
 
-/// Per-tool truncation limits handed to the response compressor
-/// (layer 2 shell vs layer 3 API in `tool_categories.json`).
+/// Per-origin JSON compression limits handed to the response compressor
+/// (layer 2 shell vs layer 3 API).
+///
+/// The truncation limits stay synced with `tool_categories.json`;
+/// `lossless_early_return_max_tokens` is Core-owned policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ToolThresholds {
     pub truncate_strings_at: usize,
     pub truncate_arrays_at: usize,
     pub max_depth: usize,
+    pub lossless_early_return_max_tokens: usize,
 }
 
 const SHELL_THRESHOLDS: ToolThresholds = ToolThresholds {
     truncate_strings_at: 65_536,
     truncate_arrays_at: 128,
     max_depth: 8,
+    lossless_early_return_max_tokens: 3_000,
 };
 
 const API_THRESHOLDS: ToolThresholds = ToolThresholds {
     truncate_strings_at: 1_048_576,
     truncate_arrays_at: 65_536,
     max_depth: 32,
+    lossless_early_return_max_tokens: 6_000,
 };
 
 #[derive(Deserialize)]
@@ -75,6 +81,7 @@ impl RawThresholds {
                 .truncate_arrays_at
                 .unwrap_or(defaults.truncate_arrays_at),
             max_depth: raw.max_depth.unwrap_or(defaults.max_depth),
+            lossless_early_return_max_tokens: defaults.lossless_early_return_max_tokens,
         }
     }
 }
@@ -141,7 +148,15 @@ mod tests {
             thresholds_for(ContentOrigin::CommandOutput),
             SHELL_THRESHOLDS
         );
+        assert_eq!(
+            thresholds_for(ContentOrigin::CommandOutput).lossless_early_return_max_tokens,
+            3_000
+        );
         assert_eq!(thresholds_for(ContentOrigin::ApiResponse), API_THRESHOLDS);
+        assert_eq!(
+            thresholds_for(ContentOrigin::ApiResponse).lossless_early_return_max_tokens,
+            6_000
+        );
         assert_eq!(thresholds_for(ContentOrigin::FileContent), API_THRESHOLDS);
         assert_eq!(thresholds_for(ContentOrigin::FileRead), SHELL_THRESHOLDS);
     }
