@@ -57,6 +57,83 @@ pub struct TraceSummary {
     pub user_query: Option<String>,
 }
 
+/// Read-only copies skip migrations. Only fixed SQL fragments selected by this
+/// probe enter queries; a missing table still errors when the query is prepared.
+struct EventColumns(std::collections::HashSet<String>);
+
+impl EventColumns {
+    fn read(conn: &rusqlite::Connection) -> rusqlite::Result<Self> {
+        let mut stmt = conn.prepare("PRAGMA table_info(genai_events)")?;
+        stmt.query_map([], |r| Ok(r.get::<_, String>(1)?.to_ascii_lowercase()))?
+            .collect::<rusqlite::Result<_>>()
+            .map(Self)
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.0.contains(name)
+    }
+
+    fn or_null(&self, name: &'static str) -> &'static str {
+        if self.has(name) { name } else { "NULL" }
+    }
+
+    fn start_ts(&self) -> &'static str {
+        if self.has("start_timestamp_ns") {
+            "start_timestamp_ns"
+        } else {
+            "timestamp_ns"
+        }
+    }
+
+    fn end_ts(&self) -> String {
+        if self.has("end_timestamp_ns") {
+            "end_timestamp_ns".into()
+        } else if self.has("duration_ns") {
+            format!(
+                "CASE WHEN duration_ns IS NOT NULL THEN {} + duration_ns END",
+                self.start_ts()
+            )
+        } else {
+            "NULL".into()
+        }
+    }
+
+    fn billed_input(&self) -> String {
+        let base = "COALESCE(input_tokens, 0)";
+        if !self.has("provider")
+            || !(self.has("cache_creation_tokens") || self.has("cache_read_tokens"))
+        {
+            return base.into();
+        }
+        if self.has("input_tokens_includes_cache")
+            && self.has("cache_creation_tokens")
+            && self.has("cache_read_tokens")
+        {
+            return billed_input_col!().into();
+        }
+        let creation = self.or_null("cache_creation_tokens");
+        let read = self.or_null("cache_read_tokens");
+        let flag = self.or_null("input_tokens_includes_cache");
+        format!(
+            "{base} + CASE WHEN {flag} = 1 THEN 0 WHEN LOWER(COALESCE(provider, '')) = 'anthropic' THEN COALESCE({creation}, 0) + COALESCE({read}, 0) ELSE 0 END"
+        )
+    }
+
+    fn agent_parts(&self) -> (&'static str, &'static str) {
+        (self.or_null("agent_name"), self.or_null("process_name"))
+    }
+
+    fn recap_pred(&self, qualifier: &str) -> String {
+        if self.has("user_query") {
+            format!(
+                "({qualifier}call_kind = 'recap' AND COALESCE({qualifier}user_query, '') NOT LIKE 'Summarize only grounded work into the supplied JSON schema%')"
+            )
+        } else {
+            format!("{qualifier}call_kind = 'recap'")
+        }
+    }
+}
+
 impl GenAISqliteStore {
     // ─── Query methods ───────────────────────────────────────────────────────
 
@@ -77,6 +154,11 @@ impl GenAISqliteStore {
         include_auxiliary: bool,
     ) -> Result<Vec<SessionSummary>, Box<dyn std::error::Error>> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let cols = EventColumns::read(&conn)?;
+        let include_auxiliary = include_auxiliary || !cols.has("call_kind");
+        let start_ts = cols.start_ts();
+        let billed_input = cols.billed_input();
+        let (agent, process) = cols.agent_parts();
         // Session-formation predicate. Recap rows are allowed to *form* a
         // session (#7271): a qwen CLI headless call whose main LLM call was
         // missed by the capture path leaves only its follow-up managed-memory
@@ -86,9 +168,12 @@ impl GenAISqliteStore {
         // analyzer-only background sessions stay hidden; web_search-only
         // sessions stay hidden too.
         let call_kind_filter = if include_auxiliary {
-            ""
+            String::new()
         } else {
-            " AND (call_kind = 'main' OR call_kind IS NULL OR call_kind = 'recap')"
+            format!(
+                " AND (call_kind = 'main' OR call_kind IS NULL OR {})",
+                cols.recap_pred("")
+            )
         };
         // Numbers stay billed on main calls only so existing sessions' token
         // totals and conversation counts are unchanged; a recap-only session
@@ -109,12 +194,7 @@ impl GenAISqliteStore {
             "CASE WHEN (call_kind = 'main' OR call_kind IS NULL) THEN "
         };
         let text_aux_end = if include_auxiliary { "" } else { " END" };
-        let conv_count_expr = if include_auxiliary {
-            "conversation_id".to_string()
-        } else {
-            "CASE WHEN (call_kind = 'main' OR call_kind IS NULL) THEN conversation_id END"
-                .to_string()
-        };
+        let conversation = cols.or_null("conversation_id");
         // Nullable-text fallbacks must only kick in when the session has no
         // main rows at all (#7271 review): if main rows exist but carry NULL
         // model/agent_name, falling back to a recap row would change what
@@ -132,75 +212,58 @@ impl GenAISqliteStore {
                AND gm.event_type = 'llm_call' \
                AND (gm.call_kind = 'main' OR gm.call_kind IS NULL))"
         };
-        let model_expr = if include_auxiliary {
-            "MAX(model)".to_string()
-        } else {
-            format!(
-                "CASE WHEN {has_main} THEN MAX({text_aux_guard}model{text_aux_end}) ELSE MAX(model) END"
-            )
+        let model = cols.or_null("model");
+        let preferred_max = |column: &str| {
+            if include_auxiliary {
+                format!("MAX({column})")
+            } else {
+                format!(
+                    "CASE WHEN {has_main} THEN MAX({text_aux_guard}{column}{text_aux_end}) ELSE MAX({column}) END"
+                )
+            }
         };
-        let agent_expr = if include_auxiliary {
-            "COALESCE(MAX(NULLIF(TRIM(agent_name), '')), MAX(NULLIF(TRIM(process_name), '')))"
-                .to_string()
-        } else {
-            format!(
-                "CASE WHEN {has_main} \
-                 THEN COALESCE(MAX(NULLIF(TRIM({text_aux_guard}agent_name{text_aux_end}), '')), \
-                            MAX(NULLIF(TRIM({text_aux_guard}process_name{text_aux_end}), ''))) \
-                 ELSE COALESCE(MAX(NULLIF(TRIM(agent_name), '')), MAX(NULLIF(TRIM(process_name), ''))) END"
-            )
-        };
+        let model_expr = preferred_max(model);
+        let agent_max = preferred_max(&format!("NULLIF(TRIM({agent}), '')"));
+        let process_max = preferred_max(&format!("NULLIF(TRIM({process}), '')"));
         // Same filter for the correlated user-query subqueries (g2-qualified).
         // Recap rows become visible when the session has no main rows, so a
         // recap-only session's preview is inspectable instead of NULL (#7271
         // review P1); mixed sessions keep main-only previews.
         let sub_call_kind_filter = if include_auxiliary {
-            ""
+            String::new()
         } else {
-            " AND ((g2.call_kind = 'main' OR g2.call_kind IS NULL) OR (g2.call_kind = 'recap' \
-             AND NOT EXISTS (SELECT 1 FROM genai_events gm WHERE gm.session_id = g1.session_id \
-             AND gm.event_type = 'llm_call' AND (gm.call_kind = 'main' OR gm.call_kind IS NULL))))"
+            format!(
+                " AND ((g2.call_kind = 'main' OR g2.call_kind IS NULL) OR ({} \
+                 AND NOT EXISTS (SELECT 1 FROM genai_events gm WHERE gm.session_id = g1.session_id \
+                 AND gm.event_type = 'llm_call' AND (gm.call_kind = 'main' OR gm.call_kind IS NULL))))",
+                cols.recap_pred("g2.")
+            )
+        };
+        let preview = |order: &str| {
+            if !cols.has("user_query") {
+                return "NULL".to_string();
+            }
+            format!(
+                "(SELECT substr(g2.user_query, 1, 200) FROM genai_events g2
+                      WHERE g2.session_id = g1.session_id AND g2.event_type = 'llm_call'
+                        AND g2.user_query IS NOT NULL AND g2.user_query != ''
+                        AND g2.{start_ts} BETWEEN ?1 AND ?2{sub_call_kind_filter}
+                      ORDER BY g2.{start_ts} {order} LIMIT 1)"
+            )
         };
         let sql = format!(
-            concat!(
-                "SELECT session_id,
-                    COUNT(DISTINCT {conv_count_expr}) AS conversation_count,
-                    COALESCE(MIN({text_aux_guard}start_timestamp_ns{text_aux_end}), MIN(start_timestamp_ns)) AS first_seen_ns,
-                    COALESCE(MAX({text_aux_guard}start_timestamp_ns{text_aux_end}), MAX(start_timestamp_ns)) AS last_seen_ns,
-                    COALESCE(SUM({aux_guard}",
-                billed_input_col!(),
-                "{aux_close}), 0)  AS total_input,
-                    COALESCE(SUM({aux_guard}output_tokens{aux_close}), 0) AS total_output,
-                    {model_expr} AS model,
-                    {agent_expr} AS agent_name,
-                    (SELECT substr(g2.user_query, 1, 200) FROM genai_events g2
-                      WHERE g2.session_id = g1.session_id
-                        AND g2.event_type = 'llm_call'
-                        AND g2.user_query IS NOT NULL AND g2.user_query != ''
-                        AND g2.start_timestamp_ns BETWEEN ?1 AND ?2{sub_call_kind_filter}
-                      ORDER BY g2.start_timestamp_ns ASC LIMIT 1) AS first_user_query,
-                    (SELECT substr(g2.user_query, 1, 200) FROM genai_events g2
-                      WHERE g2.session_id = g1.session_id
-                        AND g2.event_type = 'llm_call'
-                        AND g2.user_query IS NOT NULL AND g2.user_query != ''
-                        AND g2.start_timestamp_ns BETWEEN ?1 AND ?2{sub_call_kind_filter}
-                      ORDER BY g2.start_timestamp_ns DESC LIMIT 1) AS last_user_query
+            "SELECT session_id,
+                    COUNT(DISTINCT {text_aux_guard}{conversation}{text_aux_end}),
+                    COALESCE(MIN({text_aux_guard}{start_ts}{text_aux_end}), MIN({start_ts})),
+                    COALESCE(MAX({text_aux_guard}{start_ts}{text_aux_end}), MAX({start_ts})) AS last_seen_ns,
+                    COALESCE(SUM({aux_guard}{billed_input}{aux_guard_close}), 0),
+                    COALESCE(SUM({aux_guard}output_tokens{aux_guard_close}), 0),
+                    {model_expr}, COALESCE({agent_max}, {process_max}),
+                    {} AS first_user_query, {} AS last_user_query
              FROM genai_events g1
-             WHERE event_type = 'llm_call'
-               AND session_id IS NOT NULL
-               AND start_timestamp_ns BETWEEN ?1 AND ?2{call_kind_filter}
-             GROUP BY session_id
-             ORDER BY last_seen_ns DESC"
-            ),
-            sub_call_kind_filter = sub_call_kind_filter,
-            call_kind_filter = call_kind_filter,
-            aux_guard = aux_guard,
-            aux_close = aux_guard_close,
-            text_aux_guard = text_aux_guard,
-            text_aux_end = text_aux_end,
-            model_expr = model_expr,
-            agent_expr = agent_expr,
-            conv_count_expr = conv_count_expr
+             WHERE event_type = 'llm_call' AND session_id IS NOT NULL
+               AND {start_ts} BETWEEN ?1 AND ?2{call_kind_filter}
+             GROUP BY session_id ORDER BY last_seen_ns DESC", preview("ASC"), preview("DESC")
         );
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params![start_ns, end_ns], |row| {
@@ -236,44 +299,26 @@ impl GenAISqliteStore {
     ) -> Result<Vec<SavingsSessionSummary>, Box<dyn std::error::Error>> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
 
-        let sql: &str = if agent_name.is_some() {
-            concat!(
-                "SELECT session_id,
-                    COALESCE(MAX(NULLIF(TRIM(agent_name), '')),
-                             MAX(NULLIF(TRIM(process_name), '')))       AS agent_name,
-                    COALESCE(SUM(",
-                billed_input_col!(),
-                "), 0)   AS total_input,
-                    COALESCE(SUM(output_tokens), 0)  AS total_output,
-                    COUNT(*)                         AS request_count
-             FROM genai_events
-             WHERE event_type = 'llm_call'
-               AND session_id IS NOT NULL
-               AND start_timestamp_ns BETWEEN ?1 AND ?2
-               AND COALESCE(NULLIF(TRIM(agent_name), ''), NULLIF(TRIM(process_name), '')) COLLATE NOCASE = ?3 COLLATE NOCASE
-             GROUP BY session_id
-             ORDER BY MAX(start_timestamp_ns) DESC"
+        let cols = EventColumns::read(&conn)?;
+        let (agent, process) = cols.agent_parts();
+        let start_ts = cols.start_ts();
+        let agent_filter = if agent_name.is_some() {
+            format!(
+                " AND COALESCE(NULLIF(TRIM({agent}), ''), NULLIF(TRIM({process}), '')) = ?3 COLLATE NOCASE"
             )
         } else {
-            concat!(
-                "SELECT session_id,
-                    COALESCE(MAX(NULLIF(TRIM(agent_name), '')),
-                             MAX(NULLIF(TRIM(process_name), '')))       AS agent_name,
-                    COALESCE(SUM(",
-                billed_input_col!(),
-                "), 0)   AS total_input,
-                    COALESCE(SUM(output_tokens), 0)  AS total_output,
-                    COUNT(*)                         AS request_count
-             FROM genai_events
-             WHERE event_type = 'llm_call'
-               AND session_id IS NOT NULL
-               AND start_timestamp_ns BETWEEN ?1 AND ?2
-             GROUP BY session_id
-             ORDER BY MAX(start_timestamp_ns) DESC"
-            )
+            String::new()
         };
-
-        let mut stmt = conn.prepare(sql)?;
+        let sql = format!(
+            "SELECT session_id,
+                    COALESCE(MAX(NULLIF(TRIM({agent}), '')), MAX(NULLIF(TRIM({process}), ''))),
+                    COALESCE(SUM({}), 0), COALESCE(SUM(output_tokens), 0), COUNT(*)
+             FROM genai_events WHERE event_type = 'llm_call' AND session_id IS NOT NULL
+               AND {start_ts} BETWEEN ?1 AND ?2{agent_filter}
+             GROUP BY session_id ORDER BY MAX({start_ts}) DESC",
+            cols.billed_input()
+        );
+        let mut stmt = conn.prepare(&sql)?;
 
         let map_row = |row: &rusqlite::Row| -> rusqlite::Result<SavingsSessionSummary> {
             Ok(SavingsSessionSummary {
@@ -308,22 +353,17 @@ impl GenAISqliteStore {
     ) -> Result<Option<SavingsSessionSummary>, Box<dyn std::error::Error>> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
 
-        let sql = concat!(
+        let cols = EventColumns::read(&conn)?;
+        let (agent, process) = cols.agent_parts();
+        let sql = format!(
             "SELECT session_id,
-                    COALESCE(MAX(NULLIF(TRIM(agent_name), '')),
-                             MAX(NULLIF(TRIM(process_name), '')))       AS agent_name,
-                    COALESCE(SUM(",
-            billed_input_col!(),
-            "), 0)   AS total_input,
-                    COALESCE(SUM(output_tokens), 0)  AS total_output,
-                    COUNT(*)                         AS request_count
-             FROM genai_events
-             WHERE event_type = 'llm_call'
-               AND session_id = ?1
-             GROUP BY session_id"
+                    COALESCE(MAX(NULLIF(TRIM({agent}), '')), MAX(NULLIF(TRIM({process}), ''))),
+                    COALESCE(SUM({}), 0), COALESCE(SUM(output_tokens), 0), COUNT(*)
+             FROM genai_events WHERE event_type = 'llm_call' AND session_id = ?1
+             GROUP BY session_id",
+            cols.billed_input()
         );
-
-        let mut stmt = conn.prepare(sql)?;
+        let mut stmt = conn.prepare(&sql)?;
         let mut rows = stmt.query_map(rusqlite::params![session_id], |row| {
             Ok(SavingsSessionSummary {
                 session_id: row.get(0)?,
@@ -350,13 +390,18 @@ impl GenAISqliteStore {
         session_ids: &[&str],
     ) -> Result<std::collections::HashMap<String, usize>, Box<dyn std::error::Error>> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let cols = EventColumns::read(&conn)?;
+        let call_id_col = cols.or_null("call_id");
+        let start_ts = cols.start_ts();
+        let sql = format!(
+            "SELECT {call_id_col} FROM genai_events \
+             WHERE event_type = 'llm_call' AND session_id = ?1 \
+             ORDER BY {start_ts} ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
         let mut result = std::collections::HashMap::new();
 
         for sid in session_ids {
-            let sql = "SELECT call_id FROM genai_events \
-                       WHERE event_type = 'llm_call' AND session_id = ?1 \
-                       ORDER BY start_timestamp_ns ASC";
-            let mut stmt = conn.prepare(sql)?;
             let rows = stmt.query_map(params![sid], |row| {
                 // `call_id` is nullable in the schema; a NULL (only producible
                 // by a foreign writer) must not error the whole map.
@@ -394,13 +439,19 @@ impl GenAISqliteStore {
     ) -> Result<std::collections::HashMap<String, ToolCallTurnInfo>, Box<dyn std::error::Error>>
     {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let cols = EventColumns::read(&conn)?;
+        let call_id_col = cols.or_null("call_id");
+        let tool_ids_col = cols.or_null("tool_call_ids");
+        let start_ts = cols.start_ts();
+        let sql = format!(
+            "SELECT {call_id_col}, {tool_ids_col}, {start_ts} FROM genai_events \
+             WHERE event_type = 'llm_call' AND session_id = ?1 \
+             ORDER BY {start_ts} ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
         let mut result = std::collections::HashMap::new();
 
         for sid in session_ids {
-            let sql = "SELECT call_id, tool_call_ids, start_timestamp_ns FROM genai_events \
-                       WHERE event_type = 'llm_call' AND session_id = ?1 \
-                       ORDER BY start_timestamp_ns ASC";
-            let mut stmt = conn.prepare(sql)?;
             let rows = stmt.query_map(params![sid], |row| {
                 // `call_id` is nullable in the schema; a NULL (only producible
                 // by a foreign writer) must not error the whole map.
@@ -464,6 +515,12 @@ impl GenAISqliteStore {
     ) -> Result<Vec<TraceSummary>, Box<dyn std::error::Error>> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
 
+        let cols = EventColumns::read(&conn)?;
+        if !cols.has("conversation_id") {
+            conn.prepare("SELECT 1 FROM genai_events WHERE 0")?;
+            return Ok(Vec::new());
+        }
+        let start_ts = cols.start_ts();
         // Trace visibility mirrors the session predicate (#7271 review P1):
         // recap rows are visible when the session has no main rows, so a
         // recap-only session drill-down is inspectable instead of rendering
@@ -472,135 +529,51 @@ impl GenAISqliteStore {
         // outer driving table in both usage contexts (outer WHERE and the
         // correlated user_query subquery, whose FROM aliases the inner table
         // as g2).
-        let call_kind_filter = if include_auxiliary {
-            ""
-        } else {
-            " AND ((call_kind = 'main' OR call_kind IS NULL) OR (call_kind = 'recap' \
-             AND NOT EXISTS (SELECT 1 FROM genai_events gm WHERE gm.session_id = genai_events.session_id \
-             AND gm.event_type = 'llm_call' AND (gm.call_kind = 'main' OR gm.call_kind IS NULL))))"
-        };
-
-        // When both start_ns and end_ns are present, rewrite with BETWEEN
-        let sql = if start_ns.is_some() && end_ns.is_some() {
-            format!(
-                concat!(
-                    "SELECT conversation_id,
-                        COUNT(*)                        AS call_count,
-                        COALESCE(SUM(",
-                    billed_input_col!(),
-                    "), 0)  AS total_input,
-                        COALESCE(SUM(output_tokens), 0) AS total_output,
-                        MIN(start_timestamp_ns)         AS start_ns,
-                        MAX(end_timestamp_ns)           AS end_ns,
-                        MAX(model)                      AS model,
-(SELECT g2.user_query FROM genai_events g2
-                          WHERE g2.event_type = 'llm_call'
-                            AND g2.conversation_id = genai_events.conversation_id
-                            AND g2.user_query IS NOT NULL AND g2.user_query != ''
-                            AND g2.start_timestamp_ns BETWEEN ?2 AND ?3
-                            {call_kind_filter}
-                          ORDER BY g2.start_timestamp_ns ASC
-                          LIMIT 1) AS user_query
-                 FROM genai_events
-                 WHERE event_type = 'llm_call'
-                   AND session_id = ?1
-                   AND conversation_id IS NOT NULL
-                   AND start_timestamp_ns BETWEEN ?2 AND ?3{call_kind_filter}
-                 GROUP BY conversation_id
-                 ORDER BY start_ns DESC"
-                ),
-                call_kind_filter = call_kind_filter
-            )
-        } else if start_ns.is_some() {
-            format!(
-                concat!(
-                    "SELECT conversation_id,
-                        COUNT(*)                        AS call_count,
-                        COALESCE(SUM(",
-                    billed_input_col!(),
-                    "), 0)  AS total_input,
-                        COALESCE(SUM(output_tokens), 0) AS total_output,
-                        MIN(start_timestamp_ns)         AS start_ns,
-                        MAX(end_timestamp_ns)           AS end_ns,
-                        MAX(model)                      AS model,
-(SELECT g2.user_query FROM genai_events g2
-                          WHERE g2.event_type = 'llm_call'
-                            AND g2.conversation_id = genai_events.conversation_id
-                            AND g2.user_query IS NOT NULL AND g2.user_query != ''
-                            AND g2.start_timestamp_ns >= ?2
-                            {call_kind_filter}
-                          ORDER BY g2.start_timestamp_ns ASC
-                          LIMIT 1) AS user_query
-                 FROM genai_events
-                 WHERE event_type = 'llm_call'
-                   AND session_id = ?1
-                   AND conversation_id IS NOT NULL
-                   AND start_timestamp_ns >= ?2{call_kind_filter}
-                 GROUP BY conversation_id
-                 ORDER BY start_ns DESC"
-                ),
-                call_kind_filter = call_kind_filter
-            )
-        } else if end_ns.is_some() {
-            format!(
-                concat!(
-                    "SELECT conversation_id,
-                        COUNT(*)                        AS call_count,
-                        COALESCE(SUM(",
-                    billed_input_col!(),
-                    "), 0)  AS total_input,
-                        COALESCE(SUM(output_tokens), 0) AS total_output,
-                        MIN(start_timestamp_ns)         AS start_ns,
-                        MAX(end_timestamp_ns)           AS end_ns,
-                        MAX(model)                      AS model,
-(SELECT g2.user_query FROM genai_events g2
-                          WHERE g2.event_type = 'llm_call'
-                            AND g2.conversation_id = genai_events.conversation_id
-                            AND g2.user_query IS NOT NULL AND g2.user_query != ''
-                            AND g2.start_timestamp_ns <= ?2
-                            {call_kind_filter}
-                          ORDER BY g2.start_timestamp_ns ASC
-                          LIMIT 1) AS user_query
-                 FROM genai_events
-                 WHERE event_type = 'llm_call'
-                   AND session_id = ?1
-                   AND conversation_id IS NOT NULL
-                   AND start_timestamp_ns <= ?2{call_kind_filter}
-                 GROUP BY conversation_id
-                 ORDER BY start_ns DESC"
-                ),
-                call_kind_filter = call_kind_filter
-            )
+        let call_kind_filter = if include_auxiliary || !cols.has("call_kind") {
+            String::new()
         } else {
             format!(
-                concat!(
-                    "SELECT conversation_id,
-                        COUNT(*)                        AS call_count,
-                        COALESCE(SUM(",
-                    billed_input_col!(),
-                    "), 0)  AS total_input,
-                        COALESCE(SUM(output_tokens), 0) AS total_output,
-                        MIN(start_timestamp_ns)         AS start_ns,
-                        MAX(end_timestamp_ns)           AS end_ns,
-                        MAX(model)                      AS model,
-(SELECT g2.user_query FROM genai_events g2
-                          WHERE g2.event_type = 'llm_call'
-                            AND g2.conversation_id = genai_events.conversation_id
-                            AND g2.user_query IS NOT NULL AND g2.user_query != ''
-                            {call_kind_filter}
-                          ORDER BY g2.start_timestamp_ns ASC
-                          LIMIT 1) AS user_query
-                 FROM genai_events
-                 WHERE event_type = 'llm_call'
-                   AND session_id = ?1
-                   AND conversation_id IS NOT NULL{call_kind_filter}
-                 GROUP BY conversation_id
-                 ORDER BY start_ns DESC"
-                ),
-                call_kind_filter = call_kind_filter
+                " AND ((call_kind = 'main' OR call_kind IS NULL) OR ({} \
+                 AND NOT EXISTS (SELECT 1 FROM genai_events gm WHERE gm.session_id = genai_events.session_id \
+                 AND gm.event_type = 'llm_call' AND (gm.call_kind = 'main' OR gm.call_kind IS NULL))))",
+                cols.recap_pred("")
             )
         };
 
+        let range = match (start_ns, end_ns) {
+            (Some(_), Some(_)) => " BETWEEN ?2 AND ?3",
+            (Some(_), None) => " >= ?2",
+            (None, Some(_)) => " <= ?2",
+            (None, None) => "",
+        };
+        let time_filter = |prefix: &str| {
+            if range.is_empty() {
+                String::new()
+            } else {
+                format!(" AND {prefix}{start_ts}{range}")
+            }
+        };
+        let preview = if cols.has("user_query") {
+            format!(
+                "(SELECT g2.user_query FROM genai_events g2
+                      WHERE g2.event_type = 'llm_call'
+                        AND g2.conversation_id = genai_events.conversation_id
+                        AND g2.user_query IS NOT NULL AND g2.user_query != ''
+                        {}{call_kind_filter}
+                      ORDER BY g2.{start_ts} ASC LIMIT 1)",
+                time_filter("g2.")
+            )
+        } else {
+            "NULL".into()
+        };
+        let sql = format!(
+            "SELECT conversation_id, COUNT(*), COALESCE(SUM({}), 0), COALESCE(SUM(output_tokens), 0),
+                    MIN({start_ts}) AS start_ns, MAX({}), MAX({}), {preview} AS user_query
+             FROM genai_events WHERE event_type = 'llm_call' AND session_id = ?1
+               AND conversation_id IS NOT NULL{}{call_kind_filter}
+             GROUP BY conversation_id ORDER BY start_ns DESC",
+            cols.billed_input(), cols.end_ts(), cols.or_null("model"), time_filter("")
+        );
         let mut stmt = conn.prepare(&sql)?;
 
         // Helper to map a row to TraceSummary — avoids closure-type mismatch
@@ -652,26 +625,25 @@ impl GenAISqliteStore {
         include_auxiliary: bool,
     ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let mut stmt = conn.prepare(
-            // Same attribution rule as every other agent-scoped view
-            // (`COALESCE(NULLIF(TRIM(agent_name), ''), NULLIF(TRIM(process_name), ''))`):
-            // a call recorded without a non-blank agent name would otherwise be
-            // missing from the filter list while the dashboard shows its sessions
-            // under that label.
-            // The auxiliary guard is bound as a parameter rather than
-            // concatenated into the statement.
-            "SELECT MIN(COALESCE(NULLIF(TRIM(agent_name), ''), NULLIF(TRIM(process_name), ''))) AS agent_name
-             FROM genai_events
-             WHERE event_type = 'llm_call'
-               AND COALESCE(NULLIF(TRIM(agent_name), ''), NULLIF(TRIM(process_name), '')) IS NOT NULL
-               AND start_timestamp_ns BETWEEN ?1 AND ?2
-               AND (?3 = 1 OR call_kind = 'main' OR call_kind IS NULL OR call_kind = 'recap')
-             GROUP BY COALESCE(NULLIF(TRIM(agent_name), ''), NULLIF(TRIM(process_name), '')) COLLATE NOCASE
-             ORDER BY agent_name ASC",
-        )?;
-        let rows = stmt.query_map(params![start_ns, end_ns, include_auxiliary as i32], |row| {
-            row.get::<_, String>(0)
-        })?;
+        let cols = EventColumns::read(&conn)?;
+        let (agent, process) = cols.agent_parts();
+        let label = format!("COALESCE(NULLIF(TRIM({agent}), ''), NULLIF(TRIM({process}), ''))");
+        let kind_filter = if include_auxiliary || !cols.has("call_kind") {
+            String::new()
+        } else {
+            format!(
+                " AND (call_kind = 'main' OR call_kind IS NULL OR {})",
+                cols.recap_pred("")
+            )
+        };
+        let mut stmt = conn.prepare(&format!(
+            "SELECT MIN({label}) AS agent_name FROM genai_events
+             WHERE event_type = 'llm_call' AND {label} IS NOT NULL
+               AND {} BETWEEN ?1 AND ?2{kind_filter}
+             GROUP BY {label} COLLATE NOCASE ORDER BY agent_name ASC",
+            cols.start_ts()
+        ))?;
+        let rows = stmt.query_map(params![start_ns, end_ns], |row| row.get::<_, String>(0))?;
         let mut result = Vec::new();
         for row in rows {
             result.push(row?);
@@ -688,10 +660,21 @@ impl GenAISqliteStore {
         pid: i32,
     ) -> Result<Option<String>, Box<dyn std::error::Error>> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let cols = EventColumns::read(&conn)?;
+        let sid = cols.or_null("session_id");
+        let pid_col = cols.or_null("pid");
+        let completed = if cols.has("status") {
+            " AND status = 'complete'"
+        } else {
+            ""
+        };
         let result = conn.query_row(
-            "SELECT session_id FROM genai_events
-             WHERE pid = ?1 AND status = 'complete' AND session_id IS NOT NULL
-             ORDER BY start_timestamp_ns DESC LIMIT 1",
+            &format!(
+                "SELECT {sid} FROM genai_events
+             WHERE {pid_col} = ?1{completed} AND {sid} IS NOT NULL
+             ORDER BY {} DESC LIMIT 1",
+                cols.start_ts()
+            ),
             params![pid],
             |row| row.get::<_, String>(0),
         );
@@ -714,5 +697,139 @@ impl GenAISqliteStore {
             params![call_id, session_id],
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn historical_session_queries() {
+        for (extra_cols, extra_values, expected_input) in [
+            ("", "", 7),
+            (
+                ", conversation_id TEXT, provider TEXT, cache_creation_tokens INTEGER,
+                cache_read_tokens INTEGER",
+                ", 'turn', 'Anthropic', 2, 11",
+                20,
+            ),
+            (
+                ", conversation_id TEXT, provider TEXT, cache_read_tokens INTEGER",
+                ", 'turn', 'Anthropic', 11",
+                18,
+            ),
+        ] {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            let conn = rusqlite::Connection::open(file.path()).unwrap();
+            conn.execute_batch(&format!(
+                "CREATE TABLE genai_events(event_type TEXT, session_id TEXT, agent_name TEXT,
+                   timestamp_ns INTEGER, duration_ns INTEGER, pid INTEGER,
+                   input_tokens INTEGER, output_tokens INTEGER{extra_cols});
+                 INSERT INTO genai_events VALUES ('llm_call', 'sess', 'Ada', 10, 5, 42, 7, 3{extra_values});"
+            )).unwrap();
+            let before = EventColumns::read(&conn).unwrap();
+            let store = GenAISqliteStore::open_read_only_existing(file.path()).unwrap();
+            let sessions = store.list_sessions(0, 20, false).unwrap();
+            assert_eq!(sessions.len(), 1);
+            let session = &sessions[0];
+            assert_eq!((session.first_seen_ns, session.last_seen_ns), (10, 10));
+            assert_eq!(
+                (session.total_input_tokens, session.total_output_tokens),
+                (expected_input, 3)
+            );
+            assert!(
+                session.model.is_none()
+                    && session.first_user_query.is_none()
+                    && session.last_user_query.is_none()
+            );
+            assert_eq!(session.agent_name.as_deref(), Some("Ada"));
+            for name in [None, Some("ADA")] {
+                let savings = store.list_sessions_for_savings(0, 20, name).unwrap();
+                assert_eq!(savings[0].total_input_tokens, expected_input);
+            }
+            assert_eq!(
+                store
+                    .get_session_for_savings("sess")
+                    .unwrap()
+                    .unwrap()
+                    .total_input_tokens,
+                expected_input
+            );
+            let traces = store
+                .list_traces_by_session("sess", None, None, false)
+                .unwrap();
+            assert_eq!(
+                session.conversation_count,
+                i64::from(!extra_cols.is_empty())
+            );
+            assert_eq!(traces.len() as i64, session.conversation_count);
+            if let Some(trace) = traces.first() {
+                assert_eq!((trace.start_ns, trace.end_ns), (10, Some(15)));
+                assert_eq!(trace.total_input_tokens, expected_input);
+                assert!(trace.user_query.is_none());
+            }
+            assert_eq!(store.list_agent_names(0, 20, false).unwrap(), ["Ada"]);
+            assert_eq!(
+                store.lookup_session_for_pid(42).unwrap().as_deref(),
+                Some("sess")
+            );
+            assert!(store.get_call_turn_indices(&["sess"]).unwrap().is_empty());
+            assert!(
+                store
+                    .get_tool_call_turn_indices(&["sess"])
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(before.0, EventColumns::read(&conn).unwrap().0);
+        }
+    }
+
+    #[test]
+    fn pre_v11_readonly_hides_analyzer_recap_rows() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let conn = rusqlite::Connection::open(file.path()).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE genai_events(event_type TEXT, call_id TEXT, session_id TEXT,
+               conversation_id TEXT, agent_name TEXT, call_kind TEXT, user_query TEXT,
+               start_timestamp_ns INTEGER, end_timestamp_ns INTEGER,
+               input_tokens INTEGER, output_tokens INTEGER);
+             INSERT INTO genai_events VALUES (
+               'llm_call', 'c1', 'sess-analyzer', 'conv-1', 'cosh-ng', 'recap',
+               'Summarize only grounded work into the supplied JSON schema: {}',
+               10, 20, 0, 0);",
+        )
+        .unwrap();
+        drop(conn);
+        let store = GenAISqliteStore::open_read_only_existing(file.path()).unwrap();
+        assert!(store.list_sessions(0, 30, false).unwrap().is_empty());
+        assert!(
+            store
+                .list_traces_by_session("sess-analyzer", None, None, false)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(store.list_agent_names(0, 30, false).unwrap().is_empty());
+        assert_eq!(store.list_sessions(0, 30, true).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn missing_genai_events_errors() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = GenAISqliteStore::open_read_only_existing(file.path()).unwrap();
+        for err in [
+            store.list_sessions(0, 20, false).unwrap_err(),
+            store.list_sessions_for_savings(0, 20, None).unwrap_err(),
+            store.get_session_for_savings("sess").unwrap_err(),
+            store
+                .list_traces_by_session("sess", None, None, false)
+                .unwrap_err(),
+            store.list_agent_names(0, 20, false).unwrap_err(),
+            store.lookup_session_for_pid(42).unwrap_err(),
+            store.get_call_turn_indices(&["sess"]).unwrap_err(),
+            store.get_tool_call_turn_indices(&["sess"]).unwrap_err(),
+        ] {
+            assert_eq!(err.to_string(), "no such table: genai_events");
+        }
     }
 }
