@@ -21,7 +21,7 @@ pub(super) fn initialize(connection: &Connection) -> Result<()> {
          INSERT OR IGNORE INTO source_session_states
              (session_id, source, file_path, file_size, file_mtime_ns)
          SELECT session_id, source, file_path, file_size, file_mtime_ns
-             FROM collected_trajectories WHERE source = 'hermes';",
+             FROM collected_trajectories WHERE source IN ('hermes', 'goose');",
     )?;
     Ok(())
 }

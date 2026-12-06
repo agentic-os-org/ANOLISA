@@ -99,7 +99,8 @@ agentsight trace --no-ebpf
 
 加载探针需要 root 或 `CAP_BPF`/`CAP_PERFMON`。没有这些权限时，`trace` 会在探针初始化阶段停下并
 报出 `Failed to create probes`。`--no-ebpf` 跳过探针，仅运行纯用户态的轨迹采集器：扫描本地 JSONL
-会话（Claude Code、Qoder、QoderWork、Codex）和 Hermes `state.db`，转换为 ATIF v1.7 并存入
+会话（Claude Code、Qoder、QoderWork、Codex）、Hermes `state.db` 和配置的 Goose `sessions.db`，
+转换为 ATIF v1.7 并存入
 `trajectories.db`，供 `serve` 展示。
 
 此模式**不提供**的能力：Token 计量、审计事件、中断检测以及进程与 TLS 流量监控均来自探针，因此
@@ -115,7 +116,8 @@ agentsight trace --no-ebpf
 
 JSONL 默认扫描 `/root` 和 `/home/*`，并识别 AgentSight 进程继承的 `CLAUDE_CONFIG_DIR`；Hermes
 检查 `$HERMES_HOME/state.db` 和 `~/.hermes/state.db`。设置 `scan_dirs` 会覆盖这些默认位置；配置项
-可指向会话根目录、Hermes home/数据库或包含多个会话工作区的上层目录。嵌套 Claude 发现最多向下四级、
+可指向会话根目录、Hermes 主目录或数据库、Goose `sessions.db` 或其所在目录，或包含多个会话工作区
+的上层目录。嵌套 Claude 发现最多向下四级、
 每个根目录最多检查 4096 个目录，且不跟随目录符号链接。若 SDK options 只给 CLI 子进程设置了非标准
 配置目录，需向 AgentSight 进程设置相同的 `CLAUDE_CONFIG_DIR`，并留空 `scan_dirs`。
 

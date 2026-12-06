@@ -1,5 +1,5 @@
 //! Trajectory collector — periodically scans supported local Agent sessions,
-//! converts JSONL or Hermes SQLite state to ATIF v1.7, and persists them into a
+//! converts JSONL or SQLite sessions to ATIF v1.7, and persists them into a
 //! dedicated SQLite database.
 //!
 //! Pure user-space (no eBPF, no inotify): the main crate spawns
@@ -12,6 +12,9 @@ pub mod cline;
 pub mod codex;
 pub mod discovery;
 pub mod gemini;
+mod goose;
+#[cfg(test)]
+mod goose_tests;
 mod hermes;
 mod hermes_convert;
 #[cfg(test)]
@@ -40,7 +43,7 @@ use discovery::DiscoveredSession;
 pub struct CollectorConfig {
     /// Seconds between two scan rounds.
     pub scan_interval_secs: u64,
-    /// 可选的会话根目录、Claude 工作区父目录或 Hermes 数据库位置。
+    /// 可选的会话根目录、Claude 工作区父目录或 Hermes/Goose 数据库位置。
     /// 未设置时扫描标准目录及 `CLAUDE_CONFIG_DIR`、`HERMES_HOME`。
     pub scan_dirs: Option<Vec<PathBuf>>,
     /// Retention used to skip already-expired source files during scans.
@@ -101,6 +104,18 @@ pub fn scan_once(store: &TrajectoryStore, config: &CollectorConfig) {
             }
             Err(error) => log::warn!(
                 "Hermes trajectory collect failed for {}: {error}",
+                database.display()
+            ),
+        }
+    }
+    for database in goose::discover_databases(config.scan_dirs.as_deref()) {
+        match goose::collect_database(store, &database, config.maintenance.retention_days) {
+            Ok((sessions, ingested)) => {
+                discovered += sessions;
+                collected += ingested;
+            }
+            Err(error) => log::warn!(
+                "Goose trajectory collect failed for {}: {error:#}",
                 database.display()
             ),
         }
