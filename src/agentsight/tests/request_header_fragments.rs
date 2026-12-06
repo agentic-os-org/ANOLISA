@@ -121,6 +121,54 @@ fn reverse_flow_does_not_join_pending_request() {
     );
 }
 
+fn h2_frame(kind: u8, flags: u8, payload: &[u8]) -> Vec<u8> {
+    let mut frame = (payload.len() as u32).to_be_bytes()[1..].to_vec();
+    frame.extend_from_slice(&[kind, flags, 0, 0, 0, 1]);
+    frame.extend_from_slice(payload);
+    frame
+}
+
+#[test]
+fn http2_continuations_do_not_start_pending_http1_headers() {
+    for split in [1, 4, 8] {
+        let parser = Parser::new();
+        let mut aggregator = Aggregator::new();
+        let capture = |aggregator: &mut Aggregator, rw, bytes: &[u8], timestamp| {
+            let mut event = common::make_ssl_event(123, 0x123, rw, bytes.to_vec(), "fixture");
+            event.timestamp_ns = timestamp;
+            aggregator.process_result(parser.parse_event(Event::Ssl(event)))
+        };
+
+        let request_headers = hpack::Encoder::new().encode([
+            (b":method".as_slice(), b"GET".as_slice()),
+            (b":path".as_slice(), b"/".as_slice()),
+        ]);
+        assert!(capture(&mut aggregator, 1, &h2_frame(1, 5, &request_headers), 1).is_empty());
+        assert!(capture(&mut aggregator, 0, &h2_frame(1, 4, &[0x88]), 2).is_empty()); // :status 200
+        let body = b"GET payload split across captures";
+        let data = h2_frame(0, 1, body);
+        assert!(capture(&mut aggregator, 0, &data[..9], 3).is_empty());
+        assert!(capture(&mut aggregator, 0, &data[9..9 + split], 4).is_empty());
+        assert!(!aggregator.http().has_pending());
+        let results = capture(&mut aggregator, 0, &data[9 + split..], 5);
+        let [AggregatedResult::Http2StreamComplete(stream)] = results.as_slice() else {
+            panic!("prefix of {split} bytes: expected completed HTTP/2 stream, got {results:?}");
+        };
+        assert_eq!(stream.response_body(), body);
+
+        let request = request();
+        assert!(capture(&mut aggregator, 0, &request[..10], 6).is_empty());
+        assert!(capture(&mut aggregator, 0, &request[10..], 7).is_empty());
+        let response = common::make_openai_json_response_bytes("response", MODEL, "ok", 5, 3);
+        let results = capture(&mut aggregator, 1, &response, 8);
+        let [AggregatedResult::HttpComplete(pair)] = results.as_slice() else {
+            panic!("expected an HTTP/1 pair after SSL pointer reuse, got {results:?}");
+        };
+        assert_eq!(pair.request.source_event.timestamp_ns, 6);
+        assert_eq!(pair.request.json_body().unwrap()["model"], MODEL);
+    }
+}
+
 #[test]
 fn header_limit_excludes_body_bytes_from_the_final_capture() {
     const HEADER_LIMIT: usize = 64 * 1024;
