@@ -5,6 +5,17 @@
 //! aggregation logic.
 
 use serde::Serialize;
+use unicode_casefold::UnicodeCaseFold;
+
+/// Trim surrounding whitespace and apply Unicode full case folding so
+/// case-equivalent strings (including non-ASCII forms such as `ΟΣ`/`οσ`)
+/// produce the same comparison key.
+pub(crate) fn fold_case(text: &str) -> String {
+    text.trim()
+        .chars()
+        .flat_map(UnicodeCaseFold::case_fold)
+        .collect()
+}
 
 // ─── Rule tables and thresholds ─────────────────────────────────────────────
 
@@ -98,7 +109,8 @@ pub const EXCLUSIVE_KEYS: &[&str] = &["language"];
 
 /// True when two different values under `key` cannot both hold.
 pub fn is_exclusive_key(key: &str) -> bool {
-    EXCLUSIVE_KEYS.contains(&key)
+    let folded = fold_case(key);
+    EXCLUSIVE_KEYS.iter().any(|exclusive| *exclusive == folded)
 }
 
 /// Trim and cap a piece of evidence text at [`EXCERPT_MAX_CHARS`] characters
@@ -134,9 +146,10 @@ impl PreferenceCategory {
         }
     }
 
-    /// Parse the lowercase name back; used to validate LLM-produced rows.
+    /// Parse the category name back (trimmed, ASCII case-insensitive); used
+    /// to validate LLM-produced rows.
     pub fn parse(s: &str) -> Option<Self> {
-        match s {
+        match s.trim().to_ascii_lowercase().as_str() {
             "communication" => Some(Self::Communication),
             "workflow" => Some(Self::Workflow),
             "technical" => Some(Self::Technical),
@@ -241,6 +254,28 @@ pub struct Preference {
     pub status: PreferenceStatus,
     /// Up to a few deduplicated evidence excerpts backing the entry.
     pub sample_evidence: Vec<String>,
+    /// True when an incoming LLM finding agreed with this rule row (kept out of
+    /// JSON so schema stays unchanged while preserving conflict strength).
+    #[serde(skip)]
+    pub(crate) llm_corroborated: bool,
+    /// Full trimmed, uncapped key if display truncation fired.
+    #[serde(skip)]
+    pub(crate) full_key: Option<String>,
+    /// Full trimmed, uncapped value if display truncation fired.
+    #[serde(skip)]
+    pub(crate) full_value: Option<String>,
+}
+
+impl Preference {
+    /// Full key before display truncation, for dedup and conflict matching.
+    pub(crate) fn compare_key(&self) -> &str {
+        self.full_key.as_deref().unwrap_or(&self.key)
+    }
+
+    /// Full value before display truncation, for dedup and conflict matching.
+    pub(crate) fn compare_value(&self) -> &str {
+        self.full_value.as_deref().unwrap_or(&self.value)
+    }
 }
 
 #[cfg(test)]
@@ -297,6 +332,18 @@ mod tests {
         ] {
             assert_eq!(PreferenceCategory::parse(c.as_str()), Some(c));
         }
+        assert_eq!(
+            PreferenceCategory::parse("Communication"),
+            Some(PreferenceCategory::Communication)
+        );
+        assert_eq!(
+            PreferenceCategory::parse(" WORKFLOW "),
+            Some(PreferenceCategory::Workflow)
+        );
+        assert_eq!(
+            PreferenceCategory::parse("Technical"),
+            Some(PreferenceCategory::Technical)
+        );
         assert_eq!(PreferenceCategory::parse("style"), None);
         assert_eq!(PreferenceCategory::parse(""), None);
     }
@@ -304,6 +351,8 @@ mod tests {
     #[test]
     fn only_language_is_exclusive() {
         assert!(is_exclusive_key("language"));
+        assert!(is_exclusive_key("Language"));
+        assert!(is_exclusive_key(" LANGUAGE "));
         assert!(!is_exclusive_key("preferred_tool"));
         assert!(!is_exclusive_key("workflow_style"));
     }

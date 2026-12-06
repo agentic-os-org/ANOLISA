@@ -15,7 +15,9 @@ use agentsight_opt::preference::LlmPreference;
 use serde::Deserialize;
 
 use super::detector::PreferenceEventRow;
-use super::signals::{Preference, PreferenceCategory, PreferenceSource, PreferenceStatus};
+use super::signals::{
+    Preference, PreferenceCategory, PreferenceSource, PreferenceStatus, fold_case, is_exclusive_key,
+};
 use super::{DEFAULT_WINDOW_DAYS, EXPORT_MIN_CONFIDENCE, MAX_WINDOW_DAYS};
 
 // ─── Source selection ────────────────────────────────────────────────────────
@@ -251,9 +253,14 @@ pub const LLM_CONFIDENCE: f64 = 0.7;
 pub const MAX_LLM_FIELD_CHARS: usize = 128;
 
 /// Fold validated LLM findings into the rule results. Tuples the rule layer
-/// already reported keep their rule provenance (evidence beats inference);
-/// duplicate findings within the LLM output itself are dropped too. All
-/// free-text fields are capped at [`MAX_LLM_FIELD_CHARS`] characters.
+/// already reported keep their rule provenance (evidence beats inference), and
+/// any matching rule entry is marked LLM-corroborated so conflict detection
+/// keeps its strength even when rule evidence alone was weak. Duplicate
+/// findings within the LLM output itself are dropped too, comparing full
+/// trimmed, uncapped strings before applying the [`MAX_LLM_FIELD_CHARS`]
+/// display cap (case-insensitively on keys and exclusive-key values, and
+/// case-sensitively on non-exclusive values so identifiers like tool names keep
+/// distinct casing and whitespace).
 pub fn merge_llm_preferences(prefs: &mut Vec<Preference>, findings: Vec<LlmPreference>) {
     for finding in findings {
         let Some(category) = PreferenceCategory::parse(finding.category.trim()) else {
@@ -263,17 +270,34 @@ pub fn merge_llm_preferences(prefs: &mut Vec<Preference>, findings: Vec<LlmPrefe
             );
             continue;
         };
-        let key = cap_llm_field(finding.key.trim());
-        let value = cap_llm_field(finding.value.trim());
-        if key.is_empty() || value.is_empty() {
+        let raw_key = finding.key.trim();
+        let raw_value = finding.value.trim();
+        if raw_key.is_empty() || raw_value.is_empty() {
             continue;
         }
-        if prefs
-            .iter()
-            .any(|p| p.category == category && p.key == key && p.value == value)
-        {
+        let key_norm = fold_case(raw_key);
+        let value_norm = is_exclusive_key(raw_key).then(|| fold_case(raw_value));
+        let mut matched = false;
+        for existing in prefs.iter_mut() {
+            let value_matches = match &value_norm {
+                Some(norm) => fold_case(existing.compare_value()) == *norm,
+                None => existing.compare_value() == raw_value,
+            };
+            if existing.category == category
+                && fold_case(existing.compare_key()) == key_norm
+                && value_matches
+            {
+                if existing.source == PreferenceSource::Rule {
+                    existing.llm_corroborated = true;
+                }
+                matched = true;
+            }
+        }
+        if matched {
             continue;
         }
+        let (key, full_key) = cap_llm_field_with_full(raw_key);
+        let (value, full_value) = cap_llm_field_with_full(raw_value);
         let rationale = cap_llm_field(finding.rationale.trim());
         prefs.push(Preference {
             category,
@@ -288,19 +312,29 @@ pub fn merge_llm_preferences(prefs: &mut Vec<Preference>, findings: Vec<LlmPrefe
             } else {
                 vec![rationale]
             },
+            llm_corroborated: false,
+            full_key,
+            full_value,
         });
     }
 }
 
 /// Cap an LLM-produced field at [`MAX_LLM_FIELD_CHARS`] characters
-/// (char-boundary safe; an ellipsis marks the cut).
-fn cap_llm_field(text: &str) -> String {
+/// (char-boundary safe; an ellipsis marks the cut), returning the uncapped
+/// full string alongside when truncation occurred.
+fn cap_llm_field_with_full(text: &str) -> (String, Option<String>) {
     if text.chars().count() <= MAX_LLM_FIELD_CHARS {
-        return text.to_string();
+        return (text.to_string(), None);
     }
     let mut out: String = text.chars().take(MAX_LLM_FIELD_CHARS).collect();
     out.push('…');
-    out
+    (out, Some(text.to_string()))
+}
+
+/// Cap an LLM-produced field at [`MAX_LLM_FIELD_CHARS`] characters
+/// (char-boundary safe; an ellipsis marks the cut).
+fn cap_llm_field(text: &str) -> String {
+    cap_llm_field_with_full(text).0
 }
 
 // ─── Markdown export ─────────────────────────────────────────────────────────
@@ -391,6 +425,9 @@ mod tests {
             source: PreferenceSource::Rule,
             status,
             sample_evidence: Vec::new(),
+            llm_corroborated: false,
+            full_key: None,
+            full_value: None,
         }
     }
 
@@ -608,6 +645,365 @@ mod tests {
                 .all(|p| p.status == PreferenceStatus::Conflicting),
             "both sources of an exclusive key must be flagged"
         );
+    }
+
+    #[test]
+    fn llm_same_value_with_different_case_dedups_and_stays_active() {
+        use super::super::aggregator;
+
+        let mut prefs = vec![pref(
+            PreferenceCategory::Communication,
+            "language",
+            "chinese",
+            0.8,
+            PreferenceStatus::Active,
+        )];
+        let findings = vec![LlmPreference {
+            category: "communication".to_string(),
+            key: "language".to_string(),
+            value: "Chinese".to_string(),
+            rationale: "user writes in Chinese".to_string(),
+        }];
+
+        merge_llm_preferences(&mut prefs, findings);
+        aggregator::mark_conflicts(&mut prefs);
+
+        assert_eq!(prefs.len(), 1);
+        assert_eq!(prefs[0].source, PreferenceSource::Rule);
+        assert_eq!(prefs[0].status, PreferenceStatus::Active);
+        assert!(render_markdown(&prefs).contains("- **language**: chinese"));
+    }
+
+    #[test]
+    fn llm_mixed_case_category_and_key_are_accepted_and_deduped() {
+        use super::super::aggregator;
+
+        let mut prefs = vec![pref(
+            PreferenceCategory::Communication,
+            "language",
+            "chinese",
+            0.8,
+            PreferenceStatus::Active,
+        )];
+        let findings = vec![
+            LlmPreference {
+                category: "Communication".to_string(),
+                key: "Language".to_string(),
+                value: "Chinese".to_string(),
+                rationale: "user writes in Chinese".to_string(),
+            },
+            LlmPreference {
+                category: "Communication".to_string(),
+                key: "tone".to_string(),
+                value: "direct".to_string(),
+                rationale: "prefers direct answers".to_string(),
+            },
+        ];
+
+        merge_llm_preferences(&mut prefs, findings);
+        aggregator::mark_conflicts(&mut prefs);
+
+        assert_eq!(prefs.len(), 2);
+        assert_eq!(prefs[0].source, PreferenceSource::Rule);
+        assert_eq!(prefs[0].status, PreferenceStatus::Active);
+        assert_eq!(prefs[1].category, PreferenceCategory::Communication);
+        assert_eq!(prefs[1].key, "tone");
+        assert_eq!(prefs[1].value, "direct");
+        assert_eq!(prefs[1].source, PreferenceSource::Llm);
+    }
+
+    #[test]
+    fn llm_corroborating_weak_rule_preserves_language_conflict() {
+        use super::super::aggregator;
+
+        let mut weak_rule = pref(
+            PreferenceCategory::Communication,
+            "language",
+            "chinese",
+            0.2,
+            PreferenceStatus::Active,
+        );
+        weak_rule.evidence_count = 1;
+        let mut prefs = vec![weak_rule];
+
+        let findings = vec![
+            LlmPreference {
+                category: "communication".to_string(),
+                key: "language".to_string(),
+                value: "Chinese".to_string(),
+                rationale: "user writes in Chinese".to_string(),
+            },
+            LlmPreference {
+                category: "communication".to_string(),
+                key: "language".to_string(),
+                value: "English".to_string(),
+                rationale: "also writes in English".to_string(),
+            },
+        ];
+
+        merge_llm_preferences(&mut prefs, findings);
+        aggregator::mark_conflicts(&mut prefs);
+
+        assert_eq!(prefs.len(), 2);
+        assert_eq!(prefs[0].source, PreferenceSource::Rule);
+        assert_eq!(prefs[0].evidence_count, 1);
+        assert!(
+            prefs
+                .iter()
+                .all(|p| p.status == PreferenceStatus::Conflicting),
+            "corroborated weak rule row and conflicting LLM row must both conflict"
+        );
+
+        let serialized = serde_json::to_value(&prefs[0]).expect("serialize preference");
+        let obj = serialized.as_object().expect("JSON object");
+        assert!(!obj.contains_key("llm_corroborated"));
+        assert!(!obj.contains_key("full_key"));
+        assert!(!obj.contains_key("full_value"));
+    }
+
+    #[test]
+    fn llm_conflicting_value_with_mixed_case_key_flags_both() {
+        use super::super::aggregator;
+
+        let mut prefs = vec![pref(
+            PreferenceCategory::Communication,
+            "language",
+            "chinese",
+            0.8,
+            PreferenceStatus::Active,
+        )];
+        let findings = vec![LlmPreference {
+            category: "communication".to_string(),
+            key: "Language".to_string(),
+            value: "English".to_string(),
+            rationale: "switches to English".to_string(),
+        }];
+
+        merge_llm_preferences(&mut prefs, findings);
+        aggregator::mark_conflicts(&mut prefs);
+
+        assert_eq!(prefs.len(), 2);
+        assert!(
+            prefs
+                .iter()
+                .all(|p| p.status == PreferenceStatus::Conflicting),
+            "mixed-case exclusive key conflict must flag both entries"
+        );
+    }
+
+    #[test]
+    fn merge_deduplicates_duplicate_llm_findings_case_insensitively() {
+        let mut prefs = Vec::new();
+        let findings = vec![
+            LlmPreference {
+                category: "Communication".to_string(),
+                key: "language".to_string(),
+                value: "Chinese".to_string(),
+                rationale: "first".to_string(),
+            },
+            LlmPreference {
+                category: "communication".to_string(),
+                key: "Language".to_string(),
+                value: "chinese".to_string(),
+                rationale: "second".to_string(),
+            },
+        ];
+
+        merge_llm_preferences(&mut prefs, findings);
+        assert_eq!(prefs.len(), 1);
+        assert_eq!(prefs[0].value, "Chinese");
+    }
+
+    #[test]
+    fn merge_deduplicates_unicode_case_folded_exclusive_values() {
+        use super::super::aggregator;
+
+        let mut prefs = Vec::new();
+        let findings = vec![
+            LlmPreference {
+                category: "communication".to_string(),
+                key: "language".to_string(),
+                value: "ΟΣ".to_string(),
+                rationale: "first".to_string(),
+            },
+            LlmPreference {
+                category: "communication".to_string(),
+                key: "language".to_string(),
+                value: "οσ".to_string(),
+                rationale: "second".to_string(),
+            },
+        ];
+
+        merge_llm_preferences(&mut prefs, findings);
+        aggregator::mark_conflicts(&mut prefs);
+
+        assert_eq!(prefs.len(), 1);
+        assert_eq!(prefs[0].status, PreferenceStatus::Active);
+    }
+
+    #[test]
+    fn merge_preserves_case_sensitive_non_exclusive_values() {
+        let mut prefs = vec![pref(
+            PreferenceCategory::Technical,
+            "preferred_tool",
+            "Read",
+            0.8,
+            PreferenceStatus::Active,
+        )];
+        let findings = vec![
+            LlmPreference {
+                category: "technical".to_string(),
+                key: "preferred_tool".to_string(),
+                value: "read".to_string(),
+                rationale: "lowercase tool".to_string(),
+            },
+            LlmPreference {
+                category: "technical".to_string(),
+                key: "Preferred_Tool".to_string(),
+                value: "Read".to_string(),
+                rationale: "duplicate of rule tool".to_string(),
+            },
+        ];
+
+        merge_llm_preferences(&mut prefs, findings);
+        assert_eq!(prefs.len(), 2);
+        assert_eq!(prefs[0].source, PreferenceSource::Rule);
+        assert_eq!(prefs[0].value, "Read");
+        assert_eq!(prefs[1].source, PreferenceSource::Llm);
+        assert_eq!(prefs[1].value, "read");
+        assert!(prefs.iter().all(|p| p.status == PreferenceStatus::Active));
+
+        // Rule rows preserve verbatim whitespace in tool identifiers, so a
+        // padded tool name must not collapse with a trimmed LLM tool name.
+        let mut padded_prefs = vec![pref(
+            PreferenceCategory::Technical,
+            "preferred_tool",
+            " Read ",
+            0.8,
+            PreferenceStatus::Active,
+        )];
+        merge_llm_preferences(
+            &mut padded_prefs,
+            vec![LlmPreference {
+                category: "technical".to_string(),
+                key: "preferred_tool".to_string(),
+                value: "Read".to_string(),
+                rationale: "unpadded tool".to_string(),
+            }],
+        );
+        assert_eq!(padded_prefs.len(), 2);
+        assert_eq!(padded_prefs[0].value, " Read ");
+        assert_eq!(padded_prefs[1].value, "Read");
+    }
+
+    #[test]
+    fn merge_compares_overlong_fields_before_truncation() {
+        use super::super::aggregator;
+
+        let mut prefs = Vec::new();
+        let val_ax = format!("{}x", "a".repeat(MAX_LLM_FIELD_CHARS));
+        let val_ay = format!("{}y", "a".repeat(MAX_LLM_FIELD_CHARS));
+        let val_ax_dup = format!("{}X", "A".repeat(MAX_LLM_FIELD_CHARS));
+        let findings = vec![
+            LlmPreference {
+                category: "communication".to_string(),
+                key: "language".to_string(),
+                value: val_ax,
+                rationale: "first long value".to_string(),
+            },
+            LlmPreference {
+                category: "communication".to_string(),
+                key: "language".to_string(),
+                value: val_ay,
+                rationale: "second long value".to_string(),
+            },
+            LlmPreference {
+                category: "communication".to_string(),
+                key: "language".to_string(),
+                value: val_ax_dup,
+                rationale: "case-equivalent duplicate of first".to_string(),
+            },
+        ];
+
+        merge_llm_preferences(&mut prefs, findings);
+        aggregator::mark_conflicts(&mut prefs);
+
+        assert_eq!(prefs.len(), 2);
+        assert_eq!(prefs[0].sample_evidence, vec!["first long value"]);
+        assert_eq!(prefs[1].sample_evidence, vec!["second long value"]);
+        assert!(
+            prefs
+                .iter()
+                .all(|p| p.status == PreferenceStatus::Conflicting)
+        );
+        for p in &prefs {
+            assert_eq!(p.value.chars().count(), MAX_LLM_FIELD_CHARS + 1);
+            assert!(p.value.ends_with('…'));
+            let serialized = serde_json::to_value(p).expect("serialize preference");
+            let obj = serialized.as_object().expect("JSON object");
+            assert!(!obj.contains_key("full_key"));
+            assert!(!obj.contains_key("full_value"));
+        }
+
+        let mut key_prefs = Vec::new();
+        let key_1 = format!("{}1", "k".repeat(MAX_LLM_FIELD_CHARS));
+        let key_2 = format!("{}2", "k".repeat(MAX_LLM_FIELD_CHARS));
+        let key_1_dup = format!("{}1", "K".repeat(MAX_LLM_FIELD_CHARS));
+        let key_findings = vec![
+            LlmPreference {
+                category: "technical".to_string(),
+                key: key_1,
+                value: "v".to_string(),
+                rationale: "k1".to_string(),
+            },
+            LlmPreference {
+                category: "technical".to_string(),
+                key: key_2,
+                value: "v".to_string(),
+                rationale: "k2".to_string(),
+            },
+            LlmPreference {
+                category: "technical".to_string(),
+                key: key_1_dup,
+                value: "v".to_string(),
+                rationale: "k1 dup".to_string(),
+            },
+        ];
+
+        merge_llm_preferences(&mut key_prefs, key_findings);
+        assert_eq!(key_prefs.len(), 2);
+        assert_eq!(key_prefs[0].sample_evidence, vec!["k1"]);
+        assert_eq!(key_prefs[1].sample_evidence, vec!["k2"]);
+
+        // Rule-vs-LLM overlong preferred_tool comparison also uses full values.
+        let tool_1 = format!("{}1", "t".repeat(MAX_LLM_FIELD_CHARS));
+        let tool_2 = format!("{}2", "t".repeat(MAX_LLM_FIELD_CHARS));
+        let mut rule_prefs = vec![pref(
+            PreferenceCategory::Technical,
+            "preferred_tool",
+            &tool_1,
+            0.8,
+            PreferenceStatus::Active,
+        )];
+        merge_llm_preferences(
+            &mut rule_prefs,
+            vec![
+                LlmPreference {
+                    category: "technical".to_string(),
+                    key: "preferred_tool".to_string(),
+                    value: tool_2,
+                    rationale: "distinct long tool".to_string(),
+                },
+                LlmPreference {
+                    category: "technical".to_string(),
+                    key: "preferred_tool".to_string(),
+                    value: tool_1,
+                    rationale: "duplicate long tool".to_string(),
+                },
+            ],
+        );
+        assert_eq!(rule_prefs.len(), 2);
+        assert_eq!(rule_prefs[1].sample_evidence, vec!["distinct long tool"]);
     }
 
     #[test]
