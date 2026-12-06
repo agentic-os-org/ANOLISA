@@ -7,7 +7,10 @@ ai/install-tokenless
 ai/qwenpaw-usage
 ai/setup-mcp
 aliyun/aliyun-ecs
+devops/docker-admin
 devops/kernel-dev
+devops/mysql-admin
+devops/redis-admin
 devops/sysom-agentsight
 devops/sysom-diagnosis
 others/anolisa-guide
