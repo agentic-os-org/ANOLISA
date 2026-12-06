@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 
+use asc_daemon_core::query::ZERO_RUN_ID;
 use asc_observability::{
     ObservabilityRecord, RunSummary, SessionSummary, USER_INPUT_PREVIEW_LIMIT,
 };
@@ -93,6 +94,14 @@ impl Page {
 /// The columns [`ObservabilityEventRow`] reads, in table order.
 const SELECT_COLUMNS: &str = "id, hook, observed_at, observed_at_epoch, session_id, run_id, \
                               metrics_json, metadata_json, call_id, tool_call_id";
+
+pub(crate) fn session_turn_count_sql(zero_run_param: usize) -> String {
+    // DISTINCT already counts the placeholder once. Add only starts beyond the first.
+    let starts = format!(
+        "COUNT(CASE WHEN run_id = ?{zero_run_param} AND hook = 'before_agent_run' THEN 1 END)"
+    );
+    format!("COUNT(DISTINCT run_id) + CASE WHEN {starts} > 1 THEN {starts} - 1 ELSE 0 END")
+}
 
 /// Reads and writes observability records.
 #[derive(Debug, Default, Clone, Copy)]
@@ -232,11 +241,12 @@ impl ObservabilityEventRepository {
         page: Page,
     ) -> Result<Vec<SessionSummary>, KernelError> {
         let mut clauses = Vec::new();
-        let mut params = Vec::new();
+        let mut params = vec![SqlValue::Text(ZERO_RUN_ID.to_owned())];
+        let turn_count = session_turn_count_sql(params.len());
         window.apply(&mut clauses, &mut params);
         let sql = format!(
             "SELECT session_id, MIN(observed_at_epoch) AS first_seen, \
-             MAX(observed_at_epoch) AS last_seen, COUNT(DISTINCT run_id) AS turn_count, \
+             MAX(observed_at_epoch) AS last_seen, {turn_count} AS turn_count, \
              COUNT(*) AS event_count FROM observability_events{} \
              GROUP BY session_id ORDER BY MAX(observed_at_epoch) DESC{}",
             where_clause(&clauses),

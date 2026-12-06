@@ -5,12 +5,14 @@ use std::path::{Path, PathBuf};
 use asc_daemon_core::query::{
     ObservabilityQueries, QueryControl, QueryError, QueryObservation, QueryPage, QueryResult,
     QueryRun, QueryScope, QuerySecurityCounts, QuerySession, QueryWindow, SecurityQueries,
+    ZERO_RUN_ID,
 };
 use asc_security_events::CorrelationCandidate;
 use asc_sqlite_kernel::KernelError;
 use rusqlite::{Connection, OptionalExtension, Row, params_from_iter, types::Value as SqlValue};
 use serde_json::Value;
 
+use crate::observability::repository::session_turn_count_sql;
 use crate::security_events::repository::{CorrelationRequest, SecurityEventRepository};
 
 const ROW_BUDGET: i32 = 4 * 1024 * 1024;
@@ -199,8 +201,10 @@ impl ObservabilityQueries for SqliteObservabilityQueries {
         } else {
             "0"
         };
+        filter.values.push(SqlValue::Text(ZERO_RUN_ID.to_owned()));
+        let turn_count = session_turn_count_sql(filter.values.len());
         let sql = format!(
-            "SELECT uid,session_id,MIN(observed_at_epoch),MAX(observed_at_epoch),COUNT(DISTINCT run_id),COUNT(*),{collision}{grouped} ORDER BY MAX(observed_at_epoch) DESC, uid, session_id{}",
+            "SELECT uid,session_id,MIN(observed_at_epoch),MAX(observed_at_epoch),{turn_count},COUNT(*),{collision}{grouped} ORDER BY MAX(observed_at_epoch) DESC, uid, session_id{}",
             filter.pagination(page)
         );
         let items = collect(&conn, &sql, &filter, |row| {
