@@ -102,19 +102,23 @@ pub async fn run_strategies(
     issues
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum DedupAnchor {
+    CallId(String),
+    Symptom(String),
+}
+
 /// Deduplicate issues: same (defect_type, tool_call_id) keeps the strongest tier.
 fn deduplicate(raw_issues: Vec<(&str, RawIssue)>) -> Vec<(&str, RawIssue)> {
-    // Key = (defect_type, tool_call_id or symptom hash).
-    let mut best: HashMap<(String, String), (/*detector*/ &str, RawIssue)> = HashMap::new();
+    // Key = (defect_type, non-empty tool_call_id or symptom fallback).
+    let mut best: HashMap<(String, DedupAnchor), (/*detector*/ &str, RawIssue)> = HashMap::new();
 
     for (detector, issue) in raw_issues {
-        let key = (
-            format!("{:?}", issue.defect_type),
-            issue
-                .tool_call_id
-                .clone()
-                .unwrap_or_else(|| issue.symptom.clone()),
-        );
+        let anchor = match issue.tool_call_id.as_deref() {
+            Some(id) if !id.trim().is_empty() => DedupAnchor::CallId(id.to_string()),
+            _ => DedupAnchor::Symptom(issue.symptom.clone()),
+        };
+        let key = (format!("{:?}", issue.defect_type), anchor);
 
         let should_replace = match best.get(&key) {
             Some((_, existing)) => issue.evidence_tier < existing.evidence_tier,
@@ -133,7 +137,7 @@ fn deduplicate(raw_issues: Vec<(&str, RawIssue)>) -> Vec<(&str, RawIssue)> {
     // final issue list changed between runs of the same trace. Emit the
     // survivors ordered by their dedup key so the later stable sort starts
     // from a deterministic order.
-    let mut survivors: Vec<((String, String), (_, RawIssue))> = best.into_iter().collect();
+    let mut survivors: Vec<((String, DedupAnchor), (_, RawIssue))> = best.into_iter().collect();
     survivors.sort_by(|a, b| a.0.cmp(&b.0));
     survivors.into_iter().map(|(_, issue)| issue).collect()
 }
@@ -146,7 +150,11 @@ fn raw_to_acc_issue(raw: RawIssue, inv: &TraceInventory) -> AccIssue {
     let optimizable = !matches!(raw.primary_object, RootObject::Env | RootObject::Input);
 
     // Recovery requires the same recorded file target, not only its preview.
-    let (evidence, at, recovered) = match raw.tool_call_id.as_deref() {
+    let (evidence, at, recovered) = match raw
+        .tool_call_id
+        .as_deref()
+        .filter(|id| !id.trim().is_empty())
+    {
         Some(id) => {
             if let Some((idx, rec)) = inv
                 .tool_calls
@@ -634,5 +642,99 @@ mod tests {
         let issue = raw_to_acc_issue(raw, &inv);
         assert!(!issue.auto_patch);
         assert_eq!(issue.confidence, "中"); // L4 capped at 中
+    }
+
+    #[test]
+    fn dedup_keeps_empty_and_whitespace_call_ids_separate() {
+        let issue = |symptom: &str, tool_call_id: Option<&str>, tier: EvidenceTier| {
+            (
+                "verify_before_done",
+                RawIssue {
+                    symptom: symptom.into(),
+                    defect_type: DefectType::Workflow,
+                    primary_object: RootObject::Skill,
+                    evidence_tier: tier,
+                    tool_call_id: tool_call_id.map(str::to_string),
+                    detail: String::new(),
+                    verify: String::new(),
+                    fix: String::new(),
+                },
+            )
+        };
+
+        // Two distinct symptoms sharing empty `""` AND two sharing `"  "`
+        // must all stay separate rather than collapsing onto blank strings.
+        let distinct = vec![
+            issue("empty-1", Some(""), EvidenceTier::L1),
+            issue("empty-2", Some(""), EvidenceTier::L1),
+            issue("ws-1", Some("  "), EvidenceTier::L1),
+            issue("ws-2", Some("  "), EvidenceTier::L1),
+        ];
+        assert_eq!(deduplicate(distinct).len(), 4);
+
+        // The same symptom across None, "", and "  " collapses onto its
+        // symptom fallback key and keeps the strongest evidence tier.
+        let shared = vec![
+            issue("shared unanchored failure", None, EvidenceTier::L4),
+            issue("shared unanchored failure", Some(""), EvidenceTier::L2),
+            issue("shared unanchored failure", Some("  "), EvidenceTier::L1),
+        ];
+        let deduped_shared = deduplicate(shared);
+        assert_eq!(deduped_shared.len(), 1);
+        assert_eq!(deduped_shared[0].1.evidence_tier, EvidenceTier::L1);
+    }
+
+    #[test]
+    fn raw_to_acc_issue_ignores_empty_tool_call_id() {
+        let mut read = make_call("Read", "src/a.rs", 1.0, false);
+        read.call_id.clear();
+        let mut ws_read = make_call("Read", "src/ws.rs", 3.0, false);
+        ws_read.call_id = "  ".into();
+        let mut bash = make_call("Bash", "cargo test", 9.0, true);
+        bash.call_id.clear();
+        let inv = make_inv(vec![read, ws_read, bash]);
+
+        for blank in ["", "  "] {
+            let raw = RawIssue {
+                symptom: "unanchored workflow issue".into(),
+                defect_type: DefectType::Workflow,
+                primary_object: RootObject::Skill,
+                evidence_tier: EvidenceTier::L1,
+                tool_call_id: Some(blank.into()),
+                detail: String::new(),
+                verify: String::new(),
+                fix: String::new(),
+            };
+
+            let issue = raw_to_acc_issue(raw, &inv);
+            assert_eq!(issue.evidence, "");
+            assert_eq!(issue.at, "");
+            assert!(!issue.recovered);
+            assert_eq!(issue.tier, "user-failure");
+        }
+
+        // An unrelated id-less failed+recovered Bash pair at index 0 must not
+        // mark a different empty-call-id issue as recovered/internal-lead.
+        let mut fail_bash = make_call("Bash", "cargo build", 1.0, true);
+        fail_bash.call_id.clear();
+        let mut ok_bash = make_call("Bash", "cargo build", 2.0, false);
+        ok_bash.call_id.clear();
+        let recovered_inv = make_inv(vec![fail_bash, ok_bash]);
+
+        let raw = RawIssue {
+            symptom: "other failure".into(),
+            defect_type: DefectType::Workflow,
+            primary_object: RootObject::Skill,
+            evidence_tier: EvidenceTier::L1,
+            tool_call_id: Some(String::new()),
+            detail: String::new(),
+            verify: String::new(),
+            fix: String::new(),
+        };
+        let issue = raw_to_acc_issue(raw, &recovered_inv);
+        assert_eq!(issue.evidence, "");
+        assert_eq!(issue.at, "");
+        assert!(!issue.recovered);
+        assert_eq!(issue.tier, "user-failure");
     }
 }

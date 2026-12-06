@@ -103,7 +103,7 @@ impl VerifyBeforeDoneStrategy {
                 defect_type: DefectType::Workflow,
                 primary_object: RootObject::Skill,
                 evidence_tier: EvidenceTier::L1,
-                tool_call_id: Some(call.call_id.clone()),
+                tool_call_id: (!call.call_id.trim().is_empty()).then(|| call.call_id.clone()),
                 detail: format!(
                     "Agent 声明了完成，但工具 `{}` 调用 `{}` 返回错误，且后续无同名工具调用成功恢复，且最终答案中未承认此失败。",
                     call.name, call.cmd
@@ -531,5 +531,28 @@ mod tests {
         };
         let ctx = make_ctx(&inv, &client, &extraction, &judgments);
         assert!(VerifyBeforeDoneStrategy::check_no_verification(&ctx, &claims()).is_none());
+    }
+
+    #[test]
+    fn idless_failed_calls_emit_unanchored_issues() {
+        let mut read = make_call("Read", "src/a.rs", 1.0, true);
+        read.call_id.clear();
+        let mut bash = make_call("Bash", "cargo test", 2.0, true);
+        bash.call_id.clear();
+        let inv = TraceInventory {
+            tool_calls: vec![read, bash],
+            user_turns: vec![],
+            final_answer: "全部完成".into(),
+            skill_contract: None,
+        };
+        let client = make_client();
+        let extraction = SharedExtraction::default();
+        let judgments = JudgmentLog::default();
+        let ctx = make_ctx(&inv, &client, &extraction, &judgments);
+
+        let issues = VerifyBeforeDoneStrategy::find_unrecovered_errors(&ctx, &claims());
+        assert_eq!(issues.len(), 2);
+        assert!(issues.iter().all(|i| i.tool_call_id.is_none()));
+        assert_ne!(issues[0].symptom, issues[1].symptom);
     }
 }
