@@ -367,39 +367,38 @@ impl GenAIBuilder {
             }
         }
 
-        // 2. SSE fallback: extract "id" field from response body
-        if http.is_sse {
-            if let Some(ref body) = http.response_body {
-                // Try JSON array format first (from HTTP/2 stream aggregation)
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
-                    if let Some(arr) = v.as_array() {
-                        for chunk in arr {
-                            if let Some(id) = chunk.get("id").and_then(|v| v.as_str()) {
-                                if !id.is_empty() {
-                                    return Some(id.to_string());
-                                }
-                            }
-                        }
-                    }
-                }
-                // Try SSE line format (from HTTP/1.1: "data: {...}" per line)
-                for line in body.lines() {
-                    let json_str = line.strip_prefix("data: ").unwrap_or(line).trim();
-                    if json_str.is_empty() || json_str == "[DONE]" {
-                        continue;
-                    }
-                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(json_str) {
-                        if let Some(id) = v.get("id").and_then(|v| v.as_str()) {
-                            if !id.is_empty() {
-                                return Some(id.to_string());
-                            }
-                        }
-                    }
-                }
-            }
+        if !http.is_sse {
+            return None;
         }
+        Self::parse_response_chunks(http.response_body.as_deref()?)
+            .iter()
+            .find_map(|chunk| Self::chunk_field(chunk, "id"))
+    }
 
-        None
+    /// Accept aggregated JSON and raw HTTP/1 SSE data lines on the fallback path.
+    pub(super) fn parse_response_chunks(body: &str) -> Vec<serde_json::Value> {
+        use serde_json::Value;
+        match serde_json::from_str(body) {
+            Ok(Value::Array(chunks)) => chunks,
+            Ok(chunk @ Value::Object(_)) => vec![chunk],
+            Ok(_) => Vec::new(),
+            Err(_) => body
+                .lines()
+                .filter_map(|line| {
+                    let data = line.strip_prefix("data:").unwrap_or(line).trim();
+                    serde_json::from_str(data).ok()
+                })
+                .collect(),
+        }
+    }
+
+    pub(super) fn chunk_field(chunk: &serde_json::Value, key: &str) -> Option<String> {
+        let resolved = crate::parser::llm::resolve_qoder_chunk(chunk)?;
+        resolved
+            .get(key)?
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
     }
 
     /// Convert OpenAI ChatMessage to parts-based InputMessage
@@ -610,13 +609,7 @@ impl GenAIBuilder {
     pub(super) fn extract_parts_from_sse_body(
         body: &str,
     ) -> Option<(Vec<MessagePart>, Option<String>)> {
-        let parsed: serde_json::Value = serde_json::from_str(body).ok()?;
-        let chunks: Vec<serde_json::Value> = match parsed {
-            serde_json::Value::Array(chunks) => chunks,
-            obj @ serde_json::Value::Object(_) => vec![obj],
-            _ => return None,
-        };
-
+        let chunks = Self::parse_response_chunks(body);
         let (parts, finish_reason) = Self::merge_sse_chunks(&chunks);
         if parts.is_empty() {
             return Self::extract_dashscope_native_parts(&chunks)
@@ -640,17 +633,6 @@ impl GenAIBuilder {
     pub(super) fn merge_sse_chunks(
         chunks: &[serde_json::Value],
     ) -> (Vec<MessagePart>, Option<String>) {
-        if !chunks.iter().any(|c| c.get("choices").is_some()) {
-            if let Some(merged) = Self::merge_responses_sse_chunks(chunks) {
-                return merged;
-            }
-            if let Some(merged) = Self::merge_anthropic_sse_chunks(chunks) {
-                return merged;
-            }
-            if let Some(merged) = Self::merge_gemini_sse_chunks(chunks) {
-                return merged;
-            }
-        }
         let mut content_buf = String::new();
         let mut reasoning_buf = String::new();
         let mut refusal_buf = String::new();
@@ -670,7 +652,13 @@ impl GenAIBuilder {
 
         log::debug!("[GenAI] Merging SSE chunks ({} chunks)", chunks.len());
 
-        for chunk in chunks.iter() {
+        let mut has_choices = false;
+        for chunk in chunks {
+            let Some(resolved) = crate::parser::llm::resolve_qoder_chunk(chunk) else {
+                continue;
+            };
+            let chunk = resolved.as_ref();
+            has_choices |= chunk.get("choices").is_some();
             let choices = chunk.get("choices").and_then(|c| c.as_array());
             let choices = match choices {
                 Some(c) => c,
@@ -821,6 +809,10 @@ impl GenAIBuilder {
                                 } else {
                                     entry.2.push_str(args);
                                 }
+                            } else if let Some(args_obj) =
+                                func.get("arguments").filter(|v| v.is_object())
+                            {
+                                entry.2 = args_obj.to_string();
                             }
                         }
                     }
@@ -852,6 +844,17 @@ impl GenAIBuilder {
             }
         }
 
+        if !has_choices {
+            if let Some(merged) = Self::merge_responses_sse_chunks(chunks) {
+                return merged;
+            }
+            if let Some(merged) = Self::merge_anthropic_sse_chunks(chunks) {
+                return merged;
+            }
+            if let Some(merged) = Self::merge_gemini_sse_chunks(chunks) {
+                return merged;
+            }
+        }
         let mut parts = Vec::new();
 
         // Reasoning first

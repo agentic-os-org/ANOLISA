@@ -972,6 +972,23 @@ impl ParsedApiMessage {
     }
 }
 
+/// Read an explicit client session before considering process or response mappings.
+pub(crate) fn session_id_from_request(request: &serde_json::Value, path: &str) -> Option<String> {
+    request
+        .get("metadata")
+        .and_then(session_id_from_metadata)
+        .or_else(|| {
+            if !crate::parser::llm::is_qoder_path(path) {
+                return None;
+            }
+            request
+                .get("session_id")?
+                .as_str()
+                .filter(|id| !id.trim().is_empty())
+                .map(str::to_owned)
+        })
+}
+
 /// Extract session_id from a metadata JSON value (Anthropic format).
 ///
 /// Priority:
@@ -980,12 +997,12 @@ impl ParsedApiMessage {
 pub(crate) fn session_id_from_metadata(meta: &serde_json::Value) -> Option<String> {
     // 1. Direct session_id / sessionId
     if let Some(sid) = meta.get("session_id").and_then(|v| v.as_str()) {
-        if !sid.is_empty() {
+        if !sid.trim().is_empty() {
             return Some(sid.to_string());
         }
     }
     if let Some(sid) = meta.get("sessionId").and_then(|v| v.as_str()) {
-        if !sid.is_empty() {
+        if !sid.trim().is_empty() {
             return Some(sid.to_string());
         }
     }
@@ -994,7 +1011,7 @@ pub(crate) fn session_id_from_metadata(meta: &serde_json::Value) -> Option<Strin
         // 2a. JSON-encoded object: {"session_id": "..."}
         if let Ok(obj) = serde_json::from_str::<serde_json::Value>(user_id) {
             if let Some(sid) = obj.get("session_id").and_then(|v| v.as_str()) {
-                if !sid.is_empty() {
+                if !sid.trim().is_empty() {
                     return Some(sid.to_string());
                 }
             }
@@ -1002,7 +1019,7 @@ pub(crate) fn session_id_from_metadata(meta: &serde_json::Value) -> Option<Strin
         // 2b. Pattern: ..._session_<UUID>
         if let Some(pos) = user_id.find("_session_") {
             let after = &user_id[pos + "_session_".len()..];
-            if !after.is_empty() {
+            if !after.trim().is_empty() {
                 return Some(after.to_string());
             }
         }

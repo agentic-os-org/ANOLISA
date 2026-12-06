@@ -141,8 +141,7 @@ impl Analyzer {
 
     fn backfill_model(request: Option<&Value>, path: &str) -> Option<String> {
         request
-            .and_then(|req| req.get("model")?.as_str())
-            .filter(|model| !model.is_empty())
+            .and_then(crate::parser::llm::extract_request_model_from_json)
             .or_else(|| super::super::MessageParser::gemini_model_from_path(path))
             .map(str::to_owned)
     }

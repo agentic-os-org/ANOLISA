@@ -333,7 +333,7 @@ fn busy_local_completions_survive_retry_and_deliver_each_external_record_once() 
     assert_eq!(queue.bytes, bytes);
 
     let session = "00000000-0000-0000-0000-000000000001";
-    mapper.process_filewrite(&FileWriteEvent {
+    let session_write = FileWriteEvent {
         timestamp_ns: 2_000_000_000,
         pid: PID,
         tid: PID,
@@ -343,7 +343,8 @@ fn busy_local_completions_survive_retry_and_deliver_each_external_record_once() 
         filename: format!("{session}.jsonl"),
         cgroup_id: 0,
         buf: br#"{"responseId":"busy-call-0"}"#.to_vec(),
-    });
+    };
+    mapper.process_filewrite(&session_write);
     blocker.execute_batch("ROLLBACK").unwrap();
     for mut expected in expected {
         let (events, fixup) = queue
@@ -376,6 +377,24 @@ fn busy_local_completions_survive_retry_and_deliver_each_external_record_once() 
             .retry_local_completion(&store, &mapper, std::time::Instant::now(), true)
             .is_none()
     );
+    // A SQLite-only retry already has its final session at enqueue time.
+    let (resolved, _) = delivery_fixture("resolved-before-retry", &mapper, false);
+    assert!(resolved.pending_response_id.is_none());
+    let original = serde_json::to_value(&resolved.events[0]).unwrap();
+    assert!(
+        queue
+            .queue_local_completion(resolved, &store, &limits)
+            .is_ok()
+    );
+    mapper.process_filewrite(&FileWriteEvent {
+        filename: "00000000-0000-0000-0000-000000000002.jsonl".into(),
+        ..session_write
+    });
+    let (events, fixup) = queue
+        .retry_local_completion(&store, &mapper, std::time::Instant::now(), true)
+        .unwrap();
+    assert!(fixup.is_none());
+    assert_eq!(serde_json::to_value(&events[0]).unwrap(), original);
     drop(rows);
     drop(blocker);
     drop(store);
