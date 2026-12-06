@@ -141,7 +141,7 @@ pub struct QuerySession {
     pub first_seen_epoch: f64,
     /// Latest matching observation.
     pub last_seen_epoch: f64,
-    /// Distinct runs within this owner and session.
+    /// Turns within this owner and session, including repeated placeholder-run starts.
     pub turn_count: u64,
     /// Observation count before pagination.
     pub observability_event_count: u64,

@@ -30,6 +30,26 @@ def _call(daemon, method, **params):
     return result
 
 
+def _record(daemon, hook, timestamp, metadata, metrics):
+    result = daemon.cli(
+        "observability",
+        "record",
+        "--format",
+        "json",
+        "--stdin",
+        input_text=json.dumps(
+            {
+                "hook": hook,
+                "observedAt": timestamp,
+                "metadata": metadata,
+                "metrics": metrics,
+            }
+        ),
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == ""
+
+
 def _seed(daemon, run_id="run-1", timestamp="2026-06-09T00:00:00+00:00"):
     """Use public ingestion and a same-owner security fixture without importing V1."""
     metadata = {"sessionId": "session-1", "runId": run_id}
@@ -41,23 +61,7 @@ def _seed(daemon, run_id="run-1", timestamp="2026-06-09T00:00:00+00:00"):
             {"parameters": {"command": "echo hi"}},
         ),
     ]:
-        result = daemon.cli(
-            "observability",
-            "record",
-            "--format",
-            "json",
-            "--stdin",
-            input_text=json.dumps(
-                {
-                    "hook": hook,
-                    "observedAt": timestamp,
-                    "metadata": labels,
-                    "metrics": metrics,
-                }
-            ),
-        )
-        assert result.returncode == 0, result.stderr
-        assert result.stdout == ""
+        _record(daemon, hook, timestamp, labels, metrics)
 
     with sqlite3.connect(
         Path(os.environ["AGENT_SEC_DATA_DIR"]) / "security-events.db"
@@ -85,6 +89,25 @@ def _seed(daemon, run_id="run-1", timestamp="2026-06-09T00:00:00+00:00"):
                 ),
             ),
         )
+
+
+def test_sessions_count_repeated_hermes_placeholder_turns(query_daemon):
+    placeholder = "00000000-0000-0000-0000-000000000000"
+    for second, run_id in enumerate((placeholder, placeholder, "real-run"), start=1):
+        _record(
+            query_daemon,
+            "before_agent_run",
+            f"2026-06-09T00:00:0{second}+00:00",
+            {"sessionId": "hermes", "runId": run_id},
+            {"user_input": "inspect coverage"},
+        )
+
+    sessions = _call(query_daemon, "obs.sessions.list", limit=1)["result"]
+    assert sessions["total"] == 1
+    [session] = sessions["items"]
+    assert session["session_id"] == "hermes"
+    assert session["turn_count"] == 3
+    assert session["observability_event_count"] == 3
 
 
 def test_sessions_runs_and_correlated_timeline(query_daemon):

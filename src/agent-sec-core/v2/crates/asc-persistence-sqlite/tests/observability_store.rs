@@ -2,7 +2,11 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use asc_daemon_core::query::{
+    ObservabilityQueries, QueryControl, QueryPage, QueryScope, QueryWindow, ZERO_RUN_ID,
+};
 use asc_observability::{
     OBSERVABILITY_SQLITE_SCHEMA_VERSION, ObservabilityHook, ObservabilityMetadata,
     ObservabilityRecord, USER_INPUT_PREVIEW_LIMIT,
@@ -11,6 +15,7 @@ use asc_persistence_sqlite::observability::{
     OBSERVABILITY_TABLES, ObservabilityEventRepository, ObservabilityFaultPolicy,
     repository::{EpochWindow, Page},
 };
+use asc_persistence_sqlite::query::SqliteObservabilityQueries;
 use asc_sqlite_kernel::{
     KernelError, ReadOnlySource, RecordRepository, SqliteSink, SqliteStore, schema,
 };
@@ -90,6 +95,101 @@ fn minimal(
 ) -> ObservabilityRecord {
     let first = hook.metric_names()[0];
     record(hook, observed_at, metadata, metrics(&[(first, json!("x"))]))
+}
+
+#[test]
+fn session_queries_count_hermes_placeholder_turns_within_the_window() {
+    use ObservabilityHook::{AfterAgentRun, BeforeAgentRun};
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("observability.db");
+    let sink = sink(&path);
+    for (session, run, day, hour, hook) in [
+        ("placeholder", ZERO_RUN_ID, 1, 0, BeforeAgentRun),
+        ("placeholder", ZERO_RUN_ID, 2, 1, BeforeAgentRun),
+        ("placeholder", ZERO_RUN_ID, 2, 2, AfterAgentRun),
+        ("placeholder", ZERO_RUN_ID, 2, 3, BeforeAgentRun),
+        ("mixed", ZERO_RUN_ID, 2, 4, BeforeAgentRun),
+        ("mixed", ZERO_RUN_ID, 2, 5, BeforeAgentRun),
+        ("mixed", "real-1", 2, 6, BeforeAgentRun),
+        ("real", "real-1", 2, 7, BeforeAgentRun),
+        ("real", "real-1", 2, 8, AfterAgentRun),
+        ("real", "real-2", 2, 9, BeforeAgentRun),
+        ("single", ZERO_RUN_ID, 2, 10, BeforeAgentRun),
+        ("no-start", ZERO_RUN_ID, 2, 11, AfterAgentRun),
+        ("outside", ZERO_RUN_ID, 3, 0, BeforeAgentRun),
+    ] {
+        sink.write(&(
+            minimal(
+                hook,
+                at(day, hour),
+                ObservabilityMetadata::new(session, run),
+            ),
+            1000,
+        ));
+    }
+    let start = Some(epoch(at(2, 0)));
+    let end = Some(epoch(at(3, 0)));
+    let expected = [
+        ("no-start", 1),
+        ("single", 1),
+        ("real", 2),
+        ("mixed", 3),
+        ("placeholder", 2),
+    ];
+
+    let source = read(&path);
+    let queries = SqliteObservabilityQueries::new(path);
+    let control = QueryControl::new(Instant::now() + Duration::from_secs(5), || false);
+    for offset in [0, 2, 4] {
+        let window = EpochWindow {
+            start_epoch: start,
+            end_epoch: end,
+        };
+        let page = Page {
+            limit: Some(2),
+            offset,
+        };
+        let stored = source
+            .try_query(|repo, conn| repo.list_sessions(conn, window, page))
+            .unwrap()
+            .unwrap();
+        let daemon_page = queries
+            .sessions(
+                QueryScope::Own(1000),
+                None,
+                QueryWindow {
+                    since: start,
+                    until: end,
+                },
+                QueryPage {
+                    limit: 2,
+                    offset: i64::from(offset),
+                },
+                &control,
+            )
+            .unwrap();
+        assert_eq!(daemon_page.total, 5);
+        let offset = offset as usize;
+        let expected = &expected[offset..(offset + 2).min(expected.len())];
+        assert_eq!(
+            stored
+                .iter()
+                .map(|item| (item.session_id.as_str(), item.turn_count))
+                .collect::<Vec<_>>(),
+            expected,
+            "repository page at offset {offset}",
+        );
+        assert_eq!(
+            daemon_page
+                .items
+                .iter()
+                .map(|item| (item.session_id.as_str(), item.turn_count))
+                .collect::<Vec<_>>(),
+            expected,
+            "daemon query page at offset {offset}",
+        );
+    }
 }
 
 /// Two sessions: `s-1` with two runs, `s-2` with one.
