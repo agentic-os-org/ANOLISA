@@ -84,6 +84,43 @@ fn subset(actual: &Value, expected: &Value, context: &str, failures: &mut Vec<St
     }
 }
 
+/// Intentional V2 security divergences from the frozen V1 Python oracle in
+/// `tests/fixtures/activation.json`. The V1 fixture stays verbatim so its
+/// provenance hashes remain valid; each entry below documents a deliberate V2
+/// security fix and supplies the V2 expected output.
+fn v2_security_divergence(
+    case_name: &str,
+    step_index: usize,
+    op: &str,
+    v1_expected: &Value,
+) -> Option<Value> {
+    if case_name == "block-new-version" && step_index == 5 && op == "show" {
+        // Confirm the frozen V1 oracle still records the legacy fallback bug
+        // (reactivating blocked v000001 when v000002 is Deny).
+        assert_eq!(v1_expected["activeVersionId"], "v000001");
+        assert_eq!(
+            v1_expected["reasonCode"],
+            "latest_risk_fallback_to_previous"
+        );
+        // V2 intentionally stops policy fallback at the DecisionAction::Block
+        // boundary (#11697) and exposes a pending review stub instead.
+        let mut expected = v1_expected.clone();
+        let message = "Latest version v000002 is deny and is not exposed; no active safe version is exposed yet. Latest findings: [deny] review: review required. Review hidden latest with export --version latest, then decide: block or allow after review.";
+        expected["activeVersionId"] = Value::Null;
+        expected["target"] = json!(".skill-meta/versions/__pending_decision__.snapshot");
+        expected["reasonCode"] = json!("latest_risk_pending_decision");
+        expected["message"] = json!(message);
+        expected["active"] = Value::Null;
+        expected["rootMatchesActive"] = Value::Null;
+        expected["consistencyReason"] = json!(
+            "Latest skill status is deny for version v000002; active skill is a safe review stub pending user decision. Review with 'agent-sec-cli skill-ledger show' or 'agent-sec-cli skill-ledger export', then choose with 'agent-sec-cli skill-ledger decide'."
+        );
+        expected["warnings"] = json!([message]);
+        return Some(expected);
+    }
+    None
+}
+
 #[test]
 fn frozen_v1_activation_workflows_match() {
     // Isolate process-wide umask changes from the parallel test harness.
@@ -107,9 +144,11 @@ fn frozen_v1_activation_workflows_match() {
     let fixture: Value = serde_json::from_str(include_str!("fixtures/activation.json")).unwrap();
     let mut failures = Vec::new();
     for case in fixture["cases"].as_array().unwrap() {
-        let f = Fixture::new(case["name"] != "fresh-pending");
+        let case_name = case["name"].as_str().unwrap();
+        let f = Fixture::new(case_name != "fresh-pending");
         for (index, step) in case["steps"].as_array().unwrap().iter().enumerate() {
-            let result = match step["op"].as_str().unwrap() {
+            let op = step["op"].as_str().unwrap();
+            let result = match op {
                 "write" => {
                     let path = f.root.io_dir.join(step["path"].as_str().unwrap());
                     fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -147,14 +186,22 @@ fn frozen_v1_activation_workflows_match() {
                 }
                 operation => panic!("unexpected operation {operation}"),
             };
-            let context = format!("{} step {index} {}", case["name"], step["op"]);
+            let context = format!("{case_name} step {index} {op}");
             if step["expected"].get("executionError").is_some() {
                 if result.is_ok() {
                     failures.push(format!("{context}: expected error, received {result:?}"));
                 }
             } else {
                 match result {
-                    Ok(value) => subset(&value, &step["expected"], &context, &mut failures),
+                    Ok(value) => {
+                        if let Some(v2_expected) =
+                            v2_security_divergence(case_name, index, op, &step["expected"])
+                        {
+                            subset(&value, &v2_expected, &context, &mut failures);
+                        } else {
+                            subset(&value, &step["expected"], &context, &mut failures);
+                        }
+                    }
                     Err(error) => failures.push(format!("{context}: {error}")),
                 }
             }
