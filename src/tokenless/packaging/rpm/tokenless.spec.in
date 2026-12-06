@@ -400,7 +400,14 @@ if [ $1 -eq 0 ]; then
 fi
 
 %changelog
-* Fri Nov 27 2026 爱鲲 <jiawa.syx@alibaba-inc.com> - @VERSION@-1
+* Sun Dec 06 2026 爱鲲 <jiawa.syx@alibaba-inc.com> - @VERSION@-1
+- Expand diff and Playwright browser_find compression
+- Compress structured results from additional QwenPaw tools
+- Preserve original data when Stash storage fails
+- Correct statistics attribution and adapter lifecycle handling
+- Improve Selective Claw context assembly and benchmark reporting
+
+* Fri Nov 27 2026 爱鲲 <jiawa.syx@alibaba-inc.com> - 0.9.8-1
 - Add statistics retention, manual pruning, and database compaction
 - Add per-domain RTK routing and command exclusions
 - Compact verbose C/C++ build output and eligible failed command output

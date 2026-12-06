@@ -9,6 +9,30 @@ Tokenless 的所有重要变更都会记录在此文件中。
 
 ## [未发布]
 
+## [0.9.9] - 2026-12-06
+
+### 新增
+
+- PostTool 支持带颜色的 Git diff、`git show`、`git log -p`、内联 `git format-patch`、合并与子模块 diff、二进制变更摘要，以及 `diff -u` 或 `diff -ru` 输出的统一 diff。可无 Stash 移除含义明确的颜色边框序列；裁剪上下文及可恢复的颜色清理需要 Stash 和受支持的恢复路径，含义不明确的颜色序列与不支持的区段保留原始内容（[#11422](https://github.com/agentic-os-org/ANOLISA/pull/11422)）。
+- Playwright MCP `browser_find` 结果可压缩为可恢复的表格，保留元素 ref、共享 URL 图例与匹配块编号，受现有浏览器快照压缩开关控制（[#10553](https://github.com/agentic-os-org/ANOLISA/pull/10553)）。
+- 可基于选定的 L1–L4 基准测试产物离线生成产品报告和对比报告，无需调用模型。L3 新增独立 Tokenless 生产路径及显式恢复证据模式，独立的 L3 Rust 运行器仍存在已知构建问题（[#10239](https://github.com/agentic-os-org/ANOLISA/pull/10239)、[#10238](https://github.com/agentic-os-org/ANOLISA/pull/10238)）。
+
+### 变更
+
+- QwenPaw 将此前未列入显式契约的 MCP 工具、Skill、自定义插件及其他工具结果作为 API 响应交给 Core，支持结构化输出压缩及 `tokenless_retrieve` 恢复。显式文件读取、媒体及上下文回溯工具继续透传，Shell 工具保留原有命令处理行为（[#11154](https://github.com/agentic-os-org/ANOLISA/pull/11154)）。
+- CLI 和 Python SDK 的统计摘要新增 `summary_scope`；仅选择部分记录时省略恢复成本与净节省量。完整历史摘要保留原有归因字段（[#8869](https://github.com/agentic-os-org/ANOLISA/pull/8869)）。
+
+### 修复
+
+- 独立命令 `tokenless compress-response` 和 `tokenless compress-schema` 在应使用的 Stash 无法打开或写入时保留完整内容，包括 SQLite 插入未影响任何记录的情形。后端诊断仍然可见，成功存储的原文仍可恢复（[#11317](https://github.com/agentic-os-org/ANOLISA/pull/11317)）。
+- 统计记录为新输出的 Stash 产物标记实际使用的压缩器，包括重复引用的 Schema 恢复记录。历史记录保留（[#10941](https://github.com/agentic-os-org/ANOLISA/pull/10941)、[#8870](https://github.com/agentic-os-org/ANOLISA/pull/8870)）。
+- Qoder、OpenCode、QwenWork、Claude Code 和 Cosh-NG 的共享 PreTool Hook 在无法使用 Stash 恢复时允许构建和测试命令走 RTK 路由。Hermes 使用原生整数 Shell 退出码推断状态，避免将非 Shell JSON 字段误判为失败（[#11043](https://github.com/agentic-os-org/ANOLISA/pull/11043)）。
+- 同时包含表格、正文、标题或代码块的 Markdown 文档可进入混合内容压缩流程，独立 GFM 表格保留表格处理行为（[#10550](https://github.com/agentic-os-org/ANOLISA/pull/10550)）。
+- Selective Claw 按本地 token 估算预算组装摘要，保留近期完整对话轮次，对超出预算的受保护尾部报错，同时加速旧版轮次迁移，并允许使用已知旧版 FTS 触发器的繁忙归档打开后续再尝试可选升级（[#9394](https://github.com/agentic-os-org/ANOLISA/pull/9394)、[#10438](https://github.com/agentic-os-org/ANOLISA/pull/10438)、[#10875](https://github.com/agentic-os-org/ANOLISA/pull/10875)）。
+- Adapter 检测支持 HOME 未设置的情况，保留 OpenClaw 和 Hermes 显式配置的状态目录路径，包括根目录以及以换行符结尾的路径。Codex 检测忽略相对 HOME 路径（[#8692](https://github.com/agentic-os-org/ANOLISA/pull/8692)、[#8941](https://github.com/agentic-os-org/ANOLISA/pull/8941)）。
+- Qoder 安装独立校验用户级注册，不受其他作用域影响。Qwen Code 卸载报告残留注册并保留资源供重试。npm 安装在辅助 Adapter 清理失败时仍保留原生 CLI 可用性；npm 卸载未完成且记录的可执行文件仍存在时保留 PATH 条目（[#10927](https://github.com/agentic-os-org/ANOLISA/pull/10927)、[#10921](https://github.com/agentic-os-org/ANOLISA/pull/10921)、[#10924](https://github.com/agentic-os-org/ANOLISA/pull/10924)、[#10940](https://github.com/agentic-os-org/ANOLISA/pull/10940)）。
+- L4 基准测试分析支持带 glob 特殊字符的运行与评估路径、带特殊字符的 SQLite 证据路径、仅含文件名的输出路径，并正确标记重叠的测试区段。无效的重复实验选择保留现有报告，使用 `--since` 提取代理日志时排除缺失或无效时间戳的记录（[#10619](https://github.com/agentic-os-org/ANOLISA/pull/10619)、[#10896](https://github.com/agentic-os-org/ANOLISA/pull/10896)、[#10579](https://github.com/agentic-os-org/ANOLISA/pull/10579)、[#10622](https://github.com/agentic-os-org/ANOLISA/pull/10622)、[#11332](https://github.com/agentic-os-org/ANOLISA/pull/11332)、[#11471](https://github.com/agentic-os-org/ANOLISA/pull/11471)、[#11459](https://github.com/agentic-os-org/ANOLISA/pull/11459)）。
+
 ## [0.9.8] - 2026-11-27
 
 ### 新增

@@ -1930,7 +1930,7 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tokenless-ccr"
-version = "0.9.7"
+version = "0.9.9"
 dependencies = [
  "blake3",
  "rusqlite",
@@ -1940,7 +1940,7 @@ dependencies = [
 
 [[package]]
 name = "tokenless-compressors"
-version = "0.9.7"
+version = "0.9.9"
 dependencies = [
  "csv",
  "html5ever",
@@ -1972,7 +1972,7 @@ dependencies = [
 
 [[package]]
 name = "tokenless-protocol"
-version = "0.9.7"
+version = "0.9.9"
 dependencies = [
  "serde",
  "serde_json",
@@ -1981,9 +1981,8 @@ dependencies = [
 
 [[package]]
 name = "tokenless-runtime"
-version = "0.9.7"
+version = "0.9.9"
 dependencies = [
- "regex",
  "rtk",
  "serde",
  "serde_json",
@@ -1998,7 +1997,7 @@ dependencies = [
 
 [[package]]
 name = "tokenless-schema"
-version = "0.9.7"
+version = "0.9.9"
 dependencies = [
  "regex",
  "serde_json",
@@ -2007,7 +2006,7 @@ dependencies = [
 
 [[package]]
 name = "tokenless-stats"
-version = "0.9.7"
+version = "0.9.9"
 dependencies = [
  "chrono",
  "dirs",
