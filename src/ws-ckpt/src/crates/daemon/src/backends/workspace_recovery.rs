@@ -1,184 +1,31 @@
-use std::ffi::{CStr, OsStr, OsString};
+use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 use nix::errno::Errno;
-use nix::fcntl::{open, openat, readlinkat, renameat2, AtFlags, OFlag, RenameFlags};
+#[cfg(test)]
+use nix::fcntl::open;
+use nix::fcntl::{openat, readlinkat, renameat2, AtFlags, OFlag, RenameFlags};
 use nix::sys::stat::{fchmod, fstat, fstatat, mkdirat, Mode, SFlag};
 use nix::unistd::{dup, fchown, unlinkat, Gid, Uid, UnlinkatFlags};
 use tokio::process::Command;
 use tracing::{info, warn};
 
+use super::fd_fs::{
+    dir_identity_from_fd, dir_identity_matches, open_nofollow_dir, read_dir_entries_fd,
+    remove_dir_all_at, DirIdentity, FileHandle, FILEID_INVALID, FILEID_ROOT, MAX_HANDLE_SZ,
+};
+
 const STAGING_PREFIX: &str = ".ws-ckpt-recover.";
 const DISPLACED_PREFIX: &str = ".ws-ckpt-displaced.";
 const MARKER_SUFFIX: &str = ".staging";
 const MAX_MARKER_BYTES: usize = 512;
-const MAX_HANDLE_SZ: usize = 128;
-const FILEID_ROOT: libc::c_int = 0;
-const FILEID_INVALID: libc::c_int = 0xff;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct FileHandle {
-    handle_type: i32,
-    bytes: Vec<u8>,
-}
-
-#[derive(Clone, Debug)]
-struct DirIdentity {
-    dev: u64,
-    ino: u64,
-    handle: Option<FileHandle>,
-}
-
-#[repr(C)]
-struct RawFileHandle {
-    handle_bytes: libc::c_uint,
-    handle_type: libc::c_int,
-    f_handle: [u8; MAX_HANDLE_SZ],
-}
-
-/// Query the kernel exportfs file handle for an open directory descriptor via
-/// `name_to_handle_at(..., AT_EMPTY_PATH)`. Unlike a bare `(dev, ino)` pair,
-/// exportfs file handles carry the kernel inode generation (or monotonic btrfs
-/// objectid) so a recycled inode after delete+recreate produces a distinct
-/// handle. Returns `None` on filesystems that do not support export handles
-/// (for example `overlayfs` without `index=on`), allowing callers to fail
-/// closed instead of guessing ownership.
-fn dir_file_handle_fd(raw_fd: libc::c_int) -> Option<FileHandle> {
-    let mut raw = RawFileHandle {
-        handle_bytes: MAX_HANDLE_SZ as libc::c_uint,
-        handle_type: 0,
-        f_handle: [0u8; MAX_HANDLE_SZ],
-    };
-    let mut mount_id: libc::c_int = 0;
-    // SAFETY: `raw_fd` is a valid open file descriptor, `c""` is NUL-terminated,
-    // `raw.handle_bytes` matches the capacity of `raw.f_handle`, and `mount_id`
-    // is a valid out-pointer.
-    let rc = unsafe {
-        libc::syscall(
-            libc::SYS_name_to_handle_at,
-            raw_fd,
-            c"".as_ptr(),
-            &mut raw as *mut RawFileHandle,
-            &mut mount_id as *mut libc::c_int,
-            libc::AT_EMPTY_PATH,
-        )
-    };
-    if rc != 0 {
-        return None;
-    }
-    let len = raw.handle_bytes as usize;
-    if len == 0
-        || len > MAX_HANDLE_SZ
-        || raw.handle_type == FILEID_ROOT
-        || raw.handle_type == FILEID_INVALID
-    {
-        return None;
-    }
-    Some(FileHandle {
-        handle_type: raw.handle_type,
-        bytes: raw.f_handle[..len].to_vec(),
-    })
-}
-
-fn dir_identity_from_fd(fd: BorrowedFd<'_>) -> std::io::Result<DirIdentity> {
-    let st = fstat(fd.as_raw_fd()).map_err(std::io::Error::from)?;
-    if !SFlag::from_bits_truncate(st.st_mode).contains(SFlag::S_IFDIR) {
-        return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
-    }
-    let handle = dir_file_handle_fd(fd.as_raw_fd());
-    Ok(DirIdentity {
-        dev: st.st_dev,
-        ino: st.st_ino,
-        handle,
-    })
-}
-
-fn dir_identity_matches(current: &DirIdentity, expected: &DirIdentity) -> bool {
-    if current.dev != expected.dev || current.ino != expected.ino {
-        return false;
-    }
-    match (&expected.handle, &current.handle) {
-        (Some(exp), Some(cur)) => exp == cur,
-        (None, None) => true,
-        _ => false,
-    }
-}
-
-/// Walk an absolute directory path from `/` opening each component with
-/// `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`. Rejects relative paths, `..`
-/// segments, and any symlink or non-directory ancestor, returning a pinned
-/// directory descriptor that cannot be redirected by later ancestor swaps.
-fn open_nofollow_dir(path: &Path) -> Result<OwnedFd> {
-    if !path.is_absolute() {
-        bail!("cannot recover: parent path {path:?} must be absolute");
-    }
-    let root_raw = open(
-        "/",
-        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
-        Mode::empty(),
-    )
-    .with_context(|| format!("failed to open root directory while validating {path:?}"))?;
-    // SAFETY: `open` just returned a newly created owned file descriptor.
-    let mut cur = unsafe { OwnedFd::from_raw_fd(root_raw) };
-
-    for component in path.components() {
-        match component {
-            Component::RootDir | Component::CurDir => {}
-            Component::ParentDir => {
-                bail!("cannot recover: parent path {path:?} must not contain '..'");
-            }
-            Component::Prefix(_) => {
-                bail!("cannot recover: unsupported prefix in parent path {path:?}");
-            }
-            Component::Normal(seg) => {
-                let next_raw = openat(
-                    Some(cur.as_raw_fd()),
-                    seg,
-                    OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-                    Mode::empty(),
-                )
-                .map_err(|e| match e {
-                    Errno::ELOOP => anyhow::anyhow!(
-                        "cannot recover: refusing to follow symlink component {seg:?} in parent path {path:?}"
-                    ),
-                    Errno::ENOTDIR => {
-                        let is_symlink = fstatat(
-                            Some(cur.as_raw_fd()),
-                            seg,
-                            AtFlags::AT_SYMLINK_NOFOLLOW,
-                        )
-                        .is_ok_and(|st| {
-                            SFlag::from_bits_truncate(st.st_mode).contains(SFlag::S_IFLNK)
-                        });
-                        if is_symlink {
-                            anyhow::anyhow!(
-                                "cannot recover: refusing to follow symlink component {seg:?} in parent path {path:?}"
-                            )
-                        } else {
-                            anyhow::anyhow!(
-                                "cannot recover: non-directory component {seg:?} in parent path {path:?}"
-                            )
-                        }
-                    }
-                    other => anyhow::Error::new(other).context(format!(
-                        "failed to open directory component {seg:?} in parent path {path:?}"
-                    )),
-                })?;
-                // SAFETY: `openat` just returned a newly created owned file descriptor.
-                cur = unsafe { OwnedFd::from_raw_fd(next_raw) };
-            }
-        }
-    }
-    Ok(cur)
-}
 
 /// Inspect a child directory relative to a pinned `parent_fd` without
 /// following symlinks and without requiring read permission
@@ -222,63 +69,6 @@ fn matches_dir_identity_at(
         return false;
     };
     dir_identity_matches(&current, expected)
-}
-
-/// Read directory entries `(name, d_type)` from an owned directory fd using
-/// `fdopendir` / `readdir`, closing the stream on drop without touching any
-/// path strings.
-fn read_dir_entries_fd(dir_fd: OwnedFd) -> std::io::Result<Vec<(OsString, u8)>> {
-    struct DirGuard(*mut libc::DIR);
-    impl Drop for DirGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                // SAFETY: `self.0` was returned by `fdopendir` and has not been closed yet.
-                unsafe {
-                    libc::closedir(self.0);
-                }
-            }
-        }
-    }
-
-    let raw_fd = dir_fd.into_raw_fd();
-    // SAFETY: `raw_fd` is a valid owned directory descriptor; on success
-    // `fdopendir` takes ownership and `DirGuard::drop` closes it.
-    let dir_ptr = unsafe { libc::fdopendir(raw_fd) };
-    if dir_ptr.is_null() {
-        let err = std::io::Error::last_os_error();
-        // SAFETY: `fdopendir` failed, so we still own `raw_fd`.
-        unsafe {
-            libc::close(raw_fd);
-        }
-        return Err(err);
-    }
-    let guard = DirGuard(dir_ptr);
-    let mut entries = Vec::new();
-    loop {
-        // SAFETY: clearing errno before `readdir` distinguishes EOF from error.
-        unsafe {
-            *libc::__errno_location() = 0;
-        }
-        // SAFETY: `guard.0` is a valid open `DIR *`.
-        let entry = unsafe { libc::readdir(guard.0) };
-        if entry.is_null() {
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() == Some(0) {
-                break;
-            }
-            return Err(err);
-        }
-        // SAFETY: `entry` is non-null and `d_name` is NUL-terminated.
-        let (name_bytes, d_type) = unsafe {
-            let cstr = CStr::from_ptr((*entry).d_name.as_ptr());
-            (cstr.to_bytes(), (*entry).d_type)
-        };
-        if name_bytes == b"." || name_bytes == b".." {
-            continue;
-        }
-        entries.push((OsStr::from_bytes(name_bytes).to_os_string(), d_type));
-    }
-    Ok(entries)
 }
 
 /// Restore owner read/write/traverse bits on an already-opened directory tree
@@ -340,54 +130,6 @@ fn make_dirs_writable(root: &Path) {
     };
     // SAFETY: `open` just returned a newly created owned file descriptor.
     make_dirs_writable_fd(unsafe { OwnedFd::from_raw_fd(raw) });
-}
-
-/// Recursively remove a child directory pinned under `parent_fd` using only
-/// `openat(O_DIRECTORY | O_NOFOLLOW)` and `unlinkat`, never following symlinks
-/// and never re-traversing ancestor paths from `/`.
-fn remove_dir_all_at(parent_fd: BorrowedFd<'_>, name: &OsStr) -> std::io::Result<()> {
-    let raw = openat(
-        Some(parent_fd.as_raw_fd()),
-        name,
-        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(std::io::Error::from)?;
-    // SAFETY: `openat` just returned a newly created owned file descriptor.
-    let dir_fd = unsafe { OwnedFd::from_raw_fd(raw) };
-    let st = fstat(dir_fd.as_raw_fd()).map_err(std::io::Error::from)?;
-    let mode_bits = st.st_mode & 0o7777;
-    if mode_bits & 0o700 != 0o700 {
-        let _ = fchmod(
-            dir_fd.as_raw_fd(),
-            Mode::from_bits_truncate(mode_bits | 0o700),
-        );
-    }
-    let dup_raw = dup(dir_fd.as_raw_fd()).map_err(std::io::Error::from)?;
-    // SAFETY: `dup` just returned a newly created owned file descriptor.
-    let dup_fd = unsafe { OwnedFd::from_raw_fd(dup_raw) };
-    let entries = read_dir_entries_fd(dup_fd)?;
-    for (child_name, d_type) in entries {
-        if d_type == libc::DT_DIR {
-            remove_dir_all_at(dir_fd.as_fd(), &child_name)?;
-        } else {
-            match unlinkat(
-                Some(dir_fd.as_raw_fd()),
-                child_name.as_os_str(),
-                UnlinkatFlags::NoRemoveDir,
-            ) {
-                Ok(()) => {}
-                Err(Errno::EISDIR | Errno::EPERM) => {
-                    remove_dir_all_at(dir_fd.as_fd(), &child_name)?;
-                }
-                Err(Errno::ENOENT) => {}
-                Err(e) => return Err(std::io::Error::from(e)),
-            }
-        }
-    }
-    drop(dir_fd);
-    unlinkat(Some(parent_fd.as_raw_fd()), name, UnlinkatFlags::RemoveDir)
-        .map_err(std::io::Error::from)
 }
 
 fn random_staging_suffix() -> std::io::Result<String> {

@@ -1,9 +1,16 @@
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
+use nix::errno::Errno;
+use nix::fcntl::{openat, readlinkat, AtFlags, OFlag};
+use nix::sys::stat::{fstat, fstatat, Mode, SFlag};
+use nix::unistd::{symlinkat, unlinkat, UnlinkatFlags};
 use tokio::fs::File;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::process::Command;
@@ -11,6 +18,10 @@ use tracing::{debug, error, info, warn};
 use ws_ckpt_common::backend::{CreateAdmissionRefused, DiffError, SnapshotDeleteOutcome};
 use ws_ckpt_common::{ChangeType, DiffEntry};
 
+use super::fd_fs::{
+    dir_identity_from_fd, dir_identity_matches, dir_is_empty_at, open_nofollow_dir,
+    remove_verified_dir_all_at, rename_noreplace_at, DirIdentity,
+};
 use crate::util::proc_mounts_in;
 
 /// init_workspace backup path (#673).
@@ -18,13 +29,299 @@ pub fn backup_path_for(original_path: &str) -> String {
     format!("{}.pre-init-bak", original_path.trim_end_matches('/'))
 }
 
+/// A validated, symlink-free parent directory descriptor pinning a workspace
+/// entry and its `.pre-init-bak` sibling so root-daemon init and backup
+/// recovery operations cannot be redirected by ancestor symlink swaps or
+/// parent rename/recreation races.
+pub(crate) struct PinnedParent {
+    fd: OwnedFd,
+    parent_path: PathBuf,
+    parent_identity: DirIdentity,
+    ws_name: OsString,
+    backup_name: OsString,
+    backup_display: String,
+    original_display: String,
+}
+
+/// Ownership token carrying the pinned parent descriptor and the verified
+/// backup directory identity from step 3 into migration, publication, backup
+/// removal, and failure cleanup.
+pub(crate) struct PinnedInitBackup {
+    parent: Arc<PinnedParent>,
+    identity: DirIdentity,
+}
+
+impl PinnedInitBackup {
+    pub(crate) fn new(parent: Arc<PinnedParent>, identity: DirIdentity) -> Self {
+        Self { parent, identity }
+    }
+}
+
+impl PinnedParent {
+    pub(crate) fn open_for_workspace(original_path: &str) -> Result<Self> {
+        let trimmed = original_path.trim_end_matches('/');
+        let path = Path::new(trimmed);
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .with_context(|| format!("workspace path {original_path:?} has no parent directory"))?;
+        let ws_name = path
+            .file_name()
+            .with_context(|| format!("workspace path {original_path:?} has no file name"))?
+            .to_os_string();
+        let mut backup_name = ws_name.clone();
+        backup_name.push(".pre-init-bak");
+        let fd = open_nofollow_dir(parent)?;
+        let parent_identity = dir_identity_from_fd(fd.as_fd())
+            .with_context(|| format!("failed to inspect parent directory {parent:?}"))?;
+        Ok(Self {
+            fd,
+            parent_path: parent.to_path_buf(),
+            parent_identity,
+            ws_name,
+            backup_name,
+            backup_display: backup_path_for(original_path),
+            original_display: trimmed.to_string(),
+        })
+    }
+
+    pub(crate) fn backup_path(&self) -> &str {
+        &self.backup_display
+    }
+
+    /// Re-walk `self.parent_path` from `/` with `O_DIRECTORY | O_NOFOLLOW` and
+    /// confirm it still resolves to our pinned parent directory inode/handle.
+    pub(crate) fn verify_parent_path_unchanged(&self) -> Result<()> {
+        let current_fd = open_nofollow_dir(&self.parent_path).with_context(|| {
+            format!(
+                "parent directory {:?} changed or became invalid during init; aborting so original backup is preserved",
+                self.parent_path
+            )
+        })?;
+        let current = dir_identity_from_fd(current_fd.as_fd()).with_context(|| {
+            format!(
+                "failed to verify parent directory identity at {:?}",
+                self.parent_path
+            )
+        })?;
+        if !dir_identity_matches(&current, &self.parent_identity) {
+            bail!(
+                "parent directory {:?} was replaced during init; aborting so original backup is preserved",
+                self.parent_path
+            );
+        }
+        Ok(())
+    }
+
+    /// Open the workspace directory without following symlinks and return its
+    /// `(uid, gid, DirIdentity)` from that single file descriptor so ownership
+    /// and identity describe the exact same object before `rename_noreplace_at`.
+    pub(crate) fn inspect_original_dir(&self) -> Result<(u32, u32, DirIdentity)> {
+        let raw_fd = openat(
+            Some(self.fd.as_raw_fd()),
+            self.ws_name.as_os_str(),
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| {
+            anyhow::Error::new(e).context(format!(
+                "original workspace path {:?} is not a real directory",
+                self.original_display
+            ))
+        })?;
+        // SAFETY: `openat` just returned a newly created owned file descriptor.
+        let dir_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        let st = fstat(dir_fd.as_raw_fd()).with_context(|| {
+            format!(
+                "failed to inspect original workspace directory {:?}",
+                self.original_display
+            )
+        })?;
+        let identity = dir_identity_from_fd(dir_fd.as_fd()).with_context(|| {
+            format!(
+                "failed to capture identity for original workspace directory {:?}",
+                self.original_display
+            )
+        })?;
+        Ok((st.st_uid, st.st_gid, identity))
+    }
+
+    /// Open `.pre-init-bak` relative to the pinned parent fd with
+    /// `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` and return both the
+    /// open descriptor and its verified `DirIdentity`.
+    pub(crate) fn open_backup_dir(&self) -> Result<(OwnedFd, DirIdentity)> {
+        let raw_fd = openat(
+            Some(self.fd.as_raw_fd()),
+            self.backup_name.as_os_str(),
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| {
+            anyhow::Error::new(e).context(format!(
+                "backup path {:?} is missing or not a real directory",
+                self.backup_display
+            ))
+        })?;
+        // SAFETY: `openat` just returned a newly created owned file descriptor.
+        let dir_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        let identity = dir_identity_from_fd(dir_fd.as_fd())
+            .with_context(|| format!("failed to inspect backup {:?}", self.backup_display))?;
+        Ok((dir_fd, identity))
+    }
+
+    /// Open `.pre-init-bak` relative to `self.fd` and verify its `(dev, ino, handle)`
+    /// still matches `expected`, failing closed if replaced or removed.
+    pub(crate) fn open_verified_backup_fd(
+        &self,
+        expected: &DirIdentity,
+        action: &str,
+    ) -> Result<OwnedFd> {
+        let (dir_fd, current) = self.open_backup_dir().with_context(|| {
+            format!(
+                "backup {:?} was replaced or removed during init; refusing to {action}",
+                self.backup_display
+            )
+        })?;
+        if !dir_identity_matches(&current, expected) {
+            bail!(
+                "backup {:?} was replaced during init; refusing to {action}",
+                self.backup_display
+            );
+        }
+        Ok(dir_fd)
+    }
+
+    pub(crate) fn verify_backup_identity(&self, expected: &DirIdentity) -> Result<()> {
+        let _ = self.open_verified_backup_fd(expected, "continue with backup")?;
+        Ok(())
+    }
+
+    pub(crate) fn rename_original_to_backup(&self) -> Result<()> {
+        rename_noreplace_at(
+            self.fd.as_fd(),
+            self.ws_name.as_os_str(),
+            self.backup_name.as_os_str(),
+        )
+        .with_context(|| {
+            format!(
+                "failed to rename original directory {:?} to backup {:?}",
+                self.original_display, self.backup_display
+            )
+        })
+    }
+
+    pub(crate) fn symlink_original_to_subvol(&self, subvol_path: &Path) -> Result<()> {
+        symlinkat(
+            subvol_path,
+            Some(self.fd.as_raw_fd()),
+            self.ws_name.as_os_str(),
+        )
+        .with_context(|| format!("failed to create symlink at {:?}", self.original_display))
+    }
+
+    pub(crate) fn verify_original_symlink(&self, subvol_path: &Path) -> Result<()> {
+        let link_target = readlinkat(Some(self.fd.as_raw_fd()), self.ws_name.as_os_str())
+            .context("symlink verification failed: cannot read link")?;
+        if Path::new(&link_target) != subvol_path {
+            bail!(
+                "symlink verification failed: expected {:?}, got {:?}",
+                subvol_path,
+                link_target
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn remove_verified_backup_tree(&self, expected: &DirIdentity) -> Result<()> {
+        remove_verified_dir_all_at(self.fd.as_fd(), self.backup_name.as_os_str(), expected)
+            .with_context(|| format!("failed to remove backup {:?}", self.backup_display))
+    }
+}
+
+/// Copy contents of the verified `backup_fd` into `subvol_path` using
+/// `cp -a --reflink=always -- . <subvol_path>` with `pre_exec` `fchdir(backup_fd)`,
+/// physically anchoring the copy source to the validated backup inode.
+pub(crate) async fn migrate_backup_fd_reflink(
+    backup_fd: OwnedFd,
+    subvol_path: &Path,
+) -> Result<()> {
+    let raw_backup_fd = backup_fd.as_raw_fd();
+    let mut cmd = Command::new("cp");
+    cmd.args(["-a", "--reflink=always", "--", "."])
+        .arg(subvol_path)
+        .kill_on_drop(true);
+    // SAFETY: `fchdir` is async-signal-safe and `raw_backup_fd` stays open in
+    // the parent until `spawn()` finishes; `O_CLOEXEC` closes it on `execve`
+    // while preserving the child's pinned CWD.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::fchdir(raw_backup_fd) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().context("failed to run cp --reflink")?;
+    drop(backup_fd);
+    let status = child
+        .wait()
+        .await
+        .context("failed to wait for cp --reflink")?;
+    if !status.success() {
+        bail!("cp --reflink failed with exit code: {:?}", status.code());
+    }
+    Ok(())
+}
+
+/// Copy contents of the verified `backup_fd` into `subvol_path` using
+/// `rsync -aHAX --sparse -- ./ <subvol_path>` with `pre_exec` `fchdir(backup_fd)`,
+/// physically anchoring the copy source to the validated backup inode.
+pub(crate) async fn migrate_backup_fd_rsync(backup_fd: OwnedFd, subvol_path: &Path) -> Result<()> {
+    let raw_backup_fd = backup_fd.as_raw_fd();
+    let mut cmd = Command::new("rsync");
+    cmd.args(["-aHAX", "--sparse", "--", "./"])
+        .arg(subvol_path)
+        .kill_on_drop(true);
+    // SAFETY: `fchdir` is async-signal-safe and `raw_backup_fd` stays open in
+    // the parent until `spawn()` finishes; `O_CLOEXEC` closes it on `execve`
+    // while preserving the child's pinned CWD.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::fchdir(raw_backup_fd) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().context("failed to run rsync")?;
+    drop(backup_fd);
+    let status = child.wait().await.context("failed to wait for rsync")?;
+    if !status.success() {
+        bail!("rsync failed with exit code: {:?}", status.code());
+    }
+    Ok(())
+}
+
 /// Restore a backup only when no previous subvolume can contain newer data.
 /// Call before creating storage and outside cleanup for the current init.
 pub async fn recover_orphan_backup(original_path: &str, subvol_path: &Path) -> Result<()> {
-    match tokio::fs::symlink_metadata(backup_path_for(original_path)).await {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e.into()),
+    let orig = original_path.to_string();
+    let backup_exists = tokio::task::spawn_blocking(move || -> Result<bool> {
+        let pinned = PinnedParent::open_for_workspace(&orig)?;
+        match fstatat(
+            Some(pinned.fd.as_raw_fd()),
+            pinned.backup_name.as_os_str(),
+            AtFlags::AT_SYMLINK_NOFOLLOW,
+        ) {
+            Ok(_) => Ok(true),
+            Err(Errno::ENOENT) => Ok(false),
+            Err(e) => Err(anyhow::Error::new(e)),
+        }
+    })
+    .await
+    .context("orphan backup check task failed")??;
+    if !backup_exists {
+        return Ok(());
     }
     let subvol_exists = match tokio::fs::symlink_metadata(subvol_path).await {
         Ok(_) => true,
@@ -47,59 +344,119 @@ pub async fn recover_orphan_backup(original_path: &str, subvol_path: &Path) -> R
 /// Restore the complete pre-init backup without deleting any migrated storage.
 /// Refuse occupied destinations so both versions of user data survive.
 pub async fn restore_orphan_backup(original_path: &str) -> Result<()> {
-    let backup_path = backup_path_for(original_path);
-    let backup_meta = tokio::fs::symlink_metadata(&backup_path).await?;
-    if !backup_meta.is_dir() {
-        bail!("orphan backup {:?} is not a regular directory", backup_path);
-    }
-    match tokio::fs::symlink_metadata(original_path).await {
-        Ok(m) if m.file_type().is_symlink() => {
-            tokio::fs::remove_file(original_path).await?;
+    let orig = original_path.to_string();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let pinned = PinnedParent::open_for_workspace(&orig)?;
+        let backup_st = fstatat(
+            Some(pinned.fd.as_raw_fd()),
+            pinned.backup_name.as_os_str(),
+            AtFlags::AT_SYMLINK_NOFOLLOW,
+        )
+        .map_err(std::io::Error::from)?;
+        let backup_ft = SFlag::from_bits_truncate(backup_st.st_mode);
+        if backup_ft.contains(SFlag::S_IFLNK) || !backup_ft.contains(SFlag::S_IFDIR) {
+            bail!(
+                "orphan backup {:?} is not a regular directory",
+                pinned.backup_display
+            );
         }
-        Ok(m) if m.is_dir() => {
-            if tokio::fs::read_dir(original_path)
-                .await?
-                .next_entry()
-                .await?
-                .is_some()
-            {
-                bail!("found orphan backup {:?} but {:?} is a non-empty directory; refusing to overwrite user data. Inspect both locations and move or remove the destination before retrying", backup_path, original_path);
+        match fstatat(
+            Some(pinned.fd.as_raw_fd()),
+            pinned.ws_name.as_os_str(),
+            AtFlags::AT_SYMLINK_NOFOLLOW,
+        ) {
+            Ok(st) => {
+                let ft = SFlag::from_bits_truncate(st.st_mode);
+                if ft.contains(SFlag::S_IFLNK) {
+                    unlinkat(
+                        Some(pinned.fd.as_raw_fd()),
+                        pinned.ws_name.as_os_str(),
+                        UnlinkatFlags::NoRemoveDir,
+                    )
+                    .map_err(std::io::Error::from)?;
+                } else if ft.contains(SFlag::S_IFDIR) {
+                    if !dir_is_empty_at(pinned.fd.as_fd(), pinned.ws_name.as_os_str())? {
+                        bail!(
+                            "found orphan backup {:?} but {:?} is a non-empty directory; refusing to overwrite user data. Inspect both locations and move or remove the destination before retrying",
+                            pinned.backup_display,
+                            orig
+                        );
+                    }
+                    unlinkat(
+                        Some(pinned.fd.as_raw_fd()),
+                        pinned.ws_name.as_os_str(),
+                        UnlinkatFlags::RemoveDir,
+                    )
+                    .map_err(std::io::Error::from)?;
+                } else {
+                    bail!("cannot restore backup: {:?} is an unexpected file type", orig);
+                }
             }
-            tokio::fs::remove_dir(original_path).await?;
+            Err(Errno::ENOENT) => {}
+            Err(e) => return Err(std::io::Error::from(e).into()),
         }
-        Ok(_) => bail!(
-            "cannot restore backup: {:?} is an unexpected file type",
-            original_path
-        ),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
-    }
-    tokio::fs::rename(&backup_path, original_path)
-        .await
+        rename_noreplace_at(
+            pinned.fd.as_fd(),
+            pinned.backup_name.as_os_str(),
+            pinned.ws_name.as_os_str(),
+        )
         .with_context(|| {
             format!(
                 "failed to restore orphan backup {:?} -> {:?}",
-                backup_path, original_path
+                pinned.backup_display, orig
             )
-        })?;
-    Ok(())
+        })
+    })
+    .await
+    .context("orphan backup restore task failed")?
 }
 
-/// Roll back a failed init_workspace; `backup_owned=true` only when this init created the backup (#673).
-pub async fn cleanup_init_storage(
+/// Roll back a failed init_workspace while carrying the pinned parent fd and
+/// verified backup identity from step 3, so cleanup restores the exact backup
+/// directory even if the parent path changed while migration was running.
+pub(crate) async fn cleanup_init_storage_pinned(
     original_path: &str,
     subvol_path: &Path,
     snap_dir: &Path,
-    backup_owned: bool,
+    owned_backup: Option<PinnedInitBackup>,
     fs_root: &Path,
 ) {
-    if backup_owned {
-        restore_original_from_backup(original_path).await;
-    } else if let Ok(meta) = tokio::fs::symlink_metadata(original_path).await {
-        if meta.file_type().is_symlink() {
-            let _ = tokio::fs::remove_file(original_path).await;
-        }
+    if let Some(backup) = owned_backup {
+        restore_original_from_backup_pinned(original_path, backup).await;
+    } else {
+        cleanup_leftover_symlink(original_path, None).await;
     }
+    cleanup_init_subvol_and_snaps(subvol_path, snap_dir, fs_root).await;
+}
+
+async fn cleanup_leftover_symlink(original_path: &str, pinned: Option<Arc<PinnedParent>>) {
+    let orig = original_path.to_string();
+    let _ = tokio::task::spawn_blocking(move || {
+        let pinned = match pinned {
+            Some(p) => p,
+            None => match PinnedParent::open_for_workspace(&orig) {
+                Ok(p) => Arc::new(p),
+                Err(_) => return,
+            },
+        };
+        if let Ok(st) = fstatat(
+            Some(pinned.fd.as_raw_fd()),
+            pinned.ws_name.as_os_str(),
+            AtFlags::AT_SYMLINK_NOFOLLOW,
+        ) {
+            if SFlag::from_bits_truncate(st.st_mode).contains(SFlag::S_IFLNK) {
+                let _ = unlinkat(
+                    Some(pinned.fd.as_raw_fd()),
+                    pinned.ws_name.as_os_str(),
+                    UnlinkatFlags::NoRemoveDir,
+                );
+            }
+        }
+    })
+    .await;
+}
+
+async fn cleanup_init_subvol_and_snaps(subvol_path: &Path, snap_dir: &Path, fs_root: &Path) {
     let _ = tokio::fs::remove_dir_all(snap_dir).await;
     // Space-aware (#3053): the half-migrated subvolume can hold substantial
     // rsync'd data, and the trigger chain for this cleanup is often "backend
@@ -110,49 +467,92 @@ pub async fn cleanup_init_storage(
     }
 }
 
-/// Rename our own `.pre-init-bak` back over original_path; foreign data at original is preserved.
-async fn restore_original_from_backup(original_path: &str) {
-    let backup_path = backup_path_for(original_path);
-    match tokio::fs::symlink_metadata(&backup_path).await {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            warn!(
-                "cleanup: backup {:?} unexpectedly missing; dropping leftover symlink at {}",
-                backup_path, original_path
-            );
-            if let Ok(meta) = tokio::fs::symlink_metadata(original_path).await {
-                if meta.file_type().is_symlink() {
-                    let _ = tokio::fs::remove_file(original_path).await;
+/// Rename our verified `.pre-init-bak` back over original_path using the pinned
+/// parent fd; foreign data at original is preserved.
+async fn restore_original_from_backup_pinned(original_path: &str, owned_backup: PinnedInitBackup) {
+    let orig = original_path.to_string();
+    let _ = tokio::task::spawn_blocking(move || {
+        let pinned = owned_backup.parent;
+        let expected_identity = owned_backup.identity;
+        match pinned.open_backup_dir() {
+            Ok((_fd, current_identity)) => {
+                if !dir_identity_matches(&current_identity, &expected_identity) {
+                    error!(
+                        "cleanup: backup {:?} identity no longer matches original backup; aborting restore",
+                        pinned.backup_display
+                    );
+                    return;
                 }
             }
-            return;
+            Err(e) => {
+                let missing = fstatat(
+                    Some(pinned.fd.as_raw_fd()),
+                    pinned.backup_name.as_os_str(),
+                    AtFlags::AT_SYMLINK_NOFOLLOW,
+                )
+                .is_err_and(|err| err == Errno::ENOENT);
+                if missing {
+                    warn!(
+                        "cleanup: backup {:?} unexpectedly missing; dropping leftover symlink at {}",
+                        pinned.backup_display, orig
+                    );
+                    if let Ok(st) = fstatat(
+                        Some(pinned.fd.as_raw_fd()),
+                        pinned.ws_name.as_os_str(),
+                        AtFlags::AT_SYMLINK_NOFOLLOW,
+                    ) {
+                        if SFlag::from_bits_truncate(st.st_mode).contains(SFlag::S_IFLNK) {
+                            let _ = unlinkat(
+                                Some(pinned.fd.as_raw_fd()),
+                                pinned.ws_name.as_os_str(),
+                                UnlinkatFlags::NoRemoveDir,
+                            );
+                        }
+                    }
+                } else {
+                    error!(
+                        "cleanup: refusing to restore backup {:?}: {e:#}",
+                        pinned.backup_display
+                    );
+                }
+                return;
+            }
         }
-        Err(e) => {
-            error!(
-                "cleanup: cannot stat backup {:?}: {}; aborting restore (manual recovery required)",
-                backup_path, e
-            );
-            return;
-        }
-    }
 
-    match tokio::fs::symlink_metadata(original_path).await {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            let _ = tokio::fs::remove_file(original_path).await;
+        if let Ok(st) = fstatat(
+            Some(pinned.fd.as_raw_fd()),
+            pinned.ws_name.as_os_str(),
+            AtFlags::AT_SYMLINK_NOFOLLOW,
+        ) {
+            let ft = SFlag::from_bits_truncate(st.st_mode);
+            if ft.contains(SFlag::S_IFLNK) {
+                let _ = unlinkat(
+                    Some(pinned.fd.as_raw_fd()),
+                    pinned.ws_name.as_os_str(),
+                    UnlinkatFlags::NoRemoveDir,
+                );
+            } else if ft.contains(SFlag::S_IFDIR) {
+                let _ = unlinkat(
+                    Some(pinned.fd.as_raw_fd()),
+                    pinned.ws_name.as_os_str(),
+                    UnlinkatFlags::RemoveDir,
+                );
+            }
         }
-        Ok(meta) if meta.is_dir() => {
-            let _ = tokio::fs::remove_dir(original_path).await;
-        }
-        _ => {}
-    }
 
-    match tokio::fs::rename(&backup_path, original_path).await {
-        Ok(()) => info!("cleanup: restored {} from backup", original_path),
-        Err(e) => error!(
-            "cleanup: failed to restore {:?} -> {:?}: {}; backup retained for manual recovery",
-            backup_path, original_path, e
-        ),
-    }
+        match rename_noreplace_at(
+            pinned.fd.as_fd(),
+            pinned.backup_name.as_os_str(),
+            pinned.ws_name.as_os_str(),
+        ) {
+            Ok(()) => info!("cleanup: restored {} from backup", orig),
+            Err(e) => error!(
+                "cleanup: failed to restore {:?} -> {:?}: {:#}; backup retained for manual recovery",
+                pinned.backup_display, orig, e
+            ),
+        }
+    })
+    .await;
 }
 
 /// Ensure the current kernel can mount btrfs.
@@ -3453,7 +3853,13 @@ mod tests {
         tokio::fs::create_dir(&target).await.unwrap();
         tokio::fs::symlink(&target, &orig).await.unwrap();
 
-        restore_original_from_backup(orig.to_str().unwrap()).await;
+        let pinned = Arc::new(PinnedParent::open_for_workspace(orig.to_str().unwrap()).unwrap());
+        let (_fd, identity) = pinned.open_backup_dir().unwrap();
+        restore_original_from_backup_pinned(
+            orig.to_str().unwrap(),
+            PinnedInitBackup::new(pinned, identity),
+        )
+        .await;
 
         assert!(!bak.exists(), "backup should be renamed away");
         assert!(orig.is_dir(), "original must be a real dir again");
@@ -3477,7 +3883,13 @@ mod tests {
             .unwrap();
         tokio::fs::create_dir(&orig).await.unwrap();
 
-        restore_original_from_backup(orig.to_str().unwrap()).await;
+        let pinned = Arc::new(PinnedParent::open_for_workspace(orig.to_str().unwrap()).unwrap());
+        let (_fd, identity) = pinned.open_backup_dir().unwrap();
+        restore_original_from_backup_pinned(
+            orig.to_str().unwrap(),
+            PinnedInitBackup::new(pinned, identity),
+        )
+        .await;
 
         assert!(!bak.exists());
         assert!(orig.join("foo.txt").exists(), "user data must be back");
@@ -3499,7 +3911,13 @@ mod tests {
             .await
             .unwrap();
 
-        restore_original_from_backup(orig.to_str().unwrap()).await;
+        let pinned = Arc::new(PinnedParent::open_for_workspace(orig.to_str().unwrap()).unwrap());
+        let (_fd, identity) = pinned.open_backup_dir().unwrap();
+        restore_original_from_backup_pinned(
+            orig.to_str().unwrap(),
+            PinnedInitBackup::new(pinned, identity),
+        )
+        .await;
 
         assert!(bak.exists(), "backup must be retained for manual recovery");
         assert!(orig.join("racer.txt").exists());
@@ -3514,12 +3932,18 @@ mod tests {
         tokio::fs::create_dir(&orig).await.unwrap();
         tokio::fs::write(orig.join("x"), b"y").await.unwrap();
 
-        restore_original_from_backup(orig.to_str().unwrap()).await;
+        let pinned = Arc::new(PinnedParent::open_for_workspace(orig.to_str().unwrap()).unwrap());
+        let (_, _, identity) = pinned.inspect_original_dir().unwrap();
+        restore_original_from_backup_pinned(
+            orig.to_str().unwrap(),
+            PinnedInitBackup::new(pinned, identity),
+        )
+        .await;
 
         assert!(orig.join("x").exists());
     }
 
-    /// Foreign .pre-init-bak must not be restored when backup_owned=false (#673).
+    /// Foreign .pre-init-bak must not be restored when owned_backup is None (#673).
     #[tokio::test]
     async fn cleanup_does_not_restore_unowned_backup() {
         let tmp = tempfile::tempdir().unwrap();
@@ -3538,7 +3962,7 @@ mod tests {
             .unwrap();
         tokio::fs::create_dir(&snap).await.unwrap();
 
-        cleanup_init_storage(orig.to_str().unwrap(), &subvol, &snap, false, tmp.path()).await;
+        cleanup_init_storage_pinned(orig.to_str().unwrap(), &subvol, &snap, None, tmp.path()).await;
 
         assert!(orig.join("user.txt").exists(), "user data must remain");
         assert!(
@@ -3548,7 +3972,7 @@ mod tests {
         assert!(!snap.exists(), "snap dir cleaned");
     }
 
-    /// cleanup with backup_owned=false drops a leftover symlink we created in step 6.
+    /// cleanup with owned_backup=None drops a leftover symlink we created in step 6.
     #[tokio::test]
     async fn cleanup_drops_leftover_symlink_when_unowned() {
         let tmp = tempfile::tempdir().unwrap();
@@ -3560,12 +3984,12 @@ mod tests {
         tokio::fs::symlink(&target, &orig).await.unwrap();
         tokio::fs::create_dir(&snap).await.unwrap();
 
-        cleanup_init_storage(orig.to_str().unwrap(), &target, &snap, false, tmp.path()).await;
+        cleanup_init_storage_pinned(orig.to_str().unwrap(), &target, &snap, None, tmp.path()).await;
 
         assert!(!orig.exists(), "leftover symlink dropped");
     }
 
-    /// backup_owned=true restores the backup over original (legit happy path).
+    /// owned_backup=Some(..) restores the verified backup over original (legit happy path).
     #[tokio::test]
     async fn cleanup_restores_owned_backup() {
         let tmp = tempfile::tempdir().unwrap();
@@ -3582,7 +4006,16 @@ mod tests {
         tokio::fs::symlink(&target, &orig).await.unwrap();
         tokio::fs::create_dir(&snap).await.unwrap();
 
-        cleanup_init_storage(orig.to_str().unwrap(), &target, &snap, true, tmp.path()).await;
+        let pinned = Arc::new(PinnedParent::open_for_workspace(orig.to_str().unwrap()).unwrap());
+        let (_fd, identity) = pinned.open_backup_dir().unwrap();
+        cleanup_init_storage_pinned(
+            orig.to_str().unwrap(),
+            &target,
+            &snap,
+            Some(PinnedInitBackup::new(pinned, identity)),
+            tmp.path(),
+        )
+        .await;
 
         assert!(orig.is_dir(), "original restored as real dir");
         assert!(orig.join("user.txt").exists(), "user data back at original");
@@ -5133,5 +5566,153 @@ rootfs / rootfs rw 0 0
                 "{bad:?} must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn pinned_parent_rejects_symlinked_parent_and_grandparent() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside-root");
+        std::fs::create_dir_all(outside.join("sub")).unwrap();
+        let link_parent = tmp.path().join("link-parent");
+        symlink(&outside, &link_parent).unwrap();
+
+        let err1 = PinnedParent::open_for_workspace(link_parent.join("ws").to_str().unwrap())
+            .err()
+            .expect("symlinked parent must be rejected");
+        assert!(err1.to_string().contains("symlink"), "{err1:#}");
+
+        let err2 = PinnedParent::open_for_workspace(link_parent.join("sub/ws").to_str().unwrap())
+            .err()
+            .expect("symlinked grandparent must be rejected");
+        assert!(err2.to_string().contains("symlink"), "{err2:#}");
+    }
+
+    #[test]
+    fn pinned_parent_init_ops_stay_confined_after_parent_swap() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let real_parent = tmp.path().join("stage");
+        let real_ws = real_parent.join("myws");
+        std::fs::create_dir_all(&real_ws).unwrap();
+        std::fs::write(real_ws.join("data.txt"), "hello").unwrap();
+
+        let outside = tmp.path().join("outside-etc");
+        std::fs::create_dir(&outside).unwrap();
+        let subvol = tmp.path().join("subvol");
+        std::fs::create_dir(&subvol).unwrap();
+
+        let pinned = PinnedParent::open_for_workspace(real_ws.to_str().unwrap()).unwrap();
+        let (_, _, backup_id) = pinned.inspect_original_dir().unwrap();
+        pinned.rename_original_to_backup().unwrap();
+
+        // Simulate attacker swapping `stage` -> symlink to `outside-etc` during rsync!
+        let moved_parent = tmp.path().join("stage-old");
+        std::fs::rename(&real_parent, &moved_parent).unwrap();
+        symlink(&outside, &real_parent).unwrap();
+
+        // Parent-path re-check must fail closed once the parent path changed.
+        assert!(pinned.verify_parent_path_unchanged().is_err());
+
+        // Fd-pinned operations stay confined to the original parent fd.
+        pinned.verify_backup_identity(&backup_id).unwrap();
+        pinned.symlink_original_to_subvol(&subvol).unwrap();
+        pinned.verify_original_symlink(&subvol).unwrap();
+        pinned.remove_verified_backup_tree(&backup_id).unwrap();
+
+        // `outside-etc` must remain 100% untouched; symlink was created in `moved_parent`.
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+        assert_eq!(
+            std::fs::read_link(moved_parent.join("myws")).unwrap(),
+            subvol
+        );
+        assert!(!moved_parent.join("myws.pre-init-bak").exists());
+    }
+
+    #[test]
+    fn rename_noreplace_fails_closed_on_enosys_einval_and_propagates_other_errors() {
+        use std::ffi::OsStr;
+
+        for errno in [Errno::ENOSYS, Errno::EINVAL] {
+            let err = super::super::fd_fs::rename_noreplace_with(
+                OsStr::new("ws"),
+                OsStr::new("ws.pre-init-bak"),
+                |_from, _to, flags| {
+                    assert_eq!(flags, nix::fcntl::RenameFlags::RENAME_NOREPLACE);
+                    Err(errno)
+                },
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("RENAME_NOREPLACE"),
+                "{errno}: {err:#}"
+            );
+        }
+        for errno in [Errno::EEXIST, Errno::EACCES] {
+            let err = super::super::fd_fs::rename_noreplace_with(
+                OsStr::new("ws"),
+                OsStr::new("ws.pre-init-bak"),
+                |_from, _to, _flags| Err(errno),
+            )
+            .unwrap_err();
+            assert_eq!(err.downcast_ref::<Errno>(), Some(&errno));
+        }
+    }
+
+    #[tokio::test]
+    async fn migrate_backup_fd_rsync_reads_pinned_backup_even_after_parent_recreation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = tmp.path().join("parent");
+        let moved = tmp.path().join("parent-moved");
+        let backup = parent.join("myws.pre-init-bak");
+        std::fs::create_dir_all(&backup).unwrap();
+        std::fs::write(backup.join("real.txt"), "original-payload").unwrap();
+
+        let subvol = tmp.path().join("subvol");
+        std::fs::create_dir(&subvol).unwrap();
+
+        let pinned =
+            PinnedParent::open_for_workspace(parent.join("myws").to_str().unwrap()).unwrap();
+        let (backup_fd, _backup_id) = pinned.open_backup_dir().unwrap();
+
+        // Rename parent away and recreate the same pathname with decoy data.
+        std::fs::rename(&parent, &moved).unwrap();
+        let decoy_backup = parent.join("myws.pre-init-bak");
+        std::fs::create_dir_all(&decoy_backup).unwrap();
+        std::fs::write(decoy_backup.join("decoy.txt"), "attacker-data").unwrap();
+
+        migrate_backup_fd_rsync(backup_fd, &subvol).await.unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(subvol.join("real.txt")).unwrap(),
+            "original-payload"
+        );
+        assert!(
+            !subvol.join("decoy.txt").exists(),
+            "rsync must read from the pinned backup fd, never the recreated parent path"
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_orphan_backup_rejects_symlinked_parent_without_modifying_outside() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        let fake_bak = outside.join("ws.pre-init-bak");
+        std::fs::create_dir_all(&fake_bak).unwrap();
+        std::fs::write(fake_bak.join("f.txt"), "keep").unwrap();
+
+        let link_parent = tmp.path().join("link");
+        symlink(&outside, &link_parent).unwrap();
+
+        let err = restore_orphan_backup(link_parent.join("ws").to_str().unwrap())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err:#}");
+        assert!(fake_bak.exists(), "outside backup must not be moved");
+        assert!(!outside.join("ws").exists());
     }
 }
