@@ -39,7 +39,7 @@ pub fn hydrate_config(config: &mut ExtensionConfig, ctx: &VariableContext) {
 fn hydrate_hook_groups(groups: &mut [super::config::HookGroup], ext_path: &str, ws_path: &str) {
     for group in groups.iter_mut() {
         for hook in group.hooks.iter_mut() {
-            hook.command = hydrate_string(&hook.command, ext_path, ws_path);
+            hook.command = hydrate_shell_command(&hook.command, ext_path, ws_path);
             // Values only: an env *name* is an identifier, and substituting a
             // path into it could synthesise a name the manifest never declared
             // and the fingerprint never covered.
@@ -54,6 +54,431 @@ fn hydrate_string(s: &str, ext_path: &str, ws_path: &str) -> String {
     s.replace("${extensionPath}", ext_path)
         .replace("${workspacePath}", ws_path)
         .replace("${/}", "/")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShellEscapeMode {
+    Unquoted,
+    SingleQuoted,
+    DoubleQuoted,
+    HereDocUnquoted,
+    HereDocQuoted,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShellContext {
+    Unquoted,
+    SingleQuoted,
+    DoubleQuoted,
+    CommandSub { paren_depth: usize },
+    ArithmeticSub { paren_depth: usize },
+}
+
+struct PendingHereDoc {
+    delimiter: String,
+    quoted: bool,
+    strip_tabs: bool,
+}
+
+fn is_shell_safe_unquoted(value: &str) -> bool {
+    !value.is_empty()
+        && value.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'_' | b'.' | b'/' | b':' | b'@' | b'%' | b'+' | b',' | b'-'
+                )
+        })
+}
+
+fn push_shell_escaped(out: &mut String, value: &str, mode: ShellEscapeMode) {
+    match mode {
+        ShellEscapeMode::Unquoted => {
+            if is_shell_safe_unquoted(value) {
+                out.push_str(value);
+            } else {
+                out.push('\'');
+                for ch in value.chars() {
+                    if ch == '\'' {
+                        out.push_str("'\\''");
+                    } else {
+                        out.push(ch);
+                    }
+                }
+                out.push('\'');
+            }
+        }
+        ShellEscapeMode::SingleQuoted => {
+            for ch in value.chars() {
+                if ch == '\'' {
+                    out.push_str("'\\''");
+                } else {
+                    out.push(ch);
+                }
+            }
+        }
+        ShellEscapeMode::DoubleQuoted => {
+            for ch in value.chars() {
+                if matches!(ch, '\\' | '"' | '$' | '`') {
+                    out.push('\\');
+                }
+                out.push(ch);
+            }
+        }
+        ShellEscapeMode::HereDocUnquoted => {
+            // POSIX 2.7.4: inside an unquoted here-doc body, `\`, `$`, and `` ` ``
+            // are expanded; backslash-escaping them preserves the literal value.
+            for ch in value.chars() {
+                if matches!(ch, '\\' | '$' | '`') {
+                    out.push('\\');
+                }
+                out.push(ch);
+            }
+        }
+        ShellEscapeMode::HereDocQuoted => {
+            out.push_str(value);
+        }
+    }
+}
+
+/// Parse a here-doc delimiter word immediately following `<<` (and optional `-`).
+/// Returns `(PendingHereDoc, consumed_bytes)` if a valid delimiter was found.
+fn parse_heredoc_delimiter(after_op: &str, strip_tabs: bool) -> Option<(PendingHereDoc, usize)> {
+    let mut idx = 0;
+    let bytes = after_op.as_bytes();
+    while idx < bytes.len() && matches!(bytes[idx], b' ' | b'\t') {
+        idx += 1;
+    }
+    let word_start = idx;
+    let mut delimiter = String::new();
+    let mut quoted = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    while idx < bytes.len() {
+        let ch = after_op[idx..].chars().next()?;
+        if !in_single
+            && !in_double
+            && matches!(
+                ch,
+                ' ' | '\t' | '\n' | '\r' | ';' | '&' | '|' | '<' | '>' | ')'
+            )
+        {
+            break;
+        }
+        idx += ch.len_utf8();
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                delimiter.push(ch);
+            }
+        } else if in_double {
+            if ch == '"' {
+                in_double = false;
+            } else if ch == '\\' {
+                if let Some(next) = after_op[idx..].chars().next() {
+                    idx += next.len_utf8();
+                    delimiter.push(next);
+                }
+            } else {
+                delimiter.push(ch);
+            }
+        } else {
+            match ch {
+                '\'' => {
+                    quoted = true;
+                    in_single = true;
+                }
+                '"' => {
+                    quoted = true;
+                    in_double = true;
+                }
+                '\\' => {
+                    quoted = true;
+                    if let Some(next) = after_op[idx..].chars().next() {
+                        idx += next.len_utf8();
+                        delimiter.push(next);
+                    }
+                }
+                _ => delimiter.push(ch),
+            }
+        }
+    }
+    if idx == word_start || delimiter.is_empty() {
+        return None;
+    }
+    Some((
+        PendingHereDoc {
+            delimiter,
+            quoted,
+            strip_tabs,
+        },
+        idx,
+    ))
+}
+
+/// Substitute extension template variables into a POSIX `sh -c` hook command
+/// while preserving shell quoting boundaries so workspace or extension paths
+/// containing shell metacharacters cannot inject arbitrary commands.
+///
+/// Tracks nested `$( ... )` command substitutions (including inner double
+/// quotes), here-documents (quoted and unquoted delimiters), and `$(( ... ))`
+/// arithmetic expansions (failing closed to `"false"` if a path template
+/// variable appears inside arithmetic expansion).
+fn hydrate_shell_command(command: &str, ext_path: &str, ws_path: &str) -> String {
+    const EXT_VAR: &str = "${extensionPath}";
+    const WS_VAR: &str = "${workspacePath}";
+    const SEP_VAR: &str = "${/}";
+
+    let mut out = String::with_capacity(command.len());
+    let mut stack = vec![ShellContext::Unquoted];
+    let mut pending_heredocs: std::collections::VecDeque<PendingHereDoc> =
+        std::collections::VecDeque::new();
+    let mut active_heredoc: Option<PendingHereDoc> = None;
+    let mut rest = command;
+
+    while !rest.is_empty() {
+        if let Some(hd) = active_heredoc.as_ref() {
+            let (line, after_line, has_newline) = match rest.find('\n') {
+                Some(pos) => (&rest[..pos], &rest[pos + 1..], true),
+                None => (rest, "", false),
+            };
+            let trimmed = if hd.strip_tabs {
+                line.trim_start_matches('\t')
+            } else {
+                line
+            };
+            if trimmed == hd.delimiter {
+                out.push_str(line);
+                if has_newline {
+                    out.push('\n');
+                }
+                active_heredoc = pending_heredocs.pop_front();
+                rest = after_line;
+                continue;
+            }
+            let mode = if hd.quoted {
+                ShellEscapeMode::HereDocQuoted
+            } else {
+                ShellEscapeMode::HereDocUnquoted
+            };
+            let mut line_rest = line;
+            while !line_rest.is_empty() {
+                if let Some(after) = line_rest.strip_prefix(EXT_VAR) {
+                    push_shell_escaped(&mut out, ext_path, mode);
+                    line_rest = after;
+                } else if let Some(after) = line_rest.strip_prefix(WS_VAR) {
+                    push_shell_escaped(&mut out, ws_path, mode);
+                    line_rest = after;
+                } else if let Some(after) = line_rest.strip_prefix(SEP_VAR) {
+                    out.push('/');
+                    line_rest = after;
+                } else {
+                    let ch = line_rest.chars().next().expect("non-empty line");
+                    out.push(ch);
+                    line_rest = &line_rest[ch.len_utf8()..];
+                }
+            }
+            if has_newline {
+                out.push('\n');
+            }
+            rest = after_line;
+            continue;
+        }
+
+        let top = *stack.last().unwrap_or(&ShellContext::Unquoted);
+        let in_arithmetic = stack
+            .iter()
+            .any(|ctx| matches!(ctx, ShellContext::ArithmeticSub { .. }));
+
+        if let Some(after) = rest.strip_prefix(EXT_VAR) {
+            if in_arithmetic {
+                return "false".to_string();
+            }
+            let mode = match top {
+                ShellContext::SingleQuoted => ShellEscapeMode::SingleQuoted,
+                ShellContext::DoubleQuoted => ShellEscapeMode::DoubleQuoted,
+                _ => ShellEscapeMode::Unquoted,
+            };
+            push_shell_escaped(&mut out, ext_path, mode);
+            rest = after;
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix(WS_VAR) {
+            if in_arithmetic {
+                return "false".to_string();
+            }
+            let mode = match top {
+                ShellContext::SingleQuoted => ShellEscapeMode::SingleQuoted,
+                ShellContext::DoubleQuoted => ShellEscapeMode::DoubleQuoted,
+                _ => ShellEscapeMode::Unquoted,
+            };
+            push_shell_escaped(&mut out, ws_path, mode);
+            rest = after;
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix(SEP_VAR) {
+            out.push('/');
+            rest = after;
+            continue;
+        }
+
+        // Check multi-character shell constructs before consuming a single char.
+        if !matches!(top, ShellContext::SingleQuoted) {
+            if let Some(after) = rest.strip_prefix("$((") {
+                out.push_str("$((");
+                stack.push(ShellContext::ArithmeticSub { paren_depth: 0 });
+                rest = after;
+                continue;
+            }
+            if let Some(after) = rest.strip_prefix("$(") {
+                out.push_str("$(");
+                stack.push(ShellContext::CommandSub { paren_depth: 0 });
+                rest = after;
+                continue;
+            }
+        }
+        if matches!(top, ShellContext::ArithmeticSub { paren_depth: 0 }) {
+            if let Some(after) = rest.strip_prefix("))") {
+                out.push_str("))");
+                stack.pop();
+                rest = after;
+                continue;
+            }
+        }
+        if matches!(
+            top,
+            ShellContext::Unquoted | ShellContext::CommandSub { .. }
+        ) && rest.starts_with("<<")
+            && !rest.starts_with("<<<")
+        {
+            let (strip_tabs, op_len) = if rest.starts_with("<<-") {
+                (true, 3)
+            } else {
+                (false, 2)
+            };
+            out.push_str(&rest[..op_len]);
+            rest = &rest[op_len..];
+            if let Some((hd, consumed)) = parse_heredoc_delimiter(rest, strip_tabs) {
+                out.push_str(&rest[..consumed]);
+                rest = &rest[consumed..];
+                pending_heredocs.push_back(hd);
+            }
+            continue;
+        }
+
+        let mut chars = rest.chars();
+        let ch = chars.next().expect("non-empty slice has first char");
+        rest = chars.as_str();
+
+        match top {
+            ShellContext::Unquoted => match ch {
+                '\'' => {
+                    stack.push(ShellContext::SingleQuoted);
+                    out.push(ch);
+                }
+                '"' => {
+                    stack.push(ShellContext::DoubleQuoted);
+                    out.push(ch);
+                }
+                '\\' => {
+                    out.push(ch);
+                    if let Some(escaped) = rest.chars().next() {
+                        out.push(escaped);
+                        rest = &rest[escaped.len_utf8()..];
+                    }
+                }
+                '\n' => {
+                    out.push(ch);
+                    if active_heredoc.is_none() {
+                        active_heredoc = pending_heredocs.pop_front();
+                    }
+                }
+                _ => out.push(ch),
+            },
+            ShellContext::SingleQuoted => {
+                if ch == '\'' {
+                    stack.pop();
+                }
+                out.push(ch);
+            }
+            ShellContext::DoubleQuoted => match ch {
+                '"' => {
+                    stack.pop();
+                    out.push(ch);
+                }
+                '\\' => {
+                    out.push(ch);
+                    if let Some(escaped) = rest.chars().next() {
+                        out.push(escaped);
+                        rest = &rest[escaped.len_utf8()..];
+                    }
+                }
+                _ => out.push(ch),
+            },
+            ShellContext::CommandSub { paren_depth } => match ch {
+                '\'' => {
+                    stack.push(ShellContext::SingleQuoted);
+                    out.push(ch);
+                }
+                '"' => {
+                    stack.push(ShellContext::DoubleQuoted);
+                    out.push(ch);
+                }
+                '\\' => {
+                    out.push(ch);
+                    if let Some(escaped) = rest.chars().next() {
+                        out.push(escaped);
+                        rest = &rest[escaped.len_utf8()..];
+                    }
+                }
+                '(' => {
+                    if let Some(ShellContext::CommandSub { paren_depth: d }) = stack.last_mut() {
+                        *d = paren_depth + 1;
+                    }
+                    out.push(ch);
+                }
+                ')' => {
+                    if paren_depth == 0 {
+                        stack.pop();
+                    } else if let Some(ShellContext::CommandSub { paren_depth: d }) =
+                        stack.last_mut()
+                    {
+                        *d = paren_depth - 1;
+                    }
+                    out.push(ch);
+                }
+                '\n' => {
+                    out.push(ch);
+                    if active_heredoc.is_none() {
+                        active_heredoc = pending_heredocs.pop_front();
+                    }
+                }
+                _ => out.push(ch),
+            },
+            ShellContext::ArithmeticSub { paren_depth } => match ch {
+                '(' => {
+                    if let Some(ShellContext::ArithmeticSub { paren_depth: d }) = stack.last_mut() {
+                        *d = paren_depth + 1;
+                    }
+                    out.push(ch);
+                }
+                ')' => {
+                    if paren_depth > 0 {
+                        if let Some(ShellContext::ArithmeticSub { paren_depth: d }) =
+                            stack.last_mut()
+                        {
+                            *d = paren_depth - 1;
+                        }
+                    }
+                    out.push(ch);
+                }
+                _ => out.push(ch),
+            },
+        }
+    }
+
+    out
 }
 
 #[cfg(test)]
@@ -165,5 +590,192 @@ mod tests {
     fn test_no_vars_unchanged() {
         let result = hydrate_string("plain command", "/ext", "/ws");
         assert_eq!(result, "plain command");
+    }
+
+    #[test]
+    fn hydrate_shell_command_quotes_unquoted_metacharacters() {
+        let cmd = hydrate_shell_command(
+            "${extensionPath}/hooks/pre.sh --ws=${workspacePath}",
+            "/opt/ext dir",
+            "/tmp/ws$(id);touch /tmp/pwn",
+        );
+        assert_eq!(
+            cmd,
+            "'/opt/ext dir'/hooks/pre.sh --ws='/tmp/ws$(id);touch /tmp/pwn'"
+        );
+    }
+
+    #[test]
+    fn hydrate_shell_command_escapes_inside_double_quotes() {
+        let cmd = hydrate_shell_command(
+            "\"${extensionPath}/run.sh\" --ws \"${workspacePath}\"",
+            "/opt/ext",
+            "/tmp/a\"b$(id)`whoami`$HOME\\c",
+        );
+        assert_eq!(
+            cmd,
+            "\"/opt/ext/run.sh\" --ws \"/tmp/a\\\"b\\$(id)\\`whoami\\`\\$HOME\\\\c\""
+        );
+    }
+
+    #[test]
+    fn hydrate_shell_command_escapes_inside_single_quotes() {
+        let cmd = hydrate_shell_command(
+            "'${extensionPath}/run.sh' '${workspacePath}'",
+            "/opt/ext",
+            "/tmp/a'b;id#'c",
+        );
+        assert_eq!(cmd, "'/opt/ext/run.sh' '/tmp/a'\\''b;id#'\\''c'");
+    }
+
+    #[test]
+    fn hydrate_shell_command_prevents_second_order_substitution() {
+        let cmd = hydrate_shell_command(
+            "printf '%s' ${extensionPath}",
+            "/tmp/${workspacePath}",
+            "/real/workspace",
+        );
+        assert_eq!(cmd, "printf '%s' '/tmp/${workspacePath}'");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hydrate_shell_command_blocks_injection_under_sh() {
+        use std::process::Command;
+
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("injected");
+        let payloads = [
+            format!("/tmp/ws; touch {}", marker.display()),
+            format!("/tmp/ws$(touch {})", marker.display()),
+            format!("/tmp/ws`touch {}`", marker.display()),
+            format!("/tmp/ws' ; touch {} ; '", marker.display()),
+            format!("/tmp/ws\" ; touch {} ; \"", marker.display()),
+            format!("/tmp/ws\ntouch {}", marker.display()),
+        ];
+        let templates = [
+            "printf '%s' ${workspacePath}",
+            "printf '%s' \"${workspacePath}\"",
+            "printf '%s' '${workspacePath}'",
+        ];
+
+        for payload in &payloads {
+            for template in &templates {
+                let hydrated = hydrate_shell_command(template, "/opt/ext", payload);
+                let output = Command::new("sh")
+                    .arg("-c")
+                    .arg(&hydrated)
+                    .output()
+                    .expect("run sh -c");
+                assert!(
+                    output.status.success(),
+                    "sh failed for template `{template}` with payload `{payload}` -> `{hydrated}`"
+                );
+                assert_eq!(
+                    String::from_utf8_lossy(&output.stdout),
+                    *payload,
+                    "shell altered literal value for `{hydrated}`"
+                );
+                assert!(
+                    !marker.exists(),
+                    "command injection executed for template `{template}` -> `{hydrated}`"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_hydrate_shell_command_protects_unquoted_heredoc() {
+        use std::process::Command;
+
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("heredoc-pwned");
+        let payload = format!("/tmp/$(touch {})", marker.display());
+
+        let template = "cat <<EOF\n${workspacePath}\nEOF";
+        let hydrated = hydrate_shell_command(template, "/opt/ext", &payload);
+        let output = Command::new("sh")
+            .arg("-c")
+            .arg(&hydrated)
+            .output()
+            .expect("run sh -c");
+        assert!(output.status.success(), "sh failed: {hydrated}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim_end(), payload);
+        assert!(
+            !marker.exists(),
+            "here-doc command injection executed: {hydrated}"
+        );
+
+        let quoted_template = "cat <<'EOF'\n${workspacePath}\nEOF";
+        let hydrated_quoted = hydrate_shell_command(quoted_template, "/opt/ext", &payload);
+        let output_quoted = Command::new("sh")
+            .arg("-c")
+            .arg(&hydrated_quoted)
+            .output()
+            .expect("run sh -c");
+        assert!(output_quoted.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&output_quoted.stdout).trim_end(),
+            payload
+        );
+        assert!(!marker.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_hydrate_shell_command_rejects_arithmetic_expansion() {
+        use std::process::Command;
+
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("arith-pwned");
+        let payload = format!("/tmp/$(touch {})", marker.display());
+
+        let template = "echo $(( ${workspacePath} + 0 ))";
+        let hydrated = hydrate_shell_command(template, "/opt/ext", &payload);
+        assert_eq!(hydrated, "false");
+        let output = Command::new("sh")
+            .arg("-c")
+            .arg(&hydrated)
+            .output()
+            .expect("run sh -c");
+        assert!(!output.status.success());
+        assert!(
+            !marker.exists(),
+            "arithmetic expansion command injection executed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_hydrate_shell_command_preserves_nested_double_quotes_in_command_sub() {
+        use std::process::Command;
+
+        let hydrated_plain =
+            hydrate_shell_command(r#"cd "$(dirname "${workspacePath}")""#, "/opt/ext", "/repo");
+        assert_eq!(hydrated_plain, r#"cd "$(dirname "/repo")""#);
+
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("nested-pwned");
+        let malicious = format!("/tmp/$(touch {})", marker.display());
+
+        for payload in ["/repo", &malicious] {
+            let hydrated = hydrate_shell_command(
+                r#"echo "$(printf '[%s]' "${workspacePath}")""#,
+                "/opt/ext",
+                payload,
+            );
+            let output = Command::new("sh")
+                .arg("-c")
+                .arg(&hydrated)
+                .output()
+                .expect("run sh -c");
+            assert!(output.status.success(), "sh failed: {hydrated}");
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout).trim_end(),
+                format!("[{payload}]")
+            );
+            assert!(!marker.exists(), "nested command sub injection executed");
+        }
     }
 }
