@@ -78,17 +78,35 @@ pub fn task_session_id(path: &Path) -> Option<String> {
     (!id.is_empty()).then_some(id)
 }
 
+const MAX_TASK_HISTORY_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_UI_MESSAGES_BYTES: u64 = 64 * 1024 * 1024;
+
 /// Map task IDs to project names using Cline's optional task-history index.
 ///
 /// Both legacy numeric IDs and newer ULIDs are accepted. Missing, malformed,
 /// or incomplete history yields an empty or partial map and never blocks task
 /// discovery.
 pub fn task_projects(tasks_root: &Path) -> HashMap<String, String> {
+    task_projects_for_owner(tasks_root, None)
+}
+
+pub(crate) fn task_projects_for_owner(
+    tasks_root: &Path,
+    expected_uid: Option<u32>,
+) -> HashMap<String, String> {
     let mut projects = HashMap::new();
     let Some(storage_root) = tasks_root.parent() else {
         return projects;
     };
-    let Ok(content) = std::fs::read_to_string(storage_root.join("state/taskHistory.json")) else {
+    let state_dir = storage_root.join("state");
+    if !crate::discovery::is_safe_dir_for_owner(&state_dir, expected_uid) {
+        return projects;
+    }
+    let Ok(content) = crate::discovery::read_nofollow_regular_string(
+        &state_dir.join("taskHistory.json"),
+        MAX_TASK_HISTORY_BYTES,
+        expected_uid,
+    ) else {
         return projects;
     };
     let Ok(history) = serde_json::from_str::<Vec<serde_json::Value>>(&content) else {
@@ -242,11 +260,12 @@ pub(crate) fn try_append_ui_records(
         return Ok(());
     };
     let path = dir.join("ui_messages.json");
-    let content = match std::fs::read_to_string(&path) {
-        Ok(content) => content,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
-    };
+    let content =
+        match crate::discovery::read_nofollow_regular_string(&path, MAX_UI_MESSAGES_BYTES, None) {
+            Ok(content) => content,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
+        };
     if let Some(records) = record_array(&content) {
         events.extend(records);
     }

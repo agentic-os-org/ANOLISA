@@ -399,6 +399,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "dirs",
+ "libc",
  "log 0.4.33",
  "rusqlite",
  "serde",
