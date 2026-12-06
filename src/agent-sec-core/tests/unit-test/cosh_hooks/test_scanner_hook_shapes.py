@@ -100,7 +100,9 @@ class TestCoshCodeScannerShapes:
             _CODE_PAYLOAD,
             json.dumps({"verdict": "warn", "findings": None}),
         )
-        assert _decision(proc)["decision"] == "ask"
+        # Issue #11548: a warn verdict with no usable findings describes
+        # nothing to ask about, so the hook fails open instead of asking.
+        assert _decision(proc)["decision"] == "allow"
 
     def test_non_list_findings_does_not_crash(self, mock_cli):
         proc = mock_cli(
@@ -108,7 +110,8 @@ class TestCoshCodeScannerShapes:
             _CODE_PAYLOAD,
             json.dumps({"verdict": "warn", "findings": "oops"}),
         )
-        assert _decision(proc)["decision"] == "ask"
+        # Issue #11548: see test_null_findings_does_not_crash.
+        assert _decision(proc)["decision"] == "allow"
 
     def test_non_object_findings_are_skipped(self, mock_cli):
         proc = mock_cli(
@@ -138,6 +141,91 @@ class TestCoshCodeScannerShapes:
             json.dumps({"verdict": "pass", "findings": None}),
         )
         assert _decision(proc) == {"decision": "allow"}
+
+
+# ---------------------------------------------------------------------------
+# cosh code_scanner_hook: malformed inputs (issue #11548)
+# ---------------------------------------------------------------------------
+
+
+class TestCoshCodeScannerMalformedInputs:
+    @pytest.mark.parametrize(
+        "payload",
+        [None, [1, 2], "str", 42],
+        ids=["null", "array", "string", "number"],
+    )
+    def test_non_object_stdin_fails_open(self, mock_cli, payload):
+        proc = mock_cli(_CODE_SCANNER, payload, "")
+        assert _decision(proc) == {"decision": "allow"}
+
+    @pytest.mark.parametrize(
+        "tool_name",
+        [["shell"], {}],
+        ids=["list", "dict"],
+    )
+    def test_unhashable_tool_name_fails_open(self, mock_cli, tool_name):
+        proc = mock_cli(
+            _CODE_SCANNER,
+            {"tool_name": tool_name, "tool_input": {}},
+            "",
+        )
+        assert _decision(proc) == {"decision": "allow"}
+
+    @pytest.mark.parametrize(
+        "tool_input",
+        ["not-a-dict", None, [], 123],
+        ids=["string", "null", "array", "number"],
+    )
+    def test_non_dict_tool_input_fails_open(self, mock_cli, tool_input):
+        proc = mock_cli(
+            _CODE_SCANNER,
+            {"tool_name": "shell", "tool_input": tool_input},
+            "",
+        )
+        assert _decision(proc) == {"decision": "allow"}
+
+    @pytest.mark.parametrize(
+        "output",
+        ["null", "[]", "42", '"plain string"'],
+        ids=["null", "array", "number", "string"],
+    )
+    def test_non_object_scan_result_fails_open(self, mock_cli, output):
+        proc = mock_cli(_CODE_SCANNER, _CODE_PAYLOAD, output)
+        assert _decision(proc) == {"decision": "allow"}
+
+    @pytest.mark.parametrize(
+        "verdict",
+        [["warn"], {}],
+        ids=["list", "dict"],
+    )
+    def test_unhashable_verdict_fails_open(self, mock_cli, verdict):
+        proc = mock_cli(
+            _CODE_SCANNER,
+            _CODE_PAYLOAD,
+            json.dumps({"verdict": verdict, "findings": [{"desc_en": "x"}]}),
+        )
+        assert _decision(proc) == {"decision": "allow"}
+
+    @pytest.mark.parametrize("verdict", ["warn", "deny"])
+    def test_empty_descs_fails_open(self, mock_cli, verdict):
+        proc = mock_cli(
+            _CODE_SCANNER,
+            _CODE_PAYLOAD,
+            json.dumps({"verdict": verdict, "findings": []}),
+        )
+        assert _decision(proc) == {"decision": "allow"}
+
+    def test_warn_with_finding_still_asks(self, mock_cli):
+        proc = mock_cli(
+            _CODE_SCANNER,
+            _CODE_PAYLOAD,
+            json.dumps(
+                {"verdict": "warn", "findings": [{"desc_en": "curl pipe"}]}
+            ),
+        )
+        out = _decision(proc)
+        assert out["decision"] == "ask"
+        assert "curl pipe" in out["systemMessage"]
 
 
 # ---------------------------------------------------------------------------
