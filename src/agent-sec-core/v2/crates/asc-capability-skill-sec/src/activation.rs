@@ -102,10 +102,17 @@ fn choose(
     }
     // Re-read only when policy fallback is needed, rather than retaining every findings body.
     for id in ids.iter().rev() {
-        if let Some(manifest) = read(id)?
-            && matches!(manifest.scan_status, ScanStatus::Pass | ScanStatus::Warn)
-        {
-            return Ok(Choice::Policy(Some(manifest)));
+        if let Some(manifest) = read(id)? {
+            if manifest
+                .user_decision
+                .as_ref()
+                .is_some_and(|decision| decision.action == DecisionAction::Block)
+            {
+                break;
+            }
+            if matches!(manifest.scan_status, ScanStatus::Pass | ScanStatus::Warn) {
+                return Ok(Choice::Policy(Some(manifest)));
+            }
         }
     }
     check_deadline(deadline)?;
@@ -410,5 +417,96 @@ mod tests {
         let retried = service.activate(&root, deadline()).unwrap();
         assert_eq!(retried["activationPending"], false);
         assert_eq!(retried["activationXattr"]["written"], true);
+    }
+
+    #[test]
+    fn policy_fallback_does_not_reactivate_blocked_version_or_older_history() {
+        let (_temporary, service, root) = fixture();
+        // v000001: older eligible Pass version before the Block boundary.
+        service
+            .certify(&root, "fixture", None, &json!([]), deadline())
+            .unwrap();
+
+        // v000002: newer Pass version, then explicitly blocked by the user.
+        std::fs::write(root.io_dir.join("SKILL.md"), "# v2\n").unwrap();
+        service
+            .certify(&root, "fixture", None, &json!([]), deadline())
+            .unwrap();
+        service
+            .decide(
+                &root,
+                DecisionAction::Block,
+                None,
+                Some("manual block"),
+                deadline(),
+            )
+            .unwrap();
+
+        // v000003: Deny (critical finding) with no user decision.
+        std::fs::write(root.io_dir.join("SKILL.md"), "# v3 malicious\n").unwrap();
+        service
+            .certify(
+                &root,
+                "fixture",
+                None,
+                &json!([{"rule":"review","level":"deny","message":"malicious"}]),
+                deadline(),
+            )
+            .unwrap();
+
+        let key = crate::KeyStore::open(&service.config().unwrap().state_dir)
+            .unwrap()
+            .load()
+            .unwrap();
+        let directory = Directory::open(&root.io_dir).unwrap();
+        let ledger = Ledger::open(&directory, false).unwrap().unwrap();
+        match choose(&ledger, &key, &root, deadline()).unwrap() {
+            Choice::Policy(None) => {}
+            Choice::Policy(Some(selected)) => {
+                panic!(
+                    "policy fallback must not reactivate blocked version or older history: {}",
+                    selected.version_id
+                );
+            }
+            _ => panic!("expected Choice::Policy(None) after blocked version"),
+        }
+        let shown = service.show(&root, deadline()).unwrap();
+        assert_eq!(shown["activeVersionId"], Value::Null);
+        assert_eq!(
+            shown["target"],
+            ".skill-meta/versions/__pending_decision__.snapshot"
+        );
+        assert_eq!(shown["reasonCode"], "latest_risk_pending_decision");
+
+        // v000004: Warn version newer than the Block boundary, followed by
+        // v000005 Deny. Policy fallback must still select v000004 (above Block).
+        std::fs::write(root.io_dir.join("SKILL.md"), "# v4 warn\n").unwrap();
+        service
+            .certify(
+                &root,
+                "fixture",
+                None,
+                &json!([{"rule":"note","level":"warn","message":"minor"}]),
+                deadline(),
+            )
+            .unwrap();
+        std::fs::write(root.io_dir.join("SKILL.md"), "# v5 deny\n").unwrap();
+        service
+            .certify(
+                &root,
+                "fixture",
+                None,
+                &json!([{"rule":"review","level":"deny","message":"malicious"}]),
+                deadline(),
+            )
+            .unwrap();
+
+        let ledger = Ledger::open(&directory, false).unwrap().unwrap();
+        match choose(&ledger, &key, &root, deadline()).unwrap() {
+            Choice::Policy(Some(selected)) => {
+                assert_eq!(selected.version_id, "v000004");
+            }
+            _ => panic!("expected fallback to newer Warn v000004 above Block"),
+        }
     }
 }
