@@ -689,9 +689,13 @@ impl HealthChecker {
     /// trying.
     fn probe_url(&self, url: &str) -> ProbeOutcome {
         let start = Instant::now();
+        // Do not follow 3xx redirects into arbitrary targets: a 3xx from the
+        // agent already proves it is answering, and following redirects would
+        // misclassify loops/HTTPS targets and let local processes trigger SSRF.
         let result = ureq::AgentBuilder::new()
             .timeout_connect(self.http_timeout)
             .timeout_read(self.http_timeout)
+            .redirects(0)
             .build()
             .get(url)
             .call();
@@ -968,6 +972,163 @@ mod tests {
         let status = checker.probe_agent(&agent, &[port], None, AgentRole::Gateway, None);
         assert_eq!(status.status, AgentHealthState::Unhealthy);
         assert!(status.error_message.is_some());
+    }
+
+    fn fixture_gateway_agent() -> crate::discovery::DiscoveredAgent {
+        crate::discovery::DiscoveredAgent {
+            pid: std::process::id(),
+            agent_info: crate::discovery::AgentInfo::new(
+                "FixtureGateway",
+                vec![],
+                "fixture gateway for probe tests",
+                "gateway",
+            ),
+            exe_path: "/usr/bin/fixture".to_string(),
+            cmdline_args: vec!["fixture".to_string()],
+        }
+    }
+
+    struct TestHttpServer {
+        port: u16,
+        hits: Arc<std::sync::atomic::AtomicUsize>,
+        done: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl TestHttpServer {
+        fn spawn(response: Vec<u8>) -> Self {
+            use std::io::{ErrorKind, Read, Write};
+            use std::sync::atomic::{AtomicUsize, Ordering};
+
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind test server");
+            let port = listener.local_addr().expect("local addr").port();
+            listener
+                .set_nonblocking(true)
+                .expect("configure nonblocking listener");
+
+            let hits = Arc::new(AtomicUsize::new(0));
+            let done = Arc::new(AtomicBool::new(false));
+            let hits_bg = Arc::clone(&hits);
+            let done_bg = Arc::clone(&done);
+
+            let handle = std::thread::spawn(move || {
+                while !done_bg.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                            let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+                            let mut buf = [0u8; 2048];
+                            let mut total = 0;
+                            while total < buf.len() {
+                                match stream.read(&mut buf[total..]) {
+                                    Ok(0) => break,
+                                    Ok(n) => {
+                                        total += n;
+                                        if buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
+                                            break;
+                                        }
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            hits_bg.fetch_add(1, Ordering::SeqCst);
+                            let _ = stream.write_all(&response);
+                            let _ = stream.flush();
+                            let _ = stream.shutdown(std::net::Shutdown::Write);
+                        }
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            Self {
+                port,
+                hits,
+                done,
+                handle: Some(handle),
+            }
+        }
+
+        fn hit_count(&self) -> usize {
+            self.hits.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn stop(&mut self) {
+            self.done.store(true, std::sync::atomic::Ordering::Release);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    impl Drop for TestHttpServer {
+        fn drop(&mut self) {
+            self.stop();
+        }
+    }
+
+    #[test]
+    fn probe_treats_redirect_loop_as_healthy_without_following() {
+        let mut server = TestHttpServer::spawn(
+            b"HTTP/1.1 302 Found\r\nLocation: /\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                .to_vec(),
+        );
+        let checker = HealthChecker::new(
+            Arc::new(RwLock::new(HealthStore::new())),
+            Duration::from_secs(5),
+        );
+        let agent = fixture_gateway_agent();
+        let status = checker.probe_agent(&agent, &[server.port], None, AgentRole::Gateway, None);
+        server.stop();
+
+        assert_eq!(
+            status.status,
+            AgentHealthState::Healthy,
+            "a 3xx redirect proves the agent is answering cleanly: {}",
+            status.error_message.unwrap_or_default()
+        );
+        assert!(status.latency_ms.is_some());
+        assert_eq!(server.hit_count(), 1);
+    }
+
+    #[test]
+    fn probe_does_not_follow_cross_port_redirect() {
+        let mut canary = TestHttpServer::spawn(
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".to_vec(),
+        );
+        let redirect_response = format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{}/secret\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+            canary.port
+        );
+        let mut agent_server = TestHttpServer::spawn(redirect_response.into_bytes());
+
+        let checker = HealthChecker::new(
+            Arc::new(RwLock::new(HealthStore::new())),
+            Duration::from_secs(5),
+        );
+        let agent = fixture_gateway_agent();
+        let status =
+            checker.probe_agent(&agent, &[agent_server.port], None, AgentRole::Gateway, None);
+        agent_server.stop();
+        canary.stop();
+
+        assert_eq!(
+            status.status,
+            AgentHealthState::Healthy,
+            "redirecting agent should be Healthy without following Location: {}",
+            status.error_message.unwrap_or_default()
+        );
+        assert!(status.latency_ms.is_some());
+        assert_eq!(agent_server.hit_count(), 1);
+        assert_eq!(
+            canary.hit_count(),
+            0,
+            "probe_url must never follow redirects to another host or port"
+        );
     }
 
     /// `/proc/<pid>/stat` embeds the process name in parentheses, and the
