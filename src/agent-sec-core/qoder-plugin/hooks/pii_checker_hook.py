@@ -114,24 +114,33 @@ def _scan_pii(
     return scan_result if isinstance(scan_result, dict) else None
 
 
+def _validated_truncated_summary(summary: Any) -> tuple[int, int, int] | None:
+    """Return validated positive (total, high, general) counts for truncated summaries."""
+    if not isinstance(summary, dict) or summary.get("findings_truncated") is not True:
+        return None
+    counts = summary.get("by_severity")
+    if not isinstance(counts, dict):
+        return None
+    high, general = counts.get("deny", 0), counts.get("warn", 0)
+    total = summary.get("total")
+    if (
+        all(type(value) is int and value >= 0 for value in (high, general, total))
+        and total > 0
+        and total == high + general
+    ):
+        return total, high, general
+    return None
+
+
 def _risk_summary(verdict: str, findings: list[Any], summary: Any = None) -> str:
     """Summarize finding counts without exposing scanner-internal details."""
-    if isinstance(summary, dict) and summary.get("findings_truncated") is True:
-        counts = summary.get("by_severity")
-        if isinstance(counts, dict):
-            high, general = counts.get("deny", 0), counts.get("warn", 0)
-            total = summary.get("total")
-            if (
-                all(
-                    type(value) is int and value >= 0
-                    for value in (high, general, total)
-                )
-                and total == high + general
-            ):
-                return (
-                    f"Detected {total} sensitive data findings "
-                    f"({high} high risk, {general} general risk; details omitted)"
-                )
+    validated_summary = _validated_truncated_summary(summary)
+    if validated_summary is not None:
+        total, high, general = validated_summary
+        return (
+            f"Detected {total} sensitive data findings "
+            f"({high} high risk, {general} general risk; details omitted)"
+        )
     typed_findings = [item for item in findings if isinstance(item, dict)]
     high_count = 0
     general_count = 0
@@ -218,7 +227,10 @@ def _format_decision(
     input_data: dict[str, Any], verdict: str, findings: list[Any], summary: Any = None
 ) -> str | None:
     """Map a scan-pii verdict to Qoder hook output."""
-    if verdict == "pass" or not findings:
+    typed_findings = [item for item in findings if isinstance(item, dict)]
+    if verdict == "pass" or (
+        not typed_findings and _validated_truncated_summary(summary) is None
+    ):
         return None
     if verdict not in {"warn", "deny"}:
         return None
@@ -228,14 +240,14 @@ def _format_decision(
     event_name = _hook_event(input_data)
     if verdict == "warn" or _POLICY == "warn":
         notice = _format_notice(
-            verdict, findings, _warning_action(event_name), summary=summary
+            verdict, typed_findings, _warning_action(event_name), summary=summary
         )
         return _warn_output(notice)
 
     if _POLICY == "ask" and event_name == "PreToolUse":
         notice = _format_notice(
             verdict,
-            findings,
+            typed_findings,
             "Confirmation is required before this tool call can continue.",
             summary=summary,
         )
@@ -244,7 +256,7 @@ def _format_decision(
     if _POLICY == "ask":
         notice = _format_notice(
             verdict,
-            findings,
+            typed_findings,
             _unsupported_confirmation_action(event_name),
             summary=summary,
         )
@@ -253,7 +265,7 @@ def _format_decision(
     if event_name == "UserPromptSubmit":
         notice = _format_notice(
             verdict,
-            findings,
+            typed_findings,
             "The current protection settings blocked this request.",
             summary=summary,
         )
@@ -262,7 +274,7 @@ def _format_decision(
     if event_name == "PreToolUse":
         notice = _format_notice(
             verdict,
-            findings,
+            typed_findings,
             "The current protection settings blocked this tool call.",
             summary=summary,
         )
@@ -271,7 +283,7 @@ def _format_decision(
     if event_name == "PostToolUse":
         notice = _format_notice(
             verdict,
-            findings,
+            typed_findings,
             "The tool has already run. Its raw output will not enter model context; "
             "external side effects were not undone.",
             summary=summary,
