@@ -334,6 +334,7 @@ mod tests {
             governed_evidence: HashMap::new(),
             guarded_rollbacks: HashMap::new(),
             recovered_orphans: Default::default(),
+            owner_uid: None,
         };
         fs::write(
             snap_dir.join(INDEX_FILE),

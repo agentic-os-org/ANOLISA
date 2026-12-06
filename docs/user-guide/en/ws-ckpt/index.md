@@ -108,7 +108,7 @@ The OpenClaw plugin requires OpenClaw >= 2026.2.13, the first release whose conf
 | `ws-ckpt plugin uninstall --runtime openclaw\|hermes` | Uninstall runtime plugin |
 | `ws-ckpt recover (-w <workspace> \| --all) [--force]` | Restore a plain directory or an interrupted initialization backup |
 | `ws-ckpt unregister -w <workspace> [--force]` | Remove a registration only when its live subvolume is missing; restore no data |
-| `ws-ckpt reload` | Reload daemon configuration |
+| `ws-ckpt reload` | Reload daemon configuration (requires root) |
 | `ws-ckpt daemon [--mount-path ...] [--socket ...] [--log-level ...]` | Start the daemon process |
 
 From the workspace root, `ws-ckpt diff -w . -f snap-001` compares the snapshot
@@ -116,6 +116,21 @@ with the current files. From an immediate child directory, use `-w ..` for the
 same workspace. Both selectors use the CLI process's physical working directory.
 For a guarded check, pass the exact registered path, including any final workspace
 symlink, to `ws-ckpt rollback --guarded --json --check -w <registered_path>`.
+
+The daemon enforces Unix peer-UID authorization on the IPC socket: root (UID 0)
+has full access, while non-root callers may only operate on workspaces they own
+and cannot reload global daemon configuration (`ReloadConfig` /
+`ReloadGlobalConfig`). Read-only global daemon configuration queries
+(`ws-ckpt config`, `Config`, and `ConfigOverview`) remain readable by local
+non-root users for diagnostics, while unscoped queries (`list`, `--orphans`,
+paginated lists, and `status`) are filtered to caller-owned workspaces. For
+unregistered paths (`init`, auto-init `checkpoint`, and unregistered `recover`),
+non-root callers must own both the workspace directory and its immediate parent
+directory (for workspaces placed directly under a shared root-owned parent such
+as `/tmp` or `/srv`, create a user-owned parent directory or initialize as root).
+Registered workspaces persist their owner UID so owners retain `recover` and
+`unregister` access even if the live subvolume target is missing after an
+upgrade or failure.
 
 New checkpoint IDs must not contain control characters (such as newline or tab).
 Existing snapshots with those IDs remain available for deletion, rollback and diff.
