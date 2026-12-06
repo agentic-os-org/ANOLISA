@@ -231,8 +231,9 @@ impl GenAIBuilder {
             matches!(r,
             AnalysisResult::Abandoned(reason) if reason.metadata_only())
         });
-        if let Some(mut llm_call) = if resource_only {
+        if let Some((mut llm_call, session_resolved)) = if resource_only {
             self.build_resource_metadata(results, response_mapper, pid_agent_name_cache)
+                .map(|call| (call, false))
         } else {
             self.build_llm_call_with_raw(results, response_mapper, pid_agent_name_cache, copy_raw)
         } {
@@ -292,36 +293,12 @@ impl GenAIBuilder {
                 (None, None)
             };
 
-            // Determine response_id from call metadata (may come from parsed_message
-            // or SSE body fallback), and check if mapper resolved it (either via
-            // response_id mapping, or via pid → session fallback for agents like
-            // Codex CLI whose rollout file does not embed a response_id).
             let response_id = llm_call.metadata.get("response_id").cloned();
-            let mapper_hit = response_id
-                .as_deref()
-                .and_then(|rid| response_mapper.get_session_by_response_id(rid))
-                .is_some()
-                || response_mapper
-                    .get_session_by_pid(llm_call.pid as u32)
-                    .is_some();
-
-            let request_session = results.iter().any(|result| match result {
-                AnalysisResult::Message(message) => message.request_metadata_session_id().is_some(),
-                AnalysisResult::HttpContext(context) => context
-                    .request
-                    .as_ref()
-                    .and_then(|request| request.get("metadata"))
-                    .and_then(crate::analyzer::message::types::session_id_from_metadata)
-                    .is_some(),
-                _ => false,
-            });
-
             // If response_id exists but mapper didn't resolve session_id, queue
             // for deferred resolution so the next FileWrite event can fix it.
             if response_id.is_some()
                 && response_mapper.is_enabled()
-                && !request_session
-                && !mapper_hit
+                && !session_resolved
                 && !llm_call.metadata.contains_key("abandon_reason")
             {
                 pending_response_id = response_id;
@@ -559,25 +536,7 @@ impl GenAIBuilder {
         // text before falling back, so a Qoder body with `model: ""` and a real
         // `key` still resolves to `key` like the live parser does.
         let model = llm_body
-            .and_then(|v| {
-                v.get("model")
-                    .and_then(|m| m.as_str())
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| {
-                        v.get("model_config").and_then(|config| {
-                            config
-                                .get("model")
-                                .and_then(|m| m.as_str())
-                                .filter(|s| !s.is_empty())
-                                .or_else(|| {
-                                    config
-                                        .get("key")
-                                        .and_then(|k| k.as_str())
-                                        .filter(|s| !s.is_empty())
-                                })
-                        })
-                    })
-            })
+            .and_then(crate::parser::llm::extract_request_model_from_json)
             .or_else(|| {
                 crate::analyzer::message::MessageParser::gemini_model_from_path(&request.path)
             })
@@ -745,10 +704,22 @@ impl GenAIBuilder {
         let mut trace_id: Option<String> = None;
         let mut chunks: Vec<serde_json::Value> = Vec::new();
 
+        // Merge token usage across every event. Anthropic splits usage across
+        // `message_start` and `message_delta`; the latter can carry final
+        // input/cache values that correct the preliminary start snapshot.
+        // The cache counters ride along into the enrichment: the live path
+        // stores them and totals the billed input, so the drain path must
+        // persist the same numbers for the same call.
+        let mut usage = None;
+
         // Forward scan for model, trace_id; collect the JSON bodies for the
         // shared part merger below.
         for event in sse_events {
-            if let Some(json) = event.json_body() {
+            if let Some(raw_json) = event.json_body() {
+                let Some(resolved) = crate::parser::llm::resolve_qoder_chunk(&raw_json) else {
+                    continue;
+                };
+                let json = resolved.into_owned();
                 // Extract model from first chunk that has it (Gemini spells it
                 // `modelVersion`).
                 if model.is_none() {
@@ -820,25 +791,14 @@ impl GenAIBuilder {
                         }
                     }
                 }
+                if let Some(parsed) = token_parser.parse_json(&json) {
+                    usage = merge_usage_from_event(usage, parsed, &json);
+                }
                 chunks.push(json);
+            } else if let Some(parsed) = token_parser.parse_event(event) {
+                usage = merge_usage(usage, parsed);
             }
         }
-
-        // Merge token usage across every event. Anthropic splits usage across
-        // `message_start` and `message_delta`; the latter can carry final
-        // input/cache values that correct the preliminary start snapshot.
-        // The cache counters ride along into the enrichment: the live path
-        // stores them and totals the billed input, so the drain path must
-        // persist the same numbers for the same call.
-        let usage = sse_events.iter().fold(None, |usage, event| {
-            let Some(parsed) = token_parser.parse_event(event) else {
-                return usage;
-            };
-            match event.json_body() {
-                Some(event_json) => merge_usage_from_event(usage, parsed, &event_json),
-                None => merge_usage(usage, parsed),
-            }
-        });
 
         let (input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens) = match &usage {
             Some(u) => (
@@ -949,19 +909,136 @@ mod tests {
             },
             request,
         };
-        let analysis = crate::analyzer::Analyzer::new().analyze_for_delivery(&result, false);
-        let (output, _) = GenAIBuilder::new().build_with_pending(
-            &analysis,
-            &ResponseSessionMapper::new(),
-            &std::collections::HashMap::new(),
+        for raw_only in [false, true] {
+            let mut analysis =
+                crate::analyzer::Analyzer::new().analyze_for_delivery(&result, raw_only);
+            if raw_only {
+                for result in &mut analysis {
+                    if let AnalysisResult::HttpContext(context) = result {
+                        context.request = None;
+                    }
+                }
+            }
+            let (output, _) = GenAIBuilder::new().build_with_pending(
+                &analysis,
+                &ResponseSessionMapper::new(),
+                &std::collections::HashMap::new(),
+            );
+            assert!(output.pending_response_id.is_none());
+            let GenAISemanticEvent::LLMCall(call) = &output.events[0] else {
+                panic!("expected LLM call")
+            };
+            assert_eq!(
+                call.metadata.get("session_id").map(String::as_str),
+                Some("session-fixture")
+            );
+        }
+    }
+
+    #[test]
+    fn qoder_sse_delivery_keeps_the_wire_session() {
+        let path = "/algo/api/v2/service/pro/sse/agent_chat_generation";
+        let request = make_request(
+            path,
+            r#"{"session_id":"wire","messages":[{"role":"user","content":"hello"}],"model_config":{"key":"fixture"}}"#,
         );
-        assert!(output.pending_response_id.is_none());
-        let GenAISemanticEvent::LLMCall(call) = &output.events[0] else {
-            panic!("expected LLM call")
+        let response = crate::parser::http::ParsedResponse {
+            version: 1,
+            status_code: 200,
+            reason: "OK".into(),
+            headers: Default::default(),
+            body_offset: 0,
+            body_len: 0,
+            source_event: request.source_event.clone(),
         };
+        let mut pair = crate::aggregator::HttpPair::from_parsed(
+            ConnectionId {
+                pid: 1234,
+                ssl_ptr: 1,
+            },
+            request,
+            response,
+        );
+        pair.add_sse_event(make_sse_event(
+            r#"{"id":"chatcmpl-qoder","choices":[{"delta":{"content":"done"}}]}"#,
+        ));
+        let result = crate::aggregator::AggregatedResult::SseComplete(pair);
+        let analysis = crate::analyzer::Analyzer::new().analyze_for_delivery(&result, false);
+        let mut mapper = ResponseSessionMapper::new();
+        for conflicting in [false, true] {
+            if conflicting {
+                mapper.process_filewrite(&crate::probes::FileWriteEvent {
+                    pid: 1234,
+                    tid: 1,
+                    uid: 0,
+                    timestamp_ns: 0,
+                    write_size: 0,
+                    comm: "fixture".into(),
+                    filename: "550e8400-e29b-41d4-a716-446655440000.jsonl".into(),
+                    cgroup_id: 0,
+                    buf: Vec::new(),
+                });
+                assert!(mapper.get_session_by_pid(1234).is_some());
+            }
+            let (output, _) = GenAIBuilder::new().build_with_pending(
+                &analysis,
+                &mapper,
+                &std::collections::HashMap::new(),
+            );
+            assert!(output.pending_response_id.is_none());
+            let GenAISemanticEvent::LLMCall(call) = &output.events[0] else {
+                panic!("expected LLM call")
+            };
+            assert_eq!(call.metadata["session_id"], "wire");
+            assert_eq!(call.metadata["operation_name"], "chat");
+        }
+    }
+
+    #[test]
+    fn drained_qoder_envelopes_keep_identity_text_usage_and_tool_calls() {
+        use serde_json::json;
+        let source = make_request("/", "").source_event;
+        let events = [
+            ParsedSseEvent::from_json(
+                None,
+                None,
+                None,
+                json!({"statusCode":"ERR","id":"outer-id","body":"not-json"}),
+                (*source).clone(),
+            ),
+            ParsedSseEvent::from_json(
+                None,
+                None,
+                None,
+                json!({"statusCode":"OK","statusCodeValue":200,"body":json!({"model":"fixture","id":"chatcmpl-qoder","choices":[{"delta":{"content":"hello"}}]}).to_string()}),
+                (*source).clone(),
+            ),
+            ParsedSseEvent::from_json(
+                None,
+                None,
+                None,
+                json!({"statusCode":"OK","statusCodeValue":200,"body":json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"read","arguments":{"path":"README.md"}}}]}}],"usage":{"prompt_tokens":3,"completion_tokens":1,"total_tokens":4}}).to_string()}),
+                (*source).clone(),
+            ),
+        ];
+        let enrichment = GenAIBuilder::extract_sse_enrichment(&events).unwrap();
+        assert_eq!(enrichment.model.as_deref(), Some("fixture"));
+        assert_eq!(enrichment.trace_id.as_deref(), Some("chatcmpl-qoder"));
         assert_eq!(
-            call.metadata.get("session_id").map(String::as_str),
-            Some("session-fixture")
+            (enrichment.input_tokens, enrichment.output_tokens),
+            (Some(3), Some(1))
+        );
+        let messages: Vec<OutputMessage> =
+            serde_json::from_str(&enrichment.output_messages.unwrap()).unwrap();
+        assert!(
+            matches!(&messages[0].parts[0], MessagePart::Text { content } if content == "hello")
+        );
+        assert!(
+            matches!(&messages[0].parts[1], MessagePart::ToolCall { arguments, .. } if arguments.as_ref() == Some(&json!({"path":"README.md"})))
+        );
+        assert_eq!(
+            crate::genai::semantic::tool_call_ids_json(&messages).as_deref(),
+            Some(r#"["call_1"]"#)
         );
     }
 

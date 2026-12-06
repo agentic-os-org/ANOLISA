@@ -12,6 +12,20 @@
 
 use serde_json::Value;
 
+/// Requested model in standard and Qoder gateway request bodies, in wire priority order.
+pub fn extract_request_model_from_json(v: &Value) -> Option<&str> {
+    fn nonempty(value: &Value) -> Option<&str> {
+        value.as_str().map(str::trim).filter(|s| !s.is_empty())
+    }
+    v.get("model").and_then(nonempty).or_else(|| {
+        let config = v.get("model_config")?;
+        config
+            .get("model")
+            .and_then(nonempty)
+            .or_else(|| config.get("key").and_then(nonempty))
+    })
+}
+
 /// Recognize the Qoder chat endpoint without matching query-string lookalikes.
 pub(crate) fn is_qoder_path(path: &str) -> bool {
     path.split('?')
@@ -20,12 +34,26 @@ pub(crate) fn is_qoder_path(path: &str) -> bool {
         .ends_with("/algo/api/v2/service/pro/sse/agent_chat_generation")
 }
 
+/// Whether `value` carries Qoder gateway envelope markers (`statusCode` / `statusCodeValue`).
+pub(crate) fn is_qoder_envelope(value: &Value) -> bool {
+    value.get("statusCode").is_some() || value.get("statusCodeValue").is_some()
+}
+
 /// Read the gateway's inner chunk only when an envelope marker is present.
 pub(crate) fn unwrap_qoder_envelope(value: &Value) -> Option<Value> {
-    if value.get("statusCode").is_none() && value.get("statusCodeValue").is_none() {
+    if !is_qoder_envelope(value) {
         return None;
     }
     serde_json::from_str(value.get("body")?.as_str()?).ok()
+}
+
+/// Unwrap Qoder gateway envelopes while dropping malformed envelopes instead of reading outer keys.
+pub(crate) fn resolve_qoder_chunk(value: &Value) -> Option<std::borrow::Cow<'_, Value>> {
+    if is_qoder_envelope(value) {
+        unwrap_qoder_envelope(value).map(std::borrow::Cow::Owned)
+    } else {
+        Some(std::borrow::Cow::Borrowed(value))
+    }
 }
 
 /// Path suffixes of the DashScope/Bailian **native** protocol.

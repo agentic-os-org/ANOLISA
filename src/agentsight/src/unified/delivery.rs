@@ -117,14 +117,19 @@ impl PendingGenAiQueue {
             }
             let mut pending = self.local_retries.remove(0);
             self.bytes = self.bytes.saturating_sub(pending.estimated_bytes());
-            let session = mapper
-                .get_session_by_response_id(&pending.response_id)
-                .or_else(|| mapper.get_session_by_pid(pending.pid));
-            if let Some(session) = session {
-                pending.events.set_session_id(session);
+            // An empty response ID queues only the SQLite write. Its session
+            // was settled before enqueueing, even if the PID mapping changes.
+            let mut fixup = None;
+            if !pending.response_id.is_empty() {
+                if let Some(session) = mapper
+                    .get_session_by_response_id(&pending.response_id)
+                    .or_else(|| mapper.get_session_by_pid(pending.pid))
+                {
+                    pending.events.set_session_id(session);
+                } else {
+                    fixup = Some(pending.pid);
+                }
             }
-            let fixup =
-                (session.is_none() && !pending.response_id.is_empty()).then_some(pending.pid);
             let events = pending.events.into_events();
             match store.complete_captured_batch(&events) {
                 Ok(()) => {

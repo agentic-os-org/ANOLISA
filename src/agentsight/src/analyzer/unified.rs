@@ -694,14 +694,10 @@ impl Analyzer {
         results
     }
 
-    /// Read the top-level `model` field of an LLM request body.
+    /// Read the requested model from a captured LLM request body.
     fn model_from_request_body(body: &str) -> Option<String> {
-        serde_json::from_str::<serde_json::Value>(body)
-            .ok()?
-            .get("model")?
-            .as_str()
-            .filter(|m| !m.is_empty())
-            .map(|m| m.to_string())
+        let request = serde_json::from_str(body).ok()?;
+        crate::parser::llm::extract_request_model_from_json(&request).map(str::to_owned)
     }
 
     /// Extract parsed API message from HTTP request/response bodies
@@ -1029,10 +1025,7 @@ impl Analyzer {
         self.tokenizer.as_ref()?;
 
         // Extract model name from request body or Gemini inference URL path.
-        let model = request_json_ref
-            .get("model")
-            .and_then(|m| m.as_str())
-            .filter(|m| !m.is_empty())
+        let model = crate::parser::llm::extract_request_model_from_json(request_json_ref)
             .or_else(|| MessageParser::gemini_model_from_path(path))
             .unwrap_or("unknown");
 
