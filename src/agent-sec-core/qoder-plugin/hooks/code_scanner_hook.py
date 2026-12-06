@@ -141,19 +141,20 @@ def _format_notice(findings: list[Any], final_message: str) -> str:
 
 def _format_decision(verdict: str, findings: list[Any]) -> str | None:
     """Map a scan-code verdict to Qoder PreToolUse output."""
-    if verdict in {"pass", "error"} or not findings:
+    typed_findings = [item for item in findings if isinstance(item, dict)]
+    if verdict in {"pass", "error"} or not typed_findings:
         return None
     if verdict not in {"warn", "deny"}:
         return None
     if _MODE == "ask":
         return pre_tool_decision_output(
             "ask",
-            _format_notice(findings, "Review this command before execution."),
+            _format_notice(typed_findings, "Review this command before execution."),
         )
     if _MODE == "block":
         return pre_tool_decision_output(
             "deny",
-            _format_notice(findings, "This command was denied before execution."),
+            _format_notice(typed_findings, "This command was denied before execution."),
         )
     return None
 
