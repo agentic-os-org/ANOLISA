@@ -612,6 +612,12 @@ def apply_config(config, config_path, *, dry_run=False):
                 existing = json.load(fh)
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise SystemExit(f"Invalid JSON in {config_path}: {exc}") from exc
+        if not isinstance(existing, dict):
+            raise SystemExit(
+                f"Invalid OpenClaw config in {config_path}: top-level JSON "
+                f"value must be an object, found {describe_json_shape(existing)}. "
+                "Fix or remove the file, then rerun the installer."
+            )
         # Reject malformed plugins / plugins.allow shapes up front, so the
         # installer never backs up or overwrites the file with a config it
         # could not merge.
