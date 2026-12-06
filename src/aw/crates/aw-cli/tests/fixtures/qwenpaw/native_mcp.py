@@ -97,10 +97,20 @@ class NativeMcpTests(NativeFixture):
                     else:
                         tool.input_schema["properties"] = {}
                 async with self.fixture(mutate=mutate) as f:
-                    with self.assertRaises(Exception):
-                        await self.request(f.mw, f.agent, [f.call])
+                    if field == "arguments":
+                        items = await self.request(f.mw, f.agent, [f.call])
+                        result = items[-1]
+                        self.assertIsInstance(result, ToolResponse)
+                        self.assertEqual(result.state, ToolResultState.ERROR)
+                        self.assertIn("Tool arguments changed after authorization", result.content[0].text)
+                        self.assertFalse(f.mw.failed)
+                        self.assertTrue(f.mw.request_released)
+                        self.assertFalse(f.mw.active)
+                    else:
+                        with self.assertRaises(ResidentFailure):
+                            await self.request(f.mw, f.agent, [f.call])
+                        self.assertTrue(f.mw.failed)
                     self.assertEqual(f.calls, [])
-                    self.assertTrue(f.mw.failed)
 
     async def test_multimodal_envelope_and_native_rendering_survive(self):
         envelope = types.CallToolResult(content=[
