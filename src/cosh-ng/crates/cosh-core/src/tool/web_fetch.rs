@@ -19,7 +19,7 @@ const MAX_REDIRECTS: usize = 5;
 
 /// Addresses a fetched page must never reach: the machine's own network and
 /// the ranges cloud providers serve instance metadata from.
-fn is_blocked_ip(ip: IpAddr) -> bool {
+pub(crate) fn is_blocked_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let octets = v4.octets();
@@ -101,7 +101,7 @@ fn proxied_egress_reason(matcher: &ProxyMatcher, url: &reqwest::Url) -> Option<S
 
 /// Resolves and checks at connect time so the address that was checked is the
 /// address actually fetched, within the request's total deadline.
-struct GuardedResolver;
+pub(crate) struct GuardedResolver;
 
 impl Resolve for GuardedResolver {
     fn resolve(&self, name: Name) -> Resolving {
