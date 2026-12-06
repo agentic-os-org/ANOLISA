@@ -173,7 +173,7 @@ standalone `rtk rewrite` 对 37 条命令中的 34 条给出等价形态，
 在 Tokenless 真正重写的 21 条里，**9 条（43 %）存在 pipe 过滤器**、可以事后服务 ——
 `git log`、两种写法的 `git diff`、`git status`、`tsc`、`mypy`、`ruff check`、`prettier`、`vitest` ——
 **12 条（57 %）没有过滤器**，在路线 A 下会失去全部 RTK 收益。其中包含探测中输出最大的命令：
-`ps aux`（原始 104 202 B，经 `tokenless rtk ps aux` 后 2 616 B）没有过滤器，
+`ps aux`（原始 106 983 B，经 `tokenless rtk ps aux` 后 2 623 B）没有过滤器，
 `ls`、`tree`、`wc`、`git branch`、`git show`、`docker`、`kubectl`、`curl`、`gh`、`jq`、`read` 同样没有。
 
 早前 head 公布的 28 % / 72 % 描述的是 standalone 探测面：它的 32 条 `rtk rewrite` 命中里有 12 条
@@ -192,8 +192,8 @@ standalone `rtk rewrite` 对 37 条命令中的 34 条给出等价形态，
   `filter_log_output(input, 50, false, false)` —— `user_format = false` ——
   于是过滤器按只有 RTK 自有格式才会产生的 `---END---` 标记切分。原生 `git log`
   输出没有该标记，整段日志被塌缩成一个 commit 块。在本源码树上对 `git log -20` 实测：
-  执行模式返回全部 20 个 commit、6 199 B（比原始的 33 218 B 小 81 %）；pipe 模式只返回 1 个 commit
-  外加 `[+504 lines omitted]`、245 B。这 99 % 的"节省"是被丢掉的答案，不是压缩。
+  执行模式返回全部 20 个 commit、6 240 B（比原始的 33 132 B 小 81 %）；pipe 模式只返回 1 个 commit
+  外加 `[+498 lines omitted]`、253 B。这 99 % 的"节省"是被丢掉的答案，不是压缩。
 - `git status`：执行路径运行 `git status --porcelain -b`，而 `format_status_output`
   解析的是 porcelain 格式（`## branch` 头、XY 状态码）。用原生人类可读输出喂同一个过滤器，
   结果基本原样返回：原始 162 B，经 `tokenless rtk pipe -f git-status` 后 160 B，
@@ -214,7 +214,7 @@ tokenless 的统计集成是打在 RTK 执行跟踪上的补丁：
 `TOKENLESS_STATS_ENABLED=1` 与独立 `TOKENLESS_DATA_DIR` 下实测：
 `tokenless rtk grep -rn 'fn ' crates` 会写入一行 `stats` 记录
 （`operation = rewrite-command`，带 agent、session、tool-use 归属以及压缩前后的字符数与 token 数 ——
-329 040 → 19 231 字符、82 260 → 4 808 token，正是表 1 中该行的原始与执行后字节数）；
+329 041 → 19 231 字符、82 261 → 4 808 token，正是表 1 中该行的原始与执行后字节数）；
 同样的输出经 `tokenless rtk pipe -f grep` 处理时，连 stats 数据库都不会创建。
 
 这里其实是两个不同的记账问题，本文早前把它们合并成了一个过于悲观的答案。
@@ -226,7 +226,7 @@ tokenless 的统计集成是打在 RTK 执行跟踪上的补丁：
 `PostToolRequest` 携带归属信息、模型可见内容，以及宿主能拿到时的命令行
 （`tokenless-protocol/src/lib.rs:122,417`）；`record_entry_stats` 会测量输入与输出，
 并为每次真正应用的压缩写入一行带归属的记录（`tokenless-runtime/src/lib.rs:1036`）。
-本 head 上的实测：把原生 `git diff -U20 HEAD~3 HEAD -- crates` 结果（37 509 B）送进 `post_tool`，
+本 head 上的实测：把原生 `git diff -U20 HEAD~3 HEAD -- crates` 结果（35 308 B）送进 `post_tool`，
 返回 `disposition: applied`、`content_type: diff`、`applied_operations: ["diff_reduction"]`，
 并写入一行 `compress-response`，其中带有 agent、session、tool-use 标识与压缩前后的字符数和 token 数
 （附录表 3）。
@@ -454,6 +454,10 @@ receipt          := "TOKENLESS_RTK_RUN_ID=" quoted_value
    不是授权令牌、不是身份断言、也不是可信路径：不要去查它们，
    不要拿它们与某个可信集合比较来做任何决定，不要展开 `TOKENLESS_DATA_DIR`
    或把它交给任何消费路径/命令的 API，也不要把其中任何一个当作权威信息呈现给模型。
+   回执键对同样不例外：`TOKENLESS_RTK_RUN_ID` 与 `TOKENLESS_RTK_ORDINAL` 的用途，
+   是让 Core 在**事后**把一次执行结果对应回某次重写
+   （`tokenless-stats/src/rtk_outcome.rs:78–153`）。它们不为所在的 wrapper 提供任何认证，
+   也无法在审批时确立某个具体变换的来源 —— 见复合返回条款第 6 条。
 7. **固定自己实现的版本。** 只解包已按下文 v1 一致性向量（包含拒绝向量）验证过的形态，
    其余一律走第 5 条。v2 发布后必须显式同时处理两个版本 ——
    "和 v1 差不多"不是一个版本。
@@ -480,17 +484,38 @@ receipt          := "TOKENLESS_RTK_RUN_ID=" quoted_value
    被识别出的变换从不为它的邻居作保。`env … tokenless rtk git status && rm -rf /`
    既是一个被包装的 `git status`，**也**是一条普通的 `rm -rf /`，
    而决定审批结果的是后半段。
-3. **变换来源无法确立时一律保守处理。** 当一个 segment 看起来像变换但 v1 匹配失败、
-   当包装形态只出现在归宿主解析器所有的文本里（反引号、双引号内的命令替换、注释），
-   或者宿主无法把该变换对应到一份可校验的回执（`TOKENLESS_RTK_RUN_ID`
-   与该 segment 的 `TOKENLESS_RTK_ORDINAL`）时，宿主不得对该 segment 适用任何
-   针对变换的规则：整条命令按不透明处理（第 5 条要求），需要判定时要求审批或直接拒绝。
+3. **宿主无法校验的变换一律保守处理。** 当一个 segment 看起来像变换但 v1 匹配失败，
+   或者包装形态只出现在归宿主解析器所有的文本里（反引号、双引号内的命令替换、注释）时，
+   宿主不得对该 segment 适用任何针对变换的规则：整条命令按不透明处理（第 5 条要求），
+   需要判定时要求审批或直接拒绝。请注意这条**没有**说什么：它不是"改去校验回执"。
+   形态没匹配上的 segment，任何回执校验都救不回来；而且在 v1 里，
+   根本不存在能校验单个变换的机制（见本条款第 6 条）。
 4. **任一部分未知时，不发布任何部分级标签。** 只有当每个 segment 都被判定为
    "v1 变换"或"调用方提供"之一时，消费者才可以发布部分级分类。
    给混合命令中被识别出的那一半打标签，等于让这一半为其余部分作保 ——
    这正是这组要求要防止的绕过。
 5. **绝不从变换自身的形态推断来源。** 文法是公开的，调用方完全可以敲出逐字节相同的 wrapper。
-   形态识别只能用于分类；只有宿主自己保存的 hook 响应记录才能完成归属。
+   形态识别只能用于分类；只有宿主自己保存的 hook 响应记录才能完成归属 ——
+   而且它归属的是*响应*，不是响应里的各个部分。
+6. **v1 能确立什么、不能确立什么。** v1 只给宿主两样可以依赖的东西：
+   响应级来源（因为是宿主自己发起了这次 hook 调用、并持有返回的那份字符串，见第 1 条要求），
+   以及按 segment 的形态识别（因为文法是固定的、可测试的，见解包算法与一致性向量）。
+   它**不**提供部分级的审批来源，而且 v1 所携带的任何东西都组合不出它：
+
+   - `PreToolResponse` 没有部分级来源字段 —— 它只携带 `arguments`、`action`
+     与 `output_optimization`（`tokenless-protocol/src/lib.rs:340–347`），
+     因此协议从不告诉宿主返回命令中哪些片段是生产者生成的；
+   - 回执键对是执行结果记账：由 Core 在 PreTool 写入、在 PostTool 读回，
+     用于把输出归属到某次重写、并判断 RTK 是否仍然拥有该结果
+     （`tokenless-stats/src/rtk_outcome.rs:78–153`）。它不是认证凭证，
+     不属于分类器能看到的那份响应，上文第 6 条要求禁止把它当信任使用，
+     而且在宿主没有提供 session 或 tool-use 标识时它根本不存在。
+
+   所以在 v1 里，对部分级标签诚实的描述是*形态识别*：
+   "这个 segment 匹配公开文法"，而不是"这个 segment 被证明出自某个可信变换"。
+   策略需要后一种更强结论的宿主，必须对整条命令沿用它平常的策略。
+   要弥合这个差距属于契约变更，不是集成细节：未来的版本必须在响应本身里携带
+   可校验的逐部分认证，而把回执键对挪作此用会与上文第 6 条要求相冲突。
 
 由于宿主是在审批链路中消费本契约的，对它的修改除常规代码评审外，
 还需要组件 maintainer 与安全评审签字，并且必须在同一次改动里更新一致性向量。
@@ -529,6 +554,9 @@ session 标识与数据目录都含单引号、launcher 路径含空格 ——
 最后一个测试就是"界"所在，也是这份证据被称为有界的原因：解析无法区分
 "生产者产出的变换"与"敲出来的同样字节"，因此这些标签只是分类数据，
 其可信度来自第 1 条要求与复合返回条款，绝不来自解析本身。
+它们记录的是*形态识别* —— "生产者变换"意味着"这个 segment 匹配公开文法"，
+"调用方提供"意味着"这个 segment 不主张任何变换，因此适用宿主平常的策略" ——
+两者都不是部分级来源，而部分级来源正是 v1 不提供的东西（复合返回条款第 6 条）。
 确立来源、审批与执行仍然全部是宿主的工作，本文没有任何测试去做这三件事。
 
 这些覆盖不主张的事情：真实宿主的风险分类器是一项独立集成，本文没有任何测试去驱动它。
@@ -640,18 +668,22 @@ exec 列运行的是 Tokenless 实际执行的形态；对 `cat` 而言那是 RT
 
 | 命令 | 原始 B | 执行形态 | 执行后 B | `rtk pipe -f` B | 过滤器 |
 |------|--------|----------|----------|-----------------|--------|
-| `git log -20` | 33 218 | `rtk git log -20` | 6 199 | 245 | `git-log` |
-| `git diff HEAD~3 HEAD -- crates` | 36 962 | `rtk git diff HEAD~3 HEAD -- crates` | 5 726 | 5 540 | `git-diff` |
+| `git log -20` | 33 132 | `rtk git log -20` | 6 240 | 253 | `git-log` |
+| `git diff HEAD~3 HEAD -- crates` | 25 975 | `rtk git diff HEAD~3 HEAD -- crates` | 24 019 | 10 953 | `git-diff` |
 | `git status` | 162 ‡ | `rtk git status` | 111 | 160 | `git-status` |
-| `git branch -a` | 10 332 | `rtk git branch -a` | 673 | — | 无 |
-| `grep -rn 'fn ' crates` | 329 040 | `rtk grep -rn 'fn ' crates` | 19 231 † | 78 699 | `grep` |
+| `git branch -a` | 10 317 | `rtk git branch -a` | 658 | — | 无 |
+| `grep -rn 'fn ' crates` | 329 041 | `rtk grep -rn 'fn ' crates` | 19 231 † | 78 699 | `grep` |
 | `find crates -name '*.rs'` | 7 437 | `rtk find crates -name '*.rs'` | 1 194 † | 1 757 | `find` |
 | `ls -al crates` | 574 | `rtk ls -al crates` | 162 | — | 无 |
 | `wc -l entry.rs lib.rs` | 101 | `rtk wc -l …` | 34 | — | 无 |
 | `cat entry.rs` | 61 203 | `rtk read …` | 61 203 | — | 无 |
-| `ps aux` | 104 202 | `rtk ps aux` | 2 616 | — | 无 |
+| `ps aux` | 106 983 | `rtk ps aux` | 2 623 | — | 无 |
 
 `—` 表示 `rtk pipe` 没有对应过滤器，post-tool 路线会原样返回输出。
+`git diff` 那一行就是 A3 的论证浓缩成一行：pipe 列比 exec 列更小，
+是因为 `compact_diff` 对喂给它的任何内容都套用固定的 200 行上限，
+而不是因为它压缩得更好 —— 本 head 上这份 diff 几乎全是新增的 Rust 代码，
+执行路径没什么可压紧的，而 pipe 路径直接把其余部分丢掉了。
 `†` `rtk grep` 与 `rtk find` 的执行形态末尾都带有指向 tee 日志（存放被跳过的内容）的路径，
 该路径包含本地 RTK 状态目录与每次运行的后缀，因此这两格会随读者的 `XDG_DATA_HOME` 变化 ——
 `grep` 几百字节、`find` 几十字节 —— 在另一个状态目录下重跑也会有同等幅度的浮动。
@@ -666,7 +698,7 @@ exec 列运行的是 Tokenless 实际执行的形态；对 `cat` 而言那是 RT
 
 保真度验证（失败案例）：`target/debug/tokenless rtk git log -20` 返回全部 20 个 commit，
 而 `git log -20 | target/debug/tokenless rtk pipe -f git-log` 只返回 1 个 commit，
-后跟 `[+504 lines omitted]`。
+后跟 `[+498 lines omitted]`。
 
 ### 表 2 —— 重写面：standalone 与 Tokenless 对照
 
@@ -766,8 +798,8 @@ linter 与构建样本是构造的、不是真实运行抓取的，
 
 | 样本 | 字节 | `content_type` | `disposition` | 应用的操作 | stats 记录 |
 |------|------|----------------|---------------|-----------|-----------|
-| 原生 `git diff -U20 HEAD~3 HEAD -- crates` | 37 509 | `diff` | `applied`（9 370 → 9 262 token） | `diff_reduction` | `compress-response`，带归属 |
-| 原生 `git log -20` | 33 218 | `plain_text` | `passthrough` | — | 无 |
+| 原生 `git diff -U20 HEAD~3 HEAD -- crates` | 35 308 | `diff` | `applied`（8 819 → 6 283 token） | `diff_reduction` | `compress-response`，带归属 |
+| 原生 `git log -20` | 33 132 | `plain_text` | `passthrough` | — | 无 |
 | 构造的 `ruff check` 输出 | 23 802 | `search_results` | `passthrough` | — | 无 |
 | 构造的 `tsc --noEmit` 输出 | 18 586 | `tabular` | `no_savings` | — | 无 |
 | 构造的 `cargo test` 输出 | 28 709 | `build_log` | `no_savings` | — | 无 |
@@ -776,9 +808,9 @@ linter 与构建样本是构造的、不是真实运行抓取的，
 
 | 路径 | 调用方式 | stats 数据库 | 记录 |
 |------|---------|-------------|------|
-| RTK 执行路径 | `target/debug/tokenless rtk grep -rn 'fn ' crates` | 创建 | `rewrite-command`，agent + session + tool-use，329 040 → 19 231 字符、82 260 → 4 808 token |
+| RTK 执行路径 | `target/debug/tokenless rtk grep -rn 'fn ' crates` | 创建 | `rewrite-command`，agent + session + tool-use，329 041 → 19 231 字符、82 261 → 4 808 token |
 | standalone pipe | `grep -rn 'fn ' crates \| target/debug/tokenless rtk pipe -f grep` | **不创建** | 无 |
-| Core PostTool | 对上面的 `-U20` diff 调用 `post_tool` | 创建 | `compress-response`，agent + session + tool-use，37 509 → 37 078 字符、9 370 → 9 262 token，`content_type: diff` |
+| Core PostTool | 对上面的 `-U20` diff 调用 `post_tool` | 创建 | `compress-response`，agent + session + tool-use，35 308 → 25 158 字符、8 819 → 6 283 token，`content_type: diff` |
 
 RTK 写入的那一行只有归属列；Core 写入的那一行还带有 `content_type`、`content_origin`、
 `applied_operations`、`recoverability`、Stash 计数与 tokenizer id，

@@ -208,7 +208,7 @@ Tokenless actually rewrites, **9 (43 %) have a pipe filter** that could serve
 them post-hoc — `git log`, `git diff` in two spellings, `git status`, `tsc`,
 `mypy`, `ruff check`, `prettier`, `vitest` — and **12 (57 %) have none**, so
 they lose all RTK savings under Route A. That includes the largest outputs in
-the probe: `ps aux` (104 202 B raw, 2 616 B through `tokenless rtk ps aux`) has
+the probe: `ps aux` (106 983 B raw, 2 623 B through `tokenless rtk ps aux`) has
 no filter, and neither do `ls`, `tree`, `wc`, `git branch`, `git show`,
 `docker`, `kubectl`, `curl`, `gh`, `jq` or `read`.
 
@@ -233,8 +233,8 @@ only text, so it cannot honour what the command asked for:
   the filter splits on the `---END---` markers that only RTK's own format
   produces. Native `git log` output has none, and the whole log collapses into
   one commit block. Measured on `git log -20` in this tree: exec mode returns
-  all 20 commits in 6 199 B (81 % below the 33 218 B raw); pipe mode returns a
-  single commit plus `[+504 lines omitted]` in 245 B. That 99 % "saving" is a
+  all 20 commits in 6 240 B (81 % below the 33 132 B raw); pipe mode returns a
+  single commit plus `[+498 lines omitted]` in 253 B. That 99 % "saving" is a
   discarded answer, not compression.
 - `git status`: the exec path runs `git status --porcelain -b`, and
   `format_status_output` parses porcelain (`## branch` header, XY codes). Fed
@@ -259,8 +259,8 @@ all. Measured on this head with the patched v0.49.0 build,
 `TOKENLESS_STATS_ENABLED=1` and an isolated `TOKENLESS_DATA_DIR`:
 `tokenless rtk grep -rn 'fn ' crates` writes one `stats` row
 (`operation = rewrite-command`, with agent, session and tool-use attribution
-and before/after character and token counts — 329 040 → 19 231 chars,
-82 260 → 4 808 tokens, the same pair table 1 reports as raw and exec bytes);
+and before/after character and token counts — 329 041 → 19 231 chars,
+82 261 → 4 808 tokens, the same pair table 1 reports as raw and exec bytes);
 piping that output through `tokenless rtk pipe -f grep` creates no stats
 database at all.
 
@@ -277,7 +277,7 @@ the host has it, the command line behind the result
 (`tokenless-protocol/src/lib.rs:122,417`), and `record_entry_stats` measures
 input and output and writes one attributed row per applied compression
 (`tokenless-runtime/src/lib.rs:1036`). Measured on this head: a native
-`git diff -U20 HEAD~3 HEAD -- crates` result (37 509 B) sent through
+`git diff -U20 HEAD~3 HEAD -- crates` result (35 308 B) sent through
 `post_tool` returns
 `disposition: applied`, `content_type: diff`,
 `applied_operations: ["diff_reduction"]`, and writes one `compress-response`
@@ -565,7 +565,12 @@ all, and must classify the command text exactly as it received it.
    authorization tokens, not identity assertions and not paths to trust: do not
    look them up, do not compare them against a trusted set to decide anything,
    do not expand `TOKENLESS_DATA_DIR` or hand it to a path- or command-consuming
-   API, and do not surface any of them to the model as authoritative.
+   API, and do not surface any of them to the model as authoritative. The receipt
+   pair is no exception: `TOKENLESS_RTK_RUN_ID` and `TOKENLESS_RTK_ORDINAL` exist
+   so Core can match an execution outcome back to a rewrite *after* the fact
+   (`tokenless-stats/src/rtk_outcome.rs:78–153`). They do not authenticate the
+   wrapper they sit in, and they cannot establish the provenance of an individual
+   transformation at approval time — see the composite-return clause, rule 6.
 7. **Pin the version you implement.** Unwrap only forms verified against the v1
    conformance vectors below, rejection vectors included; everything else falls
    under requirement 5. When v2 is published, handle both versions explicitly —
@@ -600,15 +605,15 @@ appear in text the producer never generated. So:
    its neighbours. `env … tokenless rtk git status && rm -rf /` is a wrapped
    `git status` *and* an ordinary `rm -rf /`, and the second part is what
    decides the approval outcome.
-3. **Unestablished transformation provenance is handled conservatively.** Where
-   a segment looks like a transformation but its v1 match fails, where a wrapper
-   shape appears only inside text the host parser owns (backticks, a
-   double-quoted substitution, a comment), or where the host cannot tie the
-   transformation to a receipt it can verify (`TOKENLESS_RTK_RUN_ID` with the
-   segment's `TOKENLESS_RTK_ORDINAL`), the host must apply no
-   transformation-specific rule to that segment. It treats the whole command as
+3. **A transformation the host cannot verify is handled conservatively.** Where
+   a segment looks like a transformation but its v1 match fails, or where a
+   wrapper shape appears only inside text the host parser owns (backticks, a
+   double-quoted substitution, a comment), the host must apply no
+   transformation-specific rule to that segment: it treats the whole command as
    opaque (requirement 5) and, where a decision is needed, requires approval or
-   denies.
+   denies. Note what this rule does *not* say. It is not "check the receipt
+   instead": no receipt check can rescue a segment whose shape did not match, and
+   in v1 no mechanism verifies an individual transformation at all (rule 6 below).
 4. **No per-part labels when any part is unknown.** A consumer publishes the
    part-level classification only when every segment resolved, either as a v1
    transformation or as caller-provided text. Labelling the recognised half of a
@@ -617,7 +622,34 @@ appear in text the producer never generated. So:
 5. **Provenance is never inferred from the transformation's own shape.** The
    grammar is public, so a caller can type a byte-identical wrapper. Shape
    recognition can classify; only the host's record of the hook response can
-   attribute.
+   attribute — and even that attributes the *response*, not its parts.
+6. **What v1 establishes, and what it does not.** v1 gives a host exactly two
+   things to rely on: response-level provenance, because the host itself made the
+   hook call and holds the string that came back (requirement 1), and
+   per-segment shape recognition, because the grammar is fixed and testable (the
+   unwrap algorithm and the conformance vectors). It does **not** provide
+   part-level approval provenance, and nothing v1 carries can be combined into
+   it:
+
+   - `PreToolResponse` has no per-part provenance field — it carries only
+     `arguments`, `action` and `output_optimization`
+     (`tokenless-protocol/src/lib.rs:340–347`), so the protocol never tells a
+     host which spans of the returned command the producer generated;
+   - the receipt pair is execution-outcome bookkeeping, written by Core at
+     PreTool and read back at PostTool to attribute output to a rewrite and to
+     decide whether RTK still owns the result
+     (`tokenless-stats/src/rtk_outcome.rs:78–153`). It is not an attestation, it
+     is not part of the response a classifier sees, consumer requirement 6
+     above forbids treating it as trust, and it is absent entirely when the host
+     supplied no session or tool-use id.
+
+   So in v1 the honest description of a per-part label is *shape recognition*:
+   "this segment matches the published grammar", not "this segment was provably
+   produced by a trusted transformation". A host whose policy needs the stronger
+   statement must keep its normal policy for the whole command. Closing the gap
+   is a contract change, not an integration detail: a future version would have
+   to carry a verifiable per-part attestation in the response itself, and reusing
+   the receipt pair for that purpose would contradict consumer requirement 6.
 
 Because hosts consume this contract inside approval paths, a change to it needs
 component-maintainer and security review in addition to ordinary code review,
@@ -666,7 +698,11 @@ caller-provided, and four tests bound what that evidence shows:
 That last test is the bound, and it is the reason this evidence is called
 bounded: a parse cannot separate a produced transformation from a typed one, so
 the labels are classification data whose trust comes from requirement 1 and the
-composite-return clause, never from the parse itself. Establishing provenance,
+composite-return clause, never from the parse itself. They record *shape
+recognition* — `transformed` means "this segment matches the published grammar",
+and `caller-provided` means "this segment claims no transformation, so the
+host's normal policy applies" — and neither label is part-level provenance, which
+v1 does not provide (composite-return clause, rule 6). Establishing provenance,
 approving, and executing all remain the host's job, and no test here performs
 them.
 
@@ -797,19 +833,23 @@ on build output under `target/` nor on this document's own edits.
 
 | Command | raw B | exec form | exec B | `rtk pipe -f` B | filter |
 |---------|-------|-----------|--------|-----------------|--------|
-| `git log -20` | 33 218 | `rtk git log -20` | 6 199 | 245 | `git-log` |
-| `git diff HEAD~3 HEAD -- crates` | 36 962 | `rtk git diff HEAD~3 HEAD -- crates` | 5 726 | 5 540 | `git-diff` |
+| `git log -20` | 33 132 | `rtk git log -20` | 6 240 | 253 | `git-log` |
+| `git diff HEAD~3 HEAD -- crates` | 25 975 | `rtk git diff HEAD~3 HEAD -- crates` | 24 019 | 10 953 | `git-diff` |
 | `git status` | 162 ‡ | `rtk git status` | 111 | 160 | `git-status` |
-| `git branch -a` | 10 332 | `rtk git branch -a` | 673 | — | none |
-| `grep -rn 'fn ' crates` | 329 040 | `rtk grep -rn 'fn ' crates` | 19 231 † | 78 699 | `grep` |
+| `git branch -a` | 10 317 | `rtk git branch -a` | 658 | — | none |
+| `grep -rn 'fn ' crates` | 329 041 | `rtk grep -rn 'fn ' crates` | 19 231 † | 78 699 | `grep` |
 | `find crates -name '*.rs'` | 7 437 | `rtk find crates -name '*.rs'` | 1 194 † | 1 757 | `find` |
 | `ls -al crates` | 574 | `rtk ls -al crates` | 162 | — | none |
 | `wc -l entry.rs lib.rs` | 101 | `rtk wc -l …` | 34 | — | none |
 | `cat entry.rs` | 61 203 | `rtk read …` | 61 203 | — | none |
-| `ps aux` | 104 202 | `rtk ps aux` | 2 616 | — | none |
+| `ps aux` | 106 983 | `rtk ps aux` | 2 623 | — | none |
 
 `—` means `rtk pipe` has no filter for that command, so the post-tool route
-returns the raw output unchanged. `†` The `rtk grep` and `rtk find` exec
+returns the raw output unchanged. The `git diff` row is the A3 argument in one
+line: the pipe column is smaller than the exec column because `compact_diff`
+applies a fixed 200-line cap to whatever it is fed, not because it compressed
+better — at this head the diff is mostly added Rust, so the exec path has little
+to compact and the pipe path simply drops the rest. `†` The `rtk grep` and `rtk find` exec
 forms end with pointers to the tee logs holding what they skipped, and those
 pointers embed the local RTK state directory and a per-run suffix, so these two
 cells move with the reader's `XDG_DATA_HOME` — by a few hundred bytes for
@@ -829,7 +869,7 @@ standalone RTK, not this component.
 Fidelity check on the losing case: `target/debug/tokenless rtk git log -20`
 returns all 20 commits, while
 `git log -20 | target/debug/tokenless rtk pipe -f git-log` returns one commit
-followed by `[+504 lines omitted]`.
+followed by `[+498 lines omitted]`.
 
 ### Table 2 — the rewrite surface, standalone versus Tokenless
 
@@ -936,8 +976,8 @@ domain claims the output, not how much a real run would save.
 
 | Sample | Bytes | `content_type` | `disposition` | Applied operations | Stats row |
 |--------|-------|----------------|---------------|--------------------|-----------|
-| native `git diff -U20 HEAD~3 HEAD -- crates` | 37 509 | `diff` | `applied` (9 370 → 9 262 tokens) | `diff_reduction` | `compress-response`, attributed |
-| native `git log -20` | 33 218 | `plain_text` | `passthrough` | — | none |
+| native `git diff -U20 HEAD~3 HEAD -- crates` | 35 308 | `diff` | `applied` (8 819 → 6 283 tokens) | `diff_reduction` | `compress-response`, attributed |
+| native `git log -20` | 33 132 | `plain_text` | `passthrough` | — | none |
 | constructed `ruff check` output | 23 802 | `search_results` | `passthrough` | — | none |
 | constructed `tsc --noEmit` output | 18 586 | `tabular` | `no_savings` | — | none |
 | constructed `cargo test` output | 28 709 | `build_log` | `no_savings` | — | none |
@@ -946,9 +986,9 @@ The three accounting paths side by side, which is the evidence behind A4:
 
 | Path | Invocation | Stats database | Row |
 |------|-----------|----------------|-----|
-| RTK exec | `target/debug/tokenless rtk grep -rn 'fn ' crates` | created | `rewrite-command`, agent + session + tool-use, 329 040 → 19 231 chars, 82 260 → 4 808 tokens |
+| RTK exec | `target/debug/tokenless rtk grep -rn 'fn ' crates` | created | `rewrite-command`, agent + session + tool-use, 329 041 → 19 231 chars, 82 261 → 4 808 tokens |
 | standalone pipe | `grep -rn 'fn ' crates \| target/debug/tokenless rtk pipe -f grep` | **not created** | none |
-| Core PostTool | `post_tool` on the `-U20` diff above | created | `compress-response`, agent + session + tool-use, 37 509 → 37 078 chars, 9 370 → 9 262 tokens, `content_type: diff` |
+| Core PostTool | `post_tool` on the `-U20` diff above | created | `compress-response`, agent + session + tool-use, 35 308 → 25 158 chars, 8 819 → 6 283 tokens, `content_type: diff` |
 
 The RTK-written row carries the attribution columns only; the Core-written row
 also carries `content_type`, `content_origin`, `applied_operations`,

@@ -26,12 +26,20 @@
 //!
 //! A real return is usually composite — the producer anchors only the offsets
 //! where RTK inserted an `rtk` token and copies every other byte through
-//! verbatim — so the result also labels each segment as producer-transformed or
-//! caller-provided, and refuses to label anything at all when one segment is
-//! unknown. Those labels are the bounded conformance evidence for the
-//! composite-return clause, and `contract_v1_shape_cannot_distinguish_produced_from_typed`
-//! pins their limit: a string a caller typed can be byte-identical to a produced
-//! one, so no parse can establish provenance.
+//! verbatim — so the result also labels each segment by shape, and refuses to
+//! label anything at all when one segment is unknown. Those labels are the
+//! bounded conformance evidence for the composite-return clause, and
+//! `contract_v1_shape_cannot_distinguish_produced_from_typed` pins their limit:
+//! a string a caller typed can be byte-identical to a produced one, so no parse
+//! can establish provenance.
+//!
+//! The labels are therefore shape recognition and nothing stronger. Contract v1
+//! carries no part-level provenance and nothing in it can be combined into one:
+//! `PreToolResponse` has no per-part field (only `arguments`, `action` and
+//! `output_optimization`), and the receipt pair is execution-outcome
+//! bookkeeping that Core writes at PreTool and reads back at PostTool, not an
+//! attestation a host may check before approving. A host that needs part-level
+//! provenance keeps its normal policy for the whole command.
 
 use super::{Attribution, anchor_rtk_prefix_with_outcomes, pre_tool_with_rewriter};
 use std::path::Path;
@@ -73,21 +81,24 @@ struct Unwrap {
     /// One entry per segment in textual order: the effective command of a
     /// transformed segment, or the untouched text of a caller-provided one.
     effective: Vec<String>,
-    /// Provenance class of each entry, parallel to `effective`.
+    /// Shape classification of each entry, parallel to `effective`.
     parts: Vec<Part>,
 }
 
-/// Which side of a composite return a segment came from, as far as the *text*
-/// can say. This classifies shape; it does not prove origin. Only the host's own
-/// record of the hook response establishes provenance, which is why the
-/// contract keeps approval and execution on the trusted returned command.
+/// How a segment of a composite return reads against the published grammar.
+/// These are shape labels, not findings of origin: v1 offers no part-level
+/// provenance, and only the host's own record of the hook response attributes
+/// anything — and even that attributes the response, not its parts. That is why
+/// the contract keeps approval and execution on the trusted returned command.
 #[derive(Debug, PartialEq, Eq)]
 enum Part {
-    /// The segment matched contract v1: the producer generated this
-    /// transformation.
+    /// The segment matches contract v1, so it has the shape of a
+    /// producer-generated transformation. Shape only: a caller can type the
+    /// same bytes, and the receipt pair next to them authenticates nothing.
     Transformed,
-    /// The segment carries no contract key: the producer passed it through, so
-    /// it is caller-provided text and keeps the host's normal policy.
+    /// The segment carries no contract key, so nothing in it claims to be a
+    /// transformation and the host's normal policy applies. Not proof that the
+    /// caller wrote it — only that the contract claims nothing here.
     CallerProvided,
 }
 
@@ -100,7 +111,7 @@ impl Decision {
         }
     }
 
-    /// The per-segment provenance classes, when the command unwrapped.
+    /// The per-segment shape classifications, when the command unwrapped.
     fn parts(&self) -> Option<&[Part]> {
         match self {
             Self::Unwrapped(unwrapped) => Some(&unwrapped.parts),
@@ -736,8 +747,9 @@ fn contract_v1_consumer_unwraps_the_pre_tool_response() {
 /// A real PreTool return is usually composite: the producer splices the wrapper
 /// in at the offsets where RTK inserted an `rtk` token and copies every other
 /// byte of the rewritten command through verbatim (`entry.rs:1255–1294`). The
-/// consumer has to say which part is which, and the caller-provided part keeps
-/// the host's normal policy — the wrapper next to it vouches for nothing.
+/// consumer labels each part by shape, and the part the contract claims nothing
+/// about keeps the host's normal policy — the wrapper next to it vouches for
+/// nothing.
 #[test]
 fn contract_v1_labels_each_part_of_a_composite_return() {
     let launcher = Path::new("/usr/bin/tokenless");
