@@ -51,6 +51,76 @@ fn reason(results: &[AggregatedResult], expected: RemoveReason) {
 }
 
 #[test]
+fn completing_request_headers_does_not_record_replacement() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let mut http = HttpConnectionAggregator::new();
+    let first = event(1, 0, b"PO");
+    let id = ConnectionId::from_ssl_event(&first);
+    http.insert(id, ConnectionState::Idle);
+    metrics::with_local_recorder(&recorder, || {
+        assert!(http.process_raw_body_data(&first).is_none());
+        assert!(matches!(
+            http.connections.peek(&id),
+            Some(ConnectionState::RequestHeadersPending { .. })
+        ));
+        assert!(
+            http.process_raw_body_data(&event(1, 0, b"ST /api HTTP/1.1\r\n\r\n"))
+                .is_none()
+        );
+        assert!(http.has_pending_request(&id));
+    });
+    assert!(!recorder.handle().render().contains("reason=\"replaced\""));
+    assert!(http.take_ready().is_empty());
+}
+
+#[test]
+fn incomplete_request_headers_expire_without_emitting_a_typed_request() {
+    for (idle, hard) in [(10, 20), (20, 10)] {
+        let mut http = HttpConnectionAggregator::with_limits(1, 8192, Duration::from_secs(idle));
+        http.hard_timeout = Duration::from_secs(hard);
+        let first = event(1, 1, b"POST /api HTTP/1.1\r\nContent-Length:");
+        let id = ConnectionId::from_ssl_event(&first);
+        assert!(http.process_raw_body_data(&first).is_none());
+        assert_eq!(http.metrics().pending_connection_count, 1);
+        assert!(http.metrics().pending_connection_bytes >= first.buf.len());
+        assert!(!http.has_pending_request(&id));
+        let last_activity = *http.last_activity.peek(&id).unwrap();
+        http.tick(last_activity + Duration::from_secs(10));
+        assert_eq!(http.metrics().eviction_count, 1);
+        assert_eq!(http.metrics().pending_connection_count, 0);
+        assert_eq!(http.metrics().connection_cache_bytes, 0);
+        assert!(!http.has_pending());
+        assert!(http.take_ready().is_empty());
+        assert!(
+            http.process_raw_body_data(&event(1, 1, b" 2\r\n\r\n{}"))
+                .is_none()
+        );
+        assert!(!http.has_pending());
+    }
+}
+
+#[test]
+fn incomplete_request_headers_share_capacity_and_byte_budget() {
+    let mut http = HttpConnectionAggregator::with_capacity(1);
+    let first = event(1, 1, b"POST /api HTTP/1.1\r\nX-Padding: ");
+    assert!(http.process_raw_body_data(&first).is_none());
+    assert!(http.process_raw_body_data(&event(2, 1, b"PO")).is_none());
+    assert_eq!(http.active_connections(), 1);
+    assert!(
+        http.connections
+            .contains(&ConnectionId::from_ssl_event(&first))
+    );
+    assert!(http.take_ready().is_empty());
+
+    http.bytes_budget = http.metrics().connection_cache_bytes + 256;
+    let padding = event(1, 1, &[b'x'; 1024]);
+    assert!(http.process_raw_body_data(&padding).is_none());
+    assert_eq!(http.metrics().connection_cache_bytes, 0);
+    assert!(!http.has_pending());
+    assert!(http.take_ready().is_empty());
+}
+
+#[test]
 fn lru_removal_keeps_only_metadata_and_clears_every_side_cache() {
     let mut http = HttpConnectionAggregator::with_capacity(2);
     let old = ConnectionId::from_ssl_event(&event(1, 1, b""));

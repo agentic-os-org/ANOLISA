@@ -2,15 +2,13 @@
 
 use super::{
     AggregatedResponse, AggregatedResult, ConnectionId, ConnectionState, HttpConnectionAggregator,
-    HttpPair,
+    HttpPair, MAX_HTTP_HEADER_BYTES,
 };
 use crate::aggregator::RemoveReason;
 use crate::parser::http::{HttpParser, ParsedHttpMessage, ParsedRequest, ParsedResponse};
 use crate::probes::sslsniff::SslEvent;
 use anyhow::{Result, bail};
 use std::rc::Rc;
-
-const MAX_RESPONSE_HEADERS: usize = 64 * 1024;
 
 /// Interim 1xx statuses that do not finalize the request they answer.
 ///
@@ -28,7 +26,9 @@ impl ConnectionState {
             Self::ResponsePending { request, .. } | Self::SseActive { request, .. } => {
                 request.as_ref()
             }
-            Self::Idle | Self::RequestBodyPending { .. } => None,
+            Self::Idle | Self::RequestHeadersPending { .. } | Self::RequestBodyPending { .. } => {
+                None
+            }
         }
     }
 }
@@ -215,7 +215,7 @@ impl PendingResponse {
         let (source, used, cap) = match self {
             Self::Headers { event: source, .. } => {
                 let len = source.buf.len();
-                (source, len, limit.saturating_add(MAX_RESPONSE_HEADERS))
+                (source, len, limit.saturating_add(MAX_HTTP_HEADER_BYTES))
             }
             Self::Body {
                 response,
@@ -249,13 +249,13 @@ impl PendingResponse {
             return Ok(None);
         };
         let Some(end) = event.buf.windows(4).position(|w| w == b"\r\n\r\n") else {
-            if event.buf.len() > MAX_RESPONSE_HEADERS {
-                bail!("response headers exceed {MAX_RESPONSE_HEADERS} bytes");
+            if event.buf.len() > MAX_HTTP_HEADER_BYTES {
+                bail!("response headers exceed {MAX_HTTP_HEADER_BYTES} bytes");
             }
             return Ok(None);
         };
-        if end + 4 > MAX_RESPONSE_HEADERS {
-            bail!("response headers exceed {MAX_RESPONSE_HEADERS} bytes");
+        if end + 4 > MAX_HTTP_HEADER_BYTES {
+            bail!("response headers exceed {MAX_HTTP_HEADER_BYTES} bytes");
         }
         match HttpParser::with_max_headers(max_headers).parse(Rc::clone(event))? {
             ParsedHttpMessage::Response(response) => Ok(Some(response)),

@@ -145,8 +145,8 @@ impl Aggregator {
 
         // One SSL read may yield several SSE messages (including a synthetic
         // chunk terminator). Feed its original, longest source buffer only once
-        // when HTTP response framing owns the connection.
-        let response_event = result
+        // when HTTP framing owns the bytes.
+        let capture_event = result
             .messages
             .iter()
             .filter_map(|message| match message {
@@ -164,10 +164,11 @@ impl Aggregator {
             .messages
             .iter()
             .any(|message| matches!(message, ParsedMessage::SseEvent(_)));
-        let handled = response_event.and_then(|event| {
+        let handled = capture_event.and_then(|event| {
             if self.http.discard_retired_sse(event) {
                 Some(None)
-            } else if self.http.accepts_response_bytes(event)
+            } else if self.http.accepts_request_header_bytes(event)
+                || self.http.accepts_response_bytes(event)
                 || self.http.accepts_compact_sse_bytes(event)
                 || self.http.accepts_compressed_sse_bytes(event)
             {

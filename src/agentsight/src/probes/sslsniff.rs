@@ -279,11 +279,20 @@ impl SslEvent {
         self.is_http_request() || self.is_http_response()
     }
 
+    pub(crate) const HTTP_REQUEST_METHODS: &[&[u8]] = &[
+        b"GET ",
+        b"POST ",
+        b"PUT ",
+        b"DELETE ",
+        b"HEAD ",
+        b"OPTIONS ",
+        b"PATCH ",
+    ];
+
     pub fn is_http_request(&self) -> bool {
-        const METHODS: &[&[u8]] = &[
-            b"GET ", b"POST", b"PUT ", b"DELE", b"HEAD", b"OPTI", b"PATC",
-        ];
-        METHODS.iter().any(|m| self.buf.starts_with(m))
+        Self::HTTP_REQUEST_METHODS
+            .iter()
+            .any(|method| self.buf.starts_with(&method[..4]))
     }
 
     pub fn is_http_response(&self) -> bool {
