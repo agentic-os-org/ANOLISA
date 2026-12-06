@@ -119,7 +119,8 @@ pub(super) async fn login(
             format!("failed to read OAuth callback listener address: {error}")
         })?
     );
-    let client = oauth_client()?;
+    let allow_loopback = is_loopback_url(&endpoint);
+    let client = oauth_client(allow_loopback)?;
     let discovery = discover(&client, &endpoint, &server.oauth).await?;
     if !supports_pkce_s256(discovery.code_challenge_methods_supported.as_deref()) {
         return Err("OAuth server does not support PKCE S256".to_string());
@@ -253,7 +254,10 @@ pub(super) async fn refresh_credentials(
     let refresh_token = credentials.refresh_token.as_deref().ok_or_else(|| {
         format!("MCP OAuth access token expired; run 'cosh-core mcp login {server_name}'")
     })?;
-    let client = oauth_client()?;
+    let allow_loopback = Url::parse(&credentials.resource)
+        .ok()
+        .is_some_and(|url| is_loopback_url(&url));
+    let client = oauth_client(allow_loopback)?;
     let mut form = vec![
         ("grant_type", "refresh_token".to_string()),
         ("refresh_token", refresh_token.to_string()),
@@ -263,7 +267,11 @@ pub(super) async fn refresh_credentials(
     if let Some(client_secret) = credentials.client_secret.clone() {
         form.push(("client_secret", client_secret));
     }
-    let token_endpoint = validated_oauth_url(&credentials.token_endpoint, "OAuth token endpoint")?;
+    let token_endpoint = validated_oauth_url_for(
+        &credentials.token_endpoint,
+        "OAuth token endpoint",
+        allow_loopback,
+    )?;
     let response = client
         .post(token_endpoint)
         .form(&form)
@@ -382,19 +390,30 @@ async fn discover(
             server.clone()
         }
     };
+    let allow_loopback = is_loopback_url(endpoint);
     let metadata = load_authorization_server_metadata(
         client,
         &metadata_url,
         config.auth_server_metadata_url.is_some(),
+        allow_loopback,
     )
     .await?;
-    validated_oauth_url(
+    validated_oauth_url_for(
         &metadata.authorization_endpoint,
         "OAuth authorization endpoint",
+        allow_loopback,
     )?;
-    validated_oauth_url(&metadata.token_endpoint, "OAuth token endpoint")?;
+    validated_oauth_url_for(
+        &metadata.token_endpoint,
+        "OAuth token endpoint",
+        allow_loopback,
+    )?;
     if let Some(registration_endpoint) = &metadata.registration_endpoint {
-        validated_oauth_url(registration_endpoint, "OAuth registration endpoint")?;
+        validated_oauth_url_for(
+            registration_endpoint,
+            "OAuth registration endpoint",
+            allow_loopback,
+        )?;
     }
     Ok(Discovery {
         authorization_endpoint: metadata.authorization_endpoint,
@@ -563,19 +582,26 @@ fn authorization_challenge(
 ) -> Result<AuthorizationChallenge, String> {
     let mut resource_metadata_url = None;
     let scopes = challenged_scopes(headers);
+    let allow_loopback = is_loopback_url(endpoint);
     for value in headers.get_all(WWW_AUTHENTICATE) {
         let Ok(value) = value.to_str() else {
             continue;
         };
         if resource_metadata_url.is_none() {
             resource_metadata_url = quoted_parameter(value, "resource_metadata")
-                .map(|url| validated_oauth_url(url, "OAuth resource_metadata URL"))
+                .map(|url| {
+                    validated_oauth_url_for(url, "OAuth resource_metadata URL", allow_loopback)
+                })
                 .transpose()?;
         }
     }
     if resource_metadata_url.is_none() {
         for url in protected_resource_metadata_urls(endpoint)? {
-            validated_oauth_url(url.as_str(), "OAuth protected-resource metadata URL")?;
+            validated_oauth_url_for(
+                url.as_str(),
+                "OAuth protected-resource metadata URL",
+                allow_loopback,
+            )?;
         }
     }
     Ok(AuthorizationChallenge {
@@ -703,8 +729,11 @@ fn validate_protected_resource_metadata(
     Ok(())
 }
 
-fn authorization_server_metadata_urls(server: &str) -> Result<Vec<Url>, String> {
-    let server = validated_oauth_url(server, "OAuth authorization server URL")?;
+fn authorization_server_metadata_urls_for(
+    server: &str,
+    allow_loopback: bool,
+) -> Result<Vec<Url>, String> {
+    let server = validated_oauth_url_for(server, "OAuth authorization server URL", allow_loopback)?;
     let path = server.path().trim_matches('/').to_string();
     let mut urls = Vec::new();
     for well_known in [
@@ -730,21 +759,28 @@ fn authorization_server_metadata_urls(server: &str) -> Result<Vec<Url>, String> 
     Ok(urls)
 }
 
+#[cfg(test)]
+fn authorization_server_metadata_urls(server: &str) -> Result<Vec<Url>, String> {
+    authorization_server_metadata_urls_for(server, true)
+}
+
 async fn load_authorization_server_metadata(
     client: &reqwest::Client,
     server_or_metadata_url: &str,
     explicit_metadata_url: bool,
+    allow_loopback: bool,
 ) -> Result<AuthorizationServerMetadata, String> {
     let (urls, expected_issuer) = if explicit_metadata_url {
-        let url = validated_oauth_url(
+        let url = validated_oauth_url_for(
             server_or_metadata_url,
             "OAuth authorization-server metadata URL",
+            allow_loopback,
         )?;
         let issuer = issuer_from_metadata_url(&url)?;
         (vec![url], issuer)
     } else {
         (
-            authorization_server_metadata_urls(server_or_metadata_url)?,
+            authorization_server_metadata_urls_for(server_or_metadata_url, allow_loopback)?,
             server_or_metadata_url.to_string(),
         )
     };
@@ -810,13 +846,45 @@ fn validate_authorization_server_issuer(
     Ok(())
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn is_loopback_url(url: &Url) -> bool {
+    url.host_str().is_some_and(is_loopback_host)
+}
+
 fn validated_oauth_url(value: &str, label: &str) -> Result<Url, String> {
+    validated_oauth_url_for(value, label, true)
+}
+
+fn validated_oauth_url_for(value: &str, label: &str, allow_loopback: bool) -> Result<Url, String> {
     let url = Url::parse(value).map_err(|error| format!("{label} is invalid: {error}"))?;
-    let loopback = matches!(
-        url.host_str(),
-        Some("localhost" | "127.0.0.1" | "::1" | "[::1]")
-    );
-    if url.scheme() == "https" || (url.scheme() == "http" && loopback) {
+    let host = url
+        .host_str()
+        .ok_or_else(|| format!("{label} must include a host"))?;
+    let loopback = is_loopback_host(host);
+    if loopback && !allow_loopback {
+        return Err(format!(
+            "{label} must not target loopback from a remote MCP server"
+        ));
+    }
+    if !loopback {
+        let bare = host.trim_start_matches('[').trim_end_matches(']');
+        if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+            if crate::tool::web_fetch::is_blocked_ip(ip) {
+                return Err(format!(
+                    "{label} must not target private, link-local, or metadata address {ip}"
+                ));
+            }
+        }
+    }
+    if url.scheme() == "https" || (url.scheme() == "http" && loopback && allow_loopback) {
         return Ok(url);
     }
     Err(format!(
@@ -828,9 +896,13 @@ fn credentials_path() -> PathBuf {
     config_dir().join(CREDENTIALS_FILE)
 }
 
-fn oauth_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
+fn oauth_client(allow_loopback: bool) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+    if !allow_loopback {
+        builder =
+            builder.dns_resolver(std::sync::Arc::new(crate::tool::web_fetch::GuardedResolver));
+    }
+    builder
         .build()
         .map_err(|error| format!("failed to build OAuth client: {error}"))
 }
@@ -1093,6 +1165,24 @@ mod tests {
         assert!(validated_oauth_url("http://127.0.0.1/token", "token").is_ok());
         assert!(validated_oauth_url("http://[::1]/token", "token").is_ok());
         assert!(validated_oauth_url("http://example.com/token", "token").is_err());
+
+        // Remote MCP servers must not redirect OAuth discovery/DCR to loopback,
+        // RFC1918 private networks, or cloud instance metadata endpoints.
+        assert!(validated_oauth_url_for("https://auth.example.com/token", "token", false).is_ok());
+        for blocked in [
+            "http://127.0.0.1:8080/token",
+            "https://localhost/token",
+            "http://[::1]:8080/token",
+            "https://10.0.0.1/token",
+            "https://169.254.169.254/latest/meta-data",
+            "https://100.100.100.200/latest/meta-data",
+            "https://[::ffff:127.0.0.1]/token",
+        ] {
+            assert!(
+                validated_oauth_url_for(blocked, "token", false).is_err(),
+                "expected remote OAuth URL to be blocked: {blocked}"
+            );
+        }
     }
 
     #[test]
