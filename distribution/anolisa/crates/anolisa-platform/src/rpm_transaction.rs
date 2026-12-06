@@ -95,6 +95,16 @@ impl<R: CommandRunner> RpmTransaction<R> {
         verb: &str,
         packages: &[&str],
     ) -> Result<(Vec<String>, Option<tempfile::NamedTempFile>), PackageTransactionError> {
+        for package in packages {
+            crate::package_manager::validate_package_spec(package).map_err(|stderr| {
+                PackageTransactionError::TransactionFailed {
+                    command: tool.program.to_string(),
+                    operation: verb.to_string(),
+                    code: None,
+                    stderr,
+                }
+            })?;
+        }
         if tool.dialect == RpmDialect::Dnf {
             return Ok((self.dnf_args(verb, packages), None));
         }
@@ -1105,5 +1115,32 @@ mod tests {
             err,
             PackageTransactionError::PermissionDenied { command } if command == DNF
         ));
+    }
+
+    #[test]
+    fn rejects_option_injection_in_package_specs_before_running_dnf() {
+        let t = txn(
+            "install",
+            "never-called",
+            FakeOutcome::Err(io::ErrorKind::NotFound),
+        );
+        for bad in ["--setopt=gpgcheck=0", "--nogpgcheck", "", "pkg\n--eval=id"] {
+            let err = t.install(&[bad]).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    PackageTransactionError::TransactionFailed { code: None, .. }
+                ),
+                "expected validation failure for {bad:?}, got {err:?}"
+            );
+            let check_err = t.check_install(&[bad]).unwrap_err();
+            assert!(
+                matches!(
+                    check_err,
+                    PackageTransactionError::TransactionFailed { code: None, .. }
+                ),
+                "expected check_install validation failure for {bad:?}, got {check_err:?}"
+            );
+        }
     }
 }
