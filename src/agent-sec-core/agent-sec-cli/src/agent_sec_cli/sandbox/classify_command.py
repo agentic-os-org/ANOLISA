@@ -252,6 +252,75 @@ def _extract_subcommand(cmd: str, args: List[str]) -> Optional[str]:
     return None
 
 
+# Canonical spellings for destructive rm/kill matching (issue #11550).
+# `rm` has no value-taking short options, so a cluster of its boolean
+# short flags (e.g. -vrf) is equivalent to the individual flags, and
+# long options may be abbreviated unambiguously (GNU getopt_long).
+_RM_SHORT_FLAGS = frozenset("frRivdI")
+_RM_LONG_FLAGS = {"force": "f", "recursive": "r"}
+# Signal spellings that mean SIGKILL for `kill`.
+_KILL_SIGNALS = frozenset({"9", "KILL", "SIGKILL"})
+
+
+def _canonical_match_args(cmd: str, args: List[str]) -> List[str]:
+    """Normalize equivalent flag spellings for destructive matching.
+
+    Only the `flags` and `args_contain` conditions use the normalized
+    form; first_arg_in, target_in, and subcommands keep the raw args,
+    so value-taking options and find primaries (e.g. -exec) are never
+    rewritten.
+    """
+    if cmd == "rm":
+        normalized: List[str] = []
+        for arg in args:
+            if arg.startswith("--") and "=" not in arg and len(arg) > 2:
+                name = arg[2:]
+                matches = [
+                    short
+                    for long, short in _RM_LONG_FLAGS.items()
+                    if long.startswith(name)
+                ]
+                if len(matches) == 1:
+                    normalized.append("-" + matches[0])
+                    continue
+                normalized.append(arg)
+                continue
+            if re.fullmatch(r"-[A-Za-z]+", arg) and set(arg[1:]) <= _RM_SHORT_FLAGS:
+                normalized.extend("-" + ch for ch in arg[1:])
+                continue
+            normalized.append(arg)
+        return normalized
+    if cmd == "kill":
+        normalized = []
+        i = 0
+        while i < len(args):
+            arg = args[i]
+            if (
+                arg in ("-s", "-n", "--signal")
+                and i + 1 < len(args)
+                and args[i + 1] in _KILL_SIGNALS
+            ):
+                normalized.append("-9")
+                i += 2
+                continue
+            if arg.startswith("--signal=") and arg.split("=", 1)[1] in _KILL_SIGNALS:
+                normalized.append("-9")
+                i += 1
+                continue
+            if re.fullmatch(r"-[sn](9|KILL|SIGKILL)", arg):
+                normalized.append("-9")
+                i += 1
+                continue
+            if arg == "-SIGKILL":
+                normalized.append("-KILL")
+                i += 1
+                continue
+            normalized.append(arg)
+            i += 1
+        return normalized
+    return list(args)
+
+
 class RuleEngine:
     """统一规则匹配引擎 - 支持 rules.py 中所有 Match Schema 字段"""
 
@@ -267,6 +336,10 @@ class RuleEngine:
         cmd = PurePath(parts[0]).name
         args = parts[1:]
         reason = rule.get("reason", "")
+
+        # Equivalent flag spellings (clusters, long options, signal forms)
+        # match the same rule; other conditions keep the raw args.
+        match_args = _canonical_match_args(cmd, args)
 
         # OS 限制
         if "os" in rule and sys.platform != rule["os"]:
@@ -306,7 +379,7 @@ class RuleEngine:
 
         # flags: 含这些 flag 才命中（OR 逻辑）
         if "flags" in rule:
-            if not any(arg in rule["flags"] for arg in args):
+            if not any(arg in rule["flags"] for arg in match_args):
                 return False, ""
 
         # subcommands: 子命令匹配（第一个非 flag 参数，跳过取值 flag 的值）
@@ -330,11 +403,11 @@ class RuleEngine:
             found = False
             for pat in rule["args_contain"]:
                 if " " in pat:
-                    if all(t in args for t in pat.split()):
+                    if all(t in match_args for t in pat.split()):
                         found = True
                         break
                 else:
-                    if any(pat in arg for arg in args):
+                    if any(pat in arg for arg in match_args):
                         found = True
                         break
             if not found:
