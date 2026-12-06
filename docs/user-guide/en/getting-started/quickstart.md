@@ -10,10 +10,26 @@ For AW Preview packages, see [Install AW](../aw/installation.md).
 
 ## Install the CLI
 
-The Bash installer below is for Linux and macOS. On Windows x64, skip it
-and install Tokenless with `npm install -g anolisa-tokenless`.
-See [QwenWorkCN local mode](../tokenless/framework-integration.md#qwenwork-windows-x64-local-mode) or
+### Windows x64: try standalone Tokenless
+
+With Node.js 16.7 or later and npm, run these commands in PowerShell:
+
+```powershell
+npm install -g anolisa-tokenless
+tokenless --version
+```
+
+A version number confirms that the standalone `tokenless` command is available.
+This package does not install the `anolisa` CLI, which is not supported on native
+Windows. To try output compression in a supported agent, follow
+[QwenWorkCN local mode](../tokenless/framework-integration.md#qwenwork-windows-x64-local-mode)
+to configure the adapter and start a new local session. For source builds, see
 [Windows build instructions](../../../developer-guide/en/tokenless/windows.md#build-and-test-on-windows).
+
+For this Windows path, continue in the QwenWorkCN guide and skip the remaining CLI
+steps below.
+
+### Linux and macOS: install with Bash
 
 ```bash
 curl -fsSL https://get.agentic-os.sh | bash
@@ -24,6 +40,9 @@ If the anolisa CLI is already installed, skip these commands. Alinux 4 users
 can alternatively install the CLI with `sudo yum install anolisa`.
 
 ## Choose your first outcome
+
+The examples below are for supported Linux and macOS workflows. Windows x64
+standalone Tokenless users should follow the QwenWorkCN path above.
 
 ### Reduce Agent Token usage
 
@@ -64,7 +83,8 @@ installation path. Linux-only components must be installed and run on Linux.
 
 ## Explore the installation
 
-Use the CLI to inspect the current machine and installed components:
+If you installed the `anolisa` CLI on a supported system, use it to inspect the
+current machine and installed components:
 
 ```bash
 anolisa env

@@ -9,10 +9,24 @@ AW Preview 包的安装步骤见[安装 AW](../aw/installation.md)。
 
 ## 安装 CLI
 
-下面的 Bash 安装命令适用于 Linux 和 macOS。Windows x64 用户请跳过它，
-直接运行 `npm install -g anolisa-tokenless` 安装 Tokenless。
-参见[千问办公本地模式](../tokenless/framework-integration.md#千问办公windows-x64-本地模式)或
+### Windows x64：体验独立版 Tokenless
+
+请先安装 Node.js 16.7 或更高版本及 npm，然后在 PowerShell 中运行：
+
+```powershell
+npm install -g anolisa-tokenless
+tokenless --version
+```
+
+输出版本号即表示独立的 `tokenless` 命令可用。这个 npm 包不安装 `anolisa` CLI，
+原生 Windows 也不支持该 CLI。如要在受支持的 Agent 中体验输出压缩，请按
+[千问办公本地模式](../tokenless/framework-integration.md#千问办公windows-x64-本地模式)
+配置适配器，并开启新的本地会话。若需从源码构建，请参见
 [Windows 构建说明](../../../developer-guide/zh/tokenless/windows.md#在-windows-上构建和测试)。
+
+Windows 用户请在千问办公指南中继续，不必执行下方的 CLI 步骤。
+
+### Linux 和 macOS：使用 Bash 安装
 
 ```bash
 curl -fsSL https://get.agentic-os.sh | bash
@@ -23,6 +37,8 @@ export PATH="$HOME/.local/bin:$PATH"
 `sudo yum install anolisa` 安装 CLI。
 
 ## 选择第一个目标
+
+以下示例面向支持相应功能的 Linux 和 macOS 环境。Windows x64 独立版 Tokenless 用户请走上面的千问办公路径。
 
 ### 减少 Agent Token 开销
 
@@ -63,7 +79,7 @@ Linux 上安装和运行。
 
 ## 检查安装状态
 
-通过 CLI 查看当前机器和已经安装的组件：
+如果已在受支持的系统中安装 `anolisa` CLI，可用它查看当前机器和已经安装的组件：
 
 ```bash
 anolisa env
