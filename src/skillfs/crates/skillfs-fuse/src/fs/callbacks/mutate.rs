@@ -15,7 +15,9 @@ use crate::path::{
 };
 use crate::security::{MutationKind, SkillEvent, SkillEventAction, SkillEventKind};
 use crate::sync::SyncEvent;
-use crate::sys::{errno, mkdirat_leaf, rename_noreplace, renameat2_leaf, unlinkat_leaf};
+use crate::sys::{
+    errno, fstatat_leaf, mkdirat_leaf, rename_noreplace, renameat2_leaf, unlinkat_leaf,
+};
 
 impl SkillFs {
     pub(in crate::fs) fn mkdir_impl(
@@ -136,21 +138,48 @@ impl SkillFs {
         // and then masked by the process file-mode creation mask. The FUSE
         // protocol delivers both, so we honor them explicitly instead of
         // inheriting the FUSE daemon's own umask.
-        let effective_mode = mode & !umask & 0o7777;
+        let effective_mode = super::write::sanitize_mode_for_caller(mode & !umask, req.uid());
         let mut builder = std::fs::DirBuilder::new();
         builder.mode(effective_mode);
+        let mut long_path = false;
         let mkdir_result = match builder.create(&physical) {
             Ok(()) => Ok(()),
-            Err(e) if e.raw_os_error() == Some(libc::ENAMETOOLONG) => self
-                .open_backing_parent(&physical)
-                .and_then(|(parent, leaf)| mkdirat_leaf(&parent, &leaf, effective_mode)),
+            Err(e) if e.raw_os_error() == Some(libc::ENAMETOOLONG) => {
+                long_path = true;
+                self.open_backing_parent(&physical)
+                    .and_then(|(parent, leaf)| mkdirat_leaf(&parent, &leaf, effective_mode))
+            }
             Err(e) => Err(e),
         };
         match mkdir_result {
             Ok(()) => {
+                // When the daemon runs as root (e.g. `--allow-other`), assign
+                // newly created backing directories to the requesting caller
+                // so an unprivileged client never creates root-owned dirs.
+                if let Err(err) = self.chown_created_entry_to_caller(&physical, req) {
+                    if long_path {
+                        if let Ok((parent_fd, leaf)) = self.open_backing_parent(&physical) {
+                            let _ = unlinkat_leaf(&parent_fd, &leaf, libc::AT_REMOVEDIR);
+                        }
+                    } else {
+                        let _ = std::fs::remove_dir(&physical);
+                    }
+                    reply.error(err);
+                    return;
+                }
                 let ino = self.inodes.allocate(&path_str, FileType::Directory, parent);
                 self.inodes.remember(ino);
-                let mut attr = self.dir_attr();
+                let mut attr = if long_path {
+                    self.open_backing_parent(&physical)
+                        .ok()
+                        .and_then(|(parent_fd, leaf)| fstatat_leaf(&parent_fd, &leaf, false).ok())
+                        .map(|st| crate::attr::file_attr_from_stat(&st))
+                        .unwrap_or_else(|| self.dir_attr())
+                } else {
+                    self.backing_metadata(&physical)
+                        .map(|m| crate::attr::file_attr_from_metadata(&m))
+                        .unwrap_or_else(|_| self.dir_attr())
+                };
                 attr.ino = ino;
 
                 // If this is a skill-level directory, immediately add a placeholder

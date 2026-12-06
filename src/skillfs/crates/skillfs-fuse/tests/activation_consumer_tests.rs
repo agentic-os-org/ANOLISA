@@ -327,6 +327,61 @@ fn snapshot_access_uses_visible_flat_permissions() {
 }
 
 #[test]
+fn fallback_readonly_snapshot_preserves_writable_live_open() {
+    if !fuse_available() {
+        eprintln!("SKIP: FUSE not available");
+        return;
+    }
+
+    let mount = ActivationMount::new(
+        |src| {
+            create_skill_dir(src, "fallback-write");
+            let live = src.join("fallback-write");
+            std::fs::write(live.join("payload.txt"), "LIVE-BEFORE\n").unwrap();
+            set_mode(&live.join("payload.txt"), 0o600);
+
+            let snapshot = write_snapshot(
+                src,
+                "fallback-write",
+                "v000001.snapshot",
+                "---\nname: fallback-write\ndescription: snapshot\n---\n",
+            );
+            std::fs::write(snapshot.join("payload.txt"), "TRUSTED-SNAPSHOT\n").unwrap();
+            set_mode(&snapshot.join("payload.txt"), 0o400);
+            write_activation(
+                src,
+                "fallback-write",
+                r#"{"schemaVersion": 1, "target": ".skill-meta/versions/v000001.snapshot"}"#,
+            );
+        },
+        |src_root| {
+            let resolver = ActiveSkillResolver::new(src_root);
+            bootstrap_activation(src_root, &["fallback-write".to_string()], &resolver);
+            Some(Arc::new(resolver))
+        },
+    );
+
+    let payload = mount.skill_dir("fallback-write").join("payload.txt");
+    assert_eq!(
+        std::fs::metadata(&payload).unwrap().permissions().mode() & 0o777,
+        0o400
+    );
+    assert_eq!(
+        std::fs::read_to_string(&payload).unwrap(),
+        "TRUSTED-SNAPSHOT\n"
+    );
+
+    // Write-open targets live source (0600) even though getattr reports the
+    // read-only snapshot mode (0400).
+    std::fs::write(&payload, "LIVE-UPDATED\n")
+        .expect("fallback live write must succeed when live is 0600 and snapshot is 0400");
+    assert_eq!(
+        std::fs::read_to_string(mount.source.path().join("fallback-write/payload.txt")).unwrap(),
+        "LIVE-UPDATED\n"
+    );
+}
+
+#[test]
 fn snapshot_access_uses_visible_hermes_permissions() {
     if !fuse_available() {
         eprintln!("SKIP: FUSE not available");

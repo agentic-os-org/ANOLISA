@@ -772,8 +772,11 @@ fn mount_inner_with_outcome(
     outcome.publish_mountpoint(resolved_mountpoint.clone());
     let mountpoint = resolved_mountpoint.as_path();
 
-    let mut fuse_opts: Vec<fuser::MountOption> = vec![];
-    fuse_opts.push(fuser::MountOption::NoAtime);
+    let mut fuse_opts: Vec<fuser::MountOption> = vec![
+        fuser::MountOption::NoAtime,
+        fuser::MountOption::NoSuid,
+        fuser::MountOption::NoDev,
+    ];
     if let Some(name) = &managed_fsname {
         if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
             return Err(FuseError::MountFailed(
@@ -787,6 +790,12 @@ fn mount_inner_with_outcome(
     }
     if options.allow_other {
         fuse_opts.push(fuser::MountOption::AllowOther);
+        // Do not enable `MountOption::DefaultPermissions` here: SkillFS serves
+        // dual-view fallback files (snapshot attrs for read, live permissions
+        // for write) and virtual directory attrs, so kernel-side single-inode
+        // permission checks would reject valid live writes (e.g. snapshot 0400
+        // with live 0600) and multi-UID directory operations before FUSE
+        // callbacks run.
     }
 
     // Start from an empty pipeline and enable stages from configuration below.
