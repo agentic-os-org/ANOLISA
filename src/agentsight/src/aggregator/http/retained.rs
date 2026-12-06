@@ -355,6 +355,7 @@ impl ConnectionState {
         let mut counter = Counter::new(size_of::<Self>());
         match self {
             Self::Idle => return 0,
+            Self::RequestHeadersPending { event } => counter.source(event),
             Self::RequestPending { request } => counter.request(request),
             Self::RequestBodyPending {
                 request,

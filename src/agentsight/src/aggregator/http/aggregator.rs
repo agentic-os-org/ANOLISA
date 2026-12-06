@@ -5,6 +5,8 @@
 
 use super::super::result::AggregatedResult;
 use super::pair::HttpPair;
+#[path = "pending_request.rs"]
+mod pending_request;
 #[path = "pending_response.rs"]
 mod pending_response;
 use super::response::AggregatedResponse;
@@ -41,6 +43,7 @@ use std::time::{Duration, Instant};
 /// 8 MiB of compressed SSE is far beyond any real stream; on overflow the
 /// stream is finalized best-effort so memory stays bounded.
 const MAX_COMPRESSED_SSE_BUFFER: usize = 8 * 1024 * 1024;
+const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 
 /// Connection identifier - uniquely identifies an SSL connection
 #[derive(Debug, Clone, Copy, Hash, Eq, PartialEq)]
@@ -73,6 +76,8 @@ pub(crate) enum ConnectionState {
     /// constructed by tests; kept so the machine stays explicit about it.
     #[allow(dead_code)]
     Idle,
+    /// Initial request bytes from one capture direction, awaiting a complete header block.
+    RequestHeadersPending { event: Rc<SslEvent> },
     /// Request pending - waiting for response
     RequestPending { request: ParsedRequest },
     /// Request body pending - body not yet complete, waiting for more data or response
@@ -968,7 +973,7 @@ impl HttpConnectionAggregator {
                     self.start_response(connection_id, Some(request), response)
                 }
             }
-            ConnectionState::Idle => {
+            ConnectionState::Idle | ConnectionState::RequestHeadersPending { .. } => {
                 if response.is_sse() {
                     // SSE response without prior request - still need to wait for SSE events
                     log::trace!(
@@ -1009,10 +1014,20 @@ impl HttpConnectionAggregator {
     }
 
     fn process_raw_body_data_inner(&mut self, ssl_event: &SslEvent) -> Option<AggregatedResult> {
+        if self.accepts_request_header_bytes(ssl_event) {
+            self.process_request_header_bytes(ssl_event);
+            return None;
+        }
         if self.accepts_compact_sse_bytes(ssl_event) {
             return self.process_compact_sse_bytes(ssl_event);
         }
         let connection_id = ConnectionId::from_ssl_event(ssl_event);
+        if matches!(
+            self.connections.peek(&connection_id),
+            Some(ConnectionState::RequestHeadersPending { .. })
+        ) {
+            return None;
+        }
         if self.accepts_response_bytes(ssl_event) || self.starts_response(ssl_event) {
             return self.process_response_bytes(ssl_event);
         }
@@ -1264,7 +1279,12 @@ impl HttpConnectionAggregator {
         connection_id: &ConnectionId,
         mut sse_event: ParsedSseEvent,
     ) -> Option<AggregatedResult> {
-        if self.ignores_legacy_sse(connection_id, sse_event.source_event().rw) {
+        if self.ignores_legacy_sse(connection_id, sse_event.source_event().rw)
+            || matches!(
+                self.connections.peek(connection_id),
+                Some(ConnectionState::RequestHeadersPending { .. })
+            )
+        {
             return None;
         }
         let state = self.connections.pop(connection_id)?;

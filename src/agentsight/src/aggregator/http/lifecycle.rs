@@ -55,14 +55,14 @@ impl RemovedConnection {
                         }
                     }
                 }
-                ConnectionState::Idle => {}
+                ConnectionState::Idle | ConnectionState::RequestHeadersPending { .. } => {}
             }
             if let ConnectionState::RequestBodyPending { body_buffer, .. } = &mut state {
                 *body_buffer = Vec::new();
             }
         }
         let partial = match state {
-            ConnectionState::Idle => return None,
+            ConnectionState::Idle | ConnectionState::RequestHeadersPending { .. } => return None,
             ConnectionState::RequestPending { request } => AggregatedResult::RequestOnly {
                 connection_id: id,
                 request,
@@ -256,6 +256,7 @@ impl HttpConnectionAggregator {
         }
         let kind = match &state {
             ConnectionState::Idle => "idle",
+            ConnectionState::RequestHeadersPending { .. } => "request_headers_pending",
             ConnectionState::RequestPending { .. } => "request_pending",
             ConnectionState::RequestBodyPending { .. } => "request_body_pending",
             ConnectionState::ResponsePending { .. } => "response_pending",
@@ -447,8 +448,10 @@ impl HttpConnectionAggregator {
             .last_activity
             .iter()
             .filter_map(|(key, time)| {
-                (matches!(self.connections.peek(key), Some(ConnectionState::Idle))
-                    && now.saturating_duration_since(*time) >= self.idle_timeout)
+                (matches!(
+                    self.connections.peek(key),
+                    Some(ConnectionState::Idle | ConnectionState::RequestHeadersPending { .. })
+                ) && now.saturating_duration_since(*time) >= self.idle_timeout)
                     .then_some(*key)
             })
             .collect();
