@@ -251,3 +251,39 @@ fn oversized_tree_fails_closed() {
         .expect_err("scan budget must fail closed");
     assert!(error.to_string().contains("more than 2 entries"), "{error}");
 }
+
+#[test]
+fn scan_rejects_symlink_root_and_skips_symlink_entries_under_held_root() {
+    use super::super::file_protection_resolver::open_held;
+
+    let fixture = Fixture::new();
+    let link_root = fixture.root.join("tree-link");
+    symlink(fixture.tree(), &link_root).expect("root symlink");
+    let err = scan(&fixture.target(vec![]), &link_root, MAX_SCANNED_ENTRIES)
+        .expect_err("symlink root must be rejected via O_NOFOLLOW");
+    assert!(err.to_string().contains("cannot inspect entries"), "{err}");
+
+    fs::write(fixture.root.join("outside/out_file"), b"out").expect("outside file");
+    symlink(
+        fixture.root.join("outside/out_file"),
+        fixture.tree().join("nested/file_link"),
+    )
+    .expect("file symlink");
+    symlink(
+        fixture.root.join("outside"),
+        fixture.tree().join("nested/dir_link"),
+    )
+    .expect("dir symlink");
+
+    let root = fs::File::open(&fixture.root).expect("open fixture root");
+    let held = open_held(&root, "/tree").expect("open held /tree");
+    let mut target = fixture.target(vec![]);
+    target.path = "/tree".into();
+    let files = scan_read_tree(&target, &held).expect("held fd-relative scan");
+    let secret = fs::metadata(fixture.tree().join("nested/deeper/secret")).expect("secret");
+    assert_eq!(
+        files,
+        [(userspace_dev_to_kernel(secret.dev()), secret.ino())].into(),
+        "held-fd scan must only record in-scope regular files"
+    );
+}
