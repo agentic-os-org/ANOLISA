@@ -153,6 +153,16 @@ operation = { one_of = [
   "journalctl"
 ] }
 
+# Deny git flags that can execute arbitrary programs even on read-only subcommands.
+[[rules]]
+name = "shell-deny-git-dangerous-flags"
+outcome = "Deny"
+reason = "Git config/exec/ext-diff option can execute arbitrary programs"
+[rules.matches]
+subsystem = "shell"
+operation = "git"
+arg = [{ key = { one_of = ["-c", "--config-env", "--exec-path", "--ext-diff", "--git-dir", "--work-tree"] } }]
+
 # Read-only git subcommands.
 [[rules]]
 name = "shell-allow-git-readonly"
