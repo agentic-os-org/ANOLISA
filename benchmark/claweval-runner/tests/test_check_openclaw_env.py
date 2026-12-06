@@ -79,3 +79,36 @@ def test_fix_env_succeeds_when_config_absent(script_mod, tmp_path, capsys):
         fix_docker.assert_called_once()
     out = capsys.readouterr().out
     assert "issue(s) remain" not in out
+
+
+@pytest.mark.parametrize(
+    ("remaining_issues", "exit_code", "message"),
+    [
+        (["leftover workspace"], 2, "Cleanup incomplete"),
+        ([], 0, "Environment is now clean"),
+    ],
+    ids=["artifact-remains", "artifact-cleared"],
+)
+def test_main_fix_rechecks_when_no_cleanup_actions(
+    script_mod, tmp_path, capsys, remaining_issues, exit_code, message
+):
+    with (
+        patch.object(sys, "argv", [str(SCRIPT_PATH), "--fix"]),
+        patch.object(script_mod, "OPENCLAW_CONFIG", tmp_path / "openclaw.json"),
+        patch.object(script_mod, "_fix_filesystem", return_value=[]),
+        patch.object(script_mod, "_fix_processes", return_value=[]),
+        patch.object(script_mod, "_fix_docker_containers", return_value=[]),
+        patch.object(
+            script_mod,
+            "check_filesystem",
+            side_effect=[["leftover workspace"], remaining_issues],
+        ) as check_fs,
+        patch.object(script_mod, "check_processes", return_value=[]),
+        patch.object(script_mod, "check_docker_containers", return_value=[]),
+        pytest.raises(SystemExit) as exc,
+    ):
+        script_mod.main()
+
+    assert exc.value.code == exit_code
+    assert check_fs.call_count == 2
+    assert message in capsys.readouterr().out
