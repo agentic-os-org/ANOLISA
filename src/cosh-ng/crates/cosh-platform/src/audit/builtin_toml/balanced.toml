@@ -534,7 +534,7 @@ reason = "Command references sensitive sudoers configuration"
 subsystem = "shell"
 arg = [{ key = { glob = "/etc/sudoers.d/*" } }]
 
-# /proc/self/* — environment, cmdline, fd, etc.
+# /proc/self/*, /proc/thread-self/*, and sensitive /proc/<pid>/* files.
 [[rules]]
 name = "shell-sensitive-proc-self"
 outcome = "RequireApproval"
@@ -543,7 +543,55 @@ reason = "Command references process self-info"
 subsystem = "shell"
 arg = [{ key = { glob = "/proc/self/*" } }]
 
-# SSH keys and config: ~/.ssh/*, /home/*/.ssh/*, /root/.ssh/*
+[[rules]]
+name = "shell-sensitive-proc-thread-self"
+outcome = "RequireApproval"
+reason = "Command references process self-info"
+[rules.matches]
+subsystem = "shell"
+arg = [{ key = { glob = "/proc/thread-self/*" } }]
+
+[[rules]]
+name = "shell-sensitive-proc-pid-environ"
+outcome = "RequireApproval"
+reason = "Command references process environment"
+[rules.matches]
+subsystem = "shell"
+arg = [{ key = { glob = "/proc/*/environ" } }]
+
+[[rules]]
+name = "shell-sensitive-proc-pid-cmdline"
+outcome = "RequireApproval"
+reason = "Command references process command line"
+[rules.matches]
+subsystem = "shell"
+arg = [{ key = { glob = "/proc/*/cmdline" } }]
+
+[[rules]]
+name = "shell-sensitive-proc-pid-mem"
+outcome = "RequireApproval"
+reason = "Command references process memory"
+[rules.matches]
+subsystem = "shell"
+arg = [{ key = { glob = "/proc/*/mem" } }]
+
+[[rules]]
+name = "shell-sensitive-proc-pid-fd"
+outcome = "RequireApproval"
+reason = "Command references process file descriptors"
+[rules.matches]
+subsystem = "shell"
+arg = [{ key = { glob = "/proc/*/fd/*" } }]
+
+[[rules]]
+name = "shell-sensitive-proc-pid-root"
+outcome = "RequireApproval"
+reason = "Command references process root filesystem"
+[rules.matches]
+subsystem = "shell"
+arg = [{ key = { glob = "/proc/*/root/*" } }]
+
+# SSH keys and config: ~/.ssh/*, /home/*/.ssh/*, /root/.ssh/*, or relative .ssh/*
 [[rules]]
 name = "shell-sensitive-ssh-home"
 outcome = "RequireApproval"
@@ -568,7 +616,15 @@ reason = "Command references SSH key or configuration"
 subsystem = "shell"
 arg = [{ key = { glob = "~/.ssh/*" } }]
 
-# Shell history files: ~/.bash_history, /home/*/.bash_history, /root/.bash_history
+[[rules]]
+name = "shell-sensitive-ssh-any"
+outcome = "RequireApproval"
+reason = "Command references SSH key or configuration"
+[rules.matches]
+subsystem = "shell"
+arg = [{ key = { glob = "*.ssh/*" } }]
+
+# Shell history files: bash/zsh history (absolute, tilde, or relative)
 [[rules]]
 name = "shell-sensitive-shell-history-home"
 outcome = "RequireApproval"
@@ -592,6 +648,22 @@ reason = "Command references shell command history"
 [rules.matches]
 subsystem = "shell"
 arg = [{ key = { glob = "~/.bash_history" } }]
+
+[[rules]]
+name = "shell-sensitive-bash-history-any"
+outcome = "RequireApproval"
+reason = "Command references shell command history"
+[rules.matches]
+subsystem = "shell"
+arg = [{ key = { glob = "*.bash_history" } }]
+
+[[rules]]
+name = "shell-sensitive-zsh-history-any"
+outcome = "RequireApproval"
+reason = "Command references shell command history"
+[rules.matches]
+subsystem = "shell"
+arg = [{ key = { glob = "*.zsh_history" } }]
 
 # Standard per-user credential stores. These files hold plaintext
 # long-term credentials read by the AWS CLI, curl/netrc, git

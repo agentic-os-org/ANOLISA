@@ -61,10 +61,13 @@ fn rule_matches(action: &Action, m: &Match) -> bool {
 }
 
 fn arg_match_finds(action: &Action, am: &ArgMatch) -> bool {
-    action
-        .args
-        .iter()
-        .any(|(k, v)| str_match(&am.key, k) && am.value.as_ref().is_none_or(|vm| str_match(vm, v)))
+    action.args.iter().any(|(k, v)| {
+        str_match_path_aware(&am.key, k)
+            && am
+                .value
+                .as_ref()
+                .is_none_or(|vm| str_match_path_aware(vm, v))
+    })
 }
 
 fn subsystem_eq(a: &ActionSubsystem, b: &ActionSubsystem) -> bool {
@@ -77,6 +80,63 @@ fn str_match(m: &StringMatch, s: &str) -> bool {
         StringMatch::OneOf { one_of } => one_of.iter().any(|o| o == s),
         StringMatch::Glob { glob } => glob_match(glob, s),
     }
+}
+
+fn str_match_path_aware(m: &StringMatch, s: &str) -> bool {
+    if str_match(m, s) {
+        return true;
+    }
+    normalize_lexical_path(s).is_some_and(|normalized| str_match(m, &normalized))
+}
+
+/// Lexically normalize path-like argument tokens (collapsing repeated `/`,
+/// dropping `.` segments, and resolving `..` segments) so non-canonical
+/// spellings such as `//etc/shadow`, `/etc/./passwd`, or `/etc/../etc/sudoers`
+/// cannot bypass sensitive-path rules.
+fn normalize_lexical_path(s: &str) -> Option<String> {
+    if !s.contains('/') {
+        return None;
+    }
+    let (prefix, rest) = if let Some(after) = s.strip_prefix("~/") {
+        ("~/", after)
+    } else if s.starts_with('/') {
+        ("/", s)
+    } else {
+        ("", s)
+    };
+    let is_abs = prefix == "/";
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in rest.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if let Some(&last) = parts.last() {
+                    if last != ".." {
+                        parts.pop();
+                    } else if !is_abs {
+                        parts.push("..");
+                    }
+                } else if !is_abs {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    let normalized = if prefix == "/" {
+        format!("/{}", parts.join("/"))
+    } else if prefix == "~/" {
+        if parts.is_empty() {
+            "~".to_string()
+        } else {
+            format!("~/{}", parts.join("/"))
+        }
+    } else if parts.is_empty() {
+        ".".to_string()
+    } else {
+        parts.join("/")
+    };
+    (normalized != s).then_some(normalized)
 }
 
 #[cfg(test)]
@@ -262,6 +322,42 @@ mod tests {
             "wc /etc/passwd",
         ] {
             assert_outcome(cmd, Outcome::RequireApproval);
+        }
+    }
+
+    #[test]
+    fn balanced_and_strict_guard_non_canonical_and_proc_pid_sensitive_paths() {
+        let cases = [
+            "cat //etc/shadow",
+            "cat /etc/./passwd",
+            "cat /etc/../etc/sudoers",
+            "cat /etc//sudoers.d/./admin",
+            "cat /home/user//.ssh/./id_rsa",
+            "cat ~//.ssh/id_rsa",
+            "cat .ssh/id_rsa",
+            "cat ./.ssh/id_rsa",
+            "cat .bash_history",
+            "cat ~/.zsh_history",
+            "cat /proc/thread-self/environ",
+            "cat /proc/1/environ",
+            "cat /proc/42/cmdline",
+            "cat /proc/1/fd/3",
+        ];
+        for cmd in cases {
+            assert_outcome(cmd, Outcome::RequireApproval);
+        }
+
+        let strict = builtin::strict();
+        for cmd in cases {
+            let action = parse_action_string(cmd).expect("cmd parses");
+            let d = evaluate(&action, &strict);
+            assert_eq!(
+                d.outcome,
+                Outcome::Deny,
+                "for input {cmd:?} under strict: expected Deny, got {:?} (matched={:?})",
+                d.outcome,
+                d.matched_rule
+            );
         }
     }
 
