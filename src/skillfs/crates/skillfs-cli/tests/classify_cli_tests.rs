@@ -407,3 +407,92 @@ fn classify_existing_views_report_escapes_control_characters() {
 fn views_path(source: &Path) -> std::path::PathBuf {
     source.join("skillfs-views.toml")
 }
+
+const BROKEN_SKILL: &str = "---\nname: [\n---\nBody.\n";
+
+#[test]
+fn classify_parse_errors_do_not_take_the_only_default_slot() {
+    let source = tempfile::tempdir().expect("source tempdir");
+    create_skill_dir(source.path(), "aaa-broken", BROKEN_SKILL);
+    create_skill_dir(source.path(), "zzz-working", VALID_SKILL);
+    let args = [
+        "classify",
+        source.path().to_str().unwrap(),
+        "--primary-count",
+        "1",
+    ];
+
+    let preview = Command::new(bin_path())
+        .args(args)
+        .arg("--dry-run")
+        .output()
+        .expect("preview classification");
+    assert!(preview.status.success());
+    assert!(!views_path(source.path()).exists());
+
+    let written = Command::new(bin_path())
+        .args(args)
+        .output()
+        .expect("write classification");
+    assert!(written.status.success());
+    let config = skillfs_core::views::ViewsConfig::load(source.path()).expect("generated views");
+    assert_eq!(config.views[0].skills, ["zzz-working"]);
+    assert_eq!(config.views[1].skills, ["aaa-broken"]);
+
+    let stdout = String::from_utf8_lossy(&preview.stdout);
+    assert!(
+        stdout.contains("Primary view 'major' (1 skills):\n  - zzz-working\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Secondary view 'other' (1 skills):\n  - aaa-broken\n"),
+        "{stdout}"
+    );
+    for output in [preview, written] {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("warning:") && stderr.contains("aaa-broken"),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
+fn classify_parse_errors_fill_secondary_when_default_slots_remain() {
+    for valid in [&[][..], &["yyy-working", "bbb-working"][..]] {
+        let source = tempfile::tempdir().expect("source tempdir");
+        let broken = "aaa-\nbroken";
+        create_skill_dir(source.path(), broken, BROKEN_SKILL);
+        let mut expected_secondary = vec![broken];
+        if valid.is_empty() {
+            create_skill_dir(source.path(), "zzz-broken", BROKEN_SKILL);
+            expected_secondary.push("zzz-broken");
+        }
+        for name in valid {
+            create_skill_dir(source.path(), name, VALID_SKILL);
+        }
+
+        let output = Command::new(bin_path())
+            .args([
+                "classify",
+                source.path().to_str().unwrap(),
+                "--primary-count",
+                "5",
+            ])
+            .output()
+            .expect("classify with spare default slots");
+        assert!(output.status.success());
+        let mut expected_primary = valid.to_vec();
+        expected_primary.sort_unstable();
+        let config =
+            skillfs_core::views::ViewsConfig::load(source.path()).expect("generated views");
+        assert_eq!(config.views[0].skills, expected_primary);
+        assert_eq!(config.views[1].skills, expected_secondary);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("warning:") && stderr.contains("aaa-\\nbroken"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains(broken), "{stderr:?}");
+    }
+}
