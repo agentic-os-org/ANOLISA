@@ -578,6 +578,244 @@ class MiddlewareTest(unittest.IsolatedAsyncioTestCase):
         result = await self.middleware.retrieve_tool.call(marker.upper(), self.agent.state)
         self.assertEqual(result.content[0].text, "payload")
 
+    async def test_retrieve_before_model_call_returns_error_chunk_instead_of_keyerror(
+        self,
+    ) -> None:
+        marker = "0123456789abcdef01234567"
+        observed = []
+
+        async def retrieve(request):
+            observed.append(request)
+            raise core.TokenlessError("marker not authorized in visible context")
+
+        self.middleware.sdk.retrieve = retrieve
+        states = (
+            ("empty_middle_context", _State("unseen-session", middle_context={})),
+            ("none_middle_context", _State("unseen-session", middle_context=None)),
+            (
+                "non_mapping_state_entry",
+                _State("unseen-session", middle_context={"anolisa_tokenless": None}),
+            ),
+            (
+                "missing_agent_and_non_iterable_markers",
+                _State(
+                    "unseen-session",
+                    middle_context={"anolisa_tokenless": {"visible_markers": None}},
+                ),
+            ),
+        )
+        for label, state in states:
+            with self.subTest(case=label):
+                observed.clear()
+                result = await self.middleware.retrieve_tool.call(marker, state)
+                self.assertEqual(result.state, _ResultState.ERROR)
+                self.assertIn("not authorized", result.content[0].text)
+                self.assertEqual(len(observed), 1)
+                self.assertEqual(observed[0].visible_markers, frozenset())
+                self.assertEqual(observed[0].attribution.agent_id, "unknown")
+                self.assertEqual(observed[0].attribution.session_id, "unseen-session")
+
+    async def test_retrieve_uses_session_agent_fallback_when_middle_context_entry_lacks_agent_id(
+        self,
+    ) -> None:
+        marker = "0123456789abcdef01234567"
+        self.middleware._session_agents["session-2"] = "agent-from-session"
+        state = _State(
+            "session-2",
+            middle_context={"anolisa_tokenless": {"visible_markers": [marker]}},
+        )
+
+        async def retrieve(request):
+            self.assertEqual(request.visible_markers, frozenset({marker}))
+            self.assertEqual(request.attribution.agent_id, "agent-from-session")
+            return core.RetrieveResponse(hash=marker, payload="restored")
+
+        self.middleware.sdk.retrieve = retrieve
+        result = await self.middleware.retrieve_tool.call(marker, state)
+        self.assertEqual(result.content[0].text, "restored")
+
+    async def test_retrieve_returns_error_chunk_when_session_id_missing_or_empty(
+        self,
+    ) -> None:
+        marker = "0123456789abcdef01234567"
+        called = []
+
+        async def retrieve(request):
+            called.append(request)
+            return core.RetrieveResponse(hash=marker, payload="unexpected")
+
+        self.middleware.sdk.retrieve = retrieve
+
+        class _NoSessionState:
+            middle_context = {}
+
+        for label, state in (
+            ("empty_session_id", _State("", middle_context={})),
+            ("missing_session_id", _NoSessionState()),
+            ("non_str_session_id", _State(123, middle_context={})),
+        ):
+            with self.subTest(case=label):
+                result = await self.middleware.retrieve_tool.call(marker, state)
+                self.assertEqual(result.state, _ResultState.ERROR)
+                self.assertIn("no marker state", result.content[0].text.lower())
+        self.assertEqual(called, [])
+
+    async def test_retrieve_falls_back_to_session_markers_and_keeps_empty_entry_authoritative(
+        self,
+    ) -> None:
+        marker = "0123456789abcdef01234567"
+        self.middleware._session_markers["session-fallback"] = frozenset({marker})
+        self.middleware._session_agents["session-fallback"] = "agent-9"
+
+        # Empty middle_context without anolisa_tokenless key falls back symmetrically
+        state_missing_entry = _State("session-fallback", middle_context={})
+        seen = []
+
+        async def retrieve(request):
+            seen.append(request)
+            return core.RetrieveResponse(hash=marker, payload="restored")
+
+        self.middleware.sdk.retrieve = retrieve
+        res1 = await self.middleware.retrieve_tool.call(marker, state_missing_entry)
+        self.assertEqual(res1.content[0].text, "restored")
+        self.assertEqual(seen[-1].visible_markers, frozenset({marker}))
+        self.assertEqual(seen[-1].attribution.agent_id, "agent-9")
+
+        # Authoritative empty visible_markers=[] must NOT fall back to stale session_markers
+        state_empty_markers = _State(
+            "session-fallback",
+            middle_context={"anolisa_tokenless": {"visible_markers": [], "agent_id": "agent-9"}},
+        )
+        await self.middleware.retrieve_tool.call(marker, state_empty_markers)
+        self.assertEqual(seen[-1].visible_markers, frozenset())
+
+    async def test_retrieve_catches_unexpected_runtime_exception(self) -> None:
+        async def retrieve(_request):
+            raise RuntimeError("boom")
+
+        self.middleware.sdk.retrieve = retrieve
+        with self.assertLogs("tokenless_agentscope._v2", level="ERROR") as logs:
+            result = await self.middleware.retrieve_tool.call(
+                "0123456789abcdef01234567",
+                _State("session-err", middle_context={}),
+            )
+        self.assertTrue(any("retrieve failed unexpectedly" in line for line in logs.output))
+        self.assertEqual(result.state, _ResultState.ERROR)
+        self.assertIn("boom", result.content[0].text)
+
+    def test_state_helpers_handle_iterables_strings_and_non_mutable_middle_context(
+        self,
+    ) -> None:
+        from types import MappingProxyType
+        from tokenless_agentscope import _v2
+
+        marker = "0123456789abcdef01234567"
+        cases = (
+            ("string_not_split", {"visible_markers": marker}, frozenset()),
+            ("bytes_not_split", {"visible_markers": marker.encode()}, frozenset()),
+            ("mixed_types_filtered", {"visible_markers": [1, marker, None]}, frozenset({marker})),
+            ("dict_keys_iterable", {"visible_markers": {marker: True}.keys()}, frozenset({marker})),
+            ("generator_iterable", {"visible_markers": (m for m in [marker])}, frozenset({marker})),
+        )
+        for label, entry, expected in cases:
+            with self.subTest(case=label):
+                st = _State("s-tbl", middle_context={"anolisa_tokenless": entry})
+                self.assertEqual(_v2._marker_state(st, {}), expected)
+
+        # Write path falls back cleanly when middle_context is read-only or non-mapping
+        for label, mc in (
+            ("mappingproxy", MappingProxyType({})),
+            ("list_context", []),
+        ):
+            with self.subTest(write_case=label):
+                sm: dict[str, frozenset[str]] = {}
+                sa: dict[str, str] = {}
+                st = _State("s-ro", middle_context=mc)
+                _v2._set_marker_state(st, frozenset({marker}), "agent-ro", sm, sa)
+                self.assertEqual(sm["s-ro"], frozenset({marker}))
+                self.assertEqual(sa["s-ro"], "agent-ro")
+                self.assertEqual(_v2._marker_state(st, sm), frozenset({marker}))
+                self.assertEqual(_v2._agent_state(st, sa), "agent-ro")
+
+    async def test_model_call_and_retrieve_preserve_latest_state_with_populated_readonly_context(
+        self,
+    ) -> None:
+        from types import MappingProxyType
+
+        stale_marker = "0123456789abcdef01234567"
+        fresh_marker = "fedcba9876543210fedcba98"
+        marker_sets = iter((frozenset(), frozenset({fresh_marker})))
+
+        async def before_model(request):
+            return core.BeforeModelResponse(
+                tools=request.tools,
+                visible_markers=next(marker_sets),
+            )
+
+        async def next_handler(**_kwargs):
+            return "model-response"
+
+        self.middleware.sdk.before_model = before_model
+        input_kwargs = {
+            "messages": [],
+            "tools": [self.middleware._retrieve_declaration.as_function_tool()],
+            "tool_choice": None,
+            "current_model": object(),
+        }
+
+        # Turn 1: populated read-only MappingProxyType forces session-cache ownership.
+        self.agent.name = "current-name"
+        self.agent.state = _State(
+            "session-ro-populated",
+            middle_context=MappingProxyType(
+                {
+                    "anolisa_tokenless": {
+                        "visible_markers": [stale_marker],
+                        "agent_id": "previous-name",
+                    }
+                }
+            ),
+        )
+        await self.middleware.on_model_call(self.agent, input_kwargs, next_handler)
+
+        observed = []
+
+        async def retrieve(request):
+            observed.append(request)
+            return core.RetrieveResponse(hash=request.hash_or_marker, payload="ok")
+
+        self.middleware.sdk.retrieve = retrieve
+        await self.middleware.retrieve_tool.call(stale_marker, self.agent.state)
+        self.assertEqual(observed[-1].visible_markers, frozenset())
+        self.assertEqual(observed[-1].attribution.agent_id, "current-name")
+
+        # Turn 2: transition to mutable middle_context transfers ownership and clears
+        # stale session-cache entries.
+        self.agent.name = "mutable-name"
+        self.agent.state = _State("session-ro-populated", middle_context={})
+        await self.middleware.on_model_call(self.agent, input_kwargs, next_handler)
+        self.assertNotIn("session-ro-populated", self.middleware._session_markers)
+        self.assertNotIn("session-ro-populated", self.middleware._session_agents)
+        await self.middleware.retrieve_tool.call(fresh_marker, self.agent.state)
+        self.assertEqual(observed[-1].visible_markers, frozenset({fresh_marker}))
+        self.assertEqual(observed[-1].attribution.agent_id, "mutable-name")
+
+        # Restored populated read-only context with no session-cache entry still reads cleanly.
+        restored_state = _State(
+            "session-ro-restored",
+            middle_context=MappingProxyType(
+                {
+                    "anolisa_tokenless": {
+                        "visible_markers": [fresh_marker],
+                        "agent_id": "restored-agent",
+                    }
+                }
+            ),
+        )
+        await self.middleware.retrieve_tool.call(fresh_marker, restored_state)
+        self.assertEqual(observed[-1].visible_markers, frozenset({fresh_marker}))
+        self.assertEqual(observed[-1].attribution.agent_id, "restored-agent")
+
     async def test_retrieve_response_bypasses_post_tool(self) -> None:
         async def post_tool(_request):
             raise AssertionError("Retrieve output reached PostTool")
