@@ -234,11 +234,22 @@ pub struct GeminiPart {
     pub file_data: Option<serde_json::Value>,
 }
 
+fn deserialize_non_empty_opt_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.filter(|s| !s.is_empty()))
+}
+
 /// A Gemini tool call: the tool name plus its argument object
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GeminiFunctionCall {
     /// Optional provider call ID, shared by a call and its response.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_non_empty_opt_string",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub id: Option<String>,
 
     /// Tool name
@@ -257,7 +268,11 @@ pub struct GeminiFunctionCall {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GeminiFunctionResponse {
     /// Optional provider call ID, shared by a call and its response.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_non_empty_opt_string",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub id: Option<String>,
 
     /// Tool name this result belongs to
@@ -573,13 +588,7 @@ impl GeminiParser {
         let mut merged = GeminiResponse::default();
         let mut saw_gemini = false;
         let mut prompt_block: Option<String> = None;
-        // Gemini repeats a candidate's parts, `functionCall` included, as
-        // whole objects in every chunk. A call is identified by its candidate
-        // and its position in the chunk's `parts` array; the last value per
-        // slot folds the repeats. Keying by value instead would merge two
-        // genuinely distinct calls that happen to share name and arguments.
-        let mut call_slots: std::collections::HashMap<(usize, usize), usize> =
-            std::collections::HashMap::new();
+        let mut call_assembler = GeminiFunctionCallAssembler::default();
 
         for chunk in chunks {
             if let Some(reason) = safety_prompt_block_reason(chunk) {
@@ -664,17 +673,27 @@ impl GeminiParser {
                     continue;
                 };
                 let entry = slot.content.get_or_insert_with(GeminiContent::default);
-                for (part_pos, part) in parts.iter().enumerate() {
-                    let Ok(part) = serde_json::from_value::<GeminiPart>(part.clone()) else {
+                for (part_pos, raw_part) in parts.iter().enumerate() {
+                    let Ok(mut part) = serde_json::from_value::<GeminiPart>(raw_part.clone())
+                    else {
                         continue;
                     };
-                    if part.function_call.is_some() {
-                        if let Some(&existing) = call_slots.get(&(index, part_pos)) {
-                            // The same whole call repeated by this chunk.
-                            entry.parts[existing] = part;
-                            continue;
-                        }
-                        call_slots.insert((index, part_pos), entry.parts.len());
+                    if let Some(raw_fc) = raw_part.get("functionCall")
+                        && let Some(incoming) = part.function_call.take()
+                    {
+                        call_assembler.push_into(
+                            index,
+                            part_pos,
+                            incoming,
+                            raw_fc,
+                            &mut entry.parts,
+                            |p| p.function_call.as_mut(),
+                            |call| GeminiPart {
+                                function_call: Some(call),
+                                ..part.clone()
+                            },
+                        );
+                        continue;
                     }
                     entry.parts.push(part);
                 }
@@ -707,6 +726,374 @@ impl GeminiParser {
 impl Default for GeminiParser {
     fn default() -> Self {
         Self
+    }
+}
+
+/// Stateful assembler for Gemini SSE `functionCall` parts across chunks.
+///
+/// Gemini SSE streams use three wire styles for `functionCall` parts:
+/// 1. Incremental whole-call streams emitting each tool call in its own chunk
+///    starting at `parts[0]`.
+/// 2. Snapshot-style streams repeating earlier whole calls across chunks.
+/// 3. `streamFunctionCallArguments` streams emitting a named call followed by
+///    `partialArgs` / `willContinue` chunks and an empty closing `functionCall`.
+///
+/// Shared by `GeminiParser::aggregate_sse_chunks`, the drained GenAI SSE merger
+/// (`GenAIBuilder::merge_gemini_sse_chunks`), and token-side tool-call
+/// extraction (`merge_response_tool_calls`).
+#[derive(Default)]
+pub(crate) struct GeminiFunctionCallAssembler {
+    id_slots: std::collections::HashMap<(usize, String), usize>,
+    call_slots: std::collections::HashMap<(usize, usize), usize>,
+    open_streamed_calls: std::collections::HashMap<usize, usize>,
+}
+
+impl GeminiFunctionCallAssembler {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn push_into<T>(
+        &mut self,
+        candidate: usize,
+        part_pos: usize,
+        mut incoming: GeminiFunctionCall,
+        raw_fc: &serde_json::Value,
+        items: &mut Vec<T>,
+        mut get_call_mut: impl FnMut(&mut T) -> Option<&mut GeminiFunctionCall>,
+        make_item: impl FnOnce(GeminiFunctionCall) -> T,
+    ) {
+        let will_continue = raw_fc
+            .get("willContinue")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let partial_args = raw_fc
+            .get("partialArgs")
+            .and_then(serde_json::Value::as_array);
+
+        // 1. Match explicit non-empty call IDs first so repeating the tool name
+        //    on a same-ID continuation merges `partialArgs` instead of replacing
+        //    the prior assembled arguments.
+        if let Some(call_id) = incoming.id.as_deref() {
+            let key = (candidate, call_id.to_string());
+            if let Some(&existing) = self.id_slots.get(&key) {
+                let is_stream_continuation = incoming.args.is_none()
+                    && (partial_args.is_some()
+                        || will_continue
+                        || incoming.name.is_empty()
+                        || self.open_streamed_calls.get(&candidate) == Some(&existing));
+                if is_stream_continuation {
+                    if let Some(open) = get_call_mut(&mut items[existing]) {
+                        if open.name.is_empty() && !incoming.name.is_empty() {
+                            open.name = incoming.name;
+                        }
+                        if let Some(partials) = partial_args {
+                            apply_partial_args(&mut open.args, partials);
+                        }
+                    }
+                } else {
+                    if let Some(partials) = partial_args {
+                        apply_partial_args(&mut incoming.args, partials);
+                    }
+                    if let Some(slot) = get_call_mut(&mut items[existing]) {
+                        *slot = incoming;
+                    } else {
+                        items[existing] = make_item(incoming);
+                    }
+                }
+                if will_continue {
+                    self.open_streamed_calls.insert(candidate, existing);
+                } else if self.open_streamed_calls.get(&candidate) == Some(&existing) {
+                    self.open_streamed_calls.remove(&candidate);
+                }
+                return;
+            }
+
+            // A brand-new explicit call ID closes any prior open streamed call.
+            self.open_streamed_calls.remove(&candidate);
+            if let Some(partials) = partial_args {
+                apply_partial_args(&mut incoming.args, partials);
+            }
+            let idx = items.len();
+            self.id_slots.insert(key, idx);
+            items.push(make_item(incoming));
+            if will_continue {
+                self.open_streamed_calls.insert(candidate, idx);
+            }
+            return;
+        }
+
+        // 2. Id-less continuation or closing empty `functionCall: {}` for an
+        //    active `willContinue` call on this candidate.
+        if let Some(&open_idx) = self.open_streamed_calls.get(&candidate) {
+            if incoming.name.is_empty() && incoming.args.is_none() {
+                if let Some(partials) = partial_args
+                    && let Some(open) = get_call_mut(&mut items[open_idx])
+                {
+                    apply_partial_args(&mut open.args, partials);
+                }
+                if !will_continue {
+                    self.open_streamed_calls.remove(&candidate);
+                }
+                return;
+            }
+            self.open_streamed_calls.remove(&candidate);
+        }
+
+        // 3. Standalone id-less call (incremental or repeated whole snapshot).
+        if let Some(partials) = partial_args {
+            apply_partial_args(&mut incoming.args, partials);
+        }
+        if incoming.name.is_empty() && incoming.args.is_none() && !will_continue {
+            return;
+        }
+        if !will_continue
+            && let Some(&existing) = self.call_slots.get(&(candidate, part_pos))
+            && get_call_mut(&mut items[existing])
+                .is_some_and(|prev| prev.name == incoming.name && prev.args == incoming.args)
+        {
+            if let Some(slot) = get_call_mut(&mut items[existing]) {
+                *slot = incoming;
+            }
+            return;
+        }
+        let idx = items.len();
+        self.call_slots.insert((candidate, part_pos), idx);
+        items.push(make_item(incoming));
+        if will_continue {
+            self.open_streamed_calls.insert(candidate, idx);
+        }
+    }
+}
+
+/// Flat collector wrapping [`GeminiFunctionCallAssembler`] for callers that
+/// only collect assembled `GeminiFunctionCall`s (drained GenAI enrichment and
+/// token-side tool-call extraction).
+#[derive(Default)]
+pub(crate) struct GeminiFunctionCallCollector {
+    assembler: GeminiFunctionCallAssembler,
+    calls: Vec<GeminiFunctionCall>,
+}
+
+impl GeminiFunctionCallCollector {
+    pub(crate) fn push(&mut self, candidate: usize, part_pos: usize, raw_fc: &serde_json::Value) {
+        let Ok(incoming) = serde_json::from_value::<GeminiFunctionCall>(raw_fc.clone()) else {
+            return;
+        };
+        self.assembler.push_into(
+            candidate,
+            part_pos,
+            incoming,
+            raw_fc,
+            &mut self.calls,
+            |call| Some(call),
+            |call| call,
+        );
+    }
+
+    pub(crate) fn into_calls(self) -> Vec<GeminiFunctionCall> {
+        self.calls
+    }
+}
+
+/// Cap array allocation from untrusted wire `partialArgs[].jsonPath` indices.
+const MAX_PARTIAL_ARG_ARRAY_INDEX: usize = 1024;
+
+#[derive(Debug, PartialEq, Eq)]
+enum JsonPathSegment {
+    Key(String),
+    Index(usize),
+}
+
+fn read_hex_u16(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<u16> {
+    let mut value = 0u16;
+    for _ in 0..4 {
+        let digit = chars.next()?.to_digit(16)? as u16;
+        value = (value << 4) | digit;
+    }
+    Some(value)
+}
+
+/// Decode a quoted RFC 9535 §2.3.1.2 JSONPath string literal escape sequence.
+fn decode_jsonpath_escape(
+    quote: char,
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+) -> Option<char> {
+    match chars.next()? {
+        'b' => Some('\u{0008}'),
+        'f' => Some('\u{000C}'),
+        'n' => Some('\n'),
+        'r' => Some('\r'),
+        't' => Some('\t'),
+        '/' => Some('/'),
+        '\\' => Some('\\'),
+        c if c == quote => Some(quote),
+        'u' => {
+            let code = read_hex_u16(chars)?;
+            if (0xD800..=0xDBFF).contains(&code) {
+                if chars.next()? != '\\' || chars.next()? != 'u' {
+                    return None;
+                }
+                let low = read_hex_u16(chars)?;
+                if !(0xDC00..=0xDFFF).contains(&low) {
+                    return None;
+                }
+                let scalar =
+                    0x10000 + ((u32::from(code) - 0xD800) << 10) + (u32::from(low) - 0xDC00);
+                char::from_u32(scalar)
+            } else if (0xDC00..=0xDFFF).contains(&code) {
+                None
+            } else {
+                char::from_u32(u32::from(code))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn skip_jsonpath_ws(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    while matches!(chars.peek(), Some(' ' | '\t' | '\n' | '\r')) {
+        chars.next();
+    }
+}
+
+fn parse_json_path(path: &str) -> Option<Vec<JsonPathSegment>> {
+    let mut chars = path.chars().peekable();
+    if chars.next()? != '$' {
+        return None;
+    }
+    let mut segments = Vec::new();
+    while let Some(&ch) = chars.peek() {
+        match ch {
+            '.' => {
+                chars.next();
+                let mut key = String::new();
+                while let Some(&c) = chars.peek() {
+                    if c == '.' || c == '[' {
+                        break;
+                    }
+                    key.push(c);
+                    chars.next();
+                }
+                if key.is_empty() {
+                    return None;
+                }
+                segments.push(JsonPathSegment::Key(key));
+            }
+            '[' => {
+                chars.next();
+                skip_jsonpath_ws(&mut chars);
+                match chars.peek().copied()? {
+                    quote @ ('\'' | '"') => {
+                        chars.next();
+                        let mut key = String::new();
+                        let mut closed = false;
+                        while let Some(c) = chars.next() {
+                            if c == '\\' {
+                                key.push(decode_jsonpath_escape(quote, &mut chars)?);
+                            } else if c == quote {
+                                closed = true;
+                                break;
+                            } else {
+                                key.push(c);
+                            }
+                        }
+                        if !closed {
+                            return None;
+                        }
+                        skip_jsonpath_ws(&mut chars);
+                        if chars.next() != Some(']') {
+                            return None;
+                        }
+                        segments.push(JsonPathSegment::Key(key));
+                    }
+                    _ => {
+                        let mut digits = String::new();
+                        while let Some(&c) = chars.peek() {
+                            if c == ']' || matches!(c, ' ' | '\t' | '\n' | '\r') {
+                                break;
+                            }
+                            if !c.is_ascii_digit() {
+                                return None;
+                            }
+                            digits.push(c);
+                            chars.next();
+                        }
+                        skip_jsonpath_ws(&mut chars);
+                        if digits.is_empty() || chars.next() != Some(']') {
+                            return None;
+                        }
+                        let index = digits.parse::<usize>().ok()?;
+                        if index > MAX_PARTIAL_ARG_ARRAY_INDEX {
+                            return None;
+                        }
+                        segments.push(JsonPathSegment::Index(index));
+                    }
+                }
+            }
+            _ => return None,
+        }
+    }
+    (!segments.is_empty()).then_some(segments)
+}
+
+fn apply_partial_args(args: &mut Option<serde_json::Value>, partials: &[serde_json::Value]) {
+    for partial in partials {
+        let Some(path) = partial
+            .get("jsonPath")
+            .and_then(serde_json::Value::as_str)
+            .and_then(parse_json_path)
+        else {
+            continue;
+        };
+
+        let root = args.get_or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        let mut current = root;
+        for segment in path {
+            match segment {
+                JsonPathSegment::Key(key) => {
+                    if !current.is_object() {
+                        *current = serde_json::Value::Object(serde_json::Map::new());
+                    }
+                    let Some(map) = current.as_object_mut() else {
+                        return;
+                    };
+                    current = map.entry(key).or_insert(serde_json::Value::Null);
+                }
+                JsonPathSegment::Index(idx) => {
+                    if !current.is_array() {
+                        *current = serde_json::Value::Array(Vec::new());
+                    }
+                    let Some(array) = current.as_array_mut() else {
+                        return;
+                    };
+                    if array.len() <= idx {
+                        array.resize(idx + 1, serde_json::Value::Null);
+                    }
+                    current = &mut array[idx];
+                }
+            }
+        }
+
+        if let Some(chunk) = partial
+            .get("stringValue")
+            .and_then(serde_json::Value::as_str)
+        {
+            if let Some(existing) = current.as_str() {
+                let mut combined = String::with_capacity(existing.len() + chunk.len());
+                combined.push_str(existing);
+                combined.push_str(chunk);
+                *current = serde_json::Value::String(combined);
+            } else {
+                *current = serde_json::Value::String(chunk.to_string());
+            }
+        } else if let Some(number) = partial.get("numberValue").filter(|value| value.is_number()) {
+            *current = number.clone();
+        } else if let Some(flag) = partial
+            .get("boolValue")
+            .and_then(serde_json::Value::as_bool)
+        {
+            *current = serde_json::Value::Bool(flag);
+        } else if partial.get("nullValue").is_some() {
+            *current = serde_json::Value::Null;
+        }
     }
 }
 
@@ -1285,5 +1672,373 @@ mod tests {
     fn a_foreign_body_is_not_a_gemini_response() {
         assert!(GeminiParser::parse_response(&serde_json::json!({"id": "chatcmpl-1"})).is_none());
         assert!(GeminiParser::parse_response(&serde_json::json!([{"id": "1"}])).is_none());
+    }
+
+    #[test]
+    fn distinct_id_bearing_calls_at_same_part_position_across_chunks_are_all_kept() {
+        let chunks = serde_json::json!([
+            {"candidates": [{"content": {"role": "model", "parts": [
+                {"functionCall": {"id": "call-1", "name": "read_file", "args": {"path": "a.rs"}}}
+            ]}, "index": 0}]},
+            {"candidates": [{"content": {"role": "model", "parts": [
+                {"functionCall": {"id": "call-2", "name": "read_file", "args": {"path": "b.rs"}}}
+            ]}, "index": 0}]},
+            {"candidates": [{"content": {"role": "model", "parts": [
+                {"functionCall": {"id": "call-3", "name": "read_file", "args": {"path": "a.rs"}}}
+            ]}, "finishReason": "STOP", "index": 0}]}
+        ]);
+
+        let response = GeminiParser::parse_response(&chunks).expect("stream aggregates");
+        let calls: Vec<&GeminiFunctionCall> = response.candidates[0]
+            .content
+            .as_ref()
+            .expect("merged content")
+            .parts
+            .iter()
+            .filter_map(|part| part.function_call.as_ref())
+            .collect();
+
+        assert_eq!(
+            calls.len(),
+            3,
+            "incremental multi-tool chunks at parts[0] must not overwrite earlier calls: {calls:?}"
+        );
+        assert_eq!(
+            calls
+                .iter()
+                .map(|c| (c.id.as_deref(), c.name.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                (Some("call-1"), "read_file"),
+                (Some("call-2"), "read_file"),
+                (Some("call-3"), "read_file"),
+            ]
+        );
+        assert_eq!(calls[1].args, Some(serde_json::json!({"path": "b.rs"})));
+    }
+
+    #[test]
+    fn distinct_idless_calls_at_same_part_position_across_chunks_are_kept() {
+        let chunks = serde_json::json!([
+            {"candidates": [{"content": {"role": "model", "parts": [
+                {"functionCall": {"name": "read_file", "args": {"path": "a.rs"}}}
+            ]}, "index": 0}]},
+            {"candidates": [{"content": {"role": "model", "parts": [
+                {"functionCall": {"name": "read_file", "args": {"path": "b.rs"}}}
+            ]}, "index": 0}]},
+            {"candidates": [{"content": {"role": "model", "parts": [
+                {"functionCall": {"name": "grep", "args": {"q": "foo"}}}
+            ]}, "index": 0}]},
+            {"candidates": [{"content": {"role": "model", "parts": [
+                {"functionCall": {"name": "grep", "args": {"q": "foo"}}}
+            ]}, "finishReason": "STOP", "index": 0}]}
+        ]);
+
+        let response = GeminiParser::parse_response(&chunks).expect("stream aggregates");
+        let calls: Vec<&GeminiFunctionCall> = response.candidates[0]
+            .content
+            .as_ref()
+            .expect("merged content")
+            .parts
+            .iter()
+            .filter_map(|part| part.function_call.as_ref())
+            .collect();
+
+        assert_eq!(
+            calls.len(),
+            3,
+            "distinct id-less calls must be preserved while a trailing repeat folds: {calls:?}"
+        );
+        assert_eq!(calls[0].name, "read_file");
+        assert_eq!(calls[0].args, Some(serde_json::json!({"path": "a.rs"})));
+        assert_eq!(calls[1].name, "read_file");
+        assert_eq!(calls[1].args, Some(serde_json::json!({"path": "b.rs"})));
+        assert_eq!(calls[2].name, "grep");
+        assert_eq!(calls[2].args, Some(serde_json::json!({"q": "foo"})));
+    }
+
+    #[test]
+    fn repeated_id_bearing_call_folds_even_when_part_position_shifts() {
+        let chunks = serde_json::json!([
+            {"candidates": [{"content": {"role": "model", "parts": [
+                {"text": "checking"},
+                {"functionCall": {"id": "call-1", "name": "lookup", "args": {"q": "x"}}}
+            ]}, "index": 0}]},
+            {"candidates": [{"content": {"role": "model", "parts": [
+                {"functionCall": {"id": "call-1", "name": "lookup", "args": {"q": "x"}}},
+                {"functionCall": {"id": "call-2", "name": "lookup", "args": {"q": "y"}}}
+            ]}, "finishReason": "STOP", "index": 0}]}
+        ]);
+
+        let response = GeminiParser::parse_response(&chunks).expect("stream aggregates");
+        let calls: Vec<&GeminiFunctionCall> = response.candidates[0]
+            .content
+            .as_ref()
+            .expect("merged content")
+            .parts
+            .iter()
+            .filter_map(|part| part.function_call.as_ref())
+            .collect();
+
+        assert_eq!(
+            calls.len(),
+            2,
+            "shifted repeat of call-1 must fold once: {calls:?}"
+        );
+        assert_eq!(calls[0].id.as_deref(), Some("call-1"));
+        assert_eq!(calls[1].id.as_deref(), Some("call-2"));
+    }
+
+    #[test]
+    fn empty_call_ids_and_separate_candidates_do_not_collide() {
+        let chunks = serde_json::json!([
+            {"candidates": [
+                {"content": {"role": "model", "parts": [
+                    {"functionCall": {"id": "", "name": "read_file", "args": {"path": "a.rs"}}}
+                ]}, "index": 0},
+                {"content": {"role": "model", "parts": [
+                    {"functionCall": {"id": "shared-id", "name": "read_file", "args": {"path": "c.rs"}}}
+                ]}, "index": 1}
+            ]},
+            {"candidates": [
+                {"content": {"role": "model", "parts": [
+                    {"functionCall": {"id": "", "name": "read_file", "args": {"path": "b.rs"}}},
+                    {"functionCall": {"id": "shared-id", "name": "read_file", "args": {"path": "d.rs"}}}
+                ]}, "finishReason": "STOP", "index": 0},
+                {"content": {"role": "model", "parts": [
+                    {"functionCall": {"id": "shared-id", "name": "read_file", "args": {"path": "c.rs"}}}
+                ]}, "finishReason": "STOP", "index": 1}
+            ]}
+        ]);
+
+        let response = GeminiParser::parse_response(&chunks).expect("stream aggregates");
+        let c0_calls: Vec<&GeminiFunctionCall> = response.candidates[0]
+            .content
+            .as_ref()
+            .expect("candidate 0 content")
+            .parts
+            .iter()
+            .filter_map(|part| part.function_call.as_ref())
+            .collect();
+        let c1_calls: Vec<&GeminiFunctionCall> = response.candidates[1]
+            .content
+            .as_ref()
+            .expect("candidate 1 content")
+            .parts
+            .iter()
+            .filter_map(|part| part.function_call.as_ref())
+            .collect();
+
+        assert_eq!(
+            c0_calls.len(),
+            3,
+            "empty ids and distinct candidate ids stay separate: {c0_calls:?}"
+        );
+        assert_eq!(
+            c0_calls[0].id, None,
+            "empty wire call id must normalize to None"
+        );
+        assert_eq!(c0_calls[0].args, Some(serde_json::json!({"path": "a.rs"})));
+        assert_eq!(
+            c0_calls[1].id, None,
+            "empty wire call id must normalize to None"
+        );
+        assert_eq!(c0_calls[1].args, Some(serde_json::json!({"path": "b.rs"})));
+        assert_eq!(c0_calls[2].id.as_deref(), Some("shared-id"));
+        assert_eq!(c0_calls[2].args, Some(serde_json::json!({"path": "d.rs"})));
+
+        assert_eq!(
+            c1_calls.len(),
+            1,
+            "candidate 1's repeated call folds independently: {c1_calls:?}"
+        );
+        assert_eq!(c1_calls[0].args, Some(serde_json::json!({"path": "c.rs"})));
+    }
+
+    #[test]
+    fn streamed_partial_args_assemble_across_chunks_and_multiple_calls() {
+        let chunks = serde_json::json!([
+            {"candidates": [{"content": {"role": "model", "parts": [
+                {"functionCall": {
+                    "id": "call-stream-1",
+                    "name": "write_file",
+                    "partialArgs": [
+                        {"jsonPath": "$.path", "stringValue": "src/main.rs"}
+                    ],
+                    "willContinue": true
+                }}
+            ]}, "index": 0}]},
+            {"candidates": [{"content": {"role": "model", "parts": [
+                {"functionCall": {
+                    "partialArgs": [
+                        {"jsonPath": "$.content", "stringValue": "fn main() {", "willContinue": true}
+                    ],
+                    "willContinue": true
+                }}
+            ]}, "index": 0}]},
+            {"candidates": [{"content": {"role": "model", "parts": [
+                {"functionCall": {
+                    "partialArgs": [
+                        {"jsonPath": "$.content", "stringValue": "}"},
+                        {"jsonPath": "$.meta['line.count']", "numberValue": 1},
+                        {"jsonPath": "$.flags[0].overwrite", "boolValue": true},
+                        {"jsonPath": "$.note", "nullValue": "NULL_VALUE"},
+                        {"jsonPath": "$.huge[9999999]", "numberValue": 1}
+                    ],
+                    "willContinue": true
+                }}
+            ]}, "index": 0}]},
+            {"candidates": [{"content": {"role": "model", "parts": [
+                {"functionCall": {}}
+            ]}, "index": 0}]},
+            {"candidates": [{"content": {"role": "model", "parts": [
+                {"functionCall": {
+                    "name": "ping",
+                    "willContinue": true
+                }}
+            ]}, "index": 0}]},
+            {"candidates": [{"content": {"role": "model", "parts": [
+                {"functionCall": {}}
+            ]}, "index": 0}]},
+            {"candidates": [{"content": {"role": "model", "parts": [
+                {"functionCall": {
+                    "name": "ping",
+                    "willContinue": true
+                }}
+            ]}, "index": 0}]},
+            {"candidates": [{"content": {"role": "model", "parts": [
+                {"functionCall": {}}
+            ]}, "finishReason": "STOP", "index": 0}]}
+        ]);
+
+        let response = GeminiParser::parse_response(&chunks).expect("stream aggregates");
+        let calls: Vec<&GeminiFunctionCall> = response.candidates[0]
+            .content
+            .as_ref()
+            .expect("merged content")
+            .parts
+            .iter()
+            .filter_map(|part| part.function_call.as_ref())
+            .collect();
+
+        assert_eq!(
+            calls.len(),
+            3,
+            "nameless continuation/closing chunks must fold into their calls while distinct streamed calls stay separate: {calls:?}"
+        );
+        assert_eq!(calls[0].id.as_deref(), Some("call-stream-1"));
+        assert_eq!(calls[0].name, "write_file");
+        assert_eq!(
+            calls[0].args,
+            Some(serde_json::json!({
+                "path": "src/main.rs",
+                "content": "fn main() {}",
+                "meta": {"line.count": 1},
+                "flags": [{"overwrite": true}],
+                "note": null
+            }))
+        );
+        assert_eq!(calls[1].name, "ping");
+        assert_eq!(calls[1].args, None);
+        assert_eq!(calls[2].name, "ping");
+        assert_eq!(calls[2].args, None);
+    }
+
+    #[test]
+    fn non_streaming_empty_call_id_normalizes_to_none() {
+        let body = serde_json::json!({
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        {"functionCall": {"id": "", "name": "lookup", "args": {"q": "x"}}}
+                    ]
+                },
+                "finishReason": "STOP"
+            }]
+        });
+
+        let response = GeminiParser::parse_response(&body).expect("non-streaming parses");
+        let call = response.candidates[0].content.as_ref().unwrap().parts[0]
+            .function_call
+            .as_ref()
+            .unwrap();
+        assert_eq!(call.id, None);
+        assert_eq!(call.name, "lookup");
+    }
+
+    #[test]
+    fn same_id_continuation_repeating_name_preserves_prior_partial_args() {
+        let chunks = serde_json::json!([
+            {"candidates": [{"content": {"role": "model", "parts": [
+                {"functionCall": {
+                    "id": "c1",
+                    "name": "write_file",
+                    "partialArgs": [{"jsonPath": "$.path", "stringValue": "a.rs"}],
+                    "willContinue": true
+                }}
+            ]}, "index": 0}]},
+            {"candidates": [{"content": {"role": "model", "parts": [
+                {"functionCall": {
+                    "id": "c1",
+                    "name": "write_file",
+                    "partialArgs": [{"jsonPath": "$.content", "stringValue": "fn main() {}"}],
+                    "willContinue": false
+                }}
+            ]}, "finishReason": "STOP", "index": 0}]}
+        ]);
+
+        let response = GeminiParser::parse_response(&chunks).expect("stream aggregates");
+        let calls: Vec<&GeminiFunctionCall> = response.candidates[0]
+            .content
+            .as_ref()
+            .expect("merged content")
+            .parts
+            .iter()
+            .filter_map(|part| part.function_call.as_ref())
+            .collect();
+
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].id.as_deref(), Some("c1"));
+        assert_eq!(calls[0].name, "write_file");
+        assert_eq!(
+            calls[0].args,
+            Some(serde_json::json!({"path": "a.rs", "content": "fn main() {}"}))
+        );
+    }
+
+    #[test]
+    fn quoted_jsonpath_escapes_follow_rfc9535() {
+        let chunks = serde_json::json!([
+            {"candidates": [{"content": {"role": "model", "parts": [
+                {"functionCall": {
+                    "id": "esc-1",
+                    "name": "set_config",
+                    "partialArgs": [
+                        {"jsonPath": "$['a\\u002eb']", "stringValue": "dot"},
+                        {"jsonPath": "$[ 'file.name' ]", "stringValue": "a.rs"},
+                        {"jsonPath": "$[\"line\\n\\t\\\"q\\\"\\\\\"]", "stringValue": "escaped"},
+                        {"jsonPath": "$['icon\\uD83D\\uDE00']", "stringValue": "smile"},
+                        {"jsonPath": "$['bad\\uD800']", "stringValue": "ignored"}
+                    ],
+                    "willContinue": false
+                }}
+            ]}, "finishReason": "STOP", "index": 0}]}
+        ]);
+
+        let response = GeminiParser::parse_response(&chunks).expect("stream aggregates");
+        let call = response.candidates[0].content.as_ref().unwrap().parts[0]
+            .function_call
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            call.args,
+            Some(serde_json::json!({
+                "a.b": "dot",
+                "file.name": "a.rs",
+                "line\n\t\"q\"\\": "escaped",
+                "icon😀": "smile"
+            }))
+        );
     }
 }

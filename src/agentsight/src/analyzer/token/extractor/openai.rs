@@ -958,6 +958,7 @@ pub(crate) fn merge_response_tool_calls(chunks: &[Value]) -> Vec<String> {
     // applies inside one chunk; without it a stream described its call once per
     // chunk and the counters read the repeated arguments as separate calls.
     let mut native: BTreeMap<u64, String> = BTreeMap::new();
+    let mut gemini_calls = crate::analyzer::message::gemini::GeminiFunctionCallCollector::default();
     for chunk in chunks {
         responses.observe(chunk);
         if let Some(choices) = chunk.get("choices").and_then(Value::as_array) {
@@ -1057,11 +1058,12 @@ pub(crate) fn merge_response_tool_calls(chunks: &[Value]) -> Vec<String> {
             collect_native_call_slots(chunk, &mut native);
             continue;
         }
-        // Gemini's stream chunks repeat a candidate's parts, calls included,
-        // the same way; its calls are whole objects per chunk rather than
-        // deltas, so they fold by the same last-value-per-slot rule.
+        // Gemini's stream chunks can carry incremental calls at `parts[0]`,
+        // repeated snapshots, or `streamFunctionCallArguments` `partialArgs`
+        // fragments — reuse the shared assembler so token extraction agrees
+        // with message parsing and drained GenAI enrichment.
         if chunk.get("candidates").is_some_and(Value::is_array) {
-            collect_gemini_call_slots(chunk, &mut native);
+            collect_gemini_calls(chunk, &mut gemini_calls);
             continue;
         }
         // Retain the legacy fragment contract for other compatible providers;
@@ -1087,6 +1089,16 @@ pub(crate) fn merge_response_tool_calls(chunks: &[Value]) -> Vec<String> {
         )
         .chain(compatible)
         .chain(native.into_values().filter(|call| !call.is_empty()))
+        .chain(
+            gemini_calls
+                .into_calls()
+                .into_iter()
+                .filter(|call| !call.name.is_empty())
+                .map(|call| {
+                    let arguments = call.args.map(|args| args.to_string()).unwrap_or_default();
+                    format!("{}: {arguments}", call.name)
+                }),
+        )
         .collect()
 }
 
@@ -1145,12 +1157,11 @@ fn collect_native_call_slots(chunk: &Value, slots: &mut std::collections::BTreeM
     }
 }
 
-/// Record the `functionCall` parts of one Gemini stream chunk into `slots`.
-///
-/// Gemini streams by repeating a candidate's parts as whole objects, so a
-/// call arrives again in every chunk. The candidate position and the part
-/// position identify the call; the last value per slot folds the repeats.
-fn collect_gemini_call_slots(chunk: &Value, slots: &mut std::collections::BTreeMap<u64, String>) {
+/// Feed the `functionCall` parts of one Gemini stream chunk into `collector`.
+fn collect_gemini_calls(
+    chunk: &Value,
+    collector: &mut crate::analyzer::message::gemini::GeminiFunctionCallCollector,
+) {
     for (candidate_pos, candidate) in chunk
         .get("candidates")
         .and_then(Value::as_array)
@@ -1159,6 +1170,11 @@ fn collect_gemini_call_slots(chunk: &Value, slots: &mut std::collections::BTreeM
         .iter()
         .enumerate()
     {
+        let candidate_index = candidate
+            .get("index")
+            .and_then(Value::as_u64)
+            .and_then(|index| usize::try_from(index).ok())
+            .unwrap_or(candidate_pos);
         for (part_pos, part) in candidate
             .get("content")
             .and_then(|content| content.get("parts"))
@@ -1168,19 +1184,9 @@ fn collect_gemini_call_slots(chunk: &Value, slots: &mut std::collections::BTreeM
             .iter()
             .enumerate()
         {
-            let Some(call) = part.get("functionCall") else {
-                continue;
-            };
-            let name = call.get("name").and_then(Value::as_str).unwrap_or("");
-            if name.is_empty() {
-                continue;
+            if let Some(call) = part.get("functionCall") {
+                collector.push(candidate_index, part_pos, call);
             }
-            let arguments = call
-                .get("args")
-                .map(|args| args.to_string())
-                .unwrap_or_default();
-            let slot = (candidate_pos as u64) << 32 | part_pos as u64;
-            slots.insert(slot, format!("{name}: {arguments}"));
         }
     }
 }
@@ -2974,5 +2980,42 @@ mod tests {
             assert!(reasoning.is_empty());
             assert!(tool_calls.is_empty());
         }
+    }
+
+    #[test]
+    fn test_merge_response_tool_calls_preserves_distinct_gemini_calls_and_partial_args() {
+        let chunks = vec![
+            serde_json::json!({
+                "candidates": [
+                    {"index": 0, "content": {"parts": []}},
+                    {"index": 1, "content": {"parts": [
+                        {"functionCall": {
+                            "id": "c1",
+                            "name": "write_file",
+                            "partialArgs": [{"jsonPath": "$.path", "stringValue": "a.rs"}],
+                            "willContinue": true
+                        }}
+                    ]}}
+                ]
+            }),
+            serde_json::json!({
+                "candidates": [{"index": 1, "content": {"parts": [
+                    {"functionCall": {}}
+                ]}}]
+            }),
+            serde_json::json!({
+                "candidates": [{"index": 1, "content": {"parts": [
+                    {"functionCall": {"id": "c2", "name": "read_file", "args": {"path": "b.rs"}}}
+                ]}}]
+            }),
+        ];
+        let merged = merge_response_tool_calls(&chunks);
+        assert_eq!(
+            merged,
+            vec![
+                r#"write_file: {"path":"a.rs"}"#.to_string(),
+                r#"read_file: {"path":"b.rs"}"#.to_string(),
+            ]
+        );
     }
 }
