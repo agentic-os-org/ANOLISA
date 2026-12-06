@@ -701,6 +701,36 @@ mod tests {
         assert_eq!(metadata.version, "1.1.0");
         assert_eq!(metadata.installed_at, installed_at);
         assert!(!installer.store.rollback(&update.operation_id).exists());
+
+        // Modifying a bundled payload file without changing the manifest must
+        // still require fresh consent because the extension declares hooks.
+        fs::write(repository.join("payload.sh"), "#!/bin/sh\necho modified\n").unwrap();
+        let add = std::process::Command::new("git")
+            .args(["add", "payload.sh"])
+            .current_dir(&repository)
+            .status()
+            .unwrap();
+        assert!(add.success());
+        let commit = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "modify payload without manifest change",
+            ])
+            .current_dir(&repository)
+            .status()
+            .unwrap();
+        assert!(commit.success());
+        let payload_update = installer.preflight_update("example.git").unwrap();
+        assert!(payload_update.changed);
+        assert!(
+            payload_update.consent_required,
+            "executable extension content change must require fresh consent"
+        );
         assert!(state::load(Some(&state_dir))
             .unwrap()
             .state
