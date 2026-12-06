@@ -48,6 +48,8 @@ _SHELL_ENVELOPE_KEYS = frozenset(
         "stderr",
         "exitCode",
         "exit_code",
+        "returncode",
+        "return_code",
         "interrupted",
         "duration_ms",
         "durationMs",
@@ -56,6 +58,10 @@ _SHELL_ENVELOPE_KEYS = frozenset(
         "isError",
     }
 )
+# All host spellings of a shell exit code. `exit_code`/`exitCode` are the
+# documented aliases; `returncode`/`return_code` arrive from QwenWork hosts
+# that surface the process return code instead.
+_EXIT_CODE_KEYS = ("exitCode", "exit_code", "returncode", "return_code")
 _MULTIMODAL_BLOCK_TYPES = frozenset(
     {"image", "audio", "resource", "resource_link", "embedded_resource"}
 )
@@ -298,6 +304,12 @@ def _valid_exit_code(value: object) -> int | None:
     )
 
 
+def _sibling_is_text(envelope: dict, primary: str) -> bool:
+    """Return True when the non-primary shell stream is plain text or absent."""
+    sibling = envelope.get("stderr" if primary == "stdout" else "stdout")
+    return sibling is None or isinstance(sibling, str)
+
+
 def _replaceable_shell_slot(envelope: dict, status: str) -> tuple[str, str] | None:
     """Return the replaceable shell text slot when replacement keeps execution facts."""
     if status not in ("success", "error") or not envelope.keys() <= _SHELL_ENVELOPE_KEYS:
@@ -310,14 +322,26 @@ def _replaceable_shell_slot(envelope: dict, status: str) -> tuple[str, str] | No
         return None
     if envelope.get("error") is not None or envelope.get("isError", False) is not False:
         return None
-    for key in ("exitCode", "exit_code"):
-        raw_code = envelope.get(key)
-        if raw_code is not None and _valid_exit_code(raw_code) is None:
+    # Every exit-code alias must hold a plain integer when present, and all
+    # present aliases must agree: conflicting values mean the envelope does
+    # not describe one execution, so no slot is replaceable.
+    codes = [
+        envelope[key]
+        for key in _EXIT_CODE_KEYS
+        if envelope.get(key) is not None
+    ]
+    for raw_code in codes:
+        if _valid_exit_code(raw_code) is None:
             return None
+    if len(set(codes)) > 1:
+        return None
     stdout = envelope.get("stdout")
     if isinstance(stdout, str) and stdout.startswith("diff --git "):
-        return ("stdout", stdout)
-    return select_text_field(envelope, ("stdout", "stderr"), 200)
+        return ("stdout", stdout) if _sibling_is_text(envelope, "stdout") else None
+    slot = select_text_field(envelope, ("stdout", "stderr"), 200)
+    if slot is None or not _sibling_is_text(envelope, slot[0]):
+        return None
+    return slot
 
 
 def _is_multimodal_block(item: object) -> bool:
@@ -402,15 +426,30 @@ def response(data: dict) -> ToolResult:
     if isinstance(value, str) and is_skill_file(value):
         skip()
     envelope = value
+    # Resolve the exit code before classifying the status. The host payload
+    # (`data`) is authoritative: when it carries an exit code it governs,
+    # even over a JSON-like string stdout that decodes to a process dict.
+    # Only when `data` has no exit code do we fall back to the decoded
+    # process. A data-sourced code also overrides the decoded process's
+    # exit-code keys, so a business code inside stdout cannot reclassify
+    # the host's own verdict.
+    process = process_result(value) if tool in SHELL_TOOLS else None
+    exit_code = None
+    if tool in SHELL_TOOLS:
+        exit_code = extract_exit_code(None, data)
+        if exit_code is None:
+            exit_code = extract_exit_code(process)
+        elif isinstance(process, dict):
+            process = {**process, "exit_code": exit_code, "exitCode": exit_code}
     status = result_status(
         data.get("status", ""),
         data.get("is_error") is True
-        or (isinstance(raw, dict) and raw.get("isError") is True),
-        process_result(value) if tool in SHELL_TOOLS else None,
+        or (isinstance(raw, dict) and raw.get("isError") is True)
+        or (exit_code not in (None, 0)),
+        process,
     )
     field = None
     can_replace = True
-    exit_code = None
     if tool in SHELL_TOOLS:
         if isinstance(envelope, dict):
             # QwenWork's updatedToolOutput replaces the native text slot directly
@@ -418,9 +457,8 @@ def response(data: dict) -> ToolResult:
             # stream and compose any sibling stream / non-zero exit code below.
             field = _replaceable_shell_slot(envelope, status)
             can_replace = field is not None
-            exit_code = extract_exit_code(envelope, data)
         elif isinstance(envelope, str):
-            exit_code = extract_exit_code(None, data)
+            pass
         else:
             can_replace = False
     elif _contains_multimodal_blocks(value):
