@@ -97,6 +97,8 @@ fn build_network_seccomp_rules(
     let mut rules: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();
 
     deny_syscall(&mut rules, libc::SYS_ptrace);
+    deny_syscall(&mut rules, libc::SYS_process_vm_readv);
+    deny_syscall(&mut rules, libc::SYS_process_vm_writev);
     deny_syscall(&mut rules, libc::SYS_io_uring_setup);
     deny_syscall(&mut rules, libc::SYS_io_uring_enter);
     deny_syscall(&mut rules, libc::SYS_io_uring_register);
@@ -599,6 +601,19 @@ mod tests {
                 );
             });
             worker.join().expect("x32 worker thread panicked");
+        }
+    }
+
+    #[test]
+    fn network_seccomp_rules_deny_ptrace_and_process_vm_io() {
+        for mode in [
+            NetworkSeccompMode::Restricted,
+            NetworkSeccompMode::ProxyRouted,
+        ] {
+            let rules = super::build_network_seccomp_rules(mode).expect("rules should build");
+            assert_eq!(rules.get(&libc::SYS_ptrace), Some(&vec![]));
+            assert_eq!(rules.get(&libc::SYS_process_vm_readv), Some(&vec![]));
+            assert_eq!(rules.get(&libc::SYS_process_vm_writev), Some(&vec![]));
         }
     }
 }
