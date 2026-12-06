@@ -23,6 +23,15 @@
 //! never be handed to a shell: requirement 2 of the contract has the host
 //! approve and execute the trusted string its own hook returned, and use the
 //! derived effective commands only to decide what that string does.
+//!
+//! A real return is usually composite — the producer anchors only the offsets
+//! where RTK inserted an `rtk` token and copies every other byte through
+//! verbatim — so the result also labels each segment as producer-transformed or
+//! caller-provided, and refuses to label anything at all when one segment is
+//! unknown. Those labels are the bounded conformance evidence for the
+//! composite-return clause, and `contract_v1_shape_cannot_distinguish_produced_from_typed`
+//! pins their limit: a string a caller typed can be byte-identical to a produced
+//! one, so no parse can establish provenance.
 
 use super::{Attribution, anchor_rtk_prefix_with_outcomes, pre_tool_with_rewriter};
 use std::path::Path;
@@ -47,15 +56,57 @@ enum Decision {
     /// not a tokenless wrapper, and the host classifies it exactly as received.
     NotWrapped,
     /// Every segment that mentions a contract key matched v1 exactly, values
-    /// included. Holds one entry per segment in textual order: the effective
-    /// command of a matched segment, or the untouched text of a segment carrying
-    /// no wrapper. The list is classification data — it is not a reassemblable
-    /// command line, and it is not something a host may execute.
-    Unwrapped(Vec<String>),
+    /// included. Classification data only — not a reassemblable command line,
+    /// and not something a host may execute.
+    Unwrapped(Unwrap),
     /// A segment mentions a contract key without matching v1 exactly, or a
     /// wrapper shape appears in text only the host parser can resolve. Fail
-    /// closed: classify the whole command as received.
+    /// closed: classify the whole command as received, and publish no per-part
+    /// labels — letting the recognised half of a mixed command vouch for the
+    /// rest is the bypass the contract forbids.
     Opaque,
+}
+
+/// The per-segment result of a successful unwrap.
+#[derive(Debug, PartialEq, Eq)]
+struct Unwrap {
+    /// One entry per segment in textual order: the effective command of a
+    /// transformed segment, or the untouched text of a caller-provided one.
+    effective: Vec<String>,
+    /// Provenance class of each entry, parallel to `effective`.
+    parts: Vec<Part>,
+}
+
+/// Which side of a composite return a segment came from, as far as the *text*
+/// can say. This classifies shape; it does not prove origin. Only the host's own
+/// record of the hook response establishes provenance, which is why the
+/// contract keeps approval and execution on the trusted returned command.
+#[derive(Debug, PartialEq, Eq)]
+enum Part {
+    /// The segment matched contract v1: the producer generated this
+    /// transformation.
+    Transformed,
+    /// The segment carries no contract key: the producer passed it through, so
+    /// it is caller-provided text and keeps the host's normal policy.
+    CallerProvided,
+}
+
+impl Decision {
+    /// The effective commands, when the command unwrapped.
+    fn effective(&self) -> Option<&[String]> {
+        match self {
+            Self::Unwrapped(unwrapped) => Some(&unwrapped.effective),
+            Self::NotWrapped | Self::Opaque => None,
+        }
+    }
+
+    /// The per-segment provenance classes, when the command unwrapped.
+    fn parts(&self) -> Option<&[Part]> {
+        match self {
+            Self::Unwrapped(unwrapped) => Some(&unwrapped.parts),
+            Self::NotWrapped | Self::Opaque => None,
+        }
+    }
 }
 
 /// One segment of the command line, plus whether it mentions a contract key
@@ -71,22 +122,26 @@ fn unwrap_v1(command: &str) -> Decision {
         return Decision::Opaque;
     };
     let mut effective = Vec::new();
-    let mut wrapped = false;
+    let mut parts = Vec::new();
     for segment in segments {
         if !segment.mentions_key {
+            // No contract key here, so the producer copied this text through:
+            // it is caller-provided and stays under the host's normal policy.
             effective.push(segment.text);
+            parts.push(Part::CallerProvided);
             continue;
         }
         // A contract key without an exact v1 match is never a payload source:
-        // guessing here is exactly the bypass the contract forbids.
+        // guessing here is exactly the bypass the contract forbids. One unknown
+        // part also cancels every other part's label.
         let Some(command) = effective_command(&segment.text) else {
             return Decision::Opaque;
         };
-        wrapped = true;
         effective.push(command);
+        parts.push(Part::Transformed);
     }
-    if wrapped {
-        Decision::Unwrapped(effective)
+    if parts.contains(&Part::Transformed) {
+        Decision::Unwrapped(Unwrap { effective, parts })
     } else {
         Decision::NotWrapped
     }
@@ -448,9 +503,10 @@ fn contract_v1_positive_vectors_unwrap_to_the_documented_command() {
         ),
     ];
     for (command, expected) in vectors {
+        let expected: Vec<String> = expected.into_iter().map(str::to_owned).collect();
         assert_eq!(
-            unwrap_v1(&command),
-            Decision::Unwrapped(expected.into_iter().map(str::to_owned).collect()),
+            unwrap_v1(&command).effective(),
+            Some(expected.as_slice()),
             "positive vector: {command}"
         );
     }
@@ -602,9 +658,10 @@ fn contract_v1_consumer_unwraps_what_the_producer_anchors() {
             data_dir,
             |count, render| Some(render(&format!("run {count}"))),
         );
+        let expected: Vec<String> = expected.into_iter().map(str::to_owned).collect();
         assert_eq!(
-            unwrap_v1(&anchored),
-            Decision::Unwrapped(expected.into_iter().map(str::to_owned).collect()),
+            unwrap_v1(&anchored).effective(),
+            Some(expected.as_slice()),
             "producer form for {original}: {anchored}"
         );
     }
@@ -636,8 +693,8 @@ fn contract_v1_consumer_accepts_the_producers_quoting_of_hard_values() {
         "expected the producer's escaped quote: {anchored}"
     );
     assert_eq!(
-        unwrap_v1(&anchored),
-        Decision::Unwrapped(vec!["git status".to_owned()]),
+        unwrap_v1(&anchored).effective(),
+        Some(&["git status".to_owned()][..]),
         "producer form: {anchored}"
     );
 }
@@ -670,8 +727,148 @@ fn contract_v1_consumer_unwraps_the_pre_tool_response() {
         "expected one receipt pair per rewritten segment: {command}"
     );
     assert_eq!(
-        unwrap_v1(command),
-        Decision::Unwrapped(vec!["git status".to_owned(), "ps aux".to_owned()]),
+        unwrap_v1(command).effective(),
+        Some(&["git status".to_owned(), "ps aux".to_owned()][..]),
         "PreTool response: {command}"
+    );
+}
+
+/// A real PreTool return is usually composite: the producer splices the wrapper
+/// in at the offsets where RTK inserted an `rtk` token and copies every other
+/// byte of the rewritten command through verbatim (`entry.rs:1255–1294`). The
+/// consumer has to say which part is which, and the caller-provided part keeps
+/// the host's normal policy — the wrapper next to it vouches for nothing.
+#[test]
+fn contract_v1_labels_each_part_of_a_composite_return() {
+    let launcher = Path::new("/usr/bin/tokenless");
+    let data_dir = Path::new("/var/lib/tokenless");
+    let attribution = Attribution::new("cosh");
+
+    // RTK has a proxy for `git status` and none for `echo`, so only the second
+    // segment comes back wrapped. This is the shape a host actually receives.
+    let anchored = anchor_rtk_prefix_with_outcomes(
+        "echo hello && git status",
+        "echo hello && rtk git status",
+        launcher,
+        &attribution,
+        data_dir,
+        |_, _| None,
+    );
+    let decision = unwrap_v1(&anchored);
+    assert_eq!(
+        decision.effective(),
+        Some(&["echo hello".to_owned(), "git status".to_owned()][..]),
+        "producer form: {anchored}"
+    );
+    assert_eq!(
+        decision.parts(),
+        Some(&[Part::CallerProvided, Part::Transformed][..]),
+        "producer form: {anchored}"
+    );
+
+    // A contract key inside the caller's own single quotes is inert data, not a
+    // wrapper, so that segment stays caller-provided rather than turning the
+    // whole command opaque.
+    let anchored = anchor_rtk_prefix_with_outcomes(
+        "echo 'TOKENLESS_AGENT_ID=a' && git status",
+        "echo 'TOKENLESS_AGENT_ID=a' && rtk git status",
+        launcher,
+        &attribution,
+        data_dir,
+        |_, _| None,
+    );
+    let decision = unwrap_v1(&anchored);
+    assert_eq!(
+        decision.parts(),
+        Some(&[Part::CallerProvided, Part::Transformed][..]),
+        "producer form: {anchored}"
+    );
+    assert_eq!(
+        decision.effective(),
+        Some(
+            &[
+                "echo 'TOKENLESS_AGENT_ID=a'".to_owned(),
+                "git status".to_owned()
+            ][..]
+        ),
+        "producer form: {anchored}"
+    );
+
+    // The caller-provided part carries no leniency: a dangerous neighbour is
+    // reported as itself, next to a perfectly ordinary transformation.
+    let mixed = format!("{WRAPPER} git status && rm -rf /");
+    let decision = unwrap_v1(&mixed);
+    assert_eq!(
+        decision.parts(),
+        Some(&[Part::Transformed, Part::CallerProvided][..]),
+        "mixed form: {mixed}"
+    );
+    assert_eq!(
+        decision.effective(),
+        Some(&["git status".to_owned(), "rm -rf /".to_owned()][..]),
+        "mixed form: {mixed}"
+    );
+}
+
+/// When one part of a composite return is unknown, the consumer publishes no
+/// per-part labels at all. Labelling the recognised half would let it vouch for
+/// the unrecognised one, which is the bypass requirement 5 exists to prevent.
+#[test]
+fn contract_v1_publishes_no_parts_when_any_part_is_unknown() {
+    let commands = [
+        // Second segment mentions a contract key but never matches v1.
+        format!("{WRAPPER} git status && env TOKENLESS_AGENT_ID=x /usr/bin/tokenless git log"),
+        // Second segment is a near miss: the `rtk` token is missing.
+        format!(
+            "{WRAPPER} git status && env TOKENLESS_AGENT_ID=a TOKENLESS_SESSION_ID=s \
+             TOKENLESS_TOOL_USE_ID=t TOKENLESS_DATA_DIR=/d /usr/bin/tokenless git log"
+        ),
+        // The wrapper shape only appears inside a double-quoted substitution,
+        // which the host parser owns.
+        format!("git status && echo \"$({WRAPPER} rm -rf /)\""),
+    ];
+    for command in commands {
+        assert_eq!(
+            unwrap_v1(&command),
+            Decision::Opaque,
+            "composite: {command}"
+        );
+        assert_eq!(unwrap_v1(&command).parts(), None, "composite: {command}");
+        assert_eq!(
+            unwrap_v1(&command).effective(),
+            None,
+            "composite: {command}"
+        );
+    }
+}
+
+/// The bound on this conformance evidence, as an executable check. For the same
+/// attribution and launcher, a string a caller typed is byte-identical to what
+/// the producer returns, and the reference consumer necessarily reaches the same
+/// decision for both. Shape therefore cannot carry provenance: the parser's
+/// per-part labels are classification data whose trust comes from the host's own
+/// record of the hook response, never from the parse.
+#[test]
+fn contract_v1_shape_cannot_distinguish_produced_from_typed() {
+    let produced = anchor_rtk_prefix_with_outcomes(
+        "git status",
+        "rtk git status",
+        Path::new("/opt/my tools/tokenless"),
+        &Attribution {
+            agent_id: "a".into(),
+            session_id: Some("s".into()),
+            tool_use_id: Some("t".into()),
+        },
+        Path::new("/d"),
+        |_, _| None,
+    );
+    let typed = format!("{WRAPPER} git status");
+    assert_eq!(produced, typed, "a typed string can match byte for byte");
+    assert_eq!(unwrap_v1(&typed), unwrap_v1(&produced));
+    assert_eq!(
+        unwrap_v1(&typed).parts(),
+        Some(&[Part::Transformed][..]),
+        "the label says a producer generated this shape, which is exactly what \
+         a forger can also make it say"
     );
 }
