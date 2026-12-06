@@ -2814,6 +2814,7 @@ impl AdapterOps for ManagerOps {
         validate_ops_path(src, &self.allowed_roots)?;
         validate_ops_path(dst, &self.allowed_roots)?;
         reject_symlink(src)?;
+        reject_symlink(dst)?;
         if !src.is_dir() {
             return Err(AdapterError::Io {
                 path: src.to_path_buf(),
@@ -2837,17 +2838,18 @@ impl AdapterOps for ManagerOps {
         validate_ops_path(src, &self.allowed_roots)?;
         validate_ops_path(dst, &self.allowed_roots)?;
         reject_symlink(src)?;
+        reject_symlink(dst)?;
         if let Some(parent) = dst.parent() {
+            reject_symlink(parent)?;
             std::fs::create_dir_all(parent).map_err(|source| AdapterError::Io {
                 path: parent.to_path_buf(),
                 source,
             })?;
         }
-        std::fs::copy(src, dst).map_err(|source| AdapterError::Io {
+        copy_file_atomic(src, dst).map_err(|source| AdapterError::Io {
             path: dst.to_path_buf(),
             source,
-        })?;
-        Ok(())
+        })
     }
 
     fn remove_path(&self, path: &Path) -> Result<bool, AdapterError> {
@@ -3600,10 +3602,69 @@ fn reject_symlink(path: &Path) -> Result<(), AdapterError> {
     }
 }
 
+/// Copy a single regular file `src` to `dst` without following symlinks at
+/// `dst`. Stages into an `O_EXCL` sibling temp file and atomically renames over
+/// `dst` so a pre-existing or concurrently planted symlink (including a
+/// dangling symlink) can never redirect writes outside `allowed_roots`.
+fn copy_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(dst) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing to copy through a symlink at destination path: {}",
+                    dst.display()
+                ),
+            ));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+
+    let mut src_file = std::fs::File::open(src)?;
+    let src_meta = src_file.metadata()?;
+
+    const MAX_TEMP_ATTEMPTS: u32 = 16;
+    let mut opened: Option<(std::fs::File, PathBuf)> = None;
+    for _ in 0..MAX_TEMP_ATTEMPTS {
+        let candidate = temp_sibling(dst);
+        match create_new_file(&candidate) {
+            Ok(file) => {
+                opened = Some((file, candidate));
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    let (mut tmp_file, tmp_path) = opened.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("failed to allocate staging file next to {}", dst.display()),
+        )
+    })?;
+
+    if let Err(err) = std::io::copy(&mut src_file, &mut tmp_file)
+        .and_then(|_| tmp_file.set_permissions(src_meta.permissions()))
+    {
+        drop(tmp_file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    drop(tmp_file);
+
+    if let Err(err) = std::fs::rename(&tmp_path, dst) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
 /// Recursively copy regular files and subdirectories from `src` into
-/// `dst`. Symlinks are rejected — a symlink inside the resource tree
-/// could point outside the allowed roots, bypassing the boundary check
-/// on the top-level `src` path.
+/// `dst`. Symlinks are rejected on both source and destination entries — a
+/// symlink in either tree could point outside the allowed roots, bypassing the
+/// boundary check on top-level paths.
 fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
@@ -3620,10 +3681,25 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
         let src_path = entry.path();
         let dst_path = dst.join(entry.file_name());
         if ft.is_dir() {
-            std::fs::create_dir_all(&dst_path)?;
+            match std::fs::symlink_metadata(&dst_path) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!(
+                            "symlink rejected at adapter destination directory: {}",
+                            dst_path.display()
+                        ),
+                    ));
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    std::fs::create_dir(&dst_path)?;
+                }
+                Err(err) => return Err(err),
+            }
             copy_dir_recursive(&src_path, &dst_path)?;
         } else {
-            std::fs::copy(&src_path, &dst_path)?;
+            copy_file_atomic(&src_path, &dst_path)?;
         }
     }
     Ok(())
@@ -9788,5 +9864,49 @@ dest = "{datadir}/skills"
             "must NOT claim to remove the hermes home: {:#?}",
             report.messages
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_file_and_copy_tree_reject_destination_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let allowed = tmp.path().join("allowed");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(allowed.join("src_tree/sub")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let src_file = allowed.join("src_file.txt");
+        std::fs::write(&src_file, b"payload").unwrap();
+        std::fs::write(allowed.join("src_tree/sub/file.txt"), b"nested").unwrap();
+
+        let ops = ManagerOps::new(
+            CentralLog::open(tmp.path().join("log.jsonl")),
+            "test".to_string(),
+            "user".to_string(),
+            "comp".to_string(),
+            "copy".to_string(),
+            vec![allowed.clone()],
+        );
+
+        // 1. copy_file must reject a dangling destination symlink escaping allowed_roots.
+        let dangling_target = outside.join("created_via_dangling.txt");
+        let dangling_link = allowed.join("dst_dangling.txt");
+        symlink(&dangling_target, &dangling_link).unwrap();
+        assert!(ops.copy_file(&src_file, &dangling_link).is_err());
+        assert!(!dangling_target.exists());
+
+        // 2. copy_tree must reject a symlinked destination directory.
+        let dir_link = allowed.join("dst_tree_link");
+        symlink(&outside, &dir_link).unwrap();
+        assert!(ops.copy_tree(&allowed.join("src_tree"), &dir_link).is_err());
+        assert!(!outside.join("sub").exists());
+
+        // 3. copy_tree must reject a nested symlinked subdirectory inside dst.
+        let dst_tree = allowed.join("dst_tree");
+        std::fs::create_dir_all(&dst_tree).unwrap();
+        symlink(&outside, dst_tree.join("sub")).unwrap();
+        assert!(ops.copy_tree(&allowed.join("src_tree"), &dst_tree).is_err());
+        assert!(!outside.join("file.txt").exists());
     }
 }
