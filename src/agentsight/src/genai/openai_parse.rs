@@ -1184,15 +1184,10 @@ impl GenAIBuilder {
     ) -> Option<(Vec<MessagePart>, Option<String>)> {
         let mut text_buf = String::new();
         let mut reasoning_buf = String::new();
-        let mut tool_calls: Vec<MessagePart> = Vec::new();
+        let mut calls = crate::analyzer::message::gemini::GeminiFunctionCallCollector::default();
         let mut finish_reason: Option<String> = None;
         let mut prompt_block: Option<String> = None;
         let mut saw_gemini = false;
-        // Gemini repeats a candidate's parts, calls included, as whole objects
-        // in every chunk. A call is identified by its candidate and part
-        // position; folding by value would merge two genuinely distinct calls
-        // that share name and arguments.
-        let mut call_slots: HashMap<(usize, usize), usize> = HashMap::new();
 
         for chunk in chunks {
             if let Some(reason) =
@@ -1208,6 +1203,11 @@ impl GenAIBuilder {
                 continue;
             };
             for (candidate_pos, candidate) in candidates.iter().enumerate() {
+                let candidate_index = candidate
+                    .get("index")
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|index| usize::try_from(index).ok())
+                    .unwrap_or(candidate_pos);
                 if let Some(reason) = candidate
                     .get("finishReason")
                     .and_then(|v| v.as_str())
@@ -1234,22 +1234,7 @@ impl GenAIBuilder {
                     }
                     if let Some(call) = part.get("functionCall") {
                         saw_gemini = true;
-                        let call = MessagePart::ToolCall {
-                            id: call.get("id").and_then(|v| v.as_str()).map(str::to_owned),
-                            name: call
-                                .get("name")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or_default()
-                                .to_string(),
-                            arguments: call.get("args").cloned(),
-                        };
-                        if let Some(&existing) = call_slots.get(&(candidate_pos, part_pos)) {
-                            // The same whole call repeated by this chunk.
-                            tool_calls[existing] = call;
-                        } else {
-                            call_slots.insert((candidate_pos, part_pos), tool_calls.len());
-                            tool_calls.push(call);
-                        }
+                        calls.push(candidate_index, part_pos, call);
                     }
                 }
             }
@@ -1267,7 +1252,17 @@ impl GenAIBuilder {
         if !text_buf.is_empty() {
             parts.push(MessagePart::Text { content: text_buf });
         }
-        parts.extend(tool_calls);
+        parts.extend(
+            calls
+                .into_calls()
+                .into_iter()
+                .filter(|call| !call.name.is_empty())
+                .map(|call| MessagePart::ToolCall {
+                    id: call.id,
+                    name: call.name,
+                    arguments: call.args,
+                }),
+        );
         if parts.is_empty() && finish_reason.is_none() {
             finish_reason = prompt_block;
         }
@@ -3954,5 +3949,75 @@ mod tests {
                 "partial={partial:?} got {parts:?}"
             );
         }
+    }
+
+    #[test]
+    fn drained_gemini_sse_preserves_distinct_calls_and_streamed_partial_args() {
+        let chunks = vec![
+            serde_json::json!({
+                "candidates": [
+                    {"index": 0, "content": {"role": "model", "parts": []}},
+                    {"index": 1, "content": {"role": "model", "parts": [
+                        {"functionCall": {
+                            "id": "call-a",
+                            "name": "write_file",
+                            "partialArgs": [{"jsonPath": "$.path", "stringValue": "a.rs"}],
+                            "willContinue": true
+                        }}
+                    ]}}
+                ]
+            }),
+            serde_json::json!({
+                "candidates": [{"index": 1, "content": {"role": "model", "parts": [
+                    {"functionCall": {
+                        "id": "call-a",
+                        "name": "write_file",
+                        "partialArgs": [{"jsonPath": "$.body", "stringValue": "ok"}],
+                        "willContinue": true
+                    }}
+                ]}}]
+            }),
+            serde_json::json!({
+                "candidates": [{"index": 1, "content": {"role": "model", "parts": [
+                    {"functionCall": {}}
+                ]}}]
+            }),
+            serde_json::json!({
+                "candidates": [{"index": 0, "content": {"role": "model", "parts": [
+                    {"functionCall": {"id": "", "name": "read_file", "args": {"path": "b.rs"}}}
+                ]}}]
+            }),
+            serde_json::json!({
+                "candidates": [{"index": 0, "content": {"role": "model", "parts": [
+                    {"functionCall": {"id": "", "name": "grep", "args": {"q": "needle"}}}
+                ]}, "finishReason": "STOP"}]
+            }),
+        ];
+
+        let (parts, finish_reason) =
+            GenAIBuilder::merge_gemini_sse_chunks(&chunks).expect("Gemini drain merges");
+        assert_eq!(finish_reason.as_deref(), Some("STOP"));
+        assert_eq!(
+            parts.len(),
+            3,
+            "all distinct calls must survive drain: {parts:?}"
+        );
+        assert!(matches!(
+            &parts[0],
+            MessagePart::ToolCall { id: Some(id), name, arguments: Some(args) }
+                if id == "call-a"
+                    && name == "write_file"
+                    && *args == serde_json::json!({"path": "a.rs", "body": "ok"})
+        ));
+        assert!(matches!(
+            &parts[1],
+            MessagePart::ToolCall { id: None, name, arguments: Some(args) }
+                if name == "read_file" && *args == serde_json::json!({"path": "b.rs"})
+        ));
+        assert!(matches!(
+            &parts[2],
+            MessagePart::ToolCall { id: None, name, arguments: Some(args) }
+                if name == "grep" && *args == serde_json::json!({"q": "needle"})
+        ));
     }
 }
