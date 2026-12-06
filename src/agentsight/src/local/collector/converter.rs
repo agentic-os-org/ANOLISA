@@ -215,6 +215,7 @@ fn convert_content_with_source(content: &str, claude_path: bool) -> anyhow::Resu
                             extra: None,
                             llm_call_count: None,
                             is_copied_context: None,
+                            message_is_content_parts: false,
                         });
                     }
                 } else if let Some(content_str) =
@@ -235,6 +236,7 @@ fn convert_content_with_source(content: &str, claude_path: bool) -> anyhow::Resu
                         extra: None,
                         llm_call_count: None,
                         is_copied_context: None,
+                        message_is_content_parts: false,
                     });
                 }
             }
@@ -363,6 +365,7 @@ fn convert_content_with_source(content: &str, claude_path: bool) -> anyhow::Resu
                     extra: None,
                     llm_call_count: None,
                     is_copied_context: None,
+                    message_is_content_parts: false,
                 });
             }
             _ => {}

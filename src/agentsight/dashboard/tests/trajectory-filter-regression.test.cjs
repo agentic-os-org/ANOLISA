@@ -398,5 +398,12 @@ test('pure matcher includes optional content, literal punctuation and frozen dat
   assert.equal(roundMatchesText([{ step_id: 1, source: 'agent', observation: { results: [{ content: null }] } }], 'null'), false);
   assert.equal(roundMatchesText([{ step_id: 1, source: 'agent', tool_calls: [{ function_name: 'tool', arguments: null }] }], 'null'), true);
   assert.equal(roundMatchesText([{ step_id: 1, source: 'agent', reasoning_content: 42 }], '42'), false);
+  assert.equal(
+    roundMatchesText(
+      [{ step_id: 1, source: 'user', message: [{ type: 'text', text: 'Say "hello" now' }] }],
+      '"hello"',
+    ),
+    true,
+  );
   assert.equal(JSON.stringify(steps), before);
 });

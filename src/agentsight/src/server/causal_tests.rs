@@ -400,6 +400,7 @@ fn broken_sql_trajectory() -> AtifTrajectory {
         extra: None,
         llm_call_count: None,
         is_copied_context: None,
+        message_is_content_parts: false,
     };
 
     let acting = Step {
@@ -553,6 +554,7 @@ fn an_outcome_variant_still_marks_the_round_as_failed() {
         extra: None,
         llm_call_count: None,
         is_copied_context: None,
+        message_is_content_parts: false,
     };
     // A round with no tool calls, no user turn (the shape real Qoder
     // transcripts take: they record only the tool loop), and a clean final
@@ -1046,6 +1048,7 @@ fn partial_move_trajectory() -> AtifTrajectory {
         extra: None,
         llm_call_count: None,
         is_copied_context: None,
+        message_is_content_parts: false,
     };
 
     AtifTrajectory {
@@ -1168,6 +1171,7 @@ fn message_and_result_trajectory() -> AtifTrajectory {
         extra: None,
         llm_call_count: None,
         is_copied_context: None,
+        message_is_content_parts: false,
     };
 
     let mut speaking = step(
@@ -1252,6 +1256,7 @@ fn heartbeat_terminated_trajectory() -> AtifTrajectory {
         extra: None,
         llm_call_count: None,
         is_copied_context: None,
+        message_is_content_parts: false,
     };
 
     let mut heartbeat = step(3, StepSource::Agent, "");
@@ -1465,4 +1470,176 @@ fn trace_id_resolves_in_the_database_being_served() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn slice_round_ignores_mid_round_and_trailing_injected_user_steps() {
+    use agentsight_atif::{ATIF_SCHEMA_VERSION, Agent};
+
+    let step = |step_id: usize, source: StepSource, message: &str| Step {
+        step_id,
+        source,
+        message: message.to_string(),
+        timestamp: None,
+        model_name: None,
+        reasoning_effort: None,
+        reasoning_content: None,
+        tool_calls: None,
+        observation: None,
+        metrics: None,
+        extra: None,
+        llm_call_count: None,
+        is_copied_context: None,
+        message_is_content_parts: false,
+    };
+
+    let doc = AtifTrajectory {
+        schema_version: ATIF_SCHEMA_VERSION.into(),
+        agent: Agent {
+            name: "test".into(),
+            version: "0".into(),
+            model_name: None,
+            tool_definitions: None,
+            extra: None,
+        },
+        steps: vec![
+            step(1, StepSource::User, "第一轮任务"),
+            step(2, StepSource::Agent, "第一轮答复"),
+            step(
+                3,
+                StepSource::User,
+                "<system-reminder>ctx</system-reminder>\n第二轮任务",
+            ),
+            step(4, StepSource::Agent, "第二轮过程"),
+            step(
+                5,
+                StepSource::User,
+                "<system-reminder>file changed</system-reminder>",
+            ),
+            step(6, StepSource::Agent, "第二轮最终答复"),
+            step(
+                7,
+                StepSource::User,
+                "<command-message>clear</command-message>",
+            ),
+        ],
+        session_id: None,
+        trajectory_id: None,
+        notes: None,
+        final_metrics: None,
+        continued_trajectory_ref: None,
+        subagent_trajectories: None,
+        extra: None,
+    };
+
+    assert_eq!(slice_round(&doc, None), Ok(2..7));
+    assert_eq!(slice_round(&doc, Some(0)), Ok(0..2));
+    assert_eq!(slice_round(&doc, Some(1)), Ok(2..7));
+    assert!(slice_round(&doc, Some(2)).is_err());
+}
+
+#[test]
+fn extract_task_and_build_case_strip_system_context_and_ignore_trailing_injected_user() {
+    let mut doc = partial_move_trajectory();
+    let long_ctx = "x".repeat(500);
+    doc.steps[0].message =
+        format!("<system-reminder>{long_ctx}</system-reminder>\n把甲、乙、丙三个文件移到归档目录");
+    doc.steps.push(Step {
+        step_id: 3,
+        source: StepSource::User,
+        message: "<command-message>clear</command-message>".to_string(),
+        timestamp: None,
+        model_name: None,
+        reasoning_effort: None,
+        reasoning_content: None,
+        tool_calls: None,
+        observation: None,
+        metrics: None,
+        extra: None,
+        llm_call_count: None,
+        is_copied_context: None,
+        message_is_content_parts: false,
+    });
+
+    assert_eq!(extract_task(&doc.steps), "把甲、乙、丙三个文件移到归档目录");
+
+    let round = slice_round(&doc, None).expect("single genuine round");
+    assert_eq!(round, 0..3);
+    let steps = &doc.steps[round.clone()];
+    let index = grounding::evidence::build_index(&doc, round);
+    let verdicts: Verdicts =
+        serde_json::from_value(serde_json::json!({"verdicts": []})).expect("verdicts fixture");
+    let attr: Attribution = serde_json::from_value(serde_json::json!({
+        "outcome": "success",
+        "verdict": "已完成",
+        "root_one": "",
+        "attrib": "none"
+    }))
+    .expect("attribution fixture");
+    let req = CausalRequest {
+        session_id: "s".into(),
+        round_index: None,
+        complaint: "这一轮完成了吗".into(),
+        force: true,
+        id_kind: None,
+    };
+
+    let case_ = build_case(&doc, steps, &req, &verdicts, &attr, &index).expect("case builds");
+    assert_eq!(case_.task, "把甲、乙、丙三个文件移到归档目录");
+
+    let user_node = case_
+        .nodes
+        .iter()
+        .find(|n| n.step == Some(1))
+        .expect("genuine user step anchors the request");
+    assert_eq!(user_node.kind, "user");
+    assert!(user_node.plain.contains("把甲、乙、丙三个文件移到归档目录"));
+    assert!(!user_node.plain.contains("<system-reminder>"));
+
+    let outcome_node = case_
+        .nodes
+        .iter()
+        .find(|n| n.step == Some(2))
+        .expect("substantive agent step anchors the outcome");
+    assert_eq!(outcome_node.kind, "good");
+    assert_eq!(outcome_node.tag, "最终结论");
+    assert!(
+        case_.nodes.iter().all(|n| n.step != Some(3)),
+        "trailing injected user step must not become a node"
+    );
+
+    let contra = case_.contra.expect("contra panel built");
+    assert!(contra.saw.contains("把甲、乙、丙三个文件移到归档目录"));
+    assert!(!contra.saw.contains("<system-reminder>"));
+}
+
+#[test]
+fn injected_only_user_step_is_not_mistaken_for_task_or_contra_intent() {
+    let mut doc = partial_move_trajectory();
+    doc.steps[0].message = "<system-reminder>only context</system-reminder>".to_string();
+
+    assert_eq!(extract_task(&doc.steps), "(未找到用户指令)");
+
+    let index = grounding::evidence::build_index(&doc, 0..doc.steps.len());
+    let verdicts: Verdicts =
+        serde_json::from_value(serde_json::json!({"verdicts": []})).expect("verdicts fixture");
+    let attr: Attribution = serde_json::from_value(serde_json::json!({
+        "outcome": "success",
+        "verdict": "已完成",
+        "root_one": "",
+        "attrib": "none"
+    }))
+    .expect("attribution fixture");
+    let req = CausalRequest {
+        session_id: "s".into(),
+        round_index: None,
+        complaint: "这一轮完成了吗".into(),
+        force: true,
+        id_kind: None,
+    };
+
+    let case_ = build_case(&doc, &doc.steps, &req, &verdicts, &attr, &index).expect("case builds");
+    assert_eq!(case_.task, "(未找到用户指令)");
+    assert!(case_.nodes.iter().all(|n| n.step != Some(1)));
+    assert!(case_.contra.is_none());
 }

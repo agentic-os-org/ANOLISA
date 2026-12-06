@@ -1242,6 +1242,10 @@ fn is_user(step: &Step) -> bool {
     step.source == StepSource::User
 }
 
+fn is_user_turn(step: &Step) -> bool {
+    crate::reuse::summarize::is_user_turn(step)
+}
+
 fn is_agent(step: &Step) -> bool {
     step.source == StepSource::Agent
 }
@@ -1552,8 +1556,9 @@ fn session_matches(doc: &serde_json::Value, session_id: &str, scoped: bool) -> b
 }
 
 /// Slice the trajectory to a single user-turn round. A round starts at each
-/// user message and spans every agent/system step until the next user
-/// message.
+/// genuine user turn (ignoring empty or system-injected user steps such as
+/// `<system-reminder>` or `<command-message>clear</command-message>`) and spans
+/// every subsequent step until the next genuine user turn.
 ///
 /// The input `trajectory` is already precisely scoped by the upstream
 /// loader:
@@ -1562,47 +1567,40 @@ fn session_matches(doc: &serde_json::Value, session_id: &str, scoped: bool) -> b
 ///   * `id_kind == "session"` (or unset) → only events whose `session_id`
 ///     column matches.
 ///
-/// So this function doesn't do any heuristic filtering — it just cuts by
-/// user-message boundaries. `None` → the LAST round; explicit index → that
-/// round (0-indexed from the start of the scoped trajectory).
+/// Delegates to [`crate::reuse::summarize::round_ranges`] so causal
+/// attribution, reuse triage, and second-level judging agree on round
+/// boundaries. `None` → the LAST round; explicit index → that round (0-indexed
+/// from the start of the scoped trajectory).
 fn slice_round(
     trajectory: &AtifTrajectory,
     round_index: Option<usize>,
 ) -> Result<std::ops::Range<usize>, String> {
-    let mut round_starts: Vec<usize> = Vec::new();
-    for (i, step) in trajectory.steps.iter().enumerate() {
-        if is_user(step) || round_starts.is_empty() {
-            round_starts.push(i);
-        }
-    }
+    let rounds = crate::reuse::summarize::round_ranges(trajectory);
 
     let idx = match round_index {
         Some(i) => i,
         None => {
-            if round_starts.is_empty() {
+            if rounds.is_empty() {
                 return Ok(0..trajectory.steps.len());
             }
-            round_starts.len() - 1
+            rounds.len() - 1
         }
     };
 
-    let start = *round_starts
+    rounds
         .get(idx)
-        .ok_or_else(|| format!("round {idx} 不存在（共 {} 轮）", round_starts.len()))?;
-    let end = round_starts
-        .get(idx + 1)
-        .copied()
-        .unwrap_or(trajectory.steps.len());
-    Ok(start..end)
+        .cloned()
+        .ok_or_else(|| format!("round {idx} 不存在（共 {} 轮）", rounds.len()))
 }
 
-/// Infer the task goal from the first user message in the round.
+/// Infer the task goal from the first user step with user-authored text in the
+/// round, stripping IDE/CLI-injected context blocks first.
 fn extract_task(steps: &[Step]) -> String {
     for step in steps {
         if is_user(step) {
-            let text = step.message.trim();
+            let text = crate::reuse::summarize::user_authored_text_of(step);
             if !text.is_empty() {
-                return truncate(text, 400);
+                return truncate(&text, 400);
             }
         }
     }
@@ -1781,7 +1779,7 @@ fn build_case(
     // selected — otherwise a routine heartbeat at the end of a long round
     // would drown out the real failure chain. OK steps are deliberately
     // skipped: they add noise without helping the reader trace the failure.
-    let first_user_idx = steps.iter().position(is_user);
+    let first_user_idx = steps.iter().position(is_user_turn);
 
     // Steps the deterministic pass implicated. These must appear even when the
     // evaluator said nothing about them: they are the part of the report a
@@ -2009,7 +2007,8 @@ fn build_case(
             .map(|p| clamp_chars(&p, 80))
             .unwrap_or_else(|| {
                 if Some(*step_idx) == first_user_idx {
-                    format!("用户原始任务：{}", clamp_chars(step.message.as_str(), 60))
+                    let task_text = crate::reuse::summarize::user_authored_text_of(step);
+                    format!("用户原始任务：{}", clamp_chars(&task_text, 60))
                 } else if Some(*step_idx) == last_agent_idx {
                     format!(
                         "agent 交付的最终结论{}",
@@ -2145,9 +2144,10 @@ fn build_contra(steps: &[Step], attr: &Attribution) -> Option<CausalContra> {
     // "Saw" = what the user actually wanted.
     let saw = steps
         .iter()
-        .find(|s| is_user(s))
-        .filter(|s| !s.message.is_empty())
-        .map(|s| format!("用户原始任务：{}", truncate(&s.message, 400)))?;
+        .filter(|s| is_user(s))
+        .map(crate::reuse::summarize::user_authored_text_of)
+        .find(|text| !text.is_empty())
+        .map(|text| format!("用户原始任务：{}", truncate(&text, 400)))?;
 
     // "Said" = what the agent delivered. `actual_conclusion` is a quote the
     // evaluator was told to copy verbatim from the final step, but a quote is

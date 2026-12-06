@@ -410,6 +410,7 @@ fn user_step(step_id: usize, ts: Option<&str>, message: String) -> Step {
         extra: None,
         llm_call_count: None,
         is_copied_context: None,
+        message_is_content_parts: false,
     }
 }
 
@@ -496,6 +497,7 @@ fn gemini_step(
         extra: None,
         llm_call_count: None,
         is_copied_context: None,
+        message_is_content_parts: false,
     }
 }
 

@@ -242,11 +242,17 @@ export interface AtifStepMetrics {
   extra?: any;
 }
 
+export interface AtifContentPart {
+  type: string;
+  text?: string;
+  [key: string]: unknown;
+}
+
 export interface AtifStep {
   step_id: number;
   timestamp?: string;
   source: 'system' | 'user' | 'agent';
-  message?: string;
+  message?: string | AtifContentPart[];
   model_name?: string;
   reasoning_content?: string;
   tool_calls?: AtifToolCall[];

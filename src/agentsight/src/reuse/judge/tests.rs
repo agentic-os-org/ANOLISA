@@ -320,6 +320,105 @@ fn an_empty_trajectory_has_nothing_to_judge() {
 }
 
 #[test]
+fn trailing_and_mid_round_injected_user_steps_keep_the_real_final_round() {
+    let doc = trajectory(
+        r#"{"step_id": 1, "source": "user", "message": "看一下版本"},
+           {"step_id": 2, "source": "agent", "message": "查",
+            "tool_calls": [{"tool_call_id": "c1", "function_name": "Bash", "arguments": "{}"}],
+            "observation": {"results": [{"source_call_id": "c1",
+              "content": "Exit code 127 command not found"}]}},
+           {"step_id": 3, "source": "user", "message": "<system-reminder>mid-round</system-reminder>"},
+           {"step_id": 4, "source": "agent", "message": "未安装该命令"},
+           {"step_id": 5, "source": "user", "message": "<command-message>clear</command-message>"},
+           {"step_id": 6, "source": "user", "message": "<local-command-stdout></local-command-stdout>"}"#,
+    );
+    let round = last_round(&doc).expect("real round must survive trailing injected steps");
+    assert_eq!(round, 0..6);
+    let messages = build_messages(&doc, round);
+    let user = &messages[1].content;
+    assert!(user.contains("看一下版本"), "got: {user}");
+    assert!(user.contains("step2 Bash 失败（规则 R3）"), "got: {user}");
+    assert!(user.contains("未安装该命令"), "got: {user}");
+}
+
+#[test]
+fn mixed_system_reminder_and_user_text_preserves_request_in_prompt() {
+    let prefix = "x".repeat(EXCERPT_CHARS + 200);
+    let doc = trajectory(&format!(
+        r#"{{"step_id": 1, "source": "user", "message": "<system-reminder>{prefix}</system-reminder>\n真正要解决的问题"}},
+           {{"step_id": 2, "source": "agent", "message": "已解决"}}"#
+    ));
+    let round = last_round(&doc).expect("mixed step opens a genuine round");
+    assert_eq!(round, 0..2);
+    let messages = build_messages(&doc, round);
+    let user = &messages[1].content;
+    assert!(user.contains("真正要解决的问题"), "got: {user}");
+    assert!(!user.contains("<system-reminder>"), "got: {user}");
+}
+
+#[test]
+fn trajectory_with_only_injected_user_steps_falls_back_to_whole_trajectory() {
+    let doc = trajectory(
+        r#"{"step_id": 1, "source": "user", "message": "<system-reminder>init</system-reminder>"},
+           {"step_id": 2, "source": "agent", "message": "working"}"#,
+    );
+    assert_eq!(last_round(&doc), Some(0..2));
+}
+
+#[test]
+fn trailing_injected_user_steps_do_not_displace_final_answer_from_judge_window() {
+    let mut steps = vec![r#"{"step_id": 1, "source": "user", "message": "完成任务"}"#.to_string()];
+    for id in 2..=20 {
+        steps.push(format!(
+            r#"{{"step_id": {id}, "source": "agent", "message": "中间工作 {id}"}}"#
+        ));
+    }
+    steps.push(r#"{"step_id": 21, "source": "agent", "message": "最终交付答案"}"#.to_string());
+    for id in 22..=41 {
+        steps.push(format!(
+            r#"{{"step_id": {id}, "source": "user", "message": "<local-command-stdout>noise {id}</local-command-stdout>"}}"#
+        ));
+    }
+    let doc = trajectory(&steps.join(","));
+    let round = last_round(&doc).expect("real round survives 20 trailing injected steps");
+    assert_eq!(round, 0..41);
+
+    let (messages, visible) = prompt_with_evidence(&doc, round);
+    let prompt = &messages[1].content;
+    assert!(
+        prompt.contains("最终交付答案"),
+        "final answer at step 21 must not be displaced by trailing injected steps: {prompt}"
+    );
+    assert!(
+        !prompt.contains("<local-command-stdout>"),
+        "injected bookkeeping steps must not fill the judge transcript: {prompt}"
+    );
+    assert!(
+        visible.contains(&21),
+        "step 21 must remain citable in the visible set"
+    );
+    assert!(
+        !visible.contains(&41),
+        "excluded injected steps must not enter the visible citation set"
+    );
+}
+
+#[test]
+fn trailing_structured_content_part_reminder_does_not_hijack_final_round() {
+    let doc = trajectory(
+        r#"{"step_id": 1, "source": "user", "message": [{"type": "text", "text": "<system-reminder>ctx</system-reminder>\n修复解析器"}]},
+           {"step_id": 2, "source": "agent", "message": "已修复"},
+           {"step_id": 3, "source": "user", "message": [{"type": "text", "text": "<system-reminder>post-hook</system-reminder>"}]}"#,
+    );
+    let round = last_round(&doc).expect("structured reminder must not hijack last_round");
+    assert_eq!(round, 0..3);
+    let messages = build_messages(&doc, round);
+    assert!(messages[1].content.contains("修复解析器"));
+    assert!(messages[1].content.contains("已修复"));
+    assert!(!messages[1].content.contains("<system-reminder>"));
+}
+
+#[test]
 fn llm_call_errors_keep_the_provider_source() {
     let doc = trajectory(r#"{"step_id": 1, "source": "user", "message": "判断这一轮"}"#);
     let client = LlmClient::with_config("http://127.0.0.1:1/v1", "test-key", "test-model");

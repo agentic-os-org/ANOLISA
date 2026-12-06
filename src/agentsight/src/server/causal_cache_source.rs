@@ -10,10 +10,16 @@ pub(super) fn fingerprint(
     trajectory: &AtifTrajectory,
     round: std::ops::Range<usize>,
 ) -> Result<String, serde_json::Error> {
+    let steps = &trajectory.steps[..round.end];
+    let message_shapes: Vec<bool> = steps
+        .iter()
+        .map(|step| step.message_is_content_parts)
+        .collect();
     let mut value = serde_json::to_value((
         &trajectory.session_id,
         round.start,
-        &trajectory.steps[..round.end],
+        steps,
+        message_shapes,
         trajectory
             .steps
             .last()
@@ -25,8 +31,16 @@ pub(super) fn fingerprint(
     Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(&value)?)))
 }
 
-/// Old rows have no source identity. Keep them readable when the trajectory
-/// was purged; when a source exists, recompute once to establish its identity.
+/// Bumped whenever round slicing or task extraction changes what a cached case
+/// represents for the same ATIF steps:
+/// - v1: initial source identity covering round bounds, preceding steps, and clock.
+/// - v2: ignores system-injected user steps for round boundaries and strips
+///   injected context tags from extracted task/contra summaries.
+const SOURCE_IDENTITY_VERSION: u64 = 2;
+
+/// Old rows have no source identity (or an older identity version). Keep them
+/// readable when the trajectory was purged; when a source exists, recompute
+/// once so stale task/round results are replaced under the current version.
 pub(super) fn restored_case(
     mut value: Value,
     source: Option<&str>,
@@ -34,11 +48,15 @@ pub(super) fn restored_case(
 ) -> Option<Value> {
     let metadata = value.as_object_mut()?.remove("_agentsight_causal_source");
     if let Some(metadata) = metadata {
-        if metadata.get("version").and_then(Value::as_u64) != Some(1) {
-            return None;
-        }
-        if available && (source.is_none() || metadata.get("hash").and_then(Value::as_str) != source)
-        {
+        let version = metadata.get("version").and_then(Value::as_u64);
+        if available {
+            if version != Some(SOURCE_IDENTITY_VERSION)
+                || source.is_none()
+                || metadata.get("hash").and_then(Value::as_str) != source
+            {
+                return None;
+            }
+        } else if !matches!(version, Some(1..=SOURCE_IDENTITY_VERSION)) {
             return None;
         }
     } else if available {
@@ -57,7 +75,7 @@ pub(super) fn persisted_case(
     if let Some(object) = value.as_object_mut() {
         object.insert(
             "_agentsight_causal_source".into(),
-            serde_json::json!({"version":1,"hash":source}),
+            serde_json::json!({"version": SOURCE_IDENTITY_VERSION, "hash": source}),
         );
     }
     serde_json::to_string(&value)

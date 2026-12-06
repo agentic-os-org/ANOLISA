@@ -49,6 +49,10 @@ const {
   groupIntoRounds,
   initialRound,
   roundStats,
+  formatStepMessage,
+  SYSTEM_TAG_PAIRS,
+  stripSystemContext,
+  hasUserAuthoredText,
 } = require(process.env.AGENTSIGHT_ROUND_MODEL_BUILD);
 
 // A translator with the viewer's exact contract; labels are deterministic
@@ -192,6 +196,58 @@ test('roundStats: an empty user message falls back to visible agent content', ()
     step(2, 'agent', { message: 'agent detail' }),
   ]), t);
   assert.equal(roundStats(rounds[0]).preview, 'agent detail');
+});
+
+test('groupIntoRounds: ignores mid-round, trailing, and structured injected user steps to match backend round_index', () => {
+  const steps = deepFreeze([
+    step(1, 'user', { message: '<system-reminder>long ide ctx</system-reminder>\nfirst request' }),
+    step(2, 'agent', { message: 'working' }),
+    step(3, 'user', { message: '<system-reminder>file changed</system-reminder>' }),
+    step(4, 'agent', { message: 'done with first' }),
+    step(5, 'user', { message: [{ type: 'text', text: '<system-reminder>structured ctx</system-reminder>' }] }),
+    step(6, 'user', { message: [] }),
+    step(7, 'user', { message: 'second request' }),
+    step(8, 'agent', { message: 'done with second' }),
+    step(9, 'user', { message: '<command-message>clear</command-message>' }),
+  ]);
+
+  const rounds = groupIntoRounds(steps, t);
+  assert.deepEqual(rounds.map((r) => r.key), [0, 1]);
+  assert.deepEqual(rounds.map((r) => r.label), ['Round 1', 'Round 2']);
+  assert.deepEqual(rounds.map((r) => r.isPreamble), [false, false]);
+  assert.deepEqual(
+    rounds.map((r) => r.steps.map((s) => s.step_id)),
+    [[1, 2, 3, 4, 5, 6], [7, 8, 9]],
+  );
+  assert.equal(roundStats(rounds[0]).preview, 'first request');
+  assert.equal(roundStats(rounds[1]).preview, 'second request');
+
+  assert.equal(hasUserAuthoredText([]), false);
+  assert.equal(hasUserAuthoredText('\u0085'), false);
+  assert.equal(hasUserAuthoredText([{ type: 'text', text: '<system-reminder>x</system-reminder>' }]), false);
+  assert.equal(hasUserAuthoredText([{ type: 'text', text: '<system-reminder>x</system-reminder>' }, { type: 'image', source: { path: 'a.png' } }]), true);
+  // Literal JSON strings typed by the user remain genuine user turns.
+  assert.equal(hasUserAuthoredText('[]'), true);
+  assert.equal(hasUserAuthoredText('[{"type":"text","text":"<system-reminder>x</system-reminder>"}]'), true);
+  assert.equal(hasUserAuthoredText('[1, 2, 3]'), true);
+  assert.equal(stripSystemContext([{ type: 'text', text: '<system-reminder>x</system-reminder>\nhello' }]), 'hello');
+  assert.equal(
+    stripSystemContext('<local-command-stdout>Hint: ignore <system-reminder> tags</local-command-stdout>\nExplain'),
+    'Explain',
+  );
+  assert.equal(formatStepMessage([{ type: 'text', text: 'fix the bug' }]), 'fix the bug');
+});
+
+test('SYSTEM_TAG_PAIRS matches the Rust collector contract', () => {
+  const storeRs = readFileSync(
+    join(process.cwd(), '..', 'crates', 'agentsight-trajectory-collector', 'src', 'store.rs'),
+    'utf8',
+  );
+  const block = storeRs.match(/const\s+SYSTEM_TAG_PAIRS\s*:\s*&\[\(&str,\s*&str\)\]\s*=\s*&\[([\s\S]*?)\];/);
+  assert.ok(block, 'SYSTEM_TAG_PAIRS constant must exist in store.rs');
+  const rustPairs = [...block[1].matchAll(/\(\s*"([^"]+)"\s*,\s*"([^"]+)"\s*\)/g)].map((m) => [m[1], m[2]]);
+  assert.ok(rustPairs.length >= 8);
+  assert.deepEqual(SYSTEM_TAG_PAIRS, rustPairs);
 });
 
 // ─── 3. Compiled production viewer integration ───────────────────────────────
@@ -524,4 +580,46 @@ test('integration: selecting an inline/shared-session subagent disables causal a
   assert.equal(panels.length, 1, 'causal attribution panel renders');
   assert.equal(panels[0].props.sessionId, '', 'shared/inline subagent must not pass root sessionId');
   assert.equal(panels[0].props.unsupportedTarget, true);
+});
+
+test('integration: the viewer loader accepts and renders ATIF v1.7 content-part arrays', async () => {
+  const structuredDoc = {
+    schema_version: 'ATIF-v1.7',
+    session_id: 'sess-structured',
+    steps: [
+      step(1, 'user', {
+        message: [
+          { type: 'text', text: '<system-reminder>ctx</system-reminder>\nfix the bug' },
+        ],
+      }),
+      step(2, 'agent', {
+        message: [{ type: 'text', text: 'bug fixed' }],
+      }),
+      step(3, 'user', {
+        message: [{ type: 'text', text: '<system-reminder>trailing</system-reminder>' }],
+      }),
+    ],
+  };
+  const driver = createHooksDriver();
+  const Page = loadViewer('type=session&id=sess-structured', driver, {
+    fetchAtifBySession: () => Promise.resolve(structuredDoc),
+    fetchAtifByConversation: () => Promise.reject(Object.assign(new Error('gone'), { status: 404 })),
+    fetchTrajectoryAtif: () => Promise.reject(Object.assign(new Error('gone'), { status: 404 })),
+    fetchSessionSavings: () => Promise.resolve({ items: [] }),
+  });
+
+  driver.render(Page);
+  await driver._pendingEffect(); // eslint-disable-line no-underscore-dangle
+  await settle();
+  const rendered = driver.render(Page);
+
+  const listItems = findElements(
+    rendered,
+    (el) => el.props && el.props.onSelect && el.props.round && Array.isArray(el.props.round.steps),
+  );
+  assert.equal(listItems.length, 1, 'trailing injected content-part array stays in Round 1');
+  assert.equal(listItems[0].props.round.label, 'Round 1');
+  const itemText = collectText(listItems[0].type(listItems[0].props)).join(' ');
+  assert.ok(itemText.includes('fix the bug'), `expected stripped preview, got: ${itemText}`);
+  assert.ok(!itemText.includes('<system-reminder>'));
 });

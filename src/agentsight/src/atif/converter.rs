@@ -43,6 +43,7 @@ fn text_step(step_id: usize, source: StepSource, timestamp_ns: i64, message: Str
         extra,
         llm_call_count: None,
         is_copied_context: None,
+        message_is_content_parts: false,
     }
 }
 
@@ -622,6 +623,7 @@ fn build_agent_step(
         extra: Some(extra),
         llm_call_count: None,
         is_copied_context: None,
+        message_is_content_parts: false,
     }
 }
 

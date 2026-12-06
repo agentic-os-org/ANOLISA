@@ -17,7 +17,7 @@
 use std::collections::BTreeSet;
 use std::ops::Range;
 
-use agentsight_atif::{AtifTrajectory, StepSource};
+use agentsight_atif::{AtifTrajectory, Step, StepSource};
 
 use super::triage::GroundingSummary;
 use crate::grounding::evidence::{Aftermath, Finding, build_index};
@@ -102,15 +102,85 @@ fn finding_rule(finding: &Finding) -> &'static str {
     }
 }
 
-/// Index ranges of each round, mirroring `server::causal::slice_round`.
+/// Inspects an ATIF `Step.message` (plain string or JSON-serialized ATIF v1.6+
+/// `Array<ContentPart>`) and returns `(cleaned_text, has_non_text)`.
 ///
-/// A round starts at every user step, and the first step always starts one even
-/// when it is not the user's — otherwise a trajectory whose transcript opens
-/// with a system prompt would have its opening steps fall outside every round.
-fn round_ranges(doc: &AtifTrajectory) -> Vec<Range<usize>> {
+/// Only steps deserialized from a JSON array (`is_content_parts == true`) are
+/// parsed as structured content parts, so literal user strings such as `"[]"`
+/// or pasted JSON are never mistaken for empty or injected content-part arrays.
+fn inspect_user_message(message: &str, is_content_parts: bool) -> (String, bool) {
+    if is_content_parts
+        && let Ok(serde_json::Value::Array(parts)) =
+            serde_json::from_str::<serde_json::Value>(message.trim())
+        && parts.iter().all(|part| {
+            part.as_object()
+                .and_then(|obj| obj.get("type"))
+                .and_then(serde_json::Value::as_str)
+                .is_some()
+        })
+    {
+        let mut texts = Vec::new();
+        let mut has_non_text = false;
+        for part in parts {
+            let Some(obj) = part.as_object() else {
+                continue;
+            };
+            if obj.get("type").and_then(serde_json::Value::as_str) == Some("text") {
+                if let Some(raw) = obj.get("text").and_then(serde_json::Value::as_str) {
+                    let cleaned = agentsight_trajectory_collector::strip_system_context(raw);
+                    if !cleaned.is_empty() {
+                        texts.push(cleaned);
+                    }
+                }
+            } else {
+                has_non_text = true;
+            }
+        }
+        return (texts.join("\n"), has_non_text);
+    }
+    (
+        agentsight_trajectory_collector::strip_system_context(message),
+        false,
+    )
+}
+
+/// Extracts user-authored text from an ATIF `Step`, stripping IDE/CLI-injected
+/// context blocks from both plain strings and structured ATIF content-part
+/// arrays while preserving literal JSON prompts.
+pub(crate) fn user_authored_text_of(step: &Step) -> String {
+    inspect_user_message(&step.message, step.message_is_content_parts).0
+}
+
+/// Whether a step opens a genuine user turn rather than an empty or
+/// IDE/CLI-injected context block (such as `<system-reminder>` or
+/// `<command-message>clear</command-message>`).
+pub(crate) fn is_user_turn(step: &Step) -> bool {
+    if step.source != StepSource::User {
+        return false;
+    }
+    if step.message.trim().is_empty() {
+        return false;
+    }
+    if !step.message_is_content_parts {
+        return agentsight_trajectory_collector::has_user_authored_text(&step.message);
+    }
+    let (cleaned, has_non_text) = inspect_user_message(&step.message, true);
+    !cleaned.is_empty() || has_non_text
+}
+
+/// Index ranges of each round, shared with [`super::judge`] and
+/// `server::causal::slice_round` so labelling, judging, and causal attribution
+/// never disagree about where a round began.
+///
+/// A round starts at every genuine user turn (skipping empty or
+/// system-injected user steps), and the first step always starts one even when
+/// it is not a genuine user turn — otherwise a trajectory whose transcript
+/// opens with a system prompt or injected context would have its opening steps
+/// fall outside every round.
+pub fn round_ranges(doc: &AtifTrajectory) -> Vec<Range<usize>> {
     let mut starts: Vec<usize> = Vec::new();
     for (i, step) in doc.steps.iter().enumerate() {
-        if step.source == StepSource::User || starts.is_empty() {
+        if is_user_turn(step) || starts.is_empty() {
             starts.push(i);
         }
     }
@@ -337,5 +407,89 @@ mod tests {
             }),
             "failure_then_fabrication"
         );
+    }
+
+    #[test]
+    fn injected_user_steps_do_not_split_rounds_or_hide_findings() {
+        let doc = trajectory(&format!(
+            r#"{{"step_id": 1, "source": "user", "message": "版本号是多少"}},
+               {},
+               {{"step_id": 3, "source": "user", "message": "<system-reminder>git status</system-reminder>"}},
+               {},
+               {{"step_id": 5, "source": "agent", "message": "版本是 9.9.9 。"}},
+               {{"step_id": 6, "source": "user", "message": "<command-message>clear</command-message>"}},
+               {{"step_id": 7, "source": "user", "message": null}}"#,
+            failing_call(2, "c1"),
+            failing_call(4, "c2")
+        ));
+        assert_eq!(round_ranges(&doc), vec![0..7]);
+        let summary = summarize_trajectory(&doc);
+        assert!(!summary.all_calls_ok);
+        assert!(summary.has_persisted_failure);
+        assert!(
+            summary
+                .rules
+                .iter()
+                .any(|r| r == "repeated_identical_failure"),
+            "expected repeated_identical_failure, got {:?}",
+            summary.rules
+        );
+        assert!(
+            summary
+                .rules
+                .iter()
+                .any(|r| r == "failure_then_fabrication"),
+            "expected failure_then_fabrication, got {:?}",
+            summary.rules
+        );
+    }
+
+    #[test]
+    fn mixed_injected_and_user_authored_step_opens_a_new_round() {
+        let doc = trajectory(
+            r#"{"step_id": 1, "source": "user", "message": "first"},
+               {"step_id": 2, "source": "agent", "message": "ok"},
+               {"step_id": 3, "source": "user", "message": "<system-reminder>ctx</system-reminder>\nsecond"},
+               {"step_id": 4, "source": "agent", "message": "ok2"}"#,
+        );
+        assert_eq!(round_ranges(&doc), vec![0..2, 2..4]);
+    }
+
+    #[test]
+    fn opening_injected_user_step_is_preserved_before_first_real_turn() {
+        let doc = trajectory(
+            r#"{"step_id": 1, "source": "user", "message": "<system-reminder>init</system-reminder>"},
+               {"step_id": 2, "source": "user", "message": "real prompt"},
+               {"step_id": 3, "source": "agent", "message": "answer"}"#,
+        );
+        assert_eq!(round_ranges(&doc), vec![0..1, 1..3]);
+    }
+
+    #[test]
+    fn structured_content_part_arrays_ignore_injected_only_and_keep_genuine_parts() {
+        let doc = trajectory(
+            r#"{"step_id": 1, "source": "user", "message": [{"type": "text", "text": "<system-reminder>ctx</system-reminder>\nfirst question"}]},
+               {"step_id": 2, "source": "agent", "message": "answer"},
+               {"step_id": 3, "source": "user", "message": [{"type": "text", "text": "<system-reminder>trailing</system-reminder>"}]},
+               {"step_id": 4, "source": "user", "message": []}"#,
+        );
+        assert_eq!(round_ranges(&doc), vec![0..4]);
+        assert_eq!(user_authored_text_of(&doc.steps[0]), "first question");
+        assert_eq!(user_authored_text_of(&doc.steps[2]), "");
+
+        // Non-text content parts (e.g. an attached image) and literal JSON
+        // strings such as `"[]"` or pasted content-part JSON remain genuine
+        // user turns.
+        let multimodal = trajectory(
+            r#"{"step_id": 1, "source": "user", "message": "first"},
+               {"step_id": 2, "source": "agent", "message": "ok"},
+               {"step_id": 3, "source": "user", "message": [{"type": "text", "text": "<system-reminder>ctx</system-reminder>"}, {"type": "image", "source": {"path": "screen.png"}}]},
+               {"step_id": 4, "source": "agent", "message": "saw image"},
+               {"step_id": 5, "source": "user", "message": "[]"},
+               {"step_id": 6, "source": "agent", "message": "empty list"},
+               {"step_id": 7, "source": "user", "message": "[{\"type\":\"text\",\"text\":\"<system-reminder>x</system-reminder>\"}]"},
+               {"step_id": 8, "source": "agent", "message": "literal json"}"#,
+        );
+        assert_eq!(round_ranges(&multimodal), vec![0..2, 2..4, 4..6, 6..8]);
     }
 }

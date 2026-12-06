@@ -34,24 +34,146 @@ export interface RoundStats {
   preview: string;
 }
 
+/** XML-style tag pairs injected into user turns by IDEs/CLIs.
+ *  Must stay aligned with `SYSTEM_TAG_PAIRS` in
+ *  `crates/agentsight-trajectory-collector/src/store.rs` and
+ *  `reuse::summarize::round_ranges` / `server::causal::slice_round` so
+ *  dashboard round indices match the backend's `round_index`. */
+export const SYSTEM_TAG_PAIRS: ReadonlyArray<readonly [string, string]> = [
+  ['<system-reminder>', '</system-reminder>'],
+  ['<current_notes_content>', '</current_notes_content>'],
+  ['<command-message>', '</command-message>'],
+  ['<command-name>', '</command-name>'],
+  ['<command-args>', '</command-args>'],
+  ['<local-command-caveat>', '</local-command-caveat>'],
+  ['<local-command-stdout>', '</local-command-stdout>'],
+  ['<local-command-stderr>', '</local-command-stderr>'],
+];
+
+function stripSystemTags(text: string): string {
+  // Strip SYSTEM_TAG_PAIRS left-to-right by earliest opening tag, matching
+  // `strip_system_tags` in `agentsight-trajectory-collector/src/store.rs`.
+  let out = '';
+  let cursor = 0;
+  while (cursor < text.length) {
+    let bestPos = -1;
+    let bestOpen = '';
+    let bestClose = '';
+    for (const [open, close] of SYSTEM_TAG_PAIRS) {
+      const pos = text.indexOf(open, cursor);
+      if (pos !== -1 && (bestPos === -1 || pos < bestPos)) {
+        bestPos = pos;
+        bestOpen = open;
+        bestClose = close;
+      }
+    }
+    if (bestPos === -1) {
+      out += text.slice(cursor);
+      break;
+    }
+    out += text.slice(cursor, bestPos);
+    const afterOpen = bestPos + bestOpen.length;
+    const closePos = text.indexOf(bestClose, afterOpen);
+    if (closePos === -1) {
+      // An unclosed system tag swallows the remainder of the message.
+      break;
+    }
+    cursor = closePos + bestClose.length;
+  }
+  let result = out;
+  while (result.includes('\n\n\n')) {
+    result = result.replace(/\n\n\n/g, '\n\n');
+  }
+  // Match Rust `char::is_whitespace` and Python `str.strip()` on U+0085 (NEL),
+  // which JS `String.prototype.trim()` does not strip.
+  return result.replace(/^[\s\u0085]+|[\s\u0085]+$/g, '');
+}
+
+function isTypedContentParts(value: unknown): value is Array<Record<string, unknown>> {
+  return (
+    Array.isArray(value) &&
+    value.every(
+      part =>
+        part !== null &&
+        typeof part === 'object' &&
+        !Array.isArray(part) &&
+        typeof (part as Record<string, unknown>).type === 'string',
+    )
+  );
+}
+
+function inspectUserMessage(message: unknown): { text: string; hasNonText: boolean } {
+  if (message === null || message === undefined) {
+    return { text: '', hasNonText: false };
+  }
+  if (isTypedContentParts(message)) {
+    const texts: string[] = [];
+    let hasNonText = false;
+    for (const part of message) {
+      if (part.type === 'text') {
+        if (typeof part.text === 'string') {
+          const cleaned = stripSystemTags(part.text);
+          if (cleaned) texts.push(cleaned);
+        }
+      } else {
+        hasNonText = true;
+      }
+    }
+    return { text: texts.join('\n'), hasNonText };
+  }
+  const raw = typeof message === 'string' ? message : (JSON.stringify(message) ?? '');
+  return { text: stripSystemTags(raw), hasNonText: false };
+}
+
+/** Render a step message (string or ATIF v1.6+ Array<ContentPart>) as plain text. */
+export function formatStepMessage(message: unknown): string {
+  if (message === null || message === undefined) return '';
+  if (typeof message === 'string') return message;
+  if (isTypedContentParts(message)) {
+    const parts: string[] = [];
+    for (const part of message) {
+      if (part.type === 'text' && typeof part.text === 'string') {
+        if (part.text) parts.push(part.text);
+      } else {
+        parts.push(JSON.stringify(part) ?? '');
+      }
+    }
+    return parts.join('\n');
+  }
+  return JSON.stringify(message) ?? '';
+}
+
+/** Strip IDE/CLI-injected context blocks from a user step message. */
+export function stripSystemContext(message: unknown): string {
+  return inspectUserMessage(message).text;
+}
+
+/** Whether a user step carries genuine user-authored text (or a non-text
+ *  content part such as an image), matching the backend's round boundary rule. */
+export function hasUserAuthoredText(message: unknown): boolean {
+  const { text, hasNonText } = inspectUserMessage(message);
+  return text.length > 0 || hasNonText;
+}
+
 function toolCallsOf(step: AtifStep): AtifToolCall[] {
   return Array.isArray(step.tool_calls) ? step.tool_calls : [];
 }
 
-/** Group steps into rounds: a round starts at each user step and spans the
- *  following agent/system steps, mirroring the round-based trajectory view. */
+/** Group steps into rounds: a round starts at each genuine user turn (skipping
+ *  empty or system-injected user steps) and spans the following steps, matching
+ *  backend `reuse::summarize::round_ranges` and `server::causal::slice_round`. */
 export function groupIntoRounds(steps: AtifStep[], t: Translate): Round[] {
   const rounds: Round[] = [];
   let userRoundCount = 0;
   for (const step of steps) {
-    if (step.source === 'user' || rounds.length === 0) {
-      const isUser = step.source === 'user';
-      if (isUser) userRoundCount++;
+    const isUserTurn = step.source === 'user' && hasUserAuthoredText(step.message);
+    if (isUserTurn || rounds.length === 0) {
+      if (isUserTurn) userRoundCount++;
       rounds.push({
         key: rounds.length,
-        label: isUser ? t('atif.round', { n: userRoundCount }) : t('atif.preamble'),
-        isPreamble: !isUser,
-        userStep: isUser ? step : null,
+        label: isUserTurn ? t('atif.round', { n: userRoundCount }) : t('atif.preamble'),
+        isPreamble: !isUserTurn,
+        userStep: isUserTurn ? step : null,
         steps: [step],
       });
     } else {
@@ -76,7 +198,7 @@ export function initialRound(rounds: Round[], sections: Set<string>): number | n
 
 /** Aggregate per-round statistics: tool-call and token totals, the round's
  *  first timestamp and a whitespace-collapsed preview of its opening
- *  message (the user step's message, else the first step carrying one). */
+ *  message (the user step's user-authored message, else the first step carrying one). */
 export function roundStats(round: Round): RoundStats {
   let toolCallCount = 0, promptSum = 0, completionSum = 0;
   for (const s of round.steps) {
@@ -84,9 +206,10 @@ export function roundStats(round: Round): RoundStats {
     promptSum += s.metrics?.prompt_tokens ?? 0;
     completionSum += s.metrics?.completion_tokens ?? 0;
   }
-  const previewSource = round.userStep?.message?.trim()
-    ? round.userStep.message
-    : round.steps.find(s => s.message?.trim())?.message ?? '';
+  const userPreview = round.userStep ? stripSystemContext(round.userStep.message) : '';
+  const previewSource = userPreview
+    ? userPreview
+    : round.steps.map(s => formatStepMessage(s.message)).find(text => text.trim()) ?? '';
   const preview = previewSource
     .replace(/\s+/g, ' ')
     .trim();

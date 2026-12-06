@@ -1424,7 +1424,7 @@ test('available causal storage still persists the completed result under its rou
     calls.runCausalAttribution[0].resolve({ case: result, cached: false });
     await pending;
     assert.equal(storage.size, 1);
-    const history = JSON.parse(storage.get('agentsight.causal.history.v2:session:sess-1:r0'));
+    const history = JSON.parse(storage.get('agentsight.causal.history.v3:session:sess-1:r0'));
     assert.equal(history[0].complaint, 'Check this round');
     assert.deepEqual(history[0].caseData, result);
     assert.equal(driver.slots[2].value, null);
@@ -3270,7 +3270,7 @@ for (const navigation of ['clear', 'select']) {
   for (const outcome of ['success', 'failure']) {
     test(`causal history ${navigation} retires a pending run's ${outcome}`, async () => {
       const previousWindow = global.window;
-      const key = 'agentsight.causal.history.v2:session:sess-1:r0';
+      const key = 'agentsight.causal.history.v3:session:sess-1:r0';
       const saved = { complaint: 'saved complaint', ranAt: '2026-01-01T00:00:00Z',
         caseData: { id: 'saved', title: 'Saved verdict', nodes: [], edges: [], outcome: 'pass' } };
       const storage = new Map([[key, JSON.stringify([saved])]]);
