@@ -513,6 +513,7 @@ fn spawn_local_bridge(uds_path: &Path) -> io::Result<u16> {
 
 fn run_local_bridge(uds_path: &Path, ready_fd: libc::c_int) -> io::Result<()> {
     set_parent_death_signal()?;
+    harden_bridge_process()?;
     let listener = bind_local_loopback_listener()?;
     let port = listener.local_addr()?.port();
 
@@ -623,6 +624,18 @@ fn set_parent_death_signal() -> io::Result<()> {
     } else {
         Ok(())
     }
+}
+
+fn harden_bridge_process() -> io::Result<()> {
+    // Prevent same-UID sandboxed processes from inspecting or injecting into
+    // the local bridge via /proc/<pid>/mem, ptrace, or cross-process VM I/O.
+    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn proxy_bidirectional(mut tcp_stream: TcpStream, mut unix_stream: UnixStream) -> io::Result<()> {
@@ -1033,5 +1046,14 @@ mod tests {
                 .contains("managed proxy mode requires proxy environment variables"),
             "unexpected error: {error}"
         );
+    }
+
+    #[test]
+    fn harden_bridge_process_disables_dumpable_and_sets_no_new_privs() {
+        super::harden_bridge_process().expect("bridge process hardening should succeed");
+        let dumpable = unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) };
+        let no_new_privs = unsafe { libc::prctl(libc::PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) };
+        assert_eq!(dumpable, 0);
+        assert_eq!(no_new_privs, 1);
     }
 }
