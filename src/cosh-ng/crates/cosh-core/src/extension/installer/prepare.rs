@@ -232,11 +232,29 @@ impl ExtensionInstaller {
             let previous_fingerprint = previous_metadata
                 .as_ref()
                 .map(|metadata| metadata.capability_fingerprint.as_str());
+            let changed = match previous_metadata.as_ref() {
+                Some(metadata) => {
+                    metadata.version != parsed.config.version
+                        || metadata.resolved_revision.as_deref()
+                            != Some(materialized.resolved_revision.as_str())
+                        || metadata.content_digest != digest
+                        || metadata.capability_fingerprint != parsed.capability_fingerprint
+                }
+                None => true,
+            };
+            // An upstream commit that modifies bundled hook scripts or MCP
+            // server binaries without changing `copilot-extension.json` keeps
+            // the same capability_fingerprint; require fresh consent whenever
+            // package content changes on an extension with executable hooks or
+            // MCP servers.
+            let executable_content_changed =
+                changed && (!parsed.mcp_servers.is_empty() || !parsed.config.hooks.is_empty());
             let consent_required = previous_fingerprint
                 != Some(parsed.capability_fingerprint.as_str())
                 || previous_metadata.as_ref().is_some_and(|metadata| {
                     metadata.consent_policy_version != CONSENT_POLICY_VERSION
-                });
+                })
+                || executable_content_changed;
             let reused_consent_reference = previous_metadata
                 .as_ref()
                 .filter(|_| !consent_required)
@@ -251,16 +269,6 @@ impl ExtensionInstaller {
                 })
                 .unwrap_or("unknown")
                 .to_string();
-            let changed = match previous_metadata.as_ref() {
-                Some(metadata) => {
-                    metadata.version != parsed.config.version
-                        || metadata.resolved_revision.as_deref()
-                            != Some(materialized.resolved_revision.as_str())
-                        || metadata.content_digest != digest
-                        || metadata.capability_fingerprint != parsed.capability_fingerprint
-                }
-                None => true,
-            };
             let preflight = ExtensionPreflight {
                 operation_id: operation_id.clone(),
                 action,
