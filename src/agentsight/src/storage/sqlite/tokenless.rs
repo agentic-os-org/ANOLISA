@@ -105,17 +105,7 @@ impl TokenlessStatsStore {
                 .map(|s| s as &dyn rusqlite::types::ToSql)
                 .collect();
 
-            let rows = match stmt.query_map(params.as_slice(), |row| {
-                Ok(TokenlessStatRow {
-                    session_id: row.get(0)?,
-                    tool_use_id: row.get(1)?,
-                    before_tokens: row.get(2)?,
-                    after_tokens: row.get(3)?,
-                    before_text: row.get(4)?,
-                    after_text: row.get(5)?,
-                    operation: row.get(6)?,
-                })
-            }) {
+            let rows = match stmt.query_map(params.as_slice(), |row| read_stat_row(row, 0)) {
                 Ok(rows) => rows,
                 Err(e) => {
                     log::warn!("Failed to query stats.db: {e}");
@@ -164,17 +154,7 @@ impl TokenlessStatsStore {
                 .map(|s| s as &dyn rusqlite::types::ToSql)
                 .collect();
 
-            let rows = match stmt.query_map(params.as_slice(), |row| {
-                Ok(TokenlessStatRow {
-                    session_id: row.get(0)?,
-                    tool_use_id: row.get(1)?,
-                    before_tokens: row.get(2)?,
-                    after_tokens: row.get(3)?,
-                    before_text: row.get(4)?,
-                    after_text: row.get(5)?,
-                    operation: row.get(6)?,
-                })
-            }) {
+            let rows = match stmt.query_map(params.as_slice(), |row| read_stat_row(row, 0)) {
                 Ok(rows) => rows,
                 Err(e) => {
                     log::warn!("Failed to query stats.db by tool_use_id: {e}");
@@ -265,18 +245,7 @@ impl TokenlessStatsStore {
             params.push(&lower);
             params.push(&upper);
             let rows = match stmt.query_map(params.as_slice(), |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    TokenlessStatRow {
-                        session_id: row.get(1)?,
-                        tool_use_id: row.get(2)?,
-                        before_tokens: row.get(3)?,
-                        after_tokens: row.get(4)?,
-                        before_text: row.get(5)?,
-                        after_text: row.get(6)?,
-                        operation: row.get(7)?,
-                    },
-                ))
+                Ok((row.get::<_, String>(0)?, read_stat_row(row, 1)?))
             }) {
                 Ok(rows) => rows,
                 Err(e) => {
@@ -380,6 +349,23 @@ impl TokenlessStatsStore {
         }
         summary
     }
+}
+
+/// Decode a `TokenlessStatRow` starting at column `offset`, treating nullable
+/// `session_id` and `tool_use_id` SQLite values as empty strings so callers
+/// matching by one identifier do not drop rows where the other is `NULL`.
+fn read_stat_row(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<TokenlessStatRow> {
+    Ok(TokenlessStatRow {
+        session_id: row.get::<_, Option<String>>(offset)?.unwrap_or_default(),
+        tool_use_id: row
+            .get::<_, Option<String>>(offset + 1)?
+            .unwrap_or_default(),
+        before_tokens: row.get(offset + 2)?,
+        after_tokens: row.get(offset + 3)?,
+        before_text: row.get(offset + 4)?,
+        after_text: row.get(offset + 5)?,
+        operation: row.get(offset + 6)?,
+    })
 }
 
 /// Whether a `stats.timestamp` value falls inside `[start_ns, end_ns]`.
@@ -762,5 +748,74 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn readers_preserve_rows_with_null_session_or_tool_ids() {
+        let base_secs: i64 = 1_700_000_000;
+        let base_ns = base_secs * 1_000_000_000;
+        let timestamp = Utc.timestamp_opt(base_secs, 0).unwrap().to_rfc3339();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stats.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute(
+                "CREATE TABLE stats (
+                    timestamp TEXT NOT NULL,
+                    session_id TEXT,
+                    tool_use_id TEXT,
+                    before_tokens INTEGER NOT NULL,
+                    after_tokens INTEGER NOT NULL,
+                    before_text TEXT,
+                    after_text TEXT,
+                    operation TEXT NOT NULL,
+                    mode TEXT
+                )",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO stats
+                 (timestamp, session_id, tool_use_id, before_tokens, after_tokens, before_text, after_text, operation, mode)
+                 VALUES (?1, NULL, 't_null_session', 1000, 100, 'raw', 'compressed', 'compress-response', 'active')",
+                [&timestamp],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO stats
+                 (timestamp, session_id, tool_use_id, before_tokens, after_tokens, operation, mode)
+                 VALUES (?1, 's_null_tool', NULL, 600, 200, 'compress-response', 'active')",
+                [&timestamp],
+            )
+            .unwrap();
+        }
+
+        let store = TokenlessStatsStore::open_if_exists(&path).unwrap();
+
+        let by_tool = store.get_stats_by_tool_use_ids(&["t_null_session"]);
+        assert_eq!(by_tool.len(), 1);
+        assert_eq!(by_tool[0].session_id, "");
+        assert_eq!(by_tool[0].tool_use_id, "t_null_session");
+        assert_eq!(by_tool[0].before_tokens, 1000);
+        assert_eq!(by_tool[0].after_tokens, 100);
+        assert_eq!(by_tool[0].before_text.as_deref(), Some("raw"));
+        assert_eq!(by_tool[0].after_text.as_deref(), Some("compressed"));
+
+        let windowed =
+            store.get_stats_by_tool_use_ids_in_window(&["t_null_session"], base_ns, base_ns);
+        assert_eq!(windowed.len(), 1);
+        assert_eq!(windowed[0].session_id, "");
+        assert_eq!(windowed[0].tool_use_id, "t_null_session");
+
+        let by_session = store.get_stats_by_session_ids(&["s_null_tool"]);
+        assert_eq!(by_session.len(), 1);
+        assert_eq!(by_session[0].session_id, "s_null_tool");
+        assert_eq!(by_session[0].tool_use_id, "");
+        assert_eq!(by_session[0].before_tokens, 600);
+        assert_eq!(by_session[0].after_tokens, 200);
+
+        let summary = store.summary_in_window(base_ns, base_ns);
+        assert_eq!(summary.records, 2);
+        assert_eq!(summary.saved_tokens(), 1300);
     }
 }
