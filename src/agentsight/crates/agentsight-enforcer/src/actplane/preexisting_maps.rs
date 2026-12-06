@@ -85,7 +85,7 @@ pub(super) fn structured_write_entries(
 struct Mapping {
     dev: u32,
     ino: u64,
-    path: String,
+    path: Vec<u8>,
 }
 
 /// Rejects the apply when any process in the `root_pid` tree already holds
@@ -123,7 +123,7 @@ pub(super) fn reject_preexisting_read_mappings(
         return Ok(());
     }
     for pid in process_tree(root_pid) {
-        let maps = match fs::read_to_string(format!("/proc/{pid}/maps")) {
+        let maps = match fs::read(format!("/proc/{pid}/maps")) {
             Ok(maps) => maps,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound && pid != root_pid => {
                 continue;
@@ -134,13 +134,13 @@ pub(super) fn reject_preexisting_read_mappings(
                 )));
             }
         };
-        for line in maps.lines() {
+        for line in maps.split(|&byte| byte == b'\n') {
             if let Some(mapping) = parse_file_mapping(line, false)
                 && protected.iter().any(|entry| matches_entry(&mapping, entry))
             {
                 return Err(BackendError::CompileFailure(format!(
                     "process {pid} holds a pre-existing mapping of {}; restart it without the mapping before applying read protection",
-                    mapping.path
+                    String::from_utf8_lossy(&mapping.path)
                 )));
             }
         }
@@ -152,10 +152,10 @@ fn reject_writable_shared_mappings(
     pid: i32,
     protected: &[ProtectedEntry],
 ) -> Result<(), BackendError> {
-    let Ok(maps) = fs::read_to_string(format!("/proc/{pid}/maps")) else {
+    let Ok(maps) = fs::read(format!("/proc/{pid}/maps")) else {
         return Ok(());
     };
-    for line in maps.lines() {
+    for line in maps.split(|&byte| byte == b'\n') {
         let Some(mapping) = parse_shared_mapping(line) else {
             continue;
         };
@@ -163,7 +163,7 @@ fn reject_writable_shared_mappings(
             if matches_entry(&mapping, entry) {
                 return Err(BackendError::PreexistingWritableMap {
                     pid,
-                    path: mapping.path,
+                    path: String::from_utf8_lossy(&mapping.path).into_owned(),
                 });
             }
         }
@@ -252,16 +252,21 @@ fn matches_entry(mapping: &Mapping, entry: &ProtectedEntry) -> bool {
             subtree_prefixes,
             exact_entries,
         } => {
+            let path = mapping.path.as_slice();
             let under_tree = entry.path == "/"
-                || mapping.path == entry.path
-                || mapping.path.starts_with(&format!("{}/", entry.path));
+                || path
+                    .strip_prefix(entry.path.as_bytes())
+                    .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with(b"/"));
+            // Compare raw bytes so replacement characters cannot conflate paths.
             // ExactEntry exclusions match one entry only; a prefix match
             // would silently fail open for siblings such as "<name>2".
             under_tree
-                && !exact_entries.contains(&mapping.path)
+                && !exact_entries
+                    .iter()
+                    .any(|excluded| path == excluded.as_bytes())
                 && !subtree_prefixes
                     .iter()
-                    .any(|prefix| mapping.path.starts_with(prefix))
+                    .any(|prefix| path.starts_with(prefix.as_bytes()))
         }
     }
 }
@@ -273,23 +278,22 @@ fn matches_entry(mapping: &Mapping, entry: &ProtectedEntry) -> bool {
 /// does not escape spaces, so whitespace-splitting it would truncate paths
 /// and fail open on tree-prefix matches. The four kernel octal escapes are
 /// reversed by `unescape_maps_path`.
-fn parse_shared_mapping(line: &str) -> Option<Mapping> {
+fn parse_shared_mapping(line: &[u8]) -> Option<Mapping> {
     parse_file_mapping(line, true)
 }
 
-fn parse_file_mapping(line: &str, shared_only: bool) -> Option<Mapping> {
-    let mut fields = line.splitn(6, ' ');
+fn parse_file_mapping(line: &[u8], shared_only: bool) -> Option<Mapping> {
+    let mut fields = line.splitn(6, |&byte| byte == b' ');
     let _range = fields.next()?;
     let perms = fields.next()?;
     let _offset = fields.next()?;
-    let dev = fields.next()?;
-    let ino = fields.next()?;
-    let path = fields.next()?.trim_start_matches(' ').trim_end();
-    let perms = perms.as_bytes();
+    let dev = std::str::from_utf8(fields.next()?).ok()?;
+    let ino = std::str::from_utf8(fields.next()?).ok()?;
+    let path = fields.next()?.trim_ascii_start();
     if perms.len() < 4 || (shared_only && perms[3] != b's') {
         return None;
     }
-    if path.is_empty() || path.starts_with('[') {
+    if path.is_empty() || path.starts_with(b"[") {
         return None;
     }
     let (major, minor) = dev.split_once(':')?;
@@ -303,8 +307,7 @@ fn parse_file_mapping(line: &str, shared_only: bool) -> Option<Mapping> {
 }
 
 /// Reverses the kernel's octal escapes for space, tab, newline and backslash.
-fn unescape_maps_path(raw: &str) -> String {
-    let bytes = raw.as_bytes();
+fn unescape_maps_path(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;
     while index < bytes.len() {
@@ -336,7 +339,7 @@ fn unescape_maps_path(raw: &str) -> String {
         out.push(bytes[index]);
         index += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
 }
 
 /// Collects `root_pid` and every descendant via `/proc` parent links.
@@ -379,7 +382,8 @@ fn walk_tree(root_pid: i32, children: &HashMap<i32, Vec<i32>>) -> Vec<i32> {
 }
 
 fn parent_of(pid: i32) -> Option<i32> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let bytes = fs::read(format!("/proc/{pid}/stat")).ok()?;
+    let stat = String::from_utf8_lossy(&bytes);
     let rest = stat.rsplit_once(')')?.1;
     // Fields after comm: state, ppid, ...
     rest.split_whitespace().nth(1)?.parse().ok()
@@ -388,17 +392,21 @@ fn parent_of(pid: i32) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::{OsStr, OsString};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::PathBuf;
 
     #[test]
     fn only_shared_file_lines_parse() {
-        let line = "7f0000000000-7f0000001000 rw-s 00000000 103:02 1234567 /srv/data/keep.txt";
+        let line = b"7f0000000000-7f0000001000 rw-s 00000000 103:02 1234567 /srv/data/keep.txt";
         let mapping = parse_shared_mapping(line).expect("shared writable file line");
         assert_eq!(mapping.dev, (0x103 << 20) | 0x02);
         assert_eq!(mapping.ino, 1234567);
-        assert_eq!(mapping.path, "/srv/data/keep.txt");
+        assert_eq!(mapping.path, b"/srv/data/keep.txt");
         assert!(
             parse_shared_mapping(
-                "7f0000000000-7f0000001000 r--s 00000000 103:02 1 /srv/data/keep.txt"
+                b"7f0000000000-7f0000001000 r--s 00000000 103:02 1 /srv/data/keep.txt"
             )
             .is_some(),
             "read-only shared mappings can be escalated"
@@ -407,7 +415,10 @@ mod tests {
             "7f0000000000-7f0000001000 rw-p 00000000 103:02 1 /srv/data/keep.txt",
             "7f0000000000-7f0000001000 rw-s 00000000 00:00 0 [anon_shm]",
         ] {
-            assert!(parse_shared_mapping(denied).is_none(), "{denied}");
+            assert!(
+                parse_shared_mapping(denied.as_bytes()).is_none(),
+                "{denied}"
+            );
         }
     }
 
@@ -423,27 +434,27 @@ mod tests {
         let inside = Mapping {
             dev: 1,
             ino: 2,
-            path: "/srv/data/keep.txt".into(),
+            path: b"/srv/data/keep.txt".to_vec(),
         };
         let excluded = Mapping {
             dev: 1,
             ino: 3,
-            path: "/srv/data/cache/tmp.bin".into(),
+            path: b"/srv/data/cache/tmp.bin".to_vec(),
         };
         let exact_excluded = Mapping {
             dev: 1,
             ino: 6,
-            path: "/srv/data/keep2.txt".into(),
+            path: b"/srv/data/keep2.txt".to_vec(),
         };
         let sibling_of_subtree = Mapping {
             dev: 1,
             ino: 7,
-            path: "/srv/data/cache2/tmp.bin".into(),
+            path: b"/srv/data/cache2/tmp.bin".to_vec(),
         };
         let outside = Mapping {
             dev: 1,
             ino: 4,
-            path: "/srv/database.txt".into(),
+            path: b"/srv/database.txt".to_vec(),
         };
         assert!(matches_entry(&inside, &entry));
         assert!(!matches_entry(&excluded, &entry));
@@ -466,12 +477,12 @@ mod tests {
         let alias = Mapping {
             dev: 1,
             ino: 2,
-            path: "/mnt/alias/token".into(),
+            path: b"/mnt/alias/token".to_vec(),
         };
         let other = Mapping {
             dev: 1,
             ino: 3,
-            path: "/srv/secrets/other".into(),
+            path: b"/srv/secrets/other".to_vec(),
         };
         assert!(
             matches_entry(&alias, &entry),
@@ -495,7 +506,7 @@ mod tests {
         let mapping = Mapping {
             dev: 1,
             ino: 2,
-            path: "/etc/somewhere/keep.txt".into(),
+            path: b"/etc/somewhere/keep.txt".to_vec(),
         };
         assert!(
             matches_entry(&mapping, &entry),
@@ -506,10 +517,19 @@ mod tests {
     #[test]
     fn maps_paths_with_spaces_and_escapes_parse_whole() {
         let mapping = parse_shared_mapping(
-            "7f0000000000-7f0000001000 rw-s 00000000 103:02 1 /srv/my data/keep\\040name.txt",
+            b"7f0000000000-7f0000001000 rw-s 00000000 103:02 1 /srv/my data/keep\\040name.txt",
         )
         .expect("space-bearing path stays intact");
-        assert_eq!(mapping.path, "/srv/my data/keep name.txt");
+        assert_eq!(mapping.path, b"/srv/my data/keep name.txt");
+    }
+
+    #[test]
+    fn maps_paths_preserve_non_utf8_bytes_and_trailing_whitespace() {
+        let mapping = parse_shared_mapping(
+            b"7f0000000000-7f0000001000 rw-s 00000000 103:02 1 /srv/data/\xff\\012name ",
+        )
+        .expect("path bytes do not affect map fields");
+        assert_eq!(mapping.path, b"/srv/data/\xff\nname ");
     }
 
     #[test]
@@ -537,7 +557,10 @@ mod tests {
         for perms in ["r--p", "rw-p", "---p", "--xp", "r--s"] {
             let line =
                 format!("7f0000000000-7f0000001000 {perms} 00000000 103:02 1 /srv/secret.key");
-            assert!(parse_file_mapping(&line, false).is_some(), "{perms}");
+            assert!(
+                parse_file_mapping(line.as_bytes(), false).is_some(),
+                "{perms}"
+            );
         }
     }
 
@@ -586,16 +609,16 @@ mod tests {
     #[test]
     fn parse_file_mapping_handles_kernel_column_padding() {
         let dir_mapping = parse_file_mapping(
-            "7f0000000000-7f0000001000 rw-s 00000000 103:02 1234567                      /srv/data/keep.txt",
+            b"7f0000000000-7f0000001000 rw-s 00000000 103:02 1234567                      /srv/data/keep.txt",
             true,
         )
         .expect("padded writable shared mapping must parse");
-        assert_eq!(dir_mapping.path, "/srv/data/keep.txt");
+        assert_eq!(dir_mapping.path, b"/srv/data/keep.txt");
         assert_eq!(dir_mapping.ino, 1234567);
 
         assert!(
             parse_file_mapping(
-                "7fff00000000-7fff00021000 rw-s 00000000 00:00 0                          [anon_shm]",
+                b"7fff00000000-7fff00021000 rw-s 00000000 00:00 0                          [anon_shm]",
                 true,
             )
             .is_none(),
@@ -605,8 +628,6 @@ mod tests {
 
     #[test]
     fn real_proc_maps_mmap_is_rejected_under_directory_tree_scope() {
-        use std::os::fd::AsRawFd;
-
         let dir = std::env::temp_dir().join(format!(
             "agentsight-preexisting-maps-mmap-{}",
             std::process::id()
@@ -652,5 +673,131 @@ mod tests {
             matches!(err, BackendError::CompileFailure(_)),
             "unexpected error variant: {err}"
         );
+    }
+
+    #[test]
+    fn non_utf8_mapping_does_not_hide_writable_shared_mapping() {
+        let _unrelated = MappedFixture::new(
+            fixture_path("write", b"nonutf8-\xff\xfe.bin"),
+            libc::PROT_READ,
+            libc::MAP_PRIVATE,
+        );
+        let path = fixture_path("write", b"protected.bin");
+        let _shared = MappedFixture::new(
+            path.clone(),
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+        );
+        let metadata = fs::metadata(&path).expect("fixture identity");
+        let protected = [ProtectedEntry {
+            path: path.to_str().expect("UTF-8 path").into(),
+            scope: ProtectedScope::Exact {
+                dev: userspace_dev_to_kernel(metadata.dev()),
+                ino: metadata.ino(),
+            },
+        }];
+        let pid = std::process::id() as i32;
+
+        let result = reject_writable_shared_mappings(pid, &protected);
+
+        assert!(
+            matches!(&result, Err(BackendError::PreexistingWritableMap { pid: rejected_pid, path })
+                if *rejected_pid == pid && *path == protected[0].path),
+            "expected rejection for the protected shared mapping, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn non_utf8_mapping_does_not_abort_read_preflight() {
+        let _unrelated = MappedFixture::new(
+            fixture_path("read", b"nonutf8-\xff\xfe.bin"),
+            libc::PROT_READ,
+            libc::MAP_PRIVATE,
+        );
+        let path = fixture_path("read", b"protected.bin");
+        let protected = [ProtectedEntry {
+            path: path.to_str().expect("UTF-8 path").into(),
+            scope: ProtectedScope::Tree {
+                subtree_prefixes: Vec::new(),
+                exact_entries: Vec::new(),
+            },
+        }];
+        let pid = std::process::id() as i32;
+        let clean = reject_preexisting_read_mappings(pid, &protected);
+        let _private = MappedFixture::new(path, libc::PROT_READ, libc::MAP_PRIVATE);
+        let rejection = reject_preexisting_read_mappings(pid, &protected);
+
+        let expected = format!("holds a pre-existing mapping of {};", protected[0].path);
+        assert!(
+            clean.is_ok()
+                && matches!(&rejection, Err(BackendError::CompileFailure(message))
+                    if message.contains(&expected)),
+            "expected success before mapping the protected file and a path-specific rejection afterward, got {clean:?} and {rejection:?}"
+        );
+    }
+
+    #[test]
+    fn parent_of_handles_non_utf8_comm() {
+        std::thread::spawn(|| {
+            // PR_SET_NAME changes only this thread, whose stat is available at /proc/<tid>/stat.
+            // SAFETY: the name is NUL-terminated and fits the kernel's 16-byte buffer.
+            let result = unsafe { libc::prctl(libc::PR_SET_NAME, c"bad-\xff)comm".as_ptr()) };
+            assert_eq!(result, 0, "set fixture comm");
+            // SAFETY: these calls take no arguments.
+            let (tid, expected) = unsafe { (libc::gettid(), libc::getppid()) };
+            assert_eq!(parent_of(tid), Some(expected));
+        })
+        .join()
+        .expect("check parent PID of thread with non-UTF-8 comm");
+    }
+
+    fn fixture_path(case: &str, name: &[u8]) -> PathBuf {
+        let mut filename =
+            OsString::from(format!("agentsight-maps-{case}-{}-", std::process::id()));
+        filename.push(OsStr::from_bytes(name));
+        fs::canonicalize(std::env::temp_dir())
+            .expect("canonical fixture directory")
+            .join(filename)
+    }
+
+    struct MappedFixture {
+        path: PathBuf,
+        addr: *mut libc::c_void,
+    }
+
+    impl MappedFixture {
+        const LEN: usize = 4096;
+
+        fn new(path: PathBuf, prot: libc::c_int, flags: libc::c_int) -> Self {
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .expect("create mmap fixture");
+            file.set_len(Self::LEN as u64).expect("size mmap fixture");
+            // SAFETY: the file covers the requested range and the mapping is released in Drop.
+            let addr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    Self::LEN,
+                    prot,
+                    flags,
+                    file.as_raw_fd(),
+                    0,
+                )
+            };
+            assert_ne!(addr, libc::MAP_FAILED, "mmap fixture");
+            // Leave the mapping alive after closing its file descriptor.
+            Self { path, addr }
+        }
+    }
+
+    impl Drop for MappedFixture {
+        fn drop(&mut self) {
+            // SAFETY: addr and LEN are the original successful mmap address and length.
+            unsafe { libc::munmap(self.addr, Self::LEN) };
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
