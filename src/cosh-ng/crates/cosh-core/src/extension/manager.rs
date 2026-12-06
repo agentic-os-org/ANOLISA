@@ -302,19 +302,39 @@ impl ExtensionManager {
         self.extensions = resolved;
     }
 
-    /// Returns active extension skill directories.
+    /// Returns active extension skill directories confined within each extension root.
     pub fn skill_dirs(&self) -> Vec<PathBuf> {
         self.extensions
             .iter()
             .filter(|extension| extension.is_active)
             .flat_map(|extension| {
-                extension.config.skills.0.iter().map(|skill_dir| {
-                    if Path::new(skill_dir).is_absolute() {
-                        PathBuf::from(skill_dir)
-                    } else {
-                        extension.path.join(skill_dir)
-                    }
-                })
+                let canonical_root = extension.path.canonicalize().ok();
+                extension
+                    .config
+                    .skills
+                    .0
+                    .iter()
+                    .filter_map(move |skill_dir| {
+                        let rel = Path::new(skill_dir);
+                        if skill_dir.is_empty()
+                            || skill_dir.contains(['\0', '\\'])
+                            || rel.is_absolute()
+                            || rel.components().any(|component| {
+                                !matches!(component, std::path::Component::Normal(_))
+                            })
+                        {
+                            return None;
+                        }
+                        let candidate = extension.path.join(rel);
+                        if let (Some(root), Ok(resolved)) =
+                            (&canonical_root, candidate.canonicalize())
+                        {
+                            if !resolved.starts_with(root) {
+                                return None;
+                            }
+                        }
+                        Some(candidate)
+                    })
             })
             .collect()
     }
