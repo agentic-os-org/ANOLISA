@@ -154,9 +154,7 @@ def _format_decision(verdict: str, findings: list[Any]) -> str | None:
     if _MODE == "block":
         return pre_tool_decision_output(
             "deny",
-            _format_notice(
-                typed_findings, "This command was denied before execution."
-            ),
+            _format_notice(typed_findings, "This command was denied before execution."),
         )
     return None
 
