@@ -1,5 +1,6 @@
 """Thread-safe, rotation-aware JSONL writer for security events."""
 
+import errno
 import fcntl
 import json
 import logging
@@ -17,6 +18,17 @@ from agent_sec_cli.security_events.config import get_log_path
 from agent_sec_cli.security_events.schema import SecurityEvent
 
 _logger = logging.getLogger("agent_sec_cli.security_events.writer")
+
+
+def _slot_occupied(path: Path) -> bool:
+    """Return whether a rotation slot is occupied without following symlinks."""
+    try:
+        os.lstat(path)
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+            return False
+        raise
+    return True
 
 
 def _log_security_events_write_failure(exc: Exception) -> None:
@@ -111,19 +123,22 @@ class JsonlEventWriter:
 
     @staticmethod
     def _open_private_append_fd(path: Path) -> int:
-        """Open a file for append and enforce mode ``0o600``.
+        """Open a regular file for append and enforce mode ``0o600``.
 
-        The creation mode prevents a new file from starting with broader
-        permissions. ``fchmod`` tightens files created by older releases and
-        restores owner access when the process umask is unusually restrictive.
+        Refuses symlinks and non-regular files (such as FIFOs) without
+        blocking. The creation mode prevents a new file from starting with
+        broader permissions, and ``fchmod`` tightens legacy files or restores
+        owner access under restrictive umasks.
         """
-        fd = os.open(
-            path,
-            os.O_WRONLY | os.O_CREAT | os.O_APPEND,
-            _PRIVATE_FILE_MODE,
-        )
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+        flags |= getattr(os, "O_CLOEXEC", 0)
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+        flags |= getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(path, flags, _PRIVATE_FILE_MODE)
         try:
             metadata = os.fstat(fd)
+            if not stat.S_ISREG(metadata.st_mode):
+                raise OSError(errno.EINVAL, f"{path} is not a regular file")
             if stat.S_IMODE(metadata.st_mode) != _PRIVATE_FILE_MODE:
                 os.fchmod(fd, _PRIVATE_FILE_MODE)
             return fd
@@ -188,14 +203,20 @@ class JsonlEventWriter:
         timestamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S.%f")[:-3]
         backup_path = self._path.parent / f"{self._path.name}.{timestamp}"
 
-        # Guard against timestamp collisions: if the backup already exists,
-        # append a counter to disambiguate.
-        if backup_path.exists():
-            for seq in range(1, 1000):
-                candidate = self._path.parent / f"{self._path.name}.{timestamp}.{seq}"
-                if not candidate.exists():
-                    backup_path = candidate
-                    break
+        # Guard against timestamp collisions without following symlinks into
+        # inaccessible targets (e.g. dangling links or 0o000 directories).
+        try:
+            if _slot_occupied(backup_path):
+                for seq in range(1, 1000):
+                    candidate = (
+                        self._path.parent / f"{self._path.name}.{timestamp}.{seq}"
+                    )
+                    if not _slot_occupied(candidate):
+                        backup_path = candidate
+                        break
+        except OSError as exc:
+            self._notify_error(exc)
+            return
 
         # Rotate current file to timestamp-named backup
         try:
@@ -283,9 +304,18 @@ class JsonlEventWriter:
                 if not entry.name.startswith(prefix):
                     continue
                 suffix = entry.name[len(prefix) :]
-                if _BACKUP_SUFFIX_RE.match(suffix) and entry.is_file():
-                    mtime = entry.stat().st_mtime
-                    backup_files.append((entry, mtime))
+                if not _BACKUP_SUFFIX_RE.match(suffix):
+                    continue
+                try:
+                    meta = entry.lstat()
+                except (FileNotFoundError, NotADirectoryError):
+                    continue
+                except OSError as exc:
+                    if exc.errno not in (errno.ENOENT, errno.ENOTDIR):
+                        self._notify_error(exc)
+                    continue
+                if stat.S_ISREG(meta.st_mode):
+                    backup_files.append((entry, meta.st_mtime))
 
             # Sort by modification time (oldest first)
             backup_files.sort(key=lambda x: x[1])
