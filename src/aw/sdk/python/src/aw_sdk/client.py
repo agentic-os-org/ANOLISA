@@ -74,6 +74,7 @@ class Instance:
         self._shutdown: asyncio.Task | None = None
         self._loop: asyncio.Task | None = None
         self._release_loop: asyncio.Task | None = None
+        self._release_paused = False
         self._reconciling: asyncio.Task | None = None
         self.closed = False
         self.controller = None
@@ -230,7 +231,9 @@ class Instance:
             raise AwError("sdk_control_busy")
         if self._loop:
             self._loop.cancel()
+        self._release_paused = False
         self.controller = Controller(self, automatic)
+        schedule_release_retry(self, immediate=True)
 
     async def detach_control(self) -> None:
         await detach_instance_control(self)
@@ -261,6 +264,8 @@ class Instance:
             raise AwError("sdk_control_already_listening")
         if self.closed:
             raise AwError("instance_closed")
+        self._release_paused = False
+        schedule_release_retry(self, immediate=True)
         self._start_presenter()
         if self._loop is None or self._loop.done():
             self._loop = asyncio.create_task(self._reconnect())
@@ -279,6 +284,7 @@ class Instance:
             await asyncio.sleep(self.reconnect_ms / 1000)
 
     async def stop(self) -> None:
+        self._release_paused = True
         if self._presenter is not None:
             self._presenter.cancel()
             await asyncio.gather(self._presenter, return_exceptions=True)
@@ -649,13 +655,16 @@ class Task:
 
     async def close_attachment(self) -> None:
         """Retire drained attachment work without overriding native completion."""
+        first_failure = self not in self.instance._releases
         try:
             await self.close()
         except Exception as error:
-            if self not in self.instance._releases:
+            if first_failure:
                 logging.getLogger(__name__).warning("AW release pending error=%s", type(error).__name__)
         finally:
             if not self.closed:
+                if first_failure:
+                    self.instance._release_paused = False
                 self.environment.clear()
                 if self.watch is not None and self.watch.closed:
                     self.watch = None
