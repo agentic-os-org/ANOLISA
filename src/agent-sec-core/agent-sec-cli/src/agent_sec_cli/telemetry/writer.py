@@ -5,6 +5,7 @@ import fcntl
 import json
 import logging
 import os
+import stat
 import threading
 from collections.abc import Mapping
 from pathlib import Path
@@ -85,8 +86,18 @@ class TelemetryWriter:
         return self._path
 
     def exists(self) -> bool:
-        """Return whether the target telemetry file currently exists."""
-        return self._path.is_file()
+        """Return whether the target telemetry regular file exists.
+
+        Propagates unexpected filesystem errors (``OSError`` other than
+        ``ENOENT`` and ``ENOTDIR``).
+        """
+        try:
+            metadata = self._path.lstat()
+        except OSError as exc:
+            if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+                return False
+            raise
+        return stat.S_ISREG(metadata.st_mode)
 
     def write(self, record: Mapping[str, Any]) -> None:
         """Best-effort append of a telemetry record as one JSONL line."""
@@ -115,10 +126,18 @@ class TelemetryWriter:
 
     def _append_line(self, payload: bytes) -> None:
         """Open, lock, append, unlock, then close the target path for this write."""
-        flags = os.O_WRONLY | os.O_APPEND | getattr(os, "O_CLOEXEC", 0)
+        flags = os.O_WRONLY | os.O_APPEND
+        flags |= getattr(os, "O_CLOEXEC", 0)
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+        flags |= getattr(os, "O_NONBLOCK", 0)
         fd = os.open(self._path, flags)
         lock_acquired = False
         try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError(
+                    errno.EINVAL,
+                    f"{self._path} is not a regular file",
+                )
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError as exc:
