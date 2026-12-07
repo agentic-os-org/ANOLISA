@@ -1,6 +1,26 @@
 /** Native Cordis bindings shared by managed launches and cooperative Bridges. */
 import { callbackFailure, enforcesTool, eventHooks, matchesTool, opensToolEvent, protectsResult, requiresBefore, selectsTool } from "./tool-hooks.mjs";
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+
+const freeze = (value) => {
+  for (const child of Object.values(value)) if (typeof child === "object") freeze(child);
+  return Object.freeze(value);
+};
+// DeepSeek's canonical cancellation results, without additional contexts.
+const CANCELLATIONS = freeze(Object.fromEntries([
+  ["ABORTED", "tool call aborted"],
+  ["ABORTED_BEFORE_DISPATCH", "tool call aborted before dispatch"],
+].map(([code, message]) => [code, {
+  content: [{ type: "text", text: `Error: ${message}` }],
+  isError: true,
+  error: { message, info: { name: "AbortError", code } },
+}])));
+
+/** Only an exact native cancellation (of one category, if given) may skip AW checks. */
+export function isCanonicalCancellation(result, code = result?.error?.info?.code) {
+  return Object.hasOwn(CANCELLATIONS, code) && isDeepStrictEqual(result, CANCELLATIONS[code]);
+}
 
 export function identity(value, label) {
   if (
@@ -334,6 +354,7 @@ export function installTools(ctx, binding, { inputEnabled, resultGate, completed
         return directive.aw_replacement ?? result;
       },
       skipped,
+      cancelled: isCanonicalCancellation,
     };
     disposers.push(() => { slot.current = null; });
   }

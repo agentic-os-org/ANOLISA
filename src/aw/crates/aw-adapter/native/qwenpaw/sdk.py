@@ -8,6 +8,7 @@ from uuid import uuid4
 from agentscope.middleware import MiddlewareBase
 from agentscope.tool import ToolResponse
 from aw_sdk import AwError, Instance, Task
+from aw_sdk.admission import report_attachment_fault
 from .plugin import (
     active_step, adopt_reply, enforces_tool, observe_session_start, tool_event,
     unavailable_tool, validate_hooks,
@@ -55,7 +56,8 @@ class QwenPawMiddleware(MiddlewareBase):
         try:
             request = Request(await self.instance.task())
         except Exception as error:
-            logging.getLogger(__name__).warning("AW admission failed error=%s", type(error).__name__)
+            # Text continues; configured input and every tool are refused below.
+            report_attachment_fault(self.instance, error)
             request = Request(None)
         except BaseException:
             self.busy = False

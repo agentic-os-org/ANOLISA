@@ -189,7 +189,11 @@ class AdmissionUnitTests(unittest.IsolatedAsyncioTestCase):
             last_error=error,
         )
         gate = Admission(instance, events=["tool.before"])
-        with self.assertRaises(AwError) as raised:
-            await gate.prepare_attached()
-        self.assertIs(raised.exception, error)
+        # Callers refuse the unchecked operation; the cause is diagnosed once by code.
+        with self.assertLogs("aw_sdk.admission", level="WARNING") as logs:
+            for _ in range(2):
+                with self.assertRaises(AwError) as raised:
+                    await gate.prepare_attached()
+                self.assertIs(raised.exception, error)
+        self.assertEqual(logs.output, ["WARNING:aw_sdk.admission:AW attachment degraded cause=sdk_protocol_version"])
         self.assertTrue(gate.cancelled)

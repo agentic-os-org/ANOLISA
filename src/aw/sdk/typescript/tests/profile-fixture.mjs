@@ -134,7 +134,7 @@ if (!isMainThread) {
           writeFileSync(log + ".registration", JSON.stringify(command.capabilities));
           return { state: "pending_ready", handle, routes };
         }
-        return { state: command.action === "ready" ? "ready" : "released" };
+        return { state: command.action === "ready" ? "ready" : "released", handle };
       case "approval_next":
         return { request: null, cancelled: [] };
       case "open_scope":

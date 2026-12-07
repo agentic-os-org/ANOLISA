@@ -4,10 +4,11 @@ import { encodeApprovalInput, parseApprovalInput, presentApprovals } from "./app
 export { checkNativeApprovalInput, presentApprovals, toAcpPermissionRequest, resolveAcpPermissionResponse, SingleUseAcpOptions } from "./approval.mjs";
 import { readFile, realpath } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { checkedReplacement, cloneStrictPlainJson, jsonEqual, matchesTool, parseSdkDirective, UNCLONEABLE, withSignal } from "./source-helpers.mjs";
 import { AwError, rpc, SDK, sameIdentity } from "./transport.mjs";
 export { AwError } from "./transport.mjs";
-export { Admission } from "./admission.mjs";
+export { Admission, degradesAttachment } from "./admission.mjs";
 import { Controller } from "./control.mjs";
 const neutral = () => ({
   code: 0,
@@ -71,21 +72,8 @@ export class Instance {
       if (discovery.result.sdk_protocol !== SDK)
         throw new AwError("sdk_protocol_version");
       const identity = discovery.identity;
-      if (this.retired && sameIdentity(this.retired.identity, identity)) {
-        await rpc(
-          o.endpoint,
-          identity,
-          {
-            method: "registration",
-            command: {
-              action: "release",
-              handle: this.retired.handle,
-            },
-          },
-          o.timeoutMs,
-        );
-        this.retired.released = true;
-      }
+      if (this.retired && sameIdentity(this.retired.identity, identity))
+        await this.releaseRegistration(this.retired);
       this.retired = undefined;
       this.cwd = await realpath(o.cwd ?? process.cwd());
       this.environment = { ...(o.environment ?? process.env) };
@@ -198,18 +186,8 @@ export class Instance {
         if (
           !this.controller?.identity ||
           sameIdentity(connection.identity, this.controller.identity)
-        ) {
-          await rpc(
-            this.options.endpoint,
-            connection.identity,
-            {
-              method: "registration",
-              command: { action: "release", handle: connection.handle },
-            },
-            this.options.timeoutMs,
-          );
-          connection.released = true;
-        }
+        )
+          await this.releaseRegistration(connection);
       }
       this.presenter?.abort();
       this.connection = this.retired = this.pending = undefined;
@@ -297,6 +275,8 @@ export class Instance {
     this.tasks.add(task);
     try {
       await task.open(deferAcknowledgement);
+      // close() may have drained this Task after the Service acknowledged it.
+      if (this.closed || task.closed) throw new AwError(this.closed ? "instance_closed" : "task_closed");
       return task;
     } catch (error) {
       try {
@@ -310,39 +290,75 @@ export class Instance {
     try { await this.close(); }
     catch { process.stderr.write("AW attached instance release failed\n"); }
   }
-  async close() {
+  close() {
     this.closed = true;
-    await this.stop();
-    await this.controller?.stop();
+    // Concurrent callers share one shutdown; a failed one can be retried.
+    this.closing ??= this.shutdown().finally(() => { this.closing = undefined; });
+    return this.closing;
+  }
+  /** Run every cleanup stage, then report the earliest unresolved failure. */
+  async shutdown() {
+    let stopped;
+    try {
+      await this.stop();
+      await this.controller?.stop();
+    } catch (error) {
+      stopped = error;
+    }
     if (this.connecting) await this.connecting.catch(() => {});
-    const releases = await Promise.allSettled([...this.tasks].map((task) => task.close()));
+    const tasks = [...this.tasks];
+    const releases = await Promise.allSettled(tasks.map((task) => task.close()));
     const connection =
       this.connection ??
       this.retired ??
       (this.pending?.handle ? this.pending : undefined);
-    this.connection = undefined;
     this.state = "closed";
+    let released;
     if (connection) {
       try {
-        await rpc(
-          this.options.endpoint,
-          connection.identity,
-          {
-            method: "registration",
-            command: {
-              action: "release",
-              handle: connection.handle,
-            },
-          },
-          this.options.timeoutMs,
-        );
+        await this.releaseRegistration(connection);
       } catch (error) {
-        if (!error.unavailable) throw error;
+        released = error;
       }
     }
-    const failed = releases.find(result => result.status === "rejected");
-    if (failed) throw failed.reason;
+    // A confirmed root release drains children bound to the same registration.
+    const children = releases.flatMap((result, index) =>
+      result.status === "rejected" && !(connection?.released && tasks[index].connection === connection)
+        ? [result.reason] : []);
+    if (!released) this.connection = this.retired = this.pending = undefined;
+    else if (released.unavailable && !stopped && !children.length) {
+      // Offline shutdown is best effort. Retain the handle for a later close.
+      process.stderr.write("AW registration release pending\n");
+      return;
+    }
+    throwCleanup([stopped, ...children, released]);
   }
+  async releaseRegistration(connection) {
+    const { result } = await rpc(
+      this.options.endpoint,
+      connection.identity,
+      {
+        method: "registration",
+        command: { action: "release", handle: connection.handle },
+      },
+      this.options.timeoutMs,
+    );
+    if (result?.state !== "released" || !isDeepStrictEqual(result.handle, connection.handle))
+      throw new AwError("release_not_confirmed");
+    connection.released = true;
+  }
+}
+
+/** Cancellation first, then stage order; later failures are reported by category only. */
+function throwCleanup(failures) {
+  const errors = failures.filter(Boolean);
+  if (!errors.length) return;
+  const first = errors.find((error) => error?.name === "AbortError") ?? errors[0];
+  for (const error of errors)
+    if (error !== first)
+      process.stderr.write(`AW cleanup error suppressed; cause=${
+        /^[A-Za-z0-9_.:-]{1,128}$/.test(error?.code ?? "") ? error.code : "cleanup_failed"}\n`);
+  throw first;
 }
 
 export class Task {
@@ -656,9 +672,13 @@ export class Task {
           (error.unavailable || error.code === "stale_service");
         if (!expired && !lost) {
           failure = error;
-          this.connection.releaseError = error;
-          if (error.unavailable || error.code === "stale_service")
+          if (error.code === "stale_service")
+            // The Service confirmed this registration is gone; retire it now.
             this.instance.lost(this.connection, error);
+          else
+            // An uncertain release fences only this Task; healthy siblings keep
+            // the registration until they drain (below).
+            this.connection.releaseError = error;
         }
       }
     }

@@ -9,6 +9,25 @@ function checkReadiness(instance) {
   if (error && !(error instanceof AwError && error.unavailable)) throw error;
 }
 
+/** Report one attachment fault by code only; payloads and credentials stay private. */
+export function reportAttachmentFault(instance, error) {
+  if (instance.reportedFault === error) return;
+  instance.reportedFault = error;
+  const code = /^[A-Za-z0-9_.:-]{1,128}$/.test(error?.code ?? "") ? error.code : "attachment_failed";
+  process.stderr.write(`AW attachment degraded; cause=${code}\n`);
+}
+
+/**
+ * A side attachment keeps native work running on an AW fault; the caller then
+ * applies its unknown-policy restrictions. Only cancellation and closure
+ * propagate. Managed launches and installers use strict prepare() instead.
+ */
+export function degradesAttachment(instance, error) {
+  if (error?.name === "AbortError" || instance.closed) return false;
+  reportAttachmentFault(instance, error);
+  return true;
+}
+
 export class Admission {
   constructor(
     instance,
@@ -52,24 +71,29 @@ export class Admission {
   async prepareAttached(signal) {
     signal?.throwIfAborted();
     this.controller.signal.throwIfAborted();
-    // After the first bounded wait, let the controller recover in the
-    // background. Never change the snapshot of an already started Task.
-    if (!this.preparing && !this.skippedAttachment && this.instance.attachmentUnavailable &&
-        this.instance.state !== "ready" && !this.instance.confirming) {
-      checkReadiness(this.instance);
-      this.skippedAttachment = true;
-    }
-    if (this.skippedAttachment) return undefined;
     try {
+      // After the first bounded wait, let the controller recover in the
+      // background. Never change the snapshot of an already started Task.
+      if (!this.preparing && !this.skippedAttachment && this.instance.attachmentUnavailable &&
+          this.instance.state !== "ready" && !this.instance.confirming) {
+        checkReadiness(this.instance);
+        this.skippedAttachment = true;
+      }
+      if (this.skippedAttachment) return undefined;
       await this.prepare(signal);
     } catch (error) {
       signal?.throwIfAborted();
       this.controller.signal.throwIfAborted();
-      if (!(error instanceof AwError && error.unavailable) &&
-          (!this.readinessTimeout || error !== this.readinessTimeout))
-        throw error;
-      this.instance.attachmentUnavailable = true;
-      process.stderr.write("AW attachment unavailable for this task\n");
+      if (error instanceof AwError && error.unavailable ||
+          this.readinessTimeout && error === this.readinessTimeout) {
+        this.instance.attachmentUnavailable = true;
+        process.stderr.write("AW attachment unavailable for this task\n");
+        return undefined;
+      }
+      // Deployment errors stay distinct from transport loss: they keep
+      // lastError and stop reconnects, but do not refuse native work.
+      if (!degradesAttachment(this.instance, error)) throw error;
+      this.diagnostic = error;
       return undefined;
     }
     signal?.throwIfAborted();

@@ -1,11 +1,27 @@
 """Bounded readiness and an immutable Task at an installed protection boundary."""
 
 import asyncio
+import logging
+import re
 from copy import deepcopy
 from typing import Callable
 
 from aw_sdk.client import Instance, Task
 from aw_sdk.transport import AwError
+
+
+_TRANSIENT = {"attachment_pending", "admission_closed", "instance_closed"}
+
+
+def report_attachment_fault(instance: Instance, error: BaseException) -> None:
+    """Report one deployment fault by code only; payloads and credentials stay private."""
+    if getattr(instance, "_reported_fault", None) is error:
+        return
+    instance._reported_fault = error
+    code = getattr(error, "code", None)
+    if not isinstance(code, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", code):
+        code = "attachment_failed"
+    logging.getLogger(__name__).warning("AW attachment degraded cause=%s", code)
 
 
 class Admission:
@@ -64,17 +80,27 @@ class Admission:
         await asyncio.shield(self.preparing)
 
     async def prepare_attached(self) -> None:
-        """Allow one startup window, then leave recovery to the instance controller."""
-        if self.preparing is None and not self.instance.wait_for_attach and self.instance.state != "ready":
-            self.cancel()
-            self._check_readiness()
-            raise AwError("attachment_pending")
+        """Allow one startup window, then leave recovery to the instance controller.
+
+        Any failure leaves this Task's policy unknown. Callers keep native work
+        running and refuse protected tools and configured input locally.
+        """
         try:
-            await self.prepare()
-        except TimeoutError:
+            if self.preparing is None and not self.instance.wait_for_attach and self.instance.state != "ready":
+                self.cancel()
+                self._check_readiness()
+                raise AwError("attachment_pending")
+            try:
+                await self.prepare()
+            except TimeoutError:
+                self.instance.wait_for_attach = False
+                raise
             self.instance.wait_for_attach = False
+        except Exception as error:
+            if not isinstance(error, TimeoutError) and not (isinstance(error, AwError) and (
+                    error.unavailable or error.code in _TRANSIENT)):
+                report_attachment_fault(self.instance, error)
             raise
-        self.instance.wait_for_attach = False
 
     async def _open(self) -> None:
         required = self.instance.availability == "required"

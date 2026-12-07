@@ -10,7 +10,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { enforcesTool, eventHooks, protectsResult, requiresBefore, selectsTool } from "./source-helpers.mjs";
-import { Admission, Instance } from "./client.mjs";
+import { Admission, degradesAttachment, Instance } from "./client.mjs";
 import { AwError } from "./transport.mjs";
 import { loadDescriptor } from "./deployment.mjs";
 import { approvalGate, isApproval } from "./codex-worker-approval.mjs";
@@ -355,7 +355,9 @@ export async function startCodexWorker({
           try {
             current = await task.call({ method: "scope_policy", instance_id: task.binding.instance_id });
           } catch (error) {
-            if (!(error instanceof AwError && (error.unavailable || error.code === "stale_service")))
+            // A deployment fault degrades this turn to the verified native veto.
+            if (!(error instanceof AwError && (error.unavailable || error.code === "stale_service")) &&
+                !degradesAttachment(instance, error))
               throw error;
             routes = undefined;
           }

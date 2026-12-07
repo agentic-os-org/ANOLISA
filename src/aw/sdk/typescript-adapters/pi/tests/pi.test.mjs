@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, mkdir, readFile, writeFile, rm } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { Instance } from "../../../typescript/src/client.mjs";
+import { AwError, Instance } from "../../../typescript/src/client.mjs";
 import { installSessionBridge } from "../../../../crates/aw-adapter/native/pi/bridge.mjs";
 import { runPiWorker } from "../src/index.mjs";
 import {
@@ -299,15 +299,21 @@ test(
     `);
     await runPiWorker({ ...options, application: offline, attachTimeoutMs: 100 });
 
-    const invalid = new Error("invalid deployment");
+    // A permanent deployment error is diagnosed once; both prompts still reply
+    // and the unverifiable tool is refused locally.
+    const invalid = new AwError("sdk_protocol_version");
+    const reports = t.mock.method(process.stderr, "write", () => true);
     const listen = t.mock.method(Instance.prototype, "listen", function () {
       this.lastError = invalid;
     });
     try {
-      await assert.rejects(runPiWorker({ ...options, application: offline }), error => error === invalid);
+      await runPiWorker({ ...options, application: offline, attachTimeoutMs: 100 });
     } finally {
       listen.mock.restore();
+      reports.mock.restore();
     }
+    assert.equal(reports.mock.calls.filter(call =>
+      call.arguments[0] === "AW attachment degraded; cause=sdk_protocol_version\n").length, 1);
 
     // Stub crash preservation on close failure.
     await writeFile(

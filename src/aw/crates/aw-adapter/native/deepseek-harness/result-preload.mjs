@@ -51,11 +51,7 @@ installVerifiedPatch({
       const fallback = () => {
         if (this.callerCancelled(exec)) {
           const cancelled = this.cancellationResult(exec);
-          if (!finalResult.isError ||
-              (finalResult.error?.info?.code === cancelled.error.info.code &&
-               finalResult.error.message === cancelled.error.message &&
-               finalResult.content.length === 1 && finalResult.content[0].type === "text" &&
-               finalResult.content[0].text === cancelled.content[0].text))
+          if (!finalResult.isError || gate.cancelled(finalResult, cancelled.error.info.code))
             return cancelled;
         }
         if (afterPost && typeof denial === "string" && finalResult.isError &&
