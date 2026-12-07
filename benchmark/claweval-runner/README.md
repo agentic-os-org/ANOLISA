@@ -115,6 +115,10 @@ ce-runner supports three task prefixes with different execution modes:
 | M | Multimodal | HTTP API first turn (image/video attachments) + sandbox container |
 | C | User Agent | Multi-round agent ↔ UserAgent dialogue loop |
 
+Follow-up turns use the OpenClaw session returned by the preceding turn. This
+also applies when an image prompt opens an HTTP session with a gateway-generated
+ID. If the continuation transcript is missing, the runner reports that failure.
+
 ### Key Options
 
 | Option | Default | Description |
