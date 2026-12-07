@@ -3,9 +3,21 @@ import { evaluate, identity, installTools, observeSessionStart, validatePolicy }
 import { readFileSync, writeFileSync, renameSync, unlinkSync } from "node:fs";
 import { transport } from "./callback.mjs";
 import { callbackFailure } from "./tool-hooks.mjs";
+import { isDeepStrictEqual } from "node:util";
 
 export const name = "aw-deepseek";
 export const inject = ["tools"];
+
+function canonicalCancellation(exec, result) {
+  const code = result.error?.info?.code;
+  const message = code === "ABORTED" ? "tool call aborted" :
+    code === "ABORTED_BEFORE_DISPATCH" ? "tool call aborted before dispatch" : undefined;
+  return message !== undefined && exec.signal?.aborted && isDeepStrictEqual(result, {
+    content: [{ type: "text", text: `Error: ${message}` }],
+    isError: true,
+    error: { message, info: { name: "AbortError", code } },
+  });
+}
 
 export function apply(ctx) {
   const config = JSON.parse(readFileSync(process.env.AW_NATIVE_CONFIG, "utf8"));
@@ -61,6 +73,7 @@ export function apply(ctx) {
         error: { message: reason },
       });
       if (!record) return denied("AW final result identity was not verified");
+      if (canonicalCancellation(exec, result)) return result;
       try {
         const directive = await evaluate(binding, "security.violation", {
           ...record.payload,

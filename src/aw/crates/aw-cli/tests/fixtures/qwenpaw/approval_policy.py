@@ -115,10 +115,12 @@ def routing_config(root, mixed):
 
 
 async def check_shadow(key, journal, previous):
+    if key == "shadow-unrelated":
+        assert set(journal.glob("*.jsonl")) == previous
+        return
     # A reply can finish before the asynchronous shadow. Keep its Scope open
     # until Service records the result, including skipped selectors.
     expected = {
-        "shadow-unrelated": {"unused": "skipped", "record": "skipped"},
         "shadow-record": {"unused": "skipped", "record": "provider"},
         "mixed-shadow": {"all": "provider"},
         "mixed-block": {"all": "provider"},

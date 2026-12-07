@@ -10,8 +10,8 @@ if TYPE_CHECKING:
     from aw_sdk.client import Instance
 
 
-async def drain(operation: Coroutine) -> None:
-    cleanup = asyncio.create_task(operation)
+async def drain(operation: Coroutine | asyncio.Task) -> None:
+    cleanup = asyncio.ensure_future(operation)
     cancelled = None
     while not cleanup.done():
         try:
@@ -42,15 +42,16 @@ async def shutdown(instance: "Instance") -> None:
     if connection:
         try:
             await instance._release_registration(connection)
-        except AwError as error:
-            if not error.unavailable or failed or unresolved:
-                raise
-            # Offline shutdown is best effort. Retain the handle for a later close.
-            logging.getLogger(__name__).warning("AW registration release pending")
-            return
-        instance.connection = instance.retired = instance.pending = None
+        except (Exception, asyncio.CancelledError) as error:
+            if isinstance(error, AwError) and error.unavailable and not failed and not unresolved:
+                # Offline shutdown is best effort. Retain the handle for a later close.
+                logging.getLogger(__name__).warning("AW registration release pending")
+                return
+            unresolved.append(error)
+        else:
+            instance.connection = instance.retired = instance.pending = None
     for task, error in failed:
-        if connection and task.connection is connection:
+        if connection and connection.get("released") and task.connection is connection:
             # The acknowledged root drained these children. Finish local cleanup
             # without sending another child release to the Service.
             try:

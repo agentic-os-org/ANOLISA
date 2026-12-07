@@ -3,6 +3,7 @@
 import asyncio
 import json
 import unittest
+from types import SimpleNamespace
 
 from aw_sdk import Admission, AwError
 import test_client
@@ -175,3 +176,20 @@ class AdmissionTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(AwError, "ready_not_confirmed"):
             await gate.prepare()
         self.assertFalse(self.client.tasks)
+
+
+class AdmissionUnitTests(unittest.IsolatedAsyncioTestCase):
+    async def test_permanent_error_precedes_pending_attachment(self) -> None:
+        error = AwError("sdk_protocol_version")
+        instance = SimpleNamespace(
+            capabilities={"events": {"tool.before": []}},
+            wait_for_attach=False,
+            state="unavailable",
+            closed=False,
+            last_error=error,
+        )
+        gate = Admission(instance, events=["tool.before"])
+        with self.assertRaises(AwError) as raised:
+            await gate.prepare_attached()
+        self.assertIs(raised.exception, error)
+        self.assertTrue(gate.cancelled)

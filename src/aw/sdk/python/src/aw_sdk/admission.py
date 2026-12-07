@@ -49,6 +49,13 @@ class Admission:
     def routes(self) -> dict:
         return self.task.routes if self.task else deepcopy(self.initial)
 
+    def _check_readiness(self) -> None:
+        if self.instance.closed:
+            raise AwError("instance_closed")
+        error = self.instance.last_error
+        if error is not None and not (isinstance(error, AwError) and error.unavailable):
+            raise error
+
     async def prepare(self) -> None:
         if self.cancelled:
             raise AwError("admission_closed")
@@ -60,6 +67,7 @@ class Admission:
         """Allow one startup window, then leave recovery to the instance controller."""
         if self.preparing is None and not self.instance.wait_for_attach and self.instance.state != "ready":
             self.cancel()
+            self._check_readiness()
             raise AwError("attachment_pending")
         try:
             await self.prepare()
@@ -75,13 +83,7 @@ class Admission:
             try:
                 async with deadline:
                     while self.instance.state != "ready":
-                        if self.instance.closed:
-                            raise AwError("instance_closed")
-                        error = self.instance.last_error
-                        if error is not None and not (
-                            isinstance(error, AwError) and error.unavailable
-                        ):
-                            raise error
+                        self._check_readiness()
                         await asyncio.sleep(0.01)
             except TimeoutError:
                 if required or not deadline.expired():

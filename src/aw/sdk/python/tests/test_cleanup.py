@@ -2,10 +2,13 @@
 
 import asyncio
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import test_client
-from aw_sdk import AwError
+from aw_sdk import AwError, Task
+from aw_sdk._cleanup import shutdown
+from aw_sdk.control import Controller
 from aw_sdk.transport import rpc
 
 
@@ -129,3 +132,111 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(self.task, self.instance._releases)
         await self.instance.retry_release()
         self.assertTrue(self.task.closed)
+
+    async def test_concurrent_task_and_instance_close(self) -> None:
+        instance, task = self.instance, self.task
+        release = instance._registration
+        root_releases = 0
+
+        async def count_root_release(identity, command):
+            nonlocal root_releases
+            if command["action"] == "release":
+                root_releases += 1
+            return await release(identity, command)
+
+        with patch.object(instance, "_registration", count_root_release):
+            async with asyncio.timeout(5):
+                results = await asyncio.gather(
+                    task.close(),
+                    task.__aexit__(None, None, None),
+                    instance.close(),
+                    instance.close(),
+                    return_exceptions=True,
+                )
+        self.assertEqual(results, [None, None, None, None])
+        self.assertTrue(task.closed)
+        self.assertNotIn(task, instance.tasks)
+        self.assertEqual(root_releases, 1)
+        await task.close()
+
+    async def test_acknowledged_task_cannot_outlive_instance_close(self) -> None:
+        instance = self.instance
+        acknowledged = asyncio.Event()
+        resume = asyncio.Event()
+
+        async def delay_acknowledgement(endpoint, identity, operation, timeout_ms):
+            response = await rpc(endpoint, identity, operation, timeout_ms)
+            if operation["method"] == "acknowledge_scope":
+                acknowledged.set()
+                await resume.wait()
+            return response
+
+        with patch("aw_sdk.client.rpc", delay_acknowledgement):
+            opening = asyncio.create_task(instance.task())
+            await asyncio.wait_for(acknowledged.wait(), 2)
+            await instance.close()
+            resume.set()
+            with self.assertRaisesRegex(AwError, "instance_closed"):
+                await opening
+
+
+class CleanupUnitTests(unittest.IsolatedAsyncioTestCase):
+    async def test_root_failure_preserves_an_earlier_cleanup_error(self) -> None:
+        class FakeInstance:
+            _connecting = None
+            tasks = []
+            state = "ready"
+
+            async def stop(self):
+                raise ValueError("stop-failed")
+
+            def _registration_to_release(self):
+                return {"released": False}
+
+            async def _release_registration(self, _connection):
+                raise AwError("release_not_confirmed")
+
+        with self.assertRaisesRegex(ValueError, "stop-failed"):
+            await shutdown(FakeInstance())
+
+    async def test_controller_finishes_after_a_stop_waiter_is_cancelled(self) -> None:
+        controller = object.__new__(Controller)
+        controller.instance = SimpleNamespace(control_key=None)
+        controller.stopping = None
+        controller.stopped = False
+        controller.finished = False
+        controller.identity = None
+        controller.wake = asyncio.Event()
+        resume = asyncio.Event()
+        controller.running = asyncio.create_task(resume.wait())
+        stopping = asyncio.create_task(controller.stop())
+        await asyncio.sleep(0)
+        stopping.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await stopping
+        resume.set()
+        await controller.stopping
+        self.assertTrue(controller.finished)
+
+    async def test_stale_service_call_notifies_instance_loss(self) -> None:
+        connection = {"identity": {}}
+        instance = SimpleNamespace(
+            closed=False,
+            _releases={},
+            endpoint="unused",
+            timeout_ms=1000,
+            cwd="/tmp",
+            environment={},
+            lost=Mock(),
+        )
+        task = Task(instance, connection)
+        error = AwError("stale_service")
+
+        async def stale_service(*_args):
+            raise error
+
+        with patch("aw_sdk.client.rpc", stale_service):
+            with self.assertRaises(AwError) as raised:
+                await task.call({"method": "status"})
+        self.assertIs(raised.exception, error)
+        instance.lost.assert_called_once_with(connection, error)
