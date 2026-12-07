@@ -39,6 +39,18 @@ class TestValidateCronExpr:
     def test_complex(self):
         assert validate_cron_expr("*/5 0-12 1,15 * 1-5") is True
 
+    @pytest.mark.parametrize(
+        "expr",
+        [
+            "0 * * * *\n",
+            "0\n*\n*\n*\n*",
+            "0\r*\r*\r*\r*",
+            "0 * * * *%id",
+        ],
+    )
+    def test_rejects_line_breaks_and_percent(self, expr):
+        assert validate_cron_expr(expr) is False
+
 
 class TestParseSchedulesUpdate:
     def test_add_valid(self):
@@ -116,6 +128,16 @@ class TestBuildCronLine:
         line = _build_cron_line("/my/ws", "0 * * * *", binary)
         assert "'/opt/owner package/bin/ws-ckpt' checkpoint" in line
         assert _match_workspace(line, "/my/ws") is True
+
+    def test_escapes_percent_in_workspace_for_vixie_cron(self):
+        ws = "/tmp/100%done/a'%b"
+        line = _build_cron_line(ws, "0 * * * *", "/usr/bin/ws-ckpt")
+        # Every % in the generated crontab line must be backslash-escaped.
+        for idx, ch in enumerate(line):
+            if ch == "%":
+                assert idx > 0 and line[idx - 1] == "\\", f"unescaped % in {line!r}"
+        assert _match_workspace(line, ws) is True
+        assert _match_workspace(line, "/tmp/100") is False
 
 
 class TestMatchWorkspace:
@@ -373,16 +395,62 @@ class TestCronLineBreakGuard:
         mock_read.assert_not_called()
         mock_write.assert_not_called()
 
-    @pytest.mark.parametrize("line_break", ["\n", "\r"])
+    @pytest.mark.parametrize("backslashes", [1, 2, 3])
     @patch("hermes.cron.os.close")
     @patch("hermes.cron.os.open", return_value=99)
     @patch("hermes.cron.fcntl.flock")
     @patch("hermes.cron._write_crontab", return_value=True)
     @patch("hermes.cron._read_crontab")
-    def test_sync_fails_closed_on_newline_schedule(
-        self, mock_read, mock_write, _flock, _open, _close, line_break
+    def test_sync_fails_closed_on_backslash_before_percent(
+        self, mock_read, mock_write, _flock, _open, _close, backslashes
     ):
-        result = CrontabManager.sync("/ws", [f"*{line_break}* * * * *"])
+        # Cron pairs backslashes before %, so neither an odd nor an even run
+        # can be escaped into the original path; refuse instead of reporting
+        # success for a job that would never run.
+        workspace = "/tmp/a" + "\\" * backslashes + "%b"
+        assert CrontabManager.sync(workspace, ["0 * * * *"]) is False
+        mock_read.assert_not_called()
+        mock_write.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "cleanup",
+        [CrontabManager.remove, lambda ws: CrontabManager.sync(ws, [])],
+        ids=["remove", "empty-sync"],
+    )
+    def test_cleanup_still_removes_owned_backslash_before_percent_entry(self, cleanup):
+        # An entry an earlier revision installed for such a path stays
+        # removable; only installing new lines for it is refused.
+        workspace = "/tmp/a\\%b"
+        owned = (
+            r"""0 * * * * /usr/bin/ws-ckpt checkpoint -w '/tmp/a\\%b' -s "cron-$(date +\%s)" """
+            "-m \"scheduled snapshot\" --metadata '{\"auto\":true,\"type\":\"cron\"}' >/dev/null 2>&1"
+        )
+        unrelated = "5 4 * * * /usr/bin/backup"
+        installed = [owned, unrelated]
+
+        def write(lines):
+            installed[:] = lines
+            return True
+
+        with (
+            patch.object(CrontabManager, "_with_lock", side_effect=lambda fn: fn()),
+            patch("hermes.cron._read_crontab", side_effect=lambda: list(installed)),
+            patch("hermes.cron._write_crontab", side_effect=write),
+        ):
+            assert CrontabManager.list_installed(workspace) == ["0 * * * *"]
+            assert cleanup(workspace) is True
+        assert installed == [unrelated]
+
+    @pytest.mark.parametrize("bad_char", ["\n", "\r", "%"])
+    @patch("hermes.cron.os.close")
+    @patch("hermes.cron.os.open", return_value=99)
+    @patch("hermes.cron.fcntl.flock")
+    @patch("hermes.cron._write_crontab", return_value=True)
+    @patch("hermes.cron._read_crontab")
+    def test_sync_fails_closed_on_unsafe_schedule_chars(
+        self, mock_read, mock_write, _flock, _open, _close, bad_char
+    ):
+        result = CrontabManager.sync("/ws", [f"0 * * * *{bad_char}touch /tmp/pwn"])
         assert result is False
         mock_read.assert_not_called()
         mock_write.assert_not_called()
