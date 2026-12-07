@@ -158,6 +158,10 @@ impl Aggregator {
                 ParsedMessage::Http2Frames(_) | ParsedMessage::ProcEvent(_) => None,
             })
             .max_by_key(|event| event.buf_size());
+        let captured_request = result
+            .messages
+            .iter()
+            .any(|message| matches!(message, ParsedMessage::Request(_)));
         let captured_sse = result
             .messages
             .iter()
@@ -166,7 +170,7 @@ impl Aggregator {
             if self.http.discard_retired_sse(event) {
                 Some(None)
             } else if self.http.accepts_pipelined_request_bytes(event)
-                || self.http.accepts_request_header_bytes(event)
+                || (!captured_request && self.http.accepts_request_header_bytes(event))
                 || self.http.accepts_response_bytes(event)
                 || self.http.accepts_compact_sse_bytes(event)
                 || self.http.accepts_compressed_sse_bytes(event)
