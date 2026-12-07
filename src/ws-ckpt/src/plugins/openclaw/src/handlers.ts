@@ -271,6 +271,10 @@ export async function handleDelete(
   if (!ws) {
     return { text: "No workspace path available", isError: true };
   }
+  if (!workspace) {
+    const workspaceError = defaultWorkspaceError();
+    if (workspaceError) return { text: workspaceError, isError: true };
+  }
   try {
     const executor = new CommandExecutor();
     const output = await executor.delete(snapshot, { workspace: ws, force: true });
