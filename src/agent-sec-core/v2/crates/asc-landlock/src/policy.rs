@@ -3,7 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use asc_os_permission_types::path_contains;
-use cedar_policy::pst::{ActionConstraint, BinaryOp, Expr, Literal, PatternElem, Var};
+use cedar_policy::pst::{
+    ActionConstraint, BinaryOp, EntityOrSlot, Expr, Literal, PatternElem, ResourceConstraint, Var,
+};
 
 use crate::{LandlockError, MAX_PATHS, invalid, validate_path};
 
@@ -31,6 +33,7 @@ impl Scope {
 pub(super) struct Rights {
     pub read: bool,
     pub write: bool,
+    pub execute: bool,
 }
 
 pub(super) fn only_non_file_actions(constraint: &ActionConstraint) -> bool {
@@ -48,11 +51,36 @@ pub(super) fn only_non_file_actions(constraint: &ActionConstraint) -> bool {
     })
 }
 
+pub(super) fn may_control_execution(
+    action: &ActionConstraint,
+    resource: &ResourceConstraint,
+) -> bool {
+    let resource_type = match resource {
+        ResourceConstraint::Is(ty) | ResourceConstraint::IsIn(ty, _) => Some(ty),
+        ResourceConstraint::Eq(EntityOrSlot::Entity(id))
+        | ResourceConstraint::In(EntityOrSlot::Entity(id)) => Some(&id.ty),
+        _ => None,
+    };
+    let is_exec = |id: &cedar_policy::pst::EntityUID| {
+        id.ty.to_string() == "SecCore::Action" && id.eid.as_str() == "file.exec"
+    };
+    resource_type.is_none_or(|ty| ty.to_string() == "SecCore::File")
+        && match action {
+            ActionConstraint::Any => true,
+            ActionConstraint::Eq(id) => is_exec(id),
+            ActionConstraint::In(ids) => ids.iter().any(is_exec),
+        }
+}
+
 pub(super) fn actions(constraint: &ActionConstraint) -> Result<Rights, LandlockError> {
     let ids = match constraint {
         ActionConstraint::Eq(id) => std::slice::from_ref(id),
         ActionConstraint::In(ids) if !ids.is_empty() => ids.as_slice(),
-        _ => return Err(invalid("expected explicit file.read or file.write actions")),
+        _ => {
+            return Err(invalid(
+                "expected explicit file.read, file.write or file.exec actions",
+            ));
+        }
     };
     let mut rights = Rights::default();
     for id in ids {
@@ -62,6 +90,7 @@ pub(super) fn actions(constraint: &ActionConstraint) -> Result<Rights, LandlockE
         match id.eid.as_str() {
             "file.read" => rights.read = true,
             "file.write" => rights.write = true,
+            "file.exec" => rights.execute = true,
             action => return Err(invalid(format!("unsupported Landlock action: {action}"))),
         }
     }

@@ -6,6 +6,9 @@
 filesystem and network permissions. It runs locally without `agent-sec-daemon`. The caller
 chooses the permissions; the sandbox installs them before starting the command.
 
+Use the [standalone Landlock CLI](landlock.md) for a host capability probe
+or to launch a command under a Cedar file policy.
+
 ## Requirements
 
 Install the Rust V2 CLI using the [component guide](index.md#installation).

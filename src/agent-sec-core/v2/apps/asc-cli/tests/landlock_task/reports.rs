@@ -10,7 +10,7 @@ use std::process::{Command, Stdio};
 use seccompiler::{BpfProgram, SeccompAction, SeccompFilter};
 use serde_json::Value;
 
-use super::{CLI, Fixture, PYTHON, READ, READ_WRITE, file, launch, statement, tree};
+use super::{CLI, EXEC, Fixture, PYTHON, READ, READ_WRITE, file, launch, statement, tree};
 
 fn kernel_tests_enabled() -> bool {
     std::env::var_os("ASC_TASK_LANDLOCK_INTEGRATION").is_some()
@@ -51,14 +51,21 @@ permit(principal, action == SecCore::Action::"network.use", resource == SecCore:
     assert_eq!(report["decision"], "reject");
     assert_eq!(report["installation"], "not_attempted");
     assert_eq!(report["error"]["stage"], "policy");
-    assert!(report["projected"].as_array().unwrap().iter().any(|rule| {
-        rule["path"] == out.to_str().unwrap()
-            && rule["recursive"].as_bool() == Some(true)
-            && rule["access"]
-                .as_array()
-                .unwrap()
-                .contains(&"truncate".into())
-    }));
+    let projected_write = |report: &Value| {
+        let abi = report["kernel_abi"].as_u64().unwrap_or(3);
+        let grant = report["projected"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|rule| rule["path"] == out.to_str().unwrap())
+            .expect("output directory has a projected grant");
+        assert_eq!(grant["recursive"], true);
+        let access = grant["access"].as_array().unwrap();
+        assert!(access.contains(&"write_file".into()));
+        assert_eq!(access.contains(&"truncate".into()), abi >= 3);
+        assert_eq!(access.contains(&"refer".into()), abi >= 2);
+    };
+    projected_write(&report);
     let diagnostics = report["diagnostics"].as_array().unwrap();
     assert!(diagnostics.iter().any(|item| {
         item["kind"] == "unenforced"
@@ -80,9 +87,133 @@ permit(principal, action == SecCore::Action::"network.use", resource == SecCore:
         assert_eq!(best_effort["installation"], "installed");
         assert_eq!(best_effort["diagnostics"], report["diagnostics"]);
         assert_eq!(best_effort["minimum_abi"], 1);
-        assert!(best_effort["kernel_abi"].as_u64().unwrap() >= 3);
+        assert!(best_effort["kernel_abi"].as_u64().unwrap() >= 1);
+        projected_write(&best_effort);
         assert_eq!(best_effort["kernel_abi"], report["kernel_abi"]);
     }
+}
+
+#[test]
+fn unprojectable_execution_statements_cannot_enable_ambient_execution() {
+    let fixture = Fixture::new();
+    for (effect, predicate) in [
+        ("permit", r#"context.input.cwd == "/safe""#),
+        ("permit", "context.input.arg_count == 0"),
+        ("forbid", r#"context.input.cwd == "/safe""#),
+    ] {
+        let mut policy = statement("permit", READ, "when", &tree(Path::new("/")));
+        if effect == "forbid" {
+            policy.push_str(&statement("permit", EXEC, "when", &tree(Path::new("/"))));
+        }
+        policy.push_str("@id(\"conditional_exec\")\n");
+        policy.push_str(&statement(
+            effect,
+            EXEC,
+            "when",
+            &format!(r#"resource.path == "/usr/bin/true" && {predicate}"#),
+        ));
+        fs::write(&fixture.policy, policy).unwrap();
+        let check = |args: &[&str]| {
+            let output = launch(&fixture.policy)
+                .arg("--check")
+                .args(args)
+                .args(["--", "/bin/sh", "-c", "echo TARGET_STARTED"])
+                .output()
+                .unwrap();
+            let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+            (output.status, report)
+        };
+        let assert_execution_report = |report: &Value| {
+            if report["kernel_abi"].is_number() {
+                assert!(
+                    report["handled_access"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&"execute".into())
+                );
+            }
+            let diagnostic = report["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| {
+                    item["statement_id"] == "conditional_exec" && item["kind"] == "unenforced"
+                })
+                .expect("the unsupported execution statement is reported");
+            assert!(
+                diagnostic["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("withholding")
+            );
+            assert!(report["projected"].as_array().unwrap().iter().all(|rule| {
+                !rule["access"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&"execute".into())
+            }));
+        };
+        let (status, strict) = check(&[]);
+        assert_eq!(status.code(), Some(1), "{strict}");
+        assert_eq!(strict["error"]["stage"], "policy");
+        assert_eq!(strict["installation"], "not_attempted");
+        assert_execution_report(&strict);
+
+        if kernel_tests_enabled() {
+            let (status, best_effort) = check(&["--best-effort"]);
+            assert!(status.success(), "{best_effort}");
+            assert_eq!(best_effort["installation"], "installed");
+            assert_execution_report(&best_effort);
+            super::verify_rejection(
+                launch(&fixture.policy).arg("--best-effort"),
+                "Permission denied",
+            );
+        }
+    }
+}
+
+#[test]
+fn read_write_only_policy_retains_ambient_execution() {
+    if !kernel_tests_enabled() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let writable = fixture.root.join("read-write");
+    fs::write(
+        &fixture.policy,
+        statement("permit", READ, "when", &tree(Path::new("/")))
+            + &statement("permit", READ_WRITE, "when", &tree(&writable)),
+    )
+    .unwrap();
+    let checked = launch(&fixture.policy)
+        .args(["--best-effort", "--check", "--", "/bin/sh"])
+        .output()
+        .unwrap();
+    let report: Value = serde_json::from_slice(&checked.stdout).unwrap();
+    assert!(checked.status.success(), "{report}");
+    assert!(
+        !report["handled_access"]
+            .as_array()
+            .unwrap()
+            .contains(&"execute".into())
+    );
+
+    let output = launch(&fixture.policy)
+        .args([
+            "--best-effort",
+            "--",
+            "/bin/sh",
+            "-c",
+            "echo TARGET_STARTED",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"TARGET_STARTED\n");
 }
 
 #[test]

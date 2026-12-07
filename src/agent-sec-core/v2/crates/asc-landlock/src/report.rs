@@ -12,7 +12,7 @@ pub(super) const STRICT_MINIMUM_ABI: i32 = 3;
 #[derive(Clone, Copy, Debug, Default, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
-    /// Reject Cedar file restrictions that cannot be guaranteed.
+    /// Reject unprojectable Cedar file restrictions and execution statements.
     #[default]
     Strict,
     /// Accept and report incomplete Cedar projection and older kernel limits.
@@ -81,7 +81,7 @@ impl fmt::Display for KernelLimitation {
 pub enum DiagnosticKind {
     /// The projected ruleset denies the specified access by default.
     Mapped,
-    /// A required file restriction could not be guaranteed.
+    /// A file restriction or execution grant could not be projected.
     Unenforced,
     /// The projection withheld a grant to enforce a restriction.
     Narrowed,
@@ -134,6 +134,7 @@ pub struct ProjectedRule {
 
 pub(super) fn access_names(access: BitFlags<AccessFs>) -> Vec<&'static str> {
     [
+        (AccessFs::Execute, "execute"),
         (AccessFs::ReadFile, "read_file"),
         (AccessFs::ReadDir, "read_dir"),
         (AccessFs::WriteFile, "write_file"),
