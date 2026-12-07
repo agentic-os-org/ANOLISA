@@ -2004,8 +2004,15 @@ fn parse_btrfs_diff_output(output: &str) -> Result<Vec<DiffEntry>> {
         } else if let Some(rest) = line.strip_prefix("truncate") {
             let path = strip_snap_prefix(&first_token(rest, "truncate", "path")?, &snapshot_prefix);
             insert_dedup(&mut seen, &mut entries, path, ChangeType::Modified, None);
+        } else if let Some(rest) = line.strip_prefix("clone") {
+            // A reflink (FICLONE, `cp --reflink`) rewrites the destination's data
+            // and is sent as `clone` instead of `update_extent`, even with
+            // `--no-data`. Only the destination path is parsed: btrfs-progs
+            // prints `from=` raw, so it may not be valid UTF-8.
+            let path = resolve_path(rest, &snapshot_prefix, &rename_map, "clone")?;
+            insert_dedup(&mut seen, &mut entries, path, ChangeType::Modified, None);
         }
-        // Skip metadata-only ops: utimes, chown, chmod, set_xattr, remove_xattr, clone.
+        // Skip metadata-only ops: utimes, chown, chmod, set_xattr, remove_xattr.
     }
 
     Ok(entries)
@@ -3360,6 +3367,10 @@ mod tests {
             (r"update_extent ./snap/bad\377 offset=0 len=1", "path"),
             (r"write ./snap/bad\377 offset=0 len=1", "path"),
             (r"truncate ./snap/bad\377 size=1", "path"),
+            (
+                r"clone ./snap/bad\377 offset=0 len=1 from=./snap/src clone_offset=0",
+                "path",
+            ),
         ] {
             let output = format!("snapshot ./snap uuid=abc transid=1\n{operation}\n");
             let error = parse_btrfs_diff_bytes(output.as_bytes()).unwrap_err();
@@ -3791,6 +3802,31 @@ Data+Metadata,single: Size: 2000, Used: 1900
         let output = "mkfile  new.txt\nchown  foo.txt\nxattr  bar.txt\n";
         let entries = parse_btrfs_diff_output(output).unwrap();
         assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].change_type, ChangeType::Added);
+    }
+
+    #[test]
+    fn parse_btrfs_diff_output_clone_marks_destination_modified() {
+        // A same-size `cp --reflink` over an existing file emits only `clone`
+        // (no update_extent or truncate) for the rewritten data.
+        let output = "snapshot ./snap uuid=abc transid=2\n\
+                      clone ./snap/data.bin offset=0 len=4096 from=./snap/source.bin clone_offset=0\n\
+                      utimes ./snap/data.bin atime=2026-12-08T00:00:00+0000\n";
+        let entries = parse_btrfs_diff_output(output).unwrap();
+        assert_eq!(entries.len(), 1, "entries: {entries:?}");
+        assert_eq!(entries[0].path, "data.bin");
+        assert_eq!(entries[0].change_type, ChangeType::Modified);
+    }
+
+    #[test]
+    fn parse_btrfs_diff_output_clone_into_new_file_stays_added() {
+        let output = "snapshot ./snap uuid=abc transid=2\n\
+                      mkfile ./snap/o258-7-0\n\
+                      rename ./snap/o258-7-0 dest=./snap/copy.bin\n\
+                      clone ./snap/o258-7-0 offset=0 len=4096 from=./snap/source.bin clone_offset=0\n";
+        let entries = parse_btrfs_diff_output(output).unwrap();
+        assert_eq!(entries.len(), 1, "entries: {entries:?}");
+        assert_eq!(entries[0].path, "copy.bin");
         assert_eq!(entries[0].change_type, ChangeType::Added);
     }
 
