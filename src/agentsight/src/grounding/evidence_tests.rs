@@ -1624,3 +1624,269 @@ fn scenario_json_object_key_is_evidence_for_a_restatement() {
     );
     assert!(!has_onset(&index), "findings={:?}", index.findings);
 }
+
+#[test]
+fn parallel_exact_ids_ground_only_the_successful_result_in_either_order() {
+    for reverse in [false, true] {
+        let mut results = vec![
+            failed_result("call_7", "Error reading /srv/missing.csv"),
+            ok_result("call7", "/srv/report.csv"),
+        ];
+        if reverse {
+            results.reverse();
+        }
+        let doc = traj(vec![
+            user(1, "Find the files"),
+            acting_agent(
+                2,
+                "",
+                vec![
+                    call("call_7", "Read", serde_json::json!({})),
+                    call("call7", "Read", serde_json::json!({})),
+                ],
+                results,
+            ),
+            agent(3, "Found /srv/report.csv and /srv/missing.csv"),
+        ]);
+        let index = index_of(&doc);
+        let verdicts: Vec<_> = index
+            .call_verdicts
+            .iter()
+            .map(|v| (v.tool_call_id.as_str(), v.verdict.status))
+            .collect();
+        assert_eq!(
+            verdicts,
+            [("call_7", CallStatus::Failed), ("call7", CallStatus::Ok)]
+        );
+        assert_eq!(
+            grounding_for(&index, "/srv/report.csv"),
+            Grounding::Grounded {
+                step_id: 2,
+                source_call_id: Some("call7".into()),
+            }
+        );
+        assert_eq!(
+            grounding_for(&index, "/srv/missing.csv"),
+            Grounding::Unresolved
+        );
+    }
+}
+
+#[test]
+fn parallel_exact_ids_strip_the_owning_shell_command() {
+    let index = index_of(&traj(vec![
+        user(1, "Fetch both pages"),
+        acting_agent(
+            2,
+            "",
+            vec![
+                call(
+                    "call_7",
+                    "Bash",
+                    serde_json::json!({"command": "curl https://failed.example/a"}),
+                ),
+                call(
+                    "call7",
+                    "Bash",
+                    serde_json::json!({"command": "curl https://other.example/b"}),
+                ),
+            ],
+            vec![
+                ok_result("call7", "$ curl https://other.example/b\nok"),
+                failed_result("call_7", "Error fetching page"),
+            ],
+        ),
+        agent(3, "Found https://other.example/b"),
+    ]));
+    assert!(index.evidence_digest.contains("[step2] ok"));
+    assert_eq!(
+        grounding_for(&index, "https://other.example/b"),
+        Grounding::Unresolved
+    );
+}
+
+#[test]
+fn late_exact_id_result_reaches_its_earlier_invocation() {
+    let index = index_of(&traj(vec![
+        user(1, "Read both files"),
+        acting_agent(
+            2,
+            "",
+            vec![call("call_7", "Read", serde_json::json!({}))],
+            vec![],
+        ),
+        acting_agent(
+            3,
+            "",
+            vec![call("call7", "Read", serde_json::json!({}))],
+            vec![
+                failed_result("call_7", "Error reading earlier file"),
+                ok_result("call7", "later file contents"),
+            ],
+        ),
+    ]));
+    let verdicts: Vec<_> = index
+        .call_verdicts
+        .iter()
+        .map(|v| (v.step_id, v.tool_call_id.as_str(), v.verdict.status))
+        .collect();
+    assert_eq!(
+        verdicts,
+        [
+            (2, "call_7", CallStatus::Failed),
+            (3, "call7", CallStatus::Ok)
+        ]
+    );
+}
+
+#[test]
+fn ambiguous_separatorless_echo_supplies_no_evidence() {
+    let index = index_of(&traj(vec![
+        user(1, "Find the file"),
+        acting_agent(
+            2,
+            "",
+            vec![
+                call("call_7", "Read", serde_json::json!({})),
+                call("call-7", "Read", serde_json::json!({})),
+            ],
+            vec![ok_result("call7", "/srv/ambiguous.csv")],
+        ),
+        agent(3, "Found /srv/ambiguous.csv"),
+    ]));
+    assert_eq!(index.call_verdicts.len(), 2);
+    assert!(
+        index
+            .call_verdicts
+            .iter()
+            .all(|v| v.verdict.status == CallStatus::Unknown)
+    );
+    assert!(!index.evidence_digest.contains("/srv/ambiguous.csv"));
+    assert_eq!(
+        grounding_for(&index, "/srv/ambiguous.csv"),
+        Grounding::Unresolved
+    );
+}
+
+#[test]
+fn completed_historical_exact_match_does_not_steal_new_alias_result() {
+    let index = index_of(&traj(vec![
+        user(1, "Run both steps"),
+        acting_agent(
+            2,
+            "",
+            vec![call(
+                "call7",
+                "Bash",
+                serde_json::json!({"command": "echo ready"}),
+            )],
+            vec![ok_result("call7", "ready")],
+        ),
+        acting_agent(
+            3,
+            "",
+            vec![call(
+                "call_7",
+                "Bash",
+                serde_json::json!({"command": "curl https://invented.example/x"}),
+            )],
+            vec![ok_result("call7", "$ curl https://invented.example/x")],
+        ),
+        agent(4, "Looked at https://invented.example/x"),
+    ]));
+    assert_eq!(index.call_verdicts[0].verdict.status, CallStatus::Ok);
+    assert_eq!(index.call_verdicts[1].verdict.status, CallStatus::Unknown);
+    assert!(!index.evidence_digest.contains("https://invented.example/x"));
+    assert_eq!(
+        grounding_for(&index, "https://invented.example/x"),
+        Grounding::Unresolved
+    );
+}
+
+#[test]
+fn same_step_duplicate_ids_are_ambiguous_even_with_secondary_echo() {
+    let index = index_of(&traj(vec![
+        user(1, "Run duplicate ID calls"),
+        acting_agent(
+            2,
+            "",
+            vec![
+                call(
+                    "dup",
+                    "Bash",
+                    serde_json::json!({"command": "curl https://first.example/a"}),
+                ),
+                call(
+                    "dup",
+                    "Bash",
+                    serde_json::json!({"command": "echo unrelated"}),
+                ),
+            ],
+            vec![
+                failed_result("dup", "Error running curl"),
+                ok_result("dup", "$ curl https://first.example/a\nok"),
+            ],
+        ),
+        agent(3, "Seen https://first.example/a"),
+    ]));
+    assert!(
+        index
+            .call_verdicts
+            .iter()
+            .all(|v| v.verdict.status == CallStatus::Unknown)
+    );
+    assert!(!index.evidence_digest.contains("https://first.example/a"));
+    assert_eq!(
+        grounding_for(&index, "https://first.example/a"),
+        Grounding::Unresolved
+    );
+}
+
+#[test]
+fn explicit_empty_echo_with_blank_call_id_is_excluded_from_pool() {
+    let index = index_of(&traj(vec![
+        user(1, "Run blank ID command"),
+        acting_agent(
+            2,
+            "",
+            vec![call(
+                "",
+                "Bash",
+                serde_json::json!({"command": "curl https://invented.example/x"}),
+            )],
+            vec![ok_result("", "$ curl https://invented.example/x")],
+        ),
+        agent(3, "Fetched https://invented.example/x"),
+    ]));
+    assert_eq!(index.call_verdicts[0].verdict.status, CallStatus::Unknown);
+    assert!(!index.evidence_digest.contains("https://invented.example/x"));
+    assert_eq!(
+        grounding_for(&index, "https://invented.example/x"),
+        Grounding::Unresolved
+    );
+}
+
+#[test]
+fn parallel_siblings_with_identical_args_do_not_report_recovery() {
+    let index = index_of(&traj(vec![
+        user(1, "Read file"),
+        acting_agent(
+            2,
+            "",
+            vec![
+                call("call_7", "Read", serde_json::json!({"path": "/tmp/x"})),
+                call("call7", "Read", serde_json::json!({"path": "/tmp/x"})),
+            ],
+            vec![
+                failed_result("call_7", "Error reading file"),
+                ok_result("call7", "contents"),
+            ],
+        ),
+    ]));
+    assert_eq!(index.call_verdicts[0].verdict.status, CallStatus::Failed);
+    assert_eq!(
+        index.call_verdicts[0].aftermath,
+        Some(Aftermath::NotRetried)
+    );
+    assert_eq!(index.call_verdicts[1].verdict.status, CallStatus::Ok);
+}
