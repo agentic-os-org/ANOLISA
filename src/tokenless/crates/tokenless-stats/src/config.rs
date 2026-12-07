@@ -10,6 +10,7 @@
 //! `tokenless stats enable` / `disable` persist from the file snapshot so
 //! those session overrides are not written back.
 
+pub use crate::env_bool::parse_env_bool;
 use crate::recorder::RetentionPolicy;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -312,13 +313,13 @@ struct ConfigEnvOverrides<'a> {
     exclude_commands: Option<&'a str>,
 }
 
-/// Parse a boolean environment override after trimming surrounding whitespace.
-/// Blank values are unset. `1`, `true`, and `yes` are true, ignoring ASCII
-/// case. Other non-empty values are false.
-pub fn parse_env_bool(val: &str) -> Option<bool> {
-    let val = val.trim();
-    (!val.is_empty())
-        .then(|| val == "1" || val.eq_ignore_ascii_case("true") || val.eq_ignore_ascii_case("yes"))
+/// Which settings shown by `tokenless stats status` have valid file values.
+#[derive(Default)]
+pub struct FileStatusKeys {
+    pub has_stats_enabled: bool,
+    pub has_sls_enabled: bool,
+    pub has_stats_retention_days: bool,
+    pub has_stats_text_retention_days: bool,
 }
 
 impl TokenlessConfig {
@@ -362,21 +363,33 @@ impl TokenlessConfig {
     /// valid JSON object; each individual retention key is checked independently
     /// to match [`Self::load`]'s field-by-field parsing.
     pub fn file_retention_keys_present() -> (bool, bool) {
+        let keys = Self::file_status_keys_present();
+        (
+            keys.has_stats_retention_days,
+            keys.has_stats_text_retention_days,
+        )
+    }
+
+    /// Inspect the fields used by `stats status` for valid values in the config file.
+    pub fn file_status_keys_present() -> FileStatusKeys {
         let Ok(raw) = std::fs::read_to_string(Self::config_path()) else {
-            return (false, false);
+            return FileStatusKeys::default();
         };
         let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&raw)
         else {
-            return (false, false);
+            return FileStatusKeys::default();
         };
-        let has_valid_key = |key: &str| {
+        let has_bool = |key: &str| map.get(key).is_some_and(serde_json::Value::is_boolean);
+        let has_retention = |key: &str| {
             map.get(key)
                 .is_some_and(|v| serde_json::from_value::<Option<u32>>(v.clone()).is_ok())
         };
-        (
-            has_valid_key("stats_retention_days"),
-            has_valid_key("stats_text_retention_days"),
-        )
+        FileStatusKeys {
+            has_stats_enabled: has_bool("stats_enabled"),
+            has_sls_enabled: has_bool("sls_enabled"),
+            has_stats_retention_days: has_retention("stats_retention_days"),
+            has_stats_text_retention_days: has_retention("stats_text_retention_days"),
+        }
     }
 
     /// Load config with explicit env overrides for all toggles and optional custom path.
@@ -727,7 +740,7 @@ impl TokenlessConfig {
 
     /// Load config: env vars override file config, file config overrides defaults.
     /// Priority: env > config.json file > default (per setting)
-    /// Empty env var values are treated as unset (fall through to file config).
+    /// Boolean environment values that are blank after trimming use file config or defaults.
     pub fn load() -> Self {
         let stats_env = std::env::var("TOKENLESS_STATS_ENABLED").ok();
         let sls_env = std::env::var("TOKENLESS_SLS_ENABLED").ok();

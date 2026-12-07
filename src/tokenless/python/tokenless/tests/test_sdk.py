@@ -285,6 +285,20 @@ class TokenlessSdkTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(config.diff_compression_enabled)
                 self.assertEqual(config.mixed_content_enabled, mixed_enabled)
 
+    def test_boolean_environment_values_trim_whitespace(self) -> None:
+        with patch.dict(
+            os.environ,
+            {
+                "TOKENLESS_COMPRESSION_ENABLED": " \t\n",
+                "TOKENLESS_DIFF_COMPRESSION_ENABLED": "  FaLsE  ",
+                "TOKENLESS_MIXED_CONTENT_ENABLED": "\tYeS ",
+            },
+        ):
+            config = self.sdk(rtk_enabled=False).config
+        self.assertTrue(config.compression_enabled)
+        self.assertFalse(config.diff_compression_enabled)
+        self.assertTrue(config.mixed_content_enabled)
+
     async def test_environment_controls_sdk_candidates_and_explicit_overrides(self) -> None:
         with patch.dict(
             os.environ,
