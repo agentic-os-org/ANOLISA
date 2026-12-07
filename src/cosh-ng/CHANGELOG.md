@@ -6,6 +6,60 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.30.5] - 2026-12-07
+
+### Added
+
+- `cosh --headless` runs one bounded task from the command line and prints a final text answer or a JSON result. File access stays off until `--file-tools=read|write` is selected, and the built-in file tools stay inside `--workspace`. Host commands run only with `--exec=host`, and they use the caller's operating-system permissions without a Cosh sandbox, so they can reach paths and the network outside the workspace. An approval or input request ends the task instead of waiting, and every terminal status has a matching exit code (#10664)
+- `cosh --headless --output jsonl` reports progress while a task runs: assistant text deltas, tool start and finish records, and one terminal status. The stream carries visible text and registered tool names only, and it has an output cap and a deadline, so a caller that blocks or disconnects should fall back to the process exit status (#11329)
+- `cosh --headless --skill NAME` loads an installed Skill for a single task and `--mcp SERVER` exposes the tools of the named MCP services. Both options can be repeated, and startup trust, approval policy, cancellation and session cleanup apply to the task as they do interactively (#11310)
+- `cosh --headless --max-turns N` and `--max-tool-calls N` let a caller raise the execution budget. Both accept positive integers and apply independently; omitting them keeps the defaults of 12 turns and 30 tool calls (#11344)
+- `cosh --headless --timeout` accepts any positive duration the platform can represent, such as `60m` or `7200s`, instead of rejecting values above 30 minutes. The deadline covers startup, model requests, tools and output, and individual tool deadlines still draw from the remaining budget (#11725)
+- A Headless task can page results it already captured: older tool results are replaced by task-local references under context pressure, and `read_tool_result` returns bounded pages of the original content within the same task (#11347)
+- `cosh --headless --retain-command-output` keeps one redacted copy of a truncated host command's output for the duration of the task, so the model can read the part past the preview with `read_tool_result`. Existing invocations keep their current output behavior, and a preview explains when retention did not succeed (#11348)
+- A large MCP result is kept in full after its preview is truncated, so `read_tool_result` can return the original tail, including after the task compacts its history, without asking the MCP server to run the tool again (#11357)
+- On eligible ECS instances, Cosh supplies temporary SysOM credentials to the standard Alibaba Cloud CLI through a credential process for the CLI's `External` profile. An administrator-owned UID allowlist decides who may enroll, and recognized credential records are removed from command output the Agent captures. The allowlist is a local enrollment policy, so a deployment that gives an Agent unrestricted host command execution must also restrict the enrolled account and access to instance metadata (#11330)
+- Cosh on a non-ECS host gains an explicit Alibaba Cloud credential source that signs in through the default browser. The AI access picker, auth management and `cosh guide` start the same login, `/auth` begins it without a confirmation page, and an ordinary renewal does not open a browser (#10637)
+- Cosh runs on legacy RPM-based systems with Bash 4.2 or 4.3 and older glibc. A legacy session uses a Readline submission path, keeps Cosh controls and Assisted question routing, and sends ordinary commands to Bash when legacy editing is unavailable; command observation and proactive analysis are reduced in this mode (#10630)
+- `make rpm-portable` builds one portable RPM per architecture from a glibc 2.17 baseline, containing the shell, Core and the standalone CLI. The portable package is a shell and Headless test distribution, so the managed login and service capabilities stay in the standard distribution (#11309)
+
+### Changed
+
+- On an eligible ECS instance, `cosh --headless` reaches a model through the instance identity without manually configured credentials, and returns a structured authentication error when access cannot proceed. Provider preferences and eligibility still decide authentication (#11308)
+- An ECS Auto session uses a 1M-token context window by default, and an explicit model window override still applies. A resumable Auto session can compact its completed history in the background when the session and revision still match (#11328)
+- Provider requests reuse one connection pool per provider across turns instead of building a new client for every request. The existing connect and read-inactivity deadlines and error messages are unchanged (#8267)
+- A provider's `extra_params` survives a configuration save and a 401/403 re-authentication instead of being dropped silently. A value that TOML cannot represent is skipped with a warning instead of discarding the rest of the provider section (#10537)
+- An oversized tool invocation error is truncated to the same 25,000-byte and 1,000-line budget as other tool output, followed by the existing truncation notice. Both failure forms keep their error flag (#10746)
+- Repeated identical tool calls are detected by comparing the tool name and the complete parsed arguments, so a long input no longer produces a false warning and one streak appends at most one warning after the tool batch. Tool result ordering and the terminal result format are unchanged (#11346)
+- The standalone region probe accepts instance metadata session tokens up to 4096 bytes, matching the authentication path, so a hardened instance with a long token no longer falls back to a tokenless request and silently pins telemetry to the default public endpoint (#6564)
+- A failed audit health-state persist now logs a warning naming the retention or export state, instead of leaving the diagnostics cache stale with no signal. Successful operations are unchanged (#3613)
+- When the log directory cannot be written, cosh-core prints one notice to standard error and keeps logging there, instead of degrading silently (#3946)
+
+### Fixed
+
+- A Gateway session whose turn ends with a failed prompt request now releases that turn's tool state, so a long-lived session no longer fails once 256 tool calls have accumulated across failed turns (#5466)
+- An agent question can no longer take the keyboard while the runtime is asking for a secret. The secret field keeps the input, the queued question is painted once the field releases it, and no secret bytes are echoed or sent to the asking agent (#11477)
+- Memory-pressure throttling re-reads cgroup membership on every probe, so a session moved into a throttled cgroup after startup takes the lighter command-boundary path instead of stalling for tens of seconds. An explicitly preset probe directory still overrides the lookup (#11392)
+- The sensitive-path guard covers the standard per-user credential stores, including `~/.aws/credentials`, `~/.netrc`, `~/.git-credentials`, `~/.docker/config.json`, `~/.kube/config` and GnuPG private keys, so reading them asks for approval instead of being auto-approved as read-only (#4972)
+- Read-only auto-approval is no longer granted to commands that write. `uniq INPUT OUTPUT` and `git branch --sort=... NAME` now require approval instead of overwriting a file or creating a branch (#6769)
+- A read-only pipeline auto-approves a `ps` stage only when its arguments pass the same allowlist the command broker uses, so `ps auxe` can no longer dump the shell's own environment into agent-visible output. Arguments outside the allowlist fall back to asking (#5367)
+- A read-only pipeline resolves its program only from trusted directories, so a user-writable directory earlier in `PATH` can no longer supply a substitute that runs without approval. A program reachable only through `PATH` falls back to asking (#5786)
+- A read-only pipeline rejects options that carry an inline path or program, such as `--output=`, `--compress-program=`, `--files0-from=` and `-f FILE`, so an auto-approved pipeline can no longer write a file, run a program or read an operand file through one (#5364)
+- A compound command that touches a sensitive path no longer auto-executes as read-only. The sensitive-path verdict now decides, so `cat .env && pwd` asks for approval instead of running silently (#6768)
+- A legacy credential field that contains multi-byte characters no longer aborts startup. An undecodable value falls back to the existing warning and default instead of crashing every mode (#6884)
+- An approval card preview drops control bytes before it reaches the terminal, and the plain-text card renders the same wrapped, row-bounded preview as the styled card, so a model-authored command string can no longer inject terminal control sequences (#6996)
+- Ctrl+C during a pending question or Shell evidence request ends the current Agent request. The interrupted call is recorded, the remaining calls in that batch are skipped, and a later request runs normally (#10759)
+- A command whose output begins with a backspace no longer ends the interactive session. The backspace can still erase text the running command emitted (#10850)
+- The zsh login path probe runs under the same supervisor as the Bash probe, so a login profile that starts a background daemon no longer leaves an unmanaged orphan on every fresh login (#6775)
+- `cosh pkg search` no longer reports an apt package as installed when it was removed but still has configuration files on disk, so search and `cosh pkg list --installed` agree (#4967)
+- An audit segment left sealed by an interrupted close no longer blocks new audit recording, and macOS Bash and Zsh prompts no longer print a missing cgroup file warning (#10637)
+
+## [0.30.4] - 2026-11-26
+
+### Fixed
+
+- Ordinary shell commands and terminal output do less work under memory pressure, while secret redaction and live input activity tracking are preserved. Repeated editing notifications are compacted in diagnostic journals. Sustained pressure can still delay startup and commands (#10786)
+
 ## [0.30.3] - 2026-11-26
 
 ### Changed
