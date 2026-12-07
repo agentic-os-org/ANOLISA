@@ -472,6 +472,30 @@ describe("registered rollback and turn-end workspace scope", () => {
     expect(targets("rollback")).toEqual([other]);
   });
 
+  it("blocks default deletion before invoking the CLI until the saved workspace binds", async () => {
+    setupFailed = true;
+    const result = await configure(other);
+    expect(result.content[0].text).toContain("WARNING: workspace setup failed");
+
+    const deleteTool = tool("ws-ckpt-delete", sessionA);
+    const snapshot = "before-edit";
+    const callsBeforeDelete = calls.length;
+    const blocked = await deleteTool.execute("delete", { snapshot });
+    expect(calls).toHaveLength(callsBeforeDelete);
+    expect(blocked.details?.status).toBe("failed");
+    expect(blocked.content[0].text).toContain(`Default workspace ${other} is not ready`);
+
+    const explicit = await deleteTool.execute("delete", { snapshot, workspace });
+    expect(explicit.details?.status).not.toBe("failed");
+    expect(targets("delete")).toEqual([workspace]);
+
+    setupFailed = false;
+    await configure(other);
+    const recovered = await deleteTool.execute("delete", { snapshot });
+    expect(recovered.details?.status).not.toBe("failed");
+    expect(targets("delete")).toEqual([workspace, other]);
+  });
+
   it("retries the configured target on session start and checkpoints only after it binds", async () => {
     setupFailed = true;
     await configure(other);
