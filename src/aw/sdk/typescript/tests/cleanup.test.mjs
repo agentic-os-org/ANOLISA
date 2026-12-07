@@ -186,12 +186,18 @@ async function withSocket(handler, fn) {
   }
 }
 
-test("child release ETIMEDOUT preserves healthy siblings while stale_service retires immediately", async () => {
+test("child release ETIMEDOUT and instance_release_timeout preserve siblings while stale_service retires", async () => {
   const identity = { generation: "g1", config_revision: "c1" };
   let mode = "timeout";
   await withSocket((request) => {
     if (request.operation.method === "release_instance") {
       if (mode === "timeout" && request.operation.instance_id === "child-1") return null;
+      if (mode === "service_timeout" && request.operation.instance_id === "child-1") {
+        mode = "service_drained";
+        return { identity, result: null, error: "instance_release_timeout" };
+      }
+      if (mode === "service_drained" && request.operation.instance_id === "child-1")
+        return { identity, result: null, error: "unknown_instance" };
       if (mode === "stale") return { identity, result: null, error: "stale_service" };
       return { identity, result: { released: true }, error: null };
     }
@@ -199,7 +205,7 @@ test("child release ETIMEDOUT preserves healthy siblings while stale_service ret
   }, async (endpoint) => {
     const setupPair = () => {
       const instance = new Instance({
-        endpoint, target: "app", availability: "required", timeoutMs: 80,
+        endpoint, target: "app", availability: "required", timeoutMs: 80, reconnectMs: 100,
         capabilities: { events: {} }, install: () => true,
       });
       const connection = { identity, handle: { binding: { instance_id: "root" } }, routes: { events: {}, hooks: [] } };
@@ -223,6 +229,21 @@ test("child release ETIMEDOUT preserves healthy siblings while stale_service ret
     await timedOut.sibling.close();
     assert.equal(timedOut.instance.state, "unavailable");
     await timedOut.instance.stop();
+
+    mode = "service_timeout";
+    const serviceTimedOut = setupPair();
+    await assert.rejects(serviceTimedOut.first.close(), { code: "instance_release_timeout", unavailable: false });
+    assert.equal(serviceTimedOut.first.closed, false);
+    assert.equal(serviceTimedOut.instance.releases.has(serviceTimedOut.first), true);
+    assert.equal(serviceTimedOut.instance.connection.releaseError, undefined);
+    assert.equal(serviceTimedOut.instance.state, "ready");
+    assert.equal((await serviceTimedOut.sibling.invoke({ event: "tool.before", step: "s" }, {})).code, 0);
+    await serviceTimedOut.instance.retryRelease();
+    assert.equal(serviceTimedOut.first.closed, true);
+    assert.equal(serviceTimedOut.instance.releases.size, 0);
+    await serviceTimedOut.sibling.close();
+    assert.equal(serviceTimedOut.instance.state, "ready");
+    await serviceTimedOut.instance.stop();
 
     mode = "stale";
     const stale = setupPair();
