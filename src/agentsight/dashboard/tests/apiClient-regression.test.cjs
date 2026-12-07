@@ -16,6 +16,7 @@ const {
   fetchSecurityCase,
   fetchSecurityStatus,
   fetchStorageStatus,
+  fetchTokenSavings,
   fetchTrajectories,
   resolveInterruption,
   restartAgentHealth,
@@ -339,6 +340,68 @@ test('fetchLatencyMetrics omits agent_name when no filter is provided', async ()
   assert.equal(url.searchParams.get('start_ns'), '3000000000');
   assert.equal(url.searchParams.get('end_ns'), '4000000000');
   assert.equal(url.searchParams.has('agent_name'), false);
+});
+
+test('fetchTokenSavings forwards query parameters and optional AbortSignal', async () => {
+  const originalFetch = global.fetch;
+  const captured = [];
+  const controller = new AbortController();
+  const payload = {
+    stats_available: true,
+    summary: {
+      total_input_tokens: 0,
+      total_output_tokens: 0,
+      total_tokens: 0,
+      baseline_tokens: 0,
+      total_saved_tokens: 0,
+      total_compounded_saved: 0,
+      savings_rate: 0,
+      compounded_savings_rate: 0,
+      total_tool_saved: 0,
+      total_mcp_saved: 0,
+      total_compounded_tool_saved: 0,
+      total_compounded_mcp_saved: 0,
+      strategy_breakdown: [],
+    },
+    sessions: [],
+    optimization_tips: [],
+  };
+
+  try {
+    global.fetch = async (url, init) => {
+      captured.push({ url: String(url), init });
+      return new Response(JSON.stringify(payload), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    };
+
+    const withSignal = await fetchTokenSavings(1_000, 2_000, 'claude-code', {
+      signal: controller.signal,
+    });
+    const withoutOptions = await fetchTokenSavings(3_000, 4_000);
+
+    assert.deepEqual(withSignal, payload);
+    assert.deepEqual(withoutOptions, payload);
+
+    const firstUrl = new URL(captured[0].url);
+    assert.equal(firstUrl.pathname, '/api/token-savings');
+    assert.equal(firstUrl.searchParams.get('start_ns'), '1000');
+    assert.equal(firstUrl.searchParams.get('end_ns'), '2000');
+    assert.equal(firstUrl.searchParams.get('agent_name'), 'claude-code');
+    assert.equal(captured[0].init.credentials, 'same-origin');
+    assert.equal(captured[0].init.signal, controller.signal);
+
+    const secondUrl = new URL(captured[1].url);
+    assert.equal(secondUrl.pathname, '/api/token-savings');
+    assert.equal(secondUrl.searchParams.get('start_ns'), '3000');
+    assert.equal(secondUrl.searchParams.get('end_ns'), '4000');
+    assert.equal(secondUrl.searchParams.has('agent_name'), false);
+    assert.equal(captured[1].init.credentials, 'same-origin');
+    assert.equal(captured[1].init.signal, undefined);
+  } finally {
+    global.fetch = originalFetch;
+  }
 });
 
 test('semanticSearchSessions posts the query and candidates and returns ranked results', async () => {
