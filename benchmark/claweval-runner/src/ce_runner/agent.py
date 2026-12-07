@@ -175,6 +175,7 @@ def _run_first_turn_via_api(text: str,
     _RETRYABLE = (httpx.ReadTimeout, httpx.ConnectTimeout, httpx.WriteTimeout)
 
     last_exc: BaseException | None = None
+    succeeded = False
     t0 = time.monotonic()
     deadline = t0 + timeout
     for attempt in range(1, max_retries + 2):  # max_retries+1 total attempts
@@ -218,6 +219,7 @@ def _run_first_turn_via_api(text: str,
                     resp.raise_for_status()
                     resp.read()
             last_exc = None
+            succeeded = True
             break
         except httpx.HTTPStatusError as exc:
             wall = time.monotonic() - t_attempt
@@ -258,8 +260,10 @@ def _run_first_turn_via_api(text: str,
         _set_agent_error(reason)
         return ""
 
-    # Deadline exceeded without a successful response
-    if time.monotonic() > deadline:
+    # Deadline exceeded without a successful response.  A response that
+    # finished streaming after the deadline is kept: the gateway has already
+    # run the whole turn and written its session.
+    if not succeeded:
         wall = time.monotonic() - t0
         reason = f"http_wall_clock_timeout_{wall:.0f}s (limit={timeout}s)"
         _set_agent_error(reason)
