@@ -246,21 +246,24 @@ def totals(runs, hosts_map):
     """Absolute per-arm aggregates. Bases differ per arm, so only the within-arm
     cache composition is cross-comparable."""
     out = {}
+    metrics = ("requests", "prompt_tokens", "input_tokens", "cache_read_tokens", "output_tokens")
     for a in ARMS:
-        g = {
-            "instances": 0,
-            "requests": 0,
-            "prompt_tokens": 0,
-            "input_tokens": 0,
-            "cache_read_tokens": 0,
-            "output_tokens": 0,
-        }
+        g = dict.fromkeys(("instances", *metrics), 0)
         durations = []
+        excluded = 0
         for host in hosts_map:
             rep, res = load_arm(runs, hosts_map, host, a)
-            t = rep.get("totals", {})
-            for k in g:
-                g[k] += t.get(k, 0)
+            totals = rep.get("totals", {})
+            # token-report keeps disputed turns in its raw totals for diagnosis.
+            # Pool the remaining instances when a cell contains exclusions.
+            rejected = set(totals.get("instances_with_disagreeing_aggregate", []))
+            if rejected:
+                excluded += len(rejected)
+                retained = [usage for iid, usage in rep["instances"].items() if iid not in rejected]
+                totals = {metric: sum(row[metric] for row in retained) for metric in metrics}
+                totals["instances"] = len(retained)
+            for metric in g:
+                g[metric] += totals.get(metric, 0)
             durations += [
                 o["duration_seconds"]
                 for o in res.values()
@@ -269,6 +272,7 @@ def totals(runs, hosts_map):
         pt = g["prompt_tokens"]
         out[a] = dict(
             g,
+            excluded_billing_instances=excluded,
             fresh_input_share=round(g["input_tokens"] / pt, 4) if pt else None,
             cache_read_share=round(g["cache_read_tokens"] / pt, 4) if pt else None,
             median_duration_seconds=round(st.median(durations), 1)

@@ -770,6 +770,77 @@ def write_agent_store(profile: Path, turns: list[tuple[int, int, int]]) -> None:
     connection.commit()
 
 
+@pytest.mark.parametrize(
+    "disputed", [set(), {"second"}, {"first", "second"}], ids=["clean", "partial", "all-excluded"]
+)
+@pytest.mark.parametrize("shared_host", [False, True], ids=["two-hosts", "one-host"])
+def test_absolute_arm_usage_excludes_disagreeing_transcripts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, disputed: set[str], shared_host: bool
+) -> None:
+    monkeypatch.syspath_prepend(str(SWE_RUNNER_SRC))
+    from swe_runner.trace_extraction.openclaw_sqlite import build_usage_report
+
+    runs = tmp_path / "runs"
+    measurements = {"first": (10, 30, 4), "second": (800, 0, 20)}
+    for index, (case, (fresh, cached, output)) in enumerate(measurements.items(), 1):
+        repeat = runs / f"host{1 if shared_host else index}" / "out/repeat-1"
+        arm = repeat / "arm-a"
+        profile = arm / "run/openclaw-profiles" / case
+        write_agent_store(profile, [(fresh, cached, output)])
+        store = profile / "agents/main/agent/openclaw-agent.sqlite"
+        if case in disputed or case == "second":
+            usage = {
+                "input": fresh + int(case in disputed),
+                "cacheRead": cached,
+                "output": output,
+            }
+            with sqlite3.connect(store) as connection:
+                connection.execute(
+                    "INSERT INTO trajectory_runtime_events VALUES (?)",
+                    (json.dumps({"type": "model.completed", "data": {"usage": usage}}),),
+                )
+        results = arm / "run/results"
+        results.mkdir(exist_ok=True)
+        (results / f"{case}.json").write_text(
+            json.dumps({"instance_id": case, "duration_seconds": 12}), encoding="utf-8"
+        )
+
+    for arm in runs.glob("*/out/repeat-1/arm-a"):
+        raw = build_usage_report(arm="a", profiles_root=arm / "run/openclaw-profiles")
+        cases = set(raw["instances"])
+        assert raw["totals"]["prompt_tokens"] == sum(sum(measurements[case][:2]) for case in cases)
+        assert raw["totals"]["instances_with_disagreeing_aggregate"] == sorted(cases & disputed)
+        (arm / "report.json").write_text(json.dumps(raw), encoding="utf-8")
+        (arm.parent / "sweep-summary.txt").write_text(
+            f"[sweep] sweep repeat=1 arms=a instances={len(cases)}\n"
+            "[sweep] all arms produced evidence-backed results\n",
+            encoding="utf-8",
+        )
+
+    destination = tmp_path / "analysis.json"
+    subprocess.run(
+        [
+            sys.executable, str(SCRIPTS / "analyze_runs.py"),
+            "--runs", str(runs), "--out", str(destination),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    measured = json.loads(destination.read_text(encoding="utf-8"))["totals_by_arm"]["a"]
+    valid = [values for case, values in measurements.items() if case not in disputed]
+    fresh = sum(values[0] for values in valid)
+    cached = sum(values[1] for values in valid)
+    assert measured["prompt_tokens"] == fresh + cached
+    assert measured["requests"] == measured["instances"] == len(valid)
+    assert measured["input_tokens"] == fresh
+    assert measured["cache_read_tokens"] == cached
+    assert measured["output_tokens"] == sum(values[2] for values in valid)
+    assert measured.get("excluded_billing_instances", 0) == len(disputed)
+    assert measured["cache_read_share"] == (round(cached / (fresh + cached), 4) if valid else None)
+    assert measured["median_duration_seconds"] == 12
+
+
 @pytest.mark.parametrize("cap,expected_rc", [("100", 0), ("6.4", 3)])
 def test_pilot_ledger_prices_live_stores_and_stops_below_the_cap(
     tmp_path: Path, cap: str, expected_rc: int
