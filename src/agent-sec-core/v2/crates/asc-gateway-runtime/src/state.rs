@@ -32,6 +32,15 @@ impl Attachment {
     }
 }
 
+/// Provenance of a detached root. Only a current Binding can authorize routing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ReleasedCgroup {
+    pub(crate) scope_id: ScopeId,
+    pub(crate) uid: u32,
+    pub(crate) process: ProcessIdentity,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Domain {
@@ -53,6 +62,8 @@ pub(crate) struct State {
     /// Reserved before publication, including failed attempts; never reused.
     pub(crate) generation: u64,
     pub(crate) scopes: BTreeMap<ScopeId, Domain>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) released_cgroups: BTreeMap<String, ReleasedCgroup>,
 }
 
 impl Default for State {
@@ -62,6 +73,7 @@ impl Default for State {
             enabled: false,
             generation: 0,
             scopes: BTreeMap::new(),
+            released_cgroups: BTreeMap::new(),
         }
     }
 }
@@ -99,6 +111,13 @@ impl State {
                     ));
                 }
             }
+        }
+        if state
+            .released_cgroups
+            .iter()
+            .any(|(path, release)| release.uid == 0 || !crate::nft::is_safe_cgroup_path(path))
+        {
+            return Err(GatewayError::internal("unsafe released cgroup projection"));
         }
         Ok(state)
     }

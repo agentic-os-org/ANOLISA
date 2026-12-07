@@ -942,7 +942,8 @@ Plan 不足。内部旧环境需先备份并在旧版本按生命周期撤销和
 主动 `disable` 先应用 nft delete 事务撤流，成功后停止 unit，两步均成功后才通过
 `remove_except_ca` 删除运行目录中除 `ca-bundle.pem` 外的全部内容（包括 `status/`），
 并保存 `enabled=false`；持久 key 与 canonical Policy/Scope assignment 保留。执行投影不保存
-第二套授权规则，只保存 Scope owner/port/revoked fence、Binding 责任与完整实例身份。
+第二套授权规则。它持久保存 Scope owner/port/revoked fence、Binding 责任、完整实例身份和
+`releasedCgroups` 释放来源记录。释放记录本身不能准入 Binding 或发布路由。
 撤流失败立即返回，不停止 unit、不删文件、不修改期望 `enabled`；unit 停止失败也立即返回
 并保留运行文件与期望 `enabled`，但引流已撤除，
 须显式重试 disable。文件清理或状态保存失败均明确返回错误，须核查期望状态与清理责任并
@@ -991,7 +992,31 @@ PID/start time 和执行 cgroup；不能仅凭保存的 PID 接管新进程。�
 Scope 的重叠父子树复用已拥有的 cgroup，不迁移已受保护成员，非重叠实例仍独立。Binding
 在接入未受保护成员前持久保存根路径及共享路径引用；重试只增加经过核验的引用，不丢弃
 已有责任。保留跨 Scope 拒绝；先删父或先删子都不撤除其它 Binding 仍引用的路径，实例
-退出只清理自身 Binding，不撤销共享 grant。多个 Scope 可显式共用指定 fake；Scope 删除
+退出只清理自身 Binding，不撤销共享 grant。
+
+卸载 cgroup 的最后一个 Binding 引用时，只有该 Binding 的精确 Gateway 目标曾确认
+`Present`，且核验过的存活根仍在原 cgroup，才持久记录该 cgroup 的 Scope、UID 和完整
+`ProcessIdentity`（boot ID、PID namespace、PID 和 start time）。释放记录归于最后卸载
+的 Binding 根，不回溯已卸载的共享引用。回收要求新 Binding 通过当前 canonical PAP 准入，
+匹配记录的 Scope、UID 和完整实例身份，并在挂接及路由发布前核验 cgroup（含其子 cgroup）
+的全部存活成员属于当前根进程树且通过 UID、group 和 cgroup 校验。
+
+成员枚举发现先前树快照没有的存活实例时，最多重新抓树三次。先核对前一次枚举已捕获的
+实例，再对快照遗漏的成员独立核对存活父进程链。只有父进程链确认成员位于根进程树外时，
+才以 `GATEWAY_CANONICAL_BINDING_CONFLICT` 拒绝。父进程链无法确认或成员枚举耗尽重验
+次数时，以可重试的 `GATEWAY_NOT_READY` 交回 Binding 协调器，当前尝试不发布该 cgroup
+的路由。持久保存挂接责任时保留释放记录，即使替换投影后目录同步失败，重启仍会重新核验
+未确认的回收。只要仍有 Binding 挂接引用该路径，其他 Binding 的卸载就保留该记录，
+即使记录的根进程已移出原 cgroup 或退出。只有同 Scope、UID 和实例的有效 Binding 进入
+`Ready`，且 canonical PAP 确认当前目标为 `Present` 后，才清理冗余释放记录，恢复路由仍须
+通过正常挂接校验。
+
+旧投影缺少 `releasedCgroups` 时按空记录读取，升级前遗留且无记录的 cgroup 不自动回收。
+含该字段的投影不能直接交给旧二进制。回退前须按
+[网关设计 §5.1](V2_SECRET_GATEWAY_DESIGN_zh.md#51-responserewrite-的持久化兼容边界)
+确认撤流，使用配套的旧二进制及旧格式备份。
+
+多个 Scope 可显式共用指定 fake；Scope 删除
 关闭 admission、撤销本 Scope 授权，其他 Active Scope 仍有效；最后 Active Scope 删除
 永久 tombstone，零实例 Scope 同样处理。恢复先全量核对 canonical 关联再恢复缓存，
 不得因恢复顺序误退役。清理责任保留到完成。Policy Runtime 拥有单一 Scope 清理 worker，调用 `sweep_deleting_scopes()`，
@@ -1004,10 +1029,28 @@ await 后须重新验证 canonical 授权，过时操作不得恢复引流。
 | ID | 必须验证 | 验证入口 |
 |---|---|---|
 | DPROC-GW-001 | 六个方法、旧 key.add/credentials 拒绝、共享 CA 查询、分发与权限；凭据 root 限制不改变普通 file 权限 | `asc-daemon-protocol/tests/pap_contract.rs` |
-| DPROC-GW-002 | Scope 准备/删除、Binding 实例/后代身份、UID 查询、稳定 fake、generation、失败收敛、组隔离、目录权限 | `asc-gateway-runtime/src/tests.rs` |
+| DPROC-GW-002 | Scope 准备/删除、Binding 实例/后代身份、UID 查询、稳定 fake、generation、失败收敛、组隔离、目录权限。释放回收、两处 fork 交错、树快照遗漏及重验耗尽后的自动恢复、嵌套树外成员拒绝、身份/归属不符拒绝、未确认部署卸载不留记录、投影替换后同步失败的撤流与重启核验。拒绝无效投影并兼容旧投影 | [`asc-gateway-runtime/src/tests.rs`](../../v2/crates/asc-gateway-runtime/src/tests.rs) 及 [`tests/automatic.rs`](../../v2/crates/asc-gateway-runtime/src/tests/automatic.rs)，释放回收用例见下方映射 |
 | DPROC-GW-003 | unit、drop-in 与静态文件 staging、安装/卸载边界 | `tests/v2/packaging/test_systemd.py` |
 | DPROC-GW-004 | 真实 CLI Cedar Policy/Scope、startup-before-agent、discovery/systemd/nft；mock REST 注入 real、`true` 未压缩回显为 fake，`false` 与压缩 body 不保证 fake；Git clone/fetch/push；跨 Scope、配对幂等、共享 Scope/最后退役、opaque pair remove、生成/人工 fake 80% 校验、源文件删除后恢复与旧数据拒绝、多实例与重启稳定 fake、空 Scope 删除；域外/UDP 放行；daemon/proxy 重启；关闭仅保留 CA | `tests/v2/systemd/test_gateway.py`；显式 `ASC_GATEWAY_E2E_USER`，本机 `198.18.0.1`、临时 CA 与 dummy Token，不访问外网 |
 | DPROC-GW-005 | 默认启动时通过认证 health、file Policy/Scope 可用、Gateway 方法与新凭据 Policy 不可用、正常退出；已有 Gateway 目录或悬空符号链接时非零退出、不开放 RPC 且保留原状态；同一份已有状态通过 `--enable-gateway` 恢复管理接口，不强制开启 disabled 代理 | `tests/v2/e2e/test_gateway_opt_out_e2e.py` |
+
+DPROC-GW-002 的释放回收用例映射如下。
+
+- `tests/automatic.rs` 中的 `live_process_rebinds_after_automatic_route_and_binding_are_withdrawn`
+  验证撤流、卸载、重启与回收。`automatic_reclaim_recovers_when_children_fork_during_gather_or_final_verification`
+  和 `automatic_reclaim_retries_when_forks_exhaust_resampling` 验证良性 fork 和协调器重试。
+- 同模块的 `automatic_reclaim_rejects_nested_foreign_members_during_gather_or_final_verification`
+  验证两处检查均拒绝嵌套树外成员。`released_cgroups_require_the_same_scope_uid_and_live_tree`
+  验证拒绝跨 Scope、UID 不符、PID 复用、boot ID 或 PID namespace 不符、无记录 cgroup 和重挂成员。
+- 同模块的 `detaching_an_unconfirmed_binding_does_not_record_a_release` 验证未确认部署不产生释放记录。
+  `automatic_reclaim_retries_when_a_live_descendant_is_omitted_from_the_tree` 验证树快照遗漏的重试与收敛。
+  `automatic_reclaim_recovers_a_valid_tree_after_a_post_rename_failure_and_other_detach` 和
+  `automatic_reclaim_rechecks_members_after_a_post_rename_failure_and_other_detach` 验证替换投影后
+  同步失败时撤流，根暂时移出 cgroup 后卸载另一 Binding 仍保留释放记录。重启后，合法进程树
+  恢复路由，包含树外成员的进程树保持撤流。
+- `tests.rs` 中的 `released_projection_rejects_root_uid_and_unsafe_paths` 验证投影加载拒绝 UID 0
+  和不安全路径。`version_two_root_only_attachments_load_and_all_shared_paths_are_validated`
+  验证旧投影缺少 `releasedCgroups` 时取空记录。
 
 响应开关按 [网关设计 §6](V2_SECRET_GATEWAY_DESIGN_zh.md#6-交付与验证边界) 的内部 mock
 矩阵验收，真实 GitHub/其他外部 API 不作为验收条件。源码、代理黑盒与最终安装制品需
