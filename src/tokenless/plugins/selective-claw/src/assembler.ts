@@ -1,4 +1,4 @@
-import type { AgentMessage } from "./openclaw-bridge.js";
+import { normalizeMessageRole, type AgentMessage } from "./openclaw-bridge.js";
 import { estimateTokens, estimateTokenWeight } from "./estimate-tokens.js";
 import { TokenBudgetExceededError } from "./budget-error.js";
 
@@ -36,7 +36,7 @@ function deriveTurns(messages: AgentMessage[]): Turn[] {
   let current: Turn | null = null;
 
   for (const msg of messages) {
-    const role = normalizeRole(msg.role);
+    const role = normalizeMessageRole(msg.role);
     if (role === "user" || role === "system") {
       turnSeq++;
       current = { turnSeq, messages: [], tokenCount: 0 };
@@ -53,11 +53,6 @@ function deriveTurns(messages: AgentMessage[]): Turn[] {
   }
 
   return turns;
-}
-
-function normalizeRole(role: string): string {
-  if (role === "toolResult" || role === "tool_result") return "tool";
-  return role;
 }
 
 export class Assembler {
