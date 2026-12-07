@@ -157,6 +157,21 @@ def build_agent_tools(
     }
 
 
+def resolve_openclaw_state_dir(config_path: str | Path | None = None) -> Path:
+    """Resolve the OpenClaw state directory.
+
+    Uses the parent directory of *config_path* when provided, otherwise the
+    parent directory of ``OPENCLAW_CONFIG`` when set, falling back to
+    ``~/.openclaw`` when neither is specified.
+    """
+    if config_path:
+        return Path(config_path).expanduser().parent
+    env_config = os.environ.get("OPENCLAW_CONFIG", "").strip()
+    if env_config:
+        return Path(env_config).expanduser().parent
+    return Path.home() / ".openclaw"
+
+
 @dataclass
 class ToolInjectionContext:
     """Tracks resources created during tool injection for cleanup."""
@@ -166,6 +181,7 @@ class ToolInjectionContext:
     mcp_name: str | None = None
     sandbox_url: str | None = None
     sandbox_mcp_name: str | None = None
+    config_path: str | None = None
 
 
 class ToolInjector:
@@ -175,8 +191,20 @@ class ToolInjector:
         config_path: Path to openclaw.json config file.
     """
 
-    def __init__(self, config_path: str, **kwargs):
-        self.config_path = config_path
+    def __init__(self, config_path: str | Path | None = None, **kwargs):
+        if config_path:
+            self.config_path = os.path.expanduser(os.fspath(config_path))
+        else:
+            env_config = os.environ.get("OPENCLAW_CONFIG", "").strip()
+            self.config_path = (
+                os.path.expanduser(env_config)
+                if env_config
+                else str(Path.home() / ".openclaw" / "openclaw.json")
+            )
+
+    def _state_dir(self) -> Path:
+        """Return the OpenClaw state directory for this injector's config."""
+        return resolve_openclaw_state_dir(self.config_path)
 
     def configure(
         self,
@@ -204,7 +232,7 @@ class ToolInjector:
         sandbox_mcp = None
 
         # Step 1: Create agent via CLI
-        workspace = Path.home() / ".openclaw" / f"workspace-{agent_id.lower()}"
+        workspace = self._state_dir() / f"workspace-{agent_id.lower()}"
         subprocess.run([
             "openclaw", "agents", "add", agent_id,
             "--workspace", str(workspace),
@@ -249,7 +277,7 @@ class ToolInjector:
         extra_deny = self._build_deny_list(task_mcp_names)
 
         # Step 5: Single atomic write — MCP servers + agent config
-        with open(self.config_path) as f:
+        with open(self.config_path, encoding="utf-8") as f:
             config = json.load(f)
 
         servers = config.setdefault("mcp", {}).setdefault("servers", {})
@@ -277,6 +305,7 @@ class ToolInjector:
             mcp_name=mcp_name,
             sandbox_url=sandbox_url,
             sandbox_mcp_name=sandbox_mcp,
+            config_path=self.config_path,
         )
 
     def cleanup(self, context: ToolInjectionContext, skip_dirs: bool = False):
@@ -291,7 +320,7 @@ class ToolInjector:
                 (useful for debugging to keep session artifacts).
         """
         try:
-            with open(self.config_path) as f:
+            with open(self.config_path, encoding="utf-8") as f:
                 config = json.load(f)
 
             # Remove MCP servers from config
@@ -310,12 +339,21 @@ class ToolInjector:
             atomic_write_config(self.config_path, config)
 
             # Clean up generated files
-            cleanup_task_skill(context.task_id)
+            try:
+                cleanup_task_skill(context.task_id, config_path=self.config_path)
+            except TypeError:
+                try:
+                    cleanup_task_skill(context.task_id)
+                except OSError:
+                    pass
+            except OSError:
+                pass
 
             if not skip_dirs:
                 # Remove agent + workspace directories from disk
-                agents_root = Path(self.config_path).parent / "agents"
-                workspace_root = Path(self.config_path).parent
+                state_dir = self._state_dir()
+                agents_root = state_dir / "agents"
+                workspace_root = state_dir
                 for d in (agents_root / context.agent_id.lower(),
                           workspace_root / f"workspace-{context.agent_id.lower()}"):
                     if d.is_dir():
@@ -347,7 +385,7 @@ class ToolInjector:
             Setup dict with task_slots and parallel count.
         """
         init_config_defaults()
-        with open(self.config_path) as f:
+        with open(self.config_path, encoding="utf-8") as f:
             config = json.load(f)
 
         config.setdefault("mcp", {}).setdefault("servers", {})
@@ -419,7 +457,7 @@ class ToolInjector:
             task_slots[task_yaml] = slot_info
 
         # Single atomic config write: MCP servers + agents together
-        with open(self.config_path) as f:
+        with open(self.config_path, encoding="utf-8") as f:
             config = json.load(f)
 
         # Merge MCP servers into config
@@ -516,7 +554,7 @@ class ToolInjector:
         # writes that shrink the config by >50% (common when removing agents
         # with large tool allow/deny lists).
         try:
-            with open(self.config_path) as f:
+            with open(self.config_path, encoding="utf-8") as f:
                 config = json.load(f)
 
             # Remove ce-runner MCP servers (ce-mock-*, ce-sb-*, claw-eval-*)
@@ -540,6 +578,7 @@ class ToolInjector:
             log(f"[cleanup] config rewrite failed: {exc}\n{traceback.format_exc()}")
 
         # Per-task cleanup: skills + directories (no CLI calls needed)
+        state_dir = self._state_dir()
         for task_yaml, slot in task_slots.items():
             task_id = slot.get("task_id")
             agent_id = slot.get("agent_id")
@@ -547,13 +586,16 @@ class ToolInjector:
                 continue
 
             try:
-                cleanup_task_skill(task_id)
+                try:
+                    cleanup_task_skill(task_id, config_path=self.config_path)
+                except TypeError:
+                    cleanup_task_skill(task_id)
             except Exception as exc:
                 log(f"[cleanup] cleanup_task_skill({task_id}) failed: {exc}")
 
             if not skip_dirs:
-                agents_root = Path(self.config_path).parent / "agents"
-                workspace_root = Path(self.config_path).parent
+                agents_root = state_dir / "agents"
+                workspace_root = state_dir
                 for d in (agents_root / agent_id.lower(),
                           workspace_root / f"workspace-{agent_id.lower()}"):
                     try:
@@ -566,7 +608,7 @@ class ToolInjector:
         # runs may have left behind (e.g. crashes, SIGKILL, partial cleanup).
         if not skip_dirs:
             try:
-                openclaw_dir = Path(self.config_path).parent
+                openclaw_dir = state_dir
                 for d in openclaw_dir.glob("workspace-claweval-*"):
                     if d.is_dir():
                         try:
@@ -632,7 +674,7 @@ class ToolInjector:
         """
         deny: list[str] = []
         try:
-            with open(self.config_path) as f:
+            with open(self.config_path, encoding="utf-8") as f:
                 config = json.load(f)
             servers = config.get("mcp", {}).get("servers", {})
             for server_key in servers:

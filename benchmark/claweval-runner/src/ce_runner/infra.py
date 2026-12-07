@@ -34,6 +34,34 @@ from .parallel import (reset_services_with_offset,
 from .skill_generator import cleanup_task_skill
 from .tool_injector import ToolInjector
 
+_INITIAL_OPENCLAW_CONFIG = OPENCLAW_CONFIG
+
+
+def _resolve_config_path(
+    config_path: str | Path | None = None,
+    context: Any = None,
+) -> str:
+    """Resolve the target OpenClaw config path.
+
+    Precedence:
+    1. Explicit *config_path* argument
+    2. ``context.config_path`` when present on *context*
+    3. Overridden module-level ``OPENCLAW_CONFIG``
+    4. ``OPENCLAW_CONFIG`` environment variable
+    5. Default ``~/.openclaw/openclaw.json``
+    """
+    if config_path:
+        return os.path.expanduser(os.fspath(config_path))
+    ctx_config = getattr(context, "config_path", None) if context is not None else None
+    if ctx_config:
+        return os.path.expanduser(os.fspath(ctx_config))
+    if OPENCLAW_CONFIG != _INITIAL_OPENCLAW_CONFIG:
+        return os.path.expanduser(os.fspath(OPENCLAW_CONFIG))
+    env_config = os.environ.get("OPENCLAW_CONFIG", "").strip()
+    if env_config:
+        return os.path.expanduser(env_config)
+    return str(Path.home() / ".openclaw" / "openclaw.json")
+
 
 # ── Gateway ────────────────────────────────────────────────────────────────────
 
@@ -133,12 +161,18 @@ def restart_gateway(config_path: str, gateway_port: int):
     env = _gateway_env()
     _check_user_bus(env)
 
-    with open(config_path) as f:
+    config_path_str = os.path.expanduser(os.fspath(config_path))
+    if not os.path.dirname(config_path_str):
+        config_path_str = os.path.abspath(config_path_str)
+    with open(config_path_str, encoding="utf-8") as f:
         config = json.load(f)
-    if "gateway" not in config or "mode" not in config.get("gateway", {}):
-        config.setdefault("gateway", {})["mode"] = "local"
-        with open(config_path, "w") as f:
-            json.dump(config, f, indent=2)
+    gateway = config.get("gateway")
+    if not isinstance(gateway, dict) or "mode" not in gateway:
+        if not isinstance(gateway, dict):
+            gateway = {}
+            config["gateway"] = gateway
+        gateway["mode"] = "local"
+        atomic_write_config(config_path_str, config)
 
     # Use 'restart' instead of 'stop' + 'start' — stop removes agent config
     result = subprocess.run(["openclaw", "gateway", "restart"], capture_output=True, timeout=30, env=env)
@@ -174,6 +208,7 @@ def configure_tools(
     task_yaml: str,
     port_offset: int = 0,
     sandbox_url: str = None,
+    config_path: str | None = None,
 ) -> tuple[str, ToolInjector, Any]:
     """Register per-task MCP server and configure agent.
 
@@ -181,7 +216,7 @@ def configure_tools(
 
     Returns (agent_id, injector, context) so the caller can clean up later.
     """
-    injector = ToolInjector(OPENCLAW_CONFIG)
+    injector = ToolInjector(_resolve_config_path(config_path))
     ctx = injector.configure(task_yaml, port_offset=port_offset, sandbox_url=sandbox_url)
     return ctx.agent_id, injector, ctx
 
@@ -426,25 +461,31 @@ def cleanup_config(context=None, config_path: str = None, skip_dirs: bool = Fals
     Set *skip_dirs* to True via config option ``runner.skip_cleanup_agent_dirs``
     to keep session artefacts for debugging.
     """
+    cleanup_path = _resolve_config_path(config_path, context=context)
     if context is not None:
         # Targeted cleanup for a single task
-        injector = ToolInjector(OPENCLAW_CONFIG)
+        injector = ToolInjector(cleanup_path)
         injector.cleanup(context, skip_dirs=skip_dirs)
         return
 
     # Fallback: clean all claweval- agents (batch mode)
-    cleanup_path = config_path or OPENCLAW_CONFIG
     try:
-        with open(cleanup_path) as f:
+        with open(cleanup_path, encoding="utf-8") as f:
             config = json.load(f)
 
         agents_list = config.get("agents", {}).get("list", [])
-        removed_ids = [a["id"] for a in agents_list if a.get("id", "").lower().startswith("claweval-")]
+        removed_ids = [
+            a["id"] for a in agents_list
+            if isinstance(a, dict) and isinstance(a.get("id"), str)
+            and a["id"].lower().startswith("claweval-")
+        ]
 
         # Batch-remove agents from config
+        removed_lower = {aid.lower() for aid in removed_ids}
         config.setdefault("agents", {})["list"] = [
-            a for a in agents_list if a.get("id", "").lower() not in
-            {aid.lower() for aid in removed_ids}
+            a for a in agents_list
+            if not (isinstance(a, dict) and isinstance(a.get("id"), str)
+                    and a["id"].lower() in removed_lower)
         ]
 
         # Remove all ce-runner MCP server entries (ce-mock-*, ce-sb-*, claw-eval-*)
@@ -459,7 +500,15 @@ def cleanup_config(context=None, config_path: str = None, skip_dirs: bool = Fals
 
         for aid in removed_ids:
             task_id = aid[len("claweval-"):]
-            cleanup_task_skill(task_id)
+            try:
+                cleanup_task_skill(task_id, config_path=cleanup_path)
+            except TypeError:
+                try:
+                    cleanup_task_skill(task_id)
+                except OSError:
+                    pass
+            except OSError:
+                pass
 
         if not skip_dirs:
             # A failed archive may leave the only raw transcript under an agent.
