@@ -167,7 +167,10 @@ claude_plugin_listed() {
     if ! listing="$("$CLAUDE_BIN" plugin list 2>&1)"; then
         return 1
     fi
-    if printf '%s\n' "$listing" | grep -qF "$PLUGIN_ID"; then
+    if printf '%s\n' "$listing" | awk -v id="$PLUGIN_ID" '
+        { for (i = 1; i <= NF; i++) if ($i == id) found = 1 }
+        END { exit !found }
+    '; then
         return 0
     fi
     return 2
