@@ -3309,9 +3309,15 @@ mod tests {
         let watcher = crate::fs_watcher::WorkspaceWatcher::start(&anchor).expect("arm watch");
         let shared = std::sync::Arc::clone(watcher.shared());
         state.register_watcher("ws".to_string(), watcher);
-        // Age the watermark past the quiet window: only then can the idle
-        // shortcut fire, which is the behaviour under test.
-        tokio::time::sleep(std::time::Duration::from_millis(220)).await;
+        // Let initial settling expire so only the fast reply can disable
+        // the idle shortcut in the check below.
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while shared.delivery_settling() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("initial watcher settling did not end");
 
         let (release, held) = std::sync::mpsc::channel();
         shared.hold_barrier_reply_for_test(held);
@@ -3322,21 +3328,26 @@ mod tests {
             "a walk with no barrier must not be reported Safe"
         );
 
+        let (reply_at_tx, reply_at_rx) = std::sync::mpsc::channel();
         let hook_shared = std::sync::Arc::clone(&shared);
         shared.set_gate_sample_hook_for_test(Box::new(move || {
             release.send(()).unwrap();
             hook_shared.wait_until_walk_covered_for_test();
+            // Only time the quiet window after the barrier reply is recorded.
+            reply_at_tx.send(std::time::Instant::now()).unwrap();
         }));
-        let started = std::time::Instant::now();
         assert_eq!(
             state.check_workspace_quiescent("ws", Some(&anchor)).await,
             Quiescence::Safe
         );
+        let elapsed = reply_at_rx
+            .try_recv()
+            .expect("gate never observed the barrier reply")
+            .elapsed();
         assert!(
-            started.elapsed() >= std::time::Duration::from_millis(190),
+            elapsed >= std::time::Duration::from_millis(190),
             "a barrier that replied after the sample must still disable the idle shortcut \
-             (took {:?})",
-            started.elapsed()
+             (took {elapsed:?} after the reply)"
         );
     }
 
