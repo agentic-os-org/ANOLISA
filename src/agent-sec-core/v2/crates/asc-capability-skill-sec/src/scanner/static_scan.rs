@@ -72,9 +72,9 @@ pub(super) fn scan(
     let rules = load_rules()?;
     let mut findings = Vec::new();
     let skill_text = read_manifest(tree, deadline, &mut findings)?;
-    let (metadata, body) = skill_text
+    let (metadata, body, front_matter) = skill_text
         .as_ref()
-        .map_or((json!({}), String::new()), |text| {
+        .map_or((json!({}), String::new(), String::new()), |text| {
             manifest(text, &mut findings)
         });
     let mut files = Vec::new();
@@ -132,13 +132,13 @@ pub(super) fn scan(
     for rule in &rules {
         check_deadline(deadline)?;
         if rule.target == "skill" && skill_text.is_some() {
-            apply(rule, "SKILL.md", &body, &mut findings);
+            apply_skill(rule, &body, &front_matter, &mut findings);
         }
         if rule.target == "all_text" || rule.target == "code" {
             for file in &files {
                 check_deadline(deadline)?;
                 if rule.target == "all_text" || file.is_code {
-                    apply(rule, &file.path, &file.text, &mut findings);
+                    apply(rule, &file.path, &file.text, None, &mut findings);
                 }
             }
         }
@@ -246,11 +246,17 @@ fn read_manifest(
     }
 }
 
-fn manifest(text: &str, findings: &mut Vec<Finding>) -> (Value, String) {
+/// Validate SKILL.md front matter and return `(metadata, body, front_matter)`.
+///
+/// `front_matter` is the raw YAML (comments included) followed by every
+/// decoded string, which undoes folding, quoting and escapes such as `\x49`.
+/// It is empty when there is no closed front matter block.
+fn manifest(text: &str, findings: &mut Vec<Finding>) -> (Value, String, String) {
     let split_text = split_lines(text);
     let lines: Vec<_> = split_text.lines().collect();
     let mut metadata = json!({});
     let mut body = text.to_owned();
+    let mut front_matter = String::new();
     if lines.first().is_some_and(|line| line.trim() == "---") {
         if let Some(closing) = lines
             .iter()
@@ -259,7 +265,8 @@ fn manifest(text: &str, findings: &mut Vec<Finding>) -> (Value, String) {
             .find_map(|(i, line)| (line.trim() == "---").then_some(i))
         {
             body = lines[closing + 1..].join("\n");
-            match super::metadata::parse(&lines[1..closing].join("\n")) {
+            front_matter = lines[1..closing].join("\n");
+            match super::metadata::parse(&front_matter) {
                 Ok(parsed) => {
                     if parsed.is_object() {
                         metadata = parsed;
@@ -305,7 +312,36 @@ fn manifest(text: &str, findings: &mut Vec<Finding>) -> (Value, String) {
             ));
         }
     }
-    (metadata, body)
+    collect_strings(&metadata, &mut front_matter);
+    (metadata, body, front_matter)
+}
+
+fn collect_strings(value: &Value, out: &mut String) {
+    match value {
+        Value::String(text) => push_line(out, text),
+        Value::Object(map) => {
+            for (key, item) in map {
+                push_line(out, key);
+                collect_strings(item, out);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_strings(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn push_line(out: &mut String, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out.push_str(text);
 }
 
 fn manifest_error(rule: &str, message: &str, title: &str, remediation: &str) -> Finding {
@@ -364,10 +400,21 @@ fn is_code(path: &str, text: &str) -> bool {
             .any(|m| first.contains(m))
 }
 
-fn apply(rule: &Rule, path: &str, text: &str, findings: &mut Vec<Finding>) {
+/// Apply a `skill` rule to the SKILL.md body, then to the front matter when
+/// the body is clean: agents load name/description into their skill catalog,
+/// so the front matter is prompt text as well. Body lines are unchanged.
+fn apply_skill(rule: &Rule, body: &str, front_matter: &str, findings: &mut Vec<Finding>) {
+    let before = findings.len();
+    apply(rule, "SKILL.md", body, None, findings);
+    if findings.len() == before && !front_matter.is_empty() {
+        apply(rule, "SKILL.md", front_matter, Some(1), findings);
+    }
+}
+
+fn apply(rule: &Rule, path: &str, text: &str, line: Option<u64>, findings: &mut Vec<Finding>) {
     match rule.regex.find(text) {
         Ok(Some(matched)) => findings.push(item(&rule.id, &rule.severity, &rule.message, Some(path),
-            Some(u64::try_from(text[..matched.start()].bytes().filter(|c| *c == b'\n').count()).unwrap_or(u64::MAX) + 1),
+            Some(line.unwrap_or_else(|| u64::try_from(text[..matched.start()].bytes().filter(|c| *c == b'\n').count()).unwrap_or(u64::MAX) + 1)),
             json!({"category":rule.category,"title":rule.title,"remediation":rule.remediation,"matchedText":excerpt(matched.as_str())}))),
         Ok(None) => {},
         Err(error) => findings.push(item("scanner-rule-error", "medium", &format!("Static rule '{}' failed during scan: {error}", rule.id), None, None,

@@ -152,8 +152,10 @@ def scan_skill(
     skill_text = _read_required_text(skill_path, _SKILL_MANIFEST, findings)
     front_matter: dict[str, Any] = {}
     body_text = skill_text
+    front_matter_text = ""
     if skill_text is not None:
         front_matter, body_text = _scan_skill_manifest(skill_text, findings)
+        front_matter_text = _front_matter_scan_text(skill_text, front_matter)
 
     text_files: list[_TextFile] = []
     for path in _walk_skill_files(root, findings):
@@ -173,7 +175,18 @@ def scan_skill(
     for rule in rules:
         try:
             if rule.target == "skill" and skill_text is not None:
+                before = len(findings)
                 _apply_rule(rule, _SKILL_MANIFEST, body_text, findings)
+                if len(findings) == before and front_matter_text:
+                    # Agents load name/description into their skill catalog,
+                    # so the front matter is prompt text as well.
+                    _apply_rule(
+                        rule,
+                        _SKILL_MANIFEST,
+                        front_matter_text,
+                        findings,
+                        line_override=1,
+                    )
             elif rule.target == "all_text":
                 for text_file in text_files:
                     _apply_rule(rule, text_file.rel_path, text_file.text, findings)
@@ -550,11 +563,45 @@ def _read_optional_text(
         return None
 
 
+def _front_matter_scan_text(text: str, metadata: dict[str, Any]) -> str:
+    """Return the raw front matter plus its decoded strings for skill rules.
+
+    Raw lines keep YAML comments; decoded strings undo folding, quoting and
+    escapes such as ``\\x49`` that hide a phrase from the raw text.
+    """
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return ""
+    closing_idx = next(
+        (idx for idx, line in enumerate(lines[1:], start=1) if line.strip() == "---"),
+        None,
+    )
+    if closing_idx is None:
+        return ""
+    parts = ["\n".join(lines[1:closing_idx])]
+
+    def _walk(item: Any) -> None:
+        if isinstance(item, str):
+            parts.append(item)
+        elif isinstance(item, dict):
+            for key, value in item.items():
+                _walk(key)
+                _walk(value)
+        elif isinstance(item, list):
+            for value in item:
+                _walk(value)
+
+    _walk(metadata)
+    return "\n".join(part for part in parts if part)
+
+
 def _apply_rule(
     rule: StaticRule,
     rel_path: str,
     text: str,
     findings: list[dict[str, Any]],
+    *,
+    line_override: int | None = None,
 ) -> None:
     """Apply one regex rule to one text buffer."""
     match = rule.compiled.search(text)
@@ -566,7 +613,11 @@ def _apply_rule(
             severity=rule.severity,
             message=rule.message,
             file=rel_path,
-            line=_line_for_offset(text, match.start()),
+            line=(
+                _line_for_offset(text, match.start())
+                if line_override is None
+                else line_override
+            ),
             metadata={
                 "category": rule.category,
                 "title": rule.title,
