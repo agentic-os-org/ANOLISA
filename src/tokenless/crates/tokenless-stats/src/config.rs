@@ -312,12 +312,13 @@ struct ConfigEnvOverrides<'a> {
     exclude_commands: Option<&'a str>,
 }
 
-/// Parse a boolean env value: "1", "true", "yes" (case-insensitive) → true.
-/// All other non-empty values — including "0", "false", "no" — return false.
-/// (Empty strings are filtered to `None` by callers before reaching this
-/// function, so they never reach here.)
-fn parse_env_bool(val: &str) -> bool {
-    val == "1" || val.eq_ignore_ascii_case("true") || val.eq_ignore_ascii_case("yes")
+/// Parse a boolean environment override after trimming surrounding whitespace.
+/// Blank values are unset. `1`, `true`, and `yes` are true, ignoring ASCII
+/// case. Other non-empty values are false.
+pub fn parse_env_bool(val: &str) -> Option<bool> {
+    let val = val.trim();
+    (!val.is_empty())
+        .then(|| val == "1" || val.eq_ignore_ascii_case("true") || val.eq_ignore_ascii_case("yes"))
 }
 
 impl TokenlessConfig {
@@ -381,7 +382,7 @@ impl TokenlessConfig {
     /// Load config with explicit env overrides for all toggles and optional custom path.
     ///
     /// Priority (per setting): env > config.json file > default.
-    /// Empty env var values are normalized to None (treated as unset).
+    /// Blank boolean environment values are treated as unset after trimming.
     ///
     /// All env combinations that leave at least one setting unset will attempt to
     /// read the config file so the file value can fill the gap. IO failures
@@ -439,10 +440,9 @@ impl TokenlessConfig {
         path: Option<&PathBuf>,
         read_file: impl FnOnce(&std::path::Path) -> std::io::Result<String>,
     ) -> Self {
-        // Normalize empty strings to None — an empty env var means "unset".
-        let stats_env = envs.stats_enabled.filter(|v| !v.is_empty());
-        let sls_env = envs.sls_enabled.filter(|v| !v.is_empty());
-        let compression_env = envs.compression_enabled.filter(|v| !v.is_empty());
+        let stats_env = envs.stats_enabled.and_then(parse_env_bool);
+        let sls_env = envs.sls_enabled.and_then(parse_env_bool);
+        let compression_env = envs.compression_enabled.and_then(parse_env_bool);
         let retention_env = parse_retention_env_override(envs.stats_retention_days);
         let text_retention_env = parse_retention_env_override(envs.stats_text_retention_days);
 
@@ -455,9 +455,9 @@ impl TokenlessConfig {
             text_retention_env,
         ) {
             return Self {
-                stats_enabled: parse_env_bool(s),
-                sls_enabled: parse_env_bool(sl),
-                compression_enabled: parse_env_bool(c),
+                stats_enabled: s,
+                sls_enabled: sl,
+                compression_enabled: c,
                 stats_retention_days: r,
                 stats_text_retention_days: tr,
                 rtk_rollout: RtkRolloutConfig::default(),
@@ -473,13 +473,9 @@ impl TokenlessConfig {
             .unwrap_or_default();
 
         base.apply_env_overrides(ConfigEnvOverrides {
-            stats_enabled: stats_env,
-            sls_enabled: sls_env,
-            compression_enabled: compression_env,
-            stats_retention_days: envs.stats_retention_days,
-            stats_text_retention_days: envs.stats_text_retention_days,
             rtk_rollout: None,
             exclude_commands: None,
+            ..envs
         })
     }
 
@@ -488,9 +484,9 @@ impl TokenlessConfig {
         path: Option<&PathBuf>,
         read_file: impl FnOnce(&std::path::Path) -> std::io::Result<String>,
     ) -> Self {
-        let stats_env = envs.stats_enabled.filter(|v| !v.is_empty());
-        let sls_env = envs.sls_enabled.filter(|v| !v.is_empty());
-        let compression_env = envs.compression_enabled.filter(|v| !v.is_empty());
+        let stats_env = envs.stats_enabled.and_then(parse_env_bool);
+        let sls_env = envs.sls_enabled.and_then(parse_env_bool);
+        let compression_env = envs.compression_enabled.and_then(parse_env_bool);
         let retention_env = parse_retention_env_override(envs.stats_retention_days);
         let text_retention_env = parse_retention_env_override(envs.stats_text_retention_days);
         let rollout_env = envs.rtk_rollout.filter(|v| !v.is_empty());
@@ -518,9 +514,9 @@ impl TokenlessConfig {
             exclude_env.and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok()),
         ) {
             return Self {
-                stats_enabled: parse_env_bool(s),
-                sls_enabled: parse_env_bool(sl),
-                compression_enabled: parse_env_bool(c),
+                stats_enabled: s,
+                sls_enabled: sl,
+                compression_enabled: c,
                 stats_retention_days: r,
                 stats_text_retention_days: tr,
                 rtk_rollout,
@@ -535,26 +531,18 @@ impl TokenlessConfig {
             .map(|s| parse_config_json(&s))
             .unwrap_or_default();
 
-        base.apply_env_overrides(ConfigEnvOverrides {
-            stats_enabled: stats_env,
-            sls_enabled: sls_env,
-            compression_enabled: compression_env,
-            stats_retention_days: envs.stats_retention_days,
-            stats_text_retention_days: envs.stats_text_retention_days,
-            rtk_rollout: rollout_env,
-            exclude_commands: exclude_env,
-        })
+        base.apply_env_overrides(envs)
     }
 
     fn apply_env_overrides(mut self, envs: ConfigEnvOverrides<'_>) -> Self {
-        if let Some(val) = envs.stats_enabled.filter(|v| !v.is_empty()) {
-            self.stats_enabled = parse_env_bool(val);
+        if let Some(val) = envs.stats_enabled.and_then(parse_env_bool) {
+            self.stats_enabled = val;
         }
-        if let Some(val) = envs.sls_enabled.filter(|v| !v.is_empty()) {
-            self.sls_enabled = parse_env_bool(val);
+        if let Some(val) = envs.sls_enabled.and_then(parse_env_bool) {
+            self.sls_enabled = val;
         }
-        if let Some(val) = envs.compression_enabled.filter(|v| !v.is_empty()) {
-            self.compression_enabled = parse_env_bool(val);
+        if let Some(val) = envs.compression_enabled.and_then(parse_env_bool) {
+            self.compression_enabled = val;
         }
         self.stats_retention_days = parse_retention_env_override(envs.stats_retention_days)
             .unwrap_or_else(|| self.stats_retention_days());
@@ -650,9 +638,9 @@ impl TokenlessConfig {
         path: Option<&PathBuf>,
         read_file: impl FnOnce(&std::path::Path) -> std::io::Result<String>,
     ) -> Self {
-        let stats_env = envs.stats_enabled.filter(|v| !v.is_empty());
-        let sls_env = envs.sls_enabled.filter(|v| !v.is_empty());
-        let compression_env = envs.compression_enabled.filter(|v| !v.is_empty());
+        let stats_env = envs.stats_enabled.and_then(parse_env_bool);
+        let sls_env = envs.sls_enabled.and_then(parse_env_bool);
+        let compression_env = envs.compression_enabled.and_then(parse_env_bool);
         let retention_env = parse_retention_env_override(envs.stats_retention_days);
         let text_retention_env = parse_retention_env_override(envs.stats_text_retention_days);
         let exclude_env = envs.exclude_commands.filter(|v| !v.is_empty());
@@ -669,9 +657,9 @@ impl TokenlessConfig {
             exclude_env.and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok()),
         ) {
             return Self {
-                stats_enabled: parse_env_bool(s),
-                sls_enabled: parse_env_bool(sl),
-                compression_enabled: parse_env_bool(c),
+                stats_enabled: s,
+                sls_enabled: sl,
+                compression_enabled: c,
                 stats_retention_days: r,
                 stats_text_retention_days: tr,
                 rtk_rollout: RtkRolloutConfig::default(),
@@ -687,13 +675,8 @@ impl TokenlessConfig {
             .unwrap_or_default();
 
         base.apply_env_overrides(ConfigEnvOverrides {
-            stats_enabled: stats_env,
-            sls_enabled: sls_env,
-            compression_enabled: compression_env,
-            stats_retention_days: envs.stats_retention_days,
-            stats_text_retention_days: envs.stats_text_retention_days,
             rtk_rollout: None,
-            exclude_commands: exclude_env,
+            ..envs
         })
     }
 

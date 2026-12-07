@@ -17,7 +17,7 @@ use tokenless_runtime::{
     record_compression, retrieve_recorded,
 };
 use tokenless_schema::SchemaCompressor;
-use tokenless_stats::config::parse_retention_env_override;
+use tokenless_stats::config::{parse_env_bool, parse_retention_env_override};
 use tokenless_stats::{
     CompressionMode, DiffSort, OperationType, PruneReport, ReclaimReport, RetentionPolicy,
     StatsRecord, StatsRecorder, TokenlessConfig, estimate_tokens,
@@ -360,15 +360,12 @@ enum StatsCommands {
 /// Boolean switch from the environment: `1`, `true`, or `yes` (case-insensitive)
 /// enable it; any other non-empty value disables it; unset or empty keeps
 /// `default`.
-// Empty counts as unset so that the recording toggles in `tokenless-stats`
-// and these switches follow one rule.
+fn env_bool_override(name: &str) -> Option<bool> {
+    std::env::var(name).ok().as_deref().and_then(parse_env_bool)
+}
+
 fn env_flag(name: &str, default: bool) -> bool {
-    std::env::var(name)
-        .ok()
-        .filter(|value| !value.is_empty())
-        .map_or(default, |value| {
-            value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("yes")
-        })
+    env_bool_override(name).unwrap_or(default)
 }
 
 fn parse_positive_usize(value: &str) -> Result<usize, String> {
@@ -1383,12 +1380,8 @@ fn run_command(command: Commands) -> Result<(), (String, i32)> {
                     write_stdout("Statistics cleared.")?;
                 }
                 StatsCommands::Status => {
-                    let stats_env_set = std::env::var("TOKENLESS_STATS_ENABLED")
-                        .ok()
-                        .filter(|v| !v.is_empty());
-                    let sls_env_set = std::env::var("TOKENLESS_SLS_ENABLED")
-                        .ok()
-                        .filter(|v| !v.is_empty());
+                    let stats_env_set = env_bool_override("TOKENLESS_STATS_ENABLED");
+                    let sls_env_set = env_bool_override("TOKENLESS_SLS_ENABLED");
                     let retention_env_raw = std::env::var("TOKENLESS_STATS_RETENTION_DAYS").ok();
                     let text_retention_env_raw =
                         std::env::var("TOKENLESS_STATS_TEXT_RETENTION_DAYS").ok();
