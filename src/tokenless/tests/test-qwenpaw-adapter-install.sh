@@ -703,6 +703,56 @@ else
     fail "detect did not report missing prerequisites without a qwenpaw CLI"
 fi
 
+# --- detector without HOME -------------------------------------------------
+detect_isolated() {
+    env -i PATH=/usr/bin:/bin ANOLISA_ADAPTER_DIR="$ADAPTER_DIR" \
+        "$@" /bin/bash "$DETECT_SH"
+}
+
+for home in unset empty; do
+    if [ "$home" = unset ]; then
+        detect_isolated QWENPAW_BIN="$SANDBOX/no-cli"
+    else
+        detect_isolated HOME= QWENPAW_BIN="$SANDBOX/no-cli"
+    fi >"$SANDBOX/detect-home-$home.out" 2>&1
+    if [ "$?" -eq 2 ] \
+        && grep -q 'missing prerequisites' "$SANDBOX/detect-home-$home.out" \
+        && grep -q 'set QWENPAW_WORKING_DIR or HOME' "$SANDBOX/detect-home-$home.out"; then
+        pass "detect reports unresolved prerequisites with $home HOME"
+    else
+        fail "detect did not report unresolved prerequisites with $home HOME"
+    fi
+done
+
+EXPLICIT_QWENPAW_HOME="$SANDBOX/qwenpaw-bin"
+EXPLICIT_WORKING_DIR="$SANDBOX/explicit workspace"
+mkdir -p "$EXPLICIT_QWENPAW_HOME/bin" "$EXPLICIT_WORKING_DIR/plugins/tokenless"
+printf '#!/bin/sh\nexit 0\n' >"$EXPLICIT_QWENPAW_HOME/bin/qwenpaw"
+chmod +x "$EXPLICIT_QWENPAW_HOME/bin/qwenpaw"
+cp "$ADAPTER_DIR/qwenpaw/"{plugin.json,plugin.py,requirements.txt} \
+    "$EXPLICIT_WORKING_DIR/plugins/tokenless/"
+
+detect_isolated QWENPAW_HOME="$EXPLICIT_QWENPAW_HOME" \
+    >"$SANDBOX/detect-cli-without-workspace.out" 2>&1
+if [ "$?" -eq 2 ] \
+    && grep -qF "present ($EXPLICIT_QWENPAW_HOME/bin/qwenpaw)" "$SANDBOX/detect-cli-without-workspace.out" \
+    && grep -q 'missing prerequisites (qwenpaw working dir)' "$SANDBOX/detect-cli-without-workspace.out"; then
+    pass "detect finds the explicit CLI and reports that its workspace is unresolved"
+else
+    fail "detect did not report the explicit CLI and missing workspace separately"
+fi
+
+for key in QWENPAW_WORKING_DIR COPAW_WORKING_DIR; do
+    detect_isolated QWENPAW_HOME="$EXPLICIT_QWENPAW_HOME" "$key=$EXPLICIT_WORKING_DIR" \
+        >"$SANDBOX/detect-explicit-$key.out" 2>&1
+    if [ "$?" -eq 0 ] \
+        && grep -qF "installed ($EXPLICIT_WORKING_DIR/plugins/tokenless)" "$SANDBOX/detect-explicit-$key.out"; then
+        pass "detect reports ready with explicit $key and no HOME"
+    else
+        fail "detect did not find the plugin with explicit $key and no HOME"
+    fi
+done
+
 # --- wheel preflight -------------------------------------------------------
 # The bundle pins anolisa_tokenless by GitHub Release URL. When the version
 # bump lands before the matching release is published the asset 404s, and

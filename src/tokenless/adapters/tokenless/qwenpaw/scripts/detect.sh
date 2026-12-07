@@ -14,9 +14,16 @@ ADAPTER_DIR="${ANOLISA_ADAPTER_DIR:-$(cd "$(dirname "$0")/../.." && pwd)}"
 # Resolve the working directory like QwenPaw: QWENPAW_WORKING_DIR, else
 # COPAW_WORKING_DIR, else a legacy ~/.copaw, else ~/.qwenpaw.
 PLUGIN_ID="tokenless"
+home_dir="${HOME:-}"
 QWENPAW_WORKING_DIR="${QWENPAW_WORKING_DIR:-${COPAW_WORKING_DIR:-}}"
-if [ -z "$QWENPAW_WORKING_DIR" ]; then
-    if [ -d "$HOME/.copaw" ]; then QWENPAW_WORKING_DIR="$HOME/.copaw"; other="$HOME/.qwenpaw"; else QWENPAW_WORKING_DIR="$HOME/.qwenpaw"; other="$HOME/.copaw"; fi
+if [ -z "$QWENPAW_WORKING_DIR" ] && [ -n "$home_dir" ]; then
+    if [ -d "$home_dir/.copaw" ]; then
+        QWENPAW_WORKING_DIR="$home_dir/.copaw"
+        other="$home_dir/.qwenpaw"
+    else
+        QWENPAW_WORKING_DIR="$home_dir/.qwenpaw"
+        other="$home_dir/.copaw"
+    fi
     # ~/.copaw may have appeared or vanished since the plugin was installed:
     # prefer the default location that actually holds it.
     if [ ! -d "$QWENPAW_WORKING_DIR/plugins/$PLUGIN_ID" ] && [ -d "$other/plugins/$PLUGIN_ID" ]; then
@@ -24,7 +31,16 @@ if [ -z "$QWENPAW_WORKING_DIR" ]; then
     fi
 fi
 QWENPAW_BIN="${QWENPAW_BIN:-}"
-export PATH="${QWENPAW_HOME:-$HOME/.qwenpaw}/bin:$HOME/.local/bin:/usr/local/bin:$PATH"
+qwenpaw_home="${QWENPAW_HOME:-}"
+PATH="/usr/local/bin${PATH:+:$PATH}"
+if [ -n "$home_dir" ]; then
+    qwenpaw_home="${qwenpaw_home:-$home_dir/.qwenpaw}"
+    PATH="$home_dir/.local/bin:$PATH"
+fi
+if [ -n "$qwenpaw_home" ]; then
+    PATH="$qwenpaw_home/bin:$PATH"
+fi
+export PATH
 
 PLUGIN_SRC="$ADAPTER_DIR/qwenpaw"
 
@@ -131,7 +147,10 @@ else
     note_prereq_missing "qwenpaw CLI"
 fi
 
-if [ -d "$QWENPAW_WORKING_DIR" ]; then
+if [ -z "$QWENPAW_WORKING_DIR" ]; then
+    field "qwenpaw working dir" "unresolved (set QWENPAW_WORKING_DIR or HOME)"
+    note_prereq_missing "qwenpaw working dir"
+elif [ -d "$QWENPAW_WORKING_DIR" ]; then
     field "qwenpaw working dir" "present (${QWENPAW_WORKING_DIR})"
 else
     field "qwenpaw working dir" "not initialized (${QWENPAW_WORKING_DIR})"
@@ -145,8 +164,11 @@ else
     note_prereq_missing "plugin resource"
 fi
 
-plugin_dst="${QWENPAW_WORKING_DIR%/}/plugins/${PLUGIN_ID}"
-if [ -f "$plugin_dst/plugin.json" ]; then
+plugin_dst=""
+if [ -n "$QWENPAW_WORKING_DIR" ]; then
+    plugin_dst="${QWENPAW_WORKING_DIR%/}/plugins/${PLUGIN_ID}"
+fi
+if [ -n "$plugin_dst" ] && [ -f "$plugin_dst/plugin.json" ]; then
     stale=""
     for file in plugin.json plugin.py requirements.txt; do
         cmp -s "$PLUGIN_SRC/$file" "$plugin_dst/$file" || stale="$file"
@@ -158,7 +180,7 @@ if [ -f "$plugin_dst/plugin.json" ]; then
         field "${PLUGIN_ID} plugin" "installed (${plugin_dst})"
     fi
 else
-    field "${PLUGIN_ID} plugin" "missing (${plugin_dst})"
+    field "${PLUGIN_ID} plugin" "missing${plugin_dst:+ ($plugin_dst)}"
     note_install_missing "${PLUGIN_ID} plugin"
 fi
 
