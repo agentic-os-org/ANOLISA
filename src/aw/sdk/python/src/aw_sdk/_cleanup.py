@@ -79,7 +79,7 @@ async def release_task(task: "Task", rpc_fn: Callable) -> None:
                 task.instance.timeout_ms,
             )
         except AwError as error:
-            if error.unavailable and error.request_sent:
+            if (error.unavailable and error.request_sent) or error.code == "instance_release_timeout":
                 task._uncertain_release = (identity, scope_id)
             already_released = (
                 error.code == "unknown_instance" and uncertain == (identity, scope_id)

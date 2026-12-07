@@ -641,7 +641,8 @@ export class Task {
           this.instance.options.timeoutMs,
         );
       } catch (error) {
-        if (error.unavailable && error.requestSent)
+        const retryable = error.unavailable || error.code === "instance_release_timeout";
+        if ((error.unavailable && error.requestSent) || error.code === "instance_release_timeout")
           this.uncertainRelease = { identity: structuredClone(identity), scopeId };
         // Deferred native wiring can outlast the unacknowledged Scope lease.
         const expired =
@@ -659,7 +660,7 @@ export class Task {
           if (error.code === "stale_service")
             // The Service confirmed this registration is gone; retire it now.
             this.instance.lost(this.connection, error);
-          else if (!error.unavailable)
+          else if (!retryable)
             this.connection.releaseError = error;
         }
       }
@@ -667,7 +668,7 @@ export class Task {
     this.instance.tasks.delete(this);
     if (failure) {
       this.environment = {};
-      if (failure.unavailable && !this.connection.released) {
+      if ((failure.unavailable || failure.code === "instance_release_timeout") && !this.connection.released) {
         this.pendingReleaseError = failure;
         this.instance.releases.delete(this);
         this.instance.releases.add(this);
