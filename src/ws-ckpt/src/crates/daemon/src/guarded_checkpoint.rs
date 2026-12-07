@@ -464,12 +464,6 @@ pub(crate) async fn rollback(
         return rollback_evidence_response(evidence.clone());
     }
 
-    if workspace.index.guarded_rollbacks.len() >= GUARDED_CHECKPOINT_EVIDENCE_LIMIT_V2 {
-        return rollback_rejected(
-            GuardedRollbackRejectionCodeV2::EvidenceCapacityReached,
-            "guarded rollback evidence capacity is exhausted",
-        );
-    }
     if let Err(response) = validate_rollback_workspace(
         state,
         &workspace_arc,
@@ -497,6 +491,13 @@ pub(crate) async fn rollback(
             "workspace generation no longer matches the guarded rollback",
         );
     }
+    let Some(mut started_index) = index_with_rollback_slot(&workspace.index, &generation) else {
+        return rollback_rejected(
+            GuardedRollbackRejectionCodeV2::EvidenceCapacityReached,
+            "guarded rollback evidence capacity is held by started, unknown, or \
+             current-generation rollbacks",
+        );
+    };
     // Same as the checkpoint pre-flight: this flow holds the workspace
     // write lock, so the registration path is handed to the check directly.
     match state
@@ -533,7 +534,6 @@ pub(crate) async fn rollback(
         caller_uid,
         outcome: GuardedRollbackOutcomeV2::Started,
     };
-    let mut started_index = workspace.index.clone();
     started_index
         .guarded_rollbacks
         .insert(operation_id.to_string(), evidence.clone());
@@ -995,6 +995,38 @@ fn validate_registration_path(value: &str) -> Result<(), String> {
         return Err("registration path must not contain '.' or '..' components".to_string());
     }
     Ok(())
+}
+
+/// Return `index` with room for one more guarded rollback receipt.
+///
+/// Receipts let a retried operation id return its recorded outcome. A
+/// `Succeeded` receipt whose resulting generation is no longer live is
+/// evictable: a retry of that id now fails the generation check before any
+/// backend work, so dropping it cannot cause a second rollback. `Started`
+/// and `Unknown` receipts and the receipt that produced the live generation
+/// are kept; when only those remain the index stays full and `None` is
+/// returned.
+fn index_with_rollback_slot(
+    index: &ws_ckpt_common::SnapshotIndex,
+    live_generation: &WorkspaceGenerationTokenV2,
+) -> Option<ws_ckpt_common::SnapshotIndex> {
+    let mut next = index.clone();
+    while next.guarded_rollbacks.len() >= GUARDED_CHECKPOINT_EVIDENCE_LIMIT_V2 {
+        let evict = next
+            .guarded_rollbacks
+            .iter()
+            .filter(|(_, evidence)| {
+                matches!(
+                    &evidence.outcome,
+                    GuardedRollbackOutcomeV2::Succeeded { resulting_generation }
+                        if resulting_generation != live_generation
+                )
+            })
+            .map(|(operation_id, _)| operation_id.clone())
+            .min()?;
+        next.guarded_rollbacks.remove(&evict);
+    }
+    Some(next)
 }
 
 fn index_with_evidence_slot(

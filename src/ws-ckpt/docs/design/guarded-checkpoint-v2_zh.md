@@ -59,6 +59,19 @@ evidence，不会再次调用 backend。legacy `Checkpoint` 也拒绝复用被�
 `EvidenceCapacityReached` 拒绝。该上限避免 world-writable socket 被用于无限放大
 root-owned index；可见 snapshot 本身仍受既有 cleanup 与 pin policy 管理。
 
+Guarded rollback receipt 单独保存，同样以 256 条为上限。receipt 让重试同一
+operation ID 时返回已记录的结果。达到上限时，新的 guarded rollback 在 generation
+检查通过后，daemon 按 operation ID 从小到大淘汰 `resulting_generation` 已不是当前
+workspace generation 的 `Succeeded` receipt。`Started`、`Unknown` receipt 以及产生
+当前 generation 的 receipt 不会被淘汰；只剩这些时，请求在 backend 运行前以
+`EvidenceCapacityReached` 拒绝。
+
+被淘汰后，该操作的 `--result` 查询返回 `evidence: null`。这只表示 daemon 不再持有
+receipt：它与从未记录无法区分，也不能证明回滚没有执行。重放原始请求会以
+`GenerationMismatch` 拒绝，因为请求携带的是该次回滚之前的 generation，所以不会
+二次回滚；这一拒绝同样不能说明原结果。淘汰会从 index 删除 receipt，换回旧版本
+daemon 也不会恢复。
+
 `GuardedCheckpointV2Rejected` 表示 backend 未运行，因此 checkpoint 确定没有副作用。
 backend 开始执行后发生的错误使用 legacy `Response::Error`，调用方必须视为 uncertain 并查询
 evidence。只有精确 evidence 存在，且 Created snapshot metadata 存在并满足

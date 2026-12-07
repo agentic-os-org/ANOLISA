@@ -229,6 +229,16 @@ workspace path and full snapshot ID and also returns `ws_id`,
 from a JSON object on stdin. Query the durable result with
 `--result -w <ws_id>` and the same stdin JSON. The result has
 `status: "result"` and an `evidence` field, which may be `null`.
+A `null` evidence does not prove that the rollback never ran. Each
+workspace keeps at most 256 rollback receipts; when a new guarded rollback
+needs room, the daemon drops a successful receipt whose resulting
+generation is no longer live, so an old, superseded rollback can later read
+as `null`. Replaying that original request is rejected with
+`GenerationMismatch`, which does not reveal its outcome either. Started and
+Unknown receipts are never dropped; when only they and the receipt for the
+live generation remain, a new guarded rollback is rejected with
+`EvidenceCapacityReached`. See "Retention and durability" in
+`src/ws-ckpt/docs/design/guarded-checkpoint-v2.md`.
 
 ### Snapshot recovery after an interrupted cleanup
 
