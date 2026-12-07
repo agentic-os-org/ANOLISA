@@ -32,22 +32,21 @@ class Controller:
     async def stop(self) -> None:
         if self.stopping is None:
             self.stopping = asyncio.create_task(self.finish())
-        try:
-            await asyncio.shield(self.stopping)
-        finally:
-            if self.stopping.done():
-                self.finished = True
+        await asyncio.shield(self.stopping)
 
     async def finish(self) -> None:
-        self.stopped = True
-        self.wake.set()
-        await self.running
-        if self.identity and self.instance.control_key:
-            try:
-                await self.call({"action": "withdraw", "key": self.instance.control_key})
-            except AwError as error:
-                if not error.unavailable and error.code != "stale_service":
-                    raise
+        try:
+            self.stopped = True
+            self.wake.set()
+            await self.running
+            if self.identity and self.instance.control_key:
+                try:
+                    await self.call({"action": "withdraw", "key": self.instance.control_key})
+                except AwError as error:
+                    if not error.unavailable and error.code != "stale_service":
+                        raise
+        finally:
+            self.finished = True
 
     async def loop(self) -> None:
         while not self.stopped:

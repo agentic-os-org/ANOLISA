@@ -61,6 +61,7 @@ class Instance:
         self.tasks: set[Task] = set()
         self._releases: dict[Task, None] = {}
         self._connecting: asyncio.Task | None = None
+        self._shutdown: asyncio.Task | None = None
         self._loop: asyncio.Task | None = None
         self.closed = False
         self.controller = None
@@ -317,6 +318,8 @@ class Instance:
         self.tasks.add(task)
         try:
             await task.open(install=install)
+            if self.closed or task.closed or task._closing:
+                raise AwError("instance_closed" if self.closed else "task_closed")
             return task
         except BaseException:
             await task.close_attachment()
@@ -324,7 +327,14 @@ class Instance:
 
     async def close(self) -> None:
         self.closed = True
-        await drain(shutdown(self))
+        if self._shutdown is None:
+            self._shutdown = asyncio.create_task(shutdown(self))
+        closing = self._shutdown
+        try:
+            await drain(closing)
+        finally:
+            if closing.done() and self._shutdown is closing:
+                self._shutdown = None
 
     async def __aenter__(self) -> "Instance":
         await self.connect()
@@ -379,9 +389,9 @@ class Task:
                 raise self.connection_error
             return None if self.fallback else response["result"]
         except AwError as error:
-            if error.unavailable:
+            if error.unavailable or error.code == "stale_service":
                 self.instance.lost(self.connection, error)
-                if self.fallback:
+                if self.fallback and error.unavailable:
                     return None
             raise
 

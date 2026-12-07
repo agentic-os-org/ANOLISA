@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
 import { evaluate, installTools } from "../../../../crates/aw-adapter/native/deepseek-harness/hooks.mjs";
 import { parseDirective } from "../../../../crates/aw-adapter/native/deepseek-harness/callback.mjs";
+import { apply as applyPlugin } from "../../../../crates/aw-adapter/native/deepseek-harness/plugin.mjs";
 
 test("only an admitted replacement can change both matching bash texts", () => {
   const hook = { event: "tool.after", step: "mask", on_error: "withhold_result" };
@@ -275,4 +279,79 @@ test("a turn cancelled during a successful before callback never enters the next
     await assert.rejects(handlers.get("tools/pre-execute")(exec, () => assert.fail("continued after cancellation")),
       error => error === caller.signal.reason);
   } finally { dispose(); }
+});
+
+test("the final gate preserves canonical cancellation without invoking a Provider", async t => {
+  const root = await mkdtemp(join(tmpdir(), "aw-final-gate-"));
+  const gateKey = Symbol.for("aw.deepseek.finalGate");
+  const patchedKey = Symbol.for("aw.deepseek.finalPatched");
+  let disposePlugin;
+  t.after(async () => {
+    await disposePlugin?.();
+    delete globalThis[gateKey];
+    delete globalThis[patchedKey];
+    delete process.env.AW_NATIVE_CONFIG;
+    await rm(root, { recursive: true, force: true });
+  });
+  const config = {
+    executable: join(root, "missing-provider"), binding: "binding",
+    ready_path: join(root, "ready"), ready_token: "token", result_gate: false,
+    hooks: [{ event: "security.violation", step: "final", on_error: "block", budget_ms: 1000 }],
+  };
+  await writeFile(join(root, "config.json"), JSON.stringify(config));
+  process.env.AW_NATIVE_CONFIG = join(root, "config.json");
+  globalThis[patchedKey] = true;
+  const handlers = new Map();
+  const ctx = {
+    tools: { guard: () => () => {} },
+    on(event, fn) {
+      const callbacks = handlers.get(event) ?? [];
+      callbacks.push(fn);
+      handlers.set(event, callbacks);
+      return () => {};
+    },
+    effect(fn) { disposePlugin = fn(); }, provide() {},
+  };
+  applyPlugin(ctx);
+  const caller = new AbortController();
+  const exec = { token: {}, agent: { id: "session" }, name: "bash", callId: "call", signal: caller.signal };
+  for (const fn of handlers.get("tools/pre-execute"))
+    await fn(exec, async () => ({ kind: "allow" }));
+  const cancelled = {
+    isError: true,
+    error: { message: "tool call aborted", info: { name: "AbortError", code: "ABORTED" } },
+    content: [{ type: "text", text: "Error: tool call aborted" }],
+  };
+  caller.abort(Error("native cancellation"));
+  for (const fn of handlers.get("tools/result")) fn(exec, cancelled);
+  assert.equal(await globalThis[gateKey](exec, cancelled), cancelled);
+
+  const expectWithheld = async candidate => {
+    const otherCaller = new AbortController();
+    const otherExec = { ...exec, token: {}, signal: otherCaller.signal };
+    for (const fn of handlers.get("tools/pre-execute"))
+      await fn(otherExec, async () => ({ kind: "allow" }));
+    otherCaller.abort(Error("native cancellation"));
+    for (const fn of handlers.get("tools/result")) fn(otherExec, candidate);
+    const withheld = await globalThis[gateKey](otherExec, candidate);
+    assert.equal(withheld.error.message, "AW final result security check failed");
+    assert.doesNotMatch(JSON.stringify(withheld), /unchecked/);
+  };
+
+  const variants = [
+    { ...cancelled, content: [{ type: "text", text: "unchecked" }] },
+    { ...cancelled, additionalContexts: { secret: "unchecked context" } },
+    { ...cancelled, error: { ...cancelled.error, additionalContexts: { secret: "unchecked" } } },
+    { ...cancelled, error: { ...cancelled.error, info: { ...cancelled.error.info,
+      additionalContexts: { secret: "unchecked" } } } },
+    { ...cancelled, content: [{ ...cancelled.content[0], additionalContexts: { secret: "unchecked" } }] },
+  ];
+  variants.push({
+    isError: true,
+    error: { message: "tool call aborted before dispatch",
+      info: { name: "AbortError", code: "ABORTED_BEFORE_DISPATCH" } },
+    content: [{ type: "text", text: "Error: tool call aborted before dispatch" }],
+    additionalContexts: { secret: "unchecked context" },
+  });
+  for (const variant of variants) await expectWithheld(variant);
 });

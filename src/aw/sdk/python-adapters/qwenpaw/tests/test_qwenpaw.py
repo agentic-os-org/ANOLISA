@@ -1,6 +1,7 @@
 """Exercise packaged middleware ordering with dependency-free native DTO stand-ins."""
 
 import asyncio
+from contextvars import ContextVar
 from copy import deepcopy
 import importlib
 import json
@@ -264,6 +265,82 @@ class Middleware(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(output[1].model_dump()["content"], [{"text": "wrapped:redacted"}])
             self.assertEqual(original.model_dump()["content"], [{"text": "sensitive"}])
             self.assertEqual(task.routes["hooks"], original_hooks)
+
+    async def test_unmatched_shadow_does_not_open_approval_event(self):
+        def module(name, **values):
+            result = ModuleType(name)
+            result.__dict__.update(values)
+            return result
+
+        with self.native_modules():
+            sys.modules["agentscope.message"].ToolCallBlock = type("ToolCallBlock", (), {})
+            sys.modules["agentscope.message"].ToolResultState = SimpleNamespace(
+                DENIED="denied", ERROR="error", INTERRUPTED="interrupted"
+            )
+            sys.modules["agentscope.tool"].ToolBase = type("ToolBase", (), {})
+            sys.modules["agentscope.tool"].Toolkit = type("Toolkit", (), {})
+            modules = {
+                "agentscope.agent": module("agentscope.agent", Agent=type("Agent", (), {})),
+                "agentscope.model": module(
+                    "agentscope.model", ChatResponse=Response, OpenAIChatModel=type("Model", (), {})
+                ),
+                "agentscope.tool._toolkit": module(
+                    "agentscope.tool._toolkit", _json_loads_with_repair=json.loads
+                ),
+                "qwenpaw": module("qwenpaw"),
+                "qwenpaw.agents": module("qwenpaw.agents"),
+                "qwenpaw.agents.react_agent": module(
+                    "qwenpaw.agents.react_agent", QwenPawAgent=type("QwenPawAgent", (), {})
+                ),
+                "qwenpaw.drivers": module("qwenpaw.drivers"),
+                "qwenpaw.drivers.adapters": module("qwenpaw.drivers.adapters"),
+                "qwenpaw.drivers.adapters.agentscope_tool": module(
+                    "qwenpaw.drivers.adapters.agentscope_tool",
+                    DriverCapabilityTool=type("DriverCapabilityTool", (), {}),
+                ),
+                "qwenpaw.tool_calls": module(
+                    "qwenpaw.tool_calls", ToolCoordinatorMiddleware=type("Coordinator", (), {})
+                ),
+                "aw_sdk._agentscope_reply": module(
+                    "aw_sdk._agentscope_reply", model_calls=Mock(), owned_reply_stream=Mock(),
+                    park_calls=Mock(), require_open_reply=AsyncMock(), resume_calls=Mock(),
+                    tool_arguments=Mock(),
+                ),
+                "aw_sdk_qwenpaw._driver_approval": module(
+                    "aw_sdk_qwenpaw._driver_approval", actor=Mock(), current=ContextVar("current")
+                ),
+                "aw_sdk_qwenpaw._native.plugin": module(
+                    "aw_sdk_qwenpaw._native.plugin", enforces_tool=Mock(return_value=False),
+                    tool_event=Mock(return_value=[]),
+                ),
+                "aw_sdk_qwenpaw._native.sdk": module(
+                    "aw_sdk_qwenpaw._native.sdk", close_plugin=Mock(), unavailable_tool=Mock()
+                ),
+            }
+            with patch.dict(sys.modules, modules):
+                native = importlib.import_module("aw_sdk_qwenpaw._approvals")
+                task = SimpleNamespace(
+                    closed=False,
+                    fallback=False,
+                    routes={"hooks": [{
+                        "event": "tool.before", "step": "shadow", "event_tools": ["record"],
+                        "step_tools": ["record"], "on_error": "report",
+                        "shadow": {"only": True, "event_tools": ["record"], "step_tools": ["record"]},
+                    }]},
+                )
+                middleware = native.Middleware(SimpleNamespace(instance=Mock(), tool_cwd=Mock()))
+                middleware.admission = SimpleNamespace(task=task, prepare_attached=AsyncMock())
+                middleware.evaluate = AsyncMock(return_value=True)
+                middleware.calls = {}
+                agent = SimpleNamespace(state=SimpleNamespace(session_id="session"))
+                call = Response(id="call", name="other", input="{}")
+
+                async def execute(**_):
+                    yield "native"
+
+                result = [item async for item in middleware.on_acting(agent, {"tool_call": call}, execute)]
+                self.assertEqual(result, ["native"])
+                middleware.evaluate.assert_not_awaited()
 
 
 if __name__ == "__main__":

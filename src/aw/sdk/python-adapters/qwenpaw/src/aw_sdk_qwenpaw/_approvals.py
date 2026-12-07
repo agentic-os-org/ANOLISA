@@ -297,9 +297,7 @@ class Middleware(MiddlewareBase):
         # asks need the exact dispatch snapshot. Service selects all other steps.
         if any(h.get("ask") and enforces_tool(h, block.name) for h in before):
             approval_call()
-        # Keep the approval journal's skipped shadow records for unmatched calls.
-        audit_shadow = any(h["event"] == "tool.before" and h.get("shadow") for h in hooks)
-        if (before or audit_shadow) and not await self.evaluate("tool.before", agent, block, call):
+        if before and not await self.evaluate("tool.before", agent, block, call):
             yield ToolResponse(
                 id=block.id,
                 state=ToolResultState.DENIED,
