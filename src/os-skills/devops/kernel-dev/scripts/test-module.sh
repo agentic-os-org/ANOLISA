@@ -15,6 +15,8 @@ NC='\033[0m'
 
 # Parse arguments
 MODULE_NAME="${1:?Usage: $0 <module_name> [module_params...]}"
+# Kbuild normalizes dashes in loaded names, but the .ko filename keeps them.
+KERNEL_MODULE_NAME="${MODULE_NAME//-/_}"
 shift
 # Keep the parameters as separate arguments. Joining them into a string and
 # re-expanding it would word-split values containing spaces and glob-expand
@@ -74,7 +76,7 @@ echo -e "${BLUE}Step 2: Check Existing Module${NC}"
 # Match the exact module name in lsmod output: the first column is the
 # module name followed by whitespace, so a longer module whose name starts
 # with this one (hello_module2 vs hello_module) must not be confused with it.
-if lsmod | grep -q "^${MODULE_NAME} "; then
+if lsmod | grep -q "^${KERNEL_MODULE_NAME} "; then
     echo -e "${YELLOW}⚠${NC} Module is already loaded, unloading..."
     rmmod "$MODULE_NAME" 2>/dev/null || true
     sleep 1
@@ -95,9 +97,9 @@ echo ""
 
 # Verify module is loaded
 echo -e "${BLUE}Step 4: Verify Module Loaded${NC}"
-if lsmod | grep -q "^${MODULE_NAME} "; then
+if lsmod | grep -q "^${KERNEL_MODULE_NAME} "; then
     echo -e "${GREEN}✓${NC} Module is loaded"
-    lsmod | grep "^${MODULE_NAME} "
+    lsmod | grep "^${KERNEL_MODULE_NAME} "
 else
     echo -e "${RED}✗${NC} Module failed to load"
     exit 1
@@ -139,7 +141,7 @@ echo ""
 
 # Verify module is unloaded
 echo -e "${BLUE}Step 9: Verify Module Unloaded${NC}"
-if lsmod | grep -q "^${MODULE_NAME} "; then
+if lsmod | grep -q "^${KERNEL_MODULE_NAME} "; then
     echo -e "${RED}✗${NC} Module failed to unload"
     exit 1
 else

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regression tests for kernel-dev test-module.sh parameter passing (#3744).
+"""Regression tests for kernel-dev parameter passing and module-name matching.
 
 The script joined its parameter arguments into a string and re-expanded that
 string unquoted into ``insmod``, so a quoted value containing a space was
@@ -13,8 +13,8 @@ root, no kernel module support and no network. Only the root check is
 neutralised in the temporary copy; the argument handling under test is
 byte-identical to the shipped script.
 
-Baseline on unchanged main: 3 failures (split value, re-globbed value,
-displayed parameter line) / 1 passing control (parameterless invocation).
+The same sandbox checks normalized kernel module names while retaining the
+original filename and parameter arguments.
 """
 
 import os
@@ -25,6 +25,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import List
 
 SCRIPT = (
     Path(__file__).resolve().parents[1]
@@ -54,6 +55,7 @@ class TestModuleParameterPassing(unittest.TestCase):
         bin_dir = self.tmp / "bin"
         bin_dir.mkdir()
         self.capture = self.tmp / "insmod-args"
+        self.commands = self.tmp / "module-commands"
         self.loaded = self.tmp / "loaded"
         self.script = self.tmp / "test-module.sh"
 
@@ -62,6 +64,8 @@ class TestModuleParameterPassing(unittest.TestCase):
             # key=value words, like the kernel's module parameter parser.
             "insmod": (
                 "#!/bin/bash\n"
+                f'printf \'insmod:%s\\n\' "$1" >> "{self.commands}"\n'
+                f'[ ! -f "{self.loaded}" ] || exit 1\n'
                 f': >> "{self.capture}"  # record the call even with no params\n'
                 'shift  # the module file\n'
                 'for arg in "$@"; do\n'
@@ -77,10 +81,20 @@ class TestModuleParameterPassing(unittest.TestCase):
             "lsmod": (
                 "#!/bin/bash\n"
                 f'if [ -f "{self.loaded}" ]; then\n'
-                f"    printf '{MODULE_NAME} 16384 0 - Live\\n'\n"
+                '    printf \'%s 16384 0 - Live\\n\' "$KERNEL_TEST_MODULE_NAME"\n'
+                "fi\n"
+                'if [ -n "$KERNEL_TEST_NEIGHBOR" ]; then\n'
+                '    printf \'%s 16384 0 - Live\\n\' "$KERNEL_TEST_NEIGHBOR"\n'
                 "fi\n"
             ),
-            "rmmod": "#!/bin/bash\n" f'rm -f "{self.loaded}"\n',
+            "rmmod": (
+                "#!/bin/bash\n"
+                f'printf \'rmmod:%s\\n\' "$1" >> "{self.commands}"\n'
+                '[ "${1//-/_}" = "$KERNEL_TEST_MODULE_NAME" ] || exit 1\n'
+                'if [ "$KERNEL_TEST_KEEP_LOADED" = 0 ]; then\n'
+                f'    rm -f "{self.loaded}"\n'
+                "fi\n"
+            ),
             "modinfo": "#!/bin/bash\nexit 0\n",
             "dmesg": "#!/bin/bash\nexit 0\n",
             "sleep": "#!/bin/bash\nexit 0\n",
@@ -98,14 +112,26 @@ class TestModuleParameterPassing(unittest.TestCase):
         self.script.write_text(unprivileged, encoding="utf-8")
         self.script.chmod(0o755)
 
-        # The module file the script looks for next to itself.
-        (self.tmp / f"{MODULE_NAME}.ko").write_bytes(b"")
-
-    def _run(self, params):
+    def _run(
+        self,
+        params: List[str],
+        *,
+        module_name: str = MODULE_NAME,
+        kernel_name: str = MODULE_NAME,
+        neighbor: str = "",
+        keep_loaded: bool = False,
+    ) -> subprocess.CompletedProcess:
+        # The requested filename remains distinct from the kernel's module name.
+        (self.tmp / f"{module_name}.ko").write_bytes(b"")
+        self.capture.unlink(missing_ok=True)
+        self.commands.unlink(missing_ok=True)
         env = dict(os.environ)
         env["PATH"] = f"{self.tmp / 'bin'}{os.pathsep}{env.get('PATH', '/usr/bin:/bin')}"
+        env["KERNEL_TEST_MODULE_NAME"] = kernel_name
+        env["KERNEL_TEST_NEIGHBOR"] = neighbor
+        env["KERNEL_TEST_KEEP_LOADED"] = "1" if keep_loaded else "0"
         return subprocess.run(
-            ["bash", str(self.script), MODULE_NAME, *params],
+            ["bash", str(self.script), module_name, *params],
             cwd=self.tmp,
             env=env,
             capture_output=True,
@@ -154,6 +180,72 @@ class TestModuleParameterPassing(unittest.TestCase):
         self.assertIn("Module loaded", proc.stdout)
         self.assertNotIn("Params:", proc.stdout)
         self.assertIn("All tests passed", proc.stdout)
+
+    def test_hyphenated_names_keep_original_filename_and_complete_unload(self) -> None:
+        cases = [
+            ("hello-module", "hello_module"),
+            ("hello--module", "hello__module"),
+            ("hello-module_name", "hello_module_name"),
+        ]
+        for module_name, kernel_name in cases:
+            with self.subTest(module_name=module_name):
+                self.loaded.unlink(missing_ok=True)
+                params = ["greeting=Hello World", "pattern=*"]
+                proc = self._run(
+                    params,
+                    module_name=module_name,
+                    kernel_name=kernel_name,
+                    neighbor=f"{kernel_name}2",
+                )
+                self.assertEqual(proc.returncode, 0, self._report(proc))
+                self.assertFalse(self.loaded.exists())
+                self.assertEqual(self._insmod_params(), params, self._report(proc))
+                self.assertEqual(
+                    self.commands.read_text().splitlines(),
+                    [
+                        f"insmod:{self.tmp / (module_name + '.ko')}",
+                        f"rmmod:{module_name}",
+                    ],
+                )
+                self.assertNotIn("Module is already loaded", proc.stdout)
+
+    def test_underscore_name_does_not_match_a_longer_neighbor(self) -> None:
+        proc = self._run(
+            [],
+            module_name="hello_module",
+            kernel_name="hello_module",
+            neighbor="hello_module2",
+        )
+        self.assertEqual(proc.returncode, 0, self._report(proc))
+        self.assertFalse(self.loaded.exists())
+        self.assertNotIn("Module is already loaded", proc.stdout)
+
+    def test_hyphenated_already_loaded_module_is_unloaded_before_insmod(self) -> None:
+        self.loaded.touch()
+        proc = self._run([], module_name="hello-module", kernel_name="hello_module")
+        self.assertEqual(proc.returncode, 0, self._report(proc))
+        self.assertIn("Module is already loaded", proc.stdout)
+        self.assertFalse(self.loaded.exists())
+        self.assertEqual(
+            self.commands.read_text().splitlines(),
+            [
+                "rmmod:hello-module",
+                f"insmod:{self.tmp / 'hello-module.ko'}",
+                "rmmod:hello-module",
+            ],
+        )
+
+    def test_hyphenated_module_still_loaded_after_rmmod_is_reported(self) -> None:
+        proc = self._run(
+            [],
+            module_name="hello-module",
+            kernel_name="hello_module",
+            keep_loaded=True,
+        )
+        self.assertEqual(proc.returncode, 1, self._report(proc))
+        self.assertIn("Module failed to unload", proc.stdout)
+        self.assertNotIn("Module failed to load", proc.stdout)
+        self.assertTrue(self.loaded.exists())
 
 
 if __name__ == "__main__":
