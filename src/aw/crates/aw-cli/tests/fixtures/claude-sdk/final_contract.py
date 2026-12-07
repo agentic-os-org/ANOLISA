@@ -117,6 +117,38 @@ class Factory(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.gate.ready()
 
+    def test_failed_addition_revokes_and_cleans_up_both_descriptors(self):
+        stable = {"stable": {"tool_input": {"command": "true"}}}
+        self.gate._publish(stable)
+        old = self.gate.snapshot
+        temporary = self.root / "claude-final-records.tmp"
+        pending = None
+
+        def fail_rename(path, destination):
+            nonlocal pending
+            self.assertFalse(old.closed)
+            pending = json.loads(path.read_text())["fd"]
+            raise OSError("rename failed")
+
+        with patch.object(Path, "replace", fail_rename), self.assertRaisesRegex(OSError, "rename failed"):
+            self.gate._publish({**stable, "other": {}})
+        self.assertTrue(old.closed)
+        with self.assertRaises(OSError):
+            os.fstat(pending)
+        self.assertIsNone(self.gate.snapshot)
+        self.assertFalse(temporary.exists())
+
+        self.gate._publish(stable)
+        old = self.gate.snapshot
+        temporary.mkdir()
+        with self.assertRaises(IsADirectoryError):
+            self.gate._publish({**stable, "other": {}})
+        self.assertTrue(old.closed)
+        self.assertIsNone(self.gate.snapshot)
+        temporary.rmdir()
+        self.gate._publish({**stable, "other": {}})
+        self.assertFalse(self.gate.snapshot.closed)
+
 
 class BridgeCallbacks(unittest.IsolatedAsyncioTestCase):
     async def test_final_mode_preserves_native_callbacks_and_ordinary_routes(self):

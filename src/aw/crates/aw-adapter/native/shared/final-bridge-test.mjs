@@ -46,8 +46,12 @@ export const nativeReply = { systemMessage: 'native callback' };
 
 export async function checkFinalResult(root, adapter, id, input, allowed, createGate = createToolGate) {
   const claude = adapter === 'claude';
+  const { signal } = new AbortController();
   let calls = 0;
-  const gate = createGate(() => readFinalRecords(root, adapter, true), () => { calls++; return true; });
+  const gate = createGate(received => {
+    assert.equal(received, signal);
+    return readFinalRecords(root, adapter, true, { signal: received });
+  }, () => { calls++; return true; });
   const body = claude ? {
     metadata: { user_id: JSON.stringify({ session_id: 'session' }) },
     messages: [
@@ -63,7 +67,7 @@ export async function checkFinalResult(root, adapter, id, input, allowed, create
       { role: 'tool', tool_call_id: id, content: 'protected output' },
     ],
   };
-  const last = JSON.parse(await gate(JSON.stringify(body))).messages.at(-1);
+  const last = JSON.parse(await gate(JSON.stringify(body), signal)).messages.at(-1);
   assert.equal(claude ? last.content[0].content : last.content, allowed ? 'protected output' : WITHHELD);
   assert.equal(calls, Number(allowed));
 }

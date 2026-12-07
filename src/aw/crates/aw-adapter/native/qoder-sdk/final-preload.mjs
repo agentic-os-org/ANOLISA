@@ -46,7 +46,7 @@ if (!worker) {
     }
   };
   const gate = finalBody(createQoderGate(
-    () => readFinalRecords(root, 'qoder', enforce), invoke), enforce);
+    signal => readFinalRecords(root, 'qoder', enforce, { signal }), invoke), enforce);
   globalThis[Symbol.for('aw.qoder.final-result')] = async (body, signal) => {
     try { return await gate(body, signal); }
     catch (error) { process.stderr.write(`AW Qoder final gate rejected request: ${error.message}\n`); throw error; }

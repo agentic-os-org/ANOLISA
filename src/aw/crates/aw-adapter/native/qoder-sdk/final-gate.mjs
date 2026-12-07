@@ -55,7 +55,7 @@ export function createQoderGate(records, invoke) {
         if (Object.keys(message).some(key => !['role', 'content', 'tool_call_id', 'is_error'].includes(key)) ||
             typeof message.content !== 'string' ||
             (message.is_error !== undefined && typeof message.is_error !== 'boolean')) throw Error('AW unsupported Qoder result envelope');
-        const native = records()[message.tool_call_id];
+        const native = records(signal)[message.tool_call_id];
         if (native && (message.is_error === true) !== native.is_error) {
           throw Error('AW Qoder result error state differs from native Post');
         }
