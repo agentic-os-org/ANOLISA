@@ -38,6 +38,30 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(sibling._active_scope())
         await sibling.call({"method": "status"})
 
+    async def test_event_cleanup_transport_failure_preserves_healthy_siblings_on_service(self) -> None:
+        import os
+
+        sibling = await self.instance.task()
+        hook = self.task.routes["hooks"][0]
+        payload = {**test_client.FIXTURE["native_before"], "cwd": os.getcwd()}
+        offline = f"{self.fixture.endpoint}.offline"
+        os.rename(self.fixture.endpoint, offline)
+        try:
+            with self.assertLogs("aw_sdk.client", level="WARNING"):
+                await self.task.abort_event(hook, payload)
+        finally:
+            os.rename(offline, self.fixture.endpoint)
+        self.assertFalse(self.task._active_scope())
+        with self.assertRaises(AwError) as fenced:
+            await self.task.call({"method": "status"})
+        self.assertTrue(fenced.exception.unavailable)
+        self.assertEqual(self.instance.state, "ready")
+        self.assertTrue(sibling._active_scope())
+        self.assertIsNone(sibling.connection_error)
+        code, _, _ = await sibling.invoke_native(hook, payload)
+        self.assertEqual(code, 0)
+        await asyncio.gather(self.task.close(), sibling.close())
+
     async def test_rejected_input_never_opened_an_event(self) -> None:
         with patch.object(self.task, "close_event", side_effect=AwError("sdk_input_invalid")):
             await self.task.abort_event({}, {})

@@ -85,6 +85,7 @@ export interface InstanceOptions {
 export class AwError extends Error {
   readonly code: string;
   readonly unavailable: boolean;
+  readonly requestSent: boolean;
 }
 export class Instance {
   constructor(options: InstanceOptions);
@@ -97,6 +98,8 @@ export class Instance {
   connect(): Promise<boolean>;
   /** Enable one bounded reconnect attempt at a time; known policy errors stop the loop. */
   start(): void;
+  /** Reconcile pending uncertain child Task releases independently of active siblings. */
+  retryRelease(): Promise<void>;
   stop(): Promise<void>;
   task(options?: {
     signal?: AbortSignal;

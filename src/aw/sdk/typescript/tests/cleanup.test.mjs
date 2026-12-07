@@ -1,11 +1,102 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import net from "node:net";
+import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { chmod, mkdtemp, rm } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { fileURLToPath } from "node:url";
 import { AwError, Instance, Task } from "../src/client.mjs";
+import { rpc } from "../src/transport.mjs";
+
+const binary =
+  process.env.AW_TEST_BINARY ??
+  fileURLToPath(new URL("../../../target/debug/aw", import.meta.url));
+const contract = JSON.parse(
+  await readFile(new URL("../../tests/fixtures/contract.json", import.meta.url)),
+);
+const payload = () => ({ ...structuredClone(contract.native_before), cwd: process.cwd() });
+
+async function until(predicate, timeoutMs = 4000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error("condition deadline exceeded");
+}
+
+async function setup() {
+  const directory = await mkdtemp(join(tmpdir(), "aw-sdk-cleanup-"));
+  const state = join(directory, "state");
+  await mkdir(state, { mode: 0o700 });
+  const file = join(directory, "config.json");
+  await writeFile(file, JSON.stringify({
+    apiVersion: "aw/v1alpha1",
+    kind: "AWConfiguration",
+    metadata: { name: "sdk" },
+    spec: {
+      daemon: { startup: "on_demand", endpoint: "auto", state_dir: "auto" },
+      execution: { guarantee: "native_hook", default_event_budget_ms: 1000 },
+      audit: { enabled: true, payload: "metadata_only" },
+      agents: { app: { adapter: "qoder-sdk", argv: ["/bin/true"] } },
+      providers: {},
+      events: Object.fromEntries(
+        ["tool.before", "tool.after"].map((name) => [name, { enabled: true, required: false, steps: [] }]),
+      ),
+    },
+  }));
+  const endpoint = join(state, "aw.sock");
+  let service;
+  return {
+    endpoint,
+    async start() {
+      service = spawn(binary, ["service", "serve", "--config", file, "--state-dir", state], { stdio: "ignore" });
+      for (let i = 0; i < 100; i++) {
+        try {
+          await rpc(endpoint, null, { method: "status" }, 1000);
+          return;
+        } catch (error) {
+          if (!error.unavailable) throw error;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      throw new Error("service readiness deadline");
+    },
+    async stop() {
+      if (service && service.exitCode === null) {
+        const done = once(service, "exit");
+        service.kill("SIGTERM");
+        await done;
+      }
+    },
+    async close() {
+      await this.stop();
+      await rm(directory, { recursive: true, force: true });
+    },
+  };
+}
+
+function makeClient(endpoint, options = {}) {
+  return new Instance({
+    endpoint,
+    target: "app",
+    availability: "required",
+    timeoutMs: 300,
+    capabilities: {
+      adapter: "qoder-sdk",
+      version: "public-hooks/v1",
+      entrypoint: "sdk-worker",
+      events: { "tool.before": ["observe"], "tool.after": ["observe"] },
+    },
+    install: async () => true,
+    ...options,
+  });
+}
+
+const bindings = async (endpoint) =>
+  (await rpc(endpoint, null, { method: "status" }, 500)).result.bindings;
 
 // Stage failures: controller stop, child Task release and root release.
 function fixture({ stop, children = [], root }) {
@@ -16,11 +107,13 @@ function fixture({ stop, children = [], root }) {
   const connection = { identity: {}, handle: {} };
   instance.connection = connection;
   instance.controller = { stop: async () => { if (stop) throw stop; } };
-  for (const [error, shared = true] of children)
-    instance.tasks.add({
+  for (const [error, shared = true] of children) {
+    const task = {
       connection: shared ? connection : { identity: {}, handle: {} },
-      close: async () => { if (error) throw error; },
-    });
+      close: async () => { if (error && !task.connection.released) throw error; },
+    };
+    instance.tasks.add(task);
+  }
   instance.releaseRegistration = async (value) => {
     if (root) throw root;
     value.released = true;
@@ -129,6 +222,7 @@ test("child release ETIMEDOUT preserves healthy siblings while stale_service ret
     assert.equal((await timedOut.sibling.invoke({ event: "tool.before", step: "s" }, {})).code, 0);
     await timedOut.sibling.close();
     assert.equal(timedOut.instance.state, "unavailable");
+    await timedOut.instance.stop();
 
     mode = "stale";
     const stale = setupPair();
@@ -136,5 +230,199 @@ test("child release ETIMEDOUT preserves healthy siblings while stale_service ret
     assert.equal(stale.instance.state, "unavailable");
     assert.equal(stale.sibling.connectionError?.code, "stale_service");
     await stale.sibling.close();
+    await stale.instance.stop();
   });
+});
+
+test("a failed controller withdrawal still drains child Tasks and the root registration", { timeout: 15000 }, async () => {
+  const server = await setup();
+  const client = makeClient(server.endpoint, { reconnectMs: 100 });
+  try {
+    await server.start();
+    client.listen({ automatic: true });
+    await until(() => client.state === "ready" && client.controlKey);
+    const task = await client.task();
+    assert.equal(await bindings(server.endpoint), 2);
+    const failure = new AwError("sdk_control_withdraw_failed");
+    const call = client.controller.call.bind(client.controller);
+    client.controller.call = (command) =>
+      command.action === "withdraw" ? Promise.reject(failure) : call(command);
+    await assert.rejects(client.close(), (error) => error === failure);
+    assert.equal(client.controller.finished, true);
+    assert.equal(task.closed, true);
+    assert.equal(client.state, "closed");
+    assert.equal(client.connection, undefined);
+    assert.equal(await bindings(server.endpoint), 0);
+  } finally {
+    await client.closeAttached();
+    await server.close();
+  }
+});
+
+test("an offline root release keeps its handle; concurrent retries share one release", { timeout: 15000 }, async () => {
+  const server = await setup();
+  const client = makeClient(server.endpoint);
+  try {
+    await server.start();
+    await client.connect();
+    const connection = client.connection;
+    await rename(server.endpoint, server.endpoint + ".offline");
+    try {
+      await client.close();
+    } finally {
+      await rename(server.endpoint + ".offline", server.endpoint);
+    }
+    assert.equal(client.state, "closed");
+    assert.equal(client.connection, connection);
+    assert.equal(connection.released, undefined);
+    assert.equal(await bindings(server.endpoint), 1);
+    const release = client.releaseRegistration.bind(client);
+    let releases = 0;
+    client.releaseRegistration = (value) => (releases++, release(value));
+    await Promise.all([client.close(), client.close()]);
+    assert.equal(releases, 1);
+    assert.equal(connection.released, true);
+    assert.equal(client.connection, undefined);
+    assert.equal(await bindings(server.endpoint), 0);
+  } finally {
+    await client.closeAttached();
+    await server.close();
+  }
+});
+
+test("a Task acknowledged while the Instance closes is never returned", { timeout: 15000 }, async () => {
+  const server = await setup();
+  const client = makeClient(server.endpoint);
+  const acknowledge = Task.prototype.acknowledge;
+  try {
+    await server.start();
+    await client.connect();
+    const acknowledged = Promise.withResolvers();
+    const resume = Promise.withResolvers();
+    Task.prototype.acknowledge = async function () {
+      await acknowledge.call(this);
+      acknowledged.resolve(this);
+      await resume.promise;
+    };
+    const opening = client.task();
+    const task = await acknowledged.promise;
+    assert.equal(task.acknowledged, true);
+    const closing = client.close();
+    resume.resolve();
+    await assert.rejects(opening, { code: "instance_closed" });
+    await closing;
+    assert.equal(task.closed, true);
+    assert.equal(await bindings(server.endpoint), 0);
+  } finally {
+    Task.prototype.acknowledge = acknowledge;
+    await client.closeAttached();
+    await server.close();
+  }
+});
+
+test("an uncertain child release leaves healthy sibling Tasks running", { timeout: 15000 }, async () => {
+  const server = await setup();
+  const client = makeClient(server.endpoint);
+  try {
+    await server.start();
+    await client.connect();
+    const first = await client.task();
+    const sibling = await client.task();
+    await rename(server.endpoint, server.endpoint + ".offline");
+    try {
+      await assert.rejects(first.close(), (error) => error.unavailable);
+    } finally {
+      await rename(server.endpoint + ".offline", server.endpoint);
+    }
+    assert.equal(first.closed, false);
+    assert.equal(client.releases.has(first), true);
+    assert.equal(client.state, "ready");
+    assert.equal(sibling.connectionError, undefined);
+    assert.equal((await sibling.invoke(sibling.routes.hooks[0], payload())).code, 0);
+    // Draining before background retry finishes retires the registration cleanly.
+    await sibling.close();
+    assert.equal(client.state, "unavailable");
+    await client.close();
+    assert.equal(first.closed, true);
+    assert.equal(client.releases.size, 0);
+    assert.equal(await bindings(server.endpoint), 0);
+  } finally {
+    await client.closeAttached();
+    await server.close();
+  }
+});
+
+test("uncertain child releases converge in the background during sustained concurrent work", { timeout: 15000 }, async () => {
+  const server = await setup();
+  const client = makeClient(server.endpoint, { reconnectMs: 100 });
+  try {
+    await server.start();
+    client.start();
+    await until(() => client.state === "ready");
+    const active = await client.task();
+    assert.equal(await bindings(server.endpoint), 2);
+    const failed = [];
+    for (let i = 0; i < 5; i++) {
+      const child = await client.task();
+      failed.push(child);
+      if (i === 4) {
+        // Fifth child: Service processed release_instance, but the reply was lost.
+        await rpc(server.endpoint, child.connection.identity, {
+          method: "release_instance", instance_id: child.binding.instance_id,
+        }, 500);
+        child.uncertainRelease = {
+          identity: structuredClone(child.connection.identity),
+          scopeId: child.binding.instance_id,
+        };
+      }
+      await rename(server.endpoint, server.endpoint + ".offline");
+      try {
+        await assert.rejects(child.close(), (error) => error.unavailable);
+      } finally {
+        await rename(server.endpoint + ".offline", server.endpoint);
+      }
+    }
+    assert.equal(client.state, "ready");
+    assert.equal((await active.invoke(active.routes.hooks[0], payload())).code, 0);
+    // All 5 unconfirmed child Scopes converge without active ever closing.
+    await until(() => client.releases.size === 0);
+    assert.equal(failed.every((task) => task.closed), true);
+    assert.equal(client.state, "ready");
+    assert.equal(await bindings(server.endpoint), 2);
+    assert.equal((await active.invoke(active.routes.hooks[0], payload())).code, 0);
+    await active.close();
+    assert.equal(client.state, "ready");
+    assert.equal(await bindings(server.endpoint), 1);
+  } finally {
+    await client.closeAttached();
+    await server.close();
+  }
+});
+
+test("event cleanup transport failure fences only the owning Task on a real Service", { timeout: 15000 }, async () => {
+  const server = await setup();
+  const client = makeClient(server.endpoint);
+  try {
+    await server.start();
+    await client.connect();
+    const first = await client.task();
+    const sibling = await client.task();
+    await rename(server.endpoint, server.endpoint + ".offline");
+    try {
+      await first.abortEvent(first.routes.hooks[0], payload());
+    } finally {
+      await rename(server.endpoint + ".offline", server.endpoint);
+    }
+    assert.equal(first._activeScope(), false);
+    await assert.rejects(first.call({ method: "status" }), (error) => error.unavailable);
+    assert.equal(client.state, "ready");
+    assert.equal(sibling._activeScope(), true);
+    assert.equal(sibling.connectionError, undefined);
+    assert.equal((await sibling.invoke(sibling.routes.hooks[0], payload())).code, 0);
+    await Promise.all([first.close(), sibling.close()]);
+    assert.equal(await bindings(server.endpoint), 1);
+  } finally {
+    await client.closeAttached();
+    await server.close();
+  }
 });

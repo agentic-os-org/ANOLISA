@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 from typing import Any, Callable
 
-from aw_sdk._cleanup import drain, shutdown
+from aw_sdk._cleanup import close_task_event, drain, fresh_error, release_task, shutdown
 from aw_sdk._source_helpers import is_plain_json, matches_tool, parse_sdk_directive, reply_directive
 from aw_sdk.approval import poll_approval, present_approvals, presenter_capabilities
 from aw_sdk.transport import AwError, SDK, register_sdk_command, rpc, same_identity
@@ -54,7 +54,8 @@ class Instance:
         self.config, self.timeout_ms, self.reconnect_ms = config, timeout_ms, reconnect_ms
         self.state = "detached"
         self.wait_for_attach = True
-        self.last_error: Exception | None = None
+        self._last_error: Exception | None = None
+        self._reported_fault: str | None = None
         self.connection: dict | None = None
         self.pending: dict | None = None
         self.retired: dict | None = None
@@ -73,6 +74,16 @@ class Instance:
     @property
     def availability(self) -> str:
         return self._availability
+
+    @property
+    def last_error(self) -> Exception | None:
+        return self._last_error
+
+    @last_error.setter
+    def last_error(self, error: Exception | None) -> None:
+        self._last_error = None if error is None else fresh_error(error)
+        if error is None:
+            self._reported_fault = None
 
     async def installed(self, routes: dict, install: Callable | None = None) -> None:
         ready = (self.install if install is None else install)(routes)
@@ -315,7 +326,7 @@ class Instance:
         if self.last_error and not (
             isinstance(self.last_error, AwError) and self.last_error.unavailable
         ):
-            raise self.last_error
+            raise fresh_error(self.last_error)
         task = Task(self, self.connection, cwd=cwd, environment=environment)
         self.tasks.add(task)
         try:
@@ -477,21 +488,7 @@ class Task:
 
     async def close_event(self, hook: dict, payload: dict) -> None:
         """Drain an interrupted event using its original Scope and correlation."""
-        if self._closing:
-            await asyncio.shield(self._closing)
-            return
-        if not self.binding or self.closed or self.fallback or self.connection_error:
-            return
-        await self.call(
-            {
-                "method": "sdk_callback",
-                "instance_id": self.binding["instance_id"],
-                "event": hook["event"],
-                "step_id": hook["step"],
-                "native_input": payload,
-                "close": True,
-            }
-        )
+        await close_task_event(self, hook, payload, rpc)
 
     async def _invoke_step_raw(
         self, hook: dict, payload: dict, check_snapshot: Callable | None = None
@@ -659,35 +656,7 @@ class Task:
                 self.instance._releases[self] = None
 
     async def _release(self) -> None:
-        if self.watch is not None:
-            await self.watch.close()
-        if self.binding and not self.connection.get("released"):
-            identity = self.connection["identity"].copy()
-            scope_id = self.binding["instance_id"]
-            uncertain = self._uncertain_release
-            try:
-                if uncertain and not same_identity(uncertain[0], identity):
-                    raise AwError("stale_service")
-                await rpc(
-                    self.instance.endpoint,
-                    identity,
-                    {"method": "release_instance", "instance_id": scope_id},
-                    self.instance.timeout_ms,
-                )
-            except AwError as error:
-                if error.unavailable and error.request_sent:
-                    self._uncertain_release = (identity, scope_id)
-                already_released = (
-                    error.code == "unknown_instance" and uncertain == (identity, scope_id)
-                )
-                lost_connection = self.connection is not self.instance.connection and (
-                    error.unavailable or error.code == "stale_service"
-                )
-                if not (already_released or lost_connection):
-                    raise
-        self.closed = True
-        self.instance.tasks.discard(self)
-        self.instance._releases.pop(self, None)
+        await release_task(self, rpc)
 
     async def __aenter__(self) -> "Task":
         return self

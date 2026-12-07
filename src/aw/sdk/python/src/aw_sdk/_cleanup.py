@@ -2,12 +2,96 @@
 
 import asyncio
 import logging
-from typing import TYPE_CHECKING, Coroutine
+from typing import TYPE_CHECKING, Callable, Coroutine
 
-from aw_sdk.transport import AwError
+from aw_sdk.transport import AwError, same_identity
 
 if TYPE_CHECKING:
-    from aw_sdk.client import Instance
+    from aw_sdk.client import Instance, Task
+
+
+def fresh_error(error: BaseException) -> Exception:
+    """Return a traceback-free copy so repeated admissions never retain old frames."""
+    if isinstance(error, AwError):
+        return AwError(
+            error.code,
+            unavailable=error.unavailable,
+            request_sent=error.request_sent,
+        )
+    try:
+        copy = type(error)(*error.args)
+        if isinstance(copy, Exception):
+            return copy
+    except Exception:
+        pass
+    return AwError("attachment_failed")
+
+
+async def close_task_event(task: "Task", hook: dict, payload: dict, rpc_fn: Callable) -> None:
+    """Drain an interrupted event without poisoning healthy sibling Tasks on transport faults."""
+    if task._closing:
+        await asyncio.shield(task._closing)
+        return
+    if (
+        not task.binding
+        or task.closed
+        or task in task.instance._releases
+        or task.fallback
+        or task.connection_error
+    ):
+        return
+    try:
+        await rpc_fn(
+            task.instance.endpoint,
+            task.connection["identity"],
+            {
+                "method": "sdk_callback",
+                "instance_id": task.binding["instance_id"],
+                "event": hook["event"],
+                "step_id": hook["step"],
+                "native_input": payload,
+                "close": True,
+            },
+            task.instance.timeout_ms,
+        )
+    except AwError as error:
+        if error.code == "stale_service":
+            task.instance.lost(task.connection, error)
+        elif error.code != "sdk_input_invalid":
+            task.connection_error = error
+        raise
+
+
+async def release_task(task: "Task", rpc_fn: Callable) -> None:
+    if task.watch is not None:
+        await task.watch.close()
+    if task.binding and not task.connection.get("released"):
+        identity = task.connection["identity"].copy()
+        scope_id = task.binding["instance_id"]
+        uncertain = task._uncertain_release
+        try:
+            if uncertain and not same_identity(uncertain[0], identity):
+                raise AwError("stale_service")
+            await rpc_fn(
+                task.instance.endpoint,
+                identity,
+                {"method": "release_instance", "instance_id": scope_id},
+                task.instance.timeout_ms,
+            )
+        except AwError as error:
+            if error.unavailable and error.request_sent:
+                task._uncertain_release = (identity, scope_id)
+            already_released = (
+                error.code == "unknown_instance" and uncertain == (identity, scope_id)
+            )
+            lost_connection = task.connection is not task.instance.connection and (
+                error.unavailable or error.code == "stale_service"
+            )
+            if not (already_released or lost_connection):
+                raise
+    task.closed = True
+    task.instance.tasks.discard(task)
+    task.instance._releases.pop(task, None)
 
 
 async def drain(operation: Coroutine | asyncio.Task) -> None:

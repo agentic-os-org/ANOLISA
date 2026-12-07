@@ -4,12 +4,18 @@ import { encodeApprovalInput, parseApprovalInput, presentApprovals } from "./app
 export { checkNativeApprovalInput, presentApprovals, toAcpPermissionRequest, resolveAcpPermissionResponse, SingleUseAcpOptions } from "./approval.mjs";
 import { readFile, realpath } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
-import { isDeepStrictEqual } from "node:util";
 import { checkedReplacement, cloneStrictPlainJson, jsonEqual, matchesTool, parseSdkDirective, UNCLONEABLE, withSignal } from "./source-helpers.mjs";
 import { AwError, rpc, SDK, sameIdentity } from "./transport.mjs";
 export { AwError } from "./transport.mjs";
 export { Admission, degradesAttachment } from "./admission.mjs";
-import { Controller } from "./control.mjs";
+import {
+  Controller,
+  releaseRegistration,
+  retireIfDrained,
+  retryPendingReleases,
+  scheduleReleaseRetry,
+  shutdownInstance,
+} from "./control.mjs";
 const neutral = () => ({
   code: 0,
   stdout: Buffer.alloc(0),
@@ -49,6 +55,7 @@ export class Instance {
       throw new AwError("invalid_reconnect_interval");
     this.state = "detached";
     this.tasks = new Set();
+    this.releases = new Set();
     this.closed = false;
   }
   async connect() {
@@ -72,8 +79,11 @@ export class Instance {
       if (discovery.result.sdk_protocol !== SDK)
         throw new AwError("sdk_protocol_version");
       const identity = discovery.identity;
-      if (this.retired && sameIdentity(this.retired.identity, identity))
+      if (this.retired && sameIdentity(this.retired.identity, identity)) {
         await this.releaseRegistration(this.retired);
+        for (const task of [...this.releases])
+          if (task.connection === this.retired) await task.close();
+      }
       this.retired = undefined;
       this.cwd = await realpath(o.cwd ?? process.cwd());
       this.environment = { ...(o.environment ?? process.env) };
@@ -153,7 +163,7 @@ export class Instance {
       this.pending = undefined;
       this.state = "ready";
       this.attachmentUnavailable = false;
-      this.lastError = undefined;
+      this.lastError = this.reportedFault = undefined;
       return true;
     } catch (error) {
       this.lastError = error;
@@ -177,7 +187,8 @@ export class Instance {
       throw new AwError("sdk_control_busy");
     this.detaching = true;
     try {
-      await Promise.all([...this.tasks].map((task) => task.close()));
+      const pending = [...new Set([...this.tasks, ...this.releases])];
+      const settled = await Promise.allSettled(pending.map((task) => task.close()));
       const connection =
         this.connection ??
         this.retired ??
@@ -189,10 +200,16 @@ export class Instance {
         )
           await this.releaseRegistration(connection);
       }
+      for (let i = 0; i < settled.length; i++) {
+        if (settled[i].status !== "rejected") continue;
+        if (connection?.released && pending[i].connection === connection)
+          await pending[i].close();
+        else throw settled[i].reason;
+      }
       this.presenter?.abort();
       this.connection = this.retired = this.pending = undefined;
       this.state = "detached";
-      this.lastError = undefined;
+      this.lastError = this.reportedFault = undefined;
     } finally {
       this.detaching = false;
     }
@@ -219,19 +236,26 @@ export class Instance {
     this.startPresenter();
     if (this.timer) return;
     const attempt = () => {
-      this.connect().catch((error) => {
-        this.lastError = error;
-        if (!error.unavailable) this.stop();
-      });
+      this.connect()
+        .then(() => this.retryRelease())
+        .catch((error) => {
+          this.lastError = error;
+          if (!error.unavailable) this.stop();
+        });
     };
     attempt();
     this.timer = setInterval(attempt, this.options.reconnectMs);
     this.timer.unref();
   }
+  retryRelease() {
+    return retryPendingReleases(this);
+  }
   async stop() {
     this.presenter?.abort();
     clearInterval(this.timer);
     this.timer = undefined;
+    clearTimeout(this.releaseTimer);
+    this.releaseTimer = undefined;
     await this.pump;
     return (
       this.controller?.stop().catch((error) => {
@@ -293,72 +317,12 @@ export class Instance {
   close() {
     this.closed = true;
     // Concurrent callers share one shutdown; a failed one can be retried.
-    this.closing ??= this.shutdown().finally(() => { this.closing = undefined; });
+    this.closing ??= shutdownInstance(this).finally(() => { this.closing = undefined; });
     return this.closing;
   }
-  /** Run every cleanup stage, then report the earliest unresolved failure. */
-  async shutdown() {
-    let stopped;
-    try {
-      await this.stop();
-      await this.controller?.stop();
-    } catch (error) {
-      stopped = error;
-    }
-    if (this.connecting) await this.connecting.catch(() => {});
-    const tasks = [...this.tasks];
-    const releases = await Promise.allSettled(tasks.map((task) => task.close()));
-    const connection =
-      this.connection ??
-      this.retired ??
-      (this.pending?.handle ? this.pending : undefined);
-    this.state = "closed";
-    let released;
-    if (connection) {
-      try {
-        await this.releaseRegistration(connection);
-      } catch (error) {
-        released = error;
-      }
-    }
-    // A confirmed root release drains children bound to the same registration.
-    const children = releases.flatMap((result, index) =>
-      result.status === "rejected" && !(connection?.released && tasks[index].connection === connection)
-        ? [result.reason] : []);
-    if (!released) this.connection = this.retired = this.pending = undefined;
-    else if (released.unavailable && !stopped && !children.length) {
-      // Offline shutdown is best effort. Retain the handle for a later close.
-      process.stderr.write("AW registration release pending\n");
-      return;
-    }
-    throwCleanup([stopped, ...children, released]);
+  releaseRegistration(connection) {
+    return releaseRegistration(this, connection);
   }
-  async releaseRegistration(connection) {
-    const { result } = await rpc(
-      this.options.endpoint,
-      connection.identity,
-      {
-        method: "registration",
-        command: { action: "release", handle: connection.handle },
-      },
-      this.options.timeoutMs,
-    );
-    if (result?.state !== "released" || !isDeepStrictEqual(result.handle, connection.handle))
-      throw new AwError("release_not_confirmed");
-    connection.released = true;
-  }
-}
-
-/** Cancellation first, then stage order; later failures are reported by category only. */
-function throwCleanup(failures) {
-  const errors = failures.filter(Boolean);
-  if (!errors.length) return;
-  const first = errors.find((error) => error?.name === "AbortError") ?? errors[0];
-  for (const error of errors)
-    if (error !== first)
-      process.stderr.write(`AW cleanup error suppressed; cause=${
-        /^[A-Za-z0-9_.:-]{1,128}$/.test(error?.code ?? "") ? error.code : "cleanup_failed"}\n`);
-  throw first;
 }
 
 export class Task {
@@ -372,6 +336,9 @@ export class Task {
     this.cwd = cwd ?? instance.cwd;
     this.environment = { ...(environment ?? instance.environment) };
   }
+  get closedOrPending() {
+    return Boolean(this.closed || this.closing || this.instance.releases?.has(this));
+  }
   async call(
     operation,
     signal = this.signal,
@@ -384,7 +351,7 @@ export class Task {
           : (signal ?? this.signal);
     }
     signal?.throwIfAborted();
-    if (this.closed || this.closing) throw new AwError("task_closed");
+    if (this.closedOrPending) throw new AwError("task_closed");
     if (this.fallback) return null;
     if (this.connectionError) throw this.connectionError;
     try {
@@ -448,7 +415,7 @@ export class Task {
     const instance = this.instance;
     return Boolean(
       this.acknowledged && !this.acknowledgementDeferred && this.binding &&
-      !this.closed && !this.closing && !this.fallback && !this.connectionError &&
+      !this.closedOrPending && !this.fallback && !this.connectionError &&
       instance.state === "ready" && !instance.closed && !instance.detaching &&
       instance.tasks.has(this) && this.connection &&
       this.connection === instance.connection && !this.connection.released
@@ -475,23 +442,31 @@ export class Task {
   /** Drain an interrupted event independently of the caller's aborted signal. */
   async closeEvent(hook, payload) {
     if (this.closing) return this.closing;
-    if (!this.binding || this.closed || this.fallback || this.connectionError)
+    if (!this.binding || this.closed || this.instance.releases?.has(this) || this.fallback || this.connectionError)
       return;
-    await this.call(
-      {
-        method: "sdk_callback",
-        instance_id: this.binding.instance_id,
-        event: hook.event,
-        step_id: hook.step,
-        native_input: payload,
-        close: true,
-      },
-      null,
-    );
+    try {
+      await rpc(
+        this.instance.options.endpoint,
+        this.connection.identity,
+        {
+          method: "sdk_callback",
+          instance_id: this.binding.instance_id,
+          event: hook.event,
+          step_id: hook.step,
+          native_input: payload,
+          close: true,
+        },
+        this.instance.options.timeoutMs,
+      );
+    } catch (error) {
+      if (error.code === "stale_service") this.instance.lost(this.connection, error);
+      else if (error.code !== "sdk_input_invalid") this.connectionError = error;
+      throw error;
+    }
   }
   async invokeStepRaw(hook, payload, signal, checkSnapshot) {
     signal?.throwIfAborted();
-    if (this.closed || this.closing) throw new AwError("task_closed");
+    if (this.closedOrPending) throw new AwError("task_closed");
     if (this.fallback) return { ...neutral(), directive: undefined };
     let result = await this.call(
       {
@@ -562,7 +537,7 @@ export class Task {
   /** Emit from an installed semantic boundary and adopt block, rewrites and withholding. */
   async emit(event, payload, signal = this.signal, verifyNative, stringBinding = false) {
     signal?.throwIfAborted();
-    if (this.closed || this.closing) throw new AwError("task_closed");
+    if (this.closedOrPending) throw new AwError("task_closed");
     if (this.instance.options.capabilities.adapter !== "sdk")
       throw new AwError("semantic_profile_required");
     if (!Object.hasOwn(this.instance.options.capabilities.events, event))
@@ -653,42 +628,60 @@ export class Task {
   async release() {
     let failure;
     if (this.binding && !this.connection.released) {
+      const { identity } = this.connection;
+      const scopeId = this.binding.instance_id;
+      const uncertain = this.uncertainRelease;
       try {
+        if (uncertain && !sameIdentity(uncertain.identity, identity))
+          throw new AwError("stale_service");
         await rpc(
           this.instance.options.endpoint,
-          this.connection.identity,
-          {
-            method: "release_instance",
-            instance_id: this.binding.instance_id,
-          },
+          identity,
+          { method: "release_instance", instance_id: scopeId },
           this.instance.options.timeoutMs,
         );
       } catch (error) {
+        if (error.unavailable && error.requestSent)
+          this.uncertainRelease = { identity: structuredClone(identity), scopeId };
         // Deferred native wiring can outlast the unacknowledged Scope lease.
         const expired =
           this.acknowledgementDeferred && error.code === "unknown_instance";
-        const lost =
+        const alreadyReleased =
+          error.code === "unknown_instance" &&
+          uncertain?.scopeId === scopeId &&
+          sameIdentity(uncertain.identity, identity);
+        const superseded =
           this.connection !== this.instance.connection &&
-          (error.unavailable || error.code === "stale_service");
-        if (!expired && !lost) {
+          (error.code === "stale_service" ||
+            (error.unavailable && this.connection !== this.instance.retired));
+        if (!expired && !alreadyReleased && !superseded) {
           failure = error;
           if (error.code === "stale_service")
             // The Service confirmed this registration is gone; retire it now.
             this.instance.lost(this.connection, error);
-          else
-            // An uncertain release fences only this Task; healthy siblings keep
-            // the registration until they drain (below).
+          else if (!error.unavailable)
             this.connection.releaseError = error;
         }
       }
     }
-    this.closed = true;
     this.instance.tasks.delete(this);
-    // The registration still owns uncertain children. Release that root
-    // through reconnect once its independent Tasks have finished.
-    if (this.connection?.releaseError &&
-        ![...this.instance.tasks].some(task => task.connection === this.connection))
-      this.instance.lost(this.connection, this.connection.releaseError);
-    if (failure) throw failure;
+    if (failure) {
+      this.environment = {};
+      if (failure.unavailable && !this.connection.released) {
+        this.pendingReleaseError = failure;
+        this.instance.releases.delete(this);
+        this.instance.releases.add(this);
+        scheduleReleaseRetry(this.instance);
+      } else {
+        this.closed = true;
+        this.instance.releases.delete(this);
+      }
+      retireIfDrained(this.instance, this.connection);
+      throw failure;
+    }
+    this.pendingReleaseError = undefined;
+    this.closed = true;
+    this.instance.releases.delete(this);
+    retireIfDrained(this.instance, this.connection);
   }
 }

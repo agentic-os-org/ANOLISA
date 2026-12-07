@@ -194,6 +194,51 @@ class AdmissionUnitTests(unittest.IsolatedAsyncioTestCase):
             for _ in range(2):
                 with self.assertRaises(AwError) as raised:
                     await gate.prepare_attached()
-                self.assertIs(raised.exception, error)
+                self.assertEqual(raised.exception.code, "sdk_protocol_version")
+                self.assertIsNot(raised.exception, error)
+        self.assertIsNone(error.__traceback__)
+        self.assertEqual(instance._reported_fault, "sdk_protocol_version")
         self.assertEqual(logs.output, ["WARNING:aw_sdk.admission:AW attachment degraded cause=sdk_protocol_version"])
         self.assertTrue(gate.cancelled)
+
+    async def test_repeated_admission_failures_release_admissions_and_keep_traceback_empty(self) -> None:
+        import gc
+        import weakref
+        from aw_sdk import Instance
+
+        instance = Instance(
+            endpoint="/tmp/aw-unused.sock",
+            target="app",
+            capabilities={"events": {"tool.before": ["observe"]}},
+            availability="native_fallback",
+            install=lambda _: True,
+        )
+        try:
+            raise AwError("sdk_protocol_version")
+        except AwError as caught:
+            instance.last_error = caught
+        instance.wait_for_attach = False
+        instance.state = "unavailable"
+        self.assertIsNone(instance.last_error.__traceback__)
+
+        refs = []
+        with self.assertLogs("aw_sdk.admission", level="WARNING") as logs:
+            for index in range(100):
+                gate = Admission(
+                    instance,
+                    events=["tool.before"],
+                    environment={"REQUEST_TOKEN": f"secret-{index}"},
+                )
+                refs.append(weakref.ref(gate))
+                with self.assertRaisesRegex(AwError, "^sdk_protocol_version$"):
+                    await gate.prepare_attached()
+                await gate.close()
+                del gate
+        gc.collect()
+        self.assertEqual([ref() for ref in refs if ref() is not None], [])
+        self.assertIsNone(instance.last_error.__traceback__)
+        self.assertEqual(instance._reported_fault, "sdk_protocol_version")
+        self.assertEqual(
+            logs.output,
+            ["WARNING:aw_sdk.admission:AW attachment degraded cause=sdk_protocol_version"],
+        )
