@@ -54,6 +54,10 @@ fn public_headless_help_lists_task_budget_options() {
     assert!(help
         .lines()
         .any(|line| line.contains("--max-tool-calls N") && line.ends_with("(default: 30)")));
+    assert!(help.lines().any(|line| {
+        line.contains("--timeout DURATION")
+            && line.ends_with("Task timeout in positive seconds or minutes")
+    }));
 }
 
 #[test]
@@ -69,7 +73,13 @@ fn public_headless_executes_a_matching_core_after_version_validation() {
     let output = run_public_shell(
         &shell,
         root.path(),
-        &["--max-turns", "52", "--max-tool-calls=51", "hello"],
+        &[
+            "--max-turns",
+            "52",
+            "--max-tool-calls=51",
+            "--timeout=60m",
+            "hello",
+        ],
     );
 
     assert_eq!(output.status.code(), Some(0), "{output:?}");
@@ -77,6 +87,6 @@ fn public_headless_executes_a_matching_core_after_version_validation() {
     let argv = fs::read_to_string(root.path().join("core-task-argv")).expect("Core argv");
     assert_eq!(
         argv,
-        "--headless\n--execution-profile=public-headless-v1\n--max-turns\n52\n--max-tool-calls=51\nhello\n"
+        "--headless\n--execution-profile=public-headless-v1\n--max-turns\n52\n--max-tool-calls=51\n--timeout=60m\nhello\n"
     );
 }

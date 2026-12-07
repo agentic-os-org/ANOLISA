@@ -152,6 +152,6 @@ const PUBLIC_HEADLESS_HELP: &str = concat!(
     "  --skill NAME             Load an installed Skill (repeatable)\n",
     "  --max-turns N            Provider generations, positive integer (default: 12)\n",
     "  --max-tool-calls N       Cumulative task tool calls, positive integer (default: 30)\n",
-    "  --timeout DURATION       Seconds or minutes, up to 30m\n",
+    "  --timeout DURATION       Task timeout in positive seconds or minutes\n",
     "  --help                   Show this help without contacting a provider\n",
 );

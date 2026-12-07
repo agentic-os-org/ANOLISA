@@ -194,9 +194,25 @@ fn public_rejects_empty_and_invalid_budget_input() {
         &["--max-tool-calls=-1", "hello"][..],
         &["--max-tool-calls=4294967296", "hello"][..],
         &["--timeout=forever", "hello"][..],
+        &["--timeout=0s", "hello"][..],
+        &["--timeout=18446744073709551615m", "hello"][..],
+        &["--timeout=18446744073709551615s", "hello"][..],
     ] {
         let output = run(home.path(), args, None);
         assert_eq!(output.status.code(), Some(2), "args {args:?}: {output:?}");
+    }
+}
+
+#[test]
+fn public_accepts_explicit_timeouts_above_thirty_minutes() {
+    let home = tempfile::tempdir().expect("temp home");
+    configure_mock(home.path());
+
+    for timeout in ["--timeout=60m", "--timeout=7200s"] {
+        let output = run(home.path(), &["--output=json", timeout, "hello"], None);
+        assert_eq!(output.status.code(), Some(0), "{timeout}: {output:?}");
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["status"], "completed");
     }
 }
 
@@ -899,7 +915,9 @@ fn read_pid(workspace: &std::path::Path, name: &str) -> i32 {
 fn assert_not_running(pid: i32) {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"));
     let stopped = match stat {
-        Ok(content) => content.ends_with(") Z\n"),
+        Ok(content) => content
+            .rsplit_once(") ")
+            .is_some_and(|(_, fields)| fields.starts_with("Z ")),
         Err(_) => true,
     };
     assert!(stopped, "process {pid} is still running");
