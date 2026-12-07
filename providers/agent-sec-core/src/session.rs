@@ -13,7 +13,8 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::time::Duration;
 
-const VERSION: &str = "aw-sec-session-registry/v1alpha1";
+const LEGACY_VERSION: &str = "aw-sec-session-registry/v1alpha1";
+const VERSION: &str = "aw-sec-session-registry/v1alpha2";
 const INVALID: &str = "invalid_session_registry";
 const IO: &str = "session_registry_io";
 
@@ -59,6 +60,21 @@ fn private_file(path: &Path, lock: bool) -> io::Result<File> {
 }
 
 impl Registry {
+    fn key(&self, instance_id: &str, session_id: &str) -> String {
+        if self
+            .sessions
+            .get(session_id)
+            .is_some_and(|binding| binding.instance_id == instance_id)
+        {
+            // Retain the slot and backend ID of a preexisting binding.
+            session_id.to_owned()
+        } else {
+            // Native identifiers exclude control characters, so the separator
+            // cannot occur inside either part or collide with a legacy key.
+            format!("{instance_id}\0{session_id}")
+        }
+    }
+
     fn load(path: &Path) -> Result<Self, &'static str> {
         let file = match private_file(path, false) {
             Ok(file) => file,
@@ -71,9 +87,10 @@ impl Registry {
             }
             Err(_) => return Err(IO),
         };
-        let registry: Self = serde_json::from_reader(BufReader::new(file)).map_err(|_| INVALID)?;
+        let mut registry: Self =
+            serde_json::from_reader(BufReader::new(file)).map_err(|_| INVALID)?;
         let mut slots = BTreeSet::new();
-        if registry.version != VERSION
+        if !matches!(registry.version.as_str(), LEGACY_VERSION | VERSION)
             || !(1..=u64::from(u32::MAX) + 1).contains(&registry.next_slot)
             || registry.sessions.values().any(|b| {
                 b.slot == 0 || u64::from(b.slot) >= registry.next_slot || !slots.insert(b.slot)
@@ -81,6 +98,8 @@ impl Registry {
         {
             return Err(INVALID);
         }
+        // Old binaries reject the new key and backend-session generation contract.
+        registry.version = VERSION.into();
         Ok(registry)
     }
 
@@ -120,7 +139,13 @@ impl Registry {
         directory.sync_all().map_err(|_| IO)
     }
 
-    fn update(&mut self, event: &Value, id: &str, notify: bool) -> Result<bool, &'static str> {
+    fn update(
+        &mut self,
+        event: &Value,
+        id: &str,
+        root_instance: &str,
+        notify: bool,
+    ) -> Result<bool, &'static str> {
         let agent = &event["agent"];
         let cwd = event["cwd"]
             .as_str()
@@ -139,7 +164,7 @@ impl Registry {
             cwd: cwd.into(),
             adapter: identifier(&agent["adapter"])?.into(),
             binding_id: identifier(&agent["binding_id"])?.into(),
-            instance_id: identifier(&agent["instance_id"])?.into(),
+            instance_id: root_instance.into(),
             // A retried lifecycle delivery has its own AW callback correlation.
             // The same authenticated Scope retains the registry binding epoch.
             session_epoch: event["native"]
@@ -188,10 +213,12 @@ fn identifier(value: &Value) -> Result<&str, &'static str> {
 pub(super) fn bind(
     config: &Session,
     event: &Value,
+    identity: &Value,
     remaining: impl Fn() -> Result<Duration, &'static str>,
     notify: impl FnOnce(Value) -> Result<(), &'static str>,
 ) -> Result<&'static str, &'static str> {
-    let id = identifier(&event["session_id"])?;
+    let session_id = identifier(&event["session_id"])?;
+    let instance_id = identifier(&identity["instance"]["instance_id"])?;
     let path = &config.registry_path;
     let parent = path.parent().ok_or(INVALID)?;
     let directory = File::open(parent).map_err(|_| IO)?;
@@ -217,7 +244,9 @@ pub(super) fn bind(
         }
     }
     let mut registry = Registry::load(path)?;
-    let changed = registry.update(event, id, config.notify_daemon)?;
+    let key = registry.key(instance_id, session_id);
+    let id = key.as_str();
+    let changed = registry.update(event, id, instance_id, config.notify_daemon)?;
     remaining()?;
     let start = event["name"] == "session.start";
     if changed {
@@ -231,7 +260,8 @@ pub(super) fn bind(
         let mut binding = serde_json::to_value(&registry.sessions[id]).map_err(|_| INVALID)?;
         binding.as_object_mut().ok_or(INVALID)?.remove("pending");
         binding["active"] = json!(start);
-        notify(json!({"version":VERSION,"session_id":id,"binding":binding}))?;
+        let backend_session = identifier(&identity["session"]["binding_generation"])?;
+        notify(json!({"version":VERSION,"session_id":backend_session,"binding":binding}))?;
         remaining()?;
         if registry.sessions[id].pending {
             let binding = registry.sessions.get_mut(id).ok_or(INVALID)?;

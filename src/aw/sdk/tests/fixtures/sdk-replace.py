@@ -6,7 +6,7 @@ import sys
 
 request = json.load(sys.stdin)
 reply = {
-    "api_version": "aw-provider/v1alpha1",
+    "api_version": "aw-provider/v1alpha2",
     "request_id": request["request_id"],
     "status": "ok",
 }

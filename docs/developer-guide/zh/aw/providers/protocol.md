@@ -4,7 +4,7 @@
 
 [设计索引](../../../../../src/aw/docs/design/zh/README.md) · [架构总览](../../../../../src/aw/docs/design/zh/architecture.md)
 
-`aw-provider` 定义实验性的 `aw-provider/v1alpha1` 接口，供外部策略程序使用，
+`aw-provider` 定义实验性的 `aw-provider/v1alpha2` 接口，供外部策略程序使用，
 并离线检查消息和请求的能力。它将统一配置衔接到 Provider 合同，本身不启动进程、
 安装 Agent Hook 或建立运行时绑定。原生接入由 `aw-adapter` 实现、`aw-cli` 编排，支持范围见[能力矩阵](../../../../user-guide/zh/aw/capabilities.md#hook-支持矩阵)。
 
@@ -22,8 +22,8 @@ Host 在应用配置的失败策略时必须保留这一区别；本离线库不
 
 请求和响应 Schema 随 crate 提供：
 
-- [请求 Schema](../../../../../src/aw/crates/aw-provider/schemas/request-v1alpha1.schema.json)
-- [响应 Schema](../../../../../src/aw/crates/aw-provider/schemas/response-v1alpha1.schema.json)
+- [请求 Schema](../../../../../src/aw/crates/aw-provider/schemas/request-v1alpha2.schema.json)
+- [响应 Schema](../../../../../src/aw/crates/aw-provider/schemas/response-v1alpha2.schema.json)
 
 `Protocol::new` 无需网络即可编译 Schema。`Protocol::parse_request` 校验请求，
 `Request::as_value` 提供已检查的值。`Protocol::check_response` 将响应与请求
@@ -43,14 +43,16 @@ JSON 文档。公共信封拒绝未知字段；Provider 私有配置和原生
 | `validate_config` | 配置准入 | `config`（私有 JSON 对象） | `status: "ok"`（或 `status: "error"`、`error_code`） |
 | `invoke` | 运行时 Hook 评估 | `operation`、`config`、`config_revision`、`budget_ms`、`allowed_effects`、`input_digest`、`event` | `input_digest`（原样回传）、`effects[]` |
 
+发现阶段拒绝协议版本不匹配的 Provider。升级时同时更新 Provider 二进制与配置。
+
 ### `describe`
 
 ```json
-{"api_version":"aw-provider/v1alpha1","method":"describe","request_id":"describe-1"}
+{"api_version":"aw-provider/v1alpha2","method":"describe","request_id":"describe-1"}
 ```
 
 ```json
-{"api_version":"aw-provider/v1alpha1","request_id":"describe-1","status":"ok","operations":[{"name":"check","events":["tool.before"],"effects":["observe","block"]},{"name":"record","events":["tool.after"],"effects":["observe"]}]}
+{"api_version":"aw-provider/v1alpha2","request_id":"describe-1","status":"ok","operations":[{"name":"check","events":["tool.before"],"effects":["observe","block"]},{"name":"record","events":["tool.after"],"effects":["observe"]}]}
 ```
 
 描述最多声明 64 个操作及其支持的事件和效果，操作名不得为空或重复。声明来自 Provider，不能
@@ -73,11 +75,11 @@ Host 一起部署；旧 Host 在发现阶段会拒绝未知字段。
 ### `validate_config`
 
 ```json
-{"api_version":"aw-provider/v1alpha1","method":"validate_config","request_id":"validate-1","config":{"rule_sets":["command-safety"]}}
+{"api_version":"aw-provider/v1alpha2","method":"validate_config","request_id":"validate-1","config":{"rule_sets":["command-safety"]}}
 ```
 
 ```json
-{"api_version":"aw-provider/v1alpha1","request_id":"validate-1","status":"ok"}
+{"api_version":"aw-provider/v1alpha2","request_id":"validate-1","status":"ok"}
 ```
 
 `config` 是必填 JSON 对象。Provider 定义其 Schema，必须拒绝不支持或非法的设置。AW 检查响应，
@@ -87,11 +89,11 @@ Host 一起部署；旧 Host 在发现阶段会拒绝未知字段。
 ### `invoke`
 
 ```json
-{"api_version":"aw-provider/v1alpha1","method":"invoke","request_id":"invoke-1","operation":"check","config":{"blocked_tools":["Bash"]},"config_revision":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","budget_ms":5000,"allowed_effects":["observe","block"],"input_digest":"sha256:d1d08ad48a88a42c28b16a17b8ef9e7b22ba2021b38b8cd32f739846fa38ac13","event":{"name":"tool.before","agent":{"adapter":"qoder","binding_id":"qoder","instance_id":"inst-1"},"session_id":"sess-1","tool":{"name":"bash","native_name":"Bash","call_id":"call-1","input":{"command":"ls"},"result":null},"native":{}}}
+{"api_version":"aw-provider/v1alpha2","method":"invoke","request_id":"invoke-1","operation":"check","config":{"blocked_tools":["Bash"]},"config_revision":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","budget_ms":5000,"allowed_effects":["observe","block"],"event":{"name":"tool.before","agent":{"adapter":"qoder","binding_id":"qoder","instance_id":"inst-1"},"session_id":"sess-1","tool":{"name":"bash","native_name":"Bash","call_id":"call-1","input":{"command":"ls"},"result":null},"native":{}},"identity":{"configuration":{"config_revision":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","deployment_id":null,"provenance":"platform_confirmed"},"instance":{"target":"qoder","instance_id":"inst-1","startup_generation":"f046ddf1d886f3288ab54ede06cc962b9adc8486e37313b6e3a85fb62c6dbccb","managed_target":null,"provenance":"platform_confirmed"},"session":{"instance_id":"inst-1","native_session_id":"sess-1","binding_generation":"8c7285878b143f2ae6854f6fff028852bfb1279335f100b9447e34874c7b27f1","provenance":"application_reported"},"invocation":{"task_id":null,"call_id":"call-1","tool_name":"bash","input_sha256":"4cf29611a66934862f29acfcc817e30b905c1ab73d5e65831413eb6b454d49db","provenance":"application_reported"}},"input_digest":"sha256:8755b1d11db881b393b36d752d17c984dd238793b3686649ac98c5e78ccf6b3d"}
 ```
 
 ```json
-{"api_version":"aw-provider/v1alpha1","request_id":"invoke-1","status":"ok","input_digest":"sha256:d1d08ad48a88a42c28b16a17b8ef9e7b22ba2021b38b8cd32f739846fa38ac13","effects":[{"type":"block","reason_code":"tool_policy"}]}
+{"api_version":"aw-provider/v1alpha2","request_id":"invoke-1","status":"ok","input_digest":"sha256:8755b1d11db881b393b36d752d17c984dd238793b3686649ac98c5e78ccf6b3d","effects":[{"type":"block","reason_code":"tool_policy"}]}
 ```
 
 调用包含配置的操作、私有配置、配置版本、剩余预算、允许的效果、统一事件和不透明
@@ -139,6 +141,33 @@ canonical wire 编码不同。摘要一致不证明发送方已认证或效果�
 Provider 错误产生协议错误，协议检查器不会将其转成成功的 `block` 结果。
 最多返回 64 个效果。`reason_code` 和 `error_code` 由 1–128 个 ASCII 字母、数字、
 下划线、连字符或句点组成。库的错误显示不回显不可信代码或载荷，其诊断用途由调用方控制。
+
+### 身份
+
+每个 `invoke` 在 `event` 之外携带 `identity`。部署与实例归属由准入运行时提供，
+会话与工具的原生语义由应用通过 Adapter 上报。
+
+| 层级 | 身份字段 |
+| --- | --- |
+| `configuration` | `config_revision` 固定实际策略字节。`deployment_id` 为预留字段，在存在可信部署来源前保持 null。 |
+| `instance` | `target`、根 `instance_id`、不透明的 `startup_generation`，以及预留的 `managed_target`。受管对象引用包含 `kind`、`reference` 和自己的 `provenance`，本地 Service 中保持 null。 |
+| `session` | 根 `instance_id`、`native_session_id` 和 `binding_generation`。关联键以已准入的根实例为作用域，进程代次可用时也纳入计算。 |
+| `invocation` | 任务 Scope 内的 `task_id`、`call_id`、标准化 `tool_name` 和 `input_sha256`。摘要使用工具参数或提交输入的紧凑 JSON。 |
+
+每层用 `provenance` 记录来源。`platform_confirmed` 表示受管启动器或 Service 配置
+确认的事实。`peer_verified` 表示通过操作系统对端身份核验的进程。`application_reported`
+表示在该运行上下文中由应用上报的原生语义。`unknown` 表示来源未知。可信部署来源尚未提供
+对应事实时，本地 Service 将部署 ID 和受管对象引用填为 null。
+
+任务执行期间，`event.agent.instance_id` 标识回调的 Scope。跨回调关联使用
+`identity.instance.instance_id` 和 `identity.session.binding_generation`，涵盖会话开始、请求与
+工具回调以及会话结束。原生会话名仅在所属实例内有效。原生请求具有预约记录且满足动作绑定条件时，
+预约代次记录在 `binding.task_version`。Provider 原样返回 Host 提供的 `input_digest`，它绑定完整身份、事件及调用信封的
+其他字段。`provenance` 由准入运行时声明，Provider 无法独立核验该来源。
+
+`execute_obligation` 请求同时携带已准入动作的 `identity` 和 `binding`。绑定实例须等于
+调用身份中的任务或根实例。`Protocol::bind_obligation` 要求调用方提供该既有身份，
+不会根据不完整的回调凭空构造。
 
 ### 模型发送与上下文压缩
 
@@ -224,9 +253,9 @@ Provider 结果不授予原生权限。`permission.request` 携带逻辑工具�
 
 ```bash
 cd src/aw
-printf '%s\n' '{"api_version":"aw-provider/v1alpha1","method":"describe","request_id":"demo-describe"}' | \
+printf '%s\n' '{"api_version":"aw-provider/v1alpha2","method":"describe","request_id":"demo-describe"}' | \
   cargo run --locked -q -p aw-provider --example policy
-printf '%s\n' '{"api_version":"aw-provider/v1alpha1","method":"validate_config","request_id":"demo-config","config":{"blocked_tools":["example_tool"]}}' | \
+printf '%s\n' '{"api_version":"aw-provider/v1alpha2","method":"validate_config","request_id":"demo-config","config":{"blocked_tools":["example_tool"]}}' | \
   cargo run --locked -q -p aw-provider --example policy
 ```
 
@@ -236,7 +265,7 @@ printf '%s\n' '{"api_version":"aw-provider/v1alpha1","method":"validate_config",
 字段顺序不影响含义：
 
 ```json
-{"api_version":"aw-provider/v1alpha1","request_id":"demo-config","status":"ok"}
+{"api_version":"aw-provider/v1alpha2","request_id":"demo-config","status":"ok"}
 ```
 
 示例只接受一项私有设置 `blocked_tools`，其值为工具名数组。`invoke` 在工具执行前
@@ -260,7 +289,7 @@ Adapter 向两处同时写入同一个替换文本，保留其他字段。
 `replace_result` 效果要求字符串 `text`；`block` 可携带非空、有界的 `text` 原因，其他效果拒绝该字段。响应最多包含一个
 替换，且要求输入中存在投影。缺少投影时只允许不替换的结果。Adapter 替换选定文本
 槽并保留原生 envelope 和失败状态。这是候选效果，不证明模型已消费；AW Journal 不记录文本。
-Schema 增量沿用实验性的 v1alpha1 协议。CLI、服务和 Provider 须按同一验证构建配套部署。
+CLI、服务和 Provider 须按同一验证构建配套部署。
 Host 在每个 invoke 请求中写入 `event.cwd`。按旧版 Schema 校验的 Provider 会拒绝该字段，即使没有启用沙箱策略也须同步升级。
 
 ### Tokenless 组合

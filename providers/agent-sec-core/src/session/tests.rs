@@ -10,6 +10,11 @@ fn start() -> Value {
            "native":{"session_epoch":"epoch"}})
 }
 
+fn identity() -> Value {
+    json!({"instance":{"instance_id":"first"},
+        "session":{"binding_generation":"binding"}})
+}
+
 // Expire the injected budget only after the prepared snapshot exists, or
 // immediately after a daemon acknowledgement. No filesystem timing assumptions.
 #[test]
@@ -33,7 +38,7 @@ fn expiration_before_publication_leaves_no_active_slot() {
             Ok(Duration::from_secs(1))
         };
         assert_eq!(
-            bind(&config, &start(), remaining, |_| {
+            bind(&config, &start(), &identity(), remaining, |_| {
                 acknowledged.set(true);
                 Ok(())
             }),
@@ -41,7 +46,7 @@ fn expiration_before_publication_leaves_no_active_slot() {
         );
         assert_eq!(acknowledged.get(), notify_daemon);
         if notify_daemon {
-            let row = &Registry::load(&path).unwrap().sessions["one"];
+            let row = &Registry::load(&path).unwrap().sessions["first\0one"];
             assert!(row.pending && !row.active);
             assert_eq!(row.slot, 1);
         } else {
@@ -50,12 +55,18 @@ fn expiration_before_publication_leaves_no_active_slot() {
         // Replay both a timed-out start and a committed one whose reply was lost.
         for _ in 0..2 {
             assert_eq!(
-                bind(&config, &start(), || Ok(Duration::from_secs(1)), |_| Ok(())),
+                bind(
+                    &config,
+                    &start(),
+                    &identity(),
+                    || Ok(Duration::from_secs(1)),
+                    |_| Ok(())
+                ),
                 Ok("session_bound")
             );
         }
         let registry = Registry::load(&path).unwrap();
-        let row = &registry.sessions["one"];
+        let row = &registry.sessions["first\0one"];
         assert!(row.active && !row.pending);
         assert_eq!((row.slot, registry.next_slot), (1, 2));
     }

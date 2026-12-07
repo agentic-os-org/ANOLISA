@@ -7,7 +7,7 @@ Follow the [installation guide](../../../../user-guide/en/aw/installation.md) fo
 ## Install local packages
 
 `aw install` accepts an unpacked local Provider extension containing `package.json` and `payload/`.
-The description must declare `provider.protocol: aw-provider/v1alpha1`; `manifest.json`, AW core and ordinary backend packages are rejected. `--bundle` must be absolute.
+The description must declare `provider.protocol: aw-provider/v1alpha2`; `manifest.json`, AW core and ordinary backend packages are rejected. `--bundle` must be absolute.
 Set `AW_PREFIX` to your absolute installation path, then preview and execute. This example uses user scope.
 
 ```bash

@@ -84,7 +84,7 @@ class ClaudeDeployment(unittest.TestCase):
                 self.assertEqual(candidate._http_hosts, HTTP_HOSTS if enabled else [])
                 instance = candidate.instance
                 self.assertEqual(instance.target, "app")
-                self.assertEqual(instance.endpoint, str(self.root / "state/aw.sock"))
+                self.assertEqual(instance.endpoint, str(self.root / "state/io.sock"))
                 self.assertEqual(instance.availability, "required")
                 self.assertEqual(
                     {key: instance.capabilities[key] for key in PROFILE}, PROFILE
@@ -95,6 +95,15 @@ class ClaudeDeployment(unittest.TestCase):
                     instance.capabilities["events"]["tool.before"],
                     ["observe", "block", "replace_input"],
                 )
+
+    def test_configuration_preserves_crlf_bytes_for_service_registration(self) -> None:
+        from aw_sdk_claude import ResidentClaude
+
+        self.write(False)
+        original = self.config.read_bytes().replace(b"\n", b"\r\n")
+        self.config.write_bytes(original)
+        worker = ResidentClaude.from_config(str(self.config), executable=BINARY)
+        self.assertEqual(worker.instance.config, original.decode("utf-8"))
 
     def test_direct_transport_is_explicit_in_both_configuration_paths(self) -> None:
         from aw_sdk_claude import ResidentClaude

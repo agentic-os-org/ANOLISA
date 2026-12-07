@@ -28,7 +28,7 @@ Once you pick a track, follow [Issues, Roadmap & Claiming](workflow.md) to get s
 *Best for: AI infrastructure developers and systems/CLI tool authors.*
 
 - **Tokenless compressors**: add self-contained output compressors for specific CLI tools or structured formats in `src/tokenless/` — clear input/expected-output fixture contracts that can be verified locally with unit tests.
-- **AW Providers**: integrate your own Agent-oriented system software via the `aw-provider/v1alpha1` stdio protocol. Providers can live in [`providers/`](../../providers/README.md) or in an external repository in any programming language.
+- **AW Providers**: integrate your own Agent-oriented system software via the `aw-provider/v1alpha2` stdio protocol. Providers can live in [`providers/`](../../providers/README.md) or in an external repository in any programming language.
 
 ## 4. Agent Framework Adapters and Plugins
 

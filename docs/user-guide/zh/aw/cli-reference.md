@@ -207,7 +207,7 @@ AW CLI、Service 和 SDK，并重新生成既有 Descriptor。旧 Descriptor 可
 | `--id ID` | 可选；要求 `--event` | 选择事件内的 Hook 步骤 |
 | `--sdk-target ADAPTER[/TARGET]` | 可选，与 Provider、事件、Hook 选择互斥 | 打印使用该 Adapter 的唯一目标或具名目标的 SDK 启动设置 |
 
-按 Adapter 查询会返回目标名、服务套接字和状态目录、输入标志及 `target_requires_service`。找不到唯一匹配目标时返回 `{"target":null}`。服务标志反映当前目标的策略要求，Adapter 本身也可要求服务必须在线。
+按 Adapter 查询会返回目标名、语义端点 `endpoint`（`io.sock`）、输入标志及 `target_requires_service`。两个 daemon 路径均为 `auto` 时，端点由运行时位置决定，查询返回 `null`。找不到唯一匹配目标时返回 `{"target":null}`。服务标志反映当前目标的策略要求，Adapter 本身也可要求服务必须在线。
 
 不提供选择条件时，以 JSON 打印完整配置。输出包含 Provider 私有值，分享前先检查。
 
@@ -267,7 +267,7 @@ AW CLI、Service 和 SDK，并重新生成既有 Descriptor。旧 Descriptor 可
 
 ## 本地 Provider 扩展
 
-这些命令管理本地解压的 Provider 扩展，要求 `package.json` 声明 `aw-provider/v1alpha1`。不接受 AW 核心、后端软件、`manifest.json` 包、URL 或 RPM/DEB 包。通过其他管理器安装的软件继续归原管理器所有。
+这些命令管理本地解压的 Provider 扩展，要求 `package.json` 声明 `aw-provider/v1alpha2`。不接受 AW 核心、后端软件、`manifest.json` 包、URL 或 RPM/DEB 包。通过其他管理器安装的软件继续归原管理器所有。
 
 ### `aw install`
 

@@ -13,7 +13,7 @@ import time
 if sys.argv[1:] == ["--provider"]:
     req = json.load(sys.stdin)
     response = {
-        "api_version": "aw-provider/v1alpha1",
+        "api_version": "aw-provider/v1alpha2",
         "request_id": req["request_id"],
         "status": "ok",
     }
@@ -174,7 +174,7 @@ def configuration(root):
             "audit": {"enabled": True, "payload": "metadata_only"},
             "providers": {
                 "policy": {
-                    "protocol": "aw-provider/v1alpha1",
+                    "protocol": "aw-provider/v1alpha2",
                     "transport": {
                         "type": "stdio",
                         "location": "agent",

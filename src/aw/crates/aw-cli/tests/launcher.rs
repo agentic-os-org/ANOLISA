@@ -210,6 +210,18 @@ fn structured_before_and_after_outputs_and_agent_exit_status_are_preserved() {
         assert_eq!(result[0]["status"], 0);
         assert_eq!(result[0]["stdout"], "7b7d");
     }
+    let invocations: Vec<Value> = fs::read_dir(&fixture.root)
+        .unwrap()
+        .map(Result::unwrap)
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("provider-"))
+        .map(|entry| serde_json::from_slice::<Value>(&fs::read(entry.path()).unwrap()).unwrap())
+        .filter(|request| request["method"] == "invoke")
+        .collect();
+    assert_eq!(invocations.len(), 2);
+    let instance = &invocations[0]["identity"]["instance"];
+    assert_eq!(instance, &invocations[1]["identity"]["instance"]);
+    assert_eq!(instance["provenance"], "platform_confirmed");
+    assert!(instance["startup_generation"].as_str().is_some());
     service.released(&fixture);
     let blocked =
         fixture.successful(fixture.launch(&["--run-id", "deny", "--scenario", "block"], None));

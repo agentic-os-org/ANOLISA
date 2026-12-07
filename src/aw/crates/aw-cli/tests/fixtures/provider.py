@@ -25,7 +25,7 @@ record = {"request": request, "cwd": os.getcwd(), "environment": dict(os.environ
 temporary = directory / f"{request['request_id']}.tmp"
 temporary.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
 temporary.replace(directory / f"{request['request_id']}.call.json")
-reply = {"api_version": "aw-provider/v1alpha1", "request_id": request["request_id"], "status": "ok"}
+reply = {"api_version": "aw-provider/v1alpha2", "request_id": request["request_id"], "status": "ok"}
 if (method == "describe" and (directory / "describe-gate").exists()) or (
     method == "validate_config" and request["config"].get("prepare_gate")
 ):

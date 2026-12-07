@@ -189,7 +189,7 @@ def config(root: Path, runtime: str, command: list[str]) -> dict:
             },
             "providers": {
                 "policy": {
-                    "protocol": "aw-provider/v1alpha1",
+                    "protocol": "aw-provider/v1alpha2",
                     "timeout_ms": 1000,
                     "max_output_bytes": 4096,
                     "config": {},

@@ -379,9 +379,10 @@ pub(super) fn recover(directory: &Path) -> Result<()> {
         if binding_path.try_exists()? {
             let binding = record_binding(&record)?;
             let assets = super::native::owned_directory(&binding, binding_path)?;
-            if binding.socket.try_exists()? {
+            let management = binding.socket.with_file_name("aw.sock");
+            if management.try_exists()? {
                 let deadline = Instant::now() + Duration::from_secs(3);
-                let client = aw_service::Client::connect(&binding.socket, deadline)?;
+                let client = aw_service::Client::connect(management, deadline)?;
                 let status = if client.identity() == &binding.binding.identity {
                     client.call(aw_service::Operation::Status, deadline)?
                 } else {

@@ -97,6 +97,10 @@ fn runtime(command: &str, args: &cli::Arguments) -> cli::Result<cli::Exit> {
             let server = Server::bind(bytes, PathBuf::from(required("--state-dir")?))?;
             install_stop_signals()?;
             eprintln!("AW service listening on {}", server.socket_path().display());
+            eprintln!(
+                "AW semantic endpoint {}",
+                server.semantic_socket_path().display()
+            );
             server.run(&STOP)?;
         }
         _ => {

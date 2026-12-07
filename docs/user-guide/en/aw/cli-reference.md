@@ -217,7 +217,7 @@ callbacks, Ready status or runtime admission. See the
 | `--id ID` | Optional; requires `--event` | Select a Hook step within the event |
 | `--sdk-target ADAPTER[/TARGET]` | Optional; exclusive with Provider/event/Hook selection | Print SDK startup settings for the unique or named target using this Adapter |
 
-Adapter selection returns the target, daemon endpoint and state directory, input flag, and `target_requires_service`. An unknown or ambiguous selection returns `{"target":null}`. The service flag covers policy requirements for that target. An Adapter can require Service even for optional policy.
+Adapter selection returns the target, semantic `endpoint` (`io.sock`), input flag, and `target_requires_service`. When both daemon paths are `auto`, `endpoint` is `null` because it depends on the runtime location. An unknown or ambiguous selection returns `{"target":null}`. The service flag covers policy requirements for that target. An Adapter can require Service even for optional policy.
 
 With no selector, print the complete configuration as JSON. Output includes private Provider values; inspect before sharing.
 
@@ -277,7 +277,7 @@ Requires `--config ABS_FILE --json`. Queries service status and optional Provide
 
 ## Local Provider extensions
 
-These commands manage local unpacked Provider extensions declaring `aw-provider/v1alpha1` in `package.json`. AW core, backend software, `manifest.json` bundles, URLs and RPM/DEB packages are not accepted. Software installed by another manager stays owned by that manager.
+These commands manage local unpacked Provider extensions declaring `aw-provider/v1alpha2` in `package.json`. AW core, backend software, `manifest.json` bundles, URLs and RPM/DEB packages are not accepted. Software installed by another manager stays owned by that manager.
 
 ### `aw install`
 

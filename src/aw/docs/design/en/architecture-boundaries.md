@@ -15,6 +15,22 @@ the child it launches within the selected launch contract. An SDK, plugin or
 controls delivery of one result. Neither grants authority to terminate a Run,
 close a session or refuse future work in the host process.
 
+The native `aw run` launcher prepares the selected Provider steps and attaches
+a live child to its service instance before releasing the child to execute the
+Agent. It owns terminal handoff, signals and cleanup of the process group.
+Native Hook readiness and required effect adoption are checked at the
+framework's startup and execution boundaries.
+
+An application using `--sdk-pid` publishes a cooperative listener from its
+own process. The CLI requests attachment on the management socket. The SDK
+confirms its PID and start ticks on the semantic socket, acknowledges its
+installed routes and opens task scopes under the same instance. The
+application retains control of startup, scheduling and shutdown. Once
+admitted, both modes use the same Host, Provider and audit chain.
+
+See the [service endpoints](runtime/local-service.md#endpoints) and
+[Provider identity contract](../../../../../docs/developer-guide/en/aw/providers/protocol.md#identity).
+
 Every attachment must respect five boundaries.
 
 1. Keep native startup available. Report invalid configuration or failed

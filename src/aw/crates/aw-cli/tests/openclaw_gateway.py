@@ -267,7 +267,7 @@ export default { id:'aw-existing-fixture',register(api){
         for event, label, structured, behavior in [("tool.before","policy",True,"observe"),
                 ("tool.before","before-one",False,"observe"),("tool.before","before-two",False,"observe"),
                 ("tool.after","after-one",False,"barrier"),("tool.after","after-two",False,"barrier")]:
-            config["spec"]["providers"][label] = {"protocol": "aw-provider/v1alpha1" if structured else "native-hook/v1alpha1",
+            config["spec"]["providers"][label] = {"protocol": "aw-provider/v1alpha2" if structured else "native-hook/v1alpha1",
                 "transport": {"type": "stdio", "location": "agent", "argv": ["/usr/bin/python3",str(action),"--root",str(runtime),"--label",label,"--behavior",behavior]},
                 "timeout_ms": 4500, "max_output_bytes": 65536, "config": {}}
             step = {"id": label,"provider": label,"on_error": "block" if event == "tool.before" else "report"}
@@ -304,7 +304,7 @@ print(json.dumps({{'ok': True,
                                     "final-timeout" if args.final_gate_provider_timeout else "observe"]
                 provider_config = {}
                 operation = "check-final"
-            config["spec"]["providers"][label] = {"protocol": "aw-provider/v1alpha1",
+            config["spec"]["providers"][label] = {"protocol": "aw-provider/v1alpha2",
                 "transport": {"type": "stdio", "location": "agent", "argv": provider_command},
                 "timeout_ms": 500 if args.final_gate_provider_timeout else 4500,
                 "max_output_bytes": 65536, "config": provider_config}

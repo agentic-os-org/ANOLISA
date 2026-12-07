@@ -41,7 +41,7 @@ if args.protocol == "provider":
     (args.root / f"qoder-version-{request['method']}.txt").write_text(
         os.environ.get("QODER_HOOK_VERSION", ""))
     (args.root / f"provider-{request['request_id']}.json").write_text(json.dumps(request))
-    reply = {"api_version": "aw-provider/v1alpha1", "request_id": request["request_id"], "status": "ok"}
+    reply = {"api_version": "aw-provider/v1alpha2", "request_id": request["request_id"], "status": "ok"}
     if request["method"] == "describe":
         reply["operations"] = [
             {"name": "observe-session", "events": ["session.start", "session.end"], "effects": ["observe"]},

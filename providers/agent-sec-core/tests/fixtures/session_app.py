@@ -10,7 +10,7 @@ from aw_sdk import Instance
 
 
 async def exercise():
-    endpoint = Path("state/aw.sock").resolve()
+    endpoint = Path("state/io.sock").resolve()
     instance = Instance(
         endpoint=str(endpoint),
         target="app",
@@ -29,9 +29,8 @@ async def exercise():
         assert await instance.connect()
         async with await instance.task() as task:
             await task.emit("session.start", {"session_id": "native"})
-            assert json.loads(Path("registry").read_text())["sessions"]["native"][
-                "active"
-            ]
+            key = task.connection["handle"]["binding"]["instance_id"] + "\0native"
+            assert json.loads(Path("registry").read_text())["sessions"][key]["active"]
             await task.emit(
                 "session.end", {"session_id": "native", "reason": "completed"}
             )

@@ -258,7 +258,7 @@ boundary. This is not the public `aw.audit/v1` export planned in #7624.
 The local RPC becomes `aw-service/v1alpha3`: event handles gain
 `candidate_revision` and `freeze_context` becomes available. Client, callback
 binary and daemon must be upgraded together and old daemons restarted through
-their owner. Provider stdio remains `aw-provider/v1alpha1`. Existing configuration
+their owner. Provider stdio remains `aw-provider/v1alpha2`. Existing configuration
 without `agents.<target>.evidence` remains valid. See the
 [user reference](../../../../../../docs/user-guide/en/aw/observability.md)
 for source configuration, limits and rollback.

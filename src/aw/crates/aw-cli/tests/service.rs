@@ -562,6 +562,9 @@ fn restart_rejects_stale_clients_and_keeps_crashed_event_incomplete() {
     child.0.wait().unwrap();
     assert!(Server::bind(serde_json::to_vec(&document).unwrap(), &state).is_err());
     fs::remove_file(&socket).unwrap();
+    // Recovery must clear both published endpoints; retaining io.sock still blocks restart.
+    assert!(Server::bind(serde_json::to_vec(&document).unwrap(), &state).is_err());
+    fs::remove_file(aw_config::service_paths::semantic_socket(&socket)).unwrap();
     let service = Running::start(&fixture, &document);
     assert_ne!(
         service.client.identity().generation,

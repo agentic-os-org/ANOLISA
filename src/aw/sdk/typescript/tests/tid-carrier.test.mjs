@@ -31,7 +31,7 @@ async function fixture(root) {
     install: () => true,
   });
   instance.state = "ready";
-  instance.connection = {};
+  instance.connection = { handle: { binding: { instance_id: "root" } } };
   const task = new Task(instance, instance.connection, undefined, root);
   instance.tasks.add(task);
   task.binding = { instance_id: "scope" };
@@ -41,7 +41,7 @@ async function fixture(root) {
   const map = join(root, "map");
   const registry = join(root, "registry");
   const row = {
-    adapter: "sdk", binding_id: "app", instance_id: "scope", session_epoch: "epoch",
+    adapter: "sdk", binding_id: "app", instance_id: "root", session_epoch: "epoch",
     cwd: root, active: true, slot: 1,
   };
   function publish(changes = {}) {

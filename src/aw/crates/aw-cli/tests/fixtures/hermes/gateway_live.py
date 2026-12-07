@@ -277,7 +277,7 @@ def main() -> None:
                           "audit": {"enabled": True, "payload": "metadata_only"},
                           "agents": {"hermes": {"adapter": "hermes", "argv": [
                               str(args.hermes), "chat", "--cli"]}},
-                          "providers": {"policy": {"protocol": "aw-provider/v1alpha1",
+                          "providers": {"policy": {"protocol": "aw-provider/v1alpha2",
                               "transport": {"type": "stdio", "location": "agent",
                                             "argv": [sys.executable, str(policy), str(root)]},
                               "timeout_ms": 2000, "max_output_bytes": 65536, "config": {}}},

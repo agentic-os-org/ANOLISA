@@ -92,7 +92,7 @@ QWENPAW_WORKING_DIR=/absolute/qwenpaw-home target/debug/aw run \
 
 The [neutral QwenPaw example](https://github.com/agentic-os-org/ANOLISA/blob/main/src/aw/crates/aw-service/examples/aw.qwenpaw.yaml)
 runs commands before and after tools; it installs no security policy. Use the
-same `aw-provider/v1alpha1` policy configuration across supported adapters.
+same `aw-provider/v1alpha2` policy configuration across supported adapters.
 The native Hook output dialect and event coverage remain framework-specific.
 
 An ordinary configuration with no Providers or event steps still installs

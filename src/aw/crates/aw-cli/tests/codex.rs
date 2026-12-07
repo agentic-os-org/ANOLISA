@@ -31,7 +31,7 @@ fn setup(f: &Fixture) -> Value {
     let mut doc = f.document();
     doc["spec"]["agents"] = json!({"codex":{"adapter":"codex","argv":[cli]}});
     doc["spec"]["providers"] = json!({"policy":{
-        "protocol":"aw-provider/v1alpha1","transport":{"type":"stdio","location":"agent","argv":[f.python,source.join("policy.py")]},
+        "protocol":"aw-provider/v1alpha2","transport":{"type":"stdio","location":"agent","argv":[f.python,source.join("policy.py")]},
         "config":{},"timeout_ms":2000,"max_output_bytes":4096}});
     doc["spec"]["events"] = json!({
         "input.submit":{"enabled":true,"steps":[
@@ -643,7 +643,8 @@ fn app_server_legacy_capacity_blocks_and_recovers_on_relaunch() {
         serde_json::from_slice(&fs::read(fs::read_to_string(marker).unwrap()).unwrap()).unwrap();
     let binding: Value =
         serde_json::from_slice(&fs::read(chain["binding"].as_str().unwrap()).unwrap()).unwrap();
-    let client = Client::connect(Path::new(binding["socket"].as_str().unwrap()), deadline).unwrap();
+    let endpoint = Path::new(binding["socket"].as_str().unwrap());
+    let client = Client::connect(endpoint.with_file_name("aw.sock"), deadline).unwrap();
     let close = |index| Operation::CloseHookEvent {
         instance_id: binding["binding"]["instance_id"].as_str().unwrap().into(),
         event: if index % 2 == 0 {

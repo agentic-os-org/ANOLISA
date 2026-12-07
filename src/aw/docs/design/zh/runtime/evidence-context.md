@@ -208,7 +208,7 @@ AW 来源范围为服务 generation。AgentSight 来源范围为配置
 
 本地 RPC 升为 `aw-service/v1alpha3`：事件句柄增加 `candidate_revision`，新增
 `freeze_context`。Client、callback 二进制和 daemon 必须一起升级，旧 daemon
-由其 owner 重启。Provider stdio 仍为 `aw-provider/v1alpha1`。未配置
+由其 owner 重启。Provider stdio 仍为 `aw-provider/v1alpha2`。未配置
 `agents.<target>.evidence` 的旧配置继续有效。来源配置、限额和回退操作见
 [用户参考](../../../../../../docs/user-guide/zh/aw/observability.md)。
 

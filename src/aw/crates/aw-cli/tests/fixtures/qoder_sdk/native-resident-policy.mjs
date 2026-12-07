@@ -10,18 +10,19 @@ const { createQuery, startDaemon, createSdkMcpServer } =
 const root = process.env.QODER_TEST_ROOT;
 const config = JSON.parse(fs.readFileSync(process.env.AW_QODER_SDK_CONFIG));
 const binding = JSON.parse(fs.readFileSync(config.binding));
+const managementSocket = path.join(path.dirname(binding.socket), "aw.sock");
 assert.equal(config.resident_policy_reload, true);
 const results = [];
 let daemon, active;
 const run = args => spawnSync(config.executable, args, { encoding: "utf8", timeout: 15000 });
 function status() {
-  const result = run(["service", "status", "--socket", binding.socket]);
+  const result = run(["service", "status", "--socket", managementSocket]);
   assert.equal(result.status, 0, result.stderr);
   return JSON.parse(result.stdout).result.instances.find(instance => instance.instance_id === binding.binding.instance_id);
 }
 function update(file, busy = false) {
   const before = status().policy_revision;
-  const result = run(["update", "--socket", binding.socket, "--instance", binding.binding.instance_id,
+  const result = run(["update", "--socket", managementSocket, "--instance", binding.binding.instance_id,
     "--policy", path.join(root, file)]);
   if (busy) {
     assert.notEqual(result.status, 0);

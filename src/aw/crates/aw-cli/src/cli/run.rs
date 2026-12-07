@@ -295,7 +295,7 @@ pub(super) fn launch(args: &Arguments) -> Result<Exit> {
             reloadable,
             resident_policy_reload,
             binding,
-            socket: service.paths.socket.clone(),
+            socket: service.paths.semantic_socket(),
             cwd,
             events: plan.events,
         };
@@ -309,7 +309,7 @@ pub(super) fn launch(args: &Arguments) -> Result<Exit> {
             service.paths.socket.display(),
             service.pid
         );
-        let mut reported: Result<()> = Ok(());
+        let mut admitted: std::result::Result<(), aw_service::Error> = Ok(());
         let failed = AtomicBool::new(false);
         let status = readiness::run(
             &plan.command,
@@ -319,42 +319,37 @@ pub(super) fn launch(args: &Arguments) -> Result<Exit> {
             name == "qoder-sdk",
             plan.readiness,
             |pid| {
-                if reloadable || resident_policy_reload {
-                    reported = service
-                        .client
-                        .call(
+                admitted = (|| {
+                    if reloadable || resident_policy_reload {
+                        service.client.call_cancellable(
                             Operation::AssociateProcess {
                                 instance_id: hook_binding.binding.instance_id.clone(),
                                 pid,
                             },
                             Instant::now() + Duration::from_secs(2),
-                        )
-                        .map(|_| ())
-                        .map_err(Into::into);
-                    if reported.is_err() {
-                        failed.store(true, std::sync::atomic::Ordering::Release);
+                            &CANCELLED,
+                        )?;
                     }
-                }
-                if reported.is_ok() {
-                    reported = service
-                        .client
-                        .call(
-                            Operation::ReportRun {
-                                instance_id: hook_binding.binding.instance_id.clone(),
-                                outcome: RunOutcome::Started { pid },
-                            },
-                            Instant::now() + Duration::from_secs(2),
-                        )
-                        .map(|_| ())
-                        .map_err(Into::into);
-                    if reported.is_err() {
-                        failed.store(true, std::sync::atomic::Ordering::Release);
-                    }
-                }
-                started = true;
+                    service.client.call_cancellable(
+                        Operation::StartManaged {
+                            instance_id: hook_binding.binding.instance_id.clone(),
+                            pid,
+                        },
+                        Instant::now() + Duration::from_secs(2),
+                        &CANCELLED,
+                    )?;
+                    Ok(())
+                })();
+                started = admitted.is_ok() && !CANCELLED.load(std::sync::atomic::Ordering::Acquire);
+                started
             },
         );
-        reported?;
+        if !started {
+            if let Some(exit) = interrupted() {
+                return Ok(exit);
+            }
+        }
+        admitted?;
         let status = status?;
         Ok(match status.code() {
             Some(code) => Exit::Code(code),

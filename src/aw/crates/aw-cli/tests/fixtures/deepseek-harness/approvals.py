@@ -57,7 +57,7 @@ def configuration(root: Path, dsh: Path) -> dict:
             },
             "providers": {
                 "p": {
-                    "protocol": "aw-provider/v1alpha1",
+                    "protocol": "aw-provider/v1alpha2",
                     "transport": {
                         "type": "stdio",
                         "location": "agent",

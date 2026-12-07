@@ -160,9 +160,9 @@ process.stdout.write(actual.stdout);`, { mode: 0o700 });
     execution: { guarantee: "native_hook", default_event_budget_ms: 10000 },
     agents: { dsh: { adapter: "deepseek-harness", argv: [dsh, "--profile", "acp"] } },
     providers: {
-      observer: { protocol: "aw-provider/v1alpha1", config: {}, timeout_ms: 2000, max_output_bytes: 65536,
+      observer: { protocol: "aw-provider/v1alpha2", config: {}, timeout_ms: 2000, max_output_bytes: 65536,
         transport: { type: "stdio", location: "agent", argv: ["python3", fileURLToPath(new URL("policy.py", fixture)), state, "start"] } },
-      tokenless: { protocol: "aw-provider/v1alpha1", config: { version: 1 }, timeout_ms: 4000,
+      tokenless: { protocol: "aw-provider/v1alpha2", config: { version: 1 }, timeout_ms: 4000,
         transport: { type: "stdio", location: "agent", argv: [join(bin, "aw-provider-tokenless"), "--cli", backend, "--data-dir", join(state, "tokenless")] },
         max_output_bytes: 1048576 },
     },

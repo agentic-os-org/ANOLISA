@@ -342,7 +342,7 @@ class GateTests(GateFixture):
                            metadata["provider_workspaces"][:1] * 2):
             with self.assertRaises(ValueError):
                 gate.structure({**metadata, "provider_workspaces": workspaces}, self.root)
-        for name in ("aw-host", "aw-adapter", "aw-package", "serde_yaml_ng"):
+        for name in ("aw-host", "aw-config", "aw-adapter", "aw-package", "serde_yaml_ng"):
             candidate = deepcopy(metadata)
             dependency = {"name": name, "kind": "dev", "source": "registry+fixture"}
             if name.startswith("aw-"):
@@ -436,9 +436,9 @@ class GateTests(GateFixture):
             gate.structure(metadata, self.root)
         source.write_text("// fixture\n" * 699, encoding="utf-8")
         legacy = self.root / "crates/aw-contracts/src/validation.rs"
-        legacy.write_text("// fixture\n" * 711, encoding="utf-8")
+        legacy.write_text("// fixture\n" * 699, encoding="utf-8")
         gate.structure(metadata, self.root)
-        legacy.write_text("// fixture\n" * 712, encoding="utf-8")
+        legacy.write_text("// fixture\n" * 700, encoding="utf-8")
         with self.assertRaises(ValueError):
             gate.structure(metadata, self.root)
         legacy.unlink()

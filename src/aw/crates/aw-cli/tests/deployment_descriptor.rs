@@ -53,7 +53,7 @@ fn one_policy_builds_six_offline_descriptors() {
         document["spec"]["agents"][target] = json!({"adapter":adapter, "argv":["/absent/agent"]});
     }
     document["spec"]["providers"]["audit"] = json!({
-        "protocol":"aw-provider/v1alpha1", "config":{},
+        "protocol":"aw-provider/v1alpha2", "config":{},
         "transport":{"type":"stdio","location":"agent","argv":["/absent/provider"]},
         "timeout_ms":1000,"max_output_bytes":4096
     });
@@ -171,7 +171,7 @@ fn descriptor_binds_exact_configuration_and_selects_native_waiting() {
             assert_eq!(value["availability"], availability);
             assert_eq!(
                 value["endpoint"],
-                json!(directory.path().join("state/aw.sock"))
+                json!(directory.path().join("state/io.sock"))
             );
             let bytes = fs::read(directory.path().join("aw.json")).unwrap();
             let capabilities = aw_adapter::deployment::profile(profile, input).unwrap();
@@ -241,7 +241,7 @@ fn hermes_frozen_gateway_admits_strict_tools_offline() {
     fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let mut document = configuration(directory.path(), "hermes");
     document["spec"]["providers"]["policy"] = json!({
-        "protocol":"aw-provider/v1alpha1","config":{},
+        "protocol":"aw-provider/v1alpha2","config":{},
         "transport":{"type":"stdio","location":"agent","argv":["/absent/provider"]},
         "timeout_ms":1000,"max_output_bytes":4096
     });
@@ -279,7 +279,7 @@ fn qoder_public_descriptor_admits_replacement_with_report_in_both_availability_m
     fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let mut document = configuration(directory.path(), "qoder-sdk");
     document["spec"]["providers"]["policy"] = json!({
-        "protocol":"aw-provider/v1alpha1","config":{},
+        "protocol":"aw-provider/v1alpha2","config":{},
         "transport":{"type":"stdio","location":"agent","argv":["/absent/provider"]},
         "timeout_ms":1000,"max_output_bytes":4096
     });
@@ -413,7 +413,7 @@ fn show_selects_only_one_matching_target_without_disclosing_configuration() {
     assert_eq!(
         serde_json::from_slice::<Value>(&output.stdout).unwrap(),
         json!({
-            "target": "second", "daemon": {"state_dir": directory.path().join("state"), "endpoint": "auto"},
+            "target": "second", "endpoint": directory.path().join("state/io.sock"),
             "input_enabled": false, "target_requires_service": false
         })
     );
@@ -432,6 +432,52 @@ fn show_selects_only_one_matching_target_without_disclosing_configuration() {
         .success());
     fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
     assert!(!show(&["--sdk-target", "qoder-sdk"]).status.success());
+}
+
+#[test]
+fn sdk_target_and_descriptor_resolve_the_same_semantic_socket() {
+    let directory = tempfile::tempdir().unwrap();
+    fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let state = directory.path().join("state");
+    let mut document = configuration(directory.path(), "qoder-sdk");
+    for (state_dir, configured_endpoint) in [
+        (json!(state), json!("auto")),
+        (json!(state), json!(state.join("aw.sock"))),
+        (json!("auto"), json!(state.join("aw.sock"))),
+        (json!("auto"), json!("auto")),
+    ] {
+        document["spec"]["daemon"]["state_dir"] = state_dir;
+        document["spec"]["daemon"]["endpoint"] = configured_endpoint;
+        let descriptor = invoke(directory.path(), &document, "qoder-public-hooks");
+        let show = Command::new(env!("CARGO_BIN_EXE_aw"))
+            .args(["config", "show", "--config"])
+            .arg(directory.path().join("aw.json"))
+            .args(["--sdk-target", "qoder-sdk/business"])
+            .output()
+            .unwrap();
+        assert!(
+            show.status.success(),
+            "{}",
+            String::from_utf8_lossy(&show.stderr)
+        );
+        let shown: Value = serde_json::from_slice(&show.stdout).unwrap();
+        if document["spec"]["daemon"]["endpoint"] == "auto"
+            && document["spec"]["daemon"]["state_dir"] == "auto"
+        {
+            assert!(shown["endpoint"].is_null());
+            assert!(!descriptor.status.success());
+        } else {
+            assert!(
+                descriptor.status.success(),
+                "{}",
+                String::from_utf8_lossy(&descriptor.stderr)
+            );
+            let descriptor: Value = serde_json::from_slice(&descriptor.stdout).unwrap();
+            assert_eq!(shown["endpoint"], json!(state.join("io.sock")));
+            assert_eq!(shown["endpoint"], descriptor["endpoint"]);
+        }
+    }
+    assert!(!state.exists());
 }
 
 #[test]

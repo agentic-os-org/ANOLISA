@@ -67,11 +67,8 @@ def load_configuration(
         hints = claude_transport_hints(projection, profile)
     except ValueError:
         raise AwError("sdk_configuration_invalid") from None
-    daemon = projection["daemon"]
-    endpoint = daemon["endpoint"]
-    if endpoint == "auto":
-        endpoint = str(Path(daemon["state_dir"]) / "aw.sock")
-    if not Path(endpoint).is_absolute():
+    endpoint = projection.get("endpoint")
+    if not isinstance(endpoint, str) or not Path(endpoint).is_absolute():
         raise AwError("sdk_explicit_service_path_required")
     return {
         **hints,

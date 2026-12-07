@@ -72,7 +72,7 @@ QWENPAW_WORKING_DIR=/absolute/qwenpaw-home target/debug/aw run \
 
 [QwenPaw 中性示例](https://github.com/agentic-os-org/ANOLISA/blob/main/src/aw/crates/aw-service/examples/aw.qwenpaw.yaml)
 在工具前后执行命令，不安装安全策略。受支持的适配器可复用同一份
-`aw-provider/v1alpha1` 策略配置；原生 Hook 的输出格式与事件覆盖仍按框架分别说明。
+`aw-provider/v1alpha2` 策略配置；原生 Hook 的输出格式与事件覆盖仍按框架分别说明。
 
 零 Provider、零事件步骤的普通配置也会安装 resident 准入与清理 middleware。
 

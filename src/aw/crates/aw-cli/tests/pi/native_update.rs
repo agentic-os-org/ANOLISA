@@ -188,7 +188,7 @@ fn native_updates(sdk: &str, core: &str, admit_strict: bool, has_seam: bool) {
     fs::write(fixture.root.join("strict.json"), strict.to_string()).unwrap();
     let mut deny = document.clone();
     deny["spec"]["providers"]["submit"] = json!({
-        "protocol":"aw-provider/v1alpha1",
+        "protocol":"aw-provider/v1alpha2",
         "transport":{"type":"stdio","location":"agent","argv":[fixture.python,
           assets.join("submission-policy.py"),fixture.root]},
         "timeout_ms":500,"max_output_bytes":4096,"config":{}});

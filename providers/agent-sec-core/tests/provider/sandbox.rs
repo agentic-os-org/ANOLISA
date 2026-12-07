@@ -61,6 +61,23 @@ fn sandbox_prepares_original_shell_text_and_only_replaces_command() {
 }
 
 #[test]
+fn sandbox_examples_pass_complete_configuration_admission() {
+    for template in [
+        include_str!("../../examples/aw.hermes-bash-sandbox.yaml"),
+        include_str!("../../examples/aw.pi-bash-sandbox.yaml"),
+    ] {
+        let document = aw_config::Validator::new()
+            .unwrap()
+            .parse(template.as_bytes())
+            .unwrap();
+        assert_eq!(
+            document.as_value()["spec"]["providers"]["security"]["protocol"],
+            aw_provider::VERSION
+        );
+    }
+}
+
+#[test]
 fn sandbox_does_not_publish_a_handoff_after_prepare_failure() {
     let mut request = invocation();
     request["operation"] = json!("sandbox_bash");

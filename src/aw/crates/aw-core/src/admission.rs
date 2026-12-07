@@ -132,7 +132,7 @@ pub enum StepExecution {
         /// Optional configured explanation for a match.
         reason_code: Option<String>,
     },
-    /// Validate requests and candidate effects with aw-provider/v1alpha1.
+    /// Validate requests and candidate effects with aw-provider/v1alpha2.
     Provider {
         /// Operation declared by the Provider.
         operation: String,

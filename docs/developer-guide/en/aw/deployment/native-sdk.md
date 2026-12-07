@@ -418,8 +418,9 @@ agents:
     argv: [/usr/bin/env, python3, /absolute/path/to/agent.py]
 ```
 
-Start the AW service with the complete `aw.yaml` and export its private socket
-as `AW_SOCKET`:
+Start the AW service with the complete `aw.yaml`. Set `AW_SOCKET` in the
+application environment to the printed semantic endpoint, `io.sock`. Use
+`aw.sock` for CLI management. Deployment Descriptors select `io.sock` automatically.
 
 ```bash
 aw service serve --config /absolute/aw.yaml
@@ -639,7 +640,7 @@ and [Python Source example](../../../../../src/aw/sdk/python/examples/language_s
 For low-level direct callbacks, use the
 [TypeScript example](../../../../../src/aw/sdk/typescript/examples/application.mjs)
 or [Python example](../../../../../src/aw/sdk/python/examples/application.py), set
-`AW_SOCKET` to its private socket, and install the matching core language package.
+`AW_SOCKET` to its semantic socket, and install the matching core language package.
 The examples perform one tool call, adopt a before-hook block, emit the resulting
 observation and release their task. The configured policy determines the decision.
 
@@ -758,11 +759,11 @@ From a terminal under the same application user, select the exact
 `application_id` returned by the first command:
 
 ```bash
-AW_SOCKET=/absolute/private/aw.sock
-aw instance list --socket "$AW_SOCKET"
+AW_MANAGEMENT_SOCKET=/absolute/private/aw.sock
+aw instance list --socket "$AW_MANAGEMENT_SOCKET"
 AW_SDK_INSTANCE=application_id_from_list
-aw connect --socket "$AW_SOCKET" --sdk-instance "$AW_SDK_INSTANCE"
-aw disconnect --socket "$AW_SOCKET" --sdk-instance "$AW_SDK_INSTANCE"
+aw connect --socket "$AW_MANAGEMENT_SOCKET" --sdk-instance "$AW_SDK_INSTANCE"
+aw disconnect --socket "$AW_MANAGEMENT_SOCKET" --sdk-instance "$AW_SDK_INSTANCE"
 ```
 
 The result reaches `completed` only after the application confirms Ready or

@@ -128,7 +128,7 @@ AW 提供 6 个独立 SDK 包（2 个核心包 + 4 个可选框架适配包）�
 
 ## Provider 协议
 
-外部策略、安全检查、输出压缩或状态观测／快照工具可通过 `aw-provider/v1alpha1` stdio JSON 协议接入 AW，无需链接 Rust 库或检出 ANOLISA 仓库：
+外部策略、安全检查、输出压缩或状态观测／快照工具可通过 `aw-provider/v1alpha2` stdio JSON 协议接入 AW，无需链接 Rust 库或检出 ANOLISA 仓库：
 
 - 通过 stdin/stdout 实现三个一次性 JSON 方法：`describe`、`validate_config` 与 `invoke`。
 - 在 `aw.yaml` 中用 `providers.<id>.transport.argv` 直接指向已安装的可执行文件，或按可选本地扩展包格式安装。

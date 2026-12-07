@@ -46,7 +46,7 @@ def provider(state, mode, protocol="boolean"):
              "argv": [shutil.which("python3"), str(fixture / "policy.py"), str(state), mode]},
              "timeout_ms": 2000, "max_output_bytes": 4096 if protocol == "structured" else 1024}
     if protocol != "boolean":
-        value.update(protocol="aw-provider/v1alpha1" if protocol == "structured" else "native-hook/v1alpha1", config={})
+        value.update(protocol="aw-provider/v1alpha2" if protocol == "structured" else "native-hook/v1alpha1", config={})
     return value
 
 

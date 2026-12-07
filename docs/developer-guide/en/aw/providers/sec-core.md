@@ -75,8 +75,15 @@ session.start:
     - {id: bind, provider: security, operation: bind_session, effects: [observe], on_error: report}
 ```
 
-The registry has version `aw-sec-session-registry/v1alpha1`, a `next_slot`
-counter starting at 1 and a `sessions` object keyed by canonical session ID.
+The registry has version `aw-sec-session-registry/v1alpha2`, a `next_slot`
+counter starting at 1 and a `sessions` object keyed by the admitted root instance
+from `identity.instance.instance_id` and native session ID. The key joins these
+IDs with a NUL separator, encoded as `\u0000` in JSON. Callback scopes do not
+create additional session rows. An existing bare session key remains attached to
+its original recorded instance. The Provider reads `v1alpha1` history and writes
+`v1alpha2` after the next change; older binaries reject that new snapshot during
+rollback. Drain active sessions before upgrading or rolling back and retain the
+allocation history.
 An entry contains `slot`, Host-bound `cwd`, `adapter`, `binding_id`,
 `instance_id` and `active`. Starts return `session_bound`. Repeating the
 same active binding returns the same slot. Conflicting metadata or re-opening a
@@ -92,7 +99,7 @@ for the other start steps when reconciling a lost binding reply. Exhausting u32 
 
 Writers serialize on the adjacent `.lock` file and publish a synced replacement
 by rename. Registry and lock must be regular owner-only files (mode `0600`).
-Keep the registry and all session IDs unique within the consumer's deployment.
+Use a private registry for the consumer's deployment.
 Retain the allocation history until all producers, inherited tasks and kernel
 policies using this registry have drained, including across restarts.
 
@@ -100,7 +107,10 @@ Local binding works with `--transport daemon --socket /run/agent-sec-core/daemon
 even before daemon startup. Setting `notify_daemon: true` requires a backend
 implementing the V2 method `session.bind`. Its parameters contain `version`
 (the registry version), `session_id` and the full `binding` with desired
-`active` state. The daemon must acknowledge durable application with a V2
+`active` state. The backend session ID is the stable
+`identity.session.binding_generation`, shared by lifecycle and tool callbacks
+across task scopes. The
+daemon must acknowledge durable application with a V2
 success envelope and accept identical retries. A new slot stays reserved with
 `pending: true, active: false` until acknowledgement. Retirement makes the
 entry inactive before notification. RPC failures follow AW's reporting policy.
@@ -108,8 +118,7 @@ The Provider checks the remaining budget after the RPC and immediately before
 renaming each synced snapshot. Expiry before activation leaves a new session
 absent or pending. If the caller loses the reply after rename, replay the same
 event with the original ownership fields and epoch to reconcile the slot.
-A new application registration must use a fresh session ID if the original
-ownership cannot be re-established. The SDK requires an active slot for entry.
+A new application registration receives an independent binding for the same native session ID. The SDK requires an active slot for entry.
 
 The native layout and fork/inheritance responsibilities are defined in the
 [ABI header](../../../../../providers/agent-sec-core/include/tid_session_abi.h).
@@ -122,8 +131,9 @@ Use an acknowledged SDK Task with `availability: required`. On that Task, emit
 through `session.end`. Invoke the carrier inside the tool body after adopting
 `tool.before`, using the approved absolute file path. Keep the usual
 `tool.after` handling. The carrier checks local Task validity and the active
-registry row against the workspace, adapter, target, instance and epoch before
-calling the function. A missing or conflicting binding stops entry.
+registry row against the workspace, adapter, target, root registration instance
+and epoch before calling the function. The callback Task's scope ID remains
+separate from that root identity. A missing or conflicting binding stops entry.
 
 Use trusted application code in the host PID namespace. Set `pin` to the absolute
 path of the writable ABI map and `registry_path` or `registryPath` to the configured

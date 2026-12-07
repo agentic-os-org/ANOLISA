@@ -317,7 +317,7 @@ fn sdk_denial_and_provider_failure_remain_distinct_from_native_fallback() {
         let provider = f.directory.path().join("policy.py");
         fs::write(&provider, r#"import json, sys
 request = json.load(sys.stdin)
-reply = {"api_version": "aw-provider/v1alpha1", "request_id": request["request_id"], "status": "ok"}
+reply = {"api_version": "aw-provider/v1alpha2", "request_id": request["request_id"], "status": "ok"}
 if request["method"] == "describe":
     reply["operations"] = [{"name":"observe", "events":["tool.before"], "effects":["block"]}]
 elif request["method"] == "invoke":

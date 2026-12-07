@@ -17,6 +17,15 @@ fn direct_sdk_consumer_registers_executes_and_exports_native_facts() {
 }
 
 #[test]
+fn trusted_identity_isolated_over_semantic_endpoint() {
+    let fixture = support::Fixture::new();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../sdk/tests/trusted_identity.py");
+    let mut command = Command::new("python3");
+    command.arg("-B").arg(script).arg(env!("CARGO_BIN_EXE_aw"));
+    assert_eq!(fixture.successful(command)["status"], "passed");
+}
+
+#[test]
 fn typescript_sdk_contracts_and_out_of_tree_package() {
     check_sdk_package("typescript_package.py", Duration::from_secs(90));
 }

@@ -238,6 +238,30 @@ impl Runtime {
         instance_id: &str,
         outcome: RunOutcome,
     ) -> Result<Value> {
+        self.record_run(instance_id, outcome, None)
+    }
+
+    pub(super) fn start_managed(
+        &self,
+        instance_id: &str,
+        pid: u32,
+        launcher: &super::process::Process,
+    ) -> Result<Value> {
+        if launcher.pid() == pid {
+            return Err(rejected("managed_child_required"));
+        }
+        let child = super::process::Process::read(pid)?.watch()?;
+        launcher.caller(&child)?;
+        child.check()?;
+        self.record_run(instance_id, RunOutcome::Started { pid }, Some(child))
+    }
+
+    fn record_run(
+        &self,
+        instance_id: &str,
+        outcome: RunOutcome,
+        managed_process: Option<super::process::Process>,
+    ) -> Result<Value> {
         let observing = {
             let mut instances = self
                 .instances
@@ -301,6 +325,9 @@ impl Runtime {
                 .fact(&key, &instance.host, instance_id, name, details, None)?
                 .ok_or_else(|| rejected("public_event_invalid"))?;
             self.standalone_fact(event)?;
+            if managed_process.is_some() {
+                instance.managed_process = managed_process;
+            }
             instance.run = Some(outcome.clone());
             instance.observation.is_some()
         };

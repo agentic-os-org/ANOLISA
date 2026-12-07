@@ -41,7 +41,7 @@ async function service(directory, { protocol = "aw-sdk/v1" } = {}) {
         return {};
     }
   };
-  const endpoint = join(directory, "aw.sock");
+  const endpoint = join(directory, "io.sock");
   const listener = net.createServer(socket => {
     let data = Buffer.alloc(0);
     socket.on("error", () => {});
@@ -69,8 +69,7 @@ async function service(directory, { protocol = "aw-sdk/v1" } = {}) {
 
 async function bridge(directory, endpoint) {
   const executable = join(directory, "aw");
-  const document = { target: "app", input_enabled: false, target_requires_service: true,
-    daemon: { endpoint, state_dir: "auto" } };
+  const document = { target: "app", endpoint, input_enabled: false, target_requires_service: true };
   await writeFile(executable, `#!/bin/sh\ncat <<'EOF'\n${JSON.stringify(document)}\nEOF\n`, { mode: 0o700 });
   const created = await createDeepSeekBridge({ configFile: join(directory, "aw.json"), executable, attachTimeoutMs: 100 });
   const handlers = new Map();
@@ -131,7 +130,7 @@ test("a missing Service lets both native Bridge requests reply", async t => {
 test("an incompatible Service before any policy lets both native Bridge requests reply", async t => {
   const { fixture, output } = await faultRuns(t, async directory => {
     const fake = await service(directory, { protocol: "aw-sdk/v0" });
-    return Object.assign(fake, { endpoint: join(directory, "aw.sock"), async ready() {
+    return Object.assign(fake, { endpoint: join(directory, "io.sock"), async ready() {
       fake.attach("first-intent");
       await until(() => fake.acks.length === 1);
     } });
@@ -145,7 +144,7 @@ test("a learned Task keeps its contract when the Service turns incompatible", as
   let learned = 0;
   const { fixture, output } = await faultRuns(t, async directory => {
     const fake = await service(directory);
-    return Object.assign(fake, { endpoint: join(directory, "aw.sock"), async ready(host) {
+    return Object.assign(fake, { endpoint: join(directory, "io.sock"), async ready(host) {
       fake.attach("attach");
       await until(() => fake.acks.length === 1);
       assert.equal(await host.runTask("learned", async () => {

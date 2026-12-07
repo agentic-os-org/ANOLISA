@@ -117,7 +117,7 @@ pub(super) fn validate(document: &Value) -> Result<(), Error> {
                 "step shape must match the referenced Provider protocol",
             )?;
             require(
-                protocol != "aw-provider/v1alpha1" || step.get("operation").is_some(),
+                protocol != crate::PROVIDER_PROTOCOL || step.get("operation").is_some(),
                 &format!("{path}/operation"),
                 "structured Providers require an explicit operation",
             )?;
@@ -217,7 +217,7 @@ fn validate_step_mode(
     let shadow = step["mode"] == "shadow";
     let decision = step["decision"] == true;
     require(
-        !(shadow || decision) || protocol == "aw-provider/v1alpha1",
+        !(shadow || decision) || protocol == crate::PROVIDER_PROTOCOL,
         path,
         "shadow and decisions require a structured Provider",
     )?;
@@ -255,7 +255,7 @@ fn validate_step_mode(
                 step["provider"] != provider
                     && providers
                         .get(provider)
-                        .is_some_and(|value| value["protocol"] == "aw-provider/v1alpha1"),
+                        .is_some_and(|value| value["protocol"] == crate::PROVIDER_PROTOCOL),
                 &format!("{path}/obligations/{kind}/provider"),
                 "an obligation must route to a different configured structured Provider",
             )?;

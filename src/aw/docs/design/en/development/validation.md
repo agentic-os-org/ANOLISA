@@ -13,7 +13,6 @@ and its behavior tests alongside the architecture documentation.
 
 Rust, Python and JavaScript (`.js`, `.mjs`, `.cjs`) files share a 699-line ceiling,
 including tests and embedded fixtures; the gate reports files at 600 lines.
-The existing 711-line `crates/aw-contracts/src/validation.rs` allowance is fixed, not a precedent.
 Split by responsibility before crossing the ceiling. Keep related helpers in
 named sibling modules, preserve test entrypoints and assertions, and avoid
 compressing code or adding size exemptions. Never add `mod.rs` except the

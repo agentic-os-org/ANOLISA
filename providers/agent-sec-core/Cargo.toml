@@ -21,6 +21,7 @@ libc = { workspace = true }
 [dev-dependencies]
 serde_yaml_ng = { workspace = true }
 aw-host = { workspace = true }
+aw-config = { workspace = true }
 aw-adapter = { workspace = true }
 aw-package = { workspace = true }
 jsonschema = { workspace = true }
@@ -30,6 +31,7 @@ resolver = "2"
 
 [workspace.dependencies]
 aw-host = { path = "../../src/aw/crates/aw-host" }
+aw-config = { path = "../../src/aw/crates/aw-config" }
 aw-adapter = { path = "../../src/aw/crates/aw-adapter" }
 aw-package = { path = "../../src/aw/crates/aw-package" }
 aw-exec = { path = "../../src/aw/crates/aw-exec" }

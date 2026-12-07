@@ -82,7 +82,7 @@ pub(super) fn invoke_bound(binding: HookBinding, bytes: Vec<u8>) -> Result<Exit>
     };
     let client = Client::from_identity(&binding.socket, binding.binding.identity.clone());
     if matches!(phase, LifecyclePhase::Ready) {
-        super::native::ready(&binding, &client, pid, deadline)?;
+        super::native::ready(&binding, pid, deadline)?;
     }
     if binding.adapter == "qoder" && native["hook_event_name"] == "PostToolUseFailure" {
         let id = binding.binding.instance_id.clone();

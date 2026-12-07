@@ -177,10 +177,10 @@ fn external_absence_has_no_filesystem_or_process_side_effects() {
 }
 
 #[test]
-fn discovery_status_is_reused_for_readiness() {
+fn discovery_status_is_reused_for_readiness_and_semantic_capability() {
     use std::{os::unix::net::UnixListener, thread};
 
-    for healthy in [true, false] {
+    for (healthy, semantic) in [(true, true), (false, true), (true, false)] {
         let fixture = Fixture::new();
         let mut value = config();
         value["spec"]["daemon"]["state_dir"] = json!(fixture.0.join("state"));
@@ -209,7 +209,8 @@ fn discovery_status_is_reused_for_readiness() {
                 crate::ipc::write(&mut stream, &json!({
                     "api_version":crate::VERSION,
                     "identity":{"generation":"fixture", "config_revision":paths.config_revision},
-                    "result":{"pid":std::process::id(), "audit_healthy":healthy},
+                    "result":{"pid":std::process::id(), "audit_healthy":healthy,
+                        "semantic_endpoint":semantic.then_some("io.sock")},
                     "error":null, "audit_key":null,
                 }), deadline).unwrap();
                 // Closing the sole listener makes an accidental second discovery fail.
@@ -217,11 +218,16 @@ fn discovery_status_is_reused_for_readiness() {
             });
             let result = ensure_service(&document, Path::new("/must-not-be-executed"), deadline);
             server.join().unwrap();
-            if healthy {
+            if healthy && semantic {
                 assert_eq!(result.unwrap().pid, std::process::id());
             } else {
+                let expected = if semantic {
+                    "service_audit_unavailable"
+                } else {
+                    "service_semantic_endpoint_unavailable"
+                };
                 assert!(
-                    matches!(result, Err(crate::Error::Rejected(ref code)) if code == "service_audit_unavailable")
+                    matches!(result, Err(crate::Error::Rejected(ref code)) if code == expected)
                 );
             }
         });

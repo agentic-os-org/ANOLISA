@@ -1,5 +1,5 @@
 //! Registry and lifecycle contracts through the public Provider protocol.
-use aw_provider::{Protocol, VERSION};
+use aw_provider::{IdentityContext, Protocol, Provenance, VERSION};
 use serde_json::{json, Value};
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
@@ -10,13 +10,23 @@ mod session_dir;
 use session_dir::SessionDir;
 
 fn run(request: Value) -> Value {
-    let input = if request["method"] == "invoke" {
-        Protocol::new()
-            .unwrap()
-            .bind_invocation(request)
-            .unwrap()
-            .as_value()
-            .clone()
+    let input = if request["method"] == "invoke" && request.get("input_digest").is_none() {
+        let protocol = Protocol::new().unwrap();
+        let bound = if request.get("identity").is_some() {
+            protocol.bind_invocation(request)
+        } else {
+            let context = IdentityContext {
+                instance_id: request["event"]["agent"]["instance_id"]
+                    .as_str()
+                    .unwrap()
+                    .into(),
+                startup_generation: Some("generation".into()),
+                provenance: Provenance::PeerVerified,
+                task_id: None,
+            };
+            protocol.bind_runtime_invocation(request, &context)
+        };
+        bound.unwrap().as_value().clone()
     } else {
         request
     };
@@ -64,6 +74,27 @@ fn offline_discovery_and_config() {
 }
 
 #[test]
+fn local_binding_does_not_require_a_daemon_backend_identity() {
+    let dir = SessionDir::new();
+    let path = dir.path().join("registry");
+    let local = Protocol::new()
+        .unwrap()
+        .bind_invocation(request(&path, "session.start", "local"))
+        .unwrap()
+        .as_value()
+        .clone();
+    assert!(local["identity"]["session"]["binding_generation"].is_null());
+    assert_eq!(run(local)["status"], "ok");
+    let end = Protocol::new()
+        .unwrap()
+        .bind_invocation(request(&path, "session.end", "local"))
+        .unwrap()
+        .as_value()
+        .clone();
+    assert_eq!(run(end)["status"], "ok");
+}
+
+#[test]
 fn concurrent_retries_retirement_and_exhaustion() {
     let dir = SessionDir::new();
     let path = dir.path().join("sessions.json");
@@ -107,8 +138,8 @@ fn concurrent_retries_retirement_and_exhaustion() {
     );
     assert_eq!(run(request(&path, "session.start", "five"))["status"], "ok");
     let mut retired = contents(&path);
-    assert_eq!(retired["sessions"]["one"]["active"], false);
-    assert_eq!(retired["sessions"]["five"]["slot"], 5);
+    assert_eq!(retired["sessions"]["app-1\0one"]["active"], false);
+    assert_eq!(retired["sessions"]["app-1\0five"]["slot"], 5);
     retired["next_slot"] = json!(u32::MAX);
     fs::write(&path, retired.to_string()).unwrap();
     assert_eq!(run(request(&path, "session.start", "last"))["status"], "ok");
@@ -150,7 +181,12 @@ fn retirement_requires_the_original_owner_even_before_activation() {
             };
             // An attempted RPC to the missing socket would yield a transport error.
             conflicting["config"]["session"]["notify_daemon"] = json!(true);
-            assert_eq!(run(conflicting)["error_code"], "session_binding_conflict");
+            let expected = if pointer == "/event/agent/instance_id" {
+                "session_unknown"
+            } else {
+                "session_binding_conflict"
+            };
+            assert_eq!(run(conflicting)["error_code"], expected);
             assert_eq!(contents(&path), before);
         }
         end["config"]["session"]["notify_daemon"] = json!(false);
@@ -160,9 +196,39 @@ fn retirement_requires_the_original_owner_even_before_activation() {
                 "session_ended"
             );
         }
-        assert_eq!(contents(&path)["sessions"]["one"]["active"], false);
+        assert_eq!(contents(&path)["sessions"]["app-1\0one"]["active"], false);
         assert_eq!(contents(&path)["next_slot"], 2);
     }
+}
+
+#[test]
+fn separate_instances_can_bind_and_retire_the_same_native_session() {
+    let dir = SessionDir::new();
+    let path = dir.path().join("registry");
+    let first = request(&path, "session.start", "one");
+    assert_eq!(run(first.clone())["status"], "ok");
+    let mut previous = contents(&path);
+    let row = previous["sessions"]
+        .as_object_mut()
+        .unwrap()
+        .remove("app-1\0one")
+        .unwrap();
+    // An existing unscoped row still belongs to its recorded instance.
+    previous["sessions"]["one"] = row;
+    fs::write(&path, previous.to_string()).unwrap();
+    let mut second = first.clone();
+    second["event"]["agent"]["instance_id"] = json!("app-2");
+    assert_eq!(run(second)["status"], "ok");
+    let mut end = first;
+    end["event"]["name"] = json!("session.end");
+    assert_eq!(run(end)["status"], "ok");
+    let rows = contents(&path);
+    assert_eq!(rows["sessions"]["one"]["active"], false);
+    assert_eq!(rows["sessions"]["app-2\0one"]["active"], true);
+    assert_ne!(
+        rows["sessions"]["one"]["slot"],
+        rows["sessions"]["app-2\0one"]["slot"]
+    );
 }
 
 #[test]
@@ -173,7 +239,7 @@ fn callback_deliveries_share_only_the_same_binding_epoch() {
     req["event"]["native"] = json!({"session_binding_epoch":"binding", "session_epoch":"first"});
     assert_eq!(run(req.clone())["status"], "ok");
     let saved = contents(&path);
-    assert_eq!(saved["sessions"]["one"]["session_epoch"], "binding");
+    assert_eq!(saved["sessions"]["app-1\0one"]["session_epoch"], "binding");
     req["event"]["native"]["session_epoch"] = json!("second");
     assert_eq!(run(req.clone())["status"], "ok");
     assert_eq!(contents(&path), saved);
@@ -184,6 +250,64 @@ fn callback_deliveries_share_only_the_same_binding_epoch() {
     req["event"]["native"]["session_binding_epoch"] = json!("binding");
     assert_eq!(run(req)["status"], "ok");
 }
+#[test]
+fn root_instance_owns_one_session_across_callback_scopes() {
+    let dir = SessionDir::new();
+    let path = dir.path().join("registry");
+    let start = request(&path, "session.start", "one");
+    let identity = Protocol::new()
+        .unwrap()
+        .bind_runtime_invocation(
+            start.clone(),
+            &IdentityContext {
+                instance_id: "app-1".into(),
+                startup_generation: Some("generation".into()),
+                provenance: Provenance::PeerVerified,
+                task_id: None,
+            },
+        )
+        .unwrap()
+        .as_value()["identity"]
+        .clone();
+    assert_eq!(run(start)["status"], "ok");
+    let scoped = |event: &str, scope: &str| {
+        let mut request = request(&path, event, "one");
+        request["event"]["agent"]["instance_id"] = json!(scope);
+        request["identity"] = identity.clone();
+        request["identity"]["invocation"]["task_id"] = json!(scope);
+        request
+    };
+    assert_eq!(run(scoped("session.start", "scope-1"))["status"], "ok");
+    assert_eq!(run(scoped("session.end", "scope-2"))["status"], "ok");
+    let saved = contents(&path);
+    assert_eq!(saved["next_slot"], 2);
+    assert_eq!(saved["sessions"].as_object().unwrap().len(), 1);
+    assert_eq!(saved["sessions"]["app-1\0one"]["instance_id"], "app-1");
+    assert_eq!(saved["sessions"]["app-1\0one"]["active"], false);
+}
+
+#[test]
+fn legacy_registry_is_read_once_and_saved_with_the_rollout_fence() {
+    let dir = SessionDir::new();
+    let path = dir.path().join("registry");
+    assert_eq!(run(request(&path, "session.start", "one"))["status"], "ok");
+    let mut legacy = contents(&path);
+    legacy["version"] = json!("aw-sec-session-registry/v1alpha1");
+    let row = legacy["sessions"]
+        .as_object_mut()
+        .unwrap()
+        .remove("app-1\0one")
+        .unwrap();
+    legacy["sessions"]["one"] = row;
+    fs::write(&path, legacy.to_string()).unwrap();
+    assert_eq!(run(request(&path, "session.start", "one"))["status"], "ok");
+    assert_eq!(run(request(&path, "session.start", "two"))["status"], "ok");
+    let saved = contents(&path);
+    assert_eq!(saved["version"], "aw-sec-session-registry/v1alpha2");
+    assert_eq!(saved["sessions"]["one"]["slot"], 1);
+    assert_eq!(saved["sessions"]["app-1\0two"]["slot"], 2);
+}
+
 #[test]
 fn private_registry_and_lock_are_checked_before_use() {
     for lock in [false, true] {
@@ -238,7 +362,7 @@ fn failed_notification_reserves_an_unresolvable_slot() {
         assert_eq!(run(req.clone())["error_code"], "daemon_transport_error");
         let saved = contents(&path);
         assert_eq!(saved["next_slot"], 2);
-        assert_eq!(saved["sessions"]["pending"]["active"], false);
+        assert_eq!(saved["sessions"]["app-1\0pending"]["active"], false);
     }
 }
 
@@ -258,7 +382,7 @@ fn aw_cli_session_round_trip() {
         "execution":{"guarantee":"native_hook","default_event_budget_ms":5000},
         "audit":{"enabled":true,"payload":"metadata_only"},
         "agents":{"app":{"adapter":"sdk","argv":["/bin/true"]}},
-        "providers":{"security":{"protocol":"aw-provider/v1alpha1","timeout_ms":2000,"max_output_bytes":4096,
+        "providers":{"security":{"protocol":"aw-provider/v1alpha2","timeout_ms":2000,"max_output_bytes":4096,
             "transport":{"type":"stdio","location":"agent","argv":[env!("CARGO_BIN_EXE_aw-provider-sec-core"),"--transport","daemon","--socket","/unused.sock"]},
             "config":{"mode":"observe","version":1,"session":{"registry_path":registry}}}},
         "events":{"session.start":hooks,"session.end":hooks}
@@ -272,12 +396,15 @@ fn aw_cli_session_round_trip() {
         .unwrap();
     assert!(status.success());
     let saved = contents(&registry);
-    assert_eq!(saved["sessions"]["native"]["slot"], 1);
-    assert_eq!(saved["sessions"]["native"]["active"], false);
+    let sessions = saved["sessions"].as_object().unwrap();
+    let (key, binding) = sessions.iter().next().unwrap();
     assert_eq!(
-        saved["sessions"]["native"]["cwd"],
-        dir.path().to_str().unwrap()
+        key,
+        &format!("{}\0native", binding["instance_id"].as_str().unwrap())
     );
+    assert_eq!(binding["slot"], 1);
+    assert_eq!(binding["active"], false);
+    assert_eq!(binding["cwd"], dir.path().to_str().unwrap());
 }
 
 #[cfg(feature = "testing")]
@@ -295,7 +422,22 @@ fn notifications_publish_only_after_acknowledgement() {
     for (event, active) in [("session.start", true), ("session.end", false)] {
         let mut req = request(&registry, event, "one");
         req["config"]["session"]["notify_daemon"] = json!(true);
-        let bound = Protocol::new().unwrap().bind_invocation(req).unwrap();
+        let bound = Protocol::new()
+            .unwrap()
+            .bind_runtime_invocation(
+                req,
+                &IdentityContext {
+                    instance_id: "app-1".into(),
+                    startup_generation: Some("generation".into()),
+                    provenance: Provenance::PeerVerified,
+                    task_id: None,
+                },
+            )
+            .unwrap();
+        let backend_session = bound.as_value()["identity"]["session"]["binding_generation"]
+            .as_str()
+            .unwrap()
+            .to_owned();
         let mut child = Command::new(env!("CARGO_BIN_EXE_aw-provider-sec-core"))
             .args(["--transport", "daemon", "--socket"])
             .arg(&socket)
@@ -328,10 +470,13 @@ fn notifications_publish_only_after_acknowledgement() {
         BufReader::new(&peer).read_line(&mut line).unwrap();
         let wire: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(wire["method"], "session.bind");
-        assert_eq!(wire["params"]["session_id"], "one");
+        assert_eq!(wire["params"]["session_id"], backend_session);
         assert_eq!(wire["params"]["binding"]["active"], active);
         assert_eq!(wire["params"]["binding"]["slot"], 1);
-        assert_eq!(contents(&registry)["sessions"]["one"]["active"], false);
+        assert_eq!(
+            contents(&registry)["sessions"]["app-1\0one"]["active"],
+            false
+        );
         writeln!(peer, r#"{{"requestId":"ack","result":{{}}}}"#).unwrap();
         drop(peer);
         let output = child.wait_with_output().unwrap();
@@ -340,6 +485,9 @@ fn notifications_publish_only_after_acknowledgement() {
             serde_json::from_slice::<Value>(&output.stdout).unwrap()["status"],
             "ok"
         );
-        assert_eq!(contents(&registry)["sessions"]["one"]["active"], active);
+        assert_eq!(
+            contents(&registry)["sessions"]["app-1\0one"]["active"],
+            active
+        );
     }
 }

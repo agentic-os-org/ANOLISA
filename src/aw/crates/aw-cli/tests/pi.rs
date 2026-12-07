@@ -292,15 +292,17 @@ else: print('{{}}')
         fs::write(fixture.root.join("app.mjs"), format!(r#"{application}
 import {{ readFileSync }} from 'node:fs';
 import {{ spawnSync }} from 'node:child_process';
+import {{ dirname }} from 'node:path';
 export async function run(session) {{
     const config = JSON.parse(readFileSync(process.env.AW_NATIVE_CONFIG, 'utf8'));
     const binding = JSON.parse(readFileSync(config.binding, 'utf8'));
+    const managementSocket = join(dirname(binding.socket), 'aw.sock');
     for (let i = 0; i < 41; i++) {{
         const context = {{ toolCall:{{id:'reused-model-id',name:'test'}},args:{{deny:i<40}},
             result:{{content:[{{type:'text',text:'okay'}}],details:{{}}}},isError:false }};
         const directive = await session.agent.beforeToolCall(context);
         if ((directive?.block === true) !== (i < 40)) throw Error('wrong denial');
-        const status = spawnSync(config.executable, ['service','status','--socket',binding.socket], {{encoding:'utf8',timeout:2000}});
+        const status = spawnSync(config.executable, ['service','status','--socket',managementSocket], {{encoding:'utf8',timeout:2000}});
         if (status.status !== 0 || (i < 40 && JSON.parse(status.stdout).result.events !== 0)) throw Error('live event leaked at '+i+': '+status.status+' '+status.stdout+' '+status.stderr);
         if (i === 40) await session.agent.afterToolCall(context);
     }}

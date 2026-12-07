@@ -15,7 +15,10 @@ from aw_sdk_qwenpaw._carrier_admission import SessionAdmissions
 
 class AdmissionTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.instance = SimpleNamespace(connection=object(), target="app", closed=False, _releases={})
+        self.instance = SimpleNamespace(
+            connection={"handle": {"binding": {"instance_id": "root"}}},
+            target="app", closed=False, _releases={},
+        )
         self.path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "sessions"
         self.admissions = SessionAdmissions(
             self.instance, SimpleNamespace(resolver=SessionSlotResolver(self.path))
@@ -25,7 +28,7 @@ class AdmissionTests(unittest.IsolatedAsyncioTestCase):
 
     def publish(self, instance, epoch, cwd="/workspace"):
         snapshot = {
-            "version": "aw-sec-session-registry/v1alpha1",
+            "version": "aw-sec-session-registry/v1alpha2",
             "next_slot": 2,
             "sessions": {
                 "one": {
@@ -66,7 +69,7 @@ class AdmissionTests(unittest.IsolatedAsyncioTestCase):
             epochs.append(payload["session_binding_epoch"])
             called.set()
             await resume.wait()
-            self.publish("first", epochs[0])
+            self.publish("root", epochs[0])
             return 0, b"", b""
 
         async def unexpected(*args):
@@ -93,13 +96,13 @@ class AdmissionTests(unittest.IsolatedAsyncioTestCase):
         resume.set()
         await asyncio.wait_for(asyncio.gather(first, second), 2)
         self.assertEqual(
-            await tool, {"instance_id": "first", "session_epoch": epochs[0]}
+            await tool, {"instance_id": "root", "session_epoch": epochs[0]}
         )
         self.instance.task.assert_awaited_once()
         lifecycle.close.assert_awaited_once()
         self.assertEqual(len(epochs), 1)
         self.assertEqual(self.started, {"one"})
-        self.instance.connection = object()
+        self.instance.connection = {"handle": {"binding": {"instance_id": "root"}}}
         with self.assertRaisesRegex(AwError, "unacknowledged"):
             await self.admissions.owner("one")
 
@@ -113,7 +116,7 @@ class AdmissionTests(unittest.IsolatedAsyncioTestCase):
         self.publish("prior", "old-epoch")
         # Even an instance ID matching a stale row requires this attempt's epoch.
         for instance, invoke in [("prior", neutral), ("new", neutral), ("new", failed)]:
-            self.instance.connection = object()
+            self.instance.connection = {"handle": {"binding": {"instance_id": "root"}}}
             lifecycle = self.scope(instance, invoke)
             self.instance.task = AsyncMock(return_value=lifecycle)
             with self.assertRaisesRegex(AwError, "tid_carrier_binding_mismatch"):
@@ -133,7 +136,7 @@ class AdmissionTests(unittest.IsolatedAsyncioTestCase):
                 self.started, "one", self.scope("first-reply", None)
             )
         lifecycle.close.assert_not_awaited()
-        self.instance.connection = object()
+        self.instance.connection = {"handle": {"binding": {"instance_id": "root"}}}
         with self.assertRaisesRegex(AwError, "unacknowledged"):
             await self.admissions.owner("one")
         lifecycle.close.assert_awaited_once()
@@ -146,7 +149,7 @@ class AdmissionTests(unittest.IsolatedAsyncioTestCase):
 
         async def callback(operation, _timeout):
             payload = operation["native_input"]
-            self.publish("lifecycle", payload["session_binding_epoch"], lifecycle.cwd)
+            self.publish("root", payload["session_binding_epoch"], lifecycle.cwd)
             return {"code": 0, "stdout": [], "stderr": []}
 
         async def release():
@@ -186,7 +189,7 @@ class AdmissionTests(unittest.IsolatedAsyncioTestCase):
         finally:
             finish.set()
         await asyncio.wait_for(second, 1)
-        self.assertEqual((await direct)["instance_id"], "lifecycle")
+        self.assertEqual((await direct)["instance_id"], "root")
         self.assertEqual(self.started, {"one"})
         self.assertTrue(lifecycle.closed)
         lifecycle._release.assert_awaited_once()
@@ -196,14 +199,14 @@ class AdmissionTests(unittest.IsolatedAsyncioTestCase):
         # Exercise an observer on either side of the durable binding. An
         # existing matching row alone cannot identify a failed sibling.
         for steps in (("observed", "bind"), ("bind", "observed")):
-            self.instance.connection = object()
+            self.instance.connection = {"handle": {"binding": {"instance_id": "root"}}}
             calls = []
 
             async def invoke(hook, payload):
                 calls.append(hook["step"])
                 if hook["step"] == "observed":
                     raise TimeoutError()
-                self.publish("lifecycle", payload["session_binding_epoch"])
+                self.publish("root", payload["session_binding_epoch"])
                 return 0, b"", b""
 
             lifecycle = self.scope("lifecycle", invoke, steps)

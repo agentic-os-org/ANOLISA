@@ -244,7 +244,7 @@ fn package(bundle: &Path, id: &str, names: &[&str]) {
         serde_json::to_vec(&json!({
             "schema_version":1,"package_id":id,"version":"1.2.3","os":"linux",
             "arch":std::env::consts::ARCH,"files":files,"dependencies":[],
-            "provider":{"protocol":"aw-provider/v1alpha1"}
+            "provider":{"protocol":"aw-provider/v1alpha2"}
         }))
         .unwrap(),
     )

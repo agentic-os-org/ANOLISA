@@ -13,7 +13,7 @@ spec:
       argv: [/absolute/venv/bin/python, -m, aw_claude, --, /absolute/application/worker.py]
   providers:
     security:
-      protocol: aw-provider/v1alpha1
+      protocol: aw-provider/v1alpha2
       transport:
         type: stdio
         location: agent

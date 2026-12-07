@@ -95,7 +95,7 @@ fn readiness_timeout_cancels_and_reaps_owned_agent() {
         Duration::from_secs(2),
         false,
         Some(fixture.ready()),
-        |_| {},
+        |_| true,
     );
     assert!(result.unwrap_err().to_string().contains("startup deadline"));
     assert!(started.elapsed() < Duration::from_secs(4));
@@ -112,7 +112,7 @@ fn successful_native_startup_preserves_exit_status() {
         Duration::from_secs(2),
         false,
         Some(fixture.ready()),
-        |_| {},
+        |_| true,
     )
     .unwrap();
     assert!(status.success());
@@ -132,7 +132,7 @@ fn readiness_failure_retains_short_cleanup_with_long_shutdown_grace() {
         Duration::from_secs(6),
         true,
         Some(ready),
-        |_| {},
+        |_| true,
     );
     assert!(result.unwrap_err().to_string().contains("startup deadline"));
     assert!((Duration::from_secs(2)..Duration::from_secs(5)).contains(&started.elapsed()));
@@ -149,7 +149,7 @@ fn process_exit_is_not_hook_readiness() {
         Duration::from_secs(2),
         false,
         Some(fixture.ready()),
-        |_| {},
+        |_| true,
     );
     assert!(result
         .unwrap_err()
@@ -168,7 +168,7 @@ fn unrelated_live_pid_cannot_attest_readiness_and_owned_agent_is_reaped() {
         Duration::from_secs(2),
         false,
         Some(fixture.ready()),
-        |_| {},
+        |_| true,
     );
     assert!(result.unwrap_err().to_string().contains("does not match"));
     assert!(!fixture.0.join("continued").exists());
@@ -187,9 +187,30 @@ fn spawn_failure_returns_without_starting_a_readiness_watcher() {
         Duration::from_secs(2),
         false,
         Some(fixture.ready()),
-        |_| {}
+        |_| true
     )
     .is_err());
+    assert!(!fixture.ready().path.exists());
+}
+
+#[test]
+fn managed_gate_rejects_before_the_agent_can_publish_readiness() {
+    let fixture = Fixture::new();
+    let ready = fixture.ready();
+    let status = run(
+        &fixture.command("ready"),
+        &AtomicI32::new(0),
+        &AtomicBool::new(false),
+        Duration::from_secs(2),
+        false,
+        Some(ready),
+        |pid| {
+            assert!(aw_service::ProcessIdentity::read(pid).is_ok());
+            assert!(!fixture.ready().path.exists());
+            false
+        },
+    );
+    assert!(status.is_err());
     assert!(!fixture.ready().path.exists());
 }
 

@@ -402,6 +402,13 @@ pub enum Operation {
         /// Prepared instance owned by this launcher.
         instance_id: String,
     },
+    /// Associate a gated child with its managed launch before releasing it.
+    StartManaged {
+        /// Instance prepared before spawn.
+        instance_id: String,
+        /// Live child of the authenticated management peer.
+        pid: u32,
+    },
     /// Record launcher-reported process state without claiming source process association.
     ReportRun {
         /// Instance with an active observation owner.

@@ -260,7 +260,7 @@ pub(super) fn prepare_with(
             resident_policy_reload: !native,
             binding: registration.handle.binding.clone(),
             registration: Some(registration.clone()),
-            socket: socket.clone(),
+            socket: aw_config::service_paths::semantic_socket(&socket),
             cwd,
             events: plan.events,
         };
@@ -322,12 +322,7 @@ fn ensure_service(
     }
 }
 
-pub(super) fn ready(
-    root: &HookBinding,
-    client: &Client,
-    pid: u32,
-    deadline: Instant,
-) -> Result<()> {
+pub(super) fn ready(root: &HookBinding, pid: u32, deadline: Instant) -> Result<()> {
     let Some(registration) = &root.registration else {
         return Ok(());
     };
@@ -337,6 +332,7 @@ pub(super) fn ready(
     {
         return Err("native factory owner or binding mismatch".into());
     }
+    let client = Client::from_identity(&root.socket, root.binding.identity.clone());
     let snapshot = client.call(
         Operation::Registration {
             command: RegistrationCommand::Query {

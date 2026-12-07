@@ -355,7 +355,15 @@ pub fn run_foreground_with_grace(
     shutdown_grace: Duration,
     started: impl FnOnce(u32),
 ) -> Result<ExitStatus, Error> {
-    run_foreground_mode(command, signal, failed, shutdown_grace, false, started)
+    run_foreground_mode(
+        command,
+        signal,
+        failed,
+        shutdown_grace,
+        false,
+        None,
+        started,
+    )
 }
 
 /// Run a worker that owns the graceful shutdown of its subprocesses.
@@ -375,7 +383,35 @@ pub fn run_foreground_worker_with_grace(
     shutdown_grace: Duration,
     started: impl FnOnce(u32),
 ) -> Result<ExitStatus, Error> {
-    run_foreground_mode(command, signal, failed, shutdown_grace, true, started)
+    run_foreground_mode(command, signal, failed, shutdown_grace, true, None, started)
+}
+
+/// Run a managed child after the caller admits its live PID.
+///
+/// The child waits before executing the Agent. A rejected admission closes
+/// the gate and returns a spawn error. The caller must bound the admission
+/// callback, which runs on a separate thread before terminal handoff.
+///
+/// # Errors
+/// Returns admission, spawn, terminal and cleanup failures.
+pub fn run_managed_foreground(
+    command: &CommandSpec,
+    signal: &std::sync::atomic::AtomicI32,
+    failed: &AtomicBool,
+    shutdown_grace: Duration,
+    leader_signals: bool,
+    admit: impl FnOnce(u32) -> bool + Send,
+    started: impl FnOnce(u32),
+) -> Result<ExitStatus, Error> {
+    run_foreground_mode(
+        command,
+        signal,
+        failed,
+        shutdown_grace,
+        leader_signals,
+        Some(Box::new(admit)),
+        started,
+    )
 }
 
 fn run_foreground_mode(
@@ -384,6 +420,7 @@ fn run_foreground_mode(
     failed: &AtomicBool,
     shutdown_grace: Duration,
     leader_signals: bool,
+    admit: Option<Box<dyn FnOnce(u32) -> bool + Send + '_>>,
     started: impl FnOnce(u32),
 ) -> Result<ExitStatus, Error> {
     if shutdown_grace < Duration::from_millis(1) || shutdown_grace > Duration::from_secs(120) {
@@ -400,6 +437,7 @@ fn run_foreground_mode(
             failed,
             shutdown_grace,
             leader_signals,
+            admit,
             started,
         )
     }
@@ -411,6 +449,7 @@ fn run_foreground_mode(
             failed,
             shutdown_grace,
             leader_signals,
+            admit,
             started,
         );
         Err(Error::UnsupportedPlatform)

@@ -30,6 +30,13 @@ pub struct ServicePaths {
     on_demand: bool,
 }
 
+impl ServicePaths {
+    /// Socket path to give to Agent-side SDK and Hook clients.
+    pub fn semantic_socket(&self) -> PathBuf {
+        aw_config::service_paths::semantic_socket(&self.socket)
+    }
+}
+
 /// A service whose protocol, generation and full configuration revision were checked.
 ///
 /// Dropping this value never stops the daemon. Retain it until the launcher exits
@@ -196,6 +203,9 @@ fn connect(paths: &ServicePaths, deadline: Instant) -> Result<(Client, u32)> {
     let (client, status) = Client::connect_with_status(&paths.socket, deadline)?;
     if client.identity().config_revision != paths.config_revision {
         return Err(rejected("service_revision_mismatch"));
+    }
+    if status["semantic_endpoint"] != "io.sock" {
+        return Err(rejected("service_semantic_endpoint_unavailable"));
     }
     let pid = status
         .get("pid")

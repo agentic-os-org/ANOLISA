@@ -28,7 +28,7 @@ async function exercise(policy, nativeDeny, timeout = false) {
       execution: { guarantee: "native_hook", default_event_budget_ms: 4000 },
       audit: { enabled: true, payload: "metadata_only" },
       agents: { app: { adapter: "qoder-sdk", argv: ["/bin/true"] } }, events,
-      providers: { p: { protocol: "aw-provider/v1alpha1", config: {},
+      providers: { p: { protocol: "aw-provider/v1alpha2", config: {},
         transport: { type: "stdio", location: "agent", argv: ["python3", provider, root] },
         max_output_bytes: 65536, timeout_ms: 2000 } } } };
   await writeFile(configFile, JSON.stringify(config), { mode: 0o600 });

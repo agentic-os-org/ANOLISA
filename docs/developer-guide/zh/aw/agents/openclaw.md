@@ -31,7 +31,7 @@ target/debug/aw run --config crates/aw-service/examples/aw.openclaw.yaml --agent
 
 [OpenClaw 中性示例](https://github.com/agentic-os-org/ANOLISA/blob/main/src/aw/crates/aw-service/examples/aw.openclaw.yaml)
 在工具前后执行命令，不安装安全策略。受支持的适配器可复用同一份
-`aw-provider/v1alpha1` 策略配置；原生 Hook 的输出格式与事件覆盖仍按框架分别说明。
+`aw-provider/v1alpha2` 策略配置；原生 Hook 的输出格式与事件覆盖仍按框架分别说明。
 
 ## 工具结果最终检查
 

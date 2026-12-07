@@ -64,7 +64,7 @@ for mode in [args.case] if args.case else ["allow", "failure", "timeout", "repor
                       "execution": {"guarantee": "native_hook", "default_event_budget_ms": 2000},
                       "audit": {"enabled": True, "payload": "metadata_only"},
                       "agents": {"sdk": {"adapter": "qoder-sdk", "argv": [shutil.which("node"), str(case / "work/app.mjs")]}},
-                      "providers": {"policy": {"protocol": "aw-provider/v1alpha1", "config": {}, "timeout_ms": 1000,
+                      "providers": {"policy": {"protocol": "aw-provider/v1alpha2", "config": {}, "timeout_ms": 1000,
                           "max_output_bytes": 1024, "transport": {"type": "stdio", "location": "agent",
                           "argv": [sys.executable, str(fixture / "post-policy.py")]}}},
                       "events": {event: {"enabled": True, "steps": [{"id": label, "provider": "policy",

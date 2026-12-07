@@ -17,7 +17,7 @@ Tokenless profiles. It does not change event admission or grant native effects.
 The shared [example](https://github.com/agentic-os-org/ANOLISA/blob/main/providers/tokenless/examples/aw.yaml) registers
 the same CLI/data directory for both entries.
 
-`aw-provider-view/v1alpha1` is independent of `aw-provider/v1alpha1` and
+`aw-provider-view/v1alpha1` is independent of `aw-provider/v1alpha2` and
 `aw-service/v1alpha7`. The event request/response schemas remain unchanged.
 Use matching binaries/configuration; older binaries can reject the new
 registration. Missing/unsupported presentation capabilities do not change

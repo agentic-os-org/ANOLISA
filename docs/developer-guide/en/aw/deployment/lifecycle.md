@@ -56,14 +56,16 @@ shutdown. Readiness and warmup never replace per-request Hook checks.
 Record launch-to-daemon-ready, launch-to-request-and-scanners-ready and first
 response latency separately. Include service startup in cold-start measurements;
 work moved before traffic admission still contributes to total startup time.
+The two-second managed-child admission budget includes synchronous audit writes;
+an unavailable or slow audit store can prevent the Agent from reaching `exec`.
 
 ## Stop and upgrade
 
 Stop dispatch, drain tasks and close SDK clients, then exit the Agent and run `aw service stop --config FILE`.
-Wait for the recorded daemon PID to exit and its socket to disappear. After forced termination, remove only its stale `aw.sock` once exit is confirmed; retain journal.
+Wait for the recorded daemon PID to exit and its socket to disappear. After forced termination, remove its stale `aw.sock` and `io.sock` once exit is confirmed; retain journal.
 
 CLI and daemon use `aw-service/v1alpha7`. Stop old services with the old binary before upgrading or rolling both binaries back together.
-Configuration and Provider protocols remain `aw/v1alpha1` and `aw-provider/v1alpha1`. Use new state directories for cross-version upgrades; retain old configuration and data for rollback.
+Configuration and Provider protocols remain `aw/v1alpha1` and `aw-provider/v1alpha2`. Use new state directories for cross-version upgrades; retain old configuration and data for rollback.
 
 ## Set the Agent shutdown grace period
 

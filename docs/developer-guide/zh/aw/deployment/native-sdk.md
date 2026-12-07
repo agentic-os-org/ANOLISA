@@ -331,7 +331,7 @@ agents:
     argv: [/usr/bin/env, python3, /absolute/path/to/agent.py]
 ```
 
-独立启动 AW Service，并将服务报告的私有 socket 设为 `AW_SOCKET`：
+独立启动 AW Service，并将服务报告的语义 socket（`io.sock`） 设为 `AW_SOCKET`：
 
 ```bash
 aw service serve --config /absolute/aw.yaml
@@ -596,12 +596,14 @@ Service 仍可达时，回调 RPC 失败或取消会先清理该事件，再传�
 
 使用应用的同一用户执行以下命令，将第一条命令返回的准确 `application_id` 填入变量：
 
+应用的 `AW_SOCKET` 使用 `io.sock`。部署描述符会自动选用该语义端点。以下管理命令连接 `aw.sock`。
+
 ```bash
-AW_SOCKET=/absolute/private/aw.sock
-aw instance list --socket "$AW_SOCKET"
+AW_MANAGEMENT_SOCKET=/absolute/private/aw.sock
+aw instance list --socket "$AW_MANAGEMENT_SOCKET"
 AW_SDK_INSTANCE=application_id_from_list
-aw connect --socket "$AW_SOCKET" --sdk-instance "$AW_SDK_INSTANCE"
-aw disconnect --socket "$AW_SOCKET" --sdk-instance "$AW_SDK_INSTANCE"
+aw connect --socket "$AW_MANAGEMENT_SOCKET" --sdk-instance "$AW_SDK_INSTANCE"
+aw disconnect --socket "$AW_MANAGEMENT_SOCKET" --sdk-instance "$AW_SDK_INSTANCE"
 ```
 
 应用确认 Ready 或释放空闲登记后，结果才显示 `completed`。存在活动任务时 detach 返回

@@ -190,20 +190,30 @@ fn native_factory_lifecycle_requires_confirmation_and_task_scopes() {
 }
 
 fn registered_native(adapter: &str, version: &str, entrypoint: &str) -> (Fixture, Value) {
+    registered_native_with(adapter, version, entrypoint, |_, _| {})
+}
+
+fn registered_native_with(
+    adapter: &str,
+    version: &str,
+    entrypoint: &str,
+    configure: impl FnOnce(&mut Value, &mut Value),
+) -> (Fixture, Value) {
     let mut f = Fixture::new();
     let mut document: Value = serde_json::from_slice(&f.runtime.bytes).unwrap();
     document["spec"]["agents"]["target"]["adapter"] = json!(adapter);
+    let mut command = serde_json::to_value(f.command("native")).unwrap();
+    command["action"] = json!("register_native");
+    command["capabilities"]["adapter"] = json!(adapter);
+    command["capabilities"]["version"] = json!(version);
+    command["capabilities"]["entrypoint"] = json!(entrypoint);
+    configure(&mut document, &mut command);
     f.runtime = Runtime::new(
         serde_json::to_vec(&document).unwrap(),
         &f.directory.path().join("native-audit"),
         Arc::new(AtomicBool::new(false)),
     )
     .unwrap();
-    let mut command = serde_json::to_value(f.command("native")).unwrap();
-    command["action"] = json!("register_native");
-    command["capabilities"]["adapter"] = json!(adapter);
-    command["capabilities"]["version"] = json!(version);
-    command["capabilities"]["entrypoint"] = json!(entrypoint);
     let snapshot = f.call(serde_json::from_value(command).unwrap()).unwrap();
     (f, snapshot)
 }

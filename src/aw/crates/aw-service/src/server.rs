@@ -24,7 +24,9 @@ use std::{
 };
 
 const CONTROL_RESERVE: usize = 16;
+mod access;
 mod wait;
+use access::Surface;
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests;
@@ -33,6 +35,7 @@ mod tests;
 /// Binding preparation executes trusted local commands with an explicit context.
 /// This service does not install native Hooks or implement a sandbox boundary.
 pub struct Server {
+    semantic: Endpoint,
     endpoint: Endpoint,
     runtime: Arc<Runtime>,
     _package_leases: aw_exec::PackageLeases,
@@ -71,6 +74,7 @@ impl Server {
             }
         }
         let endpoint = Endpoint::bind(state_dir)?;
+        let semantic = endpoint.semantic()?;
         let runtime = Runtime::from_configuration(
             bytes,
             &configuration,
@@ -78,6 +82,7 @@ impl Server {
             Arc::new(AtomicBool::new(false)),
         )?;
         Ok(Self {
+            semantic,
             endpoint,
             runtime,
             _package_leases: package_leases,
@@ -87,6 +92,11 @@ impl Server {
     /// Private socket retained until shutdown and removed only if its inode still matches.
     pub fn socket_path(&self) -> PathBuf {
         self.endpoint.socket_path().to_owned()
+    }
+
+    /// Narrow socket for authenticated Agent and SDK callbacks and task scopes.
+    pub fn semantic_socket_path(&self) -> PathBuf {
+        self.semantic.socket_path().to_owned()
     }
 
     /// Serve until a stop request or the caller's cancellation flag is set.
@@ -121,29 +131,51 @@ impl Server {
                 if failed {
                     return Err(rejected("connection_worker_failed"));
                 }
-                match self.endpoint.listener().accept() {
-                    Ok((stream, _)) => {
-                        if workers.len() >= self.runtime.limits.connections + CONTROL_RESERVE {
-                            self.runtime.overload("connection_limit");
-                            continue;
+                let mut accepted = false;
+                for (endpoint, surface) in [
+                    (&self.endpoint, Surface::Management),
+                    (&self.semantic, Surface::Semantic),
+                ] {
+                    match endpoint.listener().accept() {
+                        Ok((stream, _)) => {
+                            accepted = true;
+                            if workers.len() >= self.runtime.limits.connections + CONTROL_RESERVE {
+                                self.runtime.overload("connection_limit");
+                                continue;
+                            }
+                            let Ok(peer) = endpoint::peer_credentials(&stream) else {
+                                continue;
+                            };
+                            // Pin the connecting process before reading a potentially slow frame.
+                            let process = Process::read(peer.pid as u32).ok();
+                            let runtime = Arc::clone(&self.runtime);
+                            let connection = runtime.resources.connections.track(stream)?;
+                            let worker =
+                                thread::Builder::new()
+                                    .name("aw-rpc".into())
+                                    .spawn(move || {
+                                        serve_connection(
+                                            connection, runtime, peer, process, surface,
+                                        )
+                                    })?;
+                            workers.push(worker);
                         }
-                        let Ok(peer) = endpoint::peer_credentials(&stream) else {
-                            continue;
-                        };
-                        // Pin the connecting process before reading a potentially slow frame.
-                        let process = Process::read(peer.pid as u32).ok();
-                        let runtime = Arc::clone(&self.runtime);
-                        let connection = runtime.resources.connections.track(stream)?;
-                        let worker = thread::Builder::new()
-                            .name("aw-rpc".into())
-                            .spawn(move || serve_connection(connection, runtime, peer, process))?;
-                        workers.push(worker);
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                            ) => {}
+                        Err(error) => return Err(error.into()),
                     }
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                        wait::idle(self.endpoint.listener().as_raw_fd(), &self.runtime)?;
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                    Err(error) => return Err(error.into()),
+                }
+                if !accepted {
+                    wait::idle(
+                        [
+                            self.endpoint.listener().as_raw_fd(),
+                            self.semantic.listener().as_raw_fd(),
+                        ],
+                        &self.runtime,
+                    )?;
                 }
             }
             Ok(())
@@ -174,6 +206,7 @@ fn serve_connection(
     runtime: Arc<Runtime>,
     peer: libc::ucred,
     process: Option<Process>,
+    surface: Surface,
 ) {
     let stream = connection.stream();
     // A legal request may fill the whole eight MiB frame; every received byte
@@ -200,6 +233,7 @@ fn serve_connection(
             }
     );
     let result = (|| {
+        surface.admit(&runtime, &request.operation, process.as_ref())?;
         let kind = match &request.operation {
             Operation::SdkCallback { close: false, .. } => Admission::SdkCallback,
             Operation::Status
@@ -228,6 +262,9 @@ fn serve_connection(
             return prepare_connected(stream, &runtime, request, expires, peer, process.as_ref());
         }
         let deadline = request.admit(&runtime.identity)?;
+        if surface == Surface::Semantic && matches!(request.operation, Operation::Status) {
+            return Ok(access::discovery());
+        }
         runtime.authorize_registration_peer(&request.operation, process.as_ref())?;
         if binding {
             prepare_connected(stream, &runtime, request, deadline, peer, process.as_ref())

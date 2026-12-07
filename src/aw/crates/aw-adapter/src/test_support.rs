@@ -24,7 +24,7 @@ pub(crate) fn final_gate_document(adapter: &str, steps: serde_json::Value) -> se
         .clone();
     document["spec"]["agents"] = json!({"sdk":{"adapter":adapter,"argv":["/bin/true"]}});
     document["spec"]["providers"] = json!({"policy":{
-        "protocol":"aw-provider/v1alpha1","config":{},"timeout_ms":1000,"max_output_bytes":4096,
+        "protocol":"aw-provider/v1alpha2","config":{},"timeout_ms":1000,"max_output_bytes":4096,
         "transport":{"type":"stdio","location":"agent","argv":["/bin/true"]}
     }});
     document["spec"]["events"] =

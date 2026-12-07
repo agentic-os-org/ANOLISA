@@ -7,7 +7,7 @@
 ## 安装本地包
 
 `aw install` 接受解压后的本地 Provider 扩展，目录包含 `package.json` 与 `payload/`。
-描述须声明 `provider.protocol: aw-provider/v1alpha1`；`manifest.json`、AW core 和普通后端包均被拒绝。`--bundle` 必须为绝对路径。
+描述须声明 `provider.protocol: aw-provider/v1alpha2`；`manifest.json`、AW core 和普通后端包均被拒绝。`--bundle` 必须为绝对路径。
 先将 `AW_PREFIX` 设为自己的绝对安装路径，再预览并执行。以下示例使用 user scope。
 
 ```bash

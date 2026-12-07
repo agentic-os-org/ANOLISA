@@ -40,7 +40,7 @@ UTF-8 JSON 响应（允许放行和策略 `block` 均以 `0` 退出；非零退�
 ### 1. 三方法最小 Provider 骨架
 
 将以下脚本保存为 `/absolute/path/to/my-provider.py`（`chmod 755`），完整实现
-`aw-provider/v1alpha1` 的三个方法（`describe`、`validate_config` 与 `invoke`）：
+`aw-provider/v1alpha2` 的三个方法（`describe`、`validate_config` 与 `invoke`）：
 
 ```python
 #!/usr/bin/env python3
@@ -59,7 +59,7 @@ def valid_config(cfg):
 def main():
     req = json.load(sys.stdin)
     reply = {
-        "api_version": "aw-provider/v1alpha1",
+        "api_version": "aw-provider/v1alpha2",
         "request_id": req["request_id"],
         "status": "ok",
     }
@@ -105,15 +105,15 @@ if __name__ == "__main__":
 直接通过管道发送 `describe` 和 `validate_config` 请求，确认退出码为 `0` 且 stdout 返回合法 JSON：
 
 ```bash
-printf '%s\n' '{"api_version":"aw-provider/v1alpha1","method":"describe","request_id":"req-1"}' \
+printf '%s\n' '{"api_version":"aw-provider/v1alpha2","method":"describe","request_id":"req-1"}' \
   | /usr/bin/python3 /absolute/path/to/my-provider.py
-printf '%s\n' '{"api_version":"aw-provider/v1alpha1","method":"validate_config","request_id":"req-2","config":{"blocked_tools":["Bash"]}}' \
+printf '%s\n' '{"api_version":"aw-provider/v1alpha2","method":"validate_config","request_id":"req-2","config":{"blocked_tools":["Bash"]}}' \
   | /usr/bin/python3 /absolute/path/to/my-provider.py
 ```
 
 ### 3. 在 `aw.yaml` 中挂接并验证
 
-以 `protocol: aw-provider/v1alpha1` 与 `transport.argv` 声明 Provider，并在事件步骤中绑定对应 `operation`：
+以 `protocol: aw-provider/v1alpha2` 与 `transport.argv` 声明 Provider，并在事件步骤中绑定对应 `operation`：
 
 ```yaml
 apiVersion: aw/v1alpha1
@@ -137,7 +137,7 @@ spec:
       argv: [/absolute/path/to/qodercli]
   providers:
     my-policy:
-      protocol: aw-provider/v1alpha1
+      protocol: aw-provider/v1alpha2
       transport:
         type: stdio
         location: agent

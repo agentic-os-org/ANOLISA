@@ -34,7 +34,7 @@ def configuration(agent, argv, binaries, state, backend_socket):
             "agents": {agent: {"adapter": agent, "argv": argv}},
             "providers": {
                 "security": {
-                    "protocol": "aw-provider/v1alpha1",
+                    "protocol": "aw-provider/v1alpha2",
                     "transport": {
                         "type": "stdio",
                         "location": "agent",
