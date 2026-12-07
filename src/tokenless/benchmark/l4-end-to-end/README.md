@@ -513,6 +513,9 @@ separate directories. Unbound historical reports require explicit
 denominator they can be inspected but cannot yield a solve rate. The denominator
 comes from `selection.json` or run metadata, not just submitted patches, so
 preparation failures, timeouts and patch-extraction failures remain unresolved.
+Shards with only `run/run_metadata.json` stay in the pool before an evaluation
+arrives. Its `ended_at` records completion when there is no selection manifest.
+When both files exist, the selection manifest describes the current attempt.
 A completed attempt with no predictions contributes zero resolved tasks; an
 unfinished attempt or patches lacking a current evaluation remain `unscored`
 and suppress the pooled rate. Every retry archives the old run tree before

@@ -256,9 +256,11 @@ exit "${STUB_EVAL_RC:-0}"
     spec.loader.exec_module(solve)
     assert len(solve.load_reports(str(work / "eval"))) == 1
     preds.write_text('{"revision":3}')
-    assert solve.load_reports(str(work / "eval")) == []
+    pending, = solve.load_reports(str(work / "eval"))
+    assert pending["evaluation_status"] == "unscored"
+    assert pending["resolved"] == [] and pending["unscored"] == ["fixture"]
     assert evaluate("1").returncode != 0
-    assert solve.load_reports(str(work / "eval")) == []
+    assert solve.load_reports(str(work / "eval")) == [pending]
     assert evaluate().returncode == 0
     assert len(solve.load_reports(str(work / "eval"))) == 1
     assert len((work / "evaluation-calls").read_text().splitlines()) == 4
@@ -1608,7 +1610,7 @@ def test_collected_evaluation_keeps_completion_and_predictions(tmp_path: Path) -
     host = tmp_path / "host1"
     preds = host / "out" / "repeat-1" / "arm-a" / "run" / "preds.json"
     preds.parent.mkdir(parents=True)
-    preds.write_text("fixture predictions")
+    preds.write_text('{"case":{"model_patch":"old"}}')
     import hashlib
 
     digest = hashlib.sha256(preds.read_bytes()).hexdigest()
@@ -1620,8 +1622,10 @@ def test_collected_evaluation_keeps_completion_and_predictions(tmp_path: Path) -
         '{"submitted_instances":1,"resolved_ids":["case"]}'
     )
     assert len(solve.load_reports(str(tmp_path), str(tmp_path))) == 1
-    preds.write_text("new predictions")
-    assert solve.load_reports(str(tmp_path), str(tmp_path)) == []
+    preds.write_text('{"case":{"model_patch":"new"}}')
+    pending, = solve.load_reports(str(tmp_path), str(tmp_path))
+    assert pending["evaluation_status"] == "unscored"
+    assert pending["unscored"] == ["case"] and pending["resolved"] == []
     source = (SCRIPTS / "remote_fleet.sh").read_text()
     assert "$L4_REMOTE_WORK/eval/" in source and '"$dest/eval/"' in source
 
