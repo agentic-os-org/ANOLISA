@@ -18,22 +18,22 @@ import threading
 from datetime import datetime, timezone
 from typing import Any
 
-from .config import MSG_TRUNCATE_LEN
-from .cron import CrontabManager
 from .checkpoint_manager import (
     cwd_inside_workspace,
     cwd_inside_workspace_reason,
     get_manager,
-    workspace_registration_path,
     resolve_workspace_path,
+    workspace_registration_path,
 )
+from .config import MSG_TRUNCATE_LEN
+from .cron import CrontabManager
 from .tools import TOOLS, check_ws_ckpt_available
 
 # ---------------------------------------------------------------------------
 # Module-level state
 # ---------------------------------------------------------------------------
 
-_last_user_message: str = ""
+_last_user_message: dict[str, str] = {}
 _msg_lock = threading.Lock()
 
 
@@ -53,7 +53,10 @@ def _on_session_start(session_id: str = "", model: str = "", **_: Any) -> None:
         if schedules:
             try:
                 if CrontabManager.sync_with_retry(ws, schedules):
-                    print(f"[ws-ckpt] Cron synced: {len(schedules)} schedule(s)", flush=True)
+                    print(
+                        f"[ws-ckpt] Cron synced: {len(schedules)} schedule(s)",
+                        flush=True,
+                    )
                 else:
                     print("[ws-ckpt] Cron sync failed after 3 attempts", flush=True)
             except Exception as e:
@@ -117,9 +120,10 @@ def _on_pre_llm_call(
     **_: Any,
 ) -> None:
     """Capture the latest user message for use in on_session_end."""
-    global _last_user_message
+    if not session_id:
+        return
     with _msg_lock:
-        _last_user_message = user_message
+        _last_user_message[session_id] = user_message
 
 
 def _on_session_end(
@@ -129,6 +133,10 @@ def _on_session_end(
     **_: Any,
 ) -> None:
     """Handle on_session_end — create a checkpoint after the turn."""
+    # Consume this turn's message even when its checkpoint will be skipped.
+    with _msg_lock:
+        raw_message = _last_user_message.pop(session_id, "") if session_id else ""
+
     manager = get_manager()
 
     restored = manager.take_rollback_workspaces(session_id)
@@ -143,10 +151,6 @@ def _on_session_end(
                 return
         except ValueError as error:
             print(f"[ws-ckpt] Rollback suppression lookup failed: {error}", flush=True)
-
-    # Retrieve the user message captured by pre_llm_call
-    with _msg_lock:
-        raw_message = _last_user_message
 
     if isinstance(raw_message, str) and raw_message:
         truncated_message = raw_message[:MSG_TRUNCATE_LEN]
