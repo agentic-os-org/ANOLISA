@@ -49,7 +49,7 @@ export function createToolGate(records, invoke) {
     if (typeof session !== 'string' || !session || !Array.isArray(request.messages)) {
       throw Error('AW final gate requires native session and messages');
     }
-    const identities = records();
+    const identities = records(signal);
     const calls = new Map();
     const seen = new Set();
     const checked = [];
@@ -106,7 +106,7 @@ export function createToolGate(records, invoke) {
         });
       }
     }
-    const current = records();
+    const current = records(signal);
     for (const { block, id, nativeDigest } of checked) {
       if (digest(current[id]) !== nativeDigest) block.content = WITHHELD;
     }

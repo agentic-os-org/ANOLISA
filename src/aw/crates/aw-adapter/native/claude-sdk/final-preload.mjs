@@ -57,7 +57,7 @@ async function invoke(payload, signal) {
 }
 
 const gate = finalBody(createToolGate(
-  () => readFinalRecords(root, 'claude', enforce), invoke), enforce);
+  signal => readFinalRecords(root, 'claude', enforce, { signal }), invoke), enforce);
 installFetchGate((url, init, input) => {
   const target = new URL(url);
   if (target.origin === config.origin && target.pathname === (config.messages_path ?? '/v1/messages')) {

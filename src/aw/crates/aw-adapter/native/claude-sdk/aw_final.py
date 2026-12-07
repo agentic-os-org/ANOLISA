@@ -1,5 +1,6 @@
 """Bind the private runtime preload to one foreground SDK client."""
 
+from contextlib import suppress
 from dataclasses import replace
 import hashlib
 import json
@@ -16,6 +17,7 @@ class FinalGate:
         self.root = Path(config["ready_path"]).parent
         self.records = {}
         self.snapshot = None
+        self._published_serialized = None
         self.closed = False
         self.prefixes = ()
 
@@ -112,17 +114,33 @@ class FinalGate:
         temporary = self.root / "claude-final-records.tmp"
         destination = self.root / "claude-final-records.json"
         if self.enforcing:
-            self._revoke_snapshot()
             self.records = records
-            snapshot = temporary.open("w", encoding="utf-8")
+            snapshot = None
             try:
+                serialized = {key: json.dumps(value, sort_keys=True) for key, value in records.items()}
+                # Only additions can keep the previous generation live until rename.
+                if self._published_serialized is not None and any(
+                    serialized.get(key) != value for key, value in self._published_serialized.items()
+                ):
+                    self._revoke_snapshot()
+                snapshot = temporary.open("w", encoding="utf-8")
                 json.dump({"pid": os.getpid(), "fd": snapshot.fileno(), "records": records}, snapshot)
                 snapshot.flush()
                 temporary.replace(destination)
             except BaseException:
-                snapshot.close()
+                if snapshot is not None:
+                    with suppress(OSError):
+                        snapshot.close()
+                with suppress(OSError):
+                    self._revoke_snapshot()
+                with suppress(OSError):
+                    temporary.unlink()
                 raise
+            previous = self.snapshot
             self.snapshot = snapshot
+            self._published_serialized = serialized
+            if previous is not None:
+                previous.close()
             return
         try:
             temporary.write_text(json.dumps(records))
@@ -137,6 +155,7 @@ class FinalGate:
         self._revoke_snapshot()
 
     def _revoke_snapshot(self):
+        self._published_serialized = None
         if self.snapshot is not None:
             snapshot, self.snapshot = self.snapshot, None
             snapshot.close()
