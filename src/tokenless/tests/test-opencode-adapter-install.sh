@@ -41,6 +41,11 @@ UNINSTALL_SH="$ADAPTER_DIR/opencode/scripts/uninstall.sh"
 PLUGIN_SOURCE="$ADAPTER_DIR/opencode/plugin.js"
 PLUGIN_LINK="$CONFIG_DIR/plugins/tokenless.js"
 
+detect_without_home() {
+    env -u HOME -u XDG_CONFIG_HOME -u OPENCODE_CONFIG_DIR -u TOKENLESS_OPENCODE_CONFIG_DIR \
+        OPENCODE_BIN="$FAKE_BIN/opencode" "$@" bash "$DETECT_SH"
+}
+
 if bash "$DETECT_SH" >/dev/null 2>&1; then
     detect_rc=0
 else
@@ -51,6 +56,18 @@ if [ "$detect_rc" -eq 1 ]; then
 else
     fail "detect returned $detect_rc before installation"
 fi
+
+for home_state in unset empty; do
+    home_env=()
+    if [ "$home_state" = empty ]; then home_env=(HOME=); fi
+    detect_rc=0
+    report="$(detect_without_home "${home_env[@]}" 2>&1)" || detect_rc=$?
+    if [ "$detect_rc" -eq 1 ] && [[ "$report" == *"plugin not installed"*"HOME is unset"* ]]; then
+        pass "detect reports missing config with $home_state HOME"
+    else
+        fail "detect returned $detect_rc with $home_state HOME: $report"
+    fi
+done
 
 if bash "$INSTALL_SH" >/dev/null; then
     pass "OpenCode plugin installation succeeds"
@@ -67,6 +84,15 @@ if bash "$DETECT_SH" >/dev/null; then
 else
     fail "detect did not recognize the installed plugin"
 fi
+for config_key in TOKENLESS_OPENCODE_CONFIG_DIR OPENCODE_CONFIG_DIR XDG_CONFIG_HOME; do
+    config_value="$CONFIG_DIR"
+    if [ "$config_key" = XDG_CONFIG_HOME ]; then config_value="${CONFIG_DIR%/opencode}"; fi
+    if report="$(detect_without_home "$config_key=$config_value" 2>&1)" && [[ "$report" == *"ready (1.2.3-test)"* ]]; then
+        pass "detect finds the plugin via $config_key without HOME"
+    else
+        fail "detect rejected $config_key without HOME: $report"
+    fi
+done
 if bash "$INSTALL_SH" >/dev/null; then
     pass "OpenCode plugin installation is idempotent"
 else

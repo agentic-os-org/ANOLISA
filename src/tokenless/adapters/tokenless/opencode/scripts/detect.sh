@@ -27,7 +27,14 @@ if [ -z "$VERSION" ]; then
     exit 2
 fi
 
-CONFIG_HOME="${TOKENLESS_OPENCODE_CONFIG_DIR:-${OPENCODE_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/opencode}}"
+HOME_DIR="${HOME:-}"
+CONFIG_ROOT="${XDG_CONFIG_HOME:-${HOME_DIR:+$HOME_DIR/.config}}"
+CONFIG_HOME="${TOKENLESS_OPENCODE_CONFIG_DIR:-${OPENCODE_CONFIG_DIR:-${CONFIG_ROOT:+$CONFIG_ROOT/opencode}}}"
+if [ -z "$CONFIG_HOME" ]; then
+    echo "[${COMPONENT}] ${AGENT}: detected (${VERSION}), plugin not installed (HOME is unset)."
+    echo "[${COMPONENT}] Set XDG_CONFIG_HOME, OPENCODE_CONFIG_DIR, or TOKENLESS_OPENCODE_CONFIG_DIR."
+    exit 1
+fi
 PLUGIN_LINK="$CONFIG_HOME/plugins/tokenless.js"
 if [ -L "$PLUGIN_LINK" ] && [ "$PLUGIN_LINK" -ef "$PLUGIN_SOURCE" ]; then
     echo "[${COMPONENT}] ${AGENT}: ready (${VERSION})"
