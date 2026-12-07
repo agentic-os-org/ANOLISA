@@ -5,15 +5,17 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import shlex
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
-from contextlib import closing
+from contextlib import ExitStack, closing, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -364,6 +366,82 @@ class BenchmarkStateIsolationTest(unittest.TestCase):
                 self.assertEqual(set(observed), set(variants))
                 self.assertEqual(len(set(observed.values())), 2)
                 self.assertEqual(snapshot(), original)
+
+
+class BenchmarkVariantRootTest(unittest.TestCase):
+    def setUp(self) -> None:
+        fixture = tempfile.TemporaryDirectory()
+        self.addCleanup(fixture.cleanup)
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(fixture.name)
+        self.root = Path.cwd()
+        self.spaced_plugin = self.root / " staged plugin"
+        for plugin in (self.root, self.spaced_plugin):
+            for resource in ("bin/tokenless", "hooks/run-hook.sh", "hooks/shared/rewrite_hook.py"):
+                path = plugin / resource
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.touch()
+        self.report = self.root / "report.json"
+
+    def argv(self, root: str) -> list[str]:
+        return [str(SOURCE), "--variant", f"before={root}", "--output", str(self.report)]
+
+    def assert_rejected_before_timing(self, argv: list[str], message: str) -> None:
+        error = io.StringIO()
+        with (
+            patch.object(sys, "argv", argv),
+            patch.object(bench, "benchmark") as benchmark,
+            redirect_stderr(error),
+            self.assertRaises(SystemExit) as raised,
+        ):
+            bench.main()
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn(message, error.getvalue())
+        benchmark.assert_not_called()
+        self.assertFalse(self.report.exists())
+
+    def test_rejects_unusable_roots_before_timing(self) -> None:
+        for root, message in (
+            ("", "requires a non-empty plugin root"),
+            (" \t\n", "requires a non-empty plugin root"),
+            ("missing", "plugin root is not resolvable"),
+        ):
+            with self.subTest(root=root):
+                self.assert_rejected_before_timing(self.argv(root), f"variant 'before' {message}")
+
+    def test_rejects_missing_working_directory_before_timing(self) -> None:
+        self.assert_rejected_before_timing(
+            [*self.argv("."), "--cwd", "missing"], "--cwd is not resolvable"
+        )
+
+    def test_rejects_symbolic_link_loops_before_timing(self) -> None:
+        try:
+            (self.root / "loop-a").symlink_to("loop-b", target_is_directory=True)
+            (self.root / "loop-b").symlink_to("loop-a", target_is_directory=True)
+        except OSError as error:
+            if getattr(error, "winerror", None) == 1314:
+                self.skipTest("Windows account cannot create symbolic links")
+            raise
+
+        for argv, message in (
+            (self.argv("loop-a"), "variant 'before' plugin root is not resolvable"),
+            ([*self.argv("."), "--cwd", "loop-a"], "--cwd is not resolvable"),
+        ):
+            with self.subTest(argv=argv):
+                self.assert_rejected_before_timing(argv, message)
+
+    def test_resolves_explicit_roots_without_trimming_the_path(self) -> None:
+        for root, expected in ((".", self.root), (self.spaced_plugin.name, self.spaced_plugin)):
+            with self.subTest(root=root), ExitStack() as stack:
+                stack.enter_context(patch.object(sys, "argv", self.argv(root)))
+                benchmark = stack.enter_context(
+                    patch.object(bench, "benchmark", return_value={"variants": {}})
+                )
+                stack.enter_context(redirect_stdout(io.StringIO()))
+                bench.main()
+                benchmark.assert_called_once()
+                self.assertEqual(benchmark.call_args.args[:2], ({"before": expected}, self.root))
+                self.assertTrue(self.report.is_file())
 
 
 if __name__ == "__main__":
