@@ -245,19 +245,25 @@ fn issue_9514_pipeline_git_family_discloses() {
         "sudo git diff | head",
         "git log -p | head",
     ] {
-        let assessment = ask(command);
-        assert_eq!(
-            assessment.execution,
-            ExecutionDecision::AskUser,
-            "{command}"
-        );
-        assert_eq!(assessment.impact, RiskImpact::High, "{command}");
-        assert!(
-            assessment.reasons.contains(&DISCLOSURE),
-            "{command}: {:?}",
-            assessment.reasons
-        );
+        for assessment in [ask(command), auto(command)] {
+            assert_eq!(
+                assessment.execution,
+                ExecutionDecision::AskUser,
+                "{command}"
+            );
+            assert_eq!(assessment.impact, RiskImpact::High, "{command}");
+            assert!(
+                assessment.reasons.contains(&DISCLOSURE),
+                "{command}: {:?}",
+                assessment.reasons
+            );
+        }
     }
+    assert!(
+        crate::tools::readonly_pipeline::validate_readonly_pipeline("git status | head -n 1")
+            .is_err(),
+        "git status must not be admitted by readonly_pipeline"
+    );
 }
 
 #[test]
