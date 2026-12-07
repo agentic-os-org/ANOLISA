@@ -451,14 +451,12 @@ impl SharedWatcher {
         !self.registration.busy() && self.registration.auto_add_settled()
     }
 
-    /// Re-arm the delivery barrier for a walk whose barrier thread never
-    /// spawned.
+    /// Retry spawning the delivery barrier for an uncovered walk.
     ///
-    /// [`arm_registration_barrier`] clears `barrier_in_flight` when the spawn
-    /// fails, and only a later directory event arms it again, so quiescence
-    /// would report activity for an unbounded time. The gates call this before
-    /// failing closed, so recovery does not depend on unrelated activity
-    /// (#8494 review).
+    /// [`arm_registration_barrier`] clears `barrier_in_flight` on spawn failure,
+    /// which lets the quiescence gates retry without a new directory event.
+    /// If the worker panics before recording its reply, the walk remains
+    /// uncovered and the gates continue to report activity.
     pub(crate) fn cover_pending_walk(&self) {
         let next = self.registration.auto_add_seq.load(Ordering::Acquire);
         if self.registration.auto_add_covered.load(Ordering::Acquire) >= next {
