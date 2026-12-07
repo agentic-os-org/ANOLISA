@@ -215,9 +215,10 @@ When reading from another transport, skip an unterminated trailing fragment.
 ### Timeouts, budgets, and deployment limits
 
 The default timeout is 2 minutes for text/read tasks and 5 minutes when write
-or host execution is enabled. `--timeout` accepts seconds or minutes up to
-30m, including result output. A blocked or broken output pipe exits nonzero;
-the caller must treat a missing or partial result as unknown. SIGINT and SIGTERM
+or host execution is enabled. Set `--timeout` to a positive integer duration in
+seconds or minutes, such as `60m`. It covers the whole task, including result
+output. A blocked or broken output pipe exits nonzero. The caller must treat a
+missing or partial result as unknown. SIGINT and SIGTERM
 cancel the task and clean up the supervised command group; JSON reports
 `cancelled` when the output transport permits it. SIGKILL and processes that
 deliberately leave the supervised group are not covered.

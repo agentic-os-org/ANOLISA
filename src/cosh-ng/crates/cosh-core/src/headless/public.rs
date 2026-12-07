@@ -73,19 +73,23 @@ pub(crate) async fn run(args: &CliArgs) -> i32 {
     let started = tokio::time::Instant::now();
     let mut cancellation = Cancellation::default();
     let mut stream_writable = true;
-    let timeout = validate_args(args).and_then(|()| {
+    let deadline = validate_args(args).and_then(|()| {
         parse_timeout(
             args.timeout.as_deref(),
             args.file_tools == Some(PublicFileTools::Write) || args.exec == Some(PublicExec::Host),
         )
+        .and_then(|timeout| {
+            started
+                .checked_add(timeout)
+                .ok_or_else(|| "timeout exceeds the supported deadline range".to_string())
+        })
     });
-    let timeout = match timeout {
-        Ok(timeout) => timeout,
+    let deadline = match deadline {
+        Ok(deadline) => deadline,
         Err(error) => {
             return emit_failure(output, "invalid_input", &error, 2, &mut cancellation).await
         }
     };
-    let deadline = started + timeout;
     let mut mcp_sessions = SelectedMcpSessions::default();
     let result = match Cancellation::register() {
         Ok(registered) => {
@@ -474,10 +478,8 @@ fn parse_timeout(value: Option<&str>, writes_files: bool) -> Result<Duration, St
         .parse::<u64>()
         .ok()
         .and_then(|amount| amount.checked_mul(multiplier))
-        .filter(|seconds| (1..=1800).contains(seconds))
-        .ok_or_else(|| {
-            "timeout must be a positive number of seconds or minutes, up to 30m".to_string()
-        })?;
+        .filter(|seconds| *seconds > 0)
+        .ok_or_else(|| "timeout must be a positive number of seconds or minutes".to_string())?;
     Ok(Duration::from_secs(amount))
 }
 
