@@ -237,3 +237,525 @@ test('optimization: a first visit still starts every dimension', async () => {
     'a session with no stored results must still analyze every dimension',
   );
 });
+
+function findElement(node, predicate) {
+  if (!node || typeof node !== 'object') return null;
+  if (predicate(node)) return node;
+  for (const child of node.children ?? []) {
+    const match = Array.isArray(child)
+      ? child.map((item) => findElement(item, predicate)).find(Boolean)
+      : findElement(child, predicate);
+    if (match) return match;
+  }
+  return null;
+}
+
+function collectElements(node, out = []) {
+  if (!node || typeof node !== 'object') return out;
+  out.push(node);
+  for (const child of node.children ?? []) {
+    if (Array.isArray(child)) child.forEach((item) => collectElements(item, out));
+    else collectElements(child, out);
+  }
+  return out;
+}
+
+function elementText(node, out = []) {
+  if (node == null || typeof node === 'boolean') return out;
+  if (typeof node === 'string' || typeof node === 'number') {
+    out.push(String(node));
+    return out;
+  }
+  if (Array.isArray(node)) {
+    node.forEach((item) => elementText(item, out));
+    return out;
+  }
+  if (typeof node === 'object') {
+    (node.children ?? []).forEach((child) => elementText(child, out));
+  }
+  return out;
+}
+
+function loadRawModule(relativePath, moduleStubs = {}, defaultDriver = null) {
+  const code = transpile(relativePath);
+  const module = { exports: {} };
+  const getDriver = () => loadRawModule._currentDriver ?? defaultDriver;
+  const hooks = (defaultDriver || true)
+    ? {
+      useState: (...a) => getDriver().useState(...a),
+      useRef: (...a) => getDriver().useRef(...a),
+      useEffect: (...a) => getDriver().useEffect(...a),
+      useCallback: (...a) => getDriver().useCallback(...a),
+      useMemo: (...a) => getDriver().useMemo(...a),
+    }
+    : {};
+  const createElement = (type, props, ...children) => ({ type, props: props ?? {}, children });
+  const Fragment = Symbol.for('react.fragment');
+  const reactStub = {
+    __esModule: true,
+    default: { createElement, Fragment, ...hooks },
+    createElement,
+    Fragment,
+    ...hooks,
+  };
+  const requireStub = (name) => {
+    if (name === 'react') return reactStub;
+    if (moduleStubs[name]) return moduleStubs[name];
+    throw new Error(`unexpected require from ${relativePath}: ${name}`);
+  };
+  const fn = new Function('require', 'module', 'exports', code);
+  fn(requireStub, module, module.exports);
+  return module.exports;
+}
+
+function createSubDriver() {
+  const base = createHooksDriver();
+  const origRender = base.render.bind(base);
+  base.render = (Comp, props = {}) => {
+    const prev = loadRawModule._currentDriver;
+    loadRawModule._currentDriver = base;
+    try {
+      return origRender(Comp, props);
+    } finally {
+      loadRawModule._currentDriver = prev;
+    }
+  };
+  return base;
+}
+
+test('apiClient: fetchOptimizeHistory, fetchOptimizeResults, and runOptimizeDimension forward AbortSignal', async (t) => {
+  const realFetch = global.fetch;
+  t.after(() => {
+    global.fetch = realFetch;
+  });
+
+  const apiClient = loadRawModule('src/utils/apiClient.ts', {
+    '../types/optimization': {},
+  });
+
+  const recorded = [];
+  global.fetch = async (url, init) => {
+    recorded.push({ url, init });
+    return new Response(JSON.stringify([]), { status: 200 });
+  };
+
+  const controller = new AbortController();
+  await apiClient.fetchOptimizeHistory(50, controller.signal);
+  await apiClient.fetchOptimizeResults('sess-abort', controller.signal);
+  await apiClient.runOptimizeDimension('sess-abort', 'perf', controller.signal);
+
+  assert.equal(recorded.length, 3);
+  assert.match(recorded[0].url, /\/api\/optimize\/results\?limit=50$/);
+  assert.equal(recorded[0].init.signal, controller.signal);
+  assert.match(recorded[1].url, /\/api\/optimize\/sessions\/sess-abort\/results$/);
+  assert.equal(recorded[1].init.signal, controller.signal);
+  assert.match(recorded[2].url, /\/api\/optimize\/sessions\/sess-abort\/perf$/);
+  assert.equal(recorded[2].init.method, 'POST');
+  assert.equal(recorded[2].init.signal, controller.signal);
+
+  recorded.length = 0;
+  await apiClient.fetchOptimizeHistory(10);
+  await apiClient.fetchOptimizeResults('sess-no-signal');
+  await apiClient.runOptimizeDimension('sess-no-signal', 'cost');
+  for (const call of recorded) {
+    assert.equal('signal' in call.init, false);
+  }
+});
+
+test('optimization entry history: retry after failure clears prior error banner, clears stale rows on error, and aborts on cleanup', async () => {
+  const driver = createHooksDriver();
+  const historyCalls = [];
+  let currentTranslator = (key, params) => (params ? `${key}:${JSON.stringify(params)}` : key);
+
+  const mod = loadRawModule('src/pages/OptimizationPage.tsx', {
+    'react-router-dom': { useNavigate: () => () => {}, useParams: () => ({}) },
+    recharts: {},
+    '../utils/apiClient': {
+      fetchOptimizeHistory: (limit, signal) => {
+        const d = deferred();
+        historyCalls.push({ limit, signal, ...d });
+        return d.promise;
+      },
+      fetchOptimizeResults: async () => ({}),
+      runOptimizeDimension: async () => ({}),
+      ApiRequestError: class ApiRequestError extends Error {},
+    },
+    '../utils/clipboard': { copyText: () => {} },
+    '../utils/formatDuration': { formatDurationSecs: String },
+    '../i18n': {
+      useI18n: () => ({ t: currentTranslator }),
+      useLocaleTag: () => 'en-US',
+    },
+    '../utils/accuracyAttribution': { fixLocusDiverges: () => false, fixLocusLabel: (v) => v },
+    '../utils/richText': { RichText: ({ children }) => children },
+    '../components/TokenFlameChart': { __esModule: true, default: () => null },
+  }, driver);
+
+  const EntryView = driver.render(mod.OptimizationPage).element.type;
+  driver.slots.length = 0;
+
+  // 1. Initial load succeeds with one row.
+  let rendered = driver.render(EntryView);
+  let cleanup = rendered.effects[0]();
+  assert.equal(historyCalls.length, 1);
+  assert.ok(historyCalls[0].signal instanceof AbortSignal && !historyCalls[0].signal.aborted);
+  historyCalls[0].resolve([{
+    session_id: 'sess-ok',
+    dimensions: ['perf'],
+    created_at_ns: 1_000_000,
+    updated_at_ns: 2_000_000,
+  }]);
+  await settle();
+  rendered = driver.render(EntryView);
+  assert.ok(elementText(rendered.element).join('').includes('sess-ok'));
+
+  // 2. Locale switch triggers a reload that stays in flight, then another locale switch aborts it.
+  cleanup();
+  assert.equal(historyCalls[0].signal.aborted, true);
+  currentTranslator = (key, params) => (params ? `zh:${key}:${JSON.stringify(params)}` : `zh:${key}`);
+  rendered = driver.render(EntryView);
+  cleanup = rendered.effects[0]();
+  assert.equal(historyCalls.length, 2);
+  assert.ok(!historyCalls[1].signal.aborted);
+
+  cleanup();
+  assert.equal(historyCalls[1].signal.aborted, true, 'cleanup must abort in-flight fetchOptimizeHistory');
+
+  // 3. Next reload fails: stale rows from step 1 must clear and error banner must appear.
+  currentTranslator = (key, params) => (params ? `en2:${key}:${JSON.stringify(params)}` : `en2:${key}`);
+  rendered = driver.render(EntryView);
+  cleanup = rendered.effects[0]();
+  historyCalls[2].reject(new Error('history 502'));
+  await settle();
+  rendered = driver.render(EntryView);
+  assert.deepEqual(driver.slots[1].value, [], 'failed history reload must clear stale history rows');
+  assert.ok(elementText(rendered.element).join('').includes('history 502'));
+
+  // 4. Subsequent reload succeeds: prior error banner MUST clear so loaded rows are visible!
+  cleanup();
+  currentTranslator = (key, params) => (params ? `en3:${key}:${JSON.stringify(params)}` : `en3:${key}`);
+  rendered = driver.render(EntryView);
+  cleanup = rendered.effects[0]();
+  historyCalls[3].resolve([{
+    session_id: 'sess-recovered',
+    dimensions: ['accuracy'],
+    created_at_ns: 3_000_000,
+    updated_at_ns: 4_000_000,
+  }]);
+  await settle();
+  rendered = driver.render(EntryView);
+  const textAfterRecovery = elementText(rendered.element).join('');
+  assert.ok(!textAfterRecovery.includes('history 502'), 'successful reload must clear prior error banner');
+  assert.ok(textAfterRecovery.includes('sess-recovered'), 'recovered history table must render instead of staying masked');
+  cleanup();
+});
+
+test('optimization analysis: session switch and unmount abort fetchOptimizeResults, and partial accuracy retry clears stale errors', async () => {
+  const driver = createHooksDriver();
+  const resultCalls = [];
+  const dimCalls = [];
+  const FakeApiError = class ApiRequestError extends Error {
+    constructor(status, body) {
+      super(`HTTP ${status}`);
+      this.status = status;
+      this.body = body;
+    }
+  };
+  const stableT = (key, params) => (params ? `${key}:${JSON.stringify(params)}` : key);
+
+  const mod = loadRawModule('src/pages/OptimizationPage.tsx', {
+    'react-router-dom': { useNavigate: () => () => {}, useParams: () => ({ sessionId: 'sess-a' }) },
+    recharts: {},
+    '../utils/apiClient': {
+      fetchOptimizeResults: (sessionId, signal) => {
+        const d = deferred();
+        resultCalls.push({ sessionId, signal, ...d });
+        return d.promise;
+      },
+      fetchOptimizeHistory: async () => [],
+      runOptimizeDimension: (sessionId, dim) => {
+        const d = deferred();
+        dimCalls.push({ sessionId, dim, ...d });
+        return d.promise;
+      },
+      ApiRequestError: FakeApiError,
+    },
+    '../utils/clipboard': { copyText: () => {} },
+    '../utils/formatDuration': { formatDurationSecs: String },
+    '../i18n': { useI18n: () => ({ t: stableT }), useLocaleTag: () => 'en-US' },
+    '../utils/accuracyAttribution': { fixLocusDiverges: () => false, fixLocusLabel: (v) => v },
+    '../utils/richText': { RichText: ({ children }) => children },
+    '../components/TokenFlameChart': { __esModule: true, default: () => null },
+  }, driver);
+
+  const AnalysisComp = driver.render(mod.OptimizationPage).element.type;
+  driver.slots.length = 0;
+
+  // Mount sess-a, then switch to sess-b before sess-a's results settle: sess-a signal must abort.
+  let rA = driver.render(AnalysisComp, { sessionId: 'sess-a' });
+  const cleanupA = rA.effects[0]();
+  assert.equal(resultCalls.length, 1);
+  assert.ok(resultCalls[0].signal instanceof AbortSignal && !resultCalls[0].signal.aborted);
+
+  cleanupA();
+  assert.equal(resultCalls[0].signal.aborted, true, 'leaving sess-a must abort in-flight fetchOptimizeResults');
+
+  // Mount sess-b with stored perf/cost/summary/perf_issues/cost_waste so ONLY accuracy is missing.
+  let rB = driver.render(AnalysisComp, { sessionId: 'sess-b' });
+  const cleanupB = rB.effects[0]();
+  resultCalls[1].resolve({
+    summary: { goal: 'g', process: ['p'], outcome: 'o' },
+    perf: { wall_secs: 10, model_secs: 4, tool_secs: 3, idle_secs: 3, tool_count: 1, top_slow: [] },
+    perf_issues: { items: [] },
+    cost: { total_events: 2, total_chars: 100, findings: [] },
+    cost_waste: { items: [] },
+    accuracy: null,
+  });
+  await settle();
+  await settle();
+
+  // Auto-run backfills only missing 'accuracy'.
+  rB = driver.render(AnalysisComp, { sessionId: 'sess-b' });
+  rB.effects[1]();
+  assert.equal(dimCalls.length, 1);
+  assert.equal(dimCalls[0].dim, 'accuracy');
+
+  // Fail accuracy with llm_not_configured + error message, then retry ONLY accuracy after configuring LLM.
+  dimCalls[0].reject(new FakeApiError(400, { error: 'llm_not_configured', message: 'configure key' }));
+  await settle();
+  assert.equal(driver.slots[3].value, true, 'llmNotConfigured must flip true on 400 llm_not_configured');
+  assert.ok(String(driver.slots[4].value).includes('configure key'));
+
+  // Partial retry of accuracy alone must immediately clear stale analyzeError, and resolution clears llmNotConfigured.
+  rB = driver.render(AnalysisComp, { sessionId: 'sess-b' });
+  // runDimensions is the 2nd useCallback in SessionAnalysisView; invoke via re-render capture
+  // by triggering accuracy retry through setting progress.accuracy back to 'idle'.
+  driver.slots[1].setter((prev) => ({ ...prev, accuracy: 'idle' }));
+  rB = driver.render(AnalysisComp, { sessionId: 'sess-b' });
+  rB.effects[1]();
+  assert.equal(dimCalls.length, 2);
+  assert.equal(driver.slots[4].value, null, 'starting accuracy retry must clear stale analyzeError immediately');
+
+  dimCalls[1].resolve({
+    extraction: { final_answer: 'fixed' },
+    failures: [],
+    issues: [],
+  });
+  await settle();
+  assert.equal(driver.slots[3].value, false, 'succeeding LLM dimension must clear stale llmNotConfigured banner');
+  assert.equal(driver.slots[4].value, null);
+  cleanupB();
+});
+
+test('optimization tabs & legacy payloads: secondary LLM error shows error indicator instead of done checkmark and partial payloads do not crash', async () => {
+  const driver = createHooksDriver();
+  const stableT = (key, params) => (params ? `${key}:${JSON.stringify(params)}` : key);
+
+  const mod = loadRawModule('src/pages/OptimizationPage.tsx', {
+    'react-router-dom': { useNavigate: () => () => {}, useParams: () => ({ sessionId: 'sess-partial' }) },
+    recharts: {
+      Cell: () => null,
+      Pie: () => null,
+      PieChart: () => null,
+      ResponsiveContainer: ({ children }) => ({ type: 'div', props: {}, children: [children] }),
+      Tooltip: () => null,
+    },
+    '../utils/apiClient': {
+      fetchOptimizeResults: async () => ({
+        summary: { goal: 'g', process: [], outcome: 'o' },
+        // Legacy/partial stored payloads omitting optional sub-arrays (top_slow, findings, items):
+        perf: { wall_secs: 12, model_secs: 5, tool_secs: 4, idle_secs: 3, tool_count: 2 },
+        perf_issues: null,
+        cost: { total_events: 4, total_chars: 200 },
+        cost_waste: null,
+        accuracy: { extraction: { final_answer: 'ok' }, failures: [], issues: [] },
+      }),
+      fetchOptimizeHistory: async () => [],
+      runOptimizeDimension: () => Promise.reject(new Error('llm timeout')),
+      ApiRequestError: class ApiRequestError extends Error {},
+    },
+    '../utils/clipboard': { copyText: () => {} },
+    '../utils/formatDuration': { formatDurationSecs: String },
+    '../i18n': { useI18n: () => ({ t: stableT }), useLocaleTag: () => 'en-US' },
+    '../utils/accuracyAttribution': { fixLocusDiverges: () => false, fixLocusLabel: (v) => v },
+    '../utils/richText': { RichText: ({ children }) => children },
+    '../components/TokenFlameChart': { __esModule: true, default: () => null },
+  }, driver);
+
+  const AnalysisComp = driver.render(mod.OptimizationPage).element.type;
+  driver.slots.length = 0;
+
+  let rendered = driver.render(AnalysisComp, { sessionId: 'sess-partial' });
+  rendered.effects[0]();
+  await settle();
+  await settle();
+
+  // Trigger backfill for missing perfIssues & costWaste, which both reject.
+  rendered = driver.render(AnalysisComp, { sessionId: 'sess-partial' });
+  rendered.effects[1]();
+  await settle();
+  await settle();
+
+  rendered = driver.render(AnalysisComp, { sessionId: 'sess-partial' });
+  const analysisViewEl = findElement(rendered.element, (el) => typeof el.type === 'function' && el.type.name === 'AnalysisView');
+  assert.ok(analysisViewEl, 'AnalysisView must render');
+
+  const viewDriver = createSubDriver();
+  const viewTree = viewDriver.render(analysisViewEl.type, analysisViewEl.props).element;
+  const tabs = collectElements(viewTree).filter((el) => el.props?.role === 'tab');
+  assert.equal(tabs.length, 3);
+
+  const perfTabText = elementText(tabs[1]).join('');
+  const costTabText = elementText(tabs[2]).join('');
+  assert.ok(perfTabText.includes('✗') && !perfTabText.includes('✓'), 'perf tab must show error mark when perfIssues failed');
+  assert.ok(costTabText.includes('✗') && !costTabText.includes('✓'), 'cost tab must show error mark when costWaste failed');
+
+  // Render PerfSection and CostSection children directly to verify missing top_slow/findings do not crash.
+  const perfSecEl = findElement(viewTree, (el) => typeof el.type === 'function' && el.type.name === 'PerfSection');
+  assert.ok(perfSecEl, 'PerfSection must still render base stats when perfIssues failed');
+  const perfSecDriver = createSubDriver();
+  assert.doesNotThrow(() => perfSecDriver.render(perfSecEl.type, perfSecEl.props));
+
+  // Switch to cost tab and verify CostSection handles missing cost.findings without TypeError.
+  tabs[2].props.onClick();
+  const costViewTree = viewDriver.render(analysisViewEl.type, analysisViewEl.props).element;
+  const costSecEl = findElement(costViewTree, (el) => typeof el.type === 'function' && el.type.name === 'CostSection');
+  assert.ok(costSecEl, 'CostSection must render base stats when costWaste failed');
+  const costSecDriver = createSubDriver();
+  assert.doesNotThrow(() => costSecDriver.render(costSecEl.type, costSecEl.props));
+});
+
+test('optimization IssueTable & CopyBtn: IssueTable resets stale expanded index on dataset replacement and CopyBtn cleans up timers', (t) => {
+  const realSetTimeout = global.setTimeout;
+  const realClearTimeout = global.clearTimeout;
+  const timers = new Map();
+  const clearedIds = [];
+  let nextId = 0;
+
+  global.setTimeout = (fn, ms) => {
+    const id = ++nextId;
+    timers.set(id, { fn, ms });
+    return id;
+  };
+  global.clearTimeout = (id) => {
+    clearedIds.push(id);
+    timers.delete(id);
+  };
+  t.after(() => {
+    global.setTimeout = realSetTimeout;
+    global.clearTimeout = realClearTimeout;
+  });
+
+  const driver = createHooksDriver();
+  const mod = loadRawModule('src/pages/OptimizationPage.tsx', {
+    'react-router-dom': { useNavigate: () => () => {}, useParams: () => ({ sessionId: 'sess-copy' }) },
+    recharts: {},
+    '../utils/apiClient': {
+      fetchOptimizeResults: async () => ({}),
+      fetchOptimizeHistory: async () => [],
+      runOptimizeDimension: async () => ({}),
+      ApiRequestError: class ApiRequestError extends Error {},
+    },
+    '../utils/clipboard': { copyText: (_text, onOk) => onOk() },
+    '../utils/formatDuration': { formatDurationSecs: String },
+    '../i18n': { useI18n: () => ({ t: (k) => k }), useLocaleTag: () => 'en-US' },
+    '../utils/accuracyAttribution': { fixLocusDiverges: () => false, fixLocusLabel: (v) => v },
+    '../utils/richText': { RichText: ({ children }) => children },
+    '../components/TokenFlameChart': { __esModule: true, default: () => null },
+  }, driver);
+
+  const makeIssue = (symptom) => ({
+    symptom,
+    defectType: 'tool_misuse',
+    rootCause: [{ role: '主因', object: 'Skill' }],
+    fixLocus: 'Skill',
+    confidence: '高',
+    optimizable: true,
+    recovered: false,
+    at: 'step 1',
+    detail: 'detail',
+    verify: 'verify',
+    fix: 'fix',
+  });
+
+  // Walk down OptimizationPage -> SessionAnalysisView -> AnalysisView -> AccuracySection -> IssueTable.
+  const AnalysisComp = driver.render(mod.OptimizationPage).element.type;
+  driver.slots.length = 0;
+  driver.render(AnalysisComp, { sessionId: 'sess-copy' });
+  const threeIssues = [makeIssue('issue-0'), makeIssue('issue-1'), makeIssue('issue-2')];
+  driver.slots[0].setter({
+    extraction: { final_answer: 'a' },
+    failures: [],
+    issues: threeIssues,
+    perf: null,
+    perf_issues: null,
+    cost: null,
+    cost_waste: null,
+    summary: null,
+  });
+  driver.slots[1].setter({
+    summary: 'done',
+    perf: 'done',
+    perfIssues: 'done',
+    cost: 'done',
+    costWaste: 'done',
+    accuracy: 'done',
+  });
+  driver.slots[2].setter(false);
+
+  const analysisTree = driver.render(AnalysisComp, { sessionId: 'sess-copy' }).element;
+  const analysisViewEl = findElement(analysisTree, (el) => typeof el.type === 'function' && el.type.name === 'AnalysisView');
+  const viewDriver = createSubDriver();
+  // Switch AnalysisView to accuracy tab.
+  let viewTree = viewDriver.render(analysisViewEl.type, analysisViewEl.props).element;
+  const accTab = collectElements(viewTree).find((el) => el.props?.role === 'tab');
+  accTab.props.onClick();
+  viewTree = viewDriver.render(analysisViewEl.type, analysisViewEl.props).element;
+
+  const accSecEl = findElement(viewTree, (el) => typeof el.type === 'function' && el.type.name === 'AccuracySection');
+  const accDriver = createSubDriver();
+  const accTree = accDriver.render(accSecEl.type, { issues: threeIssues, failures: [] }).element;
+  const issueTableEl = findElement(accTree, (el) => typeof el.type === 'function' && el.type.name === 'IssueTable');
+  assert.ok(issueTableEl);
+
+  const tableDriver = createSubDriver();
+  let tableRender = tableDriver.render(issueTableEl.type, { issues: threeIssues });
+  tableRender.effects[0]();
+  assert.equal(tableDriver.slots[0].value, 0, 'IssueTable opens row 0 initially');
+
+  // Expand row 2 (index 2).
+  const rows = collectElements(tableRender.element).filter((el) => el.type === 'tr' && typeof el.props?.onClick === 'function');
+  rows[2].props.onClick();
+  assert.equal(tableDriver.slots[0].value, 2);
+
+  // Replace dataset with a single new issue after reanalysis: open must reset to 0 instead of staying out-of-bounds 2.
+  const oneIssue = [makeIssue('reanalyzed-only-issue')];
+  tableRender = tableDriver.render(issueTableEl.type, { issues: oneIssue });
+  tableRender.effects[0]();
+  assert.equal(tableDriver.slots[0].value, 0, 'replacing issues dataset must reset out-of-bounds open index to 0');
+
+  // Verify CopyBtn replaces prior timer on rapid re-copy and clears active timer on unmount.
+  tableRender = tableDriver.render(issueTableEl.type, { issues: oneIssue });
+  const copyBtnEl = findElement(tableRender.element, (el) => typeof el.type === 'function' && el.type.name === 'CopyBtn');
+  assert.ok(copyBtnEl);
+
+  const copyDriver = createSubDriver();
+  let copyRender = copyDriver.render(copyBtnEl.type, copyBtnEl.props);
+  const unmountCopy = copyRender.effects[0]();
+
+  copyRender.element.props.onClick({ stopPropagation: () => {} });
+  assert.equal(copyDriver.slots[0].value, true);
+  assert.equal(timers.size, 1);
+
+  // Second rapid click before 2000ms elapses must cancel timer #1 and schedule timer #2.
+  copyRender = copyDriver.render(copyBtnEl.type, copyBtnEl.props);
+  copyRender.element.props.onClick({ stopPropagation: () => {} });
+  assert.deepEqual(clearedIds, [1], 'rapid second copy must clear the prior pending timer');
+  assert.equal(timers.size, 1);
+  assert.equal(timers.has(2), true);
+
+  // Unmounting CopyBtn while timer #2 is pending must clear timer #2 so setDone never runs post-unmount.
+  unmountCopy();
+  assert.deepEqual(clearedIds, [1, 2], 'unmount must clear active CopyBtn reset timer');
+  assert.equal(timers.size, 0);
+});

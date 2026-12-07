@@ -2320,15 +2320,24 @@ export interface OptimizeHistoryEntry {
  * List previously analyzed sessions, newest first. The server defaults to the
  * last 30 days and caps `limit` at 200.
  */
-export async function fetchOptimizeHistory(limit?: number): Promise<OptimizeHistoryEntry[]> {
+export async function fetchOptimizeHistory(
+  limit?: number,
+  signal?: AbortSignal,
+): Promise<OptimizeHistoryEntry[]> {
   const qs = limit === undefined ? '' : `?limit=${limit}`;
-  return apiFetch<OptimizeHistoryEntry[]>(`${API_BASE}/api/optimize/results${qs}`);
+  const init: RequestInit = signal === undefined ? {} : { signal };
+  return apiFetch<OptimizeHistoryEntry[]>(`${API_BASE}/api/optimize/results${qs}`, init);
 }
 
 /** Load persisted analysis results for a session (each dimension may be null). */
-export async function fetchOptimizeResults(sessionId: string): Promise<OptimizeSessionResults> {
+export async function fetchOptimizeResults(
+  sessionId: string,
+  signal?: AbortSignal,
+): Promise<OptimizeSessionResults> {
+  const init: RequestInit = signal === undefined ? {} : { signal };
   return apiFetch<OptimizeSessionResults>(
-    `${API_BASE}/api/optimize/sessions/${encodeURIComponent(sessionId)}/results`
+    `${API_BASE}/api/optimize/sessions/${encodeURIComponent(sessionId)}/results`,
+    init,
   );
 }
 
@@ -2339,11 +2348,15 @@ export async function fetchOptimizeResults(sessionId: string): Promise<OptimizeS
  */
 export async function runOptimizeDimension<T>(
   sessionId: string,
-  dimension: OptimizeDimension
+  dimension: OptimizeDimension,
+  signal?: AbortSignal,
 ): Promise<T> {
+  const init: RequestInit = signal === undefined
+    ? { method: 'POST' }
+    : { method: 'POST', signal };
   return apiFetch<T>(
     `${API_BASE}/api/optimize/sessions/${encodeURIComponent(sessionId)}/${dimension}`,
-    { method: 'POST' }
+    init,
   );
 }
 
