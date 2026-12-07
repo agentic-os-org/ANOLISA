@@ -21,7 +21,9 @@
 
 use std::ops::Range;
 
-use agentsight_atif::{AtifTrajectory, Step, StepSource, same_call_id};
+use agentsight_atif::{
+    AtifTrajectory, ObservationResult, Step, StepSource, ToolCall, resolve_call_id, same_call_id,
+};
 
 use super::claims::{Claim, ClaimClass, extract_claims, numbers_agree};
 use super::outcome::{CallStatus, CallVerdict, Confidence, classify_call, command_of, result_text};
@@ -279,9 +281,11 @@ pub fn build_index(doc: &AtifTrajectory, round: Range<usize>) -> GroundingIndex 
     // compared against one directly; read it off the step where possible.
     let round_start_step = doc.steps.get(start).map_or(start + 1, |s| s.step_id);
 
-    let mut call_verdicts = classify_calls(&doc.steps[..end]);
+    let steps = &doc.steps[..end];
+    let resolved = resolve_observations(steps);
+    let mut call_verdicts = classify_calls(&resolved);
     assign_aftermath(&mut call_verdicts);
-    let pool = build_pool(&doc.steps[..end], &call_verdicts);
+    let pool = build_pool(steps, &resolved, &call_verdicts);
     let claims = ground_claims(&doc.steps[start..end], &pool);
     let findings = derive_findings(&claims, &call_verdicts, round_start_step);
     let evidence_digest = digest_pool(&pool);
@@ -335,49 +339,134 @@ fn truncate_bytes(text: &str, max_bytes: usize) -> &str {
     &text[..end]
 }
 
-/// Classify every tool call in `steps`, correlating results by call id.
-fn classify_calls(steps: &[Step]) -> Vec<StepCallVerdict> {
-    let mut out = Vec::new();
+struct CallInvocation<'a> {
+    step_idx: usize,
+    step_id: usize,
+    call: &'a ToolCall,
+}
+
+enum ObservationOwner {
+    Linked(usize),
+    Ambiguous,
+    Unlinked,
+}
+
+struct ResolvedObservations<'a> {
+    invocations: Vec<CallInvocation<'a>>,
+    primary_results: Vec<Option<&'a ObservationResult>>,
+    observation_owners: Vec<Vec<ObservationOwner>>,
+}
+
+fn resolve_observations(steps: &[Step]) -> ResolvedObservations<'_> {
+    let mut invocations = Vec::new();
+    let mut primary_results = Vec::new();
+    let mut observation_owners = Vec::with_capacity(steps.len());
     for (step_idx, step) in steps.iter().enumerate() {
-        let Some(calls) = step.tool_calls.as_ref() else {
-            continue;
-        };
-        for call in calls {
-            // A result may live on this step or a later one. Each invocation owns
-            // the window up to the next call reusing its ID. This protects old
-            // trajectories whose provider-omitted IDs restart as `auto_0`: a
-            // later call cannot inherit an earlier result, and an earlier call
-            // with no result cannot steal the later call's result.
-            let end = steps[step_idx + 1..]
-                .iter()
-                .position(|candidate| {
-                    candidate.tool_calls.as_ref().is_some_and(|calls| {
-                        calls
-                            .iter()
-                            .any(|next| same_call_id(&next.tool_call_id, &call.tool_call_id))
-                    })
-                })
-                .map_or(steps.len(), |offset| step_idx + 1 + offset);
-            let result = steps[step_idx..end]
-                .iter()
-                .flat_map(|s| s.observation.iter())
-                .flat_map(|o| o.results.iter())
-                .find(|r| {
-                    r.source_call_id
-                        .as_deref()
-                        .is_some_and(|id| same_call_id(id, &call.tool_call_id))
-                });
-            out.push(StepCallVerdict {
+        // A result can belong to any invocation up to and including this step.
+        for call in step.tool_calls.iter().flatten() {
+            invocations.push(CallInvocation {
+                step_idx,
                 step_id: step.step_id,
-                function_name: call.function_name.clone(),
-                tool_call_id: call.tool_call_id.clone(),
-                arguments: serde_json::to_string(&call.arguments).unwrap_or_default(),
-                aftermath: None,
-                verdict: classify_call(call, result),
+                call,
             });
+            primary_results.push(None);
         }
+        let mut owners = Vec::new();
+        for result in step.observation.iter().flat_map(|obs| &obs.results) {
+            let owner = observation_owner(step_idx, result, &invocations, &primary_results);
+            if let ObservationOwner::Linked(idx) = owner {
+                primary_results[idx].get_or_insert(result);
+            }
+            owners.push(owner);
+        }
+        observation_owners.push(owners);
     }
-    out
+    ResolvedObservations {
+        invocations,
+        primary_results,
+        observation_owners,
+    }
+}
+
+fn observation_owner(
+    obs_step_idx: usize,
+    result: &ObservationResult,
+    preceding: &[CallInvocation<'_>],
+    primary_results: &[Option<&ObservationResult>],
+) -> ObservationOwner {
+    let Some(raw_id) = result.source_call_id.as_deref() else {
+        return ObservationOwner::Unlinked;
+    };
+    if raw_id.is_empty() {
+        // Explicit empty echoes cannot be disambiguated when a prior call had
+        // an empty ID, so exclude them from both verdicts and the evidence pool.
+        return if preceding.iter().any(|inv| inv.call.tool_call_id.is_empty()) {
+            ObservationOwner::Ambiguous
+        } else {
+            ObservationOwner::Unlinked
+        };
+    }
+    let echo = raw_id;
+    let mut ids = preceding.iter().map(|inv| inv.call.tool_call_id.as_str());
+    let Some(winning_id) = resolve_call_id(echo, ids.clone()) else {
+        return if ids.any(|id| !id.is_empty() && same_call_id(id, echo)) {
+            ObservationOwner::Ambiguous
+        } else {
+            ObservationOwner::Unlinked
+        };
+    };
+
+    // An already-completed historical exact match must not absorb an incoming
+    // result when a newer awaiting invocation bears a competing alias.
+    let all_exact_historical_completed = preceding
+        .iter()
+        .enumerate()
+        .filter(|(_, inv)| inv.call.tool_call_id == winning_id)
+        .all(|(idx, inv)| inv.step_idx < obs_step_idx && primary_results[idx].is_some());
+    if all_exact_historical_completed
+        && preceding.iter().enumerate().any(|(idx, inv)| {
+            primary_results[idx].is_none()
+                && !inv.call.tool_call_id.is_empty()
+                && inv.call.tool_call_id != winning_id
+                && same_call_id(&inv.call.tool_call_id, echo)
+        })
+    {
+        return ObservationOwner::Ambiguous;
+    }
+
+    // Legacy IDs may restart on each step, but without per-invocation
+    // provenance we cannot disambiguate duplicate IDs within the same step.
+    let Some(last) = preceding
+        .iter()
+        .rposition(|inv| inv.call.tool_call_id == winning_id)
+    else {
+        return ObservationOwner::Unlinked;
+    };
+    let first = preceding[..last].partition_point(|inv| inv.step_idx < preceding[last].step_idx);
+    let same_step_matches = preceding[first..=last]
+        .iter()
+        .filter(|inv| inv.call.tool_call_id == winning_id)
+        .count();
+    if same_step_matches > 1 {
+        return ObservationOwner::Ambiguous;
+    }
+    ObservationOwner::Linked(last)
+}
+
+fn classify_calls(resolved: &ResolvedObservations<'_>) -> Vec<StepCallVerdict> {
+    resolved
+        .invocations
+        .iter()
+        .enumerate()
+        .map(|(idx, inv)| StepCallVerdict {
+            step_id: inv.step_id,
+            function_name: inv.call.function_name.clone(),
+            tool_call_id: inv.call.tool_call_id.clone(),
+            arguments: serde_json::to_string(&inv.call.arguments).unwrap_or_default(),
+            aftermath: None,
+            verdict: classify_call(inv.call, resolved.primary_results[idx]),
+        })
+        .collect()
 }
 
 /// Decide what became of each failed call by looking at what came after it.
@@ -405,7 +494,9 @@ fn assign_aftermath(verdicts: &mut [StepCallVerdict]) {
         let same_later = snapshot
             .iter()
             .enumerate()
-            .filter(|(j, (f, a, _, _))| *j > i && *f == v.function_name && *a == v.arguments)
+            .filter(|(j, (f, a, _, step_id))| {
+                *j > i && *step_id > v.step_id && *f == v.function_name && *a == v.arguments
+            })
             .map(|(_, (_, _, status, _))| *status);
 
         let mut recovered = false;
@@ -431,7 +522,11 @@ fn assign_aftermath(verdicts: &mut [StepCallVerdict]) {
 }
 
 /// Collect usable evidence from the step prefix.
-fn build_pool(steps: &[Step], verdicts: &[StepCallVerdict]) -> Vec<EvidenceEntry> {
+fn build_pool(
+    steps: &[Step],
+    resolved: &ResolvedObservations<'_>,
+    verdicts: &[StepCallVerdict],
+) -> Vec<EvidenceEntry> {
     let mut pool = Vec::new();
     for (step_idx, step) in steps.iter().enumerate() {
         match step.source {
@@ -447,36 +542,32 @@ fn build_pool(steps: &[Step], verdicts: &[StepCallVerdict]) -> Vec<EvidenceEntry
         let Some(observation) = step.observation.as_ref() else {
             continue;
         };
-        for result in &observation.results {
-            let usable = result.is_error() != Some(true)
-                && result
-                    .source_call_id
-                    .as_deref()
-                    .and_then(|id| {
-                        verdicts
-                            .iter()
-                            .filter(|v| {
-                                v.step_id <= step.step_id && same_call_id(&v.tool_call_id, id)
-                            })
-                            .max_by_key(|v| v.step_id)
-                    })
-                    .map(|v| matches!(v.verdict.status, CallStatus::Ok | CallStatus::OkProbe))
-                    // A result nobody could link to a call is still an
-                    // observation unless the provider explicitly marked it as
-                    // an error; dropping every unlinked result would lose real
-                    // evidence.
-                    .unwrap_or(true);
-            if !usable {
+        for (res_idx, result) in observation.results.iter().enumerate() {
+            if result.is_error() == Some(true) {
                 continue;
             }
-            let text = result_text(result);
-            let cleaned =
-                strip_command_echo(&text, &steps[..=step_idx], result.source_call_id.as_deref());
+            let text = match resolved.observation_owners[step_idx][res_idx] {
+                ObservationOwner::Linked(idx) => {
+                    if !matches!(
+                        verdicts[idx].verdict.status,
+                        CallStatus::Ok | CallStatus::OkProbe
+                    ) {
+                        continue;
+                    }
+                    let text = result_text(result);
+                    match command_of(resolved.invocations[idx].call) {
+                        Some(command) => strip_command_echo(&text, &command),
+                        None => text,
+                    }
+                }
+                ObservationOwner::Ambiguous => continue,
+                ObservationOwner::Unlinked => result_text(result),
+            };
             push_entry(
                 &mut pool,
                 step.step_id,
                 result.source_call_id.clone(),
-                &cleaned,
+                &text,
             );
         }
     }
@@ -542,25 +633,7 @@ fn push_entry(
 ///
 /// Shell results commonly open with the invocation, so leaving it in would let a
 /// URL or path the agent invented ground itself through its own command line.
-fn strip_command_echo(text: &str, steps_prefix: &[Step], source_call_id: Option<&str>) -> String {
-    // The call that owns a result may sit on the result's step or on an
-    // earlier one: `classify_calls` correlates a result with
-    // the nearest preceding invocation of its id, and the echo guard must
-    // resolve the owning call the same way. A step-local lookup silently
-    // no-ops for the cross-step shape, which keeps the echoed command in the
-    // pool, where the agent's own command line grounds the very path or URL
-    // it invented.
-    let Some(command) = steps_prefix
-        .iter()
-        .rev()
-        .filter_map(|step| step.tool_calls.as_deref())
-        .flatten()
-        .find(|c| source_call_id.is_some_and(|id| same_call_id(c.tool_call_id.as_str(), id)))
-        .and_then(command_of)
-    else {
-        return text.to_string();
-    };
-
+fn strip_command_echo(text: &str, command: &str) -> String {
     // At most one line is dropped, because a shell echoes the command once.
     // Filtering every line that appears in the command deleted real output:
     // `echo /etc/hosts` printing `/etc/hosts` is a result, not an echo, and
