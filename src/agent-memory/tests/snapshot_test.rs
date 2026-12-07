@@ -1477,6 +1477,82 @@ fn reclaim_treats_a_directory_named_like_a_sidecar_as_absent() {
     assert!(dir.join("snap_D.json").is_dir());
 }
 
+#[test]
+fn reclaim_repairs_sidecar_cut_inside_utf8_label() {
+    let (_tmp, svc) = setup();
+    svc.write("notes.md", "original", false).unwrap();
+    let snapshot = svc.mem_snapshot(Some("备份")).unwrap();
+    svc.write("notes.md", "edited", true).unwrap();
+
+    let dir = svc.mount.meta_dir.join("snapshots");
+    let archive = dir.join(format!("{}.tar.gz", snapshot.id));
+    let sidecar = dir.join(format!("{}.json", snapshot.id));
+    // Simulate an interrupted write after the first byte of the label.
+    let body = std::fs::read(&sidecar).unwrap();
+    let start = body.iter().position(|b| !b.is_ascii()).unwrap();
+    std::fs::write(&sidecar, &body[..=start]).unwrap();
+    assert!(svc.mem_snapshot_list().unwrap().is_empty());
+    age_file(&archive, 2 * 24 * 3600);
+    age_file(&sidecar, 2 * 24 * 3600);
+
+    let report = agent_memory::snapshot::reclaim::reclaim_artifacts(
+        &svc.mount,
+        Duration::from_secs(24 * 3600),
+    );
+    assert_eq!(report.sidecars_repaired, 1);
+    assert_eq!(report.validation_failures, 0);
+    assert_eq!(report.total_removed(), 0);
+    let listed = svc.mem_snapshot_list().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, snapshot.id);
+    svc.mem_snapshot_restore(&snapshot.id).unwrap();
+    assert_eq!(svc.read("notes.md").unwrap(), "original");
+}
+
+#[test]
+fn reclaim_keeps_snapshot_when_sidecar_read_is_denied() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if nix::unistd::geteuid().is_root() {
+        return;
+    }
+
+    let (_tmp, svc) = setup();
+    svc.write("notes.md", "backup contents", false).unwrap();
+    let snapshot = svc.mem_snapshot(None).unwrap();
+    svc.write("notes.md", "live contents", true).unwrap();
+
+    let dir = svc.mount.meta_dir.join("snapshots");
+    let archive = dir.join(format!("{}.tar.gz", snapshot.id));
+    let sidecar = dir.join(format!("{}.json", snapshot.id));
+    let permissions = std::fs::metadata(&sidecar).unwrap().permissions();
+    std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o000)).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&sidecar).unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+
+    let young = agent_memory::snapshot::reclaim::reclaim_artifacts(
+        &svc.mount,
+        Duration::from_secs(24 * 3600),
+    );
+    assert_eq!(young.kept_young, 1);
+    assert_eq!(young.validation_failures, 0);
+
+    age_file(&archive, 2 * 24 * 3600);
+    age_file(&sidecar, 2 * 24 * 3600);
+    let report = agent_memory::snapshot::reclaim::reclaim_artifacts(
+        &svc.mount,
+        std::time::Duration::from_secs(24 * 3600),
+    );
+    assert!(archive.is_file(), "a read error discarded a valid backup");
+    std::fs::set_permissions(&sidecar, permissions).unwrap();
+    assert_eq!(report.validation_failures, 1);
+    assert_eq!(report.total_removed(), 0);
+    svc.mem_snapshot_restore(&snapshot.id).unwrap();
+    assert_eq!(svc.read("notes.md").unwrap(), "backup contents");
+}
+
 /// A corrupt archive with a truncated sidecar must not be "repaired" into
 /// an advertised, unrestorable snapshot — that entry would be listed
 /// forever, fail every restore, and be reclaimed by no rule. The

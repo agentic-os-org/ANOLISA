@@ -8,7 +8,8 @@
 //! 2. sidecar-less `*.tar.gz` — the rename landed but the sidecar write
 //!    failed or the process died first. `list_tarballs` enumerates
 //!    `*.json` only, so the archive is invisible to every user-facing
-//!    operation while still occupying disk.
+//!    operation while still occupying disk. A sidecar that cannot be opened
+//!    or read is retained with its archive for a later sweep.
 //! 3. orphan `*.json` — a sidecar without a regular archive file. With no archive
 //!    there is no restore path (`restore_tarball` checks the archive
 //!    first), so the sidecar is dead weight.
@@ -66,14 +67,33 @@ enum SidecarState {
     Parseable,
     /// Readable but unparseable — repairable.
     Corrupt,
-    /// Resolvable but unreadable, or not there at all — not repairable.
+    /// The sidecar is missing or its path is a directory.
     Absent,
+    /// The sidecar could not be opened or read; retain the pair.
+    Unreadable(MemoryError),
     /// A symlink on the resolution path (or a mount crossing) — the name
     /// was not put there by `create_tarball`. Not repairable; the archive
     /// is discarded and the pair is reported as `tampered_pairs` so
     /// tampering is distinguishable from an ordinary crash leftover in
     /// the report and the summary log.
     Tampered,
+}
+
+/// Finish the anchored read before decoding. A write interrupted inside a
+/// UTF-8 character leaves repairable bytes, while an I/O error needs a retry.
+fn read_sidecar(
+    root: std::os::fd::BorrowedFd<'_>,
+    rel: &Path,
+) -> crate::error::Result<SidecarState> {
+    let mut bytes = Vec::new();
+    crate::safe_fs::open_read(root, rel)?.read_to_end(&mut bytes)?;
+    let Ok(body) = std::str::from_utf8(&bytes) else {
+        return Ok(SidecarState::Corrupt);
+    };
+    Ok(match serde_json::from_str::<super::SnapshotInfo>(body) {
+        Ok(_) => SidecarState::Parseable,
+        Err(_) => SidecarState::Corrupt,
+    })
 }
 
 /// Default age guard: 24 h. A younger artefact may belong to a live
@@ -95,7 +115,7 @@ pub struct ReclaimReport {
     pub archives_removed: usize,
     /// Invalid archives discarded, included in `archives_removed`.
     pub invalid_archives_removed: usize,
-    /// Archives retained because opening or reading them failed.
+    /// Archives retained because opening or reading either file failed.
     pub validation_failures: usize,
     /// `*.json` sidecars removed for having no regular archive file.
     pub sidecars_removed: usize,
@@ -445,34 +465,23 @@ pub fn reclaim_artifacts(mount: &MountPoint, min_age: Duration) -> ReclaimReport
                 continue;
             }
         };
-        // Read the sidecar anchored at the root fd. `read_to_string` fails
-        // with ELOOP/NotFound on a symlinked or dangling sidecar (openat2
-        // NO_SYMLINKS refuses the traversal), so a link never gets read;
-        // `PathOutsideMount` (ELOOP/EXDEV) is reported as tampering rather
-        // than folded into the ordinary absent case.
-        let sidecar_state =
-            match crate::safe_fs::read_to_string(mount.root_fd.as_fd(), &sidecar_rel) {
-                Ok(body) => match serde_json::from_str::<super::SnapshotInfo>(&body) {
-                    Ok(_) => SidecarState::Parseable,
-                    Err(_) => SidecarState::Corrupt,
-                },
-                // A symlink or mount crossing on the resolution path is
-                // tampering: both names are attacker-plantable, neither is
-                // trusted, and the honest outcome is to discard the pair
-                // and surface it as a failure rather than repair through
-                // the link.
-                Err(crate::error::MemoryError::PathOutsideMount(_)) => SidecarState::Tampered,
-                // Unreadable or unresolvable (dangling symlink, permissions,
-                // vanished inode): not repairable — treated like an absent
-                // sidecar. The link itself is never followed.
-                Err(_) => SidecarState::Absent,
-            };
+        let sidecar_state = match read_sidecar(mount.root_fd.as_fd(), &sidecar_rel) {
+            Ok(state) => state,
+            // Never repair through a link or across a mount boundary.
+            Err(MemoryError::PathOutsideMount(_)) => SidecarState::Tampered,
+            Err(MemoryError::NotFound(_)) => SidecarState::Absent,
+            Err(MemoryError::Io(error)) if error.kind() == io::ErrorKind::IsADirectory => {
+                SidecarState::Absent
+            }
+            Err(error) => SidecarState::Unreadable(error),
+        };
+        // Apply one age guard to every sidecar state, including read errors.
+        if !older_than_anchored(mount.root_fd.as_fd(), &archive_rel, min_age, now) {
+            report.kept_young += 1;
+            continue;
+        }
         match sidecar_state {
             SidecarState::Parseable | SidecarState::Corrupt => {
-                if !older_than_anchored(mount.root_fd.as_fd(), &archive_rel, min_age, now) {
-                    report.kept_young += 1;
-                    continue;
-                }
                 // A parseable sidecar cannot establish archive integrity.
                 // Validate before keeping or repairing either kind of pair.
                 let valid = crate::safe_fs::open_read(mount.root_fd.as_fd(), &archive_rel)
@@ -573,14 +582,8 @@ pub fn reclaim_artifacts(mount: &MountPoint, min_age: Duration) -> ReclaimReport
                 }
             }
             SidecarState::Absent => {
-                // No readable sidecar (absent, dangling, or unreadable):
-                // the archive is invisible to list/restore; past the age
-                // guard it is dead weight. The link itself is never
-                // followed and never repaired through.
-                if !older_than_anchored(mount.root_fd.as_fd(), &archive_rel, min_age, now) {
-                    report.kept_young += 1;
-                    continue;
-                }
+                // A missing sidecar or a directory at its path leaves the
+                // archive invisible to list and restore.
                 match std::fs::remove_file(archive) {
                     Ok(()) => report.archives_removed += 1,
                     Err(e) => {
@@ -592,6 +595,13 @@ pub fn reclaim_artifacts(mount: &MountPoint, min_age: Duration) -> ReclaimReport
                     }
                 }
             }
+            SidecarState::Unreadable(error) => {
+                report.validation_failures += 1;
+                tracing::warn!(
+                    "snapshot reclaim: cannot read {}; retaining archive and sidecar: {error}",
+                    sidecar.display()
+                );
+            }
             SidecarState::Tampered => {
                 // A symlinked (or mount-crossing) sidecar: the same
                 // discard-the-pair outcome as absent, but counted as
@@ -600,10 +610,6 @@ pub fn reclaim_artifacts(mount: &MountPoint, min_age: Duration) -> ReclaimReport
                 // snapshots directory. The link itself is never removed:
                 // the sweep never deletes names it cannot classify as its
                 // own regular artefacts.
-                if !older_than_anchored(mount.root_fd.as_fd(), &archive_rel, min_age, now) {
-                    report.kept_young += 1;
-                    continue;
-                }
                 match std::fs::remove_file(archive) {
                     Ok(()) => {
                         report.archives_removed += 1;
