@@ -30,11 +30,19 @@ interface ChartPoint {
   memoryMb: number;
 }
 
+const DEFAULT_PHASE_COLOR = '#e5e7eb';
+
 const phaseColors: Record<SessionResourceTimeline['phases'][number]['kind'], string> = {
   llm: '#dbeafe',
   tool_call: '#ddd6fe',
   idle: '#fb923c',
 };
+
+function getPhaseColor(kind: string): string {
+  return Object.prototype.hasOwnProperty.call(phaseColors, kind)
+    ? phaseColors[kind as keyof typeof phaseColors]
+    : DEFAULT_PHASE_COLOR;
+}
 
 /** Process-level resource context for a Session, summed across associated PIDs. */
 export const SessionResourceChart: React.FC<SessionResourceChartProps> = ({
@@ -50,6 +58,7 @@ export const SessionResourceChart: React.FC<SessionResourceChartProps> = ({
 
   useEffect(() => {
     let cancelled = false;
+    setTimeline(null);
     setLoading(true);
     setError(null);
     fetchSessionResources(sessionId, startNs, endNs)
@@ -58,11 +67,11 @@ export const SessionResourceChart: React.FC<SessionResourceChartProps> = ({
       })
       .catch((reason: unknown) => {
         if (cancelled) return;
+        setTimeline(null);
         if (reason instanceof ApiRequestError && reason.status === 404) {
-          setTimeline(null);
-        } else {
-          setError(reason instanceof Error ? reason.message : String(reason));
+          return;
         }
+        setError(reason instanceof Error ? reason.message : String(reason));
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -73,21 +82,45 @@ export const SessionResourceChart: React.FC<SessionResourceChartProps> = ({
   }, [sessionId, startNs, endNs]);
 
   const points = useMemo<ChartPoint[]>(() => {
-    const buckets = new Map<number, ChartPoint>();
+    const buckets = new Map<
+      number,
+      Map<number, { cpuSum: number; memoryMbSum: number; count: number }>
+    >();
     for (const sample of timeline?.samples ?? []) {
       // Sampling is once per second; bucket nearby per-PID observations so a
-      // multi-process Agent is presented as one process-group total.
+      // multi-process Agent is presented as one process-group total without
+      // double-counting a single PID whose samples land in the same second.
       const timestampMs = Math.round(sample.timestamp_ns / 1_000_000_000) * 1_000;
-      const point = buckets.get(timestampMs) ?? {
-        timestampMs,
-        cpuPercent: 0,
-        memoryMb: 0,
-      };
-      point.cpuPercent += sample.cpu_percent;
-      point.memoryMb += sample.memory_bytes / 1024 / 1024;
-      buckets.set(timestampMs, point);
+      let byPid = buckets.get(timestampMs);
+      if (!byPid) {
+        byPid = new Map();
+        buckets.set(timestampMs, byPid);
+      }
+      const memoryMb = sample.memory_bytes / 1024 / 1024;
+      const pidTotals = byPid.get(sample.pid);
+      if (pidTotals) {
+        pidTotals.cpuSum += sample.cpu_percent;
+        pidTotals.memoryMbSum += memoryMb;
+        pidTotals.count += 1;
+      } else {
+        byPid.set(sample.pid, {
+          cpuSum: sample.cpu_percent,
+          memoryMbSum: memoryMb,
+          count: 1,
+        });
+      }
     }
-    return Array.from(buckets.values()).sort((left, right) => left.timestampMs - right.timestampMs);
+    return Array.from(buckets.entries())
+      .sort(([left], [right]) => left - right)
+      .map(([timestampMs, byPid]) => {
+        let cpuPercent = 0;
+        let memoryMb = 0;
+        for (const pidTotals of byPid.values()) {
+          cpuPercent += pidTotals.cpuSum / pidTotals.count;
+          memoryMb += pidTotals.memoryMbSum / pidTotals.count;
+        }
+        return { timestampMs, cpuPercent, memoryMb };
+      });
   }, [timeline]);
 
   if (loading) {
@@ -142,7 +175,7 @@ export const SessionResourceChart: React.FC<SessionResourceChartProps> = ({
               yAxisId="cpu"
               x1={phase.start_timestamp_ns / 1_000_000}
               x2={phase.end_timestamp_ns / 1_000_000}
-              fill={phaseColors[phase.kind]}
+              fill={getPhaseColor(phase.kind)}
               fillOpacity={phase.kind === 'idle' ? 0.3 : 0.55}
               strokeOpacity={0}
             />
