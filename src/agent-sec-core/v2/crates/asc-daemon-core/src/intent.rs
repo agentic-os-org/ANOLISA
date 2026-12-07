@@ -1,5 +1,7 @@
-//! Unapproved proposals from authenticated peers within bounded input budgets.
+//! Unapproved proposals and advisory reviews from authenticated peers within bounded input budgets.
 //! Execution permits remain held after connection timeouts until execution ends.
+
+mod drift;
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};

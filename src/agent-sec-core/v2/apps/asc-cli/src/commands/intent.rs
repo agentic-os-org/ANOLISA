@@ -1,8 +1,8 @@
-//! Task- and command-to-Cedar proposals through the daemon plus local rule-to-Cedar init; every
-//! outcome is an unapproved candidate, never an approval.
+//! Cedar proposals, local rule-to-Cedar init, and advisory intent drift checks.
 
 mod command;
 mod credential;
+mod drift;
 mod render;
 
 use std::io::{self, Read as _, Write as _};
@@ -47,6 +47,8 @@ pub(crate) enum IntentCommand {
     Propose(Propose),
     /// Derives the Cedar a single hook-observed command needs; sends only command and cwd.
     ProposeCommand(command::ProposeCommand),
+    /// Checks whether a proposed tool action serves a user-confirmed task.
+    Drift(drift::Drift),
     /// Generates validated Cedar locally from explicit rules; no daemon, model or network.
     Init(Init),
 }
@@ -158,6 +160,9 @@ pub enum IntentFailure {
     /// A command proposal was rejected locally; no request reached the daemon.
     #[error("invalid command proposal: {0}")]
     Input(&'static str),
+    /// An intent drift request failed local input decoding.
+    #[error("invalid intent drift input: {0}")]
+    DriftInput(&'static str),
     /// Local daemon transport failed; no local fallback is enabled.
     #[error("intent daemon transport failed; no candidate or local fallback")]
     Transport,
@@ -184,7 +189,9 @@ impl IntentFailure {
     /// Returns 2 for clarification, 130 for interruption and 1 for other execution errors.
     pub const fn exit_code(&self) -> u8 {
         match self {
-            Self::Clarification(_) | Self::Credential(_) | Self::Input(_) => 2,
+            Self::Clarification(_) | Self::Credential(_) | Self::Input(_) | Self::DriftInput(_) => {
+                2
+            }
             Self::Interrupted => 130,
             _ => 1,
         }
@@ -204,6 +211,7 @@ impl IntentCommand {
         let result = match self {
             Self::Propose(options) => options.run(socket, timeout, &interrupted),
             Self::ProposeCommand(options) => options.run(socket, timeout, &interrupted),
+            Self::Drift(options) => options.run(socket, timeout, &interrupted),
             // Init is a pure local computation, so it needs neither the socket nor an
             // interruptible wait.
             Self::Init(options) => options.run(),
@@ -260,7 +268,7 @@ impl Init {
                 ..IntentSpec::default()
             });
         };
-        let raw = read_spec_source(path).map_err(|error| {
+        let raw = read_bounded_source(path, SPEC_FILE_BYTES).map_err(|error| {
             IntentFailure::Spec(render::escape(&format!(
                 "cannot read spec file {path}: {error}"
             )))
@@ -275,9 +283,9 @@ impl Init {
     }
 }
 
-fn read_spec_source(path: &str) -> io::Result<String> {
+fn read_bounded_source(path: &str, max_bytes: usize) -> io::Result<String> {
     let mut buffer = String::new();
-    let limit = SPEC_FILE_BYTES as u64 + 1;
+    let limit = max_bytes as u64 + 1;
     if path == "-" {
         io::stdin().lock().take(limit).read_to_string(&mut buffer)?;
     } else {

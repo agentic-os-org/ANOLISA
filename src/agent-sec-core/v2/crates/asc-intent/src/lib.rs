@@ -1,4 +1,4 @@
-//! Generates unapproved Cedar candidates from a task, a hook command/cwd or explicit local rules;
+//! Checks intent drift and generates unapproved Cedar candidates from tasks, commands or rules;
 //! base policy is never updated and permission mapping, PDP intersection and execution happen
 //! downstream. The model flow lives in `policy_generator.rs`; the deterministic, model-free flow
 //! lives in `spec.rs`.
@@ -7,6 +7,7 @@
 #![deny(missing_docs)]
 
 mod command_files;
+pub mod drift;
 mod intent_extraction;
 mod policy_generator;
 mod policy_summary;

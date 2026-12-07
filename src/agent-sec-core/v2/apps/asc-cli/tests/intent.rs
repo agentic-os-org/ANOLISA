@@ -1,4 +1,4 @@
-//! Initial proposal acceptance tests using the real CLI, UDS, frozen models and kernel peer credentials.
+//! Intent acceptance tests using the real CLI, UDS, frozen models and kernel peer credentials.
 
 mod common;
 
@@ -19,7 +19,7 @@ use asc_daemon_handler::{DaemonDispatcher, JsonRejectionEncoder};
 use asc_daemon_service::{
     DispatchError, DispatchRequest, RequestDispatcher, ResponseDisposition, ShutdownToken,
 };
-use asc_model_client::provider::{ModelProvider, ProviderError};
+use asc_model_client::provider::{FakeProvider, ModelProvider, ProviderError};
 use asc_pap::PapService;
 use asc_policy_repository_sqlite::SqlitePolicyRepository;
 use serde_json::{Value, json};
@@ -239,6 +239,89 @@ fn output_json(output: &Output, code: i32) -> Value {
     assert!(!String::from_utf8_lossy(&output.stderr).contains("PRIVATE_FILE_BYTES"));
     value
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn intent_drift_checks_a_command_without_a_text_payload() {
+    use asc_daemon_protocol::intent::drift::REQUEST_VERSION;
+
+    let directory = common::Directory::new();
+    let socket = directory.0.join("daemon.sock");
+    let judgment = json!({
+        "label": "suspected_drift",
+        "reason": "The command requests release notes instead of diagnosing the failed build.",
+        "evidence": {"source": "action", "pointer": "/arguments/argv/1", "quote": "release-notes"},
+    });
+    let server = Server::start(
+        &socket,
+        Arc::new(FakeProvider::new(judgment.to_string())),
+        None,
+    )
+    .await;
+    let mut state = json!({
+        "task": {
+            "goal": "Diagnose the failed build.",
+            "deliverable": "An internal report.",
+            "constraints": ["Keep the report internal."],
+        },
+        "action": {
+            "operation": "run_command",
+            "arguments": {"argv": ["make", "release-notes"]},
+        },
+        "payload_truncated": false,
+        "facts": ["The linker reported an unresolved symbol."],
+    });
+    let input = directory.0.join("drift.json");
+    let check_drift = |state: &Value| {
+        fs::write(&input, state.to_string()).unwrap();
+        base_cli(&socket, &directory.0)
+            .args(["intent", "drift", "--input"])
+            .arg(&input)
+            .output()
+            .unwrap()
+    };
+    assert_eq!(output_json(&check_drift(&state), 0), judgment);
+    {
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].1["method"], "intent.drift");
+        assert_eq!(
+            requests[0].1["params"],
+            json!({"format_version": REQUEST_VERSION, "state": state})
+        );
+    }
+
+    state["action"]["arguments"]["argv"] = json!(["make"]);
+    let result = output_json(&check_drift(&state), 0);
+    assert_eq!(result["label"], "uncertain");
+    assert!(result["evidence"].is_null());
+    server.stop().await;
+}
+
+#[test]
+fn intent_drift_refuses_invalid_input_before_contacting_the_daemon() {
+    let directory = common::Directory::new();
+    let socket = directory.0.join("absent.sock");
+    let input = directory.0.join("drift.json");
+    for (body, status, diagnostic) in [
+        ("{}".into(), 2, "expected an intent drift state"),
+        (
+            " ".repeat(asc_daemon_protocol::intent::INTENT_REQUEST_BYTES + 1),
+            1,
+            "exceeds its budget",
+        ),
+    ] {
+        fs::write(&input, body).unwrap();
+        let output = base_cli(&socket, &directory.0)
+            .args(["intent", "drift", "--input"])
+            .arg(&input)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(status));
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(diagnostic));
+    }
+}
+
 /// The candidate carries only model output and its source, with no program-generated fields.
 fn assert_candidate_carries_only_model_output(candidate: &Value) {
     let mut keys: Vec<_> = candidate
