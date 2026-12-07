@@ -548,7 +548,6 @@ test("slow pending child releases do not delay Controller polling", { timeout: 1
       instance.releases.add(task);
     }
     instance.listen({ automatic: false });
-    void instance.retryRelease();
     try {
       await until(() => pollTimes.length >= 4 && releaseAttempts >= 1);
       for (let i = 1; i < 4; i++)
@@ -558,6 +557,71 @@ test("slow pending child releases do not delay Controller polling", { timeout: 1
         );
     } finally {
       await instance.stop();
+    }
+    assert.equal(instance.releaseTimer, undefined);
+  });
+});
+
+test("stop pauses pending release retries and start or listen re-arms them", { timeout: 10000 }, async () => {
+  const identity = { generation: "g1", config_revision: "c1" };
+  let failRemaining = 0;
+  let releaseAttempts = 0;
+  await withSocket((request) => {
+    if (request.operation.method === "status")
+      return {
+        identity,
+        result: { sdk_protocol: contract.sdk_protocol, sdk_control_protocol: "aw-sdk-control/v1" },
+        error: null,
+      };
+    if (request.operation.method === "sdk_control")
+      return { identity, result: { application_id: "app", request: null }, error: null };
+    if (request.operation.method === "release_instance") {
+      releaseAttempts++;
+      if (failRemaining > 0) {
+        failRemaining--;
+        return { identity, result: null, error: "instance_release_timeout" };
+      }
+      return { identity, result: {}, error: null };
+    }
+    return { identity, result: {}, error: null };
+  }, async (endpoint) => {
+    for (const resume of ["start", "listen"]) {
+      failRemaining = 2;
+      releaseAttempts = 0;
+      const instance = new Instance({
+        endpoint, target: "app", availability: "required", timeoutMs: 120, reconnectMs: 100,
+        capabilities: { events: {} }, install: () => true,
+      });
+      const connection = { identity, handle: { binding: { instance_id: "root" } }, routes: { events: {}, hooks: [] } };
+      instance.connection = connection;
+      instance.state = "ready";
+      const sibling = new Task(instance, connection);
+      sibling.binding = { instance_id: `sibling-${resume}` };
+      sibling.acknowledged = true;
+      instance.tasks.add(sibling);
+      const task = new Task(instance, connection);
+      task.binding = { instance_id: `child-${resume}` };
+      task.acknowledged = true;
+      instance.tasks.add(task);
+
+      await assert.rejects(task.close(), { code: "instance_release_timeout" });
+      assert.equal(releaseAttempts, 1);
+      assert.equal(instance.releases.size, 1);
+
+      await instance.stop();
+      assert.equal(instance.releaseTimer, undefined);
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      assert.equal(releaseAttempts, 1);
+      assert.equal(instance.releases.size, 1);
+
+      if (resume === "start") instance.start();
+      else instance.listen({ automatic: false });
+      try {
+        await until(() => instance.releases.size === 0 && task.closed, 450);
+        assert.equal(releaseAttempts, 3);
+      } finally {
+        await instance.stop();
+      }
     }
   });
 });

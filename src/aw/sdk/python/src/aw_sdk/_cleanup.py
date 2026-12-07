@@ -62,18 +62,22 @@ async def close_task_event(task: "Task", hook: dict, payload: dict, rpc_fn: Call
         raise
 
 
-def schedule_release_retry(instance: "Instance") -> None:
-    if instance.closed or not instance._releases:
+def schedule_release_retry(instance: "Instance", *, immediate: bool = False) -> None:
+    if instance.closed or getattr(instance, "_release_paused", False) or not instance._releases:
         return
     loop = getattr(instance, "_release_loop", None)
     if loop is None or loop.done():
-        instance._release_loop = asyncio.create_task(_run_release_loop(instance))
+        instance._release_loop = asyncio.create_task(_run_release_loop(instance, immediate))
 
 
-async def _run_release_loop(instance: "Instance") -> None:
-    while not instance.closed and instance._releases:
+async def _run_release_loop(instance: "Instance", immediate: bool = False) -> None:
+    if immediate and not instance.closed and instance._releases:
+        await asyncio.sleep(0)
+        if not instance.closed and not getattr(instance, "_release_paused", False) and instance._releases:
+            await instance.retry_release()
+    while not instance.closed and not getattr(instance, "_release_paused", False) and instance._releases:
         await asyncio.sleep(min(instance.reconnect_ms, 1000) / 1000)
-        if instance.closed or not instance._releases:
+        if instance.closed or getattr(instance, "_release_paused", False) or not instance._releases:
             return
         await instance.retry_release()
 

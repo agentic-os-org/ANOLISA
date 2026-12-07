@@ -207,12 +207,21 @@ export class Controller {
   }
 }
 
-export function scheduleReleaseRetry(instance) {
-  if (instance.closed || !instance.releases.size || instance.releaseTimer) return;
+export function scheduleReleaseRetry(
+  instance,
+  delayMs = Math.min(instance.options.reconnectMs, 1000),
+) {
+  if (
+    instance.closed ||
+    instance.releasePaused ||
+    !instance.releases.size ||
+    instance.releaseTimer
+  )
+    return;
   instance.releaseTimer = setTimeout(() => {
     instance.releaseTimer = undefined;
-    void instance.retryRelease();
-  }, Math.min(instance.options.reconnectMs, 1000));
+    if (!instance.closed && !instance.releasePaused) void instance.retryRelease();
+  }, delayMs);
   instance.releaseTimer.unref();
 }
 
@@ -307,8 +316,10 @@ export async function releaseTask(task) {
       }
     }
   }
+  const firstFailure = !task.instance.releases.has(task);
   task.instance.tasks.delete(task);
   if (!confirmedGone && !connection.released) {
+    if (firstFailure) task.instance.releasePaused = false;
     task.environment = {};
     task.pendingReleaseError = failure;
     task.instance.releases.delete(task);

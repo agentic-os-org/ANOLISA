@@ -13,6 +13,7 @@ import {
   releaseRegistration,
   releaseTask,
   retryPendingReleases,
+  scheduleReleaseRetry,
   shutdownInstance,
 } from "./control.mjs";
 const neutral = () => ({
@@ -179,7 +180,9 @@ export class Instance {
     if (this.connecting) throw new AwError("sdk_control_busy");
     clearInterval(this.timer);
     this.timer = undefined;
+    this.releasePaused = false;
     this.controller = new Controller(this, automatic);
+    scheduleReleaseRetry(this, 0);
   }
   async detachControl() {
     if ([...this.tasks].some((task) => !task.closed && !task.fallback))
@@ -232,6 +235,8 @@ export class Instance {
     if (this.controller && !this.controller.finished)
       throw new AwError("sdk_control_already_listening");
     if (this.closed) throw new AwError("instance_closed");
+    this.releasePaused = false;
+    scheduleReleaseRetry(this, 0);
     this.startPresenter();
     if (this.timer) return;
     const attempt = () => {
@@ -248,6 +253,7 @@ export class Instance {
     return retryPendingReleases(this);
   }
   async stop() {
+    this.releasePaused = true;
     this.presenter?.abort();
     clearInterval(this.timer);
     this.timer = undefined;

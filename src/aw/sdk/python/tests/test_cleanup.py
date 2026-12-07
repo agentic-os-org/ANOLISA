@@ -271,6 +271,44 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
         for prev, curr in zip(polls, polls[1:4]):
             self.assertLess(curr - prev, 0.35)
 
+    async def test_stop_pauses_and_start_or_listen_rearms_pending_releases(self) -> None:
+        self.instance.reconnect_ms = 100
+        for resume in ("start", "listen"):
+            task = await self.instance.task()
+            fail_remaining = 2
+            attempts = 0
+
+            async def flaky_release(endpoint, identity, operation, timeout_ms):
+                nonlocal attempts, fail_remaining
+                if operation["method"] == "release_instance":
+                    attempts += 1
+                    if fail_remaining > 0:
+                        fail_remaining -= 1
+                        raise AwError("instance_release_timeout")
+                return await rpc(endpoint, identity, operation, timeout_ms)
+
+            with patch("aw_sdk.client.rpc", flaky_release):
+                await task.close_attachment()
+                self.assertEqual(attempts, 1)
+                self.assertIn(task, self.instance._releases)
+                await self.instance.stop()
+                await asyncio.sleep(0.25)
+                self.assertEqual(attempts, 1)
+                self.assertIn(task, self.instance._releases)
+
+                if resume == "start":
+                    self.instance.start()
+                else:
+                    self.instance.listen(automatic=False)
+                try:
+                    await asyncio.wait_for(
+                        self.fixture.until(lambda: not self.instance._releases and task.closed),
+                        timeout=0.45,
+                    )
+                    self.assertEqual(attempts, 3)
+                finally:
+                    await self.instance.stop()
+
     async def test_fenced_task_repeated_failures_retain_zero_requests_or_tracebacks(self) -> None:
         import gc
         import os
