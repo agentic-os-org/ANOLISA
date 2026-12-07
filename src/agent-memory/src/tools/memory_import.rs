@@ -417,7 +417,7 @@ fn import_single(
     // Reconstruct the markdown file
     let content = reconstruct_markdown(&mem.frontmatter, &mem.content);
 
-    // Use safe_fs::write for secure write with openat2 + RESOLVE_BENEATH
+    // Resolve the write within the mount.
     let rel_path = crate::ns::paths::relative_to_mount(&svc.mount, &target_path);
     let rel_path_path = Path::new(&rel_path);
 
@@ -431,13 +431,19 @@ fn import_single(
         std::fs::create_dir_all(parent)?;
     }
 
-    crate::safe_fs::write(svc.mount.root_fd.as_fd(), rel_path_path, content.as_bytes())?;
-
-    Ok(if exists {
-        ImportAction::Overwritten
-    } else {
-        ImportAction::Imported
-    })
+    let root_fd = svc.mount.root_fd.as_fd();
+    match crate::safe_fs::write_create_new(root_fd, rel_path_path, content.as_bytes()) {
+        Ok(_) => Ok(ImportAction::Imported),
+        Err(MemoryError::AlreadyExists(_)) if strategy == ImportStrategy::SkipExisting => {
+            Ok(ImportAction::Skipped)
+        }
+        Err(MemoryError::AlreadyExists(_)) => {
+            let staging_dir = Path::new(svc.mount.meta_dir_name());
+            crate::safe_fs::write_atomic(root_fd, staging_dir, rel_path_path, content.as_bytes())?;
+            Ok(ImportAction::Overwritten)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Remove all .md files under the mount root (for overwrite strategy).
