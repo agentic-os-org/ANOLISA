@@ -307,6 +307,8 @@ def load_reports(report_dir: str) -> dict:
         try:
             with open(rp) as f:
                 report = json.load(f)
+            if not isinstance(report, dict):
+                continue
             trace_file = report.get("trace_file", "")
             if trace_file:
                 reports[trace_file] = report

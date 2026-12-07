@@ -239,3 +239,17 @@ def test_offline_report_cli_uses_shared_formats(
         entrypoint.main()
     assert "邮件整理" in csv_path.read_text(encoding="utf-8")
     assert "abc123" in csv_path.read_text(encoding="utf-8")
+
+
+def test_load_reports_skips_non_object_json(
+    entrypoint: ModuleType, tmp_path: Path
+) -> None:
+    (tmp_path / "batch_results.json").write_text("[]\n", encoding="utf-8")
+    (tmp_path / "T001_abc.json").write_text(
+        json.dumps({"trace_file": "T001_abc.jsonl", "score": 1.0}),
+        encoding="utf-8",
+    )
+
+    reports = entrypoint.load_reports(str(tmp_path))
+
+    assert reports == {"T001_abc.jsonl": {"trace_file": "T001_abc.jsonl", "score": 1.0}}
