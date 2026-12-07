@@ -1,4 +1,4 @@
-import { normalizeMessageRole, type AgentMessage } from "./openclaw-bridge.js";
+import { normalizeMessageRole, transcriptSummary, type AgentMessage } from "./openclaw-bridge.js";
 import { estimateTokens, estimateTokenWeight } from "./estimate-tokens.js";
 import { TokenBudgetExceededError } from "./budget-error.js";
 
@@ -213,6 +213,8 @@ function escapedContentWeight(text: string): number {
 }
 
 function extractText(msg: AgentMessage): string {
+  const summary = transcriptSummary(msg);
+  if (summary !== undefined) return summary;
   if (typeof msg.content === "string") return msg.content;
   if (Array.isArray(msg.content)) {
     return msg.content

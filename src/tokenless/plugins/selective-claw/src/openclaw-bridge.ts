@@ -3,6 +3,7 @@ export { TokenBudgetExceededError } from "./budget-error.js";
 export type AgentMessage = {
   role: string;
   content?: any;
+  summary?: string;
   timestamp?: number;
   toolCallId?: string;
   toolUseId?: string;
@@ -17,6 +18,14 @@ export function normalizeMessageRole(role: string): "system" | "user" | "assista
     return role;
   }
   return "user";
+}
+
+export function transcriptSummary(message: AgentMessage): string | undefined {
+  if ((message.role === "branchSummary" || message.role === "compactionSummary") &&
+      typeof message.summary === "string") {
+    return message.summary;
+  }
+  return undefined;
 }
 
 export type ContextEngineInfo = {
