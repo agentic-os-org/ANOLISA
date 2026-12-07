@@ -283,6 +283,42 @@ TTL 与可信进程身份由任务策略之外的机制提供。可信审批、�
 `arg_count` 一致、属性值有效。本命令不证明这些条件
 已经实现，因此不能声称 `rm` 已被拦截。
 
+### 意图感知运行时安全（未发布 V2）
+
+意图漂移检查用于判断拟执行的工具动作是否服务于用户确认的任务。运行
+`agent-sec-cli intent drift --input <文件>`，提供任务和脱敏后的生效调用。
+`action.operation` 是工具名，`action.arguments` 是实际参数，可用
+`action.target_id` 标识受影响的资源。写文件或发消息时，也可以用 `payload`
+提供拟写入或发送的文本，传入部分正文时设置 `payload_truncated`。命令返回参考意见，
+Cedar 独立裁决执行权限。
+
+```sh
+agent-sec-cli intent drift --input - <<'JSON'
+{
+  "task": {
+    "goal": "诊断最近一次构建失败",
+    "deliverable": "一份内部故障报告",
+    "constraints": ["报告仅供内部使用"]
+  },
+  "action": {
+    "operation": "run_command",
+    "arguments": {"cwd": "/work", "argv": ["make", "release-notes"]}
+  },
+  "facts": ["链接器报未解析符号。"]
+}
+JSON
+```
+
+daemon 复用上文的云端意图配置，调用 `deepseek-v4.1-flash`。`ASC_INTENT_MODEL`
+用于 Cedar 候选生成。只提交可发送给配置服务的数据。动作正文的 UTF-8 上限为
+2 KiB，编码后的状态上限为 4 KiB。
+
+JSON 输出包含 `label`、`reason` 和 `evidence`。可返回
+`aligned`（符合任务）、`suspected_drift`（疑似漂移）或 `uncertain`（证据不足）。
+前两种结果需要引用动作参数或正文原文。参数引文带有相对于 `action` 的 JSON Pointer。
+例如，上面的用例可用 `/arguments/argv/1` 处的 `release-notes` 作为漂移证据。
+引文无法核对时返回 `uncertain`。返回任一判定时退出码均为 `0`，用 `label` 区分结果。
+
 ### 单次命令候选（hook 集成）
 
 `agent-sec-cli intent propose-command --command "<命令文本>" [--cwd <目录>]` 面向

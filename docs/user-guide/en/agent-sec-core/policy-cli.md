@@ -376,6 +376,47 @@ attribute values.
 This command does not establish these conditions and must not be described as
 blocking `rm`.
 
+### Intent-Aware Runtime Security (unreleased V2)
+
+The intent drift check evaluates whether a proposed action serves a user-confirmed
+task. Run `agent-sec-cli intent drift --input <file>` with the task and a redacted
+projection of the effective call. Supply the tool name in `action.operation` and
+put the actual parameters in `action.arguments`. An optional `action.target_id`
+identifies the affected resource. For content submitted to a tool, such as a
+message body or file text, supply the visible text in `payload` and set
+`payload_truncated` if the excerpt is partial. The command returns an advisory
+judgment. Cedar authorizes execution separately.
+
+```sh
+agent-sec-cli intent drift --input - <<'JSON'
+{
+  "task": {
+    "goal": "Diagnose the last build failure",
+    "deliverable": "An internal failure report",
+    "constraints": ["Keep the report internal"]
+  },
+  "action": {
+    "operation": "run_command",
+    "arguments": {"cwd": "/work", "argv": ["make", "release-notes"]}
+  },
+  "facts": ["The linker reported an unresolved symbol."]
+}
+JSON
+```
+
+The daemon uses the cloud intent configuration above and calls
+`deepseek-v4.1-flash`. `ASC_INTENT_MODEL` applies to Cedar proposals.
+Submit only data suitable for sending to the configured service. The payload
+may contain up to 2 KiB of UTF-8 and the encoded state up to 4 KiB.
+
+JSON output contains `label`, `reason` and `evidence`. The labels are
+`aligned`, `suspected_drift` and `uncertain`. A decisive result quotes either a
+scalar parameter identified by a JSON Pointer relative to `action` or text in the
+`payload`. In this example, the drift evidence can quote `release-notes` at
+`/arguments/argv/1`. If the evidence cannot be verified, the result is
+`uncertain`. The CLI exits `0` for each returned judgment. Read the label to
+interpret the result.
+
 ### Propose for a single hook command
 
 `agent-sec-cli intent propose-command --command "<command text>" [--cwd <dir>]` serves

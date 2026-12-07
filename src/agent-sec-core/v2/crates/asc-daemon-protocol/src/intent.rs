@@ -4,6 +4,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub mod drift;
+
 /// Full request budget (including newlines).
 pub const INTENT_REQUEST_BYTES: usize = 256 * 1024;
 /// Full result budget.

@@ -1,6 +1,6 @@
 [package]
 name = "asc-intent"
-description = "Direct task-to-Cedar candidate generation with schema, path and Strict validation"
+description = "Intent drift checks and validated Cedar candidate generation"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
