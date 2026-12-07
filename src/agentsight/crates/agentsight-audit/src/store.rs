@@ -263,6 +263,8 @@ impl AuditStore {
                 position INTEGER NOT NULL,
                 PRIMARY KEY(case_id, event_id)
             );
+            CREATE INDEX IF NOT EXISTS idx_risk_evidence_links_event
+                ON risk_evidence_links(event_id, case_id);
             CREATE TABLE IF NOT EXISTS policy_revisions (
                 policy_id TEXT NOT NULL,
                 revision INTEGER NOT NULL,
@@ -514,6 +516,7 @@ impl AuditStore {
                     THEN excluded.severity ELSE risk_cases.severity END,
                 risk_score = MAX(risk_cases.risk_score, excluded.risk_score),
                 blocked = MAX(risk_cases.blocked, excluded.blocked),
+                opened_at_ns = MIN(risk_cases.opened_at_ns, excluded.opened_at_ns),
                 updated_at_ns = MAX(risk_cases.updated_at_ns, excluded.updated_at_ns),
                 summary = CASE
                     WHEN excluded.updated_at_ns >= risk_cases.updated_at_ns
@@ -539,22 +542,21 @@ impl AuditStore {
             [&case.correlation_key],
             |row| row.get(0),
         )?;
-        let next_position: i64 = transaction.query_row(
+        let mut next_position: i64 = transaction.query_row(
             "SELECT COALESCE(MAX(position) + 1, 0)
              FROM risk_evidence_links WHERE case_id = ?1",
             [&stored_case_id],
             |row| row.get(0),
         )?;
-        for (position, event_id) in evidence_ids.iter().enumerate() {
-            transaction.execute(
+        for event_id in evidence_ids {
+            let inserted = transaction.execute(
                 "INSERT OR IGNORE INTO risk_evidence_links (case_id, event_id, position)
                  VALUES (?1, ?2, ?3)",
-                params![
-                    stored_case_id,
-                    event_id.to_string(),
-                    next_position + position as i64
-                ],
+                params![stored_case_id, event_id.to_string(), next_position],
             )?;
+            if inserted == 1 {
+                next_position += 1;
+            }
         }
         transaction.commit()?;
         parse_uuid(&stored_case_id)
@@ -740,7 +742,11 @@ impl AuditStore {
         for chunk in event_ids.chunks(500) {
             let placeholders: String = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
             let sql = format!(
-                "SELECT event_id, case_id FROM risk_evidence_links WHERE event_id IN ({placeholders})"
+                "SELECT links.event_id, links.case_id
+                 FROM risk_evidence_links AS links
+                 JOIN risk_cases AS cases ON cases.case_id = links.case_id
+                 WHERE links.event_id IN ({placeholders})
+                 ORDER BY cases.updated_at_ns DESC, cases.case_id ASC"
             );
             let mut stmt = conn.prepare(&sql)?;
             let params: Vec<String> = chunk.iter().map(|id| id.to_string()).collect();
@@ -757,7 +763,7 @@ impl AuditStore {
                     .map_err(|_| AuditError::InvalidData(format!("bad event_id: {eid_str}")))?;
                 let cid = Uuid::parse_str(&cid_str)
                     .map_err(|_| AuditError::InvalidData(format!("bad case_id: {cid_str}")))?;
-                result.insert(eid, cid);
+                result.entry(eid).or_insert(cid);
             }
         }
         Ok(result)
@@ -771,58 +777,7 @@ impl AuditStore {
     /// database, serialization, stored-data, or lock error.
     pub fn case_detail(&self, case_id: Uuid) -> Result<RiskCaseDetail, AuditError> {
         let conn = self.connection()?;
-        let row = conn
-            .query_row(
-                "SELECT case_id, correlation_key, policy_id, policy_revision, agent_id,
-                        session_id, severity, risk_score, status, blocked, opened_at_ns,
-                        updated_at_ns, summary
-                 FROM risk_cases WHERE case_id = ?1",
-                [case_id.to_string()],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, i64>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, Option<String>>(5)?,
-                        row.get::<_, String>(6)?,
-                        row.get::<_, i64>(7)?,
-                        row.get::<_, String>(8)?,
-                        row.get::<_, i64>(9)?,
-                        row.get::<_, i64>(10)?,
-                        row.get::<_, i64>(11)?,
-                        row.get::<_, String>(12)?,
-                    ))
-                },
-            )
-            .optional()?
-            .ok_or(AuditError::MissingCase(case_id))?;
-        let case = risk_case_from_row(row)?;
-        let linked_evidence_count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM risk_evidence_links WHERE case_id = ?1",
-            [case_id.to_string()],
-            |row| row.get(0),
-        )?;
-        let mut statement = conn.prepare(
-            "SELECT events.event_json
-             FROM risk_evidence_links AS links
-             JOIN security_events AS events ON events.event_id = links.event_id
-             WHERE links.case_id = ?1
-             ORDER BY links.position ASC",
-        )?;
-        let rows = statement.query_map([case_id.to_string()], |row| row.get::<_, String>(0))?;
-        let mut evidence = Vec::new();
-        for row in rows {
-            evidence.push(serde_json::from_str(&row?)?);
-        }
-        if linked_evidence_count != evidence.len() as i64 {
-            return Err(AuditError::InvalidData(format!(
-                "risk case {case_id} has {linked_evidence_count} evidence links but only {} stored events",
-                evidence.len()
-            )));
-        }
-        Ok(RiskCaseDetail { case, evidence })
+        load_case_detail(&conn, case_id)
     }
 
     /// Updates the human review state without changing immutable policy provenance.
@@ -837,8 +792,10 @@ impl AuditStore {
         status: RiskCaseStatus,
         updated_at_ns: u64,
     ) -> Result<RiskCase, AuditError> {
-        let changed = self.connection()?.execute(
-            "UPDATE risk_cases SET status = ?1, updated_at_ns = ?2 WHERE case_id = ?3",
+        let mut conn = self.connection()?;
+        let transaction = conn.transaction()?;
+        let changed = transaction.execute(
+            "UPDATE risk_cases SET status = ?1, updated_at_ns = MAX(updated_at_ns, ?2) WHERE case_id = ?3",
             params![
                 risk_status(status),
                 sqlite_time(updated_at_ns)?,
@@ -848,12 +805,69 @@ impl AuditStore {
         if changed == 0 {
             return Err(AuditError::MissingCase(case_id));
         }
-        Ok(self.case_detail(case_id)?.case)
+        let detail = load_case_detail(&transaction, case_id)?;
+        transaction.commit()?;
+        Ok(detail.case)
     }
 
     fn connection(&self) -> Result<MutexGuard<'_, Connection>, AuditError> {
         self.conn.lock().map_err(|_| AuditError::Poisoned)
     }
+}
+
+fn load_case_detail(conn: &Connection, case_id: Uuid) -> Result<RiskCaseDetail, AuditError> {
+    let row = conn
+        .query_row(
+            "SELECT case_id, correlation_key, policy_id, policy_revision, agent_id,
+                    session_id, severity, risk_score, status, blocked, opened_at_ns,
+                    updated_at_ns, summary
+             FROM risk_cases WHERE case_id = ?1",
+            [case_id.to_string()],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, i64>(7)?,
+                    row.get::<_, String>(8)?,
+                    row.get::<_, i64>(9)?,
+                    row.get::<_, i64>(10)?,
+                    row.get::<_, i64>(11)?,
+                    row.get::<_, String>(12)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or(AuditError::MissingCase(case_id))?;
+    let case = risk_case_from_row(row)?;
+    let linked_evidence_count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM risk_evidence_links WHERE case_id = ?1",
+        [case_id.to_string()],
+        |row| row.get(0),
+    )?;
+    let mut statement = conn.prepare(
+        "SELECT events.event_json
+         FROM risk_evidence_links AS links
+         JOIN security_events AS events ON events.event_id = links.event_id
+         WHERE links.case_id = ?1
+         ORDER BY links.position ASC",
+    )?;
+    let rows = statement.query_map([case_id.to_string()], |row| row.get::<_, String>(0))?;
+    let mut evidence = Vec::new();
+    for row in rows {
+        evidence.push(serde_json::from_str(&row?)?);
+    }
+    if linked_evidence_count != evidence.len() as i64 {
+        return Err(AuditError::InvalidData(format!(
+            "risk case {case_id} has {linked_evidence_count} evidence links but only {} stored events",
+            evidence.len()
+        )));
+    }
+    Ok(RiskCaseDetail { case, evidence })
 }
 
 fn ensure_containment_source_binding_column(connection: &Connection) -> Result<(), AuditError> {
@@ -1124,5 +1138,242 @@ fn parse_status(value: &str) -> Result<RiskCaseStatus, AuditError> {
         _ => Err(AuditError::InvalidData(format!(
             "unknown risk status '{value}'"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agentsight_enforcement_protocol::{EventIdentity, FileAction, PROTOCOL_VERSION};
+
+    fn event(occurred_at_ns: u64) -> SecurityEvent {
+        SecurityEvent {
+            event_id: Uuid::from_u128(u128::from(occurred_at_ns)),
+            occurred_at_ns,
+            observed_at_ns: occurred_at_ns,
+            identity: EventIdentity {
+                binding_id: Uuid::from_u128(1),
+                agent_id: "agent".into(),
+                agent_name: None,
+                session_id: None,
+                conversation_id: None,
+                tool_call_id: None,
+                pid: 42,
+                process_start_time: 1,
+                ppid: None,
+                cgroup_id: None,
+                protocol_version: PROTOCOL_VERSION,
+                enforcer_version: "test".into(),
+                actplane_revision: "test".into(),
+            },
+            kind: SecurityEventKind::FileAction(FileAction {
+                policy_id: "policy".into(),
+                policy_revision: 1,
+                operation: "read".into(),
+                path: "/test".into(),
+                resource_class: "file".into(),
+                succeeded: true,
+                errno: None,
+                rule_id: None,
+            }),
+        }
+    }
+
+    fn case(opened_at_ns: u64, updated_at_ns: u64, summary: &str) -> RiskCase {
+        RiskCase {
+            case_id: Uuid::from_u128(u128::from(updated_at_ns)),
+            correlation_key: "correlation".into(),
+            policy_id: "policy".into(),
+            policy_revision: 1,
+            agent_id: "agent".into(),
+            session_id: None,
+            severity: RiskSeverity::High,
+            risk_score: 85,
+            status: RiskCaseStatus::Open,
+            blocked: false,
+            opened_at_ns,
+            updated_at_ns,
+            summary: summary.into(),
+        }
+    }
+
+    #[test]
+    fn review_case_preserves_newer_activity_against_retention_purge() -> Result<(), AuditError> {
+        let store = AuditStore::open_in_memory()?;
+        let evidence = event(100);
+        store.insert_event(&evidence)?;
+        let case_id = store.upsert_case(&case(100, 200, "active"), &[evidence.event_id])?;
+        let reviewed = store.review_case(case_id, RiskCaseStatus::Resolved, 150)?;
+        assert_eq!(reviewed.status, RiskCaseStatus::Resolved);
+        assert_eq!(reviewed.updated_at_ns, 200);
+
+        assert_eq!(store.purge_before(175)?, 0);
+        let detail = store.case_detail(case_id)?;
+        assert_eq!(detail.case, reviewed);
+        assert_eq!(detail.evidence, [evidence]);
+        assert!(store.purge_before(250)? > 0);
+        assert!(
+            matches!(store.case_detail(case_id), Err(AuditError::MissingCase(id)) if id == case_id)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn upsert_case_keeps_earliest_open_time_and_contiguous_positions() -> Result<(), AuditError> {
+        let source = event(100);
+        let sink1 = event(150);
+        let sink2 = event(200);
+        let older = (case(100, 150, "older"), &sink1);
+        let newer = (case(120, 200, "newer"), &sink2);
+
+        for (first, second) in [(&older, &newer), (&newer, &older)] {
+            let store = AuditStore::open_in_memory()?;
+            for event in [&source, &sink1, &sink2] {
+                store.insert_event(event)?;
+            }
+            let case_id = store.upsert_case(&first.0, &[source.event_id, first.1.event_id])?;
+            assert_eq!(
+                store.upsert_case(&second.0, &[source.event_id, second.1.event_id])?,
+                case_id
+            );
+
+            let detail = store.case_detail(case_id)?;
+            assert_eq!(
+                (detail.case.opened_at_ns, detail.case.updated_at_ns),
+                (100, 200)
+            );
+            assert_eq!(detail.case.summary, "newer");
+            assert_eq!(
+                detail.evidence.iter().collect::<Vec<_>>(),
+                [&source, first.1, second.1]
+            );
+
+            let conn = store.connection()?;
+            let mut stmt = conn.prepare(
+                "SELECT position FROM risk_evidence_links WHERE case_id = ?1 ORDER BY position",
+            )?;
+            let positions = stmt
+                .query_map([case_id.to_string()], |row| row.get::<_, i64>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert_eq!(positions, [0, 1, 2]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn containment_activation_keeps_newer_case_activity_timestamp() -> Result<(), AuditError> {
+        use crate::{ContainmentAction, ContainmentLifecycle};
+
+        let store = AuditStore::open_in_memory()?;
+        let case_id = store.upsert_case(&case(100, 120, "open case"), &[])?;
+        let action = ContainmentAction {
+            action_id: Uuid::from_u128(10),
+            case_id,
+            binding_id: Uuid::from_u128(20),
+            source_binding_id: Some(Uuid::from_u128(30)),
+            agent_id: "agent".into(),
+            root_pid: 42,
+            process_start_time: 1,
+            source_path: "/tmp/secret".into(),
+            duration_secs: None,
+            expires_at_ns: None,
+            lifecycle_state: ContainmentLifecycle::Pending,
+            blocked_at_ns: None,
+            requested_by: "system".into(),
+            failure_stage: None,
+            failure_reason: None,
+            attempt_count: 1,
+            next_retry_at_ns: None,
+            created_at_ns: 100,
+            updated_at_ns: 100,
+        };
+        store.claim_containment_action(&action)?;
+        store.review_case(case_id, RiskCaseStatus::Confirmed, 200)?;
+
+        assert_eq!(
+            store.activate_containment_action(action.action_id, 100, 150)?,
+            ContainmentActivationResult::Activated
+        );
+        let detail = store.case_detail(case_id)?;
+        assert_eq!(detail.case.status, RiskCaseStatus::Resolved);
+        assert_eq!(detail.case.updated_at_ns, 200);
+        let stored_action = store
+            .containment_action(action.action_id)?
+            .expect("action should exist");
+        assert_eq!(stored_action.updated_at_ns, 150);
+        Ok(())
+    }
+
+    #[test]
+    fn review_case_rolls_back_when_evidence_is_dangling() -> Result<(), AuditError> {
+        let store = AuditStore::open_in_memory()?;
+        let missing_event = Uuid::from_u128(999);
+        let case_id = store.upsert_case(&case(100, 200, "dangling"), &[missing_event])?;
+
+        assert!(matches!(
+            store.review_case(case_id, RiskCaseStatus::Resolved, 250),
+            Err(AuditError::InvalidData(_))
+        ));
+        let unchanged = store.connection()?.query_row(
+            "SELECT status, updated_at_ns FROM risk_cases WHERE case_id = ?1",
+            [case_id.to_string()],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+        )?;
+        assert_eq!(unchanged, ("open".to_string(), 200));
+        Ok(())
+    }
+
+    #[test]
+    fn case_ids_for_events_prefers_most_recently_updated_case_and_reopens_legacy_schema()
+    -> Result<(), AuditError> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(
+            "CREATE TABLE security_events (
+                event_id TEXT PRIMARY KEY, event_type TEXT NOT NULL, occurred_at_ns INTEGER NOT NULL,
+                observed_at_ns INTEGER NOT NULL, agent_id TEXT NOT NULL, agent_name TEXT,
+                session_id TEXT, pid INTEGER NOT NULL, process_start_time INTEGER NOT NULL,
+                binding_id TEXT NOT NULL, policy_id TEXT, policy_revision INTEGER, result TEXT,
+                destination_class TEXT, event_json TEXT NOT NULL
+            );
+            CREATE TABLE risk_cases (
+                case_id TEXT PRIMARY KEY, correlation_key TEXT NOT NULL UNIQUE,
+                policy_id TEXT NOT NULL, policy_revision INTEGER NOT NULL, agent_id TEXT NOT NULL,
+                session_id TEXT, severity TEXT NOT NULL, risk_score INTEGER NOT NULL,
+                status TEXT NOT NULL, blocked INTEGER NOT NULL, opened_at_ns INTEGER NOT NULL,
+                updated_at_ns INTEGER NOT NULL, summary TEXT NOT NULL
+            );
+            CREATE TABLE risk_evidence_links (
+                case_id TEXT NOT NULL, event_id TEXT NOT NULL, position INTEGER NOT NULL,
+                PRIMARY KEY(case_id, event_id)
+            );
+            CREATE TABLE policy_revisions (
+                policy_id TEXT NOT NULL, revision INTEGER NOT NULL, policy_json TEXT NOT NULL,
+                created_at_ns INTEGER NOT NULL, PRIMARY KEY(policy_id, revision)
+            );
+            CREATE TABLE containment_actions (
+                action_id TEXT PRIMARY KEY, case_id TEXT NOT NULL, binding_id TEXT NOT NULL UNIQUE,
+                agent_id TEXT NOT NULL, root_pid INTEGER NOT NULL, process_start_time INTEGER NOT NULL,
+                source_path TEXT NOT NULL, duration_secs INTEGER, expires_at_ns INTEGER,
+                lifecycle_state TEXT NOT NULL, blocked_at_ns INTEGER, requested_by TEXT NOT NULL,
+                failure_stage TEXT, failure_reason TEXT, attempt_count INTEGER NOT NULL,
+                next_retry_at_ns INTEGER, created_at_ns INTEGER NOT NULL, updated_at_ns INTEGER NOT NULL
+            );",
+        )?;
+        let store = AuditStore::from_connection(conn)?;
+        let shared = event(100);
+        store.insert_event(&shared)?;
+
+        let mut newer_low_uuid = case(100, 300, "newer");
+        newer_low_uuid.case_id = Uuid::from_u128(0x0001);
+        newer_low_uuid.correlation_key = "k-newer".into();
+        let mut older_high_uuid = case(100, 150, "older");
+        older_high_uuid.case_id = Uuid::from_u128(0x00ff);
+        older_high_uuid.correlation_key = "k-older".into();
+
+        store.upsert_case(&newer_low_uuid, &[shared.event_id])?;
+        store.upsert_case(&older_high_uuid, &[shared.event_id])?;
+        let map = store.case_ids_for_events(&[shared.event_id])?;
+        assert_eq!(map.get(&shared.event_id), Some(&newer_low_uuid.case_id));
+        Ok(())
     }
 }
