@@ -12,11 +12,14 @@ use rustix::event::{PollFd, PollFlags, poll};
 /// Launch parameters for a static file access policy.
 #[derive(Debug, Args)]
 pub struct LandlockRun {
+    /// Install the supported filesystem rights and verify filesystem operations.
+    #[arg(long, conflicts_with_all = ["policy", "command", "check", "best_effort", "status_fd"])]
+    probe: bool,
     /// Cedar policy text or a Cedar source envelope.
     ///
-    /// Unenforceable file restrictions block launch by default.
-    #[arg(long)]
-    policy: PathBuf,
+    /// Unprojectable file restrictions and execution statements block launch by default.
+    #[arg(long, required_unless_present = "probe")]
+    policy: Option<PathBuf>,
     /// Allow and report incomplete Cedar projection or older Landlock ABIs.
     ///
     /// Broad read grants can remain active despite a descendant deny. Conflicting
@@ -31,23 +34,32 @@ pub struct LandlockRun {
     #[arg(long, conflicts_with = "check", value_name = "FD")]
     status_fd: Option<u32>,
     /// Executable name or path, followed by its arguments.
-    #[arg(trailing_var_arg = true, required = true, num_args = 1..)]
+    #[arg(trailing_var_arg = true, required_unless_present = "probe", num_args = 1..)]
     command: Vec<OsString>,
 }
 
 impl LandlockRun {
-    /// Checks the selected policy or installs it and executes the command.
+    /// Probes the kernel, checks the selected policy, or launches the command.
     ///
     /// # Errors
-    /// Returns an error on launch or reporting failures. A rejected check prints
-    /// its report and returns a nonzero exit code.
+    /// Returns an error on launch or reporting failures. A failed probe or check
+    /// prints its report and returns a nonzero exit code.
     pub fn run(&self) -> io::Result<u8> {
+        if self.probe {
+            let report = asc_landlock::probe();
+            write_report(io::stdout().lock(), &report)?;
+            return Ok(u8::from(!report.succeeded()));
+        }
+        let policy_path = self
+            .policy
+            .as_deref()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing policy"))?;
         let (program, args) = self
             .command
             .split_first()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing command"))?;
         let launch = Launch {
-            policy_path: &self.policy,
+            policy_path,
             program,
             args,
             mode: if self.best_effort {
@@ -78,7 +90,7 @@ impl LandlockRun {
     }
 }
 
-fn write_report(mut out: impl io::Write, report: &Report) -> io::Result<()> {
+fn write_report(mut out: impl io::Write, report: &impl serde::Serialize) -> io::Result<()> {
     serde_json::to_writer(&mut out, report).map_err(io::Error::other)?;
     writeln!(out)
 }

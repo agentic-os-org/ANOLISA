@@ -4,6 +4,8 @@
 
 #[path = "landlock_task/descriptor_failures.rs"]
 mod descriptor_failures;
+#[path = "landlock_task/probe.rs"]
+mod probe;
 #[path = "landlock_task/reports.rs"]
 mod reports;
 
@@ -14,6 +16,7 @@ use std::process::{Command, Stdio};
 const CLI: &str = env!("CARGO_BIN_EXE_agent-sec-cli");
 const PYTHON: &str = "/usr/bin/python3";
 const READ: &str = r#"action == SecCore::Action::"file.read""#;
+const EXEC: &str = r#"action == SecCore::Action::"file.exec""#;
 const WRITE: &str = r#"action == SecCore::Action::"file.write""#;
 const READ_WRITE: &str =
     r#"action in [SecCore::Action::"file.read", SecCore::Action::"file.write"]"#;
@@ -697,4 +700,99 @@ fn kernel_launcher_rejects_missing_symlink_and_shared_inode_grants() {
         launch(&policy).arg("--best-effort"),
         "multiply linked file grant",
     );
+}
+
+#[test]
+fn cedar_exec_grants_apply_to_the_target_and_descendants() {
+    if std::env::var_os("ASC_TASK_LANDLOCK_INTEGRATION").is_none() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let binary = Path::new("/bin/true");
+    let allowed = fixture.root.join("allowed-exec");
+    let blocked = fixture.root.join("blocked-exec");
+    let script = fixture.root.join("interpreter-input.sh");
+    fs::copy(binary, &allowed).unwrap();
+    fs::copy(binary, &blocked).unwrap();
+    fs::write(&script, "#!/bin/sh\nexit 37\n").unwrap();
+    let python = fs::canonicalize(PYTHON).unwrap();
+    let shell = fs::canonicalize("/bin/sh").unwrap();
+    let mut policy = statement("permit", READ, "when", &tree(Path::new("/")));
+    policy.push_str(&statement("permit", EXEC, "when", &file(&allowed)));
+    for executable in [&python, &shell] {
+        policy.push_str(&statement(
+            "permit",
+            EXEC,
+            "when",
+            &tree(executable.parent().unwrap()),
+        ));
+    }
+    for runtime in ["/lib", "/lib64", "/usr/lib", "/usr/lib64"] {
+        if let Ok(runtime) = fs::canonicalize(runtime) {
+            policy.push_str(&statement("permit", EXEC, "when", &tree(&runtime)));
+        }
+    }
+    fs::write(&fixture.policy, &policy).unwrap();
+
+    let script_source = r#"
+import errno, subprocess, sys
+allowed, blocked, shell, script = sys.argv[1:]
+assert subprocess.run([allowed]).returncode == 0
+try:
+    subprocess.run([blocked])
+except PermissionError as error:
+    assert error.errno == errno.EACCES
+else:
+    raise AssertionError("ungranted executable ran")
+assert subprocess.run([shell, script]).returncode == 37
+"#;
+    let probe = Command::new(CLI)
+        .args(["landlock", "--probe"])
+        .output()
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+    assert!(probe.status.success(), "{report}");
+    let abi = report["kernel_abi"].as_u64().unwrap();
+    eprintln!("Landlock execution integration ABI {abi}");
+    let modes: &[&[&str]] = if abi >= 3 {
+        &[&[], &["--best-effort"]]
+    } else {
+        &[&["--best-effort"]]
+    };
+    for mode in modes {
+        let direct = launch(&fixture.policy)
+            .args(*mode)
+            .arg("--")
+            .arg(&blocked)
+            .output()
+            .unwrap();
+        assert!(!direct.status.success());
+        assert!(String::from_utf8_lossy(&direct.stderr).contains("Permission denied"));
+        let output = launch(&fixture.policy)
+            .args(*mode)
+            .args(["--", PYTHON, "-c", script_source])
+            .args([&allowed, &blocked, &shell, &script])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        fs::write(
+            &fixture.policy,
+            statement("forbid", EXEC, "when", &file(&blocked)),
+        )
+        .unwrap();
+        let denied = launch(&fixture.policy)
+            .args(*mode)
+            .arg("--")
+            .arg(&blocked)
+            .output()
+            .unwrap();
+        assert!(!denied.status.success());
+        assert!(String::from_utf8_lossy(&denied.stderr).contains("Permission denied"));
+        fs::write(&fixture.policy, &policy).unwrap();
+    }
 }

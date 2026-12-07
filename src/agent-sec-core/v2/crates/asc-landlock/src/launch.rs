@@ -1,6 +1,7 @@
 //! Launch a program with a static Landlock file access policy.
 
 mod descriptors;
+mod probe;
 
 #[cfg(test)]
 mod tests;
@@ -31,6 +32,7 @@ use crate::{
     Mode as ProjectionMode, Operation, ProjectedRule, Report, invalid, projection,
 };
 pub use descriptors::open_status_pipe;
+pub use probe::{ProbeReport, probe};
 
 const MAX_POLICY_BYTES: u64 = 4 * 1024 * 1024;
 
@@ -175,7 +177,7 @@ impl Launch<'_> {
         report.kernel_abi = abi.as_ref().ok().copied();
         let handled = file_access_for_abi(report.kernel_abi.unwrap_or(3));
         if let Some(abi) = report.kernel_abi {
-            report.handled_access = access_names(handled);
+            report.handled_access = access_names(handled & !AccessFs::Execute);
             report.kernel_limitations = kernel_limitations(abi);
         }
         let executable = executable
@@ -191,6 +193,15 @@ impl Launch<'_> {
             handled,
         )
         .map_err(|error| (FailureStage::Policy, error))?;
+        // Only policies without applicable execution statements retain ambient execution.
+        let handled = if plan.handles_execution {
+            if report.kernel_abi.is_some() {
+                report.handled_access = access_names(handled);
+            }
+            handled
+        } else {
+            handled & !AccessFs::Execute
+        };
         report.projected = plan
             .access
             .iter()
@@ -268,18 +279,25 @@ fn is_executable(path: &Path) -> bool {
 }
 
 fn probe_abi() -> Result<i32, LandlockError> {
-    // With no flags and no_new_privs disabled, apply only queries Landlock support.
-    let status = RestrictSelf::default()
-        .no_new_privs(false)
-        .apply()
-        .map_err(kernel_error)?;
+    // The constructor queries the ABI. Keep errno from that call because
+    // landlock maps errors other than EOPNOTSUPP to NotImplemented.
+    let query = RestrictSelf::default();
+    let query_error = io::Error::last_os_error();
+    // With no flags and no_new_privs disabled, apply only returns that status.
+    let status = query.no_new_privs(false).apply()?;
     match status.landlock {
         LandlockStatus::Available {
             effective_abi,
             kernel_abi,
         } => Ok(kernel_abi.unwrap_or(effective_abi as i32)),
-        LandlockStatus::NotEnabled => Err(kernel_error("Landlock LSM is disabled")),
-        LandlockStatus::NotImplemented => Err(kernel_error("Landlock ABI query is unavailable")),
+        LandlockStatus::NotEnabled => Err(LandlockError::AbiQuery {
+            message: "Landlock LSM is disabled",
+            source: query_error,
+        }),
+        LandlockStatus::NotImplemented => Err(LandlockError::AbiQuery {
+            message: "Landlock ABI query is unavailable",
+            source: query_error,
+        }),
     }
 }
 
@@ -303,7 +321,10 @@ pub(super) fn file_access_for_abi(abi: i32) -> BitFlags<AccessFs> {
         // controls are outside this PEP's file access policy.
         _ => ABI::V5,
     };
-    AccessFs::ReadFile | AccessFs::ReadDir | AccessFs::from_write(filesystem_abi)
+    AccessFs::Execute
+        | AccessFs::ReadFile
+        | AccessFs::ReadDir
+        | AccessFs::from_write(filesystem_abi)
 }
 
 fn kernel_limitations(abi: i32) -> Vec<KernelLimitation> {
@@ -332,11 +353,7 @@ fn install_rules(
     access: BTreeMap<crate::policy::Scope, BitFlags<AccessFs>>,
     projected: &mut [ProjectedRule],
 ) -> Result<(), SetupError> {
-    let mut rules: RulesetCreated = Ruleset::default()
-        .set_compatibility(CompatLevel::HardRequirement)
-        .handle_access(handled)
-        .and_then(Ruleset::create)
-        .map_err(install_error)?;
+    let mut rules = create_ruleset(handled).map_err(|error| (FailureStage::Installation, error))?;
     for (scope, access) in access {
         let (descriptor, kind) =
             open_grant(&scope.path).map_err(|error| (FailureStage::Policy, error))?;
@@ -362,17 +379,23 @@ fn install_rules(
         };
         rules = rules
             .add_rule(PathBeneath::new(descriptor, access))
-            .map_err(install_error)?;
+            .map_err(|error| (FailureStage::Installation, error.into()))?;
     }
-    let status = rules.restrict_self().map_err(install_error)?;
-    if status.ruleset != RulesetStatus::FullyEnforced {
-        return Err(install_error("partial Landlock ruleset"));
-    }
-    Ok(())
+    apply_ruleset(rules).map_err(|error| (FailureStage::Installation, error))
 }
 
-fn install_error(message: impl std::fmt::Display) -> SetupError {
-    (FailureStage::Installation, kernel_error(message))
+fn create_ruleset(handled: BitFlags<AccessFs>) -> Result<RulesetCreated, LandlockError> {
+    Ok(Ruleset::default()
+        .set_compatibility(CompatLevel::HardRequirement)
+        .handle_access(handled)?
+        .create()?)
+}
+
+fn apply_ruleset(rules: RulesetCreated) -> Result<(), LandlockError> {
+    if rules.restrict_self()?.ruleset != RulesetStatus::FullyEnforced {
+        return Err(kernel_error("partial Landlock ruleset"));
+    }
+    Ok(())
 }
 
 fn read_policy(path: &Path) -> Result<String, LandlockError> {

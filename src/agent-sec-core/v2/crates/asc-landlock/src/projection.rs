@@ -12,7 +12,9 @@ use asc_policy_types::cedar::CedarPolicySource;
 use cedar_policy::pst::{BinaryOp, Clause, Effect, Expr, ResourceConstraint, Template};
 use landlock::{ABI, AccessFs, BitFlags};
 
-use crate::policy::{Scope, actions, only_non_file_actions, paths, write_operation_equality};
+use crate::policy::{
+    Scope, actions, may_control_execution, only_non_file_actions, paths, write_operation_equality,
+};
 use crate::report::{Diagnostic, DiagnosticKind};
 use crate::{LandlockError, MAX_PATHS, invalid};
 
@@ -36,6 +38,7 @@ pub(super) struct Plan {
     pub access: BTreeMap<Scope, BitFlags<AccessFs>>,
     pub diagnostics: Vec<Diagnostic>,
     pub has_applicable_rules: bool,
+    pub handles_execution: bool,
 }
 
 impl Plan {
@@ -47,6 +50,7 @@ impl Plan {
     fn add_grants(&mut self, statements: &[Statement<'_>], handled: BitFlags<AccessFs>) {
         for (name, access, directories_only) in [
             ("read", read_access(), false),
+            ("execute", AccessFs::Execute.into(), false),
             ("write content", content_access(), false),
             (
                 "create or reparent",
@@ -66,7 +70,7 @@ impl Plan {
                 } else if grant.path == "/dev/null" {
                     access & (AccessFs::ReadFile | AccessFs::WriteFile | AccessFs::IoctlDev)
                 } else {
-                    access & (content_access() | AccessFs::ReadFile)
+                    access & (content_access() | AccessFs::ReadFile | AccessFs::Execute)
                 };
                 *self.access.entry(grant.clone()).or_default() |= access;
             }
@@ -89,9 +93,11 @@ pub(super) fn compile(
         access: BTreeMap::new(),
         diagnostics: Vec::new(),
         has_applicable_rules: false,
+        handles_execution: false,
     };
     let mut statements = Vec::new();
     let mut total_paths = 0;
+    let mut grantable = handled;
     for (id, statement) in &syntax.policies {
         let body = statement.body();
         let label = body
@@ -120,24 +126,31 @@ pub(super) fn compile(
                 continue;
             }
         }
+        // An applicable execution statement must never fall back to ambient
+        // execution merely because its predicate cannot be represented.
+        let controls_execution = may_control_execution(&body.action, &body.resource);
+        plan.handles_execution |= controls_execution;
         let guarded = body.annotations.keys().any(|name| name.as_str() != "id");
         let restrict = body.effect == Effect::Forbid || guarded;
         let rule = match lower(residual.body(), restrict, handled) {
             Ok(rule) => rule,
             Err(error) => {
-                if restrict {
-                    plan.record(
+                let (kind, reason) = match (controls_execution, restrict) {
+                    (true, true) => {
+                        grantable &= !AccessFs::Execute;
+                        (
+                            DiagnosticKind::Unenforced,
+                            "cannot project execution restriction; withholding all execution grants",
+                        )
+                    }
+                    (true, false) => (
                         DiagnosticKind::Unenforced,
-                        label,
-                        format!("skipped restriction: {error}"),
-                    );
-                } else {
-                    plan.record(
-                        DiagnosticKind::SkippedGrant,
-                        label,
-                        format!("skipped grant: {error}"),
-                    );
-                }
+                        "cannot project execution grant; withholding this grant",
+                    ),
+                    (false, true) => (DiagnosticKind::Unenforced, "skipped restriction"),
+                    (false, false) => (DiagnosticKind::SkippedGrant, "skipped grant"),
+                };
+                plan.record(kind, label, format!("{reason}: {error}"));
                 continue;
             }
         };
@@ -167,7 +180,7 @@ pub(super) fn compile(
         });
     }
     plan.has_applicable_rules = !statements.is_empty();
-    plan.add_grants(&statements, handled);
+    plan.add_grants(&statements, grantable);
     Ok(plan)
 }
 
@@ -317,7 +330,10 @@ fn lower(
         access |= read_access();
     }
     if rights.write {
-        access |= handled & !read_access();
+        access |= handled & !(read_access() | AccessFs::Execute);
+    }
+    if rights.execute {
+        access |= AccessFs::Execute;
     }
     let mut rule = Rule {
         access,
@@ -329,7 +345,7 @@ fn lower(
         [] => vec![Scope::new("/", true)?],
         [Clause::When(expr)] => {
             if let Some((condition, operation)) = operation {
-                if rights.read || !rights.write {
+                if rights.read || rights.execute || !rights.write {
                     return Err(invalid("operation predicates require file.write"));
                 }
                 match operation {

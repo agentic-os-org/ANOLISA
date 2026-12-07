@@ -5,6 +5,8 @@
 `agent-sec-cli sandbox run` 根据调用方提供的文件和网络权限限制目标命令及其子进程，
 在本地执行，无需 `agent-sec-daemon`。调用方选择权限，sandbox 在启动命令前安装这些限制。
 
+要探测 Linux 环境，或使用 Cedar 文件策略启动命令，请参阅[独立 Landlock CLI](landlock.md)。
+
 ## 运行要求
 
 按[组件指南](index.md#安装)安装 Rust V2 CLI。默认 Linux 后端要求 Linux、非特权 user namespace，

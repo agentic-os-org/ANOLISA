@@ -1,0 +1,93 @@
+# 使用独立 Landlock CLI
+
+[English](../../en/agent-sec-core/landlock.md)
+
+用 `agent-sec-cli landlock` 检查 Linux 环境，也可以在启动命令前安装 Cedar 文件策略。
+独立启动器通过 Landlock 约束目标命令及其子进程。[沙箱命令](sandbox.md)中的
+`sandbox run --landlock` 用于给现有沙箱叠加内核写入限制。
+
+## 运行要求
+
+使用 [Linux Rust V2 源码构建](../getting-started/building.md)，并确认
+`agent-sec-cli landlock --help` 列出了 `--probe`。请在工作负载实际运行的宿主机或容器中，
+以同一个用户执行探测。内核需要启用 Landlock LSM，并允许相关系统调用。
+探测需要一个可写的临时目录，设置 `TMPDIR` 时使用该目录。无需 root 或 daemon。
+
+探测和 best-effort 启动支持 Landlock ABI 1 及以上，严格模式的策略预检和启动要求 ABI 3
+及以上。CLI 支持选用截至 ABI 5 的文件系统权限，运行时向当前内核查询 ABI。
+
+## 探测宿主机或容器的 Landlock
+
+```bash
+agent-sec-cli landlock --probe
+```
+
+探测无需策略文件或目标程序。它在工作线程中安装测试规则集，确认已授权路径上的操作成功，
+未授权路径上的操作返回 `EACCES`。标准输出只有一条 JSON 记录。退出码 `0` 表示安装、
+适用的行为测试和清理都成功。探测失败返回 `1`。
+
+| 字段 | 含义 |
+| --- | --- |
+| `version`、`operation` | 报告格式版本和操作名称 `probe`。 |
+| `kernel_abi` | 当前内核返回的 ABI，查询失败时为 `null`。 |
+| `installation` | `installed` 表示内核已应用规则集。安装前失败时为 `not_attempted`，准备或应用规则集失败时为 `failed`。 |
+| `handled_access` | 已安装到测试规则集中的权限。规则集默认拒绝这些操作，并按路径规则授权。 |
+| `verified_access` | 实际通过允许和拒绝测试的操作。探测读取（`read_file`）、写入（`write_file`）、新建普通文件（`make_reg`）、文件删除（`remove_file`，包括验证可写目录内仍可禁删），以及内核支持时的截断（`truncate`）。 |
+| `skipped_access` | 当前 ABI 缺少的探测能力。ABI 1 和 2 会列出 `truncate`。 |
+| `allowed_read`、`blocked_read_errno` | `true` 和 `13` 表示授权文件读到了预期内容，另一个文件返回 `EACCES`。 |
+| `error` | 成功时为 `null`。失败报告 `stage`、`message`，以及可获取的 `errno`。操作失败时通过 `access` 标识权限，清理失败时包含 `fixture_path`。 |
+| `cleanup_error` | 主要错误发生后，清理也失败时出现。包含清理错误和 `fixture_path`，可据此定位残留的测试文件。 |
+
+例如，`handled_access` 中的 `execute` 表示探测装上了执行权限控制。实际做过的行为测试见
+`verified_access`。
+
+### 文件系统权限
+
+| 权限 | 首次支持的 ABI | Landlock 可以允许或拒绝的操作 |
+| --- | --- | --- |
+| `execute` | 1 | 将文件作为程序执行。 |
+| `read_file` | 1 | 以读取方式打开文件。 |
+| `read_dir` | 1 | 打开目录以读取或列出目录项。 |
+| `write_file` | 1 | 以写入方式打开文件。规则集接管 `truncate` 后，带 `O_TRUNC` 打开文件还会检查截断权限。 |
+| `truncate` | 3 | 修改文件长度，或用 `O_TRUNC` 清空文件。 |
+| `remove_dir` | 1 | 删除空目录，或在重命名时移除目录的旧名称。 |
+| `remove_file` | 1 | 删除文件目录项，或在重命名时移除旧名称。 |
+| `make_char` | 1 | 添加字符设备节点。 |
+| `make_dir` | 1 | 添加子目录。 |
+| `make_reg` | 1 | 添加普通文件。 |
+| `make_sock` | 1 | 添加有文件系统路径的 Unix 域套接字。 |
+| `make_fifo` | 1 | 添加命名管道。 |
+| `make_block` | 1 | 添加块设备节点。 |
+| `make_sym` | 1 | 添加符号链接。 |
+| `refer` | 2 | 跨目录移动条目或创建硬链接，还需满足源和目标的其他权限。 |
+| `ioctl_dev` | 5 | 对字符设备和块设备发起设备专用的 `ioctl` 操作。 |
+
+对应对象类型支持重命名或硬链接时，`make_*` 权限也控制能否添加目标目录项。详见
+[Linux 文件系统权限](https://docs.kernel.org/6.6/userspace-api/landlock.html#filesystem-flags)和
+[设备 ioctl 支持](https://docs.kernel.org/6.10/userspace-api/landlock.html#ioctl-support)。
+
+## 启动前预检 Cedar 策略
+
+在 `policy.cedar` 所在目录执行以下命令，把实际要启动的程序放在 `--` 后。示例使用
+`/bin/true`。
+
+```bash
+agent-sec-cli landlock --check --policy policy.cedar -- /bin/true
+agent-sec-cli landlock --check --best-effort --policy policy.cedar -- /bin/true
+```
+
+`--check` 演练规则映射和内核安装，不启动目标。JSON 的 `projected` 列出拟授予的路径权限，
+`diagnostics` 记录规则映射结果。退出码 `0` 表示预检安装成功。拒绝时返回 `1`，并报告
+`error.stage`。依赖 best-effort 结果前，请检查诊断信息。
+去掉 `--check` 即可运行目标。由上层程序监督启动时，可以通过 `--status-fd FD`
+把逐行 JSON 报告写入继承的管道。读取到 EOF，可收到随后发生的 exec 失败。
+
+### 执行规则
+
+用静态 Cedar `file.exec` 规则授权具体的可执行文件路径或目录树。策略应包含目标程序和
+所需的可执行文件，包括适用的解释器。规则覆盖目标及其子进程。具备读取权限时，已获授权的
+解释器可以把脚本当作输入读取。
+
+参数和工作目录谓词需要运行时授权。严格模式会拒绝无法映射的适用执行规则。
+`--best-effort` 继续由 Landlock 管控执行，并撤去无法映射的执行授权。如果无法映射的是
+执行限制，则撤去全部执行授权。没有适用执行规则的策略保留工作负载原有的执行权限。
