@@ -286,16 +286,96 @@ impl GenAISqliteStore {
         end_ns: i64,
         agent_name: Option<&str>,
     ) -> Result<Vec<TraceEventDetail>, Box<dyn std::error::Error>> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        self.query_events_in_time_range(start_ns, end_ns, agent_name, false)
+    }
 
-        let sql = if agent_name.is_some() {
-            trace_event_select!("start_timestamp_ns BETWEEN ?1 AND ?2
-               AND COALESCE(NULLIF(TRIM(agent_name), ''), NULLIF(TRIM(process_name), '')) COLLATE NOCASE = ?3 COLLATE NOCASE")
-        } else {
-            trace_event_select!("start_timestamp_ns BETWEEN ?1 AND ?2")
-        };
+    /// Fetch main-flow calls for metrics, excluding pending and auxiliary calls.
+    pub fn get_main_events_in_time_range(
+        &self,
+        start_ns: i64,
+        end_ns: i64,
+        agent_name: Option<&str>,
+    ) -> Result<Vec<TraceEventDetail>, Box<dyn std::error::Error>> {
+        self.query_events_in_time_range(start_ns, end_ns, agent_name, true)
+    }
 
-        let mut stmt = conn.prepare(sql)?;
+    fn query_events_in_time_range(
+        &self,
+        start_ns: i64,
+        end_ns: i64,
+        agent_name: Option<&str>,
+        main_completed_only: bool,
+    ) -> Result<Vec<TraceEventDetail>, Box<dyn std::error::Error>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| format!("GenAI range query mutex poisoned: {e}"))?;
+        let columns = conn
+            .prepare("PRAGMA table_info(genai_events)")?
+            .query_map([], |row| Ok(row.get::<_, String>(1)?.to_ascii_lowercase()))?
+            .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
+
+        // Read-only stores cannot run migrations. Supply missing columns in a
+        // subquery so the outer query uses the same billing and filter rules
+        // across schema versions. Only fixed identifiers enter the SQL.
+        let mut projection = String::from("*");
+        for name in [
+            "call_id",
+            "end_timestamp_ns",
+            "model",
+            "input_tokens",
+            "output_tokens",
+            "input_messages",
+            "output_messages",
+            "system_instructions",
+            "agent_name",
+            "process_name",
+            "pid",
+            "user_query",
+            "event_json",
+            "trace_id",
+            "cache_read_tokens",
+            "conversation_id",
+            "status",
+            "interruption_type",
+            "input_tokens_includes_cache",
+            "provider",
+            "cache_creation_tokens",
+        ] {
+            if !columns.contains(name) {
+                projection.push_str(&format!(", NULL AS {name}"));
+            }
+        }
+        if !columns.contains("start_timestamp_ns") && columns.contains("timestamp_ns") {
+            projection.push_str(", timestamp_ns AS start_timestamp_ns");
+        }
+        let billed = billed_input_col!();
+        let mut sql = format!(
+            "SELECT id, call_id, start_timestamp_ns, end_timestamp_ns, model,
+                    {billed}, COALESCE(output_tokens, 0),
+                    COALESCE(({billed}), 0) + COALESCE(output_tokens, 0),
+                    input_messages, output_messages, system_instructions, agent_name,
+                    process_name, pid, user_query, event_json, trace_id, cache_read_tokens,
+                    conversation_id, status, interruption_type
+             FROM (SELECT {projection} FROM genai_events)
+             WHERE start_timestamp_ns BETWEEN ?1 AND ?2"
+        );
+        if columns.contains("event_type") {
+            sql.push_str(" AND event_type = 'llm_call'");
+        }
+        if main_completed_only {
+            if columns.contains("status") {
+                sql.push_str(" AND (status IS NULL OR LOWER(TRIM(status)) != 'pending')");
+            }
+            if columns.contains("call_kind") {
+                sql.push_str(" AND (call_kind IS NULL OR TRIM(call_kind) = '' OR LOWER(TRIM(call_kind)) = 'main')");
+            }
+        }
+        if agent_name.is_some() {
+            sql.push_str(" AND COALESCE(NULLIF(TRIM(agent_name), ''), NULLIF(TRIM(process_name), '')) COLLATE NOCASE = ?3 COLLATE NOCASE");
+        }
+        sql.push_str(" ORDER BY start_timestamp_ns ASC, id ASC");
+        let mut stmt = conn.prepare(&sql)?;
 
         let map_row = |row: &rusqlite::Row| -> rusqlite::Result<TraceEventDetail> {
             Ok(TraceEventDetail {
