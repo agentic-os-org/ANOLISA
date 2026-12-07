@@ -117,6 +117,15 @@ fi
 %{_datadir}/agentsight/adapters/dsh/
 
 %changelog
+* Mon Dec 07 2026 liyuqing <liyuqing@alibaba-inc.com> - 0.18.0-1
+- Add trajectory match navigation, activity windows and collected subagent grouping
+- Preserve streamed tools, usage, completion times and terminal Responses output
+- Support legacy read-only stores and isolate failed calls in cache diagnosis
+- Cover namespaced protection targets and retain resolved interruption state
+- Harden health redirects, URL authentication and security verdict display
+- Freeze DSH plugin dependency installation with the committed lockfile
+- See CHANGELOG.md for the remaining fixes
+
 * Thu Nov 26 2026 liyuqing <liyuqing@alibaba-inc.com> - 0.17.1-1
 - Add optional public AW execution audit import and query commands
 - Harden encrypted configuration salt creation and repository-bound fact checks
