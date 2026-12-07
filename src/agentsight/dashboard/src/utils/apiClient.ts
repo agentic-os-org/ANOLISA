@@ -799,14 +799,18 @@ export interface LatencyMetricsSummary {
 export async function fetchLatencyMetrics(
   startNs: number,
   endNs: number,
-  agentName?: string
+  agentName?: string,
+  signal?: AbortSignal
 ): Promise<LatencyMetricsSummary[]> {
   const params = new URLSearchParams({
     start_ns: String(startNs),
     end_ns: String(endNs),
   });
   if (agentName) params.set('agent_name', agentName);
-  return apiFetch<LatencyMetricsSummary[]>(`${API_BASE}/api/metrics/latency?${params.toString()}`);
+  return apiFetch<LatencyMetricsSummary[]>(
+    `${API_BASE}/api/metrics/latency?${params.toString()}`,
+    signal ? { signal } : undefined
+  );
 }
 
 export type CacheStatus = 'no_usage' | 'undeterminable' | 'insufficient_samples' | 'needs_review' | 'healthy';
@@ -1150,6 +1154,7 @@ export async function fetchInterruptions(opts?: {
   severity?: string;
   resolved?: boolean;
   limit?: number;
+  signal?: AbortSignal;
 }): Promise<InterruptionRecord[]> {
   const params = new URLSearchParams();
   if (opts?.startNs !== undefined) params.set('start_ns', String(opts.startNs));
@@ -1160,7 +1165,10 @@ export async function fetchInterruptions(opts?: {
   if (opts?.resolved !== undefined) params.set('resolved', String(opts.resolved));
   if (opts?.limit !== undefined) params.set('limit', String(opts.limit));
   const qs = params.toString() ? `?${params.toString()}` : '';
-  return apiFetch<InterruptionRecord[]>(`${API_BASE}/api/interruptions${qs}`);
+  return apiFetch<InterruptionRecord[]>(
+    `${API_BASE}/api/interruptions${qs}`,
+    opts?.signal ? { signal: opts.signal } : undefined
+  );
 }
 
 /** Per-(severity, type) detail returned by session/trace-counts endpoints. */
@@ -1315,16 +1323,25 @@ export async function fetchInterruptionConversationCounts(
 /**
  * Fetch historical activity for all Agents observed by either SQLite store.
  */
-export async function fetchAgentHealth(): Promise<AgentHealthResponse> {
-  return apiFetch<AgentHealthResponse>(`${API_BASE}/api/agent-health`);
+export async function fetchAgentHealth(opts?: {
+  signal?: AbortSignal;
+}): Promise<AgentHealthResponse> {
+  return apiFetch<AgentHealthResponse>(
+    `${API_BASE}/api/agent-health`,
+    opts?.signal ? { signal: opts.signal } : undefined
+  );
 }
 
 /** Fetch live process health for diagnostics and restart actions. */
 export async function fetchAgentProcessHealth(opts?: {
   includeClients?: boolean;
+  signal?: AbortSignal;
 }): Promise<AgentProcessHealthResponse> {
   const qs = opts?.includeClients ? '?include_clients=true' : '';
-  return apiFetch<AgentProcessHealthResponse>(`${API_BASE}/api/agent-process-health${qs}`);
+  return apiFetch<AgentProcessHealthResponse>(
+    `${API_BASE}/api/agent-process-health${qs}`,
+    opts?.signal ? { signal: opts.signal } : undefined
+  );
 }
 
 /**

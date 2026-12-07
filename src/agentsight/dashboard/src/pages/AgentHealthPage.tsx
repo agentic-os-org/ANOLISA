@@ -166,11 +166,15 @@ const AgentActivitySection: React.FC = () => {
   const [warnings, setWarnings] = useState<string[]>([]);
   const hasDataRef = useRef(false);
   const pollVersionRef = useRef(0);
+  const abortControllerRef = useRef<AbortController | null>(null);
 
   const refresh = useCallback(async () => {
     const version = ++pollVersionRef.current;
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
     try {
-      const data = await fetchAgentHealth();
+      const data = await fetchAgentHealth({ signal: controller.signal });
       if (version !== pollVersionRef.current) return;
       setAgents(Array.isArray(data?.agents) ? data.agents : []);
       setWarnings(Array.isArray(data?.warnings) ? data.warnings : []);
@@ -181,6 +185,9 @@ const AgentActivitySection: React.FC = () => {
         setError(requestError instanceof Error ? requestError.message : t('ah.requestFailed'));
       }
     } finally {
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
       if (version === pollVersionRef.current) setLoading(false);
     }
   }, [t]);
@@ -191,6 +198,8 @@ const AgentActivitySection: React.FC = () => {
     return () => {
       clearInterval(timer);
       pollVersionRef.current += 1;
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
     };
   }, [refresh]);
 
@@ -916,30 +925,39 @@ const AgentStatusSection: React.FC<{ addToast: (msg: string) => void }> = ({ add
   const [latencyLoading, setLatencyLoading] = useState(true);
   const [latencyError, setLatencyError] = useState<string | null>(null);
   const latencyRequestIdRef = useRef(0);
+  const latencyAbortRef = useRef<AbortController | null>(null);
   // refresh() runs on a 10 s poll and after protection toggles; its follow-up
   // fetches (bindings / pending cases) resolve even later. Without a version,
   // a slow older round can land after a newer one and resurrect a just
   // detached binding (the toggle flips back to "protected") or restore stale
   // case counts. Same pattern as latencyRequestIdRef above.
   const refreshVersionRef = useRef(0);
+  const refreshAbortRef = useRef<AbortController | null>(null);
 
   const loadLatency = useCallback(async () => {
     const requestId = ++latencyRequestIdRef.current;
+    latencyAbortRef.current?.abort();
+    const controller = new AbortController();
+    latencyAbortRef.current = controller;
     setLatencyLoading(true);
     setLatencyError(null);
     try {
       const endNs = Date.now() * 1_000_000;
       const startNs = endNs - rangeMs * 1_000_000;
-      const data = await fetchLatencyMetrics(startNs, endNs);
+      const data = await fetchLatencyMetrics(startNs, endNs, undefined, controller.signal);
       if (requestId === latencyRequestIdRef.current) {
         setLatencyMetrics(data);
         setLatencyError(null);
       }
-    } catch (e: any) {
+    } catch (e: unknown) {
       if (requestId === latencyRequestIdRef.current) {
-        setLatencyError(e.message || '');
+        setLatencyMetrics([]);
+        setLatencyError(e instanceof Error ? e.message : '');
       }
     } finally {
+      if (latencyAbortRef.current === controller) {
+        latencyAbortRef.current = null;
+      }
       if (requestId === latencyRequestIdRef.current) {
         setLatencyLoading(false);
       }
@@ -948,9 +966,15 @@ const AgentStatusSection: React.FC<{ addToast: (msg: string) => void }> = ({ add
 
   const refresh = useCallback(async () => {
     const version = ++refreshVersionRef.current;
+    refreshAbortRef.current?.abort();
+    const controller = new AbortController();
+    refreshAbortRef.current = controller;
     try {
       // Fetch all at once (including client/worker), then group by parent_pid under each main card
-      const data = await fetchAgentProcessHealth({ includeClients: true });
+      const data = await fetchAgentProcessHealth({
+        includeClients: true,
+        signal: controller.signal,
+      });
       if (version !== refreshVersionRef.current) return;
       const agentRows = Array.isArray(data?.agents) ? data.agents : [];
       setAgents(agentRows.filter(a => a.role === 'gateway'));
@@ -984,11 +1008,14 @@ const AgentStatusSection: React.FC<{ addToast: (msg: string) => void }> = ({ add
       }).catch(() => undefined);
       setError(null);
       hasDataRef.current = true;
-    } catch (e: any) {
+    } catch (e: unknown) {
       if (version === refreshVersionRef.current && !hasDataRef.current) {
-        setError(e.message || t('ah.requestFailed'));
+        setError(e instanceof Error && e.message ? e.message : t('ah.requestFailed'));
       }
     } finally {
+      if (refreshAbortRef.current === controller) {
+        refreshAbortRef.current = null;
+      }
       if (version === refreshVersionRef.current) {
         setLoading(false);
       }
@@ -1000,6 +1027,8 @@ const AgentStatusSection: React.FC<{ addToast: (msg: string) => void }> = ({ add
       await deleteAgentHealth(pid);
       // A poll started before this acknowledgement still contains the old PID.
       refreshVersionRef.current += 1;
+      refreshAbortRef.current?.abort();
+      refreshAbortRef.current = null;
       setAgents(prev => prev.filter(a => a.pid !== pid));
     } catch (e: any) {
       addToast(t('ah.deleteFailed', { msg: e.message }));
@@ -1011,6 +1040,8 @@ const AgentStatusSection: React.FC<{ addToast: (msg: string) => void }> = ({ add
     try {
       const result = await restartAgentHealth(pid);
       refreshVersionRef.current += 1;
+      refreshAbortRef.current?.abort();
+      refreshAbortRef.current = null;
       addToast(t('ah.restartSucceeded', { pid: result.new_pid }));
       // Remove the old entry from the local list immediately (the new PID appears within 30s)
       setAgents(prev => prev.filter(a => a.pid !== pid));
@@ -1051,11 +1082,21 @@ const AgentStatusSection: React.FC<{ addToast: (msg: string) => void }> = ({ add
   useEffect(() => {
     void refresh();
     const timer = setInterval(refresh, 10_000);
-    return () => clearInterval(timer);
+    return () => {
+      clearInterval(timer);
+      refreshVersionRef.current += 1;
+      refreshAbortRef.current?.abort();
+      refreshAbortRef.current = null;
+    };
   }, [refresh]);
 
   useEffect(() => {
     void loadLatency();
+    return () => {
+      latencyRequestIdRef.current += 1;
+      latencyAbortRef.current?.abort();
+      latencyAbortRef.current = null;
+    };
   }, [loadLatency]);
 
   const groupedAgents = useMemo(
@@ -1450,9 +1491,13 @@ const InterruptionSection: React.FC<{ addToast: (msg: string) => void }> = ({ ad
   // "unresolved only", the previous time range, ...). Same pattern as
   // `latencyRequestIdRef` in AgentStatusSection below.
   const loadRequestIdRef = useRef(0);
+  const loadAbortRef = useRef<AbortController | null>(null);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (background = false) => {
     const requestId = ++loadRequestIdRef.current;
+    loadAbortRef.current?.abort();
+    const controller = new AbortController();
+    loadAbortRef.current = controller;
     try {
       const endNs = Date.now() * 1_000_000;
       const startNs = endNs - hours * 3600 * 1_000_000_000;
@@ -1463,16 +1508,21 @@ const InterruptionSection: React.FC<{ addToast: (msg: string) => void }> = ({ ad
         severity: severityFilter || undefined,
         resolved: unresolvedOnly ? false : undefined,
         limit: 200,
+        signal: controller.signal,
       });
       if (requestId !== loadRequestIdRef.current) return;
       setEvents(data);
       setError(null);
       hasDataRef.current = true;
-    } catch (e: any) {
-      if (requestId === loadRequestIdRef.current && !hasDataRef.current) {
-        setError(e.message ?? t('ah.failedToLoad'));
+    } catch (e: unknown) {
+      if (requestId === loadRequestIdRef.current && (!background || !hasDataRef.current)) {
+        setEvents([]);
+        setError(e instanceof Error && e.message ? e.message : t('ah.failedToLoad'));
       }
     } finally {
+      if (loadAbortRef.current === controller) {
+        loadAbortRef.current = null;
+      }
       if (requestId === loadRequestIdRef.current) {
         setLoading(false);
       }
@@ -1482,10 +1532,19 @@ const InterruptionSection: React.FC<{ addToast: (msg: string) => void }> = ({ ad
   const latestLoadRef = useRef({ load, unresolvedOnly });
   useEffect(() => {
     latestLoadRef.current = { load, unresolvedOnly };
+    hasDataRef.current = false;
     setLoading(true);
-    void load();
-    const timer = setInterval(load, 30_000);
-    return () => clearInterval(timer);
+    setError(null);
+    void load(false);
+    const timer = setInterval(() => {
+      void load(true);
+    }, 30_000);
+    return () => {
+      clearInterval(timer);
+      loadRequestIdRef.current += 1;
+      loadAbortRef.current?.abort();
+      loadAbortRef.current = null;
+    };
   }, [load, unresolvedOnly]);
 
   // Reset to page 1 when filters change to avoid staying on an empty page
@@ -1496,7 +1555,7 @@ const InterruptionSection: React.FC<{ addToast: (msg: string) => void }> = ({ ad
   const handleResolved = (id: string) => {
     // Retire pre-resolve reads and refresh the current filters, even if this row's
     // callback was captured before a filter change while the resolve was pending.
-    void latestLoadRef.current.load();
+    void latestLoadRef.current.load(hasDataRef.current);
     if (latestLoadRef.current.unresolvedOnly) {
       setEvents(prev => prev.filter(e => e.interruption_id !== id));
     } else {
@@ -1674,11 +1733,29 @@ const InterruptionSection: React.FC<{ addToast: (msg: string) => void }> = ({ ad
 export const AgentHealthPage: React.FC = () => {
   const [toasts, setToasts] = useState<Toast[]>([]);
   const toastIdRef = useRef(0);
+  const toastTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
+
+  useEffect(() => {
+    const timers = toastTimersRef.current;
+    return () => {
+      for (const timer of timers) {
+        clearTimeout(timer);
+      }
+      timers.clear();
+    };
+  }, []);
 
   const addToast = useCallback((message: string) => {
     const id = ++toastIdRef.current;
     setToasts(prev => [...prev, { id, message }]);
-    setTimeout(() => setToasts(prev => prev.filter(t => t.id !== id)), 5000);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    timer = setTimeout(() => {
+      if (timer !== undefined) {
+        toastTimersRef.current.delete(timer);
+      }
+      setToasts(prev => prev.filter(t => t.id !== id));
+    }, 5000);
+    toastTimersRef.current.add(timer);
   }, []);
 
   return (
