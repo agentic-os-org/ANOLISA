@@ -29,10 +29,9 @@
 # the probes untouched -- a bare "/" stays "/" instead of being mistaken for "no
 # state dir at all", and a name ending in a newline keeps that newline.
 #
-# Every run is isolated from the adapter overrides a developer shell may already
-# carry (HERMES_HOME, OPENCLAW_HOME, OPENCLAW_STATE_DIR). Cases 1-3 measure the
-# documented default paths; an inherited override pointing at an existing
-# directory makes the detector report that directory present -- correctly, but
+# Every run is isolated from adapter directory overrides a developer shell may
+# already carry. Cases 1-3 measure the documented default paths. An inherited
+# override pointing at an existing directory makes the detector report it present, but
 # as a failure of the "no user scope exists" assertion, i.e. for a reason that
 # has nothing to do with HOME.
 #
@@ -55,10 +54,8 @@ PROVISIONED_HOME="$TEST_DIR/provisioned-home"
 NO_CLI="$TEST_DIR/no-such-cli"
 mkdir -p "$EMPTY_HOME" "$PROVISIONED_HOME"
 
-# The adapters whose detector resolves user-scope paths from HOME and is not
-# already exercised by an adapter suite of its own. qwenwork's detector is
-# macOS-gated and never reads HOME.
-ADAPTERS_UNDER_TEST=(claude-code hermes openclaw qwencode)
+# qwenwork's detector is macOS-gated and never reads HOME.
+ADAPTERS_UNDER_TEST=(claude-code hermes openclaw qwencode qwenpaw)
 
 # The user-scope directory each detector reports on, and the checklist label it
 # prints for it.
@@ -68,6 +65,7 @@ user_scope_dir() {
         hermes)      printf '.hermes' ;;
         openclaw)    printf '.openclaw' ;;
         qwencode)    printf '.qwen' ;;
+        qwenpaw)     printf '.qwenpaw' ;;
     esac
 }
 
@@ -77,6 +75,7 @@ user_scope_field() {
         hermes)      printf 'hermes home' ;;
         openclaw)    printf 'openclaw home' ;;
         qwencode)    printf 'qwen config dir' ;;
+        qwenpaw)     printf 'qwenpaw working dir' ;;
     esac
 }
 
@@ -101,8 +100,8 @@ refuse_report() {
 }
 
 # detect <adapter> [env(1) args...] -- sets status, stdout and stderr.
-# The three unsets isolate the run from adapter state-dir overrides inherited
-# from the caller's shell (see the header). They come first because env(1)
+# The unsets isolate the run from adapter state-dir overrides inherited from
+# the caller's shell (see the header). They come first because env(1)
 # applies its arguments left to right, so a case that wants to pin one of them
 # passes it in "$@" and still wins.
 # claude-code's detector settles transient first-run misses by sleeping; that
@@ -115,12 +114,16 @@ detect() {
         -u HERMES_HOME \
         -u OPENCLAW_HOME \
         -u OPENCLAW_STATE_DIR \
+        -u QWENPAW_HOME \
+        -u QWENPAW_WORKING_DIR \
+        -u COPAW_WORKING_DIR \
         "$@" \
         ANOLISA_ADAPTER_DIR="$ADAPTERS" \
         CLAUDE_BIN="$NO_CLI" \
         HERMES_BIN="$NO_CLI" \
         OPENCLAW_BIN="$NO_CLI" \
         QWEN_BIN="$NO_CLI" \
+        QWENPAW_BIN="$NO_CLI" \
         TOKENLESS_DETECT_RETRIES=0 \
         TOKENLESS_DETECT_RETRY_DELAY=0 \
         TOKENLESS_DETECT_PLUGIN_RELISTS=0 \
@@ -172,9 +175,8 @@ for adapter in "${ADAPTERS_UNDER_TEST[@]}"; do
     echo "  $adapter: home-less exit $status matches the empty-HOME control, user scope still probed with HOME set"
 done
 
-# 4. An explicitly configured state dir must be probed exactly as given. Only
-# hermes and openclaw accept one; openclaw takes it from two variables
-# (OPENCLAW_STATE_DIR, falling back to OPENCLAW_HOME).
+# 4. Exercise the explicit state directory overrides for hermes and openclaw.
+# QwenPaw's two working directory overrides are tested in its installer suite.
 EXPLICIT_STATE="$TEST_DIR/explicit-state"
 mkdir -p "$EXPLICIT_STATE/bin" "$EXPLICIT_STATE/extensions/tokenless"
 # `command -v tokenless` resolves this stub, and the detector never runs it: it

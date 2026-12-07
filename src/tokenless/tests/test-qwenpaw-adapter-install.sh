@@ -33,7 +33,7 @@ cat > "$QWENPAW_STUB" <<'STUBEOF'
 # Mimics `qwenpaw plugin ...`: copies the bundle, prompts on uninstall, and
 # exits 0 even on failure, exactly like the real CLI.
 set -euo pipefail
-log="$HOME/.qwenpaw/stub.log"
+log="${QWENPAW_STUB_LOG:-$HOME/.qwenpaw/stub.log}"
 printf '%s\n' "$*" >> "$log"
 printf 'WORKING_DIR=%s\n' "${QWENPAW_WORKING_DIR:-unset}" >> "$log"
 plugins="${QWENPAW_WORKING_DIR:-$HOME/.qwenpaw}/plugins"
@@ -703,25 +703,38 @@ else
     fail "detect did not report missing prerequisites without a qwenpaw CLI"
 fi
 
-# --- detector without HOME -------------------------------------------------
-detect_isolated() {
+# --- detect, install and uninstall without HOME -----------------------------
+run_isolated() {
     env -i PATH=/usr/bin:/bin ANOLISA_ADAPTER_DIR="$ADAPTER_DIR" \
-        "$@" /bin/bash "$DETECT_SH"
+        ANOLISA_SKIP_WHEEL_PREFLIGHT=1 "$@"
 }
 
 for home in unset empty; do
-    if [ "$home" = unset ]; then
-        detect_isolated QWENPAW_BIN="$SANDBOX/no-cli"
-    else
-        detect_isolated HOME= QWENPAW_BIN="$SANDBOX/no-cli"
-    fi >"$SANDBOX/detect-home-$home.out" 2>&1
+    home_env=()
+    if [ "$home" = empty ]; then home_env=(HOME=); fi
+    output="$SANDBOX/detect-home-$home.out"
+    run_isolated "${home_env[@]}" QWENPAW_BIN="$SANDBOX/no-cli" bash "$DETECT_SH" >"$output" 2>&1
     if [ "$?" -eq 2 ] \
-        && grep -q 'missing prerequisites' "$SANDBOX/detect-home-$home.out" \
-        && grep -q 'set QWENPAW_WORKING_DIR or HOME' "$SANDBOX/detect-home-$home.out"; then
+        && grep -q 'missing prerequisites' "$output" \
+        && grep -q 'HOME is unset' "$output" \
+        && ! grep -q 'unbound variable' "$output"; then
         pass "detect reports unresolved prerequisites with $home HOME"
     else
         fail "detect did not report unresolved prerequisites with $home HOME"
     fi
+
+    for operation in install uninstall; do
+        output="$SANDBOX/$operation-home-$home.out"
+        run_isolated "${home_env[@]}" ANOLISA_DRY_RUN=1 QWENPAW_BIN="$QWENPAW_STUB" \
+            bash "$ADAPTER_DIR/qwenpaw/scripts/$operation.sh" >"$output" 2>&1
+        if [ "$?" -eq 1 ] \
+            && grep -q 'Set QWENPAW_WORKING_DIR, COPAW_WORKING_DIR, or HOME' "$output" \
+            && ! grep -Eq 'unbound variable|^DRY-RUN:' "$output"; then
+            pass "$operation rejects an unresolved workspace with $home HOME"
+        else
+            fail "$operation did not safely reject an unresolved workspace with $home HOME"
+        fi
+    done
 done
 
 EXPLICIT_QWENPAW_HOME="$SANDBOX/qwenpaw-bin"
@@ -732,7 +745,7 @@ chmod +x "$EXPLICIT_QWENPAW_HOME/bin/qwenpaw"
 cp "$ADAPTER_DIR/qwenpaw/"{plugin.json,plugin.py,requirements.txt} \
     "$EXPLICIT_WORKING_DIR/plugins/tokenless/"
 
-detect_isolated QWENPAW_HOME="$EXPLICIT_QWENPAW_HOME" \
+run_isolated QWENPAW_HOME="$EXPLICIT_QWENPAW_HOME/" bash "$DETECT_SH" \
     >"$SANDBOX/detect-cli-without-workspace.out" 2>&1
 if [ "$?" -eq 2 ] \
     && grep -qF "present ($EXPLICIT_QWENPAW_HOME/bin/qwenpaw)" "$SANDBOX/detect-cli-without-workspace.out" \
@@ -743,13 +756,31 @@ else
 fi
 
 for key in QWENPAW_WORKING_DIR COPAW_WORKING_DIR; do
-    detect_isolated QWENPAW_HOME="$EXPLICIT_QWENPAW_HOME" "$key=$EXPLICIT_WORKING_DIR" \
+    run_isolated QWENPAW_HOME="$EXPLICIT_QWENPAW_HOME" "$key=$EXPLICIT_WORKING_DIR" bash "$DETECT_SH" \
         >"$SANDBOX/detect-explicit-$key.out" 2>&1
     if [ "$?" -eq 0 ] \
         && grep -qF "installed ($EXPLICIT_WORKING_DIR/plugins/tokenless)" "$SANDBOX/detect-explicit-$key.out"; then
         pass "detect reports ready with explicit $key and no HOME"
     else
         fail "detect did not find the plugin with explicit $key and no HOME"
+    fi
+
+    workspace="$SANDBOX/$key workspace"
+    log="$SANDBOX/$key-cli.log"
+    args=("$key=$workspace" "QWENPAW_BIN=$QWENPAW_STUB" "QWENPAW_STUB_LOG=$log")
+    if run_isolated "${args[@]}" bash "$INSTALL_SH" >"$SANDBOX/install-$key.out" 2>&1 \
+        && [ -f "$workspace/plugins/tokenless/plugin.json" ] \
+        && grep -Fqx "WORKING_DIR=$workspace" "$log"; then
+        pass "install uses explicit $key with no HOME"
+    else
+        fail "install did not use explicit $key with no HOME"
+    fi
+    if run_isolated "${args[@]}" bash "$UNINSTALL_SH" >"$SANDBOX/uninstall-$key.out" 2>&1 \
+        && [ ! -e "$workspace/plugins/tokenless" ] \
+        && grep -Fqx 'plugin uninstall tokenless' "$log"; then
+        pass "uninstall uses explicit $key with no HOME"
+    else
+        fail "uninstall did not use explicit $key with no HOME"
     fi
 done
 
