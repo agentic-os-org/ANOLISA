@@ -6,6 +6,7 @@ import { runCrontab } from "./commands.js";
 const CRON_RE = /^\S+\s+\S+\s+\S+\s+\S+\s+\S+$/;
 const LINE_BREAK_RE = /[\n\r]/;
 const LOCK_DIR = join(tmpdir(), "ws-ckpt-cron.lock");
+const SYNC_RETRIES = 3;
 
 export function validateCronExpr(expr: string): boolean {
   return CRON_RE.test(expr.trim());
@@ -157,8 +158,22 @@ export function parseSchedulesUpdate(value: string, current: string[]): ParseRes
   return { schedules: result };
 }
 
+// Preserve request order before competing for the filesystem lock. A move
+// removes and then installs entries; a newer schedule update must run after both.
+let pendingUpdate: Promise<void> = Promise.resolve();
+
+function queueUpdate<T>(update: () => Promise<T>): Promise<T> {
+  const result = pendingUpdate.then(update);
+  pendingUpdate = result.then(() => undefined, () => undefined);
+  return result;
+}
+
 export class CrontabManager {
   static async sync(workspace: string, schedules: string[]): Promise<boolean> {
+    return queueUpdate(() => this.syncOnce(workspace, schedules));
+  }
+
+  private static async syncOnce(workspace: string, schedules: string[]): Promise<boolean> {
     return withLock(async () => {
       // Fail closed: never touch the crontab when an interpolated value
       // could split a line (see buildCronLine).
@@ -181,14 +196,18 @@ export class CrontabManager {
     return CrontabManager.sync(workspace, []);
   }
 
-  static async syncWithRetry(workspace: string, schedules: string[], retries = 3): Promise<boolean> {
+  static async syncWithRetry(workspace: string, schedules: string[], retries = SYNC_RETRIES): Promise<boolean> {
+    return queueUpdate(() => this.retrySync(workspace, schedules, retries));
+  }
+
+  private static async retrySync(workspace: string, schedules: string[], retries: number): Promise<boolean> {
     for (let i = 0; i < retries; i++) {
-      if (await CrontabManager.sync(workspace, schedules)) return true;
+      if (await this.syncOnce(workspace, schedules)) return true;
     }
     return false;
   }
 
-  static async removeWithRetry(workspace: string, retries = 3): Promise<boolean> {
+  static async removeWithRetry(workspace: string, retries = SYNC_RETRIES): Promise<boolean> {
     return CrontabManager.syncWithRetry(workspace, [], retries);
   }
 
@@ -197,24 +216,26 @@ export class CrontabManager {
     newWorkspace: string,
     schedules: string[],
   ): Promise<string[]> {
-    const warnings: string[] = [];
-    if (oldWorkspace && oldWorkspace !== newWorkspace) {
-      if (!(await CrontabManager.removeWithRetry(oldWorkspace))) {
-        warnings.push(
-          `WARNING: Failed to remove cron entries for old workspace ${oldWorkspace}. ` +
-          `Run \`crontab -e\` to manually remove lines containing -w '${oldWorkspace}'.`
-        );
+    return queueUpdate(async () => {
+      const warnings: string[] = [];
+      if (oldWorkspace && oldWorkspace !== newWorkspace) {
+        if (!(await this.retrySync(oldWorkspace, [], SYNC_RETRIES))) {
+          warnings.push(
+            `WARNING: Failed to remove cron entries for old workspace ${oldWorkspace}. ` +
+            `Run \`crontab -e\` to manually remove lines containing -w '${oldWorkspace}'.`
+          );
+        }
       }
-    }
-    if (schedules.length > 0) {
-      if (!(await CrontabManager.syncWithRetry(newWorkspace, schedules))) {
-        warnings.push(
-          `WARNING: Failed to install cron entries for ${newWorkspace}. ` +
-          `Cron snapshots will not run until next session start or manual retry.`
-        );
+      if (schedules.length > 0) {
+        if (!(await this.retrySync(newWorkspace, schedules, SYNC_RETRIES))) {
+          warnings.push(
+            `WARNING: Failed to install cron entries for ${newWorkspace}. ` +
+            `Cron snapshots will not run until next session start or manual retry.`
+          );
+        }
       }
-    }
-    return warnings;
+      return warnings;
+    });
   }
 
   static async listInstalled(workspace: string): Promise<string[]> {

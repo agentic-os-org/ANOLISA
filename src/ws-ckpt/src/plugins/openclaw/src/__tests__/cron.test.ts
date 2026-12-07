@@ -382,6 +382,67 @@ describe("CrontabManager.migrate", () => {
     const warnings = await CrontabManager.migrate("/old", "/new", []);
     expect(warnings).toEqual([]);
   });
+
+  it.each([
+    { latestSchedules: ["15 * * * *"], enabled: true },
+    { latestSchedules: [], enabled: false },
+  ])("retains a newer schedule update when migration waits for the cron lock (%j)", async ({ latestSchedules, enabled }) => {
+    vi.useFakeTimers();
+    let markReading!: () => void;
+    let finishRead!: () => void;
+    const reading = new Promise<void>((resolve) => { markReading = resolve; });
+    const readGate = new Promise<void>((resolve) => { finishRead = resolve; });
+    let locked = false;
+    let firstRead = true;
+    vi.stubEnv("PATH", "/usr/bin");
+    const unrelated = "30 3 * * * /usr/bin/true";
+    const oldJob = `0 * * * * ws-ckpt ${legacyArgs.replace("'/ws'", "'/old'")}`;
+    let table = `${unrelated}\n${oldJob}\n`;
+
+    mockMkdirSync.mockImplementation(() => {
+      if (locked) throw Object.assign(new Error("lock already held"), { code: "EEXIST" });
+      locked = true;
+    });
+    mockRmdirSync.mockImplementation(() => { locked = false; });
+    mockRunCrontab.mockImplementation(async (args: string[], opts?: { input?: string }) => {
+      if (args[0] === "-l") {
+        if (firstRead) {
+          firstRead = false;
+          markReading();
+          await readGate;
+        }
+        return { exitCode: 0, stdout: table, stderr: "" };
+      }
+      table = opts?.input ?? "";
+      return { exitCode: 0, stdout: "", stderr: "" };
+    });
+
+    try {
+      const currentSync = CrontabManager.syncWithRetry("/other", []);
+      await reading;
+      const migration = CrontabManager.migrate("/old", "/new", ["0 * * * *"]);
+      finishRead();
+      expect(await currentSync).toBe(true);
+
+      const update = CrontabManager.syncWithRetry("/new", latestSchedules);
+      await vi.advanceTimersByTimeAsync(50);
+      expect(await migration).toEqual([]);
+      expect(await update).toBe(true);
+      expect(table).toContain(unrelated);
+      expect(table).not.toContain("0 * * * *");
+      if (enabled) {
+        expect(table).toContain("15 * * * *");
+        expect(table).toContain("'/new'");
+      } else {
+        expect(table).toBe(`${unrelated}\n`);
+      }
+    } finally {
+      vi.useRealTimers();
+      mockMkdirSync.mockReset();
+      mockRmdirSync.mockReset();
+      mockRunCrontab.mockReset();
+    }
+  });
 });
 
 describe("CrontabManager.listInstalled", () => {
@@ -506,5 +567,10 @@ describe("withLock recovery", () => {
       "spawn failed",
     );
     expect(mockRmdirSync).toHaveBeenCalledTimes(1);
+
+    // A thrown operation must not prevent later calls from taking the lock.
+    mockRunCrontab.mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" });
+    await expect(CrontabManager.syncWithRetry("/ws", [])).resolves.toBe(true);
+    expect(mockRmdirSync).toHaveBeenCalledTimes(2);
   });
 });
