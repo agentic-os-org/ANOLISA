@@ -163,13 +163,23 @@ ls ~/.config/openclaw/plugins/
 
 **现象**：`ws-ckpt checkpoint` 失败，提示 "not a btrfs filesystem"
 
-`df -T /path/to/workspace` 显示工作区所在的文件系统，它不一定是守护进程存储快照的文件系统。
-全新安装使用 `auto` 且未指定挂载点时，守护进程会选择可写的物理 btrfs 挂载点；找不到时则使用
-btrfs 回环镜像。ws-ckpt 没有 rsync 快照后端。
+**解决**：
 
-检查 `/etc/ws-ckpt/config.toml`。如果设置了 `btrfs_mount`，请对该挂载点运行 `df -T`，
-并确认它已以读写模式挂载。指定的挂载点无效会导致报错，不会触发后端切换。已有安装请先参阅
-[存储后端选择](../ws-ckpt/index.md#存储后端选择)：切换存储可能使已有快照不再可见。
+```bash
+# 检查文件系统类型
+df -T /path/to/workspace
+ws-ckpt config
+```
+
+打开输出中 `Config file` 指向的文件（通常是 `/etc/ws-ckpt/config.toml`）：
+
+```bash
+sudoedit /etc/ws-ckpt/config.toml
+```
+
+如果是全新安装，且 `btrfs_mount` 指向无效挂载点，删除该配置项，将 `[backend]` 的
+`type` 设为 `"auto"`，再运行 `sudo systemctl restart ws-ckpt`。已有安装请先查看
+[存储后端选择](../ws-ckpt/index.md#存储后端选择)，避免更改后无法访问已有快照。
 
 ---
 
