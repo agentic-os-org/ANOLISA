@@ -198,17 +198,16 @@ export class SelectiveContextEngine implements ContextEngine {
     const turns = this.deriveTurns(messages);
     this.cacheTurnMessages(params.sessionId, turns);
 
-    const bindings = this.bindSummaryTurns(params.sessionId, turns, records);
-    const summaries = await this.generateMissingSummaries(params.sessionId, turns, bindings);
-
     let result: ReturnType<Assembler["assemble"]>;
     try {
-      result = this.assembler.assemble({
+      const finish = this.assembler.prepare({
         messages,
-        summaries,
         tokenBudget,
         freshTailTurns: this.config.freshTailTurns,
       });
+      const bindings = this.bindSummaryTurns(params.sessionId, turns, records);
+      const summaries = await this.generateMissingSummaries(params.sessionId, turns, bindings);
+      result = finish(summaries);
     } catch (error) {
       if (error instanceof TokenBudgetExceededError) {
         console.warn(
