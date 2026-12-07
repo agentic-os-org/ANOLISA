@@ -517,6 +517,18 @@ error and skips that turn's checkpoint.
 
 When OpenClaw or Hermes synchronizes the `cronSchedules` setting, it manages entries that use the generated snapshot ID, message, and cron metadata. You can keep a separate nightly checkpoint for the same workspace by giving that job its own snapshot ID or message.
 
+Scheduled checkpoints support workspace paths that contain `%`. A path with a
+literal backslash immediately before `%` (for example `/data/a\%b`) is a
+permanent limitation: cron consumes backslashes in front of `%`, so no
+crontab line can pass that path to `ws-ckpt` unchanged. Adding or setting
+schedules for such a workspace fails, and retrying does not help; rename the
+directory or choose a path without a backslash before `%`. Removing schedules
+still works: setting `cronSchedules` to an empty list or migrating to another
+workspace deletes the entries the plugin generated for that path and keeps
+other crontab lines. To clean up by hand, run `crontab -e` and delete the
+`ws-ckpt checkpoint -w` lines for that path; crontab shows the backslash before
+`%` doubled (`-w '/data/a\\%b'`).
+
 ### Hermes Plugin Configuration
 
 Hermes resolves `ws-ckpt` from the Agent's `PATH` when synchronizing

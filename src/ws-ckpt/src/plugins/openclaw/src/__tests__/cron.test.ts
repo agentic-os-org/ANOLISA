@@ -63,6 +63,15 @@ describe("validateCronExpr", () => {
   it("accepts complex expression", () => {
     expect(validateCronExpr("*/5 0-12 1,15 * 1-5")).toBe(true);
   });
+
+  it.each([
+    "0 * * * *\n",
+    "0\n*\n*\n*\n*",
+    "0\r*\r*\r*\r*",
+    "0 * * * *%id",
+  ])("rejects line breaks and percent in %j", (expr) => {
+    expect(validateCronExpr(expr)).toBe(false);
+  });
 });
 
 describe("parseSchedulesUpdate", () => {
@@ -275,6 +284,66 @@ describe("cron executable discovery", () => {
     // Removing the apostrophe workspace must cleanly delete its own entry.
     expect(await CrontabManager.remove(wsQuoted)).toBe(true);
     expect(installed).toBe("");
+  });
+
+  it("escapes % in workspace paths for Vixie cron and stays idempotent", async () => {
+    const wsPercent = "/tmp/100%done/a'%b";
+    let installed = "";
+    mockRunCrontab.mockImplementation(async (_args, opts) => {
+      if (opts?.input !== undefined) installed = opts.input;
+      return { exitCode: 0, stdout: installed, stderr: "" };
+    });
+
+    expect(await CrontabManager.sync(wsPercent, ["0 * * * *"])).toBe(true);
+    const line = installed.trim();
+    // Every % in the crontab line must be escaped with a preceding backslash.
+    expect(line).not.toMatch(/(?<!\\)%/);
+    expect(await CrontabManager.listInstalled(wsPercent)).toEqual(["0 * * * *"]);
+    expect(await CrontabManager.sync(wsPercent, ["0 * * * *"])).toBe(true);
+    expect(installed.trim()).toBe(line);
+    expect(await CrontabManager.remove(wsPercent)).toBe(true);
+    expect(installed).toBe("");
+  });
+
+  it.each([1, 2, 3])(
+    "fails closed for %i literal backslash(es) before % in the workspace",
+    async (backslashes) => {
+      // Cron pairs backslashes before %, so neither an odd nor an even run can
+      // be escaped into the original path; refuse instead of reporting success.
+      const workspace = `/tmp/a${"\\".repeat(backslashes)}%b`;
+      expect(await CrontabManager.sync(workspace, ["0 * * * *"])).toBe(false);
+      expect(mockRunCrontab).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ["remove", (ws: string) => CrontabManager.remove(ws)],
+    ["empty sync", (ws: string) => CrontabManager.sync(ws, [])],
+  ])(
+    "%s still cleans up an owned entry for a backslash-percent workspace",
+    async (_name, cleanup) => {
+      // An entry an earlier revision installed for such a path stays
+      // removable; only installing new lines for it is refused.
+      const workspace = "/tmp/a\\%b";
+      const owned =
+        `0 * * * * /usr/bin/ws-ckpt checkpoint -w '/tmp/a\\\\%b' -s "cron-$(date +\\%s)"` +
+        ` -m "scheduled snapshot" --metadata '{"auto":true,"type":"cron"}' >/dev/null 2>&1`;
+      const unrelated = "5 4 * * * /usr/bin/backup";
+      let installed = `${owned}\n${unrelated}\n`;
+      mockRunCrontab.mockImplementation(async (_args, opts) => {
+        if (opts?.input !== undefined) installed = opts.input;
+        return { exitCode: 0, stdout: installed, stderr: "" };
+      });
+
+      expect(await CrontabManager.listInstalled(workspace)).toEqual(["0 * * * *"]);
+      expect(await cleanup(workspace)).toBe(true);
+      expect(installed).toBe(`${unrelated}\n`);
+    },
+  );
+
+  it("fails closed when a schedule contains % before reading or writing crontab", async () => {
+    expect(await CrontabManager.sync("/ws", ["0 * * * *%id"])).toBe(false);
+    expect(mockRunCrontab).not.toHaveBeenCalled();
   });
 
   it("executes a discovered launcher with a restricted cron PATH and literal shell characters", async () => {

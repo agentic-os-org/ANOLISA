@@ -13,7 +13,11 @@ from typing import List, Optional
 
 _LOCK_PATH = os.path.join(tempfile.gettempdir(), "ws-ckpt-cron.lock")
 
-_CRON_RE = re.compile(r"^\S+\s+\S+\s+\S+\s+\S+\s+\S+$")
+_CRON_RE = re.compile(r"^\S+(?:[ \t]+\S+){4}$")
+_CRON_UNSAFE_SCHEDULE_CHARS = ("\n", "\r", "%")
+# Cron pairs backslashes before %, so a literal backslash before % cannot be
+# escaped reliably; such workspaces are rejected instead.
+_CRON_UNSAFE_WORKSPACE_SEQ = "\\%"
 # A generated launcher is a single word, quoted with shlex.quote or OpenClaw's shellQuote.
 _CRON_JOB = re.compile(
     r"[ \t]*(?:[^\s#=]+[ \t]+){5}('(?:[^']|'\\''|'\"'\"')*'|[\w@%+=:,./-]+) "
@@ -21,7 +25,8 @@ _CRON_JOB = re.compile(
 
 
 def _snapshot_args(workspace: str, id_flag: str) -> str:
-    quoted_ws = "'" + workspace.replace("'", "'\\''") + "'"
+    # Vixie cron turns unescaped % into newlines (stdin) even inside single quotes.
+    quoted_ws = ("'" + workspace.replace("'", "'\\''") + "'").replace("%", "\\%")
     return (
         f"checkpoint -w {quoted_ws} {id_flag} "
         '"cron-$(date +\\%s)" -m "scheduled snapshot"'
@@ -80,8 +85,10 @@ def _match_workspace(line: str, workspace: str) -> bool:
 
 
 def validate_cron_expr(expr: str) -> bool:
-    """Return True if expr looks like a valid 5-field cron expression."""
-    return bool(_CRON_RE.match(expr.strip()))
+    """Return True if expr looks like a valid single-line 5-field cron expression."""
+    if any(ch in expr for ch in _CRON_UNSAFE_SCHEDULE_CHARS):
+        return False
+    return bool(_CRON_RE.match(expr.strip(" \t")))
 
 
 def parse_schedules_update(value: str, current: List[str]) -> tuple[Optional[List[str]], Optional[str]]:
@@ -149,10 +156,20 @@ class CrontabManager:
     def sync(workspace: str, schedules: List[str]) -> bool:
         def _do():
             # Fail closed: never touch the crontab when an interpolated
-            # value could split a line (see _build_cron_line).
-            if "\n" in workspace or "\r" in workspace or any(
-                "\n" in s or "\r" in s for s in schedules
+            # value could split a line or inject stdin via % (see _build_cron_line).
+            if (
+                "\n" in workspace
+                or "\r" in workspace
+                or any(
+                    any(ch in s for ch in _CRON_UNSAFE_SCHEDULE_CHARS)
+                    for s in schedules
+                )
             ):
+                return False
+            # A backslash before % cannot reach the job intact, so refuse to
+            # install new lines for it; removal (empty schedules) still drops
+            # entries the exact ownership match recognizes.
+            if schedules and _CRON_UNSAFE_WORKSPACE_SEQ in workspace:
                 return False
             binary = ""
             if schedules:

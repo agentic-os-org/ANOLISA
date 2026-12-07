@@ -3,13 +3,18 @@ import { tmpdir } from "os";
 import { delimiter, isAbsolute, join } from "path";
 import { runCrontab } from "./commands.js";
 
-const CRON_RE = /^\S+\s+\S+\s+\S+\s+\S+\s+\S+$/;
+const CRON_RE = /^\S+(?:[ \t]+\S+){4}$/;
 const LINE_BREAK_RE = /[\n\r]/;
+const UNSAFE_SCHEDULE_RE = /[\n\r%]/;
+// Cron pairs backslashes before %, so a literal backslash before % cannot be
+// escaped reliably; such workspaces are rejected instead.
+const UNSAFE_WORKSPACE_RE = /\\%/;
 const LOCK_DIR = join(tmpdir(), "ws-ckpt-cron.lock");
 const SYNC_RETRIES = 3;
 
 export function validateCronExpr(expr: string): boolean {
-  return CRON_RE.test(expr.trim());
+  if (UNSAFE_SCHEDULE_RE.test(expr)) return false;
+  return CRON_RE.test(expr.replace(/^[ \t]+|[ \t]+$/g, ""));
 }
 
 // Read the five schedule fields and the single launcher word emitted by either plugin.
@@ -40,8 +45,10 @@ function resolveCronBinary(): string | null {
 }
 
 function snapshotArgs(workspace: string, idFlag: "-s" | "-i"): string {
+  // Vixie cron turns unescaped % into newlines (stdin) even inside single quotes.
+  const quotedWs = shellQuote(workspace).replace(/%/g, "\\%");
   return (
-    `checkpoint -w ${shellQuote(workspace)} ${idFlag} "cron-$(date +\\%s)"` +
+    `checkpoint -w ${quotedWs} ${idFlag} "cron-$(date +\\%s)"` +
     ` -m "scheduled snapshot"` +
     ` --metadata '{"auto":true,"type":"cron"}'` +
     ` >/dev/null 2>&1`
@@ -176,8 +183,17 @@ export class CrontabManager {
   private static async syncOnce(workspace: string, schedules: string[]): Promise<boolean> {
     return withLock(async () => {
       // Fail closed: never touch the crontab when an interpolated value
-      // could split a line (see buildCronLine).
-      if (LINE_BREAK_RE.test(workspace) || schedules.some((s) => LINE_BREAK_RE.test(s))) {
+      // could split a line or inject stdin via % (see buildCronLine).
+      if (
+        LINE_BREAK_RE.test(workspace) ||
+        schedules.some((s) => UNSAFE_SCHEDULE_RE.test(s))
+      ) {
+        return false;
+      }
+      // A backslash before % cannot reach the job intact, so refuse to
+      // install new lines for it; removal (empty schedules) still drops
+      // entries the exact ownership match recognizes.
+      if (schedules.length > 0 && UNSAFE_WORKSPACE_RE.test(workspace)) {
         return false;
       }
       const binary = schedules.length > 0 ? resolveCronBinary() : "";
