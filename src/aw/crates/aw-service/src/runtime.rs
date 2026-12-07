@@ -47,6 +47,7 @@ use crate::MAX_STEPS_PER_BINDING as MAX_STEPS;
 
 struct Instance {
     run: Option<crate::RunOutcome>,
+    managed_process: Option<process::Process>,
     native_facts: Arc<Mutex<facts::NativeFacts>>,
     bytes: Vec<u8>,
     context: ProcessContext,
@@ -236,7 +237,12 @@ impl Runtime {
                 Err(error) => {
                     self.audit.append(key, json!({"phase": "closed", "status": "error", "calls": audit::preparation(&error)}))?;
                     Err(crate::Error::Attempt {
-                        code: "preparation_failed".into(),
+                        code: if error.provider_version_mismatch() {
+                            "provider_protocol_version_mismatch"
+                        } else {
+                            "preparation_failed"
+                        }
+                        .into(),
                         audit_key: key.into(),
                     })
                 }
@@ -263,6 +269,10 @@ impl Runtime {
             .and_then(Option::as_ref)
             .filter(|instance| !instance.closing)
             .ok_or_else(|| rejected("unknown_or_draining_instance"))?;
+        provider_binding::reject_callback_identity(&value["native"], &instance_id)?;
+        if value.get("identity").is_some() {
+            return Err(rejected("event_identity_conflict"));
+        }
         let (native_input, declared_status, peer) = match input {
             EventInput::Reported(status) => (None, status, None),
             EventInput::Native(bytes, peer) => (Some(bytes), None, peer),
@@ -277,6 +287,7 @@ impl Runtime {
             None
         };
         let execution = self.event_execution(instance, &instance_id, &value, peer)?;
+        let provider_identity = self.provider_identity(&instance_id, &instances)?;
         let lifecycle = value["name"]
             .as_str()
             .is_some_and(aw_adapter::callback::lifecycle);
@@ -393,7 +404,7 @@ impl Runtime {
             let event = match native_input {
                 Some(input) => host.hook_event(value, input, deadline, &cancelled),
                 None => host.event(value, deadline, &cancelled),
-            }.map_err(|_| rejected("event_invalid")).and_then(|event| {
+            }.and_then(|event| event.with_identity(provider_identity)).map_err(|_| rejected("event_invalid")).and_then(|event| {
                 match runtime.provider_binding(&host, &instance_id, &candidate, &association, execution.as_ref())? {
                     Some(binding) => event.with_binding(binding, &binding_active).map_err(|_| rejected("event_invalid")),
                     None => Ok(event),

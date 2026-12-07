@@ -121,6 +121,13 @@ impl Transport<'_> {
                 cleanup,
                 || process_started = true,
             )?;
+            let version_mismatch = record.method == crate::Method::Describe
+                && output.stdout.is_empty()
+                && std::str::from_utf8(&output.stderr).is_ok_and(|stderr| {
+                    stderr
+                        .trim_end()
+                        .ends_with("invalid AW Provider contract: request schema mismatch")
+                });
             record.process = Some(ProcessOutput {
                 status: output.status,
                 stderr: output.stderr,
@@ -129,6 +136,10 @@ impl Transport<'_> {
             });
             check(self.deadline, self.cancelled)?;
             if !output.status.success() {
+                if version_mismatch {
+                    // Released Providers rejected unsupported versions before writing a response.
+                    return Err(Failure::Protocol(aw_provider::Error::VersionMismatch));
+                }
                 return Err(Failure::Exit);
             }
             if output.input_bytes_written != input.len() {

@@ -19,7 +19,7 @@ fn submission_setup(fixture: &Fixture) -> Value {
         .unwrap();
     }
     document["spec"]["providers"]["submit"] = json!({
-        "protocol":"aw-provider/v1alpha1",
+        "protocol":"aw-provider/v1alpha2",
         "transport":{"type":"stdio","location":"agent","argv":[fixture.python,
           Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pi/submission-policy.py"),fixture.root]},
         "timeout_ms":500,"max_output_bytes":4096,"config":{}});

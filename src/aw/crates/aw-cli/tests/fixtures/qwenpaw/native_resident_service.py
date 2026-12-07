@@ -51,7 +51,7 @@ class NativeResidentServiceTests(ResidentPolicyTests, unittest.IsolatedAsyncioTe
                 "audit": {"enabled": True, "payload": "metadata_only"},
                 "agents": {"native": {"adapter": "qwenpaw", "argv": [sys.executable]}},
                 "providers": {"policy": {
-                    "protocol": "aw-provider/v1alpha1",
+                    "protocol": "aw-provider/v1alpha2",
                     "transport": {"type": "stdio", "location": "agent", "argv": [sys.executable, str(Path(__file__).with_name("action.py")), str(self.root), "provider", "policy"]},
                     "timeout_ms": 3000, "max_output_bytes": 65536, "config": {},
                 }},

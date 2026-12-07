@@ -94,7 +94,7 @@ class ResidentClaude:
         self.instance = Instance(
             endpoint=endpoint,
             target=target,
-            config=Path(config).read_text() if config is not None else None,
+            config=Path(config).read_bytes().decode("utf-8") if config is not None else None,
             capabilities=capabilities(input_enabled, on_approval_requested is not None),
             availability="required",
             install=validate_routes,

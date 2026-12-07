@@ -120,18 +120,12 @@ fn compile_at(
     let endpoint = daemon["endpoint"]
         .as_str()
         .ok_or(DescriptorError::Endpoint)?;
-    let state = if state == "auto" && endpoint == "auto" {
-        resolved_endpoint
-            .and_then(Path::parent)
-            .ok_or(DescriptorError::Endpoint)?
-    } else {
-        Path::new(state)
-    };
-    let (_, endpoint) = aw_config::service_paths::resolve(state, Path::new(endpoint))
-        .map_err(|_| DescriptorError::Endpoint)?;
-    if resolved_endpoint.is_some_and(|expected| expected != endpoint) {
-        return Err(DescriptorError::Endpoint);
-    }
+    let endpoint = aw_config::service_paths::resolve_semantic(
+        Path::new(state),
+        Path::new(endpoint),
+        resolved_endpoint,
+    )
+    .map_err(|_| DescriptorError::Endpoint)?;
     let profile = candidate.capabilities();
     let mut value = json!({
         "version": VERSION,

@@ -236,6 +236,7 @@ fn dispatch(
             let reason = session::bind(
                 session,
                 event,
+                &value["identity"],
                 || remaining_budget(value, timeout, started),
                 |params| {
                     daemon_client::call(

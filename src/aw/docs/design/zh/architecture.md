@@ -59,7 +59,7 @@ AW 框架包含 `crates/` 下的 10 个 crate。具体 Provider 在 `providers/`
 
 ### 本地软件包操作
 
-`aw-cli` 通过 `aw-package::plan` 管理已经过准入的本地 Provider 扩展或所选卸载内容。每个输入都必须使用 `package.json`，声明 `aw-provider/v1alpha1`，
+`aw-cli` 通过 `aw-package::plan` 管理已经过准入的本地 Provider 扩展或所选卸载内容。每个输入都必须使用 `package.json`，声明 `aw-provider/v1alpha2`，
 拒绝 `manifest.json`、AW core 和普通后端 bundle。封装暴露的是已经过准入的不透明计划，
 不是通用包检查或安装 API。文件引擎保留在 `aw-package` 私有模块中；通用软件
 管理权归发行方或原生包管理器。计划保存包与版本

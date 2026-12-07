@@ -10,7 +10,7 @@
 变更 crate 边界时同步更新 `scripts/check_layout.py`、行为测试和架构文档。
 
 Rust、Python、JavaScript（`.js`、`.mjs`、`.cjs`）文件上限为 699 行，包含测试和嵌入夹具，
-600 行开始提示。现有 `crates/aw-contracts/src/validation.rs` 的 711 行例外固定保留。
+600 行开始提示。
 超限前按职责拆分为具名相邻模块，保留测试入口与断言，不通过压缩代码或新豁免绕过限制。
 `mod.rs` 只允许仓库规范中的 `tests/common/mod.rs`。
 

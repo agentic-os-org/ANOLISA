@@ -106,7 +106,7 @@ plugin=QwenPawPlugin(instance)
                 )
                 document = json.loads(config.read_text())
                 document["spec"]["providers"]["policy"] = {
-                    "protocol": "aw-provider/v1alpha1",
+                    "protocol": "aw-provider/v1alpha2",
                     "config": {"deny_file": str(root / "deny")},
                     "transport": {
                         "type": "stdio",

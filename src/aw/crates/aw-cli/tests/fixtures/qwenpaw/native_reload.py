@@ -226,7 +226,7 @@ class ReloadTests(unittest.IsolatedAsyncioTestCase):
         provider.write_text("""import json, sys
 from pathlib import Path
 request = json.load(sys.stdin)
-reply = dict(api_version="aw-provider/v1alpha1", request_id=request["request_id"], status="ok")
+reply = dict(api_version="aw-provider/v1alpha2", request_id=request["request_id"], status="ok")
 if request["method"] == "describe":
     reply["operations"] = [dict(name="record", events=["tool.after"], effects=["replace_result"])]
 elif request["method"] == "invoke":
@@ -240,7 +240,7 @@ elif request["method"] == "invoke":
 print(json.dumps(reply))
 """)
         source = policy["spec"]["providers"]["observe"]
-        source["protocol"] = "aw-provider/v1alpha1"
+        source["protocol"] = "aw-provider/v1alpha2"
         source["transport"]["argv"] = [sys.executable, str(provider)]
         policy["spec"]["events"] = {"tool.after": {
             "enabled": True, "match": {"tools": ["native:qwenpaw:*"]},

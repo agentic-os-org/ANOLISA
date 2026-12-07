@@ -62,7 +62,7 @@ impl Fixture {
         let component = serde_json::json!({
             "format":1,"component":"aw-core","version":"0.1.0",
             "source_commit":"a".repeat(40),"os":"linux","arch":std::env::consts::ARCH,
-            "provider_protocol":"aw-provider/v1alpha1","requires":{},"files":files,
+            "provider_protocol":"aw-provider/v1alpha2","requires":{},"files":files,
         });
         self.record(
             &self.prefix.join(".aw-packages/aw-core.json"),
@@ -109,7 +109,7 @@ impl Fixture {
                         "mode": 0o755
                     }},
                     "dependencies": [],
-                    "source": {},"provider":{"protocol":"aw-provider/v1alpha1"}
+                    "source": {},"provider":{"protocol":"aw-provider/v1alpha2"}
                 }]
             }]
         });

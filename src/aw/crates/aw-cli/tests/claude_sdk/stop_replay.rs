@@ -43,7 +43,7 @@ print(json.dumps(reply))
         )
         .unwrap();
         document["spec"]["providers"]["policy"] = json!({
-            "protocol":"aw-provider/v1alpha1","transport":{"type":"stdio","location":"agent",
+            "protocol":"aw-provider/v1alpha2","transport":{"type":"stdio","location":"agent",
             "argv":[fixture.python, provider]}, "timeout_ms":3000,"max_output_bytes":4096,
             "config":{"calls":fixture.root.join("calls"),"shadow_calls":fixture.root.join("shadow-calls")}
         });

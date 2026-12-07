@@ -161,7 +161,7 @@ def _provider(
         "os": "linux",
         "arch": arch,
         "dependencies": [],
-        "provider": {"protocol": "aw-provider/v1alpha1"},
+        "provider": {"protocol": "aw-provider/v1alpha2"},
         "files": dict(sorted(files.items())),
     }
     (root / "package.json").write_text(json.dumps(description, indent=2))

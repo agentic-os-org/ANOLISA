@@ -105,7 +105,7 @@ def main() -> None:
                     "--socket",
                     str(root / "scanner.sock"),
                 ],
-                "aw-provider/v1alpha1",
+                "aw-provider/v1alpha2",
                 {
                     "version": 1,
                     "mode": "block",
@@ -124,7 +124,7 @@ def main() -> None:
                     "--data-dir",
                     str(root / "tokenless"),
                 ],
-                "aw-provider/v1alpha1",
+                "aw-provider/v1alpha2",
                 {"version": 1},
             ),
             ("observe", [sys.executable, str(fixture), "observe"], None, {}),

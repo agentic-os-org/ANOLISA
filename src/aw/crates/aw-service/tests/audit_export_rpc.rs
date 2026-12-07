@@ -49,7 +49,7 @@ impl Fixture {
             .canonicalize()
             .unwrap();
         config["spec"]["providers"]["tokenless"] = json!({
-            "protocol":"aw-provider/v1alpha1",
+            "protocol":"aw-provider/v1alpha2",
             "transport":{"type":"stdio","location":"agent","argv":[python,
                 PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audit_provider.py"), root.path()]},
             "timeout_ms":1000,"max_output_bytes":4096,"config":{}});

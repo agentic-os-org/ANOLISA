@@ -40,7 +40,7 @@ admits effects against Adapter capabilities without executing discovery or
 private-validation methods. True projects all configured step effects, false
 projects none; execution and decoding errors retain the step's failure action.
 
-A structured Provider uses `protocol: aw-provider/v1alpha1`; its step declares
+A structured Provider uses `protocol: aw-provider/v1alpha2`; its step declares
 `operation` and `effects`. Preparation performs `describe` and `validate_config`
 then checks requested effects against trusted Adapter capabilities. The current
 runtime admits submission `observe`/`block`, before-tool `observe`/`block`/

@@ -292,7 +292,7 @@ fn prewarmed_qoder_and_qwenpaw_switch_before_dispatch_without_restarting() {
                 "policy"
             ]);
         }
-        candidate["spec"]["providers"]["compress"] = json!({"protocol":"aw-provider/v1alpha1",
+        candidate["spec"]["providers"]["compress"] = json!({"protocol":"aw-provider/v1alpha2",
             "transport":{"type":"stdio","location":"agent","argv":[fixture.python,fixture.action(),"--root",fixture.root,"--protocol","provider","--behavior","replace"]},
             "timeout_ms":4500,"max_output_bytes":4096,"config":{}});
         candidate["spec"]["events"]["tool.after"]["steps"].as_array_mut().unwrap().push(json!({"id":"compress","provider":"compress","operation":"record","effects":["replace_result"],"on_error":"report"}));

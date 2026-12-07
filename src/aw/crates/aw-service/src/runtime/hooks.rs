@@ -387,6 +387,10 @@ impl Runtime {
         native_input: Vec<u8>,
         deadline: Instant,
     ) -> Result<Value> {
+        if value.get("identity").is_some() {
+            return Err(rejected("event_identity_conflict"));
+        }
+        super::provider_binding::reject_callback_identity(&value["native"], &instance_id)?;
         let lifecycle = value["name"]
             .as_str()
             .is_some_and(aw_adapter::callback::lifecycle);

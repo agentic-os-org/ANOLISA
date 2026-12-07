@@ -35,7 +35,7 @@ New contributors can start with self-contained tasks across three tracks:
 | Track | Good first tasks | Starting point |
 | --- | --- | --- |
 | Agent framework integration | Test `LanguageSource` (`aw_sdk.sources` / `@anolisa/aw-sdk/sources`) on a new Python/Node.js Agent and contribute an example; add an optional SDK adapter package or thin native Adapter with `regression-matrix.json` coverage. | [Runtime SDKs](../../docs/developer-guide/en/aw/deployment/native-sdk.md) · [Agent index](../../docs/developer-guide/en/aw/native-agents.md) |
-| Lightweight external Providers | Build a focused `aw-provider/v1alpha1` Provider (`describe` / `validate_config` / `invoke`) for workspace/file checkpointing, rule-based or semantic command/prompt checks, custom audit sinks or output filters. | [Provider development](../../docs/developer-guide/en/aw/providers/index.md) · [Provider protocol](../../docs/developer-guide/en/aw/providers/protocol.md) |
+| Lightweight external Providers | Build a focused `aw-provider/v1alpha2` Provider (`describe` / `validate_config` / `invoke`) for workspace/file checkpointing, rule-based or semantic command/prompt checks, custom audit sinks or output filters. | [Provider development](../../docs/developer-guide/en/aw/providers/index.md) · [Provider protocol](../../docs/developer-guide/en/aw/providers/protocol.md) |
 | Documentation and examples | Add runnable end-to-end examples, troubleshoot guides for new Agent versions, or refine bilingual (`en/` + `zh/`) parity and navigation. | [User guide](../../docs/user-guide/en/aw/index.md) · [Documentation standard](../../specs/documentation-standard.md) |
 
 Before opening a PR for a new framework or Provider in this repository, open an issue describing the target framework/protocol boundary and expected local tests, and follow [repository contributing](../../CONTRIBUTING.md).
@@ -62,7 +62,7 @@ Shared framework code lives in `crates/`; concrete Providers have independent wo
 Adapters own native dialects, CLI owns arguments, signals and resources, and service owns state, budgets and audit.
 See the [design index](docs/design/en/README.md) for architecture and [AGENTS.md](AGENTS.md#documentation-audiences-and-writing) for documentation audiences and writing rules.
 
-Rust, Python and JavaScript files have a 699-line limit with an advisory at 600; the existing 711-line validation.rs exception stays fixed.
+Rust, Python and JavaScript files have a 699-line limit with an advisory at 600.
 Update `scripts/check_layout.py` and behavior tests with boundary changes. Put test output under `target/` and explicitly clean owned processes, containers and temporary directories.
 
 ## CI results

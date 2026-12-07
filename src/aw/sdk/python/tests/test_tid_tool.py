@@ -34,7 +34,7 @@ class ToolTests(CarrierCase):
                 cwd=task.cwd,
                 adapter="sdk",
                 binding_id="app",
-                instance_id=task.binding["instance_id"],
+                instance_id="root",
                 session_epoch="epoch-" + session,
             )
         self.publish()

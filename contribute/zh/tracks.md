@@ -28,7 +28,7 @@ ANOLISA 覆盖运维技能、框架适配器、系统服务与内核探针等多
 *适合人群：AI Infra 开发者与系统/CLI 工具作者。*
 
 - **Tokenless 压缩器**：在 `src/tokenless/` 新增特定 CLI 工具或结构化文本的输出压缩器——输入输出契约清晰，本地即可通过单元测试验证。
-- **AW Provider**：遵循 `aw-provider/v1alpha1`（stdio）协议，将面向 Agent 优化的系统能力接入 ANOLISA。Provider 可收录在 [`providers/`](../../providers/README_zh.md)，也可在外部仓库用任意编程语言独立开发和分发。
+- **AW Provider**：遵循 `aw-provider/v1alpha2`（stdio）协议，将面向 Agent 优化的系统能力接入 ANOLISA。Provider 可收录在 [`providers/`](../../providers/README_zh.md)，也可在外部仓库用任意编程语言独立开发和分发。
 
 ## 4. Agent 框架适配与插件生态
 

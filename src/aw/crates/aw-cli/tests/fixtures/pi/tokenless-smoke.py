@@ -46,7 +46,7 @@ def call(command, *, env=None, input=None):
 
 
 def provider(argv, config):
-    return {"protocol": "aw-provider/v1alpha1", "transport": {"type": "stdio", "location": "agent", "argv": argv},
+    return {"protocol": "aw-provider/v1alpha2", "transport": {"type": "stdio", "location": "agent", "argv": argv},
             "timeout_ms": 4000, "max_output_bytes": 1048576, "config": config}
 
 

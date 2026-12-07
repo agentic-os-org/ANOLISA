@@ -61,7 +61,7 @@ fn step(
     behavior: &str,
     structured: bool,
 ) {
-    document["spec"]["providers"][label] = json!({"protocol":if structured {"aw-provider/v1alpha1"} else {"native-hook/v1alpha1"},
+    document["spec"]["providers"][label] = json!({"protocol":if structured {"aw-provider/v1alpha2"} else {"native-hook/v1alpha1"},
         "transport":{"type":"stdio","location":"agent","argv":["/usr/bin/python3",source("action.py"),"--root",fixture.root,"--label",label,"--behavior",behavior]},
         "timeout_ms":4500,"max_output_bytes":65536,"config":{}});
     if document["spec"]["events"][event].is_null() {

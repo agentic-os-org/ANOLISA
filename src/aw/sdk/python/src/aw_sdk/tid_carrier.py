@@ -55,7 +55,7 @@ class SessionSlotResolver:
         self._rows = {}
         self._lock = threading.Lock()
 
-    def _row(self, session_id):
+    def _row(self, session_id, instance_id):
         with self._lock, os.fdopen(
             open_private(self.path, os.O_RDONLY), "rb"
         ) as source:
@@ -64,7 +64,10 @@ class SessionSlotResolver:
             if snapshot != self._snapshot:
                 try:
                     registry = json.loads(snapshot)
-                    if registry["version"] != "aw-sec-session-registry/v1alpha1":
+                    if registry["version"] not in {
+                        "aw-sec-session-registry/v1alpha1",
+                        "aw-sec-session-registry/v1alpha2",
+                    }:
                         raise ValueError()
                     rows = {}
                     used = set()
@@ -86,7 +89,13 @@ class SessionSlotResolver:
                 except (KeyError, AttributeError, TypeError, ValueError) as error:
                     raise AwError("invalid_session_registry") from error
                 self._rows, self._snapshot = rows, snapshot
-            return self._rows.get(session_id)
+            if instance_id is not None:
+                return self._rows.get(f"{instance_id}\0{session_id}", self._rows.get(session_id))
+            matches = [
+                row for key, row in self._rows.items()
+                if key == session_id or ("\0" in key and key.partition("\0")[2] == session_id)
+            ]
+            return matches[0] if len(matches) == 1 else None
 
     def has_binding(
         self,
@@ -101,7 +110,7 @@ class SessionSlotResolver:
     ):
         """Check for this exact Provider reservation, including a pending notification."""
         try:
-            row = self._row(session_id)
+            row = self._row(session_id, instance_id)
         except FileNotFoundError:
             return False
         reserved = bool(
@@ -127,7 +136,7 @@ class SessionSlotResolver:
         session_epoch: str | None = None,
         cwd: str | None = None,
     ) -> int:
-        row = self._row(session_id)
+        row = self._row(session_id, instance_id)
         if not row or not row["active"] or row.get("pending"):
             raise AwError("tid_carrier_session_unbound")
         for field, expected in (
@@ -238,7 +247,7 @@ class TidCarrier:
             cwd=task.cwd,
             adapter=task.instance.capabilities.get("adapter"),
             binding_id=task.instance.target,
-            instance_id=task.binding.get("instance_id"),
+            instance_id=task.connection["handle"]["binding"]["instance_id"],
             session_epoch=session_epoch,
         )
         if any(not isinstance(v, str) or not v.strip() for v in (session_id, *identity.values())):

@@ -89,7 +89,7 @@ class Fixture(unittest.TestCase):
         self.assertEqual(description["source_commit"], self.commit)
         self.assertEqual(description["version"], self.version)
         self.assertEqual(description["dependencies"], [])
-        self.assertEqual(description["provider"], {"protocol": "aw-provider/v1alpha1"})
+        self.assertEqual(description["provider"], {"protocol": "aw-provider/v1alpha2"})
         executables = []
         for name, metadata in description["files"].items():
             member = files[prefix + "payload/" + name]

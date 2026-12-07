@@ -1,9 +1,81 @@
 //! Independent roots and tasks authenticate every operation, including legacy RPC routes.
 
 use super::super::{process::Process, Runtime};
-use crate::{rejected, Operation, Result};
+use crate::{rejected, Operation, RegistrationCommand, Result};
 
 impl Runtime {
+    pub(crate) fn authorize_semantic_registration(
+        &self,
+        command: &RegistrationCommand,
+        peer: &Process,
+    ) -> Result<()> {
+        match command {
+            RegistrationCommand::Register { .. } | RegistrationCommand::RegisterNative { .. } => {
+                Err(rejected("management_endpoint_required"))
+            }
+            RegistrationCommand::RegisterSdk { config, key, .. } => {
+                peer.registration_owner(&key.owner)?;
+                if config
+                    .as_ref()
+                    .is_some_and(|config| config.as_bytes() != self.bytes)
+                {
+                    return Err(rejected("management_endpoint_required"));
+                }
+                Ok(())
+            }
+            // Query, readiness and release also support the native factory's CLI child.
+            // The registration itself performs the retained owner/caller checks.
+            RegistrationCommand::Query { .. }
+            | RegistrationCommand::Ready { .. }
+            | RegistrationCommand::Release { .. } => Ok(()),
+        }
+    }
+
+    pub(crate) fn authorize_semantic_peer(
+        &self,
+        id: &str,
+        operation: &Operation,
+        peer: &Process,
+    ) -> Result<()> {
+        let instances = self
+            .instances
+            .lock()
+            .map_err(|_| rejected("state_poisoned"))?;
+        let instance = instances
+            .get(id)
+            .and_then(Option::as_ref)
+            .ok_or_else(|| rejected("unknown_instance"))?;
+        let owners = self.owners.lock().map_err(|_| rejected("state_poisoned"))?;
+        let owner = owners.get(id);
+        if matches!(operation, Operation::ReleaseInstance { .. })
+            && owner.is_none_or(|owner| owner.parent.is_none())
+        {
+            return Err(rejected("management_endpoint_required"));
+        }
+        if let Operation::OpenScope { pid, .. } = operation {
+            // Legacy roots use the shared fence for ancestry, but it does not replace
+            // this socket-level worker/direct-CLI check.
+            Process::read(*pid)?.caller(peer)?;
+            return Ok(());
+        }
+        if let Operation::BridgeLifecycle { pid, .. } = operation {
+            Process::read(*pid)?.caller(peer)?;
+        }
+        let process = instance
+            .managed_process
+            .as_ref()
+            .or_else(|| instance.reload.as_ref()?.process.as_ref());
+        if let Some(process) = process {
+            return process.corroborate_peer(peer);
+        }
+        let owner = owner.ok_or_else(|| rejected("registration_peer_mismatch"))?;
+        if owner.native {
+            owner.process.corroborate_peer(peer)
+        } else {
+            owner.process.caller(peer)
+        }
+    }
+
     pub(crate) fn authorize_registration_peer(
         &self,
         operation: &Operation,
@@ -39,6 +111,7 @@ impl Runtime {
             | Operation::BridgeLifecycle { instance_id, .. }
             | Operation::HookPlan { instance_id, .. }
             | Operation::StartObservation { instance_id }
+            | Operation::StartManaged { instance_id, .. }
             | Operation::ReportRun { instance_id, .. }
             | Operation::ObserveHookEvent { instance_id, .. }
             | Operation::Unbind { instance_id }
@@ -91,14 +164,7 @@ impl Runtime {
                         | Operation::BridgeLifecycle { .. }
                 )
             {
-                peer.check()?;
-                owner.process.corroborate(
-                    peer.metadata()["pid"]
-                        .as_u64()
-                        .and_then(|pid| u32::try_from(pid).ok())
-                        .ok_or_else(|| rejected("registration_peer_mismatch"))?,
-                )?;
-                peer.check()?;
+                owner.process.corroborate_peer(peer)?;
             } else {
                 owner.process.caller(peer)?;
             }

@@ -85,6 +85,21 @@ pub enum Error {
     Invalid(&'static str),
 }
 
+impl Error {
+    /// Whether Provider discovery reported a process protocol mismatch.
+    pub fn provider_version_mismatch(&self) -> bool {
+        match self {
+            Self::Protocol(aw_provider::Error::VersionMismatch) => true,
+            Self::Call(call) => matches!(
+                call.failure,
+                Failure::Protocol(aw_provider::Error::VersionMismatch)
+            ),
+            Self::Preparation(preparation) => preparation.cause.provider_version_mismatch(),
+            _ => false,
+        }
+    }
+}
+
 impl From<AdmissionError> for Error {
     fn from(error: AdmissionError) -> Self {
         match error {

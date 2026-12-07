@@ -111,7 +111,7 @@ fn optional_view_registration_is_separate_from_event_configuration_and_effects()
         "transport":{"type":"stdio","location":"agent","argv":["/view-only", "--literal"]}});
     assert_eq!(parse(&value).unwrap().as_value()["spec"]["events"], before);
     for (pointer, replacement) in [
-        ("/protocol", json!("aw-provider/v1alpha1")),
+        ("/protocol", json!("aw-provider/v1alpha2")),
         ("/transport/argv/0", json!("relative-view")),
         ("/transport/location", json!("daemon")),
         ("/implementation", json!("not/a/name")),
@@ -426,7 +426,7 @@ fn native_hook_steps_are_explicit_and_cannot_claim_provider_effects() {
         ("/spec/providers/raw/config", json!({"ignored": true})),
         (
             "/spec/providers/raw/protocol",
-            json!("aw-provider/v1alpha1"),
+            json!("aw-provider/v1alpha2"),
         ),
         (
             "/spec/events/tool.before/steps/0/native",
@@ -475,7 +475,7 @@ fn boolean_hooks_default_to_invoke_without_inserting_defaults() {
     for (pointer, replacement) in [
         (
             "/spec/providers/boolean/protocol",
-            json!("aw-provider/v1alpha1"),
+            json!("aw-provider/v1alpha2"),
         ),
         ("/spec/providers/boolean/config", json!({"unused":true})),
         (
@@ -501,7 +501,7 @@ fn boolean_hooks_default_to_invoke_without_inserting_defaults() {
         .unwrap()
         .remove("operation");
     parse(&value).unwrap();
-    value["spec"]["providers"]["boolean"]["protocol"] = json!("aw-provider/v1alpha1");
+    value["spec"]["providers"]["boolean"]["protocol"] = json!("aw-provider/v1alpha2");
     value["spec"]["providers"]["boolean"]["config"] = json!({});
     assert!(parse(&value).is_err());
 }

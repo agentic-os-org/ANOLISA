@@ -22,7 +22,7 @@ pub(super) fn run(
     shutdown_grace: Duration,
     leader_signals: bool,
     ready: Option<Readiness>,
-    started: impl FnOnce(u32),
+    admit: impl FnOnce(u32) -> bool + Send,
 ) -> Result<ExitStatus> {
     if ready
         .as_ref()
@@ -33,24 +33,26 @@ pub(super) fn run(
     let (stop, receiver) = mpsc::sync_channel(1);
     thread::scope(|scope| {
         let mut watcher = None;
-        let execute = if leader_signals {
-            aw_exec::run_foreground_worker_with_grace
-        } else {
-            aw_exec::run_foreground_with_grace
-        };
-        let execution = execute(command, signal, failed, shutdown_grace, |pid| {
-            started(pid);
-            let Some(ready) = &ready else { return };
-            watcher = Some(scope.spawn(move || {
-                let result = wait(ready, receiver, pid);
-                if result.is_err() {
-                    // Startup failure keeps its short cleanup budget even when
-                    // the application has a longer cooperative shutdown grace.
-                    failed.store(true, Ordering::Release);
-                }
-                result
-            }));
-        });
+        let execution = aw_exec::run_managed_foreground(
+            command,
+            signal,
+            failed,
+            shutdown_grace,
+            leader_signals,
+            admit,
+            |pid| {
+                let Some(ready) = &ready else { return };
+                watcher = Some(scope.spawn(move || {
+                    let result = wait(ready, receiver, pid);
+                    if result.is_err() {
+                        // Startup failure keeps its short cleanup budget even when
+                        // the application has a longer cooperative shutdown grace.
+                        failed.store(true, Ordering::Release);
+                    }
+                    result
+                }));
+            },
+        );
         let _ = stop.send(());
         let registered = match watcher {
             Some(watcher) => watcher

@@ -68,7 +68,7 @@ def document(aw, codex, state, mode, evidence):
             "execution": {"guarantee": "native_hook", "default_event_budget_ms": 5000},
             "audit": {"enabled": True, "payload": "metadata_only"},
             "agents": {"codex": {"adapter": "codex", "argv": [str(codex), "exec"]}},
-            "providers": {"policy": {"protocol": "aw-provider/v1alpha1", "transport": {
+            "providers": {"policy": {"protocol": "aw-provider/v1alpha2", "transport": {
                 "type": "stdio", "location": "agent", "argv": [sys.executable,
                 str(Path(__file__).with_name("codex_policy.py")), mode, str(evidence / "events.jsonl")]},
                 "config": {}, "timeout_ms": 1000, "max_output_bytes": 4096}},

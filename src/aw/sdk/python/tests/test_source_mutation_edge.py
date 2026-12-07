@@ -236,7 +236,7 @@ class LanguageSourceEdgeTests(unittest.IsolatedAsyncioTestCase):
                     "config": {},
                 },
                 "p": {
-                    "protocol": "aw-provider/v1alpha1",
+                    "protocol": "aw-provider/v1alpha2",
                     "transport": {
                         "type": "stdio",
                         "location": "agent",
@@ -394,7 +394,7 @@ class LanguageSourceEdgeTests(unittest.IsolatedAsyncioTestCase):
             )
             providers = {
                 "obs": {
-                    "protocol": "aw-provider/v1alpha1",
+                    "protocol": "aw-provider/v1alpha2",
                     "transport": {
                         "type": "stdio",
                         "location": "agent",

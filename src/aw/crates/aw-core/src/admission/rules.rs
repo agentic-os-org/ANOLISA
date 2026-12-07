@@ -223,7 +223,7 @@ fn preflight_step(
     require(
         matches!(
             protocol,
-            "aw-provider/v1alpha1" | "native-hook/v1alpha1" | aw_config::HOOK_PROTOCOL
+            aw_config::PROVIDER_PROTOCOL | "native-hook/v1alpha1" | aw_config::HOOK_PROTOCOL
         ) && provider["transport"]["type"] == "stdio"
             && provider["transport"]["location"] == "agent",
         "Provider transport or protocol is not supported",

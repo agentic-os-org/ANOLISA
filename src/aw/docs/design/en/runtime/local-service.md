@@ -29,7 +29,7 @@ Core execution/adoption receipts. Provider-private settings remain in
 service.
 
 
-The accept loop polls owner pidfds alongside its socket. Its wait is bounded by
+The accept loop polls owner pidfds alongside the two sockets. Its wait is bounded by
 pending confirmation and bridge-validity deadlines and the existing 5 ms
 external-cancellation interval. Owner checks retain a procfs directory descriptor
 and verify live UID and PID namespace; the pidfd pins process lifetime without
@@ -41,13 +41,37 @@ Registration replay records retain only process identity. Active preparation,
 owners and in-flight polls hold watch descriptors; cleanup closes them after
 the last holder finishes, while replay fences remain for the daemon generation.
 
+## Endpoints
+
+One daemon publishes two Unix sockets under its private state directory.
+`aw.sock` accepts administrative operations such as binding, policy updates,
+service stop, audit inspection and CLI attachment intents. `io.sock` accepts
+protocol discovery, owner-verified SDK registration and acknowledgement,
+task scopes and semantic callbacks. It rejects administrative requests with
+`management_endpoint_required` at the listener boundary. Status on `io.sock`
+advertises protocol versions. Runtime inventories and audit stay on `aw.sock`.
+
+Keep `aw.sock` and the service state directory in the management environment.
+`aw.sock` is a fully trusted management capability; same-UID processes with
+access to the state directory share that trust. The sockets enforce different
+trust levels only when deployment exposes `io.sock` without `aw.sock`, for
+example through a separate application filesystem namespace. The service checks
+same-UID Unix peer credentials and pins the peer's process generation. SDK
+callbacks and task RPCs use the exact owner process. Native Hook transports and
+native factory readiness/release use the recorded process ancestry. SDK
+registration selects an admitted configuration snapshot. On `io.sock`, any
+supplied configuration bytes must match the daemon's startup snapshot.
+`aw-service/v1alpha7` framing and SDK operation shapes are preserved.
+After an unclean shutdown, confirm the daemon has exited before removing its
+stale `aw.sock` and `io.sock` entries. Retain the journal for recovery.
+
 ## Local protocol
 
 [wire.rs](../../../../crates/aw-service/src/wire.rs) defines the experimental
 `aw-service/v1alpha7` protocol. Version 6 daemons lack producer registration and
 retirement, so discovery rejects them before binding. Version 5 task-scope daemons lack the native-request
 idle check for `unbind` and are rejected during discovery. It is separate from the Provider stdio protocol
-`aw-provider/v1alpha1`. Each connection carries one length-framed JSON request
+`aw-provider/v1alpha2`. Each connection carries one length-framed JSON request
 and one response; a frame is limited to 8 MiB. Native stdin and normalized event data each retain
 a separate 1 MiB limit; the frame accounts for JSON byte-array expansion.
 
@@ -79,7 +103,7 @@ available to existing callers.
 
 | `operation.method` | Input beyond the envelope | Result |
 | --- | --- | --- |
-| `status` | None | PID, resource counts, audit health and unverified adoption status |
+| `status` | None | PID, `semantic_endpoint`, resource counts, audit health and unverified adoption status |
 | `bind` | `target`, trusted `capabilities`, absolute `cwd`, complete `environment` | Service-issued `instance_id`, identity and preparation `audit_key` |
 | `own_instance` | `instance_id`, launcher `pid` | Immutable process ownership and an audit key |
 | `open_scope` | root `parent_id`, launcher or descendant worker `pid`, absolute `cwd`, complete `environment` | Independently prepared task binding under the root policy |
@@ -483,7 +507,7 @@ in the core payload. Its command reads a normalized event and returns one JSON
 boolean. Private configuration declares the matched `observe`/`block` effect;
 no security engine or rule is compiled into the service. The bridge supplies
 all three existing Provider methods and echoes the correlated invoke digest.
-These fields remain on `aw-provider/v1alpha1`; they are not exposed to the user
+These fields remain on `aw-provider/v1alpha2`; they are not exposed to the user
 command. The digest binds content but does not authenticate Provider identity.
 
 The command reuses `aw-exec` for literal argv, a pinned working directory and

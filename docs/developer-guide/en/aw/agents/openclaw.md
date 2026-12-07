@@ -35,7 +35,7 @@ target/debug/aw run --config crates/aw-service/examples/aw.openclaw.yaml --agent
 
 The [neutral OpenClaw example](https://github.com/agentic-os-org/ANOLISA/blob/main/src/aw/crates/aw-service/examples/aw.openclaw.yaml)
 runs commands before and after tools; it installs no security policy. Use the
-same `aw-provider/v1alpha1` policy configuration across supported adapters.
+same `aw-provider/v1alpha2` policy configuration across supported adapters.
 The native Hook output dialect and event coverage remain framework-specific.
 
 ## Final tool result checks

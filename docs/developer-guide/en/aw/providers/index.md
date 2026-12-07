@@ -49,7 +49,7 @@ failure).
 ### 1. Minimal 3-method Provider skeleton
 
 Save the following executable script as `/absolute/path/to/my-provider.py`
-(`chmod 755`). It implements the three `aw-provider/v1alpha1` methods
+(`chmod 755`). It implements the three `aw-provider/v1alpha2` methods
 (`describe`, `validate_config` and `invoke`):
 
 ```python
@@ -69,7 +69,7 @@ def valid_config(cfg):
 def main():
     req = json.load(sys.stdin)
     reply = {
-        "api_version": "aw-provider/v1alpha1",
+        "api_version": "aw-provider/v1alpha2",
         "request_id": req["request_id"],
         "status": "ok",
     }
@@ -116,15 +116,15 @@ Pipe `describe` and `validate_config` requests directly to stdin and confirm
 exit status `0` with valid JSON on stdout:
 
 ```bash
-printf '%s\n' '{"api_version":"aw-provider/v1alpha1","method":"describe","request_id":"req-1"}' \
+printf '%s\n' '{"api_version":"aw-provider/v1alpha2","method":"describe","request_id":"req-1"}' \
   | /usr/bin/python3 /absolute/path/to/my-provider.py
-printf '%s\n' '{"api_version":"aw-provider/v1alpha1","method":"validate_config","request_id":"req-2","config":{"blocked_tools":["Bash"]}}' \
+printf '%s\n' '{"api_version":"aw-provider/v1alpha2","method":"validate_config","request_id":"req-2","config":{"blocked_tools":["Bash"]}}' \
   | /usr/bin/python3 /absolute/path/to/my-provider.py
 ```
 
 ### 3. Wire into `aw.yaml` and verify
 
-Declare the Provider with `protocol: aw-provider/v1alpha1` and `transport.argv`,
+Declare the Provider with `protocol: aw-provider/v1alpha2` and `transport.argv`,
 then attach its operation to an event step:
 
 ```yaml
@@ -149,7 +149,7 @@ spec:
       argv: [/absolute/path/to/qodercli]
   providers:
     my-policy:
-      protocol: aw-provider/v1alpha1
+      protocol: aw-provider/v1alpha2
       transport:
         type: stdio
         location: agent

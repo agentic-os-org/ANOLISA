@@ -45,6 +45,7 @@ def structure(metadata: dict, root: Path) -> None:
         "aw-provider-sec-core": {
             "serde_yaml_ng",
             "aw-host",
+            "aw-config",
             "aw-adapter",
             "aw-package",
             "aw-exec",
@@ -128,7 +129,7 @@ def structure(metadata: dict, root: Path) -> None:
                 raise ValueError(f"{name}: Cargo target is outside the audited source layout")
         for dependency in package["dependencies"]:
             if (name == "aw-provider-sec-core"
-                    and dependency["name"] in {"aw-host", "aw-adapter", "aw-package", "serde_yaml_ng"}
+                    and dependency["name"] in {"aw-host", "aw-config", "aw-adapter", "aw-package", "serde_yaml_ng"}
                     and dependency.get("kind") != "dev"):
                 raise ValueError("sec-core coverage consumers must remain test-only dependencies")
             if dependency["name"] not in allowed[name]:
@@ -168,8 +169,7 @@ def source_sizes(root: Path) -> None:
             relative = file.relative_to(root).as_posix()
             if file.name == "mod.rs" and not relative.endswith("tests/common/mod.rs"):
                 raise ValueError(f"use named Rust modules instead of mod.rs: {relative}")
-            # Fixed pre-existing exception; new modules and fixtures share the same ceiling.
-            limit = 711 if relative == "crates/aw-contracts/src/validation.rs" else 699
+            limit = 699
             lines = len(file.read_text(encoding="utf-8").splitlines())
             if lines > limit:
                 raise ValueError(f"{relative}: {lines} lines exceed the reviewed limit {limit}")

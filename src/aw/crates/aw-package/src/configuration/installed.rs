@@ -85,9 +85,7 @@ mod tests {
 
     #[test]
     fn registered_configuration_holds_both_read_locks_through_publication() {
-        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/configuration");
-        fs::create_dir_all(&target).unwrap();
-        let temporary = tempfile::tempdir_in(target.canonicalize().unwrap()).unwrap();
+        let temporary = tempfile::tempdir_in("/tmp").unwrap();
         let root = temporary.path();
         fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
         let paths = DatabasePaths::user(Some(root), None).unwrap();
@@ -97,7 +95,7 @@ mod tests {
         let payload = bundle.join("payload/bin/aw");
         fs::write(&payload, b"AW fixture").unwrap();
         fs::set_permissions(&payload, fs::Permissions::from_mode(0o755)).unwrap();
-        let description = json!({"schema_version":1,"package_id":"external.provider","version":"1.2.3","os":"linux","arch":std::env::consts::ARCH,"files":{"bin/aw":{"sha256":crate::digest(&payload).unwrap(),"mode":493}},"dependencies":[],"provider":{"protocol":"aw-provider/v1alpha1"}});
+        let description = json!({"schema_version":1,"package_id":"external.provider","version":"1.2.3","os":"linux","arch":std::env::consts::ARCH,"files":{"bin/aw":{"sha256":crate::digest(&payload).unwrap(),"mode":493}},"dependencies":[],"provider":{"protocol":"aw-provider/v1alpha2"}});
         fs::write(
             bundle.join("package.json"),
             serde_json::to_vec(&description).unwrap(),
@@ -150,7 +148,7 @@ mod authority_tests {
             let payload = bundle.join("payload/bin/provider");
             fs::write(&payload, b"Provider fixture").unwrap();
             fs::set_permissions(&payload, fs::Permissions::from_mode(0o755)).unwrap();
-            let description = json!({"schema_version":1,"package_id":"test-provider","version":"1.2.3","os":"linux","arch":std::env::consts::ARCH,"files":{"bin/provider":{"sha256":crate::digest(&payload).unwrap(),"mode":493}},"dependencies":[],"provider":{"protocol":"aw-provider/v1alpha1"}});
+            let description = json!({"schema_version":1,"package_id":"test-provider","version":"1.2.3","os":"linux","arch":std::env::consts::ARCH,"files":{"bin/provider":{"sha256":crate::digest(&payload).unwrap(),"mode":493}},"dependencies":[],"provider":{"protocol":"aw-provider/v1alpha2"}});
             fs::write(
                 bundle.join("package.json"),
                 serde_json::to_vec(&description).unwrap(),

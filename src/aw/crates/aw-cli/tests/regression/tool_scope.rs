@@ -15,7 +15,7 @@ pub fn step(
 ) {
     let native = behavior == "native-error";
     document["spec"]["providers"][id] = json!({
-        "protocol": if native { "native-hook/v1alpha1" } else { "aw-provider/v1alpha1" },
+        "protocol": if native { "native-hook/v1alpha1" } else { "aw-provider/v1alpha2" },
         "transport":{"type":"stdio","location":"agent","argv":[fixture.python,
             Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tool_scope/policy.py"),
             fixture.root,id,behavior]},

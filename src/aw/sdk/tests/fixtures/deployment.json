@@ -44,7 +44,7 @@
       "version": "public-hooks/v1",
       "entrypoint": "sdk-worker"
     },
-    "endpoint": "/tmp/aw-descriptor-fixture/aw.sock",
+    "endpoint": "/tmp/aw-descriptor-fixture/io.sock",
     "wait_for_input_submit": true,
     "availability": "required"
   },

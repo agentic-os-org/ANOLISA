@@ -1,6 +1,7 @@
 //! Typed Provider-extension and offline-edit options, independent of runtime state.
 
 use clap::Args;
+use std::path::Path;
 
 #[derive(Args, Debug, PartialEq)]
 pub(super) struct Install {
@@ -214,7 +215,7 @@ pub(super) fn show_target(path: &str, selection: &str) -> crate::cli::Result<cra
         .map_or((selection, None), |(adapter, target)| {
             (adapter, Some(target))
         });
-    let config = aw_package::config_edit::read_configuration(std::path::Path::new(path))?;
+    let config = aw_package::config_edit::read_configuration(Path::new(path))?;
     let spec = &config.as_value()["spec"];
     let agents = spec["agents"]
         .as_object()
@@ -225,9 +226,25 @@ pub(super) fn show_target(path: &str, selection: &str) -> crate::cli::Result<cra
     let view = match (matches.next(), matches.next()) {
         (Some((name, agent)), None) => {
             let requirements = aw_config::requirements::project(&config, name)?;
+            let daemon = &spec["daemon"];
+            let path = |key: &str| {
+                daemon[key]
+                    .as_str()
+                    .map(Path::new)
+                    .ok_or(aw_config::Error::InvalidSchema)
+            };
+            let endpoint = match aw_config::service_paths::resolve_semantic(
+                path("state_dir")?,
+                path("endpoint")?,
+                None,
+            ) {
+                Ok(endpoint) => Some(endpoint),
+                Err(aw_config::service_paths::Error::Unresolved) => None,
+                Err(error) => return Err(error.into()),
+            };
             let mut view = serde_json::json!({
                 "target": name,
-                "daemon": {"endpoint": spec["daemon"]["endpoint"], "state_dir": spec["daemon"]["state_dir"]},
+                "endpoint": endpoint,
                 "input_enabled": requirements.iter().any(|event| event.event == "input.submit"),
                 "target_requires_service": requirements.iter().any(|event| event.required),
             });

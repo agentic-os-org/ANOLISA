@@ -4,7 +4,7 @@
 
 [Design index](../../../../../src/aw/docs/design/en/README.md) · [Architecture](../../../../../src/aw/docs/design/en/architecture.md)
 
-`aw-provider` defines the experimental `aw-provider/v1alpha1` interface for
+`aw-provider` defines the experimental `aw-provider/v1alpha2` interface for
 external policy programs and checks their messages and requested capabilities
 offline. It connects the unified configuration to a Provider contract without
 starting a process, installing an Agent Hook or establishing a runtime binding.
@@ -28,8 +28,8 @@ configured failure policy; this offline library does not apply native effects.
 
 The request and response schemas are bundled with the crate:
 
-- [Request schema](../../../../../src/aw/crates/aw-provider/schemas/request-v1alpha1.schema.json)
-- [Response schema](../../../../../src/aw/crates/aw-provider/schemas/response-v1alpha1.schema.json)
+- [Request schema](../../../../../src/aw/crates/aw-provider/schemas/request-v1alpha2.schema.json)
+- [Response schema](../../../../../src/aw/crates/aw-provider/schemas/response-v1alpha2.schema.json)
 
 `Protocol::new` compiles those schemas without network access.
 `Protocol::parse_request` validates a request; `Request::as_value` exposes the
@@ -39,6 +39,9 @@ Messages are limited to 1 MiB and 32 nesting levels; a Host may impose a smaller
 output limit. Parsing rejects duplicate keys and additional JSON documents. Public envelopes
 reject unknown fields; Provider-owned configuration and native payloads remain
 JSON data rather than executable or interpreted settings.
+
+During discovery, the Host rejects responses with a different Provider protocol
+version. Upgrade the Provider binaries and configuration together.
 
 ## Three methods
 
@@ -50,16 +53,16 @@ responsible for its lifecycle and correlation with the chosen Provider instance.
 | --- | --- | --- | --- |
 | `describe` | Discovery / admission | `api_version`, `method`, `request_id` | `operations[]` (`name`, `events`, `effects`, optional `event_adapters`) |
 | `validate_config` | Config admission | `config` (private JSON object) | `status: "ok"` (or `status: "error"`, `error_code`) |
-| `invoke` | Runtime Hook evaluation | `operation`, `config`, `config_revision`, `budget_ms`, `allowed_effects`, `input_digest`, `event` | `input_digest` (echoed), `effects[]` |
+| `invoke` | Runtime Hook evaluation | `operation`, `config`, `config_revision`, `budget_ms`, `allowed_effects`, `input_digest`, `identity`, `event` | `input_digest` (echoed), `effects[]` |
 
 ### `describe`
 
 ```json
-{"api_version":"aw-provider/v1alpha1","method":"describe","request_id":"describe-1"}
+{"api_version":"aw-provider/v1alpha2","method":"describe","request_id":"describe-1"}
 ```
 
 ```json
-{"api_version":"aw-provider/v1alpha1","request_id":"describe-1","status":"ok","operations":[{"name":"check","events":["tool.before"],"effects":["observe","block"]},{"name":"record","events":["tool.after"],"effects":["observe"]}]}
+{"api_version":"aw-provider/v1alpha2","request_id":"describe-1","status":"ok","operations":[{"name":"check","events":["tool.before"],"effects":["observe","block"]},{"name":"record","events":["tool.after"],"effects":["observe"]}]}
 ```
 
 The description declares up to 64 operations and their supported events and
@@ -87,11 +90,11 @@ Hosts reject the unknown field during discovery.
 ### `validate_config`
 
 ```json
-{"api_version":"aw-provider/v1alpha1","method":"validate_config","request_id":"validate-1","config":{"rule_sets":["command-safety"]}}
+{"api_version":"aw-provider/v1alpha2","method":"validate_config","request_id":"validate-1","config":{"rule_sets":["command-safety"]}}
 ```
 
 ```json
-{"api_version":"aw-provider/v1alpha1","request_id":"validate-1","status":"ok"}
+{"api_version":"aw-provider/v1alpha2","request_id":"validate-1","status":"ok"}
 ```
 
 `config` is a required JSON object. The Provider owns its schema and must reject unsupported or invalid
@@ -102,11 +105,11 @@ prove that rules were installed or authenticate the Provider executable.
 ### `invoke`
 
 ```json
-{"api_version":"aw-provider/v1alpha1","method":"invoke","request_id":"invoke-1","operation":"check","config":{"blocked_tools":["Bash"]},"config_revision":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","budget_ms":5000,"allowed_effects":["observe","block"],"input_digest":"sha256:d1d08ad48a88a42c28b16a17b8ef9e7b22ba2021b38b8cd32f739846fa38ac13","event":{"name":"tool.before","agent":{"adapter":"qoder","binding_id":"qoder","instance_id":"inst-1"},"session_id":"sess-1","tool":{"name":"bash","native_name":"Bash","call_id":"call-1","input":{"command":"ls"},"result":null},"native":{}}}
+{"api_version":"aw-provider/v1alpha2","method":"invoke","request_id":"invoke-1","operation":"check","config":{"blocked_tools":["Bash"]},"config_revision":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","budget_ms":5000,"allowed_effects":["observe","block"],"event":{"name":"tool.before","agent":{"adapter":"qoder","binding_id":"qoder","instance_id":"inst-1"},"session_id":"sess-1","tool":{"name":"bash","native_name":"Bash","call_id":"call-1","input":{"command":"ls"},"result":null},"native":{}},"identity":{"configuration":{"config_revision":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","deployment_id":null,"provenance":"platform_confirmed"},"instance":{"target":"qoder","instance_id":"inst-1","startup_generation":"f046ddf1d886f3288ab54ede06cc962b9adc8486e37313b6e3a85fb62c6dbccb","managed_target":null,"provenance":"platform_confirmed"},"session":{"instance_id":"inst-1","native_session_id":"sess-1","binding_generation":"8c7285878b143f2ae6854f6fff028852bfb1279335f100b9447e34874c7b27f1","provenance":"application_reported"},"invocation":{"task_id":null,"call_id":"call-1","tool_name":"bash","input_sha256":"4cf29611a66934862f29acfcc817e30b905c1ab73d5e65831413eb6b454d49db","provenance":"application_reported"}},"input_digest":"sha256:8755b1d11db881b393b36d752d17c984dd238793b3686649ac98c5e78ccf6b3d"}
 ```
 
 ```json
-{"api_version":"aw-provider/v1alpha1","request_id":"invoke-1","status":"ok","input_digest":"sha256:d1d08ad48a88a42c28b16a17b8ef9e7b22ba2021b38b8cd32f739846fa38ac13","effects":[{"type":"block","reason_code":"tool_policy"}]}
+{"api_version":"aw-provider/v1alpha2","request_id":"invoke-1","status":"ok","input_digest":"sha256:8755b1d11db881b393b36d752d17c984dd238793b3686649ac98c5e78ccf6b3d","effects":[{"type":"block","reason_code":"tool_policy"}]}
 ```
 
 An invocation supplies the configured operation, private configuration,
@@ -166,6 +169,40 @@ converted into a successful `block` result by the Provider protocol checker.
 At most 64 effects may be returned. `reason_code` and `error_code` contain 1–128
 ASCII letters, digits, underscores, hyphens or periods. The library's error
 display omits untrusted codes and payloads; callers control any diagnostic use.
+
+### Identity
+
+Every `invoke` carries `identity` alongside `event`. Deployment and instance
+authority come from the admitting runtime. The application supplies native
+session and tool semantics through its Adapter.
+
+| Layer | Identity fields |
+| --- | --- |
+| `configuration` | `config_revision` pins the exact policy bytes. `deployment_id` is reserved and null until a trusted deployment source exists. |
+| `instance` | `target`, root `instance_id`, opaque `startup_generation`, and reserved `managed_target` with `kind`, `reference` and its own `provenance`; it remains null in the local Service. |
+| `session` | Root `instance_id`, `native_session_id` and `binding_generation`. The correlation key is scoped to the admitted root instance and its process generation when available. |
+| `invocation` | `task_id` when scoped, `call_id`, normalized `tool_name` and `input_sha256` for compact JSON tool input or submission input. |
+
+Each layer carries `provenance`. `platform_confirmed` identifies authority
+from the managed launcher or service configuration. `peer_verified` identifies
+a process matched to operating-system peer identity. `application_reported`
+identifies native semantic claims in that context. `unknown` identifies an
+unavailable source. The local Service leaves deployment and managed-target
+references null until a trusted deployment source supplies those facts.
+
+`event.agent.instance_id` identifies the callback scope when a task is active.
+Use `identity.instance.instance_id` and `identity.session.binding_generation`
+to correlate session start, request and tool callbacks, and session end. A native
+session name is local to its instance. When a native request has a reservation,
+the eligible action binding records its generation in `binding.task_version`.
+The Provider reuses the Host's `input_digest`, which covers the
+complete identity and event along with the other invocation fields. Provenance is
+asserted by the admitting runtime; a Provider cannot independently verify it.
+
+An `execute_obligation` request carries the admitted action's `identity` and
+`binding`. The binding instance must equal the invocation's task or root instance.
+`Protocol::bind_obligation` requires that existing identity and never invents one
+from an incomplete callback.
 
 ### Model sends and context compaction
 
@@ -265,9 +302,9 @@ methods as a standalone program. From the repository root, run:
 
 ```bash
 cd src/aw
-printf '%s\n' '{"api_version":"aw-provider/v1alpha1","method":"describe","request_id":"demo-describe"}' | \
+printf '%s\n' '{"api_version":"aw-provider/v1alpha2","method":"describe","request_id":"demo-describe"}' | \
   cargo run --locked -q -p aw-provider --example policy
-printf '%s\n' '{"api_version":"aw-provider/v1alpha1","method":"validate_config","request_id":"demo-config","config":{"blocked_tools":["example_tool"]}}' | \
+printf '%s\n' '{"api_version":"aw-provider/v1alpha2","method":"validate_config","request_id":"demo-config","config":{"blocked_tools":["example_tool"]}}' | \
   cargo run --locked -q -p aw-provider --example policy
 ```
 
@@ -278,7 +315,7 @@ command prints a JSON description of `check`; the second prints this JSON
 acknowledgement on stdout, with field order immaterial:
 
 ```json
-{"api_version":"aw-provider/v1alpha1","request_id":"demo-config","status":"ok"}
+{"api_version":"aw-provider/v1alpha2","request_id":"demo-config","status":"ok"}
 ```
 
 The example accepts exactly one private setting, `blocked_tools`, an array of
@@ -313,7 +350,7 @@ projection. A missing projection permits only a no-replacement result. The
 Adapter replaces its authorized text slot and preserves the native envelope and
 failure status. This is a
 candidate, not proof that a model consumed it; AW's journal excludes the text.
-The schema additions retain the experimental v1alpha1 protocol. Deploy matching
+Deploy matching
 CLI, service and Providers from the same validated build. The Host adds
 `event.cwd` to every invoke request. Providers validating the older closed
 schema reject that field, so upgrade them together even when no sandbox

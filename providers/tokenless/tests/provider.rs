@@ -110,6 +110,7 @@ fn cli_attribution_distinguishes_bindings_and_preserves_native_ids() {
         let fixture = Fixture::new("applied");
         let mut value = invoke(true);
         value.as_object_mut().unwrap().remove("input_digest");
+        value.as_object_mut().unwrap().remove("identity");
         value["event"]["agent"]["binding_id"] = json!(binding);
         let request = Protocol::new().unwrap().bind_invocation(value).unwrap();
         let reply = fixture.run(request.as_value().clone(), Duration::from_secs(1));
@@ -133,6 +134,7 @@ fn cli_attribution_distinguishes_bindings_and_preserves_native_ids() {
         let fixture = Fixture::new(mode);
         let mut value = invoke(true);
         value.as_object_mut().unwrap().remove("input_digest");
+        value.as_object_mut().unwrap().remove("identity");
         value["event"]["agent"]["binding_id"] = json!("target-a");
         let request = Protocol::new().unwrap().bind_invocation(value).unwrap();
         let reply = fixture.run(request.as_value().clone(), Duration::from_secs(1));

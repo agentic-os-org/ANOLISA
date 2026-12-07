@@ -630,7 +630,7 @@ fn compile_shadow_step(
     let protocol = provider_protocol(provider);
     let ok_proto = matches!(
         protocol,
-        "aw-provider/v1alpha1" | "native-hook/v1alpha1" | aw_config::HOOK_PROTOCOL
+        aw_config::PROVIDER_PROTOCOL | "native-hook/v1alpha1" | aw_config::HOOK_PROTOCOL
     );
     if !ok_proto
         || provider["transport"]["type"] != "stdio"

@@ -14,14 +14,15 @@ let daemon;
 const reloadable = process.env.QODER_RELOAD_ACCEPTANCE === "1";
 const awConfig = JSON.parse(fs.readFileSync(process.env.AW_QODER_SDK_CONFIG));
 const awBinding = JSON.parse(fs.readFileSync(awConfig.binding));
+const managementSocket = path.join(path.dirname(awBinding.socket), "aw.sock");
 function update(file, busy = false) {
-  const result = spawnSync(awConfig.executable, ["update", "--socket", awBinding.socket,
+  const result = spawnSync(awConfig.executable, ["update", "--socket", managementSocket,
     "--agent", "sdk", "--policy", path.join(root, file)], { encoding: "utf8", timeout: 15000 });
   if (busy) { assert.notEqual(result.status, 0); assert.match(result.stderr, /busy/); }
   else assert.equal(result.status, 0, result.stderr);
 }
 function state() {
-  const result = spawnSync(awConfig.executable, ["service", "status", "--socket", awBinding.socket],
+  const result = spawnSync(awConfig.executable, ["service", "status", "--socket", managementSocket],
     { encoding: "utf8", timeout: 5000 });
   assert.equal(result.status, 0, result.stderr);
   return JSON.parse(result.stdout).result.instances[0];

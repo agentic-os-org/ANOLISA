@@ -233,7 +233,7 @@ def run(root, aw, event, environment):
     if event == "tool.before":
         hook["steps"] = [{"id": "confirm", "provider": "p", "operation": "confirm",
                           "effects": ["ask"], "on_error": "block"}]
-        spec["providers"] = {"p": {"protocol": "aw-provider/v1alpha1", "transport": {
+        spec["providers"] = {"p": {"protocol": "aw-provider/v1alpha2", "transport": {
             "type": "stdio", "location": "agent", "argv": [sys.executable, __file__, "--provider"]},
             "timeout_ms": 1000, "max_output_bytes": 4096, "config": {}}}
     config.write_text(json.dumps(doc))

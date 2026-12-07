@@ -15,7 +15,7 @@ spec:
       argv: [/absolute/path/to/python, /absolute/path/to/application.py]
   providers:
     security:
-      protocol: aw-provider/v1alpha1
+      protocol: aw-provider/v1alpha2
       transport:
         type: stdio
         location: agent
@@ -31,7 +31,7 @@ spec:
         tools:
           exec: {language: bash, input_pointer: /command}
     tokenless:
-      protocol: aw-provider/v1alpha1
+      protocol: aw-provider/v1alpha2
       transport:
         type: stdio
         location: agent

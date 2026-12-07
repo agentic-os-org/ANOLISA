@@ -171,7 +171,7 @@ raise SystemExit(result.returncode)
 
     def provider(argv: list[str], config: dict) -> dict:
         return {
-            "protocol": "aw-provider/v1alpha1",
+            "protocol": "aw-provider/v1alpha2",
             "config": config,
             "transport": {"type": "stdio", "location": "agent", "argv": argv},
             "timeout_ms": 4000,

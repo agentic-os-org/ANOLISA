@@ -64,17 +64,17 @@ session.start:
     - {id: bind, provider: security, operation: bind_session, effects: [observe], on_error: report}
 ```
 
-注册表版本为 `aw-sec-session-registry/v1alpha1`，`next_slot` 从 1 开始。`sessions` 以规范会话 ID 为键，记录 `slot`、Host 绑定的 `cwd`、`adapter`、`binding_id`、`instance_id` 和 `active`。启动成功返回 `session_bound`，重复提交同一活跃绑定沿用原槽号。元数据冲突或重新使用已结束的 ID 返回 `session_binding_conflict`。结束成功返回 `session_ended` 并保留停用记录。开始和结束都须匹配原工作目录、适配器、目标、实例及绑定 epoch。Provider 将原生 `session_binding_epoch` 保存为注册表的 `session_epoch`，省略绑定字段时沿用原生 `session_epoch`。QwenPaw 重试时保留绑定 epoch，为每次 AW 回调生成新的原生 `session_epoch`。归属匹配的待确认或活跃记录是 Provider 的绑定凭据。绑定回复丢失时，适配器保留其他启动步骤的确认结果。u32 槽号耗尽后，新会话绑定失败。
+注册表版本为 `aw-sec-session-registry/v1alpha2`，`next_slot` 从 1 开始。`sessions` 用 `identity.instance.instance_id` 中的准入根实例与原生会话 ID 作为键，两者以 NUL 分隔，JSON 编码为 `\u0000`。回调 Scope 不会产生额外会话记录，已有的单会话键继续归属原记录中的实例。Provider 可读取 `v1alpha1` 历史，并在下次变更时写入 `v1alpha2`；旧二进制在回滚时会明确拒绝新快照。升级或回滚前排空活跃会话并保留分配历史。注册表，记录 `slot`、Host 绑定的 `cwd`、`adapter`、`binding_id`、`instance_id` 和 `active`。启动成功返回 `session_bound`，重复提交同一活跃绑定沿用原槽号。元数据冲突或重新使用已结束的 ID 返回 `session_binding_conflict`。结束成功返回 `session_ended` 并保留停用记录。开始和结束都须匹配原工作目录、适配器、目标、实例及绑定 epoch。Provider 将原生 `session_binding_epoch` 保存为注册表的 `session_epoch`，省略绑定字段时沿用原生 `session_epoch`。QwenPaw 重试时保留绑定 epoch，为每次 AW 回调生成新的原生 `session_epoch`。归属匹配的待确认或活跃记录是 Provider 的绑定凭据。绑定回复丢失时，适配器保留其他启动步骤的确认结果。u32 槽号耗尽后，新会话绑定失败。
 
-写入者通过同目录的 `.lock` 文件互斥，对临时文件执行同步后原子替换注册表。锁和注册表都必须是当前用户所有、权限为 `0600` 的普通文件。部署内使用唯一的规范会话 ID，应用重启时保留分配历史。待生产者、继承归属的任务和内核策略全部退出后，才能更换注册表。
+写入者通过同目录的 `.lock` 文件互斥，对临时文件执行同步后原子替换注册表。锁和注册表都必须是当前用户所有、权限为 `0600` 的普通文件。每个部署使用私有注册表，应用重启时保留分配历史。待生产者、继承归属的任务和内核策略全部退出后，才能更换注册表。
 
-本地绑定可使用 `--transport daemon --socket /run/agent-sec-core/daemon.sock`，daemon 启动前即可工作。`notify_daemon: true` 需要后端支持 V2 方法 `session.bind`。参数包含注册表版本 `version`、`session_id` 和带目标 `active` 状态的完整 `binding`。后端应在持久应用后返回 V2 成功响应，并支持相同请求重试。新分配的槽号在收到确认前保持 `pending: true, active: false`。结束时先停用本地记录，再通知后端。RPC 失败进入 AW 上报流程。Provider 在 RPC 返回后和每次重命名已同步的快照前检查剩余时间。激活前超时的会话尚未入表或仍待确认。若回复在重命名后丢失，使用原归属字段和 epoch 重试同一事件即可确认原槽号。新注册的应用无法恢复原归属时，应使用新的会话 ID。SDK 无法解析活跃槽号时拒绝执行工具。
+本地绑定可使用 `--transport daemon --socket /run/agent-sec-core/daemon.sock`，daemon 启动前即可工作。`notify_daemon: true` 需要后端支持 V2 方法 `session.bind`。参数包含注册表版本 `version`、`session_id` 和带目标 `active` 状态的完整 `binding`。后端会话 ID 使用稳定的 `identity.session.binding_generation`，同一原生会话的生命周期与工具回调跨任务 Scope 共用该身份。后端应在持久应用后返回 V2 成功响应，并支持相同请求重试。新分配的槽号在收到确认前保持 `pending: true, active: false`。结束时先停用本地记录，再通知后端。RPC 失败进入 AW 上报流程。Provider 在 RPC 返回后和每次重命名已同步的快照前检查剩余时间。激活前超时的会话尚未入表或仍待确认。若回复在重命名后丢失，使用原归属字段和 epoch 重试同一事件即可确认原槽号。新注册的应用可用相同原生会话 ID 建立独立绑定。SDK 无法解析活跃槽号时拒绝执行工具。
 
 原生布局与子进程继承约定见 [ABI 头文件](../../../../../providers/agent-sec-core/include/tid_session_abi.h)。应用接入见 [Python 线程归属配置](../deployment/python-sdk.md#发布原生工具线程归属)。
 
 ### 自定义 SDK 工具的线程归属
 
-应用使用 `availability: required`，在已确认的 SDK Task 上发送 `session.start`，提供 `session_id` 和新生成的 `session_epoch`，在 `session.end` 时沿用这两个值。工具采纳 `tool.before` 的决定后，把获准访问的绝对路径传给实际读写函数，完成后照常处理 `tool.after`。调用入口核对 Task 的本地状态，以及活跃注册记录的工作目录、适配器、目标、实例和 epoch。绑定缺失或不匹配时，工具函数不会执行。
+应用使用 `availability: required`，在已确认的 SDK Task 上发送 `session.start`，提供 `session_id` 和新生成的 `session_epoch`，在 `session.end` 时沿用这两个值。工具采纳 `tool.before` 的决定后，把获准访问的绝对路径传给实际读写函数，完成后照常处理 `tool.after`。调用入口核对 Task 的本地状态，以及活跃注册记录的工作目录、适配器、目标、根注册实例和 epoch。回调 Task 的 Scope ID 与根实例身份分别保留。绑定缺失或不匹配时，工具函数不会执行。
 
 应用代码须可信，运行在宿主机 PID 命名空间内。`pin` 指向可写的 ABI 表，`registry_path` 或 `registryPath` 指向已配置的注册表，均使用绝对路径。活跃记录和可写映射只能确认身份。部署方须在放行受保护操作前确认内核消费程序和对应会话策略已生效。所有工具和继承身份的子进程结束后，才能关闭 Task、会话和映射。
 

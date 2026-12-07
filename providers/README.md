@@ -15,7 +15,7 @@ and protocol libraries remain in `../src/aw/crates/`.
 
 Use `providers/<provider>/` when contributing an implementation here. Providers
 may also live in independent repositories and be installed separately. They
-connect through `aw-provider/v1alpha1` over stdio; AW configuration selects an
+connect through `aw-provider/v1alpha2` over stdio; AW configuration selects an
 executable with `transport.argv`. Runtime loading does not depend on a Cargo
 package name or a source-tree location.
 
@@ -50,7 +50,7 @@ own installer. Bundling a new Provider also requires package manifest, build,
 installation, and lifecycle test support.
 
 AW's local raw extension installer accepts new `package.json` bundles only when
-they declare `aw-provider/v1alpha1`; `manifest.json`, core and ordinary backend
+they declare `aw-provider/v1alpha2`; `manifest.json`, core and ordinary backend
 bundles are rejected. Provider runtime use does not require that installer or its
 database: configure the installed executable through `transport.argv`. When
 delivering a Provider as RPM, declare its backend core dependency and retain

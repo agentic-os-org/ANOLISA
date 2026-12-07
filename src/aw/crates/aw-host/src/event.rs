@@ -6,7 +6,8 @@ use crate::{
 };
 use aw_core::admission::{AdmittedStep, StepExecution};
 use aw_provider::{
-    EventGate, GateKind, MutationSlot, Reply, MAX_DEPTH, MAX_MESSAGE_BYTES, VERSION,
+    EventGate, GateKind, IdentityContext, MutationSlot, Reply, MAX_DEPTH, MAX_MESSAGE_BYTES,
+    VERSION,
 };
 use serde_json::{json, Value};
 use std::{
@@ -31,6 +32,7 @@ struct BoundContext<'a> {
 pub struct Event<'a> {
     pub(super) host: &'a Host,
     binding: Option<BoundContext<'a>>,
+    identity: Option<IdentityContext>,
     pub(super) obligation_audit: Option<&'a (dyn Fn(ObligationUpdate<'_>) -> bool + Sync)>,
     value: Value,
     native_input: Option<Vec<u8>>,
@@ -150,6 +152,7 @@ impl Host {
         Ok(Event {
             host: self,
             binding: None,
+            identity: None,
             obligation_audit: None,
             value,
             native_input,
@@ -166,6 +169,21 @@ impl Host {
 }
 
 impl<'a> Event<'a> {
+    /// Attach the admitted instance and task context separately from callback data.
+    ///
+    /// # Errors
+    /// Rejects an already attached context or conflicting instance or task identity.
+    pub fn with_identity(mut self, identity: IdentityContext) -> Result<Self, Error> {
+        let scope = identity.task_id.as_deref().unwrap_or(&identity.instance_id);
+        if self.identity.is_some() || self.value["agent"]["instance_id"] != scope {
+            return Err(Error::Invalid(
+                "authoritative identity does not match event",
+            ));
+        }
+        self.identity = Some(identity);
+        Ok(self)
+    }
+
     /// Attaches authority from the runtime that admitted the event and its owner.
     ///
     /// Local embedders must authenticate session, instance and task ownership
@@ -568,6 +586,7 @@ impl<'a> Event<'a> {
                                     .identity
                                     .envelope(&self.id, &event, self.host.revision())
                             });
+                        let mut request_identity = Value::Null;
                         let build = |budget_ms| {
                             if shadow_result {
                                 if let Some(project) = project_result {
@@ -596,7 +615,16 @@ impl<'a> Event<'a> {
                                     aw_provider::Error::Invalid("bound cwd requires UTF-8"),
                                 )?;
                                 value["event"]["cwd"] = Value::from(cwd);
-                                self.host.protocol.bind_invocation(value)
+                                let request = match &self.identity {
+                                    Some(context) => {
+                                        self.host.protocol.bind_runtime_invocation(value, context)
+                                    }
+                                    None => self.host.protocol.bind_invocation(value),
+                                }?;
+                                if decision {
+                                    request_identity = request.as_value()["identity"].clone();
+                                }
+                                Ok(request)
                             }
                         };
                         let Exchange { record, result } =
@@ -622,6 +650,7 @@ impl<'a> Event<'a> {
                                             configured,
                                             &mut outcome,
                                             &binding,
+                                            &request_identity,
                                             trace,
                                         )?;
                                     } else {

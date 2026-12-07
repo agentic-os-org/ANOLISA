@@ -26,7 +26,7 @@ fn selectors_preserve_explicit_configuration_for_every_step_protocol() {
     for (protocol, step) in [
         ("aw-hook/v1alpha1", json!({"effects":["block"]})),
         (
-            "aw-provider/v1alpha1",
+            "aw-provider/v1alpha2",
             json!({"operation":"check","effects":["block"]}),
         ),
         ("native-hook/v1alpha1", json!({"native":{}})),

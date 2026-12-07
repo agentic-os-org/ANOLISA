@@ -77,7 +77,7 @@ class BundleCommandTests(GateFixture):
                 assert bundle.is_absolute() and prefix.is_absolute()
                 assert not (bundle / "manifest.json").exists()
                 description = json.loads((bundle / "package.json").read_text())
-                assert description["provider"]["protocol"] == "aw-provider/v1alpha1"
+                assert description["provider"]["protocol"] == "aw-provider/v1alpha2"
                 records = prefix / "fixture-records"
                 records.mkdir(parents=True, exist_ok=True)
                 (records / (description["package_id"] + ".json")).write_text(json.dumps(description))
@@ -121,7 +121,7 @@ class BundleCommandTests(GateFixture):
                 if name != missing_provider:
                     (package / "package.json").write_text(json.dumps({
                         "package_id":identifier,"version":"1.0.0","os":"linux","arch":"x86_64",
-                        "files":{},"dependencies":[],"provider":{"protocol":"aw-provider/v1alpha1"}
+                        "files":{},"dependencies":[],"provider":{"protocol":"aw-provider/v1alpha2"}
                     }))
             with tarfile.open(packages / f"{name}-fixture.tar.gz", "w:gz") as archive:
                 archive.add(bundle, arcname=bundle.name)

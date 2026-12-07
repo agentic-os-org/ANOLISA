@@ -73,7 +73,7 @@ Provider effects or existing file ownership records.
 
 `aw-cli` calls `aw-package::plan` for admitted local Provider extensions or
 selected removal. Every input must use
-`package.json` and declare `aw-provider/v1alpha1`; `manifest.json`, AW core and
+`package.json` and declare `aw-provider/v1alpha2`; `manifest.json`, AW core and
 ordinary backend bundles are rejected. The facade exposes an opaque admitted plan, not generic
 package inspection or installation APIs. The file engine remains private to
 `aw-package`; generic software ownership belongs to the distributor or native

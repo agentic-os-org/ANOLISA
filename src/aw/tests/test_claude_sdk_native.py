@@ -108,7 +108,7 @@ def document(
         if tokenless_provider is None:
             raise ValueError("Tokenless acceptance requires an explicit Provider executable")
         value["spec"]["providers"]["tokenless"] = {
-            "protocol": "aw-provider/v1alpha1",
+            "protocol": "aw-provider/v1alpha2",
             "transport": {
                 "type": "stdio",
                 "location": "agent",

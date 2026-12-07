@@ -49,14 +49,15 @@ Query/session，包括尚未使用的预热对象。策略更新或关闭前停�
 
 分别记录启动到 daemon 就绪、启动到请求对象与 scanner 均就绪，以及首次响应延迟。
 冷启动计时包含服务启动；移到接流前的工作仍计入总启动耗时。
+受管子进程的两秒准入预算包含同步审计写入；审计不可用或写入缓慢会阻止 Agent 执行 `exec`。
 
 ## 停止与升级
 
 先停止派发、排空任务并关闭 SDK 客户端，再退出 Agent，最后执行 `aw service stop --config FILE`。
-等待记录的 daemon PID 退出和 socket 消失。强制终止后，仅在确认旧服务退出后删除它的遗留 `aw.sock`，保留 journal。
+等待记录的 daemon PID 退出和 socket 消失。强制终止后，仅在确认旧服务退出后删除它的遗留 `aw.sock` 和 `io.sock`，保留 journal。
 
 CLI 与 daemon 使用 `aw-service/v1alpha7`。升级或回退前用旧二进制停止旧服务，再一起更换二者。
-配置和 Provider 协议分别为 `aw/v1alpha1`、`aw-provider/v1alpha1`。跨版本升级使用新状态目录，保留旧配置与数据供回退。
+配置和 Provider 协议分别为 `aw/v1alpha1`、`aw-provider/v1alpha2`。跨版本升级使用新状态目录，保留旧配置与数据供回退。
 
 ## 设置 Agent 退出宽限期
 

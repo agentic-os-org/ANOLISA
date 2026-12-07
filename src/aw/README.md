@@ -128,7 +128,7 @@ See the [Runtime SDK guide](../../docs/developer-guide/en/aw/deployment/native-s
 
 ## Provider protocol
 
-External policy, safety, compression or checkpointing tools connect to AW through the `aw-provider/v1alpha1` stdio JSON protocol without linking Rust libraries or checking out ANOLISA:
+External policy, safety, compression or checkpointing tools connect to AW through the `aw-provider/v1alpha2` stdio JSON protocol without linking Rust libraries or checking out ANOLISA:
 
 - Implement three one-shot JSON methods over stdin/stdout: `describe`, `validate_config` and `invoke`.
 - Wire any installed executable directly in `aw.yaml` via `providers.<id>.transport.argv`, or package it as an optional local extension bundle.

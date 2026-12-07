@@ -3,15 +3,34 @@
 use super::{io_error, POLL_INTERVAL};
 use crate::{CommandSpec, Error};
 use std::{
-    fs, io,
-    os::unix::process::CommandExt,
+    fs,
+    io::{self, Read, Write},
+    os::{
+        fd::{AsRawFd, RawFd},
+        unix::{net::UnixStream, process::CommandExt},
+    },
     path::Path,
     process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio},
     thread,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 const MAX_SCAN_ENTRIES: usize = 65_536;
+
+// Runs after fork with a private socket and uses only async-signal-safe syscalls.
+fn admit_child(gate: RawFd) -> io::Result<()> {
+    let pid = (unsafe { libc::getpid() } as u32).to_ne_bytes();
+    let written = unsafe { libc::send(gate, pid.as_ptr().cast(), pid.len(), libc::MSG_NOSIGNAL) };
+    if written != pid.len() as isize {
+        return Err(io::Error::from_raw_os_error(libc::EPIPE));
+    }
+    let mut response: u8 = 0;
+    let count = unsafe { libc::read(gate, (&mut response as *mut u8).cast(), 1) };
+    if count != 1 || response != 1 {
+        return Err(io::Error::from_raw_os_error(libc::EPERM));
+    }
+    Ok(())
+}
 
 pub(super) struct OwnedChild {
     child: Child,
@@ -20,14 +39,55 @@ pub(super) struct OwnedChild {
 
 impl OwnedChild {
     pub(super) fn spawn(spec: &CommandSpec) -> Result<Self, Error> {
-        Self::spawn_with_streams(spec, true)
+        Self::spawn_with_streams(spec, true, None)
     }
 
     pub(super) fn spawn_foreground(spec: &CommandSpec) -> Result<Self, Error> {
-        Self::spawn_with_streams(spec, false)
+        Self::spawn_with_streams(spec, false, None)
     }
 
-    fn spawn_with_streams(spec: &CommandSpec, piped: bool) -> Result<Self, Error> {
+    pub(super) fn spawn_gated(
+        spec: &CommandSpec,
+        admit: impl FnOnce(u32) -> bool + Send,
+    ) -> Result<Self, Error> {
+        let (gate, child_gate) =
+            UnixStream::pair().map_err(|error| io_error("launch gate", error))?;
+        gate.set_read_timeout(Some(Duration::from_secs(5)))
+            .map_err(|error| io_error("launch gate", error))?;
+        child_gate
+            .set_read_timeout(Some(Duration::from_secs(8)))
+            .map_err(|error| io_error("launch gate", error))?;
+        let peer_fd = gate.as_raw_fd();
+        thread::scope(|scope| {
+            let mut gate = &gate;
+            let worker = thread::Builder::new()
+                .name("aw-launch-admission".into())
+                .spawn_scoped(scope, move || {
+                    let mut bytes = [0; 4];
+                    if gate.read_exact(&mut bytes).is_ok() && admit(u32::from_ne_bytes(bytes)) {
+                        let _ = gate.write_all(&[1]);
+                    }
+                    let _ = gate.shutdown(std::net::Shutdown::Write);
+                })
+                .map_err(|error| io_error("launch gate", error))?;
+            let result =
+                Self::spawn_with_streams(spec, false, Some((child_gate.as_raw_fd(), peer_fd)));
+            drop(child_gate);
+            worker.join().map_err(|_| {
+                io_error(
+                    "launch gate",
+                    io::Error::other("admission callback panicked"),
+                )
+            })?;
+            result
+        })
+    }
+
+    fn spawn_with_streams(
+        spec: &CommandSpec,
+        piped: bool,
+        gate: Option<(RawFd, RawFd)>,
+    ) -> Result<Self, Error> {
         let stream = || {
             if piped {
                 Stdio::piped()
@@ -49,6 +109,10 @@ impl OwnedChild {
                 // Close the race where the parent died before prctl.
                 if libc::getppid() as u32 != parent {
                     libc::_exit(127);
+                }
+                if let Some((gate, peer)) = gate {
+                    libc::close(peer);
+                    admit_child(gate)?;
                 }
                 Ok(())
             });

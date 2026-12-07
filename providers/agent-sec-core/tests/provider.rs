@@ -624,7 +624,7 @@ fn malformed_transport_is_rejected_before_any_response() {
     bound["event"]["tool"]["input"]["command"] = json!("tampered");
     let mut cases = vec![
         serde_json::to_vec(&bound).unwrap(),
-        br#"{"api_version":"aw-provider/v1alpha1","method":"describe","request_id":"a","request_id":"b"}"#.to_vec(),
+        br#"{"api_version":"aw-provider/v1alpha2","method":"describe","request_id":"a","request_id":"b"}"#.to_vec(),
         b"not JSON".to_vec(),
         vec![b' '; aw_provider::MAX_MESSAGE_BYTES + 1],
     ];

@@ -2,18 +2,19 @@
 import assert from "node:assert/strict";
 import { readFileSync, writeFileSync, existsSync, readdirSync } from "node:fs";
 import { spawnSync } from "node:child_process";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 const root = process.env.QODER_TEST_ROOT;
 const { createQuery, startup } = await import(pathToFileURL(process.env.AW_QODER_SDK_BRIDGE));
 const config = JSON.parse(readFileSync(process.env.AW_QODER_SDK_CONFIG));
 const binding = JSON.parse(readFileSync(config.binding));
+const managementSocket = join(dirname(binding.socket), "aw.sock");
 const options = { cwd: process.cwd(), settingSources: [], persistSession: false,
   permissionMode: "default", tools: [],
   auth: { type: "accessToken", accessToken: { envVar: "QODER_PERSONAL_ACCESS_TOKEN" } } };
 const run = args => spawnSync(config.executable, args, { encoding: "utf8", timeout: 15000 });
 function status() {
-  const reply = run(["service", "status", "--socket", binding.socket]);
+  const reply = run(["service", "status", "--socket", managementSocket]);
   assert.equal(reply.status, 0, reply.stderr);
   return JSON.parse(reply.stdout).result;
 }

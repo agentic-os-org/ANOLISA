@@ -95,7 +95,7 @@ impl Fixture {
             .push(json!({"id":label,"provider":label,"native":{},"on_error":"block"}));
     }
     pub fn provider(&self, document: &mut Value) {
-        document["spec"]["providers"]["policy"] = json!({"protocol":"aw-provider/v1alpha1",
+        document["spec"]["providers"]["policy"] = json!({"protocol":"aw-provider/v1alpha2",
             "transport":{"type":"stdio","location":"agent","argv":[self.python,self.action(),"--root",self.root,"--protocol","provider"]},
             "timeout_ms":4500,"max_output_bytes":4096,"config":{}});
         document["spec"]["events"] = json!({

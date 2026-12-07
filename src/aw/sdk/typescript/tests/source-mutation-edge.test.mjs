@@ -262,7 +262,7 @@ test(
           config: {},
         },
         p: {
-          protocol: "aw-provider/v1alpha1",
+          protocol: "aw-provider/v1alpha2",
           transport: {
             type: "stdio",
             location: "agent",
@@ -469,7 +469,7 @@ print(json.dumps(out))
     const service = await startCustomService(root, {
       providers: {
         obs: {
-          protocol: "aw-provider/v1alpha1",
+          protocol: "aw-provider/v1alpha2",
           transport: {
             type: "stdio",
             location: "agent",

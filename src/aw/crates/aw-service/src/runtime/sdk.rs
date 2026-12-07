@@ -86,6 +86,10 @@ impl Runtime {
         deadline: Instant,
         connection: Option<&super::limits::Connection>,
     ) -> Result<Value> {
+        if !close {
+            super::provider_binding::reject_callback_identity(&native, id)
+                .map_err(|_| rejected("sdk_input_invalid"))?;
+        }
         let (adapter_id, context, environment, on_error, replacement_step, report_observer) = {
             let instances = self
                 .instances

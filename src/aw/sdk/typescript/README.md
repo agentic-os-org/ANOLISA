@@ -17,7 +17,7 @@ const source = await ProfileSource.probe(document, {
 source.install();
 await source.verify();
 await source.activate({
-  endpoint: "/run/user/1000/aw/aw.sock",
+  endpoint: "/run/user/1000/aw/io.sock",
   target: "my-app",
 });
 

@@ -158,7 +158,7 @@ pub(super) fn launch(
     if let Some(exit) = run::interrupted() {
         return Ok(exit);
     }
-    if service.paths.socket != Path::new(descriptor.endpoint()) {
+    if service.paths.semantic_socket() != Path::new(descriptor.endpoint()) {
         return Err("selected service differs from the profile endpoint".into());
     }
     if recorded {
@@ -213,7 +213,10 @@ pub(super) fn launch(
         shutdown_grace,
         false,
         Some(ready),
-        |pid| child_pid = Some(pid),
+        |pid| {
+            child_pid = Some(pid);
+            !run::CANCELLED.load(std::sync::atomic::Ordering::Acquire)
+        },
     )?;
     // aw-exec has reclaimed the entire process group before the files are removed.
     // Explicit process.exit, signals and forced cleanup may bypass SDK exit hooks.

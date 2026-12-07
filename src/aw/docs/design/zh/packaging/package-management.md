@@ -10,7 +10,7 @@ API 不构建源码，也不安装 core/后端软件。
 
 每个 AW bundle 包含一份大小受限的 `package.json` 和 `payload/` 文件树。
 描述保存独立 ID、SemVer 版本、Linux 架构、精确依赖、文件 SHA-256 与模式。
-每个包必须声明 `aw-provider/v1alpha1`；拒绝 `manifest.json`、`aw-core` 和普通工具。
+每个包必须声明 `aw-provider/v1alpha2`；拒绝 `manifest.json`、`aw-core` 和普通工具。
 Provider ID 和版本无需匹配 AW core。后端与其服务始终是单独安装的组件。
 
 公开 `aw_package::plan::install` 在返回不透明的

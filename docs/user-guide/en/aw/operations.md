@@ -42,7 +42,7 @@ aw doctor --prefix "$AW_EXTENSION_PREFIX"
 1. Exit the Agent and stop the service with the old AW binary and configuration.
 2. Back up configuration and state. Upgrade the AW CLI and backends through their original installer; [install](installation.md) new Provider bundles into a new extension directory.
 3. Generate configuration with the new paths, use a new state directory and verify an actual tool call.
-4. Retain the old installation and backups. To roll back, stop the new service and restore the old paths and configuration.
+4. Retain the old installation and backups. Before switching back to the old CLI, use the new CLI to uninstall the new-prefix Provider extensions. The old CLI validates the entire shared user database and cannot query or uninstall even an old prefix while any v1alpha2 records remain. After removing those records, stop the new service and restore the old paths and configuration. To retain the new installation, keep using the new CLI or isolate its package database.
 
 An old prefix containing `.aw-packages` can remain registered in the same user
 database while you install into a new directory. AW preserves its records and
@@ -82,7 +82,7 @@ For `needs_recovery`, stop package writers and follow [package recovery](../../.
 | Edits do not take effect | Exit the Agent, stop the old service with its original configuration, then restart |
 | Unsafe configuration or directory | Use a private directory owned by the current user; avoid symlinks when editing |
 | Service protocol mismatch | Stop the service with the old binary, then use the new AW consistently |
-| Socket remains after forced exit | Confirm the old service has exited, remove only its stale `aw.sock` and retain journal |
+| Socket remains after forced exit | Confirm the old service has exited, remove its stale `aw.sock` and `io.sock`, and retain journal |
 | `native_event_limit` | Restart the AW-managed Agent instance; a new native session does not reset its count |
 | Empty compression statistics | Confirm supported tool calls occurred and check recording settings |
 

@@ -18,7 +18,7 @@ and trusted source association for Pi require a separate Adapter contract.
 Install AW using the [installation guide](../../../user-guide/en/aw/installation.md). Client, callbacks
 and daemon must come from the same build supporting `aw-service/v1alpha7`. Before
 upgrading, exit owned sessions and stop old daemons with the old binary; keep their
-Journal history. Provider stdio remains `aw-provider/v1alpha1`.
+Journal history. Provider stdio remains `aw-provider/v1alpha2`.
 
 Use an independently managed AgentSight query service with authentication enabled.
 Both transports validate the common auth-status response and ATIF-v1.7; neither

@@ -9,11 +9,12 @@ const { createQuery, startDaemon, createSdkMcpServer } =
   await import(pathToFileURL(process.env.AW_QODER_SDK_BRIDGE));
 const config = JSON.parse(fs.readFileSync(process.env.AW_QODER_SDK_CONFIG));
 const binding = JSON.parse(fs.readFileSync(config.binding));
+const managementSocket = path.join(path.dirname(binding.socket), "aw.sock");
 assert.equal(config.resident_policy_reload, true);
 const initialPid = process.pid;
 const aw = args => spawnSync(config.executable, args, { encoding: "utf8", timeout: 10000 });
 const status = () => {
-  const result = aw(["service", "status", "--socket", binding.socket]);
+  const result = aw(["service", "status", "--socket", managementSocket]);
   assert.equal(result.status, 0, result.stderr);
   return JSON.parse(result.stdout).result.instances.find(instance => instance.instance_id === binding.binding.instance_id);
 };
@@ -22,7 +23,7 @@ const update = (name, busy = false) => {
   const command = process.env.AW_TEST_CONFIG
     ? ["update", "--config", process.env.AW_TEST_CONFIG,
       "--instance", binding.binding.instance_id]
-    : ["update", "--socket", binding.socket, "--agent", "sdk"];
+    : ["update", "--socket", managementSocket, "--agent", "sdk"];
   const result = aw([...command, "--policy", path.resolve(name)]);
   if (busy) {
     assert.notEqual(result.status, 0);
@@ -46,7 +47,7 @@ try {
   update("deny.json");
   open = await create();
   assert.equal((await runFixture()).denied, true, "new Query must execute newly added scan");
-  const evidenceStatus = JSON.parse(aw(["service", "status", "--socket", binding.socket]).stdout).result;
+  const evidenceStatus = JSON.parse(aw(["service", "status", "--socket", managementSocket]).stdout).result;
   const observed = evidenceStatus.observations.find(item => item.callbacks > 0);
   assert(observed, "configured resident callbacks must reach task-owned observation");
   assert.notEqual(observed.instance_id, binding.binding.instance_id);

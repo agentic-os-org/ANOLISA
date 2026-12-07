@@ -115,7 +115,7 @@ with tempfile.TemporaryDirectory(prefix="aw-after-app-") as directory:
         provider = root / "provider.py"
         provider.write_text("""import json,sys
 x=json.load(sys.stdin)
-r={'api_version':'aw-provider/v1alpha1','request_id':x['request_id'],'status':'ok'}
+r={'api_version':'aw-provider/v1alpha2','request_id':x['request_id'],'status':'ok'}
 if x['method']=='describe':r['operations']=[{'name':'scan','events':['input.submit','tool.before','tool.after'],'effects':['observe','block','replace_result']}]
 elif x['method']=='invoke':
  if __import__('pathlib').Path(sys.argv[1]).exists():raise SystemExit(1)
@@ -143,7 +143,7 @@ print(json.dumps(r))
                         "agents": {"app": {"adapter": "qwenpaw", "argv": argv}},
                         "providers": {
                             "scan": {
-                                "protocol": "aw-provider/v1alpha1",
+                                "protocol": "aw-provider/v1alpha2",
                                 "config": {},
                                 "transport": {
                                     "type": "stdio",
@@ -187,7 +187,7 @@ print(json.dumps(r))
             document = json.loads(config.read_text())
             event = "input.submit" if a.boundary == "input" else "tool.before"
             document["spec"]["providers"]["check"] = {
-                "protocol": "aw-provider/v1alpha1",
+                "protocol": "aw-provider/v1alpha2",
                 "config": {"deny_file": str(root / "deny")},
                 "transport": {
                     "type": "stdio",

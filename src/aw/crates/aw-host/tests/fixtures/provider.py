@@ -30,7 +30,7 @@ temporary.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
 temporary.replace(directory / f"{request['request_id']}.json")
 
 reply = {
-    "api_version": "aw-provider/v1alpha1",
+    "api_version": "aw-provider/v1alpha2",
     "request_id": request["request_id"],
     "status": "ok",
 }
@@ -144,7 +144,7 @@ elif scenario == "extra-effects":
     reply["effects"] = [{"type": "ask"}]
 elif scenario == "provider-error":
     reply = {
-        "api_version": "aw-provider/v1alpha1",
+        "api_version": "aw-provider/v1alpha2",
         "request_id": request["request_id"],
         "status": "error",
         "error_code": "fixture.private_failure",

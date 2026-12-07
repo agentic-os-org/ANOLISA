@@ -22,7 +22,7 @@ pub(super) use execution::Execution;
 
 pub(super) struct Reload {
     pub(super) resident: bool,
-    process: Option<Process>,
+    pub(super) process: Option<Process>,
     ready: bool,
     pending_bridge: Option<u32>,
     process_audit: Option<String>,

@@ -30,7 +30,7 @@ Provider 省略 `protocol` 时选择仅执行 invoke 的 `aw-hook/v1alpha1`。�
 Host 在本地将效果与 Adapter 能力对照，不执行发现或私有配置校验方法。true
 投影步骤的全部 effects，false 不请求效果；执行或解码错误保留步骤的失败处置。
 
-结构化 Provider 使用 `protocol: aw-provider/v1alpha1`，步骤声明 `operation`
+结构化 Provider 使用 `protocol: aw-provider/v1alpha2`，步骤声明 `operation`
 和 `effects`。准备阶段执行 `describe` 与 `validate_config`，再将请求效果与可信
 Adapter 能力对照。当前运行时准入输入提交 `observe`/`block`、工具前
 `observe`/`block`/`replace_input`、工具后 `observe`/`replace_result`，以及

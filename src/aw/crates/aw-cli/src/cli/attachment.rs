@@ -230,7 +230,7 @@ fn attach(
                 reloadable: true,
                 resident_policy_reload: false,
                 binding,
-                socket: socket.clone(),
+                socket: aw_config::service_paths::semantic_socket(socket),
                 cwd: native.command.cwd.clone(),
                 events: aw_adapter::reload::routes(),
             })?,

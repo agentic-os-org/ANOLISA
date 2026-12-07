@@ -226,7 +226,7 @@ test(
         `import json,os,sys
 from pathlib import Path
 x=json.load(sys.stdin)
-r={'api_version':'aw-provider/v1alpha1','request_id':x['request_id'],'status':'ok'}
+r={'api_version':'aw-provider/v1alpha2','request_id':x['request_id'],'status':'ok'}
 if x['method']=='describe':r['operations']=[{'name':'check','events':['tool.before'],'effects':['observe','block']}]
 elif x['method']=='invoke':
  r['input_digest']=x['input_digest'];r['effects']=[]

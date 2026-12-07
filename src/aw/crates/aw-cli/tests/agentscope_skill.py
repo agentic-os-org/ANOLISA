@@ -94,7 +94,7 @@ def run(aw, provider, output):
             "execution": {"guarantee": "native_hook", "default_event_budget_ms": 5000},
             "audit": {"enabled": True, "payload": "metadata_only"},
             "agents": {"sdk": {"adapter": "agentscope", "argv": [sys.executable, str(Path(__file__).resolve()), "--worker"]}},
-            "providers": {"security": {"protocol": "aw-provider/v1alpha1", "transport": {"type": "stdio", "location": "agent",
+            "providers": {"security": {"protocol": "aw-provider/v1alpha2", "transport": {"type": "stdio", "location": "agent",
                 "argv": [str(provider), "--cli", str(fixture), "--socket", str(root / "ledger.sock")]},
                 "timeout_ms": 800, "max_output_bytes": 4096, "config": {"version": 1, "mode": "block", "skill": True}}},
             "events": {"tool.before": {"enabled": True, "required": True, "steps": [{"id": "trust", "provider": "security",
