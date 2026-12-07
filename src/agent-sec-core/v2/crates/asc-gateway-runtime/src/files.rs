@@ -11,6 +11,12 @@ use crate::GatewayError;
 
 const TEMPORARY_PREFIX: &str = ".tmp-";
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FAIL_NEXT_DIRECTORY_SYNC: std::cell::RefCell<Option<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Owner applied to created files and directories.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Owner {
@@ -207,6 +213,21 @@ pub(crate) fn remove_file(path: &Path) -> Result<(), GatewayError> {
 }
 
 fn sync_directory(directory: &Path) -> Result<(), GatewayError> {
+    #[cfg(test)]
+    if FAIL_NEXT_DIRECTORY_SYNC.with(|next| {
+        let mut next = next.borrow_mut();
+        if next.as_deref() != Some(directory) {
+            return false;
+        }
+        next.take();
+        true
+    }) {
+        return Err(GatewayError::io(
+            "cannot sync",
+            directory,
+            &std::io::Error::other("injected directory sync failure"),
+        ));
+    }
     File::open(directory)
         .and_then(|handle| handle.sync_all())
         .map_err(|error| GatewayError::io("cannot sync", directory, &error))
