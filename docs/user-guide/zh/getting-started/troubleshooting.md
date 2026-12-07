@@ -203,18 +203,22 @@ Device or resource busy (os error 16)"
 目录会返回 `EBUSY`。最常见的触发方式是先用 in-place 模式挂载了 SkillFS，再对同一路径
 打快照。
 
-**解决**：先确认该路径是不是挂载点，卸载后重试：
+**解决**：先确认工作区根目录本身是否为挂载点：
 
 ```bash
-# 确认是否为挂载点
-findmnt /path/to/workspace
+findmnt --mountpoint /path/to/workspace
+```
 
-# in-place SkillFS 挂载
-skillfs stop /path/to/workspace
+如果是，按挂载方式选择对应的卸载操作：
 
-# 其他 FUSE 挂载
-fusermount3 -u /path/to/workspace
+- SkillFS 托管挂载（`--managed`）：运行 `skillfs stop /path/to/workspace`，
+  停止 supervisor 并卸载。
+- SkillFS 前台挂载：在运行 SkillFS 的终端按 `Ctrl+C`。
+- 其他 FUSE 挂载：运行 `fusermount3 -u /path/to/workspace`。
 
+卸载后重试打快照：
+
+```bash
 ws-ckpt checkpoint -w /path/to/workspace -s my-snapshot
 ```
 

@@ -206,18 +206,22 @@ backup, and `rename(2)` fails with `EBUSY` on a directory that is itself a mount
 point. The usual trigger is mounting SkillFS in-place and then snapshotting the
 same path.
 
-**Solution**: Confirm whether the path is a mount point, unmount it, and retry:
+**Solution**: Check whether the workspace root itself is a mount point:
 
 ```bash
-# Confirm whether it is a mount point
-findmnt /path/to/workspace
+findmnt --mountpoint /path/to/workspace
+```
 
-# In-place SkillFS mount
-skillfs stop /path/to/workspace
+If it is, choose the unmount method that matches how it was mounted:
 
-# Any other FUSE mount
-fusermount3 -u /path/to/workspace
+- For a managed SkillFS mount (`--managed`), run `skillfs stop /path/to/workspace`
+  to stop the supervisor and unmount it.
+- For a foreground SkillFS mount, press `Ctrl+C` in the terminal running SkillFS.
+- For other FUSE mounts, run `fusermount3 -u /path/to/workspace`.
 
+After unmounting, retry the checkpoint:
+
+```bash
 ws-ckpt checkpoint -w /path/to/workspace -s my-snapshot
 ```
 
