@@ -35,7 +35,6 @@ export class Controller {
     while (!this.stopped) {
       try {
         await this.cycle();
-        await this.instance.retryRelease();
       } catch (error) {
         if (error.unavailable && this.instance.connection)
           this.instance.lost(this.instance.connection, error);
@@ -220,14 +219,15 @@ export function scheduleReleaseRetry(instance) {
 export function retryPendingReleases(instance) {
   if (instance.closed || !instance.releases.size) return Promise.resolve();
   instance.reconciling ??= (async () => {
-    const count = instance.releases.size;
-    for (let i = 0; i < count && !instance.closed; i++) {
+    const limit = Math.min(instance.releases.size, 4);
+    for (let i = 0; i < limit && !instance.closed; i++) {
       const [task] = instance.releases;
       if (!task) break;
       try {
         await task.close();
       } catch {
-        // Still uncertain; close() rotated this Task to the tail of releases.
+        // Yield on the first failing release so slow timeouts never compound.
+        break;
       }
     }
   })().finally(() => {
@@ -243,6 +243,83 @@ export function retireIfDrained(instance, connection) {
   const pending = [...instance.releases].find((task) => task.connection === connection);
   const error = connection.releaseError ?? pending?.pendingReleaseError;
   if (error) instance.lost(connection, error);
+}
+
+export async function releaseTask(task) {
+  const connection = task.connection;
+  if (!task.binding || connection?.released) {
+    task.finalizeRelease();
+    return;
+  }
+  const { identity } = connection;
+  const scopeId = task.binding.instance_id;
+  if (task.instance.connection && !sameIdentity(task.instance.connection.identity, identity)) {
+    task.finalizeRelease();
+    return;
+  }
+  const uncertain = task.uncertainRelease;
+  let failure;
+  let confirmedGone = false;
+  try {
+    if (uncertain && !sameIdentity(uncertain.identity, identity))
+      throw new AwError("stale_service");
+    if (task.pendingReleaseError) {
+      const discovery = await rpc(
+        task.instance.options.endpoint,
+        null,
+        { method: "status" },
+        task.instance.options.timeoutMs,
+      );
+      if (!sameIdentity(discovery.identity, identity))
+        throw new AwError("stale_service");
+    }
+    await rpc(
+      task.instance.options.endpoint,
+      identity,
+      { method: "release_instance", instance_id: scopeId },
+      task.instance.options.timeoutMs,
+    );
+    confirmedGone = true;
+  } catch (error) {
+    if ((error.unavailable && error.requestSent) || error.code === "instance_release_timeout")
+      task.uncertainRelease = { identity: structuredClone(identity), scopeId };
+    // Deferred native wiring can outlast the unacknowledged Scope lease.
+    const expired =
+      task.acknowledgementDeferred && error.code === "unknown_instance";
+    const alreadyReleased =
+      error.code === "unknown_instance" &&
+      uncertain?.scopeId === scopeId &&
+      sameIdentity(uncertain.identity, identity);
+    const superseded =
+      connection !== task.instance.connection &&
+      (error.code === "stale_service" ||
+        (error.unavailable && connection !== task.instance.retired));
+    if (expired || alreadyReleased || superseded) {
+      confirmedGone = true;
+    } else {
+      failure = error;
+      if (error.code === "stale_service") {
+        confirmedGone = true;
+        task.instance.lost(connection, error);
+      } else if (error.code === "unknown_instance" || error.code === "audit_unavailable") {
+        confirmedGone = true;
+        connection.releaseError = error;
+      }
+    }
+  }
+  task.instance.tasks.delete(task);
+  if (!confirmedGone && !connection.released) {
+    task.environment = {};
+    task.pendingReleaseError = failure;
+    task.instance.releases.delete(task);
+    task.instance.releases.add(task);
+    scheduleReleaseRetry(task.instance);
+    retireIfDrained(task.instance, connection);
+    throw failure;
+  }
+  task.finalizeRelease();
+  retireIfDrained(task.instance, connection);
+  if (failure) throw failure;
 }
 
 /** Cancellation first, then stage order; later failures are reported by category only. */

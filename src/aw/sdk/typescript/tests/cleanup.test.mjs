@@ -447,3 +447,117 @@ test("event cleanup transport failure fences only the owning Task on a real Serv
     await server.close();
   }
 });
+
+test("transient endpoint_identity retains pending release and verifies identity before retry", { timeout: 15000 }, async () => {
+  const server = await setup();
+  const client = makeClient(server.endpoint, { reconnectMs: 100 });
+  try {
+    await server.start();
+    await client.connect();
+    const active = await client.task();
+    const child = await client.task();
+    assert.equal(await bindings(server.endpoint), 3);
+    await chmod(server.endpoint, 0o666);
+    try {
+      await assert.rejects(child.close(), { code: "endpoint_identity", unavailable: false });
+    } finally {
+      await chmod(server.endpoint, 0o600);
+    }
+    assert.equal(child.closed, false);
+    assert.equal(client.releases.has(child), true);
+    assert.equal(client.state, "ready");
+    assert.equal(await bindings(server.endpoint), 3);
+    await until(() => client.releases.size === 0);
+    assert.equal(child.closed, true);
+    assert.equal(client.state, "ready");
+    assert.equal(await bindings(server.endpoint), 2);
+    await active.close();
+    assert.equal(await bindings(server.endpoint), 1);
+  } finally {
+    await client.closeAttached();
+    await server.close();
+  }
+
+  const g1 = { generation: "g1", config_revision: "c1" };
+  const g2 = { generation: "g2", config_revision: "c1" };
+  const releaseCalls = [];
+  await withSocket((request) => {
+    if (request.operation.method === "release_instance") releaseCalls.push(request);
+    return { identity: g2, result: { sdk_protocol: contract.sdk_protocol }, error: null };
+  }, async (endpoint) => {
+    const instance = new Instance({
+      endpoint, target: "app", availability: "required", timeoutMs: 80, reconnectMs: 100,
+      capabilities: { events: {} }, install: () => true,
+    });
+    const connection = { identity: g1, handle: { binding: { instance_id: "root" } }, routes: { events: {}, hooks: [] } };
+    instance.connection = connection;
+    instance.state = "ready";
+    const task = new Task(instance, connection);
+    task.binding = { instance_id: "child-g1" };
+    task.acknowledged = true;
+    instance.tasks.add(task);
+    await chmod(endpoint, 0o666);
+    try {
+      await assert.rejects(task.close(), { code: "endpoint_identity" });
+    } finally {
+      await chmod(endpoint, 0o600);
+    }
+    assert.equal(task.closed, false);
+    await instance.retryRelease();
+    assert.equal(releaseCalls.length, 0);
+    assert.equal(task.closed, true);
+    assert.equal(instance.releases.size, 0);
+    assert.equal(instance.state, "unavailable");
+    await instance.stop();
+  });
+});
+
+test("slow pending child releases do not delay Controller polling", { timeout: 10000 }, async () => {
+  const identity = { generation: "g1", config_revision: "c1" };
+  const pollTimes = [];
+  let releaseAttempts = 0;
+  await withSocket((request) => {
+    if (request.operation.method === "status")
+      return {
+        identity,
+        result: { sdk_protocol: contract.sdk_protocol, sdk_control_protocol: "aw-sdk-control/v1" },
+        error: null,
+      };
+    if (request.operation.method === "sdk_control") {
+      if (request.operation.command.action === "poll") pollTimes.push(performance.now());
+      return { identity, result: { application_id: "app", request: null }, error: null };
+    }
+    if (request.operation.method === "release_instance") {
+      releaseAttempts++;
+      return null; // Stall until 150ms client timeout.
+    }
+    return { identity, result: {}, error: null };
+  }, async (endpoint) => {
+    const instance = new Instance({
+      endpoint, target: "app", availability: "required", timeoutMs: 150, reconnectMs: 100,
+      capabilities: { events: {} }, install: () => true,
+    });
+    const connection = { identity, handle: { binding: { instance_id: "root" } }, routes: { events: {}, hooks: [] } };
+    instance.connection = connection;
+    instance.state = "ready";
+    for (let i = 0; i < 6; i++) {
+      const task = new Task(instance, connection);
+      task.binding = { instance_id: `slow-${i}` };
+      task.acknowledged = true;
+      task.pendingReleaseError = new AwError("ETIMEDOUT", { transport: true });
+      instance.releases.add(task);
+    }
+    instance.listen({ automatic: false });
+    void instance.retryRelease();
+    try {
+      await until(() => pollTimes.length >= 4 && releaseAttempts >= 1);
+      for (let i = 1; i < 4; i++)
+        assert(
+          pollTimes[i] - pollTimes[i - 1] < 350,
+          `poll interval ${pollTimes[i] - pollTimes[i - 1]}ms was stalled by release backlog`,
+        );
+    } finally {
+      await instance.stop();
+    }
+  });
+});

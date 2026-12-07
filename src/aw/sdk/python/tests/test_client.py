@@ -300,7 +300,8 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(AwError) as lost:
             await task.call({"method": "status"})
         self.assertTrue(lost.exception.unavailable)
-        self.assertIs(task.connection_error, lost.exception)
+        self.assertEqual(task.connection_error.code, lost.exception.code)
+        self.assertIsNone(task.connection_error.__traceback__)
         self.assertTrue(await instance.connect())
         current = instance.connection["identity"]
         self.assertNotEqual(current["generation"], original["generation"])
