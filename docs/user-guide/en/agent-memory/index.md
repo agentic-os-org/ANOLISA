@@ -63,6 +63,17 @@ RPM installs to system-level FHS paths:
 | OpenClaw adapter bundle | `/usr/share/anolisa/adapters/agent-memory/` |
 | Docs | `/usr/share/doc/agent-memory/` |
 
+If you opt into the `anolisa-memory@.service` user unit, prepare its state
+directory before the first start. Run this as the user who will run the unit,
+not with `sudo`:
+
+```bash
+mkdir -p -m 700 "$HOME/.anolisa"
+```
+
+Without this directory, systemd cannot apply the unit's writable path and may
+fail with `status=226/NAMESPACE` before launching Agent Memory.
+
 ### Source build (developers)
 
 ```bash
