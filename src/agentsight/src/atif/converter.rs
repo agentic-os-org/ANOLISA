@@ -8,11 +8,11 @@
 //! The output model comes from the `agentsight-atif` crate, so eBPF exports and
 //! collector-ingested trajectories share one wire format.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use agentsight_atif::{
     ATIF_SCHEMA_VERSION, Agent, AtifTrajectory, FinalMetrics, Metrics, Observation,
-    ObservationResult, Step, StepSource, ToolCall, resolve_call_id,
+    ObservationResult, Step, StepSource, ToolCall, resolve_call_id, same_call_id,
 };
 
 use crate::genai::semantic::{
@@ -101,6 +101,7 @@ pub fn convert_trace_to_atif(
             } else {
                 None
             },
+            false,
         );
         steps.push(step);
     }
@@ -201,6 +202,9 @@ pub fn convert_session_to_atif(
                 trace_events[i],
                 trace_parsed.get(i).and_then(|p| p.as_ref()),
                 next,
+                next.is_some_and(|(event, _)| {
+                    event.conversation_id != trace_events[i].conversation_id
+                }),
             );
             steps.push(step);
         }
@@ -467,40 +471,56 @@ fn build_agent_step(
     event: &TraceEventDetail,
     parsed: Option<&LLMCall>,
     next: Option<(&TraceEventDetail, Option<&LLMCall>)>,
+    cross_conversation: bool,
 ) -> Step {
     let mut message_text = String::new();
     let mut reasoning_text = String::new();
-    let mut tool_calls: Vec<ToolCall> = Vec::new();
-
-    // Extract from parsed response messages
-    if let Some(call) = parsed {
-        for msg in &call.response.messages {
-            for part in &msg.parts {
-                match part {
-                    MessagePart::Text { content } => {
-                        if !content.is_empty() {
-                            if !message_text.is_empty() {
-                                message_text.push('\n');
-                            }
-                            message_text.push_str(content);
+    let mut tool_calls = Vec::new();
+    let mut issued = Vec::new();
+    let column;
+    let output = if let Some(call) = parsed {
+        call.response.messages.as_slice()
+    } else {
+        column = event
+            .output_messages
+            .as_deref()
+            .and_then(|json| serde_json::from_str::<Vec<OutputMessage>>(json).ok())
+            .unwrap_or_default();
+        &column
+    };
+    let reserved_wire_ids: HashSet<&str> = output
+        .iter()
+        .flat_map(|msg| &msg.parts)
+        .filter_map(|part| WireCall::from_part(part).and_then(|wire| wire.id))
+        .collect();
+    let mut synth_counter: usize = 0;
+    for msg in output {
+        for part in &msg.parts {
+            match part {
+                MessagePart::Text { content } => {
+                    if !content.is_empty() {
+                        if !message_text.is_empty() {
+                            message_text.push('\n');
                         }
+                        message_text.push_str(content);
                     }
-                    MessagePart::Reasoning { content } => {
-                        if !content.is_empty() {
-                            if !reasoning_text.is_empty() {
-                                reasoning_text.push('\n');
-                            }
-                            reasoning_text.push_str(content);
+                }
+                MessagePart::Reasoning { content } => {
+                    if !content.is_empty() {
+                        if !reasoning_text.is_empty() {
+                            reasoning_text.push('\n');
                         }
+                        reasoning_text.push_str(content);
                     }
-                    MessagePart::ToolCall {
-                        id,
-                        name,
-                        arguments,
-                    } => {
-                        let tc_id = id
-                            .clone()
-                            .unwrap_or_else(|| format!("auto_{step_id}_{}", tool_calls.len()));
+                }
+                MessagePart::ToolCall {
+                    name, arguments, ..
+                } => {
+                    if let Some(wire) = WireCall::from_part(part) {
+                        let tc_id = wire.id.map(str::to_string).unwrap_or_else(|| {
+                            next_synth_id(step_id, &mut synth_counter, &reserved_wire_ids)
+                        });
+                        issued.push(wire);
                         tool_calls.push(ToolCall {
                             tool_call_id: tc_id,
                             function_name: name.clone(),
@@ -510,63 +530,16 @@ fn build_agent_step(
                             extra: None,
                         });
                     }
-                    _ => {}
                 }
-            }
-        }
-    } else {
-        // Fallback: parse output_messages column directly
-        if let Some(ref json) = event.output_messages {
-            if let Ok(msgs) = serde_json::from_str::<Vec<OutputMessage>>(json) {
-                for msg in &msgs {
-                    for part in &msg.parts {
-                        match part {
-                            MessagePart::Text { content } => {
-                                if !content.is_empty() {
-                                    if !message_text.is_empty() {
-                                        message_text.push('\n');
-                                    }
-                                    message_text.push_str(content);
-                                }
-                            }
-                            MessagePart::Reasoning { content } => {
-                                if !content.is_empty() {
-                                    if !reasoning_text.is_empty() {
-                                        reasoning_text.push('\n');
-                                    }
-                                    reasoning_text.push_str(content);
-                                }
-                            }
-                            MessagePart::ToolCall {
-                                id,
-                                name,
-                                arguments,
-                            } => {
-                                let tc_id = id.clone().unwrap_or_else(|| {
-                                    format!("auto_{step_id}_{}", tool_calls.len())
-                                });
-                                tool_calls.push(ToolCall {
-                                    tool_call_id: tc_id,
-                                    function_name: name.clone(),
-                                    arguments: arguments
-                                        .clone()
-                                        .unwrap_or(serde_json::Value::Object(Default::default())),
-                                    extra: None,
-                                });
-                            }
-                            _ => {}
-                        }
-                    }
-                }
+                _ => {}
             }
         }
     }
 
-    // Provider results may be inline; client results arrive in the next request.
-    let observation = if !tool_calls.is_empty() {
-        build_observation(&tool_calls, event, parsed, next)
-    } else {
+    let observation = if issued.is_empty() {
         None
+    } else {
+        build_observation(&issued, &tool_calls, output, next, cross_conversation)
     };
 
     // Metrics
@@ -630,8 +603,9 @@ fn build_agent_step(
 /// Narrow a request history to the round whose tool responses it carries.
 ///
 /// In a replayed agentic loop (`... | assistant(tool_calls) | tool/user(results)`),
-/// the current step's responses sit after the last `assistant` message carrying
-/// a `ToolCall`. Two shapes depart from that baseline:
+/// the current step's responses sit after the last `assistant` turn carrying a
+/// `ToolCall` (retaining contiguous `assistant` items emitted by per-item
+/// parsers such as OpenAI `/v1/responses`). Two shapes depart from that baseline:
 ///
 /// * If no `assistant` message carries a `ToolCall` (stateful `/v1/responses`
 ///   continuations, or incremental slices where the result rides on a `user`
@@ -645,8 +619,8 @@ fn build_agent_step(
 ///   current call; advancing past that `assistant` message keeps prior-round
 ///   outputs from answering the current step while leaving a trailing assistant
 ///   prefill (`[..., tool_result, assistant("{")]`) intact.
-fn latest_round_messages(messages: &[InputMessage]) -> &[InputMessage] {
-    let after_last_tool_call = messages
+fn latest_round_messages(messages: &[InputMessage]) -> (Vec<&MessagePart>, &[InputMessage]) {
+    let (replay_parts, after_last_tool_call) = messages
         .iter()
         .rposition(|m| {
             m.role == "assistant"
@@ -654,79 +628,131 @@ fn latest_round_messages(messages: &[InputMessage]) -> &[InputMessage] {
                     .iter()
                     .any(|p| matches!(p, MessagePart::ToolCall { .. }))
         })
-        .map_or(messages, |idx| &messages[idx + 1..]);
+        .map_or((Vec::new(), messages), |end_idx| {
+            let mut start_idx = end_idx;
+            while start_idx > 0
+                && messages[start_idx - 1].role == "assistant"
+                && !messages[start_idx - 1]
+                    .parts
+                    .iter()
+                    .any(|p| matches!(p, MessagePart::ToolCallResponse { .. }))
+            {
+                start_idx -= 1;
+            }
+            let parts = messages[start_idx..=end_idx]
+                .iter()
+                .flat_map(|m| m.parts.iter())
+                .collect();
+            (parts, &messages[end_idx + 1..])
+        });
 
     if let Some(later_assistant) = after_last_tool_call
         .iter()
         .enumerate()
         .rposition(|(pos, m)| m.role == "assistant" && pos + 1 < after_last_tool_call.len())
     {
-        &after_last_tool_call[later_assistant + 1..]
+        (Vec::new(), &after_last_tool_call[later_assistant + 1..])
     } else {
-        after_last_tool_call
+        (replay_parts, after_last_tool_call)
     }
+}
+
+fn has_closed_round_history(prefix: &[InputMessage]) -> bool {
+    prefix.iter().flat_map(|m| &m.parts).any(|part| {
+        matches!(
+            part,
+            MessagePart::ToolCall { .. } | MessagePart::ToolCallResponse { .. }
+        )
+    })
 }
 
 /// Match inline provider results, then client results in the next request.
 fn build_observation(
+    issued: &[WireCall<'_>],
     tool_calls: &[ToolCall],
-    event: &TraceEventDetail,
-    parsed: Option<&LLMCall>,
+    output: &[OutputMessage],
     next: Option<(&TraceEventDetail, Option<&LLMCall>)>,
+    cross_conversation: bool,
 ) -> Option<Observation> {
-    let tc_ids: HashMap<&str, usize> = tool_calls
-        .iter()
-        .enumerate()
-        .map(|(i, tc)| (tc.tool_call_id.as_str(), i))
-        .collect();
+    let mut results = Vec::new();
+    let mut matched = vec![false; issued.len()];
+    let mut rejected = vec![false; issued.len()];
+    collect_tool_response_parts(
+        output.iter().map(|m| m.parts.as_slice()),
+        issued,
+        tool_calls,
+        &[],
+        false,
+        true,
+        &mut results,
+        &mut matched,
+        &mut rejected,
+    );
 
-    let mut results: Vec<ObservationResult> = Vec::new();
-    let mut matched_by_id = vec![false; tool_calls.len()];
-
-    // Results in the response are authoritative; a replay must not replace
-    // them or consume an unmatched client call.
-    if let Some(call) = parsed {
-        collect_tool_response_parts(
-            call.response
-                .messages
-                .iter()
-                .map(|message| message.parts.as_slice()),
-            &tc_ids,
-            &mut results,
-            &mut matched_by_id,
-        );
-    } else if let Some(messages) = event
-        .output_messages
-        .as_deref()
-        .and_then(|json| serde_json::from_str::<Vec<OutputMessage>>(json).ok())
-    {
-        collect_tool_response_parts(
-            messages.iter().map(|message| message.parts.as_slice()),
-            &tc_ids,
-            &mut results,
-            &mut matched_by_id,
-        );
-    }
-
-    if let Some((next_event, next_parsed)) = next {
-        let inline_count = results.len();
-        // Strategy 1: from parsed LLMCall's full request messages (latest round only)
-        if let Some(call) = next_parsed {
-            let latest = latest_round_messages(&call.request.messages);
-            collect_tool_responses(latest, &tc_ids, &mut results, &mut matched_by_id);
+    if let Some((event, parsed)) = next {
+        let mut typed_replay = Vec::new();
+        let mut saw_typed_anon_response = false;
+        if let Some(call) = parsed {
+            let full = call.request.messages.as_slice();
+            let (parts, tail) = latest_round_messages(full);
+            typed_replay = parts.into_iter().filter_map(WireCall::from_part).collect();
+            let closed_round = typed_replay.is_empty()
+                && has_closed_round_history(&full[..full.len() - tail.len()]);
+            if closed_round {
+                for (i, &already) in matched.iter().enumerate() {
+                    if !already {
+                        rejected[i] = true;
+                    }
+                }
+            } else {
+                saw_typed_anon_response = collect_tool_response_parts(
+                    tail.iter().map(|m| m.parts.as_slice()),
+                    issued,
+                    tool_calls,
+                    &typed_replay,
+                    cross_conversation,
+                    true,
+                    &mut results,
+                    &mut matched,
+                    &mut rejected,
+                );
+            }
         }
 
-        // Fall back to the input_messages column, narrowed to the round it
-        // carries: a completed row keeps only the current round there, but a row
-        // that never completed keeps the whole replayed history, and a multi-round
-        // turn keeps every round of the turn — an earlier round's id-less response
-        // would otherwise take this step's call through the positional fallback.
-        if results.len() == inline_count {
-            if let Some(ref json) = next_event.input_messages {
-                if let Some(msgs) = crate::genai::semantic::input_messages_from_column(json) {
-                    let latest = latest_round_messages(&msgs);
-                    collect_tool_responses(latest, &tc_ids, &mut results, &mut matched_by_id);
-                }
+        // Reconcile per issued call so a partial typed batch does not suppress
+        // valid column results for remaining unmatched calls, while keeping typed
+        // rejections and closed-round boundaries authoritative.
+        if (0..issued.len()).any(|i| !matched[i] && !rejected[i])
+            && let Some(messages) = event
+                .input_messages
+                .as_deref()
+                .and_then(crate::genai::semantic::input_messages_from_column)
+        {
+            let (parts, tail) = latest_round_messages(&messages);
+            let col_closed_round = parts.is_empty()
+                && has_closed_round_history(&messages[..messages.len() - tail.len()]);
+            if !col_closed_round {
+                let owned_replay;
+                let col_replay = if parts.is_empty() && tail.len() == messages.len() {
+                    &typed_replay
+                } else {
+                    owned_replay = parts
+                        .into_iter()
+                        .filter_map(WireCall::from_part)
+                        .collect::<Vec<_>>();
+                    &owned_replay
+                };
+                collect_tool_response_parts(
+                    tail.iter().map(|m| m.parts.as_slice()),
+                    issued,
+                    tool_calls,
+                    col_replay,
+                    cross_conversation,
+                    !saw_typed_anon_response,
+                    &mut results,
+                    &mut matched,
+                    &mut rejected,
+                );
             }
         }
     }
@@ -804,6 +830,224 @@ const ERROR_ENVELOPE_KEYS: &[&str] = &[
     "content", "error", "message", "output", "response", "details",
 ];
 
+fn next_synth_id(step_id: usize, counter: &mut usize, reserved: &HashSet<&str>) -> String {
+    loop {
+        let candidate = format!("auto_{step_id}_{}", *counter);
+        *counter += 1;
+        if !reserved.contains(candidate.as_str()) {
+            return candidate;
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CanonicalArgs {
+    Missing,
+    Empty,
+    Value(serde_json::Value),
+}
+
+impl CanonicalArgs {
+    fn from_opt(raw: Option<&serde_json::Value>) -> Self {
+        match raw {
+            None => Self::Missing,
+            Some(serde_json::Value::Null) => Self::Empty,
+            Some(serde_json::Value::Object(map)) if map.is_empty() => Self::Empty,
+            Some(serde_json::Value::Array(items)) if items.is_empty() => Self::Empty,
+            Some(serde_json::Value::String(s)) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    return Self::Empty;
+                }
+                match serde_json::from_str::<serde_json::Value>(trimmed) {
+                    Ok(serde_json::Value::Null) => Self::Empty,
+                    Ok(serde_json::Value::Object(ref map)) if map.is_empty() => Self::Empty,
+                    Ok(serde_json::Value::Array(ref items)) if items.is_empty() => Self::Empty,
+                    Ok(other) => Self::Value(other),
+                    Err(_) => Self::Value(serde_json::Value::String(trimmed.to_string())),
+                }
+            }
+            Some(other) => Self::Value(other.clone()),
+        }
+    }
+
+    fn same_for_anonymous(&self, other: &Self) -> bool {
+        (matches!(self, Self::Missing | Self::Empty)
+            && matches!(other, Self::Missing | Self::Empty))
+            || self == other
+    }
+
+    fn conflicts_with(&self, other: &Self, cross: bool) -> bool {
+        match (self, other) {
+            (Self::Value(a), Self::Value(b)) => a != b,
+            (Self::Value(_), Self::Empty) | (Self::Empty, Self::Value(_)) => true,
+            (Self::Missing, Self::Value(_)) | (Self::Value(_), Self::Missing) => cross,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct WireCall<'a> {
+    id: Option<&'a str>,
+    name: &'a str,
+    args: CanonicalArgs,
+}
+
+impl<'a> WireCall<'a> {
+    fn from_part(part: &'a MessagePart) -> Option<Self> {
+        let MessagePart::ToolCall {
+            id,
+            name,
+            arguments,
+        } = part
+        else {
+            return None;
+        };
+        Some(Self {
+            id: id.as_deref().filter(|id| !id.is_empty()),
+            name,
+            args: CanonicalArgs::from_opt(arguments.as_ref()),
+        })
+    }
+
+    fn resolve_unique(id: &str, issued: &[Self]) -> Option<usize> {
+        let owner = resolve_call_id(id, issued.iter().filter_map(|call| call.id))?;
+        let mut matches = issued
+            .iter()
+            .enumerate()
+            .filter_map(|(i, call)| (call.id == Some(owner)).then_some(i));
+        let first = matches.next()?;
+        matches.next().is_none().then_some(first)
+    }
+
+    fn same_anonymous_call(&self, target: &Self) -> bool {
+        self.id.is_none()
+            && target.id.is_none()
+            && !self.name.is_empty()
+            && self.name == target.name
+            && self.args.same_for_anonymous(&target.args)
+    }
+
+    fn compatible(&self, target: &Self, cross: bool) -> bool {
+        (self.name.is_empty() || target.name.is_empty() || self.name == target.name)
+            && !self.args.conflicts_with(&target.args, cross)
+    }
+}
+
+fn map_replay_to_issued(
+    issued: &[WireCall<'_>],
+    replayed: &[WireCall<'_>],
+    cross: bool,
+) -> (Vec<Option<usize>>, Vec<bool>) {
+    let mut replay_to_issued = vec![None; replayed.len()];
+    let mut rejected_by_replay = vec![false; issued.len()];
+    let mut claimed = vec![false; issued.len()];
+
+    // Pass A: anchor replayed calls carrying an explicit wire ID first.
+    for (r, rcall) in replayed.iter().enumerate() {
+        let Some(rid) = rcall.id else { continue };
+        if let Some(owner_id) = resolve_call_id(rid, issued.iter().filter_map(|c| c.id)) {
+            let slots: Vec<usize> = issued
+                .iter()
+                .enumerate()
+                .filter_map(|(i, c)| (c.id == Some(owner_id)).then_some(i))
+                .collect();
+            if slots.len() == 1 {
+                let idx = slots[0];
+                if !claimed[idx] && rcall.compatible(&issued[idx], cross) {
+                    replay_to_issued[r] = Some(idx);
+                    claimed[idx] = true;
+                } else if !rcall.compatible(&issued[idx], cross) {
+                    rejected_by_replay[idx] = true;
+                }
+            } else {
+                let compat: Vec<usize> = slots
+                    .iter()
+                    .copied()
+                    .filter(|&i| {
+                        !claimed[i]
+                            && !rcall.name.is_empty()
+                            && rcall.name == issued[i].name
+                            && rcall.args.same_for_anonymous(&issued[i].args)
+                    })
+                    .collect();
+                if compat.len() == 1 && !slots.iter().any(|&i| !rcall.compatible(&issued[i], cross))
+                {
+                    let idx = compat[0];
+                    replay_to_issued[r] = Some(idx);
+                    claimed[idx] = true;
+                }
+            }
+        } else if !cross {
+            if replayed.len() == issued.len()
+                && !claimed[r]
+                && issued[r].id.is_none()
+                && rcall.compatible(&issued[r], false)
+            {
+                replay_to_issued[r] = Some(r);
+                claimed[r] = true;
+            } else {
+                let matches: Vec<usize> = (0..issued.len())
+                    .filter(|&i| {
+                        !claimed[i]
+                            && issued[i].id.is_none()
+                            && !rcall.name.is_empty()
+                            && rcall.name == issued[i].name
+                            && !rcall.args.conflicts_with(&issued[i].args, false)
+                    })
+                    .collect();
+                if matches.len() == 1 {
+                    let idx = matches[0];
+                    replay_to_issued[r] = Some(idx);
+                    claimed[idx] = true;
+                }
+            }
+        }
+    }
+
+    // Pass B: match anonymous replayed calls without stealing ID-anchored slots.
+    for (r, rcall) in replayed.iter().enumerate() {
+        if rcall.id.is_some() {
+            continue;
+        }
+        if cross {
+            if replayed.len() == issued.len()
+                && !claimed[r]
+                && rcall.same_anonymous_call(&issued[r])
+            {
+                replay_to_issued[r] = Some(r);
+                claimed[r] = true;
+            } else {
+                let matches: Vec<usize> = (0..issued.len())
+                    .filter(|&i| !claimed[i] && rcall.same_anonymous_call(&issued[i]))
+                    .collect();
+                if matches.len() == 1 {
+                    let idx = matches[0];
+                    replay_to_issued[r] = Some(idx);
+                    claimed[idx] = true;
+                }
+            }
+        } else if replayed.len() == issued.len()
+            && !claimed[r]
+            && rcall.compatible(&issued[r], false)
+        {
+            replay_to_issued[r] = Some(r);
+            claimed[r] = true;
+        } else if let Some(idx) = (0..issued.len())
+            .find(|&i| !claimed[i] && issued[i].id.is_none() && rcall.compatible(&issued[i], false))
+            .or_else(|| {
+                (0..issued.len()).find(|&i| !claimed[i] && rcall.compatible(&issued[i], false))
+            })
+        {
+            replay_to_issued[r] = Some(idx);
+            claimed[idx] = true;
+        }
+    }
+
+    (replay_to_issued, rejected_by_replay)
+}
+
 /// Scan input messages for ToolCallResponse parts, matching by tool_call_id.
 ///
 /// Role is deliberately not filtered. Agents disagree about where a tool result
@@ -820,28 +1064,18 @@ const ERROR_ENVELOPE_KEYS: &[&str] = &[
 /// the slot of a call whose id-bearing response has not been seen yet — parallel
 /// tools complete out of call order, so the replayed round cannot be assumed to
 /// follow it — swapping the two results while both still claim the stolen id.
-fn collect_tool_responses(
-    messages: &[InputMessage],
-    tc_ids: &HashMap<&str, usize>,
-    results: &mut Vec<ObservationResult>,
-    matched: &mut [bool],
-) {
-    collect_tool_response_parts(
-        messages.iter().map(|message| message.parts.as_slice()),
-        tc_ids,
-        results,
-        matched,
-    );
-}
-
+#[allow(clippy::too_many_arguments)]
 fn collect_tool_response_parts<'a>(
     messages: impl IntoIterator<Item = &'a [MessagePart]>,
-    tc_ids: &HashMap<&str, usize>,
+    issued: &[WireCall<'_>],
+    tool_calls: &[ToolCall],
+    replayed: &[WireCall<'_>],
+    cross: bool,
+    allow_anonymous: bool,
     results: &mut Vec<ObservationResult>,
     matched: &mut [bool],
-) {
-    // Flatten the responses in message order once; both passes work over the
-    // same list.
+    rejected: &mut [bool],
+) -> bool {
     let mut pending: Vec<(
         Option<&str>,
         String,
@@ -850,81 +1084,20 @@ fn collect_tool_response_parts<'a>(
     for parts in messages {
         for part in parts {
             if let MessagePart::ToolCallResponse { id, response } = part {
-                // Providers report tool failure out of band: Anthropic wraps a
-                // failed result as `{"content": …, "is_error": true}`, real
-                // agent traces carry the camelCase `isError`, and some tools
-                // report an `error` status instead. Keep the flag as structured
-                // data so consumers never have to re-derive failure from the
-                // flattened text — the interruption detector and the grader
-                // read the same spellings and this was the only reader that
-                // knew just the first two.
-                //
-                // The third spelling is the opposite polarity: some tools
-                // report `success` instead of a flag, and it is read the same
-                // way `declared_failure` reads it — `success: false` is a
-                // failure, and the error status still overrides either
-                // polarity.
-                //
-                // An `error` status is read before the boolean rather than
-                // after it: a payload that says `is_error: false` and
-                // `status: error` contradicts itself, and both of those
-                // readers resolve the contradiction towards the failure. A
-                // plain `or_else` chain never reached the status arm once the
-                // boolean answered, so the certain failure arrived at the
-                // classifier carrying an explicit success flag.
-                // The Responses API copies `function_call_output.output`
-                // through unchanged and `parse_request_body` clones it into the
-                // part without re-parsing, so the envelope can arrive as a
-                // JSON-encoded *string* rather than an object. The detector and
-                // the grader both re-parse that shape before judging it; read
-                // the same envelope here so the same bytes get the same
-                // outcome. An object envelope is looked through for its flags;
-                // a plain string payload keeps its previous rendering, which is
-                // what the flattening below expects.
                 let encoded = match response {
                     serde_json::Value::String(text) => {
                         serde_json::from_str::<serde_json::Value>(text.trim()).ok()
                     }
                     _ => None,
                 };
-                // An encoded *array* is not an envelope: an MCP tool with
-                // several content items serialises its block array as that
-                // string, and there are no flags to read off it. The typed
-                // path parses such strings into real arrays, and both twins
-                // recurse through the parsed array
-                // (`tool_response_failure_text`, `value_has_error_signal`),
-                // so the parsed array becomes the payload below and the
-                // flattening reads its text blocks instead of exporting the
-                // encoding.
                 let encoded_blocks = encoded.as_ref().filter(|value| value.is_array());
                 let envelope = encoded
                     .as_ref()
                     .filter(|value| value.is_object())
                     .unwrap_or(response);
-                // The precedence itself lives in `agentsight_atif` beside the
-                // schema, because the interruption detector, the grader and the
-                // trajectory collectors all read the same spellings and must
-                // resolve a self-contradicting payload the same way.
                 let is_error = agentsight_atif::declared_tool_failure(envelope);
                 let extra = is_error.map(agentsight_atif::is_error_extra);
 
-                // ATIF allows any JSON for observation content, but downstream
-                // consumers (analyzers, dashboard) render it as text — flatten
-                // structured responses to a JSON string rather than nesting.
-                //
-                // The error envelope is unwrapped rather than serialised whole:
-                // classification looks for lines that *start* with an error
-                // token, and a `{"content":"Error: …` prefix defeats that check
-                // on precisely the results the flag marks as failures.
-                //
-                // The reason text can sit under a key other than `content` —
-                // MCP servers wrap it as `error` or `output` — so every key the
-                // failure readers of the same payload scan is tried in turn:
-                // the detector reads ["error","message","content","response",
-                // "details"] and the grader ["response","content","error",
-                // "output"]. `content` stays first (the common spelling), a
-                // null value is skipped, and an envelope with none of the keys
-                // keeps the whole response as before.
                 let payload = if let Some(blocks) = encoded_blocks {
                     blocks
                 } else if is_error.is_some() {
@@ -942,58 +1115,140 @@ fn collect_tool_response_parts<'a>(
         }
     }
 
-    // Pass 1 — an id that names a call is authoritative: the response it rides
-    // on belongs to that call whatever order the two arrived in, tolerating the
-    // separator differences some agents introduce when echoing a call id back.
+    let (replay_to_issued, rejected_by_replay) = map_replay_to_issued(issued, replayed, cross);
+    for (rej, &by_rep) in rejected.iter_mut().zip(&rejected_by_replay) {
+        *rej |= by_rep;
+    }
+    let mut replay_slot_claimed_by_id = vec![false; replayed.len()];
+
+    // Pass 1 — an id that names a call is authoritative, subject to combined
+    // replay ownership and wire-identity agreement.
     for (id, content_str, extra) in &pending {
-        let Some(tc_id) = id else { continue };
-        let owner = resolve_call_id(tc_id, tc_ids.keys().copied());
-        let found = owner.and_then(|owner| {
-            tc_ids
+        let Some(tc_id) = id.filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let replay_owner = resolve_call_id(tc_id, replayed.iter().filter_map(|c| c.id));
+        let replay_ambiguous = replay_owner.is_none()
+            && replayed
                 .iter()
-                .find(|(known, _)| **known == owner)
-                .map(|(_, index)| *index)
-        });
-        let Some(idx) = found else { continue };
-        if matched[idx] {
+                .filter_map(|c| c.id)
+                .any(|rid| same_call_id(rid, tc_id));
+        if replay_ambiguous {
+            if let Some(idx) = WireCall::resolve_unique(tc_id, issued) {
+                rejected[idx] = true;
+            }
+            continue;
+        }
+
+        let target_idx = if let Some(rowner) = replay_owner {
+            let r_slots: Vec<usize> = replayed
+                .iter()
+                .enumerate()
+                .filter_map(|(r, c)| (c.id == Some(rowner)).then_some(r))
+                .collect();
+            if r_slots.len() != 1 {
+                if let Some(idx) = WireCall::resolve_unique(tc_id, issued) {
+                    rejected[idx] = true;
+                }
+                continue;
+            }
+            let r = r_slots[0];
+            replay_slot_claimed_by_id[r] = true;
+            if let Some(idx) = replay_to_issued[r] {
+                if let Some(iw_id) = issued[idx].id {
+                    let direct_idx = WireCall::resolve_unique(tc_id, issued);
+                    if !same_call_id(iw_id, tc_id)
+                        || !same_call_id(iw_id, rowner)
+                        || direct_idx.is_some_and(|d| d != idx)
+                    {
+                        rejected[idx] = true;
+                        if let Some(d) = direct_idx {
+                            rejected[d] = true;
+                        }
+                        continue;
+                    }
+                }
+                Some(idx)
+            } else {
+                if let Some(idx) = WireCall::resolve_unique(tc_id, issued) {
+                    rejected[idx] = true;
+                }
+                continue;
+            }
+        } else {
+            let direct = WireCall::resolve_unique(tc_id, issued);
+            if let Some(idx) = direct {
+                for (r, mapped) in replay_to_issued.iter().enumerate() {
+                    if *mapped == Some(idx) {
+                        replay_slot_claimed_by_id[r] = true;
+                    }
+                }
+            }
+            direct
+        };
+
+        let Some(idx) = target_idx else { continue };
+        if matched[idx] || rejected[idx] {
             continue;
         }
         matched[idx] = true;
         results.push(ObservationResult {
-            source_call_id: owner.map(str::to_string),
+            source_call_id: Some(tool_calls[idx].tool_call_id.clone()),
             content: Some(serde_json::Value::String(content_str.clone())),
             subagent_trajectory_ref: None,
             extra: extra.clone(),
         });
     }
 
-    // Pass 2 — only id-less responses can use positional fallback. Foreign
-    // and duplicate ids cannot describe an unmatched current call; consuming
-    // a slot for them would discard that call's genuine id-less response.
-    let mut positional_idx: usize = 0;
-    for (id, content_str, extra) in &pending {
-        if id.is_some() {
-            continue;
+    // Pass 2 — only id-less responses can use positional fallback, using only
+    // replay slots not already claimed in Pass 1.
+    let anon_pending: Vec<_> = pending
+        .iter()
+        .filter(|(id, _, _)| id.filter(|s| !s.is_empty()).is_none())
+        .collect();
+    if allow_anonymous && !anon_pending.is_empty() {
+        if !replayed.is_empty() {
+            let unanswered_slots: Vec<Option<usize>> = (0..replayed.len())
+                .filter(|&r| {
+                    !replay_slot_claimed_by_id[r]
+                        && !replay_to_issued[r].is_some_and(|idx| matched[idx])
+                })
+                .map(|r| replay_to_issued[r])
+                .collect();
+            if !cross || anon_pending.len() == unanswered_slots.len() {
+                for ((_, content_str, extra), maybe_idx) in
+                    anon_pending.iter().zip(unanswered_slots)
+                {
+                    let Some(idx) = maybe_idx else { continue };
+                    if matched[idx] || rejected[idx] {
+                        continue;
+                    }
+                    matched[idx] = true;
+                    results.push(ObservationResult {
+                        source_call_id: Some(tool_calls[idx].tool_call_id.clone()),
+                        content: Some(serde_json::Value::String(content_str.clone())),
+                        subagent_trajectory_ref: None,
+                        extra: extra.clone(),
+                    });
+                }
+            }
+        } else if !cross {
+            for (_, content_str, extra) in &anon_pending {
+                let Some(idx) = (0..issued.len()).find(|&i| !matched[i] && !rejected[i]) else {
+                    break;
+                };
+                matched[idx] = true;
+                results.push(ObservationResult {
+                    source_call_id: Some(tool_calls[idx].tool_call_id.clone()),
+                    content: Some(serde_json::Value::String(content_str.clone())),
+                    subagent_trajectory_ref: None,
+                    extra: extra.clone(),
+                });
+            }
         }
-        while positional_idx < matched.len() && matched[positional_idx] {
-            positional_idx += 1;
-        }
-        if positional_idx >= matched.len() {
-            // No unmatched call is left; the response cannot be attributed.
-            break;
-        }
-        let source_call_id = tc_ids
-            .iter()
-            .find_map(|(known, idx)| (*idx == positional_idx).then(|| (*known).to_string()));
-        matched[positional_idx] = true;
-        results.push(ObservationResult {
-            source_call_id,
-            content: Some(serde_json::Value::String(content_str.clone())),
-            subagent_trajectory_ref: None,
-            extra: extra.clone(),
-        });
-        positional_idx += 1;
     }
+
+    !anon_pending.is_empty()
 }
 
 /// Compute aggregated final metrics.
@@ -2987,6 +3242,450 @@ pub(crate) mod tests {
             ));
         }
         ev
+    }
+
+    fn wire_call(id: Option<&str>, name: &str, path: &str) -> MessagePart {
+        MessagePart::ToolCall {
+            id: id.map(str::to_owned),
+            name: name.into(),
+            arguments: Some(serde_json::json!({"path": path})),
+        }
+    }
+
+    fn late_observation(
+        typed: bool,
+        issued: MessagePart,
+        request: Vec<InputMessage>,
+    ) -> Option<Observation> {
+        let mut output = tool_call_turn("unused");
+        output[0].parts = vec![issued];
+        let first = turn_ev(1, "conv-a", None, None, Some(output), typed);
+        let mut next = turn_ev(2, "conv-b", None, Some(request.clone()), None, typed);
+        if typed {
+            // A shortened column must not undo a rejection by the full typed history.
+            let results: Vec<_> = request.iter().filter(|msg| msg.role == "tool").collect();
+            next.input_messages = Some(serde_json::to_string(&results).unwrap());
+        }
+        convert_session_to_atif("session", vec![first, next])
+            .unwrap()
+            .steps
+            .into_iter()
+            .find(|s| s.has_tool_calls())
+            .unwrap()
+            .observation
+    }
+
+    #[test]
+    fn foreign_replay_cannot_claim_an_idless_result_across_conversations() {
+        for typed in [true, false] {
+            let request = vec![
+                in_msg("assistant", wire_call(Some("b1"), "list_dir", ".")),
+                in_resp("tool", None, "README.md"),
+            ];
+            assert!(
+                late_observation(typed, wire_call(Some("a1"), "read_file", "a"), request).is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn idless_result_across_conversations_needs_an_active_replay() {
+        for typed in [true, false] {
+            let issued = wire_call(Some("a1"), "read_file", "a");
+            for mut history in [
+                vec![],
+                vec![
+                    in_msg("assistant", issued.clone()),
+                    in_text("assistant", "Done."),
+                    in_text("user", "next"),
+                ],
+            ] {
+                history.push(in_resp("tool", None, "README.md"));
+                assert!(late_observation(typed, issued.clone(), history).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn matching_replay_recovers_an_idless_result_across_conversations() {
+        for typed in [true, false] {
+            for id in [Some("a1"), None] {
+                let issued = wire_call(id, "read_file", "a");
+                let request = vec![
+                    in_msg("assistant", issued.clone()),
+                    in_resp("tool", None, "late content"),
+                ];
+                let observation = late_observation(typed, issued, request).unwrap();
+                assert_eq!(observation.results.len(), 1);
+                assert_eq!(
+                    observation.results[0].source_call_id.as_deref(),
+                    Some(id.unwrap_or("auto_1_0"))
+                );
+                assert_eq!(
+                    observation.results[0].content,
+                    Some(serde_json::json!("late content"))
+                );
+            }
+            let replay = vec![
+                in_msg("assistant", wire_call(None, "read_file", "a")),
+                in_resp("tool", None, "other"),
+            ];
+            for issued in [
+                wire_call(None, "read_file", "b"),
+                wire_call(Some("a1"), "read_file", "a"),
+            ] {
+                assert!(late_observation(typed, issued, replay.clone()).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn reused_wire_id_cannot_claim_another_conversations_result() {
+        for typed in [true, false] {
+            for replay in [
+                wire_call(Some("call_0"), "Read", "a"),
+                wire_call(Some("call_0"), "Bash", "b"),
+            ] {
+                let request = vec![
+                    in_msg("assistant", replay),
+                    in_resp("tool", Some("call_0"), "other conv file"),
+                ];
+                assert!(
+                    late_observation(typed, wire_call(Some("call_0"), "Bash", "a"), request)
+                        .is_none()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn canonical_arguments_handle_string_encoding_and_empty_forms() {
+        for typed in [true, false] {
+            let issued = MessagePart::ToolCall {
+                id: Some("a1".into()),
+                name: "Read".into(),
+                arguments: Some(serde_json::json!({"path": "a"})),
+            };
+            let request = vec![
+                in_msg(
+                    "assistant",
+                    MessagePart::ToolCall {
+                        id: Some("a1".into()),
+                        name: "Read".into(),
+                        arguments: Some(serde_json::json!("{\"path\":\"a\"}")),
+                    },
+                ),
+                in_resp("tool", None, "string-arg ok"),
+            ];
+            let obs = late_observation(typed, issued, request).unwrap();
+            assert_eq!(obs.results[0].source_call_id.as_deref(), Some("a1"));
+            assert_eq!(
+                obs.results[0].content,
+                Some(serde_json::json!("string-arg ok"))
+            );
+
+            for replay_args in [
+                None,
+                Some(serde_json::json!(null)),
+                Some(serde_json::json!({})),
+                Some(serde_json::json!(" {} ")),
+            ] {
+                let anon_issued = MessagePart::ToolCall {
+                    id: None,
+                    name: "pwd".into(),
+                    arguments: None,
+                };
+                let req = vec![
+                    in_msg(
+                        "assistant",
+                        MessagePart::ToolCall {
+                            id: None,
+                            name: "pwd".into(),
+                            arguments: replay_args,
+                        },
+                    ),
+                    in_resp("tool", None, "/tmp"),
+                ];
+                let anon_obs = late_observation(typed, anon_issued, req).unwrap();
+                assert_eq!(
+                    anon_obs.results[0].source_call_id.as_deref(),
+                    Some("auto_1_0")
+                );
+                assert_eq!(anon_obs.results[0].content, Some(serde_json::json!("/tmp")));
+            }
+        }
+    }
+
+    #[test]
+    fn cross_conversation_parallel_out_of_order_and_responses_batches_align() {
+        let calls = vec![
+            wire_call(Some("a1"), "Read", "a"),
+            wire_call(Some("a2"), "Read", "b"),
+            wire_call(Some("a3"), "Read", "c"),
+        ];
+        for multi_assistant_msgs in [false, true] {
+            for typed in [true, false] {
+                let mut output = tool_call_turn("unused");
+                output[0].parts = calls.clone();
+                let first = turn_ev(1, "conv-a", None, None, Some(output), typed);
+
+                let mut request = if multi_assistant_msgs {
+                    calls
+                        .iter()
+                        .cloned()
+                        .map(|c| in_msg("assistant", c))
+                        .collect::<Vec<_>>()
+                } else {
+                    vec![InputMessage {
+                        role: "assistant".into(),
+                        parts: calls.clone(),
+                        name: None,
+                    }]
+                };
+                request.extend([
+                    in_resp("tool", Some("foreign"), "ignored"),
+                    in_resp("tool", Some("a3"), "res-c"),
+                    in_resp("tool", None, "res-a"),
+                    in_resp("tool", None, "res-b"),
+                ]);
+                let next = turn_ev(2, "conv-b", None, Some(request), None, typed);
+                let doc = convert_session_to_atif("session-parallel", vec![first, next]).unwrap();
+                let step = doc.steps.iter().find(|s| s.has_tool_calls()).unwrap();
+                let results = &step.observation.as_ref().unwrap().results;
+                let find_id = |id: &str| {
+                    results
+                        .iter()
+                        .find(|r| r.source_call_id.as_deref() == Some(id))
+                        .and_then(|r| r.content.as_ref())
+                        .and_then(|v| v.as_str())
+                };
+                assert_eq!(find_id("a1"), Some("res-a"));
+                assert_eq!(find_id("a2"), Some("res-b"));
+                assert_eq!(find_id("a3"), Some("res-c"));
+            }
+        }
+
+        // Two consecutive /v1/responses assistant items preserve call_0's contradiction.
+        let responses_req = vec![
+            in_msg("assistant", wire_call(Some("call_0"), "Read", "a")),
+            in_msg("assistant", wire_call(Some("call_1"), "Other", "b")),
+            in_resp("tool", Some("call_0"), "read output"),
+            in_resp("tool", Some("call_1"), "other output"),
+        ];
+        assert!(
+            late_observation(true, wire_call(Some("call_0"), "Bash", "a"), responses_req).is_none()
+        );
+    }
+
+    #[test]
+    fn punctuated_cousin_ids_and_same_conversation_arg_reuse_are_rejected() {
+        // call_0 vs call-0 both match stripped "call0" but are distinct wire identities.
+        assert!(
+            late_observation(
+                true,
+                wire_call(Some("call_0"), "Bash", "a"),
+                vec![
+                    in_msg("assistant", wire_call(Some("call-0"), "Bash", "a")),
+                    in_resp("tool", Some("call0"), "wrong cousin"),
+                ],
+            )
+            .is_none()
+        );
+
+        // Within the same conversation, exact ID reuse with different arguments must reject.
+        let same_conv_first = turn_ev(
+            1,
+            "conv-1",
+            None,
+            None,
+            Some(vec![OutputMessage {
+                role: "assistant".into(),
+                parts: vec![wire_call(Some("call_0"), "Bash", "a")],
+                name: None,
+                finish_reason: Some("tool_call".into()),
+            }]),
+            true,
+        );
+        let same_conv_next = turn_ev(
+            2,
+            "conv-1",
+            None,
+            Some(vec![
+                in_msg("assistant", wire_call(Some("call_0"), "Bash", "b")),
+                in_resp("tool", Some("call_0"), "reused result"),
+            ]),
+            None,
+            true,
+        );
+        let doc =
+            convert_session_to_atif("sess-reuse", vec![same_conv_first, same_conv_next]).unwrap();
+        assert!(
+            doc.steps
+                .iter()
+                .find(|s| s.has_tool_calls())
+                .unwrap()
+                .observation
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn per_call_column_fallback_recovered_replay_id_and_literal_auto_id_work() {
+        // 1. Partial typed request containing only A still lets input_messages fill B.
+        let mut first = turn_ev(
+            1,
+            "conv-1",
+            None,
+            None,
+            Some(vec![OutputMessage {
+                role: "assistant".into(),
+                parts: vec![
+                    wire_call(Some("tc-a"), "Read", "a"),
+                    wire_call(Some("tc-b"), "Read", "b"),
+                ],
+                name: None,
+                finish_reason: Some("tool_call".into()),
+            }]),
+            true,
+        );
+        first.user_query = Some("read a and b".into());
+        let mut next = turn_ev(
+            2,
+            "conv-1",
+            None,
+            Some(vec![in_resp("tool", Some("tc-a"), "res-a")]),
+            None,
+            true,
+        );
+        next.input_messages =
+            Some(serde_json::to_string(&[in_resp("tool", Some("tc-b"), "res-b")]).unwrap());
+        let doc = convert_trace_to_atif("trace-partial", vec![first, next]).unwrap();
+        let results = &doc
+            .steps
+            .iter()
+            .find(|s| s.has_tool_calls())
+            .unwrap()
+            .observation
+            .as_ref()
+            .unwrap()
+            .results;
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].source_call_id.as_deref(), Some("tc-a"));
+        assert_eq!(results[0].content, Some(serde_json::json!("res-a")));
+        assert_eq!(results[1].source_call_id.as_deref(), Some("tc-b"));
+        assert_eq!(results[1].content, Some(serde_json::json!("res-b")));
+
+        // 2. Same-conversation anonymous issued call recovers wire ID from replay.
+        let anon_first = turn_ev(
+            1,
+            "conv-2",
+            None,
+            None,
+            Some(vec![OutputMessage {
+                role: "assistant".into(),
+                parts: vec![wire_call(None, "Read", "/a")],
+                name: None,
+                finish_reason: Some("tool_call".into()),
+            }]),
+            true,
+        );
+        let anon_next = turn_ev(
+            2,
+            "conv-2",
+            None,
+            Some(vec![
+                in_msg("assistant", wire_call(Some("tc-a"), "Read", "/a")),
+                in_resp("tool", Some("tc-a"), "recovered"),
+            ]),
+            None,
+            true,
+        );
+        let anon_doc =
+            convert_session_to_atif("sess-recover-id", vec![anon_first, anon_next]).unwrap();
+        let recovered = &anon_doc
+            .steps
+            .iter()
+            .find(|s| s.has_tool_calls())
+            .unwrap()
+            .observation
+            .as_ref()
+            .unwrap()
+            .results[0];
+        assert_eq!(recovered.content, Some(serde_json::json!("recovered")));
+
+        // 3. Literal "auto_1_0" wire ID is reserved so synthesized sibling gets "auto_1_1".
+        let step = build_agent_step(
+            1,
+            &turn_ev(
+                1,
+                "conv-3",
+                None,
+                None,
+                Some(vec![OutputMessage {
+                    role: "assistant".into(),
+                    parts: vec![
+                        wire_call(None, "Read", "a"),
+                        wire_call(Some("auto_1_0"), "Read", "b"),
+                    ],
+                    name: None,
+                    finish_reason: Some("tool_call".into()),
+                }]),
+                true,
+            ),
+            None,
+            None,
+            false,
+        );
+        let tool_calls = step.tool_calls.unwrap();
+        let ids: Vec<&str> = tool_calls.iter().map(|c| c.tool_call_id.as_str()).collect();
+        assert_eq!(ids, vec!["auto_1_1", "auto_1_0"]);
+
+        // 4. Typed replay containing [A, foreign X] with no typed results still lets
+        //    column fallback fill A when input_messages carries A's result.
+        let mut mix_first = turn_ev(
+            1,
+            "conv-4",
+            None,
+            None,
+            Some(vec![OutputMessage {
+                role: "assistant".into(),
+                parts: vec![wire_call(Some("tc-a"), "Read", "a")],
+                name: None,
+                finish_reason: Some("tool_call".into()),
+            }]),
+            true,
+        );
+        mix_first.user_query = Some("read a".into());
+        let mut mix_next = turn_ev(
+            2,
+            "conv-4",
+            None,
+            Some(vec![InputMessage {
+                role: "assistant".into(),
+                parts: vec![
+                    wire_call(Some("tc-a"), "Read", "a"),
+                    wire_call(Some("foreign-x"), "Bash", "x"),
+                ],
+                name: None,
+            }]),
+            None,
+            true,
+        );
+        mix_next.input_messages =
+            Some(serde_json::to_string(&[in_resp("tool", Some("tc-a"), "col-a")]).unwrap());
+        let mix_doc = convert_trace_to_atif("trace-mix-col", vec![mix_first, mix_next]).unwrap();
+        let mix_results = &mix_doc
+            .steps
+            .iter()
+            .find(|s| s.has_tool_calls())
+            .unwrap()
+            .observation
+            .as_ref()
+            .unwrap()
+            .results;
+        assert_eq!(mix_results.len(), 1);
+        assert_eq!(mix_results[0].source_call_id.as_deref(), Some("tc-a"));
+        assert_eq!(mix_results[0].content, Some(serde_json::json!("col-a")));
     }
 
     #[test]
