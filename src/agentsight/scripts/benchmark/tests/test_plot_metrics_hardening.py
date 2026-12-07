@@ -228,3 +228,34 @@ def test_rss_slope_none_renders_dash(
     rendered = output.read_text(encoding="utf-8")
     assert "斜率 —" in rendered
     assert "样本不足，无法计算滚动斜率" in rendered
+
+
+@pytest.mark.parametrize(
+    ("alive", "expected"),
+    [
+        (["1", "1", "1"], '<div class="value">存活</div>'),
+        (["1", "1", "0", "0"], '<div class="value">未存活</div>'),
+    ],
+)
+def test_process_kpi_without_summary_uses_every_alive_sample(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    alive: list[str],
+    expected: str,
+) -> None:
+    import plot_metrics
+
+    metrics = tmp_path / "metrics.csv"
+    rows = "".join(f"{index},100,{value}\n" for index, value in enumerate(alive))
+    metrics.write_text(
+        "monotonic_timestamp,rss_mb,process_alive\n" + rows, encoding="utf-8"
+    )
+    output = tmp_path / "metrics-report.html"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["plot_metrics.py", str(metrics), "--output", str(output)],
+    )
+    plot_metrics.render(plot_metrics.parse_args())
+
+    assert expected in output.read_text(encoding="utf-8")

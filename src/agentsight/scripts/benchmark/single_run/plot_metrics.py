@@ -1154,8 +1154,12 @@ def render(args: argparse.Namespace) -> Path:
     if isinstance(process_survived, bool):
         survived = process_survived and not safety_stop
     else:
+        # Match render_report: one dead sample means the process did not survive.
         alive = columns.get("process_alive")
-        survived = (first_value(alive) == 1.0 if alive else True) and not safety_stop
+        observed = [value for value in alive or [] if value is not None]
+        survived = (
+            (bool(observed) and min(observed) >= 1) if alive else True
+        ) and not safety_stop
 
     sent = report.get("sent")
     complete = report.get("complete")
