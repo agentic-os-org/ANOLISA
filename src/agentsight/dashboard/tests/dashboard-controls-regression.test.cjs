@@ -1265,3 +1265,193 @@ for (const [tab, api, row] of [
     assert.ok(rows(rendered).length, 'successful retry restores the row');
   });
 }
+
+test('agent status latency: failed 24h switch clears stale 7d metrics and recovers on retry', async (t) => {
+  const driver = createHooksDriver();
+  const { calls, stubs } = deferredFetchStubs([
+    'fetchAgentProcessHealth',
+    'fetchLatencyMetrics',
+  ]);
+  const { AgentStatusSection } = loadPageModule('src/pages/AgentHealthPage.tsx', {
+    '../utils/apiClient': {
+      ...stubs,
+      fetchEnforcementBindings: async () => ({ bindings: [] }),
+      fetchSecurityCases: async () => ({ data: { items: [] } }),
+    },
+    '../i18n': { useI18n: () => ({ t: (key) => key }), useLocaleTag: () => 'en-US', INTERRUPTION_TYPES: [] },
+    '../utils/datetime': { formatNs: String },
+    '../constants/policyIds': { CREDENTIAL_POLICY_ID: 'credential' },
+    '../components/CacheDiagnosisPanel': componentStub('CacheDiagnosisPanel'),
+  }, driver, '\nexports.AgentStatusSection = AgentStatusSection;');
+
+  const previousInterval = global.setInterval;
+  const previousClear = global.clearInterval;
+  global.setInterval = () => 1;
+  global.clearInterval = () => {};
+  t.after(() => {
+    global.setInterval = previousInterval;
+    global.clearInterval = previousClear;
+  });
+
+  const props = { addToast() {} };
+  const render = () => driver.render(AgentStatusSection, props);
+  const metric = (p50) => ({
+    agent_name: 'claude',
+    call_count: 5,
+    streaming_call_count: 4,
+    ttft_ms: { p50, p95: p50 * 2, p99: p50 * 3 },
+    tps_tokens_per_second: { p50: 40, p95: 50, p99: 60 },
+    tpot_ms_per_token: { p50: 10, p95: 15, p99: 20 },
+    e2e_latency_ms: { p50: 500, p95: 700, p99: 900 },
+  });
+
+  let rendered = render();
+  const cleanupRefresh = rendered.effects[0]();
+  let cleanupLatency = rendered.effects[1]();
+
+  calls.fetchAgentProcessHealth[0].resolve({
+    agents: [{ pid: 101, agent_name: 'claude', role: 'gateway', status: 'healthy', ports: [8080], latency_ms: 12, last_check_time: 0 }],
+    last_scan_time: 0,
+  });
+  const metric7d = metric(111);
+  calls.fetchLatencyMetrics[0].resolve([metric7d]);
+  await settle();
+  await settle();
+
+  rendered = render();
+  const card7d = collectElements(rendered.element, (n) => n.props?.agent?.pid === 101)[0];
+  assert.ok(card7d, 'sanity: agent card must render');
+  assert.deepEqual(card7d.props.latency, metric7d, 'sanity: 7d latency metrics populate the card');
+
+  const btn24h = collectElements(
+    rendered.element,
+    (n) => n.type === 'button' && Array.isArray(n.children) && n.children.includes('latency.range24h'),
+  )[0];
+  assert.ok(btn24h, '24h latency preset button must exist');
+  btn24h.props.onClick();
+
+  rendered = render();
+  cleanupLatency();
+  cleanupLatency = rendered.effects[1]();
+  assert.equal(calls.fetchLatencyMetrics.length, 2, 'switching to 24h must re-fetch latency metrics');
+  const [startNs, endNs, , signal24h] = calls.fetchLatencyMetrics[1].args;
+  assert.equal(endNs - startNs, 24 * 3600 * 1_000_000_000, '24h switch must query a 24h window');
+  assert.ok(signal24h instanceof AbortSignal && !signal24h.aborted);
+
+  calls.fetchLatencyMetrics[1].reject(new Error('24h latency backend down'));
+  await settle();
+
+  rendered = render();
+  const cardFailed = collectElements(rendered.element, (n) => n.props?.agent?.pid === 101)[0];
+  assert.equal(
+    cardFailed.props.latency,
+    undefined,
+    'failed 24h latency fetch must clear stale 7d metrics instead of leaving them under 24h',
+  );
+  const failedText = collectText(rendered.element);
+  assert.ok(failedText.includes('latency.error'), 'failed 24h fetch must display the latency error badge');
+  assert.ok(!failedText.includes('latency.loading'), 'failed 24h fetch must stop showing latency loading');
+
+  const btn30d = collectElements(
+    rendered.element,
+    (n) => n.type === 'button' && Array.isArray(n.children) && n.children.includes('latency.range30d'),
+  )[0];
+  btn30d.props.onClick();
+  rendered = render();
+  cleanupLatency();
+  cleanupLatency = rendered.effects[1]();
+  const metric30d = metric(333);
+  calls.fetchLatencyMetrics[2].resolve([metric30d]);
+  await settle();
+
+  rendered = render();
+  const cardRecovered = collectElements(rendered.element, (n) => n.props?.agent?.pid === 101)[0];
+  assert.deepEqual(cardRecovered.props.latency, metric30d, 'subsequent successful range load restores metrics');
+  assert.ok(!collectText(rendered.element).includes('latency.error'));
+
+  cleanupLatency();
+  cleanupRefresh();
+});
+
+for (const outcome of ['resolve', 'reject']) {
+  test(`agent status latency: unmount aborts in-flight fetch and drops late ${outcome}`, async (t) => {
+    const driver = createHooksDriver();
+    const { calls, stubs } = deferredFetchStubs([
+      'fetchAgentProcessHealth',
+      'fetchLatencyMetrics',
+    ]);
+    const { AgentStatusSection } = loadPageModule('src/pages/AgentHealthPage.tsx', {
+      '../utils/apiClient': {
+        ...stubs,
+        fetchEnforcementBindings: async () => ({ bindings: [] }),
+        fetchSecurityCases: async () => ({ data: { items: [] } }),
+      },
+      '../i18n': { useI18n: () => ({ t: (key) => key }), useLocaleTag: () => 'en-US', INTERRUPTION_TYPES: [] },
+      '../utils/datetime': { formatNs: String },
+      '../constants/policyIds': { CREDENTIAL_POLICY_ID: 'credential' },
+      '../components/CacheDiagnosisPanel': componentStub('CacheDiagnosisPanel'),
+    }, driver, '\nexports.AgentStatusSection = AgentStatusSection;');
+
+    const previousInterval = global.setInterval;
+    const previousClear = global.clearInterval;
+    global.setInterval = () => 1;
+    global.clearInterval = () => {};
+    t.after(() => {
+      global.setInterval = previousInterval;
+      global.clearInterval = previousClear;
+    });
+
+    const props = { addToast() {} };
+    const render = () => driver.render(AgentStatusSection, props);
+    let rendered = render();
+    const cleanupRefresh = rendered.effects[0]();
+    let cleanupLatency = rendered.effects[1]();
+
+    calls.fetchAgentProcessHealth[0].resolve({
+      agents: [{ pid: 101, agent_name: 'claude', role: 'gateway', status: 'healthy', ports: [8080], latency_ms: 12, last_check_time: 0 }],
+      last_scan_time: 0,
+    });
+    calls.fetchLatencyMetrics[0].resolve([]);
+    await settle();
+    await settle();
+
+    rendered = render();
+    const btn24h = collectElements(
+      rendered.element,
+      (n) => n.type === 'button' && Array.isArray(n.children) && n.children.includes('latency.range24h'),
+    )[0];
+    btn24h.props.onClick();
+    rendered = render();
+    cleanupLatency();
+    cleanupLatency = rendered.effects[1]();
+
+    const signal = calls.fetchLatencyMetrics[1].args[3];
+    assert.ok(signal instanceof AbortSignal && !signal.aborted);
+
+    cleanupLatency();
+    cleanupRefresh();
+    assert.equal(signal.aborted, true, 'unmount must abort the in-flight latency request');
+
+    const beforeLate = JSON.stringify(render().element);
+    if (outcome === 'resolve') {
+      calls.fetchLatencyMetrics[1].resolve([{
+        agent_name: 'claude',
+        call_count: 1,
+        streaming_call_count: 1,
+        ttft_ms: { p50: 99, p95: 99, p99: 99 },
+        tps_tokens_per_second: null,
+        tpot_ms_per_token: null,
+        e2e_latency_ms: null,
+      }]);
+    } else {
+      calls.fetchLatencyMetrics[1].reject(new Error('late latency error'));
+    }
+    await settle();
+
+    assert.equal(
+      JSON.stringify(render().element),
+      beforeLate,
+      `late latency ${outcome} after unmount must not mutate component state`,
+    );
+  });
+}

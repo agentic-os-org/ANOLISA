@@ -3531,3 +3531,353 @@ for (const { unresolvedOnly, readOutcome = 'success', actionOutcome = 'success',
     assert.deepEqual(rows().map((el) => el.props.event.interruption_id), ['new-arrival']);
   });
 }
+
+function mountAgentHealthSection(sectionName, deferredApiNames) {
+  const t = (key, args) => (args ? `${key}:${JSON.stringify(args)}` : key);
+  const { calls, stubs } = deferredFetchStubs(deferredApiNames);
+  const driver = createHooksDriver();
+  const apiStubs = {
+    fetchAgentHealth: async () => ({ agents: [], warnings: [] }),
+    fetchAgentProcessHealth: async () => ({ agents: [], last_scan_time: 0 }),
+    deleteAgentHealth: async () => {},
+    restartAgentHealth: async () => ({ ok: true, new_pid: 0, cmd: [] }),
+    fetchInterruptions: async () => [],
+    resolveInterruption: async () => {},
+    createCredentialBinding: async () => ({}),
+    fetchAgentProtectionPreview: async () => ({ workspace_path: '', source_paths: [] }),
+    fetchEnforcementBindings: async () => ({ bindings: [] }),
+    detachEnforcementBinding: async () => {},
+    fetchSecurityCases: async () => ({ data: { items: [], total: 0 } }),
+    fetchLatencyMetrics: async () => [],
+    ...stubs,
+  };
+  const module = loadPageModule('src/pages/AgentHealthPage.tsx', {
+    '../utils/apiClient': apiStubs,
+    '../i18n': {
+      useI18n: () => ({ t }),
+      useLocaleTag: () => 'en-US',
+      INTERRUPTION_TYPES: ['loop', 'timeout'],
+      interruptionTypeKey: () => null,
+    },
+    '../utils/datetime': { formatNs: String },
+    '../constants/policyIds': { CREDENTIAL_POLICY_ID: 'policy' },
+    '../components/CacheDiagnosisPanel': { CacheDiagnosisPanel: () => null },
+  }, driver);
+
+  const page = driver.render(module.AgentHealthPage).element;
+  const section = findElement(page, (el) => el.type?.name === sectionName);
+  assert.ok(section, `AgentHealthPage must render ${sectionName}`);
+  driver.slots.length = 0;
+  driver._memos.length = 0;
+  driver._callbackCache.length = 0;
+
+  const intervals = [];
+  const mounted = [];
+  const realSetInterval = global.setInterval;
+  const realClearInterval = global.clearInterval;
+  const sameDeps = (a, b) => a.length === b.length && a.every((v, i) => Object.is(v, b[i]));
+
+  const runEffects = (effects) => {
+    effects.forEach((effect, index) => {
+      const prev = mounted[index];
+      const deps = effect.__deps;
+      if (prev && sameDeps(prev.deps, deps)) return;
+      prev?.cleanup?.();
+      global.setInterval = (cb) => {
+        intervals.push(cb);
+        return intervals.length;
+      };
+      global.clearInterval = () => {};
+      try {
+        mounted[index] = { deps, cleanup: effect() };
+      } finally {
+        global.setInterval = realSetInterval;
+        global.clearInterval = realClearInterval;
+      }
+    });
+  };
+
+  const render = () => {
+    const result = driver.render(section.type, section.props);
+    runEffects(result.effects);
+    return result.element;
+  };
+
+  const peek = () => driver.render(section.type, section.props).element;
+
+  const unmount = () => {
+    global.clearInterval = () => {};
+    try {
+      for (let i = 0; i < mounted.length; i += 1) {
+        mounted[i]?.cleanup?.();
+        mounted[i] = undefined;
+      }
+    } finally {
+      global.clearInterval = realClearInterval;
+    }
+  };
+
+  return { calls, driver, intervals, render, peek, unmount };
+}
+
+test('health interruptions: filter-change error clears stale rows while background poll error preserves them', async () => {
+  const ctx = mountAgentHealthSection('InterruptionSection', ['fetchInterruptions']);
+  const event = (id) => ({
+    interruption_id: id,
+    resolved: false,
+    severity: 'high',
+    interruption_type: 'loop',
+    occurred_at_ns: 1,
+    call_id: null,
+    detail: null,
+  });
+  const rowIds = (tree) => collectElements(tree)
+    .filter((el) => el.type?.name === 'InterruptionEventRow')
+    .map((el) => el.props.event.interruption_id);
+
+  ctx.render();
+  assert.equal(ctx.calls.fetchInterruptions.length, 1);
+  ctx.calls.fetchInterruptions[0].resolve([event('initial-24h')]);
+  await settle();
+  let tree = ctx.render();
+  assert.deepEqual(rowIds(tree), ['initial-24h']);
+  assert.ok(elementText(tree).includes('ah.unresolvedCount:{"n":1}'));
+
+  // Transient 30 s background poll failure must keep the valid current-filter rows.
+  ctx.intervals.at(-1)();
+  assert.equal(ctx.calls.fetchInterruptions.length, 2);
+  ctx.calls.fetchInterruptions[1].reject(new Error('transient poll blip'));
+  await settle();
+  tree = ctx.render();
+  assert.deepEqual(rowIds(tree), ['initial-24h'], 'background poll error must preserve existing rows');
+  assert.ok(!elementText(tree).includes('transient poll blip'));
+
+  // Filter change failure must drop previous-filter rows and display the error.
+  const hoursSelect = findElement(tree, (el) => el.type === 'select' && el.props.value === 24);
+  assert.ok(hoursSelect);
+  hoursSelect.props.onChange({ target: { value: '1' } });
+  ctx.render();
+  tree = ctx.render();
+  assert.equal(ctx.calls.fetchInterruptions.length, 3);
+  assert.ok(elementText(tree).includes('common.loading'));
+  ctx.calls.fetchInterruptions[2].reject(new Error('1h query failed'));
+  await settle();
+  tree = ctx.render();
+  assert.deepEqual(rowIds(tree), [], 'failed filter change must clear stale rows from the previous filter');
+  assert.ok(elementText(tree).includes('1h query failed'), 'failed filter change must surface the error');
+  assert.ok(elementText(tree).includes('ah.unresolvedCount:{"n":0}'), 'header count must clear alongside stale rows');
+
+  // Switching to another filter clears the old error and recovers cleanly on success.
+  const severitySelect = findElement(
+    tree,
+    (el) => el.type === 'select' && elementText(el).includes('common.allSeverities'),
+  );
+  assert.ok(severitySelect);
+  severitySelect.props.onChange({ target: { value: 'critical' } });
+  ctx.render();
+  tree = ctx.render();
+  assert.equal(ctx.calls.fetchInterruptions.length, 4);
+  assert.ok(!elementText(tree).includes('1h query failed'), 'filter change must clear the prior error');
+  ctx.calls.fetchInterruptions[3].resolve([event('critical-1h')]);
+  await settle();
+  tree = ctx.render();
+  assert.deepEqual(rowIds(tree), ['critical-1h']);
+  assert.ok(!elementText(tree).includes('1h query failed'));
+  ctx.unmount();
+});
+
+for (const outcome of ['resolve', 'reject']) {
+  test(`health interruptions: filter change and unmount abort in-flight loads and drop late ${outcome}`, async () => {
+    const ctx = mountAgentHealthSection('InterruptionSection', ['fetchInterruptions']);
+    const tree = ctx.render();
+    const firstSignal = ctx.calls.fetchInterruptions[0].args[0].signal;
+    assert.ok(firstSignal instanceof AbortSignal && !firstSignal.aborted);
+
+    const hoursSelect = findElement(tree, (el) => el.type === 'select' && el.props.value === 24);
+    assert.ok(hoursSelect);
+    hoursSelect.props.onChange({ target: { value: '1' } });
+    ctx.render();
+    assert.equal(firstSignal.aborted, true, 'changing filters must abort the superseded fetch');
+    assert.equal(ctx.calls.fetchInterruptions.length, 2);
+
+    const secondSignal = ctx.calls.fetchInterruptions[1].args[0].signal;
+    assert.ok(secondSignal instanceof AbortSignal && !secondSignal.aborted);
+
+    ctx.unmount();
+    assert.equal(secondSignal.aborted, true, 'unmount must abort the in-flight interruption fetch');
+    const snapshot = JSON.stringify(ctx.peek());
+
+    if (outcome === 'resolve') {
+      ctx.calls.fetchInterruptions[1].resolve([{
+        interruption_id: 'late-after-unmount',
+        resolved: false,
+        severity: 'high',
+        interruption_type: 'loop',
+        occurred_at_ns: 1,
+        call_id: null,
+        detail: null,
+      }]);
+    } else {
+      ctx.calls.fetchInterruptions[1].reject(new Error('late interruption failure'));
+    }
+    await settle();
+    assert.equal(
+      JSON.stringify(ctx.peek()),
+      snapshot,
+      `late interruption ${outcome} after unmount must not mutate state`,
+    );
+  });
+}
+
+for (const outcome of ['resolve', 'reject']) {
+  test(`agent status: unmount aborts process health fetch and suppresses post-unmount follow-up fetches (${outcome})`, async () => {
+    const ctx = mountAgentHealthSection('AgentStatusSection', [
+      'fetchAgentProcessHealth',
+      'fetchEnforcementBindings',
+      'fetchSecurityCases',
+      'fetchLatencyMetrics',
+    ]);
+    ctx.render();
+    assert.equal(ctx.calls.fetchAgentProcessHealth.length, 1);
+    assert.equal(ctx.calls.fetchEnforcementBindings.length, 0);
+    assert.equal(ctx.calls.fetchSecurityCases.length, 0);
+
+    const healthOpts = ctx.calls.fetchAgentProcessHealth[0].args[0];
+    assert.equal(healthOpts.includeClients, true);
+    assert.ok(healthOpts.signal instanceof AbortSignal && !healthOpts.signal.aborted);
+    const latencySignal = ctx.calls.fetchLatencyMetrics[0].args[3];
+    assert.ok(latencySignal instanceof AbortSignal && !latencySignal.aborted);
+
+    ctx.unmount();
+    assert.equal(healthOpts.signal.aborted, true, 'unmount must abort in-flight fetchAgentProcessHealth');
+    assert.equal(latencySignal.aborted, true, 'unmount must abort in-flight fetchLatencyMetrics');
+    const snapshot = JSON.stringify(ctx.peek());
+
+    if (outcome === 'resolve') {
+      ctx.calls.fetchAgentProcessHealth[0].resolve({
+        agents: [{ pid: 99, agent_name: 'ghost', role: 'gateway', status: 'healthy', ports: [8080], latency_ms: 5, last_check_time: 0 }],
+        last_scan_time: 0,
+      });
+    } else {
+      ctx.calls.fetchAgentProcessHealth[0].reject(new Error('post-unmount health error'));
+    }
+    await settle();
+    await settle();
+
+    assert.equal(ctx.calls.fetchEnforcementBindings.length, 0, 'unmounted refresh must never call fetchEnforcementBindings');
+    assert.equal(ctx.calls.fetchSecurityCases.length, 0, 'unmounted refresh must never call fetchSecurityCases');
+    assert.equal(JSON.stringify(ctx.peek()), snapshot, 'unmounted refresh must not mutate state');
+  });
+}
+
+test('agent status: StrictMode remount works cleanly and unmount drops pending follow-up responses', async () => {
+  const ctx = mountAgentHealthSection('AgentStatusSection', [
+    'fetchAgentProcessHealth',
+    'fetchEnforcementBindings',
+    'fetchSecurityCases',
+    'fetchLatencyMetrics',
+  ]);
+  ctx.render();
+  const firstSignal = ctx.calls.fetchAgentProcessHealth[0].args[0].signal;
+
+  // StrictMode cleanup followed by remount before the first poll settles.
+  ctx.unmount();
+  assert.equal(firstSignal.aborted, true);
+  ctx.render();
+  assert.equal(ctx.calls.fetchAgentProcessHealth.length, 2);
+  const secondSignal = ctx.calls.fetchAgentProcessHealth[1].args[0].signal;
+  assert.ok(secondSignal instanceof AbortSignal && !secondSignal.aborted);
+
+  ctx.calls.fetchAgentProcessHealth[0].reject(new Error('StrictMode cleanup abort'));
+  ctx.calls.fetchAgentProcessHealth[1].resolve({
+    agents: [{ pid: 42, agent_name: 'claude', role: 'gateway', status: 'healthy', ports: [8080], latency_ms: 5, last_check_time: 0 }],
+    last_scan_time: 0,
+  });
+  ctx.calls.fetchLatencyMetrics[1].resolve([]);
+  await settle();
+  await settle();
+
+  assert.equal(ctx.calls.fetchEnforcementBindings.length, 1);
+  assert.equal(ctx.calls.fetchSecurityCases.length, 1);
+
+  // Unmount while the follow-up fetches are still pending; their late results must be dropped.
+  ctx.unmount();
+  const snapshot = JSON.stringify(ctx.peek());
+  ctx.calls.fetchEnforcementBindings[0].resolve({
+    bindings: [{ state: 'enforced', request: { policy_id: 'policy', root_pid: 42, binding_id: 'late-binding' } }],
+  });
+  ctx.calls.fetchSecurityCases[0].resolve({
+    data: { items: [{ agent_id: 'claude', status: 'open' }] },
+  });
+  await settle();
+  assert.equal(
+    JSON.stringify(ctx.peek()),
+    snapshot,
+    'late follow-up binding/case responses after unmount must not mutate state',
+  );
+});
+
+test('agent health page: unmount clears pending toast timers without leaking settled ones', (t) => {
+  const realSetTimeout = global.setTimeout;
+  const realClearTimeout = global.clearTimeout;
+  const scheduled = new Map();
+  const cleared = [];
+  let nextTimerId = 0;
+
+  global.setTimeout = (fn, ms) => {
+    const id = ++nextTimerId;
+    scheduled.set(id, { fn, ms });
+    return id;
+  };
+  global.clearTimeout = (id) => {
+    cleared.push(id);
+    scheduled.delete(id);
+  };
+  t.after(() => {
+    global.setTimeout = realSetTimeout;
+    global.clearTimeout = realClearTimeout;
+  });
+
+  const driver = createHooksDriver();
+  const { AgentHealthPage } = loadPageModule('src/pages/AgentHealthPage.tsx', {
+    '../utils/apiClient': {},
+    '../i18n': {
+      useI18n: () => ({ t: (key) => key }),
+      useLocaleTag: () => 'en-US',
+      INTERRUPTION_TYPES: [],
+      interruptionTypeKey: () => null,
+    },
+    '../utils/datetime': { formatNs: String },
+    '../constants/policyIds': { CREDENTIAL_POLICY_ID: 'policy' },
+    '../components/CacheDiagnosisPanel': { CacheDiagnosisPanel: () => null },
+  }, driver);
+
+  let rendered = driver.render(AgentHealthPage);
+  const cleanup1 = rendered.effects[0]();
+  const statusEl = findElement(rendered.element, (el) => el.type?.name === 'AgentStatusSection');
+  assert.ok(statusEl && typeof statusEl.props.addToast === 'function');
+
+  statusEl.props.addToast('toast-1');
+  statusEl.props.addToast('toast-2');
+  assert.equal(scheduled.size, 2);
+
+  const first = scheduled.get(1);
+  assert.equal(first.ms, 5000);
+  scheduled.delete(1);
+  first.fn();
+  rendered = driver.render(AgentHealthPage);
+  const textAfterFirst = elementText(rendered.element);
+  assert.ok(!textAfterFirst.includes('toast-1'));
+  assert.ok(textAfterFirst.includes('toast-2'));
+
+  cleanup1();
+  assert.deepEqual(cleared, [2]);
+  assert.equal(scheduled.size, 0);
+
+  const cleanup2 = driver.render(AgentHealthPage).effects[0]();
+  statusEl.props.addToast('toast-3');
+  assert.equal(scheduled.size, 1);
+  cleanup2();
+  assert.deepEqual(cleared, [2, 3]);
+  assert.equal(scheduled.size, 0);
+});
