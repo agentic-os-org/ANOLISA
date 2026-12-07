@@ -666,6 +666,29 @@ fn has_closed_round_history(prefix: &[InputMessage]) -> bool {
     })
 }
 
+fn reject_conflicting_closed_round_ids(
+    prefix: &[InputMessage],
+    issued: &[WireCall<'_>],
+    rejected: &mut [bool],
+) {
+    let mut latest_for_issued: Vec<Option<WireCall<'_>>> = vec![None; issued.len()];
+    for part in prefix.iter().flat_map(|m| &m.parts) {
+        if let Some(pcall) = WireCall::from_part(part)
+            && let Some(pid) = pcall.id
+            && let Some(idx) = WireCall::resolve_unique(pid, issued)
+        {
+            latest_for_issued[idx] = Some(pcall);
+        }
+    }
+    for (idx, latest) in latest_for_issued.into_iter().enumerate() {
+        if let Some(pcall) = latest
+            && !pcall.compatible(&issued[idx], true)
+        {
+            rejected[idx] = true;
+        }
+    }
+}
+
 /// Match inline provider results, then client results in the next request.
 fn build_observation(
     issued: &[WireCall<'_>],
@@ -696,26 +719,28 @@ fn build_observation(
             let full = call.request.messages.as_slice();
             let (parts, tail) = latest_round_messages(full);
             typed_replay = parts.into_iter().filter_map(WireCall::from_part).collect();
-            let closed_round = typed_replay.is_empty()
-                && has_closed_round_history(&full[..full.len() - tail.len()]);
+            let prefix = &full[..full.len() - tail.len()];
+            let closed_round = typed_replay.is_empty() && has_closed_round_history(prefix);
+            if closed_round && cross_conversation {
+                reject_conflicting_closed_round_ids(prefix, issued, &mut rejected);
+            }
+            saw_typed_anon_response = collect_tool_response_parts(
+                tail.iter().map(|m| m.parts.as_slice()),
+                issued,
+                tool_calls,
+                &typed_replay,
+                cross_conversation,
+                !closed_round,
+                &mut results,
+                &mut matched,
+                &mut rejected,
+            );
             if closed_round {
                 for (i, &already) in matched.iter().enumerate() {
                     if !already {
                         rejected[i] = true;
                     }
                 }
-            } else {
-                saw_typed_anon_response = collect_tool_response_parts(
-                    tail.iter().map(|m| m.parts.as_slice()),
-                    issued,
-                    tool_calls,
-                    &typed_replay,
-                    cross_conversation,
-                    true,
-                    &mut results,
-                    &mut matched,
-                    &mut rejected,
-                );
             }
         }
 
@@ -729,31 +754,32 @@ fn build_observation(
                 .and_then(crate::genai::semantic::input_messages_from_column)
         {
             let (parts, tail) = latest_round_messages(&messages);
-            let col_closed_round = parts.is_empty()
-                && has_closed_round_history(&messages[..messages.len() - tail.len()]);
-            if !col_closed_round {
-                let owned_replay;
-                let col_replay = if parts.is_empty() && tail.len() == messages.len() {
-                    &typed_replay
-                } else {
-                    owned_replay = parts
-                        .into_iter()
-                        .filter_map(WireCall::from_part)
-                        .collect::<Vec<_>>();
-                    &owned_replay
-                };
-                collect_tool_response_parts(
-                    tail.iter().map(|m| m.parts.as_slice()),
-                    issued,
-                    tool_calls,
-                    col_replay,
-                    cross_conversation,
-                    !saw_typed_anon_response,
-                    &mut results,
-                    &mut matched,
-                    &mut rejected,
-                );
+            let col_prefix = &messages[..messages.len() - tail.len()];
+            let col_closed_round = parts.is_empty() && has_closed_round_history(col_prefix);
+            if col_closed_round && cross_conversation {
+                reject_conflicting_closed_round_ids(col_prefix, issued, &mut rejected);
             }
+            let owned_replay;
+            let col_replay = if parts.is_empty() && tail.len() == messages.len() {
+                &typed_replay
+            } else {
+                owned_replay = parts
+                    .into_iter()
+                    .filter_map(WireCall::from_part)
+                    .collect::<Vec<_>>();
+                &owned_replay
+            };
+            collect_tool_response_parts(
+                tail.iter().map(|m| m.parts.as_slice()),
+                issued,
+                tool_calls,
+                col_replay,
+                cross_conversation,
+                !col_closed_round && !saw_typed_anon_response,
+                &mut results,
+                &mut matched,
+                &mut rejected,
+            );
         }
     }
     if results.is_empty() {
@@ -1064,6 +1090,9 @@ fn map_replay_to_issued(
 /// the slot of a call whose id-bearing response has not been seen yet — parallel
 /// tools complete out of call order, so the replayed round cannot be assumed to
 /// follow it — swapping the two results while both still claim the stolen id.
+// Reason: keeps the per-pass message/replay slices, boolean mode gates, and
+// shared per-call accumulators explicit across the inline, typed, and column
+// passes without introducing a single-caller wrapper struct.
 #[allow(clippy::too_many_arguments)]
 fn collect_tool_response_parts<'a>(
     messages: impl IntoIterator<Item = &'a [MessagePart]>,
@@ -3950,5 +3979,140 @@ pub(crate) mod tests {
                 .and_then(|v| v.as_str()),
             Some("prefill-ok")
         );
+    }
+
+    #[test]
+    fn closed_round_preserves_matching_wire_id_without_anonymous_or_conflicting_reuse() {
+        for typed in [true, false] {
+            for session_export in [false, true] {
+                let issued_tc1 = turn_ev(
+                    1,
+                    "conv-a",
+                    None,
+                    None,
+                    Some(vec![OutputMessage {
+                        role: "assistant".into(),
+                        parts: vec![wire_call(Some("tc-1"), "Read", "a")],
+                        name: None,
+                        finish_reason: Some("tool_call".into()),
+                    }]),
+                    typed,
+                );
+                let next_with_id = turn_ev(
+                    2,
+                    if session_export { "conv-b" } else { "conv-a" },
+                    None,
+                    Some(vec![
+                        in_msg("assistant", wire_call(Some("tc-1"), "Read", "a")),
+                        in_text("assistant", "interstitial"),
+                        in_resp("tool", Some("tc-1"), "ok"),
+                    ]),
+                    None,
+                    typed,
+                );
+                let id_doc = if session_export {
+                    convert_session_to_atif("sess-closed-id", vec![issued_tc1, next_with_id])
+                        .unwrap()
+                } else {
+                    convert_trace_to_atif("trace-closed-id", vec![issued_tc1, next_with_id])
+                        .unwrap()
+                };
+                let obs = id_doc
+                    .steps
+                    .iter()
+                    .find(|s| s.has_tool_calls())
+                    .unwrap()
+                    .observation
+                    .as_ref()
+                    .expect("explicit matching wire ID in closed-round tail must survive");
+                assert_eq!(obs.results.len(), 1);
+                assert_eq!(obs.results[0].source_call_id.as_deref(), Some("tc-1"));
+                assert_eq!(obs.results[0].content, Some(serde_json::json!("ok")));
+
+                let issued_anon_target = turn_ev(
+                    1,
+                    "conv-a",
+                    None,
+                    None,
+                    Some(vec![OutputMessage {
+                        role: "assistant".into(),
+                        parts: vec![wire_call(Some("tc-1"), "Read", "a")],
+                        name: None,
+                        finish_reason: Some("tool_call".into()),
+                    }]),
+                    typed,
+                );
+                let next_anon = turn_ev(
+                    2,
+                    if session_export { "conv-b" } else { "conv-a" },
+                    None,
+                    Some(vec![
+                        in_msg("assistant", wire_call(Some("tc-1"), "Read", "a")),
+                        in_text("assistant", "interstitial"),
+                        in_resp("tool", None, "anon"),
+                    ]),
+                    None,
+                    typed,
+                );
+                let anon_doc = if session_export {
+                    convert_session_to_atif("sess-closed-anon", vec![issued_anon_target, next_anon])
+                        .unwrap()
+                } else {
+                    convert_trace_to_atif("trace-closed-anon", vec![issued_anon_target, next_anon])
+                        .unwrap()
+                };
+                assert!(
+                    anon_doc
+                        .steps
+                        .iter()
+                        .find(|s| s.has_tool_calls())
+                        .unwrap()
+                        .observation
+                        .is_none(),
+                    "anonymous response after a closed-round boundary must remain unclaimed"
+                );
+            }
+
+            // Cross-conversation closed round with reused wire ID and mismatched
+            // tool/args must still reject an identically-ID'd response in tail.
+            let issued_bash = turn_ev(
+                1,
+                "conv-bash",
+                None,
+                None,
+                Some(vec![OutputMessage {
+                    role: "assistant".into(),
+                    parts: vec![wire_call(Some("call_0"), "Bash", "rm")],
+                    name: None,
+                    finish_reason: Some("tool_call".into()),
+                }]),
+                typed,
+            );
+            let foreign_closed = turn_ev(
+                2,
+                "conv-read",
+                None,
+                Some(vec![
+                    in_msg("assistant", wire_call(Some("call_0"), "Read", "a")),
+                    in_text("assistant", "interstitial"),
+                    in_resp("tool", Some("call_0"), "foreign"),
+                ]),
+                None,
+                typed,
+            );
+            let conflict_doc =
+                convert_session_to_atif("sess-closed-conflict", vec![issued_bash, foreign_closed])
+                    .unwrap();
+            assert!(
+                conflict_doc
+                    .steps
+                    .iter()
+                    .find(|s| s.has_tool_calls())
+                    .unwrap()
+                    .observation
+                    .is_none(),
+                "cross-conversation closed round with mismatched call_0 must reject tail result"
+            );
+        }
     }
 }
