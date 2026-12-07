@@ -621,7 +621,8 @@ fn secret<'a>(
         .ok_or(ScanError::Matching)?
         .as_str();
     let value = captures
-        .name("double_value")
+        .name("escaped_double_value")
+        .or_else(|| captures.name("double_value"))
         .or_else(|| captures.name("single_value"))
         .or_else(|| captures.name("bare_value"));
     let Some(value) = value else {

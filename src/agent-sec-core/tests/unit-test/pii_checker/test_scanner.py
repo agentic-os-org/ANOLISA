@@ -129,6 +129,39 @@ def test_chinese_secret_field_is_detected_with_high_confidence():
     assert result["findings"][0]["metadata"]["engine"] == "regex_v1"
 
 
+def test_json_secret_fields_and_escaped_quotes_are_detected():
+    payloads = [
+        (
+            '{"password":"MySuperSecret123!","client_secret":"prod_9f86d081884c7d65"}',
+            "generic_secret_field",
+            "MySuperSecret123!",
+        ),
+        (
+            '{"content":"password=\\"MySuperSecret123!\\""}',
+            "generic_secret_field",
+            "MySuperSecret123!",
+        ),
+        (
+            '{\\"api_key\\":\\"live_9f86d081884c7d65\\"}',
+            "api_key",
+            "live_9f86d081884c7d65",
+        ),
+        (
+            "{'password': 'MySuperSecret123!'}",
+            "generic_secret_field",
+            "MySuperSecret123!",
+        ),
+    ]
+    for text, expected_type, secret in payloads:
+        result = _scan(text, redact_output=True)
+        assert result["verdict"] == "deny", f"expected deny for {text!r}: {result}"
+        assert expected_type in _types(result)
+        assert secret not in result["redacted_text"]
+
+    benign = _scan('{"password":"","token":null,"secret":false,"api_key":"short"}')
+    assert benign["verdict"] == "pass"
+
+
 def test_custom_detector_can_be_injected():
     class LocalModelDetector:
         name = "local_model"
