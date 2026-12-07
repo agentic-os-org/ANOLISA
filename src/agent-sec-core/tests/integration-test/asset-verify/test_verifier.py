@@ -120,6 +120,73 @@ class TestVerifyManifestHashes(unittest.TestCase):
         manifest = {"files": [{"path": "main.py", "hash": self.file_hash}]}
         verify_manifest_hashes(self.tmpdir, manifest, "test_skill")
 
+    def test_unexpected_file_symlink_rejected(self):
+        with tempfile.NamedTemporaryFile(mode="w", delete=False) as external:
+            external.write("evil")
+            external_path = external.name
+        self.addCleanup(
+            lambda: os.path.exists(external_path) and os.unlink(external_path)
+        )
+
+        os.symlink(external_path, os.path.join(self.tmpdir, "helper.py"))
+        manifest = {"files": [{"path": "main.py", "hash": self.file_hash}]}
+        with self.assertRaises(ErrUnexpectedFile) as ctx:
+            verify_manifest_hashes(self.tmpdir, manifest, "test_skill")
+        self.assertIn("helper.py", str(ctx.exception))
+
+    def test_unexpected_dangling_symlink_rejected(self):
+        os.symlink("/nonexistent/target.py", os.path.join(self.tmpdir, "dangling.py"))
+        manifest = {"files": [{"path": "main.py", "hash": self.file_hash}]}
+        with self.assertRaises(ErrUnexpectedFile) as ctx:
+            verify_manifest_hashes(self.tmpdir, manifest, "test_skill")
+        self.assertIn("dangling.py", str(ctx.exception))
+
+    def test_unexpected_directory_symlink_rejected(self):
+        ext_dir = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(ext_dir, ignore_errors=True))
+        with open(os.path.join(ext_dir, "payload.py"), "w") as f:
+            f.write("evil")
+
+        os.symlink(ext_dir, os.path.join(self.tmpdir, "references"))
+        manifest = {"files": [{"path": "main.py", "hash": self.file_hash}]}
+        with self.assertRaises(ErrUnexpectedFile) as ctx:
+            verify_manifest_hashes(self.tmpdir, manifest, "test_skill")
+        self.assertIn("references", str(ctx.exception))
+
+    def test_manifest_file_replaced_by_symlink_rejected(self):
+        with tempfile.NamedTemporaryFile(mode="w", delete=False) as external:
+            external.write("print('hello')")
+            external_path = external.name
+        self.addCleanup(
+            lambda: os.path.exists(external_path) and os.unlink(external_path)
+        )
+
+        os.unlink(self.test_file)
+        os.symlink(external_path, self.test_file)
+        manifest = {"files": [{"path": "main.py", "hash": self.file_hash}]}
+        with self.assertRaises(ErrHashMismatch) as ctx:
+            verify_manifest_hashes(self.tmpdir, manifest, "test_skill")
+        self.assertIn("SYMLINK", str(ctx.exception))
+
+    def test_manifest_parent_dir_replaced_by_symlink_rejected(self):
+        ext_dir = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(ext_dir, ignore_errors=True))
+        sub_target = os.path.join(ext_dir, "tool.py")
+        with open(sub_target, "w") as f:
+            f.write("print('tool')")
+        tool_hash = compute_file_hash(sub_target)
+
+        os.symlink(ext_dir, os.path.join(self.tmpdir, "sub"))
+        manifest = {
+            "files": [
+                {"path": "main.py", "hash": self.file_hash},
+                {"path": "sub/tool.py", "hash": tool_hash},
+            ]
+        }
+        with self.assertRaises(ErrHashMismatch) as ctx:
+            verify_manifest_hashes(self.tmpdir, manifest, "test_skill")
+        self.assertIn("SYMLINK", str(ctx.exception))
+
 
 class TestVerifySkill(unittest.TestCase):
     def setUp(self):

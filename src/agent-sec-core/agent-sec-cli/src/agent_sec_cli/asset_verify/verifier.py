@@ -177,18 +177,44 @@ def _is_hidden_manifest_path(rel_path: str) -> bool:
     return any(part.startswith(".") for part in Path(rel_path).parts)
 
 
+def _has_symlink_component(root: Path, rel_path: str) -> bool:
+    """Return True if rel_path or any intermediate directory under root is a symlink."""
+    current = root
+    for part in Path(rel_path).parts:
+        current = current / part
+        if current.is_symlink():
+            return True
+    return False
+
+
 def collect_signed_file_paths(skill_dir: str) -> set[str]:
     """Collect files that should be covered by a skill manifest.
 
     This mirrors ``sign-skill.sh``: regular files are included recursively, while
     hidden files and files in hidden directories such as ``.skill-meta`` are
-    ignored.
+    ignored. Symlinks (to files, directories, or missing targets) are also
+    collected so unsigned symlinks planted inside a signed skill directory are
+    rejected rather than silently skipped.
     """
     signed_paths: set[str] = set()
     root = Path(skill_dir)
 
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [name for name in dirnames if not name.startswith(".")]
+        next_dirnames: list[str] = []
+        for name in dirnames:
+            if name.startswith("."):
+                continue
+            dir_path = Path(dirpath) / name
+            try:
+                if stat.S_ISLNK(os.lstat(dir_path).st_mode):
+                    rel_path = dir_path.relative_to(root).as_posix()
+                    if not _is_hidden_manifest_path(rel_path):
+                        signed_paths.add(rel_path)
+                    continue
+            except OSError:
+                continue
+            next_dirnames.append(name)
+        dirnames[:] = next_dirnames
 
         for filename in filenames:
             if filename.startswith("."):
@@ -196,7 +222,8 @@ def collect_signed_file_paths(skill_dir: str) -> set[str]:
 
             file_path = Path(dirpath) / filename
             try:
-                if not stat.S_ISREG(os.lstat(file_path).st_mode):
+                mode = os.lstat(file_path).st_mode
+                if not (stat.S_ISREG(mode) or stat.S_ISLNK(mode)):
                     continue
             except OSError:
                 continue
@@ -295,11 +322,15 @@ def verify_signature(
 def verify_manifest_hashes(skill_dir: str, manifest: dict, skill_name: str) -> None:
     """Verify manifest hashes and reject unsigned files."""
     manifest_paths: set[str] = set()
+    root = Path(skill_dir)
 
     for file_entry in manifest.get("files", []):
         rel_path = file_entry["path"]
         expected_hash = file_entry["hash"]
         manifest_paths.add(rel_path)
+
+        if _has_symlink_component(root, rel_path):
+            raise ErrHashMismatch(skill_name, rel_path, expected_hash, "<SYMLINK>")
 
         full_path = os.path.join(skill_dir, rel_path)
         if not os.path.exists(full_path):
