@@ -189,11 +189,9 @@ before changing storage so you do not lose access to existing snapshots.
 
 **Cause**: ws-ckpt workspace is set to the Agent's CWD or a parent directory.
 
-**Solution**: Change the workspace path to a dedicated project directory:
-
-```bash
-ws-ckpt config set workspace.path /home/user/projects/my-project
-```
+**Solution**: Choose a dedicated project directory and set it in the
+ws-ckpt plugin configuration for [OpenClaw](../ws-ckpt/index.md#openclaw-plugin-configuration)
+or [Hermes](../ws-ckpt/index.md#hermes-plugin-configuration).
 
 ---
 

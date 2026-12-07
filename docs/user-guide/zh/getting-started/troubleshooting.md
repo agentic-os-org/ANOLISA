@@ -187,11 +187,8 @@ sudoedit /etc/ws-ckpt/config.toml
 
 **原因**：ws-ckpt 工作区设为 Agent 的 CWD 或其父目录。
 
-**解决**：将工作区路径改为专用项目目录：
-
-```bash
-ws-ckpt config set workspace.path /home/user/projects/my-project
-```
+**解决**：选择专用项目目录，在 [OpenClaw](../ws-ckpt/index.md#openclaw-插件配置)
+或 [Hermes](../ws-ckpt/index.md#hermes-插件配置) 的 ws-ckpt 插件配置中设置工作区路径。
 
 ---
 
