@@ -1,6 +1,7 @@
 /** Single application-owned control loop; intents never confer CLI ownership. */
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
+import { isDeepStrictEqual } from "node:util";
 import { AwError, rpc, sameIdentity } from "./transport.mjs";
 
 const VERSION = "aw-sdk-control/v1";
@@ -34,6 +35,7 @@ export class Controller {
     while (!this.stopped) {
       try {
         await this.cycle();
+        await this.instance.retryRelease();
       } catch (error) {
         if (error.unavailable && this.instance.connection)
           this.instance.lost(this.instance.connection, error);
@@ -204,4 +206,119 @@ export class Controller {
       instance.confirmControl = undefined;
     }
   }
+}
+
+export function scheduleReleaseRetry(instance) {
+  if (instance.closed || !instance.releases.size || instance.releaseTimer) return;
+  instance.releaseTimer = setTimeout(() => {
+    instance.releaseTimer = undefined;
+    void instance.retryRelease();
+  }, Math.min(instance.options.reconnectMs, 1000));
+  instance.releaseTimer.unref();
+}
+
+export function retryPendingReleases(instance) {
+  if (instance.closed || !instance.releases.size) return Promise.resolve();
+  instance.reconciling ??= (async () => {
+    const count = instance.releases.size;
+    for (let i = 0; i < count && !instance.closed; i++) {
+      const [task] = instance.releases;
+      if (!task) break;
+      try {
+        await task.close();
+      } catch {
+        // Still uncertain; close() rotated this Task to the tail of releases.
+      }
+    }
+  })().finally(() => {
+    instance.reconciling = undefined;
+    if (!instance.closed && instance.releases.size) scheduleReleaseRetry(instance);
+  });
+  return instance.reconciling;
+}
+
+export function retireIfDrained(instance, connection) {
+  if (!connection || connection.released) return;
+  if ([...instance.tasks].some((task) => task.connection === connection)) return;
+  const pending = [...instance.releases].find((task) => task.connection === connection);
+  const error = connection.releaseError ?? pending?.pendingReleaseError;
+  if (error) instance.lost(connection, error);
+}
+
+/** Cancellation first, then stage order; later failures are reported by category only. */
+export function throwCleanup(failures) {
+  const errors = failures.filter(Boolean);
+  if (!errors.length) return;
+  const first = errors.find((error) => error?.name === "AbortError") ?? errors[0];
+  for (const error of errors)
+    if (error !== first)
+      process.stderr.write(`AW cleanup error suppressed; cause=${
+        /^[A-Za-z0-9_.:-]{1,128}$/.test(error?.code ?? "") ? error.code : "cleanup_failed"}\n`);
+  throw first;
+}
+
+/** Run every cleanup stage, then report the earliest unresolved failure. */
+export async function shutdownInstance(instance) {
+  let stopped;
+  try {
+    await instance.stop();
+    await instance.controller?.stop();
+  } catch (error) {
+    stopped = error;
+  }
+  if (instance.connecting) await instance.connecting.catch(() => {});
+  if (instance.reconciling) await instance.reconciling.catch(() => {});
+  const tasks = [...new Set([...instance.tasks, ...instance.releases])];
+  const releases = await Promise.allSettled(tasks.map((task) => task.close()));
+  const connection =
+    instance.connection ??
+    instance.retired ??
+    (instance.pending?.handle ? instance.pending : undefined);
+  instance.state = "closed";
+  let released;
+  if (connection) {
+    try {
+      await instance.releaseRegistration(connection);
+    } catch (error) {
+      released = error;
+    }
+  }
+  // A confirmed root release drains children bound to the same registration.
+  const children = [];
+  for (let index = 0; index < releases.length; index++) {
+    const result = releases[index];
+    if (result.status !== "rejected") continue;
+    const task = tasks[index];
+    if (connection?.released && task.connection === connection) {
+      try {
+        await task.close();
+      } catch (failure) {
+        children.push(failure);
+      }
+    } else {
+      children.push(result.reason);
+    }
+  }
+  if (!released) instance.connection = instance.retired = instance.pending = undefined;
+  else if (released.unavailable && !stopped && !children.length) {
+    // Offline shutdown is best effort. Retain the handle for a later close.
+    process.stderr.write("AW registration release pending\n");
+    return;
+  }
+  throwCleanup([stopped, ...children, released]);
+}
+
+export async function releaseRegistration(instance, connection) {
+  const { result } = await rpc(
+    instance.options.endpoint,
+    connection.identity,
+    {
+      method: "registration",
+      command: { action: "release", handle: connection.handle },
+    },
+    instance.options.timeoutMs,
+  );
+  if (result?.state !== "released" || !isDeepStrictEqual(result.handle, connection.handle))
+    throw new AwError("release_not_confirmed");
+  connection.released = true;
 }

@@ -11,9 +11,9 @@ function checkReadiness(instance) {
 
 /** Report one attachment fault by code only; payloads and credentials stay private. */
 export function reportAttachmentFault(instance, error) {
-  if (instance.reportedFault === error) return;
-  instance.reportedFault = error;
   const code = /^[A-Za-z0-9_.:-]{1,128}$/.test(error?.code ?? "") ? error.code : "attachment_failed";
+  if (instance.reportedFault === code) return;
+  instance.reportedFault = code;
   process.stderr.write(`AW attachment degraded; cause=${code}\n`);
 }
 

@@ -6,6 +6,7 @@ import re
 from copy import deepcopy
 from typing import Callable
 
+from aw_sdk._cleanup import fresh_error
 from aw_sdk.client import Instance, Task
 from aw_sdk.transport import AwError
 
@@ -15,12 +16,12 @@ _TRANSIENT = {"attachment_pending", "admission_closed", "instance_closed"}
 
 def report_attachment_fault(instance: Instance, error: BaseException) -> None:
     """Report one deployment fault by code only; payloads and credentials stay private."""
-    if getattr(instance, "_reported_fault", None) is error:
-        return
-    instance._reported_fault = error
     code = getattr(error, "code", None)
     if not isinstance(code, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", code):
         code = "attachment_failed"
+    if getattr(instance, "_reported_fault", None) == code:
+        return
+    instance._reported_fault = code
     logging.getLogger(__name__).warning("AW attachment degraded cause=%s", code)
 
 
@@ -70,7 +71,7 @@ class Admission:
             raise AwError("instance_closed")
         error = self.instance.last_error
         if error is not None and not (isinstance(error, AwError) and error.unavailable):
-            raise error
+            raise fresh_error(error)
 
     async def prepare(self) -> None:
         if self.cancelled:

@@ -14,11 +14,12 @@ const unavailable = new Set([
   "ETIMEDOUT",
 ]);
 export class AwError extends Error {
-  constructor(code, { transport = false, cause, message } = {}) {
+  constructor(code, { transport = false, requestSent = false, cause, message } = {}) {
     super(message ?? code, { cause });
     this.name = "AwError";
     this.code = code;
     this.unavailable = transport && unavailable.has(code);
+    this.requestSent = Boolean(requestSent);
   }
 }
 export function parseExactJson(text) {
@@ -74,6 +75,7 @@ export async function rpc(endpoint, identity, operation, timeoutMs, signal) {
     let data = Buffer.alloc(0),
       size,
       reply,
+      requestSent = false,
       settled = false;
     const finish = (error, value) => {
       if (settled) return;
@@ -93,22 +95,25 @@ export async function rpc(endpoint, identity, operation, timeoutMs, signal) {
       close(signal.reason ?? new DOMException("Cancelled", "AbortError"));
     const left = Number((expires - process.hrtime.bigint()) / 1000000n);
     const timer = setTimeout(
-      () => close(new AwError("ETIMEDOUT", { transport: true })),
+      () => close(new AwError("ETIMEDOUT", { transport: true, requestSent })),
       Math.max(0, left),
     );
     signal?.addEventListener("abort", abort, { once: true });
     socket.on("connect", () => {
       if (signal?.aborted) return abort();
+      requestSent = true;
       socket.write(Buffer.concat([prefix, payload]));
     });
     socket.on("error", (error) =>
-      close(new AwError(error.code, { transport: true, cause: error })),
+      close(new AwError(error.code, { transport: true, requestSent, cause: error })),
     );
-    socket.on("end", () => close(new AwError("ECONNRESET", { transport: true })));
+    socket.on("end", () =>
+      close(new AwError("ECONNRESET", { transport: true, requestSent })),
+    );
     socket.on("data", (chunk) => {
       if (settled) return;
       if (process.hrtime.bigint() >= expires)
-        return finish(new AwError("ETIMEDOUT", { transport: true }));
+        return finish(new AwError("ETIMEDOUT", { transport: true, requestSent }));
       if (data.length + chunk.length > MAX_FRAME + 4)
         return finish(new AwError("frame_limit"));
       data = Buffer.concat([data, chunk]);
@@ -130,8 +135,9 @@ export async function rpc(endpoint, identity, operation, timeoutMs, signal) {
         )
           throw new AwError("invalid_response");
         if (identity && !sameIdentity(identity, response.identity)) {
-          if (operation.method === "approval_next") throw new AwError("stale_service");
-          throw new AwError("ECONNRESET", { transport: true });
+          if (["release_instance", "approval_next"].includes(operation.method) || operation.close === true)
+            throw new AwError("stale_service");
+          throw new AwError("ECONNRESET", { transport: true, requestSent });
         }
         if (response.error !== null) {
           if (typeof response.error !== "string" || response.result !== null)
