@@ -1,4 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
+import { estimateTokens } from "../estimate-tokens.js";
 
 // The guard must cover every indexed column and the external-content row ID.
 const FTS_UPDATE_TRIGGER_SQL = `CREATE TRIGGER messages_au AFTER UPDATE ON messages
@@ -16,15 +17,12 @@ const LEGACY_FTS_UPDATE_TRIGGER_SQL = `CREATE TRIGGER messages_au AFTER UPDATE O
 END`.replace(/\s+/g, " ");
 
 const SQLITE_BUSY = 5;
+const SQLITE_READONLY = 8;
 
-function isSqliteBusy(error: unknown): boolean {
-  return (
-    error instanceof Error &&
-    "errcode" in error &&
-    typeof error.errcode === "number" &&
-    // SQLite puts the primary result code in the low byte.
-    (error.errcode & 0xff) === SQLITE_BUSY
-  );
+function sqlitePrimaryCode(error: unknown): number | undefined {
+  if (error instanceof Error && "errcode" in error && typeof error.errcode === "number") {
+    return error.errcode & 0xff;
+  }
 }
 
 function columnExists(db: DatabaseSync, table: string, column: string): boolean {
@@ -59,7 +57,7 @@ function upgradeFtsUpdateTrigger(db: DatabaseSync): void {
     // only for this known definition, so a missing or invalid trigger cannot
     // leave writes running against an unsynchronized index.
     if (
-      isSqliteBusy(error) &&
+      sqlitePrimaryCode(error) === SQLITE_BUSY &&
       trigger?.sql.trim().replace(/\s+/g, " ") === LEGACY_FTS_UPDATE_TRIGGER_SQL
     ) {
       console.warn(
@@ -167,5 +165,37 @@ function migrate(db: DatabaseSync): void {
 
   if (!columnExists(db, "messages", "summary")) {
     db.exec(`ALTER TABLE messages ADD COLUMN summary TEXT`);
+  }
+
+  const version = db.prepare("PRAGMA user_version").get();
+  if (version?.user_version !== 0) return;
+  db.exec("SAVEPOINT selective_claw_checkpoint_repair");
+  try {
+    // Earlier releases kept checkpoint text only in raw_message. Their derived
+    // summary (anchored on this user-role row) was generated from empty text.
+    const checkpoints = db.prepare(`
+      SELECT message_id, json_extract(raw_message, '$.summary') AS text
+      FROM messages
+      WHERE role = 'user' AND content = '' AND json_valid(raw_message)
+        AND json_extract(raw_message, '$.role') IN ('branchSummary', 'compactionSummary')
+        AND json_type(raw_message, '$.summary') = 'text'
+        AND json_extract(raw_message, '$.summary') != ''
+    `);
+    const update = db.prepare(
+      "UPDATE messages SET content = ?, token_count = ?, summary = NULL WHERE message_id = ?",
+    );
+    for (const row of checkpoints.all()) {
+      const text = row.text as string;
+      update.run(text, estimateTokens(text), row.message_id);
+    }
+    db.exec("PRAGMA user_version = 1");
+    db.exec("RELEASE selective_claw_checkpoint_repair");
+  } catch (error) {
+    db.exec("ROLLBACK TO selective_claw_checkpoint_repair");
+    db.exec("RELEASE selective_claw_checkpoint_repair");
+    const code = sqlitePrimaryCode(error);
+    if (code !== SQLITE_BUSY && code !== SQLITE_READONLY) throw error;
+    // Leave the version and checkpoint rows together at their previous state.
+    console.warn("[selective-claw] checkpoint repair deferred until the archive is writable");
   }
 }
