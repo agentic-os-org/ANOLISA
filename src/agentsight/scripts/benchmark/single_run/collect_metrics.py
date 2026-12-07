@@ -98,7 +98,7 @@ class ProcessIdentity:
 def read_process_identity(pid: int) -> ProcessIdentity | None:
     """Read starttime after the final comm delimiter, including unusual names."""
     try:
-        text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
         fields = text[text.rindex(")") + 2 :].split()
         start_ticks = int(fields[19])
         return ProcessIdentity(pid, start_ticks) if start_ticks >= 0 else None
@@ -131,8 +131,8 @@ def read_status(pid: int) -> dict[str, int]:
 def read_cpu_ticks(pid: int) -> int | None:
     """Return user plus system CPU ticks, or no measurement after a failed read."""
     try:
-        text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
-        fields = text[text.rfind(")") + 2 :].split()
+        text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        fields = text[text.rindex(")") + 2 :].split()
         user, system = int(fields[11]), int(fields[12])
         return user + system if user >= 0 and system >= 0 else None
     except (OSError, IndexError, ValueError):
@@ -150,13 +150,17 @@ def fd_count(pid: int) -> int:
 def socket_count(pid: int) -> int:
     """Count socket descriptors owned by a process."""
     try:
-        return sum(
-            1
-            for fd in Path(f"/proc/{pid}/fd").iterdir()
-            if fd.is_symlink() and os.readlink(fd).startswith("socket:")
-        )
+        entries = list(Path(f"/proc/{pid}/fd").iterdir())
     except OSError:
         return 0
+    count = 0
+    for fd in entries:
+        try:
+            if fd.is_symlink() and os.readlink(fd).startswith("socket:"):
+                count += 1
+        except OSError:
+            continue
+    return count
 
 
 def read_internal_metrics(path: Path | None) -> dict[str, str]:
@@ -164,7 +168,7 @@ def read_internal_metrics(path: Path | None) -> dict[str, str]:
     if path is None:
         return {}
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return {}
     result: dict[str, str] = {}
@@ -476,6 +480,9 @@ def main() -> int:
         row, _, _ = sample(
             args.pid, previous_ticks, previous_time, args.input_qps, args.metrics_file, identity
         )
+        if first_sample:
+            row["cpu_pct"] = ""
+            row["cpu_interval_seconds"] = ""
         writer.writerow(row)
         handle.flush()
     # Persist the baseline after sampling so file I/O cannot shorten the measurement window.
