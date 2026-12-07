@@ -149,9 +149,11 @@ curl -fsSL https://raw.githubusercontent.com/agentic-os-org/ANOLISA/main/src/tok
 
 Skill 文件位于仓库的 `src/os-skills/ai/install-tokenless/SKILL.md`。加载此文件的 Agent 可自动完成安装和配置。
 
-它已声明在 `os-skills` 组件清单（`src/os-skills/component.toml`）中，因此下一个 `os-skills` 版本会把它安装到 `/usr/share/anolisa/skills/install-tokenless/`，`anolisa adapter enable os-skills openclaw`（或 `hermes` adapter）会把它部署到对应框架的 Skill 目录。**当前已发布**的 `os-skills` 产物对应的分发契约里还没有它，这是刻意的：该契约被 `index.toml` 固定到某一个带 sha256 的不可变产物，若声明了产物中并不存在的 Skill，启用时复制 source 就会失败。它会随下一次版本号提升一起加入。在此之前，请直接从仓库路径加载该 Skill。
+已发布的 `os-skills` 0.8.1 产物包含此 Skill。在 Linux 上安装 anolisa CLI 后，执行 `anolisa install os-skills --backend raw` 安装受管 Skill 包。如果直接通过 RPM 安装了 `os-skills` 且尚未执行 adopt，请先执行 `sudo anolisa --install-mode system adopt os-skills`，将该安装记录纳入 ANOLISA 管理。
 
-使用时，将 Skill 文件路径指向 Agent 框架，或将其内容直接传给 Agent。Skill 包含完整的安装、验证和框架集成指引。
+安装由 ANOLISA 管理的 `os-skills` 0.8.1 或更高版本后，以目标框架用户身份执行 `anolisa adapter enable os-skills openclaw` 或 `anolisa adapter enable os-skills hermes`，即可将该 Skill 部署到对应框架的 Skill 目录。
+
+你也可以让 Agent 框架直接加载仓库中的 Skill 文件，或将其内容直接传给 Agent。Skill 包含完整的安装、验证和框架集成指引。
 
 安装 Tokenless 后，还需要为对应的 Agent 框架启用 Adapter。Skill 会自动引导此步骤，并按它实际采用的安装方式执行，因此对照[按安装方式启用 Adapter](#按安装方式启用-adapter)中对应的一行即可。
 

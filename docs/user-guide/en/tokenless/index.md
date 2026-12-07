@@ -156,9 +156,11 @@ When an agent framework (cosh-ng, OpenClaw, Hermes, etc.) needs to install and m
 
 The Skill file is at `src/os-skills/ai/install-tokenless/SKILL.md` in the repository. An agent that loads this file can complete installation and configuration automatically.
 
-It is declared in the `os-skills` component manifest (`src/os-skills/component.toml`), so the next `os-skills` release ships it to `/usr/share/anolisa/skills/install-tokenless/` and `anolisa adapter enable os-skills openclaw` (or the `hermes` adapter) deploys it into that framework's skill directory. The distribution contract for the *currently published* `os-skills` artifact does not list it yet, and deliberately so: that contract is pinned by `index.toml` to one immutable artifact with a fixed sha256, so declaring a skill the artifact does not contain would make the bundle copy fail at enable time. It gains the skill together with the next version bump. Until then, load the Skill from its repository path.
+The published `os-skills` 0.8.1 bundle includes this Skill. On Linux, with the anolisa CLI available, install the managed bundle using `anolisa install os-skills --backend raw`. If you installed `os-skills` directly via RPM and have yet to adopt it, first record that installation in ANOLISA with `sudo anolisa --install-mode system adopt os-skills`.
 
-To use it, point your agent framework at the Skill file path, or pass its contents directly to the agent. The Skill contains complete installation, verification, and framework integration guidance.
+With an ANOLISA-managed `os-skills` 0.8.1 or later installed, run `anolisa adapter enable os-skills openclaw` or `anolisa adapter enable os-skills hermes` as the target framework user to deploy the Skill into that framework's skill directory.
+
+Alternatively, point your agent framework at the repository Skill file path, or pass its contents directly to the agent. The Skill contains complete installation, verification, and framework integration guidance.
 
 After installing Tokenless, enable the adapter for the target agent framework. The Skill guides this step automatically and follows whichever method it used, so apply the matching row of [Enable the adapter for your install method](#enable-the-adapter-for-your-install-method).
 
