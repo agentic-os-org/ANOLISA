@@ -419,7 +419,7 @@ resolver 状态规则：
 
 | 场景 | target | message |
 |------|--------|---------|
-| `userDecision.action in {"allow","always_allow","rollback"}` | 指向该决策允许的真实 snapshot | `null` |
+| latest 可信版本（未漂移、未篡改）的 `userDecision.action in {"allow","always_allow","rollback"}` | 指向该决策允许的真实 snapshot | `null` |
 | `userDecision.action == "block"` | `null` | `null` |
 | 无用户决策且 latest 为 `pass` / `warn` | 指向 latest 可信 snapshot | `null` |
 | 无用户决策且 latest 为 `deny` / `none` / `drifted` / `tampered`，存在上一个可信 `pass` / `warn` | 指向 fallback snapshot | 说明 latest 风险状态和当前 active 版本 |
@@ -671,7 +671,7 @@ OpenClaw、Cosh（Legacy 与 NG）、Hermes、Codex 和 Qwen Code 遇到 CLI 不
 
 | Summary 状态 | Hook 行为 |
 |--------------|-----------|
-| `userDecision != null` | 必须静默，不弹框、不告警。 |
+| latest 可信版本带 `userDecision`，且 latest 未 `drifted` / `tampered` | 必须静默，不弹框、不告警。旧版本上的 `allow` / 被 `--clear` 清除前继承的 `always_allow` 不覆盖更新的可信版本；决策后根目录漂移或 latest 被篡改时按下方风险状态展示 message。 |
 | `latestStatus == pass` 且 active 为 latest | 静默。 |
 | `latestStatus == warn` 且 active 为 latest | 静默；`warn` 与 `pass` 在默认暴露逻辑中对齐。 |
 | `latestStatus == unmanaged` | 静默；这是 daemon 不可管理 root 的诊断状态，不进入用户决策流，即使 hook policy 为 `block` 也放行。 |

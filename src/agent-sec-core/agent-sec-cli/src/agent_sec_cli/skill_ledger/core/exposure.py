@@ -81,7 +81,12 @@ def build_exposure_summary(
                 message=None,
             ),
         )
-    if isinstance(decision_candidate, tuple):
+    if (
+        isinstance(decision_candidate, tuple)
+        and latest_status in _USER_DECISION_STATUSES
+        and latest_version is not None
+        and decision_candidate[0] == latest_version
+    ):
         version_id, decision = decision_candidate
         return _with_identity(
             root,
@@ -283,7 +288,7 @@ def _find_user_decision_candidate(
         if decision.action == "block":
             return None if saw_newer_trusted_version else _BLOCKED_BY_USER
         if decision.action in _ALLOWING_USER_DECISIONS:
-            if saw_invalid_artifact:
+            if saw_invalid_artifact or saw_newer_trusted_version:
                 return None
             return version_id, decision
         saw_newer_trusted_version = True
