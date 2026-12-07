@@ -18,7 +18,7 @@ use tokio::sync::Mutex;
 use tokio::time::{sleep, timeout, timeout_at, Duration, Instant};
 
 use crate::cli::{McpArgs, McpCommand};
-use crate::config::{CoreConfig, McpServerConfig};
+use crate::config::{expand_env_vars, CoreConfig, McpServerConfig};
 use crate::process::ProcessGroupGuard;
 use crate::state::{self, MCP_SERVERS_STATE};
 
@@ -1517,26 +1517,6 @@ fn configure_child_environment(command: &mut Command, launch: &StdioLaunch) -> R
     Ok(())
 }
 
-pub(crate) fn expand_env_vars(value: &str) -> String {
-    // Bounded so a self-referential or cyclic variable (A="${A}") cannot hang
-    // startup or the MCP CLI; legitimate nested expansion settles well within it.
-    const MAX_EXPANSION_PASSES: usize = 64;
-    let mut expanded = value.to_string();
-    for _ in 0..MAX_EXPANSION_PASSES {
-        let Some(start) = expanded.find("${") else {
-            break;
-        };
-        let Some(end_offset) = expanded[start..].find('}') else {
-            break;
-        };
-        let end = start + end_offset;
-        let variable = &expanded[start + 2..end];
-        let replacement = std::env::var(variable).unwrap_or_default();
-        expanded.replace_range(start..=end, &replacement);
-    }
-    expanded
-}
-
 fn format_tool_result(result: &Value, retain: bool) -> ToolResult {
     let is_error = result
         .get("isError")
@@ -2345,6 +2325,15 @@ done
         let result = expand_env_vars("${COSH_MCP_TEST_CYCLE}");
         std::env::remove_var("COSH_MCP_TEST_CYCLE");
         assert_eq!(result, "${COSH_MCP_TEST_CYCLE}");
+    }
+
+    #[test]
+    fn expand_env_vars_expands_more_than_64_placeholders() {
+        std::env::set_var("COSH_MCP_TEST_MANY", "x");
+        let input = "${COSH_MCP_TEST_MANY}".repeat(65);
+        let result = expand_env_vars(&input);
+        std::env::remove_var("COSH_MCP_TEST_MANY");
+        assert_eq!(result, "x".repeat(65));
     }
 
     #[tokio::test]
