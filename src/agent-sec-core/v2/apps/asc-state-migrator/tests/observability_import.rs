@@ -2210,13 +2210,13 @@ fn pruned_rows_take_their_provenance_with_them() {
     assert_eq!(report.totals.observability.imported, 1);
     assert_eq!(
         sqlite_count(&destination, "migrator_event_inserts"),
-        1,
-        "the security insert is proved before the prune"
+        2,
+        "the security insert and the table's instance marker are proved before the prune"
     );
     assert_eq!(
         sqlite_count(&observability_destination, "migrator_observability_inserts"),
-        1,
-        "the observability insert is proved before the prune"
+        2,
+        "the observability insert and the table's instance marker are proved before the prune"
     );
     let old_observability_id =
         journal::load(&journal::journal_path(&destination)).unwrap()[0].observability_inserts[0].id;
@@ -2235,13 +2235,13 @@ fn pruned_rows_take_their_provenance_with_them() {
     assert_eq!(pruned, 1);
     assert_eq!(
         sqlite_count(&destination, "migrator_event_inserts"),
-        0,
-        "provenance expires with the pruned security row"
+        1,
+        "the ownership row expires with the pruned security row; the instance marker stays"
     );
     assert_eq!(
         sqlite_count(&observability_destination, "migrator_observability_inserts"),
-        0,
-        "provenance expires with the pruned observability row"
+        1,
+        "the ownership row expires with the pruned observability row; the instance marker stays"
     );
 
     // A live writer reuses the freed identities with unrelated content.
@@ -2953,7 +2953,10 @@ fn install_conflicting_security_triggers(conn: &Connection) {
 fn install_conflicting_observability_triggers(conn: &Connection) {
     conn.execute_batch(
         "CREATE TABLE migrator_observability_inserts (id INTEGER PRIMARY KEY NOT NULL, \
-         migration_run_id TEXT NOT NULL); \
+         migration_run_id TEXT NOT NULL, owner_uid INTEGER NOT NULL, hook TEXT NOT NULL, \
+         observed_at TEXT NOT NULL, observed_at_epoch REAL NOT NULL, session_id TEXT NOT NULL, \
+         correlation_run_id TEXT NOT NULL, metrics_json TEXT NOT NULL, \
+         metadata_json TEXT NOT NULL, call_id TEXT, tool_call_id TEXT); \
          CREATE TABLE observability_events_backup AS SELECT * FROM observability_events; \
          CREATE TRIGGER migrator_observability_inserts_expire_delete AFTER DELETE ON \
          observability_events_backup BEGIN DELETE FROM migrator_observability_inserts \

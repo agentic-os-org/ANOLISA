@@ -44,6 +44,17 @@ pub const INSERT_SQL: &str = "INSERT INTO security_events (event_id, event_type,
 /// `WITHOUT ROWID` because `event_id` is the whole key.
 pub const EVENT_PROVENANCE_TABLE: &str = "migrator_event_inserts";
 
+/// Reserved key of the instance row proving that the provenance table is the
+/// one this destination created.
+///
+/// The marker lives inside the table, so dropping or rebuilding the table
+/// loses it. Initialization and rollback deletes refuse to treat a table
+/// without it as an empty first use while a journaled run still holds
+/// ownership: recreating the table would otherwise turn "the rows are still
+/// there but their ownership was lost" into "nothing to delete". Event ids
+/// are UUIDs, which cannot collide with a key containing NUL.
+const EVENT_PROVENANCE_INSTANCE: &str = "\u{0}migrator-provenance-instance";
+
 /// The only destination filename the migration contract supports.
 ///
 /// One `security-events.db` per data directory, paired with the single
@@ -104,21 +115,44 @@ pub enum ProvenanceInit {
 /// after `BEGIN IMMEDIATE`, so a business-table rebuild between the read-only
 /// preflight and initialization cannot be hidden from it.
 ///
+/// `active_run` says whether the journal still holds an unrolled-back
+/// transactional run. Such a run's ownership must survive initialization:
+/// if the provenance table is missing or lacks its instance marker, this
+/// destination's evidence was lost or replaced, and the table is neither
+/// recreated nor adopted as empty first use. Without an active run there is
+/// no ownership to protect, so a markerless table (a first use upgraded from
+/// a build without markers, or one emptied by a completed rollback) gets the
+/// marker installed.
+///
 /// # Errors
 ///
 /// Propagates `rusqlite` failures.
-pub fn ensure_event_provenance(conn: &Connection) -> Result<ProvenanceInit, KernelError> {
+pub fn ensure_event_provenance(
+    conn: &Connection,
+    active_run: bool,
+) -> Result<ProvenanceInit, KernelError> {
     conn.execute_batch("BEGIN IMMEDIATE")?;
     let outcome = (|| -> Result<ProvenanceInit, KernelError> {
+        let existed = provenance_table_exists(conn, EVENT_PROVENANCE_TABLE)?;
+        if active_run && !existed {
+            return Ok(ProvenanceInit::WitnessLost);
+        }
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS migrator_event_inserts (\
              event_id TEXT PRIMARY KEY NOT NULL, migration_run_id TEXT NOT NULL, \
              owner_uid INTEGER NOT NULL) WITHOUT ROWID",
         )?;
-        let owned: i64 =
-            conn.query_row("SELECT COUNT(*) FROM migrator_event_inserts", [], |row| {
-                row.get(0)
-            })?;
+        if !event_provenance_instance_present(conn)? {
+            if active_run {
+                return Ok(ProvenanceInit::WitnessLost);
+            }
+            install_event_provenance_instance(conn)?;
+        }
+        let owned: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM migrator_event_inserts WHERE event_id <> ?1",
+            [EVENT_PROVENANCE_INSTANCE],
+            |row| row.get(0),
+        )?;
         if owned > 0 && !event_triggers_exist(conn)? {
             return Ok(ProvenanceInit::WitnessLost);
         }
@@ -135,6 +169,33 @@ pub fn ensure_event_provenance(conn: &Connection) -> Result<ProvenanceInit, Kern
             Err(err)
         }
     }
+}
+
+/// Returns whether the provenance table still carries the instance marker
+/// its creation installed.
+///
+/// A dropped table can leave its trigger names on the business table, so the
+/// table's own presence is checked first: a missing table has no marker.
+fn event_provenance_instance_present(conn: &Connection) -> Result<bool, KernelError> {
+    if !provenance_table_exists(conn, EVENT_PROVENANCE_TABLE)? {
+        return Ok(false);
+    }
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM migrator_event_inserts WHERE event_id = ?1)",
+        [EVENT_PROVENANCE_INSTANCE],
+        |row| row.get(0),
+    )?)
+}
+
+/// Installs the instance marker of a provenance table that never carried
+/// one and holds no active ownership.
+fn install_event_provenance_instance(conn: &Connection) -> Result<(), KernelError> {
+    conn.execute(
+        "INSERT INTO migrator_event_inserts (event_id, migration_run_id, owner_uid) \
+         VALUES (?1, '', 0) ON CONFLICT(event_id) DO NOTHING",
+        [EVENT_PROVENANCE_INSTANCE],
+    )?;
+    Ok(())
 }
 
 /// Installs the provenance-expiry triggers on an existing provenance table.
@@ -534,7 +595,11 @@ pub fn apply(
     // any destination store is opened: the preflight must see the provenance
     // state the earlier runs left, and it must not initialize (and thereby
     // recreate) a missing table.
+    let mut active_run = false;
     let mut run_journal = RunJournal::lock_with_preflight(&journal_path, &run_id, |records| {
+        active_run = records
+            .iter()
+            .any(|record| record.transactional && !record.rolled_back);
         preflight_destination(destination, records)
     })?;
 
@@ -552,6 +617,7 @@ pub fn apply(
         destination,
         &observability_store,
         &observability_destination,
+        active_run,
     )?;
     run_journal.start(
         &started_at,
@@ -620,7 +686,9 @@ pub fn apply(
 /// recreate a missing witness over provenance an earlier run still owns.
 /// Both checks run in the same write transactions that create the triggers,
 /// so a rebuild between the read-only preflight and initialization cannot be
-/// hidden from them.
+/// hidden from them. `active_run` carries whether the journal still holds an
+/// unrolled-back transactional run; with one, a provenance table that is
+/// missing or lost its instance marker is refused instead of recreated empty.
 ///
 /// # Errors
 ///
@@ -631,28 +699,30 @@ fn initialize_provenance(
     destination: &Path,
     observability_store: &SqliteStore,
     observability_destination: &Path,
+    active_run: bool,
 ) -> Result<(), crate::MigratorError> {
-    let event_init = required(store.with_connection(true, ensure_event_provenance)?)?;
+    let event_init =
+        required(store.with_connection(true, |conn| ensure_event_provenance(conn, active_run))?)?;
     if event_init == ProvenanceInit::WitnessLost {
         return Err(crate::MigratorError::DestinationUnusable {
             path: destination.display().to_string(),
-            reason: "the security-event provenance table still attributes rows to an earlier \
-                     run, but its expiry trigger is missing or bound to another table; \
-                     recreating the witness would let a rollback delete rows whose ownership \
-                     can no longer be proved"
+            reason: "the security-event provenance table no longer carries the ownership an \
+                     earlier run recorded, or its expiry trigger is missing or bound to \
+                     another table; initializing it would let a rollback delete rows whose \
+                     ownership can no longer be proved"
                 .to_owned(),
         });
     }
-    let observability_init = required(
-        observability_store.with_connection(true, crate::observability::ensure_provenance)?,
-    )?;
+    let observability_init = required(observability_store.with_connection(true, |conn| {
+        crate::observability::ensure_provenance(conn, active_run)
+    })?)?;
     if observability_init == ProvenanceInit::WitnessLost {
         return Err(crate::MigratorError::DestinationUnusable {
             path: observability_destination.display().to_string(),
-            reason: "the observability provenance table still attributes rows to an earlier \
-                     run, but its expiry trigger is missing or bound to another table; \
-                     recreating the witness would let a rollback delete rows whose ownership \
-                     can no longer be proved"
+            reason: "the observability provenance table no longer carries the ownership an \
+                     earlier run recorded, or its expiry trigger is missing or bound to \
+                     another table; initializing it would let a rollback delete rows whose \
+                     ownership can no longer be proved"
                 .to_owned(),
         });
     }
@@ -908,9 +978,9 @@ impl SourceImport<'_> {
                 InsertOutcome::GenerationChanged => {
                     return Err(crate::MigratorError::DestinationUnusable {
                         path: store.path().display().to_string(),
-                        reason: "the security-event provenance expiry trigger disappeared \
-                                 before a batch insert; refusing to write rows whose ownership \
-                                 could no longer be expired"
+                        reason: "the security-event provenance witness disappeared before a \
+                                 batch insert; refusing to write rows whose ownership could \
+                                 no longer be expired"
                             .to_owned(),
                     });
                 }
@@ -999,9 +1069,9 @@ impl SourceImport<'_> {
                 Ok(Some(InsertOutcome::GenerationChanged)) => {
                     fatal = Some(crate::MigratorError::DestinationUnusable {
                         path: store.path().display().to_string(),
-                        reason: "the security-event provenance expiry trigger disappeared \
-                                 before a recovery insert; refusing to write a row whose \
-                                 ownership could no longer be expired"
+                        reason: "the security-event provenance witness disappeared before a \
+                                 recovery insert; refusing to write a row whose ownership \
+                                 could no longer be expired"
                             .to_owned(),
                     });
                 }
@@ -1046,7 +1116,7 @@ fn insert_rows_transactional(
     journal_error: &mut Option<crate::MigratorError>,
 ) -> Result<InsertOutcome<Vec<bool>>, KernelError> {
     conn.execute_batch("BEGIN IMMEDIATE")?;
-    if !event_triggers_exist(conn)? {
+    if !event_triggers_exist(conn)? || !event_provenance_instance_present(conn)? {
         let _ = conn.execute_batch("ROLLBACK");
         return Ok(InsertOutcome::GenerationChanged);
     }
@@ -1126,7 +1196,7 @@ fn insert_event_row(
         asc_security_events::EventResult::Failed => "failed",
     };
     conn.execute_batch("BEGIN IMMEDIATE")?;
-    if !event_triggers_exist(conn)? {
+    if !event_triggers_exist(conn)? || !event_provenance_instance_present(conn)? {
         let _ = conn.execute_batch("ROLLBACK");
         return Ok(InsertOutcome::GenerationChanged);
     }
@@ -1634,7 +1704,10 @@ pub(crate) enum DeleteOutcome {
 fn delete_owned_events(conn: &Connection, run_id: &str) -> Result<DeleteOutcome, KernelError> {
     conn.execute_batch("BEGIN IMMEDIATE")?;
     let outcome = (|| -> Result<DeleteOutcome, KernelError> {
-        if !provenance_table_exists(conn, EVENT_PROVENANCE_TABLE)? || !event_triggers_exist(conn)? {
+        if !provenance_table_exists(conn, EVENT_PROVENANCE_TABLE)?
+            || !event_triggers_exist(conn)?
+            || !event_provenance_instance_present(conn)?
+        {
             return Ok(DeleteOutcome::GenerationChanged);
         }
         let ids: Vec<String> = {
@@ -1728,7 +1801,7 @@ mod tests {
         let store = open_destination(&destination).unwrap();
         store
             .with_connection(true, |conn| {
-                assert_eq!(ensure_event_provenance(conn)?, ProvenanceInit::Ready);
+                assert_eq!(ensure_event_provenance(conn, false)?, ProvenanceInit::Ready);
                 conn.execute(
                     "INSERT INTO migrator_event_inserts (event_id, migration_run_id, owner_uid) \
                      VALUES ('e1', 'run-a', 1001)",
@@ -1740,11 +1813,123 @@ mod tests {
                     "DROP TABLE security_events; \
                      CREATE TABLE security_events (event_id TEXT PRIMARY KEY NOT NULL);",
                 )?;
-                assert_eq!(ensure_event_provenance(conn)?, ProvenanceInit::WitnessLost);
+                assert_eq!(
+                    ensure_event_provenance(conn, false)?,
+                    ProvenanceInit::WitnessLost
+                );
                 assert!(
                     !event_triggers_exist(conn)?,
                     "a lost witness must not be recreated over existing provenance"
                 );
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// The provenance table can be dropped between the read-only preflight
+    /// and initialization while the journal still records an unrolled-back
+    /// run. Recreating it empty would make a later rollback read "this run
+    /// owned nothing" while its imported rows remain, so initialization must
+    /// refuse and leave the table missing.
+    #[test]
+    fn initialization_refuses_a_lost_provenance_table_with_an_active_run() {
+        let home = tempfile::tempdir().unwrap();
+        let destination = home.path().join("security-events.db");
+        let store = open_destination(&destination).unwrap();
+        store
+            .with_connection(true, |conn| {
+                assert_eq!(ensure_event_provenance(conn, false)?, ProvenanceInit::Ready);
+                conn.execute_batch("DROP TABLE migrator_event_inserts")?;
+                assert_eq!(
+                    ensure_event_provenance(conn, true)?,
+                    ProvenanceInit::WitnessLost
+                );
+                assert!(
+                    !provenance_table_exists(conn, EVENT_PROVENANCE_TABLE)?,
+                    "refusing must roll back the create instead of bootstrapping an empty table"
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// A same-schema empty replacement keeps the trigger names attached to
+    /// the business table, so only the missing instance marker reveals that
+    /// the ownership an active run recorded is gone.
+    #[test]
+    fn initialization_refuses_a_replaced_provenance_table_with_an_active_run() {
+        let home = tempfile::tempdir().unwrap();
+        let destination = home.path().join("security-events.db");
+        let store = open_destination(&destination).unwrap();
+        store
+            .with_connection(true, |conn| {
+                ensure_event_provenance(conn, false)?;
+                conn.execute(
+                    "INSERT INTO migrator_event_inserts (event_id, migration_run_id, owner_uid) \
+                     VALUES ('e1', 'run-a', 1001)",
+                    [],
+                )?;
+                conn.execute_batch(
+                    "DROP TABLE migrator_event_inserts; \
+                     CREATE TABLE migrator_event_inserts (event_id TEXT PRIMARY KEY NOT NULL, \
+                     migration_run_id TEXT NOT NULL, owner_uid INTEGER NOT NULL) WITHOUT ROWID",
+                )?;
+                assert_eq!(
+                    ensure_event_provenance(conn, true)?,
+                    ProvenanceInit::WitnessLost
+                );
+                let rows: i64 =
+                    conn.query_row("SELECT COUNT(*) FROM migrator_event_inserts", [], |row| {
+                        row.get(0)
+                    })?;
+                assert_eq!(rows, 0, "a replacement must not be adopted as first use");
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// Without an active run there is no ownership to protect: an empty
+    /// table left by a completed rollback, or one created by a build without
+    /// the marker, gets the marker installed instead of being refused.
+    #[test]
+    fn initialization_adopts_a_markerless_empty_table_without_active_runs() {
+        let home = tempfile::tempdir().unwrap();
+        let destination = home.path().join("security-events.db");
+        let store = open_destination(&destination).unwrap();
+        store
+            .with_connection(true, |conn| {
+                ensure_event_provenance(conn, false)?;
+                conn.execute_batch(
+                    "DROP TABLE migrator_event_inserts; \
+                     CREATE TABLE migrator_event_inserts (event_id TEXT PRIMARY KEY NOT NULL, \
+                     migration_run_id TEXT NOT NULL, owner_uid INTEGER NOT NULL) WITHOUT ROWID",
+                )?;
+                assert_eq!(ensure_event_provenance(conn, false)?, ProvenanceInit::Ready);
+                assert!(event_provenance_instance_present(conn)?);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// Rollback's delete transaction must refuse a same-schema replacement of
+    /// the provenance table: the table name and triggers survive, but the
+    /// rows that would prove ownership are gone, so reporting "removed
+    /// nothing" would certify an unproven removal.
+    #[test]
+    fn rollback_delete_refuses_a_replaced_provenance_table() {
+        let home = tempfile::tempdir().unwrap();
+        let destination = home.path().join("security-events.db");
+        let store = open_destination(&destination).unwrap();
+        store
+            .with_connection(true, |conn| {
+                ensure_event_provenance(conn, false)?;
+                conn.execute_batch(
+                    "DROP TABLE migrator_event_inserts; \
+                     CREATE TABLE migrator_event_inserts (event_id TEXT PRIMARY KEY NOT NULL, \
+                     migration_run_id TEXT NOT NULL, owner_uid INTEGER NOT NULL) WITHOUT ROWID",
+                )?;
+                let outcome = delete_owned_events(conn, "run-a")?;
+                assert!(matches!(outcome, DeleteOutcome::GenerationChanged));
                 Ok(())
             })
             .unwrap();
@@ -1760,7 +1945,7 @@ mod tests {
         let store = open_destination(&destination).unwrap();
         store
             .with_connection(true, |conn| {
-                ensure_event_provenance(conn)?;
+                ensure_event_provenance(conn, false)?;
                 conn.execute_batch(
                     "DROP TRIGGER migrator_event_inserts_expire_delete; \
                      DROP TRIGGER migrator_event_inserts_expire_update",

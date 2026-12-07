@@ -48,6 +48,18 @@ const INSERT_SQL: &str = "INSERT INTO observability_events (hook, observed_at, \
 /// transaction, which transfers ownership to that run.
 pub const PROVENANCE_TABLE: &str = "migrator_observability_inserts";
 
+/// Reserved id of the instance row proving that the provenance table is the
+/// one this destination created.
+///
+/// Migration inserts take the rowid the store assigns, which is at least 1, so
+/// the minimum possible id is free as a sentinel. See
+/// [`crate::import::EVENT_PROVENANCE_TABLE`] for why the marker lives inside
+/// the table itself.
+const PROVENANCE_INSTANCE_ID: i64 = i64::MIN;
+
+/// Reserved hook text of the instance marker row.
+const PROVENANCE_INSTANCE_HOOK: &str = "\u{0}migrator-provenance-instance";
+
 /// Candidate lookup: everything except the JSON blobs, which are compared
 /// semantically in Rust after the fetch.
 ///
@@ -163,14 +175,24 @@ END;";
 /// Initialization runs in one write transaction that also validates the
 /// existing evidence: provenance rows left by an earlier run mean the expiry
 /// triggers may not be recreated if they are missing (see
-/// [`crate::import::ensure_event_provenance`]).
+/// [`crate::import::ensure_event_provenance`]). `active_run` says whether the
+/// journal still holds an unrolled-back transactional run; with one, a
+/// provenance table that is missing or lost its instance marker is refused
+/// instead of recreated empty.
 ///
 /// # Errors
 ///
 /// Propagates `rusqlite` failures.
-pub fn ensure_provenance(conn: &Connection) -> Result<crate::import::ProvenanceInit, KernelError> {
+pub fn ensure_provenance(
+    conn: &Connection,
+    active_run: bool,
+) -> Result<crate::import::ProvenanceInit, KernelError> {
     conn.execute_batch("BEGIN IMMEDIATE")?;
     let outcome = (|| -> Result<crate::import::ProvenanceInit, KernelError> {
+        let existed = provenance_exists(conn)?;
+        if active_run && !existed {
+            return Ok(crate::import::ProvenanceInit::WitnessLost);
+        }
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS migrator_observability_inserts (\
              id INTEGER PRIMARY KEY NOT NULL, migration_run_id TEXT NOT NULL, \
@@ -179,9 +201,15 @@ pub fn ensure_provenance(conn: &Connection) -> Result<crate::import::ProvenanceI
              correlation_run_id TEXT NOT NULL, metrics_json TEXT NOT NULL, \
              metadata_json TEXT NOT NULL, call_id TEXT, tool_call_id TEXT)",
         )?;
+        if !instance_present(conn)? {
+            if active_run {
+                return Ok(crate::import::ProvenanceInit::WitnessLost);
+            }
+            install_instance(conn)?;
+        }
         let owned: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM migrator_observability_inserts",
-            [],
+            &format!("SELECT COUNT(*) FROM {PROVENANCE_TABLE} WHERE id <> ?1"),
+            [PROVENANCE_INSTANCE_ID],
             |row| row.get(0),
         )?;
         if owned > 0 && !triggers_exist(conn)? {
@@ -200,6 +228,38 @@ pub fn ensure_provenance(conn: &Connection) -> Result<crate::import::ProvenanceI
             Err(err)
         }
     }
+}
+
+/// Returns whether the provenance table still carries the instance marker
+/// its creation installed.
+///
+/// A dropped table can leave its trigger names on the business table, so the
+/// table's own presence is checked first: a missing table has no marker.
+fn instance_present(conn: &Connection) -> Result<bool, KernelError> {
+    if !provenance_exists(conn)? {
+        return Ok(false);
+    }
+    Ok(conn.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM {PROVENANCE_TABLE} WHERE id = ?1)"),
+        [PROVENANCE_INSTANCE_ID],
+        |row| row.get(0),
+    )?)
+}
+
+/// Installs the instance marker of a provenance table that never carried one
+/// and holds no active ownership.
+fn install_instance(conn: &Connection) -> Result<(), KernelError> {
+    conn.execute(
+        &format!(
+            "INSERT INTO {PROVENANCE_TABLE} \
+             (id, migration_run_id, owner_uid, hook, observed_at, observed_at_epoch, \
+              session_id, correlation_run_id, metrics_json, metadata_json) \
+             VALUES (?1, '', 0, ?2, '', 0.0, '', '', '{{}}', '{{}}') \
+             ON CONFLICT(id) DO NOTHING"
+        ),
+        rusqlite::params![PROVENANCE_INSTANCE_ID, PROVENANCE_INSTANCE_HOOK],
+    )?;
+    Ok(())
 }
 
 /// Installs the provenance-expiry triggers on an existing provenance table.
@@ -352,7 +412,7 @@ pub fn delete_owned_rows(
 ) -> Result<crate::import::DeleteOutcome, KernelError> {
     conn.execute_batch("BEGIN IMMEDIATE")?;
     let outcome = (|| -> Result<crate::import::DeleteOutcome, KernelError> {
-        if !provenance_exists(conn)? || !triggers_exist(conn)? {
+        if !provenance_exists(conn)? || !triggers_exist(conn)? || !instance_present(conn)? {
             return Ok(crate::import::DeleteOutcome::GenerationChanged);
         }
         let inserts = owned_rows(conn, migration_run_id)?;
@@ -963,9 +1023,9 @@ impl<'a> ObservabilityImport<'a> {
                 crate::import::InsertOutcome::GenerationChanged => {
                     return Err(crate::MigratorError::DestinationUnusable {
                         path: store.path().display().to_string(),
-                        reason: "the observability provenance expiry trigger disappeared \
-                                 before a batch insert; refusing to write rows whose ownership \
-                                 could no longer be expired"
+                        reason: "the observability provenance witness disappeared before a \
+                                 batch insert; refusing to write rows whose ownership could \
+                                 no longer be expired"
                             .to_owned(),
                     });
                 }
@@ -1045,9 +1105,9 @@ impl<'a> ObservabilityImport<'a> {
                 Ok(Some(crate::import::InsertOutcome::GenerationChanged)) => {
                     fatal = Some(crate::MigratorError::DestinationUnusable {
                         path: store.path().display().to_string(),
-                        reason: "the observability provenance expiry trigger disappeared \
-                                 before a recovery insert; refusing to write a row whose \
-                                 ownership could no longer be expired"
+                        reason: "the observability provenance witness disappeared before a \
+                                 recovery insert; refusing to write a row whose ownership \
+                                 could no longer be expired"
                             .to_owned(),
                     });
                 }
@@ -1081,7 +1141,7 @@ fn insert_batch(
     journal_error: &mut Option<crate::MigratorError>,
 ) -> Result<crate::import::InsertOutcome<Vec<bool>>, KernelError> {
     conn.execute_batch("BEGIN IMMEDIATE")?;
-    if !triggers_exist(conn)? {
+    if !triggers_exist(conn)? || !instance_present(conn)? {
         let _ = conn.execute_batch("ROLLBACK");
         return Ok(crate::import::InsertOutcome::GenerationChanged);
     }
@@ -1128,7 +1188,7 @@ fn insert_one(
     journal_error: &mut Option<crate::MigratorError>,
 ) -> Result<crate::import::InsertOutcome<bool>, KernelError> {
     conn.execute_batch("BEGIN IMMEDIATE")?;
-    if !triggers_exist(conn)? {
+    if !triggers_exist(conn)? || !instance_present(conn)? {
         let _ = conn.execute_batch("ROLLBACK");
         return Ok(crate::import::InsertOutcome::GenerationChanged);
     }
@@ -1275,7 +1335,7 @@ mod tests {
         conn.execute_batch("CREATE TABLE observability_events (id INTEGER PRIMARY KEY NOT NULL)")
             .unwrap();
         assert_eq!(
-            ensure_provenance(&conn).unwrap(),
+            ensure_provenance(&conn, false).unwrap(),
             crate::import::ProvenanceInit::Ready
         );
         conn.execute(
@@ -1293,10 +1353,117 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            ensure_provenance(&conn).unwrap(),
+            ensure_provenance(&conn, false).unwrap(),
             crate::import::ProvenanceInit::WitnessLost
         );
         assert!(!triggers_exist(&conn).unwrap());
+    }
+
+    /// The observability provenance table can be dropped between the
+    /// read-only preflight and initialization while the journal still holds
+    /// an unrolled-back run. Recreating it empty would make a later rollback
+    /// read "this run owned nothing" while its rows remain.
+    #[test]
+    fn initialization_refuses_a_lost_provenance_table_with_an_active_run() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE observability_events (id INTEGER PRIMARY KEY NOT NULL)")
+            .unwrap();
+        assert_eq!(
+            ensure_provenance(&conn, false).unwrap(),
+            crate::import::ProvenanceInit::Ready
+        );
+        conn.execute_batch(&format!("DROP TABLE {PROVENANCE_TABLE}"))
+            .unwrap();
+        assert_eq!(
+            ensure_provenance(&conn, true).unwrap(),
+            crate::import::ProvenanceInit::WitnessLost
+        );
+        assert!(
+            !provenance_exists(&conn).unwrap(),
+            "refusing must roll back the create instead of bootstrapping an empty table"
+        );
+    }
+
+    /// A same-schema replacement keeps the trigger names on the business
+    /// table; only the missing instance marker reveals the lost ownership.
+    #[test]
+    fn initialization_refuses_a_replaced_provenance_table_with_an_active_run() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE observability_events (id INTEGER PRIMARY KEY NOT NULL)")
+            .unwrap();
+        assert_eq!(
+            ensure_provenance(&conn, false).unwrap(),
+            crate::import::ProvenanceInit::Ready
+        );
+        conn.execute_batch(&format!(
+            "DROP TABLE {PROVENANCE_TABLE}; \
+             CREATE TABLE {PROVENANCE_TABLE} (\
+             id INTEGER PRIMARY KEY NOT NULL, migration_run_id TEXT NOT NULL, \
+             owner_uid INTEGER NOT NULL, hook TEXT NOT NULL, observed_at TEXT NOT NULL, \
+             observed_at_epoch REAL NOT NULL, session_id TEXT NOT NULL, \
+             correlation_run_id TEXT NOT NULL, metrics_json TEXT NOT NULL, \
+             metadata_json TEXT NOT NULL, call_id TEXT, tool_call_id TEXT)"
+        ))
+        .unwrap();
+        assert_eq!(
+            ensure_provenance(&conn, true).unwrap(),
+            crate::import::ProvenanceInit::WitnessLost
+        );
+        assert!(!instance_present(&conn).unwrap());
+    }
+
+    /// Without an active run there is no ownership to protect: an empty
+    /// table gets the marker installed instead of being refused.
+    #[test]
+    fn initialization_adopts_a_markerless_empty_table_without_active_runs() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE observability_events (id INTEGER PRIMARY KEY NOT NULL)")
+            .unwrap();
+        assert_eq!(
+            ensure_provenance(&conn, false).unwrap(),
+            crate::import::ProvenanceInit::Ready
+        );
+        conn.execute_batch(&format!(
+            "DROP TABLE {PROVENANCE_TABLE}; \
+             CREATE TABLE {PROVENANCE_TABLE} (\
+             id INTEGER PRIMARY KEY NOT NULL, migration_run_id TEXT NOT NULL, \
+             owner_uid INTEGER NOT NULL, hook TEXT NOT NULL, observed_at TEXT NOT NULL, \
+             observed_at_epoch REAL NOT NULL, session_id TEXT NOT NULL, \
+             correlation_run_id TEXT NOT NULL, metrics_json TEXT NOT NULL, \
+             metadata_json TEXT NOT NULL, call_id TEXT, tool_call_id TEXT)"
+        ))
+        .unwrap();
+        assert_eq!(
+            ensure_provenance(&conn, false).unwrap(),
+            crate::import::ProvenanceInit::Ready
+        );
+        assert!(instance_present(&conn).unwrap());
+    }
+
+    /// Rollback must refuse a same-schema replacement: the triggers survive
+    /// but the ownership rows are gone, so "removed nothing" would certify an
+    /// unproven removal.
+    #[test]
+    fn rollback_delete_refuses_a_replaced_provenance_table() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE observability_events (id INTEGER PRIMARY KEY NOT NULL)")
+            .unwrap();
+        ensure_provenance(&conn, false).unwrap();
+        conn.execute_batch(&format!(
+            "DROP TABLE {PROVENANCE_TABLE}; \
+             CREATE TABLE {PROVENANCE_TABLE} (\
+             id INTEGER PRIMARY KEY NOT NULL, migration_run_id TEXT NOT NULL, \
+             owner_uid INTEGER NOT NULL, hook TEXT NOT NULL, observed_at TEXT NOT NULL, \
+             observed_at_epoch REAL NOT NULL, session_id TEXT NOT NULL, \
+             correlation_run_id TEXT NOT NULL, metrics_json TEXT NOT NULL, \
+             metadata_json TEXT NOT NULL, call_id TEXT, tool_call_id TEXT)"
+        ))
+        .unwrap();
+        let outcome = delete_owned_rows(&conn, "run-a").unwrap();
+        assert!(matches!(
+            outcome,
+            crate::import::DeleteOutcome::GenerationChanged
+        ));
     }
 
     /// Two V1 payloads above `u64` are distinct data; a `Value` round trip

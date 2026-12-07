@@ -96,7 +96,8 @@ struct CapturedSource {
 }
 
 /// What was observed for one explicit source while the mappings were
-/// resolved: its canonical directory and identity, when it resolved at all.
+/// resolved: its canonical directory and identity. A source that cannot be
+/// resolved fails setup instead of being left uncaptured.
 struct CapturedIdentity {
     canonical: PathBuf,
     dev: u64,
@@ -121,36 +122,38 @@ impl OwnerMap {
     ///
     /// Capturing the sources first means a source alias that is re-pointed
     /// while the mappings are resolved is still checked against the directory
-    /// it named at capture time. A source that cannot be resolved now is left
-    /// uncaptured; discovery rejects it before classification, so it cannot
-    /// fall back to another directory's uid.
+    /// it named at capture time. A source that cannot be resolved fails
+    /// setup: leaving it uncaptured would let the same spelling reappear
+    /// pointing elsewhere and fall back to the replacement directory's
+    /// filesystem uid without a changed-identity check.
     ///
     /// # Errors
     ///
     /// Returns the first malformed entry, an entry whose directory cannot be
     /// stat'ed, two entries that resolve to the same directory with different
-    /// owners, or a source that no longer matches the mapping it was captured
-    /// with.
+    /// owners, a source that cannot be normalized or resolved, or a source
+    /// that no longer matches the mapping it was captured with.
     pub fn parse_with_sources(specs: &[String], sources: &[PathBuf]) -> Result<Self, String> {
-        let mut captured: Vec<(PathBuf, Option<CapturedIdentity>)> = Vec::new();
+        let mut captured: Vec<(PathBuf, CapturedIdentity)> = Vec::new();
         for source in sources {
-            let Ok(lexical) = lexical_absolute(source) else {
-                continue;
-            };
-            let identity = fs::canonicalize(source).ok().and_then(|canonical| {
-                fs::metadata(&canonical).ok().map(|meta| CapturedIdentity {
+            let lexical = lexical_absolute(source).map_err(|err| {
+                format!("--source cannot normalize '{}': {err}", source.display())
+            })?;
+            let canonical = fs::canonicalize(source)
+                .map_err(|err| format!("--source cannot resolve '{}': {err}", source.display()))?;
+            let meta = fs::metadata(&canonical)
+                .map_err(|err| format!("--source cannot stat '{}': {err}", canonical.display()))?;
+            captured.push((
+                lexical,
+                CapturedIdentity {
                     canonical,
                     dev: meta.dev(),
                     ino: meta.ino(),
-                })
-            });
-            captured.push((lexical, identity));
+                },
+            ));
         }
         let mut map = Self::parse_mappings(specs)?;
-        for (lexical, identity) in captured {
-            let Some(captured) = identity else {
-                continue;
-            };
+        for (lexical, captured) in captured {
             if let Some(mapping) = map.entries.get(&captured.canonical)
                 && (mapping.dev != captured.dev || mapping.ino != captured.ino)
             {
@@ -744,6 +747,44 @@ mod tests {
             "{}",
             discovery.rejected[0].reason
         );
+    }
+
+    /// A source that cannot be resolved while the mappings are captured must
+    /// fail setup. Treating the failed capture as "not captured" would let
+    /// the alias be restored pointing at a different directory and let
+    /// discovery adopt that replacement's filesystem uid without noticing
+    /// the configured source was never verified.
+    #[test]
+    fn an_unresolvable_source_fails_setup() {
+        let temp = tempfile::tempdir().unwrap();
+        let real_parent = temp.path().join("real-parent");
+        fs::create_dir_all(real_parent.join("store")).unwrap();
+        let alias_parent = temp.path().join("alias-parent");
+        std::os::unix::fs::symlink(real_parent.join("missing"), &alias_parent).unwrap();
+        let source = alias_parent.join("store");
+
+        let err = OwnerMap::parse_with_sources(&[], std::slice::from_ref(&source))
+            .expect_err("an explicit source that cannot be resolved must fail setup");
+        assert!(err.contains("--source cannot resolve"), "{err}");
+
+        // Restoring the alias to another directory and retrying captures the
+        // replacement as itself: the failed setup produced no map, so no
+        // discovery pass can carry the old capture forward.
+        fs::remove_file(&alias_parent).unwrap();
+        let replacement = temp.path().join("replacement-parent");
+        fs::create_dir_all(replacement.join("store")).unwrap();
+        std::os::unix::fs::symlink(&replacement, &alias_parent).unwrap();
+        let map = OwnerMap::parse_with_sources(&[], std::slice::from_ref(&source))
+            .expect("the restored alias resolves");
+        let discovery = discover(&DiscoveryOptions {
+            explicit: vec![source],
+            owner_map: map,
+            homes_root: None,
+            tmp_root: None,
+            destination_dir: temp.path().join("dest"),
+        });
+        assert_eq!(discovery.sources.len(), 1);
+        assert!(!discovery.sources[0].admin_mapped);
     }
 
     /// An explicit source without any matching mapping is still captured, so
