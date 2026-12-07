@@ -1574,6 +1574,7 @@ impl AgentSight {
             }
         }
 
+        self.retry_local_genai(true);
         self.flush_completions();
         // On shutdown, flush all remaining pending events with fallback session_id
         let abandoned = self.core.drain_pending();
@@ -1597,6 +1598,7 @@ impl AgentSight {
             log::warn!("Agent resource sampler panicked during shutdown");
         }
         // Flush all pending GenAI events before exit
+        self.retry_local_genai(true);
         self.flush_completions();
         let abandoned = self.core.drain_pending();
         self.process_aggregated_results(abandoned);

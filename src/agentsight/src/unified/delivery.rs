@@ -206,9 +206,25 @@ impl AgentSight {
                 // Keep the rejected call in flight; its sinks have already run.
                 // Backpressure until earlier calls can commit without a larger queue.
                 log::warn!("SQLite retry queue full; waiting with the current capture in flight");
+                let stop_on_shutdown = self.running.load(Ordering::SeqCst);
                 let deadline = std::time::Instant::now() + Duration::from_secs(1);
                 while !self.pending_genai.local_retries.is_empty() {
-                    if !self.running.load(Ordering::SeqCst) || std::time::Instant::now() >= deadline
+                    if stop_on_shutdown && !self.running.load(Ordering::SeqCst) {
+                        log::error!(
+                            "SQLite retry wait stopped or timed out; dropping in-flight capture with {} events",
+                            output.events.len()
+                        );
+                        return;
+                    }
+                    let attempt_deadline =
+                        deadline.max(std::time::Instant::now() + Duration::from_millis(1));
+                    self.retry_local_genai_until(true, attempt_deadline, stop_on_shutdown);
+                    if self.pending_genai.local_retries.is_empty() {
+                        break;
+                    }
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    if (stop_on_shutdown && !self.running.load(Ordering::SeqCst))
+                        || remaining.is_zero()
                     {
                         log::error!(
                             "SQLite retry wait stopped or timed out; dropping in-flight capture with {} events",
@@ -216,14 +232,10 @@ impl AgentSight {
                         );
                         return;
                     }
-                    self.retry_local_genai_until(true, deadline, true);
-                    if !self.pending_genai.local_retries.is_empty() {
-                        std::thread::sleep(Duration::from_millis(100));
-                    }
+                    std::thread::sleep(remaining.min(Duration::from_millis(100)));
                 }
                 loop {
-                    if !self.running.load(Ordering::SeqCst) || std::time::Instant::now() >= deadline
-                    {
+                    if stop_on_shutdown && !self.running.load(Ordering::SeqCst) {
                         log::error!(
                             "SQLite retry wait stopped or timed out; dropping in-flight capture with {} events",
                             output.events.len()
@@ -234,7 +246,18 @@ impl AgentSight {
                         Ok(()) => break,
                         Err(error) if is_retryable_sqlite_write(error.as_ref()) => {
                             self.maybe_export_runtime_metrics();
-                            std::thread::sleep(Duration::from_millis(100));
+                            let remaining =
+                                deadline.saturating_duration_since(std::time::Instant::now());
+                            if (stop_on_shutdown && !self.running.load(Ordering::SeqCst))
+                                || remaining.is_zero()
+                            {
+                                log::error!(
+                                    "SQLite retry wait stopped or timed out; dropping in-flight capture with {} events",
+                                    output.events.len()
+                                );
+                                return;
+                            }
+                            std::thread::sleep(remaining.min(Duration::from_millis(100)));
                         }
                         Err(error) => {
                             log::error!("Failed to persist in-flight capture: {error}");
