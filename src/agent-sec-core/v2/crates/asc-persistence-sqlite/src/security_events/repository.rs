@@ -774,4 +774,31 @@ mod tests {
         );
         assert_eq!(params.len(), 4);
     }
+
+    #[test]
+    fn canonical_year_zero_rows_written_before_the_range_check_stay_readable() {
+        let conn = Connection::open_in_memory().expect("in-memory database");
+        for table in SECURITY_EVENTS_TABLES {
+            conn.execute_batch(&table.create_table_sql())
+                .expect("create security-events table");
+        }
+        // An earlier v2 build could normalize an offset input into UTC year 0.
+        // Rows already in the store must keep being returned instead of being
+        // silently discarded on upgrade; only new normalizations are rejected.
+        let timestamp = "0000-12-31T23:30:00+00:00";
+        conn.execute(
+            "INSERT INTO security_events (event_id, event_type, category, result, timestamp, \
+             timestamp_epoch, trace_id, pid, uid, session_id, run_id, call_id, tool_call_id, \
+             verdict, details) VALUES (?1, 'exec', 'exec', 'succeeded', ?2, ?3, '', 1, 1000, \
+             NULL, NULL, NULL, NULL, 'pass', '{\"verdict\":\"pass\"}')",
+            rusqlite::params!["legacy-year-zero", timestamp, -62_135_598_600.0_f64],
+        )
+        .expect("insert legacy row");
+
+        let events = SecurityEventRepository
+            .query(&conn, &EventFilters::default(), &QueryScope::All, 10, 0)
+            .expect("query succeeds");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].timestamp, timestamp);
+    }
 }
