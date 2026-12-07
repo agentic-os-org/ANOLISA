@@ -379,6 +379,9 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
                 "session_archive_file": result.get("session_archive_file"),
                 "session_origin_file": result.get("session_origin_file"),
             }
+            for field in ("input_tokens", "output_tokens"):
+                if field in result:
+                    entry[field] = result[field]
             with results_lock:
                 batch_results.append({"task_id": task_id, "trial": entry})
 

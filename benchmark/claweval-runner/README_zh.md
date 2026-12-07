@@ -139,6 +139,9 @@ claw-eval/traces/openclaw_<YY-MM-DD-HH-MM>-<unique-suffix>/
 └── batch_summary.json     # 聚合汇总
 ```
 
+对于已转换的试次，`batch_results.json` 会保留 trace 中记录的输入、输出 token 数，
+包括实测的零值。重新评分失败时仍保留这些计数。较早的 trace 可能缺少这些字段。
+
 使用 `python -m ce_runner.grader_runner --trace TRACE --task-yaml TASK` 重新评分时，
 任务 YAML 的 `task_id` 必须与 trace 头部一致。两者不一致时会报告两个 ID 并保留原 trace。
 重新评分失败且 trace 文件未被替换时，运行器会将本次评分记录为失败，原分数仍保存在文件中。
