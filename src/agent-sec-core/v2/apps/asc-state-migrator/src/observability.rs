@@ -316,12 +316,23 @@ pub fn count_owned_rows(conn: &Connection, migration_run_id: &str) -> Result<u64
 /// Idempotent, and bound to the recorded content: a recycled id pointing at
 /// other content is left alone.
 ///
+/// The generation witness is revalidated after `BEGIN IMMEDIATE`, so a
+/// business-table rebuild or rename after the read-only preflight refuses
+/// here. A missing trigger is never recreated during rollback: its absence
+/// is the evidence that the rows may no longer be this run's.
+///
 /// # Errors
 ///
 /// Propagates `rusqlite` failures.
-pub fn delete_owned_rows(conn: &Connection, migration_run_id: &str) -> Result<u64, KernelError> {
+pub fn delete_owned_rows(
+    conn: &Connection,
+    migration_run_id: &str,
+) -> Result<crate::import::DeleteOutcome, KernelError> {
     conn.execute_batch("BEGIN IMMEDIATE")?;
-    let outcome = (|| -> Result<u64, rusqlite::Error> {
+    let outcome = (|| -> Result<crate::import::DeleteOutcome, KernelError> {
+        if !provenance_exists(conn)? || !triggers_exist(conn)? {
+            return Ok(crate::import::DeleteOutcome::GenerationChanged);
+        }
         let inserts = owned_rows(conn, migration_run_id)?;
         let mut removed = 0u64;
         for insert in &inserts {
@@ -331,16 +342,20 @@ pub fn delete_owned_rows(conn: &Connection, migration_run_id: &str) -> Result<u6
             &format!("DELETE FROM {PROVENANCE_TABLE} WHERE migration_run_id = ?1"),
             [migration_run_id],
         )?;
-        Ok(removed)
+        Ok(crate::import::DeleteOutcome::Removed(removed))
     })();
     match outcome {
-        Ok(removed) => {
+        Ok(crate::import::DeleteOutcome::Removed(removed)) => {
             conn.execute_batch("COMMIT")?;
-            Ok(removed)
+            Ok(crate::import::DeleteOutcome::Removed(removed))
+        }
+        Ok(crate::import::DeleteOutcome::GenerationChanged) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Ok(crate::import::DeleteOutcome::GenerationChanged)
         }
         Err(err) => {
             let _ = conn.execute_batch("ROLLBACK");
-            Err(err.into())
+            Err(err)
         }
     }
 }

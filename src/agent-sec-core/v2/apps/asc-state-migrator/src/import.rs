@@ -522,6 +522,30 @@ pub fn apply(
     // relies on; they exist before the first row is inserted.
     required(store.with_connection(true, ensure_event_provenance)?)?;
     required(observability_store.with_connection(true, crate::observability::ensure_provenance)?)?;
+    // Initialization uses `CREATE TRIGGER IF NOT EXISTS`, which leaves a
+    // conflicting trigger name on a renamed backup table untouched. Validate
+    // both stores now, before the durable `begin`, so this apply cannot record
+    // a run whose rows could neither be expired with their business rows nor
+    // proved to a later rollback.
+    if !required(store.with_connection(true, event_triggers_exist)?)? {
+        return Err(crate::MigratorError::DestinationUnusable {
+            path: destination.display().to_string(),
+            reason: "a security-event provenance trigger name is bound to another table, so \
+                     this run's ownership could not be verified or expired; remove the \
+                     conflicting trigger before applying"
+                .to_owned(),
+        });
+    }
+    if !required(observability_store.with_connection(true, crate::observability::triggers_exist)?)?
+    {
+        return Err(crate::MigratorError::DestinationUnusable {
+            path: observability_destination.display().to_string(),
+            reason: "an observability provenance trigger name is bound to another table, so \
+                     this run's ownership could not be verified or expired; remove the \
+                     conflicting trigger before applying"
+                .to_owned(),
+        });
+    }
     run_journal.start(
         &started_at,
         &destination.display().to_string(),
@@ -1131,29 +1155,24 @@ fn verify_run(
     // Verification uses the same generation witness as apply and rollback:
     // the provenance table alone still holds stale ids after a business-table
     // rebuild or rename, so the expiry triggers must remain attached to the
-    // expected table with their expiry body.
-    let event_generation = required(store.with_connection(true, |conn| {
-        if !provenance_table_exists(conn, EVENT_PROVENANCE_TABLE)? {
-            return Ok(false);
-        }
-        event_triggers_exist(conn)
-    })?)?;
-    let observability_generation =
-        required(observability_store.with_connection(true, |conn| {
-            if !crate::observability::provenance_exists(conn)? {
-                return Ok(false);
-            }
-            crate::observability::triggers_exist(conn)
-        })?)?;
+    // expected table with their expiry body. The witness check and the count
+    // it authorizes run in one read transaction: a schema repair by another
+    // writer between them could otherwise let a count from the new generation
+    // be certified by the old generation's witness.
     let (present, security_expected, security_verified) = if record.transactional {
-        if event_generation {
-            let present = required(store.with_connection(true, |conn| {
-                count_owned_events(conn, &record.run_id).map_err(KernelError::from)
-            })?)?;
-            (present, record.event_inserts.len(), true)
-        } else {
-            (0, record.event_inserts.len(), false)
-        }
+        let (present, verified) = required(store.with_connection(true, |conn| {
+            read_snapshot(conn, |conn| {
+                if !provenance_table_exists(conn, EVENT_PROVENANCE_TABLE)?
+                    || !event_triggers_exist(conn)?
+                {
+                    return Ok((0, false));
+                }
+                let present =
+                    count_owned_events(conn, &record.run_id).map_err(KernelError::from)?;
+                Ok((present, true))
+            })
+        })?)?;
+        (present, record.event_inserts.len(), verified)
     } else {
         let (present, expected) = if record.event_inserts.is_empty() {
             let present = required(store.with_connection(true, |conn| {
@@ -1173,34 +1192,39 @@ fn verify_run(
     } else {
         security_expected
     };
-    let (observability_present, observability_expected_len, observability_verified) =
-        if record.transactional {
-            if observability_generation {
-                let present = required(observability_store.with_connection(true, |conn| {
-                    crate::observability::count_owned_rows(conn, &record.run_id)
-                })?)?;
-                (present, record.observability_inserts.len(), true)
-            } else {
-                (0, record.observability_inserts.len(), false)
-            }
+    let (observability_present, observability_expected_len, observability_verified) = if record
+        .transactional
+    {
+        let (present, verified) = required(observability_store.with_connection(true, |conn| {
+            read_snapshot(conn, |conn| {
+                if !crate::observability::provenance_exists(conn)?
+                    || !crate::observability::triggers_exist(conn)?
+                {
+                    return Ok((0, false));
+                }
+                let present = crate::observability::count_owned_rows(conn, &record.run_id)?;
+                Ok((present, true))
+            })
+        })?)?;
+        (present, record.observability_inserts.len(), verified)
+    } else {
+        let (present, expected) = if record.observability_inserts.is_empty() {
+            let present = required(observability_store.with_connection(true, |conn| {
+                crate::observability::chunked_rowids(
+                    conn,
+                    &record.imported_observability_rowids,
+                    crate::observability::count_rowids_present,
+                )
+            })?)?;
+            (present, record.imported_observability_rowids.len())
         } else {
-            let (present, expected) = if record.observability_inserts.is_empty() {
-                let present = required(observability_store.with_connection(true, |conn| {
-                    crate::observability::chunked_rowids(
-                        conn,
-                        &record.imported_observability_rowids,
-                        crate::observability::count_rowids_present,
-                    )
-                })?)?;
-                (present, record.imported_observability_rowids.len())
-            } else {
-                let present = required(observability_store.with_connection(true, |conn| {
-                    count_observability_inserts(conn, &record.observability_inserts)
-                })?)?;
-                (present, record.observability_inserts.len())
-            };
-            (present, expected, false)
+            let present = required(observability_store.with_connection(true, |conn| {
+                count_observability_inserts(conn, &record.observability_inserts)
+            })?)?;
+            (present, record.observability_inserts.len())
         };
+        (present, expected, false)
+    };
     let observability_expected = if record.rolled_back {
         0
     } else {
@@ -1263,6 +1287,28 @@ fn verify_run(
     })
 }
 
+/// Runs `read` in one deferred read transaction on the store's connection.
+///
+/// The snapshot is taken at the first read, so a generation check and the
+/// count it authorizes see one schema generation even while another writer
+/// repairs the destination.
+fn read_snapshot<T>(
+    conn: &Connection,
+    read: impl FnOnce(&Connection) -> Result<T, KernelError>,
+) -> Result<T, KernelError> {
+    conn.execute_batch("BEGIN DEFERRED")?;
+    match read(conn) {
+        Ok(value) => {
+            conn.execute_batch("COMMIT")?;
+            Ok(value)
+        }
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(err)
+        }
+    }
+}
+
 fn identity_matches(dir: &str, file: &str, identity: &FileIdentity) -> bool {
     let path = Path::new(dir).join(file);
     let Ok(meta) = fs::symlink_metadata(&path) else {
@@ -1280,6 +1326,7 @@ fn identity_matches(dir: &str, file: &str, identity: &FileIdentity) -> bool {
 ///
 /// Fails when no selector is given, the run is unknown or already rolled
 /// back, or the destination refuses the deletes.
+#[allow(clippy::too_many_lines)] // Selection, both stores' delete transactions, and markers stay in one function so their order is auditable.
 pub fn rollback(
     destination: &Path,
     run_id: Option<&str>,
@@ -1359,21 +1406,43 @@ pub fn rollback(
                 .to_owned(),
         });
     }
-    // Keep provenance tied to its business row for the deletes below and for
-    // every later writer of this destination.
-    required(store.with_connection(true, ensure_event_triggers)?)?;
-    required(observability_store.with_connection(true, crate::observability::ensure_triggers)?)?;
+    // The deletes validate the existing generation witness inside their own
+    // write transaction: reinstalling a missing trigger here would bless
+    // provenance that stopped describing the live table after the read-only
+    // preflight.
     let mut runs = Vec::new();
     let now = asc_security_events::timestamp::now_iso();
     for index in targets {
         let record = &records[index];
-        let removed = required(
+        let removed = match required(
             store.with_connection(true, |conn| delete_owned_events(conn, &record.run_id))?,
-        )?;
+        )? {
+            DeleteOutcome::Removed(removed) => removed,
+            DeleteOutcome::GenerationChanged => {
+                return Err(crate::MigratorError::DestinationUnusable {
+                    path: destination.display().to_string(),
+                    reason: "the security-event provenance generation changed before its \
+                             rollback deletes; refusing to delete rows whose ownership can no \
+                             longer be proved"
+                        .to_owned(),
+                });
+            }
+        };
         let observability_removed =
-            required(observability_store.with_connection(true, |conn| {
+            match required(observability_store.with_connection(true, |conn| {
                 crate::observability::delete_owned_rows(conn, &record.run_id)
-            })?)?;
+            })?)? {
+                DeleteOutcome::Removed(removed) => removed,
+                DeleteOutcome::GenerationChanged => {
+                    return Err(crate::MigratorError::DestinationUnusable {
+                        path: observability_destination.display().to_string(),
+                        reason: "the observability provenance generation changed before its \
+                                 rollback deletes; refusing to delete rows whose ownership can \
+                                 no longer be proved"
+                            .to_owned(),
+                    });
+                }
+            };
         // Deletes are idempotent and provenance-bound, so a crash between
         // them and this marker is repaired by re-running rollback; the marker
         // is appended, never rewritten over other evidence.
@@ -1423,6 +1492,15 @@ fn count_owned_events(conn: &Connection, run_id: &str) -> Result<u64, rusqlite::
     .map(|count| u64::try_from(count).expect("COUNT(*) is never negative"))
 }
 
+/// Result of one run's provenance-bound delete transaction.
+pub(crate) enum DeleteOutcome {
+    /// Rows removed and their provenance.
+    Removed(u64),
+    /// The provenance witness no longer describes the live table; nothing
+    /// was deleted.
+    GenerationChanged,
+}
+
 /// Deletes the rows the provenance table attributes to one run, then the
 /// provenance rows themselves, in a single transaction.
 ///
@@ -1432,9 +1510,19 @@ fn count_owned_events(conn: &Connection, run_id: &str) -> Result<u64, rusqlite::
 /// under itself. Idempotent: a retried rollback finds no provenance rows and
 /// removes nothing. A row whose content or owner changed since the insert no
 /// longer matches the join and is left alone.
-fn delete_owned_events(conn: &Connection, run_id: &str) -> Result<u64, KernelError> {
+///
+/// The generation witness is revalidated after `BEGIN IMMEDIATE`: no other
+/// writer can drop or move the triggers between that check and the deletes,
+/// so a schema change after the read-only preflight refuses here instead of
+/// deleting rows it can no longer attribute. Missing triggers are never
+/// recreated: their absence is the evidence that the table generation
+/// changed.
+fn delete_owned_events(conn: &Connection, run_id: &str) -> Result<DeleteOutcome, KernelError> {
     conn.execute_batch("BEGIN IMMEDIATE")?;
-    let outcome = (|| -> Result<u64, rusqlite::Error> {
+    let outcome = (|| -> Result<DeleteOutcome, KernelError> {
+        if !provenance_table_exists(conn, EVENT_PROVENANCE_TABLE)? || !event_triggers_exist(conn)? {
+            return Ok(DeleteOutcome::GenerationChanged);
+        }
         let ids: Vec<String> = {
             let mut statement = conn.prepare(
                 "SELECT p.event_id FROM migrator_event_inserts p JOIN security_events s \
@@ -1455,16 +1543,20 @@ fn delete_owned_events(conn: &Connection, run_id: &str) -> Result<u64, KernelErr
             "DELETE FROM migrator_event_inserts WHERE migration_run_id = ?1",
             [run_id],
         )?;
-        Ok(removed)
+        Ok(DeleteOutcome::Removed(removed))
     })();
     match outcome {
-        Ok(removed) => {
+        Ok(DeleteOutcome::Removed(removed)) => {
             conn.execute_batch("COMMIT")?;
-            Ok(removed)
+            Ok(DeleteOutcome::Removed(removed))
+        }
+        Ok(DeleteOutcome::GenerationChanged) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Ok(DeleteOutcome::GenerationChanged)
         }
         Err(err) => {
             let _ = conn.execute_batch("ROLLBACK");
-            Err(err.into())
+            Err(err)
         }
     }
 }
@@ -1505,4 +1597,35 @@ fn count_ids_present(conn: &Connection, ids: &[String]) -> Result<u64, rusqlite:
         row.get::<_, i64>(0)
     })
     .map(|count| u64::try_from(count).expect("COUNT(*) is never negative"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Rollback's delete transaction must refuse when the expiry witness is
+    /// gone, and must not put it back: recreating the triggers would bless
+    /// provenance that no longer describes the live table.
+    #[test]
+    fn rollback_delete_refuses_without_recreating_expiry_triggers() {
+        let home = tempfile::tempdir().unwrap();
+        let destination = home.path().join("security-events.db");
+        let store = open_destination(&destination).unwrap();
+        store
+            .with_connection(true, |conn| {
+                ensure_event_provenance(conn)?;
+                conn.execute_batch(
+                    "DROP TRIGGER migrator_event_inserts_expire_delete; \
+                     DROP TRIGGER migrator_event_inserts_expire_update",
+                )?;
+                let outcome = delete_owned_events(conn, "run")?;
+                assert!(matches!(outcome, DeleteOutcome::GenerationChanged));
+                assert!(
+                    !event_triggers_exist(conn)?,
+                    "rollback must not recreate a missing generation witness"
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
 }

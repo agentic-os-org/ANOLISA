@@ -76,6 +76,11 @@ struct OwnerMapping {
     /// an ancestor retarget that changes the canonical path still identifies
     /// the configured source.
     names: Vec<PathBuf>,
+    /// Spellings of explicit `--source` arguments that resolved to this
+    /// directory when the mapping was parsed. A source reached through a
+    /// different alias than the mapped spelling would otherwise lose its
+    /// mapping if that alias is re-pointed before discovery.
+    bound_sources: Vec<PathBuf>,
 }
 
 impl OwnerMap {
@@ -120,6 +125,7 @@ impl OwnerMap {
                 dev: target.dev(),
                 ino: target.ino(),
                 names: vec![named],
+                bound_sources: Vec::new(),
             };
             for existing in entries.values() {
                 if existing.dev == mapping.dev
@@ -151,6 +157,49 @@ impl OwnerMap {
         Ok(Self { entries })
     }
 
+    /// Binds explicit `--source` arguments to the mapping their directory
+    /// resolves to now, while the map is still fresh.
+    ///
+    /// A source and a mapping can reach the same directory through different
+    /// aliases. Recording the source spelling here means a later re-point of
+    /// that alias is rejected as a changed identity instead of silently
+    /// falling back to the filesystem uid.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first source whose canonical directory is a mapped key but
+    /// whose identity already differs from that mapping.
+    pub fn bind_sources(&mut self, sources: &[PathBuf]) -> Result<(), String> {
+        for source in sources {
+            let Ok(lexical) = lexical_absolute(source) else {
+                continue;
+            };
+            let Ok(canonical) = fs::canonicalize(source) else {
+                continue;
+            };
+            let Ok(meta) = fs::metadata(&canonical) else {
+                continue;
+            };
+            if let Some(mapping) = self.entries.get_mut(&canonical)
+                && (mapping.dev != meta.dev() || mapping.ino != meta.ino())
+            {
+                return Err(format!(
+                    "'{}' changed identity since --map-owner was parsed",
+                    source.display()
+                ));
+            }
+            for mapping in self.entries.values_mut() {
+                if mapping.dev == meta.dev()
+                    && mapping.ino == meta.ino()
+                    && !mapping.bound_sources.contains(&lexical)
+                {
+                    mapping.bound_sources.push(lexical.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Returns the mapped owner for the directory that is open with the given
     /// identity.
     ///
@@ -180,6 +229,9 @@ impl OwnerMap {
         // changes the canonical path, so the originally named spelling is
         // checked too: the configured source is still the path the
         // administrator wrote, even when its parent now resolves elsewhere.
+        // Explicit sources bound to the mapping cover the remaining case: a
+        // source and the map reached one directory through different aliases,
+        // and the source alias was re-pointed before discovery.
         let canonical = fs::canonicalize(dir)
             .map_err(|err| format!("cannot resolve '{}' for --map-owner: {err}", dir.display()))?;
         let lexical = lexical_absolute(dir).map_err(|err| {
@@ -189,7 +241,9 @@ impl OwnerMap {
             )
         })?;
         for (recorded, mapping) in &self.entries {
-            let same_path = *recorded == canonical || mapping.names.contains(&lexical);
+            let same_path = *recorded == canonical
+                || mapping.names.contains(&lexical)
+                || mapping.bound_sources.contains(&lexical);
             let changed_identity = mapping.dev != dev || mapping.ino != ino;
             if same_path && changed_identity {
                 return Err(
@@ -589,6 +643,46 @@ mod tests {
         let moved = temp.path().join("restore-moved");
         fs::rename(&restore, &moved).unwrap();
         std::os::unix::fs::symlink(&decoy, &restore).unwrap();
+
+        let discovery = discover(&DiscoveryOptions {
+            explicit: vec![source.clone()],
+            owner_map: map,
+            homes_root: None,
+            tmp_root: None,
+            destination_dir: temp.path().join("dest"),
+        });
+        assert!(discovery.sources.is_empty());
+        assert_eq!(discovery.rejected.len(), 1);
+        assert!(
+            discovery.rejected[0].reason.contains("changed identity"),
+            "{}",
+            discovery.rejected[0].reason
+        );
+    }
+
+    /// The source and the map can reach one directory through different
+    /// aliases. Binding the source at parse time keeps that proof when the
+    /// alias is re-pointed before discovery; otherwise neither the canonical
+    /// key nor the mapped spelling matches and the source would silently
+    /// fall back to the filesystem uid.
+    #[test]
+    fn a_source_alias_retargeted_after_binding_is_rejected() {
+        let temp = tempfile::tempdir().unwrap();
+        let real_parent = temp.path().join("real-parent");
+        let real = real_parent.join("store");
+        fs::create_dir_all(&real).unwrap();
+        let alias_parent = temp.path().join("alias-parent");
+        std::os::unix::fs::symlink(&real_parent, &alias_parent).unwrap();
+        let source = alias_parent.join("store");
+
+        let mut map = OwnerMap::parse(&[format!("{}=1001", real.display())]).expect("owner map");
+        map.bind_sources(std::slice::from_ref(&source))
+            .expect("the alias resolves to the mapped directory when bound");
+
+        fs::remove_file(&alias_parent).unwrap();
+        let replacement = temp.path().join("replacement-parent");
+        fs::create_dir_all(replacement.join("store")).unwrap();
+        std::os::unix::fs::symlink(&replacement, &alias_parent).unwrap();
 
         let discovery = discover(&DiscoveryOptions {
             explicit: vec![source.clone()],

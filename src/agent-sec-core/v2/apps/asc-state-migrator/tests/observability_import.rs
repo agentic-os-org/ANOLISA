@@ -2931,3 +2931,115 @@ fn an_ambiguous_recovery_record_is_malformed_not_guessed() {
     );
     journal::load(&journal::journal_path(&destination)).expect("the journal stays readable");
 }
+
+/// Leaves a trigger name bound to a renamed backup, the way a maintenance
+/// rename followed by the writer's schema repair does. `CREATE TRIGGER IF NOT
+/// EXISTS` will not touch it, so apply must validate the binding itself.
+fn install_conflicting_security_triggers(conn: &Connection) {
+    conn.execute_batch(
+        "CREATE TABLE migrator_event_inserts (event_id TEXT PRIMARY KEY NOT NULL, \
+         migration_run_id TEXT NOT NULL, owner_uid INTEGER NOT NULL) WITHOUT ROWID; \
+         CREATE TABLE security_events_backup AS SELECT * FROM security_events; \
+         CREATE TRIGGER migrator_event_inserts_expire_delete AFTER DELETE ON \
+         security_events_backup BEGIN DELETE FROM migrator_event_inserts \
+         WHERE event_id = old.event_id; END; \
+         CREATE TRIGGER migrator_event_inserts_expire_update AFTER UPDATE ON \
+         security_events_backup BEGIN DELETE FROM migrator_event_inserts \
+         WHERE event_id = old.event_id; END;",
+    )
+    .unwrap();
+}
+
+fn install_conflicting_observability_triggers(conn: &Connection) {
+    conn.execute_batch(
+        "CREATE TABLE migrator_observability_inserts (id INTEGER PRIMARY KEY NOT NULL, \
+         migration_run_id TEXT NOT NULL); \
+         CREATE TABLE observability_events_backup AS SELECT * FROM observability_events; \
+         CREATE TRIGGER migrator_observability_inserts_expire_delete AFTER DELETE ON \
+         observability_events_backup BEGIN DELETE FROM migrator_observability_inserts \
+         WHERE id = old.id; END; \
+         CREATE TRIGGER migrator_observability_inserts_expire_update AFTER UPDATE ON \
+         observability_events_backup BEGIN DELETE FROM migrator_observability_inserts \
+         WHERE id = old.id; END;",
+    )
+    .unwrap();
+}
+
+/// A fresh destination (no journaled run, so the read-only preflight is
+/// skipped) whose trigger names already belong to a renamed backup must not
+/// begin a run it could never verify or roll back.
+fn assert_apply_refuses_conflicting_provenance(security: bool, observability: bool) {
+    let home = tempfile::tempdir().unwrap();
+    let destination = home.path().join("dest/security-events.db");
+    fs::create_dir_all(destination.parent().unwrap()).unwrap();
+    let observability_destination = home.path().join("dest/observability.db");
+
+    let security_conn = Connection::open(&destination).unwrap();
+    security_conn.execute_batch(SEC_V1_SCHEMA).unwrap();
+    security_conn
+        .pragma_update(None, "user_version", 3)
+        .unwrap();
+    if security {
+        install_conflicting_security_triggers(&security_conn);
+    }
+    drop(security_conn);
+
+    let observability_conn = Connection::open(&observability_destination).unwrap();
+    observability_conn.execute_batch(OBS_V1_SCHEMA).unwrap();
+    observability_conn
+        .pragma_update(None, "user_version", 1)
+        .unwrap();
+    if observability {
+        install_conflicting_observability_triggers(&observability_conn);
+    }
+    drop(observability_conn);
+
+    let source = home.path().join("a/.agent-sec-core");
+    seed_observability_source(
+        &source,
+        1001,
+        &[(
+            "before_agent_run",
+            current_epoch(),
+            "s-1",
+            "r-1",
+            "{\"user_input\":\"x\"}",
+            None,
+        )],
+        "",
+        true,
+    );
+    let options = discovery_for(&destination, std::slice::from_ref(&source));
+
+    let err = import::apply(
+        &scan_all(&options),
+        &[],
+        &destination,
+        &apply_options(Some(30), Some(7), false),
+    )
+    .expect_err("a conflicting provenance trigger must refuse the apply");
+    assert!(err.to_string().contains("trigger"), "{err}");
+    assert!(
+        journal::load(&journal::journal_path(&destination))
+            .unwrap()
+            .is_empty(),
+        "the refused apply records no run"
+    );
+    assert_eq!(sqlite_count(&destination, "security_events"), 0);
+    assert_eq!(
+        sqlite_count(&observability_destination, "observability_events"),
+        0
+    );
+}
+
+#[test]
+fn apply_refuses_security_triggers_bound_to_a_renamed_backup() {
+    assert_apply_refuses_conflicting_provenance(true, false);
+}
+
+/// The observability store is validated independently: an intact security
+/// store must not mask a conflicting observability trigger binding.
+#[test]
+fn apply_refuses_observability_triggers_bound_to_a_renamed_backup() {
+    assert_apply_refuses_conflicting_provenance(false, true);
+}

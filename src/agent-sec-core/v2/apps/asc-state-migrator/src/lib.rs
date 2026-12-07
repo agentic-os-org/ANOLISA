@@ -114,7 +114,10 @@ fn discovery_options(
     common: &CommonArgs,
     destination: &Path,
 ) -> Result<DiscoveryOptions, MigratorError> {
-    let owner_map = OwnerMap::parse(&common.map_owner).map_err(MigratorError::Usage)?;
+    let mut owner_map = OwnerMap::parse(&common.map_owner).map_err(MigratorError::Usage)?;
+    owner_map
+        .bind_sources(&common.sources)
+        .map_err(MigratorError::Usage)?;
     Ok(DiscoveryOptions {
         explicit: common.sources.clone(),
         owner_map,
