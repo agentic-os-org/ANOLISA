@@ -358,8 +358,10 @@ def _entries_to_atif(entries: Iterable[dict], filepath: Path) -> Optional[dict]:
             # cumulatively advance) the same usage, so counting each record
             # doubles the cost input.
             if usage:
-                # Numeric record positions cannot collide with provider string IDs.
-                key = _nonempty_str(msg.get("id")) or len(pending_steps)
+                # A message ID can recur in a different request. Anonymous
+                # records use a numeric position, distinct from provider IDs.
+                message_id = _nonempty_str(msg.get("id")) or len(pending_steps)
+                key = (message_id, _nonempty_str(entry.get("requestId")))
                 usage_groups.setdefault(key, []).append((step, usage))
             # Cache creation contributes to a prompt total only with a measured
             # input count. Defer an otherwise empty step until accounting is known.

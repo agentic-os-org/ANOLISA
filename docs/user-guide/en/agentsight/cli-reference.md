@@ -807,6 +807,12 @@ its artifact name. Existing unrelated destination files and source files are pre
 The directory is created on demand. Stdout emits one JSON record per exported file with
 `_atif_file`, `_source_file`, `_session_id`, and `_steps`.
 
+For Claude transcripts, export and cost analysis group usage by message ID and
+request ID. Each counter keeps its latest measured value within that pair, so
+an output-only update retains earlier input and cache counts. Two requests
+that reuse a message ID contribute separately. If an older export combined
+their usage, rerun the export against the original JSONL before analyzing cost.
+
 Exports use UTF-8 and the existing converter's filtering and truncation rules; they are
 not a lossless backup of raw logs. They contain conversation content, so keep them in a
 local directory intended for that data. Write failures are counted in stderr's summary,
