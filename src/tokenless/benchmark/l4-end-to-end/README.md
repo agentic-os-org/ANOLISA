@@ -487,6 +487,10 @@ commands; they do not connect to a host, invoke Docker or call a model.
 
 An arm-level token-report refusal excludes the whole cell from the clean pool;
 a current report naming aggregate mismatches excludes only those instances.
+In `totals_by_arm`, the token counts, request counts and cache shares cover
+the retained billing instances. `excluded_billing_instances` counts instances
+omitted for contradictory evidence. Wall-clock durations still cover all timed
+results. The raw per-arm `report.json` keeps disputed measurements for inspection.
 Each report attempt uses a unique candidate file, so an older report cannot
 supply evidence for a failed retry. Provisioning always invokes incremental
 Cargo builds and records the Tokenless executable SHA-256 rather than trusting
