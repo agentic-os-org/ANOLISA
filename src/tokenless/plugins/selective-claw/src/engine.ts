@@ -9,7 +9,7 @@ import type {
   IngestResult,
 } from "./openclaw-bridge.js";
 import type { SelectiveClawConfig } from "./types.js";
-import type { SummarizeFn } from "./summarize.js";
+import { MAX_PARALLEL_SUMMARIES, SessionSummaryRequests, type SummarizeFn } from "./summarize.js";
 import { runMigrations } from "./db/migration.js";
 import { MessageStore } from "./store/message-store.js";
 import type { MessageRecord } from "./store/message-store.js";
@@ -71,6 +71,7 @@ export class SelectiveContextEngine implements ContextEngine {
 
   private activeSessionId: string | null = null;
   private turnSummaryCache = new Map<string, Map<number, string>>();
+  private summaryRequests = new Map<string, SessionSummaryRequests>();
   private turnMessagesCache = new Map<string, Map<number, AgentMessage[]>>();
   private sessionAccessOrder: string[] = [];
 
@@ -424,28 +425,34 @@ export class SelectiveContextEngine implements ContextEngine {
     const summarizeFn = this.summarizeFn;
     if (!summarizeFn || olderTurns.length === 0) return summaries;
     const needSummary = olderTurns.filter((turn) => !summaries.has(turn.turnSeq));
+    if (needSummary.length === 0) return summaries;
+    const requests = this.summaryRequests.get(sessionId) ?? new SessionSummaryRequests();
+    this.summaryRequests.set(sessionId, requests);
 
-    const results = await Promise.allSettled(
-      needSummary.map((turn) => {
+    for (let offset = 0; offset < needSummary.length; offset += MAX_PARALLEL_SUMMARIES) {
+      if (this.summaryRequests.get(sessionId) !== requests) break;
+      const batch = needSummary.slice(offset, offset + MAX_PARALLEL_SUMMARIES);
+      await Promise.all(batch.map(async (turn) => {
+        const archiveTurn = bindings.get(turn.turnSeq);
+        const ready = archiveTurn === undefined ? undefined : archived.get(archiveTurn);
+        if (ready !== undefined) {
+          summaries.set(turn.turnSeq, ready);
+          return;
+        }
         const text = turn.messages
           .map((message) => `${message.role}: ${this.extractContent(message)}`)
           .join("\n");
-        return summarizeFn(text).then((summary) => ({ turnSeq: turn.turnSeq, summary }));
-      }),
-    );
-
-    for (const result of results) {
-      if (result.status !== "fulfilled") continue;
-      const { turnSeq, summary } = result.value;
-      summaries.set(turnSeq, summary);
-      const archiveTurn = bindings.get(turnSeq);
-      if (archiveTurn === undefined) continue;
-      archived.set(archiveTurn, summary);
-      try {
-        this.store.setTurnSummary(sessionId, archiveTurn, summary);
-      } catch {
-        // best-effort persist
-      }
+        const summary = await requests.request(text, summarizeFn);
+        summaries.set(turn.turnSeq, typeof summary === "string" ? summary : summary.preview);
+        if (typeof summary !== "string" || archiveTurn === undefined || archived.has(archiveTurn)) return;
+        if (this.summaryRequests.get(sessionId) !== requests) return;
+        archived.set(archiveTurn, summary);
+        try {
+          this.store.setTurnSummary(sessionId, archiveTurn, summary);
+        } catch {
+          // best-effort persist
+        }
+      }));
     }
     return summaries;
   }
@@ -471,6 +478,7 @@ export class SelectiveContextEngine implements ContextEngine {
     while (this.sessionAccessOrder.length > MAX_CACHED_SESSIONS) {
       const evicted = this.sessionAccessOrder.shift()!;
       this.turnSummaryCache.delete(evicted);
+      this.summaryRequests.delete(evicted);
       this.turnMessagesCache.delete(evicted);
     }
   }
