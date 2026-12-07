@@ -653,6 +653,54 @@ class TestReplacementProtocol(unittest.TestCase):
                     self.assertIn("ENV_DEPENDENCY_MISSING", specific["additionalContext"])
                     self.assertNotIn("updatedToolOutput", specific)
 
+    def test_qwencode_error_status_is_independent_of_wrapper_encoding(self):
+        failure = {"stderr": "sh: rg: command not found", "exitCode": 127}
+        cases = {
+            "returnDisplay exitCode": {"returnDisplay": failure},
+            "outer isError": {
+                "llmContent": failure["stderr"],
+                "returnDisplay": "command failed",
+                "isError": True,
+            },
+        }
+        for name, wrapper in cases.items():
+            for serialized in (False, True):
+                with self.subTest(case=name, serialized=serialized):
+                    result = _run_hook(
+                        {
+                            "tool_name": "run_shell_command",
+                            "tool_response": json.dumps(wrapper) if serialized else wrapper,
+                        },
+                        agent_id="qwencode",
+                        mock_tokenless_path=self.mock_bin,
+                        isolated_home=self.isolated_home,
+                    )
+                    self.assertNotIn("_subprocess_error", result)
+                    with open(os.path.join(self.tmpdir, "request.json")) as f:
+                        request = json.load(f)
+                    self.assertEqual(request["status"], "error")
+                    self.assertEqual(request["content"], failure["stderr"])
+                    specific = result["hookSpecificOutput"]
+                    self.assertIn("ENV_DEPENDENCY_MISSING", specific["additionalContext"])
+                    self.assertNotIn("updatedToolOutput", specific)
+
+    def test_qwencode_bare_serialized_json_keeps_business_is_error_field(self):
+        payload = {"isError": True, "description": "example result " * 25}
+        result = _run_hook(
+            {
+                "tool_name": "mcp__reports__get_report",
+                "tool_response": json.dumps(payload),
+            },
+            agent_id="qwencode",
+            mock_tokenless_path=self.mock_bin,
+            isolated_home=self.isolated_home,
+        )
+        self.assertNotIn("_subprocess_error", result)
+        with open(os.path.join(self.tmpdir, "request.json")) as f:
+            request = json.load(f)
+        self.assertEqual(request["status"], "success")
+        self.assertEqual(json.loads(request["content"]), payload)
+
     def test_claude_code_uses_updated_tool_output(self):
         """Claude Code adapter should use updatedToolOutput, not additionalContext."""
         large_payload = _make_large_json_payload()
