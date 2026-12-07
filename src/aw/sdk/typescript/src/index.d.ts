@@ -198,7 +198,12 @@ export class Admission {
       };
   /** Current Task is acknowledged, live and belongs to the active registration. */
   readonly attached: boolean;
-  /** Guard missing routes locally. Cancellation and permanent admission errors reject. */
+  /** Deployment error that degraded this side attachment to unknown policy. */
+  readonly diagnostic?: unknown;
+  /**
+   * Guard missing routes locally. Cancellation and closure reject; deployment
+   * errors are reported once, stay on `diagnostic` and return undefined.
+   */
   prepareAttached(signal?: AbortSignal): Promise<Routes | undefined>;
   prepare(signal?: AbortSignal): Promise<void>;
   emit: Task["emit"];
@@ -207,3 +212,5 @@ export class Admission {
   closeAttached(): Promise<void>;
   close(): Promise<void>;
 }
+/** Whether a side attachment degrades on this AW fault; reports it once. */
+export function degradesAttachment(instance: Instance, error: unknown): boolean;

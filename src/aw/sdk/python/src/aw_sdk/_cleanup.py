@@ -26,11 +26,12 @@ async def drain(operation: Coroutine | asyncio.Task) -> None:
 
 
 async def shutdown(instance: "Instance") -> None:
-    unresolved = []
+    """Run every cleanup stage, then raise the earliest unresolved failure."""
+    stopped = released = None
     try:
         await instance.stop()
     except (Exception, asyncio.CancelledError) as error:
-        unresolved.append(error)
+        stopped = error
     if instance._connecting:
         await asyncio.gather(instance._connecting, return_exceptions=True)
         instance._connecting = None
@@ -43,13 +44,10 @@ async def shutdown(instance: "Instance") -> None:
         try:
             await instance._release_registration(connection)
         except (Exception, asyncio.CancelledError) as error:
-            if isinstance(error, AwError) and error.unavailable and not failed and not unresolved:
-                # Offline shutdown is best effort. Retain the handle for a later close.
-                logging.getLogger(__name__).warning("AW registration release pending")
-                return
-            unresolved.append(error)
+            released = error
         else:
             instance.connection = instance.retired = instance.pending = None
+    children = []
     for task, error in failed:
         if connection and connection.get("released") and task.connection is connection:
             # The acknowledged root drained these children. Finish local cleanup
@@ -57,8 +55,25 @@ async def shutdown(instance: "Instance") -> None:
             try:
                 await task.close()
             except (Exception, asyncio.CancelledError) as failure:
-                unresolved.append(failure)
+                children.append(failure)
         else:
-            unresolved.append(error)
-    if unresolved:
-        raise unresolved[0]
+            children.append(error)
+    if (isinstance(released, AwError) and released.unavailable
+            and stopped is None and not children):
+        # Offline shutdown is best effort. Retain the handle for a later close.
+        logging.getLogger(__name__).warning("AW registration release pending")
+        return
+    raise_cleanup([stopped, *children, released])
+
+
+def raise_cleanup(failures: list[BaseException | None]) -> None:
+    """Cancellation first, then stage order; later failures are logged by category only."""
+    errors = [error for error in failures if error is not None]
+    if not errors:
+        return
+    first = next((e for e in errors if isinstance(e, asyncio.CancelledError)), errors[0])
+    for error in errors:
+        if error is not first:
+            code = error.code if isinstance(error, AwError) else type(error).__name__
+            logging.getLogger(__name__).warning("AW cleanup error suppressed cause=%s", code)
+    raise first

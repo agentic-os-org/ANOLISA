@@ -144,7 +144,7 @@ test("lost registration response is recovered by query without a second registra
         policy_revision: "r",
         routes: { events: {}, hooks: [] },
       });
-    reply({ state: action === "ready" ? "ready" : "released" });
+    reply({ state: action === "ready" ? "ready" : "released", handle });
   });
   const instance = new Instance({
     endpoint: peer.endpoint,

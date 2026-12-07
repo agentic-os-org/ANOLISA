@@ -143,34 +143,56 @@ test("optional input fallback leaves subsequent discovery to the controller", as
   }
 });
 
-test("only transport loss and the readiness deadline permit attached fallback", async () => {
+test("deployment errors degrade a side attachment without masking transport loss", async t => {
+  const reports = t.mock.method(process.stderr, "write", () => true);
   for (const error of [
     new AwError("sdk_protocol_version"),
     new AwError("sdk_not_ready"),
     new AwError("ETIMEDOUT"),
-    new DOMException("unrelated cancellation", "AbortError"),
     Object.assign(new Error("provider preparation failed"), { unavailable: true }),
   ]) {
     const { admission, instance, opened } = fixture("ready");
     const waiting = admission.prepareAttached();
     opened.reject(error);
-    await assert.rejects(waiting, value => value === error);
+    // Native work continues under unknown policy; the cause stays distinct.
+    assert.equal(await waiting, undefined);
+    assert.equal(admission.diagnostic, error);
     assert(!instance.attachmentUnavailable);
+    await admission.closeAttached();
+  }
+  const causes = reports.mock.calls.map(call => String(call.arguments[0]));
+  assert.deepEqual(causes, ["sdk_protocol_version", "sdk_not_ready", "ETIMEDOUT", "attachment_failed"]
+    .map(code => `AW attachment degraded; cause=${code}\n`));
+  for (const error of [new DOMException("unrelated cancellation", "AbortError")]) {
+    const { admission, opened } = fixture("ready");
+    const waiting = admission.prepareAttached();
+    opened.reject(error);
+    await assert.rejects(waiting, value => value === error);
     await admission.closeAttached();
   }
   const { admission, instance, opened } = fixture("ready");
   const waiting = admission.prepareAttached();
   opened.reject(new AwError("ECONNRESET", { transport: true }));
   assert.equal(await waiting, undefined);
+  assert.equal(admission.diagnostic, undefined);
   assert.equal(instance.attachmentUnavailable, true);
   await admission.closeAttached();
 });
 
-test("background deployment errors supersede an earlier outage for new tasks", async () => {
+test("background deployment errors supersede an earlier outage and are reported once", async t => {
+  const reports = t.mock.method(process.stderr, "write", () => true);
   const { instance } = fixture();
   instance.attachmentUnavailable = true;
   const error = instance.lastError = new AwError("sdk_protocol_version");
-  const scope = new TaskScope(instance, { timeoutMs: 100 });
-  await assert.rejects(scope.open(".", {}, { attached: true }), value => value === error);
-  await scope.admission.closeAttached();
+  for (let i = 0; i < 2; i++) {
+    const scope = new TaskScope(instance, { timeoutMs: 100 });
+    await assert.rejects(scope.open(".", {}, { attached: true }), { code: "attachment_unavailable" });
+    assert.equal(scope.admission.diagnostic, error);
+    await scope.admission.closeAttached();
+  }
+  assert.deepEqual(reports.mock.calls.map(call => call.arguments[0]),
+    ["AW attachment degraded; cause=sdk_protocol_version\n"]);
+  instance.closed = true;
+  const closed = new Admission(instance, { events: ["tool.before"], timeoutMs: 100 });
+  await assert.rejects(closed.prepareAttached(), { code: "instance_closed" });
 });

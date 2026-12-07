@@ -1,7 +1,7 @@
 /** Application-owned Pi worker using the common SDK Instance, Task and configuration. */
 import { realpath } from "node:fs/promises";
 import { extname, isAbsolute } from "node:path";
-import { AwError, Instance } from "../../../typescript/src/client.mjs";
+import { AwError, degradesAttachment, Instance } from "../../../typescript/src/client.mjs";
 import { loadConfiguration } from "../../../typescript/src/configuration.mjs";
 import { Scope } from "../../../../crates/aw-adapter/native/pi/scope.mjs";
 import { TaskScope } from "../../../typescript/src/task-scope.mjs";
@@ -124,7 +124,10 @@ class PiAttachment extends Scope {
       this.snapshot = await this.remote.policy();
     } catch (error) {
       this.remote.invalidate();
-      if (!error?.unavailable && error?.code !== "attachment_unavailable") throw error;
+      // The session keeps unknownPolicy: text continues, protected tools and
+      // configured input are refused locally.
+      if (!error?.unavailable && error?.code !== "attachment_unavailable" &&
+          !degradesAttachment(this.remote.instance, error)) throw error;
     }
   }
 

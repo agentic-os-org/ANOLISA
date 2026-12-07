@@ -278,12 +278,14 @@ class Instance:
             self._presenter.cancel()
             await asyncio.gather(self._presenter, return_exceptions=True)
             self._presenter = None
-        if self.controller:
-            await self.controller.stop()
-        if self._loop is not None:
-            self._loop.cancel()
-            await asyncio.gather(self._loop, return_exceptions=True)
-            self._loop = None
+        try:
+            if self.controller:
+                await self.controller.stop()
+        finally:
+            if self._loop is not None:
+                self._loop.cancel()
+                await asyncio.gather(self._loop, return_exceptions=True)
+                self._loop = None
 
     def lost(self, connection: dict, error: AwError | None = None) -> None:
         error = error or AwError("ECONNRESET", unavailable=True)

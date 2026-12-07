@@ -74,9 +74,14 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
                 {"state": "closing", "handle": connection["handle"]},
                 {"state": "released", "handle": {"wrong": "registration"}},
             ):
+                # The earlier child failure stays unresolved and precedes the root.
                 with patch.object(self.instance, "_registration", return_value=reply):
-                    with self.assertRaisesRegex(AwError, "release_not_confirmed"):
+                    with (
+                        self.assertRaisesRegex(AwError, "event_reply_unavailable"),
+                        self.assertLogs("aw_sdk._cleanup", level="WARNING") as logs,
+                    ):
                         await self.instance.close()
+                self.assertIn("cause=release_not_confirmed", logs.output[-1])
         self.assertFalse(connection.get("released"))
         self.assertIn(self.task, self.instance.tasks)
         self.assertIn(self.task, self.instance._releases)
@@ -198,6 +203,64 @@ class CleanupUnitTests(unittest.IsolatedAsyncioTestCase):
 
         with self.assertRaisesRegex(ValueError, "stop-failed"):
             await shutdown(FakeInstance())
+
+    async def test_cleanup_reports_cancellation_then_earliest_unresolved_stage(self) -> None:
+        stop, child, root = ValueError("stop"), AwError("child_failed"), AwError("root_failed")
+        cancelled = asyncio.CancelledError("native cancellation")
+
+        def fake(stop_error=None, child_error=None, root_error=None, shared=True):
+            connection = {"released": False}
+
+            class Child:
+                closed = False
+
+                def __init__(self):
+                    self.connection = connection if shared else {}
+
+                async def close(self):
+                    # A drained child closes locally once its root is released.
+                    if child_error and not connection["released"]:
+                        raise child_error
+
+            class FakeInstance:
+                _connecting = None
+                tasks = [Child()]
+                state = "ready"
+
+                async def stop(self):
+                    if stop_error:
+                        raise stop_error
+
+                def _registration_to_release(self):
+                    return connection
+
+                async def _release_registration(self, value):
+                    if root_error:
+                        raise root_error
+                    value["released"] = True
+
+            return FakeInstance()
+
+        cases = [
+            ((stop, child, root), stop),
+            ((None, child, root), child),
+            ((stop, cancelled, root), cancelled),
+        ]
+        with self.assertLogs("aw_sdk._cleanup", level="WARNING") as logs:
+            for errors, expected in cases:
+                with self.assertRaises(BaseException) as raised:
+                    await shutdown(fake(*errors))
+                if isinstance(expected, asyncio.CancelledError):
+                    # gather() reports a cancelled child as a fresh CancelledError.
+                    self.assertIsInstance(raised.exception, asyncio.CancelledError)
+                else:
+                    self.assertIs(raised.exception, expected)
+        self.assertIn("cause=root_failed", "\n".join(logs.output))
+        # A confirmed root release resolves a child on the same registration only.
+        await shutdown(fake(child_error=child))
+        with self.assertRaises(AwError) as raised:
+            await shutdown(fake(child_error=child, shared=False))
+        self.assertIs(raised.exception, child)
 
     async def test_controller_finishes_after_a_stop_waiter_is_cancelled(self) -> None:
         controller = object.__new__(Controller)
