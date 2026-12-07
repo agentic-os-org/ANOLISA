@@ -208,6 +208,101 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(AwError, "instance_closed"):
                 await opening
 
+    async def test_transient_endpoint_identity_converges_and_rejects_mismatched_peer(self) -> None:
+        import os
+
+        sibling = await self.instance.task()
+        os.chmod(self.fixture.endpoint, 0o666)
+        try:
+            await self.task.close_attachment()
+        finally:
+            os.chmod(self.fixture.endpoint, 0o600)
+        self.assertFalse(self.task.closed)
+        self.assertIn(self.task, self.instance._releases)
+        await self.fixture.until(lambda: not self.instance._releases)
+        self.assertTrue(self.task.closed)
+        status = await rpc(self.fixture.endpoint, None, {"method": "status"}, 500)
+        self.assertEqual(status["result"]["bindings"], 2)
+
+        # If a pending release wakes against a different Service generation, never send release_instance.
+        other = await self.instance.task()
+        os.chmod(self.fixture.endpoint, 0o666)
+        try:
+            await other.close_attachment()
+        finally:
+            os.chmod(self.fixture.endpoint, 0o600)
+        await self.instance.stop()
+        sent_releases = []
+
+        async def mismatched_peer(_endpoint, _identity, operation, _timeout):
+            if operation["method"] == "release_instance":
+                sent_releases.append(operation)
+            return {"identity": {"generation": "new-gen", "config_revision": "c1"}, "result": {}}
+
+        with patch("aw_sdk.client.rpc", mismatched_peer):
+            await self.instance.retry_release()
+        self.assertEqual(sent_releases, [])
+        self.assertTrue(other.closed)
+        self.assertFalse(self.instance._releases)
+        self.assertEqual(self.instance.state, "unavailable")
+        await sibling.close()
+
+    async def test_slow_pending_releases_do_not_block_controller_polling(self) -> None:
+        self.instance.reconnect_ms = 100
+        self.instance.timeout_ms = 150
+        polls = []
+        loop = asyncio.get_running_loop()
+
+        async def slow_release(endpoint, identity, operation, timeout_ms):
+            if operation["method"] == "release_instance":
+                await asyncio.sleep(0.15)
+                raise AwError("ETIMEDOUT", unavailable=True)
+            if operation["method"] == "sdk_control" and operation["command"]["action"] == "poll":
+                polls.append(loop.time())
+            return await rpc(endpoint, identity, operation, timeout_ms)
+
+        extra = [await self.instance.task() for _ in range(5)]
+        with patch("aw_sdk.client.rpc", slow_release), patch("aw_sdk.control.rpc", slow_release):
+            for item in [self.task, *extra]:
+                await item.close_attachment()
+            self.instance.listen(automatic=False)
+            await self.fixture.until(lambda: len(polls) >= 4)
+            await self.instance.stop()
+        for prev, curr in zip(polls, polls[1:4]):
+            self.assertLess(curr - prev, 0.35)
+
+    async def test_fenced_task_repeated_failures_retain_zero_requests_or_tracebacks(self) -> None:
+        import gc
+        import os
+        import weakref
+
+        hook = self.task.routes["hooks"][0]
+        base = {**test_client.FIXTURE["native_before"], "cwd": os.getcwd()}
+        offline = f"{self.fixture.endpoint}.offline"
+        os.rename(self.fixture.endpoint, offline)
+        try:
+            with self.assertLogs("aw_sdk.client", level="WARNING"):
+                await self.task.abort_event(hook, base)
+        finally:
+            os.rename(offline, self.fixture.endpoint)
+        self.assertIsNotNone(self.task.connection_error)
+        self.assertIsNone(self.task.connection_error.__traceback__)
+
+        class RequestBox(dict):
+            pass
+
+        refs = []
+        for index in range(100):
+            req = RequestBox(base, call_id=f"call-{index}")
+            refs.append(weakref.ref(req))
+            with self.assertRaises(AwError):
+                await self.task.invoke_native(hook, req)
+            del req
+        gc.collect()
+        self.assertEqual([ref() for ref in refs if ref() is not None], [])
+        self.assertIsNone(self.task.connection_error.__traceback__)
+        await self.task.close()
+
 
 class CleanupUnitTests(unittest.IsolatedAsyncioTestCase):
     async def test_root_failure_preserves_an_earlier_cleanup_error(self) -> None:

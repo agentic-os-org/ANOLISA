@@ -11,9 +11,8 @@ export { Admission, degradesAttachment } from "./admission.mjs";
 import {
   Controller,
   releaseRegistration,
-  retireIfDrained,
+  releaseTask,
   retryPendingReleases,
-  scheduleReleaseRetry,
   shutdownInstance,
 } from "./control.mjs";
 const neutral = () => ({
@@ -236,12 +235,10 @@ export class Instance {
     this.startPresenter();
     if (this.timer) return;
     const attempt = () => {
-      this.connect()
-        .then(() => this.retryRelease())
-        .catch((error) => {
-          this.lastError = error;
-          if (!error.unavailable) this.stop();
-        });
+      this.connect().catch((error) => {
+        this.lastError = error;
+        if (!error.unavailable) this.stop();
+      });
     };
     attempt();
     this.timer = setInterval(attempt, this.options.reconnectMs);
@@ -625,64 +622,13 @@ export class Task {
       this.closing = undefined;
     }
   }
-  async release() {
-    let failure;
-    if (this.binding && !this.connection.released) {
-      const { identity } = this.connection;
-      const scopeId = this.binding.instance_id;
-      const uncertain = this.uncertainRelease;
-      try {
-        if (uncertain && !sameIdentity(uncertain.identity, identity))
-          throw new AwError("stale_service");
-        await rpc(
-          this.instance.options.endpoint,
-          identity,
-          { method: "release_instance", instance_id: scopeId },
-          this.instance.options.timeoutMs,
-        );
-      } catch (error) {
-        const retryable = error.unavailable || error.code === "instance_release_timeout";
-        if ((error.unavailable && error.requestSent) || error.code === "instance_release_timeout")
-          this.uncertainRelease = { identity: structuredClone(identity), scopeId };
-        // Deferred native wiring can outlast the unacknowledged Scope lease.
-        const expired =
-          this.acknowledgementDeferred && error.code === "unknown_instance";
-        const alreadyReleased =
-          error.code === "unknown_instance" &&
-          uncertain?.scopeId === scopeId &&
-          sameIdentity(uncertain.identity, identity);
-        const superseded =
-          this.connection !== this.instance.connection &&
-          (error.code === "stale_service" ||
-            (error.unavailable && this.connection !== this.instance.retired));
-        if (!expired && !alreadyReleased && !superseded) {
-          failure = error;
-          if (error.code === "stale_service")
-            // The Service confirmed this registration is gone; retire it now.
-            this.instance.lost(this.connection, error);
-          else if (!retryable)
-            this.connection.releaseError = error;
-        }
-      }
-    }
-    this.instance.tasks.delete(this);
-    if (failure) {
-      this.environment = {};
-      if ((failure.unavailable || failure.code === "instance_release_timeout") && !this.connection.released) {
-        this.pendingReleaseError = failure;
-        this.instance.releases.delete(this);
-        this.instance.releases.add(this);
-        scheduleReleaseRetry(this.instance);
-      } else {
-        this.closed = true;
-        this.instance.releases.delete(this);
-      }
-      retireIfDrained(this.instance, this.connection);
-      throw failure;
-    }
+  finalizeRelease() {
     this.pendingReleaseError = undefined;
     this.closed = true;
+    this.instance.tasks.delete(this);
     this.instance.releases.delete(this);
-    retireIfDrained(this.instance, this.connection);
+  }
+  release() {
+    return releaseTask(this);
   }
 }

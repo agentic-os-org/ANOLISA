@@ -52,7 +52,6 @@ class Controller:
         while not self.stopped:
             try:
                 await self.cycle()
-                await self.instance.retry_release()
             except Exception as error:
                 unavailable = isinstance(error, AwError) and error.unavailable
                 if unavailable and self.instance.connection:

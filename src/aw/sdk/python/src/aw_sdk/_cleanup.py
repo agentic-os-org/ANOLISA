@@ -62,6 +62,99 @@ async def close_task_event(task: "Task", hook: dict, payload: dict, rpc_fn: Call
         raise
 
 
+def schedule_release_retry(instance: "Instance") -> None:
+    if instance.closed or not instance._releases:
+        return
+    loop = getattr(instance, "_release_loop", None)
+    if loop is None or loop.done():
+        instance._release_loop = asyncio.create_task(_run_release_loop(instance))
+
+
+async def _run_release_loop(instance: "Instance") -> None:
+    while not instance.closed and instance._releases:
+        await asyncio.sleep(min(instance.reconnect_ms, 1000) / 1000)
+        if instance.closed or not instance._releases:
+            return
+        await instance.retry_release()
+
+
+async def retry_pending_releases(instance: "Instance") -> None:
+    if instance.closed or not instance._releases:
+        return
+    active = getattr(instance, "_reconciling", None)
+    if active is None or active.done():
+        import aw_sdk.client as client_module
+
+        async def sweep() -> None:
+            limit = min(len(instance._releases), 4)
+            for _ in range(limit):
+                if instance.closed or not instance._releases:
+                    break
+                task = next(iter(instance._releases))
+                identity = task.connection["identity"]
+                if (
+                    instance.connection is not None
+                    and task.connection is not instance.connection
+                    and not same_identity(instance.connection["identity"], identity)
+                ):
+                    task.closed = True
+                    instance.tasks.discard(task)
+                    instance._releases.pop(task, None)
+                    continue
+                try:
+                    discovery = await client_module.rpc(
+                        instance.endpoint, None, {"method": "status"}, instance.timeout_ms
+                    )
+                except AwError:
+                    instance._releases.pop(task, None)
+                    instance._releases[task] = None
+                    break
+                if not same_identity(discovery["identity"], identity):
+                    if task.connection is instance.connection:
+                        instance.lost(task.connection, AwError("stale_service"))
+                    task.closed = True
+                    instance.tasks.discard(task)
+                    instance._releases.pop(task, None)
+                    continue
+                await task.close_attachment()
+                if not task.closed:
+                    break
+
+        active = instance._reconciling = asyncio.create_task(sweep())
+    try:
+        await asyncio.shield(active)
+    finally:
+        if active.done() and getattr(instance, "_reconciling", None) is active:
+            instance._reconciling = None
+
+
+async def detach_instance_control(instance: "Instance") -> None:
+    if any(not task.closed and not task.fallback for task in instance.tasks):
+        raise AwError("sdk_control_busy")
+    instance.detaching = True
+    try:
+        pending = list(dict.fromkeys([*instance.tasks, *instance._releases]))
+        results = await asyncio.gather(*(task.close() for task in pending), return_exceptions=True)
+        connection = instance._registration_to_release()
+        if connection and (
+            not instance.controller
+            or not instance.controller.identity
+            or same_identity(connection["identity"], instance.controller.identity)
+        ):
+            await instance._release_registration(connection)
+        for task, result in zip(pending, results):
+            if not isinstance(result, BaseException):
+                continue
+            if connection and connection.get("released") and task.connection is connection:
+                await task.close()
+            else:
+                raise result
+        instance.connection = instance.retired = instance.pending = None
+        instance.state, instance.last_error = "detached", None
+    finally:
+        instance.detaching = False
+
+
 async def release_task(task: "Task", rpc_fn: Callable) -> None:
     if task.watch is not None:
         await task.watch.close()
@@ -119,7 +212,11 @@ async def shutdown(instance: "Instance") -> None:
     if instance._connecting:
         await asyncio.gather(instance._connecting, return_exceptions=True)
         instance._connecting = None
-    tasks = list(instance.tasks)
+    reconciling = getattr(instance, "_reconciling", None)
+    if reconciling:
+        await asyncio.gather(reconciling, return_exceptions=True)
+        instance._reconciling = None
+    tasks = list(dict.fromkeys([*instance.tasks, *getattr(instance, "_releases", ())]))
     results = await asyncio.gather(*(task.close() for task in tasks), return_exceptions=True)
     failed = [(task, error) for task, error in zip(tasks, results) if isinstance(error, BaseException)]
     connection = instance._registration_to_release()
