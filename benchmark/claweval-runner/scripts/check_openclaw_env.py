@@ -17,8 +17,9 @@
 """Check if openclaw environment is clean (not polluted by ce-runner).
 
 Usage:
-    python scripts/check_openclaw_env.py          # Check only
-    python scripts/check_openclaw_env.py --fix    # Check and fix
+    python scripts/check_openclaw_env.py                  # Check only
+    python scripts/check_openclaw_env.py --fix            # Check and fix
+    python scripts/check_openclaw_env.py --config PATH    # Custom openclaw.json
 
 Exit codes:
     0 - Environment is clean (or cleanup succeeded)
@@ -26,17 +27,132 @@ Exit codes:
     2 - Cleanup failed
 """
 
+from __future__ import annotations
+
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
-OPENCLAW_CONFIG = Path.home() / ".openclaw" / "openclaw.json"
+_DEFAULT_OPENCLAW_CONFIG = Path.home() / ".openclaw" / "openclaw.json"
+
+
+def _initial_openclaw_config() -> Path:
+    env_config = os.environ.get("OPENCLAW_CONFIG", "").strip()
+    if env_config:
+        return Path(env_config).expanduser()
+    return _DEFAULT_OPENCLAW_CONFIG
+
+
+_INITIAL_OPENCLAW_CONFIG = _initial_openclaw_config()
+OPENCLAW_CONFIG = _INITIAL_OPENCLAW_CONFIG
+
+
+def resolve_openclaw_config_path(config_path: str | Path | None = None) -> Path:
+    """Resolve openclaw.json path: explicit arg > patched global > env > default."""
+    if config_path:
+        return Path(config_path).expanduser()
+    if OPENCLAW_CONFIG != _INITIAL_OPENCLAW_CONFIG:
+        return Path(OPENCLAW_CONFIG).expanduser()
+    env_config = os.environ.get("OPENCLAW_CONFIG", "").strip()
+    if env_config:
+        return Path(env_config).expanduser()
+    return Path.home() / ".openclaw" / "openclaw.json"
+
+
+def _is_claweval_agent(agent: object) -> bool:
+    """Return True when *agent* has a claweval-* id (case-insensitive)."""
+    if not isinstance(agent, dict):
+        return False
+    agent_id = agent.get("id")
+    return isinstance(agent_id, str) and agent_id.lower().startswith("claweval-")
+
+
+def atomic_write_config(config_path: str | Path, config: dict) -> None:
+    """Atomically write *config* as UTF-8 JSON to *config_path* and sync backups.
+
+    Uses write-to-tempfile + fsync + ``os.replace()`` so the gateway's chokidar
+    watcher never observes a half-written file, preserves symlinks by resolving
+    the target path before replacement, and refreshes ``.last-good`` and
+    ``.bak`` atomically at ``0o600`` before widening permissions on the target
+    file so the gateway's size-drop guard cannot restore stale ``claweval-*``
+    entries after cleanup.
+    """
+    link_path = Path(config_path).expanduser()
+    target = link_path.resolve()
+    target_str = str(target)
+    config_dir = str(target.parent)
+    data = json.dumps(config, indent=2, ensure_ascii=False)
+
+    existing_mode: int | None = None
+    try:
+        existing_mode = stat.S_IMODE(target.stat().st_mode)
+    except OSError:
+        pass
+
+    fd, tmp_path = tempfile.mkstemp(
+        prefix=".openclaw-cfg-", suffix=".tmp", dir=config_dir
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(data)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+
+        # Sync .last-good and .bak at 0o600 before applying existing_mode to
+        # tmp_path so backups never experience a permission-widening window.
+        backup_targets: list[tuple[str, str]] = []
+        for suffix in (".last-good", ".bak"):
+            backup_targets.append((target_str + suffix, config_dir))
+            if link_path.is_symlink():
+                link_backup = str(link_path) + suffix
+                if link_backup != target_str + suffix and os.path.exists(link_backup):
+                    backup_targets.append((link_backup, str(link_path.parent)))
+
+        for backup_path, backup_dir in backup_targets:
+            bak_tmp: str | None = None
+            try:
+                bak_fd, bak_tmp = tempfile.mkstemp(
+                    prefix=".openclaw-cfg-", suffix=".bak.tmp", dir=backup_dir
+                )
+                with os.fdopen(bak_fd, "w", encoding="utf-8") as bf:
+                    bf.write(data)
+                    bf.write("\n")
+                    bf.flush()
+                    os.fsync(bf.fileno())
+                os.chmod(bak_tmp, 0o600)
+                os.replace(bak_tmp, backup_path)
+                bak_tmp = None
+            except OSError:
+                if bak_tmp is not None:
+                    try:
+                        os.unlink(bak_tmp)
+                    except OSError:
+                        pass
+
+        if existing_mode is not None:
+            try:
+                os.chmod(tmp_path, existing_mode)
+            except OSError:
+                pass
+
+        os.replace(tmp_path, target_str)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
 
 # Regex to match leftover mock service worker processes started by ce-runner.
 # Examples:
@@ -45,23 +161,24 @@ OPENCLAW_CONFIG = Path.home() / ".openclaw" / "openclaw.json"
 _MOCK_PROC_RE = re.compile(r"mock_services/[\w_]+/server\.py")
 
 
-def check_config() -> list[str]:
+def check_config(config_path: str | Path | None = None) -> list[str]:
     """Check openclaw.json for ce-runner artifacts."""
     issues = []
+    resolved_config = resolve_openclaw_config_path(config_path)
 
-    if not OPENCLAW_CONFIG.exists():
+    if not resolved_config.exists():
         # A machine that never ran openclaw has no config to pollute, and
         # fix_env() already tolerates this state ("skipping config cleanup").
         # Reporting it as an issue made check-only exit 1 and --fix exit 2 on
         # clean environments, breaking the documented exit-code contract.
         return []
 
-    with open(OPENCLAW_CONFIG) as f:
+    with open(resolved_config, encoding="utf-8") as f:
         config = json.load(f)
 
     # Check agents
     agents = config.get("agents", {}).get("list", [])
-    claweval_agents = [a["id"] for a in agents if a.get("id", "").startswith("claweval-")]
+    claweval_agents = [a["id"] for a in agents if _is_claweval_agent(a)]
     if claweval_agents:
         issues.append(f"claweval agents in config: {claweval_agents}")
 
@@ -142,29 +259,33 @@ def check_docker_containers() -> list[str]:
     return [f"stale container: {c}" for c in containers]
 
 
-def check_filesystem() -> list[str]:
+def check_filesystem(config_path: str | Path | None = None) -> list[str]:
     """Check filesystem for ce-runner artifacts."""
     issues = []
-    openclaw_dir = Path.home() / ".openclaw"
+    openclaw_dir = resolve_openclaw_config_path(config_path).parent
 
-    if not openclaw_dir.exists():
+    if not openclaw_dir.is_dir():
         return []
 
     # Check workspace-claweval-* directories
-    for d in openclaw_dir.glob("workspace-claweval-*"):
-        issues.append(f"workspace dir exists: {d}")
+    for d in sorted(openclaw_dir.iterdir()):
+        if d.name.lower().startswith("workspace-claweval-"):
+            issues.append(f"workspace dir exists: {d}")
 
     # Check agents/claweval-* directories
     agents_dir = openclaw_dir / "agents"
-    if agents_dir.exists():
-        for d in agents_dir.glob("claweval-*"):
-            issues.append(f"agent dir exists: {d}")
+    if agents_dir.is_dir():
+        for d in sorted(agents_dir.iterdir()):
+            if d.name.lower().startswith("claweval-"):
+                issues.append(f"agent dir exists: {d}")
 
     # Check mcporter/claw-eval-*.json files
     mcporter_dir = openclaw_dir / "mcporter"
-    if mcporter_dir.exists():
-        for f in mcporter_dir.glob("claw-eval-*.json"):
-            issues.append(f"mcporter config exists: {f}")
+    if mcporter_dir.is_dir():
+        for f in sorted(mcporter_dir.iterdir()):
+            name_lower = f.name.lower()
+            if name_lower.startswith("claw-eval-") and name_lower.endswith(".json"):
+                issues.append(f"mcporter config exists: {f}")
 
     return issues
 
@@ -177,11 +298,11 @@ def _fix_agents(config: dict) -> list[str]:
     """
     removed = []
     agents = config.get("agents", {}).get("list", [])
-    claweval_agents = [a for a in agents if a.get("id", "").startswith("claweval-")]
+    claweval_agents = [a for a in agents if _is_claweval_agent(a)]
 
     if claweval_agents:
         config.setdefault("agents", {})["list"] = [
-            a for a in agents if not a.get("id", "").startswith("claweval-")
+            a for a in agents if not _is_claweval_agent(a)
         ]
         removed = [a["id"] for a in claweval_agents]
 
@@ -282,53 +403,58 @@ def _fix_docker_containers() -> list[str]:
     return removed
 
 
-def _fix_filesystem() -> list[str]:
+def _fix_filesystem(config_path: str | Path | None = None) -> list[str]:
     """Remove leftover ce-runner directories and files."""
     removed = []
-    openclaw_dir = Path.home() / ".openclaw"
+    openclaw_dir = resolve_openclaw_config_path(config_path).parent
 
-    if not openclaw_dir.exists():
+    if not openclaw_dir.is_dir():
         return []
 
     # Remove workspace-claweval-* directories
-    for d in openclaw_dir.glob("workspace-claweval-*"):
-        try:
-            shutil.rmtree(d)
-            removed.append(f"removed {d}")
-        except Exception as e:
-            print(f"  ⚠️  Failed to remove {d}: {e}")
-
-    # Remove agents/claweval-* directories
-    agents_dir = openclaw_dir / "agents"
-    if agents_dir.exists():
-        for d in agents_dir.glob("claweval-*"):
+    for d in sorted(openclaw_dir.iterdir()):
+        if d.name.lower().startswith("workspace-claweval-"):
             try:
                 shutil.rmtree(d)
                 removed.append(f"removed {d}")
-            except Exception as e:
+            except OSError as e:
                 print(f"  ⚠️  Failed to remove {d}: {e}")
+
+    # Remove agents/claweval-* directories
+    agents_dir = openclaw_dir / "agents"
+    if agents_dir.is_dir():
+        for d in sorted(agents_dir.iterdir()):
+            if d.name.lower().startswith("claweval-"):
+                try:
+                    shutil.rmtree(d)
+                    removed.append(f"removed {d}")
+                except OSError as e:
+                    print(f"  ⚠️  Failed to remove {d}: {e}")
 
     # Remove mcporter/claw-eval-*.json files
     mcporter_dir = openclaw_dir / "mcporter"
-    if mcporter_dir.exists():
-        for f in mcporter_dir.glob("claw-eval-*.json"):
-            try:
-                f.unlink()
-                removed.append(f"removed {f}")
-            except Exception as e:
-                print(f"  ⚠️  Failed to remove {f}: {e}")
+    if mcporter_dir.is_dir():
+        for f in sorted(mcporter_dir.iterdir()):
+            name_lower = f.name.lower()
+            if name_lower.startswith("claw-eval-") and name_lower.endswith(".json"):
+                try:
+                    f.unlink()
+                    removed.append(f"removed {f}")
+                except OSError as e:
+                    print(f"  ⚠️  Failed to remove {f}: {e}")
 
     return removed
 
 
-def fix_env() -> bool:
+def fix_env(config_path: str | Path | None = None) -> bool:
     """Perform cleanup of all ce-runner artifacts. Returns True on success."""
     actions: list[str] = []
+    resolved_config = resolve_openclaw_config_path(config_path)
 
-    if not OPENCLAW_CONFIG.exists():
-        print(f"  Config not found: {OPENCLAW_CONFIG}, skipping config cleanup")
+    if not resolved_config.exists():
+        print(f"  Config not found: {resolved_config}, skipping config cleanup")
     else:
-        with open(OPENCLAW_CONFIG) as f:
+        with open(resolved_config, encoding="utf-8") as f:
             config = json.load(f)
 
         # Remove claweval- agents from config (in-place mutation)
@@ -348,9 +474,8 @@ def fix_env() -> bool:
 
         # Write back if config changed
         if removed_agents or removed_servers or fixed_tools:
-            with open(OPENCLAW_CONFIG, "w") as f:
-                json.dump(config, f, indent=2)
-            actions.append(f"wrote updated config: {OPENCLAW_CONFIG}")
+            atomic_write_config(resolved_config, config)
+            actions.append(f"wrote updated config: {resolved_config}")
 
     # Kill leftover mock_services processes (must precede fs cleanup,
     # otherwise stale processes keep recreating sockets)
@@ -363,7 +488,7 @@ def fix_env() -> bool:
     actions.extend(docker_removed)
 
     # Remove leftover filesystem artifacts
-    fs_removed = _fix_filesystem()
+    fs_removed = _fix_filesystem(config_path) if config_path else _fix_filesystem()
     actions.extend(fs_removed)
 
     if actions:
@@ -372,7 +497,11 @@ def fix_env() -> bool:
             print(f"    ✓ {action}")
 
     # Final check to verify environment is clean
-    remaining_issues = (check_config() + check_filesystem()
+    remaining_config = check_config(config_path) if config_path else check_config()
+    remaining_fs = (
+        check_filesystem(config_path) if config_path else check_filesystem()
+    )
+    remaining_issues = (remaining_config + remaining_fs
                         + check_processes() + check_docker_containers())
     if remaining_issues:
         print(f"\n  ⚠️  {len(remaining_issues)} issue(s) remain after cleanup:")
@@ -394,17 +523,22 @@ def main():
     )
     parser.add_argument("--fix", action="store_true",
                         help="Perform cleanup of ce-runner artifacts")
+    parser.add_argument(
+        "--config", "-c", default=None,
+        help="Path to openclaw.json (default: $OPENCLAW_CONFIG or ~/.openclaw/openclaw.json)",
+    )
     args = parser.parse_args()
+    resolved_config = resolve_openclaw_config_path(args.config)
 
     if args.fix:
         print("Checking and fixing openclaw environment...")
     else:
         print("Checking openclaw environment...")
-    print(f"Config: {OPENCLAW_CONFIG}")
+    print(f"Config: {resolved_config}")
     print()
 
-    config_issues = check_config()
-    fs_issues = check_filesystem()
+    config_issues = check_config(args.config) if args.config else check_config()
+    fs_issues = check_filesystem(args.config) if args.config else check_filesystem()
     proc_issues = check_processes()
     docker_issues = check_docker_containers()
     all_issues = config_issues + fs_issues + proc_issues + docker_issues
@@ -440,7 +574,7 @@ def main():
     if args.fix:
         print(f"\n❌ Found {len(all_issues)} issue(s). Running cleanup...")
         print()
-        success = fix_env()
+        success = fix_env(args.config) if args.config else fix_env()
         if success:
             print("\n✅ Environment is now clean")
             sys.exit(0)
@@ -448,14 +582,20 @@ def main():
             print("\n❌ Cleanup incomplete")
             sys.exit(2)
     else:
+        openclaw_dir = resolved_config.parent
+        quoted_cfg = shlex.quote(str(resolved_config))
+        quoted_dir = shlex.quote(str(openclaw_dir))
         print(f"❌ Found {len(all_issues)} issue(s)")
         print("\nCleanup with:")
-        print("  python scripts/check_openclaw_env.py --fix")
+        if args.config:
+            print(f"  python scripts/check_openclaw_env.py --config {quoted_cfg} --fix")
+        else:
+            print("  python scripts/check_openclaw_env.py --fix")
         print("  or manually:")
         print("    openclaw agents delete claweval-<task_id> --force")
-        print("    rm -rf ~/.openclaw/workspace-claweval-*")
-        print("    rm -rf ~/.openclaw/agents/claweval-*")
-        print("    rm -f ~/.openclaw/mcporter/claw-eval-*.json")
+        print(f"    rm -rf {quoted_dir}/workspace-claweval-*")
+        print(f"    rm -rf {quoted_dir}/agents/claweval-*")
+        print(f"    rm -f {quoted_dir}/mcporter/claw-eval-*.json")
         print("    pkill -f mock_services")
         print("    docker rm -f $(docker container ls -aq --filter label=app=claw-eval)")
         sys.exit(1)
