@@ -83,6 +83,79 @@ class TestCrawlDocsPostProcessHeadings(unittest.TestCase):
         )
         self.assertEqual(self.crawl_docs.post_process_markdown(doc), expected)
 
+    def test_heading_inline_code_keeps_literal_markers_and_spacing(self) -> None:
+        cases = [
+            ("## Match `**/*.log`", "## Match `**/*.log`"),
+            ('## Run `printf "a  b"`', '## Run `printf "a  b"`'),
+            ("## Use `a\tb`", "## Use `a\tb`"),
+            (
+                "## **Match** `**/*.log`  **then** `a  b`",
+                "## Match `**/*.log` then `a  b`",
+            ),
+            (
+                "## **Use** ``echo `**/*.log`  done`` **now**",
+                "## Use ``echo `**/*.log`  done`` now",
+            ),
+            (
+                "## **Use** ``a ``` **/*.log`` **now**",
+                "## Use ``a ``` **/*.log`` now",
+            ),
+            (
+                "## **Use** `a ``` [label ](url) **/*.log` **now**",
+                "## Use `a ``` [label ](url) **/*.log` now",
+            ),
+            (
+                r"## **Show** \`**literal**\` and `**/*.log`",
+                r"## Show \`literal\` and `**/*.log`",
+            ),
+            (r"## **Match** \\`**/*.log`", r"## Match \\`**/*.log`"),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(self.crawl_docs.post_process_markdown(raw), expected)
+
+    def test_heading_unmatched_backticks_keep_existing_prose_cleanup(self) -> None:
+        cases = [
+            ("## **Use** `**literal**  text", "## Use `literal text"),
+            ("## **Use** ``**literal**`  text", "## Use ``literal` text"),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(self.crawl_docs.post_process_markdown(raw), expected)
+
+    def test_heading_link_cleanup_only_changes_prose(self) -> None:
+        cases = [
+            (
+                '## **Read** [guide ](url) and `a ``` [label ](url)`',
+                '## Read [guide](url) and `a ``` [label ](url)`',
+            ),
+            ('## **Read** [`**/*.log` ](url)', '## Read [`**/*.log`](url)'),
+            ('Read [`literal` ](url)', 'Read [`literal`](url)'),
+            ('## [guide `x ](fake)`](real)', '## [guide `x ](fake)`](real)'),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(self.crawl_docs.post_process_markdown(raw), expected)
+
+    def test_link_targets_do_not_take_backticks_from_heading_code(self) -> None:
+        targets = [
+            'https://example.com/path`part',
+            'https://example.com/a(b)`part',
+            '<https://example.com/a)`part>',
+            'url "title `part"',
+            "url 'title )`part'",
+        ]
+        for target in targets:
+            with self.subTest(target=target):
+                raw = f'## **Read** [guide]({target}) `**/*.log`'
+                expected = f'## Read [guide]({target}) `**/*.log`'
+                self.assertEqual(self.crawl_docs.post_process_markdown(raw), expected)
+
+    def test_prose_link_cleanup_can_still_cross_line_endings(self) -> None:
+        raw = '[guide \n](url)\n\n## **Run** `**/*.log`'
+        expected = '[guide](url)\n\n## Run `**/*.log`'
+        self.assertEqual(self.crawl_docs.post_process_markdown(raw), expected)
+
 
 if __name__ == "__main__":
     unittest.main()

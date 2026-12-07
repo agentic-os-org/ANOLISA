@@ -5,12 +5,14 @@ ANOLISA 文档爬取脚本
 """
 import json
 import os
+import re
 import stat
 import sys
 import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
+from typing import Callable, Iterator, Optional, Tuple
 from urllib.parse import urljoin
 
 import markdownify
@@ -150,22 +152,119 @@ def _post_process_prose(segment, re_mod):
     segment = re_mod.sub(r'\n\n(- |\* |\d+\. )', r'\n\1', segment)
 
     # 5. 修复 Markdown 链接文本末尾多余空格（不改普通方括号或行内代码）
-    def _clean_links(match):
-        if match.group(1) is not None:
-            return match.group(0)
-        return f"[{match.group(2)}]("
+    spans = iter(_inline_code_spans(segment))
+    span = next(spans, None)
 
-    segment = re_mod.sub(
-        r'(`+)(?:(?!\1)[^\n])*?\1|\[([^\]]*?[^\s\]])\s+\]\(',
-        _clean_links,
-        segment,
-    )
+    def _clean_links(match):
+        nonlocal span
+        for position in (match.start(), match.start(2), match.end(2) - 1):
+            while span is not None and span[1] <= position:
+                span = next(spans, None)
+            if span is not None and span[0] <= position:
+                return match.group(0)
+        return f"[{match.group(1)}]("
+
+    segment = re_mod.sub(r'\[([^\]]*?[^\s\]])(\s+)\]\(', _clean_links, segment)
     return segment
+
+
+def _inline_code_spans(text: str) -> Iterator[Tuple[int, int]]:
+    """Find same-line backtick pairs without treating escaped openers as code."""
+    runs = list(re.finditer(r'`+|\n', text))
+    next_run = {}
+    code_ends = {}
+    # Index matching runs once so unmatched openers do not rescan the line.
+    for run in reversed(runs):
+        if run.group() == '\n':
+            next_run.clear()
+            continue
+        length = run.end() - run.start()
+        if length in next_run:
+            code_ends[run.start()] = next_run[length]
+        next_run[length] = run.end()
+
+    cursor = 0
+    label_depth = 0
+    while cursor < len(text):
+        character = text[cursor]
+        if character == '\\':
+            cursor += 2
+            continue
+        if character == '`':
+            start = cursor
+            while cursor < len(text) and text[cursor] == '`':
+                cursor += 1
+            if start in code_ends:
+                # Backslashes inside code are literal, including before its closer.
+                cursor = code_ends[start]
+                yield start, cursor
+            continue
+        if character == '[':
+            label_depth += 1
+        elif character == ']' and label_depth:
+            label_depth -= 1
+            if text[cursor + 1:cursor + 2] == '(':
+                target_end = _link_target_end(text, cursor + 2)
+                if target_end is not None:
+                    cursor = target_end
+                    continue
+        cursor += 1
+
+
+def _link_target_end(text: str, start: int) -> Optional[int]:
+    """Skip a link destination and optional title, where backticks are literal."""
+    cursor = start
+    depth = 1
+    quote = ''
+    in_angle = False
+    while cursor < len(text) and text[cursor] != '\n':
+        character = text[cursor]
+        if character == '\\':
+            cursor += 2
+            continue
+        if quote:
+            if character == quote:
+                quote = ''
+        elif in_angle:
+            if character == '>':
+                in_angle = False
+        elif character in ('"', "'") and (
+            cursor == start or text[cursor - 1].isspace()
+        ):
+            quote = character
+        elif character == '<' and (cursor == start or text[cursor - 1].isspace()):
+            in_angle = True
+        elif character == '(':
+            depth += 1
+        elif character == ')':
+            depth -= 1
+            if depth == 0:
+                return cursor + 1
+        cursor += 1
+    return None
+
+
+def _transform_inline_prose(text: str, transform: Callable[[str], str]) -> str:
+    """Apply cleanup only to text outside inline code spans."""
+    parts = []
+    cursor = 0
+    for start, end in _inline_code_spans(text):
+        parts.append(transform(text[cursor:start]))
+        parts.append(text[start:end])
+        cursor = end
+    parts.append(transform(text[cursor:]))
+    return ''.join(parts)
+
+
+def _normalize_heading(title: str) -> str:
+    """Clean heading prose without rewriting matched inline code spans."""
+    return _transform_inline_prose(
+        title, lambda prose: re.sub(r'\s+', ' ', prose.replace('**', ''))
+    ).strip()
 
 
 def post_process_markdown(content):
     """Markdown 后处理：优化格式（跳过围栏代码块内部）"""
-    import re
 
     lines = content.split('\n')
     segments = []
@@ -208,9 +307,7 @@ def post_process_markdown(content):
         # 1. 清理标题中的多余加粗标记（保留完整标题文本）
         if re.match(r'^#{1,6} ', line):
             level = re.match(r'^#{1,6}', line).group()
-            title_content = line[len(level):].strip()
-            title_content = re.sub(r'\*{2}', '', title_content)
-            title_content = re.sub(r'\s+', ' ', title_content).strip()
+            title_content = _normalize_heading(line[len(level):])
             prose_buf.append(f"{level} {title_content}")
         else:
             prose_buf.append(line)
