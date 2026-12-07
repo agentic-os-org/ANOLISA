@@ -1010,13 +1010,17 @@ export async function fetchTokenSavings(
   startNs: number,
   endNs: number,
   agentName?: string,
+  options?: { signal?: AbortSignal },
 ): Promise<TokenSavingsResponse> {
   const params = new URLSearchParams({
     start_ns: String(startNs),
     end_ns: String(endNs),
   });
   if (agentName) params.set('agent_name', agentName);
-  return apiFetch<TokenSavingsResponse>(`${API_BASE}/api/token-savings?${params.toString()}`);
+  return apiFetch<TokenSavingsResponse>(
+    `${API_BASE}/api/token-savings?${params.toString()}`,
+    options?.signal ? { signal: options.signal } : undefined,
+  );
 }
 
 // ─── Session-scoped Token Savings ─────────────────────────────────────────────

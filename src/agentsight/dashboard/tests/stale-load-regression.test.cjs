@@ -357,3 +357,46 @@ test('agent-sessions: a failed semantic search is not an empty result', () => {
     'AgentSessionsPage: the empty state must report the failure before claiming no matches',
   );
 });
+
+test('token-savings: the query loader drops stale responses and cleans up on unmount', () => {
+  const source = readSource('src/pages/TokenSavingsPage.tsx');
+  assert.match(source, /const queryRequestIdRef = useRef\(0\);/);
+  assert.match(source, /const queryControllerRef = useRef<AbortController \| null>\(null\);/);
+
+  const unmountCleanup = source.search(
+    /useEffect\(\(\) => \(\) => \{[\s\S]{0,200}\+\+queryRequestIdRef\.current;[\s\S]{0,200}queryControllerRef\.current\?\.abort\(\);/,
+  );
+  const autoQueryEffect = source.indexOf('if (targetSessionId && !hasAutoQueriedRef.current)');
+  assert.ok(unmountCleanup >= 0, 'TokenSavingsPage: unmount cleanup effect must invalidate and abort active queries');
+  assert.ok(autoQueryEffect >= 0, 'TokenSavingsPage: auto-query effect must exist');
+  assert.ok(
+    unmountCleanup < autoQueryEffect,
+    'TokenSavingsPage: unmount cleanup effect must be declared before the auto-query effect for StrictMode remounts',
+  );
+  assert.match(
+    source.slice(unmountCleanup, autoQueryEffect),
+    /hasAutoQueriedRef\.current = false;/,
+    'TokenSavingsPage: unmount cleanup must reset hasAutoQueriedRef for StrictMode remounts',
+  );
+
+  const takesId = source.indexOf('const requestId = ++queryRequestIdRef.current;');
+  const startsFetch = source.indexOf('const resp = await fetchTokenSavings(');
+  assert.ok(
+    takesId >= 0 && takesId < startsFetch,
+    'TokenSavingsPage.handleQuery: must capture requestId before issuing fetchTokenSavings',
+  );
+
+  assertGuardOrdering(
+    source,
+    'queryRequestIdRef',
+    [
+      'const resp = await fetchTokenSavings(',
+      'if (requestId !== queryRequestIdRef.current || controller?.signal.aborted) return;',
+      'setSessions(resp.sessions);',
+    ],
+    'TokenSavingsPage.handleQuery',
+  );
+
+  const gated = source.match(/requestId === queryRequestIdRef\.current && !controller\?\.signal\.aborted/g) ?? [];
+  assert.ok(gated.length >= 2, 'TokenSavingsPage: catch and finally must both be gated on requestId and abort state');
+});
