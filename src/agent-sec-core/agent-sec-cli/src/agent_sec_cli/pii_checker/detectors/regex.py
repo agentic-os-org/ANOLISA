@@ -200,7 +200,9 @@ _SECRET_FIELD_RE = re.compile(
     r"(?i)(?<![\w\u4e00-\u9fff])(?P<name>password|passwd|secret|token|"
     r"api[_-]?key|apikey|access[_-]?key[_-]?secret|accessKeySecret|"
     r"client[_-]?secret|authorization|密码|口令|密钥|令牌|授权|访问密钥)"
-    r"\s*[:=：]\s*(?P<quoted_value>\"(?P<double_value>[^\s\"',;，；：]{8,})\"|"
+    r"(?:\\?[\"'])?\s*[:=：]\s*(?P<quoted_value>"
+    r"\\\"(?P<escaped_double_value>[^\s\\\"',;，；：]{8,})\\\"|"
+    r"\"(?P<double_value>[^\s\"',;，；：]{8,})\"|"
     r"'(?P<single_value>[^\s\"',;，；：]{8,})'|"
     r"(?P<bare_value>[^\s\"',;，；：]{8,}))"
 )
@@ -444,7 +446,8 @@ class RegexPiiDetector:
         for match in _SECRET_FIELD_RE.finditer(text):
             field_name = match.group("name")
             value = (
-                match.group("double_value")
+                match.group("escaped_double_value")
+                or match.group("double_value")
                 or match.group("single_value")
                 or match.group("bare_value")
             )

@@ -19,7 +19,7 @@ fn frozen_v1_builtin_responses_match() {
         let result = scanner
             .scan(case["text"].as_str().unwrap(), &options)
             .unwrap();
-        assert_eq!(result.summary.scanner_version, "2.1.2");
+        assert_eq!(result.summary.scanner_version, "2.1.3");
         assert!(
             result
                 .findings
@@ -334,7 +334,7 @@ fn mixed_unicode_positions_and_overlapping_credentials_are_redacted() {
 fn scanner_version_reflects_detection_semantics() {
     // CJK token boundaries change findings and spans; version the report and
     // ruleset digest while retaining the previously added token prefixes.
-    assert_eq!(SCANNER_VERSION, "2.1.2");
+    assert_eq!(SCANNER_VERSION, "2.1.3");
     let report = PiiScanner::new()
         .unwrap()
         .scan(
@@ -342,7 +342,7 @@ fn scanner_version_reflects_detection_semantics() {
             &PiiScanOptions::default(),
         )
         .unwrap();
-    assert_eq!(report.summary.scanner_version, "2.1.2");
+    assert_eq!(report.summary.scanner_version, "2.1.3");
     assert!(report.findings.iter().any(|f| f.pii_type == "api_key"));
 }
 
