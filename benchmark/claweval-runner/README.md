@@ -146,6 +146,10 @@ claw-eval/traces/openclaw_<YY-MM-DD-HH-MM>-<unique-suffix>/
 └── batch_summary.json     # Aggregate summary
 ```
 
+For each converted trial, `batch_results.json` retains the input and output token
+counts recorded in the trace, including measured zeros. A failed regrade does
+not erase those measurements. Older traces may omit them.
+
 For repeated trials, the batch summary records `mean_pass_at_1` as the mean
 single-attempt pass probability across tasks. The existing `pass_at_N` field
 counts tasks with at least one passing trial among N attempts. For example, if

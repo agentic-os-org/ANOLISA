@@ -90,8 +90,8 @@ def _trace_identity(trace_file: str) -> tuple[int, int] | None:
     return info.st_dev, info.st_ino
 
 
-def _read_grading_scores(trace_file: str | None) -> tuple[dict, bool]:
-    """Read scores from a trace file's grading_result event.
+def _read_grading_scores(trace_file: str | None, *, use_grade: bool = True) -> tuple[dict, bool]:
+    """Read terminal token counts and the current grading result.
 
     The trace JSONL is written by ``ce_runner.session_trace_converter`` as
     UTF-8, so it is decoded explicitly; the process default would otherwise
@@ -110,7 +110,12 @@ def _read_grading_scores(trace_file: str | None) -> tuple[dict, bool]:
         with open(trace_file, encoding="utf-8") as f:
             for line in f:
                 event = json.loads(line)
-                if event.get("type") == "grading_result":
+                if event.get("type") == "trace_end":
+                    for field in ("input_tokens", "output_tokens"):
+                        count = event.get(field)
+                        if type(count) is int and count >= 0:
+                            scores[field] = count
+                elif use_grade and event.get("type") == "grading_result":
                     s = event.get("scores", {})
                     scores["completion"] = s.get("completion", 0.0)
                     scores["robustness"] = s.get("robustness", 0.0)
@@ -186,7 +191,7 @@ def phase_grade(trace_file: str, task_yaml: str, judge_config: dict,
     # an older result in place, even if the original file's timestamp changed.
     previous_result = rc != 0 and _trace_identity(trace_file) == trace_before
     scores, grading_result_seen = _read_grading_scores(
-        None if previous_result else trace_file
+        trace_file, use_grade=not previous_result
     )
     if rc != 0 and not grading_result_seen:
         scores["error"] = f"grader_rc_{rc}"
