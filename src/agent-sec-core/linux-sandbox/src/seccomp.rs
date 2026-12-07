@@ -90,9 +90,9 @@ fn set_no_new_privs() -> Result<()> {
 ///
 /// The filter is applied to the current thread so only the sandboxed child
 /// inherits it.
-fn install_network_seccomp_filter_on_current_thread(
+fn build_network_seccomp_rules(
     mode: NetworkSeccompMode,
-) -> std::result::Result<(), SandboxError> {
+) -> std::result::Result<BTreeMap<i64, Vec<SeccompRule>>, SandboxError> {
     fn deny_syscall(rules: &mut BTreeMap<i64, Vec<SeccompRule>>, nr: i64) {
         rules.insert(nr, vec![]); // empty rule vec = unconditional match
     }
@@ -101,6 +101,8 @@ fn install_network_seccomp_filter_on_current_thread(
     let mut rules: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();
 
     deny_syscall(&mut rules, libc::SYS_ptrace);
+    deny_syscall(&mut rules, libc::SYS_process_vm_readv);
+    deny_syscall(&mut rules, libc::SYS_process_vm_writev);
     deny_syscall(&mut rules, libc::SYS_io_uring_setup);
     deny_syscall(&mut rules, libc::SYS_io_uring_enter);
     deny_syscall(&mut rules, libc::SYS_io_uring_register);
@@ -167,6 +169,14 @@ fn install_network_seccomp_filter_on_current_thread(
             rules.insert(libc::SYS_socketpair, vec![deny_unix_socketpair]);
         }
     }
+
+    Ok(rules)
+}
+
+fn install_network_seccomp_filter_on_current_thread(
+    mode: NetworkSeccompMode,
+) -> std::result::Result<(), SandboxError> {
+    let rules = build_network_seccomp_rules(mode)?;
 
     let filter = SeccompFilter::new(
         rules,
@@ -454,5 +464,18 @@ mod tests {
             network_seccomp_mode(NetworkSandboxPolicy::Enabled, false, false),
             None
         );
+    }
+
+    #[test]
+    fn network_seccomp_rules_deny_ptrace_and_process_vm_io() {
+        for mode in [
+            NetworkSeccompMode::Restricted,
+            NetworkSeccompMode::ProxyRouted,
+        ] {
+            let rules = super::build_network_seccomp_rules(mode).expect("rules should build");
+            assert_eq!(rules.get(&libc::SYS_ptrace), Some(&vec![]));
+            assert_eq!(rules.get(&libc::SYS_process_vm_readv), Some(&vec![]));
+            assert_eq!(rules.get(&libc::SYS_process_vm_writev), Some(&vec![]));
+        }
     }
 }
