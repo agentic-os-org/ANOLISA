@@ -117,14 +117,24 @@ fn block_lists_count_each_literal_item_without_reading_body_lists() {
     let (_dir, svc) = service();
     svc.write(
         "notes/block.md",
-        "---\nconcepts:\n  - parser, writer\n  - rust\nfiles:\n  - src/a,b.rs\n  - notes\\memory.md\n---\nconcepts:\n  - body-only\n",
+        concat!(
+            "---\ntitle: \"Block list\"\nconcepts:\n  - parser, writer\n  - rust\n  - \"rust\"\n",
+            "files:\n  - src/a,b.rs\n  - notes\\memory.md\n",
+            "---\nconcepts:\n  - body-only\n",
+        ),
         false,
-    ).unwrap();
+    )
+    .unwrap();
     let summary = memory_summary(&svc, 10).unwrap();
+    assert_eq!(summary.recent_memories[0].title, "Block list");
     assert_eq!(
         rankings(&summary),
         (
-            BTreeMap::from([("parser, writer".into(), 1), ("rust".into(), 1)]),
+            BTreeMap::from([
+                ("parser, writer".into(), 1),
+                ("rust".into(), 1),
+                ("\"rust\"".into(), 1),
+            ]),
             BTreeMap::from([("src/a,b.rs".into(), 1), (r"notes\memory.md".into(), 1)]),
         )
     );

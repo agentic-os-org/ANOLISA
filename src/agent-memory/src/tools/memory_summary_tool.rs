@@ -48,24 +48,41 @@ pub struct MemorySummary {
     pub total_bytes: u64,
 }
 
-/// Simple frontmatter parser — extracts key: value pairs from YAML block.
-fn parse_frontmatter_flat(content: &str) -> HashMap<String, String> {
-    let mut fm = HashMap::new();
-    if let Some(rest) = content.strip_prefix("---\n") {
-        if let Some(end) = rest.find("\n---") {
-            for line in rest[..end].lines() {
-                if let Some((key, value)) = line.split_once(": ") {
-                    let key = key.trim();
-                    let value = value.trim().trim_matches('"');
-                    // Skip list items and nested keys
-                    if !key.starts_with(' ') && !key.starts_with('-') {
-                        fm.insert(key.to_string(), value.to_string());
-                    }
-                }
-            }
-        }
+#[derive(Default)]
+struct SummaryScalars<'a> {
+    source: Option<&'a str>,
+    category: Option<&'a str>,
+    created_at: Option<&'a str>,
+    title: Option<&'a str>,
+}
+
+/// Borrow the four scalar fields that contribute to a summary.
+fn parse_summary_scalars(content: &str) -> SummaryScalars<'_> {
+    let mut fields = SummaryScalars::default();
+    // Retain the summary's scalar fence and quoting rules. AMA list fields
+    // use their own rules for CRLF, block items and quoted entries.
+    let Some((header, _)) = content
+        .strip_prefix("---\n")
+        .and_then(|rest| rest.split_once("\n---"))
+    else {
+        return fields;
+    };
+
+    for line in header.lines() {
+        let Some((key, value)) = line.split_once(": ") else {
+            continue;
+        };
+        let field = match key.trim() {
+            "source" => &mut fields.source,
+            "category" => &mut fields.category,
+            "created_at" => &mut fields.created_at,
+            "title" => &mut fields.title,
+            _ => continue,
+        };
+        *field = Some(value.trim().trim_matches('"'));
     }
-    fm
+
+    fields
 }
 
 /// Extract a list value from frontmatter (e.g. concepts: ["a", "b"]).
@@ -105,7 +122,7 @@ pub fn memory_summary(svc: &MemoryService, recent_limit: usize) -> Result<Memory
 
     let mut concept_counts: HashMap<String, usize> = HashMap::new();
     let mut file_counts: HashMap<String, usize> = HashMap::new();
-    let mut all_entries: Vec<(String, MemorySummaryEntry)> = Vec::new(); // (created_at, entry)
+    let mut all_entries = Vec::new();
 
     for dir_entry in WalkDir::new(&svc.mount.root)
         .follow_links(false)
@@ -145,28 +162,25 @@ pub fn memory_summary(svc: &MemoryService, recent_limit: usize) -> Result<Memory
         summary.total_bytes += file_size;
         summary.total_memories += 1;
 
-        let fm = parse_frontmatter_flat(&content);
+        let fields = parse_summary_scalars(&content);
 
         // Source tracking
-        let source = fm.get("source").cloned().unwrap_or_default();
-        match source.as_str() {
+        let source = fields.source.unwrap_or_default();
+        match source {
             "auto-consolidation" | "auto-capture" => summary.auto_created += 1,
             "manual-observe" | "manual-write" => summary.manual_created += 1,
             _ => summary.unknown_source += 1,
         }
         if !source.is_empty() {
-            *summary.by_source.entry(source.clone()).or_insert(0) += 1;
+            *summary.by_source.entry(source.to_owned()).or_insert(0) += 1;
         }
 
         // Category tracking
-        let category = fm.get("category").cloned().unwrap_or_else(|| {
-            // Infer from path: facts/<category>/...
-            rel_path
-                .split('/')
-                .nth(1)
-                .unwrap_or("uncategorized")
-                .to_string()
-        });
+        // Infer a missing category from paths such as facts/<category>/...
+        let category = fields
+            .category
+            .unwrap_or_else(|| rel_path.split('/').nth(1).unwrap_or("uncategorized"))
+            .to_owned();
         *summary.by_category.entry(category.clone()).or_insert(0) += 1;
 
         // Import writes JSON arrays as block lists; use the export reader for
@@ -184,28 +198,19 @@ pub fn memory_summary(svc: &MemoryService, recent_limit: usize) -> Result<Memory
         }
 
         // Collect for recent memories sorting
-        let created_at = fm.get("created_at").cloned().unwrap_or_default();
-        let title = fm.get("title").cloned().unwrap_or_else(|| rel_path.clone());
-
-        all_entries.push((
-            created_at.clone(),
-            MemorySummaryEntry {
-                path: rel_path,
-                title,
-                category,
-                source,
-                created_at,
-            },
-        ));
+        let title = fields.title.unwrap_or(&rel_path).to_owned();
+        all_entries.push(MemorySummaryEntry {
+            path: rel_path,
+            title,
+            category,
+            source: source.to_owned(),
+            created_at: fields.created_at.unwrap_or_default().to_owned(),
+        });
     }
 
     // Sort by created_at descending, take top N
-    all_entries.sort_by(|a, b| b.0.cmp(&a.0));
-    summary.recent_memories = all_entries
-        .into_iter()
-        .take(recent_limit)
-        .map(|(_, entry)| entry)
-        .collect();
+    all_entries.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    summary.recent_memories = all_entries.into_iter().take(recent_limit).collect();
 
     // Top concepts (sorted by count descending)
     let mut concepts: Vec<(String, usize)> = concept_counts.into_iter().collect();
@@ -231,20 +236,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_frontmatter_basic() {
-        let content = "---\nid: abc\ncategory: lesson\nsource: auto-consolidation\ntitle: \"Test title\"\n---\nBody here";
-        let fm = parse_frontmatter_flat(content);
-        assert_eq!(fm.get("id").unwrap(), "abc");
-        assert_eq!(fm.get("category").unwrap(), "lesson");
-        assert_eq!(fm.get("source").unwrap(), "auto-consolidation");
-        assert_eq!(fm.get("title").unwrap(), "Test title");
+    fn parse_summary_scalars_keeps_legacy_field_rules() {
+        let content = concat!(
+            "---\nid: abc\ncategory: lesson\n  source: auto-consolidation\n",
+            "- source: ignored\ntitle: Earlier\n",
+            "title: \"Test: title\"\ncreated_at: 2026-12-01\n",
+            "---\nsource: body-only\ntitle: body-only",
+        );
+        let fields = parse_summary_scalars(content);
+        assert_eq!(fields.category, Some("lesson"));
+        assert_eq!(fields.source, Some("auto-consolidation"));
+        assert_eq!(fields.title, Some("Test: title"));
+        assert_eq!(fields.created_at, Some("2026-12-01"));
     }
 
     #[test]
-    fn parse_frontmatter_no_frontmatter() {
-        let content = "# Just a heading\nSome content";
-        let fm = parse_frontmatter_flat(content);
-        assert!(fm.is_empty());
+    fn parse_summary_scalars_requires_legacy_fences() {
+        let plain = "# Just a heading\ntitle: Body only";
+        let crlf = "---\r\ntitle: Legacy scalar reader skips CRLF\r\n---\r\n";
+        let incomplete = "---\ntitle: No closing fence\n";
+        for content in [plain, crlf, incomplete] {
+            assert_eq!(parse_summary_scalars(content).title, None);
+        }
+        assert_eq!(
+            parse_summary_scalars("---\ntitle: \"\"\n---").title,
+            Some("")
+        );
     }
 
     #[test]
