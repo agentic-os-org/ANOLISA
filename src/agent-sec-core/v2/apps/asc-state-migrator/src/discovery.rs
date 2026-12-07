@@ -62,9 +62,18 @@ pub struct RejectedSource {
 /// rather than whatever the mutable pathname points at later. A mapped path
 /// that was replaced between parse and scan is rejected instead of silently
 /// losing (or changing) its owner mapping.
+///
+/// Explicit `--source` directories are captured in the same call that
+/// resolves the mappings, so a source reached through a different alias than
+/// the mapped spelling is still recognized as that mapped directory, and a
+/// source whose pathname changes before discovery is rejected instead of
+/// silently falling back to whatever the replacement directory's uid is.
 #[derive(Debug, Clone, Default)]
 pub struct OwnerMap {
     entries: BTreeMap<PathBuf, OwnerMapping>,
+    /// Identity captured for each explicit `--source`, keyed by its lexical
+    /// absolute spelling.
+    sources: BTreeMap<PathBuf, CapturedSource>,
 }
 
 #[derive(Debug, Clone)]
@@ -76,11 +85,22 @@ struct OwnerMapping {
     /// an ancestor retarget that changes the canonical path still identifies
     /// the configured source.
     names: Vec<PathBuf>,
-    /// Spellings of explicit `--source` arguments that resolved to this
-    /// directory when the mapping was parsed. A source reached through a
-    /// different alias than the mapped spelling would otherwise lose its
-    /// mapping if that alias is re-pointed before discovery.
-    bound_sources: Vec<PathBuf>,
+}
+
+/// Identity of an explicit source directory at the moment the mapping was
+/// resolved.
+#[derive(Debug, Clone, Copy)]
+struct CapturedSource {
+    dev: u64,
+    ino: u64,
+}
+
+/// What was observed for one explicit source while the mappings were
+/// resolved: its canonical directory and identity, when it resolved at all.
+struct CapturedIdentity {
+    canonical: PathBuf,
+    dev: u64,
+    ino: u64,
 }
 
 impl OwnerMap {
@@ -93,6 +113,64 @@ impl OwnerMap {
     /// stat'ed, or two entries that resolve to the same directory with
     /// different owners.
     pub fn parse(specs: &[String]) -> Result<Self, String> {
+        Self::parse_with_sources(specs, &[])
+    }
+
+    /// Resolves the mappings and captures every explicit `--source` in one
+    /// call, so the two identities cannot be observed across a retarget.
+    ///
+    /// Capturing the sources first means a source alias that is re-pointed
+    /// while the mappings are resolved is still checked against the directory
+    /// it named at capture time. A source that cannot be resolved now is left
+    /// uncaptured; discovery rejects it before classification, so it cannot
+    /// fall back to another directory's uid.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first malformed entry, an entry whose directory cannot be
+    /// stat'ed, two entries that resolve to the same directory with different
+    /// owners, or a source that no longer matches the mapping it was captured
+    /// with.
+    pub fn parse_with_sources(specs: &[String], sources: &[PathBuf]) -> Result<Self, String> {
+        let mut captured: Vec<(PathBuf, Option<CapturedIdentity>)> = Vec::new();
+        for source in sources {
+            let Ok(lexical) = lexical_absolute(source) else {
+                continue;
+            };
+            let identity = fs::canonicalize(source).ok().and_then(|canonical| {
+                fs::metadata(&canonical).ok().map(|meta| CapturedIdentity {
+                    canonical,
+                    dev: meta.dev(),
+                    ino: meta.ino(),
+                })
+            });
+            captured.push((lexical, identity));
+        }
+        let mut map = Self::parse_mappings(specs)?;
+        for (lexical, identity) in captured {
+            let Some(captured) = identity else {
+                continue;
+            };
+            if let Some(mapping) = map.entries.get(&captured.canonical)
+                && (mapping.dev != captured.dev || mapping.ino != captured.ino)
+            {
+                return Err(format!(
+                    "'{}' changed identity since --map-owner was parsed",
+                    lexical.display()
+                ));
+            }
+            map.sources.insert(
+                lexical,
+                CapturedSource {
+                    dev: captured.dev,
+                    ino: captured.ino,
+                },
+            );
+        }
+        Ok(map)
+    }
+
+    fn parse_mappings(specs: &[String]) -> Result<Self, String> {
         let mut entries: BTreeMap<PathBuf, OwnerMapping> = BTreeMap::new();
         for spec in specs {
             let Some((dir, uid)) = spec.rsplit_once('=') else {
@@ -125,7 +203,6 @@ impl OwnerMap {
                 dev: target.dev(),
                 ino: target.ino(),
                 names: vec![named],
-                bound_sources: Vec::new(),
             };
             for existing in entries.values() {
                 if existing.dev == mapping.dev
@@ -154,50 +231,10 @@ impl OwnerMap {
                 entries.insert(canonical, mapping);
             }
         }
-        Ok(Self { entries })
-    }
-
-    /// Binds explicit `--source` arguments to the mapping their directory
-    /// resolves to now, while the map is still fresh.
-    ///
-    /// A source and a mapping can reach the same directory through different
-    /// aliases. Recording the source spelling here means a later re-point of
-    /// that alias is rejected as a changed identity instead of silently
-    /// falling back to the filesystem uid.
-    ///
-    /// # Errors
-    ///
-    /// Returns the first source whose canonical directory is a mapped key but
-    /// whose identity already differs from that mapping.
-    pub fn bind_sources(&mut self, sources: &[PathBuf]) -> Result<(), String> {
-        for source in sources {
-            let Ok(lexical) = lexical_absolute(source) else {
-                continue;
-            };
-            let Ok(canonical) = fs::canonicalize(source) else {
-                continue;
-            };
-            let Ok(meta) = fs::metadata(&canonical) else {
-                continue;
-            };
-            if let Some(mapping) = self.entries.get_mut(&canonical)
-                && (mapping.dev != meta.dev() || mapping.ino != meta.ino())
-            {
-                return Err(format!(
-                    "'{}' changed identity since --map-owner was parsed",
-                    source.display()
-                ));
-            }
-            for mapping in self.entries.values_mut() {
-                if mapping.dev == meta.dev()
-                    && mapping.ino == meta.ino()
-                    && !mapping.bound_sources.contains(&lexical)
-                {
-                    mapping.bound_sources.push(lexical.clone());
-                }
-            }
-        }
-        Ok(())
+        Ok(Self {
+            entries,
+            sources: BTreeMap::new(),
+        })
     }
 
     /// Returns the mapped owner for the directory that is open with the given
@@ -229,9 +266,10 @@ impl OwnerMap {
         // changes the canonical path, so the originally named spelling is
         // checked too: the configured source is still the path the
         // administrator wrote, even when its parent now resolves elsewhere.
-        // Explicit sources bound to the mapping cover the remaining case: a
-        // source and the map reached one directory through different aliases,
-        // and the source alias was re-pointed before discovery.
+        // An explicit source captured with the mappings is compared with the
+        // identity it had at capture time: a source reached through a
+        // different alias than the mapped spelling, or through no alias at
+        // all, must not silently adopt the replacement directory's uid.
         let canonical = fs::canonicalize(dir)
             .map_err(|err| format!("cannot resolve '{}' for --map-owner: {err}", dir.display()))?;
         let lexical = lexical_absolute(dir).map_err(|err| {
@@ -240,10 +278,15 @@ impl OwnerMap {
                 dir.display()
             )
         })?;
+        if let Some(captured) = self.sources.get(&lexical)
+            && (captured.dev != dev || captured.ino != ino)
+        {
+            return Err(
+                "changed identity since --source was captured — refusing to use".to_owned(),
+            );
+        }
         for (recorded, mapping) in &self.entries {
-            let same_path = *recorded == canonical
-                || mapping.names.contains(&lexical)
-                || mapping.bound_sources.contains(&lexical);
+            let same_path = *recorded == canonical || mapping.names.contains(&lexical);
             let changed_identity = mapping.dev != dev || mapping.ino != ino;
             if same_path && changed_identity {
                 return Err(
@@ -661,12 +704,13 @@ mod tests {
     }
 
     /// The source and the map can reach one directory through different
-    /// aliases. Binding the source at parse time keeps that proof when the
-    /// alias is re-pointed before discovery; otherwise neither the canonical
-    /// key nor the mapped spelling matches and the source would silently
-    /// fall back to the filesystem uid.
+    /// aliases. The source identity is captured in the same call that
+    /// resolves the mappings, so re-pointing its alias afterwards is rejected
+    /// as a changed identity; otherwise neither the canonical key nor the
+    /// mapped spelling matches and the source would silently fall back to the
+    /// replacement directory's filesystem uid.
     #[test]
-    fn a_source_alias_retargeted_after_binding_is_rejected() {
+    fn a_source_alias_retargeted_after_mapping_setup_is_rejected() {
         let temp = tempfile::tempdir().unwrap();
         let real_parent = temp.path().join("real-parent");
         let real = real_parent.join("store");
@@ -675,9 +719,47 @@ mod tests {
         std::os::unix::fs::symlink(&real_parent, &alias_parent).unwrap();
         let source = alias_parent.join("store");
 
-        let mut map = OwnerMap::parse(&[format!("{}=1001", real.display())]).expect("owner map");
-        map.bind_sources(std::slice::from_ref(&source))
-            .expect("the alias resolves to the mapped directory when bound");
+        let map = OwnerMap::parse_with_sources(
+            &[format!("{}=1001", real.display())],
+            std::slice::from_ref(&source),
+        )
+        .expect("the alias resolves to the mapped directory during setup");
+
+        fs::remove_file(&alias_parent).unwrap();
+        let replacement = temp.path().join("replacement-parent");
+        fs::create_dir_all(replacement.join("store")).unwrap();
+        std::os::unix::fs::symlink(&replacement, &alias_parent).unwrap();
+
+        let discovery = discover(&DiscoveryOptions {
+            explicit: vec![source.clone()],
+            owner_map: map,
+            homes_root: None,
+            tmp_root: None,
+            destination_dir: temp.path().join("dest"),
+        });
+        assert!(discovery.sources.is_empty());
+        assert_eq!(discovery.rejected.len(), 1);
+        assert!(
+            discovery.rejected[0].reason.contains("changed identity"),
+            "{}",
+            discovery.rejected[0].reason
+        );
+    }
+
+    /// An explicit source without any matching mapping is still captured, so
+    /// re-pointing its alias before discovery is rejected instead of adopting
+    /// the replacement directory's filesystem uid.
+    #[test]
+    fn an_unmapped_source_retargeted_after_mapping_setup_is_rejected() {
+        let temp = tempfile::tempdir().unwrap();
+        let real_parent = temp.path().join("real-parent");
+        fs::create_dir_all(real_parent.join("store")).unwrap();
+        let alias_parent = temp.path().join("alias-parent");
+        std::os::unix::fs::symlink(&real_parent, &alias_parent).unwrap();
+        let source = alias_parent.join("store");
+
+        let map = OwnerMap::parse_with_sources(&[], std::slice::from_ref(&source))
+            .expect("no mappings to resolve");
 
         fs::remove_file(&alias_parent).unwrap();
         let replacement = temp.path().join("replacement-parent");

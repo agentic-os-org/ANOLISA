@@ -85,27 +85,56 @@ AFTER UPDATE ON security_events BEGIN \
 DELETE FROM migrator_event_inserts WHERE event_id = old.event_id; \
 END;";
 
+/// Outcome of installing a store's provenance table and expiry triggers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProvenanceInit {
+    /// The provenance table and its expiry witness are installed.
+    Ready,
+    /// The provenance table still records ownership, but its expiry witness
+    /// is missing or bound elsewhere. The witness is not recreated: over
+    /// existing provenance it would bless ids whose generation changed.
+    WitnessLost,
+}
+
 /// Creates the security-event provenance table when it is missing.
 ///
-/// Returns whether it already existed, which `rollback` needs to refuse
-/// destructive work on a destination whose provenance was lost.
+/// Initialization runs in one write transaction that also validates the
+/// existing evidence: a provenance row left by an earlier run means the
+/// expiry triggers may not be recreated if they are missing. The check runs
+/// after `BEGIN IMMEDIATE`, so a business-table rebuild between the read-only
+/// preflight and initialization cannot be hidden from it.
 ///
 /// # Errors
 ///
 /// Propagates `rusqlite` failures.
-pub fn ensure_event_provenance(conn: &Connection) -> Result<bool, KernelError> {
-    let existed: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
-        [EVENT_PROVENANCE_TABLE],
-        |row| row.get(0),
-    )?;
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS migrator_event_inserts (\
-         event_id TEXT PRIMARY KEY NOT NULL, migration_run_id TEXT NOT NULL, \
-         owner_uid INTEGER NOT NULL) WITHOUT ROWID",
-    )?;
-    ensure_event_triggers(conn)?;
-    Ok(existed)
+pub fn ensure_event_provenance(conn: &Connection) -> Result<ProvenanceInit, KernelError> {
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    let outcome = (|| -> Result<ProvenanceInit, KernelError> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS migrator_event_inserts (\
+             event_id TEXT PRIMARY KEY NOT NULL, migration_run_id TEXT NOT NULL, \
+             owner_uid INTEGER NOT NULL) WITHOUT ROWID",
+        )?;
+        let owned: i64 =
+            conn.query_row("SELECT COUNT(*) FROM migrator_event_inserts", [], |row| {
+                row.get(0)
+            })?;
+        if owned > 0 && !event_triggers_exist(conn)? {
+            return Ok(ProvenanceInit::WitnessLost);
+        }
+        ensure_event_triggers(conn)?;
+        Ok(ProvenanceInit::Ready)
+    })();
+    match outcome {
+        Ok(state) => {
+            conn.execute_batch("COMMIT")?;
+            Ok(state)
+        }
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(err)
+        }
+    }
 }
 
 /// Installs the provenance-expiry triggers on an existing provenance table.
@@ -518,34 +547,12 @@ pub fn apply(
     let store = open_destination(destination)?;
     let observability_destination = crate::observability::destination_for(destination);
     let observability_store = crate::observability::open_destination(&observability_destination)?;
-    // The provenance tables are part of the destination contract the run
-    // relies on; they exist before the first row is inserted.
-    required(store.with_connection(true, ensure_event_provenance)?)?;
-    required(observability_store.with_connection(true, crate::observability::ensure_provenance)?)?;
-    // Initialization uses `CREATE TRIGGER IF NOT EXISTS`, which leaves a
-    // conflicting trigger name on a renamed backup table untouched. Validate
-    // both stores now, before the durable `begin`, so this apply cannot record
-    // a run whose rows could neither be expired with their business rows nor
-    // proved to a later rollback.
-    if !required(store.with_connection(true, event_triggers_exist)?)? {
-        return Err(crate::MigratorError::DestinationUnusable {
-            path: destination.display().to_string(),
-            reason: "a security-event provenance trigger name is bound to another table, so \
-                     this run's ownership could not be verified or expired; remove the \
-                     conflicting trigger before applying"
-                .to_owned(),
-        });
-    }
-    if !required(observability_store.with_connection(true, crate::observability::triggers_exist)?)?
-    {
-        return Err(crate::MigratorError::DestinationUnusable {
-            path: observability_destination.display().to_string(),
-            reason: "an observability provenance trigger name is bound to another table, so \
-                     this run's ownership could not be verified or expired; remove the \
-                     conflicting trigger before applying"
-                .to_owned(),
-        });
-    }
+    initialize_provenance(
+        &store,
+        destination,
+        &observability_store,
+        &observability_destination,
+    )?;
     run_journal.start(
         &started_at,
         &destination.display().to_string(),
@@ -603,6 +610,72 @@ pub fn apply(
             .map(|item| (item.dir.display().to_string(), item.reason.clone()))
             .collect(),
     })
+}
+
+/// Initializes both stores' provenance and proves their generation witness
+/// before this run records a durable `begin`.
+///
+/// Initialization uses `CREATE TRIGGER IF NOT EXISTS`, which leaves a
+/// conflicting trigger name on a renamed backup table untouched, and must not
+/// recreate a missing witness over provenance an earlier run still owns.
+/// Both checks run in the same write transactions that create the triggers,
+/// so a rebuild between the read-only preflight and initialization cannot be
+/// hidden from them.
+///
+/// # Errors
+///
+/// Returns `DestinationUnusable` when an earlier run's ownership can no
+/// longer be expired or proved.
+fn initialize_provenance(
+    store: &SqliteStore,
+    destination: &Path,
+    observability_store: &SqliteStore,
+    observability_destination: &Path,
+) -> Result<(), crate::MigratorError> {
+    let event_init = required(store.with_connection(true, ensure_event_provenance)?)?;
+    if event_init == ProvenanceInit::WitnessLost {
+        return Err(crate::MigratorError::DestinationUnusable {
+            path: destination.display().to_string(),
+            reason: "the security-event provenance table still attributes rows to an earlier \
+                     run, but its expiry trigger is missing or bound to another table; \
+                     recreating the witness would let a rollback delete rows whose ownership \
+                     can no longer be proved"
+                .to_owned(),
+        });
+    }
+    let observability_init = required(
+        observability_store.with_connection(true, crate::observability::ensure_provenance)?,
+    )?;
+    if observability_init == ProvenanceInit::WitnessLost {
+        return Err(crate::MigratorError::DestinationUnusable {
+            path: observability_destination.display().to_string(),
+            reason: "the observability provenance table still attributes rows to an earlier \
+                     run, but its expiry trigger is missing or bound to another table; \
+                     recreating the witness would let a rollback delete rows whose ownership \
+                     can no longer be proved"
+                .to_owned(),
+        });
+    }
+    if !required(store.with_connection(true, event_triggers_exist)?)? {
+        return Err(crate::MigratorError::DestinationUnusable {
+            path: destination.display().to_string(),
+            reason: "a security-event provenance trigger name is bound to another table, so \
+                     this run's ownership could not be verified or expired; remove the \
+                     conflicting trigger before applying"
+                .to_owned(),
+        });
+    }
+    if !required(observability_store.with_connection(true, crate::observability::triggers_exist)?)?
+    {
+        return Err(crate::MigratorError::DestinationUnusable {
+            path: observability_destination.display().to_string(),
+            reason: "an observability provenance trigger name is bound to another table, so \
+                     this run's ownership could not be verified or expired; remove the \
+                     conflicting trigger before applying"
+                .to_owned(),
+        });
+    }
+    Ok(())
 }
 
 /// The static per-source evidence written into the journal's `begin` line.
@@ -817,7 +890,7 @@ impl SourceImport<'_> {
             let run_id = &self.run_id;
             let journal = &mut *self.journal;
             let mut journal_error: Option<crate::MigratorError> = None;
-            let results = required(store.with_connection(true, |conn| {
+            let outcome = required(store.with_connection(true, |conn| {
                 insert_rows_transactional(
                     conn,
                     &rows_to_insert,
@@ -830,6 +903,18 @@ impl SourceImport<'_> {
             if let Some(err) = journal_error {
                 return Err(err);
             }
+            let results = match outcome {
+                InsertOutcome::Done(results) => results,
+                InsertOutcome::GenerationChanged => {
+                    return Err(crate::MigratorError::DestinationUnusable {
+                        path: store.path().display().to_string(),
+                        reason: "the security-event provenance expiry trigger disappeared \
+                                 before a batch insert; refusing to write rows whose ownership \
+                                 could no longer be expired"
+                            .to_owned(),
+                    });
+                }
+            };
             for inserted in results {
                 if inserted {
                     stats.imported += 1;
@@ -909,8 +994,17 @@ impl SourceImport<'_> {
                     &mut journal_error,
                 )
             }) {
-                Ok(Some(true)) => stats.imported += 1,
-                Ok(Some(false)) => stats.duplicates_existing += 1,
+                Ok(Some(InsertOutcome::Done(true))) => stats.imported += 1,
+                Ok(Some(InsertOutcome::Done(false))) => stats.duplicates_existing += 1,
+                Ok(Some(InsertOutcome::GenerationChanged)) => {
+                    fatal = Some(crate::MigratorError::DestinationUnusable {
+                        path: store.path().display().to_string(),
+                        reason: "the security-event provenance expiry trigger disappeared \
+                                 before a recovery insert; refusing to write a row whose \
+                                 ownership could no longer be expired"
+                            .to_owned(),
+                    });
+                }
                 Ok(None) => stats.malformed_jsonl += 1,
                 Err(err) => fatal = Some(err.into()),
             }
@@ -926,11 +1020,23 @@ impl SourceImport<'_> {
     }
 }
 
+/// Result of one destination transaction that writes provenance for the rows
+/// it inserts.
+pub(crate) enum InsertOutcome<T> {
+    /// The rows and their provenance committed (or were already present).
+    Done(T),
+    /// The expiry witness disappeared before the transaction wrote anything.
+    GenerationChanged,
+}
+
 /// Inserts one batch transactionally and journals the inserted ids before
 /// committing.
 ///
 /// A journal failure rolls the destination transaction back: a committed
-/// batch is never allowed to lack provenance.
+/// batch is never allowed to lack provenance. The generation witness is
+/// revalidated after `BEGIN IMMEDIATE`: a business-table rebuild that slipped
+/// between initialization and this batch refuses here instead of writing rows
+/// the existing provenance could no longer expire.
 fn insert_rows_transactional(
     conn: &Connection,
     rows: &[&SourceRow],
@@ -938,8 +1044,12 @@ fn insert_rows_transactional(
     run_id: &str,
     journal: &mut RunJournal,
     journal_error: &mut Option<crate::MigratorError>,
-) -> Result<Vec<bool>, KernelError> {
+) -> Result<InsertOutcome<Vec<bool>>, KernelError> {
     conn.execute_batch("BEGIN IMMEDIATE")?;
+    if !event_triggers_exist(conn)? {
+        let _ = conn.execute_batch("ROLLBACK");
+        return Ok(InsertOutcome::GenerationChanged);
+    }
     let mut results = Vec::with_capacity(rows.len());
     let outcome = (|| -> Result<(), rusqlite::Error> {
         for row in rows {
@@ -989,7 +1099,7 @@ fn insert_rows_transactional(
                 return Err(KernelError::Sqlite(rusqlite::Error::InvalidQuery));
             }
             conn.execute_batch("COMMIT")?;
-            Ok(results)
+            Ok(InsertOutcome::Done(results))
         }
         Err(err) => {
             let _ = conn.execute_batch("ROLLBACK");
@@ -1010,12 +1120,16 @@ fn insert_event_row(
     epoch: f64,
     details: &str,
     journal_error: &mut Option<crate::MigratorError>,
-) -> Result<bool, KernelError> {
+) -> Result<InsertOutcome<bool>, KernelError> {
     let result = match event.result {
         asc_security_events::EventResult::Succeeded => "succeeded",
         asc_security_events::EventResult::Failed => "failed",
     };
     conn.execute_batch("BEGIN IMMEDIATE")?;
+    if !event_triggers_exist(conn)? {
+        let _ = conn.execute_batch("ROLLBACK");
+        return Ok(InsertOutcome::GenerationChanged);
+    }
     let changed = match conn.execute(
         INSERT_SQL,
         rusqlite::params![
@@ -1059,7 +1173,7 @@ fn insert_event_row(
         }
     }
     conn.execute_batch("COMMIT")?;
-    Ok(inserted)
+    Ok(InsertOutcome::Done(inserted))
 }
 
 /// Re-checks journaled runs against the destination.
@@ -1602,6 +1716,39 @@ fn count_ids_present(conn: &Connection, ids: &[String]) -> Result<u64, rusqlite:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Initialization must not recreate a missing expiry trigger over
+    /// provenance that an earlier run still owns. The read-only preflight
+    /// passed before an independent writer rebuilt the business table, which
+    /// dropped the triggers but left the provenance rows behind.
+    #[test]
+    fn initialization_refuses_to_recreate_a_witness_after_a_business_table_rebuild() {
+        let home = tempfile::tempdir().unwrap();
+        let destination = home.path().join("security-events.db");
+        let store = open_destination(&destination).unwrap();
+        store
+            .with_connection(true, |conn| {
+                assert_eq!(ensure_event_provenance(conn)?, ProvenanceInit::Ready);
+                conn.execute(
+                    "INSERT INTO migrator_event_inserts (event_id, migration_run_id, owner_uid) \
+                     VALUES ('e1', 'run-a', 1001)",
+                    [],
+                )?;
+                // Rebuild after the preflight: the triggers go with the old
+                // table, the stale provenance row survives.
+                conn.execute_batch(
+                    "DROP TABLE security_events; \
+                     CREATE TABLE security_events (event_id TEXT PRIMARY KEY NOT NULL);",
+                )?;
+                assert_eq!(ensure_event_provenance(conn)?, ProvenanceInit::WitnessLost);
+                assert!(
+                    !event_triggers_exist(conn)?,
+                    "a lost witness must not be recreated over existing provenance"
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
 
     /// Rollback's delete transaction must refuse when the expiry witness is
     /// gone, and must not put it back: recreating the triggers would bless

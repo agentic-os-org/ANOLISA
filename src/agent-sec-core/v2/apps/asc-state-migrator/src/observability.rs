@@ -160,24 +160,46 @@ END;";
 
 /// Creates the observability provenance table when it is missing.
 ///
-/// Returns whether it already existed (see
+/// Initialization runs in one write transaction that also validates the
+/// existing evidence: provenance rows left by an earlier run mean the expiry
+/// triggers may not be recreated if they are missing (see
 /// [`crate::import::ensure_event_provenance`]).
 ///
 /// # Errors
 ///
 /// Propagates `rusqlite` failures.
-pub fn ensure_provenance(conn: &Connection) -> Result<bool, KernelError> {
-    let existed = provenance_exists(conn)?;
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS migrator_observability_inserts (\
-         id INTEGER PRIMARY KEY NOT NULL, migration_run_id TEXT NOT NULL, \
-         owner_uid INTEGER NOT NULL, hook TEXT NOT NULL, observed_at TEXT NOT NULL, \
-         observed_at_epoch REAL NOT NULL, session_id TEXT NOT NULL, \
-         correlation_run_id TEXT NOT NULL, metrics_json TEXT NOT NULL, \
-         metadata_json TEXT NOT NULL, call_id TEXT, tool_call_id TEXT)",
-    )?;
-    ensure_triggers(conn)?;
-    Ok(existed)
+pub fn ensure_provenance(conn: &Connection) -> Result<crate::import::ProvenanceInit, KernelError> {
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    let outcome = (|| -> Result<crate::import::ProvenanceInit, KernelError> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS migrator_observability_inserts (\
+             id INTEGER PRIMARY KEY NOT NULL, migration_run_id TEXT NOT NULL, \
+             owner_uid INTEGER NOT NULL, hook TEXT NOT NULL, observed_at TEXT NOT NULL, \
+             observed_at_epoch REAL NOT NULL, session_id TEXT NOT NULL, \
+             correlation_run_id TEXT NOT NULL, metrics_json TEXT NOT NULL, \
+             metadata_json TEXT NOT NULL, call_id TEXT, tool_call_id TEXT)",
+        )?;
+        let owned: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM migrator_observability_inserts",
+            [],
+            |row| row.get(0),
+        )?;
+        if owned > 0 && !triggers_exist(conn)? {
+            return Ok(crate::import::ProvenanceInit::WitnessLost);
+        }
+        ensure_triggers(conn)?;
+        Ok(crate::import::ProvenanceInit::Ready)
+    })();
+    match outcome {
+        Ok(state) => {
+            conn.execute_batch("COMMIT")?;
+            Ok(state)
+        }
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(err)
+        }
+    }
 }
 
 /// Installs the provenance-expiry triggers on an existing provenance table.
@@ -932,10 +954,22 @@ impl<'a> ObservabilityImport<'a> {
             let results = store.with_connection(true, |conn| {
                 insert_batch(conn, owner_uid, &survivors, journal, &mut journal_error)
             })?;
-            let results = crate::import::required(results)?;
+            let outcome = crate::import::required(results)?;
             if let Some(err) = journal_error {
                 return Err(err);
             }
+            let results = match outcome {
+                crate::import::InsertOutcome::Done(results) => results,
+                crate::import::InsertOutcome::GenerationChanged => {
+                    return Err(crate::MigratorError::DestinationUnusable {
+                        path: store.path().display().to_string(),
+                        reason: "the observability provenance expiry trigger disappeared \
+                                 before a batch insert; refusing to write rows whose ownership \
+                                 could no longer be expired"
+                            .to_owned(),
+                    });
+                }
+            };
             for inserted in results {
                 if inserted {
                     stats.imported += 1;
@@ -1001,12 +1035,21 @@ impl<'a> ObservabilityImport<'a> {
             match store.with_connection(true, |conn| {
                 insert_one(conn, owner_uid, &row, journal, &mut journal_error)
             }) {
-                Ok(Some(inserted)) => {
+                Ok(Some(crate::import::InsertOutcome::Done(inserted))) => {
                     if inserted {
                         stats.imported += 1;
                     } else {
                         stats.duplicates_existing += 1;
                     }
+                }
+                Ok(Some(crate::import::InsertOutcome::GenerationChanged)) => {
+                    fatal = Some(crate::MigratorError::DestinationUnusable {
+                        path: store.path().display().to_string(),
+                        reason: "the observability provenance expiry trigger disappeared \
+                                 before a recovery insert; refusing to write a row whose \
+                                 ownership could no longer be expired"
+                            .to_owned(),
+                    });
                 }
                 Ok(None) => stats.malformed_jsonl += 1,
                 Err(err) => fatal = Some(err.into()),
@@ -1027,15 +1070,21 @@ impl<'a> ObservabilityImport<'a> {
 /// committing.
 ///
 /// A journal failure rolls the destination transaction back: a committed
-/// batch is never allowed to lack provenance.
+/// batch is never allowed to lack provenance. The generation witness is
+/// revalidated after `BEGIN IMMEDIATE` (see
+/// [`crate::import::insert_rows_transactional`]).
 fn insert_batch(
     conn: &Connection,
     owner_uid: u32,
     rows: &[&ObservabilitySourceRow],
     journal: &mut RunJournal,
     journal_error: &mut Option<crate::MigratorError>,
-) -> Result<Vec<bool>, KernelError> {
+) -> Result<crate::import::InsertOutcome<Vec<bool>>, KernelError> {
     conn.execute_batch("BEGIN IMMEDIATE")?;
+    if !triggers_exist(conn)? {
+        let _ = conn.execute_batch("ROLLBACK");
+        return Ok(crate::import::InsertOutcome::GenerationChanged);
+    }
     let mut inserted_flags = Vec::with_capacity(rows.len());
     let mut inserts: Vec<ObservabilityInsert> = Vec::new();
     let outcome = (|| -> Result<(), KernelError> {
@@ -1060,7 +1109,7 @@ fn insert_batch(
                 return Err(KernelError::Sqlite(rusqlite::Error::InvalidQuery));
             }
             conn.execute_batch("COMMIT")?;
-            Ok(inserted_flags)
+            Ok(crate::import::InsertOutcome::Done(inserted_flags))
         }
         Err(err) => {
             let _ = conn.execute_batch("ROLLBACK");
@@ -1077,8 +1126,12 @@ fn insert_one(
     row: &ObservabilitySourceRow,
     journal: &mut RunJournal,
     journal_error: &mut Option<crate::MigratorError>,
-) -> Result<bool, KernelError> {
+) -> Result<crate::import::InsertOutcome<bool>, KernelError> {
     conn.execute_batch("BEGIN IMMEDIATE")?;
+    if !triggers_exist(conn)? {
+        let _ = conn.execute_batch("ROLLBACK");
+        return Ok(crate::import::InsertOutcome::GenerationChanged);
+    }
     let (inserted, id) = match find_or_insert(conn, owner_uid, row) {
         Ok(result) => result,
         Err(err) => {
@@ -1099,7 +1152,7 @@ fn insert_one(
         }
     }
     conn.execute_batch("COMMIT")?;
-    Ok(inserted)
+    Ok(crate::import::InsertOutcome::Done(inserted))
 }
 
 /// Returns whether one journaled observability row is still present exactly
@@ -1213,6 +1266,38 @@ pub fn identity_matches(dir: &str, file: &str, identity: &FileIdentity) -> bool 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Initialization must not recreate a missing observability expiry
+    /// trigger over provenance that an earlier run still owns.
+    #[test]
+    fn initialization_refuses_to_recreate_a_witness_after_a_business_table_rebuild() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE observability_events (id INTEGER PRIMARY KEY NOT NULL)")
+            .unwrap();
+        assert_eq!(
+            ensure_provenance(&conn).unwrap(),
+            crate::import::ProvenanceInit::Ready
+        );
+        conn.execute(
+            "INSERT INTO migrator_observability_inserts \
+             (id, migration_run_id, owner_uid, hook, observed_at, observed_at_epoch, \
+              session_id, correlation_run_id, metrics_json, metadata_json) \
+             VALUES (1, 'run-a', 1001, 'pre_tool_call', '2026-01-01T00:00:00Z', 0.0, \
+                     'session', 'run', '{}', '{}')",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "DROP TABLE observability_events; \
+             CREATE TABLE observability_events (id INTEGER PRIMARY KEY NOT NULL)",
+        )
+        .unwrap();
+        assert_eq!(
+            ensure_provenance(&conn).unwrap(),
+            crate::import::ProvenanceInit::WitnessLost
+        );
+        assert!(!triggers_exist(&conn).unwrap());
+    }
 
     /// Two V1 payloads above `u64` are distinct data; a `Value` round trip
     /// would fold both to the same `f64` and merge them.
