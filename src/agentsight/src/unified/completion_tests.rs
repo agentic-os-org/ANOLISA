@@ -425,6 +425,8 @@ fn runtime_retry_overflow_times_out_and_responds_to_shutdown() {
         assert!(start.elapsed() < Duration::from_secs(3));
         if !stop {
             assert!(start.elapsed() >= Duration::from_secs(1));
+        } else {
+            assert!(start.elapsed() < Duration::from_millis(900));
         }
         assert_eq!(
             fixture.pending_genai.local_retries.len(),
@@ -550,5 +552,99 @@ fn queued_result_accounting_covers_protocol_variants_and_shared_sources() {
     ] {
         assert_eq!(result.pid(), pid);
         assert!(result.retained_bytes() > std::mem::size_of::<AggregatedResult>());
+    }
+}
+
+struct SignalSink(Arc<Mutex<Vec<String>>>, std::sync::mpsc::Sender<String>);
+impl GenAIExporter for SignalSink {
+    fn name(&self) -> &str {
+        "observed-signal-sink"
+    }
+    fn is_active(&self) -> bool {
+        false
+    }
+    fn export(&self, events: &[GenAISemanticEvent]) {
+        for event in events {
+            if let GenAISemanticEvent::LLMCall(call) = event {
+                let id = call.metadata["response_id"].clone();
+                self.0.lock().unwrap().push(id.clone());
+                let _ = self.1.send(id);
+            }
+        }
+    }
+}
+
+#[test]
+fn shutdown_overflow_drains_retries_and_preserves_inflight_capture() {
+    for mode in ["run", "shutdown"] {
+        for delayed_unlock in [false, true] {
+            let mut fixture = RuntimeFixture::new(0);
+            let store = fixture.genai_sqlite_store.clone().unwrap();
+            store.set_test_busy_timeout(Duration::ZERO);
+            let observed = Arc::new(Mutex::new(Vec::new()));
+            let (tx, rx) = std::sync::mpsc::channel();
+            fixture
+                .genai_exporters
+                .push(Box::new(SignalSink(Arc::clone(&observed), tx)));
+            let lock =
+                rusqlite::Connection::open(fixture.directory.join("genai_events.db")).unwrap();
+            lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+            let mut aggregator = Aggregator::new();
+            fixture.process_aggregated_results(vec![capture(
+                &mut aggregator,
+                "shutdown-first",
+                "first",
+            )]);
+            assert_eq!(fixture.pending_genai.local_retries.len(), 1);
+            assert!(fixture.rows().is_empty());
+
+            let budget = Arc::new(CpuBudget::new(100).unwrap());
+            fixture.completions.budget = Some(Arc::clone(&budget));
+            let permit = budget.acquire(WorkClass::Maintenance).unwrap();
+            fixture.process_aggregated_results(vec![capture(
+                &mut aggregator,
+                "shutdown-second",
+                "second",
+            )]);
+            assert_eq!(fixture.completions.len(), 1);
+            drop(permit);
+            // Keep other test threads' process CPU from starving shutdown completion flushing.
+            fixture.completions.budget = None;
+
+            fixture.runtime_limits.pending_genai_max_count = 0;
+            fixture.runtime_limits.pending_genai_max_bytes = 1;
+
+            let releaser = if delayed_unlock {
+                Some(std::thread::spawn(move || {
+                    while rx.recv_timeout(Duration::from_secs(5)).unwrap() != "shutdown-second" {}
+                    std::thread::sleep(Duration::from_millis(20));
+                    lock.execute_batch("COMMIT").unwrap();
+                }))
+            } else {
+                lock.execute_batch("COMMIT").unwrap();
+                drop(lock);
+                None
+            };
+
+            match mode {
+                "run" => {
+                    fixture.running.store(false, Ordering::SeqCst);
+                    assert_eq!(fixture.run().unwrap(), 0);
+                }
+                _ => fixture.shutdown(),
+            }
+            if let Some(handle) = releaser {
+                handle.join().unwrap();
+            }
+
+            assert_eq!(fixture.rows(), ["shutdown-first", "shutdown-second"]);
+            assert_eq!(
+                *observed.lock().unwrap(),
+                ["shutdown-first", "shutdown-second"]
+            );
+            assert!(fixture.pending_genai.local_retries.is_empty());
+            assert_eq!(fixture.pending_genai.bytes, 0);
+            assert_eq!(fixture.completions.bytes, 0);
+        }
     }
 }
