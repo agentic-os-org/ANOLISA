@@ -331,3 +331,98 @@ class TestTextAttachmentRouting:
 
         assert not mock_httpx.post.called
         assert mock_popen.called
+
+
+class TestFirstTurnWallClock:
+    """The multimodal first turn must keep a response that already succeeded.
+
+    The wall-clock deadline is checked before each attempt, but a streamed
+    response can finish after it.  The gateway has then run the whole turn
+    and written its session, so discarding it loses a completed trial.
+    """
+
+    class _Clock:
+        def __init__(self):
+            self.now = 1000.0
+
+        def monotonic(self):
+            return self.now
+
+        def sleep(self, seconds):
+            self.now += seconds
+
+    def _write_gateway_config(self, tmp_path: Path) -> Path:
+        config = tmp_path / "openclaw.json"
+        config.write_text(json.dumps(
+            {"gateway": {"port": 18789, "auth": {"token": "test-token"}}}
+        ))
+        return config
+
+    def _client_factory(self, on_read):
+        response = MagicMock()
+        response.read.side_effect = on_read
+        stream = MagicMock()
+        stream.__enter__.return_value = response
+        client = MagicMock()
+        client.__enter__.return_value = client
+        client.stream.return_value = stream
+        return MagicMock(return_value=client)
+
+    def _run(self, tmp_path, client_factory, clock, timeout=60):
+        from ce_runner import agent as agent_mod
+
+        with patch.object(agent_mod, "OPENCLAW_CONFIG",
+                          str(self._write_gateway_config(tmp_path))), \
+             patch.object(agent_mod, "SESSIONS_DIR", str(tmp_path)), \
+             patch.object(agent_mod.httpx, "Client", client_factory), \
+             patch.object(agent_mod.time, "monotonic", clock.monotonic), \
+             patch.object(agent_mod.time, "sleep", clock.sleep), \
+             patch.object(agent_mod, "_max_updated_at_for_prefix",
+                          return_value=0), \
+             patch.object(agent_mod, "_find_new_session_by_timestamp",
+                          return_value="/tmp/new-session.jsonl"):
+            session_file = agent_mod._run_first_turn_via_api(
+                "describe the image", [], [], timeout, None, str(tmp_path),
+            )
+        return session_file, agent_mod.last_agent_error()
+
+    def test_success_finishing_after_deadline_is_kept(self, tmp_path):
+        clock = self._Clock()
+
+        def finish_late():
+            clock.now += 90  # stream completes 30s past the 60s deadline
+
+        session_file, error = self._run(
+            tmp_path, self._client_factory(finish_late), clock,
+        )
+
+        assert session_file == "/tmp/new-session.jsonl"
+        assert error == ""
+
+    def test_deadline_without_success_still_fails(self, tmp_path):
+        import httpx
+
+        clock = self._Clock()
+
+        def stall():
+            clock.now += 90
+            raise httpx.ReadTimeout("stalled")
+
+        session_file, error = self._run(
+            tmp_path, self._client_factory(stall), clock,
+        )
+
+        assert session_file == ""
+        assert error.startswith("http_timeout_after_")
+
+    def test_non_positive_timeout_returns_no_session(self, tmp_path):
+        clock = self._Clock()
+        client_factory = self._client_factory(lambda: None)
+
+        session_file, error = self._run(
+            tmp_path, client_factory, clock, timeout=-1,
+        )
+
+        assert session_file == ""
+        assert error.startswith("http_wall_clock_timeout_")
+        client_factory.assert_not_called()
