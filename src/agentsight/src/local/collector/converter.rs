@@ -51,13 +51,18 @@ fn convert_content_with_source(content: &str, claude_path: bool) -> anyhow::Resu
     // turn_context/response_item records yet). Qoder transcripts carry a
     // bare `session_meta` line too, so `is_codex_rollout`'s payload-object
     // check keeps them on the Claude/Qoder path.
-    if content.contains("response_item")
+    let has_unicode_escape = content.contains("\\u");
+    let mut loaded_jsonl = None;
+    if has_unicode_escape
+        || content.contains("response_item")
         || content.contains("turn_context")
         || content.contains("session_meta")
     {
-        let events = agentsight_trajectory_collector::qoder::load_jsonl_events(content);
-        if agentsight_trajectory_collector::codex::is_codex_rollout(&events) {
-            return agentsight_trajectory_collector::codex::convert_codex_events(&events, "codex");
+        let events = loaded_jsonl.insert(
+            agentsight_trajectory_collector::qoder::load_jsonl_events(content),
+        );
+        if agentsight_trajectory_collector::codex::is_codex_rollout(events) {
+            return agentsight_trajectory_collector::codex::convert_codex_events(events, "codex");
         }
     }
 
@@ -65,19 +70,28 @@ fn convert_content_with_source(content: &str, claude_path: bool) -> anyhow::Resu
     // `{sessionId, projectHash}` metadata record, `id`-keyed message records
     // and `$`-prefixed corrections. The substrings mirror `is_gemini_chat`'s
     // record markers, so foreign content stays on the Claude/Qoder path.
-    if content.contains("projectHash")
+    if has_unicode_escape
+        || content.contains("projectHash")
         || content.contains("$rewindTo")
         || content.contains("$patch")
         || content.contains("$set")
     {
         // A legacy document may contain individually parseable lines (for
         // example a scalar in an array). Recognize the whole document first.
-        let events = agentsight_trajectory_collector::gemini::legacy_document(content)
-            .map(|document| vec![document])
-            .unwrap_or_else(|| agentsight_trajectory_collector::qoder::load_jsonl_events(content));
-        if agentsight_trajectory_collector::gemini::is_gemini_chat(&events) {
+        let doc_events;
+        let events: &[Value] = if let Some(document) =
+            agentsight_trajectory_collector::gemini::legacy_document(content)
+        {
+            doc_events = [document];
+            &doc_events
+        } else {
+            loaded_jsonl.get_or_insert_with(|| {
+                agentsight_trajectory_collector::qoder::load_jsonl_events(content)
+            })
+        };
+        if agentsight_trajectory_collector::gemini::is_gemini_chat(events) {
             return agentsight_trajectory_collector::gemini::convert_gemini_events(
-                &events,
+                events,
                 "gemini-cli",
             );
         }
@@ -1024,5 +1038,31 @@ mod tests {
         assert_eq!(traj.steps[0].source, StepSource::User);
         assert_eq!(traj.steps[0].message, "hello");
         assert_eq!(traj.agent.name, "unknown");
+    }
+
+    #[test]
+    fn escaped_codex_and_gemini_markers_route_to_specialized_converters() {
+        let escaped_codex = concat!(
+            "{\"t\\u0079pe\":\"sess\\u0069on_meta\",\"payload\":{\"sess\\u0069on_id\":\"codex-esc\",\"cli_version\":\"0.146.0\"}}\n",
+            "{\"t\\u0079pe\":\"event_msg\",\"payload\":{\"t\\u0079pe\":\"us\\u0065r_message\",\"message\":\"escaped question\"}}\n",
+        );
+        let codex_traj = convert_jsonl_content_to_atif(escaped_codex).unwrap();
+        assert_eq!(codex_traj.agent.name, "codex");
+        assert_eq!(codex_traj.session_id.as_deref(), Some("codex-esc"));
+        assert_eq!(codex_traj.steps.len(), 1);
+        assert_eq!(codex_traj.steps[0].source, StepSource::User);
+        assert_eq!(codex_traj.steps[0].message, "escaped question");
+
+        let escaped_gemini = concat!(
+            "{\"sessionId\":\"gem-esc\",\"project\\u0048ash\":\"h\"}\n",
+            "{\"id\":\"m1\",\"timestamp\":\"2026-08-03T09:00:01.000Z\",\"t\\u0079pe\":\"us\\u0065r\",\"content\":\"escaped gemini\"}\n",
+            "{\"id\":\"m2\",\"timestamp\":\"2026-08-03T09:00:02.000Z\",\"t\\u0079pe\":\"gemini\",\"content\":\"ok\"}\n",
+        );
+        let gemini_traj = convert_jsonl_content_to_atif(escaped_gemini).unwrap();
+        assert_eq!(gemini_traj.agent.name, "gemini-cli");
+        assert_eq!(gemini_traj.session_id.as_deref(), Some("gem-esc"));
+        assert_eq!(gemini_traj.steps.len(), 2);
+        assert_eq!(gemini_traj.steps[0].message, "escaped gemini");
+        assert_eq!(gemini_traj.steps[1].message, "ok");
     }
 }
