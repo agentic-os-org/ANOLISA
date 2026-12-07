@@ -493,30 +493,27 @@ removing the manifest starts a fresh selection and is not a recovery procedure.
 }
 ```
 
-The OpenClaw plugin accepts a workspace path or a registered workspace ID.
-For an ID, it uses the registered path to check whether OpenClaw's working
-directory is inside the workspace and sends the ID to the daemon. If the
-plugin cannot resolve the ID, it skips automatic checkpoints and reports why.
-With `autoCheckpoint` enabled, a session starting on an already-bound workspace
-creates its initial checkpoint without pausing other sessions' default operations.
+Set `workspace` to a path or a registered workspace ID.
 
-Runtime workspace updates wait for any in-progress plugin registration before
-binding the new target. A second workspace update returns a retryable error
-while the first is still validating or setting up its target. Disabling
-`autoCheckpoint` through the config tool or a plugin reload supersedes an
-earlier enable that is still validating.
-A plugin reload during session recovery applies the
-workspace read from disk after that recovery finishes. If an update saves the
-new workspace but reports a setup warning,
-default checkpoint, rollback, and rollback preview return an error until the
-new workspace is ready. The session-start and end-of-turn hooks skip automatic
-checkpoints during that time. Tools called with an explicit `workspace` still
-use that target and the usual daemon checks.
+If a workspace update saves the new target and reports a setup warning,
+the configuration shows the new target. Until that workspace is ready,
+checkpoint, rollback, rollback preview, and snapshot deletion return an error
+when no workspace is specified. The plugin skips automatic checkpoints.
+Operations with an explicit `workspace` still use the specified target.
+If the plugin remains available and still has a workspace bound,
+`ws-ckpt-list`, `ws-ckpt-diff`, and `ws-ckpt-status` continue to query the last
+successfully bound workspace. If plugin registration or environment checks
+fail, these tools report that the plugin is unavailable.
 
-After fixing the reported problem, use `ws-ckpt-config` with `action: "update"`,
-`key: "workspace"`, and the same path or ID as `value`. Run the update from a session
-outside that directory. Once setup succeeds, default operations resume on the
-new workspace.
+After fixing the reported problem, ask the Agent from a session outside the
+target directory to set the default workspace to the same path or ID again.
+For example, say “Set the default workspace to `/projects/b` again.”
+The Agent retries setup, and default operations resume once it succeeds.
+
+When automatic checkpoints are enabled and the default workspace is ready,
+OpenClaw looks up the configured workspace ID at the end of every turn, even
+without pending rollback suppression. If the lookup fails, OpenClaw logs the
+error and skips that turn's checkpoint.
 
 When OpenClaw or Hermes synchronizes the `cronSchedules` setting, it manages entries that use the generated snapshot ID, message, and cron metadata. You can keep a separate nightly checkpoint for the same workspace by giving that job its own snapshot ID or message.
 
@@ -568,15 +565,11 @@ You can address a rollback by workspace ID or registered path. A bare selector
 If that lookup fails, the plugin skips the rollback. Check daemon status or
 use the registered absolute path.
 
-- OpenClaw resolves the configured workspace ID at every turn end when
-  automatic checkpoints are enabled and the default workspace is ready,
-  even without pending rollback suppression. If the lookup fails, OpenClaw
-  logs the error and skips that turn's checkpoint.
-- Hermes resolves the configured workspace ID at turn end only when automatic
-  checkpoints are enabled and rollback suppression is pending. If the lookup
-  fails, Hermes logs the error and still attempts that turn's checkpoint.
+Hermes resolves the configured workspace ID at turn end only when automatic
+checkpoints are enabled and rollback suppression is pending. If the lookup
+fails, Hermes logs the error and still attempts that turn's checkpoint.
 
-Using a registered path bypasses this lookup. The lookup and the operation
+Using a registered path bypasses workspace ID lookups. The lookup and the operation
 are separate daemon requests. A workspace can be unregistered or
 re-registered between them.
 
