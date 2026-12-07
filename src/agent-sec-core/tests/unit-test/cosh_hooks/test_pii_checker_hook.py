@@ -157,6 +157,71 @@ class TestFormatCosh:
         assert result == {"decision": "allow"}
 
     @pytest.mark.parametrize(
+        ("policy", "event_name", "expected_decision"),
+        [
+            ("warn", "UserPromptSubmit", "allow"),
+            ("ask", "PreToolUse", "ask"),
+            ("block", "UserPromptSubmit", "block"),
+            ("block", "PostToolUse", "block"),
+        ],
+    )
+    @pytest.mark.parametrize("findings", [[], ["malformed", None]])
+    def test_valid_positive_truncated_summary_enforces_without_findings(
+        self, policy, event_name, expected_decision, findings
+    ):
+        result = json.loads(
+            _format_cosh(
+                {
+                    "verdict": "deny",
+                    "findings": findings,
+                    "summary": {
+                        "findings_truncated": True,
+                        "total": 2,
+                        "by_severity": {"deny": 1, "warn": 1},
+                    },
+                },
+                policy,
+                event_name,
+            )
+        )
+
+        assert result["decision"] == expected_decision
+        assert (
+            "检测到 2 项敏感信息（高风险 1、一般风险 1；明细已省略）"
+            in result["reason"]
+        )
+
+    @pytest.mark.parametrize(
+        "summary",
+        [
+            {
+                "findings_truncated": True,
+                "total": 0,
+                "by_severity": {"deny": 0, "warn": 0},
+            },
+            {
+                "findings_truncated": True,
+                "total": True,
+                "by_severity": {"deny": True, "warn": 0},
+            },
+            {
+                "findings_truncated": True,
+                "total": 2,
+                "by_severity": {"deny": 1, "warn": 0},
+            },
+        ],
+    )
+    def test_zero_or_invalid_truncated_summary_fails_open(self, summary):
+        result = json.loads(
+            _format_cosh(
+                {"verdict": "deny", "findings": ["malformed"], "summary": summary},
+                "block",
+            )
+        )
+
+        assert result == {"decision": "allow"}
+
+    @pytest.mark.parametrize(
         ("verdict", "expected_risk"),
         [("deny", "高风险"), ("warn", "一般风险")],
     )
