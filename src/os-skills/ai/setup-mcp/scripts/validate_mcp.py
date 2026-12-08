@@ -57,6 +57,10 @@ def merge(json_str, config_path):
     the merge rewrites the whole file, so falling back would delete whatever
     the file held that is not `mcpServers`.
     """
+    if not config_path:
+        print("ERROR: Config path is required", file=sys.stderr)
+        sys.exit(1)
+
     try:
         new = json.loads(json_str)
     except json.JSONDecodeError as e:
@@ -135,9 +139,15 @@ def merge(json_str, config_path):
     # mode: a fresh staging file must start private (`0600`) from creation via
     # `mkstemp` before any headers or `env` secrets are written, avoiding both
     # a pre-chmod world-readable window and a predictable `<target>.tmp` path.
-    # `realpath` first, because renaming onto a symlink replaces the link and
-    # leaves its target behind.
-    target = os.path.realpath(config_path)
+    # `realpath` valid symlinks so renaming writes through to the linked
+    # dotfile, while keeping dangling symlinks at their own path so `os.replace`
+    # replaces the broken link instead of creating its missing target or
+    # parent directories.
+    if os.path.islink(config_path) and not os.path.exists(config_path):
+        parent = os.path.realpath(os.path.dirname(config_path) or ".")
+        target = os.path.join(parent, os.path.basename(config_path))
+    else:
+        target = os.path.realpath(config_path)
     target_dir = os.path.dirname(target) or "."
     os.makedirs(target_dir, exist_ok=True)
     try:
@@ -156,7 +166,11 @@ def merge(json_str, config_path):
             fd = None
             json.dump(existing, f, indent=2, ensure_ascii=False)
             f.write("\n")
-        if keep_mode != 0o600:
+            f.flush()
+            if keep_mode != 0o600 and hasattr(os, "fchmod"):
+                os.fchmod(f.fileno(), keep_mode)
+            os.fsync(f.fileno())
+        if keep_mode != 0o600 and not hasattr(os, "fchmod"):
             os.chmod(staging, keep_mode)
         os.replace(staging, target)
         staging = None
