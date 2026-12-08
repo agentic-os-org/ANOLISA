@@ -7,6 +7,7 @@ use agent_memory::mount::MountStrategyKind;
 use agent_memory::service::MemoryService;
 use agent_memory::tools::memory_export::{AmaArchive, ExportFilter, memory_export};
 use agent_memory::tools::memory_import::{ImportStrategy, memory_import};
+use agent_memory::tools::memory_sovereignty::memory_auto_created;
 use agent_memory::tools::memory_summary_tool::{MemorySummary, memory_summary};
 use tempfile::{TempDir, tempdir};
 
@@ -59,6 +60,84 @@ fn ama_roundtrip_keeps_summary_rankings() {
         assert_eq!(rankings(&after), expected);
         archive = memory_export(&destination, &ExportFilter::default()).unwrap();
     }
+}
+
+#[test]
+fn recent_and_auto_created_memories_use_chronological_order_after_ama_import() {
+    let (_source_dir, source) = service();
+    let entries = [
+        ("facts/lesson/offset.md", "2026-12-06T23:55:00+09:00"),
+        ("facts/lesson/whole.md", "2026-12-06T15:00:00Z"),
+        ("facts/lesson/fraction.md", "2026-12-06T15:00:00.250Z"),
+        ("facts/lesson/date-only.md", "2026-12-07"),
+        ("facts/lesson/undated.md", ""),
+        ("facts/lesson/offsetless.md", "2026-12-31T23:59:59.125"),
+        ("facts/lesson/space-separated.md", "2026-12-30 08:00:00"),
+        (
+            "facts/lesson/z-writer.md",
+            "2026-12-07T14:19:03.292201267+00:00",
+        ),
+        (
+            "facts/lesson/a-writer.md",
+            "2026-12-07T14:19:03.292201267+00:00",
+        ),
+        ("facts/lesson/unknown-date.md", "unknown"),
+    ];
+    for (path, created_at) in entries {
+        source
+            .write(
+                path,
+                &format!(
+                    "---\nsource: auto-capture\ncreated_at: \"{created_at}\"\n---\nA lesson.\n"
+                ),
+                false,
+            )
+            .unwrap();
+    }
+
+    let manual = ("facts/lesson/manual.md", "2026-12-31T23:59:59.500Z");
+    source
+        .write(
+            manual.0,
+            &format!(
+                "---\nsource: manual-write\ncreated_at: \"{}\"\n---\nA lesson.\n",
+                manual.1
+            ),
+            false,
+        )
+        .unwrap();
+
+    let archive = memory_export(&source, &ExportFilter::default()).unwrap();
+    let (_destination_dir, destination) = service();
+    let result = memory_import(&destination, &archive, ImportStrategy::Merge, false).unwrap();
+    assert!(result.contains("0 errors"), "{result}");
+
+    let expected = [
+        entries[5], entries[6], entries[8], entries[7], entries[3], entries[2], entries[1],
+    ];
+    let summary = memory_summary(&destination, expected.len() + 1).unwrap();
+    assert_eq!(summary.total_memories, entries.len() + 1);
+    assert_eq!(summary.recent_memories[0].path, manual.0);
+    assert_eq!(summary.recent_memories[0].created_at, manual.1);
+    let recent: Vec<_> = summary.recent_memories[1..]
+        .iter()
+        .map(|entry| (entry.path.as_str(), entry.created_at.as_str()))
+        .collect();
+    assert_eq!(recent, expected);
+
+    let response = memory_auto_created(&destination, expected.len()).unwrap();
+    let auto_created: Vec<serde_json::Value> = serde_json::from_str(&response).unwrap();
+    let selected: Vec<_> = auto_created
+        .iter()
+        .map(|entry| {
+            assert_eq!(entry["source"], "auto-capture");
+            (
+                entry["path"].as_str().unwrap(),
+                entry["created_at"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(selected, expected);
 }
 
 #[test]

@@ -13,6 +13,8 @@ use crate::audit::AuditEntry;
 use crate::error::Result;
 use crate::service::MemoryService;
 
+use super::memory_timestamp::{compare_created_at_descending, parse_created_at};
+
 /// One entry in the recent memories list.
 #[derive(Debug, Serialize)]
 pub struct MemorySummaryEntry {
@@ -199,18 +201,30 @@ pub fn memory_summary(svc: &MemoryService, recent_limit: usize) -> Result<Memory
 
         // Collect for recent memories sorting
         let title = fields.title.unwrap_or(&rel_path).to_owned();
-        all_entries.push(MemorySummaryEntry {
-            path: rel_path,
-            title,
-            category,
-            source: source.to_owned(),
-            created_at: fields.created_at.unwrap_or_default().to_owned(),
-        });
+        let created_at = fields.created_at.unwrap_or_default();
+        all_entries.push((
+            parse_created_at(created_at),
+            MemorySummaryEntry {
+                path: rel_path,
+                title,
+                category,
+                source: source.to_owned(),
+                created_at: created_at.to_owned(),
+            },
+        ));
     }
 
-    // Sort by created_at descending, take top N
-    all_entries.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-    summary.recent_memories = all_entries.into_iter().take(recent_limit).collect();
+    all_entries.sort_by(|(left_time, left), (right_time, right)| {
+        compare_created_at_descending(
+            (left_time, &left.created_at, &left.path),
+            (right_time, &right.created_at, &right.path),
+        )
+    });
+    summary.recent_memories = all_entries
+        .into_iter()
+        .take(recent_limit)
+        .map(|(_, entry)| entry)
+        .collect();
 
     // Top concepts (sorted by count descending)
     let mut concepts: Vec<(String, usize)> = concept_counts.into_iter().collect();
