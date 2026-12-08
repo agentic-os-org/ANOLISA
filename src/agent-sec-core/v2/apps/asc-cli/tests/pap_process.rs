@@ -368,9 +368,130 @@ async fn real_cli_processes_code_scan_through_the_daemon() {
     assert!(output.stdout.is_empty());
     assert_eq!(
         output.stderr,
-        b"Error: --code is required (use --code '<source>')\n"
+        b"Error: a code source is required (use --code '<source>', --code-file <path>, or --stdin)\n"
     );
     assert_eq!(requests.lock().unwrap().len(), 2);
+
+    shutdown.request();
+    task.await.unwrap();
+}
+
+/// Builds a Python source of at least `minimum` bytes with a hit on the first
+/// line, so a truncated tail cannot mask a delivery failure.
+fn padded_python_source(prefix: &str, minimum: usize) -> String {
+    const FILLER: &str = "value = evaluate(expression)\nprint(result)\ntotal = sum(items)\n";
+    let mut code = String::from(prefix);
+    while code.len() < minimum {
+        code.push_str(FILLER);
+    }
+    code
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn large_source_reaches_the_daemon_through_a_non_argv_channel() {
+    let directory = common::Directory::new();
+    let socket = directory.0.join("daemon.sock");
+    let (shutdown, task, requests) = start(&socket, PrincipalRole::LocalUser).await;
+    // The 520819-byte source from the reported E2BIG reproduction: no single
+    // argv entry can carry it, so only the file/stdin channels can deliver it.
+    let code = padded_python_source("pickle.loads(blob)\n", 520_819);
+    assert!(
+        code.len() > 128 * 1024,
+        "fixture must exceed MAX_ARG_STRLEN"
+    );
+
+    let file = directory.0.join("big.py");
+    std::fs::write(&file, &code).unwrap();
+    let file_args = vec![
+        OsString::from("--socket"),
+        socket.clone().into_os_string(),
+        OsString::from("scan-code"),
+        OsString::from("--code-file"),
+        file.into_os_string(),
+        OsString::from("--language"),
+        OsString::from("python"),
+    ];
+    let output = tokio::task::spawn_blocking(move || common::run(&file_args))
+        .await
+        .unwrap();
+    // The scanner may still return an engine-size error for this payload; this
+    // test covers the CLI channel, so it only requires that the CLI reached the
+    // daemon and rendered a parseable result rather than dying on argv.
+    assert!(output.stderr.is_empty());
+    serde_json::from_slice::<Value>(&output.stdout).expect("daemon result on stdout");
+
+    let stdin_args = vec![
+        OsString::from("--socket"),
+        socket.into_os_string(),
+        OsString::from("scan-code"),
+        OsString::from("--stdin"),
+        OsString::from("--language"),
+        OsString::from("python"),
+    ];
+    let input = code.clone().into_bytes();
+    let output = tokio::task::spawn_blocking(move || common::run_with_stdin(&stdin_args, &input))
+        .await
+        .unwrap();
+    assert!(output.stderr.is_empty());
+    serde_json::from_slice::<Value>(&output.stdout).expect("daemon result on stdout");
+
+    // Both channels delivered every byte: a truncation at any limit would
+    // leave the daemon with a shorter code value than the caller supplied.
+    let captured = requests.lock().unwrap().clone();
+    assert_eq!(captured.len(), 2, "each scan sends exactly one request");
+    for request in &captured {
+        let delivered = request["params"]["code"].as_str().unwrap();
+        assert_eq!(delivered.len(), code.len());
+        assert_eq!(delivered, code);
+    }
+
+    shutdown.request();
+    task.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_source_over_the_argv_limit_preserves_its_hit() {
+    let directory = common::Directory::new();
+    let socket = directory.0.join("daemon.sock");
+    let (shutdown, task, _) = start(&socket, PrincipalRole::LocalUser).await;
+    // Above MAX_ARG_STRLEN yet scanned as one comment line, so the first-line
+    // hit must survive end to end through the new channel.
+    let code = format!("pickle.loads(blob)\n# {}\n", "a".repeat(150_000));
+    assert!(code.len() > 128 * 1024);
+    let file = directory.0.join("hit.py");
+    std::fs::write(&file, &code).unwrap();
+
+    let args = vec![
+        OsString::from("--socket"),
+        socket.into_os_string(),
+        OsString::from("scan-code"),
+        OsString::from("--code-file"),
+        file.into_os_string(),
+        OsString::from("--language"),
+        OsString::from("python"),
+    ];
+    let output = tokio::task::spawn_blocking(move || common::run(&args))
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "status={:?} stdout={} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["ok"], true);
+    assert_eq!(result["verdict"], "warn");
+    assert!(
+        result["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|finding| finding["rule_id"] == "py-unsafe-deserialization"),
+        "the hit must survive a source larger than the argv limit: {result}"
+    );
 
     shutdown.request();
     task.await.unwrap();

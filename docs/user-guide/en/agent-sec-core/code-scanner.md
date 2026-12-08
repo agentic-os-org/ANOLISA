@@ -40,6 +40,43 @@ the daemon's local Ollama-compatible model service. V2 does not yet accept
 `--trace-context` or write code-scan telemetry, so Agent hooks that depend on
 those features remain deferred until their migration is complete.
 
+### Source input channels
+
+`scan-code` accepts exactly one source. `--code` carries the snippet as a
+command-line argument and behaves as it did in V1; because a single argument is
+capped at `MAX_ARG_STRLEN` (128 KiB on Linux), use a file or stdin for larger
+sources:
+
+```bash
+# Read the source from a UTF-8 file. The CLI resolves the path locally and
+# never sends it to the daemon.
+agent-sec-cli scan-code --code-file ./large.py --language python
+
+# Read the source from stdin to EOF; --code-stdin is an accepted alias.
+cat ./large.py | agent-sec-cli scan-code --stdin --language python
+```
+
+`--code`, `--code-file`, and `--stdin` are mutually exclusive. Combining a
+non-empty `--code` with `--code-file` or `--stdin`, or combining `--code-file`
+with `--stdin`, fails before any daemon traffic. An omitted or empty `--code`
+counts as absent, so `--code "" --code-file <path>` reads the file. The resolved
+source is still sent in `CodeScanParams.code`, so the daemon request contract is
+unchanged.
+
+File and stdin input must be valid UTF-8 and are read up to the daemon's 4 MiB
+business frame (4194304 bytes). That ceiling bounds the raw bytes read: JSON
+escaping and the request envelope add overhead, so a source below 4 MiB can
+still be undeliverable once serialized. The CLI rejects these cases locally,
+before connecting, and exits nonzero:
+
+| Condition | Message |
+|---|---|
+| No source on any channel | `Error: a code source is required (use --code '<source>', --code-file <path>, or --stdin)` |
+| More than one source channel | `Error: --code cannot be combined with --code-file or --stdin` |
+| Unreadable file or stdin | `agent-sec-cli: cannot read scan-code input: <reason>` |
+| Non-UTF-8 input | `agent-sec-cli: scan-code input must be valid UTF-8` |
+| Raw input over 4 MiB | `agent-sec-cli: scan-code input exceeds the 4 MiB business frame limit` |
+
 ## LLM Mode
 
 The daemon reads `AGENT_SEC_OLLAMA_MODEL` (default `warden`) and the shared
