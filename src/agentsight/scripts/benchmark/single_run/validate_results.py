@@ -19,6 +19,8 @@ from typing import Any
 
 Captured = dict[str, list[tuple[str, int | None]]]
 
+logger = logging.getLogger(__name__)
+
 
 CAPACITY_REJECTED_PATTERN = re.compile(
     r"^agentsight_http_conn_removed_total\{([^}]*)\}\s+(\S+)(?:\s+\S+)?$"
@@ -32,6 +34,13 @@ def _capacity_rejected_series(path: Path | None) -> dict[tuple[tuple[str, str], 
     series: dict[tuple[tuple[str, str], ...], int] = {}
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
+    except UnicodeDecodeError:
+        logger.warning(
+            "Capacity rejection snapshot %s contains invalid UTF-8. "
+            "Run attribution is unavailable.",
+            path,
+        )
+        return None
     except OSError:
         return None
     for line in lines:
@@ -48,7 +57,15 @@ def _capacity_rejected_series(path: Path | None) -> dict[tuple[tuple[str, str], 
         if not value.is_integer() or value < 0:
             return None
         key = tuple(sorted(labels.items()))
-        series[key] = series.get(key, 0) + int(value)
+        if key in series:
+            logger.warning(
+                "Capacity rejection snapshot %s repeats series %s. "
+                "Run attribution is unavailable.",
+                path,
+                dict(key),
+            )
+            return None
+        series[key] = int(value)
     return series
 
 
