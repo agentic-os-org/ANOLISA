@@ -89,6 +89,102 @@ def test_output_file_never_overwrites_source_json(tmp_path, name):
     assert destination.read_bytes() == original
 
 
+@pytest.mark.parametrize("cleanup_blocked", [False, True], ids=["cleaned", "blocked"])
+def test_failed_report_write_cleans_up_staged_files(tmp_path, monkeypatch, capsys, cleanup_blocked):
+    import errno
+    import os
+    import tempfile
+    from contextlib import contextmanager
+
+    source = data(tmp_path / "input")["l1"]
+    destination = tmp_path / "report"
+    destination.mkdir()
+    originals = {
+        "tokenless-report_zh.md": b"previous report\n",
+        "comparison-report_zh.md": b"previous comparison\n",
+    }
+    for name, content in originals.items():
+        (destination / name).write_bytes(content)
+    args = parser().parse_args(["--l1", str(source), "--out", str(destination)])
+
+    fdopen = os.fdopen
+    mkstemp = tempfile.mkstemp
+    unlink = Path.unlink
+    staged = []
+
+    def track_staging(*args, **kwargs):
+        descriptor, path = mkstemp(*args, **kwargs)
+        staged.append((descriptor, Path(path)))
+        return descriptor, path
+
+    @contextmanager
+    def fail_second_write(descriptor, *args, **kwargs):
+        with fdopen(descriptor, *args, **kwargs) as stream:
+            if len(staged) == 2 and descriptor == staged[1][0]:
+                stream.write("partially written report")
+                raise OSError(errno.ENOSPC, "simulated report write failure")
+            yield stream
+
+    def unlink_unless_blocked(path, *args, **kwargs):
+        if cleanup_blocked and staged and path == staged[0][1]:
+            raise PermissionError(errno.EACCES, "simulated cleanup failure", path)
+        return unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(tempfile, "mkstemp", track_staging)
+        patch.setattr(os, "fdopen", fail_second_write)
+        patch.setattr(Path, "unlink", unlink_unless_blocked)
+        with pytest.raises(OSError, match="simulated report write failure") as failure:
+            generate(args)
+    assert failure.value.errno == errno.ENOSPC
+    [first, second] = [path for _, path in staged]
+    assert not second.exists()
+    stderr = capsys.readouterr().err
+    if cleanup_blocked:
+        assert first.is_file()
+        assert "临时报表未能清理" in stderr
+        assert str(first) not in stderr
+        first.unlink()
+    else:
+        assert not first.exists()
+        assert not stderr
+    assert {path.name: path.read_bytes() for path in destination.iterdir()} == originals
+
+    written = generate(args)
+    assert {path.name for path in destination.iterdir()} == set(written) == set(originals)
+    for name, content in written.items():
+        assert (destination / name).read_text(encoding="utf-8") == content.rstrip() + "\n"
+
+
+def test_report_wrapper_failure_closes_the_descriptor(tmp_path, monkeypatch):
+    import errno
+    import os
+    from contextlib import suppress
+
+    source = data(tmp_path / "input")["l1"]
+    destination = tmp_path / "report"
+    args = parser().parse_args(["--l1", str(source), "--out", str(destination)])
+    opened = []
+
+    def fail_fdopen(descriptor, *args, **kwargs):
+        opened.append(descriptor)
+        raise OSError(errno.EIO, "simulated stream creation failure")
+
+    monkeypatch.setattr(os, "fdopen", fail_fdopen)
+    try:
+        with pytest.raises(OSError, match="simulated stream creation failure"):
+            generate(args)
+        [descriptor] = opened
+        with pytest.raises(OSError) as closed:
+            os.fstat(descriptor)
+        assert closed.value.errno == errno.EBADF
+        assert not list(destination.iterdir())
+    finally:
+        for descriptor in opened:
+            with suppress(OSError):
+                os.close(descriptor)
+
+
 @pytest.mark.parametrize("alias", ["symlink", "hardlink"])
 def test_l3_companion_alias_cannot_be_overwritten(tmp_path, alias):
     import os
