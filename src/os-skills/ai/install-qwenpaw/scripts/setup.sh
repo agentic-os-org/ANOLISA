@@ -82,11 +82,16 @@ fi
 
 # ── 步骤 3: 创建目录结构 ──────────────────────────────────
 echo "[3/6] 创建目录结构..."
+for secret_path in "$SECRET_DIR" "$SECRET_DIR/providers" "$SECRET_DIR/providers/builtin" "$SECRET_DIR/providers/custom"; do
+  if [ -L "$secret_path" ]; then
+    echo "错误: 密钥目录不能是符号链接: $secret_path" >&2
+    exit 1
+  fi
+done
 mkdir -p "$QWENPAW_DIR/media"
 mkdir -p "$QWENPAW_DIR/active_skills"
 mkdir -p "$QWENPAW_DIR/customized_skills"
-mkdir -p "$SECRET_DIR/providers/builtin"
-mkdir -p "$SECRET_DIR/providers/custom"
+(umask 077 && mkdir -p "$SECRET_DIR/providers/builtin" "$SECRET_DIR/providers/custom")
 chmod 700 "$SECRET_DIR" "$SECRET_DIR/providers" "$SECRET_DIR/providers/builtin" "$SECRET_DIR/providers/custom"
 echo "  目录创建完成"
 
@@ -129,18 +134,32 @@ for i in range(0, len(assignments), 2):
 
 payload = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
 dest_path.parent.mkdir(parents=True, exist_ok=True)
-fd, tmp_name = tempfile.mkstemp(prefix=f".{dest_path.name}.", dir=dest_path.parent)
+fd = None
+tmp_name = None
 try:
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest_path.name}.", dir=dest_path.parent)
     with os.fdopen(fd, "w", encoding="utf-8") as out:
-        os.chmod(tmp_name, 0o600)
+        fd = None
+        if hasattr(os, "fchmod"):
+            os.fchmod(out.fileno(), 0o600)
         out.write(payload)
+        out.flush()
+        os.fsync(out.fileno())
+    if not hasattr(os, "fchmod"):
+        os.chmod(tmp_name, 0o600)
     os.replace(tmp_name, dest_path)
-except BaseException:
-    try:
-        os.unlink(tmp_name)
-    except OSError:
-        pass
-    raise
+    tmp_name = None
+finally:
+    if fd is not None:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    if tmp_name is not None:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
 PY
 }
 

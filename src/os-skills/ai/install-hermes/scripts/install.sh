@@ -1241,19 +1241,29 @@ copy_config_templates() {
         return 1
     fi
 
-    # Create config.yaml at ~/.hermes/config.yaml (top level, easy to find)
-    if [ ! -f "$HERMES_HOME/config.yaml" ]; then
+    # Create config.yaml at ~/.hermes/config.yaml privately (0600) via
+    # umask 077 + mktemp + mv -f so a dangling symlink cannot be followed.
+    if [ ! -e "$HERMES_HOME/config.yaml" ]; then
         if [ -f "$INSTALL_DIR/cli-config.yaml.example" ]; then
-            cp "$INSTALL_DIR/cli-config.yaml.example" "$HERMES_HOME/config.yaml"
+            local config_tmp
+            config_tmp="$(umask 077 && mktemp "$HERMES_HOME/.config.yaml.XXXXXX")"
+            cat "$INSTALL_DIR/cli-config.yaml.example" > "$config_tmp" || { rm -f "$config_tmp"; return 1; }
+            if ! chmod 600 "$config_tmp" || ! mv -f "$config_tmp" "$HERMES_HOME/config.yaml"; then
+                rm -f "$config_tmp"
+                return 1
+            fi
             log_success "Created ~/.hermes/config.yaml from template"
         fi
     else
         log_info "~/.hermes/config.yaml already exists, keeping it"
     fi
 
-    # Create SOUL.md if it doesn't exist (global persona file)
-    if [ ! -f "$HERMES_HOME/SOUL.md" ]; then
-        cat > "$HERMES_HOME/SOUL.md" << 'SOUL_EOF'
+    # Create SOUL.md privately (0600) via umask 077 + mktemp + mv -f so a
+    # dangling symlink at SOUL.md cannot be followed.
+    if [ ! -e "$HERMES_HOME/SOUL.md" ]; then
+        local soul_tmp
+        soul_tmp="$(umask 077 && mktemp "$HERMES_HOME/.SOUL.md.XXXXXX")"
+        cat > "$soul_tmp" << 'SOUL_EOF' || { rm -f "$soul_tmp"; return 1; }
 # Hermes Agent Persona
 
 <!--
@@ -1270,6 +1280,10 @@ This file is loaded fresh each message -- no restart needed.
 Delete the contents (or this file) to use the default personality.
 -->
 SOUL_EOF
+        if ! chmod 600 "$soul_tmp" || ! mv -f "$soul_tmp" "$HERMES_HOME/SOUL.md"; then
+            rm -f "$soul_tmp"
+            return 1
+        fi
         log_success "Created ~/.hermes/SOUL.md (edit to customize personality)"
     fi
 
