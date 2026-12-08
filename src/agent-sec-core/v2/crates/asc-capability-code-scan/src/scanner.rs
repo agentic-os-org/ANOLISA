@@ -1,0 +1,524 @@
+//! Scan orchestration: the single entry point that turns code into a verdict.
+//!
+//! It validates input, scans Bash input alongside an extracted interpreter payload,
+//! optionally narrows the rule set, runs the regex engine, and assembles a
+//! [`ScanResult`]. Every failure is turned into an error result rather than
+//! propagated, because the caller must always receive a verdict.
+
+use std::borrow::Cow;
+use std::time::Instant;
+
+use crate::engine::run_regex_rules_for_inputs;
+use crate::errors::CodeScanError;
+use crate::extractor::{extract_inline_code, extract_python_shell_commands};
+use crate::findings::{Finding, Verdict, build_summary, compute_verdict, merge_findings};
+use crate::rules::{Language, load_rules};
+use crate::run_regex_rules;
+
+/// Engine version reported in every result.
+///
+/// V1 reports the `agent-sec-cli` package version; the V2 scanner runs inside
+/// the daemon, so it reports the daemon workspace version instead. The value
+/// legitimately differs from V1 — the goldens only require it to be present and
+/// not the literal `"unknown"`.
+pub(crate) const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The mode literal that selects the LLM engine.
+///
+/// Dispatch is exact-match, exactly as V1: only this literal selects the LLM
+/// path, and every other value — a misspelling, a different case — falls
+/// through to regex.
+const LLM_MODE: &str = "llm";
+
+/// Outcome of one scan, serialized to the wire contract V1 established.
+///
+/// Field order is the pydantic model's declaration order and is asserted by the
+/// end-to-end goldens: `ok, verdict, summary, findings, language,
+/// engine_version, elapsed_ms`. `serde_json` preserves struct field order and
+/// leaves non-ASCII unescaped, so `desc_zh` stays raw UTF-8 as the goldens
+/// require.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ScanResult {
+    /// Whether the scan itself succeeded; `false` only for an error result.
+    pub ok: bool,
+    /// Highest-severity outcome across findings, or [`Verdict::Error`].
+    pub verdict: Verdict,
+    /// Human-readable one-line summary; wording is part of the contract.
+    pub summary: String,
+    /// Matching rules in first-seen order, with overlapping scan results merged by rule id.
+    pub findings: Vec<Finding>,
+    /// Language the code was scanned as, after any inline rewrite.
+    pub language: Language,
+    /// Version of the engine that produced this result.
+    pub engine_version: &'static str,
+    /// Wall-clock scan duration in whole milliseconds.
+    pub elapsed_ms: u64,
+}
+
+impl ScanResult {
+    /// Builds the error result for a failed scan.
+    ///
+    /// Mirrors V1's `_error_result`: `ok` is false, the verdict is
+    /// [`Verdict::Error`], the summary is `scan error: {message}`, and no
+    /// findings are carried. `language` is whatever the caller was scanning as
+    /// when the failure occurred.
+    pub(crate) fn error(language: Language, elapsed_ms: u64, error: &CodeScanError) -> Self {
+        Self {
+            ok: false,
+            verdict: Verdict::Error,
+            summary: format!("scan error: {error}"),
+            findings: Vec::new(),
+            language,
+            engine_version: ENGINE_VERSION,
+            elapsed_ms,
+        }
+    }
+}
+
+/// Scans `code` written in `language` for security issues.
+///
+/// This is the sole public entry point of the capability. When `rules` is
+/// `Some`, only rules whose id appears in it are run; `None` runs the language's
+/// rules plus Bash rules for direct Python command literals. The action executor routes `"llm"` to the
+/// injected local-model client; this direct regex entry point returns its
+/// V1-compatible unavailable result for that mode. Any other value runs the
+/// regex engine.
+///
+/// Never returns `Err`: every failure is folded into an error [`ScanResult`],
+/// because the caller must always be able to act on a verdict.
+pub fn scan(code: &str, language: Language, rules: Option<&[String]>, mode: &str) -> ScanResult {
+    let start = Instant::now();
+
+    // V1 reports elapsed_ms = 0 for empty input, before the clock is consulted.
+    if code.trim().is_empty() {
+        return ScanResult::error(language, 0, &CodeScanError::InputEmpty);
+    }
+
+    if mode == LLM_MODE {
+        return ScanResult::error(
+            language,
+            elapsed_ms(start),
+            &CodeScanError::LlmUnavailable("LLM model not available".to_owned()),
+        );
+    }
+
+    // Resolved before the pipeline runs so that a failure reports the language
+    // actually scanned. V1 rebinds its `code`/`language` locals inside the try
+    // block, so its error handler already sees the rewritten language.
+    let (target, language) = resolve_target(code, language);
+    let findings = scan_with_regex(&target, language, rules).and_then(|mut findings| {
+        if matches!(target, Cow::Owned(_)) {
+            merge_findings(&mut findings, scan_with_regex(code, Language::Bash, rules)?);
+        }
+        Ok(findings)
+    });
+
+    match findings {
+        Ok(findings) => {
+            let verdict = compute_verdict(&findings);
+            let summary = build_summary(&findings, language);
+            ScanResult {
+                ok: true,
+                verdict,
+                summary,
+                findings,
+                language,
+                engine_version: ENGINE_VERSION,
+                elapsed_ms: elapsed_ms(start),
+            }
+        }
+        Err(error) => ScanResult::error(language, elapsed_ms(start), &error),
+    }
+}
+
+/// Returns the code and language that will actually be scanned.
+///
+/// A Bash command may wrap an inline interpreter call; rewriting code and
+/// language together is what makes a python-in-bash snippet report
+/// `language = python`. Nested interpreters are out of scope, matching V1.
+///
+/// Kept separate from the pipeline so the success and error paths cannot
+/// disagree about the language.
+fn resolve_target(code: &str, language: Language) -> (Cow<'_, str>, Language) {
+    if language == Language::Bash
+        && let Some((inline_code, inline_language)) = extract_inline_code(code)
+    {
+        return (Cow::Owned(inline_code), inline_language);
+    }
+    (Cow::Borrowed(code), language)
+}
+
+/// Loads the rule set for `language`, narrows it, and runs the regex engine.
+///
+/// # Errors
+/// Propagates the first rule- or engine-layer failure so [`scan`] can render it
+/// as an error result.
+fn scan_with_regex(
+    code: &str,
+    language: Language,
+    rules: Option<&[String]>,
+) -> Result<Vec<Finding>, CodeScanError> {
+    let mut rule_set = load_rules(language)?;
+    if let Some(enabled) = rules {
+        rule_set.retain(|rule| enabled.iter().any(|id| id == &rule.rule_id));
+    }
+    let mut findings = run_regex_rules(code, &rule_set, language)?;
+    if language == Language::Python {
+        let commands = extract_python_shell_commands(code)?;
+        if !commands.is_empty() {
+            let mut shell_rules = load_rules(Language::Bash)?;
+            if let Some(enabled) = rules {
+                shell_rules.retain(|rule| enabled.iter().any(|id| id == &rule.rule_id));
+            }
+            merge_findings(
+                &mut findings,
+                run_regex_rules_for_inputs(&commands, &shell_rules, Language::Bash)?,
+            );
+        }
+    }
+    Ok(findings)
+}
+
+/// Whole milliseconds elapsed since `start`, saturating rather than wrapping.
+pub(crate) fn elapsed_ms(start: Instant) -> u64 {
+    u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clean_code_passes_with_no_findings() {
+        let result = scan("echo hello", Language::Bash, None, "regex");
+        assert!(result.ok);
+        assert_eq!(result.verdict, Verdict::Pass);
+        assert!(result.findings.is_empty());
+        assert_eq!(result.summary, "No issues found in bash code");
+        assert_eq!(result.language, Language::Bash);
+    }
+
+    #[test]
+    fn dangerous_code_reports_a_finding_and_warns() {
+        let result = scan("rm -rf /tmp/test", Language::Bash, None, "regex");
+        assert!(result.ok);
+        assert_eq!(result.verdict, Verdict::Warn);
+        assert!(!result.findings.is_empty());
+    }
+
+    #[test]
+    fn empty_input_is_an_error_with_zero_elapsed() {
+        for blank in ["", "   ", "\n\t "] {
+            let result = scan(blank, Language::Python, None, "regex");
+            assert!(!result.ok);
+            assert_eq!(result.verdict, Verdict::Error);
+            assert_eq!(result.summary, "scan error: empty input code");
+            assert_eq!(result.elapsed_ms, 0);
+            assert_eq!(result.language, Language::Python);
+        }
+    }
+
+    #[test]
+    fn inline_rewrite_resolves_the_language_before_the_pipeline_runs() {
+        // V1 rebinds its code/language locals before entering the pipeline, so
+        // an error result carries the rewritten language. Resolve once before
+        // either the success or error path for the same contract in V2.
+        let (code, language) = resolve_target(
+            r#"python3 -c "import os; os.system('rm -rf /')""#,
+            Language::Bash,
+        );
+        assert_eq!(language, Language::Python);
+        assert_eq!(code, "import os; os.system('rm -rf /')");
+
+        let (code, language) = resolve_target("rm -rf /tmp/test", Language::Bash);
+        assert_eq!(language, Language::Bash);
+        assert!(matches!(code, Cow::Borrowed(_)));
+
+        let (_, language) = resolve_target("bash -c 'rm -rf /'", Language::Python);
+        assert_eq!(language, Language::Python);
+    }
+
+    #[test]
+    fn llm_mode_is_unavailable_in_this_build() {
+        let result = scan("echo hello", Language::Bash, None, LLM_MODE);
+        assert!(!result.ok);
+        assert_eq!(result.verdict, Verdict::Error);
+        assert_eq!(result.summary, "scan error: LLM model not available");
+    }
+
+    #[test]
+    fn unknown_mode_falls_through_to_regex() {
+        // Only the literal "llm" selects the LLM path; a typo runs regex.
+        let typo = scan("rm -rf /tmp/test", Language::Bash, None, "Llm");
+        let regex = scan("rm -rf /tmp/test", Language::Bash, None, "regex");
+        assert_eq!(typo.ok, regex.ok);
+        assert_eq!(typo.verdict, regex.verdict);
+        assert_eq!(typo.findings, regex.findings);
+    }
+
+    #[test]
+    fn inline_python_in_bash_reports_python() {
+        // Extraction swaps code and language together before rules are loaded,
+        // so a python snippet wrapped in bash is scanned and reported as python.
+        let result = scan(
+            r#"python3 -c "import os; os.system('rm -rf /')""#,
+            Language::Bash,
+            None,
+            "regex",
+        );
+        assert_eq!(result.language, Language::Python);
+    }
+
+    #[test]
+    fn rule_filter_narrows_the_active_set() {
+        for (code, language) in [
+            ("rm -rf /tmp/test", Language::Bash),
+            (r#"os.system("rm -rf /tmp/test")"#, Language::Python),
+            (
+                r#"pickle.loads(data); os.system("rm -rf /tmp/test")"#,
+                Language::Python,
+            ),
+        ] {
+            let all = scan(code, language, None, "regex");
+            assert!(!all.findings.is_empty());
+            for finding in &all.findings {
+                let narrowed = scan(
+                    code,
+                    language,
+                    Some(std::slice::from_ref(&finding.rule_id)),
+                    "regex",
+                );
+                assert_eq!(narrowed.verdict, Verdict::Warn);
+                assert_eq!(narrowed.findings.as_slice(), std::slice::from_ref(finding));
+            }
+
+            let empty = scan(code, language, Some(&[]), "regex");
+            assert!(empty.ok);
+            assert_eq!(empty.verdict, Verdict::Pass);
+            assert!(empty.findings.is_empty());
+        }
+    }
+
+    #[test]
+    fn inline_interpreters_preserve_outer_findings() {
+        for dangerous in [
+            "cat /etc/shadow",
+            "rm -rf /tmp/test",
+            "dd if=/dev/zero of=/dev/sda",
+        ] {
+            let control = scan(dangerous, Language::Bash, None, "regex");
+            assert_eq!(control.verdict, Verdict::Warn);
+            for interpreter in [r#"python3 -c "print(1)""#, r#"bash -c "echo hi""#] {
+                for code in [
+                    format!("{dangerous}; {interpreter}"),
+                    format!("{interpreter} && {dangerous}"),
+                ] {
+                    let result = scan(&code, Language::Bash, None, "regex");
+                    assert!(result.ok, "{code}: {}", result.summary);
+                    assert_eq!(result.verdict, control.verdict, "{code}");
+                    for expected in &control.findings {
+                        assert!(
+                            result
+                                .findings
+                                .iter()
+                                .any(|finding| finding.rule_id == expected.rule_id),
+                            "{code}: missing {}",
+                            expected.rule_id
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn inline_python_preserves_inner_and_outer_rule_filters() {
+        let code = r#"cat /etc/shadow; python3 -c "pickle.loads(data)""#;
+        let python = scan("pickle.loads(data)", Language::Python, None, "regex");
+        let bash = scan("cat /etc/shadow", Language::Bash, None, "regex");
+        assert!(!python.findings.is_empty());
+        assert!(!bash.findings.is_empty());
+        let combined = scan(code, Language::Bash, None, "regex");
+        assert!(combined.ok);
+        assert_eq!(combined.language, Language::Python);
+        for expected in python.findings.iter().chain(&bash.findings) {
+            let filtered = scan(
+                code,
+                Language::Bash,
+                Some(std::slice::from_ref(&expected.rule_id)),
+                "regex",
+            );
+            assert_eq!(filtered.verdict, Verdict::Warn);
+            assert_eq!(filtered.findings, vec![expected.clone()]);
+            assert!(combined.findings.contains(expected));
+        }
+        let empty = scan(code, Language::Bash, Some(&[]), "regex");
+        assert!(empty.ok);
+        assert_eq!(empty.verdict, Verdict::Pass);
+        assert!(empty.findings.is_empty());
+    }
+
+    #[test]
+    fn overlapping_shell_findings_are_merged_without_duplicate_evidence() {
+        for code in [
+            r#"python3 -c "subprocess.Popen('wipefs -a /dev/sda')""#,
+            r#"bash -c "wipefs -a /dev/sda""#,
+            r#"wipefs -a /dev/sda; python3 -c "subprocess.Popen('wipefs -a /dev/sda'); subprocess.run('shred /dev/sdb')""#,
+        ] {
+            let result = scan(
+                code,
+                Language::Bash,
+                Some(&["shell-disk-wipe".to_owned()]),
+                "regex",
+            );
+            let expected = scan(
+                if code.contains("shred") {
+                    "wipefs -a /dev/sda; shred /dev/sdb"
+                } else {
+                    "wipefs -a /dev/sda"
+                },
+                Language::Bash,
+                Some(&["shell-disk-wipe".to_owned()]),
+                "regex",
+            );
+            assert!(result.ok, "{code}: {}", result.summary);
+            assert_eq!(result.verdict, expected.verdict, "{code}");
+            assert_eq!(result.findings, expected.findings, "{code}");
+        }
+    }
+
+    #[test]
+    fn harmless_inline_interpreters_still_pass() {
+        for code in [
+            r#"python3 -c "print(1)""#,
+            r#"echo hello; python3 -c "print(1)""#,
+            r#"bash -c "echo hi" && echo done"#,
+        ] {
+            let result = scan(code, Language::Bash, None, "regex");
+            assert!(result.ok, "{code}: {}", result.summary);
+            assert_eq!(result.verdict, Verdict::Pass, "{code}");
+            assert!(result.findings.is_empty(), "{code}");
+        }
+    }
+
+    #[test]
+    fn large_multiline_input_scans_the_tail_without_resource_exhaustion() {
+        let filler = (0..4_000)
+            .map(|index| format!("echo line-{index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let result = scan(
+            &format!("{filler}\nrm -rf /tmp/test"),
+            Language::Bash,
+            None,
+            "regex",
+        );
+        assert!(result.ok, "{}", result.summary);
+        assert!(
+            result
+                .findings
+                .iter()
+                .any(|finding| finding.rule_id == "shell-recursive-delete"),
+            "tail rule was not reported: {:?}",
+            result.findings
+        );
+    }
+
+    #[test]
+    fn long_python_literals_do_not_exhaust_command_extraction() {
+        for quote in ["\"", "'", "\"\"\"", "'''"] {
+            let code = format!("example = {quote}{}{quote}", "a".repeat(600_000));
+            let result = scan(&code, Language::Python, None, "regex");
+            assert!(result.ok, "{}", result.summary);
+            assert_eq!(result.verdict, Verdict::Pass);
+            assert!(result.findings.is_empty());
+        }
+    }
+
+    #[test]
+    fn result_serializes_in_v1_field_order_without_escaping_utf8() {
+        // The whole JSON contract in one place: top-level key order, finding
+        // key order, two-space indent, and raw UTF-8 for desc_zh.
+        let result = scan("rm -rf /tmp/test", Language::Bash, None, "regex");
+        let json = serde_json::to_string_pretty(&result).expect("result serializes");
+
+        let top_keys: Vec<&str> = [
+            "\"ok\"",
+            "\"verdict\"",
+            "\"summary\"",
+            "\"findings\"",
+            "\"language\"",
+            "\"engine_version\"",
+            "\"elapsed_ms\"",
+        ]
+        .into_iter()
+        .filter(|key| json.contains(key))
+        .collect();
+        assert_eq!(top_keys.len(), 7, "a top-level key is missing: {json}");
+        // Order check: each key appears after the previous one.
+        let mut cursor = 0;
+        for key in [
+            "\"ok\"",
+            "\"verdict\"",
+            "\"summary\"",
+            "\"findings\"",
+            "\"language\"",
+            "\"engine_version\"",
+            "\"elapsed_ms\"",
+        ] {
+            let at = json.find(key).expect("key present");
+            assert!(at >= cursor, "key {key} is out of order");
+            cursor = at;
+        }
+
+        // desc_zh stays raw UTF-8 rather than \uXXXX escapes.
+        assert!(!json.contains("\\u"), "non-ASCII was escaped: {json}");
+        assert!(json.contains("递归删除"), "expected raw Chinese in {json}");
+
+        // Two-space indent, first key on its own line.
+        assert!(
+            json.starts_with("{\n  \"ok\":"),
+            "unexpected layout: {json}"
+        );
+    }
+
+    #[test]
+    fn large_python_input_keeps_deserialization_finding() {
+        // Regression for #11853: appending benign padding pushed a Python scan
+        // past a ~104 KiB extractor backtracking cliff, which failed the whole
+        // scan (`verdict=error`, `findings=[]`). The head hit must survive at the
+        // reported byte sizes, which straddle the failure point and both budget
+        // tiers.
+        let filler = "value = evaluate(expression)\nprint(result)\ntotal = sum(items)\n";
+        let hit = "pickle.loads(blob)\n";
+        for reps in [1674usize, 1675, 3000, 10000] {
+            let code = format!("{hit}{}", filler.repeat(reps));
+            let result = scan(&code, Language::Python, None, "regex");
+            assert!(
+                result.ok,
+                "reps={reps} len={} summary={}",
+                code.len(),
+                result.summary
+            );
+            assert_eq!(
+                result.verdict,
+                Verdict::Warn,
+                "reps={reps} len={}",
+                code.len()
+            );
+            assert!(
+                result
+                    .findings
+                    .iter()
+                    .any(|finding| finding.rule_id == "py-unsafe-deserialization"),
+                "reps={reps} len={} findings={:?}",
+                code.len(),
+                result
+                    .findings
+                    .iter()
+                    .map(|finding| &finding.rule_id)
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+}

@@ -1,0 +1,13 @@
+#!/usr/bin/env python3
+"""Codex PostToolUse environment diagnostics hook (retired / hard-disabled).
+
+PostTool environment-error attribution has been retired because modern models
+infer environment failures directly from tool output without redundant
+[tokenless:env] prompts. This hook remains in place only as a silent
+pass-through so existing plugin manifests and packaging references stay intact,
+and exits 0 with empty stdout without reading stdin or spawning subprocesses.
+"""
+
+import sys
+
+sys.exit(0)

@@ -1,0 +1,131 @@
+"""Regression tests for sandbox local_grader_files and audit pre-fetch."""
+
+from __future__ import annotations
+
+import base64
+import json
+import sys
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+
+import pytest
+
+
+def test_execute_task_sandbox_saves_local_grader_files_and_prefetches_audit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """local_grader_files must persist when env_snapshot is empty, and audit
+    data must be fetched before mock services are torn down."""
+    from ce_runner import infra as infra_mod
+    from ce_runner import sandbox as sandbox_mod
+    from ce_runner import session_trace_converter as conv_mod
+
+    task_dir = tmp_path / "task"
+    (task_dir / "fixtures").mkdir(parents=True)
+    expected_bytes = b'{"answer": 42}'
+    (task_dir / "fixtures" / "expected.json").write_bytes(expected_bytes)
+    task_yaml = task_dir / "task.yaml"
+    task_yaml.write_text("task_id: T_SANDBOX\nservices: []\n", encoding="utf-8")
+    trace_dir = tmp_path / "traces"
+    trace_dir.mkdir()
+
+    events: list[str] = []
+
+    task_def = SimpleNamespace(
+        task_id="T_SANDBOX",
+        sandbox_files=[],
+        sandbox_grader_files=[],
+        local_grader_files=["fixtures/expected.json"],
+    )
+
+    class FakeSandboxRunner:
+        def __init__(self, _cfg):
+            pass
+
+        def start_container(self, run_id: str):
+            events.append("start_container")
+            return SimpleNamespace(sandbox_url="http://127.0.0.1:9999", run_id=run_id)
+
+        def inject_files(self, _handle, _task_def, task_dir: str = ""):
+            return 0
+
+        def inject_grader_files(self, _handle, _task_def, task_dir: str = ""):
+            return 0
+
+        def stop_container(self, _handle):
+            events.append("stop_container")
+
+    # Stub optional claw_eval modules imported lazily inside execute_task_sandbox
+    for mod_name in (
+        "claw_eval",
+        "claw_eval.config",
+        "claw_eval.models",
+        "claw_eval.models.task",
+        "claw_eval.runner",
+        "claw_eval.runner.sandbox_runner",
+    ):
+        monkeypatch.setitem(sys.modules, mod_name, ModuleType(mod_name))
+    sys.modules["claw_eval.config"].SandboxConfig = lambda image: SimpleNamespace(image=image)
+    sys.modules["claw_eval.models.task"].TaskDefinition = SimpleNamespace(
+        from_yaml=lambda _path: task_def
+    )
+    sys.modules["claw_eval.runner.sandbox_runner"].SandboxRunner = FakeSandboxRunner
+
+    monkeypatch.setattr(infra_mod, "configure_tools", lambda *_a, **_kw: ("agent1", None, None))
+    monkeypatch.setattr(infra_mod, "cleanup_mock_services", lambda: events.append("cleanup_mock_services"))
+    monkeypatch.setattr(infra_mod, "reset_services", lambda *_a, **_kw: None)
+    monkeypatch.setattr(infra_mod, "start_mock_services", lambda *_a, **_kw: events.append("start_mock_services"))
+    monkeypatch.setattr(infra_mod, "restart_gateway", lambda *_a, **_kw: True)
+    monkeypatch.setattr(sandbox_mod, "run_agent", lambda *_a, **_kw: str(tmp_path / "session.jsonl"))
+    monkeypatch.setattr(sandbox_mod, "collect_env_snapshot", lambda *_a, **_kw: {})
+
+    def fake_fetch_audit(_task_data):
+        events.append("fetch_audit_data")
+        return {"calendar": {"calls": [{"method": "POST"}]}}
+
+    monkeypatch.setattr(conv_mod, "fetch_audit_data", fake_fetch_audit)
+
+    res = sandbox_mod.execute_task_sandbox(
+        str(task_yaml), str(task_dir), str(trace_dir), model_config={}
+    )
+    assert "error" not in res
+
+    # 1. local_grader_files persisted even though collect_env_snapshot returned {}
+    snap_path = res["env_snapshot_path"]
+    assert snap_path and Path(snap_path).is_file()
+    saved_snap = json.loads(Path(snap_path).read_text(encoding="utf-8"))
+    entry = saved_snap["local_file:fixtures/expected.json"]
+    assert entry["encoding"] == "base64"
+    assert base64.b64decode(entry["content"]) == expected_bytes
+
+    # 2. audit data pre-fetched after start_mock_services and BEFORE teardown cleanup
+    assert events == [
+        "start_container",
+        "cleanup_mock_services",
+        "start_mock_services",
+        "fetch_audit_data",
+        "cleanup_mock_services",
+        "stop_container",
+    ]
+    audit_path = res["audit_data_path"]
+    assert audit_path and Path(audit_path).is_file()
+    assert json.loads(Path(audit_path).read_text(encoding="utf-8")) == {
+        "calendar": {"calls": [{"method": "POST"}]}
+    }
+
+
+def test_attach_local_grader_files_before_save_writes_nonempty_snapshot(tmp_path: Path) -> None:
+    """Shared helper used by both sandbox.py and batch_runner.py works on empty snapshot."""
+    from ce_runner.sandbox import attach_local_grader_files, save_env_snapshot
+
+    (tmp_path / "ref.txt").write_bytes(b"ground-truth")
+    snap: dict = {}
+    task_def = SimpleNamespace(local_grader_files=["ref.txt", "missing.txt"])
+    attach_local_grader_files(snap, task_def, str(tmp_path))
+
+    out_json = save_env_snapshot(snap, str(tmp_path / "t1.jsonl"), "T1")
+    assert out_json and Path(out_json).is_file()
+    data = json.loads(Path(out_json).read_text(encoding="utf-8"))
+    assert "local_file:ref.txt" in data
+    assert "local_file:missing.txt" not in data
+    assert base64.b64decode(data["local_file:ref.txt"]["content"]) == b"ground-truth"

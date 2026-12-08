@@ -1,0 +1,19 @@
+[package]
+name = "aw-contracts"
+version = "0.2.4"
+edition = "2021"
+license = "Apache-2.0"
+description = "Versioned AW capability contracts and offline conformance validation"
+repository = "https://github.com/alibaba/anolisa"
+publish = false
+
+[features]
+# Compiled seams for integration tests. Release builds carry no fixture profiles.
+profile-fixtures = []
+
+[dependencies]
+jsonschema = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }

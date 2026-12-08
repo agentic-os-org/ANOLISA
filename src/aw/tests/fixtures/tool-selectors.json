@@ -1,0 +1,16 @@
+[
+  {"name":"native:ADAPTER:read","event_tools":["*"],"step_tools":["native:ADAPTER:read"],"selected":false},
+  {"name":"native:other:read","event_tools":["native:other:read"],"step_tools":["*"],"selected":false},
+  {"name":"native:ADAPTER:read","event_tools":["native:ADAPTER:*"],"step_tools":["*"],"selected":true},
+  {"name":"read","event_tools":["*"],"step_tools":["*"],"selected":true},
+  {"name":"read","event_tools":["read"],"step_tools":["write","read"],"selected":true},
+  {"name":"read","event_tools":["write"],"step_tools":["read"],"selected":false},
+  {"name":"read","event_tools":["read"],"step_tools":["write"],"selected":false},
+  {"name":"read","event_tools":["native:ADAPTER:*"],"step_tools":["native:ADAPTER:read"],"selected":true},
+  {"name":"read","event_tools":["native:ADAPTER:read"],"step_tools":["read"],"selected":true},
+  {"name":"read","event_tools":["native:other:*"],"step_tools":["*"],"selected":false},
+  {"name":"read","event_tools":["*"],"step_tools":["native:other:read"],"selected":false},
+  {"name":"read","event_tools":["*"],"step_tools":["native:ADAPTER:write"],"selected":false},
+  {"name":"read","event_tools":["*"],"step_tools":["Read"],"selected":false},
+  {"name":"read_file","event_tools":["read"],"step_tools":["*"],"selected":false}
+]

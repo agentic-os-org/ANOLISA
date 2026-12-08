@@ -1,0 +1,882 @@
+import { describe, it, expect, vi, beforeEach } from "vitest";
+import { mapErrorToLLMMessage, BtrfsManager } from "../btrfs-manager.js";
+import type { PluginConfig, CommandOutput } from "../types.js";
+
+// ---------------------------------------------------------------------------
+// mapErrorToLLMMessage
+// ---------------------------------------------------------------------------
+
+describe("mapErrorToLLMMessage", () => {
+  it("already exists with id", () => {
+    expect(mapErrorToLLMMessage("already exists", { id: "s1" })).toContain("s1");
+  });
+
+  it("already exists without id", () => {
+    expect(mapErrorToLLMMessage("already exists")).toContain("unknown");
+  });
+
+  it("active write", () => {
+    expect(mapErrorToLLMMessage("active write")).toContain("retry");
+  });
+
+  it("write operations", () => {
+    expect(mapErrorToLLMMessage("write operations")).toContain("retry");
+  });
+
+  it("insufficient disk", () => {
+    expect(mapErrorToLLMMessage("Insufficient disk space")).toContain("disk space");
+  });
+
+  it("insufficient lowercase", () => {
+    expect(mapErrorToLLMMessage("insufficient")).toContain("disk space");
+  });
+
+  it("cwd scan failed", () => {
+    const msg = mapErrorToLLMMessage("cwd scan failed");
+    expect(msg).toContain("retryable");
+  });
+
+  it.each(["UnsupportedWorkspacePath", "InternalError"])(
+    "classifies %s path encoding failures before generic filename substrings",
+    (code) => {
+      const token = String.raw`./snap/timeout-insufficient\\377`;
+      const stderr = `\x1b[31mError [${code}]: rename destination cannot be represented as UTF-8: "${token}"\x1b[0m`;
+      const msg = mapErrorToLLMMessage(stderr);
+      expect(msg).toContain("NOT retryable until the filename is fixed");
+      expect(msg).toContain("rename destination");
+      expect(msg).toContain(token);
+      expect(msg).not.toContain("\x1b");
+    },
+  );
+
+  it("have cwd inside workspace", () => {
+    const msg = mapErrorToLLMMessage("have cwd inside workspace");
+    expect(msg).toContain("NOT retryable");
+  });
+
+  it("daemon is not running", () => {
+    expect(mapErrorToLLMMessage("daemon is not running")).toContain("not responding");
+  });
+
+  it("daemon is starting up", () => {
+    expect(mapErrorToLLMMessage("daemon is starting up")).toContain("not responding");
+  });
+
+  it("snapshot not found with id", () => {
+    const msg = mapErrorToLLMMessage("Snapshot not found", { id: "abc" });
+    expect(msg).toContain("abc");
+  });
+
+  it("workspace not found", () => {
+    expect(mapErrorToLLMMessage("Workspace not found")).toContain("not found");
+  });
+
+  it("strips ANSI for generic errors", () => {
+    const msg = mapErrorToLLMMessage("\x1b[31mred error\x1b[0m");
+    expect(msg).toBe("red error");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// BtrfsManager — unit tests
+// ---------------------------------------------------------------------------
+
+describe("BtrfsManager", () => {
+  const cfg: PluginConfig = { workspace: "/ws", autoCheckpoint: false };
+
+  it("getWorkspacePath is null before init", () => {
+    const mgr = new BtrfsManager(cfg);
+    expect(mgr.getWorkspacePath()).toBeNull();
+  });
+
+  it("getStore returns SnapshotStore", () => {
+    const mgr = new BtrfsManager(cfg);
+    expect(mgr.getStore()).toBeDefined();
+    expect(mgr.getStore().count).toBe(0);
+  });
+
+  it("updateConfig", () => {
+    const mgr = new BtrfsManager(cfg);
+    mgr.updateConfig({ workspace: "/new", autoCheckpoint: true });
+  });
+
+  it("createCheckpoint fails when not initialized", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const r = await mgr.createCheckpoint({ id: "test" });
+    expect(r.success).toBe(false);
+    expect(r.message).toContain("not initialized");
+  });
+
+  it("rollback fails when not initialized", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const r = await mgr.rollback("snap1");
+    expect(r.success).toBe(false);
+    expect(r.message).toContain("not initialized");
+  });
+
+  it("listCheckpoints returns empty when not initialized", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const list = await mgr.listCheckpoints();
+    expect(list).toEqual([]);
+  });
+
+  it("hasChanges returns false when not initialized", async () => {
+    const mgr = new BtrfsManager(cfg);
+    expect(await mgr.hasChanges("a", "b")).toBe(false);
+  });
+
+  it("execDiffRaw fails when not initialized", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const r = await mgr.execDiffRaw("a", "b");
+    expect(r.success).toBe(false);
+    expect(r.text).toContain("not initialized");
+  });
+
+  it("cleanup fails when not initialized", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const r = await mgr.cleanup();
+    expect(r.success).toBe(false);
+    expect(r.message).toContain("not initialized");
+  });
+
+  it("getStatus succeeds even without init", async () => {
+    const mgr = new BtrfsManager(cfg);
+    // getStatus doesn't require workspacePath, uses optional
+    const r = await mgr.getStatus();
+    // Will fail because CLI isn't available, but shouldn't throw
+    expect(r).toBeDefined();
+    expect(typeof r.success).toBe("boolean");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// BtrfsManager with mocked executor
+// ---------------------------------------------------------------------------
+
+describe("BtrfsManager with mocked executor", () => {
+  const cfg: PluginConfig = { workspace: "/ws", autoCheckpoint: false };
+
+  function ok(stdout = ""): CommandOutput {
+    return { exitCode: 0, stdout, stderr: "" };
+  }
+  function fail(stderr: string): CommandOutput {
+    return { exitCode: 1, stdout: "", stderr };
+  }
+
+  it("initialize sets workspacePath on success", async () => {
+    const mgr = new BtrfsManager(cfg);
+    // Mock the executor's init and list
+    const exec = (mgr as any).executor;
+    exec.init = vi.fn().mockResolvedValue(ok("init ok"));
+    exec.list = vi.fn().mockResolvedValue(ok("[]"));
+
+    const ok2 = await mgr.initialize("/test/ws");
+    expect(ok2).toBe(true);
+    expect(mgr.getWorkspacePath()).toBe("/test/ws");
+  });
+
+  it("initialize handles AlreadyInitialized", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const exec = (mgr as any).executor;
+    exec.init = vi.fn().mockResolvedValue(fail("AlreadyInitialized"));
+    exec.list = vi.fn().mockResolvedValue(ok("[]"));
+
+    const ok2 = await mgr.initialize("/ws");
+    expect(ok2).toBe(true);
+    expect(mgr.getWorkspacePath()).toBe("/ws");
+  });
+
+  it("initialize returns false on real failure", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const exec = (mgr as any).executor;
+    exec.init = vi.fn().mockResolvedValue(fail("permission denied"));
+
+    const r = await mgr.initialize("/ws");
+    expect(r).toBe(false);
+  });
+
+  it("createCheckpoint success", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const exec = (mgr as any).executor;
+    exec.init = vi.fn().mockResolvedValue(ok());
+    exec.list = vi.fn().mockResolvedValue(ok("[]"));
+    await mgr.initialize("/ws");
+
+    exec.checkpoint = vi.fn().mockResolvedValue(ok("done"));
+    const r = await mgr.createCheckpoint({ id: "snap1", message: "test" });
+    expect(r.success).toBe(true);
+    expect(r.snapshot).toBe("snap1");
+  });
+
+  it("createCheckpoint handles error exit", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const exec = (mgr as any).executor;
+    exec.init = vi.fn().mockResolvedValue(ok());
+    exec.list = vi.fn().mockResolvedValue(ok("[]"));
+    await mgr.initialize("/ws");
+
+    exec.checkpoint = vi.fn().mockResolvedValue(fail("already exists"));
+    const r = await mgr.createCheckpoint({ id: "dup" });
+    expect(r.success).toBe(false);
+  });
+
+  it("createCheckpoint detects skipped (empty workspace)", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const exec = (mgr as any).executor;
+    exec.init = vi.fn().mockResolvedValue(ok());
+    exec.list = vi.fn().mockResolvedValue(ok("[]"));
+    await mgr.initialize("/ws");
+
+    exec.checkpoint = vi.fn().mockResolvedValue({
+      exitCode: 0,
+      stdout: "",
+      stderr: "\u001b[33m⚠ Empty workspace, no snapshot created.\u001b[0m\n",
+    });
+    const r = await mgr.createCheckpoint({ id: "s1" });
+    expect(r.success).toBe(true);
+    expect(r.skipped).toBe(true);
+    expect(mgr.getStore().getAll()).toHaveLength(0);
+  });
+
+  it("createCheckpoint handles exception", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const exec = (mgr as any).executor;
+    exec.init = vi.fn().mockResolvedValue(ok());
+    exec.list = vi.fn().mockResolvedValue(ok("[]"));
+    await mgr.initialize("/ws");
+
+    exec.checkpoint = vi.fn().mockRejectedValue(new Error("boom"));
+    const r = await mgr.createCheckpoint({ id: "s1" });
+    expect(r.success).toBe(false);
+    expect(r.message).toContain("boom");
+  });
+
+  it("createCheckpoint with metadata", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const exec = (mgr as any).executor;
+    exec.init = vi.fn().mockResolvedValue(ok());
+    exec.list = vi.fn().mockResolvedValue(ok("[]"));
+    await mgr.initialize("/ws");
+
+    exec.checkpoint = vi.fn().mockResolvedValue(ok("done"));
+    const r = await mgr.createCheckpoint({
+      id: "s1",
+      message: "m",
+      metadata: '{"a":1}',
+    });
+    expect(r.success).toBe(true);
+    expect(mgr.getStore().count).toBe(1);
+  });
+
+  it("keeps a generated snapshot ID stable across an asynchronous checkpoint", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const exec = (mgr as any).executor;
+    exec.init = vi.fn().mockResolvedValue(ok());
+    exec.list = vi.fn().mockResolvedValue(ok("[]"));
+    await mgr.initialize("/ws");
+    const clock = vi.spyOn(Date, "now").mockReturnValue(1000);
+    exec.checkpoint = vi.fn().mockImplementation(async () => {
+      clock.mockReturnValue(2000);
+      return ok("done");
+    });
+    try {
+      const result = await mgr.createCheckpoint();
+      expect(exec.checkpoint).toHaveBeenCalledWith("/ws", "snap-1000", {
+        message: undefined,
+        metadata: undefined,
+      });
+      expect(result.snapshot).toBe("snap-1000");
+      expect(result.message).toContain("snap-1000");
+      expect(mgr.getStore().getAll()[0].snapshot).toBe("snap-1000");
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("createCheckpoint with invalid metadata JSON", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const exec = (mgr as any).executor;
+    exec.init = vi.fn().mockResolvedValue(ok());
+    exec.list = vi.fn().mockResolvedValue(ok("[]"));
+    await mgr.initialize("/ws");
+
+    exec.checkpoint = vi.fn().mockResolvedValue(ok("done"));
+    const r = await mgr.createCheckpoint({ id: "s1", metadata: "not-json" });
+    expect(r.success).toBe(true);
+  });
+
+  it("rollback success", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const exec = (mgr as any).executor;
+    exec.init = vi.fn().mockResolvedValue(ok());
+    exec.list = vi.fn().mockResolvedValue(ok("[]"));
+    await mgr.initialize("/ws");
+
+    exec.rollback = vi.fn().mockResolvedValue(ok("rolled back"));
+    const r = await mgr.rollback("snap1");
+    expect(r.success).toBe(true);
+    expect(r.target).toBe("snap1");
+  });
+
+  it("rollback preview returns diff without refreshing cache", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const exec = (mgr as any).executor;
+    exec.init = vi.fn().mockResolvedValue(ok());
+    exec.list = vi.fn().mockResolvedValue(ok("[]"));
+    await mgr.initialize("/ws");
+    exec.list.mockClear();
+
+    exec.rollback = vi.fn().mockResolvedValue(ok("\u001b[1mRollback preview\u001b[0m\nM  file.txt"));
+    const r = await mgr.rollback("snap1", undefined, true);
+    expect(r.success).toBe(true);
+    expect(r.message).toContain("M  file.txt");
+    expect(exec.rollback).toHaveBeenCalledWith("/ws", "snap1", undefined, true);
+    expect(exec.list).not.toHaveBeenCalled();
+  });
+
+  it("rollback failure", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const exec = (mgr as any).executor;
+    exec.init = vi.fn().mockResolvedValue(ok());
+    exec.list = vi.fn().mockResolvedValue(ok("[]"));
+    await mgr.initialize("/ws");
+
+    exec.rollback = vi.fn().mockResolvedValue(fail("Snapshot not found"));
+    const r = await mgr.rollback("bad");
+    expect(r.success).toBe(false);
+  });
+
+  it.each(["diff", "preview"])("reports non-retryable %s path failures to tools", async (operation) => {
+    const mgr = new BtrfsManager(cfg);
+    const exec = (mgr as any).executor;
+    exec.init = vi.fn().mockResolvedValue(ok());
+    exec.list = vi.fn().mockResolvedValue(ok("[]"));
+    await mgr.initialize("/ws");
+    const diagnostic = String.raw`Error [UnsupportedWorkspacePath]: mkfile path cannot be represented as UTF-8: "./snap/bad\\377"`;
+    exec.diff = vi.fn().mockResolvedValue(fail(diagnostic));
+    exec.rollback = vi.fn().mockResolvedValue(fail(diagnostic));
+    const result = operation === "diff"
+      ? await mgr.execDiffRaw("snap1")
+      : await mgr.rollback("snap1", undefined, true);
+    expect(result.success).toBe(false);
+    const message = "text" in result ? result.text : result.message;
+    expect(message).toContain("NOT retryable until the filename is fixed");
+    expect(message).toContain(diagnostic);
+  });
+
+  it("rollback exception", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const exec = (mgr as any).executor;
+    exec.init = vi.fn().mockResolvedValue(ok());
+    exec.list = vi.fn().mockResolvedValue(ok("[]"));
+    await mgr.initialize("/ws");
+
+    exec.rollback = vi.fn().mockRejectedValue(new Error("kaboom"));
+    const r = await mgr.rollback("snap1");
+    expect(r.success).toBe(false);
+    expect(r.message).toContain("kaboom");
+  });
+
+  it("listCheckpoints parses JSON", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const exec = (mgr as any).executor;
+    exec.init = vi.fn().mockResolvedValue(ok());
+    exec.list = vi.fn().mockResolvedValue(
+      ok(
+        JSON.stringify([
+          { snapshot: "s1", meta: { created_at: "2024-01-01T00:00:00Z", message: "m" } },
+        ]),
+      ),
+    );
+    await mgr.initialize("/ws");
+
+    const list = await mgr.listCheckpoints();
+    expect(list).toHaveLength(1);
+    expect(list[0].snapshot).toBe("s1");
+  });
+
+  it("listCheckpoints preserves summary markers", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const exec = (mgr as any).executor;
+    exec.init = vi.fn().mockResolvedValue(ok());
+    exec.list = vi.fn().mockResolvedValue(
+      ok(
+        JSON.stringify([
+          {
+            id: "s-large",
+            workspace: "/ws",
+            meta: {
+              created_at: "2024-01-01T00:00:00Z",
+              pinned: true,
+              missing: false,
+            },
+            detail: "summary",
+            omitted_fields: ["message", "metadata"],
+          },
+        ]),
+      ),
+    );
+    await mgr.initialize("/ws");
+
+    const list = await mgr.listCheckpoints();
+    expect(list).toEqual([
+      expect.objectContaining({
+        snapshot: "s-large",
+        createdAt: "2024-01-01T00:00:00Z",
+        message: undefined,
+        metadata: undefined,
+        detail: "summary",
+        omittedFields: ["message", "metadata"],
+      }),
+    ]);
+  });
+
+  it("listCheckpoints surfaces CLI failure", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const exec = (mgr as any).executor;
+    exec.init = vi.fn().mockResolvedValue(ok());
+    exec.list = vi.fn()
+      .mockResolvedValueOnce(ok("[]"))  // init
+      .mockResolvedValueOnce(fail("err"));  // listCheckpoints
+    await mgr.initialize("/ws");
+
+    await expect(mgr.listCheckpoints()).rejects.toThrow("Failed to list checkpoints");
+  });
+
+  it("listCheckpoints does not return stale cache after CLI failure", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const exec = (mgr as any).executor;
+    exec.init = vi.fn().mockResolvedValue(ok());
+    exec.list = vi
+      .fn()
+      .mockResolvedValueOnce(
+        ok(JSON.stringify([{ id: "cached", meta: { created_at: "2024-01-01T00:00:00Z" } }])),
+      )
+      .mockResolvedValueOnce(fail("later page failed"));
+    await mgr.initialize("/ws");
+
+    expect((mgr as any).store.getAll()[0]?.snapshot).toBe("cached");
+    await expect(mgr.listCheckpoints()).rejects.toThrow("Failed to list checkpoints");
+  });
+
+  it("listCheckpoints surfaces exception", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const exec = (mgr as any).executor;
+    exec.init = vi.fn().mockResolvedValue(ok());
+    exec.list = vi.fn()
+      .mockResolvedValueOnce(ok("[]"))
+      .mockRejectedValueOnce(new Error("fail"));
+    await mgr.initialize("/ws");
+
+    await expect(mgr.listCheckpoints()).rejects.toThrow("Failed to list checkpoints: fail");
+  });
+
+  it("execDiffRaw success", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const exec = (mgr as any).executor;
+    exec.init = vi.fn().mockResolvedValue(ok());
+    exec.list = vi.fn().mockResolvedValue(ok("[]"));
+    await mgr.initialize("/ws");
+
+    exec.diff = vi.fn().mockResolvedValue(ok("file.txt changed"));
+    const r = await mgr.execDiffRaw("a", "b");
+    expect(r.success).toBe(true);
+    expect(r.text).toContain("file.txt");
+  });
+
+  it("execDiffRaw no changes", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const exec = (mgr as any).executor;
+    exec.init = vi.fn().mockResolvedValue(ok());
+    exec.list = vi.fn().mockResolvedValue(ok("[]"));
+    await mgr.initialize("/ws");
+
+    exec.diff = vi.fn().mockResolvedValue(ok(""));
+    const r = await mgr.execDiffRaw("a", "b");
+    expect(r.success).toBe(true);
+    expect(r.text).toContain("No changes");
+  });
+
+  it("execDiffRaw failure", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const exec = (mgr as any).executor;
+    exec.init = vi.fn().mockResolvedValue(ok());
+    exec.list = vi.fn().mockResolvedValue(ok("[]"));
+    await mgr.initialize("/ws");
+
+    exec.diff = vi.fn().mockResolvedValue(fail("error"));
+    const r = await mgr.execDiffRaw("a", "b");
+    expect(r.success).toBe(false);
+  });
+
+  it("execDiffRaw exception", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const exec = (mgr as any).executor;
+    exec.init = vi.fn().mockResolvedValue(ok());
+    exec.list = vi.fn().mockResolvedValue(ok("[]"));
+    await mgr.initialize("/ws");
+
+    exec.diff = vi.fn().mockRejectedValue(new Error("err"));
+    const r = await mgr.execDiffRaw("a", "b");
+    expect(r.success).toBe(false);
+  });
+
+  it("hasChanges true when changes exist", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const exec = (mgr as any).executor;
+    exec.init = vi.fn().mockResolvedValue(ok());
+    exec.list = vi.fn().mockResolvedValue(ok("[]"));
+    await mgr.initialize("/ws");
+
+    exec.diff = vi.fn().mockResolvedValue(ok("file.txt modified"));
+    expect(await mgr.hasChanges("a", "b")).toBe(true);
+  });
+
+  it("hasChanges false when no differences", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const exec = (mgr as any).executor;
+    exec.init = vi.fn().mockResolvedValue(ok());
+    exec.list = vi.fn().mockResolvedValue(ok("[]"));
+    await mgr.initialize("/ws");
+
+    exec.diff = vi.fn().mockResolvedValue(ok("No differences found."));
+    expect(await mgr.hasChanges("a", "b")).toBe(false);
+  });
+
+  it("hasChanges true on failure (fail-closed)", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const exec = (mgr as any).executor;
+    exec.init = vi.fn().mockResolvedValue(ok());
+    exec.list = vi.fn().mockResolvedValue(ok("[]"));
+    await mgr.initialize("/ws");
+
+    exec.diff = vi.fn().mockResolvedValue(fail("error"));
+    expect(await mgr.hasChanges("a", "b")).toBe(true);
+  });
+
+  it("hasChanges true on exception (fail-closed)", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const exec = (mgr as any).executor;
+    exec.init = vi.fn().mockResolvedValue(ok());
+    exec.list = vi.fn().mockResolvedValue(ok("[]"));
+    await mgr.initialize("/ws");
+
+    exec.diff = vi.fn().mockRejectedValue(new Error("err"));
+    expect(await mgr.hasChanges("a", "b")).toBe(true);
+  });
+
+  it("getStatus success", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const exec = (mgr as any).executor;
+    exec.status = vi.fn().mockResolvedValue(ok("daemon ok"));
+    const r = await mgr.getStatus();
+    expect(r.success).toBe(true);
+    expect(r.daemonRunning).toBe(true);
+  });
+
+  it("getStatus failure", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const exec = (mgr as any).executor;
+    exec.status = vi.fn().mockResolvedValue(fail("daemon is not running"));
+    const r = await mgr.getStatus();
+    expect(r.success).toBe(false);
+    expect(r.daemonRunning).toBe(false);
+  });
+
+  it("getStatus exception", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const exec = (mgr as any).executor;
+    exec.status = vi.fn().mockRejectedValue(new Error("err"));
+    const r = await mgr.getStatus();
+    expect(r.success).toBe(false);
+  });
+
+  it("cleanup success", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const exec = (mgr as any).executor;
+    exec.init = vi.fn().mockResolvedValue(ok());
+    exec.list = vi.fn().mockResolvedValue(ok("[]"));
+    await mgr.initialize("/ws");
+
+    exec.cleanup = vi.fn().mockResolvedValue(ok("cleaned"));
+    const r = await mgr.cleanup(5);
+    expect(r.success).toBe(true);
+  });
+
+  it("cleanup failure", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const exec = (mgr as any).executor;
+    exec.init = vi.fn().mockResolvedValue(ok());
+    exec.list = vi.fn().mockResolvedValue(ok("[]"));
+    await mgr.initialize("/ws");
+
+    exec.cleanup = vi.fn().mockResolvedValue(fail("error"));
+    const r = await mgr.cleanup();
+    expect(r.success).toBe(false);
+  });
+
+  it("cleanup exception", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const exec = (mgr as any).executor;
+    exec.init = vi.fn().mockResolvedValue(ok());
+    exec.list = vi.fn().mockResolvedValue(ok("[]"));
+    await mgr.initialize("/ws");
+
+    exec.cleanup = vi.fn().mockRejectedValue(new Error("boom"));
+    const r = await mgr.cleanup();
+    expect(r.success).toBe(false);
+    expect(r.message).toContain("boom");
+  });
+
+  it("ensureWorkspace when already initialized (status ok)", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const exec = (mgr as any).executor;
+    exec.status = vi.fn().mockResolvedValue(ok("ok"));
+    exec.list = vi.fn().mockResolvedValue(ok("[]"));
+
+    const r = await mgr.ensureWorkspace("/ws");
+    expect(r).toBe(true);
+    expect(mgr.getWorkspacePath()).toBe("/ws");
+  });
+
+  it("ensureWorkspace falls back to init when status fails", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const exec = (mgr as any).executor;
+    exec.status = vi.fn().mockResolvedValue(fail("not init"));
+    exec.init = vi.fn().mockResolvedValue(ok());
+    exec.list = vi.fn().mockResolvedValue(ok("[]"));
+
+    const r = await mgr.ensureWorkspace("/ws");
+    expect(r).toBe(true);
+  });
+
+  it("parseSnapshotList rejects empty stdout", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const exec = (mgr as any).executor;
+    exec.init = vi.fn().mockResolvedValue(ok());
+    exec.list = vi.fn().mockResolvedValue(ok(""));
+    await mgr.initialize("/ws");
+
+    await expect(mgr.listCheckpoints()).rejects.toThrow("Invalid snapshot list JSON");
+  });
+
+  it("parseSnapshotList rejects invalid JSON", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const exec = (mgr as any).executor;
+    exec.init = vi.fn().mockResolvedValue(ok());
+    exec.list = vi.fn()
+      .mockResolvedValueOnce(ok("[]"))  // init
+      .mockResolvedValueOnce(ok("not json"));  // listCheckpoints
+    await mgr.initialize("/ws");
+
+    await expect(mgr.listCheckpoints()).rejects.toThrow("Invalid snapshot list JSON");
+  });
+
+  it("parseSnapshotList rejects non-array JSON", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const exec = (mgr as any).executor;
+    exec.init = vi.fn().mockResolvedValue(ok());
+    exec.list = vi.fn()
+      .mockResolvedValueOnce(ok("[]"))
+      .mockResolvedValueOnce(ok('{"not": "array"}'));
+    await mgr.initialize("/ws");
+
+    await expect(mgr.listCheckpoints()).rejects.toThrow("expected an array");
+  });
+
+  function listWith(snapshot: string): CommandOutput {
+    return ok(JSON.stringify([{ snapshot, created_at: "2026-10-05T12:00:00Z" }]));
+  }
+
+  it("ensureWorkspace clears previous workspace and cache when switching fails", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const exec = mgr["executor"];
+    const failure = fail("setup failed");
+    vi.spyOn(exec, "status").mockImplementation(async (workspace?: string) => (workspace === "/ws-a" ? ok() : failure));
+    vi.spyOn(exec, "init").mockResolvedValue(failure);
+    vi.spyOn(exec, "list").mockResolvedValue(listWith("previous"));
+    const checkpoint = vi.spyOn(exec, "checkpoint").mockResolvedValue(ok());
+
+    expect(await mgr.ensureWorkspace("/ws-a")).toBe(true);
+    expect(mgr.getWorkspacePath()).toBe("/ws-a");
+    expect(mgr.getStore().count).toBe(1);
+
+    expect(await mgr.ensureWorkspace("/ws-b")).toBe(false);
+    expect(mgr.getWorkspacePath()).toBeNull();
+    expect(mgr.getStore().count).toBe(0);
+    const cp = await mgr.createCheckpoint({ id: "s1" });
+    expect(cp.success).toBe(false);
+    expect(checkpoint).not.toHaveBeenCalled();
+  });
+
+  it("retires the previous workspace during a switch and leaves an empty cache if listing fails", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const exec = (mgr as any).executor;
+    exec.init = vi.fn().mockResolvedValue(ok());
+    exec.list = vi.fn()
+      .mockResolvedValueOnce(listWith("previous"))
+      .mockResolvedValueOnce(fail("list unavailable"));
+    await mgr.initialize("/ws-a");
+    expect(mgr.getStore().count).toBe(1);
+
+    const switching = mgr.initialize("/ws-b");
+    expect(mgr.getWorkspacePath()).toBeNull();
+    expect(mgr.getStore().count).toBe(0);
+    expect(await switching).toBe(true);
+    expect(mgr.getWorkspacePath()).toBe("/ws-b");
+    expect(mgr.getStore().count).toBe(0);
+    expect(exec.list).toHaveBeenLastCalledWith("/ws-b", "json");
+  });
+
+  it("keeps the newer workspace and cache when an older cross-workspace setup completes last", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const exec = (mgr as any).executor;
+    let finishOlderInit!: (output: CommandOutput) => void;
+    const olderInit = new Promise<CommandOutput>((resolve) => { finishOlderInit = resolve; });
+    exec.init = vi.fn().mockReturnValueOnce(olderInit).mockResolvedValueOnce(ok());
+    exec.list = vi.fn().mockResolvedValue(listWith("newer"));
+
+    const older = mgr.initialize("/ws-a");
+    expect(await mgr.initialize("/ws-b")).toBe(true);
+    finishOlderInit(ok());
+    expect(await older).toBe(false);
+    expect(mgr.getWorkspacePath()).toBe("/ws-b");
+    expect(mgr.getStore().getAll().map((item) => item.snapshot)).toEqual(["newer"]);
+  });
+
+  it("keeps the newer cache when an older switch's refresh completes last", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const exec = (mgr as any).executor;
+    let finishList!: (output: CommandOutput) => void;
+    const olderList = new Promise<CommandOutput>((resolve) => { finishList = resolve; });
+    exec.status = vi.fn().mockResolvedValue(ok());
+    exec.list = vi.fn().mockReturnValueOnce(olderList).mockResolvedValueOnce(listWith("newer"));
+
+    const older = mgr.ensureWorkspace("/ws-a");
+    await Promise.resolve();
+    expect(exec.list).toHaveBeenCalledWith("/ws-a", "json");
+    expect(await mgr.ensureWorkspace("/ws-b")).toBe(true);
+    finishList(listWith("older"));
+    expect(await older).toBe(false);
+    expect(mgr.getWorkspacePath()).toBe("/ws-b");
+    expect(mgr.getStore().getAll().map((item) => item.snapshot)).toEqual(["newer"]);
+  });
+
+  it("does not fail concurrent same-path setup calls from unbound or bound states", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const exec = (mgr as any).executor;
+    let finishFirstStatus!: (output: CommandOutput) => void;
+    const firstStatus = new Promise<CommandOutput>((resolve) => { finishFirstStatus = resolve; });
+    exec.status = vi.fn().mockReturnValueOnce(firstStatus).mockResolvedValue(ok());
+    exec.list = vi.fn().mockResolvedValue(listWith("s1"));
+
+    // Concurrent same-path setup from initial unbound state
+    const first = mgr.ensureWorkspace("/ws");
+    const second = mgr.ensureWorkspace("/ws");
+    expect(await second).toBe(true);
+    finishFirstStatus(ok());
+    expect(await first).toBe(true);
+    expect(mgr.getWorkspacePath()).toBe("/ws");
+    expect(mgr.getStore().getAll().map((item) => item.snapshot)).toEqual(["s1"]);
+
+    // Concurrent same-path setup when already bound
+    let finishThirdRefresh!: (output: CommandOutput) => void;
+    const thirdRefresh = new Promise<CommandOutput>((resolve) => { finishThirdRefresh = resolve; });
+    exec.list = vi.fn()
+      .mockReturnValueOnce(thirdRefresh)
+      .mockResolvedValueOnce(listWith("s2"));
+    const third = mgr.ensureWorkspace("/ws");
+    await Promise.resolve();
+    expect(await mgr.ensureWorkspace("/ws")).toBe(true);
+    finishThirdRefresh(listWith("stale"));
+    expect(await third).toBe(true);
+    expect(mgr.getWorkspacePath()).toBe("/ws");
+    expect(mgr.getStore().getAll().map((item) => item.snapshot)).toEqual(["s2"]);
+  });
+
+  it("preserves a newer list result when same-workspace setup refreshes last", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const exec = (mgr as any).executor;
+    let finishRefresh!: (output: CommandOutput) => void;
+    const refresh = new Promise<CommandOutput>((resolve) => { finishRefresh = resolve; });
+    vi.spyOn(exec, "status").mockResolvedValue(ok());
+    const list = vi.spyOn(exec, "list")
+      .mockResolvedValueOnce(listWith("initial"))
+      .mockReturnValueOnce(refresh)
+      .mockResolvedValueOnce(listWith("latest"));
+
+    expect(await mgr.ensureWorkspace("/ws")).toBe(true);
+    const setup = mgr.ensureWorkspace("/ws");
+    await Promise.resolve();
+    expect(list).toHaveBeenCalledTimes(2);
+
+    await mgr.listCheckpoints();
+    finishRefresh(listWith("stale"));
+    expect(await setup).toBe(true);
+    expect(mgr.getStore().getAll().map((item) => item.snapshot)).toEqual(["latest"]);
+  });
+
+  it("keeps in-flight checkpoint, list, rollback, and cleanup from polluting a newer workspace", async () => {
+    // 1. In-flight createCheckpoint
+    const mgr1 = new BtrfsManager(cfg);
+    const exec1 = (mgr1 as any).executor;
+    let finishCp!: (output: CommandOutput) => void;
+    exec1.status = vi.fn().mockResolvedValue(ok());
+    exec1.list = vi.fn().mockResolvedValueOnce(listWith("old")).mockResolvedValueOnce(listWith("new"));
+    exec1.checkpoint = vi.fn().mockReturnValue(new Promise<CommandOutput>((r) => { finishCp = r; }));
+
+    expect(await mgr1.ensureWorkspace("/ws-a")).toBe(true);
+    const cp = mgr1.createCheckpoint({ id: "daily" });
+    expect(await mgr1.ensureWorkspace("/ws-b")).toBe(true);
+    finishCp(ok());
+    expect((await cp).success).toBe(true);
+    expect(mgr1.getStore().getAll().map((item) => item.snapshot)).toEqual(["new"]);
+
+    // 2. In-flight listCheckpoints rejects after workspace switch
+    const mgr2 = new BtrfsManager(cfg);
+    const exec2 = (mgr2 as any).executor;
+    let finishList!: (output: CommandOutput) => void;
+    exec2.status = vi.fn().mockResolvedValue(ok());
+    exec2.list = vi.fn()
+      .mockResolvedValueOnce(listWith("old"))
+      .mockReturnValueOnce(new Promise<CommandOutput>((r) => { finishList = r; }))
+      .mockResolvedValueOnce(listWith("new"));
+
+    expect(await mgr2.ensureWorkspace("/ws-a")).toBe(true);
+    const listing = mgr2.listCheckpoints();
+    expect(await mgr2.ensureWorkspace("/ws-b")).toBe(true);
+    finishList(listWith("stale-a"));
+    await expect(listing).rejects.toThrow("Workspace changed while listing checkpoints");
+    expect(mgr2.getStore().getAll().map((item) => item.snapshot)).toEqual(["new"]);
+
+    // 3. In-flight rollback refresh does not overwrite new workspace cache
+    const mgr3 = new BtrfsManager(cfg);
+    const exec3 = (mgr3 as any).executor;
+    let finishRollback!: (output: CommandOutput) => void;
+    exec3.status = vi.fn().mockResolvedValue(ok());
+    exec3.list = vi.fn().mockResolvedValueOnce(listWith("old")).mockResolvedValueOnce(listWith("new"));
+    exec3.rollback = vi.fn().mockReturnValue(new Promise<CommandOutput>((r) => { finishRollback = r; }));
+
+    expect(await mgr3.ensureWorkspace("/ws-a")).toBe(true);
+    const rb = mgr3.rollback("old");
+    expect(await mgr3.ensureWorkspace("/ws-b")).toBe(true);
+    finishRollback(ok());
+    expect((await rb).success).toBe(true);
+    expect(mgr3.getStore().getAll().map((item) => item.snapshot)).toEqual(["new"]);
+
+    // 4. In-flight cleanup refresh does not overwrite new workspace cache
+    const mgr4 = new BtrfsManager(cfg);
+    const exec4 = (mgr4 as any).executor;
+    let finishCleanup!: (output: CommandOutput) => void;
+    exec4.status = vi.fn().mockResolvedValue(ok());
+    exec4.list = vi.fn().mockResolvedValueOnce(listWith("old")).mockResolvedValueOnce(listWith("new"));
+    exec4.cleanup = vi.fn().mockReturnValue(new Promise<CommandOutput>((r) => { finishCleanup = r; }));
+
+    expect(await mgr4.ensureWorkspace("/ws-a")).toBe(true);
+    const cl = mgr4.cleanup(5);
+    expect(await mgr4.ensureWorkspace("/ws-b")).toBe(true);
+    finishCleanup(ok());
+    expect((await cl).success).toBe(true);
+    expect(mgr4.getStore().getAll().map((item) => item.snapshot)).toEqual(["new"]);
+  });
+});

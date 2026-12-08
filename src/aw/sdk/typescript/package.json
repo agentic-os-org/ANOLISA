@@ -1,0 +1,79 @@
+{
+  "name": "@anolisa/aw-sdk",
+  "version": "0.2.4",
+  "description": "Application-owned AW Service client with explicit native fallback",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "os": [
+    "linux"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/client.mjs",
+      "default": "./dist/client.mjs"
+    },
+    "./sources": {
+      "types": "./dist/sources.d.ts",
+      "import": "./dist/sources.mjs",
+      "default": "./dist/sources.mjs"
+    },
+    "./profile-source": {
+      "types": "./dist/profile-source.d.ts",
+      "import": "./dist/profile-source.mjs",
+      "default": "./dist/profile-source.mjs"
+    },
+    "./profile-preload": {
+      "types": "./dist/profile-preload.d.ts",
+      "import": "./dist/profile-preload.mjs",
+      "default": "./dist/profile-preload.mjs"
+    },
+    "./codex-gateway": {
+      "types": "./dist/codex-gateway.d.ts",
+      "import": "./dist/codex-gateway.mjs",
+      "default": "./dist/codex-gateway.mjs"
+    },
+    "./configuration": {
+      "types": "./dist/configuration.d.ts",
+      "import": "./dist/configuration.mjs",
+      "default": "./dist/configuration.mjs"
+    },
+    "./tid-carrier": {
+      "types": "./dist/tid-carrier.d.ts",
+      "import": "./dist/tid-carrier.mjs",
+      "default": "./dist/tid-carrier.mjs"
+    },
+    "./task-scope": {
+      "types": "./dist/task-scope.d.ts",
+      "import": "./dist/task-scope.mjs",
+      "default": "./dist/task-scope.mjs"
+    },
+    "./pi": {
+      "types": "./dist/pi.d.ts",
+      "import": "./dist/pi.mjs",
+      "default": "./dist/pi.mjs"
+    },
+    "./qoder": {
+      "types": "./dist/qoder.d.ts",
+      "import": "./dist/qoder.mjs",
+      "default": "./dist/qoder.mjs"
+    },
+    "./codex-worker": {
+      "types": "./dist/codex-worker.d.ts",
+      "import": "./dist/codex-worker.mjs",
+      "default": "./dist/codex-worker.mjs"
+    }
+  },
+  "files": [
+    "dist",
+    "examples"
+  ],
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "prepack": "npm run build",
+    "test": "node --test tests/*.test.mjs"
+  }
+}

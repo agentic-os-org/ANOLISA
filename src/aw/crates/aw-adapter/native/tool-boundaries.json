@@ -1,0 +1,16 @@
+{
+  "adapters": {
+    "sdk": "application",
+    "agentscope": "native",
+    "claude-sdk": "native",
+    "codex": "native",
+    "deepseek-harness": "native",
+    "hermes": "native",
+    "openclaw": "native",
+    "pi": "native",
+    "qoder": "native",
+    "qoder-sdk": "native",
+    "qwenpaw": "native"
+  },
+  "tool_clients": ["mcp.client.python", "mcp.client.ts"]
+}

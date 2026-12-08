@@ -1,0 +1,230 @@
+"""Apply strict result policy before Hermes persists each tool history entry."""
+
+from contextvars import ContextVar
+from functools import wraps
+import json
+import logging
+import subprocess
+from typing import Any, NamedTuple
+
+LOG = logging.getLogger(__name__)
+WITHHELD = "AW result withheld"
+
+
+class _Batch(NamedTuple):
+    agent: Any
+    task_id: str
+    outcomes: dict
+
+
+_batch = ContextVar("aw_hermes_result_batch", default=None)
+
+
+def remember_post(**values):
+    """Keep the native outcome alongside its call until the executor commits the batch."""
+    batch = _batch.get()
+    if batch is not None:
+        key = (values.get("session_id"), values.get("api_request_id"), values.get("tool_call_id"))
+        batch.outcomes[key] = {k: values[k] for k in (
+            "status", "error_type", "error_message", "duration_ms", "middleware_trace"
+        ) if k in values}
+
+
+def tool_binding(resolve, values, name):
+    binding = resolve(values)
+    check = getattr(binding, "check_tool", None)
+    if check is not None:
+        check(name)
+    elif (binding is not None and binding.final_result and binding.scope != binding.launch["binding"]
+          and protects_result(binding.launch["hooks"], name)):
+        check_delivery()
+    return binding
+
+
+def check_delivery():
+    # A missing lifecycle observer does not affect the model-bound commit path.
+    from agent import tool_executor
+    from . import aw_gateway
+
+    installed = {name: wrapper for module, name, _, wrapper in aw_gateway._restores if module is tool_executor}
+    if "_commit_tool_result" not in installed or any(
+            getattr(tool_executor, name, None) is not wrapper for name, wrapper in installed.items()):
+        raise RuntimeError("AW Hermes tool result check is unavailable")
+
+
+def selects(hook, name):
+    # A connector batch has no single trustworthy tool identity.
+    if not isinstance(name, str) or not name.strip() or len(name.encode()) > 512 or name == "tool_call":
+        return True
+    names = {"*", "native:hermes:*", f"native:hermes:{name}"}
+    if not name.startswith("native:"):
+        names.add(name)
+    return all(key not in hook or not names.isdisjoint(hook[key])
+               for key in ("event_tools", "step_tools"))
+
+
+def enforces(hook, name):
+    return (hook.get("step") != "$aw.observe" and not hook.get("shadow", {}).get("only")
+            and selects(hook, name))
+
+
+def opens(hook, name):
+    shadow = hook.get("shadow")
+    return ((not (shadow and shadow.get("only")) and selects(hook, name))
+            or bool(shadow and selects(shadow, name)))
+
+
+def protects_result(hooks, name):
+    return any(hook["event"] == "tool.after"
+               and (hook.get("replace_result") or hook.get("on_error") == "withhold_result")
+               and enforces(hook, name) for hook in hooks)
+
+
+def guards_before(binding, name):
+    return binding is not None and any(
+        enforces(hook, name) for hook, _ in binding.before)
+
+
+def before_binding(resolve, values):
+    """Dispatch observation inline and return only bindings that must guard native arguments."""
+    name = values.get("tool_name")
+    binding = tool_binding(resolve, values, name)
+    if guards_before(binding, name):
+        binding.check()
+        return binding
+    if binding is not None and any(opens(hook, name) for hook, _ in binding.before):
+        try:
+            binding.check()
+            for hook, spec in binding.before:
+                binding.invoke(hook, spec, "pre_tool_call", values)
+        except Exception:
+            LOG.warning("AW Hermes tool observation unavailable")
+    return None
+
+
+def checked_input(response):
+    try:
+        return response["returncode"] == 0 and json.loads(response["stdout"]).get("aw_checked_input") is True
+    except (ValueError, TypeError, AttributeError):
+        return False
+
+
+def replacement(reply):
+    if reply == {}:
+        return None
+    if isinstance(reply, dict) and reply.get("aw_withheld") is True:
+        return WITHHELD
+    if isinstance(reply, dict) and set(reply) == {"aw_replacement"} and isinstance(reply["aw_replacement"], str):
+        return reply["aw_replacement"]
+    raise ValueError("invalid Hermes result directive")
+
+
+def select_result(hooks, payload, invoke, *, managed=False):
+    result = payload["extra"]["result"]
+    name = payload.get("tool_name")
+    hooks = [hook for hook in hooks if hook["event"] == "tool.after"]
+    # Managed launch records omit shadow selectors and may dispatch a reloaded policy.
+    # Only SDK Tasks carry complete, immutable selectors for local dispatch.
+    if not managed and not any(opens(hook, name) for hook in hooks):
+        return result
+    withheld = False
+    for hook in hooks:
+        strict = hook["on_error"] == "withhold_result" or hook.get("replace_result", False)
+        try:
+            value = replacement(json.loads(invoke(hook)))
+            if not managed and not enforces(hook, name):
+                continue
+            if value == WITHHELD:
+                withheld = True
+            elif value is not None:
+                result = value
+        except Exception as error:
+            LOG.warning("AW Hermes result check failed (%s), action=%s",
+                        type(error).__name__, hook["on_error"])
+            withheld |= strict and enforces(hook, name)
+    return WITHHELD if withheld else result
+
+
+def evaluate(launch, binding, payload):
+    def invoke(hook):
+        return subprocess.run(
+            [launch["binary"], "hook", "--binding", binding, "--adapter", "hermes",
+             "--event", "tool.after", "--step", hook["step"], "--on-error", hook["on_error"]],
+            input=json.dumps(payload, allow_nan=False).encode(), capture_output=True,
+            timeout=hook["timeout"], check=True).stdout
+
+    return select_result(launch["hooks"], payload, invoke, managed=True)
+
+
+def install(evaluate_result):
+    from agent import tool_executor
+
+    def scoped_batch(original):
+        @wraps(original)
+        def run(agent, assistant_message, messages, effective_task_id, *args, **kwargs):
+            # Hermes propagates this context to tool workers and native hook callbacks.
+            token = _batch.set(_Batch(agent, effective_task_id, {}))
+            try:
+                return original(agent, assistant_message, messages, effective_task_id, *args, **kwargs)
+            finally:
+                _batch.reset(token)
+        return run
+
+    def checked(agent, task_id, call_id, name, args, result, status):
+        try:
+            ids = tool_executor.tool_hook_ids(agent, task_id, call_id)
+            outcome = {"status": status}
+            batch = _batch.get()
+            if batch is not None:
+                key = (ids["session_id"], ids["api_request_id"], ids["tool_call_id"])
+                outcome.update(batch.outcomes.pop(key, {}))
+            return evaluate_result(ids, name, args, result, outcome)
+        except Exception as error:
+            LOG.warning("AW Hermes result scope unavailable (%s)", type(error).__name__)
+            return WITHHELD
+
+    original_commit = tool_executor._commit_tool_result
+    original_message = tool_executor.make_tool_result_message
+
+    def commit(agent, messages, ref, function_result, **options):
+        status = "blocked" if options["blocked"] else "error" if options["is_error"] else "ok"
+        result = checked(agent, ref.task_id, ref.call_id, ref.name, ref.args, function_result, status)
+        # The regular commit checks before spill. Its message constructor must not check twice.
+        token = _batch.set(None)
+        try:
+            return original_commit(agent, messages, ref, result, **options)
+        finally:
+            _batch.reset(token)
+
+    def message(name, content, tool_call_id, **options):
+        batch = _batch.get()
+        if batch is not None:
+            # Only parse errors and skipped slots construct messages outside the regular
+            # commit. Skipped slots carry disposition "none" and may emit post after append.
+            status = "cancelled" if options.get("effect_disposition") == "none" else "error"
+            content = checked(batch.agent, batch.task_id, tool_call_id, name, {}, content, status)
+        return original_message(name, content, tool_call_id, **options)
+
+    wrappers = {"_commit_tool_result": commit, "make_tool_result_message": message}
+    for name in ("execute_tool_calls_sequential", "execute_tool_calls_concurrent"):
+        wrappers[name] = scoped_batch(getattr(tool_executor, name))
+    restores = [(tool_executor, name, getattr(tool_executor, name), wrapper)
+                for name, wrapper in wrappers.items()]
+    for module, name, _, wrapper in restores:
+        setattr(module, name, wrapper)
+    return restores
+
+
+def payload(cwd, ids, name, args, result, outcome):
+    return {"hook_event_name": "transform_tool_result", "cwd": cwd,
+            "tool_name": name, "tool_input": args, "session_id": ids["session_id"],
+            "extra": {**ids, **outcome, "result": result}}
+
+
+def install_bound(resolve):
+    def final(ids, name, args, result, outcome):
+        binding = resolve(ids)
+        if binding is None or not binding.final_result:
+            return result
+        return binding.evaluate(payload(binding.cwd, ids, name, args, result, outcome))
+    return install(final)

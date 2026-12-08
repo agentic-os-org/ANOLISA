@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+"""Regression tests for non-object openclaw.json root rejection (#3630).
+
+Loads `install_openclaw.py` directly (stdlib only) and verifies `apply_config`
+exits cleanly without mutating or backing up existing files whose JSON root is
+not an object.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import io
+import json
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+
+SCRIPT = (
+    Path(__file__).resolve().parents[1]
+    / "ai"
+    / "install-openclaw"
+    / "scripts"
+    / "install_openclaw.py"
+)
+
+
+def _load_installer():
+    spec = importlib.util.spec_from_file_location("install_openclaw_config_root", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+class TestNonObjectOpenClawConfigRoot(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.ioc = _load_installer()
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="openclaw-root-")
+        self.addCleanup(self.tmp.cleanup)
+        self.config_path = Path(self.tmp.name) / "openclaw.json"
+        self.backup_path = self.config_path.with_name("openclaw.json.bak")
+        self.tmp_path = self.config_path.with_name("openclaw.json.tmp")
+        self.new_config = {"models": {"mode": "merge"}}
+
+    def test_non_object_roots_exit_cleanly_and_leave_file_untouched(self) -> None:
+        cases = (
+            ("null", "null"),
+            ("[]", "an array"),
+            ("[1, 2]", "an array"),
+            ('"text"', "a string"),
+            ("true", "a boolean"),
+            ("42", "a number"),
+        )
+        for raw, shape in cases:
+            with self.subTest(raw=raw):
+                self.config_path.write_text(raw, encoding="utf-8")
+                with redirect_stdout(io.StringIO()):
+                    with self.assertRaises(SystemExit) as raised:
+                        self.ioc.apply_config(self.new_config, self.config_path)
+                message = str(raised.exception)
+                self.assertIn(str(self.config_path), message)
+                self.assertIn("object", message)
+                self.assertIn(shape, message)
+                self.assertEqual(self.config_path.read_text(encoding="utf-8"), raw)
+                self.assertFalse(self.backup_path.exists())
+                self.assertFalse(self.tmp_path.exists())
+
+    def test_valid_object_root_still_merges_and_backs_up(self) -> None:
+        self.config_path.write_text('{"gateway": {"port": 18789}}', encoding="utf-8")
+        with redirect_stdout(io.StringIO()):
+            self.ioc.apply_config(self.new_config, self.config_path)
+        merged = json.loads(self.config_path.read_text(encoding="utf-8"))
+        self.assertEqual(merged["gateway"], {"port": 18789})
+        self.assertEqual(merged["models"], {"mode": "merge"})
+        self.assertTrue(self.backup_path.exists())
+
+    def test_dry_run_skips_reading_non_object_root(self) -> None:
+        self.config_path.write_text("[1, 2]", encoding="utf-8")
+        with redirect_stdout(io.StringIO()):
+            self.ioc.apply_config(self.new_config, self.config_path, dry_run=True)
+        self.assertEqual(self.config_path.read_text(encoding="utf-8"), "[1, 2]")
+        self.assertFalse(self.backup_path.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

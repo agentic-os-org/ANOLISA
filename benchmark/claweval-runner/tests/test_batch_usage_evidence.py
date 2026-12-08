@@ -1,0 +1,178 @@
+# Copyright 2026 Alibaba Cloud
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Follow converted session usage through grading and batch reporting."""
+
+import json
+from concurrent.futures import Future, ThreadPoolExecutor
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from ce_runner import batch_runner, pipeline
+from ce_runner.session_trace_converter import convert_session_to_trace
+
+
+def convert_trial(directory, usage):
+    session = directory / "session.jsonl"
+    messages = [
+        {
+            "type": "message",
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "done"}],
+                "usage": {"input": incoming, "output": outgoing},
+            },
+        }
+        for incoming, outgoing in usage
+    ]
+    session.write_text(
+        "".join(json.dumps(m) + "\n" for m in messages), encoding="utf-8"
+    )
+    trace = directory / "T001_trial.jsonl"
+    convert_session_to_trace(
+        str(session), {"task_id": "T001"}, str(trace), preloaded_audit_data={}
+    )
+    return trace
+
+
+def grader_config():
+    return {"model": "test", "api_key": "offline", "base_url": "http://localhost"}
+
+
+def test_batch_publishes_converted_usage_for_the_offline_report(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    from analyze import build_structured_data
+    from report_formatting import build_table
+
+    task = tmp_path / "T001"
+    task.mkdir()
+    (task / "task.yaml").write_text("task_id: T001\n", encoding="utf-8")
+    trace = convert_trial(tmp_path, [(8, 3), (5, 4)])
+    results_dir = tmp_path / "batch"
+    results_dir.mkdir()
+
+    def grade_process(*args, **kwargs):
+        with trace.open("a", encoding="utf-8") as stream:
+            stream.write(
+                json.dumps({"type": "grading_result", "task_score": 1, "passed": True})
+                + "\n"
+            )
+        return SimpleNamespace(returncode=0)
+
+    def grade(task_id, session, yaml_path, output, judge, *args, **kwargs):
+        return {
+            **pipeline.phase_grade(str(trace), yaml_path, judge),
+            "trace_file": str(trace),
+        }
+
+    class OfflineWorkers(ThreadPoolExecutor):
+        def submit(self, fn, *args, **kwargs):
+            if fn is grade:
+                return super().submit(fn, *args, **kwargs)
+            future = Future()
+            future.set_result(
+                [{"task_id": "T001", "trial": 1, "session_file": "session.jsonl"}]
+            )
+            return future
+
+    monkeypatch.setattr(pipeline.subprocess, "run", grade_process)
+    monkeypatch.setattr(batch_runner, "ThreadPoolExecutor", OfflineWorkers)
+    monkeypatch.setattr(batch_runner, "convert_and_grade_sandbox", grade)
+    monkeypatch.setattr(batch_runner, "make_trace_dir", lambda prefix: str(results_dir))
+    monkeypatch.setattr(batch_runner, "check_gateway", lambda *args: 18789)
+    monkeypatch.setattr(batch_runner, "restart_gateway", lambda *args: True)
+    monkeypatch.setattr(
+        batch_runner, "setup_parallel_workers", lambda *a, **kw: {"task_slots": {}}
+    )
+    for name in (
+        "stop_gateway",
+        "cleanup_mock_services",
+        "cleanup_parallel_workers",
+        "kill_mcp_bridges",
+        "reap_orphan_agent_processes",
+        "ensure_user_session_persistent",
+    ):
+        monkeypatch.setattr(batch_runner, name, lambda *args, **kwargs: None)
+    args = SimpleNamespace(
+        tasks_dir=str(tmp_path),
+        tag=None,
+        parallel=1,
+        config=None,
+        timeout=60,
+        trials=1,
+        tasks_string="T001",
+        skip_preflight=True,
+    )
+    monkeypatch.setenv("JUDGE_API_KEY", "offline")
+    monkeypatch.setenv("MODEL_API_KEY", "offline")
+    batch_runner.run_batch(
+        args,
+        lambda cfg: grader_config(),
+        lambda cfg: {
+            "model_id": "test",
+            "api_key": "offline",
+            "base_url": "http://localhost",
+        },
+        lambda cfg: {},
+        None,
+    )
+    tasks = json.loads((results_dir / "batch_results.json").read_text(encoding="utf-8"))
+    summary = build_structured_data(tasks, {}, "batch")["summary"]
+    assert (
+        summary["total_input_tokens"],
+        summary["total_output_tokens"],
+        summary["total_tokens"],
+    ) == (13, 7, 20)
+    header, row = build_table(tasks)
+    assert (row[header.index("Input Toks")], row[header.index("Output Toks")]) == (
+        "13",
+        "7",
+    )
+    assert tasks[0]["trials"][0]["passed"] is True
+
+
+@pytest.mark.parametrize("usage", [[(0, 0)], [(8, 3), (5, 4)]])
+def test_failed_regrade_preserves_usage_without_reusing_verdict(
+    tmp_path, monkeypatch, usage
+):
+    trace = convert_trial(tmp_path, usage)
+    with trace.open("a", encoding="utf-8") as stream:
+        stream.write(
+            json.dumps({"type": "grading_result", "task_score": 1, "passed": True})
+            + "\n"
+        )
+    monkeypatch.setattr(
+        pipeline.subprocess, "run", lambda *a, **kw: SimpleNamespace(returncode=2)
+    )
+    scores = pipeline.phase_grade(str(trace), "task.yaml", grader_config())
+    assert scores["error"] == "grader_rc_2" and scores["passed"] is False
+    assert (scores["input_tokens"], scores["output_tokens"]) == tuple(
+        map(sum, zip(*usage))
+    )
+
+
+def test_legacy_trace_without_usage_keeps_measurements_absent(tmp_path, monkeypatch):
+    trace = tmp_path / "old.jsonl"
+    trace.write_text(
+        '{"type": "trace_end"}\n{"type": "grading_result", "passed": true}\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        pipeline.subprocess, "run", lambda *a, **kw: SimpleNamespace(returncode=0)
+    )
+    scores = pipeline.phase_grade(str(trace), "task.yaml", grader_config())
+    assert scores["passed"] is True
+    assert "input_tokens" not in scores and "output_tokens" not in scores

@@ -1,0 +1,43 @@
+name: Test OS Skills raw package
+
+on:
+  pull_request:
+    paths:
+      - 'src/os-skills/**'
+      - '.github/actions/build-os-skills-prebuilt/**'
+      - '.github/actions/prebuilt-rust-common/**'
+      - '.github/workflows/os-skills-prebuilt-ci.yaml'
+      - '.github/workflows/release-preview.yaml'
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Verify OS Skills raw package
+    runs-on: anolisa-k8s-general-ci-x64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install component test dependencies
+        run: python3 -m pip install -r src/os-skills/tests/requirements.txt
+      - name: Verify raw package and action
+        run: |
+          python3 -m unittest discover -s src/os-skills/tests
+          python3 .github/actions/prebuilt-rust-common/test_plan_matrix.py
+          bash .github/actions/build-os-skills-prebuilt/test.sh
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.8'
+      - name: Verify source-install compatibility
+        run: |
+          python3 -m unittest discover -s src/os-skills/tests -p 'test_release_catalog.py'
+          python3 -m unittest discover -s src/os-skills/tests -p 'test_install_layout.py'
+          python3 src/os-skills/packaging/cosh_manifests.py

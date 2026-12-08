@@ -1,0 +1,1675 @@
+//! FUSE directory callbacks: `opendir`, `readdir`, `releasedir`, `fsyncdir`, plus the `readdir_dynamic` helper.
+
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+use fuser::{FUSE_ROOT_ID, FileType, ReplyDirectory, ReplyEmpty, ReplyOpen, Request};
+use tracing::{debug, warn};
+
+use super::super::SkillFs;
+use super::super::read_resolution::ReadResolution;
+use crate::attr::{dir_entry_file_type, filetype_from_mode};
+use crate::path::{PathType, is_hermes_management_path, is_skill_discover_path};
+use crate::security::{
+    SKILL_META_DIR, inbox::INBOX_DIR_NAME, lifecycle::is_reserved_lifecycle_name,
+};
+use crate::sys::errno;
+
+/// Only UTF-8 child names are addressable through the virtual namespace.
+fn named_entry(entry: std::fs::DirEntry) -> Option<(std::fs::DirEntry, String)> {
+    let name = entry.file_name().into_string().ok()?;
+    Some((entry, name))
+}
+
+impl SkillFs {
+    fn hermes_root_entry(
+        &self,
+        entry: std::fs::DirEntry,
+        name: String,
+    ) -> Option<(u64, FileType, String)> {
+        if entry.file_type().is_ok_and(|kind| kind.is_symlink())
+            || self.hermes_root_entry_is_hidden(&name, &entry.path())
+            || self.is_staging_skill_root(&name)
+        {
+            return None;
+        }
+
+        let kind = dir_entry_file_type(&entry);
+        // Normal mounts resolve ordinary root names as directories. The
+        // management paths retain passthrough in both mount modes.
+        if !self.in_place && kind != FileType::Directory && !is_hermes_management_path(&name) {
+            return None;
+        }
+
+        let entry_ino = self.inodes.readdir_ino(&self.skill_inode_path(&name));
+        Some((entry_ino, kind, name))
+    }
+
+    /// Names actually enumerated under the flat /skills directory. A secondary
+    /// skill can still be addressed directly even when absent from this list.
+    pub(in crate::fs) fn listed_skill_names(&self, sorted: bool) -> Vec<String> {
+        let mut names = self.primary_skill_names();
+        names.retain(|n| !is_reserved_lifecycle_name(n));
+        if self.staging_matcher.is_some() {
+            let store = self.store.read();
+            names.retain(|n| !self.store_entry_is_staging_private(&store, n));
+        }
+        if self.pending_install_controller.is_some() {
+            names.retain(|n| !self.is_pending_install(n));
+        }
+        if self.active_resolver.is_some() {
+            names.retain(|n| {
+                n == "skill-discover"
+                    || !matches!(self.resolve_skill_read(n), ReadResolution::Hidden)
+            });
+        }
+        if sorted {
+            names.sort();
+        }
+        // The generated discover entry is available even with an empty store.
+        if !names.iter().any(|n| n == "skill-discover") {
+            names.push("skill-discover".to_owned());
+        }
+        names
+    }
+
+    pub(in crate::fs) fn readdir_dynamic(
+        &mut self,
+        req: &Request,
+        ino: u64,
+        offset: i64,
+        mut reply: ReplyDirectory,
+    ) {
+        let path = match self.inodes.get_path(ino) {
+            Some(p) => p,
+            None => {
+                reply.error(libc::ENOENT);
+                return;
+            }
+        };
+
+        let path_type = self.parse_fuse_path(Path::new(&path));
+        let entries: Vec<(u64, FileType, String)> = match path_type {
+            PathType::Root => {
+                let inbox_ino = self
+                    .inodes
+                    .lookup_by_path("/.skillfs-inbox")
+                    .unwrap_or_else(|| {
+                        self.inodes
+                            .allocate("/.skillfs-inbox", FileType::Directory, FUSE_ROOT_ID)
+                    });
+                vec![
+                    (FUSE_ROOT_ID, FileType::Directory, ".".to_string()),
+                    (FUSE_ROOT_ID, FileType::Directory, "..".to_string()),
+                    (
+                        // Single resolution point (paths::skills_dir_ino):
+                        // reallocates after FORGET; a dangling constant would
+                        // bind the "skills" dentry to a dead inode.
+                        self.skills_dir_ino(),
+                        FileType::Directory,
+                        "skills".to_string(),
+                    ),
+                    (inbox_ino, FileType::Directory, INBOX_DIR_NAME.to_string()),
+                ]
+            }
+            PathType::SkillsDir if self.skill_layout == crate::path::SkillLayout::Hermes => {
+                let skills_dir_ino = self.skills_dir_ino();
+                let mut entries: Vec<(u64, FileType, String)> = vec![
+                    (ino, FileType::Directory, ".".to_string()),
+                    (FUSE_ROOT_ID, FileType::Directory, "..".to_string()),
+                ];
+                if let Ok(dir_iter) = std::fs::read_dir(self.source_base()) {
+                    entries.extend(
+                        dir_iter
+                            .flatten()
+                            .filter_map(named_entry)
+                            .filter_map(|(entry, name)| self.hermes_root_entry(entry, name)),
+                    );
+                }
+                if self.in_place {
+                    let inbox_ino = self
+                        .inodes
+                        .lookup_by_path("/.skillfs-inbox")
+                        .unwrap_or_else(|| {
+                            self.inodes.allocate(
+                                "/.skillfs-inbox",
+                                FileType::Directory,
+                                skills_dir_ino,
+                            )
+                        });
+                    entries.push((inbox_ino, FileType::Directory, INBOX_DIR_NAME.to_string()));
+                }
+                entries
+            }
+            PathType::SkillsDir => {
+                let skill_names = self.listed_skill_names(false);
+                let skills_dir_ino = self.skills_dir_ino();
+
+                let mut entries: Vec<(u64, FileType, String)> = vec![
+                    (ino, FileType::Directory, ".".to_string()),
+                    (FUSE_ROOT_ID, FileType::Directory, "..".to_string()),
+                ];
+
+                for name in &skill_names {
+                    let skill_path = self.skill_inode_path(name);
+                    let skill_ino = self.inodes.readdir_ino(&skill_path);
+                    entries.push((skill_ino, FileType::Directory, name.clone()));
+                }
+
+                // L1: in in-place mode, the FUSE root IS the skills
+                // directory, so the inbox appears here. In normal
+                // mode the inbox lives under `/` and is exposed by
+                // the `Root` branch above; this gate avoids
+                // double-listing it when readdir descends into
+                // `/skills`.
+                if self.in_place {
+                    let inbox_ino = self
+                        .inodes
+                        .lookup_by_path("/.skillfs-inbox")
+                        .unwrap_or_else(|| {
+                            self.inodes.allocate(
+                                "/.skillfs-inbox",
+                                FileType::Directory,
+                                skills_dir_ino,
+                            )
+                        });
+                    entries.push((inbox_ino, FileType::Directory, INBOX_DIR_NAME.to_string()));
+                }
+
+                entries
+            }
+            PathType::SkillDir { skill_name } => {
+                // I2: staging roots bypass the active resolver and
+                // enumerate physical entries directly — no compiled
+                // SKILL.md virtual entry, no skill-discover virtual
+                // entries.  Pending installs use the same bypass.
+                if self.is_staging_skill_root(&skill_name) || self.is_pending_install(&skill_name) {
+                    let show_meta = self.should_show_skill_meta_in_listing(&skill_name, req);
+                    let parent_ino = self.skills_dir_ino();
+                    let mut entries: Vec<(u64, FileType, String)> = vec![
+                        (ino, FileType::Directory, ".".to_string()),
+                        (parent_ino, FileType::Directory, "..".to_string()),
+                    ];
+                    let phys_dir = self.source_base().join(&skill_name);
+                    let (_dir, dir_iter) = match self.read_backing_dir(&phys_dir) {
+                        Ok(opened) => opened,
+                        Err(error) => return reply.error(errno(&error)),
+                    };
+                    for (entry, name) in dir_iter.flatten().filter_map(named_entry) {
+                        if name == SKILL_META_DIR && !show_meta {
+                            continue;
+                        }
+                        let kind = dir_entry_file_type(&entry);
+                        let entry_path = format!("{}/{}", path, name);
+                        let entry_ino = self.inodes.readdir_ino(&entry_path);
+                        entries.push((entry_ino, kind, name));
+                    }
+                    entries
+                } else {
+                    // D1.1: ledger-hidden skills do not list anything.
+                    // I4: grace does NOT bypass readdir — the skill stays
+                    // hidden from directory listing. Grace only allows
+                    // exact-path traversal (lookup/getattr) so the
+                    // installer can reach whitelisted files.
+                    let Some(phys_dir) = self.skill_read_dir(&skill_name) else {
+                        reply.error(libc::ENOENT);
+                        return;
+                    };
+                    let parent_ino = self.skills_dir_ino();
+                    let mut entries: Vec<(u64, FileType, String)> = vec![
+                        (ino, FileType::Directory, ".".to_string()),
+                        (parent_ino, FileType::Directory, "..".to_string()),
+                    ];
+
+                    // Same gate as the opendir snapshot: list the virtual
+                    // SKILL.md only when lookup/getattr/open can serve it
+                    // (present, and within the mount's size ceiling).
+                    if self.skill_md_listable_in_dir(&skill_name, &phys_dir) {
+                        let md_path = format!("{}/SKILL.md", path);
+                        let md_ino = self.inodes.readdir_ino(&md_path);
+                        entries.push((md_ino, FileType::RegularFile, "SKILL.md".to_string()));
+                    }
+
+                    if skill_name != "skill-discover" {
+                        let show_meta = self.should_show_skill_meta_in_listing(&skill_name, req);
+                        if let Ok((_dir, dir_iter)) = self.read_backing_dir(&phys_dir) {
+                            for (entry, name) in dir_iter.flatten().filter_map(named_entry) {
+                                if name == "SKILL.md" {
+                                    continue;
+                                }
+                                if name == SKILL_META_DIR && !show_meta {
+                                    continue;
+                                }
+                                let kind = dir_entry_file_type(&entry);
+                                let entry_path = format!("{}/{}", path, name);
+                                let entry_ino = self.inodes.readdir_ino(&entry_path);
+                                entries.push((entry_ino, kind, name));
+                            }
+                        }
+                    }
+
+                    entries
+                }
+            }
+            PathType::Passthrough {
+                skill_name,
+                relative_path,
+            } => {
+                let pt = PathType::Passthrough {
+                    skill_name: skill_name.clone(),
+                    relative_path: relative_path.clone(),
+                };
+                match self.is_trusted_skill_meta_access(&pt, req) {
+                    Some(false) => {
+                        reply.error(libc::ENOENT);
+                        return;
+                    }
+                    Some(true) => {
+                        let phys_dir = self.skill_physical_dir(&skill_name).join(&relative_path);
+                        let parent_ino = {
+                            let parent_path = Path::new(&path)
+                                .parent()
+                                .map(|p| p.to_string_lossy().to_string())
+                                .unwrap_or_default();
+                            self.inodes.lookup_by_path(&parent_path).unwrap_or(ino)
+                        };
+                        let mut entries: Vec<(u64, FileType, String)> = vec![
+                            (ino, FileType::Directory, ".".to_string()),
+                            (parent_ino, FileType::Directory, "..".to_string()),
+                        ];
+                        if let Ok((_dir, dir_iter)) = self.read_backing_dir(&phys_dir) {
+                            for (entry, name) in dir_iter.flatten().filter_map(named_entry) {
+                                let kind = dir_entry_file_type(&entry);
+                                let entry_path = format!("{}/{}", path, name);
+                                let entry_ino = self.inodes.readdir_ino(&entry_path);
+                                entries.push((entry_ino, kind, name));
+                            }
+                        }
+                        entries
+                    }
+                    None => {
+                        // I2: staging roots use the physical source dir
+                        // directly, bypassing the active resolver.
+                        // Pending installs use the same bypass.
+                        let Some((skill_dir, grace_view)) =
+                            self.flat_passthrough_read_dir(&skill_name, Some(&relative_path))
+                        else {
+                            return reply.error(libc::ENOENT);
+                        };
+                        let parent_ino = {
+                            let parent_path = Path::new(&path)
+                                .parent()
+                                .map(|p| p.to_string_lossy().to_string())
+                                .unwrap_or_default();
+                            self.inodes.lookup_by_path(&parent_path).unwrap_or(ino)
+                        };
+                        let phys_dir = skill_dir.join(&relative_path);
+                        // I4: a grace-whitelisted directory does not whitelist
+                        // its children — exact and single-level patterns
+                        // authorize the directory itself while stat of a
+                        // non-matching child answers from the ordinary read
+                        // view. A live entry outside the whitelist stays
+                        // listable only when that view still stats it (the
+                        // trusted snapshot), and snapshot-only names merge in,
+                        // so the listing shows exactly what the read surface
+                        // serves. Skills whose ordinary read view is the live
+                        // source keep the full tree (those children stay
+                        // stat-able).
+                        let show_meta = self.should_show_skill_meta_in_listing(&skill_name, req);
+                        let gate = GraceListingGate::new(&skill_dir, grace_view);
+                        let mut entries: Vec<(u64, FileType, String)> = vec![
+                            (ino, FileType::Directory, ".".to_string()),
+                            (parent_ino, FileType::Directory, "..".to_string()),
+                        ];
+                        let mut listed: std::collections::HashSet<String> =
+                            std::collections::HashSet::new();
+                        if let Ok((_dir, dir_iter)) = self.read_backing_dir(&phys_dir) {
+                            for (entry, name) in dir_iter.flatten().filter_map(named_entry) {
+                                if name == SKILL_META_DIR && !show_meta {
+                                    continue;
+                                }
+                                let kind = match self.grace_child_kind(
+                                    &skill_name,
+                                    &gate,
+                                    &relative_path.join(&name),
+                                    dir_entry_file_type(&entry),
+                                ) {
+                                    Some(kind) => kind,
+                                    None => {
+                                        // Live-only name outside the whitelist:
+                                        // the read surface stats it as ENOENT,
+                                        // so the grace listing must not expose
+                                        // it.
+                                        continue;
+                                    }
+                                };
+                                listed.insert(name.clone());
+                                let entry_path = format!("{}/{}", path, name);
+                                let entry_ino = self.inodes.readdir_ino(&entry_path);
+                                entries.push((entry_ino, kind, name));
+                            }
+                        }
+                        // Snapshot-only names never appear in the live tree,
+                        // yet lookup/getattr stat them against the trusted
+                        // snapshot — merge them so the listing matches reads.
+                        // Grace-matching names are the exception: their reads
+                        // resolve to the live tree for the whole grace
+                        // window, so a name the mount deleted (or that never
+                        // existed live) must stay absent even though the
+                        // snapshot still carries it.
+                        if let Some(snapshot_dir) = gate.snapshot_dir.as_deref() {
+                            let snap_dir = snapshot_dir.join(&relative_path);
+                            if let Ok((_dir, dir_iter)) = self.read_backing_dir(&snap_dir) {
+                                for (entry, name) in dir_iter.flatten().filter_map(named_entry) {
+                                    if name == SKILL_META_DIR && !show_meta {
+                                        continue;
+                                    }
+                                    if self.is_post_publish_grace_allowed_in(
+                                        &skill_name,
+                                        Some(&skill_dir),
+                                        Some(&relative_path.join(&name)),
+                                    ) {
+                                        continue;
+                                    }
+                                    if !listed.insert(name.clone()) {
+                                        continue;
+                                    }
+                                    let kind = dir_entry_file_type(&entry);
+                                    let entry_path = format!("{}/{}", path, name);
+                                    let entry_ino = self.inodes.readdir_ino(&entry_path);
+                                    entries.push((entry_ino, kind, name));
+                                }
+                            }
+                        }
+                        entries
+                    }
+                }
+            }
+            PathType::InboxDir => {
+                let parent_ino = FUSE_ROOT_ID;
+                let mut entries: Vec<(u64, FileType, String)> = vec![
+                    (ino, FileType::Directory, ".".to_string()),
+                    (parent_ino, FileType::Directory, "..".to_string()),
+                ];
+                if let Ok(dir_iter) = std::fs::read_dir(self.source_base()) {
+                    for (entry, name) in dir_iter.flatten().filter_map(named_entry) {
+                        if !Self::is_inbox_skill_name_allowed(&name) {
+                            continue;
+                        }
+                        let meta = match entry.metadata() {
+                            Ok(m) => m,
+                            Err(_) => continue,
+                        };
+                        if !meta.is_dir() {
+                            continue;
+                        }
+                        let entry_path = format!("/.skillfs-inbox/{}", name);
+                        let entry_ino = self.inodes.readdir_ino(&entry_path);
+                        entries.push((entry_ino, FileType::Directory, name));
+                    }
+                }
+                entries
+            }
+            PathType::InboxSkillDir { skill_name } => {
+                if !Self::is_inbox_skill_name_allowed(&skill_name) {
+                    reply.error(libc::ENOENT);
+                    return;
+                }
+                let show_meta = self.should_show_skill_meta_in_listing(&skill_name, req);
+                let parent_ino = self
+                    .inodes
+                    .lookup_by_path("/.skillfs-inbox")
+                    .unwrap_or(FUSE_ROOT_ID);
+                let phys_dir = self.inbox_skill_dir(&skill_name);
+                let mut entries: Vec<(u64, FileType, String)> = vec![
+                    (ino, FileType::Directory, ".".to_string()),
+                    (parent_ino, FileType::Directory, "..".to_string()),
+                ];
+                match self.read_backing_dir(&phys_dir) {
+                    Ok((_dir, dir_iter)) => {
+                        for (entry, name) in dir_iter.flatten().filter_map(named_entry) {
+                            if name == SKILL_META_DIR && !show_meta {
+                                continue;
+                            }
+                            let kind = dir_entry_file_type(&entry);
+                            let entry_path = format!("{}/{}", path, name);
+                            let entry_ino = self.inodes.readdir_ino(&entry_path);
+                            entries.push((entry_ino, kind, name));
+                        }
+                    }
+                    Err(e) => {
+                        reply.error(errno(&e));
+                        return;
+                    }
+                }
+                entries
+            }
+            PathType::InboxPassthrough {
+                skill_name,
+                relative_path,
+            } => {
+                if !Self::is_inbox_skill_name_allowed(&skill_name) {
+                    reply.error(libc::ENOENT);
+                    return;
+                }
+                let ipt = PathType::InboxPassthrough {
+                    skill_name: skill_name.clone(),
+                    relative_path: relative_path.clone(),
+                };
+                if self.is_trusted_skill_meta_access(&ipt, req) == Some(false) {
+                    reply.error(libc::ENOENT);
+                    return;
+                }
+                let show_meta = self.should_show_skill_meta_in_listing(&skill_name, req);
+                let phys_dir = self.inbox_skill_dir(&skill_name).join(&relative_path);
+                let parent_ino = {
+                    let parent_path = Path::new(&path)
+                        .parent()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    self.inodes.lookup_by_path(&parent_path).unwrap_or(ino)
+                };
+                let mut entries: Vec<(u64, FileType, String)> = vec![
+                    (ino, FileType::Directory, ".".to_string()),
+                    (parent_ino, FileType::Directory, "..".to_string()),
+                ];
+                match self.read_backing_dir(&phys_dir) {
+                    Ok((_dir, dir_iter)) => {
+                        for (entry, name) in dir_iter.flatten().filter_map(named_entry) {
+                            if name == SKILL_META_DIR && !show_meta {
+                                continue;
+                            }
+                            let kind = dir_entry_file_type(&entry);
+                            let entry_path = format!("{}/{}", path, name);
+                            let entry_ino = self.inodes.readdir_ino(&entry_path);
+                            entries.push((entry_ino, kind, name));
+                        }
+                    }
+                    Err(e) => {
+                        reply.error(errno(&e));
+                        return;
+                    }
+                }
+                entries
+            }
+            PathType::HermesMeta {
+                name: ref meta_name,
+            } => {
+                if self.is_trusted_skill_meta_access(&path_type, req) == Some(false) {
+                    reply.error(libc::ENOENT);
+                    return;
+                }
+                let show_meta = self.should_show_skill_meta_in_listing(meta_name, req);
+                let phys_dir = self.source_base().join(meta_name);
+                let parent_ino = self.skills_dir_ino();
+                let mut entries: Vec<(u64, FileType, String)> = vec![
+                    (ino, FileType::Directory, ".".to_string()),
+                    (parent_ino, FileType::Directory, "..".to_string()),
+                ];
+                if let Ok((_dir, dir_iter)) = self.read_backing_dir(&phys_dir) {
+                    for (entry, name) in dir_iter.flatten().filter_map(named_entry) {
+                        if name == SKILL_META_DIR && !show_meta {
+                            continue;
+                        }
+                        let kind = dir_entry_file_type(&entry);
+                        let entry_path = format!("{}/{}", path, name);
+                        let entry_ino = self.inodes.readdir_ino(&entry_path);
+                        entries.push((entry_ino, kind, name));
+                    }
+                }
+                entries
+            }
+            PathType::HermesMetaChild {
+                name: ref dir_name,
+                ref relative_path,
+            }
+            | PathType::CategoryPassthrough {
+                name: ref dir_name,
+                ref relative_path,
+            } => {
+                if self.is_trusted_skill_meta_access(&path_type, req) == Some(false) {
+                    reply.error(libc::ENOENT);
+                    return;
+                }
+                let show_meta = self.should_show_skill_meta_in_listing(dir_name, req);
+                let phys_dir = self.source_base().join(dir_name).join(relative_path);
+                let parent_ino = {
+                    let parent_path = Path::new(&path)
+                        .parent()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    self.inodes.lookup_by_path(&parent_path).unwrap_or(ino)
+                };
+                let mut entries: Vec<(u64, FileType, String)> = vec![
+                    (ino, FileType::Directory, ".".to_string()),
+                    (parent_ino, FileType::Directory, "..".to_string()),
+                ];
+                if let Ok((_dir, dir_iter)) = self.read_backing_dir(&phys_dir) {
+                    for (entry, name) in dir_iter.flatten().filter_map(named_entry) {
+                        if name == SKILL_META_DIR && !show_meta {
+                            continue;
+                        }
+                        let kind = dir_entry_file_type(&entry);
+                        let entry_path = format!("{}/{}", path, name);
+                        let entry_ino = self.inodes.readdir_ino(&entry_path);
+                        entries.push((entry_ino, kind, name));
+                    }
+                }
+                entries
+            }
+            PathType::CategoryDir { ref category } => {
+                if self.is_trusted_skill_meta_access(&path_type, req) == Some(false) {
+                    reply.error(libc::ENOENT);
+                    return;
+                }
+                let show_meta = self.should_show_skill_meta_in_listing(category, req);
+                let phys_dir = self.source_base().join(category);
+                let parent_ino = self.skills_dir_ino();
+                let has_resolver = self.active_resolver.is_some();
+                let mut entries: Vec<(u64, FileType, String)> = vec![
+                    (ino, FileType::Directory, ".".to_string()),
+                    (parent_ino, FileType::Directory, "..".to_string()),
+                ];
+                if let Ok((_dir, dir_iter)) = self.read_backing_dir(&phys_dir) {
+                    for (entry, name) in dir_iter.flatten().filter_map(named_entry) {
+                        if name == SKILL_META_DIR && !show_meta {
+                            continue;
+                        }
+                        if entry
+                            .file_type()
+                            .is_ok_and(|file_type| file_type.is_symlink())
+                        {
+                            continue;
+                        }
+                        let is_dir = entry.path().is_dir();
+                        // Activation gating applies only to real nested
+                        // skill leaves (directories with SKILL.md). Plain
+                        // files/dirs under the category are passthrough and
+                        // are always listed with their true file type.
+                        if is_dir {
+                            // A dot-prefixed directory is a managed/reserved
+                            // location (the resolver refuses those components)
+                            // and the store loader skips it, so a nested
+                            // `.foo/SKILL.md` is never a managed Skill: keep
+                            // it out of the listing, like the Hermes root
+                            // filter does. Plain dot content (files and
+                            // non-skill dirs) stays listed.
+                            if name.starts_with('.')
+                                && skillfs_core::store::has_regular_skill_md(&entry.path())
+                            {
+                                continue;
+                            }
+                            // H3: staging roots inside category are hidden.
+                            if self.is_staging_skill_root(&name) {
+                                continue;
+                            }
+                            let nested_id = Self::hermes_skill_id(category, &name);
+                            // H3: pending installs hidden from listing.
+                            if self.is_pending_install(&nested_id) {
+                                continue;
+                            }
+                            if has_resolver
+                                && skillfs_core::store::has_regular_skill_md(&entry.path())
+                            {
+                                let resolution = self.resolve_hermes_nested_read(category, &name);
+                                if matches!(resolution, ReadResolution::Hidden) {
+                                    continue;
+                                }
+                            }
+                        }
+                        let kind = dir_entry_file_type(&entry);
+                        let entry_path = format!("{}/{}", path, name);
+                        let entry_ino = self.inodes.readdir_ino(&entry_path);
+                        entries.push((entry_ino, kind, name));
+                    }
+                }
+                entries
+            }
+            PathType::NestedSkillDir {
+                ref category,
+                ref skill_name,
+            } => {
+                // H3: staging and pending install bypass for nested skills
+                // (activation and the SKILL.md size gate alike).
+                let nested_id = Self::hermes_skill_id(category, skill_name);
+                let gated =
+                    !self.is_staging_skill_root(&nested_id) && !self.is_pending_install(&nested_id);
+                let phys_dir = if gated {
+                    let Some(dir) = self.hermes_nested_skill_read_dir(category, skill_name) else {
+                        reply.error(libc::ENOENT);
+                        return;
+                    };
+                    dir
+                } else {
+                    self.hermes_skill_physical_dir(category, skill_name)
+                };
+                let show_meta =
+                    self.should_show_skill_meta_in_nested_listing(category, skill_name, req);
+                let parent_ino = {
+                    let parent_path = Path::new(&path)
+                        .parent()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    self.inodes.lookup_by_path(&parent_path).unwrap_or(ino)
+                };
+                let mut entries: Vec<(u64, FileType, String)> = vec![
+                    (ino, FileType::Directory, ".".to_string()),
+                    (parent_ino, FileType::Directory, "..".to_string()),
+                ];
+                if let Ok((_dir, dir_iter)) = self.read_backing_dir(&phys_dir) {
+                    for (entry, name) in dir_iter.flatten().filter_map(named_entry) {
+                        if name == SKILL_META_DIR && !show_meta {
+                            continue;
+                        }
+                        if !self.nested_entry_listable(&entry, gated) {
+                            continue;
+                        }
+                        let kind = dir_entry_file_type(&entry);
+                        let entry_path = format!("{}/{}", path, name);
+                        let entry_ino = self.inodes.readdir_ino(&entry_path);
+                        entries.push((entry_ino, kind, name));
+                    }
+                }
+                entries
+            }
+            PathType::NestedPassthrough {
+                ref category,
+                ref skill_name,
+                ref relative_path,
+            } => {
+                let npt = PathType::NestedPassthrough {
+                    category: category.clone(),
+                    skill_name: skill_name.clone(),
+                    relative_path: relative_path.clone(),
+                };
+                match self.is_trusted_skill_meta_access(&npt, req) {
+                    Some(false) => {
+                        reply.error(libc::ENOENT);
+                        return;
+                    }
+                    Some(true) => {
+                        let phys_dir = self
+                            .hermes_skill_physical_dir(category, skill_name)
+                            .join(relative_path);
+                        let parent_ino = {
+                            let parent_path = Path::new(&path)
+                                .parent()
+                                .map(|p| p.to_string_lossy().to_string())
+                                .unwrap_or_default();
+                            self.inodes.lookup_by_path(&parent_path).unwrap_or(ino)
+                        };
+                        let mut entries: Vec<(u64, FileType, String)> = vec![
+                            (ino, FileType::Directory, ".".to_string()),
+                            (parent_ino, FileType::Directory, "..".to_string()),
+                        ];
+                        if let Ok((_dir, dir_iter)) = self.read_backing_dir(&phys_dir) {
+                            for (entry, name) in dir_iter.flatten().filter_map(named_entry) {
+                                let kind = dir_entry_file_type(&entry);
+                                let entry_path = format!("{}/{}", path, name);
+                                let entry_ino = self.inodes.readdir_ino(&entry_path);
+                                entries.push((entry_ino, kind, name));
+                            }
+                        }
+                        entries
+                    }
+                    None => {
+                        // I4: shared nested read resolver so grace, staging,
+                        // and pending paths agree with access()/lookup().
+                        let phys_dir = match self.nested_access_read_path(
+                            category,
+                            skill_name,
+                            Some(relative_path.as_path()),
+                        ) {
+                            Some(p) => p,
+                            None => {
+                                reply.error(libc::ENOENT);
+                                return;
+                            }
+                        };
+                        let show_meta = self
+                            .should_show_skill_meta_in_nested_listing(category, skill_name, req);
+                        let parent_ino = {
+                            let parent_path = Path::new(&path)
+                                .parent()
+                                .map(|p| p.to_string_lossy().to_string())
+                                .unwrap_or_default();
+                            self.inodes.lookup_by_path(&parent_path).unwrap_or(ino)
+                        };
+                        let mut entries: Vec<(u64, FileType, String)> = vec![
+                            (ino, FileType::Directory, ".".to_string()),
+                            (parent_ino, FileType::Directory, "..".to_string()),
+                        ];
+                        if let Ok((_dir, dir_iter)) = self.read_backing_dir(&phys_dir) {
+                            for (entry, name) in dir_iter.flatten().filter_map(named_entry) {
+                                if name == SKILL_META_DIR && !show_meta {
+                                    continue;
+                                }
+                                let kind = dir_entry_file_type(&entry);
+                                let entry_path = format!("{}/{}", path, name);
+                                let entry_ino = self.inodes.readdir_ino(&entry_path);
+                                entries.push((entry_ino, kind, name));
+                            }
+                        }
+                        entries
+                    }
+                }
+            }
+            _ => {
+                reply.error(libc::ENOTDIR);
+                return;
+            }
+        };
+
+        for (i, (entry_ino, kind, name)) in entries.iter().enumerate().skip(offset as usize) {
+            if reply.add(*entry_ino, (i + 1) as i64, *kind, name.as_str()) {
+                break;
+            }
+        }
+
+        reply.ok();
+    }
+    pub(in crate::fs) fn opendir_impl(
+        &mut self,
+        _req: &Request,
+        ino: u64,
+        _flags: i32,
+        reply: ReplyOpen,
+    ) {
+        let path = match self.inodes.get_path(ino) {
+            Some(p) => p,
+            None => return reply.error(libc::ENOENT),
+        };
+
+        let path_type = self.parse_fuse_path(Path::new(&path));
+
+        let (entries, dir_file) = match path_type {
+            PathType::Root => {
+                let skills_ino = self.inodes.lookup_by_path("/skills").unwrap_or_else(|| {
+                    self.inodes
+                        .allocate("/skills", FileType::Directory, FUSE_ROOT_ID)
+                });
+                let inbox_ino = self
+                    .inodes
+                    .lookup_by_path("/.skillfs-inbox")
+                    .unwrap_or_else(|| {
+                        self.inodes
+                            .allocate("/.skillfs-inbox", FileType::Directory, FUSE_ROOT_ID)
+                    });
+                (
+                    vec![
+                        (FUSE_ROOT_ID, FileType::Directory, ".".to_string()),
+                        (FUSE_ROOT_ID, FileType::Directory, "..".to_string()),
+                        (skills_ino, FileType::Directory, "skills".to_string()),
+                        (inbox_ino, FileType::Directory, INBOX_DIR_NAME.to_string()),
+                    ],
+                    None,
+                )
+            }
+            PathType::SkillsDir if self.skill_layout == crate::path::SkillLayout::Hermes => {
+                let skills_dir_ino = self.skills_dir_ino();
+                let mut entries = vec![
+                    (ino, FileType::Directory, ".".to_string()),
+                    (FUSE_ROOT_ID, FileType::Directory, "..".to_string()),
+                ];
+                let dir_file = match std::fs::read_dir(self.source_base()) {
+                    Ok(dir_iter) => {
+                        let mut phys_entries: Vec<_> = dir_iter.flatten().collect();
+                        phys_entries.sort_by_key(|e| e.file_name());
+                        entries.extend(
+                            phys_entries
+                                .into_iter()
+                                .filter_map(named_entry)
+                                .filter_map(|(entry, name)| self.hermes_root_entry(entry, name)),
+                        );
+                        std::fs::File::open(self.source_base()).ok()
+                    }
+                    Err(e) => return reply.error(errno(&e)),
+                };
+                if self.in_place {
+                    let inbox_ino = self
+                        .inodes
+                        .lookup_by_path("/.skillfs-inbox")
+                        .unwrap_or_else(|| {
+                            self.inodes.allocate(
+                                "/.skillfs-inbox",
+                                FileType::Directory,
+                                skills_dir_ino,
+                            )
+                        });
+                    entries.push((inbox_ino, FileType::Directory, INBOX_DIR_NAME.to_string()));
+                }
+                (entries, dir_file)
+            }
+            PathType::SkillsDir => {
+                let skill_names = self.listed_skill_names(true);
+                let skills_dir_ino = if self.in_place {
+                    FUSE_ROOT_ID
+                } else {
+                    self.inodes.lookup_by_path("/skills").unwrap_or_else(|| {
+                        self.inodes
+                            .allocate("/skills", FileType::Directory, FUSE_ROOT_ID)
+                    })
+                };
+
+                let mut entries = vec![
+                    (skills_dir_ino, FileType::Directory, ".".to_string()),
+                    (FUSE_ROOT_ID, FileType::Directory, "..".to_string()),
+                ];
+
+                for name in &skill_names {
+                    let skill_path = self.skill_inode_path(name);
+                    let skill_ino = self.inodes.readdir_ino(&skill_path);
+                    entries.push((skill_ino, FileType::Directory, name.clone()));
+                }
+
+                // L1: in in-place mode, the inbox lives next to the
+                // listed skills under the FUSE root. Mirror the
+                // dynamic-readdir branch here so opendir snapshots stay
+                // consistent.
+                if self.in_place {
+                    let inbox_ino = self
+                        .inodes
+                        .lookup_by_path("/.skillfs-inbox")
+                        .unwrap_or_else(|| {
+                            self.inodes.allocate(
+                                "/.skillfs-inbox",
+                                FileType::Directory,
+                                skills_dir_ino,
+                            )
+                        });
+                    entries.push((inbox_ino, FileType::Directory, INBOX_DIR_NAME.to_string()));
+                }
+
+                (entries, None)
+            }
+            PathType::SkillDir { ref skill_name } => {
+                // I2: staging roots bypass the active resolver and
+                // enumerate physical entries directly.
+                // Pending installs use the same bypass.
+                if self.is_staging_skill_root(skill_name) || self.is_pending_install(skill_name) {
+                    let show_meta = self.should_show_skill_meta_in_listing(skill_name, _req);
+                    let skills_dir_ino = self.skills_dir_ino();
+                    let mut entries = vec![
+                        (ino, FileType::Directory, ".".to_string()),
+                        (skills_dir_ino, FileType::Directory, "..".to_string()),
+                    ];
+                    let phys_dir = self.source_base().join(skill_name);
+                    let (dir, dir_iter) = match self.read_backing_dir(&phys_dir) {
+                        Ok(opened) => opened,
+                        Err(error) => return reply.error(errno(&error)),
+                    };
+                    let mut phys_entries: Vec<_> = dir_iter.flatten().collect();
+                    phys_entries.sort_by_key(|e| e.file_name());
+                    for (entry, name) in phys_entries.into_iter().filter_map(named_entry) {
+                        if name == SKILL_META_DIR && !show_meta {
+                            continue;
+                        }
+                        let kind = dir_entry_file_type(&entry);
+                        let entry_path = format!("{}/{}", path, name);
+                        let entry_ino = self.inodes.readdir_ino(&entry_path);
+                        entries.push((entry_ino, kind, name));
+                    }
+                    let dir_file = Some(dir);
+                    (entries, dir_file)
+                } else {
+                    // D1.1: hidden skills should not even open as a
+                    // directory. Defense in depth — lookup already returns
+                    // ENOENT, but a stale ino must not leak a listing.
+                    // I4: grace does NOT bypass opendir — same rationale
+                    // as readdir above.
+                    let Some(phys_dir) = self.skill_read_dir(skill_name) else {
+                        return reply.error(libc::ENOENT);
+                    };
+                    let skills_dir_ino = self.skills_dir_ino();
+                    let mut entries = vec![
+                        (ino, FileType::Directory, ".".to_string()),
+                        (skills_dir_ino, FileType::Directory, "..".to_string()),
+                    ];
+
+                    // Virtual SKILL.md is listed only when the manifest is
+                    // readable through the current read semantics (physical
+                    // file present, or the always-virtual skill-discover).
+                    // A freshly-created empty skill dir has none yet and
+                    // must not surface a phantom, broken entry.
+                    if self.skill_md_listable_in_dir(skill_name, &phys_dir) {
+                        let md_path = format!("{}/SKILL.md", path);
+                        let md_ino = self.inodes.readdir_ino(&md_path);
+                        entries.push((md_ino, FileType::RegularFile, "SKILL.md".to_string()));
+                    }
+
+                    // Physical files (non skill-discover). For ledger
+                    // fallback skills the snapshot directory drives the
+                    // listing instead of the live source — the demo
+                    // promise is that `/skills/<skill>` is read-served from
+                    // the trusted snapshot tree, files and all.
+                    let dir_file = if !is_skill_discover_path(skill_name) {
+                        let show_meta = self.should_show_skill_meta_in_listing(skill_name, _req);
+                        if let Ok((dir, iter)) = self.read_backing_dir(&phys_dir) {
+                            let mut phys_entries: Vec<_> = iter.flatten().collect();
+                            phys_entries.sort_by_key(|e| e.file_name());
+
+                            for (entry, name) in phys_entries.into_iter().filter_map(named_entry) {
+                                if name == "SKILL.md" {
+                                    continue;
+                                }
+                                if name == SKILL_META_DIR && !show_meta {
+                                    continue;
+                                }
+                                let kind = dir_entry_file_type(&entry);
+                                let entry_path = format!("{}/{}", path, name);
+                                let entry_ino = self.inodes.readdir_ino(&entry_path);
+                                entries.push((entry_ino, kind, name));
+                            }
+                            Some(dir)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
+                    (entries, dir_file)
+                }
+            }
+            PathType::Passthrough {
+                ref skill_name,
+                ref relative_path,
+            } => {
+                let pt = PathType::Passthrough {
+                    skill_name: skill_name.clone(),
+                    relative_path: relative_path.clone(),
+                };
+                match self.is_trusted_skill_meta_access(&pt, _req) {
+                    Some(false) => return reply.error(libc::ENOENT),
+                    Some(true) => {
+                        let phys_dir = self.skill_physical_dir(skill_name).join(relative_path);
+                        let parent_ino = {
+                            let parent_path = Path::new(&path)
+                                .parent()
+                                .map(|p| p.to_string_lossy().to_string())
+                                .unwrap_or_default();
+                            self.inodes.lookup_by_path(&parent_path).unwrap_or(ino)
+                        };
+                        let mut entries = vec![
+                            (ino, FileType::Directory, ".".to_string()),
+                            (parent_ino, FileType::Directory, "..".to_string()),
+                        ];
+                        let dir_file = if let Ok((dir, iter)) = self.read_backing_dir(&phys_dir) {
+                            let mut phys_entries: Vec<_> = iter.flatten().collect();
+                            phys_entries.sort_by_key(|e| e.file_name());
+                            for (entry, name) in phys_entries.into_iter().filter_map(named_entry) {
+                                let kind = dir_entry_file_type(&entry);
+                                let entry_path = format!("{}/{}", path, name);
+                                let entry_ino = self.inodes.readdir_ino(&entry_path);
+                                entries.push((entry_ino, kind, name));
+                            }
+                            Some(dir)
+                        } else {
+                            None
+                        };
+                        (entries, dir_file)
+                    }
+                    None => {
+                        // I2: staging roots use the physical source dir
+                        // directly, bypassing the active resolver.
+                        // Pending installs use the same bypass.
+                        // D1.1: hidden / snapshot resolution. Hidden surfaces
+                        // ENOENT; snapshot drives the listing from the trusted
+                        // snapshot tree so subdirectory enumerations stay
+                        // consistent with what lookup/getattr/read reports.
+                        let Some((skill_dir, grace_view)) =
+                            self.flat_passthrough_read_dir(skill_name, Some(relative_path))
+                        else {
+                            return reply.error(libc::ENOENT);
+                        };
+                        let parent_ino = {
+                            let parent_path = Path::new(&path)
+                                .parent()
+                                .map(|p| p.to_string_lossy().to_string())
+                                .unwrap_or_default();
+                            self.inodes.lookup_by_path(&parent_path).unwrap_or(ino)
+                        };
+
+                        let mut entries = vec![
+                            (ino, FileType::Directory, ".".to_string()),
+                            (parent_ino, FileType::Directory, "..".to_string()),
+                        ];
+
+                        let phys_dir = skill_dir.join(relative_path);
+                        // I4: a grace-whitelisted directory does not whitelist
+                        // its children — exact and single-level patterns
+                        // authorize the directory itself while stat of a
+                        // non-matching child answers from the ordinary read
+                        // view. A live entry outside the whitelist stays
+                        // listable only when that view still stats it (the
+                        // trusted snapshot), and snapshot-only names merge in,
+                        // so the listing shows exactly what the read surface
+                        // serves. Skills whose ordinary read view is the live
+                        // source keep the full tree (those children stay
+                        // stat-able).
+                        let show_meta = self.should_show_skill_meta_in_listing(skill_name, _req);
+                        let gate = GraceListingGate::new(&skill_dir, grace_view);
+                        let mut listed: std::collections::HashSet<String> =
+                            std::collections::HashSet::new();
+                        let dir_file = if let Ok((dir, iter)) = self.read_backing_dir(&phys_dir) {
+                            let mut phys_entries: Vec<_> = iter.flatten().collect();
+                            phys_entries.sort_by_key(|e| e.file_name());
+
+                            for (entry, name) in phys_entries.into_iter().filter_map(named_entry) {
+                                if name == SKILL_META_DIR && !show_meta {
+                                    continue;
+                                }
+                                let kind = match self.grace_child_kind(
+                                    skill_name,
+                                    &gate,
+                                    &relative_path.join(&name),
+                                    dir_entry_file_type(&entry),
+                                ) {
+                                    Some(kind) => kind,
+                                    None => {
+                                        // Live-only name outside the whitelist:
+                                        // the read surface stats it as ENOENT,
+                                        // so the grace listing must not expose
+                                        // it.
+                                        continue;
+                                    }
+                                };
+                                listed.insert(name.clone());
+                                let entry_path = format!("{}/{}", path, name);
+                                let entry_ino = self.inodes.readdir_ino(&entry_path);
+                                entries.push((entry_ino, kind, name));
+                            }
+                            Some(dir)
+                        } else {
+                            None
+                        };
+                        // Snapshot-only names never appear in the live tree,
+                        // yet lookup/getattr stat them against the trusted
+                        // snapshot — merge them so the listing matches reads.
+                        // Grace-matching names are the exception: their reads
+                        // resolve to the live tree for the whole grace
+                        // window, so a name the mount deleted (or that never
+                        // existed live) must stay absent even though the
+                        // snapshot still carries it.
+                        if let Some(snapshot_dir) = gate.snapshot_dir.as_deref() {
+                            let snap_dir = snapshot_dir.join(relative_path);
+                            if let Ok((_dir, iter)) = self.read_backing_dir(&snap_dir) {
+                                let mut snap_entries: Vec<_> = iter.flatten().collect();
+                                snap_entries.sort_by_key(|e| e.file_name());
+                                for (entry, name) in
+                                    snap_entries.into_iter().filter_map(named_entry)
+                                {
+                                    if name == SKILL_META_DIR && !show_meta {
+                                        continue;
+                                    }
+                                    if self.is_post_publish_grace_allowed_in(
+                                        skill_name,
+                                        Some(&skill_dir),
+                                        Some(&relative_path.join(&name)),
+                                    ) {
+                                        continue;
+                                    }
+                                    if !listed.insert(name.clone()) {
+                                        continue;
+                                    }
+                                    let kind = dir_entry_file_type(&entry);
+                                    let entry_path = format!("{}/{}", path, name);
+                                    let entry_ino = self.inodes.readdir_ino(&entry_path);
+                                    entries.push((entry_ino, kind, name));
+                                }
+                            }
+                        }
+
+                        (entries, dir_file)
+                    }
+                }
+            }
+            PathType::InboxDir => {
+                let mut entries = vec![
+                    (ino, FileType::Directory, ".".to_string()),
+                    (FUSE_ROOT_ID, FileType::Directory, "..".to_string()),
+                ];
+                if let Ok(dir_iter) = std::fs::read_dir(self.source_base()) {
+                    let mut phys_entries: Vec<_> = dir_iter.flatten().collect();
+                    phys_entries.sort_by_key(|e| e.file_name());
+                    for (entry, name) in phys_entries.into_iter().filter_map(named_entry) {
+                        if !Self::is_inbox_skill_name_allowed(&name) {
+                            continue;
+                        }
+                        let meta = match entry.metadata() {
+                            Ok(m) => m,
+                            Err(_) => continue,
+                        };
+                        if !meta.is_dir() {
+                            continue;
+                        }
+                        let entry_path = format!("/.skillfs-inbox/{}", name);
+                        let entry_ino = self.inodes.readdir_ino(&entry_path);
+                        entries.push((entry_ino, FileType::Directory, name));
+                    }
+                }
+                (entries, None)
+            }
+            PathType::InboxSkillDir { ref skill_name } => {
+                if !Self::is_inbox_skill_name_allowed(skill_name) {
+                    return reply.error(libc::ENOENT);
+                }
+                let show_meta = self.should_show_skill_meta_in_listing(skill_name, _req);
+                let parent_ino = self
+                    .inodes
+                    .lookup_by_path("/.skillfs-inbox")
+                    .unwrap_or(FUSE_ROOT_ID);
+                let phys_dir = self.inbox_skill_dir(skill_name);
+                let mut entries = vec![
+                    (ino, FileType::Directory, ".".to_string()),
+                    (parent_ino, FileType::Directory, "..".to_string()),
+                ];
+                let dir_file = match self.read_backing_dir(&phys_dir) {
+                    Ok((dir, dir_iter)) => {
+                        let mut phys_entries: Vec<_> = dir_iter.flatten().collect();
+                        phys_entries.sort_by_key(|e| e.file_name());
+                        for (entry, name) in phys_entries.into_iter().filter_map(named_entry) {
+                            if name == SKILL_META_DIR && !show_meta {
+                                continue;
+                            }
+                            let kind = dir_entry_file_type(&entry);
+                            let entry_path = format!("{}/{}", path, name);
+                            let entry_ino = self.inodes.readdir_ino(&entry_path);
+                            entries.push((entry_ino, kind, name));
+                        }
+                        Some(dir)
+                    }
+                    Err(e) => return reply.error(errno(&e)),
+                };
+                (entries, dir_file)
+            }
+            PathType::InboxPassthrough {
+                ref skill_name,
+                ref relative_path,
+            } => {
+                if !Self::is_inbox_skill_name_allowed(skill_name) {
+                    return reply.error(libc::ENOENT);
+                }
+                let ipt = PathType::InboxPassthrough {
+                    skill_name: skill_name.clone(),
+                    relative_path: relative_path.clone(),
+                };
+                if self.is_trusted_skill_meta_access(&ipt, _req) == Some(false) {
+                    return reply.error(libc::ENOENT);
+                }
+                let show_meta = self.should_show_skill_meta_in_listing(skill_name, _req);
+                let parent_ino = {
+                    let parent_path = Path::new(&path)
+                        .parent()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    self.inodes.lookup_by_path(&parent_path).unwrap_or(ino)
+                };
+                let phys_dir = self.inbox_skill_dir(skill_name).join(relative_path);
+                let mut entries = vec![
+                    (ino, FileType::Directory, ".".to_string()),
+                    (parent_ino, FileType::Directory, "..".to_string()),
+                ];
+                let dir_file = match self.read_backing_dir(&phys_dir) {
+                    Ok((dir, dir_iter)) => {
+                        let mut phys_entries: Vec<_> = dir_iter.flatten().collect();
+                        phys_entries.sort_by_key(|e| e.file_name());
+                        for (entry, name) in phys_entries.into_iter().filter_map(named_entry) {
+                            if name == SKILL_META_DIR && !show_meta {
+                                continue;
+                            }
+                            let kind = dir_entry_file_type(&entry);
+                            let entry_path = format!("{}/{}", path, name);
+                            let entry_ino = self.inodes.readdir_ino(&entry_path);
+                            entries.push((entry_ino, kind, name));
+                        }
+                        Some(dir)
+                    }
+                    Err(e) => return reply.error(errno(&e)),
+                };
+                (entries, dir_file)
+            }
+            PathType::HermesMeta { .. }
+            | PathType::HermesMetaChild { .. }
+            | PathType::CategoryPassthrough { .. } => {
+                if self.is_trusted_skill_meta_access(&path_type, _req) == Some(false) {
+                    return reply.error(libc::ENOENT);
+                }
+                let show_meta = self.evaluate_trusted_writer(_req).is_allowed();
+                let phys_dir = match self.resolve_physical_path(&path) {
+                    Some(p) => p,
+                    None => return reply.error(libc::ENOENT),
+                };
+                let parent_ino = {
+                    let parent_path = Path::new(&path)
+                        .parent()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    self.inodes.lookup_by_path(&parent_path).unwrap_or(ino)
+                };
+                let mut entries = vec![
+                    (ino, FileType::Directory, ".".to_string()),
+                    (parent_ino, FileType::Directory, "..".to_string()),
+                ];
+                let dir_file = match self.read_backing_dir(&phys_dir) {
+                    Ok((dir, dir_iter)) => {
+                        let mut phys_entries: Vec<_> = dir_iter.flatten().collect();
+                        phys_entries.sort_by_key(|e| e.file_name());
+                        for (entry, name) in phys_entries.into_iter().filter_map(named_entry) {
+                            if name == SKILL_META_DIR && !show_meta {
+                                continue;
+                            }
+                            let kind = dir_entry_file_type(&entry);
+                            let entry_path = format!("{}/{}", path, name);
+                            let entry_ino = self.inodes.readdir_ino(&entry_path);
+                            entries.push((entry_ino, kind, name));
+                        }
+                        Some(dir)
+                    }
+                    Err(e) => return reply.error(errno(&e)),
+                };
+                (entries, dir_file)
+            }
+            PathType::CategoryDir { ref category } => {
+                if self.is_trusted_skill_meta_access(&path_type, _req) == Some(false) {
+                    return reply.error(libc::ENOENT);
+                }
+                let show_meta = self.should_show_skill_meta_in_listing(category, _req);
+                let phys_dir = match self.resolve_physical_path(&path) {
+                    Some(p) => p,
+                    None => return reply.error(libc::ENOENT),
+                };
+                let parent_ino = {
+                    let parent_path = Path::new(&path)
+                        .parent()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    self.inodes.lookup_by_path(&parent_path).unwrap_or(ino)
+                };
+                let mut entries = vec![
+                    (ino, FileType::Directory, ".".to_string()),
+                    (parent_ino, FileType::Directory, "..".to_string()),
+                ];
+                let has_resolver = self.active_resolver.is_some();
+                let dir_file = match self.read_backing_dir(&phys_dir) {
+                    Ok((dir, dir_iter)) => {
+                        let mut phys_entries: Vec<_> = dir_iter.flatten().collect();
+                        phys_entries.sort_by_key(|e| e.file_name());
+                        for (entry, name) in phys_entries.into_iter().filter_map(named_entry) {
+                            if name == SKILL_META_DIR && !show_meta {
+                                continue;
+                            }
+                            if entry
+                                .file_type()
+                                .is_ok_and(|file_type| file_type.is_symlink())
+                            {
+                                continue;
+                            }
+                            // A dot-prefixed directory with SKILL.md is never
+                            // a managed Skill (the store loader skips hidden
+                            // directories and the resolver refuses dot
+                            // components), so the category listing hides it
+                            // exactly as the Hermes root filter does. Plain
+                            // dot content stays listed.
+                            if entry.path().is_dir()
+                                && name.starts_with('.')
+                                && skillfs_core::store::has_regular_skill_md(&entry.path())
+                            {
+                                continue;
+                            }
+                            // H3: staging roots inside category hidden from listing.
+                            if entry.path().is_dir() && self.is_staging_skill_root(&name) {
+                                continue;
+                            }
+                            let nested_id = Self::hermes_skill_id(category, &name);
+                            if self.is_pending_install(&nested_id) {
+                                continue;
+                            }
+                            if has_resolver && entry.path().is_dir() {
+                                let is_skill_leaf =
+                                    skillfs_core::store::has_regular_skill_md(&entry.path());
+                                if is_skill_leaf {
+                                    let resolution =
+                                        self.resolve_hermes_nested_read(category, &name);
+                                    if matches!(resolution, ReadResolution::Hidden) {
+                                        continue;
+                                    }
+                                }
+                            }
+                            let kind = dir_entry_file_type(&entry);
+                            let entry_path = format!("{}/{}", path, name);
+                            let entry_ino = self.inodes.readdir_ino(&entry_path);
+                            entries.push((entry_ino, kind, name));
+                        }
+                        Some(dir)
+                    }
+                    Err(e) => return reply.error(errno(&e)),
+                };
+                (entries, dir_file)
+            }
+            PathType::NestedSkillDir {
+                ref category,
+                ref skill_name,
+            } => {
+                let nested_id = Self::hermes_skill_id(category, skill_name);
+                // Staging and pending installs bypass activation and the
+                // SKILL.md size gate alike.
+                let gated =
+                    !self.is_staging_skill_root(&nested_id) && !self.is_pending_install(&nested_id);
+                let phys_dir = if gated {
+                    let Some(dir) = self.hermes_nested_skill_read_dir(category, skill_name) else {
+                        reply.error(libc::ENOENT);
+                        return;
+                    };
+                    dir
+                } else {
+                    self.hermes_skill_physical_dir(category, skill_name)
+                };
+                let show_meta =
+                    self.should_show_skill_meta_in_nested_listing(category, skill_name, _req);
+                let parent_ino = {
+                    let parent_path = Path::new(&path)
+                        .parent()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    self.inodes.lookup_by_path(&parent_path).unwrap_or(ino)
+                };
+                let mut entries = vec![
+                    (ino, FileType::Directory, ".".to_string()),
+                    (parent_ino, FileType::Directory, "..".to_string()),
+                ];
+                let dir_file = match self.read_backing_dir(&phys_dir) {
+                    Ok((dir, dir_iter)) => {
+                        let mut phys_entries: Vec<_> = dir_iter.flatten().collect();
+                        phys_entries.sort_by_key(|e| e.file_name());
+                        for (entry, name) in phys_entries.into_iter().filter_map(named_entry) {
+                            if name == SKILL_META_DIR && !show_meta {
+                                continue;
+                            }
+                            if !self.nested_entry_listable(&entry, gated) {
+                                continue;
+                            }
+                            let kind = dir_entry_file_type(&entry);
+                            let entry_path = format!("{}/{}", path, name);
+                            let entry_ino = self.inodes.readdir_ino(&entry_path);
+                            entries.push((entry_ino, kind, name));
+                        }
+                        Some(dir)
+                    }
+                    Err(e) => return reply.error(errno(&e)),
+                };
+                (entries, dir_file)
+            }
+            PathType::NestedPassthrough {
+                ref category,
+                ref skill_name,
+                ref relative_path,
+            } => {
+                let npt = PathType::NestedPassthrough {
+                    category: category.clone(),
+                    skill_name: skill_name.clone(),
+                    relative_path: relative_path.clone(),
+                };
+                match self.is_trusted_skill_meta_access(&npt, _req) {
+                    Some(false) => return reply.error(libc::ENOENT),
+                    Some(true) => {
+                        let phys_dir = self
+                            .hermes_skill_physical_dir(category, skill_name)
+                            .join(relative_path);
+                        let parent_ino = {
+                            let parent_path = Path::new(&path)
+                                .parent()
+                                .map(|p| p.to_string_lossy().to_string())
+                                .unwrap_or_default();
+                            self.inodes.lookup_by_path(&parent_path).unwrap_or(ino)
+                        };
+                        let mut entries = vec![
+                            (ino, FileType::Directory, ".".to_string()),
+                            (parent_ino, FileType::Directory, "..".to_string()),
+                        ];
+                        let dir_file = if let Ok((dir, iter)) = self.read_backing_dir(&phys_dir) {
+                            let mut phys_entries: Vec<_> = iter.flatten().collect();
+                            phys_entries.sort_by_key(|e| e.file_name());
+                            for (entry, name) in phys_entries.into_iter().filter_map(named_entry) {
+                                let kind = dir_entry_file_type(&entry);
+                                let entry_path = format!("{}/{}", path, name);
+                                let entry_ino = self.inodes.readdir_ino(&entry_path);
+                                entries.push((entry_ino, kind, name));
+                            }
+                            Some(dir)
+                        } else {
+                            None
+                        };
+                        (entries, dir_file)
+                    }
+                    None => {
+                        // I4: shared nested read resolver so grace, staging,
+                        // and pending paths agree with access()/lookup().
+                        let phys_dir = match self.nested_access_read_path(
+                            category,
+                            skill_name,
+                            Some(relative_path.as_path()),
+                        ) {
+                            Some(p) => p,
+                            None => {
+                                return reply.error(libc::ENOENT);
+                            }
+                        };
+                        let show_meta = self
+                            .should_show_skill_meta_in_nested_listing(category, skill_name, _req);
+                        let parent_ino = {
+                            let parent_path = Path::new(&path)
+                                .parent()
+                                .map(|p| p.to_string_lossy().to_string())
+                                .unwrap_or_default();
+                            self.inodes.lookup_by_path(&parent_path).unwrap_or(ino)
+                        };
+                        let mut entries = vec![
+                            (ino, FileType::Directory, ".".to_string()),
+                            (parent_ino, FileType::Directory, "..".to_string()),
+                        ];
+                        let dir_file = match self.read_backing_dir(&phys_dir) {
+                            Ok((dir, dir_iter)) => {
+                                let mut phys_entries: Vec<_> = dir_iter.flatten().collect();
+                                phys_entries.sort_by_key(|e| e.file_name());
+                                for (entry, name) in
+                                    phys_entries.into_iter().filter_map(named_entry)
+                                {
+                                    if name == SKILL_META_DIR && !show_meta {
+                                        continue;
+                                    }
+                                    let kind = dir_entry_file_type(&entry);
+                                    let entry_path = format!("{}/{}", path, name);
+                                    let entry_ino = self.inodes.readdir_ino(&entry_path);
+                                    entries.push((entry_ino, kind, name));
+                                }
+                                Some(dir)
+                            }
+                            Err(e) => return reply.error(errno(&e)),
+                        };
+                        (entries, dir_file)
+                    }
+                }
+            }
+            _ => {
+                // SkillMd, NestedSkillMd, Invalid — not a directory
+                return reply.error(libc::ENOTDIR);
+            }
+        };
+
+        let fh = self.handles.allocate_dir(ino, entries, dir_file);
+        reply.opened(fh, 0);
+    }
+    pub(in crate::fs) fn readdir_impl(
+        &mut self,
+        _req: &Request,
+        ino: u64,
+        fh: u64,
+        offset: i64,
+        mut reply: ReplyDirectory,
+    ) {
+        debug!(ino, fh, offset, "readdir");
+
+        // Use snapshot from opendir if available
+        if let Some(entries) = self.handles.get_dir_entries(fh) {
+            for (i, (entry_ino, kind, name)) in entries.iter().enumerate().skip(offset as usize) {
+                if reply.add(*entry_ino, (i + 1) as i64, *kind, name.as_str()) {
+                    break;
+                }
+            }
+            reply.ok();
+            return;
+        }
+
+        // Fallback: dynamic listing (for compatibility when opendir was not called)
+        warn!(
+            ino,
+            fh, "readdir: no directory handle found, falling back to dynamic listing"
+        );
+        self.readdir_dynamic(_req, ino, offset, reply);
+    }
+    pub(in crate::fs) fn releasedir_impl(
+        &mut self,
+        _req: &Request,
+        ino: u64,
+        fh: u64,
+        _flags: i32,
+        reply: ReplyEmpty,
+    ) {
+        debug!(ino, fh, "releasedir");
+        self.handles.remove_dir(fh);
+        reply.ok();
+    }
+    pub(in crate::fs) fn fsyncdir_impl(
+        &mut self,
+        _req: &Request,
+        ino: u64,
+        fh: u64,
+        datasync: bool,
+        reply: ReplyEmpty,
+    ) {
+        // Prefer using the directory handle's physical fd
+        if let Some(result) = self.handles.sync_dir(fh, datasync) {
+            match result {
+                Ok(()) => reply.ok(),
+                Err(e) => reply.error(errno(&e)),
+            }
+            return;
+        }
+
+        // Fallback: no directory handle found, use ino-based path resolution
+        let path = match self.inodes.get_path(ino) {
+            Some(p) => p,
+            None => return reply.error(libc::ENOENT),
+        };
+
+        let path_type = self.parse_fuse_path(Path::new(&path));
+
+        match path_type {
+            PathType::Root | PathType::SkillsDir | PathType::InboxDir => {
+                reply.ok();
+            }
+            PathType::SkillDir { ref skill_name } if is_skill_discover_path(skill_name) => {
+                reply.ok();
+            }
+            PathType::SkillDir { .. }
+            | PathType::InboxSkillDir { .. }
+            | PathType::Passthrough { .. }
+            | PathType::InboxPassthrough { .. }
+            | PathType::HermesMeta { .. }
+            | PathType::HermesMetaChild { .. }
+            | PathType::CategoryPassthrough { .. }
+            | PathType::CategoryDir { .. }
+            | PathType::NestedSkillDir { .. }
+            | PathType::NestedPassthrough { .. } => {
+                let dir_path = match self.resolve_physical_path(&path) {
+                    Some(p) => p,
+                    None => return reply.error(libc::ENOENT),
+                };
+                match std::fs::metadata(&dir_path) {
+                    Ok(m) if m.is_dir() => match std::fs::File::open(&dir_path) {
+                        Ok(dir_file) => {
+                            let result = if datasync {
+                                dir_file.sync_data()
+                            } else {
+                                dir_file.sync_all()
+                            };
+                            match result {
+                                Ok(()) => reply.ok(),
+                                Err(e) => reply.error(errno(&e)),
+                            }
+                        }
+                        Err(e) => reply.error(errno(&e)),
+                    },
+                    Ok(_) => reply.error(libc::ENOTDIR),
+                    Err(e) => reply.error(errno(&e)),
+                }
+            }
+            PathType::SkillMd { .. } | PathType::NestedSkillMd { .. } => {
+                reply.error(libc::ENOTDIR);
+            }
+            PathType::Invalid => {
+                reply.error(libc::ENOENT);
+            }
+        }
+    }
+
+    /// I4: the listed kind for one child of a grace-listed directory, or
+    /// `None` when the read surface cannot serve the child at all.
+    /// Whitelisted names answer from the live entry; non-whitelisted
+    /// names answer from the ordinary (snapshot) read view, mirroring
+    /// lookup/getattr so the listing never shows more — or less — than
+    /// the read surface serves.
+    fn grace_child_kind(
+        &self,
+        skill_name: &str,
+        gate: &GraceListingGate<'_>,
+        child_relative: &Path,
+        live_kind: FileType,
+    ) -> Option<FileType> {
+        if !gate.gates_children
+            || self.is_post_publish_grace_allowed_in(
+                skill_name,
+                Some(gate.live_dir),
+                Some(child_relative),
+            )
+        {
+            return Some(live_kind);
+        }
+        let snapshot_dir = gate.snapshot_dir.as_deref()?;
+        let meta = self
+            .backing_metadata(&snapshot_dir.join(child_relative))
+            .ok()?;
+        Some(filetype_from_mode(meta.mode()))
+    }
+}
+
+/// The ordinary read view still governs a grace-listed directory's
+/// children outside the whitelist.
+struct GraceListingGate<'a> {
+    live_dir: &'a Path,
+    /// Whether children need per-name gating at all.
+    gates_children: bool,
+    /// Ordinary (snapshot) read view consulted for non-whitelisted
+    /// children and merged for snapshot-only names; `None` for hidden
+    /// and source-resolved skills.
+    snapshot_dir: Option<PathBuf>,
+}
+
+impl<'a> GraceListingGate<'a> {
+    fn new(live_dir: &'a Path, grace_view: Option<ReadResolution>) -> Self {
+        let gates_children = matches!(
+            grace_view,
+            Some(ReadResolution::Snapshot { .. } | ReadResolution::Hidden)
+        );
+        let snapshot_dir = match grace_view {
+            Some(ReadResolution::Snapshot { dir, .. }) => Some(dir),
+            _ => None,
+        };
+        Self {
+            live_dir,
+            gates_children,
+            snapshot_dir,
+        }
+    }
+}

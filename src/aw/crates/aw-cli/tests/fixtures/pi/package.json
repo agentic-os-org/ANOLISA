@@ -1,0 +1,12 @@
+{
+  "name": "aw-pi-sdk-acceptance",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@earendil-works/pi-agent-core": "1.3.0",
+    "@earendil-works/pi-coding-agent": "1.3.0"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  }
+}

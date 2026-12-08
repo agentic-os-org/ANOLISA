@@ -1,0 +1,215 @@
+name: CI / AW
+
+on:
+  push:
+    branches: [main, 'release/**']
+    paths:
+      - 'src/aw/**'
+      - 'providers/**'
+      - 'src/tokenless/**'
+      - 'distribution/packaging/aw/**'
+      - 'distribution/Makefile'
+      - '.github/workflows/aw-ci.yml'
+      - '.github/workflows/aw-integration.yml'
+      - '.github/workflows/aw-release.yml'
+  pull_request:
+    paths:
+      - '.github/workflows/aw-ci.yml'
+      - 'src/aw/**'
+      - 'providers/**'
+      - 'src/tokenless/**'
+      - 'distribution/packaging/aw/**'
+      - 'distribution/Makefile'
+      - '.github/workflows/aw-integration.yml'
+      - '.github/workflows/aw-release.yml'
+  merge_group:
+  workflow_call:
+  workflow_dispatch:
+    inputs:
+      integration:
+        description: Also run the nightly suites on this exact workflow commit
+        type: boolean
+        default: false
+      credential_free:
+        description: Validate an unmerged fork without hosted-model credentials
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  # Manual acceptance stays tied to its candidate while newer PRs and pushes supersede stale checks.
+  group: aw-contracts-${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONDONTWRITEBYTECODE: '1'
+  RUSTUP_DIST_SERVER: https://static.rust-lang.org
+  RUSTUP_UPDATE_ROOT: https://static.rust-lang.org/rustup
+
+jobs:
+  integration:
+    if: github.event_name == 'workflow_dispatch' && inputs.integration
+    uses: ./.github/workflows/aw-integration.yml
+    with:
+      candidate_sha: ${{ github.sha }}
+      credential_free: ${{ inputs.credential_free }}
+    secrets:
+      QODER_PERSONAL_ACCESS_TOKEN: ${{ !inputs.credential_free && secrets.QODER_PERSONAL_ACCESS_TOKEN || '' }}
+
+  scope:
+    name: AW / scope
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      selected: ${{ steps.scope.outputs.selected }}
+      tokenless: ${{ steps.scope.outputs.tokenless }}
+      candidate_sha: ${{ steps.scope.outputs.candidate_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          sparse-checkout: |
+            /src/aw/scripts/check.py
+            /src/aw/tests/test_ci_checks.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Check the gate and select AW changes
+        id: scope
+        run: python3 src/aw/scripts/check.py scope
+
+  checks:
+    name: AW / contract checks
+    needs: scope
+    if: needs.scope.outputs.selected == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    outputs:
+      tested_sha: ${{ steps.checks.outputs.tested_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.3'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.15.0'
+      - name: Type-check the packed DeepSeek ACP entrypoint
+        run: |
+          cd "$(mktemp -d)"
+          sdk="$GITHUB_WORKSPACE/src/aw/sdk"
+          npm pack "$sdk/typescript" "$sdk/typescript-adapters/deepseek-harness"
+          npm install --ignore-scripts --no-audit --no-fund ./*.tgz typescript@5.9.3 @agentclientprotocol/sdk@1.4.0
+          cp "$sdk/typescript-adapters/deepseek-harness/tests/acp.types.mts" .
+          ./node_modules/.bin/tsc --strict --noEmit --module nodenext --target esnext acp.types.mts
+          ./node_modules/.bin/tsc --strict --exactOptionalPropertyTypes --noEmit --module nodenext --target esnext acp.types.mts
+      - name: Prepare offline SDK packaging tools
+        run: python3 -m pip install setuptools==68.1.2 wheel==0.42.0
+      - name: Select trusted Python for native fixtures
+        run: |
+          # The hosted setup-python cache is writable by other users. Keep it
+          # for gate control, and let native trust fixtures use the OS runtime.
+          aw_native_tools_dir=$(mktemp -d /tmp/aw-native-tools.XXXXXX)
+          ln -s /usr/bin/python3 "$aw_native_tools_dir/python3"
+          "$aw_native_tools_dir/python3" -I -S -c 'import sys; assert sys.version_info >= (3, 11)'
+          echo "$aw_native_tools_dir" >> "$GITHUB_PATH"
+      - name: Prepare the pinned Rust toolchain
+        working-directory: src/aw
+        run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: aw-checks
+          # All three lockfiles contribute registry dependencies to the shared build.
+          workspaces: |
+            src/aw -> target/cargo-contracts
+            providers/agent-sec-core
+            providers/tokenless
+          # Main warms the dependency cache; PRs avoid uploading disposable caches.
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: Run AW checks
+        id: checks
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/src/aw/target/cargo-contracts
+          CHECK_MODE: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && 'daily' || 'check' }}
+        run: '"${pythonLocation}/bin/python3" src/aw/scripts/check.py "$CHECK_MODE"'
+
+  tokenless:
+    name: AW / Tokenless compatibility
+    needs: scope
+    if: needs.scope.outputs.tokenless == 'true'
+    runs-on: >-
+      ${{ github.repository == 'agentic-os-org/ANOLISA' &&
+      'anolisa-k8s-general-ci-x64' || 'ubuntu-24.04' }}
+    timeout-minutes: 60
+    outputs:
+      tested_sha: ${{ steps.tokenless.outputs.tested_sha }}
+    steps:
+      - name: Select isolated Tokenless evidence
+        run: echo "AW_TOKENLESS_EVIDENCE=$RUNNER_TEMP/aw-tokenless-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.3'
+      - name: Prepare the pinned Rust toolchain
+        working-directory: src/aw
+        run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@v2
+        id: tokenless-cache
+        with:
+          key: aw-tokenless
+          workspaces: |
+            src/aw
+            providers/tokenless
+            src/tokenless
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: Reduce Tokenless link time for cold PR and merge queue builds
+        if: (github.event_name == 'pull_request' || github.event_name == 'merge_group') && steps.tokenless-cache.outputs.cache-hit != 'true'
+        run: |
+          echo 'CARGO_PROFILE_RELEASE_LTO=false' >> "$GITHUB_ENV"
+          echo 'CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16' >> "$GITHUB_ENV"
+      - name: Validate real Tokenless and RTK consumer contracts
+        id: tokenless
+        run: python3 -B src/aw/scripts/check_tokenless.py --output "$AW_TOKENLESS_EVIDENCE"
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.tokenless.outcome != '' && steps.tokenless.outcome != 'skipped'
+        with:
+          name: aw-tokenless-compatibility-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            ${{ env.AW_TOKENLESS_EVIDENCE }}/*.json
+            ${{ env.AW_TOKENLESS_EVIDENCE }}/*.jsonl
+            ${{ env.AW_TOKENLESS_EVIDENCE }}/*.log
+          retention-days: 7
+          if-no-files-found: error
+
+  required:
+    name: AW / required
+    needs: [scope, checks, tokenless]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: /src/aw/scripts/check.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Require the expected result
+        env:
+          SCOPE_RESULT: ${{ needs.scope.result }}
+          CHECKS_RESULT: ${{ needs.checks.result }}
+          SELECTED: ${{ needs.scope.outputs.selected }}
+          CANDIDATE_SHA: ${{ needs.scope.outputs.candidate_sha }}
+          TESTED_SHA: ${{ needs.checks.outputs.tested_sha }}
+          TOKENLESS_SELECTED: ${{ needs.scope.outputs.tokenless }}
+          TOKENLESS_RESULT: ${{ needs.tokenless.result }}
+          TOKENLESS_TESTED_SHA: ${{ needs.tokenless.outputs.tested_sha }}
+        run: python3 src/aw/scripts/check.py required

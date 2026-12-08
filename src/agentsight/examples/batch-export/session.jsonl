@@ -1,0 +1,4 @@
+{"type":"user","sessionId":"00000000-0000-4000-8000-000000000001","message":{"role":"user","content":"What color is the sample tile?"}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"sample-call-1","name":"lookup_tile","input":{"tile":"sample"}}]}}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"sample-call-1","content":"blue"}]}}
+{"type":"assistant","message":{"role":"assistant","content":"The sample tile is blue."}}

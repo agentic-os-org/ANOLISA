@@ -1,0 +1,188 @@
+# Copyright 2026 Alibaba Cloud
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Small utility functions and the ExtractionError exception."""
+
+import json
+import logging
+import re
+import time
+from datetime import UTC, datetime, timedelta
+from math import floor
+from typing import Any
+
+logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# Exception
+# ---------------------------------------------------------------------------
+
+
+class ExtractionError(Exception):
+    """Raised when the extraction process encounters a fatal error."""
+
+
+# ---------------------------------------------------------------------------
+# Pure helpers
+# ---------------------------------------------------------------------------
+
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+
+
+def ns_to_iso(ns: int) -> str:
+    """Convert nanosecond timestamp to ISO-8601 UTC string."""
+    seconds, remainder = divmod(ns, 1_000_000_000)
+    # Integer arithmetic only: ``datetime.fromtimestamp(ns / 1e9)`` rounds the
+    # value through a float whose resolution degrades with magnitude (~0.5 us in
+    # 2026 but ~10 us at epoch second 1e11) and turns the largest timestamp
+    # ``parse_time_value`` accepts into the next year. Building the instant from
+    # exact seconds plus a rounded microsecond keeps the existing half-up
+    # rounding, and ``timedelta`` carries a rounded-up microsecond forward.
+    micros = (remainder + 500) // 1_000
+    return (_EPOCH + timedelta(seconds=seconds, microseconds=micros)).isoformat()
+
+
+def parse_time_value(value: str) -> int:
+    """Parse a timestamp string into nanoseconds since the Unix epoch."""
+    normalized = value.strip()
+    if not normalized:
+        raise ExtractionError("timestamp value cannot be empty")
+
+    if normalized.lower() == "now":
+        return time.time_ns()
+
+    if normalized.isdigit():
+        raw = int(normalized)
+        digits = len(normalized)
+        if digits <= 10:
+            return raw * 1_000_000_000
+        if digits <= 13:
+            return raw * 1_000_000
+        if digits <= 16:
+            return raw * 1_000
+        return raw
+
+    try:
+        dt = datetime.fromisoformat(normalized.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ExtractionError(f"Invalid timestamp value: {value}") from exc
+
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    # Integer arithmetic only: converting through a float second value
+    # (dt.timestamp() * 1e9) injects binary floating-point error into the
+    # nanosecond result and rounds the maximum supported datetime into the
+    # next year. timedelta components are exact for every supported date.
+    delta = dt - datetime(1970, 1, 1, tzinfo=UTC)
+    return ((delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds) * 1_000
+
+
+def parse_json_column(raw: str | None) -> list[Any]:
+    """Safely parse a JSON column; return [] on failure."""
+    if not raw:
+        return []
+    try:
+        val = json.loads(raw)
+        return val if isinstance(val, list) else []
+    except (json.JSONDecodeError, TypeError):
+        return []
+
+
+def extract_user_text(messages: list[dict[str, Any]]) -> str | None:
+    """Extract the initial user message text from the first user-role message."""
+    for msg in messages:
+        if msg.get("role") == "user":
+            parts = msg.get("parts", [])
+            if not isinstance(parts, list):
+                continue
+            for part in parts:
+                if not isinstance(part, dict):
+                    continue
+                content = part.get("content")
+                if part.get("type") == "text" and isinstance(content, str) and content:
+                    return content
+    return None
+
+
+def extract_issue_id(text: str | None) -> str | None:
+    """Extract SWE-bench issue id from prompt text if present."""
+    if not text:
+        return None
+    match = re.search(r"Issue ID:\s*([^\n\r]+)", text)
+    if match:
+        return match.group(1).strip()
+    return None
+
+
+def sanitize_path_component(value: str | None) -> str:
+    """Make a string safe for use as a directory name."""
+    if not value:
+        return "__unknown__"
+    sanitized = re.sub(r"[^A-Za-z0-9._-]", "_", value)
+    # ``.`` and ``..`` are valid directory names, so the substitution keeps
+    # them, and joining one under the trace root lands on the trace root or
+    # its parent: two instances then share a directory, or an instance id
+    # escapes the export tree. Treat every all-dot name as missing.
+    if not sanitized.strip("."):
+        return "__unknown__"
+    return sanitized
+
+
+def _safe_int(value: object) -> int | None:
+    """Convert a measurement to int; None when the value is unreadable."""
+    """
+    A missing key (None input) keeps the historical default of 0, but a
+    present, non-numeric string returns None so the analysis layer can
+    exclude it from statistics instead of conflating it with a measured
+    zero ({"n/a", "30"} must not average to 15) or crashing on int()."""
+    if value is None:
+        return 0
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value)
+    if isinstance(value, str) and value.strip():
+        # Trace JSON 来自手工编辑或第三方目录：非数字字符串是无效测量，
+        # 不是测得的 0——返回 None 让调用方排除出统计并保留原始值诊断。
+        try:
+            return int(value)
+        except ValueError:
+            return None
+    return 0
+
+
+def _mean(values: list[int]) -> float:
+    """Return the arithmetic mean for a non-empty list, else 0.0."""
+    if not values:
+        return 0.0
+    return sum(values) / len(values)
+
+
+def _trimmed_mean(values: list[int], trim_ratio: float) -> float:
+    """Return the trimmed mean for a list, falling back to the mean when needed."""
+    if not values:
+        return 0.0
+
+    ordered = sorted(values)
+    trim_count = floor(len(ordered) * trim_ratio)
+    if trim_count == 0 or (trim_count * 2) >= len(ordered):
+        return _mean(ordered)
+    return _mean(ordered[trim_count:-trim_count])
+
+
+def _format_metric(value: float) -> str:
+    """Format a metric value for CSV output."""
+    return f"{value:.2f}"

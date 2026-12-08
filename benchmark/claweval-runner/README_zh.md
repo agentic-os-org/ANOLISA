@@ -1,0 +1,302 @@
+# ce-runner
+
+[English](README.md)
+
+通过 openclaw agent 编排 [claw-eval](https://github.com/claw-eval/claw-eval) 评测任务。负责 agent 执行、session 到 trace 的转换,以及 LLM 裁判打分。
+
+## 快速开始
+
+```bash
+# 1. 克隆 anolisa 单仓并进入本 runner
+git clone <anolisa-repo-url>
+cd anolisa/benchmark/claweval-runner
+
+# 2. 一键环境搭建(下文说明它做了什么)。
+#    该步骤会把锁定版本的 claw-eval 源码克隆到 ./claw-eval。
+MODEL_API_KEY=sk-xxx python scripts/setup_env.py
+
+# 3. 通过 `uv run` 运行（使用 setup 创建的 .venv，无需激活）。
+#    传 --config 让运行时读取 claw-eval/config.yaml（不会自动加载）。
+uv run ce-runner run claw-eval/tasks/T001zh_email_triage --config claw-eval/config.yaml
+uv run ce-runner batch --prefix T --range 1-5 --parallel 4 --config claw-eval/config.yaml
+```
+
+> **所有命令都用 `uv run <cmd>` 调用。** 它会自动解析项目的 `.venv`、确保正确的解释器/依赖,并避免陈旧的 shell PATH 问题。`source .venv/bin/activate` 虽受支持但不推荐。
+
+## 前置依赖
+
+以下必须在运行 `setup_env.py` **之前**安装好:
+
+- Docker >= 24.0(daemon 运行中)
+- Node.js >= 18(用于 `openclaw` CLI)
+- openclaw **= 2026.4.22**(`openclaw --version`)—— **只有 4.22 经过完整测试,其他版本可能存在兼容性问题。强烈建议使用 4.22。**
+- Python >= 3.11
+
+应导出 `MODEL_API_KEY`(可选 `MODEL_BASE_URL`、`MODEL_ID`);否则模型配置步骤会被跳过。
+
+## 环境搭建
+
+`scripts/setup_env.py` 是幂等且端到端的。它执行以下步骤:
+
+| 步骤 | 动作 |
+|------|--------|
+| 1 | 检查前置依赖:Python >= 3.11、git、curl、Docker、Node.js >= 18、npm、openclaw = 2026.4.22 |
+| 2 | 将锁定版本的 `claw-eval` 源码克隆到 `claw-eval/`(仓库地址与 revision 在 `scripts/setup_env.py` 中锁定) |
+| 3 | 确保 `uv` 包管理器(通过 curl 安装独立二进制) |
+| 4 | 通过 `uv venv` 创建 `./.venv`;注入 `VIRTUAL_ENV` + `PATH` |
+| 5 | 通过 `uv pip` 安装 ce-runner `[dev]` + claw-eval `[mock,sandbox]` + sandbox-server 依赖 |
+| 6 | 运行 `scripts/configure_openclaw.py` 设置 openclaw 配置(含前后 gateway 健康检查) |
+| 7 | 确保 openclaw gateway 服务:缺失/禁用则 `install`,停止则 `start` |
+| 8 | 运行 `scripts/configure_model.py --api-key $MODEL_API_KEY`(未设置环境变量则跳过) |
+| 9 | 通过 npm 安装 `mcporter`(MCP 工具分发所需) |
+| 10 | 修补 `claw-eval/Dockerfile.agent` —— 备份为 `.bak` 并移除 TUNA 镜像行 |
+| 11 | `docker build -t claw-eval-agent:latest -f claw-eval/Dockerfile.agent claw-eval/` |
+| 12 | 从 Hugging Face 下载并解压任务 fixtures(视频等;`--skip-fixtures` 可跳过) |
+| 13 | 校验:`ce-runner --help`、`claw-eval --help`、`openclaw gateway status`、Docker、环境清洁度 |
+
+搭建完成后,给每条命令都加上 `uv run` 前缀(如 `uv run ce-runner --help`、`uv run pytest`、`uv run python scripts/list_tasks.py`)。`ce-runner` 与 `claw-eval` 作为 console script 暴露在 venv 内,由 `uv run` 自动解析。
+
+### 不启动网关，单独运行单元测试
+
+在 `benchmark/claweval-runner` 目录中，下面的任务清单测试只读取临时任务文件，不需要 Docker、模型或 OpenClaw 网关：
+
+```bash
+uv run pytest --noconftest -q tests/test_task_metadata_comments.py
+```
+
+如果只指定测试文件而不加 `--noconftest`，pytest 仍会加载 runner 的会话级 fixture。测试结束时，它会清理 ClawEval 服务和配置，并尝试重启网关。此选项仅适用于不依赖这些 fixture 的测试；集成测试请在专用评测环境中保留 fixture，不要指向共享网关。
+
+## 模型配置
+
+```bash
+# 任何时候都可用新 key 重新运行
+uv run python scripts/configure_model.py --api-key sk-xxx \
+  --base-url https://api.provider.com/v1 --model-id your-model
+
+# 或通过环境变量
+export MODEL_API_KEY=sk-xxx MODEL_BASE_URL=https://api.example.com/v1 MODEL_ID=gpt-4o
+```
+
+## 用法
+
+以下所有命令均假设使用 `uv run`（项目 venv 自动解析）。
+
+Runner 当前使用 MCP SDK 1.x 的 FastMCP 接口。迁移服务端接口前，依赖范围
+排除 SDK 2.x，因此全新安装及 lock 更新会保持在支持的 1.x 版本线。
+
+> **除非已 export model/judge 环境变量，否则必须传 `--config`。** `run`/`batch` **不会**自动加载 `claw-eval/config.yaml`；请传 `--config claw-eval/config.yaml`（由 `scripts/configure_model.py` 写入），或 export `MODEL_API_KEY`/`MODEL_BASE_URL`/`MODEL_ID` 与 `JUDGE_API_KEY`/`JUDGE_BASE_URL`/`JUDGE_MODEL_ID`。
+
+```bash
+# 单个任务
+uv run ce-runner run claw-eval/tasks/T001zh_email_triage --config claw-eval/config.yaml
+
+# 批量
+uv run ce-runner batch --prefix T --range 1-10 --parallel 5 --config claw-eval/config.yaml
+uv run ce-runner batch --prefix T --range 1-5 --trials 3 --parallel 5 --config claw-eval/config.yaml
+uv run ce-runner batch --tag general --parallel 4 --config claw-eval/config.yaml
+uv run ce-runner batch --tasks-file tasks.txt --parallel 4 --config claw-eval/config.yaml
+uv run ce-runner batch --tasks-string T001zh_email_triage,T002zh_calendar --parallel 4 --config claw-eval/config.yaml
+uv run ce-runner batch --prefix M --range 1-10:2 --parallel 3 --config claw-eval/config.yaml   # 每隔一个 M 任务
+```
+
+### 任务类型
+
+ce-runner 支持三种任务前缀,对应不同执行模式:
+
+| 前缀 | 模式 | 描述 |
+|--------|------|-------------|
+| T | 通用 | Mock 服务 + sandbox 容器;标准工具调用评测 |
+| M | 多模态 | 首轮 HTTP API(图片/视频附件)+ sandbox 容器 |
+| C | 用户 Agent | 多轮 agent ↔ UserAgent 对话循环 |
+
+后续轮次沿用上一轮实际返回的 OpenClaw 会话。图片提示通过 HTTP 打开由网关分配
+ID 的会话时也遵循这一规则。后续轮次的会话记录缺失时，运行器会报告失败。
+
+### 关键选项
+
+| 选项 | 默认值 | 描述 |
+|---|---|---|
+| `--config` | — | 配置 YAML 路径（如 `claw-eval/config.yaml`），含 `model`/`judge` 段。除非已 export model/judge 环境变量，否则必传。 |
+| `--parallel N` | 4 | 并行 agent worker 数 |
+| `--trials N` | 1 | 每任务试验次数(用于 pass@k) |
+| `--timeout N` | 600 | agent 超时(秒) |
+| `--sandbox-image` | `claw-eval-agent:latest` | sandbox 的 Docker 镜像 |
+| `--tasks-file` | — | 任务 ID 文件(每行一个) |
+| `--tasks-string` | — | 逗号分隔的精确任务名(与 --tasks-file 互斥) |
+| `--filter` | — | 对任务目录名做不区分大小写的子串匹配；忽略父目录路径 |
+| `--grade-parallel` | min(parallel,2) | LLM 裁判打分的并行 worker 数 |
+| `--chunk-size` | 4 | 每 chunk 的任务数(控制峰值内存;会自动提升到 --parallel) |
+| `--trace-prefix` | `openclaw` | trace 目录名前缀 |
+| `--skip-preflight` | false | 跳过 openclaw 插件 + docker 预检 |
+
+## 输出
+
+批量输入只能选择同一任务 YAML 一次，各 YAML 必须声明唯一、非空的字符串 `task_id`。
+重复选择（包括目录别名）、冲突的 ID，以及不可读取或无效的任务 YAML，都会在
+gateway 或 worker 配置前报错。重复执行同一任务请使用 `--trials`。
+
+```
+claw-eval/traces/openclaw_<YY-MM-DD-HH-MM>-<unique-suffix>/
+├── <task_id>_xxxx.jsonl   # 转换后的 trace
+├── batch_results.json     # 每次试验结果
+└── batch_summary.json     # 聚合汇总
+```
+
+对于已转换的试次，`batch_results.json` 会保留 trace 中记录的输入、输出 token 数，
+包括实测的零值。重新评分失败时仍保留这些计数。较早的 trace 可能缺少这些字段。
+
+使用 `python -m ce_runner.grader_runner --trace TRACE --task-yaml TASK` 重新评分时，
+任务 YAML 的 `task_id` 必须与 trace 头部一致。两者不一致时会报告两个 ID 并保留原 trace。
+重新评分失败且 trace 文件未被替换时，运行器会将本次评分记录为失败，原分数仍保存在文件中。
+
+评分时先在目标文件旁完整写入 UTF-8 trace，再替换原文件。序列化、写入或
+替换失败时保留原 trace 并返回错误，便于重试评分，同时保留既有权限和符号
+链接目标。这保证本地文件系统上读者看到完整的旧文件或新文件，不保证断电
+持久性，也不协调多个评分进程同时写入。
+
+## 架构:MCP 工具注入与防作弊隔离
+
+ce-runner 使用 openclaw 原生的 MCP 运行时(stdio)向 agent 暴露任务专属工具。核心挑战在于确保 agent **只能**访问自己任务的工具,无法读取宿主机文件(如 `grader.py`)作弊。
+
+### 核心机制
+
+每个任务 agent 都配置了三条协同工作的工具策略:
+
+```json
+{
+  "id": "claweval-t001zh_email_triage",
+  "tools": {
+    "allow": [
+      "exec",
+      "claw-eval-mock-T001zh_email_triage__gmail_list_messages",
+      "claw-eval-mock-T001zh_email_triage__gmail_send_message",
+      "claw-eval-sandbox-T001zh_email_triage__Bash",
+      "claw-eval-sandbox-T001zh_email_triage__Read",
+      "..."
+    ],
+    "deny": [
+      "exec", "read", "write", "edit", "process", "browser",
+      "canvas", "nodes", "cron", "sessions_list", "sessions_history",
+      "sessions_send", "sessions_spawn", "sessions_yield", "subagents",
+      "web_fetch", "session_status", "memory_get", "memory_search",
+      "anolisa_memory_search", "anolisa_memory_get", "memory_observe",
+      "memory_get_context",
+      "other-mcp-server__*"
+    ],
+    "exec": { "security": "full", "ask": "off" }
+  }
+}
+```
+
+| 策略 | 作用 |
+|--------|------|
+| `tools.allow` | 显式白名单:`exec`(启用工具执行)+ `serverKey__toolName` 格式(双下划线)的任务 MCP 工具。只有列出的工具对模型可用。 |
+| `tools.deny` | 屏蔽所有内置 gateway 工具(宿主 exec/read/write/browser 等)、agent-memory 插件的持久记忆工具以及其他 MCP 服务器的工具。防止访问宿主文件系统,并阻止**模型**调用任何宿主记忆工具。它管不到插件自己的宿主侧 hook —— 见[宿主记忆隔离](#宿主记忆隔离)。 |
+| `tools.exec` | 设置 MCP 工具执行的安全策略(工具调用成功所必需)。 |
+
+### 每个任务两个 MCP 服务器
+
+| 服务器 | 用途 | 工具示例 |
+|--------|---------|---------------|
+| `claw-eval-mock-<task_id>` | 运行在宿主机上的 Mock 服务(邮件、日历等) | `gmail_list_messages`、`calendar_create_event` |
+| `claw-eval-sandbox-<task_id>` | 路由到 Docker 容器的 sandbox 桥接 | `Bash`、`Read`、`Write`、`Edit`、`Glob`、`Grep` |
+
+两者都通过 `openclaw mcp set` 注册(持久化,stdio 传输)。sandbox 桥接把所有文件/shell 操作路由到隔离的 Docker 容器 —— 即使 agent 调用 `Bash`,也是在容器内执行,而非宿主机。
+
+### 批量模式的跨任务隔离
+
+在批量模式下,每个任务的 deny 列表还会包含其他任务的 MCP 服务器名(`claw-eval-mock-<other_task>__*`),防止一个 agent 调用另一个任务的 mock 服务。
+
+### 宿主记忆隔离
+
+在已安装并启用 agent-memory OpenClaw 插件的宿主机上,插件把工具直接注册到 gateway 上,而不经过 MCP 服务器,因此上面的 `claw-eval-*__*` 通配永远匹配不到它们 —— 宿主 `memory-core` 插件的 `memory_get` / `memory_search` 也正是因此按裸名屏蔽。它的记忆库跨任务、跨运行、跨 gateway 重启持久存在:一个 agent 可以读到之前任务写下的内容,也可以给后续任务留下答案。所以每个任务都会屏蔽该插件的全部 4 个工具:
+
+| 被屏蔽的工具 | 来源 |
+|--------|-------------|
+| `anolisa_memory_search`、`anolisa_memory_get` | agent-memory ≥ 0.2.8(命名空间化后的名称) |
+| `memory_observe`、`memory_get_context` | agent-memory(所有版本) |
+| `memory_get`、`memory_search` | agent-memory ≤ 0.2.7 以及 OpenClaw 自带的 `memory-core` |
+
+最后一行也是两种拼写都要保留的原因:`memory_get` / `memory_search` 在 0.2.8 之前就是插件自己的读/检索工具名,同时也是宿主 `memory-core` 的内置工具名,屏蔽它们即可同时覆盖旧版插件和宿主后端。
+
+#### 屏蔽列表覆盖不到的部分
+
+`tools.deny` 约束的是**模型**被允许调用的工具。插件还注册了两个宿主侧 hook,它们不经过这道门禁 —— 而是直接通过 stdio 与 agent-memory 的 MCP 子进程通信:
+
+| Hook | 在评测任务中做的事 |
+|------|--------------------|
+| `before_prompt_build`(自动召回) | 用任务 prompt 检索记忆库,并把命中结果作为 `prependContext` 返回,于是 agent 不调用任何工具就读到了之前任务写入的内容 |
+| `agent_end`(自动捕获) | 当最后一条 assistant 消息命中触发词时,通过 `memory_observe` 写入记忆库,于是 agent 不调用任何工具就给下一个任务留下了状态 |
+
+这两个 hook 都没有配置开关:`openclaw.plugin.json` 的 `configSchema` 只暴露 `binaryPath`、`userId`、`profile`、`maxReadBytes`、`maxWriteBytes`、`sessionId` 和 `sessionDir`,因此本 runner 无法按任务关闭它们。**所以屏蔽列表保证的是模型无法调用宿主的记忆工具,它本身并不保证记忆隔离。** 分数不得依赖宿主记忆的评测,必须跑在没有加载 agent-memory 插件的宿主机上。这是宿主属性而非任务属性 —— 可以在 gateway 日志里确认:插件加载时会写一次 `agent-memory: plugin registered (...)`,每轮注入时会写 `agent-memory: auto-recall injected N memory result(s) for prompt`。runner 的预检会执行 `openclaw plugins doctor`,但它报告的是插件**加载失败**,并不是本插件的存在性检查。
+
+### 实现
+
+核心逻辑:`src/ce_runner/tool_injector.py`
+- `_build_allowlist()` —— 根据 task.yaml 工具 + sandbox 工具构造 `alsoAllow`
+- `_build_deny_list()` —— 根据其他 MCP 服务器构造 *额外* 的 `deny` 条目
+- `_DENY_BUILTIN_TOOLS` —— 需屏蔽的 gateway 内置工具静态列表
+- `_DENY_MEMORY_PLUGIN_TOOLS` —— 需屏蔽的 agent-memory 插件工具静态列表
+- `_DENY_HOST_TOOLS` —— 内置工具 + 记忆插件工具,即 `build_agent_tools()` 的 deny 基线
+
+## 脚本
+
+| 脚本 | 描述 |
+|---|---|
+| `scripts/setup_env.py` | 一键环境搭建(见上表) |
+| `scripts/configure_model.py` | 配置模型 API key / base-url / model-id |
+| `scripts/configure_openclaw.py` | 为 ce-runner 配置 openclaw 设置 |
+| `scripts/run_integration_test.py` | 端到端集成测试,含时间戳与分数校验 |
+| `scripts/run_task_compare.py` | 以原生 + ce-runner 两种模式运行任务做对比 |
+| `scripts/list_tasks.py` | 按前缀(T/M/C)和难度列出任务 |
+| `scripts/debug_task.py` | 单任务交互式调试,输出详细信息 |
+| `scripts/analyze.py` | 分析批量 trace 产物 |
+| `scripts/summarize_results.py` | 汇总批次结果。使用 `--config` 时，`defaults.trace_dir`（默认 `traces`）的相对路径以 YAML 文件所在目录为准。也可用 `--input` 直接指定结果文件。 |
+| `scripts/compare_session_trace_tokens.py` | 对比 session/trace 的 Token 总数，流式读取大型 JSONL 日志而不缓冲整个文件 |
+| `scripts/generate_trial_reports.py` | 生成每次试验的详细报告 |
+| `scripts/prompt_task.py` | 向任务 Agent 发送提示词并打印回复 |
+| `scripts/check_api_key.py` | 测试 API key 连通性 |
+| `scripts/check_openclaw_env.py` | 检查 openclaw 环境(`--fix` 可清理) |
+
+例如，在 `benchmark/claweval-runner` 下运行以下命令，会向配置的模型实际发送一次请求。
+请使用评测专用网关：脚本要求 OpenClaw 网关已启动，会启动 Docker 沙箱、配置任务工具和
+模拟服务，并在发送提示词前重启网关。
+
+```bash
+uv run python scripts/prompt_task.py T001zh_email_triage --prompt "查看邮件列表"
+```
+
+如果只想查看任务定义，不希望启动服务或调用模型，请直接阅读
+`claw-eval/tasks/T001zh_email_triage/task.yaml`。
+
+离线 Token 对比会将包含无效计数的 trial 标为 `insufficient_evidence`，其余
+trial 仍会写入汇总和 CSV。提供的计数须为非负整数，支持整数字符串和显式零值。
+省略的 session 总数与缓存计数默认为零；trace-end 记录及其聚合计数仍为可选项。
+
+固定端口的逐 trial 沙箱会在启动就绪检查失败或中断时尝试停止并强制移除容器，
+无需等待调用方取得句柄。关闭时，即使停止操作失败，也会尝试移除。
+清理警告会指出未释放的资源，原始启动错误仍保持可见。
+
+## 故障排查
+
+`list_tasks.py` 支持自定义 `--tasks-dir` 与 `--format json|names`；默认分组显示保持不变。
+JSON 包含任务元数据与 `directory_name`。names 模式输出可供 `--tasks-file` 使用的精确
+目录名，即使 YAML 中的 `task_id` 与目录名不同也能正确选择。空筛选结果输出 `[]` JSON
+或空的名称流。两种机器格式均输出 UTF-8，即使控制台的默认编码无法表示任务名称。
+
+```bash
+python scripts/list_tasks.py --tasks-dir ./custom-tasks --prefix T --format json
+python scripts/list_tasks.py --tasks-dir ./custom-tasks --difficulty hard --format names > selected-tasks.txt
+uv run ce-runner batch --tasks-dir ./custom-tasks --tasks-file selected-tasks.txt --config claw-eval/config.yaml
+```
+
+| 问题 | 修复 |
+|---|---|
+| setup 后 `uv` 命令找不到 | `python -m pip install --upgrade uv`(重跑 setup) |
+| `command not found: ce-runner` | 使用 `uv run ce-runner ...` 而非裸 `ce-runner` |
+| Gateway 服务被禁用 / 未安装 | 重跑 `python scripts/setup_env.py`(自动安装并启动) |
+| Gateway 运行中但不可达 | `openclaw gateway restart` |
+| Docker permission denied | `sudo usermod -aG docker $USER && newgrp docker` |
+| Sandbox 镜像构建慢 / 在 TUNA 上失败 | 已处理 —— setup 会把 Dockerfile 修补到官方 PyPI;需要时通过 `Dockerfile.agent.bak` 恢复 |
+| 环境被污染 | `uv run python scripts/check_openclaw_env.py --fix` |
+| Mock 服务端口冲突(9100–9116) | `ss -tlnp \| grep 91` 定位后 kill |

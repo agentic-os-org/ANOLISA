@@ -1,0 +1,413 @@
+name: CI / Components
+
+on:
+  push:
+    branches: [main, 'release/**']
+  pull_request:
+    branches: [main, 'release/**']
+  merge_group:
+  workflow_dispatch:
+    inputs:
+      run_copilot_shell:
+        description: 'Force run copilot-shell tests (ignore change detection)'
+        required: false
+        type: boolean
+        default: false
+      run_agent_sec:
+        description: 'Force run agent-sec-core tests (ignore change detection)'
+        required: false
+        type: boolean
+        default: false
+      run_agentsight:
+        description: 'Force run agentsight tests (ignore change detection)'
+        required: false
+        type: boolean
+        default: false
+      run_tokenless:
+        description: 'Force run tokenless tests (ignore change detection)'
+        required: false
+        type: boolean
+        default: false
+      run_ws_ckpt:
+        description: 'Force run ws-ckpt tests (ignore change detection)'
+        required: false
+        type: boolean
+        default: false
+      run_agent_memory:
+        description: 'Force run agent-memory tests (ignore change detection)'
+        required: false
+        type: boolean
+        default: false
+      run_omarchy:
+        description: 'Force run Omarchy integration tests'
+        required: false
+        type: boolean
+        default: false
+      run_anolisa:
+        description: 'Force run anolisa tests (ignore change detection)'
+        required: false
+        type: boolean
+        default: false
+      run_ktuner:
+        description: 'Force run ktuner tests (ignore change detection)'
+        required: false
+        type: boolean
+        default: false
+      run_skillfs:
+        description: 'Force run SkillFS tests (ignore change detection)'
+        required: false
+        type: boolean
+        default: false
+      run_cosh_ng:
+        description: 'Force run cosh-ng tests (ignore change detection)'
+        required: false
+        type: boolean
+        default: false
+
+# Only superseded PR runs share a group; pushes and manual runs stay independent.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  # =========================================================================
+  # Step 1: Detect which components have changed
+  # =========================================================================
+  detect-changes:
+    name: Detect Changes
+    runs-on: anolisa-k8s-general-ci-x64
+    outputs:
+      copilot_shell: ${{ steps.changes.outputs.copilot_shell }}
+      agent_sec_core: ${{ steps.changes.outputs.agent_sec_core }}
+      agentsight: ${{ steps.changes.outputs.agentsight }}
+      agentsight_resource: ${{ steps.changes.outputs.run_resources }}
+      tokenless: ${{ steps.changes.outputs.tokenless }}
+      ws_ckpt: ${{ steps.changes.outputs.ws_ckpt }}
+      agent_memory: ${{ steps.changes.outputs.agent_memory }}
+      anolisa: ${{ steps.changes.outputs.anolisa }}
+      omarchy: ${{ steps.changes.outputs.omarchy }}
+      skillfs: ${{ steps.changes.outputs.skillfs }}
+      cosh_ng: ${{ steps.changes.outputs.cosh_ng }}
+      ktuner: ${{ steps.changes.outputs.ktuner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # PR routing compares the synthetic merge commit to its first parent.
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 0 }}
+          # Routing only diffs trees, so historical blobs are unnecessary.
+          filter: blob:none
+
+      - name: Check which components changed
+        id: changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          MERGE_GROUP_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
+          CHECKOUT_SHA: ${{ github.sha }}
+          PUSH_BASE: ${{ github.event.before }}
+        run: |
+          set -e
+          echo "=== Detect Changes ==="
+
+          # Get changed files
+          if [[ "$EVENT_NAME" == "merge_group" ]]; then
+            if [[ ! "$MERGE_GROUP_BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || [[ ! "$MERGE_GROUP_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "Invalid merge-group SHA input" >&2
+              exit 1
+            fi
+            if [[ "$MERGE_GROUP_HEAD_SHA" != "$CHECKOUT_SHA" ]]; then
+              echo "Merge-group head SHA does not match the checked out commit" >&2
+              exit 1
+            fi
+            base=$MERGE_GROUP_BASE_SHA
+          elif [[ "$EVENT_NAME" == "push" ]]; then
+            base=$PUSH_BASE
+          else
+            # On PR updates, 'before' is the old PR head. The first parent of
+            # the checked-out merge commit is the base for the entire PR.
+            base=HEAD^1
+          fi
+          if [[ "$EVENT_NAME" != "merge_group" ]] && ! git rev-parse --verify --quiet "$base^{commit}" >/dev/null; then
+            # Without a previous tip, conservatively select the whole tree.
+            base=$(git hash-object -w -t tree /dev/null)
+          fi
+          echo "Comparing $(git rev-parse "$base") to $(git rev-parse HEAD)"
+          CHANGED=$(git diff --name-only --no-renames "$base" HEAD)
+          echo "Changed files:"
+          echo "$CHANGED"
+
+          COPILOT_SHELL=false
+          AGENT_SEC=false
+          AGENTSIGHT=false
+          TOKENLESS=false
+          WS_CKPT=false
+          AGENT_MEMORY=false
+          ANOLISA=false
+          OMARCHY=false
+          SKILLFS=false
+          COSH_NG=false
+          KTUNER=false
+
+          # Path-based detection
+          if echo "$CHANGED" | grep -q "^deprecated/copilot-shell/"; then
+            COPILOT_SHELL=true
+          fi
+          if echo "$CHANGED" | grep -q "^src/agent-sec-core/"; then
+            AGENT_SEC=true
+          fi
+          if echo "$CHANGED" | grep -q "^src/agentsight/"; then
+            AGENTSIGHT=true
+          fi
+          # Git quotes paths containing special characters. Include those
+          # Sight paths and the workflows/configuration used by the benchmark.
+          if grep -Eq '^"src/agentsight/|^\.cargo/config(\.toml)?$|^\.github/workflows/(ci-agentsight\.yaml|agentsight-runner-test\.yml)$' <<< "$CHANGED"; then
+            AGENTSIGHT=true
+          fi
+          # The shared packaging and cache triggers below select functional checks only.
+          run_resources=$AGENTSIGHT
+          # 保留组件的独立路径声明；共享源码打包入口作为额外触发条件。
+          if echo "$CHANGED" | grep -Eq '^\.github/actions/package-source/'; then
+            AGENTSIGHT=true
+          fi
+          if echo "$CHANGED" | grep -q "^src/tokenless/"; then
+            TOKENLESS=true
+          fi
+          if echo "$CHANGED" | grep -q "^src/ws-ckpt/"; then
+            WS_CKPT=true
+          fi
+          if echo "$CHANGED" | grep -q "^src/agent-memory/"; then
+            AGENT_MEMORY=true
+          fi
+          if echo "$CHANGED" | grep -q "^distribution/omarchy/"; then
+            OMARCHY=true
+          fi
+          if echo "$CHANGED" | grep -Eq '^docs/user-guide/(en|zh)/omarchy/'; then
+            OMARCHY=true
+          fi
+          if echo "$CHANGED" | grep -Eq '^\.github/actions/build-omarchy-prebuilt/|^\.github/actions/prebuilt-rust-common/|^\.github/workflows/release(-preview)?\.yaml$'; then
+            OMARCHY=true
+          fi
+          if echo "$CHANGED" | grep -q "^distribution/anolisa/"; then
+            ANOLISA=true
+          fi
+          if echo "$CHANGED" | grep -q "^src/skillfs/"; then
+            SKILLFS=true
+          fi
+          if echo "$CHANGED" | grep -q "^src/cosh-ng/"; then
+            COSH_NG=true
+          fi
+          if echo "$CHANGED" | grep -q "^src/ktuner/"; then
+            KTUNER=true
+          fi
+
+          # A component workflow change validates that component. Sight also
+          # selects its resource check above, before functional-only triggers.
+          while IFS= read -r path; do
+            case "$path" in
+              .github/workflows/ci-sec-core.yaml) AGENT_SEC=true ;;
+              .github/workflows/ci-copilot-shell.yaml) COPILOT_SHELL=true ;;
+              .github/workflows/ci-tokenless.yaml) TOKENLESS=true ;;
+              .github/workflows/ci-ws-ckpt.yaml) WS_CKPT=true ;;
+              .github/workflows/ci-agent-memory.yaml) AGENT_MEMORY=true ;;
+              .github/workflows/ci-anolisa.yaml) ANOLISA=true ;;
+              .github/workflows/ci-skillfs.yaml) SKILLFS=true ;;
+              .github/workflows/ci-cosh-ng.yaml) COSH_NG=true ;;
+              .github/workflows/ci-ktuner.yaml) KTUNER=true ;;
+              .github/workflows/ci-omarchy.yaml) OMARCHY=true ;;
+            esac
+          done <<< "$CHANGED"
+
+          # Select all users of the compiler cache when its bootstrap changes.
+          if grep -Eq '^\.github/actions/setup-sccache/|^\.github/runner-images/ubuntu22-ci/' <<< "$CHANGED"; then
+            AGENT_SEC=true
+            AGENT_MEMORY=true
+            ANOLISA=true
+            COSH_NG=true
+            KTUNER=true
+            SKILLFS=true
+            TOKENLESS=true
+            WS_CKPT=true
+          fi
+          # The general runner image also supports non-cache jobs.
+          if grep -q '^\.github/runner-images/ubuntu22-ci/' <<< "$CHANGED"; then
+            COPILOT_SHELL=true
+            AGENTSIGHT=true
+          fi
+
+          # Manual override via workflow_dispatch
+          if [[ "${{ inputs.run_copilot_shell }}" == "true" ]]; then
+            COPILOT_SHELL=true
+          fi
+          if [[ "${{ inputs.run_agent_sec }}" == "true" ]]; then
+            AGENT_SEC=true
+          fi
+          if [[ "${{ inputs.run_agentsight }}" == "true" ]]; then
+            AGENTSIGHT=true
+            run_resources=true
+          fi
+          if [[ "${{ inputs.run_tokenless }}" == "true" ]]; then
+            TOKENLESS=true
+          fi
+          if [[ "${{ inputs.run_ws_ckpt }}" == "true" ]]; then
+            WS_CKPT=true
+          fi
+          if [[ "${{ inputs.run_agent_memory }}" == "true" ]]; then
+            AGENT_MEMORY=true
+          fi
+          if [[ "${{ inputs.run_anolisa }}" == "true" ]]; then
+            ANOLISA=true
+          fi
+          if [[ "${{ inputs.run_skillfs }}" == "true" ]]; then
+            SKILLFS=true
+          fi
+          if [[ "${{ inputs.run_cosh_ng }}" == "true" ]]; then
+            COSH_NG=true
+          fi
+          if [[ "${{ inputs.run_ktuner }}" == "true" ]]; then
+            KTUNER=true
+          fi
+
+          echo "copilot_shell=$COPILOT_SHELL" >> $GITHUB_OUTPUT
+          echo "agent_sec_core=$AGENT_SEC" >> $GITHUB_OUTPUT
+          echo "agentsight=$AGENTSIGHT" >> $GITHUB_OUTPUT
+          echo "run_resources=$run_resources" >> "$GITHUB_OUTPUT"
+          echo "tokenless=$TOKENLESS" >> $GITHUB_OUTPUT
+          echo "ws_ckpt=$WS_CKPT" >> $GITHUB_OUTPUT
+          echo "agent_memory=$AGENT_MEMORY" >> $GITHUB_OUTPUT
+          if [[ "${{ inputs.run_omarchy }}" == "true" ]]; then
+            OMARCHY=true
+          fi
+          echo "omarchy=$OMARCHY" >> $GITHUB_OUTPUT
+          echo "anolisa=$ANOLISA" >> $GITHUB_OUTPUT
+          echo "skillfs=$SKILLFS" >> $GITHUB_OUTPUT
+          echo "cosh_ng=$COSH_NG" >> $GITHUB_OUTPUT
+          echo "ktuner=$KTUNER" >> $GITHUB_OUTPUT
+
+          echo "### Change Detection Results" >> $GITHUB_STEP_SUMMARY
+          echo "| Component | Changed |" >> $GITHUB_STEP_SUMMARY
+          echo "|-----------|---------|" >> $GITHUB_STEP_SUMMARY
+          echo "| copilot-shell | $COPILOT_SHELL |" >> $GITHUB_STEP_SUMMARY
+          echo "| agent-sec-core | $AGENT_SEC |" >> $GITHUB_STEP_SUMMARY
+          echo "| agentsight | $AGENTSIGHT |" >> $GITHUB_STEP_SUMMARY
+          echo "| agentsight resources | $run_resources |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| tokenless | $TOKENLESS |" >> $GITHUB_STEP_SUMMARY
+          echo "| ws-ckpt | $WS_CKPT |" >> $GITHUB_STEP_SUMMARY
+          echo "| agent-memory | $AGENT_MEMORY |" >> $GITHUB_STEP_SUMMARY
+          echo "| anolisa | $ANOLISA |" >> $GITHUB_STEP_SUMMARY
+          echo "| SkillFS | $SKILLFS |" >> $GITHUB_STEP_SUMMARY
+          echo "| cosh-ng | $COSH_NG |" >> $GITHUB_STEP_SUMMARY
+          echo "| ktuner | $KTUNER |" >> $GITHUB_STEP_SUMMARY
+
+  # =========================================================================
+  # Step 2: Validate component version metadata
+  # =========================================================================
+  check-component-versions:
+    name: Check component versions
+    runs-on: anolisa-k8s-general-ci-x64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check component version metadata
+        run: python3 scripts/check-component-versions.py
+
+      - name: Regression test tokenless catalog version mismatch detection
+        run: bash tests/test-check-component-versions.sh
+
+  check-build-runtime-deps:
+    name: Check unified build scripts
+    runs-on: anolisa-k8s-general-ci-x64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Test build orchestration, prerequisites and runtime preflight
+        run: |
+          bash tests/test-build-all.sh
+          bash tests/test-build-env.sh
+          bash tests/test-build-all-runtime-deps.sh
+
+  sec-core:
+    name: sec-core
+    needs: detect-changes
+    if: needs.detect-changes.outputs.agent_sec_core == 'true'
+    uses: ./.github/workflows/ci-sec-core.yaml
+    secrets:
+      CI_SCCACHE_REDIS_WRITER_PASSWORD: ${{ secrets.CI_SCCACHE_REDIS_WRITER_PASSWORD }}
+
+  agentsight:
+    name: AgentSight
+    needs: detect-changes
+    if: needs.detect-changes.outputs.agentsight == 'true'
+    uses: ./.github/workflows/ci-agentsight.yaml
+    with:
+      run_resources: ${{ needs.detect-changes.outputs.agentsight_resource == 'true' }}
+
+  copilot-shell:
+    name: copilot-shell
+    needs: detect-changes
+    if: needs.detect-changes.outputs.copilot_shell == 'true'
+    uses: ./.github/workflows/ci-copilot-shell.yaml
+
+  tokenless:
+    name: tokenless
+    needs: detect-changes
+    if: needs.detect-changes.outputs.tokenless == 'true'
+    uses: ./.github/workflows/ci-tokenless.yaml
+    secrets:
+      CI_SCCACHE_REDIS_WRITER_PASSWORD: ${{ secrets.CI_SCCACHE_REDIS_WRITER_PASSWORD }}
+
+  ws-ckpt:
+    name: ws-ckpt
+    needs: detect-changes
+    if: needs.detect-changes.outputs.ws_ckpt == 'true'
+    uses: ./.github/workflows/ci-ws-ckpt.yaml
+    secrets:
+      CI_SCCACHE_REDIS_WRITER_PASSWORD: ${{ secrets.CI_SCCACHE_REDIS_WRITER_PASSWORD }}
+
+  agent-memory:
+    name: agent-memory
+    needs: detect-changes
+    if: needs.detect-changes.outputs.agent_memory == 'true'
+    uses: ./.github/workflows/ci-agent-memory.yaml
+    secrets:
+      CI_SCCACHE_REDIS_WRITER_PASSWORD: ${{ secrets.CI_SCCACHE_REDIS_WRITER_PASSWORD }}
+
+  anolisa:
+    name: anolisa
+    needs: detect-changes
+    if: needs.detect-changes.outputs.anolisa == 'true'
+    uses: ./.github/workflows/ci-anolisa.yaml
+    secrets:
+      CI_SCCACHE_REDIS_WRITER_PASSWORD: ${{ secrets.CI_SCCACHE_REDIS_WRITER_PASSWORD }}
+
+  skillfs:
+    name: skillfs
+    needs: detect-changes
+    if: needs.detect-changes.outputs.skillfs == 'true'
+    uses: ./.github/workflows/ci-skillfs.yaml
+    secrets:
+      CI_SCCACHE_REDIS_WRITER_PASSWORD: ${{ secrets.CI_SCCACHE_REDIS_WRITER_PASSWORD }}
+
+  cosh-ng:
+    name: cosh-ng
+    needs: detect-changes
+    if: needs.detect-changes.outputs.cosh_ng == 'true'
+    uses: ./.github/workflows/ci-cosh-ng.yaml
+    secrets:
+      CI_SCCACHE_REDIS_WRITER_PASSWORD: ${{ secrets.CI_SCCACHE_REDIS_WRITER_PASSWORD }}
+
+  ktuner:
+    name: ktuner
+    needs: detect-changes
+    if: needs.detect-changes.outputs.ktuner == 'true'
+    uses: ./.github/workflows/ci-ktuner.yaml
+    secrets:
+      CI_SCCACHE_REDIS_WRITER_PASSWORD: ${{ secrets.CI_SCCACHE_REDIS_WRITER_PASSWORD }}
+
+  omarchy:
+    name: omarchy
+    needs: detect-changes
+    if: needs.detect-changes.outputs.omarchy == 'true'
+    uses: ./.github/workflows/ci-omarchy.yaml

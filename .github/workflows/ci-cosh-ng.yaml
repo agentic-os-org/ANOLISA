@@ -1,0 +1,205 @@
+name: CI / cosh-ng tests
+
+on:
+  workflow_call:
+    secrets:
+      CI_SCCACHE_REDIS_WRITER_PASSWORD:
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_DIST_SERVER: https://static.rust-lang.org
+  RUSTUP_UPDATE_ROOT: https://static.rust-lang.org/rustup
+
+jobs:
+  test-cosh-ng-integration:
+    name: Test cosh-ng integration (${{ matrix.gate }})
+    runs-on: anolisa-k8s-general-ci-x64
+    environment: &cache_environment >-
+      ${{ github.ref == 'refs/heads/main' && github.ref_protected && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+          'ci-sccache-writer' || 'ci-sccache-reader' }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        gate: [integration-process, integration-raw-cli, integration-shell-host]
+    env:
+      # This override takes precedence over the workspace's `stable` channel.
+      RUSTUP_TOOLCHAIN: '1.97.1'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.97.1
+
+      - name: Configure trusted compiler cache writes
+        if: &trusted_cache_write >-
+          github.ref == 'refs/heads/main' && github.ref_protected && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        uses: ./.github/actions/setup-sccache
+        with:
+          writer-password: ${{ secrets.CI_SCCACHE_REDIS_WRITER_PASSWORD }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+          workspaces: src/cosh-ng
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config ripgrep zsh
+
+      - name: Run process and PTY integration tests
+        env:
+          # ZLE must decode the Unicode fixtures independently of runner locale.
+          LANG: C.UTF-8
+          LC_ALL: C.UTF-8
+          # Libtest still schedules 16 workers, while the harness gate bounds
+          # live PTY sessions to avoid oversubscribing loaded CI runners.
+          COSH_RAW_CLI_TEST_PARALLELISM: '8'
+        run: |
+          cd src/cosh-ng
+          bash --version
+          zsh --version
+          locale
+          test "$(locale charmap)" = UTF-8
+          scripts/run-test-gates.sh "${{ matrix.gate }}"
+
+      - name: Check out GNU Bash 4.2 sources
+        if: matrix.gate == 'integration-shell-host'
+        uses: actions/checkout@v4
+        with:
+          repository: mirror/bash
+          ref: 495aee441b75276e38c75694ccb455bb6463fdb9 # bash-4.2
+          path: .cosh-ci/bash-4.2
+          persist-credentials: false
+
+      - name: Check out GNU Bash 4.3 sources
+        if: matrix.gate == 'integration-shell-host'
+        uses: actions/checkout@v4
+        with:
+          repository: mirror/bash
+          ref: ac50fbac377e32b98d2de396f016ea81e8ee9961 # bash-4.3
+          path: .cosh-ci/bash-4.3
+          persist-credentials: false
+
+      - name: Run Bash 4.2 and 4.3 compatibility tests
+        if: matrix.gate == 'integration-shell-host'
+        env:
+          LANG: C.UTF-8
+          LC_ALL: C.UTF-8
+        run: |
+          set -euo pipefail
+          cd src/cosh-ng
+          for version in 4.2 4.3; do
+            source_dir="$GITHUB_WORKSPACE/.cosh-ci/bash-$version"
+            # Checkout timestamps can make the shipped configure look out of date.
+            (cd "$source_dir" && ./configure --build="$(uname -m)-unknown-linux-gnu" --without-bash-malloc --disable-nls && make -o configure -j4 bash) \
+              >"$RUNNER_TEMP/cosh-bash-build.log" 2>&1 || { cat "$RUNNER_TEMP/cosh-bash-build.log"; exit 1; }
+            actual=$("$source_dir/bash" --version | sed -n '1p')
+            printf '%s\n' "$actual"
+            [[ "$actual" == "GNU bash, version $version."* ]]
+            COSH_TEST_BASH="$source_dir/bash" scripts/run-test-gates.sh integration-legacy-bash
+          done
+
+  test-cosh-ng:
+    name: Test cosh-ng
+    needs: test-cosh-ng-integration
+    if: always()
+    runs-on: anolisa-k8s-general-ci-x64
+    timeout-minutes: 15
+    steps:
+      - name: Require every integration shard
+        env:
+          INTEGRATION_RESULT: ${{ needs.test-cosh-ng-integration.result }}
+        run: test "$INTEGRATION_RESULT" = success
+
+  test-cosh-ng-fast:
+    name: Test cosh-ng fast checks
+    runs-on: anolisa-k8s-general-ci-x64
+    environment: *cache_environment
+    env:
+      # Keep lint upgrades explicit; this overrides the workspace's `stable` channel.
+      RUSTUP_TOOLCHAIN: '1.97.1'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          components: 'rustfmt, clippy'
+
+      - name: Configure trusted compiler cache writes
+        if: *trusted_cache_write
+        uses: ./.github/actions/setup-sccache
+        with:
+          writer-password: ${{ secrets.CI_SCCACHE_REDIS_WRITER_PASSWORD }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+          workspaces: src/cosh-ng
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config ripgrep shellcheck
+
+      - name: Check formatting
+        run: |
+          cd src/cosh-ng
+          cargo fmt --all --check
+
+      - name: Lint
+        run: |
+          cd src/cosh-ng
+          cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Validate stage E2E contract
+        run: |
+          cd src/cosh-ng
+          python3 -m unittest discover -s e2e/tests -v
+          python3 e2e/run.py --plan --profile local
+
+      # run-test-gates.sh fast already runs the layout and inventory audits,
+      # so no separate audit step is needed here.
+      - name: Run fast regression tests
+        run: |
+          cd src/cosh-ng
+          scripts/run-test-gates.sh fast
+
+  test-cosh-ng-release-build:
+    name: Build cosh-ng release
+    runs-on: anolisa-k8s-general-ci-x64
+    environment: *cache_environment
+    env:
+      RUSTUP_TOOLCHAIN: '1.88.0'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.88.0
+
+      - name: Configure trusted compiler cache writes
+        if: *trusted_cache_write
+        uses: ./.github/actions/setup-sccache
+        with:
+          writer-password: ${{ secrets.CI_SCCACHE_REDIS_WRITER_PASSWORD }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+          workspaces: src/cosh-ng
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config
+
+      - name: Build release workspace
+        run: |
+          cd src/cosh-ng
+          cargo build --workspace --release --locked

@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agentic-os.sh/schemas/aw/approval-response/v1alpha1",
+  "title": "AW response to one tool approval request",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "requestId",
+    "decision"
+  ],
+  "properties": {
+    "version": {
+      "const": "aw-approval/v1alpha1"
+    },
+    "requestId": {
+      "$ref": "https://agentic-os.sh/schemas/aw/common/v1#/$defs/name"
+    },
+    "decision": {
+      "enum": [
+        "allow_once",
+        "reject_once",
+        "cancelled"
+      ]
+    }
+  }
+}

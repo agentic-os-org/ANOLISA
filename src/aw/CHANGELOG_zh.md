@@ -1,0 +1,324 @@
+# 更新日志
+
+[English](CHANGELOG.md)
+
+## [0.2.4] - 2026-12-08
+
+### 新增
+
+- **AW**：更新至 v0.2.4，在 Python 与 TypeScript SDK、QwenPaw、Qoder SDK、Pi、
+  DeepSeek Harness、Codex worker、Hermes、常驻 Claude SDK、OpenClaw Gateway
+  （新增 `@anolisa/aw-sdk-openclaw`，同源离线候选清单升级为八包 `aw-sdk-candidate/v4`）
+  以及 AgentScope（新增 `anolisa-aw-sdk-agentscope`）打通单次 `permission.request`
+  与 `tool.before` `ask` 审批经纪，支持运维与应用逐次审批或拒绝工具执行而无需放宽常驻权限
+  （[#11184](https://github.com/agentic-os-org/ANOLISA/pull/11184)、
+  [#11202](https://github.com/agentic-os-org/ANOLISA/pull/11202)、
+  [#11203](https://github.com/agentic-os-org/ANOLISA/pull/11203)、
+  [#11211](https://github.com/agentic-os-org/ANOLISA/pull/11211)、
+  [#11213](https://github.com/agentic-os-org/ANOLISA/pull/11213)、
+  [#11214](https://github.com/agentic-os-org/ANOLISA/pull/11214)、
+  [#11221](https://github.com/agentic-os-org/ANOLISA/pull/11221)、
+  [#11224](https://github.com/agentic-os-org/ANOLISA/pull/11224)、
+  [#11225](https://github.com/agentic-os-org/ANOLISA/pull/11225)、
+  [#11226](https://github.com/agentic-os-org/ANOLISA/pull/11226)）。
+- **AW**：更新至 v0.2.4，支持按 PID 协作挂接标准 DeepSeek Harness `0.2.1-rc.5` 原生 ACP
+  回合并为应用持有的 ACP `1.4.0` 客户端补齐已确认 `session.end` 关闭观测，使原生 ACP 宿主可通过
+  `aw connect --sdk-pid` 接入、向后续模型请求交付脱敏或压缩后的 Bash 结果并审计会话结束
+  （[#11158](https://github.com/agentic-os-org/ANOLISA/pull/11158)、
+  [#11159](https://github.com/agentic-os-org/ANOLISA/pull/11159)）。
+- **AW**：更新至 v0.2.4，在 CPython 3.11 下扩展 `mcp.client.python` 支持按发行版映射校验
+  PyPI `mcp` `1.26.0`、`1.29.1`、`1.30.0` 与 `2.3.0` 方法指纹，并为自定义 Python 与
+  Node.js SDK 工具提供可选会话归属信标（`aw_sdk.tid_carrier`、`@anolisa/aw-sdk/tid-carrier`），
+  使锁定 `mcp` 1.x 或运行多会话自定义工具的应用无需改动框架源码即可启用工具策略与按会话归属
+  （[#11210](https://github.com/agentic-os-org/ANOLISA/pull/11210)、
+  [#11294](https://github.com/agentic-os-org/ANOLISA/pull/11294)）。
+- **AW**：更新至 v0.2.4，在 `spec.events` 与 `aw-provider/v1alpha1` 定义
+  `model.before_request`、`compact.before`、`compact.after` 元数据门控契约，并在
+  `aw config validate --json` 输出 `config_revision`（搭配 `--against` 时输出
+  `candidate_config_revision` 与 `baseline_config_revision`），便于集成方统一校验模型请求与上下文压缩策略并在部署前锁定配置修订摘要
+  （[#11147](https://github.com/agentic-os-org/ANOLISA/pull/11147)、
+  [#11686](https://github.com/agentic-os-org/ANOLISA/pull/11686)）。
+
+### 修复
+
+- **AW**：更新至 v0.2.4，隔离前台工具回收与回复流关闭完成后的 QwenPaw 等待方取消，并在仅配置
+  `tool.after` 时按策略范围限定派发前参数校验，使重复取消不再误封禁健康 worker
+  后续回复，且应用中间件可正常准备未命中工具入参或在参数不匹配时仅返回单次工具错误而不中断当前回复
+  （[#11460](https://github.com/agentic-os-org/ANOLISA/pull/11460)）。
+- **AW**：更新至 v0.2.4，将工具选择器匹配前置到载荷复制与事件大小／观察配额检查之前，将可选观察与原生回调故障收敛至单次调用，并在
+  QwenPaw、Qoder SDK、Pi、DeepSeek Harness、Codex 与 Hermes 的受审计后置替换失败时扣留未校验输出，使未命中的大载荷工具调用不受干扰，且单次保护或
+  Service 失联故障既不泄露原始结果也不影响同会话或同 worker 后续请求
+  （[#11489](https://github.com/agentic-os-org/ANOLISA/pull/11489)、
+  [#11524](https://github.com/agentic-os-org/ANOLISA/pull/11524)）。
+- **AW**：更新至 v0.2.4，在瞬态端点检查失败与 `instance_release_timeout` 下保留未确认的 SDK
+  子作用域释放凭据，将校验对端 Service 代次后的后台释放重试与 `Controller` 控制轮询解耦，并在
+  Python 与 TypeScript SDK 的已关闭 `Task` 上清空缓存错误帧，使常驻 worker 安全收敛待释放作用域且不阻塞控制通道或滞留历史请求帧
+  （[#11524](https://github.com/agentic-os-org/ANOLISA/pull/11524)、
+  [#11794](https://github.com/agentic-os-org/ANOLISA/pull/11794)）。
+- **AW**：更新至 v0.2.4，补齐 Qoder CLI 预装启动钩子的 `session.start`／`session.end` 观测投递，对齐受管、原生与
+  SDK 三种 Hermes `0.23.1` Gateway 的 `session.start`、`turn.stop`、`session.end` 边界，并在请求排空前释放常驻
+  Claude 同步流锁且隔离受阻的原生前置检查，保障会话观测与已挂接 Claude 会话稳定完成
+  （[#11212](https://github.com/agentic-os-org/ANOLISA/pull/11212)、
+  [#11217](https://github.com/agentic-os-org/ANOLISA/pull/11217)、
+  [#11218](https://github.com/agentic-os-org/ANOLISA/pull/11218)、
+  [#11417](https://github.com/agentic-os-org/ANOLISA/pull/11417)）。
+
+## [0.2.3] - 2026-12-02
+
+### 新增
+
+- **AW**：更新至 v0.2.3，补齐 DeepSeek Harness（`@anolisa/aw-sdk-deepseek-harness`、
+  `deepseek-cordis-hooks`）、应用持有 Codex Gateway worker（`@anolisa/aw-sdk/codex-worker`、
+  `codex-gateway-hooks`）及冻结 Hermes Gateway（`aw_hermes`、`hermes-installed-sdk`）的协作式
+  PID 挂接，并以 `aw-sdk-candidate/v3` 同源交付七个双语言离线 SDK 包，支持多框架运行时先原生启动再执行
+  `aw connect --sdk-pid` 接入
+  （[#10728](https://github.com/agentic-os-org/ANOLISA/pull/10728)、
+  [#10729](https://github.com/agentic-os-org/ANOLISA/pull/10729)、
+  [#10730](https://github.com/agentic-os-org/ANOLISA/pull/10730)、
+  [#10801](https://github.com/agentic-os-org/ANOLISA/pull/10801)、
+  [#10803](https://github.com/agentic-os-org/ANOLISA/pull/10803)、
+  [#11102](https://github.com/agentic-os-org/ANOLISA/pull/11102)、
+  [#11110](https://github.com/agentic-os-org/ANOLISA/pull/11110)）。
+- **AW**：更新至 v0.2.3，新增 `sdk.profiles` 运行时埋点配置（`aw-hook-source/v1`、
+  `application-hooks` Descriptor）及内置 `mcp.client.python`、`mcp.client.ts` Profile，
+  支持 Python 与 TypeScript MCP 客户端完成输入改写与 Pydantic／对象工具结果脱敏，并在原生框架适配内自动避免重复拦截
+  （[#10597](https://github.com/agentic-os-org/ANOLISA/pull/10597)、
+  [#10784](https://github.com/agentic-os-org/ANOLISA/pull/10784)、
+  [#10785](https://github.com/agentic-os-org/ANOLISA/pull/10785)、
+  [#10889](https://github.com/agentic-os-org/ANOLISA/pull/10889)、
+  [#11079](https://github.com/agentic-os-org/ANOLISA/pull/11079)）。
+- **AW**：更新至 v0.2.3，打通 QwenPaw、Hermes SDK、DeepSeek Cordis、AgentScope 与 Codex
+  的 `session.start`／`session.end` 会话生命周期观测，新增 `aw update --pid` 按进程热更新策略、
+  16-Hook 覆盖视图、OpenClaw Gateway `input.submit` 检查以及单次 `permission.request` 审批契约
+  （[#10593](https://github.com/agentic-os-org/ANOLISA/pull/10593)、
+  [#10813](https://github.com/agentic-os-org/ANOLISA/pull/10813)、
+  [#11013](https://github.com/agentic-os-org/ANOLISA/pull/11013)、
+  [#11142](https://github.com/agentic-os-org/ANOLISA/pull/11142)、
+  [#11149](https://github.com/agentic-os-org/ANOLISA/pull/11149)、
+  [#11150](https://github.com/agentic-os-org/ANOLISA/pull/11150)、
+  [#11153](https://github.com/agentic-os-org/ANOLISA/pull/11153)、
+  [#11157](https://github.com/agentic-os-org/ANOLISA/pull/11157)）。
+- **AW**：更新至 v0.2.3，在 `aw-provider-sec-core` 新增 `bind_session` 会话槽位注册表，配套可选
+  Python 线程归属信标（`aw_sdk.tid_carrier`）、QwenPaw 治理工具与 MCP Driver 执行叶子节点绑定，
+  以及 Pi 会话工作目录（`event.cwd`）前置交接，供安全后端隔离同进程并发会话
+  （[#10782](https://github.com/agentic-os-org/ANOLISA/pull/10782)、
+  [#11132](https://github.com/agentic-os-org/ANOLISA/pull/11132)、
+  [#11223](https://github.com/agentic-os-org/ANOLISA/pull/11223)）。
+- **AW**：更新至 v0.2.3，新增常驻 Claude SDK 直连传输与 `claude_sdk.allow_plaintext_http_hosts`
+  配置，支持已挂接 Claude worker 访问显式授权的内部明文 HTTP 模型网关
+  （[#10706](https://github.com/agentic-os-org/ANOLISA/pull/10706)、
+  [#10834](https://github.com/agentic-os-org/ANOLISA/pull/10834)）。
+
+### 修复
+
+- **AW**：更新至 v0.2.3，同步脱敏 Pi 工具结果中镜像一致的 `content[0].text` 与
+  `structuredContent.output` 文本槽，并在扣留结果时移除分歧结构化字段
+  （[#11103](https://github.com/agentic-os-org/ANOLISA/pull/11103)）。
+- **AW**：更新至 v0.2.3，支持跨不同 `tokenless` 二进制与封装脚本动态协商 Protocol v2 能力，保持原生命令改写与无损结果视图跨版本兼容
+  （[#11007](https://github.com/agentic-os-org/ANOLISA/pull/11007)）。
+- **AW**：更新至 v0.2.3，为本地 Claude 模型中继自动绕过环境 HTTP 代理、正确处理跨块 SSE 帧边界，并将非对象或异常工具入参透传至原生 Claude 校验而不中断会话
+  （[#10715](https://github.com/agentic-os-org/ANOLISA/pull/10715)、
+  [#10760](https://github.com/agentic-os-org/ANOLISA/pull/10760)、
+  [#10817](https://github.com/agentic-os-org/ANOLISA/pull/10817)）。
+- **AW**：更新至 v0.2.3，修复 shadow 预检忽略 `mode: off`、`PATH` 查找未核对可执行权限、符号链接 Python 虚拟环境父目录规范化、配置路径尾斜杠校验，以及断连 RPC 回复槽位与端点文件锁释放问题
+  （[#10652](https://github.com/agentic-os-org/ANOLISA/pull/10652)、
+  [#10695](https://github.com/agentic-os-org/ANOLISA/pull/10695)、
+  [#10766](https://github.com/agentic-os-org/ANOLISA/pull/10766)、
+  [#10842](https://github.com/agentic-os-org/ANOLISA/pull/10842)、
+  [#11031](https://github.com/agentic-os-org/ANOLISA/pull/11031)）。
+
+## [0.2.2] - 2026-11-25
+
+### 新增
+
+- **AW**：更新至 v0.2.2，在本地记录实例观测、退出和观测源覆盖状态变迁。Hook 计划和公开执行审计可查看
+  AgentSight 等可选观测源的覆盖缺口，原生分发归属保持不变
+  （[#10402](https://github.com/agentic-os-org/ANOLISA/pull/10402)）。
+
+### 修复
+
+- **AW**：更新至 v0.2.2，使用私有 `0600` FIFO 隔离 Claude SDK、AgentScope、QwenPaw、Hermes
+  和 Codex Hook 清单的 Python 预检探针结果。Claude SDK 与 AgentScope 的版本探测采用相同的
+  15 秒预算。临时运行时发现设置 `OTEL_SDK_DISABLED=true`，并从 `PYTHONPATH` 过滤标准
+  `opentelemetry/instrumentation/auto_instrumentation` 路径，避免启动横幅和自动埋点干扰预检，
+  同时保留业务进程原有环境
+  （[#10641](https://github.com/agentic-os-org/ANOLISA/pull/10641)）。
+- **AW**：更新至 v0.2.2，为携带显式结构化完成字段或标准 MCP `CallToolResult` 的 Codex
+  `tool.after` 恢复公开审计投影（省略 `isError` 时按 `success` 处理）。
+  `aw audit-export read` 导出含 `resultDigest` 和 `resultStatus` 的 `ExecutionEvent` 及对应
+  `AuditRecord`。未携带退出码的纯字符串 Codex Shell `tool_response` 仍为
+  `projection_unavailable`（`aw.native_metadata_unavailable`），不会推定
+  `resultStatus: "success"`。这类 Shell 回调的原生 Hook 拦截与模型可见结果替换保持不变
+  （[#10610](https://github.com/agentic-os-org/ANOLISA/pull/10610)）。
+
+## [0.2.1] - 2026-11-24
+
+### 新增
+
+- **AW**：更新至 v0.2.1，支持 Qoder 公开 `tool.after` Hook 文本结果替换与 WarmQuery
+  辅助导出（`qoderProfile`、`qoderCapabilities`、`qoderInstallRoutes`），并为
+  `aw-provider-sec-core` 新增 `pii.output_mode: mask` 局部脱敏模式，保留敏感片段周围正常文本
+  （[#10507](https://github.com/agentic-os-org/ANOLISA/pull/10507)、
+  [#10533](https://github.com/agentic-os-org/ANOLISA/pull/10533)）。
+- **AW**：更新至 v0.2.1，新增 `match.agents` 目标选择器、步骤级 `off`/`shadow`/`enforce`
+  模式、`native:<adapter>:*` 通配符及 Provider 保护动作（obligation）路由，支持共享策略按目标隔离与灰度生效
+  （[#10520](https://github.com/agentic-os-org/ANOLISA/pull/10520)、
+  [#10404](https://github.com/agentic-os-org/ANOLISA/pull/10404)）。
+- **AW**：更新至 v0.2.1，Python 与 TypeScript `LanguageSource` 支持 `replace_input`、
+  `replace_result`、`on_error: withhold_result` 及有界流缓冲
+  （[#10480](https://github.com/agentic-os-org/ANOLISA/pull/10480)）。
+- **AW**：更新至 v0.2.1，在适配器和 SDK 接入 `session.start`、`turn.stop`、`session.end`
+  生命周期钩子，并支持通过 `open_event.result_status` 向 `aw audit-export` 导出显式完成状态
+  （[#10403](https://github.com/agentic-os-org/ANOLISA/pull/10403)、
+  [#10174](https://github.com/agentic-os-org/ANOLISA/pull/10174)）。
+
+### 变更
+
+- **AW**：更新至 v0.2.1，精简 `scripts/build-all.sh` 默认统一构建中的独立插件包；单独选择后端时仍安装完整独立适配包
+  （[#9736](https://github.com/agentic-os-org/ANOLISA/pull/9736)）。
+
+### 修复
+
+- **AW**：更新至 v0.2.1，未启用 `session.start` 与 `input.submit` 时延迟冷启动 Qoder Query 准入，使首轮模型请求可与 PID 挂接并行
+  （[#10507](https://github.com/agentic-os-org/ANOLISA/pull/10507)）。
+- **AW**：更新至 v0.2.1，加固双语言 SDK 运行稳定性：完成 RPC 后排空连接并串行记录共享连接、拒收已关闭会话的迟到生命周期响应，并将 Claude Python 探测时限延至 15 秒
+  （[#10392](https://github.com/agentic-os-org/ANOLISA/pull/10392)、
+  [#10474](https://github.com/agentic-os-org/ANOLISA/pull/10474)、
+  [#10389](https://github.com/agentic-os-org/ANOLISA/pull/10389)）。
+
+## [0.2.0] - 2026-11-20
+
+### 新增
+
+- **AW**：更新至 v0.2.0，交付 Python 和 TypeScript 运行时 SDK，以及可选的 Claude、
+  QwenPaw、Pi 和 Qoder 适配包。应用按需安装对应适配包，沿用原生启动和配置
+  （[#10211](https://github.com/agentic-os-org/ANOLISA/pull/10211)、
+  [#10325](https://github.com/agentic-os-org/ANOLISA/pull/10325)）。
+- **AW**：更新至 v0.2.0，支持通过 `aw config descriptor` 离线编译目标专用启动信息。
+  SDK 应用可用一份策略配置接入多个目标，并在安装回调前校验各自的 Descriptor
+  （[#10244](https://github.com/agentic-os-org/ANOLISA/pull/10244)）。
+- **AW**：更新至 v0.2.0，支持应用持有的 Claude 和 Pi worker 在受保护任务开始前挂接，
+  并为固定版本 Hermes 0.23.1 Gateway 提供后台挂接。常驻任务在回调和清理排空前继续使用
+  开始时的策略（[#10290](https://github.com/agentic-os-org/ANOLISA/pull/10290)、
+  [#10304](https://github.com/agentic-os-org/ANOLISA/pull/10304)）。
+- **AW**：更新至 v0.2.0，新增 Codex 和 DeepSeek Harness 原生适配，并在已验证的
+  Qoder SDK、Claude SDK、OpenClaw 和 DeepSeek Harness profile 中支持最终结果检查。
+  具体版本、传输和结果类型见[能力说明](../../docs/user-guide/zh/aw/capabilities.md#hook-支持矩阵)。
+
+### 变更
+
+- **AW**：更新至 v0.2.0，统一实例连接、策略更新和服务控制命令。使用旧命令的脚本需在切换
+  二进制前按下表迁移（[#10279](https://github.com/agentic-os-org/ANOLISA/pull/10279)）。
+- **AW**：更新至 v0.2.0，从同一源码版本交付六个 SDK 包，附 `aw-sdk-candidate/v2` 校验记录。
+  四个适配包均依赖对应语言的 0.2.0 核心 SDK，旧导入路径转发到已安装的适配包
+  （[#10325](https://github.com/agentic-os-org/ANOLISA/pull/10325)）。
+- **AW**：更新至 v0.2.0，Provider 合同支持决策、限定位置的修改与生命周期事件。
+  原生执行需要对应 Hook 和效果通过接入准入
+  （[#10321](https://github.com/agentic-os-org/ANOLISA/pull/10321)）。
+
+### 修复
+
+- **AW**：更新至 v0.2.0，恢复受支持 QwenPaw 工具结果在流式和模型交付前的受检文本替换。
+  必需检查失败时扣留原始结果（[#10201](https://github.com/agentic-os-org/ANOLISA/pull/10201)）。
+- **AW**：更新至 v0.2.0，将 Hermes 工具输出与发起调用对应起来，使生效策略检查对应的结果
+  （[#10304](https://github.com/agentic-os-org/ANOLISA/pull/10304)）。
+
+### 支持与部署
+
+Linux 支持 [AW 受管启动、已准备的原生启动和应用持有的 SDK 接入](../../docs/developer-guide/zh/aw/deployment/lifecycle.md)。
+各 Agent 和模式的观察、阻断、受检输入替换与文本结果替换范围见
+[Hook 矩阵](../../docs/user-guide/zh/aw/capabilities.md#hook-支持矩阵)。
+无框架的 `sdk/application` profile 支持输入和工具执行前观察及阻断，以及工具执行后观察。
+各模式支持的来源、受管 MCP 路径与空闲更新条件见
+[Skill 校验](../../docs/user-guide/zh/aw/capabilities.md#skill-校验)和
+[MCP 与策略更新](../../docs/user-guide/zh/aw/capabilities.md#mcp-与策略更新)。
+
+| 原入口 | 0.2.0 入口 |
+| --- | --- |
+| `aw agent connect` 或 `aw install --config FILE --agent TARGET` | `aw connect --config FILE --agent TARGET` |
+| `aw instance attach` | `aw connect`，按原生 `--agent` 和 `--pid` 或 SDK 实例选择 |
+| `aw instance attach --remove` 或 `aw instance detach` | `aw disconnect`，按原生目标和 PID 或 `--sdk-instance` 选择 |
+| `aw instance update` | `aw update` |
+| `aw serve`、`aw status`、`aw stop` | `aw service serve`、`aw service status`、`aw service stop` |
+| `aw validate` | `aw config validate` |
+
+应用运行时和凭据继续由原生环境管理。选装与 AW 同版本的 Provider 桥接包，并单独部署后端。
+升级前停止受影响实例，使用新二进制校验配置，重新生成使用中的 Descriptor，再通过选定入口
+启动服务和应用。回退所需的旧版二进制、Provider 和 SDK 包、配置及启动脚本应成套保留。
+
+## [0.1.1] - 2026-11-12
+
+### 新增
+
+- **AW**：更新至 v0.1.1，管理八个 Adapter 已准备的原生实例，并在任务排空后更新策略。
+- **AW**：更新至 v0.1.1，导出有界公共审计与运行事实，供应用查看实例状态和已完成任务。
+- **AW**：更新至 v0.1.1，允许受支持的执行前 Provider 替换经过检查的工具输入，
+  再交给原生权限检查与执行。
+- **AW**：更新至 v0.1.1，允许 sec-core Provider 在检查预算内等待后端 socket，
+  支持后端与 Agent 并行启动（[#9881](https://github.com/agentic-os-org/ANOLISA/pull/9881)）。
+
+### 变更
+
+- **AW**：更新至 v0.1.1，通过私有 Registry 注册缩短 QwenPaw 普通启动流程，
+  并识别 pip／uv 生成的启动脚本（[#9959](https://github.com/agentic-os-org/ANOLISA/pull/9959)）。
+- **AW**：更新至 v0.1.1，为 Qoder CLI、OpenClaw、Hermes、Pi、Claude SDK 和
+  AgentScope 接入原生启动准备与空闲策略更新。
+- **AW**：更新至 v0.1.1，在共享 Service 连接可读时立即唤醒，降低各 Adapter
+  的控制调用延迟（[#9837](https://github.com/agentic-os-org/ANOLISA/pull/9837)）。
+
+### 修复
+
+- **AW**：更新至 v0.1.1，保留原生拒绝与事件超时的失败动作，避免受拒或超时的任务继续执行。
+- **AW**：更新至 v0.1.1，允许新前缀安装 Provider 时保留共享数据库中的 0.1.0
+  旧记录和回退副本（[#9763](https://github.com/agentic-os-org/ANOLISA/pull/9763)）。
+
+### 支持与部署
+
+Linux 上八个 Adapter 的支持范围见 [Hook 矩阵](../../docs/user-guide/zh/aw/capabilities.md#hook-支持矩阵)。
+其中七个支持执行前受检输入替换，OpenClaw 暂不支持。执行后结果替换仅作用于获准的
+文本位置，原生权限检查保持优先。各 Adapter 和启动模式的 MCP 与空闲策略更新边界见
+[支持表](../../docs/user-guide/zh/aw/capabilities.md#mcp-与策略更新)。本地 Skill 检查按
+[能力说明](../../docs/user-guide/zh/aw/capabilities.md#skill-校验)接入 sec-core Provider。
+部署时分别安装所选 Provider 与后端，准备原生启动入口，并在 AW 配置中启用策略。
+回退时保留上一版 0.1.0 包及配置。
+
+## [0.1.0] - 2026-11-07
+
+### 新增
+
+- **AW**：首次发布 v0.1.0，用一份策略配置接入多个原生 Agent，统一审计、取消和实例清理
+  （[#9222](https://github.com/agentic-os-org/ANOLISA/pull/9222)）。
+- **AW**：将用户提交和工具 Hook 接入结构化 Provider、脚本及原生命令。
+  提交前和工具执行前可阻断；结构化后置 Provider 可替换获准的结果文本。
+- **AW**：独立提供 sec-core、Tokenless 桥接包。sec-core 检查提示词注入、输入／输出
+  PII、代码及受支持的本地 Skill；Tokenless 压缩工具结果并提供命令重试建议。
+- **AW**：支持多个已配置 Agent 共享本地服务、按实例停止，以及受支持常驻模式下任务排空后的策略更新。
+- **AW**：通过 Makefile 分阶段安装并保留原生包管理器的文件归属，为独立 Provider 提供本地 bundle 安装入口。
+
+### 支持范围矩阵
+
+支持 Linux。下表适用于普通启动模式；受限热更新模式有额外准入要求。
+
+| Adapter | 工具执行前观察／阻断 | 工具执行后观察／文本替换 | 用户提交观察／阻断 |
+| --- | --- | --- | --- |
+| AgentScope | 支持 | 支持 | 支持 |
+| Claude SDK | 支持 | 支持 | 支持 |
+| Hermes | 支持 | 支持 | 支持 |
+| OpenClaw | 支持 | 支持 | 暂不支持 |
+| Pi | 支持 | 支持 | 支持 |
+| Qoder CLI | 支持 | 支持 | 支持 |
+| Qoder SDK | 支持 | 支持 | 支持 |
+| QwenPaw | 支持 | 支持 | 支持 |
+
+提交检查覆盖各 Adapter 的已接入文本入口。结果替换作用于已接入的文本位置，保留原生元数据和失败状态。
+Qoder CLI 后置检查覆盖成功的工具调用。Skill 检查覆盖 Qoder SDK、QwenPaw、AgentScope、
+Hermes 的本地来源及 Pi 的 Skill 提交。Qoder SDK、QwenPaw 和 AgentScope 的普通常驻／工厂模式支持空闲策略更新。
+
+MCP、原生配置、私有凭据及各模式的具体范围见[能力说明](../../docs/user-guide/zh/aw/capabilities.md)，
+可复现版本基线见[原生测试矩阵](tests/native-matrix.json)。
+
+### 部署
+
+- 配置框架、业务工厂、模型及后端服务，安装 Provider 后通过配置启用策略。
+- Provider 通过进程协议独立接入。
+- 预览版升级时同步调整 Provider 路径与策略配置；保留上一版产物及配置用于回退。

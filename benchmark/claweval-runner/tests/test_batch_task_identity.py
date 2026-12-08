@@ -1,0 +1,300 @@
+# Copyright 2026 Alibaba Cloud
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import json
+import threading
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+from ce_runner import batch_runner
+
+
+def _task(root: Path, directory: str, content: str) -> Path:
+    path = root / directory
+    path.mkdir(parents=True)
+    (path / "task.yaml").write_text(content, encoding="utf-8")
+    return path
+
+
+def _run_selected(
+    root: Path,
+    names: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+    tasks_file: Path | None = None,
+) -> Mock:
+    args = SimpleNamespace(
+        tasks_dir=str(root),
+        tag=None,
+        parallel=2,
+        config=None,
+        timeout=60,
+        trials=1,
+        tasks_string=names,
+        tasks_file=str(tasks_file) if tasks_file else None,
+    )
+    monkeypatch.setattr(batch_runner, "require_valid_config", lambda *args: None)
+    gateway = Mock(
+        side_effect=AssertionError("gateway queried before identity validation")
+    )
+    monkeypatch.setattr(batch_runner, "check_gateway", gateway)
+    batch_runner.run_batch(args, lambda cfg: {}, lambda cfg: {}, lambda cfg: {}, Mock())
+    return gateway
+
+
+def test_duplicate_selection_is_rejected_before_gateway(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _task(tmp_path, "T001", "task_id: T001\n")
+    with pytest.raises(SystemExit) as error:
+        _run_selected(tmp_path, "T001,T001", monkeypatch)
+    assert error.value.code == 1
+    output = capsys.readouterr().out
+    assert "Duplicate task selection" in output
+    assert "T001" in output
+    assert "--trials" in output
+
+
+def test_different_yaml_paths_cannot_share_task_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _task(tmp_path, "T001", "task_id: shared\n")
+    _task(tmp_path, "T002", "task_id: shared\n")
+    with pytest.raises(SystemExit) as error:
+        _run_selected(tmp_path, "T001,T002", monkeypatch)
+    assert error.value.code == 1
+    output = capsys.readouterr().out
+    assert "Duplicate task_id 'shared'" in output
+    assert "T001" in output and "T002" in output
+
+
+@pytest.mark.parametrize(
+    "content",
+    ["task_name: missing\n", "task_id: null\n", "task_id: 42\n", "task_id: ' '\n"],
+)
+def test_missing_or_unusable_id_stops_before_gateway(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    content: str,
+) -> None:
+    _task(tmp_path, "T001", content)
+    with pytest.raises(SystemExit) as error:
+        _run_selected(tmp_path, "T001", monkeypatch)
+    assert error.value.code == 1
+    assert "nonempty string task_id" in capsys.readouterr().out
+
+
+def test_invalid_yaml_stops_before_gateway(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _task(tmp_path, "T001", "task_id: [broken\n")
+    with pytest.raises(SystemExit) as error:
+        _run_selected(tmp_path, "T001", monkeypatch)
+    assert error.value.code == 1
+    assert "Invalid batch task inputs" in capsys.readouterr().out
+
+
+def test_valid_task_order_and_metadata_are_preserved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = _task(
+        tmp_path, "T002", "task_id: T002\ntask_name: second\ndifficulty: hard\n"
+    )
+    second = _task(tmp_path, "T001", "task_id: T001\n")
+    with pytest.raises(AssertionError, match="gateway queried"):
+        _run_selected(tmp_path, "T002,T001", monkeypatch)
+    yamls, directory_map, metadata = batch_runner._collect_task_inputs(
+        [str(first), str(second)]
+    )
+    assert yamls == [str(first / "task.yaml"), str(second / "task.yaml")]
+    assert directory_map == {yamls[0]: str(first), yamls[1]: str(second)}
+    assert metadata == {
+        "T002": {"task_name": "second", "difficulty": "hard"},
+        "T001": {"task_name": "", "difficulty": ""},
+    }
+
+
+def test_duplicate_tasks_file_is_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _task(tmp_path, "T001", "task_id: T001\n")
+    tasks_file = tmp_path / "tasks.txt"
+    tasks_file.write_text("T001\nT001\n", encoding="utf-8")
+    with pytest.raises(SystemExit) as error:
+        _run_selected(tmp_path, None, monkeypatch, tasks_file)
+    assert error.value.code == 1
+    assert "Duplicate task selection" in capsys.readouterr().out
+
+
+def test_directory_aliases_do_not_bypass_identity_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    original = _task(tmp_path, "T001", "task_id: T001\n")
+    (tmp_path / "T001-alias").symlink_to(original, target_is_directory=True)
+    with pytest.raises(SystemExit) as error:
+        _run_selected(tmp_path, "T001,T001-alias", monkeypatch)
+    assert error.value.code == 1
+    assert "Duplicate task selection" in capsys.readouterr().out
+
+
+
+def test_failed_execution_futures_keep_each_task_and_trial(tmp_path, monkeypatch):
+    first = _task(tmp_path, "first", "task_id: T001\ntask_name: First\n")
+    second = _task(tmp_path, "second", "task_id: T002\ntask_name: Second\n")
+    traces = tmp_path / "traces"
+    traces.mkdir()
+    args = SimpleNamespace(
+        tasks_dir=str(tmp_path), tag=None, parallel=2, config=None,
+        timeout=60, trials=2, skip_preflight=True,
+    )
+
+    real_load = batch_runner.load_task_yaml
+
+    def load_task_yaml(path):
+        if threading.current_thread() is not threading.main_thread():
+            raise OSError(f"unable to open {Path(path).parent.name}")
+        return real_load(path)
+
+    monkeypatch.setattr(batch_runner, "load_task_yaml", load_task_yaml)
+    monkeypatch.setattr(batch_runner, "make_trace_dir", lambda _: str(traces))
+    monkeypatch.setattr(batch_runner, "check_gateway", lambda _: 18789)
+    monkeypatch.setattr(batch_runner, "restart_gateway", lambda *_: True)
+    monkeypatch.setattr(batch_runner, "find_missing_fixtures", lambda _: {})
+    monkeypatch.setattr(batch_runner, "setup_parallel_workers", lambda *a, **kw: {"task_slots": {}})
+    for name in (
+        "require_valid_config", "ensure_user_session_persistent", "stop_gateway",
+        "cleanup_mock_services", "kill_mcp_bridges", "cleanup_parallel_workers",
+        "reap_orphan_agent_processes",
+    ):
+        monkeypatch.setattr(batch_runner, name, Mock())
+    monkeypatch.setattr(batch_runner.time, "sleep", lambda _: None)
+
+    batch_runner.run_batch(
+        args,
+        lambda _: {"model": "judge", "base_url": "https://example.invalid"},
+        lambda _: {"model_id": "agent", "base_url": "https://example.invalid"},
+        lambda _: {},
+        lambda *a, **kw: [str(first), str(second)],
+    )
+
+    results = json.loads((traces / "batch_results.json").read_text(encoding="utf-8"))
+    by_id = {result["task_id"]: result for result in results}
+    assert set(by_id) == {"T001", "T002"}
+    for task_id, directory in [("T001", "first"), ("T002", "second")]:
+        result = by_id[task_id]
+        assert result["task_name"] == directory.title()
+        assert [trial["trial"] for trial in result["trials"]] == [1, 2]
+        assert {trial["error"] for trial in result["trials"]} == {f"unable to open {directory}"}
+
+    summary = json.loads((traces / "batch_summary.json").read_text(encoding="utf-8"))
+    assert summary["tasks"] == 2
+    assert summary["errored"] == 2
+
+
+@pytest.mark.parametrize("capture", [{}, {"service": {"trial": "captured"}}])
+def test_empty_audit_capture_stays_bound_to_trial(tmp_path, monkeypatch, capture):
+    from ce_runner import sandbox_helpers
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    class Service(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"trial":"later"}')
+
+    server = HTTPServer(("127.0.0.1", 0), Service)
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    endpoint = f"http://127.0.0.1:{server.server_port}/service/reset"
+    task = _task(
+        tmp_path,
+        "first",
+        f"task_id: T001\nservices:\n  - name: service\n    reset_endpoint: {endpoint}\n",
+    )
+    traces = tmp_path / "traces"
+    traces.mkdir()
+    source = tmp_path / "original.jsonl"
+    source.write_text('{"type":"session"}\n', encoding="utf-8")
+    args = SimpleNamespace(
+        tasks_dir=str(tmp_path),
+        tag=None,
+        parallel=1,
+        config=None,
+        timeout=60,
+        trials=1,
+        skip_preflight=True,
+    )
+    slot = dict(
+        task_id="T001",
+        agent_id="fixture",
+        port_offset=0,
+        sandbox_host_port=0,
+        sandbox_runner=Mock(),
+        task_def=SimpleNamespace(),
+        sandbox_url="unused",
+    )
+    monkeypatch.setattr(
+        batch_runner,
+        "setup_parallel_workers",
+        lambda *a, **kw: {"task_slots": {str(task / "task.yaml"): slot}},
+    )
+    monkeypatch.setattr(batch_runner, "make_trace_dir", lambda _: str(traces))
+    monkeypatch.setattr(batch_runner, "check_gateway", lambda _: 18789)
+    monkeypatch.setattr(batch_runner, "restart_gateway", lambda *_: True)
+    monkeypatch.setattr(batch_runner, "find_missing_fixtures", lambda _: {})
+    monkeypatch.setattr(batch_runner, "run_agent", lambda *a, **kw: str(source))
+    monkeypatch.setattr(batch_runner, "fetch_audit_data", lambda *a, **kw: capture)
+    monkeypatch.setattr(batch_runner, "collect_env_snapshot", lambda *a: {})
+    monkeypatch.setattr(batch_runner, "save_env_snapshot", lambda *a: None)
+    monkeypatch.setattr(
+        "ce_runner._common._agent_sessions_dir", lambda _: str(tmp_path / "absent")
+    )
+    for name in (
+        "require_valid_config",
+        "ensure_user_session_persistent",
+        "stop_gateway",
+        "cleanup_mock_services",
+        "kill_mcp_bridges",
+        "cleanup_parallel_workers",
+        "reap_orphan_agent_processes",
+        "start_mock_services_with_offset",
+        "reset_services_with_offset",
+    ):
+        monkeypatch.setattr(batch_runner, name, Mock())
+    monkeypatch.setattr(sandbox_helpers, "start_sandbox_container", Mock())
+    monkeypatch.setattr(sandbox_helpers, "stop_sandbox_container", Mock())
+    monkeypatch.setattr(
+        "ce_runner.pipeline.phase_grade", lambda *a, **kw: {"passed": True}
+    )
+    worker.start()
+    try:
+        batch_runner.run_batch(
+            args,
+            lambda _: {"model": "judge", "base_url": "unused"},
+            lambda _: {"model_id": "agent", "base_url": "unused"},
+            lambda _: {},
+            lambda *a, **kw: [str(task)],
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+        worker.join()
+    (trace,) = traces.glob("T001_*.jsonl")
+    events = [json.loads(line) for line in trace.read_text().splitlines()]
+    assert {
+        e["service_name"]: e["audit_data"]
+        for e in events
+        if e["type"] == "audit_snapshot"
+    } == capture

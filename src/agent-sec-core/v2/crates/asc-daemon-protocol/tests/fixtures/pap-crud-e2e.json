@@ -1,0 +1,256 @@
+{
+  "schemaVersion": 1,
+  "dynamicValues": {
+    "request_id": "a fresh UUID returned by the daemon for each response",
+    "policy_id": "the UUID returned by create Policy and reused by later steps"
+  },
+  "objects": {
+    "policyV1": {
+      "policyId": "${policy_id}",
+      "policyName": "protect-important-files-v1",
+      "revision": 1,
+      "template": {
+        "specVersion": "0.1",
+        "rules": [
+          {
+            "effect": "block",
+            "category": "file",
+            "action": "write",
+            "target": {
+              "type": "file",
+              "path": "/etc/agent/config.yaml"
+            },
+            "where": {
+              "operation": {
+                "eq": "delete"
+              }
+            }
+          },
+          {
+            "effect": "block",
+            "category": "file",
+            "action": "write",
+            "target": {
+              "type": "file",
+              "path": "/workspace/important/**"
+            },
+            "where": {
+              "operation": {
+                "eq": "delete"
+              }
+            }
+          }
+        ]
+      }
+    },
+    "policyV2": {
+      "policyId": "${policy_id}",
+      "policyName": "protect-important-files-v2",
+      "revision": 2,
+      "template": {
+        "specVersion": "0.1",
+        "rules": [
+          {
+            "effect": "block",
+            "category": "file",
+            "action": "write",
+            "target": {
+              "type": "file",
+              "path": "/srv/data"
+            },
+            "where": {
+              "operation": {
+                "eq": "delete"
+              }
+            }
+          }
+        ]
+      }
+    }
+  },
+  "steps": [
+    {
+      "name": "create-policy",
+      "request": {
+        "method": "policy.templates.create",
+        "params": {
+          "policyName": "protect-important-files-v1",
+          "template": {
+            "specVersion": "0.1",
+            "rules": [
+              {
+                "effect": "block",
+                "category": "file",
+                "action": "write",
+                "target": {
+                  "type": "file",
+                  "path": "/etc/agent/config.yaml"
+                },
+                "where": {
+                  "operation": {
+                    "eq": "delete"
+                  }
+                }
+              },
+              {
+                "effect": "block",
+                "category": "file",
+                "action": "write",
+                "target": {
+                  "type": "file",
+                  "path": "/workspace/important/**"
+                },
+                "where": {
+                  "operation": {
+                    "eq": "delete"
+                  }
+                }
+              }
+            ]
+          }
+        }
+      },
+      "captures": [
+        {
+          "name": "policy_id",
+          "pointer": "/result/policyId",
+          "format": "uuid"
+        }
+      ],
+      "expectedResponse": {
+        "requestId": "${request_id}",
+        "result": {
+          "$ref": "policyV1"
+        }
+      }
+    },
+    {
+      "name": "update-policy",
+      "request": {
+        "method": "policy.templates.update",
+        "params": {
+          "policyId": "${policy_id}",
+          "policyName": "protect-important-files-v2",
+          "template": {
+            "specVersion": "0.1",
+            "rules": [
+              {
+                "effect": "block",
+                "category": "file",
+                "action": "write",
+                "target": {
+                  "type": "file",
+                  "path": "/srv/data"
+                },
+                "where": {
+                  "operation": {
+                    "eq": "delete"
+                  }
+                }
+              }
+            ]
+          }
+        }
+      },
+      "captures": [],
+      "expectedResponse": {
+        "requestId": "${request_id}",
+        "result": {
+          "$ref": "policyV2"
+        }
+      }
+    },
+    {
+      "name": "get-policy",
+      "request": {
+        "method": "policy.templates.get",
+        "params": {
+          "id": "${policy_id}",
+          "revision": 2
+        }
+      },
+      "captures": [],
+      "expectedResponse": {
+        "requestId": "${request_id}",
+        "result": {
+          "$ref": "policyV2"
+        }
+      }
+    },
+    {
+      "name": "list-policies",
+      "request": {
+        "method": "policy.templates.list",
+        "params": {
+          "limit": 10,
+          "offset": 0
+        }
+      },
+      "captures": [],
+      "expectedResponse": {
+        "requestId": "${request_id}",
+        "result": {
+          "items": [
+            {
+              "$ref": "policyV2"
+            }
+          ],
+          "total": 1
+        }
+      }
+    },
+    {
+      "name": "list-scopes",
+      "request": {
+        "method": "policy.scopes.list",
+        "params": {
+          "limit": 10,
+          "offset": 0
+        }
+      },
+      "captures": [],
+      "expectedResponse": {
+        "requestId": "${request_id}",
+        "result": {
+          "items": [],
+          "total": 0
+        }
+      }
+    },
+    {
+      "name": "list-bindings",
+      "request": {
+        "method": "policy.bindings.list",
+        "params": {
+          "limit": 10,
+          "offset": 0
+        }
+      },
+      "captures": [],
+      "expectedResponse": {
+        "requestId": "${request_id}",
+        "result": {
+          "items": [],
+          "total": 0
+        }
+      }
+    },
+    {
+      "name": "delete-policy",
+      "request": {
+        "method": "policy.templates.delete",
+        "params": {
+          "id": "${policy_id}",
+          "revision": 2
+        }
+      },
+      "captures": [],
+      "expectedResponse": {
+        "requestId": "${request_id}",
+        "result": {
+          "$ref": "policyV2"
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""Regression tests for devops/kernel-dev/scripts/build-kernel.sh.
+
+Covers:
+1. `get_latest_kernel()` emits only the bare version string on stdout (both
+   online and offline fallback) and writes ANSI status logs to stderr so
+   `kernel_ver=$(get_latest_kernel)` never corrupts paths or wget URLs.
+2. `build_upstream()` with `KERNEL_VERSION=latest` downloads a clean URL and
+   propagates `make` failures through the backgrounded `| tee` pipeline.
+3. `install_kernel` resolves `latest` or an explicit version argument rather
+   than looking up `linux-upstream` or `linux-latest`.
+"""
+
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+SCRIPT = (
+    Path(__file__).resolve().parents[1]
+    / "devops"
+    / "kernel-dev"
+    / "scripts"
+    / "build-kernel.sh"
+)
+
+
+@unittest.skipUnless(os.name == "posix", "POSIX bash is required")
+class BuildKernelScriptTestCase(unittest.TestCase):
+    def _run_bash(self, body: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["bash", "-c", body],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+    def test_get_latest_kernel_stdout_is_clean_version_online_and_offline(self):
+        online = self._run_bash(
+            f"""
+            set -eo pipefail
+            source "{SCRIPT}"
+            curl() {{ echo '<a href="linux-6.13.4.tar.xz">6.13.4</a>'; }}
+            get_latest_kernel
+            """
+        )
+        self.assertEqual(online.returncode, 0, msg=online.stderr)
+        self.assertEqual(online.stdout, "6.13.4\n")
+        self.assertNotIn("\x1b", online.stdout)
+        self.assertIn("Latest stable kernel: 6.13.4", online.stderr)
+
+        offline = self._run_bash(
+            f"""
+            set -eo pipefail
+            source "{SCRIPT}"
+            curl() {{ return 1; }}
+            get_latest_kernel
+            """
+        )
+        self.assertEqual(offline.returncode, 0, msg=offline.stderr)
+        self.assertEqual(offline.stdout, "6.12.9\n")
+        self.assertNotIn("\x1b", offline.stdout)
+        self.assertIn("using fallback: 6.12.9", offline.stderr)
+
+    def test_build_upstream_uses_clean_url_and_propagates_make_failure(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            url_record = tmp / "wget_url.txt"
+            log_file = tmp / "build.log"
+            res = self._run_bash(
+                f"""
+                set -eo pipefail
+                source "{SCRIPT}"
+                WORK_DIR="{tmp}/work"
+                LOG_FILE="{log_file}"
+                KERNEL_VERSION="latest"
+                PARALLEL_JOBS="2"
+                CONFIG_TYPE="defconfig"
+                IMAGE_TARGET="bzImage"
+                IMAGE_PATH="arch/x86/boot/bzImage"
+                curl() {{ echo "linux-6.13.4.tar.xz"; }}
+                wget() {{
+                    printf '%s' "$2" > "{url_record}"
+                    touch "$WORK_DIR/linux-6.13.4.tar.xz"
+                }}
+                tar() {{ mkdir -p "$WORK_DIR/linux-6.13.4"; }}
+                command() {{
+                    if [ "$1" = "-v" ] && [ "$2" = "ccache" ]; then return 1; fi
+                    builtin command "$@"
+                }}
+                make() {{
+                    if [ "$1" = "defconfig" ]; then return 0; fi
+                    echo "simulated compile error"
+                    return 2
+                }}
+                build_upstream
+                """
+            )
+            self.assertNotEqual(
+                res.returncode,
+                0,
+                msg="build_upstream must fail when make fails inside the | tee pipeline",
+            )
+            self.assertEqual(
+                url_record.read_text(encoding="utf-8"),
+                "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.13.4.tar.xz",
+            )
+
+    def test_install_kernel_resolves_latest_and_explicit_version(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            (tmp / "work" / "linux-6.13.4").mkdir(parents=True)
+            (tmp / "work" / "linux-6.14.1").mkdir(parents=True)
+            pwd_log = tmp / "install_dirs.txt"
+
+            res = self._run_bash(
+                f"""
+                set -eo pipefail
+                source "{SCRIPT}"
+                WORK_DIR="{tmp}/work"
+                LOG_FILE="{tmp}/install.log"
+                SUDO_CMD=""
+                KERNEL_VERSION="upstream"
+                curl() {{ echo "linux-6.13.4.tar.xz"; }}
+                make() {{
+                    if [ "$1" = "modules_install" ]; then pwd >> "{pwd_log}"; fi
+                    return 0
+                }}
+                grub2-mkconfig() {{ return 0; }}
+                install_kernel "upstream" "latest"
+                install_kernel "upstream" "6.14.1"
+                """
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
+            recorded = pwd_log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(
+                recorded,
+                [f"{tmp}/work/linux-6.13.4", f"{tmp}/work/linux-6.14.1"],
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

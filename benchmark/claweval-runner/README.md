@@ -1,0 +1,325 @@
+# ce-runner
+
+[中文版](README_zh.md)
+
+Orchestrate [claw-eval](https://github.com/claw-eval/claw-eval) evaluation tasks through the openclaw agent. Handles agent execution, session-to-trace conversion, and LLM-judge grading.
+
+## Quick Start
+
+```bash
+# 1. Clone the anolisa monorepo and enter this runner
+git clone <anolisa-repo-url>
+cd anolisa/benchmark/claweval-runner
+
+# 2. One-shot environment setup (see below for what it does).
+#    This also clones the pinned claw-eval sources into ./claw-eval.
+MODEL_API_KEY=sk-xxx python scripts/setup_env.py
+
+# 3. Run via `uv run` (uses the .venv created by setup, no activation needed).
+#    Pass --config so the run picks up claw-eval/config.yaml (not auto-loaded).
+uv run ce-runner run claw-eval/tasks/T001zh_email_triage --config claw-eval/config.yaml
+uv run ce-runner batch --prefix T --range 1-5 --parallel 4 --config claw-eval/config.yaml
+```
+
+> **Always invoke commands with `uv run <cmd>`.** It auto-resolves the project's `.venv`, ensures the right interpreter / dependencies, and avoids stale shell PATH issues. `source .venv/bin/activate` is supported but discouraged.
+
+## Prerequisites
+
+These must be installed **before** running `setup_env.py`:
+
+- Docker >= 24.0 (daemon running)
+- Node.js >= 18 (for the `openclaw` CLI)
+- openclaw **= 2026.4.22** (`openclaw --version`) — **Only version 4.22 has been fully tested; other versions may have compatibility issues. Strongly recommend using 4.22.**
+- Python >= 3.11
+
+`MODEL_API_KEY` should be exported (optionally `MODEL_BASE_URL`, `MODEL_ID`); otherwise the model-config step is skipped.
+
+## Environment Setup
+
+`scripts/setup_env.py` is idempotent and end-to-end. It runs the following steps:
+
+| Step | Action |
+|------|--------|
+| 1 | Check prerequisites: Python >= 3.11, git, curl, Docker, Node.js >= 18, npm, openclaw = 2026.4.22 |
+| 2 | Clone the pinned `claw-eval` sources into `claw-eval/` (repo + revision pinned in `scripts/setup_env.py`) |
+| 3 | Ensure `uv` package manager (standalone binary install via curl) |
+| 4 | Create `./.venv` via `uv venv`; inject `VIRTUAL_ENV` + `PATH` |
+| 5 | Install ce-runner `[dev]` + claw-eval `[mock,sandbox]` + sandbox-server reqs via `uv pip` |
+| 6 | Run `scripts/configure_openclaw.py` to set openclaw config (with pre/post gateway health check) |
+| 7 | Ensure openclaw gateway service: `install` if missing/disabled, `start` if stopped |
+| 8 | Run `scripts/configure_model.py --api-key $MODEL_API_KEY` (skipped if env unset) |
+| 9 | Install `mcporter` via npm (required for MCP tool dispatch) |
+| 10 | Patch `claw-eval/Dockerfile.agent` — backup to `.bak` and remove TUNA mirror lines |
+| 11 | `docker build -t claw-eval-agent:latest -f claw-eval/Dockerfile.agent claw-eval/` |
+| 12 | Download + extract task fixtures from Hugging Face (videos, etc.; `--skip-fixtures` to skip) |
+| 13 | Verify: `ce-runner --help`, `claw-eval --help`, `openclaw gateway status`, Docker, env cleanliness |
+
+After setup, prefix every command with `uv run` (e.g. `uv run ce-runner --help`, `uv run pytest`, `uv run python scripts/list_tasks.py`). `ce-runner` and `claw-eval` are exposed as console scripts inside the venv and resolved automatically by `uv run`.
+
+### Running a unit test without a gateway
+
+From `benchmark/claweval-runner`, this task-inventory test uses temporary task
+files and does not need Docker, a model, or an OpenClaw gateway:
+
+```bash
+uv run pytest --noconftest -q tests/test_task_metadata_comments.py
+```
+
+Selecting one test file without `--noconftest` still loads the runner's session
+fixture. On teardown it cleans up ClawEval services and configuration and
+attempts to restart the gateway. Use `--noconftest` only for tests that do not
+depend on those fixtures. Run integration tests with the fixtures enabled in a
+dedicated evaluation environment, not against a shared gateway.
+
+## Model Configuration
+
+```bash
+# Re-run with a new key any time
+uv run python scripts/configure_model.py --api-key sk-xxx \
+  --base-url https://api.provider.com/v1 --model-id your-model
+
+# Or via environment
+export MODEL_API_KEY=sk-xxx MODEL_BASE_URL=https://api.example.com/v1 MODEL_ID=gpt-4o
+```
+
+## Usage
+
+All commands below assume `uv run` (project venv is auto-resolved).
+
+The runner currently uses the MCP SDK 1.x FastMCP interfaces. Its dependency
+range excludes SDK 2.x until those server interfaces are migrated; fresh installs
+and lock updates therefore stay on the supported 1.x line.
+
+> **`--config` is required unless the model/judge env vars are exported.** `run`/`batch` do **not** auto-load `claw-eval/config.yaml`; pass `--config claw-eval/config.yaml` (written by `scripts/configure_model.py`), or export `MODEL_API_KEY`/`MODEL_BASE_URL`/`MODEL_ID` and `JUDGE_API_KEY`/`JUDGE_BASE_URL`/`JUDGE_MODEL_ID`.
+
+```bash
+# Single task
+uv run ce-runner run claw-eval/tasks/T001zh_email_triage --config claw-eval/config.yaml
+
+# Batch
+uv run ce-runner batch --prefix T --range 1-10 --parallel 5 --config claw-eval/config.yaml
+uv run ce-runner batch --prefix T --range 1-5 --trials 3 --parallel 5 --config claw-eval/config.yaml
+uv run ce-runner batch --tag general --parallel 4 --config claw-eval/config.yaml
+uv run ce-runner batch --tasks-file tasks.txt --parallel 4 --config claw-eval/config.yaml
+uv run ce-runner batch --tasks-string T001zh_email_triage,T002zh_calendar --parallel 4 --config claw-eval/config.yaml
+uv run ce-runner batch --prefix M --range 1-10:2 --parallel 3 --config claw-eval/config.yaml   # every 2nd M task
+```
+
+### Task Types
+
+ce-runner supports three task prefixes with different execution modes:
+
+| Prefix | Mode | Description |
+|--------|------|-------------|
+| T | General | Mock services + sandbox container; standard tool-use evaluation |
+| M | Multimodal | HTTP API first turn (image/video attachments) + sandbox container |
+| C | User Agent | Multi-round agent ↔ UserAgent dialogue loop |
+
+Follow-up turns use the OpenClaw session returned by the preceding turn. This
+also applies when an image prompt opens an HTTP session with a gateway-generated
+ID. If the continuation transcript is missing, the runner reports that failure.
+
+### Key Options
+
+| Option | Default | Description |
+|---|---|---|
+| `--config` | — | Path to config YAML (e.g. `claw-eval/config.yaml`) with `model`/`judge` sections. Required unless the model/judge env vars are exported. |
+| `--parallel N` | 4 | Number of parallel agent workers |
+| `--trials N` | 1 | Trials per task (for pass@k) |
+| `--timeout N` | 600 | Agent timeout in seconds |
+| `--sandbox-image` | `claw-eval-agent:latest` | Docker image for sandbox |
+| `--tasks-file` | — | File with task IDs (one per line) |
+| `--tasks-string` | — | Comma-separated exact task names (mutually exclusive with --tasks-file) |
+| `--filter` | — | Case-insensitive substring match on task directory name; parent paths are ignored |
+| `--grade-parallel` | min(parallel,2) | Parallel workers for LLM judge grading |
+| `--chunk-size` | 4 | Tasks per chunk (controls peak memory; auto-raised to --parallel) |
+| `--trace-prefix` | `openclaw` | Prefix for trace directory name |
+| `--skip-preflight` | false | Skip openclaw plugins + docker pre-flight checks |
+
+## Output
+
+Batch inputs must select each task YAML only once and declare unique, nonempty string
+`task_id` values. Duplicate selections (including directory aliases), conflicting IDs,
+and unreadable or invalid task YAMLs produce an error before gateway or worker setup.
+Use `--trials` to execute a task repeatedly.
+
+```
+claw-eval/traces/openclaw_<YY-MM-DD-HH-MM>-<unique-suffix>/
+├── <task_id>_xxxx.jsonl   # Converted trace
+├── batch_results.json     # Per-trial results
+└── batch_summary.json     # Aggregate summary
+```
+
+For each converted trial, `batch_results.json` retains the input and output token
+counts recorded in the trace, including measured zeros. A failed regrade does
+not erase those measurements. Older traces may omit them.
+
+For repeated trials, the batch summary records `mean_pass_at_1` as the mean
+single-attempt pass probability across tasks. The existing `pass_at_N` field
+counts tasks with at least one passing trial among N attempts. For example, if
+two tasks pass one and two of their two trials, respectively, the single-attempt
+estimate is 75% while both tasks pass at least once.
+
+When regrading with `python -m ce_runner.grader_runner --trace TRACE --task-yaml TASK`,
+the task YAML must match the `task_id` in the trace header. A mismatch reports
+both IDs and preserves the trace. If a regrade fails without replacing the trace,
+the runner reports the failure instead of using the previous score.
+
+Grading stages the complete UTF-8 trace beside the destination before replacing
+it. Serialization, write or replacement failures leave the previous trace intact
+and report an error so grading can be retried. Existing permissions and symlink
+targets are preserved. This provides atomic visibility on local filesystems;
+it does not guarantee power-loss durability or coordinate concurrent graders.
+
+## Architecture: MCP Tool Injection & Anti-Cheat Isolation
+
+ce-runner uses openclaw's native MCP runtime (stdio) to expose task-specific tools to the agent. The key challenge is ensuring the agent can **only** access its own task's tools and cannot read host files (e.g. `grader.py`) to cheat.
+
+### Core Mechanism
+
+Each task agent is configured with three tool policies working together:
+
+```json
+{
+  "id": "claweval-t001zh_email_triage",
+  "tools": {
+    "allow": [
+      "exec",
+      "claw-eval-mock-T001zh_email_triage__gmail_list_messages",
+      "claw-eval-mock-T001zh_email_triage__gmail_send_message",
+      "claw-eval-sandbox-T001zh_email_triage__Bash",
+      "claw-eval-sandbox-T001zh_email_triage__Read",
+      "..."
+    ],
+    "deny": [
+      "exec", "read", "write", "edit", "process", "browser",
+      "canvas", "nodes", "cron", "sessions_list", "sessions_history",
+      "sessions_send", "sessions_spawn", "sessions_yield", "subagents",
+      "web_fetch", "session_status", "memory_get", "memory_search",
+      "anolisa_memory_search", "anolisa_memory_get", "memory_observe",
+      "memory_get_context",
+      "other-mcp-server__*"
+    ],
+    "exec": { "security": "full", "ask": "off" }
+  }
+}
+```
+
+| Policy | Role |
+|--------|------|
+| `tools.allow` | Explicit allowlist: `exec` (enables tool execution) + task MCP tools in `serverKey__toolName` format (double underscore). Only listed tools are available to the model. |
+| `tools.deny` | Blocks all built-in gateway tools (host exec/read/write/browser/etc.), the agent-memory plugin's persistent-memory tools, and other MCP servers' tools. Prevents host filesystem access and stops the *model* from invoking any host memory tool. It does not reach the plugin's own host-side hooks — see [Host Memory Isolation](#host-memory-isolation). |
+| `tools.exec` | Sets MCP tool execution security policy (required for tool calls to succeed). |
+
+### Two MCP Servers Per Task
+
+| Server | Purpose | Tool Examples |
+|--------|---------|---------------|
+| `claw-eval-mock-<task_id>` | Mock services (email, calendar, etc.) running on host | `gmail_list_messages`, `calendar_create_event` |
+| `claw-eval-sandbox-<task_id>` | Sandbox bridge routing to Docker container | `Bash`, `Read`, `Write`, `Edit`, `Glob`, `Grep` |
+
+Both are registered via `openclaw mcp set` (persisted, stdio transport). The sandbox bridge routes all file/shell operations to an isolated Docker container — even when the agent calls `Bash`, it executes inside the container, not on the host.
+
+### Batch Cross-Task Isolation
+
+In batch mode, each task's deny list also includes other tasks' MCP server names (`claw-eval-mock-<other_task>__*`), preventing one agent from calling another task's mock services.
+
+### Host Memory Isolation
+
+Where the agent-memory OpenClaw plugin is installed and enabled, it registers its tools directly on the gateway instead of through an MCP server, so the `claw-eval-*__*` wildcards above never match them — the same reason the host `memory-core` plugin's `memory_get` / `memory_search` are denied by plain name. Its store persists across tasks, runs, and gateway restarts, which would let one agent read what an earlier task recorded and leave answers behind for the next one. Every task therefore denies all four plugin tools:
+
+| Denied | Provided by |
+|--------|-------------|
+| `anolisa_memory_search`, `anolisa_memory_get` | agent-memory ≥ 0.2.8 (namespaced names) |
+| `memory_observe`, `memory_get_context` | agent-memory (all versions) |
+| `memory_get`, `memory_search` | agent-memory ≤ 0.2.7 and OpenClaw's own `memory-core` |
+
+The last row is why both spellings stay in the list: `memory_get` / `memory_search` were the plugin's own read/search names before 0.2.8 and are also the host `memory-core` built-ins, so denying them covers the old plugin and the host backend at once.
+
+#### What the deny list does not cover
+
+`tools.deny` gates the tools the *model* is allowed to call. The plugin also installs two host-side hooks that never pass through that gate — they talk to the agent-memory MCP child directly over stdio:
+
+| Hook | What it does during a benchmark task |
+|------|--------------------------------------|
+| `before_prompt_build` (auto-recall) | Searches the store for the task prompt and returns the hits as `prependContext`, so the agent reads what earlier tasks recorded without calling a tool |
+| `agent_end` (auto-capture) | Writes the last assistant message to the store through `memory_observe` when it matches a trigger phrase, so the agent leaves state behind for the next task without calling a tool |
+
+Neither hook has a configuration knob: `openclaw.plugin.json`'s `configSchema` exposes only `binaryPath`, `userId`, `profile`, `maxReadBytes`, `maxWriteBytes`, `sessionId` and `sessionDir`, so this runner cannot switch them off per task. **The deny list therefore guarantees that the model cannot invoke the host's memory tools; on its own it does not guarantee memory isolation.** A benchmark whose scores must not depend on host memory has to run on a host where the agent-memory plugin is not loaded. That is a host property, not a task property — confirm it in the gateway log, where the plugin writes `agent-memory: plugin registered (...)` once when it loads and `agent-memory: auto-recall injected N memory result(s) for prompt` on every turn it injects. The runner's pre-flight runs `openclaw plugins doctor`, but that reports plugin *load failures*; it is not a presence check for this plugin.
+
+### Implementation
+
+Core logic: `src/ce_runner/tool_injector.py`
+- `_build_allowlist()` — constructs `alsoAllow` from task.yaml tools + sandbox tools
+- `_build_deny_list()` — constructs the *extra* `deny` entries from other MCP servers
+- `_DENY_BUILTIN_TOOLS` — static list of gateway built-in tools to block
+- `_DENY_MEMORY_PLUGIN_TOOLS` — static list of agent-memory plugin tools to block
+- `_DENY_HOST_TOOLS` — built-ins + memory plugin tools; the deny baseline `build_agent_tools()` starts from
+
+## Scripts
+
+| Script | Description |
+|---|---|
+| `scripts/setup_env.py` | One-shot environment setup (see table above) |
+| `scripts/configure_model.py` | Configure model API key / base-url / model-id |
+| `scripts/configure_openclaw.py` | Configure openclaw settings for ce-runner |
+| `scripts/run_integration_test.py` | End-to-end integration test with timestamp & score checks |
+| `scripts/run_task_compare.py` | Run a task in native + ce-runner modes for comparison |
+| `scripts/list_tasks.py` | List tasks grouped by prefix (T/M/C) and difficulty |
+| `scripts/debug_task.py` | Single-task interactive debug with verbose output |
+| `scripts/analyze.py` | Analyze batch trace artifacts |
+| `scripts/summarize_results.py` | Summarize batch results. With `--config`, a relative `defaults.trace_dir` (default: `traces`) is relative to the YAML file's directory. Use `--input` to select a specific results file instead. |
+| `scripts/compare_session_trace_tokens.py` | Compare session/trace token totals; report missing archives as `missing_session` and missing traces as `missing_trace` while streaming JSONL records |
+| `scripts/generate_trial_reports.py` | Generate per-trial detailed reports |
+| `scripts/prompt_task.py` | Send a prompt to a task agent and print its reply |
+| `scripts/check_api_key.py` | Test API key connectivity |
+| `scripts/check_openclaw_env.py` | Inspect openclaw environment (`--fix` to cleanup) |
+
+For example, from `benchmark/claweval-runner`, the following runs a turn against
+the configured model. Use a dedicated evaluation gateway: the helper requires a
+running OpenClaw gateway, starts a Docker sandbox, configures task tools and
+mock services, and restarts the gateway before sending the prompt.
+
+```bash
+uv run python scripts/prompt_task.py T001zh_email_triage --prompt "List the available emails."
+```
+
+To inspect the task definition without starting services or calling a model,
+read `claw-eval/tasks/T001zh_email_triage/task.yaml` instead.
+
+The offline token comparison marks a trial `insufficient_evidence` when any
+supplied token count is not a non-negative integer. Other trials still appear
+in the summary and CSV. Integer strings and explicit zeros are accepted.
+Omitted session totals and cache counters default to zero; a trace-end record
+and its aggregate counters remain optional.
+
+Fixed-port per-trial sandboxes attempt stop and force removal when startup
+readiness fails or is interrupted, before any handle reaches the caller.
+Shutdown also attempts removal after a failed stop. Cleanup warnings expose
+unreleased resources, and the original startup failure remains visible.
+
+## Troubleshooting
+
+`list_tasks.py` supports a custom `--tasks-dir` and `--format json|names`; its default
+grouped display stays unchanged. JSON includes task metadata and `directory_name`.
+Names mode emits exact directory names for `--tasks-file`, including when a YAML's
+`task_id` differs from its directory. Empty selections produce `[]` JSON or an empty
+names stream. Both machine formats write UTF-8, including when the console's default
+encoding cannot represent task names.
+
+```bash
+python scripts/list_tasks.py --tasks-dir ./custom-tasks --prefix T --format json
+python scripts/list_tasks.py --tasks-dir ./custom-tasks --difficulty hard --format names > selected-tasks.txt
+uv run ce-runner batch --tasks-dir ./custom-tasks --tasks-file selected-tasks.txt --config claw-eval/config.yaml
+```
+
+| Issue | Fix |
+|---|---|
+| `uv` command not found after setup | `python -m pip install --upgrade uv` (rerun setup) |
+| `command not found: ce-runner` | use `uv run ce-runner ...` instead of bare `ce-runner` |
+| Gateway service disabled / not installed | rerun `python scripts/setup_env.py` (auto installs and starts) |
+| Gateway running but unreachable | `openclaw gateway restart` |
+| Docker permission denied | `sudo usermod -aG docker $USER && newgrp docker` |
+| Sandbox image build slow / fails on TUNA | already handled — setup patches the Dockerfile to official PyPI; restore via `Dockerfile.agent.bak` if needed |
+| Environment polluted | `uv run python scripts/check_openclaw_env.py --fix` |
+| Mock services port conflict (9100–9116) | `ss -tlnp \| grep 91` to locate, then kill |

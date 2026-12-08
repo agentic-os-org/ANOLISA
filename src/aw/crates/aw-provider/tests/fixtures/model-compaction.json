@@ -1,0 +1,43 @@
+[
+  {
+    "name": "model.before_request",
+    "agent": { "adapter": "codex", "binding_id": "work", "instance_id": "instance-1" },
+    "session_id": "session-1",
+    "turn_id": "turn-1",
+    "model_request": {
+      "request_id": "request-1",
+      "attempt": 1,
+      "model": "example-model",
+      "api": "responses",
+      "body_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+    },
+    "native": {}
+  },
+  {
+    "name": "model.before_request",
+    "agent": { "adapter": "pi", "binding_id": "work", "instance_id": "instance-2" },
+    "session_id": "session-2",
+    "model_request": {
+      "request_id": "request-1",
+      "attempt": 1,
+      "model": "example-model",
+      "api": "responses",
+      "body_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+    },
+    "native": {}
+  },
+  {
+    "name": "compact.before",
+    "agent": { "adapter": "sdk", "binding_id": "work", "instance_id": "instance-1" },
+    "session_id": "session-1",
+    "compaction": { "id": "compact-1", "trigger": "manual" },
+    "native": {}
+  },
+  {
+    "name": "compact.after",
+    "agent": { "adapter": "sdk", "binding_id": "work", "instance_id": "instance-1" },
+    "session_id": "session-1",
+    "compaction": { "id": "compact-1", "trigger": "manual", "context_revision": "history-2" },
+    "native": {}
+  }
+]

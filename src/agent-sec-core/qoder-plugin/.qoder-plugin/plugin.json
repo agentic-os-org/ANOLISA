@@ -1,0 +1,5 @@
+{
+  "name": "agent-sec-core",
+  "version": "1.4.0",
+  "description": "Agent security core hooks for Qoder CLI."
+}

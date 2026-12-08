@@ -1,0 +1,88 @@
+{
+  "id": "aw-native-hooks",
+  "name": "AW native tool hooks",
+  "contracts": { "agentToolResultMiddleware": ["openclaw"] },
+  "activation": { "onStartup": true },
+  "configSchema": {
+    "$defs": {
+      "lifecycle": {
+        "type": "array",
+        "items": {
+          "type": "object", "additionalProperties": false,
+          "required": ["step", "onError", "budgetMs"],
+          "properties": {
+            "step": { "type": "string", "minLength": 1 },
+            "onError": { "const": "report" },
+            "budgetMs": { "type": "integer", "minimum": 1, "maximum": 12000 },
+            "replaceResult": { "type": "boolean", "const": false }
+          }
+        }
+      }
+    },
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["binary", "binding", "ready", "hooks"],
+    "properties": {
+      "reloadable": { "type": "boolean" },
+      "binary": { "type": "string", "minLength": 1 },
+      "binding": { "type": "string", "minLength": 1 },
+      "ready": {
+        "type": "object", "additionalProperties": false,
+        "required": ["path", "token"],
+        "properties": {
+          "path": { "type": "string", "minLength": 1 },
+          "token": { "type": "string", "minLength": 1 }
+        }
+      },
+      "hooks": {
+        "type": "object", "additionalProperties": false,
+        "required": ["before", "after"],
+        "properties": {
+          "input.submit": { "$ref": "#/properties/hooks/properties/before" },
+          "session.start": { "$ref": "#/$defs/lifecycle" },
+          "turn.stop": { "$ref": "#/$defs/lifecycle" },
+          "session.end": { "$ref": "#/$defs/lifecycle" },
+          "before": {
+            "type": "array",
+            "items": {
+              "type": "object", "additionalProperties": false,
+              "required": ["step", "onError", "budgetMs"],
+              "properties": {
+                "step": { "type": "string", "minLength": 1 },
+                "onError": { "type": "string", "enum": ["report", "block"] },
+                "budgetMs": { "type": "integer", "minimum": 1, "maximum": 12000 },
+                "replaceResult": { "type": "boolean" }
+              }
+            }
+          },
+          "after": {
+            "type": "array",
+            "items": {
+              "type": "object", "additionalProperties": false,
+              "required": ["step", "onError", "budgetMs"],
+              "properties": {
+                "step": { "type": "string", "minLength": 1 },
+                "onError": { "type": "string", "enum": ["report"] },
+                "budgetMs": { "type": "integer", "minimum": 1, "maximum": 12000 },
+                "replaceResult": { "type": "boolean" }
+              }
+            }
+          },
+          "final": {
+            "type": "array",
+            "items": {
+              "type": "object", "additionalProperties": false,
+              "required": ["step", "onError", "budgetMs"],
+              "properties": {
+                "step": { "type": "string", "minLength": 1 },
+                "onError": { "type": "string", "enum": ["block"] },
+                "budgetMs": { "type": "integer", "minimum": 1, "maximum": 12000 },
+                "replaceResult": { "type": "boolean", "const": false }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

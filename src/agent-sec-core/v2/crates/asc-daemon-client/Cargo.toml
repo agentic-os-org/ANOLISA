@@ -1,0 +1,34 @@
+[package]
+name = "asc-daemon-client"
+description = "Bounded daemon-only UDS client for AgentSecCore"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+testing = []
+
+[dependencies]
+serde.workspace = true
+asc-observability.workspace = true
+tracing.workspace = true
+asc-daemon-protocol = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+socket2 = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nix.workspace = true
+
+[dev-dependencies]
+opentelemetry.workspace = true
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
+tracing-opentelemetry.workspace = true
+tracing-subscriber.workspace = true
+uuid = { workspace = true }
+
+[lints]
+workspace = true

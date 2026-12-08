@@ -1,0 +1,40 @@
+# Tokenless build orchestration
+# Usage: just build       (setup rtk + build all)
+#        just setup-rtk   (clone + patch rtk only)
+
+rtk_dir   := "third_party/rtk"
+
+# Default: list available recipes
+default:
+    @just --list
+
+# Fetch the pinned RTK commit and apply Tokenless patches
+setup-rtk:
+    bash packaging/build/setup-rtk.sh {{rtk_dir}}
+
+# Remove cloned rtk directory (use when switching versions or re-patching)
+clean-rtk:
+    rm -rf {{rtk_dir}}
+    @echo "rtk directory removed. Run 'just setup-rtk' to re-clone."
+
+# Build tokenless (RTK is a path dependency fetched by setup-rtk)
+build: setup-rtk
+    cargo build --release
+
+# Build everything (RTK and TOON are linked in as library crates)
+build-all: build
+
+# Run tokenless crate tests (rtk excluded — vendored third-party)
+test: setup-rtk
+    cargo test -p tokenless-cli -p tokenless-schema -p tokenless-stats
+
+# Clean build artifacts
+clean:
+    cargo clean --release
+
+# Verify all binaries are built
+verify: build-all
+    @echo ""
+    @echo "=== Verification ==="
+    target/release/tokenless --version || echo "tokenless: FAILED"
+    target/release/tokenless rtk --version || echo "tokenless rtk: FAILED"
