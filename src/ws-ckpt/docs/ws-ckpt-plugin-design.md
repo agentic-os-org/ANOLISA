@@ -148,7 +148,7 @@ OpenClaw 的列表接口不在此变更范围。
 
 ### ws-ckpt-rollback 的 DAG 祖先回退
 
-`target` 和 `num_ancestors`（hermes snake_case）/ `numAncestors`（openclaw camelCase）互斥，至少提供一个。CLI 的 `-n 1` 表示 head 本身；plugin 在每轮结束后已经为当前状态创建 head，因此面向用户的“回退 N 轮”会映射到 CLI `ws-ckpt rollback -w <ws> -n <N+1>`。两个 plugin 各自校验 `>= 1`，与 `ancestor()` 入口校验形成四层防御。
+`target` 和 `num_ancestors`（hermes snake_case）/ `numAncestors`（openclaw camelCase）互斥，至少提供一个。CLI 的 `-n 1` 表示 head 本身；plugin 把 `num_ancestors`/`numAncestors` 原样传给 CLI `ws-ckpt rollback -w <ws> -n <N>`，不做 +1 偏移；`-n` 沿父链逐个计数所有 checkpoint（手动创建的也算），不区分 turn；只有在 autoCheckpoint 每轮结束恰好成功创建一个 checkpoint、且两轮之间没有其他 checkpoint 时，撤销最近 N 轮才对应传 N+1，否则应改用 `target` 指定核实过的目标。两个 plugin 各自校验 `>= 1`，与 `ancestor()` 入口校验形成四层防御。
 
 两个 plugin 均暴露可选布尔参数 `preview`。为 `true` 时透传 CLI `--preview`，返回完整文件变更摘要，不刷新 snapshot cache，也不把成功结果描述为已经完成回滚。
 

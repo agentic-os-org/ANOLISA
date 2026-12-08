@@ -133,9 +133,14 @@ export function registerTools(api: OpenClawPluginApi): void {
           numAncestors: {
             type: "integer",
             description:
-              "Number of steps to go back " +
+              "Number of checkpoints to walk back along the parent chain " +
               "(>=1, mutually exclusive with target). " +
-              "1 = undo last turn, 2 = undo last two turns.",
+              "1 = the latest checkpoint (HEAD), discarding changes made after it; " +
+              "2 = the checkpoint before it. Every checkpoint in the chain counts, " +
+              "including manual ones. Undoing the last N turns needs N+1 only when " +
+              "autoCheckpoint created exactly one checkpoint at the end of each turn " +
+              "and no other checkpoint was created in between; otherwise pass a " +
+              "verified target instead.",
           },
           workspace: {
             type: "string",
