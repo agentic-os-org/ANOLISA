@@ -96,6 +96,9 @@ pub(crate) enum RawInputEvent {
         input: String,
         cwd: String,
         sensitive: bool,
+        /// Bash replay waits for a boundary after this prompt epoch; a
+        /// committed candidate already owns its newline and uses `None`.
+        hold_until_prompt_boundary: Option<u64>,
     },
     /// Delivers a queued control only after all preceding shell submissions
     /// in the same input batch reach their primary prompts.
