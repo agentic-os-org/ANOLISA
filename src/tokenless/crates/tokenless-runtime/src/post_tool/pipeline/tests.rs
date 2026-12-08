@@ -1103,6 +1103,74 @@ fn diff_stage1_preserves_literal_sgr_bytes_in_changed_lines_without_recovery() {
     assert_eq!(concrete.len(), 0);
 }
 
+#[test]
+fn host_trimmed_bash_diffs_compress_retrievably_and_stay_strict_without_recovery() {
+    let mut config = build_log_config();
+    config.diff_compression_enabled = true;
+    config.min_input_chars = 0;
+    let concrete = Arc::new(CountingStore::default());
+    let store: Arc<dyn StashStore> = concrete.clone();
+
+    // Plain uncolored `git diff -U10` missing its trailing `\n` compresses via
+    // Stage 2 with Stash, while `recovery = None` fails open unchanged.
+    let mut plain = String::from(
+        "diff --git a/src/lib.rs b/src/lib.rs\n\
+         index 1111111..2222222 100644\n\
+         --- a/src/lib.rs\n\
+         +++ b/src/lib.rs\n\
+         @@ -1,13 +1,13 @@\n",
+    );
+    for i in 1..=10 {
+        plain.push_str(&format!(" line_{i:02}_{}\n", "x".repeat(60)));
+    }
+    plain.push_str("-old_value\n+new_value\n tail_line_01\n tail_line_02");
+
+    let mut req_no_recovery = request(&plain);
+    req_no_recovery.capabilities.recovery = tokenless_protocol::RecoveryMethod::None;
+    let run_no_rec = PostToolPipeline::run(&req_no_recovery, &config, Some(&store));
+    assert_eq!(run_no_rec.response.disposition, Disposition::NoSavings);
+    assert_eq!(run_no_rec.response.output, plain);
+    assert_eq!(concrete.len(), 0);
+
+    let run_plain = PostToolPipeline::run(&request(&plain), &config, Some(&store));
+    assert_eq!(run_plain.response.disposition, Disposition::Applied);
+    assert_eq!(
+        run_plain.response.recoverability,
+        Recoverability::Retrievable
+    );
+    assert_eq!(
+        run_plain.response.applied_operations,
+        [AppliedOperation::DiffReduction]
+    );
+    assert_eq!(run_plain.response.stash_keys.len(), 1);
+    assert!(!run_plain.response.output.contains("[End diff]"));
+    assert!(run_plain.response.output.ends_with(" tail_line_02"));
+
+    // Host-trimmed bare `diff -u` with exit_code=1 (`ToolResultStatus::Error`)
+    // also compresses retrievably through the error-path FactInvariantGuard.
+    let mut bare = String::from(
+        "--- a.txt\t2026-12-07 10:00:00\n\
+         +++ b.txt\t2026-12-07 10:01:00\n\
+         @@ -1,13 +1,13 @@\n",
+    );
+    for i in 1..=10 {
+        bare.push_str(&format!(" ctx_{i:02}_{}\n", "y".repeat(60)));
+    }
+    bare.push_str("-before\n+after\n end_01\n end_02");
+    let mut req_err = request(&bare);
+    req_err.status = ToolResultStatus::Error;
+    req_err.exit_code = Some(1);
+    let run_err = PostToolPipeline::run(&req_err, &config, Some(&store));
+    assert_eq!(run_err.response.disposition, Disposition::Applied);
+    assert_eq!(run_err.response.recoverability, Recoverability::Retrievable);
+    assert_eq!(
+        run_err.response.applied_operations,
+        [AppliedOperation::DiffReduction]
+    );
+    assert!(!run_err.response.output.contains("[End diff]"));
+    assert!(run_err.response.output.ends_with(" end_02"));
+}
+
 const MAVEN_LOG: &str = include_str!(
     "../../../../tokenless-compressors/tests/fixtures/build_logs/maven/jsoup_batch.txt"
 );

@@ -120,7 +120,7 @@ Stage 1 上报 `terminal_cleanup` 且恢复等级为 `lossless`；Stage 2 按实
 结果和仍由 RTK 持有的输出直接透传。只有完整回执确认字节未变，Core 才解除 RTK 所有权；
 回退执行 Stage 2 上下文裁剪仍要求宿主声明恢复能力。Common Hook、Hermes 和 OpenClaw
 为 RTK 结果声明无恢复能力，其回退不能使用 Stage 2 Diff 缩减。启用此功能不改变 RTK
-命令重写。不支持或不完整的 Diff 原样透传（即使包含 ANSI 序列）。重命名、合并 Diff、
+命令重写。不支持或不完整的 Diff（包括头部或 hunk 中途截断）原样透传（即使包含 ANSI 序列）。若仅最后一个 hunk 内容行缺少末尾换行（例如宿主裁剪了 `Bash` stdout 的尾随换行），Stage 1 保持严格并原样透传，可恢复的 Stage 2（原文完整存入 Stash）仍会执行压缩，连续保留最后一条改动行直至 EOF 的尾部内容并省略 `[End diff]` 尾标；带色 EOF 行仍须以 SGR 重置收尾、改动行须含非空正文，且带色 Git Diff 仍须通过 Stage 2 残余 SGR 检查。重命名、合并 Diff、
 子模块和二进制摘要等特殊文件段保留收到的字节；编码二进制补丁整份透传。Tokenless 不读
 取宿主持久化输出文件以补全被截断的 Diff，也不改变宿主截断上限。
 

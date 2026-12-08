@@ -1245,12 +1245,12 @@ fn combined_all_paths_and_suppress_blank_empty_and_format_patch_variants_work() 
 }
 
 #[test]
-fn unterminated_colored_hunks_fail_open_while_complete_format_patch_eof_footers_work() {
+fn unterminated_colored_hunks_stay_strict_without_stash_and_preserve_eof_tail_in_stage2() {
     let store = InMemoryStore::new();
 
-    // Truncating a colored Git `+` line right after the internal sign-split reset
-    // (`\x1b[32m+\x1b[m`, missing `\x1b[32mnew\x1b[m\n`) must fail open instead of
-    // rendering a bogus empty `+` addition.
+    // Diff truncated right after the internal sign-split reset
+    // (`\x1b[32m+\x1b[m`, missing `\x1b[32mnew\x1b[m\n`) fails open unchanged
+    // across Stage 1, `render()`, and Stage 2.
     let truncated_after_sign_split = concat!(
         "\x1b[1mdiff --git a/f b/f\x1b[m\n",
         "\x1b[1mindex 111..222 100644\x1b[m\n",
@@ -1260,17 +1260,40 @@ fn unterminated_colored_hunks_fail_open_while_complete_format_patch_eof_footers_
         "\x1b[31m-old\x1b[m\n",
         "\x1b[32m+\x1b[m",
     );
+    assert!(vcs::diff::render(truncated_after_sign_split).is_none());
     let out = DiffCompressor.compress(truncated_after_sign_split, Some(&store));
     assert_eq!(out.output, truncated_after_sign_split);
     assert!(out.operations.is_empty());
 
-    // Any unterminated final content line in unified or combined hunks fails open,
-    // even when ending with `\x1b[m`.
+    // Host-trimmed colored diff (final `\n` stripped): Stage 1 (`RecoveryMethod::None`
+    // or `stash = None`) and `render()` stay strict and fail open, while retrievable
+    // Stage 2 cleans every line including the complete colored EOF line (zero residual
+    // SGR), crops context, omits `[End diff]`, and stashes the untouched original.
     let colored = colored_git_diff(80);
     let trimmed_colored = colored.trim_end_matches('\n');
+    assert!(vcs::diff::render(trimmed_colored).is_none());
+    let out_stage1 =
+        DiffCompressor.compress_with_recovery(trimmed_colored, None, &RecoveryMethod::None);
+    assert_eq!(out_stage1.output, trimmed_colored);
+    assert!(out_stage1.operations.is_empty());
+
     let out_trimmed = DiffCompressor.compress(trimmed_colored, Some(&store));
-    assert_eq!(out_trimmed.output, trimmed_colored);
-    assert!(out_trimmed.operations.is_empty());
+    assert_eq!(
+        out_trimmed.operations,
+        [DiffOperation::TerminalCleanup, DiffOperation::Reduction]
+    );
+    assert_eq!(out_trimmed.recoverability, Recoverability::Retrievable);
+    assert_eq!(out_trimmed.stash_writes.len(), 1);
+    assert!(out_trimmed.lossless_fallback.is_none());
+    assert!(!out_trimmed.output.contains("[End diff]"));
+    assert!(!out_trimmed.output.contains('\x1b'));
+    assert!(out_trimmed.output.ends_with("\n tail_line"));
+    assert!(out_trimmed.output.contains("@@ -9,4 +9,4 @@ fn demo()\n"));
+    assert!(out_trimmed.output.contains("-old_value\n+new_value\n"));
+    assert_eq!(
+        store.retrieve(&out_trimmed.stash_writes[0].key).unwrap(),
+        Some(trimmed_colored.to_owned())
+    );
 
     let truncated_combined = concat!(
         "\x1b[1mdiff --cc a.rs\x1b[m\n",
@@ -1285,7 +1308,7 @@ fn unterminated_colored_hunks_fail_open_while_complete_format_patch_eof_footers_
     let out_combined = DiffCompressor.compress(truncated_combined, Some(&store));
     assert_eq!(out_combined.output, truncated_combined);
     assert!(out_combined.operations.is_empty());
-    assert_eq!(store.len(), 0);
+    assert_eq!(store.len(), 1);
 
     // Inline `git format-patch` where every hunk ended with `\n` and only the
     // trailing validated footer had its final `\n\n` trimmed still crops cleanly.
@@ -1327,4 +1350,245 @@ fn unterminated_colored_hunks_fail_open_while_complete_format_patch_eof_footers_
     // Truncated base-commit SHA or truncated version still fails open.
     assert!(vcs::diff::render(&fp_base_only[..fp_base_only.len() - 5]).is_none());
     assert!(vcs::diff::render(&fp[..fp.len() - 4]).is_none());
+}
+
+#[test]
+fn host_trimmed_plain_and_colored_diffs_preserve_coordinates_contiguous_tail_and_residual_guards() {
+    let store = InMemoryStore::new();
+
+    // 1. Plain uncolored diff with 10 leading context lines and 8 trailing
+    //    context lines, final `\n` stripped: leading context crops to 2, while
+    //    the trailing suffix after the last change stays contiguous (no
+    //    change-less orphan hunk) and omits `[End diff]`.
+    let mut plain_long_tail = String::from(GIT_HEAD);
+    plain_long_tail.push_str("@@ -1,19 +1,19 @@ fn demo()\n");
+    for i in 1..=10 {
+        let _ = writeln!(plain_long_tail, " lead_{i:02}_{}", "x".repeat(40));
+    }
+    plain_long_tail.push_str("-old_value\n+new_value\n");
+    for i in 1..=7 {
+        let _ = writeln!(plain_long_tail, " trail_{i:02}");
+    }
+    plain_long_tail.push_str(" trail_08_cut");
+    assert!(vcs::diff::render(&plain_long_tail).is_none());
+    let plain_out = DiffCompressor.compress(&plain_long_tail, Some(&store));
+    assert_eq!(plain_out.operations, [DiffOperation::Reduction]);
+    assert_eq!(plain_out.recoverability, Recoverability::Retrievable);
+    assert!(!plain_out.output.contains("[End diff]"));
+    assert_eq!(
+        plain_out.output.matches("@@ -").count(),
+        1,
+        "must not emit a change-less orphan trailing hunk"
+    );
+    assert!(plain_out.output.contains("@@ -9,11 +9,11 @@ fn demo()\n"));
+    assert!(plain_out.output.ends_with(" trail_07\n trail_08_cut"));
+    assert!(!plain_out.output.contains("lead_01_"));
+
+    // 2. Colored Git diff whose unterminated EOF line is a complete colored
+    //    added (`+`) line: Stage 2 cleans every line including the EOF line
+    //    (zero residual ESC), preserves exact hunk coordinates, omits
+    //    `[End diff]`, and stashes the untouched original.
+    let mut colored_plus_eof = String::from(
+        "\x1b[1mdiff --git a/src/lib.rs b/src/lib.rs\x1b[m\n\
+         \x1b[1mindex 1234567..89abcde 100644\x1b[m\n\
+         \x1b[1m--- a/src/lib.rs\x1b[m\n\
+         \x1b[1m+++ b/src/lib.rs\x1b[m\n\
+         \x1b[36m@@ -1,10 +1,11 @@\x1b[m\n",
+    );
+    for i in 1..=10 {
+        let _ = writeln!(colored_plus_eof, " ctx_{i:02}_{}\x1b[m", "c".repeat(50));
+    }
+    colored_plus_eof.push_str("\x1b[32m+\x1b[m\x1b[32mfinal_added\x1b[m");
+    let plus_out = DiffCompressor.compress(&colored_plus_eof, Some(&store));
+    assert_eq!(
+        plus_out.operations,
+        [DiffOperation::TerminalCleanup, DiffOperation::Reduction]
+    );
+    assert!(!plus_out.output.contains("[End diff]"));
+    assert!(!plus_out.output.contains('\x1b'));
+    assert!(
+        plus_out.output.contains("@@ -9,2 +9,3 @@\n"),
+        "colored `+` EOF line must advance only new_count: {}",
+        plus_out.output
+    );
+    assert!(plus_out.output.contains(" ctx_09_"));
+    assert!(plus_out.output.contains(" ctx_10_"));
+    assert!(plus_out.output.ends_with("\n+final_added"));
+
+    // 3. Large colored diff truncated right after internal sign-split reset
+    //    `\x1b[32m+\x1b[m` (or mid-line without closing `\x1b[m`, or empty
+    //    second segment `\x1b[32m+\x1b[m\x1b[32m\x1b[m`): fails open unchanged
+    //    across `render()`, Stage 1, AND Stage 2 with zero Stash writes.
+    let mut large_prefix = String::from(
+        "\x1b[1mdiff --git a/src/lib.rs b/src/lib.rs\x1b[m\n\
+         \x1b[1mindex 1234567..89abcde 100644\x1b[m\n\
+         \x1b[1m--- a/src/lib.rs\x1b[m\n\
+         \x1b[1m+++ b/src/lib.rs\x1b[m\n\
+         \x1b[36m@@ -1,11 +1,11 @@\x1b[m\n",
+    );
+    for i in 1..=10 {
+        let _ = writeln!(large_prefix, " ctx_{i:02}_{}\x1b[m", "c".repeat(50));
+    }
+    large_prefix.push_str("\x1b[31m-old_val\x1b[m\n");
+    for bad_tail in [
+        "\x1b[32m+\x1b[m",
+        "\x1b[32m+\x1b[m\x1b[32m\x1b[m",
+        "\x1b[32m+\x1b[m\x1b[32mcut_mid_line",
+    ] {
+        let case = format!("{large_prefix}{bad_tail}");
+        assert!(vcs::diff::render(&case).is_none());
+        let s1 = DiffCompressor.compress_with_recovery(&case, None, &RecoveryMethod::None);
+        assert_eq!(s1.output, case);
+        assert!(s1.operations.is_empty());
+        let s2 = DiffCompressor.compress(&case, Some(&store));
+        assert_eq!(
+            s2.output, case,
+            "truncated colored tail {bad_tail:?} must fail open"
+        );
+        assert!(s2.operations.is_empty());
+        assert!(s2.stash_writes.is_empty());
+    }
+
+    // 4. Delete-only / unambiguous colored diff without croppable context (`-U3`)
+    //    and host-trimmed `\n` cleans cleanly via Stage 2 cleanup-only with zero ESC.
+    let mut del_only_u3 = String::from(
+        "\x1b[1mdiff --git a/old.rs b/old.rs\x1b[m\n\
+         \x1b[1mdeleted file mode 100644\x1b[m\n\
+         \x1b[1mindex 1234567..0000000\x1b[m\n\
+         \x1b[1m--- a/old.rs\x1b[m\n\
+         \x1b[1m+++ /dev/null\x1b[m\n\
+         \x1b[36m@@ -1,25 +0,0 @@\x1b[m\n",
+    );
+    for i in 1..=24 {
+        let _ = writeln!(del_only_u3, "\x1b[31m-fn removed_{i}() {{}}\x1b[m");
+    }
+    del_only_u3.push_str("\x1b[31m-fn removed_25() {}\x1b[m");
+    let del_s1 = DiffCompressor.compress_with_recovery(&del_only_u3, None, &RecoveryMethod::None);
+    assert_eq!(del_s1.output, del_only_u3);
+    assert!(del_s1.operations.is_empty());
+    let del_s2 = DiffCompressor.compress(&del_only_u3, Some(&store));
+    assert_eq!(del_s2.operations, [DiffOperation::TerminalCleanup]);
+    assert_eq!(del_s2.recoverability, Recoverability::Retrievable);
+    assert!(!del_s2.output.contains('\x1b'));
+    assert!(
+        del_s2
+            .output
+            .ends_with("-fn removed_24() {}\n-fn removed_25() {}")
+    );
+
+    // 5. Colored combined diff (`diff --cc`, 40 lines) with host-trimmed `\n`:
+    //    Stage 1 fails open; Stage 2 cleans cleanly with zero ESC, while
+    //    truncation after `\x1b[32m +\x1b[m` fails open even on a large diff.
+    let mut combined_40 = String::from(
+        "\x1b[1mdiff --cc a.rs\x1b[m\n\
+         \x1b[1mindex 111,222..333\x1b[m\n\
+         \x1b[1m--- a/a.rs\x1b[m\n\
+         \x1b[1m+++ b/a.rs\x1b[m\n\
+         \x1b[36m@@@ -1,39 -1,39 +1,39 @@@\x1b[m\n",
+    );
+    for i in 1..=20 {
+        let _ = writeln!(combined_40, "  keep_{i:02}\x1b[m");
+    }
+    for i in 1..=18 {
+        let _ = writeln!(combined_40, "\x1b[31m -old_{i:02}\x1b[m");
+        let _ = writeln!(combined_40, "\x1b[32m +new_{i:02}\x1b[m");
+    }
+    let combined_trunc = format!("{combined_40}\x1b[31m -old_last\x1b[m\n\x1b[32m +\x1b[m");
+    combined_40.push_str("\x1b[31m -old_last\x1b[m\n\x1b[32m +new_tail\x1b[m");
+    let comb_s1 = DiffCompressor.compress_with_recovery(&combined_40, None, &RecoveryMethod::None);
+    assert_eq!(comb_s1.output, combined_40);
+    assert!(comb_s1.operations.is_empty());
+    let comb_s2 = DiffCompressor.compress(&combined_40, Some(&store));
+    assert_eq!(comb_s2.operations, [DiffOperation::TerminalCleanup]);
+    assert_eq!(comb_s2.recoverability, Recoverability::Retrievable);
+    assert!(!comb_s2.output.contains('\x1b'));
+    assert!(comb_s2.output.ends_with(" -old_last\n +new_tail"));
+    let comb_trunc_res = DiffCompressor.compress(&combined_trunc, Some(&store));
+    assert_eq!(comb_trunc_res.output, combined_trunc);
+    assert!(comb_trunc_res.operations.is_empty());
+
+    // 6. Colored bare unified diff (`diff -u --color=always`) with host-trimmed
+    //    `\n`: Stage 1 stays strict, Stage 2 cleans and crops cleanly when the
+    //    colored EOF line closes with `\x1b[0m`, while an unclosed colored EOF
+    //    line (or uncolored-header diff with an unclosed leading-SGR EOF line)
+    //    fails open unchanged.
+    let mut bare_colored = String::from(
+        "\x1b[1m--- a.txt\t2026-12-08 10:00:00\x1b[0m\n\
+         \x1b[1m+++ b.txt\t2026-12-08 10:01:00\x1b[0m\n\
+         \x1b[36m@@ -1,10 +1,11 @@\x1b[0m\n",
+    );
+    for i in 1..=10 {
+        let _ = writeln!(bare_colored, " bare_ctx_{i:02}_{}", "b".repeat(50));
+    }
+    let bare_unclosed = format!("{bare_colored}\x1b[32m+bare_cut_mid_line");
+    bare_colored.push_str("\x1b[32m+bare_final_added\x1b[0m");
+    assert!(vcs::diff::render(&bare_colored).is_none());
+    let bare_s1 = DiffCompressor.compress_with_recovery(&bare_colored, None, &RecoveryMethod::None);
+    assert_eq!(bare_s1.output, bare_colored);
+    assert!(bare_s1.operations.is_empty());
+    let bare_s2 = DiffCompressor.compress(&bare_colored, Some(&store));
+    assert_eq!(
+        bare_s2.operations,
+        [DiffOperation::TerminalCleanup, DiffOperation::Reduction]
+    );
+    assert!(!bare_s2.output.contains("[End diff]"));
+    assert!(!bare_s2.output.contains('\x1b'));
+    assert!(bare_s2.output.ends_with("\n+bare_final_added"));
+
+    let mut plain_hdr_unclosed_sgr_eof = String::from(GIT_HEAD);
+    plain_hdr_unclosed_sgr_eof.push_str("@@ -1,10 +1,11 @@\n");
+    for i in 1..=10 {
+        let _ = writeln!(
+            plain_hdr_unclosed_sgr_eof,
+            " plain_ctx_{i:02}_{}",
+            "p".repeat(50)
+        );
+    }
+    plain_hdr_unclosed_sgr_eof.push_str("\x1b[32m+unclosed_on_plain_header");
+
+    // 7. Residual-SGR guards remain intact for host-trimmed diffs: custom
+    //    `color.diff.new=normal` (both preceding and sole EOF `+` line),
+    //    preceding CRLF whitespace highlight, mid-hunk count mismatch, unclosed
+    //    colored EOF lines, and broken leading escape sequence all fail open.
+    let custom_eof_only = colored_plus_eof.replace(
+        "\x1b[32m+\x1b[m\x1b[32mfinal_added\x1b[m",
+        "+\x1b[mfinal_added\x1b[m",
+    );
+    let custom_preceding = colored_git_diff(80)
+        .replace(
+            "\x1b[32m+\x1b[m\x1b[32mnew_value\x1b[m\n",
+            "+\x1b[mnew_value\x1b[m\n",
+        )
+        .trim_end_matches('\n')
+        .to_owned();
+    let crlf_ws_preceding = colored_git_diff(80)
+        .replace(
+            "\x1b[32m+\x1b[m\x1b[32mnew_value\x1b[m\n",
+            "\x1b[32m+\x1b[m\x1b[32mnew_value\x1b[m\x1b[41m   \r\x1b[m\n",
+        )
+        .trim_end_matches('\n')
+        .to_owned();
+    let broken_csi_eof =
+        colored_plus_eof.replace("\x1b[32m+\x1b[m\x1b[32mfinal_added\x1b[m", "\x1b[32");
+    let mid_hunk_cut = format!("{GIT_HEAD}@@ -1,12 +1,12 @@\n c1\n c2\n-old\n+new");
+
+    let store_before = store.len();
+    for blocked in [
+        bare_unclosed,
+        plain_hdr_unclosed_sgr_eof,
+        custom_eof_only,
+        custom_preceding,
+        crlf_ws_preceding,
+        broken_csi_eof,
+        mid_hunk_cut,
+    ] {
+        let res = DiffCompressor.compress(&blocked, Some(&store));
+        assert_eq!(
+            res.output, blocked,
+            "ambiguous/incomplete diff must fail open"
+        );
+        assert!(res.operations.is_empty());
+        assert!(res.stash_writes.is_empty());
+    }
+    assert_eq!(store.len(), store_before);
 }

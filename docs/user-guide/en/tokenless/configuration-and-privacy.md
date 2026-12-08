@@ -136,7 +136,14 @@ after complete receipts confirm unchanged bytes; fallback still requires the hos
 declared recovery capability for Stage 2 context cropping. Common Hooks, Hermes and
 OpenClaw declare no recovery for RTK results, so their fallback cannot use Stage 2 Diff
 reduction. Enabling this option does not change RTK command rewriting. Unsupported or
-incomplete diffs pass through unchanged (even if ANSI sequences are present). Special
+incomplete diffs (including header or mid-hunk truncation) pass through unchanged (even
+if ANSI sequences are present). When only the final hunk content line lacks a trailing
+newline — for example when a host trims trailing newlines from `Bash` stdout — Stage 1
+stays strict and passes through, while retrievable Stage 2 (with the untouched original
+in Stash) still compresses the diff, keeps the trailing suffix from the final change
+through EOF contiguously, and omits the `[End diff]` footer; colored EOF lines must
+still close with an SGR reset, carry non-empty content on changed lines, and pass the
+Stage 2 residual-SGR check for colored Git diffs. Special
 file sections such as renames, combined merge diffs, submodules, and binary summaries
 retain their received bytes; encoded binary patches pass through in full. Tokenless
 does not open host-persisted output files to complete truncated diffs or change the

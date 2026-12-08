@@ -45,12 +45,26 @@ impl Sub for Metrics {
     }
 }
 
-pub(super) fn prefix_costs(lines: &[&str], units: &[(usize, usize)]) -> Vec<Metrics> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LineKind {
+    Context,
+    Added,
+    Deleted,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct HunkUnit {
+    pub(super) start: usize,
+    pub(super) end: usize,
+    pub(super) kind: LineKind,
+}
+
+pub(super) fn prefix_costs(lines: &[&str], units: &[HunkUnit]) -> Vec<Metrics> {
     let mut prefix = Vec::with_capacity(units.len() + 1);
     let mut total = Metrics::default();
     prefix.push(total);
-    for &(a, b) in units {
-        for line in &lines[a..b] {
+    for unit in units {
+        for line in &lines[unit.start..unit.end] {
             total = total + Metrics::measure(line);
         }
         prefix.push(total);
@@ -153,7 +167,7 @@ fn count_class_min(count: usize) -> usize {
 
 pub(super) fn optimize(
     lines: &[&str],
-    units: &[(usize, usize)],
+    units: &[HunkUnit],
     keep: &[bool],
     coordinates: [usize; 4],
     suffix: &str,
@@ -167,9 +181,9 @@ pub(super) fn optimize(
     let mut new = Vec::with_capacity(units.len() + 1);
     old.push(old_pos);
     new.push(new_pos);
-    for &(a, _) in units {
-        old_pos += usize::from(!lines[a].starts_with('+'));
-        new_pos += usize::from(!lines[a].starts_with('-'));
+    for unit in units {
+        old_pos += usize::from(unit.kind != LineKind::Added);
+        new_pos += usize::from(unit.kind != LineKind::Deleted);
         old.push(old_pos);
         new.push(new_pos);
     }
@@ -268,7 +282,7 @@ pub(super) fn optimize(
             range(os, oc),
             range(ns, nc)
         ));
-        output.extend(lines[units[a].0..units[b - 1].1].iter().copied());
+        output.extend(lines[units[a].start..units[b - 1].end].iter().copied());
         let ranges = range_len(os, oc) + range_len(ns, nc);
         output_cost = output_cost
             + fixed_header
@@ -290,9 +304,22 @@ mod tests {
         Metrics::measure(text).weight
     }
 
+    fn unit_for_line(index: usize, line: &str) -> HunkUnit {
+        let kind = match line.as_bytes().first() {
+            Some(b'+') => LineKind::Added,
+            Some(b'-') => LineKind::Deleted,
+            _ => LineKind::Context,
+        };
+        HunkUnit {
+            start: index,
+            end: index + 1,
+            kind,
+        }
+    }
+
     fn optimize(
         lines: &[&str],
-        units: &[(usize, usize)],
+        units: &[HunkUnit],
         keep: &[bool],
         coordinates: [usize; 4],
         suffix: &str,
@@ -355,7 +382,11 @@ mod tests {
             }
         }
         let lines: Vec<_> = owned.iter().map(String::as_str).collect();
-        let units: Vec<_> = (0..lines.len()).map(|i| (i, i + 1)).collect();
+        let units: Vec<_> = lines
+            .iter()
+            .enumerate()
+            .map(|(i, line)| unit_for_line(i, line))
+            .collect();
         let old_count = lines.iter().filter(|l| !l.starts_with('+')).count();
         let new_count = lines.iter().filter(|l| !l.starts_with('-')).count();
         let actual = optimize(
@@ -490,7 +521,11 @@ mod tests {
             lines.extend(["-old\n", "+new\n", gap.as_str()]);
             keep.extend([true, true, false]);
         }
-        let units: Vec<_> = (0..lines.len()).map(|i| (i, i + 1)).collect();
+        let units: Vec<_> = lines
+            .iter()
+            .enumerate()
+            .map(|(i, line)| unit_for_line(i, line))
+            .collect();
         let output = optimize(
             &lines,
             &units,
@@ -511,7 +546,14 @@ mod tests {
             ("-removed\n", [1, 1, 0, 0], "@@ -1 +0,0 @@\n-removed\n"),
         ] {
             assert_eq!(
-                optimize(&[line], &[(0, 1)], &[true], coordinates, "", "\n"),
+                optimize(
+                    &[line],
+                    &[unit_for_line(0, line)],
+                    &[true],
+                    coordinates,
+                    "",
+                    "\n"
+                ),
                 expected
             );
         }
