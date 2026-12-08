@@ -103,6 +103,24 @@ run the script from that collection instead.
 
 ---
 
+## Reuse an existing OpenClaw installation
+
+Before configuring an existing OpenClaw installation, check its dependencies:
+
+```bash
+python3 ~/.copilot-shell/skills/install-openclaw/scripts/install_openclaw.py \
+  --skip-install-openclaw --precheck-only
+```
+
+When installation is skipped, starting Gateway or installing the DingTalk plugin
+requires an existing OpenClaw CLI. A missing CLI stops the precheck before model
+pre-flight or configuration changes. To generate configuration only, combine
+`--skip-install-openclaw` with `--skip-gateway` and omit
+`--install-dingtalk-plugin`. Configuration-only runs and `--dry-run` previews
+remain available without the CLI.
+
+---
+
 ## Skill Categories
 
 ### System Administration

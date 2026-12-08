@@ -85,6 +85,23 @@ python3 ~/.copilot-shell/skills/anolisa-guide/scripts/check_docs.py
 
 ---
 
+## 复用已有的 OpenClaw 安装
+
+配置已有的 OpenClaw 安装前，先检查依赖：
+
+```bash
+python3 ~/.copilot-shell/skills/install-openclaw/scripts/install_openclaw.py \
+  --skip-install-openclaw --precheck-only
+```
+
+跳过安装时，启动 Gateway 或安装 DingTalk 插件需要已有的 OpenClaw CLI。
+CLI 缺失会在依赖预检阶段退出，模型预检和配置修改都不会开始。
+如需只生成配置，将 `--skip-install-openclaw` 与 `--skip-gateway` 一起使用，
+且不要传入 `--install-dingtalk-plugin`。只生成配置和 `--dry-run` 预演
+仍可在没有 CLI 时使用。
+
+---
+
 ## 技能分类
 
 ### 系统管理
