@@ -381,9 +381,14 @@ fn extract_verdict(content: &str) -> Result<bool, String> {
 /// The free-text fallback must not read a verdict out of a larger word:
 /// `bypass` / `passage` / `denied` / `denying` would otherwise flip the
 /// verdict of a pre-execution gate in the wrong direction.
+///
+/// Word characters are ASCII alphanumerics plus `_`, matching the Python
+/// implementation's `\b` under `re.ASCII` and POSIX `[A-Za-z0-9_]`. Underscore
+/// is part of a word, so `PASS_` / `DENY_FLAG` stay whole tokens instead of
+/// being split into a bare verdict.
 fn contains_standalone_word(haystack: &str, word: &str) -> bool {
     haystack
-        .split(|character: char| !character.is_alphanumeric())
+        .split(|character: char| !(character.is_ascii_alphanumeric() || character == '_'))
         .any(|token| token == word)
 }
 
@@ -504,6 +509,56 @@ mod tests {
             ("The result is DENY.", true),
         ] {
             assert_eq!(extract_verdict(content), Ok(expected), "{content}");
+        }
+    }
+
+    #[test]
+    fn v1_verdict_fallback_treats_underscore_as_a_word_character() {
+        // `_` belongs to `[A-Za-z0-9_]`, so an underscore-joined fragment is a
+        // larger word, not a standalone verdict. The Python implementation
+        // (`\bPASS\b` under `re.ASCII`) returns None for the same inputs.
+        for content in [
+            "PASS_",
+            "Result: PASS_",
+            "DENY_FLAG",
+            "Result: DENY_FLAG",
+            "_PASS",
+            "_DENY_",
+            "PASS_DENY",
+        ] {
+            assert!(extract_verdict(content).is_err(), "{content}");
+        }
+    }
+
+    #[test]
+    fn v1_verdict_fallback_keeps_cjk_adjacent_verdicts() {
+        // With ASCII word characters, CJK adjacency is boundary-neutral and
+        // the token reads as a standalone word, matching the Python
+        // `re.ASCII` fallback.
+        for (content, expected) in [
+            ("PASS中文", false),
+            ("中文PASS", false),
+            ("DENY中文", true),
+            ("中文DENY", true),
+        ] {
+            assert_eq!(extract_verdict(content), Ok(expected), "{content}");
+        }
+    }
+
+    #[test]
+    fn v1_underscore_fragment_fails_closed_instead_of_deciding() {
+        for content in ["PASS_", "DENY_FLAG"] {
+            let result = scan(
+                "echo hello",
+                Language::Bash,
+                &FixedResponseClient {
+                    response: json!({"message": {"content": content}}),
+                },
+            );
+
+            assert!(!result.ok, "{content}");
+            assert_eq!(result.verdict, Verdict::Error, "{content}");
+            assert_eq!(result.summary, format!("scan error: raw output: {content}"));
         }
     }
 
