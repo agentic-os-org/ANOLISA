@@ -18,7 +18,10 @@ from pathlib import Path
 
 import pytest
 from pytest_mock import MockerFixture
+from swebench.harness.utils import load_swebench_dataset
+from typer.testing import CliRunner
 
+from swe_runner.cli import app
 from swe_runner.common.dataset_registry import get_dataset_name as _get_dataset_name
 from swe_runner.evaluation import (
     EvalInstanceResult,
@@ -31,6 +34,48 @@ from swe_runner.evaluation import (
 
 _PRED_I1 = {"instance_id": "i1", "model_name_or_path": "cosh", "model_patch": "diff --git"}
 _PRED_I2 = {"instance_id": "i2", "model_name_or_path": "cosh", "model_patch": "diff --git b"}
+
+
+@pytest.mark.parametrize(
+    ("caller_has_data", "with_shadow"),
+    [(True, False), (True, True), (False, True)],
+    ids=["separate-output", "same-relative-name", "missing-caller-file"],
+)
+def test_evaluate_loads_the_callers_local_dataset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caller_has_data: bool, with_shadow: bool
+) -> None:
+    """Run the real harness dataset loader while stopping before image building."""
+    monkeypatch.chdir(tmp_path)
+    dataset = Path("fixtures/cases.jsonl")
+    dataset.parent.mkdir()
+    case = {"instance_id": "i1", "base_commit": "caller-revision"}
+    if caller_has_data:
+        dataset.write_text(json.dumps(case) + "\n", encoding="utf-8")
+    Path("preds.json").write_text(json.dumps({"i1": _PRED_I1}), encoding="utf-8")
+    evaluation_dir = tmp_path / "reports/evaluate"
+    if with_shadow:
+        shadow = evaluation_dir / dataset
+        shadow.parent.mkdir(parents=True)
+        shadow.write_text(json.dumps({**case, "base_commit": "unrelated-revision"}) + "\n", encoding="utf-8")
+
+    loaded = []
+
+    def read_dataset(*, dataset_name: str, split: str, instance_ids: list[str], **kwargs: object) -> None:
+        assert Path.cwd() == evaluation_dir
+        loaded.extend(load_swebench_dataset(dataset_name, split, instance_ids))
+
+    monkeypatch.setattr("swebench.run_evaluation", read_dataset)
+    result = CliRunner().invoke(
+        app, ["evaluate", "--subset", str(dataset), "--predictions", "preds.json", "--output", "reports"]
+    )
+
+    if caller_has_data:
+        assert result.exit_code == 0, result.exception
+        assert loaded == [case]
+    else:
+        assert isinstance(result.exception, FileNotFoundError)
+        assert loaded == []
+    assert Path.cwd() == tmp_path
 
 
 def test_load_normalized_predictions_valid(tmp_path: Path) -> None:
