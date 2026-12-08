@@ -77,6 +77,11 @@ cp -rp docs/skills/skillfs-mount/. \
 %{_datadir}/anolisa/skills/skillfs-mount/
 
 %changelog
+* Tue Dec 08 2026 kongche-jbw <kongche.jbw@alibaba-inc.com> - 0.6.1-1
+- Fix filesystem updates on deep backing paths.
+- Improve activation reloads and metadata and trusted-writer checks.
+- Fix default view generation and session usage reporting.
+
 * Fri Dec 04 2026 kongche-jbw <kongche.jbw@alibaba-inc.com> - 0.6.0-1
 - Explain source selection on running managed multi-source mounts.
 - Verify mount ownership and allow stop retries on busy mounts.
