@@ -29,6 +29,7 @@ use super::{MAX_SCAN_LINES, scan_prefix};
 /// rejected only when the 64 KiB scan prefix is NOT a complete rectangular
 /// CSV/TSV table AND contains a GFM Markdown table outside RFC 4180 quoted
 /// CSV fields.
+/// The pipeline also uses [`starts_with_markdown_table`] before compaction.
 pub(super) fn is_tabular(scan: &str) -> bool {
     if is_standalone_markdown_table(scan) {
         return true;
@@ -40,6 +41,51 @@ pub(super) fn is_tabular(scan: &str) -> bool {
         return false;
     }
     true
+}
+
+/// Protect leading Markdown table syntax from CSV/TSV quote handling.
+///
+/// After leading blank rows, require a complete header and adjacent delimiter
+/// within the scan prefix. Accept indentation, matching blockquote prefixes,
+/// and CR, LF, or CRLF line endings.
+pub(in crate::post_tool) fn starts_with_markdown_table(input: &str) -> bool {
+    let input = input.strip_prefix('\u{feff}').unwrap_or(input);
+    let prefix = scan_prefix(input);
+    let prefix = if prefix.len() == input.len() {
+        prefix
+    } else if let Some(end) = prefix.rfind(['\r', '\n']) {
+        &prefix[..=end]
+    } else {
+        return false;
+    };
+    let mut rows = prefix
+        .lines()
+        .flat_map(|line| line.split('\r'))
+        .map(strip_blockquote_prefix)
+        .skip_while(|(_, row)| row.is_empty());
+    let (Some((header_depth, header)), Some((delimiter_depth, delimiter))) =
+        (rows.next(), rows.next())
+    else {
+        return false;
+    };
+    if header_depth != delimiter_depth
+        || starts_block_interrupt(header)
+        || starts_block_interrupt(delimiter)
+    {
+        return false;
+    }
+    gfm_header_col_count(&split_gfm_row(header))
+        .is_some_and(|cols| is_matching_gfm_delimiter(delimiter, &split_gfm_row(delimiter), cols))
+}
+
+fn strip_blockquote_prefix(line: &str) -> (usize, &str) {
+    let mut row = line.trim();
+    let mut depth = 0;
+    while let Some(rest) = row.strip_prefix('>') {
+        depth += 1;
+        row = rest.trim_start();
+    }
+    (depth, row)
 }
 
 fn is_delimited_prefix(scan: &str) -> bool {
@@ -78,7 +124,7 @@ fn has_markdown_table_outside_quotes(scan: &str) -> bool {
             continue;
         }
         let trimmed = line.trim();
-        if trimmed.is_empty() || leading_indent_cols(line) >= 4 || starts_block_interrupt(trimmed) {
+        if !can_be_gfm_row(line, trimmed) {
             prev_header_cols = None;
             continue;
         }
@@ -180,10 +226,7 @@ fn is_standalone_markdown_table(scan: &str) -> bool {
         }
         // Four-column indentation (evaluated at 4-space tab stops per GFM §2.2)
         // starts an indented code block, not a GFM pipe table.
-        if leading_indent_cols(line) >= 4 {
-            return false;
-        }
-        if starts_block_interrupt(trimmed) {
+        if !can_be_gfm_row(line, trimmed) {
             return false;
         }
         let split = split_gfm_row(trimmed);
@@ -211,6 +254,10 @@ fn is_standalone_markdown_table(scan: &str) -> bool {
     }
 
     row_count >= 3
+}
+
+fn can_be_gfm_row(line: &str, trimmed: &str) -> bool {
+    !trimmed.is_empty() && leading_indent_cols(line) < 4 && !starts_block_interrupt(trimmed)
 }
 
 /// Column count for a candidate GFM table header row.
