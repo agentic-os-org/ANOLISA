@@ -5,6 +5,7 @@
 
 import hashlib
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -77,3 +78,52 @@ def test_report_accepts_filename_without_parent(
 
     nested = read_report("reports/summary.json")
     assert read_report("summary.json") == nested
+
+
+@pytest.mark.parametrize("script", ("analyze_runs", "analyze_reproducibility", "analyze_solve_rate"))
+def test_report_requires_unambiguous_fleet_slots(
+    tmp_path: Path, report_inputs: tuple[Path, Path], script: str
+) -> None:
+    runs, evals = report_inputs
+    first = (runs / "host1").rename(runs / "host1-east")
+    shutil.move(str(evals / "host1"), first / "eval")
+    report = tmp_path / "report.json"
+    command = [
+        sys.executable, str(ASSETS / "scripts" / f"{script}.py"),
+        "--runs", str(runs), "--out", str(report),
+    ]
+    if script == "analyze_solve_rate":
+        command.extend(("--evals", str(runs)))
+    result = subprocess.run(command, capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stdout + result.stderr
+    original = report.read_bytes()
+
+    (runs / "host1-notes.txt").touch()
+    result = subprocess.run(command, capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert report.read_bytes() == original
+
+    shutil.copytree(first, runs / "host1-west")
+    result = subprocess.run(command, check=False, capture_output=True, text=True, timeout=15)
+    assert result.returncode != 0
+    assert "host1-east" in result.stderr and "host1-west" in result.stderr
+    assert "Traceback" not in result.stderr
+    assert report.read_bytes() == original
+
+    if script == "analyze_solve_rate":
+        # A second machine with only a selection still contributes a denominator.
+        second = runs / "host1-west"
+        shutil.rmtree(second / "eval")
+        (second / "out/repeat-1/arm-a/selection.json").write_text(
+            '{"instance_ids":["case"]}', encoding="utf-8"
+        )
+        result = subprocess.run(command, capture_output=True, text=True, timeout=15)
+        assert result.returncode != 0
+        assert "host1-east" in result.stderr and "host1-west" in result.stderr
+        assert report.read_bytes() == original
+
+        second.rename(runs / "host10-west")
+        result = subprocess.run(command, capture_output=True, text=True, timeout=15)
+        assert result.returncode == 0, result.stdout + result.stderr
+        cells = json.loads(report.read_bytes())["per_repeat_arm"]["repeat1-arma"]
+        assert cells["hosts_attempted"] == 2 and cells["selected"] == 2
