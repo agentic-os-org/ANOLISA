@@ -235,7 +235,9 @@ pub fn ensure_provenance(
 ///
 /// A dropped table can leave its trigger names on the business table, so the
 /// table's own presence is checked first: a missing table has no marker.
-fn instance_present(conn: &Connection) -> Result<bool, KernelError> {
+/// Verification uses this witness in the same read transaction as its count
+/// so a markerless replacement table cannot be certified as an empty run.
+pub(crate) fn instance_present(conn: &Connection) -> Result<bool, KernelError> {
     if !provenance_exists(conn)? {
         return Ok(false);
     }

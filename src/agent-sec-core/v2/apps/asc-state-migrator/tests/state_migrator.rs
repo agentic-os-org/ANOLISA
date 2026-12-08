@@ -2217,3 +2217,236 @@ fn a_fifo_jsonl_stream_is_rejected_without_blocking() {
         "the rejection must name the type: {rejected:?}"
     );
 }
+
+/// The provenance marker's key is reserved: a source row carrying it would be
+/// written over the initialization marker by the ownership upsert and could
+/// later expire it as an ordinary row, so the `SQLite` stream refuses it
+/// before any destination write.
+#[test]
+fn a_sqlite_source_event_using_the_provenance_sentinel_id_is_rejected() {
+    const SENTINEL: &str = "\u{0}migrator-provenance-instance";
+
+    let home = tempfile::tempdir().unwrap();
+    let destination = home.path().join("dest/security-events.db");
+    fs::create_dir_all(destination.parent().unwrap()).unwrap();
+
+    let now = current_epoch();
+    let source = home.path().join("a/.agent-sec-core");
+    seed_source(&source, 1001, &[(SENTINEL, now, 1001)], &[], false);
+    let options = discovery_for(&destination, std::slice::from_ref(&source));
+
+    let err = import::apply(
+        &scan_all(&options),
+        &[],
+        &destination,
+        &apply_options(Some(30)),
+    )
+    .expect_err("the reserved id must never be imported");
+    match err {
+        MigratorError::SourceUnusable { reason, .. } => assert!(
+            reason.contains("reserved provenance sentinel"),
+            "the rejection names the collision: {reason}"
+        ),
+        other => panic!("expected SourceUnusable, got {other:?}"),
+    }
+    assert!(
+        destination_row_uids(&destination).is_empty(),
+        "no source row may reach the destination"
+    );
+}
+
+/// The `JSONL` recovery stream gets the same reserved-key check, and it is
+/// fatal rather than counted as malformed: silently skipping it would let the
+/// collision go unnoticed.
+#[test]
+fn a_jsonl_recovery_event_using_the_provenance_sentinel_id_is_rejected() {
+    const SENTINEL: &str = "\u{0}migrator-provenance-instance";
+
+    let home = tempfile::tempdir().unwrap();
+    let destination = home.path().join("dest/security-events.db");
+    fs::create_dir_all(destination.parent().unwrap()).unwrap();
+
+    let now = current_epoch();
+    let source = home.path().join("a/.agent-sec-core");
+    seed_source(
+        &source,
+        1001,
+        &[],
+        &[
+            jsonl_event(SENTINEL, now, 1001),
+            jsonl_event("ok", now, 1001),
+        ],
+        false,
+    );
+    let options = discovery_for(&destination, std::slice::from_ref(&source));
+
+    let err = import::apply(
+        &scan_all(&options),
+        &[],
+        &destination,
+        &apply_options(Some(30)),
+    )
+    .expect_err("the reserved id must stop the recovery pass");
+    match err {
+        MigratorError::SourceUnusable { reason, .. } => assert!(
+            reason.contains("reserved provenance sentinel"),
+            "the rejection names the collision: {reason}"
+        ),
+        other => panic!("expected SourceUnusable, got {other:?}"),
+    }
+    assert!(
+        destination_row_uids(&destination).is_empty(),
+        "the sentinel record is refused before any recovery insert"
+    );
+}
+
+const EVENT_PROVENANCE_SCHEMA: &str = "CREATE TABLE migrator_event_inserts (\
+     event_id TEXT PRIMARY KEY NOT NULL, migration_run_id TEXT NOT NULL, \
+     owner_uid INTEGER NOT NULL) WITHOUT ROWID";
+
+const OBSERVABILITY_PROVENANCE_SCHEMA: &str = "CREATE TABLE migrator_observability_inserts (\
+     id INTEGER PRIMARY KEY NOT NULL, migration_run_id TEXT NOT NULL, \
+     owner_uid INTEGER NOT NULL, hook TEXT NOT NULL, observed_at TEXT NOT NULL, \
+     observed_at_epoch REAL NOT NULL, session_id TEXT NOT NULL, \
+     correlation_run_id TEXT NOT NULL, metrics_json TEXT NOT NULL, \
+     metadata_json TEXT NOT NULL, call_id TEXT, tool_call_id TEXT)";
+
+/// Verification must apply the same instance-marker witness as apply and
+/// rollback. A nonempty destination that lost its marker still has every
+/// journaled row, so a count-only check would certify it.
+#[test]
+fn verification_refuses_a_security_destination_that_lost_its_provenance_marker() {
+    const SENTINEL: &str = "\u{0}migrator-provenance-instance";
+
+    let home = tempfile::tempdir().unwrap();
+    let destination = home.path().join("dest/security-events.db");
+    fs::create_dir_all(destination.parent().unwrap()).unwrap();
+
+    let now = current_epoch();
+    let source = home.path().join("a/.agent-sec-core");
+    seed_source(&source, 1001, &[("e1", now, 1001)], &[], false);
+    let options = discovery_for(&destination, std::slice::from_ref(&source));
+    import::apply(
+        &scan_all(&options),
+        &[],
+        &destination,
+        &apply_options(Some(30)),
+    )
+    .unwrap();
+
+    let healthy = import::verify(&destination, None).unwrap();
+    assert!(
+        healthy.runs[0].provenance_verified,
+        "a fresh run carries the marker"
+    );
+
+    let conn = Connection::open(&destination).unwrap();
+    conn.execute(
+        "DELETE FROM migrator_event_inserts WHERE event_id = ?1",
+        [SENTINEL],
+    )
+    .unwrap();
+    drop(conn);
+
+    let verification = import::verify(&destination, None).unwrap();
+    assert_eq!(verification.runs[0].expected_present, 1);
+    assert_eq!(
+        verification.runs[0].present, 0,
+        "an unverified generation certifies no present rows even though the row exists"
+    );
+    assert_eq!(
+        destination_row_uids(&destination).len(),
+        1,
+        "the journaled row is still in the destination"
+    );
+    assert!(
+        !verification.runs[0].provenance_verified,
+        "a count that matches without the marker is not provenance evidence"
+    );
+    assert!(!verification.runs[0].ok);
+}
+
+/// The zero-import case: a completed rollback leaves no owned rows, so a
+/// rebuilt markerless provenance table would make `present == expected == 0`
+/// look verified even though rollback would refuse it.
+#[test]
+fn verification_refuses_a_rebuilt_empty_security_provenance_table() {
+    let home = tempfile::tempdir().unwrap();
+    let destination = home.path().join("dest/security-events.db");
+    fs::create_dir_all(destination.parent().unwrap()).unwrap();
+
+    let now = current_epoch();
+    let source = home.path().join("a/.agent-sec-core");
+    seed_source(&source, 1001, &[("e1", now, 1001)], &[], false);
+    let options = discovery_for(&destination, std::slice::from_ref(&source));
+    let report = import::apply(
+        &scan_all(&options),
+        &[],
+        &destination,
+        &apply_options(Some(30)),
+    )
+    .unwrap();
+    import::rollback(&destination, Some(&report.run_id), false).unwrap();
+
+    let after_rollback = import::verify(&destination, None).unwrap();
+    assert!(
+        after_rollback.runs[0].provenance_verified && after_rollback.runs[0].ok,
+        "rollback removes ownership but keeps the marker"
+    );
+
+    let conn = Connection::open(&destination).unwrap();
+    conn.execute_batch("DROP TABLE migrator_event_inserts")
+        .unwrap();
+    conn.execute_batch(EVENT_PROVENANCE_SCHEMA).unwrap();
+    drop(conn);
+
+    let verification = import::verify(&destination, None).unwrap();
+    assert_eq!(verification.runs[0].present, 0);
+    assert_eq!(verification.runs[0].expected_present, 0);
+    assert!(
+        !verification.runs[0].provenance_verified,
+        "a rebuilt empty table is not the provenance this destination created"
+    );
+    assert!(!verification.runs[0].ok);
+}
+
+/// The observability store is certified by the same witness: with no
+/// observability imports the expected count is zero, so only the marker can
+/// tell a rebuilt table apart from the healthy one.
+#[test]
+fn verification_refuses_a_rebuilt_empty_observability_provenance_table() {
+    let home = tempfile::tempdir().unwrap();
+    let destination = home.path().join("dest/security-events.db");
+    fs::create_dir_all(destination.parent().unwrap()).unwrap();
+
+    let now = current_epoch();
+    let source = home.path().join("a/.agent-sec-core");
+    seed_source(&source, 1001, &[("e1", now, 1001)], &[], false);
+    let options = discovery_for(&destination, std::slice::from_ref(&source));
+    import::apply(
+        &scan_all(&options),
+        &[],
+        &destination,
+        &apply_options(Some(30)),
+    )
+    .unwrap();
+
+    let healthy = import::verify(&destination, None).unwrap();
+    assert!(healthy.runs[0].provenance_verified);
+
+    let observability = destination.parent().unwrap().join("observability.db");
+    let conn = Connection::open(&observability).unwrap();
+    conn.execute_batch("DROP TABLE migrator_observability_inserts")
+        .unwrap();
+    conn.execute_batch(OBSERVABILITY_PROVENANCE_SCHEMA).unwrap();
+    drop(conn);
+
+    let verification = import::verify(&destination, None).unwrap();
+    assert_eq!(verification.runs[0].observability_expected_present, 0);
+    assert_eq!(verification.runs[0].observability_present, 0);
+    assert!(
+        !verification.runs[0].provenance_verified,
+        "a rebuilt observability table without its marker is unverified"
+    );
+    assert!(!verification.runs[0].ok);
+}

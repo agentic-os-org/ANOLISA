@@ -127,30 +127,22 @@ impl OwnerMap {
     /// pointing elsewhere and fall back to the replacement directory's
     /// filesystem uid without a changed-identity check.
     ///
+    /// A spelling passed more than once is captured once; the second capture
+    /// must still see the same directory, so re-pointing it between the two
+    /// occurrences fails setup instead of silently keeping either identity.
+    ///
     /// # Errors
     ///
     /// Returns the first malformed entry, an entry whose directory cannot be
     /// stat'ed, two entries that resolve to the same directory with different
-    /// owners, a source that cannot be normalized or resolved, or a source
-    /// that no longer matches the mapping it was captured with.
+    /// owners, a source that cannot be normalized or resolved, a repeated
+    /// source whose target changed between captures, or a source that no
+    /// longer matches the mapping it was captured with.
     pub fn parse_with_sources(specs: &[String], sources: &[PathBuf]) -> Result<Self, String> {
+        let mut identities: BTreeMap<PathBuf, (u64, u64)> = BTreeMap::new();
         let mut captured: Vec<(PathBuf, CapturedIdentity)> = Vec::new();
         for source in sources {
-            let lexical = lexical_absolute(source).map_err(|err| {
-                format!("--source cannot normalize '{}': {err}", source.display())
-            })?;
-            let canonical = fs::canonicalize(source)
-                .map_err(|err| format!("--source cannot resolve '{}': {err}", source.display()))?;
-            let meta = fs::metadata(&canonical)
-                .map_err(|err| format!("--source cannot stat '{}': {err}", canonical.display()))?;
-            captured.push((
-                lexical,
-                CapturedIdentity {
-                    canonical,
-                    dev: meta.dev(),
-                    ino: meta.ino(),
-                },
-            ));
+            capture_source(source, &mut identities, &mut captured)?;
         }
         let mut map = Self::parse_mappings(specs)?;
         for (lexical, captured) in captured {
@@ -299,6 +291,46 @@ impl OwnerMap {
         }
         Ok(matched)
     }
+}
+
+/// Captures one explicit source spelling, refusing a repeated occurrence
+/// that now resolves to a different directory.
+///
+/// Every occurrence is resolved, so a target moved between two repeats is
+/// observed rather than hidden behind the first capture. An unchanged repeat
+/// is recorded once: both spellings name the same directory.
+fn capture_source(
+    source: &Path,
+    identities: &mut BTreeMap<PathBuf, (u64, u64)>,
+    captured: &mut Vec<(PathBuf, CapturedIdentity)>,
+) -> Result<(), String> {
+    let lexical = lexical_absolute(source)
+        .map_err(|err| format!("--source cannot normalize '{}': {err}", source.display()))?;
+    let canonical = fs::canonicalize(source)
+        .map_err(|err| format!("--source cannot resolve '{}': {err}", source.display()))?;
+    let meta = fs::metadata(&canonical)
+        .map_err(|err| format!("--source cannot stat '{}': {err}", canonical.display()))?;
+    let identity = (meta.dev(), meta.ino());
+    if let Some(previous) = identities.get(&lexical) {
+        if *previous != identity {
+            return Err(format!(
+                "--source '{}' resolved to a different directory between repeated captures; \
+                 refusing to import through a name whose target moved during setup",
+                source.display()
+            ));
+        }
+        return Ok(());
+    }
+    identities.insert(lexical.clone(), identity);
+    captured.push((
+        lexical,
+        CapturedIdentity {
+            canonical,
+            dev: identity.0,
+            ino: identity.1,
+        },
+    ));
+    Ok(())
 }
 
 /// Builds an absolute path without resolving symlinks, folding `.` and `..`
@@ -821,5 +853,65 @@ mod tests {
             "{}",
             discovery.rejected[0].reason
         );
+    }
+
+    /// Passing the same source spelling twice must not let the second capture
+    /// silently replace the first: a target re-pointed between the two
+    /// occurrences would otherwise be imported under an identity that was
+    /// never the one the first occurrence verified.
+    #[test]
+    fn a_repeated_source_retargeted_between_captures_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let real_parent = temp.path().join("real-parent");
+        fs::create_dir_all(real_parent.join("store")).unwrap();
+        let alias_parent = temp.path().join("alias-parent");
+        std::os::unix::fs::symlink(&real_parent, &alias_parent).unwrap();
+        let source = alias_parent.join("store");
+
+        let mut identities = BTreeMap::new();
+        let mut captured = Vec::new();
+        capture_source(&source, &mut identities, &mut captured).unwrap();
+        let first = captured[0].1.canonical.clone();
+
+        fs::remove_file(&alias_parent).unwrap();
+        let replacement = temp.path().join("replacement-parent");
+        fs::create_dir_all(replacement.join("store")).unwrap();
+        std::os::unix::fs::symlink(&replacement, &alias_parent).unwrap();
+
+        let err = capture_source(&source, &mut identities, &mut captured)
+            .expect_err("the repeated capture now sees a different directory");
+        assert!(
+            err.contains("different directory between repeated captures"),
+            "{err}"
+        );
+        assert_eq!(
+            captured.len(),
+            1,
+            "the first capture must not be replaced by the moved target"
+        );
+        assert_eq!(
+            captured[0].1.canonical, first,
+            "the retained capture still names the originally verified directory"
+        );
+    }
+
+    /// The unchanged-duplicate control: the same spelling twice resolves to
+    /// one capture, so ordinary repeated `--source` arguments keep working.
+    #[test]
+    fn an_unchanged_repeated_source_is_captured_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("store");
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut identities = BTreeMap::new();
+        let mut captured = Vec::new();
+        capture_source(&dir, &mut identities, &mut captured).unwrap();
+        capture_source(&dir, &mut identities, &mut captured).unwrap();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(identities.len(), 1);
+
+        let map = OwnerMap::parse_with_sources(&[], &[dir.clone(), dir])
+            .expect("an unchanged repeated source is accepted");
+        assert_eq!(map.sources.len(), 1);
     }
 }

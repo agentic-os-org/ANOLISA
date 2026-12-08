@@ -51,8 +51,12 @@ pub const EVENT_PROVENANCE_TABLE: &str = "migrator_event_inserts";
 /// loses it. Initialization and rollback deletes refuse to treat a table
 /// without it as an empty first use while a journaled run still holds
 /// ownership: recreating the table would otherwise turn "the rows are still
-/// there but their ownership was lost" into "nothing to delete". Event ids
-/// are UUIDs, which cannot collide with a key containing NUL.
+/// there but their ownership was lost" into "nothing to delete".
+///
+/// Imported rows must never carry this key: both the `SQLite` and `JSONL`
+/// streams reject it before any destination write, so a source event cannot
+/// take the marker over through the ownership upsert or expire it by being
+/// pruned or rolled back as an ordinary row.
 const EVENT_PROVENANCE_INSTANCE: &str = "\u{0}migrator-provenance-instance";
 
 /// The only destination filename the migration contract supports.
@@ -939,6 +943,15 @@ impl SourceImport<'_> {
 
             let mut rows_to_insert: Vec<&SourceRow> = Vec::new();
             for (_, row) in &batch {
+                if row.event_id == EVENT_PROVENANCE_INSTANCE {
+                    return Err(crate::MigratorError::SourceUnusable {
+                        path: scan.path.display().to_string(),
+                        reason: "security_events holds the migrator's reserved provenance \
+                                 sentinel event id; importing it would overwrite the ownership \
+                                 witness"
+                            .to_owned(),
+                    });
+                }
                 if let Some(cutoff) = self.cutoff
                     && row.timestamp_epoch < cutoff
                 {
@@ -1029,6 +1042,16 @@ impl SourceImport<'_> {
                 return;
             };
             stats.jsonl_records_read += 1;
+            if event.event_id == EVENT_PROVENANCE_INSTANCE {
+                fatal = Some(crate::MigratorError::SourceUnusable {
+                    path: scan.path.display().to_string(),
+                    reason: "the recovery JSONL holds the migrator's reserved provenance \
+                             sentinel event id; importing it would overwrite the ownership \
+                             witness"
+                        .to_owned(),
+                });
+                return;
+            }
             let Ok(epoch) =
                 asc_security_events::timestamp::utc_iso_to_epoch(&event.timestamp, "timestamp")
             else {
@@ -1339,15 +1362,18 @@ fn verify_run(
     // Verification uses the same generation witness as apply and rollback:
     // the provenance table alone still holds stale ids after a business-table
     // rebuild or rename, so the expiry triggers must remain attached to the
-    // expected table with their expiry body. The witness check and the count
-    // it authorizes run in one read transaction: a schema repair by another
-    // writer between them could otherwise let a count from the new generation
-    // be certified by the old generation's witness.
+    // expected table with their expiry body, and the instance marker must
+    // still prove the provenance table is the one this destination created.
+    // The witness check and the count it authorizes run in one read
+    // transaction: a schema repair by another writer between them could
+    // otherwise let a count from the new generation be certified by the old
+    // generation's witness.
     let (present, security_expected, security_verified) = if record.transactional {
         let (present, verified) = required(store.with_connection(true, |conn| {
             read_snapshot(conn, |conn| {
                 if !provenance_table_exists(conn, EVENT_PROVENANCE_TABLE)?
                     || !event_triggers_exist(conn)?
+                    || !event_provenance_instance_present(conn)?
                 {
                     return Ok((0, false));
                 }
@@ -1383,6 +1409,7 @@ fn verify_run(
             read_snapshot(conn, |conn| {
                 if !crate::observability::provenance_exists(conn)?
                     || !crate::observability::triggers_exist(conn)?
+                    || !crate::observability::instance_present(conn)?
                 {
                     return Ok((0, false));
                 }
