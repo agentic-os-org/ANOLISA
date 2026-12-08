@@ -219,7 +219,8 @@ def main():
         print(f"[静态过期] {msg}")
     
     # 2. 检查用户缓存目录
-    if CACHE_DIR.exists():
+    cache_ready = False
+    if CACHE_DIR.is_dir():
         fresh, msg = check_freshness(CACHE_DIR)
         
         if fresh:
@@ -230,15 +231,17 @@ def main():
         
         # 缓存过期，更新缓存
         print(f"[缓存过期] {msg}")
-        if run_crawl(CACHE_DIR):
-            print(CACHE_DIR)
-            return 0
-    
-    # 3. 需要创建缓存并更新
-    print("[创建缓存] 正在准备文档...")
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    
-    if run_crawl(CACHE_DIR):
+        cache_ready = True
+    else:
+        # 3. 需要创建缓存并更新
+        print("[创建缓存] 正在准备文档...")
+        try:
+            CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            cache_ready = True
+        except OSError as e:
+            print(f"[失败] 无法创建缓存目录: {e}")
+
+    if cache_ready and run_crawl(CACHE_DIR):
         print(CACHE_DIR)
         return 0
     
