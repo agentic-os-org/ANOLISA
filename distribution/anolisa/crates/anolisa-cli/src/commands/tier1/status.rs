@@ -371,31 +371,31 @@ fn select_quarantined_from_view(
                 .filter(|q| selected.is_none_or(|name| q.record.name == name))
                 .map(|q| {
                     let scope = root.scope.label();
-                    let repair = scoped_component_command(scope, "repair", &q.record.name);
                     let forget = scoped_component_command(scope, "forget", &q.record.name);
+                    // Repair plans from component facts, so it can only
+                    // rebuild a component record; promising it for a kind
+                    // this version no longer manages would name an exit
+                    // that refuses.
+                    let hint = if q.record.kind == ObjectKind::Component {
+                        let repair = scoped_component_command(scope, "repair", &q.record.name);
+                        format!(
+                            "run `{repair}` to rebuild the record from system reality, or `{forget}` to drop it"
+                        )
+                    } else {
+                        format!("run `{forget}` to drop it")
+                    };
                     QuarantinedRecord {
                         name: q.record.name.clone(),
-                        kind: kind_label(q.record.kind).to_string(),
+                        kind: q.record.kind.label().to_string(),
                         scope: scope.to_string(),
                         status: "needs-attention",
                         version: q.record.version.clone(),
                         reason: quarantine_reason_text(&q.reason),
-                        hint: format!(
-                            "run `{repair}` to rebuild the record from system reality, or `{forget}` to drop it"
-                        ),
+                        hint,
                     }
                 })
         })
         .collect()
-}
-
-fn kind_label(kind: ObjectKind) -> &'static str {
-    match kind {
-        ObjectKind::Component => "component",
-        ObjectKind::Adapter => "adapter",
-        ObjectKind::Osbase => "osbase",
-        ObjectKind::Capability => "capability",
-    }
 }
 
 pub(super) fn quarantine_reason_text(reason: &QuarantineReason) -> String {
@@ -1690,6 +1690,40 @@ name = "copilot-shell"
         assert_eq!(named.len(), 1);
         assert_eq!(named[0].name, "legacy-bare");
         assert!(select_quarantined_from_view(&view, Some("unrelated")).is_empty());
+    }
+
+    /// Repair rebuilds component records only, so a hint for a kind it cannot
+    /// rebuild must name just the exit that works.
+    #[test]
+    fn quarantined_legacy_kind_hint_offers_forget_only() {
+        use anolisa_core::state_migration::QuarantinedObject;
+
+        let mut view = scoped_status_view(InstalledState::default(), InstalledState::default());
+        let mut record = component_object("legacy-osbase", "1.0.0", ObjectStatus::Installed);
+        record.kind = ObjectKind::Osbase;
+        view.visible_roots[0]
+            .state
+            .quarantined
+            .push(QuarantinedObject {
+                record,
+                reason: QuarantineReason::NoEvidence,
+            });
+
+        let records = select_quarantined_from_view(&view, None);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].kind, "osbase");
+        assert!(
+            records[0]
+                .hint
+                .contains("anolisa --install-mode user forget legacy-osbase"),
+            "{}",
+            records[0].hint
+        );
+        assert!(
+            !records[0].hint.contains("repair"),
+            "the hint must not promise an exit that refuses: {}",
+            records[0].hint
+        );
     }
 
     /// The `quarantined` key is new wire surface: it must be absent (not
