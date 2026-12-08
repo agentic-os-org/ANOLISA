@@ -12,8 +12,8 @@
 //! `--count-by` a JSON object, `--summary` the posture text, and the default
 //! table keeps v1's kubectl columns and footer. Large `--limit` values are
 //! satisfied through bounded page requests instead of being rejected by the
-//! page-size cap, and `--count-by --offset` skips the newest rows before
-//! grouping, exactly as v1's repository did.
+//! page-size cap. `--count` and `--count-by` aggregate the full filtered set
+//! and ignore `--offset`, which pages only the list output (#6102).
 
 use std::fmt::Write as _;
 use std::io;
@@ -114,7 +114,7 @@ pub struct EventsCommand {
     /// Max results (default 100).
     #[arg(long, default_value_t = 100, value_parser = |value: &str| parse_integer(value, "--limit"))]
     limit: u64,
-    /// Skip N results (default 0).
+    /// Skip N results in list output (default 0); ignored by --count/--count-by.
     #[arg(long, default_value_t = 0, value_parser = |value: &str| parse_integer(value, "--offset"))]
     offset: u64,
     /// Output only the count of matching events.
@@ -252,8 +252,9 @@ impl EventsCommand {
         self.run_list(&output, transport, stdout, stderr)
     }
 
-    /// v1's `--count`: one probe page carries the pre-pagination total; the
-    /// displayed number is what remains after the offset.
+    /// `--count`: one probe page carries the pre-pagination total, which is
+    /// the full filtered-set count. `--offset` pages only the list output, so
+    /// it is not applied here: an aggregate has no rows to skip (#6102).
     fn run_count(
         &self,
         transport: &mut dyn EventsTransport,
@@ -262,24 +263,23 @@ impl EventsCommand {
     ) -> Result<u8, EventsRunError> {
         let mut params = self.params(None, None);
         params.limit = Some(1);
-        params.offset = Some(self.offset);
         let response = Self::request(transport, method::SEC_EVENTS_LIST, &params)?;
         let Some(result) = response_result(&response, stderr) else {
             return Ok(1);
         };
         let total = result["total"].as_u64().unwrap_or_default();
-        let remaining = total.saturating_sub(self.offset);
-        writeln!(stdout, "{remaining}")?;
+        writeln!(stdout, "{total}")?;
         Ok(0)
     }
 
-    /// v1's `--count-by`: one server-side SQL aggregation.
+    /// `--count-by`: one server-side SQL aggregation over the full filtered
+    /// set.
     ///
-    /// v1 read `SQLite` directly and grouped in a single statement with the
-    /// offset applied in SQL; the daemon method now accepts the offset the
-    /// same way, so the grouped counts come from one consistent snapshot.
-    /// Offset-paginated client-side aggregation — the first cut here —
-    /// double-counts rows that concurrent writers insert between pages.
+    /// The daemon groups in a single statement, so the counts come from one
+    /// consistent snapshot. `--offset` is not forwarded: it pages only the
+    /// list output, and an aggregate has no rows to skip (#6102). Client-side
+    /// offset pagination would also double-count rows that concurrent writers
+    /// insert between pages.
     fn run_count_by(
         &self,
         field: &str,
@@ -289,7 +289,6 @@ impl EventsCommand {
     ) -> Result<u8, EventsRunError> {
         let mut params = self.params(None, None);
         params.group_by = Some(field.to_owned());
-        params.offset = Some(self.offset);
         params.include_details = None;
         let response = Self::request(transport, method::SEC_EVENTS_COUNT_BY, &params)?;
         let Some(result) = response_result(&response, stderr) else {
@@ -932,8 +931,10 @@ mod tests {
     }
 
     #[test]
-    fn count_prints_the_rows_remaining_after_the_offset() {
-        let events = command(&["--count", "--offset", "2"]);
+    fn count_ignores_offset_and_reports_the_full_total() {
+        // An aggregate has no rows to skip: --offset must not reach the wire
+        // and must not reduce the reported total (#6102).
+        let events = command(&["--count", "--offset", "3", "--category", "code_scan"]);
         let mut transport = Scripted::new(vec![page(&json!([]), 5, None)]);
         let mut out = Vec::new();
         let mut err = Vec::new();
@@ -941,22 +942,38 @@ mod tests {
             .run_with(&mut transport, &mut out, &mut err)
             .expect("run");
         assert_eq!(code, 0);
-        assert_eq!(String::from_utf8(out).expect("text"), "3\n");
+        assert_eq!(String::from_utf8(out).expect("text"), "5\n");
+        assert_eq!(transport.requests.len(), 1);
+        let first = &transport.requests[0];
+        assert_eq!(first.method, "sec.events.list");
+        let params: SecQueryParams = serde_json::from_value(first.params.clone()).expect("params");
+        assert_eq!(params.offset, None, "offset must not go on the wire");
+        assert_eq!(params.limit, Some(1), "one probe page carries the total");
+        assert_eq!(
+            params.category.as_deref(),
+            Some("code_scan"),
+            "filters stay"
+        );
     }
 
     #[test]
-    fn count_by_is_one_server_side_aggregation_with_the_offset() {
-        // v1 skipped the newest rows in SQL before grouping, in one
-        // statement. The offset rides the single `sec.events.count_by`
-        // request, and the grouped counts come from that one snapshot —
-        // offset-paginated client aggregation double-counts rows that
-        // concurrent writers insert between pages.
-        let events = command(&["--count-by", "category", "--offset", "2"]);
+    fn count_by_ignores_offset_and_counts_every_category() {
+        // With --offset 8 over 5 alpha + 5 beta events, the old behavior
+        // dropped alpha and reported only its 2 surviving rows. The aggregate
+        // must count every category over the full filtered set (#6102).
+        let events = command(&[
+            "--count-by",
+            "category",
+            "--offset",
+            "8",
+            "--event-type",
+            "sandbox_prehook",
+        ]);
         let mut transport = Scripted::new(vec![DaemonResponse::success(
             request_id(),
             json!({
                 "group_by": "category",
-                "items": [{"value": "exec", "count": 3}],
+                "items": [{"value": "alpha", "count": 5}, {"value": "beta", "count": 5}],
             }),
         )]);
         let mut out = Vec::new();
@@ -965,9 +982,9 @@ mod tests {
             .run_with(&mut transport, &mut out, &mut err)
             .expect("run");
         assert_eq!(code, 0);
-        let text = String::from_utf8(out).expect("text");
-        let parsed: Value = serde_json::from_str(&text).expect("json object");
-        assert_eq!(parsed, json!({"exec": 3}));
+        let parsed: Value =
+            serde_json::from_str(&String::from_utf8(out).expect("text")).expect("json object");
+        assert_eq!(parsed, json!({"alpha": 5, "beta": 5}));
         assert_eq!(
             transport.requests.len(),
             1,
@@ -977,8 +994,40 @@ mod tests {
         assert_eq!(first.method, "sec.events.count_by");
         let params: SecQueryParams = serde_json::from_value(first.params.clone()).expect("params");
         assert_eq!(params.group_by.as_deref(), Some("category"));
-        assert_eq!(params.offset, Some(2), "the offset went on the wire");
+        assert_eq!(params.offset, None, "offset must not go on the wire");
         assert_eq!(params.limit, None, "count_by takes no page size");
+        assert_eq!(
+            params.event_type.as_deref(),
+            Some("sandbox_prehook"),
+            "filters stay"
+        );
+    }
+
+    #[test]
+    fn list_mode_still_paginates_with_the_offset() {
+        // --offset keeps paging the ordinary list output.
+        let events = command(&["--offset", "3", "--limit", "2", "-o", "json"]);
+        let mut transport = Scripted::new(vec![page(
+            &json!([event("e1", "exec"), event("e2", "exec")]),
+            10,
+            None,
+        )]);
+        let mut out = Vec::new();
+        let code = events
+            .run_with(&mut transport, &mut out, &mut Vec::new())
+            .expect("run");
+        assert_eq!(code, 0);
+        let parsed: Value =
+            serde_json::from_str(&String::from_utf8(out).expect("text")).expect("json");
+        assert_eq!(parsed.as_array().expect("array").len(), 2);
+        let first = &transport.requests[0];
+        let params: SecQueryParams = serde_json::from_value(first.params.clone()).expect("params");
+        assert_eq!(
+            params.offset,
+            Some(3),
+            "list pages from the requested offset"
+        );
+        assert_eq!(params.limit, Some(2), "list honors the page size");
     }
 
     #[test]
