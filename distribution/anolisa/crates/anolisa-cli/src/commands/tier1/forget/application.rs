@@ -139,15 +139,25 @@ pub(super) fn persist_forget(
             "component '{component}' disappeared from state during forget; nothing removed"
         ),
     })?;
-    let legacy_manifest_dir = store
-        .find(ObjectKind::Component, component)
+    // Manifest snapshots are component-shaped local state, and their path
+    // helper takes a single path segment. A record of another kind has none —
+    // a historical adapter identity such as `tokenless/openclaw` is not a
+    // segment — so cleanup follows the component record, not the name.
+    let component_record = store.find(ObjectKind::Component, component);
+    let legacy_manifest_dir = component_record
         .map(|installation| {
             common::legacy_component_manifest_dir_for_installation(&layout, installation, command)
         })
         .transpose()?
         .flatten();
-    store.remove(ObjectKind::Component, component);
-    remove_component_manifest_snapshot(&layout, component, command)?;
+    // `find` reads active installations only, while `remove_by_name` also drops
+    // quarantined records, so a component the legacy migration moved to
+    // quarantine still owns its canonical snapshot.
+    let drops_component_record = store.contains_record(ObjectKind::Component, component);
+    store.remove_by_name(component);
+    if drops_component_record {
+        remove_component_manifest_snapshot(&layout, component, command)?;
+    }
     if let Some(dir) = legacy_manifest_dir {
         remove_manifest_snapshot_dir(&dir, command)?;
     }
@@ -211,9 +221,17 @@ pub(super) fn persist_forget(
     ))
 }
 
-/// Provenance label for an active or quarantined component record.
+/// Provenance label for an active or quarantined record under `component`.
+///
+/// Records are addressed by name, not by `(kind, name)`: forget drops state
+/// and runs no package or file operation, so the kind of an inert legacy
+/// record does not change what dropping it means.
 fn record_provenance(store: &StateStore, component: &str) -> Option<&'static str> {
-    if let Some(installation) = store.find(ObjectKind::Component, component) {
+    if let Some(installation) = store
+        .installations
+        .iter()
+        .find(|installation| installation.name == component)
+    {
         return Some(match &installation.binding {
             ProviderBinding::Owned { .. } => "owned",
             ProviderBinding::Delegated { relation, .. } => relation.label(),
@@ -222,7 +240,7 @@ fn record_provenance(store: &StateStore, component: &str) -> Option<&'static str
     store
         .quarantined
         .iter()
-        .any(|entry| entry.record.kind == ObjectKind::Component && entry.record.name == component)
+        .any(|entry| entry.record.name == component)
         .then_some("quarantined")
 }
 
