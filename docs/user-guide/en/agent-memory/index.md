@@ -627,7 +627,8 @@ Every successful tool call appends a JSONL line to `<mount>/.anolisa/audit.log`;
 ### Config file
 
 Default location: `~/.anolisa/memory.toml`. The file is optional; Agent Memory
-uses built-in defaults when it is absent. All structs enable
+uses built-in defaults when it is absent. A file named with `--config` must
+exist: a missing explicit path fails at startup instead of using the defaults. All structs enable
 `serde(deny_unknown_fields)` — typos hard-fail at load, and so do
 out-of-range ranking parameters: `[memory.index].time_decay_lambda` must be
 a finite number ≥ 0 and `[memory.index].time_decay_alpha` a finite number
