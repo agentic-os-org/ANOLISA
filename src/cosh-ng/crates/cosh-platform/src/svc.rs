@@ -116,7 +116,13 @@ pub fn svc_list(state_filter: Option<&str>) -> Result<SvcListResult, CoshError> 
 
     let unit_file_filter = state_filter.filter(|state| is_unit_file_state_filter(state));
 
-    let mut args = vec!["list-units", "--type=service", "--no-pager", "--no-legend"];
+    let mut args = vec![
+        "list-units",
+        "--type=service",
+        "--no-pager",
+        "--no-legend",
+        "--plain",
+    ];
     if unit_file_filter.is_some() {
         args.push("--all");
     } else if let Some(state) = state_filter {
@@ -270,7 +276,7 @@ fn build_svc_list(
     services
 }
 
-/// Parse a single line from `systemctl list-units --no-legend` output.
+/// Parse a single line from `systemctl list-units --plain --no-legend` output.
 ///
 /// Expected columns: UNIT  LOAD  ACTIVE  SUB  DESCRIPTION...
 ///

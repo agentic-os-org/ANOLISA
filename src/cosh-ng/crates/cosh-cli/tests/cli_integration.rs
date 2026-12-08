@@ -2460,8 +2460,9 @@ fn svc_list_with_systemctl_fixture(
     stderr: &str,
     exit_code: u8,
     state: Option<&str>,
+    plain_stdout: Option<&str>,
 ) -> (Output, Option<String>) {
-    svc_list_with_systemctl_fixture_and_unit_files(stdout, "", stderr, exit_code, state)
+    svc_list_with_systemctl_fixture_split(stdout, stderr, exit_code, "", "", 0, state, plain_stdout)
 }
 
 fn svc_list_with_systemctl_fixture_and_unit_files(
@@ -2479,6 +2480,7 @@ fn svc_list_with_systemctl_fixture_and_unit_files(
         "",
         0,
         state,
+        None,
     )
 }
 
@@ -2490,6 +2492,7 @@ fn svc_list_with_systemctl_fixture_split(
     unit_files_stderr: &str,
     unit_files_exit_code: u8,
     state: Option<&str>,
+    plain_stdout: Option<&str>,
 ) -> (Output, Option<String>) {
     use std::os::unix::fs::PermissionsExt;
 
@@ -2505,7 +2508,13 @@ fn svc_list_with_systemctl_fixture_split(
            exit \"$COSH_TEST_SYSTEMCTL_UNIT_FILES_EXIT\"\n\
          fi\n\
          printf '%s\\n' \"$@\" > \"$COSH_TEST_SYSTEMCTL_ARGS\"\n\
-         printf '%s' \"$COSH_TEST_SYSTEMCTL_STDOUT\"\n\
+         stdout=$COSH_TEST_SYSTEMCTL_STDOUT\n\
+         for argument in \"$@\"; do\n\
+           if [ \"$argument\" = --plain ]; then\n\
+             stdout=$COSH_TEST_SYSTEMCTL_PLAIN_STDOUT\n\
+           fi\n\
+         done\n\
+         printf '%s' \"$stdout\"\n\
          printf '%s' \"$COSH_TEST_SYSTEMCTL_STDERR\" >&2\n\
          exit \"$COSH_TEST_SYSTEMCTL_EXIT\"\n",
     )
@@ -2519,6 +2528,10 @@ fn svc_list_with_systemctl_fixture_split(
         .env("PATH", directory.path())
         .env("COSH_TEST_SYSTEMCTL_ARGS", &arguments)
         .env("COSH_TEST_SYSTEMCTL_STDOUT", units_stdout)
+        .env(
+            "COSH_TEST_SYSTEMCTL_PLAIN_STDOUT",
+            plain_stdout.unwrap_or(units_stdout),
+        )
         .env("COSH_TEST_SYSTEMCTL_STDERR", units_stderr)
         .env("COSH_TEST_SYSTEMCTL_EXIT", units_exit_code.to_string())
         .env("COSH_TEST_SYSTEMCTL_UNIT_FILES_STDOUT", unit_files_stdout)
@@ -2543,7 +2556,8 @@ fn svc_list_with_systemctl_fixture_split(
 fn test_svc_list_fixture_reports_command_failure() {
     let diagnostic = "Failed to connect to bus: fixture unavailable";
     for stdout in ["", "demo.service loaded active running Fixture Service\n"] {
-        let (output, arguments) = svc_list_with_systemctl_fixture(stdout, diagnostic, 7, None);
+        let (output, arguments) =
+            svc_list_with_systemctl_fixture(stdout, diagnostic, 7, None, None);
         let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
 
         assert_eq!(output.status.code(), Some(1), "stdout fixture: {stdout:?}");
@@ -2558,7 +2572,7 @@ fn test_svc_list_fixture_reports_command_failure() {
         assert_eq!(json["meta"]["subsystem"], "svc");
         assert_eq!(
             arguments.as_deref(),
-            Some("list-units\n--type=service\n--no-pager\n--no-legend\n")
+            Some("list-units\n--type=service\n--no-pager\n--no-legend\n--plain\n")
         );
     }
 }
@@ -2566,7 +2580,7 @@ fn test_svc_list_fixture_reports_command_failure() {
 #[test]
 fn test_svc_list_fixture_reports_failure_without_stderr() {
     for stderr in ["", " \t\n"] {
-        let (output, arguments) = svc_list_with_systemctl_fixture("", stderr, 7, None);
+        let (output, arguments) = svc_list_with_systemctl_fixture("", stderr, 7, None, None);
         let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
 
         assert_eq!(output.status.code(), Some(1), "stderr fixture: {stderr:?}");
@@ -2591,7 +2605,7 @@ fn test_svc_list_fixture_preserves_success_and_state_filter() {
         (service_line, Some("running"), 1, "Running"),
         (failed_service_line, Some("failed"), 1, "Failed"),
     ] {
-        let (output, arguments) = svc_list_with_systemctl_fixture(stdout, "", 0, state);
+        let (output, arguments) = svc_list_with_systemctl_fixture(stdout, "", 0, state, None);
         let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
 
         assert_eq!(output.status.code(), Some(0));
@@ -2605,14 +2619,14 @@ fn test_svc_list_fixture_preserves_success_and_state_filter() {
             assert_eq!(services[0]["description"], "Fixture Service");
         }
         let mut expected_arguments =
-            "list-units\n--type=service\n--no-pager\n--no-legend\n".to_string();
+            "list-units\n--type=service\n--no-pager\n--no-legend\n--plain\n".to_string();
         if let Some(state) = state {
             expected_arguments.push_str(&format!("--state\n{state}\n"));
         }
         assert_eq!(arguments.as_deref(), Some(expected_arguments.as_str()));
     }
 
-    let (output, arguments) = svc_list_with_systemctl_fixture("", "", 7, Some("bogus"));
+    let (output, arguments) = svc_list_with_systemctl_fixture("", "", 7, Some("bogus"), None);
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(json["ok"], false);
@@ -2650,7 +2664,7 @@ getty@.service enabled enabled\n";
     assert_eq!(enabled_out.status.code(), Some(0));
     assert_eq!(
         args.as_deref(),
-        Some("list-units\n--type=service\n--no-pager\n--no-legend\n--all\n")
+        Some("list-units\n--type=service\n--no-pager\n--no-legend\n--plain\n--all\n")
     );
     let enabled_json: serde_json::Value = serde_json::from_slice(&enabled_out.stdout).unwrap();
     assert_eq!(enabled_json["ok"], true);
@@ -2670,7 +2684,7 @@ fn test_svc_list_fixture_reports_unit_file_query_failure() {
     let diagnostic = "Failed to list unit files: fixture unavailable";
     for state in [None, Some("running"), Some("enabled")] {
         let (output, _) =
-            svc_list_with_systemctl_fixture_split(units, "", 0, "", diagnostic, 7, state);
+            svc_list_with_systemctl_fixture_split(units, "", 0, "", diagnostic, 7, state, None);
         let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
 
         assert_eq!(output.status.code(), Some(1), "state={state:?}: {json}");
@@ -2695,7 +2709,7 @@ fn test_svc_list_fixture_strips_failed_unit_marker() {
             "demo.service loaded active running Fixture Service\n\
              {marker} w3-failed.service loaded failed failed Failing Fixture\n"
         );
-        let (output, _) = svc_list_with_systemctl_fixture(&stdout, "", 0, Some("failed"));
+        let (output, _) = svc_list_with_systemctl_fixture(&stdout, "", 0, Some("failed"), None);
         let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
 
         assert_eq!(output.status.code(), Some(0), "marker: {marker:?}");
@@ -2705,6 +2719,56 @@ fn test_svc_list_fixture_strips_failed_unit_marker() {
         assert_eq!(services[1]["name"], "w3-failed", "marker: {marker:?}");
         assert_eq!(services[1]["state"], "Failed");
         assert_eq!(services[1]["description"], "Failing Fixture");
+    }
+}
+
+#[test]
+fn test_svc_list_fixture_preserves_decorated_unit_fields() {
+    let cases = [
+        (
+            "● broken.service loaded failed failed Broken service\n",
+            "broken.service loaded failed failed Broken service\n",
+            None,
+            vec![("broken", "Failed", "Broken service")],
+        ),
+        (
+            "● masked.service masked inactive dead Masked service\n",
+            "masked.service masked inactive dead Masked service\n",
+            None,
+            vec![("masked", "Stopped", "Masked service")],
+        ),
+        (
+            "● one.service loaded failed failed First service\n\
+             ● two.service loaded failed failed Second service\n",
+            "one.service loaded failed failed First service\n\
+             two.service loaded failed failed Second service\n",
+            Some("failed"),
+            vec![
+                ("one", "Failed", "First service"),
+                ("two", "Failed", "Second service"),
+            ],
+        ),
+    ];
+    for (stdout, plain_stdout, state, expected) in cases {
+        let (output, arguments) =
+            svc_list_with_systemctl_fixture(stdout, "", 0, state, Some(plain_stdout));
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+
+        assert_eq!(output.status.code(), Some(0));
+        assert_eq!(json["ok"], true);
+        assert_eq!(json["data"]["total"], expected.len());
+        let services = json["data"]["services"].as_array().unwrap();
+        assert_eq!(services.len(), expected.len());
+        for (service, (name, state, description)) in services.iter().zip(expected) {
+            assert_eq!(service["name"], name, "stdout fixture: {stdout:?}");
+            assert_eq!(service["state"], state);
+            assert_eq!(service["active"], false);
+            assert_eq!(service["description"], description);
+        }
+        assert!(arguments
+            .unwrap()
+            .lines()
+            .any(|argument| argument == "--plain"));
     }
 }
 
