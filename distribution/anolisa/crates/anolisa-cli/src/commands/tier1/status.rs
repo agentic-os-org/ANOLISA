@@ -58,7 +58,6 @@ use crate::commands::tier1::component_observation::{
     self, AggregateSelection, ComponentObservationError, RpmDrift, drift_probe_identity,
     rpm_drift_from_evidence,
 };
-use crate::commands::tier1::install::rpm_package_candidates_with_index;
 use crate::context::{CliContext, InstallMode};
 use crate::repo_config::BackendConfig;
 use crate::resolution::{
@@ -399,7 +398,7 @@ fn kind_label(kind: ObjectKind) -> &'static str {
     }
 }
 
-fn quarantine_reason_text(reason: &QuarantineReason) -> String {
+pub(super) fn quarantine_reason_text(reason: &QuarantineReason) -> String {
     match reason {
         QuarantineReason::UnknownBackend { backend } => format!(
             "its record names install backend '{backend}', which this version cannot interpret"
@@ -825,49 +824,36 @@ fn record_from_object(
 /// build an `observed` record (§8). Returns `None` when nothing is installed
 /// or the host has no rpm tooling — the caller keeps the `not_installed` row.
 ///
-/// Read-only and best-effort: a single hard query failure on a candidate
-/// stops the probe (returns `None`) rather than failing `status`. `query` is
-/// injected so tests can drive this without a live rpmdb.
-fn observed_record(
+/// The fact itself is resolved by the shared
+/// [`component_observation::observed_rpm`] probe so `doctor` reports the same
+/// installedness; only the record projection is status-specific.
+pub(super) fn observed_record(
     component: &str,
     rpm_backend: Option<&BackendConfig>,
     component_index: Option<&ComponentIndex>,
     query: &dyn PackageQuery,
 ) -> Option<ComponentRecord> {
-    // Same resolver as adopt (§5), minus the CLI `--package` override (status
-    // takes no such flag).
-    let candidates =
-        rpm_package_candidates_with_index(None, rpm_backend, component_index, query, component)
-            .ok()?;
-    for target in candidates {
-        let Ok(Some(info)) = query.query_installed(&target.package) else {
-            // Not this candidate (absent), or a hard error / multi-version
-            // drift: status does not adjudicate drift, so move on.
-            continue;
-        };
-        let evr = info.version.to_string();
-        let source_repo = query.installed_origin(&target.package).ok().flatten();
-        return Some(ComponentRecord {
-            name: target.component,
-            status: "observed".to_string(),
-            scope: "system".to_string(),
-            active: false,
-            mutable_by_current_invocation: false,
-            shadowed_by: None,
-            state_path: None,
-            version: Some(evr.clone()),
-            installed_at: None,
-            last_operation_id: None,
-            enabled_features: Vec::new(),
-            health: Vec::new(),
-            adapters: Vec::new(),
-            rpm_package: Some(info.name),
-            rpm_evr: Some(evr),
-            rpm_source_repo: source_repo,
-            provisioned_packages: Vec::new(),
-        });
-    }
-    None
+    let observed =
+        component_observation::observed_rpm(component, rpm_backend, component_index, query)?;
+    Some(ComponentRecord {
+        name: observed.component,
+        status: "observed".to_string(),
+        scope: "system".to_string(),
+        active: false,
+        mutable_by_current_invocation: false,
+        shadowed_by: None,
+        state_path: None,
+        version: Some(observed.evr.clone()),
+        installed_at: None,
+        last_operation_id: None,
+        enabled_features: Vec::new(),
+        health: Vec::new(),
+        adapters: Vec::new(),
+        rpm_package: Some(observed.package),
+        rpm_evr: Some(observed.evr),
+        rpm_source_repo: observed.source_repo,
+        provisioned_packages: Vec::new(),
+    })
 }
 
 /// Compare an RPM component's recorded EVR against live rpmdb reality.
