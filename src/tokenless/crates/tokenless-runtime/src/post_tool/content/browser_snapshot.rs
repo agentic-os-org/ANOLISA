@@ -16,11 +16,11 @@ use tokenless_compressors::{
 const MAX_RATIO_LINES: usize = 50;
 
 /// True for Playwright MCP aria snapshots or chrome-devtools-mcp uid listings.
-pub(super) fn is_browser_snapshot(scan: &str) -> bool {
+pub(super) fn is_browser_snapshot(scan: &str, truncated: bool) -> bool {
     if looks_like_diff(scan) {
         return false;
     }
-    is_playwright(scan) || is_browser_find(scan) || is_chrome_devtools(scan)
+    is_playwright(scan, truncated) || is_browser_find(scan) || is_chrome_devtools(scan)
 }
 
 /// A diff of a snapshot file carries the same line anchors in its context
@@ -52,23 +52,14 @@ fn sampled_lines(scan: &str) -> Vec<&str> {
         .collect()
 }
 
-fn is_playwright(scan: &str) -> bool {
+fn is_playwright(scan: &str, truncated: bool) -> bool {
+    if has_wrapped_playwright_snapshot(scan, truncated) {
+        return true;
+    }
     let lines = sampled_lines(scan);
     let Some(first) = lines.first() else {
         return false;
     };
-    // Wrapped snapshot: a column-0 `### Snapshot` section heading plus a fenced
-    // YAML aria tree. Playwright can precede it with `### Open tabs`,
-    // `### Ran Playwright code`, or `### Page` sections, so anchor on the
-    // snapshot section rather than requiring `### Page` on the first line.
-    // The heading must start at column 0: a diff of a snapshot file carries
-    // ` ### Snapshot` as an indented context row, and the Diff domain owns it.
-    if scan.lines().any(|l| l.trim_end() == "### Snapshot")
-        && scan.contains("```yaml")
-        && scan.contains("[ref=")
-    {
-        return true;
-    }
     // Bare snapshot (e.g. a saved .yml body quoted into a tool result). The
     // first line must itself be a tree row so command preambles (a diff
     // echoed after its shell command) never reach the ratio fallback.
@@ -78,6 +69,52 @@ fn is_playwright(scan: &str) -> bool {
     let pw_lines = lines.iter().filter(|l| is_pw_line(l)).count();
     let refs = lines.iter().filter(|l| ref_value(l).is_some()).count();
     refs >= 3 && pw_lines * 5 >= lines.len() * 4
+}
+
+fn has_wrapped_playwright_snapshot(scan: &str, truncated: bool) -> bool {
+    // Preserve CR bytes because the parser requires LF after the opening
+    // fence. Anchoring the document head keeps quotes on their own routes.
+    let mut lines = scan.split('\n').peekable();
+    while lines.next_if(|line| line.trim().is_empty()).is_some() {}
+    if !lines.peek().is_some_and(|line| line.starts_with("### ")) {
+        return false;
+    }
+
+    let mut seen_snapshot = false;
+    let mut opened_fence = false;
+    while let Some(line) = lines.next() {
+        if line.trim_end() == "### Snapshot" {
+            seen_snapshot = true;
+            while lines.next_if(|line| line.trim().is_empty()).is_some() {}
+            // Leave the next section heading for the outer loop.
+            if lines.next_if_eq(&"```yaml").is_some() {
+                opened_fence = true;
+                break;
+            }
+        } else if seen_snapshot && line.ends_with("```yaml") {
+            // The parser would select this detached fence before a later section.
+            return false;
+        }
+    }
+    if !opened_fence {
+        return false;
+    }
+
+    let mut has_ref = false;
+    for line in lines {
+        if line.starts_with("```") {
+            return has_ref && line.trim_end() == "```";
+        }
+        // A CR on a tree row can make the parser reject its tail.
+        if line.contains('\r') {
+            return false;
+        }
+        has_ref = has_ref || ref_value(line).is_some();
+    }
+    // Large snapshots (> MAX_SCAN_BYTES) close after the scan window; let the
+    // authoritative parser verify the closing fence while short unclosed fences
+    // still fail open.
+    truncated && has_ref
 }
 
 /// Playwright `browser_find` returns unfenced PW-shaped subtrees under a

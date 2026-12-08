@@ -1287,6 +1287,79 @@ fn detects_pw_snapshots_after_action_preambles() {
 }
 
 #[test]
+fn wrapped_playwright_quoted_in_html_stays_html() {
+    let html = format!("<!DOCTYPE html>\n<html><body><pre>\n{PW_SNAPSHOT}\n</pre></body></html>");
+    assert_eq!(detect(&html), ContentType::Html);
+}
+
+#[test]
+fn wrapped_playwright_quoted_in_cargo_test_stays_build_log() {
+    let cargo_test = format!(
+        "running 1 test\ntest tests::snapshot ... FAILED\n\nfailures:\n\n\
+         ---- tests::snapshot stdout ----\n{PW_SNAPSHOT}\n\nfailures:\n    tests::snapshot\n\n\
+         test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\n"
+    );
+    assert_eq!(detect(&cargo_test), ContentType::BuildLog);
+}
+
+#[test]
+fn wrapped_playwright_markers_in_markdown_stay_plain_text() {
+    let markdown = "### Notes\n```yaml\nsection: 2\n```\nSee [ref=section-2].\n### Snapshot\n";
+    assert_eq!(detect(markdown), ContentType::PlainText);
+    let indented_head = format!("  {PW_SNAPSHOT}");
+    assert_eq!(detect(&indented_head), ContentType::PlainText);
+}
+
+#[test]
+fn wrapped_playwright_requires_a_closed_snapshot_fence_with_an_element_ref() {
+    for input in [
+        "### Snapshot\nA description of the example.\n```yaml\n- button [ref=e1]\n```",
+        "### Snapshot\n\n### Example\n```yaml\n- button [ref=e1]\n```",
+        "### Snapshot\nSee the example:\n```yaml\n- button [ref=e1]\n```\n### Snapshot\n```yaml\n- button [ref=e2]\n```",
+        "### Page\n  ### Snapshot\n```yaml\n- button [ref=e1]\n```",
+        "### Snapshot\n```yaml\n- button [ref=section-2]\n```\n- button [ref=e1]",
+        "### Snapshot\n ```yaml\n- button [ref=e1]\n```",
+        "### Snapshot\n```yaml \n- button [ref=e1]\n```",
+        "### Snapshot\n```yaml\n- button [ref=e1]",
+        "### Snapshot\n```yaml\n- button [ref=e1]\n  ```",
+        "### Snapshot\r\n```yaml\r\n- button [ref=e1]\r\n```\r\n",
+        "### Snapshot\n```yaml\n- button [ref=e1]\n- button [ref=e2]\r\n```",
+    ] {
+        assert_eq!(detect(input), ContentType::PlainText, "{input:?}");
+    }
+}
+
+#[test]
+fn wrapped_playwright_allows_blank_lines_frame_refs_and_repeated_sections() {
+    let snapshot = "### Snapshot\n\n```yaml\n- button [ref=f2e3]\n```";
+    for input in [
+        snapshot.to_owned(),
+        format!("\n \t\n### Snapshot\n\n{snapshot}"),
+        format!("### Snapshot\nSnapshot description.\n{snapshot}"),
+        format!("### Page\r\n- Page Title: Example\r\n{snapshot}\r\n"),
+    ] {
+        assert_eq!(detect(&input), ContentType::BrowserSnapshot, "{input:?}");
+    }
+}
+
+#[test]
+fn wrapped_playwright_larger_than_scan_window_stays_browser_snapshot() {
+    let mut large = String::from(
+        "### Page\n- Page URL: https://example.com/\n### Snapshot\n```yaml\n- generic [ref=e1]:\n",
+    );
+    let mut i = 2;
+    while large.len() <= MAX_SCAN_BYTES + 4096 {
+        large.push_str(&format!(
+            "  - link \"Item {i} with a longer accessible name to exceed scan window\" [ref=e{i}]\n"
+        ));
+        i += 1;
+    }
+    large.push_str("```\n");
+    assert!(large.len() > MAX_SCAN_BYTES);
+    assert_eq!(detect(&large), ContentType::BrowserSnapshot);
+}
+
+#[test]
 fn snapshot_quoting_diff_text_stays_a_snapshot() {
     let input = PW_SNAPSHOT.replace(
         "- button \"Go\" [ref=e3]",
