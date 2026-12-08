@@ -5,5 +5,5 @@ desc_en: >-
   rootkits or disable security modules
 desc_zh: >-
   检测可能安装 rootkit 或卸载安全模块的内核模块加载与卸载命令
-regex: '(^|[^/\w])(/sbin/)?(insmod|modprobe|rmmod)\b'
+regex: '(^|[^/\w])((/usr)?/sbin/)?(insmod|modprobe|rmmod)\b'
 severity: warn

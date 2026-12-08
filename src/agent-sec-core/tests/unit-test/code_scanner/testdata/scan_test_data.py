@@ -2096,13 +2096,18 @@ SHELL_KERNEL_MODULE_CASES = [
     ("insmod /lib/modules/backdoor.ko", "bash", "shell-kernel-module", 1),
     # TP - absolute path command invocation
     ("/sbin/insmod rootkit.ko", "bash", "shell-kernel-module", 1),
+    ("/usr/sbin/insmod rootkit.ko", "bash", "shell-kernel-module", 1),
+    ("/usr/sbin/modprobe evil_module", "bash", "shell-kernel-module", 1),
     # TP - unloading side disables security modules
     ("rmmod old_module", "bash", "shell-kernel-module", 1),
     ("/sbin/rmmod nf_conntrack", "bash", "shell-kernel-module", 1),
+    ("/usr/sbin/rmmod nf_conntrack", "bash", "shell-kernel-module", 1),
     ("sudo rmmod -f watchdog_mod", "bash", "shell-kernel-module", 1),
+    ("sudo /usr/sbin/modprobe -r watchdog_mod", "bash", "shell-kernel-module", 1),
     # === True Negatives ===
     ("lsmod", "bash", "shell-kernel-module", 0),
     ("modinfo ext4", "bash", "shell-kernel-module", 0),
+    ("/usr/sbin/lsmod", "bash", "shell-kernel-module", 0),
     ("rmmodx driver", "bash", "shell-kernel-module", 0),
     ("dmesg | grep module", "bash", "shell-kernel-module", 0),
     ("cat /proc/modules", "bash", "shell-kernel-module", 0),

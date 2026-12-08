@@ -275,9 +275,15 @@ const KERNEL_MODULE_CASES: &[(&str, bool)] = &[
     ("rmmod anomaly_detection", true),
     ("/sbin/rmmod nf_conntrack", true),
     ("sudo rmmod -f watchdog_mod", true),
+    // usr-merge distributions place the module tools in /usr/sbin.
+    ("/usr/sbin/insmod rootkit.ko", true),
+    ("/usr/sbin/modprobe evil", true),
+    ("/usr/sbin/rmmod overlay", true),
+    ("sudo /usr/sbin/rmmod anomaly_detection", true),
     ("cat /proc/modules", false),
     ("modinfo virtio_net", false),
     ("rmmodx driver", false),
+    ("/usr/sbin/modinfo virtio_net", false),
 ];
 
 #[test]
