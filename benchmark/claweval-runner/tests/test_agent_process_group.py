@@ -49,6 +49,7 @@ def _fake_popen(pid: int = 4242, *, timeout_on_communicate: bool = False,
                 wait_times_out: bool = False) -> MagicMock:
     """Build a fake Popen object with controllable communicate/wait behaviour."""
     proc = MagicMock()
+    proc.returncode = 0
     proc.pid = pid
     if timeout_on_communicate:
         import subprocess

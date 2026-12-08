@@ -11,8 +11,9 @@ from types import ModuleType, SimpleNamespace
 import pytest
 
 
-def test_execute_task_sandbox_saves_local_grader_files_and_prefetches_audit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("cli_error", ["", "cli_exit_17: gateway unavailable"])
+def test_sandbox_grades_only_completed_sessions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cli_error: str
 ) -> None:
     """local_grader_files must persist when env_snapshot is empty, and audit
     data must be fetched before mock services are torn down."""
@@ -76,7 +77,13 @@ def test_execute_task_sandbox_saves_local_grader_files_and_prefetches_audit(
     monkeypatch.setattr(infra_mod, "reset_services", lambda *_a, **_kw: None)
     monkeypatch.setattr(infra_mod, "start_mock_services", lambda *_a, **_kw: events.append("start_mock_services"))
     monkeypatch.setattr(infra_mod, "restart_gateway", lambda *_a, **_kw: True)
-    monkeypatch.setattr(sandbox_mod, "run_agent", lambda *_a, **_kw: str(tmp_path / "session.jsonl"))
+    from ce_runner import agent as agent_mod
+
+    def run_cli(*_args, **_kwargs):
+        monkeypatch.setattr(agent_mod._tls, "reason", cli_error, raising=False)
+        return "" if cli_error else str(tmp_path / "session.jsonl")
+
+    monkeypatch.setattr(sandbox_mod, "run_agent", run_cli)
     monkeypatch.setattr(sandbox_mod, "collect_env_snapshot", lambda *_a, **_kw: {})
 
     def fake_fetch_audit(_task_data):
@@ -88,6 +95,12 @@ def test_execute_task_sandbox_saves_local_grader_files_and_prefetches_audit(
     res = sandbox_mod.execute_task_sandbox(
         str(task_yaml), str(task_dir), str(trace_dir), model_config={}
     )
+    if cli_error:
+        assert res == {"task_id": "T_SANDBOX", "error": cli_error}
+        assert events[-2:] == ["cleanup_mock_services", "stop_container"]
+        assert "fetch_audit_data" not in events
+        assert list(trace_dir.iterdir()) == []
+        return
     assert "error" not in res
 
     # 1. local_grader_files persisted even though collect_env_snapshot returned {}
