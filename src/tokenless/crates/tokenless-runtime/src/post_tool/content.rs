@@ -56,7 +56,7 @@ pub fn detect(content: &str) -> ContentType {
     // Snapshots can embed diff/test/source markers that later detectors would
     // claim; their ref/uid anchors are the most distinctive shape, so they run
     // first. Real diffs keep ownership via the detector's diff guard.
-    if browser_snapshot::is_browser_snapshot(scan) {
+    if browser_snapshot::is_browser_snapshot(scan, scan.len() < content.len()) {
         return ContentType::BrowserSnapshot;
     }
     if diff::is_diff(scan) {

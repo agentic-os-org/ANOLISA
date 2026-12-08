@@ -27,6 +27,41 @@ fn cdt_snapshot_input(links: usize) -> String {
 }
 
 #[test]
+fn wrapped_playwright_quoted_in_html_stays_on_the_html_route() {
+    let snapshot = pw_snapshot_input(40);
+    // The short report body produces no HTML view. The long diagnostic quote
+    // is outside <main> and would save enough tokens on the snapshot route.
+    let input = format!(
+        "<!DOCTYPE html>\n<html><head><title>Test report</title></head>\
+         <body><main><p>Test failed.</p></main>\
+         <aside><pre>\n{snapshot}\n</pre></aside></body></html>"
+    );
+    let mut config = build_log_config();
+    config.browser_snapshot_enabled = true;
+    config.html_extraction_enabled = true;
+    let concrete = Arc::new(CountingStore::default());
+    let store: Arc<dyn StashStore> = concrete.clone();
+    let run = PostToolPipeline::run(&request(&input), &config, Some(&store));
+
+    assert_eq!(
+        run.response.content_type,
+        Some(ContentType::Html),
+        "operations: {:?}, stash keys: {}, stash writes: {}",
+        run.response.applied_operations,
+        run.response.stash_keys.len(),
+        concrete.stash_calls.load(Ordering::Relaxed),
+    );
+    assert!(
+        !run.response
+            .applied_operations
+            .contains(&AppliedOperation::BrowserSnapshotReduction),
+    );
+    assert_eq!(run.response.output, input);
+    assert!(run.response.stash_keys.is_empty());
+    assert_eq!(concrete.stash_calls.load(Ordering::Relaxed), 0);
+}
+
+#[test]
 fn browser_snapshot_is_switchable_and_requires_recovery_and_text_replacement() {
     let input = pw_snapshot_input(40);
     for mode in 0..11 {
