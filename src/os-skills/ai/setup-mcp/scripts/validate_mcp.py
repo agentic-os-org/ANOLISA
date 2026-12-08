@@ -17,6 +17,39 @@ import tempfile
 FORBIDDEN_FIELDS = {"type", "transport", "disabled", "alwaysAllow", "scope"}
 
 
+def _backup_privately(src_path, dst_path):
+    """Copy ``src_path`` to ``dst_path`` via a private (0600) staging file and atomic replace."""
+    dst_dir = os.path.dirname(os.path.abspath(dst_path)) or "."
+    os.makedirs(dst_dir, exist_ok=True)
+    staging = None
+    fd = None
+    try:
+        with open(src_path, "rb") as src:
+            fd, staging = tempfile.mkstemp(
+                dir=dst_dir,
+                prefix=f".{os.path.basename(dst_path)}.",
+                suffix=".tmp",
+            )
+            with os.fdopen(fd, "wb") as dst:
+                fd = None
+                shutil.copyfileobj(src, dst)
+                dst.flush()
+                os.fsync(dst.fileno())
+        os.replace(staging, dst_path)
+        staging = None
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if staging and os.path.exists(staging):
+            try:
+                os.remove(staging)
+            except OSError:
+                pass
+
+
 def merge(json_str, config_path):
     """Parse input JSON, merge mcpServers into existing config, write back.
 
@@ -56,14 +89,13 @@ def merge(json_str, config_path):
             sys.exit(1)
         except json.JSONDecodeError as e:
             # Recoverable -- the caller can repair the JSON -- but the
-            # rewrite still replaces it, so keep the bytes and the mode it is
-            # about to take the place of. `copy2` is inside its own handler
-            # because an exception raised by a sibling clause is not caught by
-            # this try's other handlers.
+            # rewrite still replaces it, so preserve the raw bytes privately
+            # (`0600` from creation) and atomically via `os.replace` so a
+            # pre-existing `.bak` symlink cannot be overwritten with secrets.
             print(f"WARNING: Could not parse {config_path}: {e}", file=sys.stderr)
             backup = f"{config_path}.bak"
             try:
-                shutil.copy2(config_path, backup)
+                _backup_privately(config_path, backup)
             except OSError as backup_error:
                 print(f"ERROR: Cannot back up {config_path}: {backup_error}", file=sys.stderr)
                 sys.exit(1)
