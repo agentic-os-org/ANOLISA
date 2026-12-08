@@ -300,6 +300,30 @@ describe("handlers — validation", () => {
     expect(r.isError).toBe(true);
     expect(r.text).toContain("daemon down");
   });
+
+  it.each([
+    ["unbound after failed switch", null],
+    ["bound to stale previous workspace", "/ws-old"],
+  ])("guards list, diff, and status when default workspace is %s", async (_label, boundPath) => {
+    pluginState.resolvedConfig = { workspace: "/ws-new", autoCheckpoint: false };
+    mockManager.getWorkspacePath.mockReturnValue(boundPath);
+
+    const listRes = await handleListCheckpoints();
+    expect(listRes.isError).toBe(true);
+    expect(listRes.text).toContain("Default workspace /ws-new is not ready");
+    expect(listRes.text).not.toContain("workspace is active");
+    expect(mockManager.listCheckpoints).not.toHaveBeenCalled();
+
+    const diffRes = await handleDiff("snap-1", "snap-2");
+    expect(diffRes.isError).toBe(true);
+    expect(diffRes.text).toContain("Default workspace /ws-new is not ready");
+    expect(mockManager.execDiffRaw).not.toHaveBeenCalled();
+
+    const statusRes = await handleStatus();
+    expect(statusRes.isError).toBe(true);
+    expect(statusRes.text).toContain("Default workspace /ws-new is not ready");
+    expect(mockManager.getStatus).not.toHaveBeenCalled();
+  });
 });
 
 // ---------------------------------------------------------------------------
