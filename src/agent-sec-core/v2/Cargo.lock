@@ -393,6 +393,7 @@ dependencies = [
  "asc-pap",
  "asc-policy-types",
  "asc-security-events",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

@@ -19,6 +19,7 @@ pub(super) struct Config {
     #[serde(default)]
     pub(super) prompt: Option<Prompt>,
     pub(super) pii: Option<Pii>,
+    pub(super) bash_sandbox: Option<Vec<String>>,
     pub(super) session: Option<Session>,
 }
 
@@ -106,6 +107,7 @@ impl Config {
                 && !config.skill
                 && config.prompt.is_none()
                 && config.pii.is_none()
+                && config.bash_sandbox.is_none()
                 && config.session.is_none())
             || config.session.as_ref().is_some_and(|s| {
                 !s.registry_path.is_absolute()
@@ -116,6 +118,15 @@ impl Config {
         {
             return Err("invalid_config");
         }
+        if config.bash_sandbox.as_ref().is_some_and(|selectors| {
+            selectors.is_empty()
+                || selectors.len() > 128
+                || selectors
+                    .iter()
+                    .any(|selector| !exact_shell_selector(selector))
+        }) {
+            return Err("invalid_bash_sandbox_config");
+        }
         for (name, tool) in &config.tools {
             if name.trim().is_empty() || name.len() > 1024 || !valid_pointer(&tool.input_pointer) {
                 return Err("invalid_config");
@@ -123,6 +134,17 @@ impl Config {
         }
         Ok(config)
     }
+}
+
+fn exact_shell_selector(selector: &str) -> bool {
+    selector == "bash"
+        || (selector.len() <= 256
+            && !selector.contains('*')
+            && !selector.chars().any(char::is_control)
+            && selector
+                .strip_prefix("native:")
+                .and_then(|native| native.split_once(':'))
+                .is_some_and(|(adapter, name)| !adapter.is_empty() && !name.is_empty()))
 }
 
 fn valid_pointer(pointer: &str) -> bool {

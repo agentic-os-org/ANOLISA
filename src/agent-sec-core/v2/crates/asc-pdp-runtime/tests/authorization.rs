@@ -133,6 +133,7 @@ fn request() -> OsAuthorizationRequest {
         "request-1".into(),
         OsAuthorizationContext {
             execution_id: "execution-1".into(),
+            shell_handoff: false,
             agent: AgentPrincipal {
                 agent_type: Some("codex".into()),
             },

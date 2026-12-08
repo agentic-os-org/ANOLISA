@@ -15,7 +15,7 @@ sec-core 提供扫描器与规则，AW 负责配置、协议校验和有界调�
 
 按 [sec-core 指南](../../../../user-guide/zh/agent-sec-core/index.md) 安装 sec-core。
 两种传输模式执行扫描时均要求已有可访问的 Rust V2 sec-core daemon 正在运行（`--socket`）。
-`--transport daemon` 直接经 Unix Socket 调用 daemon，无需 `agent-sec-cli`（`check_skill` 除外）；
+`--transport daemon` 直接经 Unix Socket 调用 daemon，无需 `agent-sec-cli`（`check_skill` 和 `sandbox_bash` 除外）；
 `--transport cli`（默认）和 `check_skill` 还要求 Rust V2 CLI（`--cli`）支持
 `--socket`、`--timeout-ms` 和 `scan-code --code --language --mode`。
 请核对部署版本的帮助；旧 Python CLI 未通过本桥接验收。
@@ -37,7 +37,7 @@ aw-provider-sec-core [--transport cli|daemon] [--cli ABSOLUTE_PATH] --socket ABS
 
 `--transport` 选择 `cli`（默认）或 `daemon`。`--socket` 指定已有 daemon Unix socket，
 始终必填且必须为绝对路径。`--cli` 指定公开的 `agent-sec-cli` 绝对路径，在
-`--transport cli`（默认）或策略调用 `check_skill` 时必填，纯 `--transport daemon` 下可省略。`--help` 输出用法。进程从 stdin 读取一份以 EOF
+`--transport cli`（默认）或策略调用 `check_skill`、`sandbox_bash` 时必填，纯 `--transport daemon` 下可省略。`--help` 输出用法。进程从 stdin 读取一份以 EOF
 结束的 AW Provider JSON 请求，并向 stdout 写入一份响应。通常由 Host 启动。
 
 ## 绑定 Linux 工具会话
@@ -118,7 +118,7 @@ sec-core 与 Agent 并行启动。受保护工作开始前仍需完成 AW Servic
 aw-provider-sec-core --cli ABSOLUTE_PATH --socket ABSOLUTE_PATH --wait-for-backend
 ```
 
-可传入 `--transport daemon`（默认 `cli`），使 `scan_code`、`scan_prompt`、`scan_user_input`、`scan_tool_input`、`scan_tool_output` 和 `check_final_tool_output` 直接通过本地 sec-core V2 daemon Unix Socket 执行（包含 `SO_PEERCRED` UID 0 校验、严格 `DaemonRequest` / `TraceCarrierV1` `version: 1` 协议帧、单次有界超时且不重试）。当使用 `--transport daemon` 且未提供 `--cli` 时，`describe` 省略 `check_skill`，使依赖 `check_skill` 的策略在 Host 准备与准入期即被拒绝；切回 `--transport cli` 即可回退。
+可传入 `--transport daemon`（默认 `cli`），使 `scan_code`、`scan_prompt`、`scan_user_input`、`scan_tool_input`、`scan_tool_output` 和 `check_final_tool_output` 直接通过本地 sec-core V2 daemon Unix Socket 执行（包含 `SO_PEERCRED` UID 0 校验、严格 `DaemonRequest` / `TraceCarrierV1` `version: 1` 协议帧、单次有界超时且不重试）。当使用 `--transport daemon` 且未提供 `--cli` 时，`describe` 省略 `check_skill` 和 `sandbox_bash`，使依赖任一操作的策略在 Host 准备与准入期即被拒绝；切回 `--transport cli` 即可回退。
 
 能力发现、配置校验和 `observe_tool` 不等待后端。扫描或 Skill 检查仅在配置的 socket
 尚未出现时等待，等待与实际检查共享本次调用的总预算。socket 出现不代表健康或安全判定：
@@ -202,7 +202,7 @@ Prompt 预热须成功，无风险 PII 探针须返回 `verdict: pass`。daemon 
 扫描发现风险保留独立的 `code_risk` 结果。需要明确的只观察策略时，使用
 `mode: observe` 和 `on_error: report`。
 
-现有模板使用以下精确名称，所有映射均提取 `/command`：
+现有代码扫描模板按下表中的名称提取 `/command`。需要运行 Shell 时，请查阅[各 harness 的 Bash 沙箱接入范围](../../../../user-guide/zh/agent-sec-core/sandbox.md#为-aw-的-bash-调用启用沙箱)。
 
 | 模板 | 原生选择器 | Provider 映射键 |
 | --- | --- | --- |
@@ -233,7 +233,8 @@ Provider 的私有 `config` 接受以下字段：
 | `prompt` | 可选 `{mode: observe\|block, scan_mode: fast}`，用于 `scan_prompt` |
 | `pii` | 可选 `{input_mode: observe\|block, output_mode: observe\|mask\|replace_result}`；输入模式用于用户及工具输入，输出模式用于工具结果 |
 | `skill` | 可选布尔值，默认 `false`；启用 `check_skill` |
-| `tools` | 最多 128 个精确的规范化代码工具名；配置 `skill`、`prompt` 或 `pii` 时可省略 |
+| `bash_sandbox` | `sandbox_bash` 使用的精确 Shell 选择器，引用步骤的 `match.tools` |
+| `tools` | 最多 128 个精确的规范化代码工具名。配置 `skill`、`prompt`、`pii`、`session` 或 `bash_sandbox` 时可省略 |
 | `tools.<name>.language` | `bash` 或 `python` |
 | `tools.<name>.input_pointer` | 指向 `event.tool.input` 内部的 JSON Pointer，所选值必须为字符串 |
 
@@ -251,6 +252,7 @@ Provider 的私有 `config` 接受以下字段：
 
 | 操作 | 事件 | 结果 |
 | --- | --- | --- |
+| `sandbox_bash` | `tool.before` | 授权后返回 `replace_input`，将命令改为携带一次性凭据的沙箱启动器。步骤允许 `block` 时，工具或工作目录超出授权范围会返回 `block`。 |
 | `scan_code` | `tool.before` | `ok: true, verdict: pass` → `observe/code_pass`；`warn` 或 `deny` 按 `mode` 返回 `observe/code_risk` 或 `block/code_risk` |
 | `check_skill` | `tool.before`, `input.submit` | 有效签名内容返回 `observe/skill_pass`；其他已完成的信任判定按 `mode` 观察或阻断 |
 | `observe_tool` | `tool.after` | `observe/tool_observed`，不调用扫描器 |

@@ -4,7 +4,7 @@
 use std::io::{self, IsTerminal as _, Write as _};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use asc_daemon_protocol::{
     DaemonRequest, DaemonResponse, ErrorCode, error_code,
@@ -78,6 +78,46 @@ impl ProposeCommand {
             .validate()
             .map_err(|_| IntentFailure::Input(INPUT_HINT))?;
         Ok(input)
+    }
+}
+
+pub(crate) fn propose_shell_policy(
+    socket: &Path,
+    timeout: Duration,
+    command: String,
+    cwd: String,
+) -> Result<String, IntentFailure> {
+    let input = CommandInput { command, cwd };
+    input
+        .validate()
+        .map_err(|_| IntentFailure::Input(INPUT_HINT))?;
+    // Parallel AW tool calls share the daemon's per-UID intent slot. An explicit
+    // capacity rejection has no authorized or executing command to replay.
+    let deadline = Instant::now() + timeout;
+    let mut delay = Duration::from_millis(25);
+    let interrupted = AtomicBool::new(false);
+    let result = loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(IntentFailure::Transport);
+        }
+        match propose(socket, remaining, &interrupted, &input) {
+            Err(IntentFailure::Daemon { ref code, .. })
+                if code.as_str() == error_code::RESOURCE_EXHAUSTED
+                    && deadline.saturating_duration_since(Instant::now()) > delay =>
+            {
+                std::thread::sleep(delay);
+                delay = (delay * 2).min(Duration::from_millis(200));
+            }
+            outcome => break outcome?,
+        }
+    };
+    validate(&result)?;
+    match result {
+        IntentCommandResult::Candidate { policy, .. } => Ok(policy),
+        IntentCommandResult::NeedsClarification { .. } => Err(IntentFailure::Clarification(
+            "sandbox command permissions require clarification",
+        )),
     }
 }
 

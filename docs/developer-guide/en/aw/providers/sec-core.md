@@ -18,7 +18,7 @@ See the [user guide](../../../../user-guide/en/aw/security.md) for installation 
 Install sec-core using the [sec-core guide](../../../../user-guide/en/agent-sec-core/index.md).
 Scans on either transport require an accessible, running Rust V2 sec-core daemon (`--socket`).
 `--transport daemon` connects directly over its Unix socket without `agent-sec-cli`,
-except for `check_skill`. `--transport cli` (default) and `check_skill` also require
+except for `check_skill` and `sandbox_bash`. `--transport cli` (default) and `check_skill` also require
 the Rust V2 CLI (`--cli`) supporting `--socket`, `--timeout-ms` and
 `scan-code --code --language --mode`. Check the deployed CLI's help; the legacy
 Python CLI is not certified by this bridge. AW adds no command or dependency to sec-core.
@@ -40,7 +40,7 @@ aw-provider-sec-core [--transport cli|daemon] [--cli ABSOLUTE_PATH] --socket ABS
 `--transport` selects `cli` (default) or `daemon`. `--socket` selects the existing
 daemon Unix socket and is always required and absolute. `--cli` selects the public
 `agent-sec-cli` executable as an absolute path; it is required for `--transport cli`
-and optional for `--transport daemon` unless the policy calls `check_skill`.
+and optional for `--transport daemon` unless the policy calls `check_skill` or `sandbox_bash`.
 `--help` prints usage.
 The process reads one EOF-terminated AW Provider JSON request on stdin and writes
 one response on stdout. It is normally launched by the Host, not interactively.
@@ -183,7 +183,7 @@ The bridge still leaves daemon startup and shutdown to the external owner.
 aw-provider-sec-core --cli ABSOLUTE_PATH --socket ABSOLUTE_PATH --wait-for-backend
 ```
 
-Pass `--transport daemon` (default `cli`) to execute `scan_code`, `scan_prompt`, `scan_user_input`, `scan_tool_input`, `scan_tool_output`, and `check_final_tool_output` directly over the local sec-core V2 daemon socket (`SO_PEERCRED` UID 0 check, strict `DaemonRequest` / `TraceCarrierV1` `version: 1` framing, and zero retries). When `--transport daemon` is used without `--cli`, `describe` omits `check_skill` so Host preparation rejects `check_skill` policies at admission time; switch back to `--transport cli` to roll back.
+Pass `--transport daemon` (default `cli`) to execute `scan_code`, `scan_prompt`, `scan_user_input`, `scan_tool_input`, `scan_tool_output`, and `check_final_tool_output` directly over the local sec-core V2 daemon socket (`SO_PEERCRED` UID 0 check, strict `DaemonRequest` / `TraceCarrierV1` `version: 1` framing, and zero retries). When `--transport daemon` is used without `--cli`, `describe` omits `check_skill` and `sandbox_bash` so Host preparation rejects policies that require either operation at admission time; switch back to `--transport cli` to roll back.
 
 Discovery, configuration validation and `observe_tool` do not wait. A scan or
 Skill check waits only while the configured socket is absent, within the same
@@ -285,7 +285,8 @@ execution through `on_error: block`. Missing event identity is an input failure
 before selection. Scanner risks retain their separate `code_risk` result.
 Use `mode: observe` with `on_error: report` only for an explicit observation policy.
 
-The shipped templates use these exact names; all mappings select `/command`:
+The shipped code-scanning templates use the following names and select `/command`.
+For Shell execution, see the [Bash sandbox coverage by harness](../../../../user-guide/en/agent-sec-core/sandbox.md#sandbox-aw-bash-calls).
 
 | Template | Native selector | Provider mapping key |
 | --- | --- | --- |
@@ -318,7 +319,8 @@ The Provider's private `config` accepts:
 | `prompt` | Optional `{mode: observe\|block, scan_mode: fast}` for `scan_prompt` |
 | `pii` | Optional `{input_mode: observe\|block, output_mode: observe\|mask\|replace_result}`; input mode covers user/tool input; output mode covers tool results |
 | `skill` | Optional boolean, default `false`; enables `check_skill` |
-| `tools` | Up to 128 exact normalized code tool names; may be omitted when `skill`, `prompt` or `pii` is configured |
+| `bash_sandbox` | Exact Shell selectors from the step's `match.tools` for `sandbox_bash` |
+| `tools` | Up to 128 exact normalized code tool names. Optional when `skill`, `prompt`, `pii`, `session` or `bash_sandbox` is configured |
 | `tools.<name>.language` | `bash` or `python` |
 | `tools.<name>.input_pointer` | JSON Pointer into `event.tool.input`; the selected value must be a string |
 
@@ -339,6 +341,7 @@ with `on_error: report`.
 
 | Operation | Event | Result |
 | --- | --- | --- |
+| `sandbox_bash` | `tool.before` | Returns `replace_input` after authorization. When `block` is admitted, a tool or working directory outside the configured scope returns `block`. |
 | `scan_code` | `tool.before` | `ok: true, verdict: pass` → `observe/code_pass`; `warn` or `deny` → `observe/code_risk` or `block/code_risk`, according to `mode` |
 | `check_skill` | `tool.before`, `input.submit` | Valid signed content → `observe/skill_pass`; other completed trust states observe or block according to `mode` |
 | `observe_tool` | `tool.after` | `observe/tool_observed`; no scanner call |
