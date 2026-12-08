@@ -17,8 +17,8 @@ const copy = {
     quickIntro:
       'Install Tokenless, connect one Agent adapter, then confirm a before/after record.',
     quickSteps: [
-      ['01 · INSTALL', 'Install the published Tokenless component with the ANOLISA CLI.'],
-      ['02 · CONNECT', 'Scan your machine and enable Tokenless for the Agent you use.'],
+      ['01 · INSTALL', 'On Intel Macs, use npm with Node.js 16.7 or later. On Linux and Apple Silicon, use the ANOLISA CLI.'],
+      ['02 · CONNECT', 'For an npm install, run the bundled adapter installer for your Agent. For an ANOLISA install, use anolisa adapter scan and enable the adapter.'],
       ['03 · VERIFY', 'Run one tool-heavy task, then check tokenless stats list and tokenless stats summary.'],
     ],
   },
@@ -32,8 +32,8 @@ const copy = {
     quickTitle: '完成第一次可验证的节省',
     quickIntro: '安装 Tokenless，接入一个 Agent Adapter，然后确认一条压缩前后的记录。',
     quickSteps: [
-      ['01 · 安装', '通过 ANOLISA CLI 安装已发布的 Tokenless 组件。'],
-      ['02 · 接入', '扫描当前机器，并为正在使用的 Agent 启用 Tokenless。'],
+      ['01 · 安装', 'Intel Mac 使用 Node.js 16.7 或更高版本，通过 npm 安装。Linux 和 Apple 芯片 Mac 使用 ANOLISA CLI。'],
+      ['02 · 接入', '通过 npm 安装后，运行对应 Agent 随包提供的适配器安装脚本。通过 ANOLISA 安装后，运行 anolisa adapter scan，再启用对应适配器。'],
       ['03 · 验证', '运行一次工具密集型任务，再查看 tokenless stats list 和 tokenless stats summary。'],
     ],
   },
@@ -138,7 +138,7 @@ export default function TokenlessProduct() {
             </div>
           </div>
           <div className="factStrip">
-            <div><span>PLATFORM</span><strong>{platforms}</strong></div>
+            <div><span>{locale === 'zh' ? '默认安装方式适用平台' : 'DEFAULT INSTALL TARGETS'}</span><strong>{platforms}</strong></div>
             <div><span>CLI VERSION</span><strong>{version ? `v${version}` : 'unversioned'}</strong></div>
             <div><span>LICENSE</span><strong>Apache-2.0</strong></div>
           </div>
