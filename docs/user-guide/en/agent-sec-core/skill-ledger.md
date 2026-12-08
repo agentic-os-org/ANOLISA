@@ -579,7 +579,10 @@ agent-sec-cli skill-ledger backups /path/to/skill --remove rollback-<64 hex>
 `--remove` accepts only exact, lowercase `rollback-<64 hex>` names printed by
 the listing; an uppercase spelling is rejected rather than silently matched, the
 copy referenced by a live rollback intent is refused, and removal is
-irreversible.
+irreversible. If the rollback intent metadata is damaged or belongs to another
+Skill, the listing still returns every retained copy with `liveBackup: null`
+and an `intentError` diagnostic; `--remove` stays refused until that intent is
+repaired or removed, since the live copy cannot be identified.
 
 Note: a hook's `ask` confirmation only lets the current host operation continue — it is not equivalent to a Skill Ledger `allow`. Only `decide` changes the subsequent activation target.
 

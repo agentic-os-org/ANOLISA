@@ -448,8 +448,8 @@ CLI --timeout-ms 在服务端最多 120 秒；其他方法保留原有预算。�
 返回 `ResponseTooLarge` 和 `operationMayHaveCommitted=true`，不静默截断数据、不撤销已提交
 操作；findings 导入上限为 2 MiB。
 
-`v2/fixtures/skillsec/consumer.json` 提供正常、风险、未初始化、超时、执行错误及激活未完成
-样例。CLI 输出测试消费样例，Runtime 与真实 CLI 测试独立验证执行、调用者身份、不支持换钥和审计脱敏。
+`v2/fixtures/skillsec/consumer.json` 提供正常、风险、未初始化、超时、执行错误、激活未完成
+以及损坏/外来回滚意图下的备份降级列表和删除拒绝样例。CLI 输出测试消费样例，Runtime 与真实 CLI 测试独立验证执行、调用者身份、不支持换钥和审计脱敏。
 这些证据不代表 Hook 接入或 SkillFS 生效。以下为简化前的历史验收：第五批 Linux 格式检查、严格 Clippy、工作区测试及
 rustdoc 均通过，共覆盖 806 个不同测试。跨 UID CLI 用例在正常 root DAC 能力下运行，其他
 工作区测试采用削减 DAC 的配置。独立 daemon 与 CLI 完成 25 次操作，覆盖重启恢复、换钥、

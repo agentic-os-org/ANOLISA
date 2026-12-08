@@ -246,8 +246,13 @@ impl SkillSecService {
     /// by the live rollback intent is active recovery state and is refused.
     ///
     /// # Errors
-    /// Rejects invalid backup names, a live intent that does not match this
-    /// Skill, and ledger I/O failures.
+    /// Rejects invalid backup names, ledger I/O failures, and, when removal is
+    /// requested, a live intent that cannot be read or does not match this
+    /// Skill. A read-only listing degrades to `liveBackup: null` plus an
+    /// `intentError` diagnostic instead of failing, because damaged intent
+    /// metadata must not close this sole cleanup entry point; removal stays
+    /// fail-closed since an unreadable intent cannot prove a target is not
+    /// active recovery state.
     pub fn backups(
         &self,
         root: &SkillRoot,
@@ -268,7 +273,12 @@ impl SkillSecService {
                 None => Vec::new(),
             };
             retained.sort();
-            let live = self.live_backup_name(root, deadline)?;
+            let (live, intent_error) = match self.live_backup_name(root, deadline) {
+                Ok(live) => (live, None),
+                Err(error @ SkillSecError::Timeout) => return Err(error),
+                Err(error) if !remove.is_empty() => return Err(error),
+                Err(error) => (None, Some(error.to_string())),
+            };
             let mut removed = Vec::new();
             if !remove.is_empty() {
                 for name in remove {
@@ -297,14 +307,18 @@ impl SkillSecService {
                 }
                 retained.retain(|name| !removed.contains(name));
             }
-            Ok(json!({
+            let mut result = json!({
                 "command": "backups",
                 "canonicalSkillDir": root.identity,
                 "skillName": root.identity.name(),
                 "backups": retained,
                 "removed": removed,
                 "liveBackup": live,
-            }))
+            });
+            if let Some(error) = intent_error {
+                result["intentError"] = json!(error);
+            }
+            Ok(result)
         })
     }
 
@@ -1043,5 +1057,134 @@ mod tests {
 
         let listed = service.backups(&root, &[], deadline()).unwrap();
         assert_eq!(listed["liveBackup"], json!(intent.backup_name));
+    }
+
+    #[test]
+    fn corrupt_intent_degrades_only_readonly_listing() {
+        let (_temp, service, root) = fixture();
+        service
+            .certify(&root, "fixture", None, &json!([]), deadline())
+            .unwrap();
+        fs::write(root.io_dir.join("run.sh"), "edited before rollback\n").unwrap();
+        let result = service
+            .decide(
+                &root,
+                DecisionAction::Rollback,
+                Some("v000001"),
+                None,
+                deadline(),
+            )
+            .unwrap();
+        let backup = PathBuf::from(result["rollbackBackup"].as_str().unwrap());
+        let name = backup.file_name().unwrap().to_str().unwrap().to_owned();
+        let intact = fs::read(backup.join("run.sh")).unwrap();
+        let state = service.config().unwrap().state_dir;
+        // A truncated record exercises the deserialization path this entry
+        // point must survive without closing read-only listing.
+        let corrupted = b"{\"broken\":";
+        let intent_path = state.join(intent_name(&root));
+        fs::write(&intent_path, corrupted).unwrap();
+
+        let listed = service.backups(&root, &[], deadline()).unwrap();
+        assert_eq!(listed["backups"], json!([name.clone()]));
+        assert_eq!(listed["removed"], json!([]));
+        assert!(listed.get("liveBackup").is_some());
+        assert!(listed["liveBackup"].is_null());
+        assert!(
+            listed["intentError"]
+                .as_str()
+                .is_some_and(|error| error.contains("invalid SkillSec metadata")),
+            "{listed}"
+        );
+
+        // Removal stays fail-closed: an unreadable intent cannot prove
+        // the target copy is not active recovery state.
+        let refused = service
+            .backups(&root, std::slice::from_ref(&name), deadline())
+            .unwrap_err();
+        assert!(matches!(refused, SkillSecError::Json(_)));
+        assert_eq!(fs::read(&intent_path).unwrap(), corrupted);
+        assert_eq!(fs::read(backup.join("run.sh")).unwrap(), intact);
+        assert!(backup.exists());
+    }
+
+    #[test]
+    fn unknown_field_and_foreign_intent_degrade_only_readonly_listing() {
+        let (temporary, service, root) = fixture();
+        service
+            .certify(&root, "fixture", None, &json!([]), deadline())
+            .unwrap();
+        let directory = Directory::open(&root.io_dir).unwrap();
+        let ledger = required_ledger(&directory).unwrap();
+        let key = KeyStore::open(&service.config().unwrap().state_dir)
+            .unwrap()
+            .load()
+            .unwrap();
+        let backup = Content::capture_backup(&directory, deadline()).unwrap();
+        let mut manifest = ledger
+            .latest(&key, &root.identity, true, deadline())
+            .unwrap()
+            .unwrap();
+        manifest.version_id = "v000002".into();
+        key.sign_manifest(&mut manifest).unwrap();
+        let intent = service
+            .begin_rollback(&root, &ledger, &backup, &manifest, deadline())
+            .unwrap();
+        let intent_path = service.config().unwrap().state_dir.join(intent_name(&root));
+        let stored = ledger
+            .meta
+            .path
+            .join("backups")
+            .join(&intent.backup_name)
+            .join("run.sh");
+        let intact = fs::read(&stored).unwrap();
+        let valid = serde_json::to_vec(&intent).unwrap();
+
+        // An otherwise valid intent plus an unknown field exercises strict
+        // unknown-field rejection rather than a missing-field path.
+        let mut unknown = serde_json::from_slice::<serde_json::Value>(&valid).unwrap();
+        unknown["unexpected"] = json!(true);
+        let unknown = serde_json::to_vec(&unknown).unwrap();
+        fs::write(&intent_path, &unknown).unwrap();
+        let listed = service.backups(&root, &[], deadline()).unwrap();
+        assert_eq!(listed["backups"], json!([intent.backup_name.clone()]));
+        assert_eq!(listed["removed"], json!([]));
+        assert!(listed.get("liveBackup").is_some());
+        assert!(listed["liveBackup"].is_null());
+        assert!(
+            listed["intentError"].as_str().is_some_and(|error| {
+                error.contains("invalid SkillSec metadata") && error.contains("unknown field")
+            }),
+            "{listed}"
+        );
+        let refused = service
+            .backups(&root, std::slice::from_ref(&intent.backup_name), deadline())
+            .unwrap_err();
+        assert!(matches!(refused, SkillSecError::Json(_)));
+        assert_eq!(fs::read(&intent_path).unwrap(), unknown);
+        assert_eq!(fs::read(&stored).unwrap(), intact);
+
+        // A decodable record for another Skill is still not this Skill's intent.
+        let mut foreign = serde_json::from_slice::<serde_json::Value>(&valid).unwrap();
+        foreign["identity"] = json!(temporary.path().join("other-skill").to_str().unwrap());
+        let foreign = serde_json::to_vec(&foreign).unwrap();
+        fs::write(&intent_path, &foreign).unwrap();
+        let listed = service.backups(&root, &[], deadline()).unwrap();
+        assert_eq!(listed["backups"], json!([intent.backup_name.clone()]));
+        assert_eq!(listed["removed"], json!([]));
+        assert!(listed.get("liveBackup").is_some());
+        assert!(listed["liveBackup"].is_null());
+        assert!(
+            listed["intentError"]
+                .as_str()
+                .is_some_and(|error| error.contains("does not match the resolved Skill")),
+            "{listed}"
+        );
+        let refused = service
+            .backups(&root, std::slice::from_ref(&intent.backup_name), deadline())
+            .unwrap_err();
+        assert!(matches!(refused, SkillSecError::Integrity(_)));
+        assert_eq!(fs::read(&intent_path).unwrap(), foreign);
+        assert_eq!(fs::read(&stored).unwrap(), intact);
     }
 }
