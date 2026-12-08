@@ -943,14 +943,11 @@ function SessionAnalysisView({ sessionId }: { sessionId: string }) {
   activeSessionRef.current = sessionId;
   const visitGenerationRef = useRef(0);
   const analysisGenerationRef = useRef(0);
-  const resultsAbortRef = useRef<AbortController | null>(null);
 
   // 进入分析页时先加载历史结果展示
   useEffect(() => {
     ++visitGenerationRef.current;
-    resultsAbortRef.current?.abort();
     const controller = new AbortController();
-    resultsAbortRef.current = controller;
     let cancelled = false;
     setLoadingResults(true);
     setReport(EMPTY_REPORT);
@@ -987,9 +984,6 @@ function SessionAnalysisView({ sessionId }: { sessionId: string }) {
         // the failure instead of leaving the page looking like a first visit.
         if (!cancelled) setResultsUnavailable(true);
       } finally {
-        if (resultsAbortRef.current === controller) {
-          resultsAbortRef.current = null;
-        }
         if (!cancelled) setLoadingResults(false);
       }
     })();
@@ -997,9 +991,6 @@ function SessionAnalysisView({ sessionId }: { sessionId: string }) {
       cancelled = true;
       ++visitGenerationRef.current;
       controller.abort();
-      if (resultsAbortRef.current === controller) {
-        resultsAbortRef.current = null;
-      }
     };
   }, [sessionId]);
 

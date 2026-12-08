@@ -389,7 +389,8 @@ function WasteTable({ waste, wasteState }: { waste?: WasteReport | null; wasteSt
     );
   }
 
-  if (waste.items.length === 0) {
+  const wasteItems = Array.isArray(waste.items) ? waste.items : [];
+  if (wasteItems.length === 0) {
     return (
       <div className="bg-white rounded-lg shadow border border-gray-200 p-5">
         <h3 className="text-sm font-semibold text-gray-700">{t('flame.waste.title')}</h3>
@@ -419,7 +420,7 @@ function WasteTable({ waste, wasteState }: { waste?: WasteReport | null; wasteSt
             </tr>
           </thead>
           <tbody className="divide-y divide-gray-100">
-            {waste.items.map((it, i) => {
+            {wasteItems.map((it, i) => {
               const isOpen = open === i;
               const expText = promptText(t, it);
               return (

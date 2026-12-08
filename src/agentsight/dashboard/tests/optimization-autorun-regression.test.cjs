@@ -280,7 +280,7 @@ function loadRawModule(relativePath, moduleStubs = {}, defaultDriver = null) {
   const code = transpile(relativePath);
   const module = { exports: {} };
   const getDriver = () => loadRawModule._currentDriver ?? defaultDriver;
-  const hooks = (defaultDriver || true)
+  const hooks = defaultDriver
     ? {
       useState: (...a) => getDriver().useState(...a),
       useRef: (...a) => getDriver().useRef(...a),
@@ -323,7 +323,7 @@ function createSubDriver() {
   return base;
 }
 
-test('apiClient: fetchOptimizeHistory, fetchOptimizeResults, and runOptimizeDimension forward AbortSignal', async (t) => {
+test('apiClient: fetchOptimizeHistory and fetchOptimizeResults forward AbortSignal', async (t) => {
   const realFetch = global.fetch;
   t.after(() => {
     global.fetch = realFetch;
@@ -342,7 +342,7 @@ test('apiClient: fetchOptimizeHistory, fetchOptimizeResults, and runOptimizeDime
   const controller = new AbortController();
   await apiClient.fetchOptimizeHistory(50, controller.signal);
   await apiClient.fetchOptimizeResults('sess-abort', controller.signal);
-  await apiClient.runOptimizeDimension('sess-abort', 'perf', controller.signal);
+  await apiClient.runOptimizeDimension('sess-abort', 'perf');
 
   assert.equal(recorded.length, 3);
   assert.match(recorded[0].url, /\/api\/optimize\/results\?limit=50$/);
@@ -351,12 +351,11 @@ test('apiClient: fetchOptimizeHistory, fetchOptimizeResults, and runOptimizeDime
   assert.equal(recorded[1].init.signal, controller.signal);
   assert.match(recorded[2].url, /\/api\/optimize\/sessions\/sess-abort\/perf$/);
   assert.equal(recorded[2].init.method, 'POST');
-  assert.equal(recorded[2].init.signal, controller.signal);
+  assert.equal('signal' in recorded[2].init, false);
 
   recorded.length = 0;
   await apiClient.fetchOptimizeHistory(10);
   await apiClient.fetchOptimizeResults('sess-no-signal');
-  await apiClient.runOptimizeDimension('sess-no-signal', 'cost');
   for (const call of recorded) {
     assert.equal('signal' in call.init, false);
   }
@@ -428,8 +427,9 @@ test('optimization entry history: retry after failure clears prior error banner,
   historyCalls[2].reject(new Error('history 502'));
   await settle();
   rendered = driver.render(EntryView);
-  assert.deepEqual(driver.slots[1].value, [], 'failed history reload must clear stale history rows');
-  assert.ok(elementText(rendered.element).join('').includes('history 502'));
+  const failedText = elementText(rendered.element).join('');
+  assert.ok(!failedText.includes('sess-1'), 'failed history reload must clear stale history rows');
+  assert.ok(failedText.includes('history 502'));
 
   // 4. Subsequent reload succeeds: prior error banner MUST clear so loaded rows are visible!
   cleanup();
@@ -500,11 +500,11 @@ test('optimization analysis: session switch and unmount abort fetchOptimizeResul
   cleanupA();
   assert.equal(resultCalls[0].signal.aborted, true, 'leaving sess-a must abort in-flight fetchOptimizeResults');
 
-  // Mount sess-b with stored perf/cost/summary/perf_issues/cost_waste so ONLY accuracy is missing.
+  // Mount sess-b with stored perf/cost/perf_issues/cost_waste so ONLY summary & accuracy are missing.
   let rB = driver.render(AnalysisComp, { sessionId: 'sess-b' });
   const cleanupB = rB.effects[0]();
   resultCalls[1].resolve({
-    summary: { goal: 'g', process: ['p'], outcome: 'o' },
+    summary: null,
     perf: { wall_secs: 10, model_secs: 4, tool_secs: 3, idle_secs: 3, tool_count: 1, top_slow: [] },
     perf_issues: { items: [] },
     cost: { total_events: 2, total_chars: 100, findings: [] },
@@ -514,27 +514,19 @@ test('optimization analysis: session switch and unmount abort fetchOptimizeResul
   await settle();
   await settle();
 
-  // Auto-run backfills only missing 'accuracy'.
+  // Auto-run backfills missing 'summary' and 'accuracy'.
   rB = driver.render(AnalysisComp, { sessionId: 'sess-b' });
   rB.effects[1]();
-  assert.equal(dimCalls.length, 1);
-  assert.equal(dimCalls[0].dim, 'accuracy');
+  assert.deepEqual(dimCalls.map((c) => c.dim), ['summary', 'accuracy']);
 
-  // Fail accuracy with llm_not_configured + error message, then retry ONLY accuracy after configuring LLM.
+  // Fail summary with llm_not_configured: banner must appear; then resolve accuracy: banner must clear.
   dimCalls[0].reject(new FakeApiError(400, { error: 'llm_not_configured', message: 'configure key' }));
   await settle();
-  assert.equal(driver.slots[3].value, true, 'llmNotConfigured must flip true on 400 llm_not_configured');
-  assert.ok(String(driver.slots[4].value).includes('configure key'));
-
-  // Partial retry of accuracy alone must immediately clear stale analyzeError, and resolution clears llmNotConfigured.
   rB = driver.render(AnalysisComp, { sessionId: 'sess-b' });
-  // runDimensions is the 2nd useCallback in SessionAnalysisView; invoke via re-render capture
-  // by triggering accuracy retry through setting progress.accuracy back to 'idle'.
-  driver.slots[1].setter((prev) => ({ ...prev, accuracy: 'idle' }));
-  rB = driver.render(AnalysisComp, { sessionId: 'sess-b' });
-  rB.effects[1]();
-  assert.equal(dimCalls.length, 2);
-  assert.equal(driver.slots[4].value, null, 'starting accuracy retry must clear stale analyzeError immediately');
+  assert.ok(
+    elementText(rB.element).join('').includes('opt.llm.notConfiguredHint'),
+    '400 llm_not_configured must render LLM configuration banner',
+  );
 
   dimCalls[1].resolve({
     extraction: { final_answer: 'fixed' },
@@ -542,8 +534,53 @@ test('optimization analysis: session switch and unmount abort fetchOptimizeResul
     issues: [],
   });
   await settle();
-  assert.equal(driver.slots[3].value, false, 'succeeding LLM dimension must clear stale llmNotConfigured banner');
-  assert.equal(driver.slots[4].value, null);
+  rB = driver.render(AnalysisComp, { sessionId: 'sess-b' });
+  assert.ok(
+    !elementText(rB.element).join('').includes('opt.llm.notConfiguredHint'),
+    'succeeding LLM dimension must clear stale llmNotConfigured banner',
+  );
+
+  // Trigger full reanalysis, fail accuracy, settle other dims, then trigger reanalysis again:
+  // starting the retry must clear stale analyzeError immediately before the new request settles.
+  const reanalyzeBtn = findElement(
+    rB.element,
+    (el) => el.type === 'button' && elementText(el).join('').includes('opt.session.action.reanalyze'),
+  );
+  assert.ok(reanalyzeBtn, 'reanalyze button must be rendered');
+  reanalyzeBtn.props.onClick();
+  const secondBatch = dimCalls.slice(2);
+  assert.equal(secondBatch.length, 6);
+  for (const call of secondBatch) {
+    if (call.dim === 'accuracy') {
+      call.reject(new Error('acc timeout'));
+    } else if (call.dim === 'perf') {
+      call.resolve({ wall_secs: 10, model_secs: 4, tool_secs: 3, idle_secs: 3, tool_count: 1, top_slow: [] });
+    } else if (call.dim === 'cost') {
+      call.resolve({ total_events: 2, total_chars: 100, findings: [] });
+    } else if (call.dim === 'summary') {
+      call.resolve({ goal: 'g', process: ['p'], outcome: 'o' });
+    } else {
+      call.resolve({ items: [] });
+    }
+  }
+  await settle();
+  rB = driver.render(AnalysisComp, { sessionId: 'sess-b' });
+  assert.ok(
+    elementText(rB.element).join('').includes('acc timeout'),
+    'accuracy failure must render analyzeError banner',
+  );
+
+  const retryBtn = findElement(
+    rB.element,
+    (el) => el.type === 'button' && elementText(el).join('').includes('opt.session.action.reanalyze'),
+  );
+  assert.ok(retryBtn);
+  retryBtn.props.onClick();
+  rB = driver.render(AnalysisComp, { sessionId: 'sess-b' });
+  assert.ok(
+    !elementText(rB.element).join('').includes('acc timeout'),
+    'starting accuracy retry must clear stale analyzeError immediately',
+  );
   cleanupB();
 });
 
@@ -758,4 +795,52 @@ test('optimization IssueTable & CopyBtn: IssueTable resets stale expanded index 
   unmountCopy();
   assert.deepEqual(clearedIds, [1, 2], 'unmount must clear active CopyBtn reset timer');
   assert.equal(timers.size, 0);
+});
+
+test('TokenFlameChart WasteTable: legacy cost_waste payload without items array does not crash', () => {
+  const driver = createHooksDriver();
+  const mod = loadRawModule('src/components/TokenFlameChart.tsx', {
+    '../types/optimization': {},
+    '../utils/clipboard': { copyText: () => {} },
+    '../i18n': { useI18n: () => ({ t: (k, p) => (p ? `${k}:${JSON.stringify(p)}` : k) }) },
+  }, driver);
+
+  const FlameChart = mod.default;
+  const chartTree = driver.render(FlameChart, {
+    cost: {
+      total_events: 1,
+      total_chars: 10,
+      calls: [{
+        step_id: 1,
+        time: '00:00',
+        label: 'step1',
+        system_prompt: 10,
+        skill_definitions: 0,
+        tool_definitions: 0,
+        user_messages: 10,
+        assistant_messages: 5,
+        tool_results: 0,
+        injected_context: 0,
+        output_tokens: 5,
+      }],
+    },
+    waste: { considered: 2 },
+    wasteState: 'done',
+  }).element;
+
+  const wasteTableEl = findElement(
+    chartTree,
+    (el) => typeof el.type === 'function' && el.type.name === 'WasteTable',
+  );
+  assert.ok(wasteTableEl, 'TokenFlameChart must render WasteTable');
+
+  const wasteDriver = createSubDriver();
+  let wasteTree;
+  assert.doesNotThrow(() => {
+    wasteTree = wasteDriver.render(wasteTableEl.type, wasteTableEl.props).element;
+  });
+  assert.ok(
+    elementText(wasteTree).join('').includes('flame.waste.noWasteFound'),
+    'missing waste.items must fall back to empty waste table state instead of throwing',
+  );
 });

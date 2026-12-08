@@ -2346,17 +2346,18 @@ export async function fetchOptimizeResults(
  * perf/cost return in milliseconds; perf-issues/cost-waste take 10-30s;
  * accuracy can take 30-60s+ — callers must not set a short timeout.
  */
+/**
+ * Run a single optimization dimension (`POST`). Intentionally omits
+ * `AbortSignal` because each call triggers a server-side analysis/LLM job
+ * that should not be cancelled merely because the user navigated away.
+ */
 export async function runOptimizeDimension<T>(
   sessionId: string,
   dimension: OptimizeDimension,
-  signal?: AbortSignal,
 ): Promise<T> {
-  const init: RequestInit = signal === undefined
-    ? { method: 'POST' }
-    : { method: 'POST', signal };
   return apiFetch<T>(
     `${API_BASE}/api/optimize/sessions/${encodeURIComponent(sessionId)}/${dimension}`,
-    init,
+    { method: 'POST' },
   );
 }
 
