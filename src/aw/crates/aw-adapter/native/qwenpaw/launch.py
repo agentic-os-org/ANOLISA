@@ -64,6 +64,17 @@ def install(source, config):
     guarded_build = None
     native_build = AgentBuilder.build
 
+    def register(registry, configs):
+        identity = config["plugin_id"]
+        api = PluginApi(identity, (configs or {}).get(identity, {}), manifest)
+        api.set_registry(registry)
+        registry.register_plugin_manifest(identity, manifest)
+        try:
+            plugin.register(api)
+        except BaseException:
+            registry.unregister_plugin(identity)
+            raise
+
     @wraps(load)
     async def load_managed(self, configs=None, types=None):
         nonlocal plugin, guarded_build
@@ -82,18 +93,10 @@ def install(source, config):
                 registry._aw_managed_lock = asyncio.Lock()
             async with self.plugin_lifecycle(config["plugin_id"]), registry._aw_managed_lock:
                 if registry.get_plugin_manifest(config["plugin_id"]) is None:
-                    api = PluginApi(
-                        config["plugin_id"],
-                        (configs or {}).get(config["plugin_id"], {}),
-                        manifest,
-                    )
-                    api.set_registry(registry)
-                    registry.register_plugin_manifest(config["plugin_id"], manifest)
                     try:
-                        plugin.register(api)
-                    except BaseException:
-                        registry.unregister_plugin(config["plugin_id"])
-                        raise
+                        register(registry, configs)
+                    except Exception as error:
+                        raise SystemExit("AW managed plugin registration failed") from error
         return result
 
     @wraps(native_build)
