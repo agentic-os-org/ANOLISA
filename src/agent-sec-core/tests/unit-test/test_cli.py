@@ -212,6 +212,35 @@ def test_resolve_time_range_last_hours_returns_utc_iso(
     assert until == "2027-01-15T08:00:00+00:00"
 
 
+@pytest.mark.parametrize("last_hours", [1e9, 1e16, float("inf")])
+def test_resolve_time_range_clamps_huge_last_hours_to_epoch(
+    monkeypatch: pytest.MonkeyPatch, last_hours: float
+) -> None:
+    # A window longer than the time since the epoch covers every event, so
+    # the lower bound clamps to the epoch instead of overflowing datetime.
+    monkeypatch.setattr("agent_sec_cli.cli.time.time", lambda: 1_800_000_000.0)
+
+    since, until = _resolve_time_range(last_hours, None, None)
+
+    assert since == "1970-01-01T00:00:00+00:00"
+    assert until == "2027-01-15T08:00:00+00:00"
+
+
+@pytest.mark.parametrize("last_hours", ["1e9", "1e16", "inf"])
+def test_events_count_accepts_huge_last_hours(last_hours: str) -> None:
+    reader = Mock()
+    reader.count.return_value = 0
+
+    with patch("agent_sec_cli.cli.get_reader", return_value=reader):
+        result = CliRunner().invoke(
+            app, ["events", "--last-hours", last_hours, "--count"]
+        )
+
+    assert result.exit_code == 0, result.output
+    assert result.output == "0\n"
+    assert reader.count.call_args.kwargs["since"] == "1970-01-01T00:00:00+00:00"
+
+
 @pytest.mark.parametrize(
     ("args", "error"),
     [
