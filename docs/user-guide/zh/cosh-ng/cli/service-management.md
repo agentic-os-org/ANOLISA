@@ -27,6 +27,8 @@ cosh-cli svc list --state failed
 
 `status` 和 `list` 会在系统能够提供时返回 active/enabled 状态、PID、运行时长、内存、描述和最近日志等字段。响应封装见[输出格式](../output-format.md)。
 
+服务列表会去掉 systemd 的装饰性圆点，保留失败或 masked 服务的真实名称、状态和描述。
+
 ## 修改服务
 
 先预览状态变更：
