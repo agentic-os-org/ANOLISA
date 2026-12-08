@@ -338,6 +338,7 @@ class ManagedTests(unittest.IsolatedAsyncioTestCase):
 plugin = Plugin()
 """)
         (source / "aw_native.py").write_text("""from qwenpaw.runtime.builder import AgentBuilder
+from .plugin import Plugin
 def install_guard(*, build=None):
     if getattr(AgentBuilder, '_guarded', False):return
     original = AgentBuilder.build if build is None else build
