@@ -2614,3 +2614,187 @@ fn vitest_post_tool_preserves_spaced_path_and_spaced_project_failing_trees() {
             .contains("   × tagged suite > the failing case 5ms")
     );
 }
+
+fn diff_folding_fixtures() -> (String, String, String) {
+    let mut code = String::from(
+        "diff --git a/src/lib.rs b/src/lib.rs\n\
+         index 1234567..89abcde 100644\n\
+         --- a/src/lib.rs\n\
+         +++ b/src/lib.rs\n\
+         @@ -1,14 +1,14 @@ fn run()\n",
+    );
+    for i in 1..=12 {
+        code.push_str(&format!(" let ctx_{i:02} = \"{}\";\n", "c".repeat(48)));
+    }
+    code.push_str("-let mode = old_mode();\n+let mode = new_mode();\n let tail = true;\n");
+
+    let mut lock = String::from(
+        "diff --git a/Cargo.lock b/Cargo.lock\n\
+         index 1111111..2222222 100644\n\
+         --- a/Cargo.lock\n\
+         +++ b/Cargo.lock\n\
+         @@ -1,20 +1,20 @@\n",
+    );
+    for i in 1..=20 {
+        lock.push_str(&format!("-checksum_{i:02} = \"{}\"\n", "a".repeat(48)));
+        lock.push_str(&format!("+checksum_{i:02} = \"{}\"\n", "b".repeat(48)));
+    }
+
+    let base85_line = format!("z{}\n", "01234".repeat(13));
+    let mut binary = String::from(
+        "diff --git a/assets/logo.png b/assets/logo.png\n\
+         index 3333333..4444444 100644\n\
+         GIT binary patch\n\
+         literal 8192\n",
+    );
+    for _ in 0..10 {
+        binary.push_str(&base85_line);
+    }
+    binary.push_str("\ndelta 22\nWcmX@WbAV?;3eSHy$jRSuffWFw9uDsS\n\n");
+
+    (code, lock, binary)
+}
+
+fn diff_folding_config() -> PostToolPipelineConfig {
+    let mut cfg = build_log_config();
+    cfg.diff_compression_enabled = true;
+    cfg
+}
+
+#[test]
+fn post_tool_diff_folding_commits_multi_key_stashes_and_detects_binary_patch() {
+    let (code, lock, binary) = diff_folding_fixtures();
+    let cfg = diff_folding_config();
+
+    // Standalone GIT binary patch is detected as ContentType::Diff and folded.
+    let bin_store_concrete = Arc::new(CountingStore::default());
+    let bin_store: Arc<dyn StashStore> = bin_store_concrete.clone();
+    let bin_run = PostToolPipeline::run(&request(&binary), &cfg, Some(&bin_store));
+    assert_eq!(bin_run.response.disposition, Disposition::Applied);
+    assert_eq!(bin_run.response.content_type, Some(ContentType::Diff));
+    assert_eq!(
+        bin_run.response.applied_operations,
+        [AppliedOperation::DiffReduction]
+    );
+    assert_eq!(bin_run.response.recoverability, Recoverability::Retrievable);
+    assert_eq!(bin_run.response.stash_keys.len(), 1);
+    assert_eq!(
+        bin_store_concrete
+            .retrieve(&bin_run.response.stash_keys[0])
+            .unwrap()
+            .as_deref(),
+        Some(binary.as_str())
+    );
+
+    // Mixed diff commits 3 independent keys: top non-folded code, lockfile, and binary.
+    let mixed = format!("{code}{lock}{binary}");
+    let concrete = Arc::new(CountingStore::default());
+    let store: Arc<dyn StashStore> = concrete.clone();
+    let run = PostToolPipeline::run(&request(&mixed), &cfg, Some(&store));
+    assert_eq!(run.response.disposition, Disposition::Applied);
+    assert_eq!(run.response.content_type, Some(ContentType::Diff));
+    assert_eq!(
+        run.response.applied_operations,
+        [AppliedOperation::DiffReduction]
+    );
+    assert_eq!(run.response.recoverability, Recoverability::Retrievable);
+    assert_eq!(run.response.stash_keys.len(), 3);
+    assert_eq!(concrete.len(), 3);
+    assert_eq!(
+        concrete
+            .retrieve(&run.response.stash_keys[0])
+            .unwrap()
+            .as_deref(),
+        Some(code.as_str())
+    );
+    assert_eq!(
+        concrete
+            .retrieve(&run.response.stash_keys[1])
+            .unwrap()
+            .as_deref(),
+        Some(lock.as_str())
+    );
+    assert_eq!(
+        concrete
+            .retrieve(&run.response.stash_keys[2])
+            .unwrap()
+            .as_deref(),
+        Some(binary.as_str())
+    );
+
+    // Dry-run rolls back all tentative multi-key writes cleanly with zero leak.
+    let dry_concrete = Arc::new(CountingStore::default());
+    let dry_store: Arc<dyn StashStore> = dry_concrete.clone();
+    let dry_cfg = PostToolPipelineConfig {
+        compression_enabled: false,
+        ..diff_folding_config()
+    };
+    let dry_run = PostToolPipeline::run(&request(&mixed), &dry_cfg, Some(&dry_store));
+    assert_eq!(dry_run.response.disposition, Disposition::DryRun);
+    assert_eq!(dry_run.response.output, mixed);
+    assert!(dry_run.response.stash_keys.is_empty());
+    assert!(dry_run.response.after_tokens < dry_run.response.before_tokens);
+    assert_eq!(dry_concrete.len(), 0);
+}
+
+#[test]
+fn post_tool_diff_folding_error_fact_guard_rolls_back_all_keys_and_falls_back_to_stage1() {
+    let (code, lock, binary) = diff_folding_fixtures();
+    let cfg = diff_folding_config();
+    // Place an explicit diagnostic anchor inside the folded Cargo.lock so
+    // error-path `fact_guard` rejects the Stage 2 folded output.
+    let lock_with_error = lock.replacen(
+        "+checksum_10 = \"",
+        "+error[E0308]: checksum_10 mismatch = \"",
+        1,
+    );
+    let plain_mixed = format!("{code}{lock_with_error}{binary}");
+
+    let plain_concrete = Arc::new(CountingStore::default());
+    let plain_store: Arc<dyn StashStore> = plain_concrete.clone();
+    let mut plain_req = request(&plain_mixed);
+    plain_req.status = ToolResultStatus::Error;
+    plain_req.exit_code = Some(1);
+    let plain_run = PostToolPipeline::run(&plain_req, &cfg, Some(&plain_store));
+    assert_eq!(plain_run.response.disposition, Disposition::NoSavings);
+    assert!(plain_run.fact_guard_violation.is_some());
+    assert_eq!(plain_run.response.output, plain_mixed);
+    assert!(plain_run.response.stash_keys.is_empty());
+    assert_eq!(plain_concrete.len(), 0);
+    assert_eq!(plain_concrete.stash_calls.load(Ordering::Relaxed), 3);
+    assert_eq!(plain_concrete.delete_calls.load(Ordering::Relaxed), 3);
+
+    // Unambiguous colored variant: Stage 2 multi-key writes roll back and
+    // pipeline falls back cleanly to Stage 1 lossless ANSI cleanup.
+    let colored_mixed = plain_mixed
+        .replace(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "\x1b[1mdiff --git a/src/lib.rs b/src/lib.rs\x1b[m\n",
+        )
+        .replace(
+            "diff --git a/Cargo.lock b/Cargo.lock\n",
+            "\x1b[1mdiff --git a/Cargo.lock b/Cargo.lock\x1b[m\n",
+        )
+        .replace(
+            "diff --git a/assets/logo.png b/assets/logo.png\n",
+            "\x1b[1mdiff --git a/assets/logo.png b/assets/logo.png\x1b[m\n",
+        );
+    let col_concrete = Arc::new(CountingStore::default());
+    let col_store: Arc<dyn StashStore> = col_concrete.clone();
+    let mut col_req = request(&colored_mixed);
+    col_req.status = ToolResultStatus::Error;
+    col_req.exit_code = Some(1);
+    let col_run = PostToolPipeline::run(&col_req, &cfg, Some(&col_store));
+    assert_eq!(col_run.response.disposition, Disposition::Applied);
+    assert_eq!(
+        col_run.response.applied_operations,
+        [AppliedOperation::TerminalCleanup]
+    );
+    assert_eq!(col_run.response.recoverability, Recoverability::Lossless);
+    assert!(col_run.response.stash_keys.is_empty());
+    assert_eq!(col_run.response.output, plain_mixed);
+    assert!(!col_run.response.output.contains('\x1b'));
+    assert_eq!(col_concrete.len(), 0);
+    assert_eq!(col_concrete.stash_calls.load(Ordering::Relaxed), 3);
+    assert_eq!(col_concrete.delete_calls.load(Ordering::Relaxed), 3);
+}
