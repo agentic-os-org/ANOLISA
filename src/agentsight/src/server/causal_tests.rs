@@ -2111,3 +2111,82 @@ async fn load_trajectory_falls_through_corrupt_source_and_surfaces_hard_failure_
     let body: serde_json::Value = awtest::read_body_json(resp).await;
     assert_eq!(body["error"], "trajectory_load_failed");
 }
+
+#[test]
+fn restored_case_respects_source_state_and_probe_skips_broken_tables() {
+    let persisted = cache_source::persisted_case(&failing_case(), Some("h1")).unwrap();
+    let parse_persisted = || serde_json::from_str::<serde_json::Value>(&persisted).unwrap();
+    assert!(
+        cache_source::restored_case(
+            parse_persisted(),
+            cache_source::SourceState::Loaded(Some("h1"))
+        )
+        .is_some()
+    );
+    assert!(
+        cache_source::restored_case(
+            parse_persisted(),
+            cache_source::SourceState::Loaded(Some("other"))
+        )
+        .is_none()
+    );
+    assert!(
+        cache_source::restored_case(parse_persisted(), cache_source::SourceState::Loaded(None))
+            .is_none()
+    );
+    assert!(
+        cache_source::restored_case(
+            parse_persisted(),
+            cache_source::SourceState::ConfirmedMissing
+        )
+        .is_some()
+    );
+    assert!(
+        cache_source::restored_case(parse_persisted(), cache_source::SourceState::LoadFailed)
+            .is_none()
+    );
+
+    let legacy = || serde_json::to_value(failing_case()).unwrap();
+    assert!(
+        cache_source::restored_case(legacy(), cache_source::SourceState::ConfirmedMissing)
+            .is_some()
+    );
+    assert!(
+        cache_source::restored_case(legacy(), cache_source::SourceState::Loaded(Some("h1")))
+            .is_none()
+    );
+    assert!(cache_source::restored_case(legacy(), cache_source::SourceState::LoadFailed).is_none());
+
+    let dir = tempfile::tempdir().unwrap();
+    let genai_db = dir.path().join("genai_events.db");
+    let conn = rusqlite::Connection::open(dir.path().join("collected.db")).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE a_broken(session_id TEXT, payload TEXT);
+         CREATE TABLE z_valid(session_id TEXT, payload TEXT);",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO z_valid VALUES ('C', ?1)",
+        [probe_payload(Some("C"), "SURVIVING TASK")],
+    )
+    .unwrap();
+    conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE, false)
+        .unwrap();
+    conn.execute_batch(
+        "PRAGMA writable_schema = ON;
+         UPDATE sqlite_master
+         SET sql = 'CREATE TABLE a_broken(session_id TEXT COLLATE MISSING_COLL, payload TEXT)'
+         WHERE name = 'a_broken';
+         PRAGMA writable_schema = RESET;",
+    )
+    .unwrap();
+    drop(conn);
+
+    let ok = load_trajectory(&genai_db, "C", None, None, Some("session")).unwrap();
+    assert_eq!(extract_task(&ok.steps), "SURVIVING TASK");
+
+    match load_trajectory(&genai_db, "absent", None, None, Some("session")) {
+        Err(LoadError::Failed(msg)) => assert!(msg.contains("a_broken"), "{msg}"),
+        other => panic!("expected LoadError::Failed for broken table, got {other:?}"),
+    }
+}
