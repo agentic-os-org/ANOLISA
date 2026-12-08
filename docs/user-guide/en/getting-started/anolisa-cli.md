@@ -142,6 +142,11 @@ anolisa status
 anolisa status <component>
 ```
 
+RPM components marked `drifted` remain in `anolisa list --installed`: the
+package is still installed, but its version or architecture differs from
+ANOLISA's saved record, for example after an update with `dnf`. They keep the
+`drifted` label; components marked `missing` are excluded.
+
 In a user view with records in both scopes, the user record is active and the
 system record remains visible as shadowed state. A system-mode view reads only
 the system root; it does not enumerate other users' state.
