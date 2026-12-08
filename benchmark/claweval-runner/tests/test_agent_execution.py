@@ -264,6 +264,7 @@ class TestTextAttachmentRouting:
 
         fake_proc = MagicMock()
         fake_proc.pid = 12345
+        fake_proc.returncode = 0
         fake_proc.communicate.return_value = (b"", b"")
 
         with patch.object(agent_mod, "httpx") as mock_httpx, \
@@ -310,6 +311,7 @@ class TestTextAttachmentRouting:
 
         fake_proc = MagicMock()
         fake_proc.pid = 12346
+        fake_proc.returncode = 0
         fake_proc.communicate.return_value = (b"", b"")
 
         with patch.object(agent_mod, "httpx") as mock_httpx, \
