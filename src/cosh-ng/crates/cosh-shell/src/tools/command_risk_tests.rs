@@ -267,6 +267,41 @@ fn command_risk_assessment_high_risk_cases() {
     assert_interpreter_inline_code_is_high_risk();
 }
 
+library_tests! {
+    #[test]
+    fn sensitive_search_is_never_auto_allowed() {
+        for command in [
+            "grep password notes.txt",
+            "grep -rn password .",
+            "grep -ri token src",
+            "rg secret",
+            "rg -n api_key config",
+            "find . -name credential",
+            "head token",
+            "tail -n 5 secret",
+            "cat password",
+            "pwd && grep password notes.txt",
+            "grep -rn token . ; pwd",
+            "ls || rg secret",
+        ] {
+            let assessment = auto(command);
+            assert_eq!(
+                assessment.execution,
+                ExecutionDecision::AskUser,
+                "{command}: {:?}",
+                assessment.reasons
+            );
+            assert!(assessment.auto_allow.is_none(), "{command}");
+            assert_eq!(assessment.impact, RiskImpact::High, "{command}");
+            assert!(
+                assessment.reasons.contains(&"sensitive-search"),
+                "{command}: {:?}",
+                assessment.reasons
+            );
+        }
+    }
+}
+
 fn assert_interpreter_inline_code_is_high_risk() {
     for command in [
         "python -c 'print(1)'",

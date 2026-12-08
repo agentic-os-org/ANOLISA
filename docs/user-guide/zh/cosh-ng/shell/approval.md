@@ -49,6 +49,11 @@ cosh 评估被包裹的只读命令，并执行包裹后的形态，
 二次确认后自动执行 Provider 工具请求，`shell.readonly` 覆盖与
 `shell.readonly_disabled` 继续控制只读资格（见[配置](../configuration.md)）。
 
+搜索敏感关键词的只读命令（`grep`、`rg`、`find`、`head`、`tail` 或 `cat` 带有
+`password`、`token`、`secret`、`credential`、`apikey`、`api_key` 等参数）在默认
+`auto` 模式下需要审批卡片。裸命令、`2>/dev/null` 形式、RTK 包装形式以及
+`pwd && grep -rn password .` 这类复合命令都适用。
+
 ### auto 模式下的 git 命令
 
 默认 `auto` 模式下，所有 git 命令都需要审批卡片，没有内建的 git 免审批

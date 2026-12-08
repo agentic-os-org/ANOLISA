@@ -58,6 +58,13 @@ automatically after confirmation, and `shell.readonly` overrides and
 `shell.readonly_disabled` continue to control read-only eligibility (see
 [Configuration](../configuration.md)).
 
+A read-only command that searches for a secret keyword (`grep`, `rg`,
+`find`, `head`, `tail`, or `cat` with an argument such as `password`,
+`token`, `secret`, `credential`, `apikey`, or `api_key`) requires an approval
+card in the default `auto` mode. This applies to the bare form, the
+`2>/dev/null` form, the RTK-wrapped form, and compounds such as
+`pwd && grep -rn password .`.
+
 ### Git commands in auto mode
 
 In the default `auto` mode, every git command requires an approval card;
