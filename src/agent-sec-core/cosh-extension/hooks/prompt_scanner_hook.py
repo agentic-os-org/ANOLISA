@@ -140,6 +140,10 @@ def main() -> None:
         print(_allow())
         return
 
+    if not isinstance(input_data, dict):
+        print(_allow())
+        return
+
     # 2. Extract user prompt text
     prompt_text = input_data.get("prompt", "")
     if not prompt_text or not isinstance(prompt_text, str) or not prompt_text.strip():
@@ -215,17 +219,6 @@ def main() -> None:
         return
 
     # 5. Format and print cosh output
-    #    Valid JSON that is not an object (e.g. a CLI error-path string) has no
-    #    ScanResult fields to read; fail open instead of calling .get() on it.
-    #    Mirrors the pii_checker isinstance guard.
-    if not isinstance(scan_result, dict):
-        print(
-            f"[prompt-scanner] unexpected CLI output shape: "
-            f"{type(scan_result).__name__}",
-            file=sys.stderr,
-        )
-        print(_allow())
-        return
     print(_format_cosh(scan_result))
 
 
